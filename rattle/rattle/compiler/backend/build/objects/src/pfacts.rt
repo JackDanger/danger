@@ -3,19 +3,25 @@
 
 //! Format 1 and Format 2 `.pfacts` MIR-to-MIR proof-fact pass for Rattle's x86-64 native backend.
 //!
-//! Eliminates proven-unreachable overflow/bounds traps and folds range-known comparisons
-//! before x86-64 code generation (both `quick` dev builds and `-O3`). Format-2 bindings
-//! (`bind <target> mir_sha256 <64-hex>`) are verified against the canonical packed MIR
-//! SHA-256 digest before any fact is applied.
+//! Consumes all format-1 and format-2 `.pfacts` directives before x86-64 code generation
+//! (both `quick` dev builds and `-O3`):
+//!   - `bind <target> mir_sha256 <64-hex>` (format 2, verified against canonical packed MIR)
+//!   - `no_overflow <target>`
+//!   - `unreachable_trap <target>`
+//!   - `ret_range <target> <lo> <hi_incl> <s|u>`
+//!   - `param_range <target> <param_idx> <lo> <hi_incl> <s|u>`
+//!   - `param_pow2 <target> <param_idx>`
+//!   - `param_nonzero <target> <param_idx>`
+//!   - `atomic_order <target> <monotonic|relaxed|acquire|release|acq_rel>`
 
 use base::ItemId;
 use encoding::{Decoder, to_payload};
 use mir::{
-    AbortKind, ArmBuf, BinaryOp, Body, BodyBuf, Local, Operand, PackedFunction, Rvalue, Statement,
-    Ty,
+    AbortKind, ArmBuf, BinaryOp, Body, BodyBuf, Function, FunctionRef, IntTy, Intrinsic, List,
+    Local, Mode, Operand, PackedFunction, Place, Rvalue, Statement, Ty,
 };
-use mir_library::{Bodies, Defined, Hint, Source};
-use std::collections::HashMap;
+use mir_library::{Bodies, Defined, Source};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct IntRange {
@@ -24,12 +30,29 @@ struct IntRange {
     signed: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParamFact {
+    Range(IntRange),
+    Pow2,
+    NonZero,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProvedAtomicOrder {
+    Monotonic,
+    Acquire,
+    Release,
+    AcqRel,
+}
+
 #[derive(Clone, Drop)]
 struct FnProofFacts {
     mir_sha256: Option<String>,
     no_overflow: bool,
     unreachable_trap: bool,
-    param_ranges: Vec<(usize, IntRange)>,
+    ret_range: Option<IntRange>,
+    param_facts: Vec<(usize, ParamFact)>,
+    atomic_order: Option<ProvedAtomicOrder>,
 }
 
 impl FnProofFacts {
@@ -38,12 +61,87 @@ impl FnProofFacts {
             mir_sha256: None,
             no_overflow: false,
             unreachable_trap: false,
-            param_ranges: Vec::new(),
+            ret_range: None,
+            param_facts: Vec::new(),
+            atomic_order: None,
         }
     }
 
     fn has_mir_rewrite(&self) -> bool {
-        self.no_overflow || self.unreachable_trap || !self.param_ranges.is_empty()
+        self.no_overflow
+            || self.unreachable_trap
+            || !self.param_facts.is_empty()
+            || self.atomic_order.is_some()
+    }
+
+    fn is_param_nonzero(&self, idx: usize) -> bool {
+        let mut i: usize = 0;
+        while i < self.param_facts.len() {
+            if let Some(&(p, fact)) = self.param_facts.get(i) {
+                if p == idx {
+                    match fact {
+                        ParamFact::NonZero | ParamFact::Pow2 => return true,
+                        ParamFact::Range(r) => {
+                            if r.lo > 0 || r.hi_incl < 0 {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+        false
+    }
+
+    fn is_param_pow2(&self, idx: usize) -> bool {
+        let mut i: usize = 0;
+        while i < self.param_facts.len() {
+            if let Some(&(p, fact)) = self.param_facts.get(i) {
+                if p == idx && matches!(fact, ParamFact::Pow2) {
+                    return true;
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+        false
+    }
+
+    fn param_range(&self, idx: usize) -> Option<IntRange> {
+        let mut i: usize = 0;
+        while i < self.param_facts.len() {
+            if let Some(&(p, fact)) = self.param_facts.get(i) {
+                if p == idx {
+                    if let ParamFact::Range(r) = fact {
+                        return Some(r);
+                    }
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+        None
+    }
+
+    #[partial]
+    fn merge_from(&mut self, other: FnProofFacts) {
+        if self.mir_sha256.is_none() {
+            self.mir_sha256 = other.mir_sha256;
+        }
+        if other.no_overflow {
+            self.no_overflow = true;
+        }
+        if other.unreachable_trap {
+            self.unreachable_trap = true;
+        }
+        if other.ret_range.is_some() {
+            self.ret_range = other.ret_range;
+        }
+        for pf in other.param_facts {
+            self.param_facts.push(pf);
+        }
+        if other.atomic_order.is_some() {
+            self.atomic_order = other.atomic_order;
+        }
     }
 }
 
@@ -111,9 +209,20 @@ impl ProofFacts {
             let Some(kind) = parts.get(0).copied() else { continue; };
             let Some(target) = parts.get(1).copied() else { continue; };
             if kind == "bind" && parts.len() == 4 {
+                if version < 2 {
+                    return false;
+                }
                 if let (Some(&tag), Some(&digest)) = (parts.get(2), parts.get(3)) {
                     if tag == "mir_sha256" && is_hex_64(digest) {
-                        candidate.entry_mut(target).mir_sha256 = Some(to_lower_ascii(digest));
+                        let lower = to_lower_ascii(digest);
+                        let entry = candidate.entry_mut(target);
+                        if let Some(existing) = &entry.mir_sha256 {
+                            if existing.as_str() != lower.as_str() {
+                                return false;
+                            }
+                        } else {
+                            entry.mir_sha256 = Some(lower);
+                        }
                     } else {
                         return false;
                     }
@@ -124,13 +233,65 @@ impl ProofFacts {
             } else if kind == "unreachable_trap" && parts.len() == 2 {
                 targets.push(String::from(target));
                 candidate.entry_mut(target).unreachable_trap = true;
+            } else if kind == "ret_range" && parts.len() == 5 {
+                if let (Some(lo_s), Some(hi_s), Some(sign_s)) =
+                    (parts.get(2), parts.get(3), parts.get(4))
+                {
+                    if let Some(r) = parse_range(lo_s, hi_s, sign_s) {
+                        targets.push(String::from(target));
+                        candidate.entry_mut(target).ret_range = Some(r);
+                    }
+                }
             } else if kind == "param_range" && parts.len() == 6 {
                 if let (Some(idx_s), Some(lo_s), Some(hi_s), Some(sign_s)) =
                     (parts.get(2), parts.get(3), parts.get(4), parts.get(5))
                 {
-                    if let (Some(idx), Some(r)) = (parse_usize(idx_s), parse_range(lo_s, hi_s, sign_s)) {
+                    if let (Some(idx), Some(r)) =
+                        (parse_usize(idx_s), parse_range(lo_s, hi_s, sign_s))
+                    {
                         targets.push(String::from(target));
-                        candidate.entry_mut(target).param_ranges.push((idx, r));
+                        candidate
+                            .entry_mut(target)
+                            .param_facts
+                            .push((idx, ParamFact::Range(r)));
+                    }
+                }
+            } else if kind == "param_pow2" && parts.len() == 3 {
+                if let Some(idx_s) = parts.get(2) {
+                    if let Some(idx) = parse_usize(idx_s) {
+                        targets.push(String::from(target));
+                        candidate
+                            .entry_mut(target)
+                            .param_facts
+                            .push((idx, ParamFact::Pow2));
+                    }
+                }
+            } else if kind == "param_nonzero" && parts.len() == 3 {
+                if let Some(idx_s) = parts.get(2) {
+                    if let Some(idx) = parse_usize(idx_s) {
+                        targets.push(String::from(target));
+                        candidate
+                            .entry_mut(target)
+                            .param_facts
+                            .push((idx, ParamFact::NonZero));
+                    }
+                }
+            } else if kind == "atomic_order" && parts.len() == 3 {
+                if let Some(&ord_s) = parts.get(2) {
+                    let ord = if ord_s == "monotonic" || ord_s == "relaxed" {
+                        Some(ProvedAtomicOrder::Monotonic)
+                    } else if ord_s == "acquire" {
+                        Some(ProvedAtomicOrder::Acquire)
+                    } else if ord_s == "release" {
+                        Some(ProvedAtomicOrder::Release)
+                    } else if ord_s == "acq_rel" {
+                        Some(ProvedAtomicOrder::AcqRel)
+                    } else {
+                        None
+                    };
+                    if let Some(o) = ord {
+                        targets.push(String::from(target));
+                        candidate.entry_mut(target).atomic_order = Some(o);
                     }
                 }
             }
@@ -141,20 +302,54 @@ impl ProofFacts {
         if version == 2 {
             for target in &targets {
                 let bound = if let Some(id_bits) = parse_target_id(target.as_str()) {
-                    candidate.by_id.get(&id_bits).and_then(|e| e.mir_sha256.as_ref()).is_some()
+                    candidate
+                        .by_id
+                        .get(&id_bits)
+                        .and_then(|e| e.mir_sha256.as_ref())
+                        .is_some()
                 } else {
-                    candidate.by_name.get(target).and_then(|e| e.mir_sha256.as_ref()).is_some()
+                    candidate
+                        .by_name
+                        .get(target)
+                        .and_then(|e| e.mir_sha256.as_ref())
+                        .is_some()
                 };
                 if !bound {
                     return false;
                 }
             }
         }
+        for (k, v) in &candidate.by_id {
+            if let Some(existing) = self.by_id.get(k) {
+                if let (Some(a), Some(b)) = (&existing.mir_sha256, &v.mir_sha256) {
+                    if a.as_str() != b.as_str() {
+                        return false;
+                    }
+                }
+            }
+        }
+        for (k, v) in &candidate.by_name {
+            if let Some(existing) = self.by_name.get(k) {
+                if let (Some(a), Some(b)) = (&existing.mir_sha256, &v.mir_sha256) {
+                    if a.as_str() != b.as_str() {
+                        return false;
+                    }
+                }
+            }
+        }
         for (k, v) in candidate.by_id {
-            self.by_id.insert(k, v);
+            if let Some(existing) = self.by_id.get_mut(&k) {
+                existing.merge_from(v);
+            } else {
+                self.by_id.insert(k, v);
+            }
         }
         for (k, v) in candidate.by_name {
-            self.by_name.insert(k, v);
+            if let Some(existing) = self.by_name.get_mut(&k) {
+                existing.merge_from(v);
+            } else {
+                self.by_name.insert(k, v);
+            }
         }
         true
     }
@@ -175,14 +370,16 @@ impl ProofFacts {
     }
 
     #[partial]
-    fn lookup_verified(&self, id: ItemId, full_path: &str, pf: &PackedFunction) -> Option<&FnProofFacts> {
+    fn lookup_verified(
+        &self,
+        id: ItemId,
+        full_path: &str,
+        pf: &PackedFunction,
+    ) -> Option<&FnProofFacts> {
         let facts = match self.by_id.get(&id.to_bits()) {
             Some(f) => f,
             None => self.by_name.get(short_name(full_path))?,
         };
-        if !facts.has_mir_rewrite() {
-            return None;
-        }
         if let Some(expected) = &facts.mir_sha256 {
             let actual = packed_function_sha256(pf);
             if actual.as_str() != expected.as_str() {
@@ -193,21 +390,125 @@ impl ProofFacts {
     }
 }
 
-/// Applies proof-fact MIR rewrites to `bodies` when `RATTLE_PROOF_FACTS` is set and matches.
+/// Applies proof-fact MIR rewrites to `own` when `RATTLE_PROOF_FACTS` is set and matches.
 #[partial]
-pub(crate) fn apply_to_bodies(bodies: &Bodies) -> Option<Bodies> {
+pub(crate) fn apply_to_bodies(own: &Bodies, below: &[Bodies]) -> Option<Bodies> {
     let facts = ProofFacts::from_env();
     if facts.is_empty() {
         return None;
     }
+    let verified_ret_ranges = collect_verified_ret_ranges(&facts, own, below);
+    apply_with_facts(&facts, &verified_ret_ranges, own)
+}
+
+/// Applies proof-fact MIR rewrites to a slice of crates `own` (with `below` available for
+/// cross-crate verified `ret_range` lookups).
+#[partial]
+pub(crate) fn apply_to_slice(own: &[Bodies], below: &[Bodies]) -> Option<Vec<Bodies>> {
+    let facts = ProofFacts::from_env();
+    if facts.is_empty() {
+        return None;
+    }
+    let mut verified_ret_ranges: HashMap<u64, IntRange> = HashMap::new();
+    for b in own {
+        collect_ret_ranges_from_bodies(&facts, b, &mut verified_ret_ranges);
+    }
+    for b in below {
+        collect_ret_ranges_from_bodies(&facts, b, &mut verified_ret_ranges);
+    }
+    for (&id_bits, f) in &facts.by_id {
+        if f.mir_sha256.is_none() {
+            if let Some(r) = f.ret_range {
+                if !verified_ret_ranges.contains_key(&id_bits) {
+                    verified_ret_ranges.insert(id_bits, r);
+                }
+            }
+        }
+    }
+    let mut any_changed = false;
+    let mut out: Vec<Bodies> = Vec::with_capacity(own.len());
+    for b in own {
+        if let Some(rewritten) = apply_with_facts(&facts, &verified_ret_ranges, b) {
+            out.push(rewritten);
+            any_changed = true;
+        } else {
+            out.push(clone_bodies(b));
+        }
+    }
+    if any_changed { Some(out) } else { None }
+}
+
+#[partial]
+fn clone_bodies(b: &Bodies) -> Bodies {
+    Bodies::with_foreign(
+        b.functions().to_vec(),
+        b.declarations().to_vec(),
+        b.roots().to_vec(),
+        b.foreign().to_vec(),
+    )
+    .with_linked(b.linked().to_vec())
+}
+
+#[partial]
+fn collect_verified_ret_ranges(
+    facts: &ProofFacts,
+    own: &Bodies,
+    below: &[Bodies],
+) -> HashMap<u64, IntRange> {
+    let mut out: HashMap<u64, IntRange> = HashMap::new();
+    collect_ret_ranges_from_bodies(facts, own, &mut out);
+    for b in below {
+        collect_ret_ranges_from_bodies(facts, b, &mut out);
+    }
+    for (&id_bits, f) in &facts.by_id {
+        if f.mir_sha256.is_none() {
+            if let Some(r) = f.ret_range {
+                if !out.contains_key(&id_bits) {
+                    out.insert(id_bits, r);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[partial]
+fn collect_ret_ranges_from_bodies(
+    facts: &ProofFacts,
+    bodies: &Bodies,
+    out: &mut HashMap<u64, IntRange>,
+) {
+    for def in bodies.functions() {
+        if let Some(src) = &def.source {
+            if let Some(fn_facts) = facts.lookup_verified(def.id, def.name.as_str(), &src.function)
+            {
+                if let Some(r) = fn_facts.ret_range {
+                    out.insert(def.id.to_bits(), r);
+                }
+            }
+        }
+    }
+}
+
+#[partial]
+fn apply_with_facts(
+    facts: &ProofFacts,
+    verified_ret_ranges: &HashMap<u64, IntRange>,
+    bodies: &Bodies,
+) -> Option<Bodies> {
     let mut changed = false;
     let mut out_funcs: Vec<Defined> = Vec::with_capacity(bodies.functions().len());
     for def in bodies.functions() {
         let mut next = def.clone();
         if let Some(src) = &def.source {
-            if let Some(fn_facts) = facts.lookup_verified(def.id, def.name.as_str(), &src.function) {
-                if let Some(rewritten) = rewrite_function(&src.function, fn_facts) {
-                    next.source = Some(Source::new(rewritten, Hint::UNMARKED));
+            let fn_facts = facts.lookup_verified(def.id, def.name.as_str(), &src.function);
+            let should_try =
+                fn_facts.is_some_and(|f| f.has_mir_rewrite()) || !verified_ret_ranges.is_empty();
+            if should_try {
+                if let Some(rewritten) =
+                    rewrite_function(&src.function, fn_facts, verified_ret_ranges)
+                {
+                    next.source = Some(Source::new(rewritten, src.summary.hint));
                     changed = true;
                 }
             }
@@ -228,118 +529,519 @@ pub(crate) fn apply_to_bodies(bodies: &Bodies) -> Option<Bodies> {
     )
 }
 
-#[partial]
-fn rewrite_function(pf: &PackedFunction, facts: &FnProofFacts) -> Option<PackedFunction> {
-    let func = pf.get();
-    let mut ranges: HashMap<Local, IntRange> = HashMap::new();
-    let mut i: usize = 0;
-    while i < facts.param_ranges.len() {
-        if let Some(&(idx, r)) = facts.param_ranges.get(i) {
-            if idx < func.parameters.len() {
-                ranges.insert(idx as Local, r);
-            }
+#[derive(Clone, Drop)]
+struct RewriteState {
+    ranges: HashMap<Local, IntRange>,
+    known_bools: HashMap<Local, bool>,
+    nonzero_locals: HashSet<Local>,
+    pow2_locals: HashSet<Local>,
+}
+
+impl RewriteState {
+    fn empty() -> Self {
+        RewriteState {
+            ranges: HashMap::new(),
+            known_bools: HashMap::new(),
+            nonzero_locals: HashSet::new(),
+            pow2_locals: HashSet::new(),
         }
-        i = i.wrapping_add(1);
     }
-    let mut known_bools: HashMap<Local, bool> = HashMap::new();
+
+    fn clear_local(&mut self, local: Local) {
+        let _ = self.ranges.remove(&local);
+        let _ = self.known_bools.remove(&local);
+        let _ = self.nonzero_locals.remove(&local);
+        let _ = self.pow2_locals.remove(&local);
+    }
+
+    fn invalidate_locals(&mut self, locals: &HashSet<Local>) {
+        for &l in locals {
+            self.clear_local(l);
+        }
+    }
+}
+
+#[partial]
+fn alloc_local(param_count: usize, vars: &mut Vec<Ty>, ty: Ty) -> Local {
+    let local = param_count.wrapping_add(vars.len()) as Local;
+    vars.push(ty);
+    local
+}
+
+#[partial]
+fn rewrite_function(
+    pf: &PackedFunction,
+    fn_facts: Option<&FnProofFacts>,
+    ret_ranges: &HashMap<u64, IntRange>,
+) -> Option<PackedFunction> {
+    let func = pf.get();
+    let empty_facts = FnProofFacts::empty();
+    let facts = match fn_facts {
+        Some(f) => f,
+        None => &empty_facts,
+    };
+    let param_count = func.parameters.len();
+    let mut vars: Vec<Ty> = Vec::with_capacity(func.variables.len());
+    for vty in func.variables.clone() {
+        vars.push(vty);
+    }
+    let mut state = RewriteState::empty();
+    let mut idx: usize = 0;
+    while idx < param_count {
+        let local = idx as Local;
+        if let Some(r) = facts.param_range(idx) {
+            state.ranges.insert(local, r);
+        }
+        if facts.is_param_nonzero(idx) {
+            state.nonzero_locals.insert(local);
+        }
+        if facts.is_param_pow2(idx) {
+            state.pow2_locals.insert(local);
+        }
+        idx = idx.wrapping_add(1);
+    }
     let mut out = BodyBuf::new();
     let mut changed = false;
-    rewrite_body(&func.body, facts, &mut ranges, &mut known_bools, &mut out, &mut changed);
+    rewrite_body(
+        &func.body,
+        facts,
+        ret_ranges,
+        param_count,
+        &mut vars,
+        &mut state,
+        &mut out,
+        &mut changed,
+    );
     if !changed {
         return None;
     }
-    Some(PackedFunction::restarted(&func, &out.as_body()))
+    let updated = Function {
+        generics: func.generics,
+        parameters: func.parameters,
+        result: func.result,
+        variables: List::new(&vars),
+        entry: func.entry,
+        body: out.as_body(),
+    };
+    Some(PackedFunction::new(&updated))
+}
+
+#[partial]
+fn collect_assigned_locals(body: &Body<'_>, assigned: &mut HashSet<Local>) {
+    for stmt in body.clone() {
+        match stmt {
+            Statement::Assign(to, _)
+            | Statement::Call(to, _, _)
+            | Statement::Vector(to, _)
+            | Statement::Bulk(to, _, _)
+            | Statement::ReadConstant(to, _, _, _) => {
+                assigned.insert(to);
+            }
+            Statement::WithStorage(ptr, _, inner) => {
+                assigned.insert(ptr);
+                collect_assigned_locals(&inner, assigned);
+            }
+            Statement::WithWitness(_, _, _, _, inner)
+            | Statement::Block(inner)
+            | Statement::Loop(inner) => {
+                collect_assigned_locals(&inner, assigned);
+            }
+            Statement::Cond(_, t_body, f_body) => {
+                collect_assigned_locals(&t_body, assigned);
+                collect_assigned_locals(&f_body, assigned);
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                for arm in arms.clone() {
+                    collect_assigned_locals(&arm.body, assigned);
+                }
+                collect_assigned_locals(&otherwise, assigned);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[partial]
 fn rewrite_body(
     body: &Body<'_>,
     facts: &FnProofFacts,
-    ranges: &mut HashMap<Local, IntRange>,
-    known_bools: &mut HashMap<Local, bool>,
+    ret_ranges: &HashMap<u64, IntRange>,
+    param_count: usize,
+    vars: &mut Vec<Ty>,
+    state: &mut RewriteState,
     out: &mut BodyBuf,
     changed: &mut bool,
 ) {
     for stmt in body.clone() {
         match stmt {
             Statement::Assign(to, rval) => {
-                let _ = ranges.remove(&to);
-                let _ = known_bools.remove(&to);
-                if let Some(bval) = try_fold_rvalue(&rval, ranges) {
-                    known_bools.insert(to, bval);
+                // 1. Atomic order lowering on x86-64 TSO:
+                //    - monotonic/relaxed/acquire/acq_rel AtomicLoad -> plain Rvalue::Load
+                //    - monotonic/relaxed/release/acq_rel AtomicStore -> plain Statement::Store
+                if let Some(ord) = facts.atomic_order {
+                    if let Rvalue::Intrinsic(ref intr, ref ops) = rval {
+                        match *intr {
+                            Intrinsic::AtomicLoad(_, ty)
+                                if matches!(
+                                    ord,
+                                    ProvedAtomicOrder::Monotonic
+                                        | ProvedAtomicOrder::Acquire
+                                        | ProvedAtomicOrder::AcqRel
+                                ) =>
+                            {
+                                let mut it = ops.clone();
+                                if let Some(ptr) = it.next() {
+                                    state.clear_local(to);
+                                    let place = Place {
+                                        pointer: ptr,
+                                        ty,
+                                        projections: List::empty(),
+                                    };
+                                    out.push(&Statement::Assign(to, Rvalue::Load(place)));
+                                    *changed = true;
+                                    continue;
+                                }
+                            }
+                            Intrinsic::AtomicStore(_, ty)
+                                if matches!(
+                                    ord,
+                                    ProvedAtomicOrder::Monotonic
+                                        | ProvedAtomicOrder::Release
+                                        | ProvedAtomicOrder::AcqRel
+                                ) =>
+                            {
+                                let mut it = ops.clone();
+                                if let (Some(ptr), Some(val)) = (it.next(), it.next()) {
+                                    state.clear_local(to);
+                                    let place = Place {
+                                        pointer: ptr,
+                                        ty,
+                                        projections: List::empty(),
+                                    };
+                                    out.push(&Statement::Store(place, val));
+                                    out.push(&Statement::Assign(
+                                        to,
+                                        Rvalue::Operand(Operand::Constant(Ty::Unit, 0)),
+                                    ));
+                                    *changed = true;
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // 2. Unsigned remainder by a proved power-of-2 parameter (or constant pow2):
+                //    to = a % b  ==>  sub_tmp = b - 1; to = a & sub_tmp
+                if let Rvalue::Binary(BinaryOp::Rem(_), ty, a, b) = &rval {
+                    if is_unsigned_int_ty(*ty) {
+                        if let Some(lb) = operand_local(*b) {
+                            if state.pow2_locals.contains(&lb) {
+                                let sub_tmp = alloc_local(param_count, vars, *ty);
+                                state.clear_local(to);
+                                out.push(&Statement::Assign(
+                                    sub_tmp,
+                                    Rvalue::Binary(
+                                        BinaryOp::Sub(Mode::Wrapping),
+                                        *ty,
+                                        *b,
+                                        Operand::Constant(*ty, 1),
+                                    ),
+                                ));
+                                out.push(&Statement::Assign(
+                                    to,
+                                    Rvalue::Binary(
+                                        BinaryOp::BitAnd,
+                                        *ty,
+                                        *a,
+                                        Operand::Copy(sub_tmp),
+                                    ),
+                                ));
+                                *changed = true;
+                                continue;
+                            }
+                        } else if let Operand::Constant(_, v) = *b {
+                            if v > 0 && (v & v.wrapping_sub(1)) == 0 {
+                                state.clear_local(to);
+                                out.push(&Statement::Assign(
+                                    to,
+                                    Rvalue::Binary(
+                                        BinaryOp::BitAnd,
+                                        *ty,
+                                        *a,
+                                        Operand::Constant(*ty, v.wrapping_sub(1)),
+                                    ),
+                                ));
+                                *changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // 3. Constant-fold range / nonzero / pow2 comparisons.
+                if let Some(bval) = try_fold_rvalue(&rval, state) {
+                    state.clear_local(to);
+                    state.known_bools.insert(to, bval);
                     let cst = Operand::Constant(Ty::Bool, if bval { 1 } else { 0 });
                     out.push(&Statement::Assign(to, Rvalue::Operand(cst)));
                     *changed = true;
-                } else {
-                    out.push(&Statement::Assign(to, rval));
+                    continue;
                 }
+
+                // 4. Propagate known facts across simple local copies.
+                let copied_facts = match &rval {
+                    Rvalue::Operand(Operand::Copy(src)) => Some((
+                        state.ranges.get(src).copied(),
+                        state.known_bools.get(src).copied(),
+                        state.nonzero_locals.contains(src),
+                        state.pow2_locals.contains(src),
+                    )),
+                    _ => None,
+                };
+                state.clear_local(to);
+                if let Some((r, kb, nz, p2)) = copied_facts {
+                    if let Some(range) = r {
+                        state.ranges.insert(to, range);
+                    }
+                    if let Some(b) = kb {
+                        state.known_bools.insert(to, b);
+                    }
+                    if nz {
+                        state.nonzero_locals.insert(to);
+                    }
+                    if p2 {
+                        state.pow2_locals.insert(to);
+                    }
+                }
+                out.push(&Statement::Assign(to, rval));
+            }
+            Statement::Call(to, fref, args) => {
+                state.clear_local(to);
+                if let FunctionRef::Function(callee_id, _) = &fref {
+                    if let Some(&r) = ret_ranges.get(&callee_id.to_bits()) {
+                        state.ranges.insert(to, r);
+                        if r.lo > 0 || r.hi_incl < 0 {
+                            state.nonzero_locals.insert(to);
+                        }
+                    }
+                }
+                out.push(&Statement::Call(to, fref, args));
+            }
+            Statement::Vector(to, op) => {
+                state.clear_local(to);
+                out.push(&Statement::Vector(to, op));
+            }
+            Statement::Bulk(to, op, args) => {
+                state.clear_local(to);
+                out.push(&Statement::Bulk(to, op, args));
+            }
+            Statement::ReadConstant(to, arg, id, idx) => {
+                state.clear_local(to);
+                out.push(&Statement::ReadConstant(to, arg, id, idx));
             }
             Statement::Cond(test, t_body, f_body) => {
+                if let Operand::Constant(Ty::Bool, v) = test {
+                    *changed = true;
+                    if v != 0 {
+                        rewrite_body(
+                            &t_body,
+                            facts,
+                            ret_ranges,
+                            param_count,
+                            vars,
+                            state,
+                            out,
+                            changed,
+                        );
+                    } else {
+                        rewrite_body(
+                            &f_body,
+                            facts,
+                            ret_ranges,
+                            param_count,
+                            vars,
+                            state,
+                            out,
+                            changed,
+                        );
+                    }
+                    continue;
+                }
                 if let Some(local) = operand_local(test) {
-                    if let Some(&bval) = known_bools.get(&local) {
+                    if let Some(&bval) = state.known_bools.get(&local) {
                         *changed = true;
                         if bval {
-                            rewrite_body(&t_body, facts, ranges, known_bools, out, changed);
+                            rewrite_body(
+                                &t_body,
+                                facts,
+                                ret_ranges,
+                                param_count,
+                                vars,
+                                state,
+                                out,
+                                changed,
+                            );
                         } else {
-                            rewrite_body(&f_body, facts, ranges, known_bools, out, changed);
+                            rewrite_body(
+                                &f_body,
+                                facts,
+                                ret_ranges,
+                                param_count,
+                                vars,
+                                state,
+                                out,
+                                changed,
+                            );
                         }
                         continue;
                     }
                 }
                 if is_dead_trap(&t_body, facts) {
                     *changed = true;
-                    rewrite_body(&f_body, facts, ranges, known_bools, out, changed);
+                    rewrite_body(
+                        &f_body,
+                        facts,
+                        ret_ranges,
+                        param_count,
+                        vars,
+                        state,
+                        out,
+                        changed,
+                    );
                     continue;
                 }
                 if is_dead_trap(&f_body, facts) {
                     *changed = true;
-                    rewrite_body(&t_body, facts, ranges, known_bools, out, changed);
+                    rewrite_body(
+                        &t_body,
+                        facts,
+                        ret_ranges,
+                        param_count,
+                        vars,
+                        state,
+                        out,
+                        changed,
+                    );
                     continue;
                 }
+                let mut assigned = HashSet::new();
+                collect_assigned_locals(&t_body, &mut assigned);
+                collect_assigned_locals(&f_body, &mut assigned);
                 let mut t_buf = BodyBuf::new();
                 let mut f_buf = BodyBuf::new();
-                let mut t_ranges = ranges.clone();
-                let mut t_bools = known_bools.clone();
-                rewrite_body(&t_body, facts, &mut t_ranges, &mut t_bools, &mut t_buf, changed);
-                let mut f_ranges = ranges.clone();
-                let mut f_bools = known_bools.clone();
-                rewrite_body(&f_body, facts, &mut f_ranges, &mut f_bools, &mut f_buf, changed);
-                known_bools.clear();
+                let mut t_state = state.clone();
+                rewrite_body(
+                    &t_body,
+                    facts,
+                    ret_ranges,
+                    param_count,
+                    vars,
+                    &mut t_state,
+                    &mut t_buf,
+                    changed,
+                );
+                let mut f_state = state.clone();
+                rewrite_body(
+                    &f_body,
+                    facts,
+                    ret_ranges,
+                    param_count,
+                    vars,
+                    &mut f_state,
+                    &mut f_buf,
+                    changed,
+                );
+                state.invalidate_locals(&assigned);
+                state.known_bools.clear();
                 out.push_cond(test, &mut t_buf, &mut f_buf);
             }
             Statement::Block(inner) => {
                 let mut buf = BodyBuf::new();
-                rewrite_body(&inner, facts, ranges, known_bools, &mut buf, changed);
+                rewrite_body(
+                    &inner,
+                    facts,
+                    ret_ranges,
+                    param_count,
+                    vars,
+                    state,
+                    &mut buf,
+                    changed,
+                );
                 out.push_block(&mut buf);
             }
             Statement::Loop(inner) => {
-                ranges.clear();
-                known_bools.clear();
+                let mut assigned = HashSet::new();
+                collect_assigned_locals(&inner, &mut assigned);
+                state.invalidate_locals(&assigned);
+                state.known_bools.clear();
                 let mut buf = BodyBuf::new();
-                rewrite_body(&inner, facts, ranges, known_bools, &mut buf, changed);
-                ranges.clear();
-                known_bools.clear();
+                rewrite_body(
+                    &inner,
+                    facts,
+                    ret_ranges,
+                    param_count,
+                    vars,
+                    state,
+                    &mut buf,
+                    changed,
+                );
+                state.invalidate_locals(&assigned);
+                state.known_bools.clear();
                 out.push_loop(&mut buf);
             }
             Statement::WithStorage(ptr, ty, inner) => {
+                state.clear_local(ptr);
                 let mut buf = BodyBuf::new();
-                rewrite_body(&inner, facts, ranges, known_bools, &mut buf, changed);
+                rewrite_body(
+                    &inner,
+                    facts,
+                    ret_ranges,
+                    param_count,
+                    vars,
+                    state,
+                    &mut buf,
+                    changed,
+                );
                 out.push_storage(ptr, ty, &mut buf);
             }
             Statement::Switch(scrut, arms, otherwise) => {
+                let mut assigned = HashSet::new();
+                for arm in arms.clone() {
+                    collect_assigned_locals(&arm.body, &mut assigned);
+                }
+                collect_assigned_locals(&otherwise, &mut assigned);
                 let mut arm_buf = ArmBuf::new();
                 for arm in arms.clone() {
                     let mut abuf = BodyBuf::new();
-                    let mut ar = ranges.clone();
-                    let mut ab = known_bools.clone();
-                    rewrite_body(&arm.body, facts, &mut ar, &mut ab, &mut abuf, changed);
+                    let mut astate = state.clone();
+                    rewrite_body(
+                        &arm.body,
+                        facts,
+                        ret_ranges,
+                        param_count,
+                        vars,
+                        &mut astate,
+                        &mut abuf,
+                        changed,
+                    );
                     arm_buf.push_arm(arm.keys, &mut abuf);
                 }
                 let mut obuf = BodyBuf::new();
-                let mut or = ranges.clone();
-                let mut ob = known_bools.clone();
-                rewrite_body(&otherwise, facts, &mut or, &mut ob, &mut obuf, changed);
-                known_bools.clear();
+                let mut ostate = state.clone();
+                rewrite_body(
+                    &otherwise,
+                    facts,
+                    ret_ranges,
+                    param_count,
+                    vars,
+                    &mut ostate,
+                    &mut obuf,
+                    changed,
+                );
+                state.invalidate_locals(&assigned);
+                state.known_bools.clear();
                 out.push_switch(scrut, &mut arm_buf, &mut obuf);
             }
             other => {
@@ -392,29 +1094,101 @@ fn is_dead_trap(body: &Body<'_>, facts: &FnProofFacts) -> bool {
     saw_abort
 }
 
-fn try_fold_rvalue(rval: &Rvalue<'_>, ranges: &HashMap<Local, IntRange>) -> Option<bool> {
-    if ranges.is_empty() {
-        return None;
-    }
-    let Rvalue::Binary(op, _, a, b) = rval else {
+fn is_unsigned_int_ty(ty: Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Usize
+            | Ty::Int(IntTy::U8)
+            | Ty::Int(IntTy::U16)
+            | Ty::Int(IntTy::U32)
+            | Ty::Int(IntTy::U64)
+            | Ty::Int(IntTy::U128)
+    )
+}
+
+fn try_fold_rvalue(rval: &Rvalue<'_>, state: &RewriteState) -> Option<bool> {
+    let Rvalue::Binary(op, ty, a, b) = rval else {
         return None;
     };
-    if let Some(la) = operand_local(*a) {
-        if let Some(&ra) = ranges.get(&la) {
-            if let Some(cb) = operand_const_i128(*b, ra.signed) {
-                if let Some(res) = eval_range_cmp(ra, *op, cb) {
-                    return Some(res);
+    if !state.ranges.is_empty() {
+        if let Some(la) = operand_local(*a) {
+            if let Some(&ra) = state.ranges.get(&la) {
+                if let Some(cb) = operand_const_i128(*b, ra.signed) {
+                    if let Some(res) = eval_range_cmp(ra, *op, cb) {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+        if let Some(lb) = operand_local(*b) {
+            if let Some(&rb) = state.ranges.get(&lb) {
+                if let Some(ca) = operand_const_i128(*a, rb.signed) {
+                    if let Some(flipped) = flip_cmp(*op) {
+                        if let Some(res) = eval_range_cmp(rb, flipped, ca) {
+                            return Some(res);
+                        }
+                    }
                 }
             }
         }
     }
-    if let Some(lb) = operand_local(*b) {
-        if let Some(&rb) = ranges.get(&lb) {
-            if let Some(ca) = operand_const_i128(*a, rb.signed) {
-                if let Some(flipped) = flip_cmp(*op) {
-                    return eval_range_cmp(rb, flipped, ca);
+    if !state.nonzero_locals.is_empty() || !state.pow2_locals.is_empty() {
+        let unsigned = is_unsigned_int_ty(*ty);
+        if let Some(la) = operand_local(*a) {
+            if let Some(cb) = operand_const_i128(*b, !unsigned) {
+                if let Some(res) = eval_nonzero_pow2_cmp(
+                    state.nonzero_locals.contains(&la),
+                    state.pow2_locals.contains(&la),
+                    unsigned,
+                    *op,
+                    cb,
+                ) {
+                    return Some(res);
                 }
             }
+        }
+        if let Some(lb) = operand_local(*b) {
+            if let Some(ca) = operand_const_i128(*a, !unsigned) {
+                if let Some(flipped) = flip_cmp(*op) {
+                    if let Some(res) = eval_nonzero_pow2_cmp(
+                        state.nonzero_locals.contains(&lb),
+                        state.pow2_locals.contains(&lb),
+                        unsigned,
+                        flipped,
+                        ca,
+                    ) {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn eval_nonzero_pow2_cmp(
+    is_nonzero: bool,
+    is_pow2: bool,
+    unsigned: bool,
+    op: BinaryOp,
+    c: i128,
+) -> Option<bool> {
+    if is_pow2 || (is_nonzero && unsigned) {
+        // Value is strictly positive (>= 1).
+        match op {
+            BinaryOp::Eq if c <= 0 => return Some(false),
+            BinaryOp::Ne if c <= 0 => return Some(true),
+            BinaryOp::Gt if c <= 0 => return Some(true),
+            BinaryOp::Ge if c <= 1 => return Some(true),
+            BinaryOp::Le if c <= 0 => return Some(false),
+            BinaryOp::Lt if c <= 1 => return Some(false),
+            _ => {}
+        }
+    } else if is_nonzero {
+        match op {
+            BinaryOp::Eq if c == 0 => return Some(false),
+            BinaryOp::Ne if c == 0 => return Some(true),
+            _ => {}
         }
     }
     None
