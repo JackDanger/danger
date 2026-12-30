@@ -501,9 +501,10 @@ for that to take 10 to 50 ms in a package of 100,000 lines:
   values differ from before mark the bodies that noted them. The crate resolves again if a header may
   have read the constant, as the length in `[u8; SIZE]` does.
 - **An added item or import is resolved alone** (`resolve/src/update/added.rt`), whatever else its file
-  has, if every name that it brings is new there. A new constant is then computed with the others. The
-  crate resolves again for a glob import, a new static or `const fn`, or an impl that comes before one with
-  the same header, as each is numbered in order.
+  has, if every name that it brings is new there. A new constant is then computed with the others, and
+  what a new type derives, such as `Debug`, is expanded and resolved with it. The crate resolves again for
+  a glob import, a new static or `const fn`, or an impl that comes before one with the same header, as
+  each is numbered in order.
 - **An edit that adds items and changes others is made in steps** (`driver/src/scope/steps.rt`). Each
   step is an edit of its own: first the old text with the new items in it, and then the rest.
 - **A search for a type's own member reads that type's** (`resolve/src/definitions/crowded.rt`). A new

@@ -10,7 +10,7 @@ use crate::collect::{Source, Tree};
 use crate::resolver::stages::own_type_and_trait;
 use crate::definitions::Home;
 use crate::macros::SiteKind;
-use crate::{Definitions, Error};
+use crate::{Definitions, Error, Expansion, Rounds};
 use base::ItemId;
 use pool::Pool;
 use std::collections::{HashMap, HashSet};
@@ -25,8 +25,9 @@ pub(crate) fn resolve_file<'s>(
     source: Source<'s>,
     old: &[(Item, Option<Home>)],
     taken_paths: HashMap<String, u32>,
+    rounds: Option<&'s [Rounds]>,
     pool: &Pool,
-) -> Option<Vec<Location<'s>>> {
+) -> Option<(Vec<Location<'s>>, Vec<Expansion>)> {
     let path = match definitions.names().path_of(source.module()) {
         Some(path) => path.clone(),
         None => FullName::root(definitions.krate()),
@@ -35,11 +36,15 @@ pub(crate) fn resolve_file<'s>(
     sources.push(source);
     let impl_names = std::mem::replace(&mut definitions.impl_names, ImplNames::new());
     let empty = Definitions::empty("", 1, *definitions.items().limits());
-    let mut resolver = Resolver::new(std::mem::replace(definitions, empty), None);
+    let mut resolver = Resolver::new(std::mem::replace(definitions, empty), rounds);
     resolver.taken_paths = taken_paths;
 
     // Its submodules' files have been resolved already.
-    let tree = resolver.collect(pool, &sources, path);
+    let mut tree = resolver.collect(pool, &sources, path);
+    let expanded = resolver.expand_sites(pool, &sources, &mut tree);
+    if rounds.is_some() && !expanded.is_complete() {
+        resolver.report_at(None, Error::Unavailable);
+    }
     // After an error no header is resolved.
     if source.is_part() && declares_again(&resolver.definitions, &tree) {
         resolver.report_at(None, Error::DuplicateName);
@@ -48,13 +53,14 @@ pub(crate) fn resolve_file<'s>(
         .errors
         .retain(|it| it.error != Error::MissingModuleFile);
 
-    // Its twin is an expansion's, and there is no round for one.
+    // Its twin is an expansion's, and there may be no round for one.
     if tree.sites.iter().any(|it| matches!(it.kind, SiteKind::IndexSlice)) {
         resolver.report_at(None, Error::Unavailable);
     }
 
     resolver.definitions.reopen();
     let globs = resolver.resolve_collected(pool, &tree);
+    let expansions = resolver.check_expanded(expanded);
     resolver.definitions.allow_impls_for_copy();
     resolver.check_resolved(pool, &globs);
 
@@ -77,7 +83,7 @@ pub(crate) fn resolve_file<'s>(
     }
     keep_values(definitions, old, &locations, source.is_part())?;
     add_witnesses(definitions, &impls?, &locations)?;
-    Some(super::locations_of(&locations))
+    Some((super::locations_of(&locations), expansions))
 }
 
 /// Such an item would take the place of one that isn't resolved again.

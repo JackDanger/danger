@@ -608,6 +608,78 @@ fn an_added_alias_is_another_name() {
     );
 }
 
+/// Derives of another crate. The last leaves a call to be expanded in another round.
+const DERIVES: &str = "
+    pub trait Named { fn name(&self) -> u8; }
+    #[macro_export] macro_rules! Named {
+        derive() ($v:vis struct $n:ident ($($f:tt)*);) => {
+            impl $crate::Named for $n { fn name(&self) -> u8 { self.0 } }
+        };
+    }
+    #[macro_export] macro_rules! Same { derive() ($($all:tt)*) => { pub fn same() -> u8 { 1 } }; }
+    #[macro_export] macro_rules! Nothing { derive() ($($all:tt)*) => {}; }
+    #[macro_export] macro_rules! Nested {
+        derive() ($v:vis struct $n:ident ($($f:tt)*);) => { $crate::nested! { $n } };
+    }
+    #[macro_export] macro_rules! nested {
+        ($n:ident) => { impl $n { pub fn nested(&self) -> u8 { self.0 } } };
+    }
+";
+
+#[test]
+fn an_added_type_brings_what_it_derives() {
+    let pool = Pool::new(1);
+    let mut low = session_over(Mode::OneShot, "low", Vec::new(), &[]);
+    let mut files = Memory::new();
+    files.insert(ROOT, DERIVES.as_bytes().to_vec());
+    low.load(&files, ROOT, &pool).expect("it loads");
+    let interface = low.interface(&pool).expect("it resolves");
+    let unit = low.codegen_interface(&pool).expect("it compiles");
+
+    let start = "use low::Named; #[derive(low::Named)] pub struct Old(u8); pub fn old(it: &Old) -> u8 { it.name() }";
+    let one = "#[derive(low::Named)] pub struct One(u8);";
+    let use_one = "pub fn one(it: &One) -> u8 { it.name() }";
+    let two = "#[derive(low::Named, low::Nested)] pub struct Two(u8); pub fn two(it: &Two) -> u8 { it.name() ^ it.nested() }";
+    let open = |mode| session_over(mode, "app", vec![interface.clone()], &[unit.clone()]);
+    let mut session = open(Mode::Incremental);
+    for (text, compiles) in [
+        (String::from(start), true),
+        (format!("{start} {one}"), true),
+        (format!("{start} {one} {use_one}"), true),
+        // Each expansion's place moves with its type.
+        (format!("\n\n{start} \n {one} {use_one}"), true),
+        (format!("{start} {one} {use_one} {two}"), true),
+        (format!("{start} {one} {} {two}", use_one.replace("name()", "name() ^ 1")), true),
+        (format!("{two} {start}"), true),
+        (String::from(start), true),
+        // Two that write the same text, and so the same item.
+        (format!("{start} #[derive(low::Same)] pub struct A(u8);"), true),
+        (format!("{start} #[derive(low::Same)] pub struct A(u8); #[derive(low::Same)] pub struct B(u8);"), false),
+        (String::from(start), true),
+        (format!("{start} #[derive(low::Missing)] pub struct C(u8);"), true),
+        (format!("{start} #[derive(low::Named)] pub struct D;"), false),
+        (format!("{start} {one} impl Named for One {{ fn name(&self) -> u8 {{ 2 }} }}"), false),
+        (format!("{start} #[derive(low::Nothing)] pub struct E(u8);"), true),
+        (format!("{start} #[derive(low::Nothing)] pub struct E(u8); #[derive(low::Nothing)] pub struct F(u8);"), true),
+        (String::from(start), true),
+        (format!("{start} {two} {one}"), true),
+        (format!("{start} {two}"), true),
+    ] {
+        let mut files = Memory::new();
+        files.insert(ROOT, b"pub mod inner; pub mod user;".to_vec());
+        files.insert(INNER, text.as_bytes().to_vec());
+        files.insert("src/user.rt", b"#[derive(low::Named)] pub struct Last(u8); pub fn asks(it: &crate::inner::Old) -> u8 { low::Named::name(it) }".to_vec());
+        let mut fresh = open(Mode::OneShot);
+        let clean = build(&mut fresh, &files);
+        assert_eq!(build(&mut session, &files), clean, "{text}");
+        assert_eq!(clean.is_ok(), compiles, "{text}");
+        if compiles {
+            let shown = |it: &mut Session| it.interface(&pool).expect("it resolves").to_bytes();
+            assert!(shown(&mut session) == shown(&mut fresh), "the interface of {text}");
+        }
+    }
+}
+
 /// What the twins of an impl for a `?Sized` parameter need of a library.
 const CORE: &str = "
     #[lang = \"prelude\"] pub mod prelude { pub use crate::marker::Sized; }

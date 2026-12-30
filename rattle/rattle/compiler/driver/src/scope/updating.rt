@@ -15,7 +15,7 @@ use crate::scope::steps::first_step;
 use crate::session::Session;
 use base::ItemId;
 use pool::Pool;
-use resolve::{Changes, Extension};
+use resolve::{Changes, Expansion, Extension, Rounds};
 use std::sync::Arc;
 use syntax::ParsedFile;
 use traits::Impls;
@@ -73,7 +73,13 @@ fn update_each(
             files.push((module, file));
             (file, is_whole, steps) = (first, false, steps + 1);
         }
-        let Some((changes, members, inner)) = update_file(session, module, &file, pool) else {
+        let Some(Updated {
+            changes,
+            members,
+            inner,
+            expanded,
+        }) = update_file(session, module, &file, pool)
+        else {
             return Ok(Update::Refused);
         };
         forget_affected(session, &changes);
@@ -91,6 +97,13 @@ fn update_each(
         };
         keeps_items &= changes.is_empty() && session.has_groups(module, &groups);
         session.set_batches(module, file, groups);
+        for (expansion, members) in expanded {
+            let Ok(groups) = session.batches.group(session.items(), &[members]) else {
+                mark_affected(session, &changes);
+                return Ok(Update::Refused);
+            };
+            session.set_batches(expansion.id, expansion.file.clone(), groups);
+        }
         match absorb(session, changes, waiting) {
             Absorbed::Whole => {}
             Absorbed::ButValues => keeps_values = false,
@@ -350,13 +363,23 @@ fn update_dependencies(session: &mut Session) -> Option<Changes> {
     Some(changes)
 }
 
-/// Also gives the file's items, and what has changed in the bodies.
+#[derive(Drop)]
+struct Updated {
+    changes: Changes,
+    /// The file's items.
+    members: Vec<Member>,
+    /// What has changed in the bodies.
+    inner: Option<macros::Inner>,
+    /// What the added items derive, each with its items.
+    expanded: Vec<(Expansion, Vec<Member>)>,
+}
+
 fn update_file(
     session: &mut Session,
     module: ItemId,
     new: &Arc<ParsedFile>,
     pool: &Pool,
-) -> Option<(Changes, Vec<Member>, Option<macros::Inner>)> {
+) -> Option<Updated> {
     let old = session.batches.files.get(&module)?.file.clone();
     let extension = extension_of(session, module);
 
@@ -372,14 +395,19 @@ fn update_file(
         (before, after) = (before.with_extension(extension), after.with_extension(extension));
     }
     let hoisted = scope.expansions.iter().position(|it| it.id == module);
+    let (rounds, mut made) = (Rounds::enough(), Vec::new());
     let mut updated = match hoisted {
         Some(_) => Some(scope.definitions.update_hoisted(before, &located, after)?),
         None => scope.definitions.update_functions(before, &located, after),
     };
     if updated.is_none() {
-        updated = scope.definitions.add_items(before, &located, after, pool);
-        if let Some((_, locations)) = &updated {
-            scope.computing.add_constants(scope.definitions.items(), locations);
+        let added = scope
+            .definitions
+            .add_items(before, &located, after, &rounds, pool);
+        if let Some((changes, locations, expansions)) = added {
+            scope.computing.add_constants(scope.definitions.items(), &locations);
+            updated = Some((changes, locations));
+            made = expansions;
         }
     }
     let (changes, locations) = match updated {
@@ -389,10 +417,11 @@ fn update_file(
             .update_file(before, &located, after, pool)?,
     };
 
+    let (own, derived): (Vec<_>, Vec<_>) = locations.into_iter().partition(|it| it.source == module);
     let (members, inner) = macros::move_sites(
         &mut scope.expansions,
         &sites,
-        &locations,
+        &own,
         changes.moved_inside(),
     );
     scope.computing.move_sites(&members);
@@ -401,7 +430,27 @@ fn update_file(
     {
         expansion.file = new.clone();
     }
-    Some((changes, members, inner))
+
+    let mut expanded = Vec::new();
+    for expansion in made {
+        let items = derived.iter().filter(|it| it.source == expansion.id);
+        expanded.push((expansion.clone(), items.map(|it| Member::at(it)).collect()));
+        // A clean build tells apart two that write the same text by their order.
+        if scope.expansions.iter().any(|it| it.id == expansion.id) {
+            return None;
+        }
+        scope.expansions.push(expansion);
+    }
+    if !expanded.is_empty() {
+        macros::put_in_order(&mut scope.expansions, &session.modules);
+        scope.lines.list_again(&scope.expansions);
+    }
+    Some(Updated {
+        changes,
+        members,
+        inner,
+        expanded,
+    })
 }
 
 /// Says whether anything had read what has changed.

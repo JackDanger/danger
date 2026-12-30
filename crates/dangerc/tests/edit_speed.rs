@@ -350,6 +350,12 @@ fn an_edit_of_a_large_package_is_quick() {
             "pub struct Added@(u64);\nimpl Added@ {\n    pub fn new() -> Self {\n        Added@(@)\n    }\n}\n",
             "Added@::new().0",
         ),
+        (
+            "one more type that derives `Debug`, and its use",
+            "m312.rs",
+            "#[derive(Clone, Debug)]\npub struct Shown@ {\n    at: u64,\n}\n",
+            "(@ + format!(\"{:?}\", Shown@ { at: @ }.clone()).len() as u64)",
+        ),
         ("one more constant, and its use", "m309.rs", "pub const ADDED@: u64 = 5 + @;\n", "ADDED@"),
         ("one more `type`, and its use", "m310.rs", "pub type Added@ = u64;\n", "(@ as Added@)"),
         (
