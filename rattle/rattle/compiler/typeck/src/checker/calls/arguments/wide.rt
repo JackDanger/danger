@@ -1679,4 +1679,94 @@ impl<'src> Checker<'src> {
         }
         value
     }
+
+    pub(super) fn narrow_unsized_ptr_trait_call(
+        &mut self,
+        span: Span,
+        callee: Callee,
+        operands: Run,
+    ) -> (Callee, Run)
+        requires {
+            HasCallee self.old.cx callee
+            × HasRun self.old.cx Column.exprs operands
+        }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × HasCallee self.new.cx result.0
+            × HasRun self.new.cx Column.exprs result.1
+        }
+    {
+        if !self.cx.settings().unsized_syntax {
+            return (callee, operands);
+        }
+        let Callee::Item(id, args_run) = callee else {
+            return (callee, operands);
+        };
+        let types::Owner::Trait(trait_id, _) = self.cx.signature(id).1.owner() else {
+            return (callee, operands);
+        };
+        let Some(trait_item) = self.cx.items().find_known(trait_id) else {
+            return (callee, operands);
+        };
+        let inherited = trait_item.generics().parameters().len();
+        let args = SmallVec::from_slice(self.cx.types(args_run));
+        if inherited == 0 || inherited > args.len() {
+            return (callee, operands);
+        }
+        let witness = self.cx.resolve(args.as_slice()[inherited - 1]);
+        let Head::Impl(impl_id) = self.cx.head(witness) else {
+            return (callee, operands);
+        };
+        let Some(impl_item) = self.cx.items().find_known(impl_id) else {
+            return (callee, operands);
+        };
+        let types::ItemKind::Impl(im) = impl_item.kind() else {
+            return (callee, operands);
+        };
+        let Head::Pointer { is_mutable } = impl_item.own_table().head_at(im.self_ty()) else {
+            return (callee, operands);
+        };
+        let exprs = SmallVec::from_slice(self.cx.exprs(operands));
+        let Some(&arg0) = exprs.as_slice().first() else {
+            return (callee, operands);
+        };
+        let arg0_ty = self.cx.ty(arg0);
+        let (part_name, helper_name) = if is_mutable {
+            ("MutPtr", "mut_ptr_cast")
+        } else {
+            ("ConstPtr", "const_ptr_cast")
+        };
+        let Some((subject_ty, ur_witness)) = self.unsized_ref_part_subject(arg0_ty, part_name)
+        else {
+            return (callee, operands);
+        };
+        let unsized_ref = unsized_ids::unsized_ref();
+        let method_id = unsized_ref.child(helper_name);
+        let Some(method_item) = self.cx.items().find_known(method_id) else {
+            return (callee, operands);
+        };
+        let cast_args = [subject_ty, ur_witness, subject_ty];
+        let (_, parts) = self.instantiate_function(span, method_id, &cast_args);
+        self.require_bounds(span, method_item, &cast_args);
+        let cast_ty = parts.as_slice()[0];
+        let cast_callee = Callee::Item(method_id, self.cx.add_types(&cast_args));
+        let cast_operands = self.cx.add_exprs(&[arg0]);
+        let cast_expr = self
+            .cx
+            .add(ExprKind::Call(cast_callee, cast_operands), cast_ty, span);
+        let mut new_args = Vec::with_capacity(args.len());
+        new_args.push(cast_ty);
+        for &a in &args.as_slice()[1..] {
+            new_args.push(a);
+        }
+        let mut new_exprs = Vec::with_capacity(exprs.len());
+        new_exprs.push(cast_expr);
+        for &e in &exprs.as_slice()[1..] {
+            new_exprs.push(e);
+        }
+        (
+            Callee::Item(id, self.cx.add_types(new_args.as_slice())),
+            self.cx.add_exprs(new_exprs.as_slice()),
+        )
+    }
 }
