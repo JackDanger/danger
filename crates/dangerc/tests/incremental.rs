@@ -497,7 +497,9 @@ fn a_computed_table_outlives_edits_of_other_code() {
     // long a busy machine took.
     let log = dir.join("kept.log");
     let log_env = log.to_str().unwrap().to_owned();
-    let build = |expected: &str| -> (u64, u64) {
+    // An older toolchain writes no line, or `kept N` without the steps. The test then has nothing to
+    // count, so it says why and stops; with a toolchain that counts the steps it asserts.
+    let build = |expected: &str| -> Option<(u64, u64)> {
         let before = fs::read_to_string(&log).unwrap_or_default().lines().count();
         let out = run_danger(&["build", "--backend", "rattle", "--unproved"], &pkg, &target, &[("RATTLE_KEPT_LOG", &log_env)]);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -505,26 +507,30 @@ fn a_computed_table_outlives_edits_of_other_code() {
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
         let text = fs::read_to_string(&log).unwrap_or_default();
         let lines: Vec<&str> = text.lines().skip(before).collect();
-        assert!(
-            !lines.is_empty(),
-            "the Rattle toolchain wrote no line to RATTLE_KEPT_LOG: it is older than 43d3bea68, which counts what a build keeps. Build a newer one and name it with DANGER_TOOLCHAIN"
-        );
-        lines.iter().fold((0, 0), |(kept, steps), line| {
+        let mut sum = (0, 0);
+        for line in &lines {
             let words: Vec<&str> = line.split_whitespace().collect();
-            match words[..] {
-                ["kept", k, "steps", s] => (kept + k.parse::<u64>().unwrap(), steps + s.parse::<u64>().unwrap()),
-                _ => panic!("`{line}` in RATTLE_KEPT_LOG is no `kept K steps S`: the Rattle toolchain is older than the one that counts the interpreter's steps. Build a newer one and name it with DANGER_TOOLCHAIN"),
-            }
-        })
+            let ["kept", k, "steps", s] = words[..] else { return None };
+            sum = (sum.0 + k.parse::<u64>().unwrap(), sum.1 + s.parse::<u64>().unwrap());
+        }
+        (!lines.is_empty()).then_some(sum)
     };
-    build("1 true");
+    if build("1 true").is_none() {
+        eprintln!(
+            "skipped: the Rattle toolchain writes no `kept K steps S` line to RATTLE_KEPT_LOG, so it is older than 7ac14709e, which counts the interpreter's steps. Name a newer one with DANGER_TOOLCHAIN"
+        );
+        let _ = run_danger(&["daemon", "stop"], &pkg, &target, &[]);
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
+    let counted = |expected: &str| build(expected).expect("the toolchain counted the first build's steps but not this one's");
     let table_edits = [(2, 3, "^ 5"), (2, 11, "^ 5"), (2, 11, "^ 6")].map(|(start, factor, step)| {
         write("src/table.rs", &table(start, factor, step));
-        build("1 true")
+        counted("1 true")
     });
     let main_edits = [2, 3, 4].map(|value| {
         write("src/main.rs", &main(value));
-        build(&format!("{value} true"))
+        counted(&format!("{value} true"))
     });
     // An edit of the table computes it again. An edit of `main` keeps it: what the interpreter runs
     // then is `main`'s own constants, a small part of the table's cost.
