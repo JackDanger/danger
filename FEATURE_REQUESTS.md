@@ -112,6 +112,10 @@ Where one does not hold yet, the gap is a request below.
   object recurses until the stack ends (`tests/dialect/upcasts`), `TypeId` and `type_name` give a stand-in
   (`dyn_ids`, `type_names`), and `boxed_number`, `objects`, `unions` and `first_programs/bank` do not compile.
   Done when a script compares each program with its `expected.txt` under `qemu-aarch64` and all agree.
+- **Prove a program that Rattle's ARM64 backend builds.** `--verdict --backend rattle --target aarch64` is
+  refused: the toolchain compiles there with `--unproved`, and `arm64_validate.rs` looks only at the shape of
+  the machine code. Done when the program's MIR is proved, the executable is compiled from that MIR, and an
+  unsound `unsafe` block is refused as on x86-64.
 - **Install a native aarch64 Rattle.** The toolchain in `~/.danger/toolchain/aarch64-unknown-linux-gnu`
   (0.1.28, git_rev 2ba2d2ab) is an x86-64 static binary that this aarch64 machine runs under qemu. A
   native build from `dev/aarch64-native.sh` (stage 1 and stage 2, about 20 and 33 minutes on 8 cores under

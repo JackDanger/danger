@@ -1038,12 +1038,6 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
         return Err(format!("the rustc back end builds for this machine only, not {}", target.name()));
     }
     backend::supports(backend, target, verdict)?;
-    if verdict && target == Target::Aarch64 && backend != Backend::Llvm {
-        return Err(format!(
-            "the {} back end does not support --verdict on aarch64 for a package yet; pass --unproved, build for x86_64, or use --backend llvm",
-            backend.name()
-        ));
-    }
     if invocation.lib && (invocation.bin.is_some() || invocation.bench.is_some() || invocation.command == "run") {
         return Err("--lib builds no program, so it takes neither --bin, --bench nor run".to_string());
     }
