@@ -879,6 +879,14 @@ impl Search<'_, '_> {
             ways.iter_mut().for_each(|way| way.push(victim));
             asked.push((set, ways));
         }
+        let mut known = vec![false; asked.len()];
+        for ((_, ways), known) in asked.iter().zip(&mut known) {
+            for way in ways {
+                *known = *known || self.excluded(&mut z3, &given, way)?;
+            }
+        }
+        let mut turn = known.iter();
+        asked.retain(|_| turn.next() == Some(&false));
         if z3.missed() {
             let no = self.terms.bool(false);
             self.each_ahead(&given, &asked.iter().filter_map(|(_, ways)| Some((ways.first()?.clone(), no))).collect::<Vec<_>>());
@@ -891,11 +899,14 @@ impl Search<'_, '_> {
                 z3.reset()?;
                 let mut declared = Set::default();
                 let mut all = given.clone();
-                all.extend(extra);
+                all.extend(&extra);
                 self.assume(&mut z3, &all, &mut declared)?;
                 let no = self.terms.bool(false);
+                let work = z3.work;
                 match self.refute(&mut z3, &[no], &mut declared) {
                     Ok(Verdict::Unsat) => {
+                        let work = z3.work - work;
+                        self.note_excluded(&mut z3, &given, &extra, work)?;
                         free = true;
                         break;
                     }

@@ -48,6 +48,17 @@ pub type Note = (Name, Needed, u64);
 
 pub type Trail = BTreeMap<u32, Needed>;
 
+/// What became of the questions that rest on all facts at once and are worth an entry. What a search says of one is of
+/// no use to a check, which knows only the facts of the file, so they are noted once those are chosen.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Whole {
+    #[default]
+    Unasked,
+    Asked,
+    /// The facts are chosen.
+    Noted,
+}
+
 #[derive(Default)]
 struct Walked {
     known: Trail,
@@ -56,9 +67,10 @@ struct Walked {
     new: Trail,
     /// What the file says may happen in every claim that it proves.
     given: Vec<Kind>,
+    whole: Whole,
 }
 
-static WALKED: Mutex<Walked> = Mutex::new(Walked { known: Trail::new(), used: Trail::new(), new: Trail::new(), given: Vec::new() });
+static WALKED: Mutex<Walked> = Mutex::new(Walked { known: Trail::new(), used: Trail::new(), new: Trail::new(), given: Vec::new(), whole: Whole::Unasked });
 
 /// Names a question by what its terms say. It is the same in every build and on every machine.
 #[derive(Clone, Copy, Debug)]
@@ -89,6 +101,20 @@ pub fn follow(trail: &Trail) {
 /// So a wrong entry leaves such a line open and takes nothing from any claim.
 pub fn grant(given: Vec<Kind>) {
     WALKED.lock().unwrap().given = given;
+}
+
+/// Whether to note now what a question needs that rests on all facts at once.
+pub fn notes_whole() -> bool {
+    let mut walked = WALKED.lock().unwrap();
+    if walked.whole == Whole::Unasked {
+        walked.whole = Whole::Asked;
+    }
+    walked.whole == Whole::Noted
+}
+
+/// Whether there was such a question. From now on they are noted.
+pub fn note_whole() -> bool {
+    std::mem::replace(&mut WALKED.lock().unwrap().whole, Whole::Noted) == Whole::Asked
 }
 
 /// Whether [`is_open`] may be so of any question.

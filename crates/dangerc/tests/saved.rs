@@ -779,6 +779,28 @@ fn a_check_of_the_queue_does_not_ask_again_about_open_lines() {
     assert!(few + 4_000_000 < more, "{few} {more}");
 }
 
+/// Whether some process can always step rests on all facts at once. The file names the few that show it, and a file that
+/// names others for it costs a check work and nothing else.
+#[test]
+fn a_check_of_two_phase_commit_shows_from_few_facts_that_nobody_is_stuck() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
+    let (source, proof) = (read("two_phase_commit.dg"), read("two_phase_commit.proof"));
+    let large = |name: &str, proof: &str| {
+        let dir = Dir::new(name, &source);
+        dir.write("m.proof", proof);
+        let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let size = |line: &str| line.split_once("query [query] ")?.1.split_once(" KB")?.0.parse::<u64>().ok();
+        (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).lines().filter_map(size).filter(|kb| *kb > 500).count())
+    };
+    let (bare, _) = proof.split_once("// What the questions").unwrap();
+    let (said, few) = large("stuck-trail", &proof);
+    let (same, more) = large("stuck-bare", bare);
+    assert_eq!(said, same);
+    assert!(few == 0 && more > 1, "{few} {more}");
+}
+
 /// A file says that nothing holds without the constraints, so a check does not try. One that says so of a claim
 /// that needs none makes the check say less, and never more.
 #[test]

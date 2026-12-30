@@ -21,6 +21,8 @@ const LARGE: usize = 4;
 const SMALL: usize = 24;
 /// The work of a first look at a question, past which it is asked over integers.
 const AT_ONCE: u64 = 150_000;
+/// How many times the work of a question that rests on all facts it may take to find the few that it needs.
+const WHOLE: u64 = 4;
 /// Added to the way that settled a question by its cases.
 const BY_CASES: u32 = 32;
 /// The most work for finding which hypotheses prove one part of a claim.
@@ -114,7 +116,10 @@ impl Search<'_, '_> {
         let name = self.named(all.len(), known, claim);
         let told = trail::ask(name);
         if let Some(needed) = &told {
-            if let Some((verdict, used)) = self.retraced(z3, &all, &first, (&each, skolems), needed)? {
+            z3.expected = true;
+            let retraced = self.retraced(z3, &all, &first, (&each, skolems), needed);
+            z3.expected = false;
+            if let Some((verdict, used)) = retraced? {
                 self.traced(name, like, z3.work - work, ("as the file says", verdict));
                 self.meter.note((name, needed.clone(), z3.work - work));
                 return Ok((verdict, used));
@@ -224,6 +229,42 @@ impl Search<'_, '_> {
             }
         }
         Ok(Some((Verdict::Unsat, Some(parts(&self.terms, &whole)))))
+    }
+
+    /// Whether `given` and `asked` cannot all be true, shown from the few of them that a file names.
+    pub(super) fn excluded(&mut self, z3: &mut Solver, given: &[T], asked: &[T]) -> Result<bool, Halt> {
+        let (all, name, no) = self.excluding(given, asked);
+        let Some(needed) = trail::ask(name) else { return Ok(false) };
+        let work = z3.work;
+        z3.expected = true;
+        let shown = self.retraced(z3, &all, &Default::default(), (&[no], &[]), &needed);
+        z3.expected = false;
+        let shown = matches!(shown?, Some((Verdict::Unsat, _)));
+        if shown {
+            self.meter.note((name, needed, z3.work - work));
+        }
+        Ok(shown)
+    }
+
+    /// Notes from which few of `given` and `asked` z3 shows that not all are true, which it did with this `work`.
+    pub(super) fn note_excluded(&mut self, z3: &mut Solver, given: &[T], asked: &[T], work: u64) -> Result<(), Halt> {
+        if !trail::is_costly(work) || !trail::notes_whole() {
+            return Ok(());
+        }
+        let (all, name, no) = self.excluding(given, asked);
+        if let Some((way, few)) = self.trimmed(z3, &all, no, WHOLE * work)? {
+            let few: Set = few.into_iter().collect();
+            let places = (0..).zip(&all).filter(|(_, t)| few.contains(*t)).map(|(k, _)| k).collect();
+            self.meter.note((name, trail::Needed { parts: vec![trail::Part { way, places }] }, work));
+        }
+        Ok(())
+    }
+
+    fn excluding(&mut self, given: &[T], asked: &[T]) -> (Vec<T>, trail::Name, T) {
+        let mut all = parts(&self.terms, &[given, asked].concat());
+        all.sort_by_cached_key(|t| self.prints.of(&self.terms, *t));
+        let no = self.terms.bool(false);
+        (all.clone(), self.named(all.len(), asked, no), no)
     }
 
     /// The few of `used` from which z3 proves `claim`, and the way that proves it from those with the least work.

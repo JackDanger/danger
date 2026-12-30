@@ -1151,6 +1151,11 @@ fn settle(request: &Request, job: &Job<'_>, mut out: Answer, report: Report, boo
         }
     }
     let blocks = in_general(request, job, blocks, &report.refused);
+    if request.only.is_empty() && trail::note_whole() {
+        // Asked as a check will ask, for the trail.
+        let seeds = Book { blocks: blocks.clone(), ..Book::default() }.select(&request.variants);
+        checked(request, &Job { seeds: seeds.as_ref(), reduce: None, search: Effort::None, every: true, ..job.clone() }, None);
+    }
     out.facts = blocks.iter().map(|b| (b.claim.clone(), b.facts.iter().map(|f| f.text.clone()).collect())).collect();
     keep(request, &mut out, book.unwrap_or_default(), blocks)?;
     Ok(out)

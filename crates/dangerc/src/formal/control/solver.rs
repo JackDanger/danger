@@ -401,6 +401,8 @@ pub struct Solver {
     pub alone: Alone,
     /// Whether to ask z3 everything.
     pub off: bool,
+    /// A file says that there is no counterexample, which only z3 can show.
+    pub expected: bool,
 }
 
 /// What counts without z3's word for it.
@@ -432,7 +434,7 @@ pub enum Ask {
 
 impl Solver {
     pub fn start(guard: Instant) -> Result<Self, Halt> {
-        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, work: 0, took: 0, written: 0, answered: "", rung: 0, script: String::new(), whole: None, integers: None, plain: None, flat: String::new(), fixed: false, divisors: Vec::new(), own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted() })
+        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, work: 0, took: 0, written: 0, answered: "", rung: 0, script: String::new(), whole: None, integers: None, plain: None, flat: String::new(), fixed: false, divisors: Vec::new(), own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted(), expected: false })
     }
 
     /// Gives up at `guard` from here on.
@@ -800,7 +802,7 @@ impl Solver {
 
     /// The answer without z3, if there is one that counts here.
     fn by_itself(&mut self, meter: &Meter) -> Result<Option<Verdict>, Halt> {
-        if self.off {
+        if self.off || self.expected && self.alone == Alone::Shown {
             return Ok(None);
         }
         let most = scale(MOST);
