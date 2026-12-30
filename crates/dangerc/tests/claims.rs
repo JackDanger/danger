@@ -1204,6 +1204,30 @@ invariant last: !p.done() || names.len() == 2;
 }
 
 #[test]
+fn a_spec_action_that_no_effect_is_bound_to_is_the_environments_step() {
+    let p = Project::new("env-action");
+    let source = "spec K {
+    var live: u64 = 0;
+    var n: u64 = 0;
+    action expire(r: u64 in 0..2u64) when live == 0 { live = 1; }
+    action ping(s: u64, z: u64 in 0..3u64) when z == n + 1 { n = z; }
+    action spare(s: u64 in 0..1u64) when n > 5 { n = 0; }
+}
+effect k_ping(s: u64) -> u64 by K.ping;
+proc cb { let x: u64 = k_ping(0); }
+invariant never: K.live == 0;
+invariant bound: K.n <= 1;
+";
+    // `expire` is free, so the environment takes it; `ping` is bound and only `cb` takes it.
+    let run = p.run(source, &["check", "--json"]);
+    assert_eq!((run.code, run.claim("never").as_str()), (1, "broken broken"), "{}", run.text);
+    // With every action bound, nothing else moves the spec.
+    let bound = source.replace("proc cb", "effect k_expire() -> u64 by K.expire;\neffect k_spare(s: u64) by K.spare;\nproc cb");
+    let run = p.run(&bound, &["check", "--json"]);
+    assert_eq!((run.code, run.claim("never").as_str(), run.claim("bound").as_str()), (0, "settled checked", "settled checked"), "{}", run.text);
+}
+
+#[test]
 fn a_spec_with_an_array_over_32_words_is_checked_through_its_effect() {
     let p = Project::new("wide-effect");
     let source = "spec Big {

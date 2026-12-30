@@ -222,6 +222,9 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Effect>)> {
         helpers(&mut items, effect, spec);
         host(&mut items, effect);
     }
+    for spec in specs.iter().filter(|s| used.contains(s.name.as_str())) {
+        environment(&mut items, spec, &bound, &effects)?;
+    }
     let calls = calls(&rest, &effects)?;
     let mut out = toks(&items, first_line);
     out.extend(calls);
@@ -346,6 +349,51 @@ fn settle(effect: &mut Effect, spec: &Spec) -> Result<()> {
         (None, None) => {}
     }
     effect.choices = choices;
+    Ok(())
+}
+
+/// The spec's actions that no effect is bound to, which the environment takes: a model-only
+/// `daemon unfair` proc, `SPEC_env`, that, whenever one of them is enabled, takes any of them with any of its
+/// choices, under the lock of the spec's state. A bound action is taken only by its effect's calls.
+fn environment(out: &mut String, spec: &Spec, bound: &BTreeSet<(String, String)>, effects: &[Effect]) -> Result<()> {
+    let s = &spec.name;
+    let mut free = Vec::new();
+    for action in spec.actions.iter().filter(|a| !bound.contains(&(s.clone(), a.name.clone()))) {
+        let mut effect = Effect {
+            name: format!("env_{s}_{}", action.name),
+            params: Vec::new(),
+            ret: None,
+            spec: s.clone(),
+            action: action.name.clone(),
+            returns: None,
+            action_params: Vec::new(),
+            choices: Vec::new(),
+            checked: Vec::new(),
+            line: action.line,
+        };
+        if let Some(e) = effects.iter().find(|e| e.name == effect.name) {
+            return Err(Error::at(e.line, format!("effect `{}` has the name of the environment's step `{s}.{}`: name it otherwise", e.name, action.name)));
+        }
+        settle(&mut effect, spec)?;
+        helpers(out, &effect, spec);
+        free.push(effect.name);
+    }
+    if free.is_empty() {
+        return Ok(());
+    }
+    let count = |e: &str| format!("__dg_eff_{e}_count(&*__dg_g)");
+    let enabled = free.iter().map(|e| count(e)).collect::<Vec<_>>().join(" + ");
+    // Every count before the one take, which changes the state the counts read.
+    let mut body = String::new();
+    for (k, e) in free.iter().enumerate() {
+        write!(body, "let __dg_c{k}: usize = {}; ", count(e)).unwrap();
+    }
+    let total = (0..free.len()).map(|k| format!("__dg_c{k}")).collect::<Vec<_>>().join(" + ");
+    write!(body, "let mut __dg_k: usize = choose(0..{total}); ").unwrap();
+    for (k, e) in free.iter().enumerate() {
+        write!(body, "if __dg_k < __dg_c{k} {{ __dg_eff_{e}_take(&mut *__dg_g, __dg_k); __dg_k = usize::MAX; }} else {{ __dg_k -= __dg_c{k}; }} ").unwrap();
+    }
+    writeln!(out, "#[model] proc {s}_env daemon unfair {{ loop {{ lock __dg_g = {s} until ({enabled}) > 0 {{ {body}}} }} }}").unwrap();
     Ok(())
 }
 

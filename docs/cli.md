@@ -482,7 +482,12 @@ state by value and anything else by reference, or as a copy where it borrows it 
 checker and in replay alike.
 
 In the model, a call to the effect is one step under the spec's lock: it fails when no answer is
-allowed. In the native build and the `--lib` build it calls the host's `extern "C"` function of the
+allowed. A spec action that no effect is bound to is the environment's step (an expiry, a lost
+message, another client): the model adds the `daemon unfair` proc `SPEC_env`, which, whenever such an
+action is enabled, may take it with any of its choices. Its parameters need domains. Being unfair,
+it is never made to move, so no liveness claim rests on the environment; one that should binds an
+effect to the action and calls it from a fair proc. A bound action is taken
+only by its effect's calls, and the native build has no `SPEC_env`. In the native build and the `--lib` build it calls the host's `extern "C"` function of the
 same name. With `DANGER_EFFECT_TRACE=FILE` the native program writes each call, in the order the
 calls happen, as `{"effect": "keeper_multi", "args": [0, 7], "result": 3, "pid": 1, "t": ..}`. A
 call is written `let x = eff(..);`, `place = eff(..);` or `eff(..);`
