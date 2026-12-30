@@ -429,10 +429,6 @@ Where one does not hold yet, the gap is a request below.
   state or step reached (`UNTRIGGERED`), and `leads_to` whose left side none did; `danger prove`
   reports proved claims whose guard is unsatisfiable. Only `--explorer mir` is not yet asked.
   Done when the MIR explorer reports the same untriggered guards.
-- **Tell a shape from a coincidence.** The lint matches a literal against every shape of the same
-  model size, so with `NH = CMAX = AMAX = 2` each `< 2` names all three, and sizes of 64 and up are
-  left out because they read as word widths. Done when a model can mark which shape bounds an
-  array (`[u64; NX]` read with a literal index) and the lint follows types, not values.
 - **Cover goals of the prover and the MIR explorer.** `cover` goals are asked by the explorer of
   `danger check`; the MIR explorer and `danger audit` do not ask them, and `danger prove` cannot say
   that a goal is unreachable. Done when each answers for goals as it does for claims.

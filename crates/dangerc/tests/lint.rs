@@ -323,3 +323,46 @@ fn const_family_warns_without_failing_lint() {
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("const-family") && text.contains("--enum K"), "{text}");
 }
+
+#[test]
+fn array_types_disambiguate_equal_shapes_and_catch_large_shapes() {
+    let file = written(
+        "typed_shapes.dg",
+        "shape NH: usize = 2 prod 16;\n\
+         shape CMAX: usize = 2 prod 32;\n\
+         shape AMAX: usize = 2 prod 64;\n\
+         shape NX: usize = 64 prod 1024;\n\
+         shape OTHER: usize = 8 prod 16;\n\
+         type Slots = [u64; NX];\n\
+         struct Holder { slots: Slots }\n\
+         fn sum_h(h: &[u64; NH]) -> u64 {\n\
+             let mut s: u64 = h[1];\n\
+             for i in 0..2 { s += h[i]; }\n\
+             s\n\
+         }\n\
+         fn scan_large(items: &[u64; NX], x: u64) -> u64 {\n\
+             let mut s: u64 = items[63];\n\
+             for i in 0..64 { s += items[i]; }\n\
+             if x < 64 { s += x; }\n\
+             s\n\
+         }\n\
+         fn via_struct(h: &Holder) -> u64 { h.slots[63] }\n\
+         fn unrelated(buf: &[u64; OTHER]) -> u64 {\n\
+             let mut s: u64 = 0;\n\
+             for i in 0..2 { s += buf[i]; }\n\
+             s\n\
+         }\n",
+    );
+    let (code, text) = run(&["lint", file.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 1, "{text}");
+    let found = findings(&text);
+    assert_eq!(found.len(), 5, "{text}");
+    assert!(text.contains("`NH`") && !text.contains("`CMAX`") && !text.contains("`AMAX`"), "{text}");
+    assert!(found.iter().any(|(l, f, r)| *l == 9 && f == "sum_h" && r == "literal-bound") && text.contains("indexing `h`"), "{text}");
+    assert!(found.iter().any(|(l, f, r)| *l == 10 && f == "sum_h" && r == "literal-bound") && text.contains("range's end 2 is the model's shape: `NH`"), "{text}");
+    assert!(found.iter().any(|(l, f, r)| *l == 14 && f == "scan_large" && r == "literal-bound") && text.contains("indexing `items`"), "{text}");
+    assert!(found.iter().any(|(l, f, r)| *l == 15 && f == "scan_large" && r == "literal-bound") && text.contains("range's end 64 is the model's shape: `NX`"), "{text}");
+    assert!(found.iter().any(|(l, f, r)| *l == 19 && f == "via_struct" && r == "literal-bound") && text.contains("indexing `slots`"), "{text}");
+    assert!(!text.contains("x < 64") && !text.contains("the bound 64"), "{text}");
+    assert!(found.iter().all(|(_, f, _)| f != "unrelated"), "{text}");
+}

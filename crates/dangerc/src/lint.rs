@@ -448,6 +448,9 @@ struct Linter<'a> {
     shapes: &'a [Shape],
     codes: &'a [crate::codes::Codes],
     records: &'a [crate::records::Record],
+    type_array_shapes: BTreeMap<String, String>,
+    field_shapes: BTreeMap<String, String>,
+    global_array_shapes: BTreeMap<String, String>,
     plain: BTreeMap<String, u64>,
     function: String,
     found: Vec<Finding>,
@@ -482,14 +485,15 @@ impl Linter<'_> {
     }
 
     /// Reads a bound whose value comes from `t`, a literal or a constant.
-    fn bound_at(&mut self, t: &Token, what: &str, value: u64, count: Option<u64>) {
+    fn bound_at(&mut self, t: &Token, what: &str, value: u64, count: Option<u64>, tied: Option<&[Shape]>) {
         self.via = (t.is_ident() && self.not_shape.contains(&t.text)).then(|| t.text.clone());
-        self.bound(t.line, what, value, count);
+        self.bound(t.line, what, value, count, tied);
         self.via = None;
     }
 
     /// The shapes whose model value is `v`, or one more than `v`, and that grow in production. Sizes
-    /// of 64 and more are left out: there a literal is far more often a word's width than a size.
+    /// of 64 and more are left out unless tied to an array type: there a literal is far more often
+    /// a word's width than a size.
     fn like(&self, v: u64) -> Vec<String> {
         if v < 2 {
             return Vec::new();
@@ -505,9 +509,26 @@ impl Linter<'_> {
         names
     }
 
-    fn bound(&mut self, line: u32, what: &str, value: u64, count: Option<u64>) {
-        let like = self.like(value);
-        let steps = count.filter(|&c| c != value).map(|c| (c, self.like(c))).filter(|(_, l)| !l.is_empty());
+    fn like_in(&self, v: u64, tied: &[Shape]) -> Vec<String> {
+        if v < 2 {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = tied
+            .iter()
+            .filter(|s| s.prod > s.model && (s.model == v || (s.model == v + 1 && v >= 2)))
+            .map(|s| if s.model == v { format!("`{}` ({} here, {} in production)", s.name, s.model, s.prod) } else { format!("`{} - 1` ({} here)", s.name, v) })
+            .collect();
+        names.dedup();
+        names
+    }
+
+    fn bound(&mut self, line: u32, what: &str, value: u64, count: Option<u64>, tied: Option<&[Shape]>) {
+        let pick = |v: u64| match tied {
+            Some(list) => self.like_in(v, list),
+            None => self.like(v),
+        };
+        let like = pick(value);
+        let steps = count.filter(|&c| c != value).map(|c| (c, pick(c))).filter(|(_, l)| !l.is_empty());
         let mut says = Vec::new();
         if !like.is_empty() {
             says.push(format!("{what} is the model's shape: {}", like.join(" or ")));
@@ -520,6 +541,135 @@ impl Linter<'_> {
         }
     }
 
+    fn local_array_shapes(&self, body: &[Token]) -> BTreeMap<String, String> {
+        let growing: BTreeSet<&str> = self.shapes.iter().filter(|s| s.prod > s.model).map(|s| s.name.as_str()).collect();
+        let mut locals = self.global_array_shapes.clone();
+        if let Some(sig_open) = body.iter().position(|t| t.is("(")) {
+            let sig_close = close_of(body, sig_open);
+            for param in crate::sugar::split_top(&body[sig_open + 1..sig_close], ",") {
+                if let Some(colon) = param.iter().position(|t| t.is(":")) {
+                    let name = param[..colon].iter().rfind(|t| t.is_ident() && !t.is("mut"));
+                    if let (Some(name), Some(shape)) = (name, array_shape_in_ty(&param[colon + 1..], &growing, &self.type_array_shapes)) {
+                        locals.insert(name.text.clone(), shape);
+                    }
+                }
+            }
+            if let Some(body_open) = body[sig_close..].iter().position(|t| t.is("{")).map(|o| sig_close + o) {
+                let body_close = close_of(body, body_open);
+                let fn_body = &body[body_open + 1..body_close];
+                let mut i = 0;
+                while i < fn_body.len() {
+                    if !fn_body[i].is("let") {
+                        i += 1;
+                        continue;
+                    }
+                    let mut k = i + 1;
+                    if fn_body.get(k).is_some_and(|t| t.is("mut")) {
+                        k += 1;
+                    }
+                    let Some(var) = fn_body.get(k).filter(|t| t.is_ident()) else {
+                        i += 1;
+                        continue;
+                    };
+                    if fn_body.get(k + 1).is_some_and(|t| t.is(":")) {
+                        let end = (k + 2..fn_body.len()).find(|&j| fn_body[j].is("=") || fn_body[j].is(";")).unwrap_or(fn_body.len());
+                        if let Some(shape) = array_shape_in_ty(&fn_body[k + 2..end], &growing, &self.type_array_shapes) {
+                            locals.insert(var.text.clone(), shape);
+                        }
+                    } else if fn_body.get(k + 1).is_some_and(|t| t.is("=")) && fn_body.get(k + 2).is_some_and(|t| t.is("[")) {
+                        let close = close_of(fn_body, k + 2);
+                        if let Some(shape) = array_shape_in_ty(&fn_body[k + 2..=close], &growing, &self.type_array_shapes) {
+                            locals.insert(var.text.clone(), shape);
+                        }
+                    }
+                    i = k + 1;
+                }
+            }
+        }
+        locals
+    }
+
+    fn shape_named(&self, name: &str) -> Option<&Shape> {
+        self.shapes.iter().find(|s| s.name == name && s.prod > s.model)
+    }
+
+    fn indexed_shapes(&self, body: &[Token], idx_var: &str, locals: &BTreeMap<String, String>) -> Vec<Shape> {
+        let mut out: Vec<Shape> = Vec::new();
+        for (i, t) in body.iter().enumerate() {
+            if !t.is("[") || i == 0 {
+                continue;
+            }
+            let close = close_of(body, i);
+            let inner = &body[i + 1..close];
+            let matches_var = matches!(inner, [v] if v.text == idx_var)
+                || (inner.len() == 3 && inner[0].text == idx_var && inner[1].is("as") && inner[2].is_ident());
+            if !matches_var {
+                continue;
+            }
+            let shape_name = if i >= 2 && body[i - 2].is(".") && body[i - 1].is_ident() {
+                self.field_shapes.get(&body[i - 1].text)
+            } else if body[i - 1].is_ident() {
+                locals.get(&body[i - 1].text)
+            } else {
+                None
+            };
+            if let Some(shape) = shape_name.and_then(|n| self.shape_named(n)) {
+                if !out.iter().any(|existing| existing.name == shape.name) {
+                    out.push(shape.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn array_indexes(&mut self, body: &[Token], locals: &BTreeMap<String, String>) {
+        let mut hits: Vec<(u32, Option<String>, String)> = Vec::new();
+        for (i, t) in body.iter().enumerate() {
+            if !t.is("[") || i == 0 {
+                continue;
+            }
+            let close = close_of(body, i);
+            let inner = &body[i + 1..close];
+            let tok = match inner {
+                [v] => v,
+                [v, as_kw, ty] if as_kw.is("as") && ty.is_ident() => v,
+                _ => continue,
+            };
+            let val = literal(tok).or_else(|| self.plain.get(&tok.text).copied().filter(|_| tok.is_ident()));
+            let Some(val) = val.filter(|&v| v >= 1) else { continue };
+            let (arr_name, shape_name) = if i >= 2 && body[i - 2].is(".") && body[i - 1].is_ident() {
+                (&body[i - 1].text, self.field_shapes.get(&body[i - 1].text))
+            } else if body[i - 1].is_ident() {
+                (&body[i - 1].text, locals.get(&body[i - 1].text))
+            } else {
+                continue;
+            };
+            let Some(shape) = shape_name.and_then(|n| self.shape_named(n)) else { continue };
+            if val != shape.model - 1 && val != shape.model {
+                continue;
+            }
+            let rel = if val == shape.model {
+                format!("`{}`", shape.name)
+            } else {
+                format!("`{} - 1`", shape.name)
+            };
+            let via = (tok.is_ident() && self.not_shape.contains(&tok.text)).then(|| tok.text.clone());
+            hits.push((
+                tok.line,
+                via,
+                format!(
+                    "indexing `{arr_name}` (length `{}`, {} here, {} in production) with `{}` ({rel}). Write the shape parameter, which production makes larger",
+                    shape.name, shape.model, shape.prod, tok.text
+                ),
+            ));
+        }
+        for (line, via, msg) in hits {
+            self.via = via;
+            self.report(line, "literal-bound", msg);
+            self.via = None;
+        }
+    }
+
     /// The largest production bound of the shape parameters that `tokens` name.
     fn grows(&self, tokens: &[Token]) -> Option<&Shape> {
         tokens.iter().filter_map(|t| self.shapes.iter().find(|s| s.name == t.text && s.prod > s.model)).max_by_key(|s| s.prod)
@@ -527,7 +677,9 @@ impl Linter<'_> {
 
     fn function(&mut self, body: &[Token]) {
         if !self.shapes.is_empty() {
-            self.bounds(body);
+            let locals = self.local_array_shapes(body);
+            self.bounds(body, &locals);
+            self.array_indexes(body, &locals);
             self.loops(body);
             self.sentinels(body);
             self.masked_accumulators(body);
@@ -815,7 +967,25 @@ impl Linter<'_> {
     }
 
     /// `literal-bound`: ranges and comparisons with a literal, or a plain constant, at a shape's size.
-    fn bounds(&mut self, body: &[Token]) {
+    fn bounds(&mut self, body: &[Token], locals: &BTreeMap<String, String>) {
+        let mut range_tied: BTreeMap<usize, Vec<Shape>> = BTreeMap::new();
+        for (f, t) in body.iter().enumerate() {
+            if !t.is("for") {
+                continue;
+            }
+            let Some(var) = body.get(f + 1).filter(|v| v.is_ident()) else { continue };
+            let Some(open) = (f..body.len()).find(|&j| body[j].is("{")) else { continue };
+            let close = close_of(body, open);
+            let tied = self.indexed_shapes(&body[open..=close], &var.text, locals);
+            if tied.is_empty() {
+                continue;
+            }
+            for (k, tok) in body.iter().enumerate().take(open).skip(f + 2) {
+                if tok.is("..") || tok.is("..=") {
+                    range_tied.insert(k, tied.clone());
+                }
+            }
+        }
         for (k, t) in body.iter().enumerate() {
             if t.is("..") || t.is("..=") {
                 let inclusive = t.is("..=");
@@ -827,7 +997,8 @@ impl Linter<'_> {
                 let count = start.and_then(|s| value.checked_sub(s));
                 let what = if end.is_ident() { format!("the range's end `{}` ({value}), a constant that is no shape parameter,", end.text) } else { format!("the range's end {value}") };
                 let end = end.clone();
-                self.bound_at(&end, &what, value, count);
+                let tied = range_tied.get(&k).map(Vec::as_slice);
+                self.bound_at(&end, &what, value, count, tied);
             }
             if !matches!(t.text.as_str(), "<" | "<=" | ">" | ">=") || t.kind != Kind::Punct {
                 continue;
@@ -836,6 +1007,12 @@ impl Linter<'_> {
             let Some((lit, op)) = compared(body, k, |tok| const_val(tok).is_some()) else { continue };
             let Some(raw) = const_val(&body[lit]) else { continue };
             let Some(value) = stops_at(op, raw) else { continue };
+            let operand_idx = if lit > k { k.checked_sub(1) } else { Some(k + 1) };
+            let tied = operand_idx
+                .and_then(|oi| body.get(oi))
+                .filter(|tok| tok.is_ident())
+                .map(|tok| self.indexed_shapes(body, &tok.text, locals))
+                .filter(|list| !list.is_empty());
             let lit = body[lit].clone();
             // The constant's own value, and the bound the comparison stops at when that differs (`s > C` stops at C + 1).
             let stops = if value != raw { format!(", so the comparison stops at {value}") } else { String::new() };
@@ -844,7 +1021,7 @@ impl Linter<'_> {
             } else {
                 format!("the bound {}{stops}", lit.text)
             };
-            self.bound_at(&lit, &what, value, None);
+            self.bound_at(&lit, &what, value, None, tied.as_deref());
         }
     }
 
@@ -964,6 +1141,141 @@ pub fn lint(program: &Program, tokens: &[Token], prod: Option<&[Token]>, marks: 
     lint_with_scope(program, tokens, prod, marks, None)
 }
 
+fn array_shape_in_ty(
+    ty: &[Token],
+    growing: &BTreeSet<&str>,
+    aliases: &BTreeMap<String, String>,
+) -> Option<String> {
+    let mut i = 0;
+    while i < ty.len() {
+        let t = &ty[i];
+        if t.is("&") || t.is("mut") {
+            i += 1;
+            continue;
+        }
+        if t.is("'") && ty.get(i + 1).is_some_and(Token::is_ident) {
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    let rest = ty.get(i..)?;
+    if rest.first().is_some_and(|t| t.is("[")) {
+        let close = close_of(rest, 0);
+        let mut depth = 0i32;
+        let mut semi = None;
+        for (k, tok) in rest.iter().enumerate().take(close).skip(1) {
+            match tok.text.as_str() {
+                "[" | "(" | "{" => depth += 1,
+                "]" | ")" | "}" => depth -= 1,
+                ";" if depth == 0 => semi = Some(k),
+                _ => {}
+            }
+        }
+        if let Some(s) = semi {
+            let len_toks = &rest[s + 1..close];
+            if let [len] = len_toks {
+                if len.is_ident() && growing.contains(len.text.as_str()) {
+                    return Some(len.text.clone());
+                }
+            }
+        }
+        return None;
+    }
+    if let [ident] = rest {
+        if ident.is_ident() {
+            return aliases.get(&ident.text).cloned();
+        }
+    }
+    None
+}
+
+fn collect_array_shapes(
+    program: &Program,
+    tokens: &[Token],
+    shapes: &[Shape],
+) -> (BTreeMap<String, String>, BTreeMap<String, String>, BTreeMap<String, String>) {
+    let growing: BTreeSet<&str> = shapes.iter().filter(|s| s.prod > s.model).map(|s| s.name.as_str()).collect();
+    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    let mut globals: BTreeMap<String, String> = BTreeMap::new();
+    if growing.is_empty() {
+        return (aliases, fields, globals);
+    }
+    // Pass 1: `type Alias = [T; SHAPE];` (fixed point for chained aliases).
+    loop {
+        let before = aliases.len();
+        for item in &program.rust_items {
+            if item.keyword != "type" {
+                continue;
+            }
+            let Some(name) = item.name.as_deref() else { continue };
+            if aliases.contains_key(name) {
+                continue;
+            }
+            let Some(eq) = item.body.iter().position(|t| t.is("=")) else { continue };
+            let end = item.body.iter().rposition(|t| t.is(";")).unwrap_or(item.body.len());
+            if let Some(shape) = array_shape_in_ty(&item.body[eq + 1..end], &growing, &aliases) {
+                aliases.insert(name.to_owned(), shape);
+            }
+        }
+        if aliases.len() == before {
+            break;
+        }
+    }
+    // Pass 2: `struct S { field: [T; SHAPE], ... }`
+    for item in &program.rust_items {
+        if item.keyword != "struct" {
+            continue;
+        }
+        let Some(open) = item.body.iter().position(|t| t.is("{")) else { continue };
+        let close = close_of(&item.body, open);
+        for field in crate::sugar::split_top(&item.body[open + 1..close], ",") {
+            if let Some(colon) = field.iter().position(|t| t.is(":")) {
+                if let Some(name) = field[..colon].iter().rfind(|t| t.is_ident()) {
+                    if let Some(shape) = array_shape_in_ty(&field[colon + 1..], &growing, &aliases) {
+                        fields.insert(name.text.clone(), shape);
+                    }
+                }
+            }
+        }
+    }
+    // Pass 3: top-level `static` / `const`, spec `var`, and `shared` / `aux`.
+    for item in &program.rust_items {
+        if !matches!(item.keyword.as_str(), "const" | "static") {
+            continue;
+        }
+        let Some(name) = item.name.as_deref() else { continue };
+        let Some(colon) = item.body.iter().position(|t| t.is(":")) else { continue };
+        let end = (colon + 1..item.body.len()).find(|&j| item.body[j].is("=") || item.body[j].is(";")).unwrap_or(item.body.len());
+        if let Some(shape) = array_shape_in_ty(&item.body[colon + 1..end], &growing, &aliases) {
+            globals.insert(name.to_owned(), shape);
+        }
+    }
+    for spec in &program.specs {
+        for var in &spec.vars {
+            if let Some(shape) = array_shape_in_ty(&var.ty, &growing, &aliases) {
+                globals.insert(var.name.clone(), shape);
+            }
+        }
+    }
+    let mut depth = 0i32;
+    for (i, t) in tokens.iter().enumerate() {
+        match t.text.as_str() {
+            "{" | "(" | "[" if t.kind == Kind::Punct => depth += 1,
+            "}" | ")" | "]" if t.kind == Kind::Punct => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && (t.is("shared") || t.is("aux")) && tokens.get(i + 1).is_some_and(Token::is_ident) && tokens.get(i + 2).is_some_and(|n| n.is(":")) {
+            let end = (i + 3..tokens.len()).find(|&j| tokens[j].is("=") || tokens[j].is(";")).unwrap_or(tokens.len());
+            if let Some(shape) = array_shape_in_ty(&tokens[i + 3..end], &growing, &aliases) {
+                globals.insert(tokens[i + 1].text.clone(), shape);
+            }
+        }
+    }
+    (aliases, fields, globals)
+}
+
 pub fn lint_with_scope(
     program: &Program,
     tokens: &[Token],
@@ -984,11 +1296,15 @@ pub fn lint_with_scope(
         let s = shapes.iter().find(|s| &s.name == name).unwrap();
         return Err(Error::at(*line, format!("`{name}` is `#[not_shape]`, and production makes it {} where the model has {}: it is a shape. Remove the attribute", s.prod, s.model)));
     }
+    let (type_array_shapes, field_shapes, global_array_shapes) = collect_array_shapes(program, tokens, &shapes);
     let plain = values.into_iter().filter(|(name, _)| !shape_names.contains(name)).collect();
     let mut linter = Linter {
         shapes: &shapes,
         codes: &program.codes,
         records: &program.records,
+        type_array_shapes,
+        field_shapes,
+        global_array_shapes,
         plain,
         function: String::new(),
         found: Vec::new(),
