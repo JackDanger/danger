@@ -56,7 +56,7 @@ pub(super) struct Linked {
     pub again: Vec<PathBuf>,
     /// The files whose text is part of another.
     pub read: BTreeSet<PathBuf>,
-    /// The files that have text of the build script's `OUT_DIR` in them, and of no other file.
+    /// The files that have text of the build script's `OUT_DIR` in them.
     pub made: BTreeSet<PathBuf>,
     /// Whether no edit can be repeated by itself.
     pub is_tangled: bool,
@@ -66,16 +66,15 @@ impl Linked {
     /// `root` is the crate's staged folder, and `place` the file's below it. Paths below `root` are
     /// kept without it.
     fn add(&mut self, root: &Path, place: &Path, links: Links, out_dir: Option<&Path>) {
-        let is_made = |path: &PathBuf| out_dir.is_some_and(|made| path.starts_with(made));
-        if !links.in_order && !links.read.is_empty() && links.read.iter().all(is_made) {
-            self.made.insert(place.to_owned());
-            return;
-        }
         self.is_tangled |= links.in_order && !links.read.is_empty();
         if links.in_order {
             self.again.push(place.to_owned());
         }
         for path in links.read {
+            if !links.in_order && out_dir.is_some_and(|made| path.starts_with(made)) {
+                self.made.insert(place.to_owned());
+                continue;
+            }
             match path.strip_prefix(root) {
                 Ok(place) => self.read.insert(place.to_owned()),
                 // It leaves the staged folder, so it's not the path of a file that is edited.

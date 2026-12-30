@@ -8,9 +8,10 @@
 //! crate's own settings. Its output follows the item, whose helper attributes are taken off. An
 //! attribute macro's output, and a call's, replace them. Each output is scanned again.
 //!
-//! `include!` of a literal path or of a file in the build script's `OUT_DIR` is spliced in, and
-//! `include_str!` and `include_bytes!` of an `OUT_DIR` file are pointed at a copy inside the crate,
-//! since the fork reads included files only from inside the crate's folder.
+//! `include!` of a literal path or of a file in the build script's `OUT_DIR` is spliced in, and so is a
+//! short text that `include_str!` takes from there. Any other `include_str!` or `include_bytes!` of an
+//! `OUT_DIR` file is pointed at a copy inside the crate, since the fork reads included files only from
+//! inside the crate's folder.
 
 mod cfg;
 mod scope;
@@ -42,6 +43,10 @@ const MAX_DEPTH: usize = 64;
 
 /// A folder inside the crate's root folder that holds a copy of the build script's `OUT_DIR`.
 pub const OUT_COPY: &str = "__danger_out";
+
+/// Up to this, the text of an `OUT_DIR` file takes the place of its `include_str!`, because the compiler
+/// checks a whole crate again after a change of a file that isn't code.
+const SPLICED_BYTES: u64 = 4096;
 
 pub(crate) fn unquote(literal: &str) -> Option<String> {
     if let Some(text) = literal.strip_prefix('"').and_then(|it| it.strip_suffix('"')) {
@@ -760,7 +765,14 @@ impl Rewriter<'_> {
         let missing = || Step::Replace { first, last: close, text: compile_error("`OUT_DIR` is set only for a package with a build script") };
         if name != "include" {
             return Ok(match (suffix, &scope.out_dir) {
-                (Some(suffix), Some((_, copy))) => {
+                (Some(suffix), Some((original, copy))) => {
+                    let file = PathBuf::from(format!("{}{suffix}", original.display()));
+                    if name == "include_str" && std::fs::metadata(&file).is_ok_and(|it| it.len() <= SPLICED_BYTES) {
+                        super::files::reads_another(&file);
+                        if let Ok(text) = std::fs::read_to_string(&file) {
+                            return Ok(Step::Replace { first, last: close, text: format!("{text:?}") });
+                        }
+                    }
                     let target = copy.join(suffix.trim_start_matches('/'));
                     Step::Replace { first, last: close, text: format!("{name}!({:?})", relative_path(folder, &target)) }
                 }

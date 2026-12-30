@@ -189,6 +189,18 @@ pub(super) fn project_cache(manifest: &Path) -> Result<(PathBuf, std::fs::File),
     project_cache_in(manifest, custom.as_deref().map(Path::new))
 }
 
+/// Marks a folder that has nothing but what builds made, as Cargo marks the ones it creates. Without the
+/// mark, a build with another target folder would copy one that is inside the package.
+fn mark_as_cache(dir: &Path) {
+    let tag = dir.join("CACHEDIR.TAG");
+    let Ok(mut entries) = std::fs::read_dir(dir) else { return };
+    let is_ours = |name: &std::ffi::OsStr| matches!(name.to_str(), Some("build" | "daemons" | "danger-cargo" | "mir" | "z3"));
+    if !tag.exists() && entries.all(|entry| entry.is_ok_and(|entry| is_ours(&entry.file_name()))) {
+        // A build goes on without it.
+        let _ = std::fs::write(tag, "Signature: 8a477f597d28d172789f06886806bc55\n# This folder was made by danger.\n");
+    }
+}
+
 fn project_cache_in(
     manifest: &Path,
     custom: Option<&Path>,
@@ -198,6 +210,9 @@ fn project_cache_in(
         None => crate::cargo::target_directory(manifest)?.join("danger-cargo"),
     };
     let file = lock(&dir)?;
+    if let Some(custom) = custom {
+        mark_as_cache(custom);
+    }
     let dir = dir
         .canonicalize()
         .map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
@@ -246,6 +261,13 @@ mod tests {
             let (cache, _lock) = project_cache_in(&member_manifest, Some(&shared)).unwrap();
             let expected = shared.canonicalize().unwrap().join("danger-cargo");
             assert_eq!(cache, expected.join(source_key(&member_manifest)));
+            assert!(shared.join("CACHEDIR.TAG").is_file());
+        }
+        {
+            // This folder has something else in it.
+            let mixed = root.join("crates");
+            project_cache_in(&member_manifest, Some(&mixed)).unwrap();
+            assert!(!mixed.join("CACHEDIR.TAG").exists());
         }
         assert!(!member.join("target").exists());
         assert!(!root.join("Cargo.lock").exists());
