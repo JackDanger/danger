@@ -1842,6 +1842,15 @@ impl Search<'_, '_> {
                 continue;
             }
             let terms: Vec<T> = batch.iter().map(|(_, t)| *t).collect();
+            if alone {
+                if let Some(broken) = self.refuted_by_numbers(z3, hypotheses, &terms)? {
+                    if !broken.is_empty() {
+                        lost.extend(broken.into_iter().map(|k| batch[k].0));
+                        pending.push_front(batch);
+                    }
+                    continue;
+                }
+            }
             let verdict = if alone {
                 self.follow(z3, hypotheses, &terms, if terms.len() > 2 { Ask::Most } else { Ask::Many })?
             } else {

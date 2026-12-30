@@ -69,17 +69,48 @@ impl Search<'_, '_> {
                 Ok((Verdict::Unsat, few))
             }
             Verdict::Sat => {
-                let leaves = self.terms.leaves(&declared);
-                let values = z3.numbers(&leaves.iter().map(|t| self.terms.text(*t)).collect::<Vec<_>>())?;
-                let known: Vec<(T, u64)> = leaves.into_iter().zip(values).filter_map(|(t, v)| Some((t, v?))).collect();
-                let mut env = self.terms.environment(&known);
-                let mut holds = |t: &T| self.terms.word(*t, &mut env, &mut Value::zero) != 0;
-                let agrees = !holds(&claim) && hypotheses.iter().all(holds);
-                self.meter.charge(env.len() as u64)?;
-                Ok((if agrees { Verdict::Sat } else { Verdict::Unknown }, Vec::new()))
+                let broken = self.broken_in_words(z3, &declared, hypotheses, &[claim])?;
+                Ok((if broken.is_empty() { Verdict::Unknown } else { Verdict::Sat }, Vec::new()))
             }
             Verdict::Unknown => Ok((Verdict::Unknown, Vec::new())),
         }
+    }
+
+    /// The places of some of `claims` that do not follow from `hypotheses`, or none if all follow. Nothing if the
+    /// integers do not tell.
+    pub(super) fn refuted_by_numbers(&self, z3: &mut Solver, hypotheses: &[T], claims: &[T]) -> Result<Option<Vec<usize>>, Halt> {
+        let (mut declared, mut text) = (Set::default(), String::new());
+        for t in hypotheses.iter().chain(claims) {
+            self.terms.declare(*t, &mut declared, &mut text);
+        }
+        for t in hypotheses {
+            text.push_str(&format!("(assert {})\n", self.terms.text(*t)));
+        }
+        let doubts: Vec<String> = claims.iter().map(|t| format!("(not {})", self.terms.text(*t))).collect();
+        z3.reset()?;
+        z3.send(&format!("{text}(assert (or false {}))\n", doubts.join(" ")))?;
+        Ok(match z3.check_integers(ALL, self.meter)? {
+            Verdict::Unsat => {
+                second::note(&format!("{text}(assert (or false {}))\n", doubts.join(" ")));
+                Some(Vec::new())
+            }
+            Verdict::Sat => Some(self.broken_in_words(z3, &declared, hypotheses, claims)?).filter(|broken| !broken.is_empty()),
+            Verdict::Unknown => None,
+        })
+    }
+
+    /// The places of the `claims` that are false in the last model over integers, if its words agree with every
+    /// hypothesis.
+    fn broken_in_words(&self, z3: &mut Solver, declared: &Set, hypotheses: &[T], claims: &[T]) -> Result<Vec<usize>, Halt> {
+        let leaves = self.terms.leaves(declared);
+        let values = z3.numbers(&leaves.iter().map(|t| self.terms.text(*t)).collect::<Vec<_>>())?;
+        let known: Vec<(T, u64)> = leaves.into_iter().zip(values).filter_map(|(t, v)| Some((t, v?))).collect();
+        let mut env = self.terms.environment(&known);
+        let mut holds = |t: &T| self.terms.word(*t, &mut env, &mut Value::zero) != 0;
+        let agrees = hypotheses.iter().all(&mut holds);
+        let broken = claims.iter().enumerate().filter(|(_, t)| agrees && !holds(t)).map(|(k, _)| k).collect();
+        self.meter.charge(env.len() as u64)?;
+        Ok(broken)
     }
 
     /// The question, with a name for each hypothesis, and the terms that it declares.

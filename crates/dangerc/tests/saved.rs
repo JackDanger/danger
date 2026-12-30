@@ -675,6 +675,41 @@ fn a_search_for_a_proof_of_paxos_asks_over_integers() {
     assert!(work < 500_000_000, "{work}");
 }
 
+/// Guesses about messages are asked about over integers, all at once. Over words the queries of this search took 248
+/// million units of work, and 43 of them gave up.
+#[test]
+fn guesses_about_messages_are_settled_over_integers() {
+    let source = r"param N: usize = 3;
+#[derive(Clone, Copy)]
+enum Msg { Ask { from: usize }, Yes, No }
+shared taken: bool = false;
+proc server daemon mailbox<Msg> {
+    let mut busy: bool = false;
+    loop {
+        receive {
+            Msg::Ask { from } => {
+                if busy { send to client[from]: Msg::No; } else { busy = true; send to client[from]: Msg::Yes; }
+            }
+        }
+    }
+}
+proc client[i in 0..N] mailbox<Msg> {
+    let mut won: bool = false;
+    send to server: Msg::Ask { from: i };
+    receive { Msg::Yes => { won = true; } Msg::No => {} }
+    label after;
+}
+invariant one: forall a in 0..N { forall b in 0..N { a == b || !client[a].won || !client[b].won } };
+";
+    let dir = Dir::new("guesses", source);
+    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--fresh"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let trace = String::from_utf8_lossy(&out.stderr);
+    let spent = |line: &str| line.strip_prefix("danger prove: query [")?.split_once(" units, ")?.0.rsplit(' ').next()?.parse::<u64>().ok();
+    let work: u64 = trace.lines().filter_map(spent).sum();
+    assert!(work > 1_000_000 && work < 140_000_000, "{work}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("invariant `one` is not proved") || trace.contains("invariant `one` is not proved"), "{trace}");
+}
+
 /// The file also says what settled each question, so a check seldom tries what gives up. Without that, 99 such
 /// queries of this program give up.
 #[test]
