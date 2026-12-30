@@ -33,6 +33,7 @@ pub struct FnProofFacts {
     pub ret_range: Option<IntRange>,
     pub param_facts: Vec<(usize, ParamFact)>,
     pub atomic_order: Option<ProvedAtomicOrder>,
+    pub loop_bound: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -163,6 +164,15 @@ impl ProofFacts {
                         _ => return Err(format!("{path}: unknown atomic_order in `{line}`")),
                     };
                     entry.atomic_order = Some(order);
+                }
+                "loop_bound" if parts.len() == 3 => {
+                    let bound: u32 = parts[2]
+                        .parse()
+                        .map_err(|_| format!("{path}: invalid loop_bound in `{line}`"))?;
+                    if bound == 0 || bound > 1024 {
+                        return Err(format!("{path}: loop_bound out of range (1..=1024) in `{line}`"));
+                    }
+                    entry.loop_bound = Some(entry.loop_bound.map_or(bound, |b| b.min(bound)));
                 }
                 _ => return Err(format!("{path}: unknown proof fact `{line}`")),
             }
@@ -325,6 +335,9 @@ fn merge_fn_facts(dst: &mut FnProofFacts, src: FnProofFacts) {
     if src.atomic_order.is_some() {
         dst.atomic_order = src.atomic_order;
     }
+    if let Some(b) = src.loop_bound {
+        dst.loop_bound = Some(dst.loop_bound.map_or(b, |a| a.min(b)));
+    }
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {
@@ -469,6 +482,43 @@ mod tests {
         bad_facts.read_file(path.to_str().unwrap()).unwrap();
         let err = bad_facts.lookup_for_function(id, "app::inc", &f).unwrap_err();
         assert!(err.contains("mir_sha256 mismatch"), "{err}");
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn loop_bound_requires_bind_and_merges_min() {
+        let f = sample_fn();
+        let digest = ProofFacts::function_mir_sha256(&f);
+        let path = std::env::temp_dir().join(format!("danger-loop-bound-{}.pfacts", std::process::id()));
+
+        std::fs::write(
+            &path,
+            format!(
+                "format 2\n\
+                 bind app::inc mir_sha256 {digest}\n\
+                 loop_bound app::inc 8\n"
+            ),
+        )
+        .unwrap();
+        let mut facts = ProofFacts::default();
+        facts.read_file(path.to_str().unwrap()).unwrap();
+        let id = crate::program::item_id(&["app", "inc"]);
+        let verified = facts.lookup_for_function(id, "app::inc", &f).unwrap().unwrap();
+        assert_eq!(verified.loop_bound, Some(8));
+
+        // Out-of-range loop_bound (0 or >1024) must be rejected.
+        std::fs::write(
+            &path,
+            format!(
+                "format 2\n\
+                 bind app::inc mir_sha256 {digest}\n\
+                 loop_bound app::inc 0\n"
+            ),
+        )
+        .unwrap();
+        let mut bad = ProofFacts::default();
+        assert!(bad.read_file(path.to_str().unwrap()).is_err());
 
         std::fs::remove_file(path).unwrap();
     }

@@ -10,12 +10,12 @@
 -- unproved can turn an `overflow_fault` into a silently wrapped `ok` value, justifying why
 -- Danger's release elision pass never elides a function whose contract or callers are unproved.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.Bool use ltb, ltb-eq-true_iff
-from native.Nat use mod-eq_of_lt, mod-lt
+from native.Nat use add_assoc, add-mod, mod-eq_of_lt, mod-lt, suc-add, zero-add
 from std.Bool use Bool, cond, false, true, true≢false
-from std.List use List, [], ◌∷◌
-from std.Logic use ◌≢◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌↔◌, ◌≢◌
 from std.Path use ap, refl, ◌≡◌
 
 -- Outcome of checked execution: either a normal return value or a runtime safety fault.
@@ -240,3 +240,75 @@ pub atomic_weakening_sound :
     {V : Type 0} → (strong weak : V) → strong ≡ weak →
     ok strong ≡ ok weak
 atomic_weakening_sound strong weak eq = ap ok eq
+
+-- =========================================================================
+-- Proof-driven SIMD & loop-lowering soundness (byte-sum, signed-bias, unroll)
+-- =========================================================================
+
+-- 1. Horizontal byte-sum chunking soundness (`vpsadbw` 128B/iter on AVX2 x86-64,
+--    `uaddlv` 64B/iter on ARM64 NEON, wide chunked accumulation on RISC-V 64):
+--    Summing a list of bytes sequentially modulo `m` equals summing any prefix
+--    and suffix independently and combining modulo `m`.
+pub byte_sum : List ℕ → ℕ
+byte_sum [] = 0
+byte_sum (b ∷ bs) = b + byte_sum bs
+
+pub byte_sum_append : (xs ys : List ℕ) → byte_sum (xs ++ ys) ≡ byte_sum xs + byte_sum ys
+unfolding byte_sum
+byte_sum_append [] ys = omega
+byte_sum_append (x ∷ xs) ys =
+    rw (byte_sum_append xs ys, add_assoc x (byte_sum xs) (byte_sum ys)) refl
+
+pub byte_sum_chunk_sound : (init : ℕ) → (xs ys : List ℕ) → (m : ℕ) →
+    (init + byte_sum (xs ++ ys)) % m ≡ ((init + byte_sum xs) % m + byte_sum ys % m) % m
+byte_sum_chunk_sound init xs ys m =
+    rw (byte_sum_append xs ys, ← add_assoc init (byte_sum xs) (byte_sum ys))
+       (add-mod (init + byte_sum xs) (byte_sum ys) m)
+
+-- 2. Signed-bias `i8` vector range-compare soundness (`vpaddb` + `vpcmpgtb` 4-op AVX2):
+--    For any unsigned byte `c < 256` and range `lo ≤ hi < 256` with `hi - lo < 127`,
+--    `lo ≤ c ∧ c ≤ hi` holds iff the signed-biased byte `(c + (384 - lo)) % 256` lies in
+--    `[128, 128 + (hi - lo)]` (signed `i8` strictly less than `hi - lo - 127`, i.e. 1 `vpcmpgtb`).
+pub signed_bias_range_sound : (c lo hi : ℕ) → c < 256 → lo ≤ hi → hi < 256 → hi - lo < 127 →
+    ((lo ≤ c) × (c ≤ hi)) ↔
+    ((128 ≤ (c + (384 - lo)) % 256) × ((c + (384 - lo)) % 256 < 129 + (hi - lo)))
+signed_bias_range_sound c lo hi hc hlo hhi hspan =
+    ((λ p. omega (hc, hlo, hhi, hspan, p.0, p.1)),
+     (λ q. omega (hc, hlo, hhi, hspan, q.0, q.1)))
+
+-- Concrete ASCII lowercase (`'a'..'z'`, `[97, 122]`) specialization:
+-- biasing by `(384 - 97) % 256 = 31` maps `[97, 122]` bijectively to signed `i8` `< -102` (`[128, 153]`).
+pub signed_bias_ascii_lower_sound : (c : ℕ) → c < 256 →
+    ((97 ≤ c) × (c ≤ 122)) ↔
+    ((128 ≤ (c + 31) % 256) × ((c + 31) % 256 < 154))
+signed_bias_ascii_lower_sound c hc =
+    ((λ p. omega (hc, p.0, p.1)), (λ q. omega (hc, q.0, q.1)))
+
+-- 3. Bounded loop full-unrolling soundness (`loop_bound` format-2 `.pfacts` -> `!llvm.loop.unroll.full`):
+pub unroll_loop : {S : Type 0} → (S → Bool) → (S → S) → ℕ → S → S
+unroll_loop guard step zero s = s
+unroll_loop guard step (suc n) s = cond (guard s) (unroll_loop guard step n (step s)) s
+
+pub loop_bound_unroll_sound :
+    {S : Type 0} → (guard : S → Bool) → (step : S → S) → (bound extra : ℕ) → (s : S) →
+    guard (unroll_loop guard step bound s) ≡ false →
+    unroll_loop guard step (bound + extra) s ≡ unroll_loop guard step bound s
+unfolding unroll_loop
+loop_bound_unroll_sound guard step zero extra s hstop =
+    rw (zero-add extra) (unroll_stopped guard step extra s hstop)
+  where
+    unroll_stopped : {S : Type 0} → (g : S → Bool) → (f : S → S) → (k : ℕ) → (x : S) →
+        g x ≡ false → unroll_loop g f k x ≡ x
+    unroll_stopped g f zero x _ = refl
+    unroll_stopped g f (suc k) x hx = rw hx refl
+loop_bound_unroll_sound guard step (suc n) extra s hstop =
+    rw (suc-add n extra) (branches (guard s) refl hstop (λ h. loop_bound_unroll_sound guard step n extra (step s) h))
+  where
+    branches : (b : Bool) → guard s ≡ b →
+        guard (cond b (unroll_loop guard step n (step s)) s) ≡ false →
+        (guard (unroll_loop guard step n (step s)) ≡ false →
+            unroll_loop guard step (n + extra) (step s) ≡ unroll_loop guard step n (step s)) →
+        cond b (unroll_loop guard step (n + extra) (step s)) s ≡
+        cond b (unroll_loop guard step n (step s)) s
+    branches false _ _ _ = refl
+    branches true _ h ih = ih h

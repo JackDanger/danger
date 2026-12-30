@@ -7,7 +7,7 @@ use super::*;
 struct Cut {
     width: u32,
     fixed: BTreeMap<String, Bv>,
-    pointers: Vec<(String, usize)>,
+    pointers: Vec<(String, usize, i64)>,
     remaining: Option<(String, bool)>,
     index: Option<String>,
     reverse: Option<(&'static str, &'static str)>,
@@ -106,12 +106,19 @@ impl Cut {
                         let is_load = i.op.starts_with("ld");
                         let (arg, _) = if is_load { reads.next() } else { writes.next() }
                             .ok_or("unexpected loop stream")?;
-                        let ptr = i
+                        let inner = i
                             .args
                             .iter()
                             .find_map(|s| s.strip_prefix('[')?.strip_suffix(']'))
                             .ok_or("unrecognized stream base")?;
-                        cut.pointers.push((ptr.into(), *arg));
+                        let (ptr, bias) = match inner.split_once(',') {
+                            Some((base, off)) => {
+                                let imm = number(off.trim())? as i64;
+                                (base.trim(), imm.wrapping_neg())
+                            }
+                            None => (inner.trim(), 0),
+                        };
+                        cut.pointers.push((ptr.into(), *arg, bias));
                     }
                     "add" if cut.width > 1 => {
                         if let [reg, same, amount] = i.operands().as_slice()
@@ -168,7 +175,7 @@ impl Cut {
                 if let Some((r, _)) = &cut.remaining {
                     cut.fixed.remove(r);
                 }
-                for (r, _) in &cut.pointers {
+                for (r, _, _) in &cut.pointers {
                     cut.fixed.remove(r);
                 }
             }
@@ -186,9 +193,9 @@ impl Cut {
                 // and use a common induction index in both addresses.
                 cut.index = Some("rsi".into());
             } else {
-                cut.pointers.push(("rsi".into(), *src));
+                cut.pointers.push(("rsi".into(), *src, 0));
                 cut.pointers
-                    .push((if wide { "r8" } else { "r9" }.into(), *dst));
+                    .push((if wide { "r8" } else { "r9" }.into(), *dst, 0));
                 cut.remaining = Some((if wide { "r9" } else { "r8" }.into(), !wide));
             }
             cut.fixed.insert("rdi".into(), ctx.args[*dst].clone());
@@ -207,7 +214,7 @@ impl Cut {
             let abi = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
             for &(j, _) in &ptrs {
                 cut.pointers
-                    .push((abi.get(j).ok_or("stack argument")?.to_string(), j));
+                    .push((abi.get(j).ok_or("stack argument")?.to_string(), j, 0));
             }
             let r = body()
                 .find(|i| i.op == "dec")
@@ -252,8 +259,14 @@ impl Cut {
         if let Some(index) = &self.index {
             m.write(index, pos.clone());
         }
-        for (reg, arg) in &self.pointers {
-            m.write(reg, ctx.args[*arg].add(pos));
+        for (reg, arg, bias) in &self.pointers {
+            let base_pos = ctx.args[*arg].add(pos);
+            let val = if *bias == 0 {
+                base_pos
+            } else {
+                base_pos.add(&lit(64, *bias as u64))
+            };
+            m.write(reg, val);
         }
         if let Some((reg, negative)) = &self.remaining {
             let rounded = plan.n.and(&lit(64, !(self.width as u64 - 1)));
@@ -283,8 +296,14 @@ impl Cuts<'_> {
         } else if let Some(index) = &cut.index {
             (m.read(index, 64)?, None)
         } else {
-            let (reg, arg) = &cut.pointers[0];
-            (m.read(reg, 64)?.sub(&ctx.args[*arg]), None)
+            let (reg, arg, bias) = &cut.pointers[0];
+            let raw = m.read(reg, 64)?.sub(&ctx.args[*arg]);
+            let pos = if *bias == 0 {
+                raw
+            } else {
+                raw.sub(&lit(64, *bias as u64))
+            };
+            (pos, None)
         };
         let expected = cut.invariant(ctx, self.plan, &cursor, acc.clone())?;
         for (r, x) in expected.regs {

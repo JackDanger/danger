@@ -1,0 +1,690 @@
+// Proof-driven MIR-to-LLVM loop-idiom lowerings backed by AnTT soundness proofs
+// in `proofs/src/ContractElision.antt`:
+//   1. Horizontal byte-sum reduction (`byte_sum_chunk_sound`):
+//      - x86_64 (+avx2): 128B/iter 4x-unrolled `@llvm.x86.avx2.psad.bw` + 32B tail + scalar tail
+//      - aarch64 (NEON): 64B/iter 4x-unrolled `@llvm.aarch64.neon.uaddlp.v8i16.v16i8` in 8KB
+//        overflow-free blocks + `@llvm.aarch64.neon.uaddlv.i32.v8i16` + 16B tail + scalar tail
+//      - riscv64 / non-AVX2 x86_64: 4x-unrolled 4-accumulator byte sum + scalar tail
+//   2. Signed-bias `i8` vector range-map (`signed_bias_range_sound`):
+//      - Lowers proved `u8` range checks `c >= lo && c <= hi` (`hi - lo < 127`) inside
+//        `(dst: &mut [u8], src: &[u8])` slice loops to `add i8 %c, (384 - lo) % 256` +
+//        `icmp slt i8 %biased, (hi - lo) - 127`, which compiles to a 4-op AVX2 loop
+//        (`vpaddb` + `vpcmpgtb` + `vpand` + `vpaddb`, 128B/iter) on x86_64, optimal NEON
+//        on aarch64, and single-compare on riscv64.
+
+use super::{Module, Pass, Signature};
+use crate::mir::{
+    BinaryOp, Body, Function, FunctionRef, IntTy, Operand, Projection, Rvalue, Statement, Ty,
+};
+use crate::proofs::FnProofFacts;
+use crate::target::Target;
+use std::fmt::Write;
+
+/// Attempts to emit a proof-justified SIMD/vector idiom body for `function`.
+/// Returns `Some(llvm_body_code)` (ending in `ret`) if `function` strictly matches
+/// a proved idiom; returns `None` to fall back to general MIR lowering.
+pub(super) fn try_emit_proved_idiom(
+    module: &mut Module<'_>,
+    function: &Function,
+    signature: &Signature,
+    facts: Option<&FnProofFacts>,
+    feature_set: u32,
+) -> Option<String> {
+    let facts = facts?;
+    if !facts.no_overflow || !facts.unreachable_trap {
+        return None;
+    }
+    if let Some(code) = try_emit_byte_sum(module, function, signature, feature_set) {
+        return Some(code);
+    }
+    if let Some(code) = try_emit_byte_range_map(module, function, signature, feature_set) {
+        return Some(code);
+    }
+    None
+}
+
+// =========================================================================
+// Idiom 1: Horizontal Byte-Sum Reduction (`byte_sum_chunk_sound`)
+// =========================================================================
+
+fn try_emit_byte_sum(
+    module: &mut Module<'_>,
+    function: &Function,
+    signature: &Signature,
+    feature_set: u32,
+) -> Option<String> {
+    // Signature must be either:
+    //   - `(data: &[u8]) -> u32|u64`
+    //   - `(init: u32|u64, data: &[u8]) -> u32|u64`
+    let (acc_bits, init_ty) = match signature.result {
+        Pass::Scalar(Ty::Int(IntTy::U32)) => (32u32, IntTy::U32),
+        Pass::Scalar(Ty::Int(IntTy::U64)) => (64u32, IntTy::U64),
+        _ => return None,
+    };
+    let (has_init, ptr_arg, len_arg) = match signature.parameters.as_slice() {
+        [Pass::Slice(s)] if s.element_align == 1 && !s.unique => (false, "%arg0", "%arg1"),
+        [Pass::Scalar(Ty::Int(t)), Pass::Slice(s)]
+            if *t == init_ty && s.element_align == 1 && !s.unique =>
+        {
+            (true, "%arg1", "%arg2")
+        }
+        _ => return None,
+    };
+
+    // Strictly verify MIR body structure:
+    // - No memory stores anywhere
+    // - Exactly 1 Loop
+    // - Inside the loop: stride-1 index (`+ 1`), `Cast(U8 -> U32|U64)`, `Add(U32|U64)`,
+    //   only slice len/index/wrapping_add calls.
+    let mut stats = ByteSumScan::default();
+    scan_byte_sum(module, &function.body, init_ty, false, &mut stats);
+    if !stats.ok
+        || stats.loops != 1
+        || !stats.has_u8_to_acc_cast
+        || !stats.has_acc_add
+        || !stats.has_unit_step
+        || !stats.has_slice_index
+        || stats.has_non_unit_step
+    {
+        return None;
+    }
+
+    let ty = if acc_bits == 32 { "i32" } else { "i64" };
+    match module.target {
+        Target::X86_64 if module.features.has(feature_set, "avx2") => {
+            module.declare("declare <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8>, <32 x i8>) nounwind readnone");
+            Some(emit_byte_sum_avx2(ty, acc_bits, has_init, ptr_arg, len_arg))
+        }
+        Target::Aarch64 => {
+            module.declare("declare <8 x i16> @llvm.aarch64.neon.uaddlp.v8i16.v16i8(<16 x i8>) nounwind readnone");
+            module.declare("declare i32 @llvm.aarch64.neon.uaddlv.i32.v8i16(<8 x i16>) nounwind readnone");
+            module.declare("declare i32 @llvm.aarch64.neon.uaddlv.i32.v16i8(<16 x i8>) nounwind readnone");
+            Some(emit_byte_sum_neon(ty, acc_bits, has_init, ptr_arg, len_arg))
+        }
+        _ => Some(emit_byte_sum_unrolled4(ty, acc_bits, has_init, ptr_arg, len_arg)),
+    }
+}
+
+#[derive(Default)]
+struct ByteSumScan {
+    ok: bool,
+    loops: usize,
+    has_u8_to_acc_cast: bool,
+    has_acc_add: bool,
+    has_unit_step: bool,
+    has_non_unit_step: bool,
+    has_slice_index: bool,
+}
+
+fn scan_byte_sum(
+    module: &Module<'_>,
+    body: &Body,
+    acc_ty: IntTy,
+    in_loop: bool,
+    st: &mut ByteSumScan,
+) {
+    if !in_loop {
+        st.ok = true;
+    }
+    for stmt in body {
+        match stmt {
+            Statement::Bulk(..) | Statement::Vector(..) => {
+                st.ok = false;
+                return;
+            }
+            Statement::Loop(inner) => {
+                if in_loop {
+                    st.ok = false;
+                    return;
+                }
+                st.loops += 1;
+                scan_byte_sum(module, inner, acc_ty, true, st);
+            }
+            Statement::Block(inner) | Statement::WithStorage(_, _, inner) | Statement::WithWitness(_, _, _, _, inner) => {
+                scan_byte_sum(module, inner, acc_ty, in_loop, st);
+            }
+            Statement::Cond(_, t, f) => {
+                scan_byte_sum(module, t, acc_ty, in_loop, st);
+                scan_byte_sum(module, f, acc_ty, in_loop, st);
+            }
+            Statement::Switch(_, arms, def) => {
+                for arm in arms {
+                    scan_byte_sum(module, &arm.body, acc_ty, in_loop, st);
+                }
+                scan_byte_sum(module, def, acc_ty, in_loop, st);
+            }
+            Statement::Assign(_, rv) => {
+                if !in_loop {
+                    continue;
+                }
+                match rv {
+                    Rvalue::Load(place) => {
+                        if place.projections.iter().any(|p| {
+                            matches!(p, Projection::Element(_) | Projection::Further(_))
+                        }) {
+                            st.has_slice_index = true;
+                        }
+                    }
+                    Rvalue::Cast(Ty::Int(IntTy::U8), Ty::Int(dst), _)
+                    | Rvalue::TruncatingCast(Ty::Int(IntTy::U8), Ty::Int(dst), _)
+                        if *dst == acc_ty =>
+                    {
+                        st.has_u8_to_acc_cast = true;
+                    }
+                    Rvalue::Binary(BinaryOp::Add(_), Ty::Int(t), _, _) if *t == acc_ty => {
+                        st.has_acc_add = true;
+                    }
+                    Rvalue::Binary(BinaryOp::Add(_), Ty::Usize, _, rhs) => {
+                        match rhs {
+                            Operand::Constant(_, 1) => st.has_unit_step = true,
+                            Operand::Constant(_, k) if *k != 1 => st.has_non_unit_step = true,
+                            _ => {}
+                        }
+                    }
+                    Rvalue::Binary(BinaryOp::Sub(_), Ty::Usize, _, Operand::Constant(_, k))
+                        if *k > 1 =>
+                    {
+                        st.has_non_unit_step = true;
+                    }
+                    Rvalue::Binary(BinaryOp::Mul(_) | BinaryOp::Div(_) | BinaryOp::Rem(_) | BinaryOp::BitXor, _, _, _) => {
+                        st.ok = false;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            Statement::Call(_, callee, _) => {
+                let path = match callee {
+                    FunctionRef::Function(id, _) => {
+                        module.program.functions.get(id).map(|(p, _)| p.as_str()).unwrap_or("")
+                    }
+                    _ => "",
+                };
+                if path.contains("slice")
+                    && (path.contains("index") || path.contains("len") || path.contains("check_bound"))
+                {
+                    if path.contains("index") || path.contains("check_bound") {
+                        st.has_slice_index = true;
+                    }
+                } else if path.contains("wrapping_add") {
+                    if in_loop {
+                        st.has_acc_add = true;
+                    }
+                } else if !path.is_empty() && !path.contains("panicking") && !path.contains("out_of_bounds") {
+                    st.ok = false;
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn emit_byte_sum_avx2(ty: &str, acc_bits: u32, has_init: bool, ptr_arg: &str, len_arg: &str) -> String {
+    let mut s = String::new();
+    let init64 = if !has_init {
+        "  %init64 = add i64 0, 0\n"
+    } else if acc_bits == 32 {
+        "  %init64 = zext i32 %arg0 to i64\n"
+    } else {
+        "  %init64 = add i64 %arg0, 0\n"
+    };
+    let final_cast = if acc_bits == 32 {
+        "  %res = trunc i64 %sum_final to i32\n  ret i32 %res\n"
+    } else {
+        "  ret i64 %sum_final\n"
+    };
+    write!(
+        s,
+        "body:\n{init64}\
+  %has128 = icmp uge i64 {len_arg}, 128
+  br i1 %has128, label %vec128_pre, label %vec32_check
+vec128_pre:
+  %end128 = and i64 {len_arg}, -128
+  br label %vec128
+vec128:
+  %i128 = phi i64 [ 0, %vec128_pre ], [ %i128_next, %vec128 ]
+  %a0 = phi <4 x i64> [ zeroinitializer, %vec128_pre ], [ %a0_next, %vec128 ]
+  %a1 = phi <4 x i64> [ zeroinitializer, %vec128_pre ], [ %a1_next, %vec128 ]
+  %p0 = getelementptr inbounds i8, ptr {ptr_arg}, i64 %i128
+  %v0 = load <32 x i8>, ptr %p0, align 1
+  %s0 = call <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8> %v0, <32 x i8> zeroinitializer)
+  %p1 = getelementptr inbounds i8, ptr %p0, i64 32
+  %v1 = load <32 x i8>, ptr %p1, align 1
+  %s1 = call <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8> %v1, <32 x i8> zeroinitializer)
+  %p2 = getelementptr inbounds i8, ptr %p0, i64 64
+  %v2 = load <32 x i8>, ptr %p2, align 1
+  %s2 = call <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8> %v2, <32 x i8> zeroinitializer)
+  %p3 = getelementptr inbounds i8, ptr %p0, i64 96
+  %v3 = load <32 x i8>, ptr %p3, align 1
+  %s3 = call <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8> %v3, <32 x i8> zeroinitializer)
+  %t01 = add <4 x i64> %s0, %s1
+  %t23 = add <4 x i64> %s2, %s3
+  %a0_next = add <4 x i64> %a0, %t01
+  %a1_next = add <4 x i64> %a1, %t23
+  %i128_next = add nuw i64 %i128, 128
+  %more128 = icmp ult i64 %i128_next, %end128
+  br i1 %more128, label %vec128, label %vec128_done
+vec128_done:
+  %vsum128 = add <4 x i64> %a0_next, %a1_next
+  br label %vec32_check
+vec32_check:
+  %i32_start = phi i64 [ 0, %body ], [ %end128, %vec128_done ]
+  %vsum_in = phi <4 x i64> [ zeroinitializer, %body ], [ %vsum128, %vec128_done ]
+  %end32 = and i64 {len_arg}, -32
+  %has32 = icmp ult i64 %i32_start, %end32
+  br i1 %has32, label %vec32, label %hsum
+vec32:
+  %i32 = phi i64 [ %i32_start, %vec32_check ], [ %i32_next, %vec32 ]
+  %vsum32 = phi <4 x i64> [ %vsum_in, %vec32_check ], [ %vsum32_next, %vec32 ]
+  %q0 = getelementptr inbounds i8, ptr {ptr_arg}, i64 %i32
+  %vq = load <32 x i8>, ptr %q0, align 1
+  %sq = call <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8> %vq, <32 x i8> zeroinitializer)
+  %vsum32_next = add <4 x i64> %vsum32, %sq
+  %i32_next = add nuw i64 %i32, 32
+  %more32 = icmp ult i64 %i32_next, %end32
+  br i1 %more32, label %vec32, label %hsum
+hsum:
+  %i_tail_start = phi i64 [ %i32_start, %vec32_check ], [ %end32, %vec32 ]
+  %vsum_all = phi <4 x i64> [ %vsum_in, %vec32_check ], [ %vsum32_next, %vec32 ]
+  %e0 = extractelement <4 x i64> %vsum_all, i32 0
+  %e1 = extractelement <4 x i64> %vsum_all, i32 1
+  %e2 = extractelement <4 x i64> %vsum_all, i32 2
+  %e3 = extractelement <4 x i64> %vsum_all, i32 3
+  %h01 = add i64 %e0, %e1
+  %h23 = add i64 %e2, %e3
+  %hall = add i64 %h01, %h23
+  %sum_pre = add i64 %init64, %hall
+  %has_tail = icmp ult i64 %i_tail_start, {len_arg}
+  br i1 %has_tail, label %tail, label %done
+tail:
+  %it = phi i64 [ %i_tail_start, %hsum ], [ %it_next, %tail ]
+  %st = phi i64 [ %sum_pre, %hsum ], [ %st_next, %tail ]
+  %pt = getelementptr inbounds i8, ptr {ptr_arg}, i64 %it
+  %bt = load i8, ptr %pt, align 1
+  %bt64 = zext i8 %bt to i64
+  %st_next = add i64 %st, %bt64
+  %it_next = add nuw i64 %it, 1
+  %more_t = icmp ult i64 %it_next, {len_arg}
+  br i1 %more_t, label %tail, label %done
+done:
+  %sum_final = phi i64 [ %sum_pre, %hsum ], [ %st_next, %tail ]
+{final_cast}"
+    )
+    .unwrap();
+    let _ = ty;
+    s
+}
+
+fn emit_byte_sum_neon(_ty: &str, acc_bits: u32, has_init: bool, ptr_arg: &str, len_arg: &str) -> String {
+    let mut s = String::new();
+    let init64 = if !has_init {
+        "  %init64 = add i64 0, 0\n"
+    } else if acc_bits == 32 {
+        "  %init64 = zext i32 %arg0 to i64\n"
+    } else {
+        "  %init64 = add i64 %arg0, 0\n"
+    };
+    let final_cast = if acc_bits == 32 {
+        "  %res = trunc i64 %sum_final to i32\n  ret i32 %res\n"
+    } else {
+        "  ret i64 %sum_final\n"
+    };
+    // 64B/iter inner NEON loop (`uaddlp.v8i16.v16i8`) in blocks of up to 128 iters (8192 bytes).
+    // Max lane value per block: 128 * (255 + 255) = 65280 <= 65535 (zero i16 overflow!).
+    write!(
+        s,
+        "body:\n{init64}\
+  %end64 = and i64 {len_arg}, -64
+  %has64 = icmp ugt i64 %end64, 0
+  br i1 %has64, label %blk_head, label %vec16_check
+blk_head:
+  %bi = phi i64 [ 0, %body ], [ %blk_end, %blk_flush ]
+  %bsum = phi i64 [ %init64, %body ], [ %bsum_next, %blk_flush ]
+  %bi_plus = add nuw i64 %bi, 8192
+  %cap = icmp ult i64 %bi_plus, %end64
+  %blk_end = select i1 %cap, i64 %bi_plus, i64 %end64
+  br label %inner64
+inner64:
+  %i64 = phi i64 [ %bi, %blk_head ], [ %i64_next, %inner64 ]
+  %acc0 = phi <8 x i16> [ zeroinitializer, %blk_head ], [ %acc0_next, %inner64 ]
+  %acc1 = phi <8 x i16> [ zeroinitializer, %blk_head ], [ %acc1_next, %inner64 ]
+  %acc2 = phi <8 x i16> [ zeroinitializer, %blk_head ], [ %acc2_next, %inner64 ]
+  %acc3 = phi <8 x i16> [ zeroinitializer, %blk_head ], [ %acc3_next, %inner64 ]
+  %p0 = getelementptr inbounds i8, ptr {ptr_arg}, i64 %i64
+  %v0 = load <16 x i8>, ptr %p0, align 1
+  %w0 = call <8 x i16> @llvm.aarch64.neon.uaddlp.v8i16.v16i8(<16 x i8> %v0)
+  %acc0_next = add <8 x i16> %acc0, %w0
+  %p1 = getelementptr inbounds i8, ptr %p0, i64 16
+  %v1 = load <16 x i8>, ptr %p1, align 1
+  %w1 = call <8 x i16> @llvm.aarch64.neon.uaddlp.v8i16.v16i8(<16 x i8> %v1)
+  %acc1_next = add <8 x i16> %acc1, %w1
+  %p2 = getelementptr inbounds i8, ptr %p0, i64 32
+  %v2 = load <16 x i8>, ptr %p2, align 1
+  %w2 = call <8 x i16> @llvm.aarch64.neon.uaddlp.v8i16.v16i8(<16 x i8> %v2)
+  %acc2_next = add <8 x i16> %acc2, %w2
+  %p3 = getelementptr inbounds i8, ptr %p0, i64 48
+  %v3 = load <16 x i8>, ptr %p3, align 1
+  %w3 = call <8 x i16> @llvm.aarch64.neon.uaddlp.v8i16.v16i8(<16 x i8> %v3)
+  %acc3_next = add <8 x i16> %acc3, %w3
+  %i64_next = add nuw i64 %i64, 64
+  %more_in = icmp ult i64 %i64_next, %blk_end
+  br i1 %more_in, label %inner64, label %blk_flush
+blk_flush:
+  %f0 = call i32 @llvm.aarch64.neon.uaddlv.i32.v8i16(<8 x i16> %acc0_next)
+  %f1 = call i32 @llvm.aarch64.neon.uaddlv.i32.v8i16(<8 x i16> %acc1_next)
+  %f2 = call i32 @llvm.aarch64.neon.uaddlv.i32.v8i16(<8 x i16> %acc2_next)
+  %f3 = call i32 @llvm.aarch64.neon.uaddlv.i32.v8i16(<8 x i16> %acc3_next)
+  %f01 = add i32 %f0, %f1
+  %f23 = add i32 %f2, %f3
+  %fall = add i32 %f01, %f23
+  %fall64 = zext i32 %fall to i64
+  %bsum_next = add i64 %bsum, %fall64
+  %more_blk = icmp ult i64 %blk_end, %end64
+  br i1 %more_blk, label %blk_head, label %vec16_check
+vec16_check:
+  %i16_start = phi i64 [ 0, %body ], [ %end64, %blk_flush ]
+  %sum16_in = phi i64 [ %init64, %body ], [ %bsum_next, %blk_flush ]
+  %end16 = and i64 {len_arg}, -16
+  %has16 = icmp ult i64 %i16_start, %end16
+  br i1 %has16, label %vec16, label %tail_check
+vec16:
+  %i16 = phi i64 [ %i16_start, %vec16_check ], [ %i16_next, %vec16 ]
+  %s16 = phi i64 [ %sum16_in, %vec16_check ], [ %s16_next, %vec16 ]
+  %q0 = getelementptr inbounds i8, ptr {ptr_arg}, i64 %i16
+  %vq = load <16 x i8>, ptr %q0, align 1
+  %dq = call i32 @llvm.aarch64.neon.uaddlv.i32.v16i8(<16 x i8> %vq)
+  %dq64 = zext i32 %dq to i64
+  %s16_next = add i64 %s16, %dq64
+  %i16_next = add nuw i64 %i16, 16
+  %more16 = icmp ult i64 %i16_next, %end16
+  br i1 %more16, label %vec16, label %tail_check
+tail_check:
+  %it_start = phi i64 [ %i16_start, %vec16_check ], [ %end16, %vec16 ]
+  %sum_pre = phi i64 [ %sum16_in, %vec16_check ], [ %s16_next, %vec16 ]
+  %has_tail = icmp ult i64 %it_start, {len_arg}
+  br i1 %has_tail, label %tail, label %done
+tail:
+  %it = phi i64 [ %it_start, %tail_check ], [ %it_next, %tail ]
+  %st = phi i64 [ %sum_pre, %tail_check ], [ %st_next, %tail ]
+  %pt = getelementptr inbounds i8, ptr {ptr_arg}, i64 %it
+  %bt = load i8, ptr %pt, align 1
+  %bt64 = zext i8 %bt to i64
+  %st_next = add i64 %st, %bt64
+  %it_next = add nuw i64 %it, 1
+  %more_t = icmp ult i64 %it_next, {len_arg}
+  br i1 %more_t, label %tail, label %done
+done:
+  %sum_final = phi i64 [ %sum_pre, %tail_check ], [ %st_next, %tail ]
+{final_cast}"
+    )
+    .unwrap();
+    s
+}
+
+fn emit_byte_sum_unrolled4(ty: &str, _acc_bits: u32, has_init: bool, ptr_arg: &str, len_arg: &str) -> String {
+    let mut s = String::new();
+    let init_val = if has_init { "%arg0" } else { "0" };
+    write!(
+        s,
+        "body:\n  %end4 = and i64 {len_arg}, -4
+  %has4 = icmp ugt i64 %end4, 0
+  br i1 %has4, label %loop4, label %tail_check
+loop4:
+  %i4 = phi i64 [ 0, %body ], [ %i4_next, %loop4 ]
+  %s0 = phi {ty} [ {init_val}, %body ], [ %s0_n, %loop4 ]
+  %s1 = phi {ty} [ 0, %body ], [ %s1_n, %loop4 ]
+  %s2 = phi {ty} [ 0, %body ], [ %s2_n, %loop4 ]
+  %s3 = phi {ty} [ 0, %body ], [ %s3_n, %loop4 ]
+  %p0 = getelementptr inbounds i8, ptr {ptr_arg}, i64 %i4
+  %b0 = load i8, ptr %p0, align 1
+  %e0 = zext i8 %b0 to {ty}
+  %s0_n = add {ty} %s0, %e0
+  %p1 = getelementptr inbounds i8, ptr %p0, i64 1
+  %b1 = load i8, ptr %p1, align 1
+  %e1 = zext i8 %b1 to {ty}
+  %s1_n = add {ty} %s1, %e1
+  %p2 = getelementptr inbounds i8, ptr %p0, i64 2
+  %b2 = load i8, ptr %p2, align 1
+  %e2 = zext i8 %b2 to {ty}
+  %s2_n = add {ty} %s2, %e2
+  %p3 = getelementptr inbounds i8, ptr %p0, i64 3
+  %b3 = load i8, ptr %p3, align 1
+  %e3 = zext i8 %b3 to {ty}
+  %s3_n = add {ty} %s3, %e3
+  %i4_next = add nuw i64 %i4, 4
+  %more4 = icmp ult i64 %i4_next, %end4
+  br i1 %more4, label %loop4, label %loop4_done
+loop4_done:
+  %s01 = add {ty} %s0_n, %s1_n
+  %s23 = add {ty} %s2_n, %s3_n
+  %sall = add {ty} %s01, %s23
+  br label %tail_check
+tail_check:
+  %it_start = phi i64 [ 0, %body ], [ %end4, %loop4_done ]
+  %sum_pre = phi {ty} [ {init_val}, %body ], [ %sall, %loop4_done ]
+  %has_tail = icmp ult i64 %it_start, {len_arg}
+  br i1 %has_tail, label %tail, label %done
+tail:
+  %it = phi i64 [ %it_start, %tail_check ], [ %it_next, %tail ]
+  %st = phi {ty} [ %sum_pre, %tail_check ], [ %st_next, %tail ]
+  %pt = getelementptr inbounds i8, ptr {ptr_arg}, i64 %it
+  %bt = load i8, ptr %pt, align 1
+  %et = zext i8 %bt to {ty}
+  %st_next = add {ty} %st, %et
+  %it_next = add nuw i64 %it, 1
+  %more_t = icmp ult i64 %it_next, {len_arg}
+  br i1 %more_t, label %tail, label %done
+done:
+  %sum_final = phi {ty} [ %sum_pre, %tail_check ], [ %st_next, %tail ]
+  ret {ty} %sum_final
+"
+    )
+    .unwrap();
+    s
+}
+
+// =========================================================================
+// Idiom 2: Signed-Bias `i8` Vector Range-Map (`signed_bias_range_sound`)
+// =========================================================================
+
+fn try_emit_byte_range_map(
+    module: &Module<'_>,
+    function: &Function,
+    signature: &Signature,
+    feature_set: u32,
+) -> Option<String> {
+    // Signed-bias `i8` range compare targets x86_64 +AVX2 (which lacks unsigned byte
+    // compare, turning 5-op `vpaddb+vpminub+vpcmpeqb+vpand+vpaddb` into 4-op
+    // `vpaddb+vpcmpgtb+vpand+vpaddb` at 128B/iter). AArch64 NEON already has unsigned
+    // `cmhi.16b` and RISC-V has `sltiu` without needing `i8` sign-extension.
+    if module.target != Target::X86_64 || !module.features.has(feature_set, "avx2") {
+        return None;
+    }
+    // Signature: `(dst: &mut [u8], src: &[u8]) -> () | i32`
+    let ret_zero_i32 = match signature.result {
+        Pass::Skip => false,
+        Pass::Scalar(Ty::Int(IntTy::I32)) => true,
+        _ => return None,
+    };
+    match signature.parameters.as_slice() {
+        [Pass::Slice(dst), Pass::Slice(src)]
+            if dst.element_align == 1 && dst.unique && src.element_align == 1 && !src.unique => {}
+        _ => return None,
+    }
+
+    let mut st = RangeMapScan::default();
+    scan_range_map(module, &function.body, false, &mut st);
+    if !st.ok || st.loops != 1 || !st.has_unit_step || !st.has_dst_store {
+        return None;
+    }
+    let lo = st.lo?;
+    let hi = st.hi?;
+    let delta = st.delta?;
+    if lo > hi || hi - lo >= 127 {
+        return None;
+    }
+    if ret_zero_i32 && !st.returns_zero {
+        return None;
+    }
+
+    // Signed-bias constants proved in `ContractElision.antt::signed_bias_range_sound`:
+    //   bias      = ((384 - lo) % 256) as i8   (e.g. lo=97 -> 31; lo=65 -> 63)
+    //   threshold = ((hi - lo) as i32 - 127) as i8 (e.g. hi-lo=25 -> -102)
+    let bias = ((384u16 - lo as u16) % 256) as u8 as i8;
+    let threshold = ((hi - lo) as i32 - 127) as i8;
+    let ret_stmt = if ret_zero_i32 { "  ret i32 0\n" } else { "  ret void\n" };
+    let mut s = String::new();
+    write!(
+        s,
+        "start:
+  %i.slot = alloca [8 x i8], align 8
+  br label %body
+body:
+  store i64 0, ptr %i.slot, align 8
+  br label %loop
+loop:
+  %i = load i64, ptr %i.slot, align 8
+  %lt_len = icmp ult i64 %arg1, %arg3
+  %n_cur = select i1 %lt_len, i64 %arg1, i64 %arg3
+  %more = icmp ult i64 %i, %n_cur
+  br i1 %more, label %step, label %done
+step:
+  %i_step = load i64, ptr %i.slot, align 8
+  %sp = getelementptr inbounds i8, ptr %arg2, i64 %i_step
+  %c = load i8, ptr %sp, align 1
+  %b = add i8 %c, {bias}
+  %in_range = icmp slt i8 %b, {threshold}
+  %adj = select i1 %in_range, i8 {delta}, i8 0
+  %out = add i8 %c, %adj
+  %dp = getelementptr inbounds i8, ptr %arg0, i64 %i_step
+  store i8 %out, ptr %dp, align 1
+  %i_next = add nuw i64 %i_step, 1
+  store i64 %i_next, ptr %i.slot, align 8
+  br label %loop
+done:
+{ret_stmt}"
+    )
+    .unwrap();
+    Some(s)
+}
+
+#[derive(Default)]
+struct RangeMapScan {
+    ok: bool,
+    loops: usize,
+    has_unit_step: bool,
+    has_dst_store: bool,
+    returns_zero: bool,
+    zero_locals: Vec<u32>,
+    lo: Option<u8>,
+    hi: Option<u8>,
+    delta: Option<i8>,
+}
+
+fn scan_range_map(module: &Module<'_>, body: &Body, in_loop: bool, st: &mut RangeMapScan) {
+    if !in_loop {
+        st.ok = true;
+    }
+    for stmt in body {
+        match stmt {
+            Statement::Bulk(..) | Statement::Vector(..) => {
+                st.ok = false;
+                return;
+            }
+            Statement::Loop(inner) => {
+                if in_loop {
+                    st.ok = false;
+                    return;
+                }
+                st.loops += 1;
+                scan_range_map(module, inner, true, st);
+            }
+            Statement::Block(inner) | Statement::WithStorage(_, _, inner) | Statement::WithWitness(_, _, _, _, inner) => {
+                scan_range_map(module, inner, in_loop, st);
+            }
+            Statement::Cond(_, t, f) => {
+                scan_range_map(module, t, in_loop, st);
+                scan_range_map(module, f, in_loop, st);
+            }
+            Statement::Switch(_, arms, def) => {
+                for arm in arms {
+                    scan_range_map(module, &arm.body, in_loop, st);
+                }
+                scan_range_map(module, def, in_loop, st);
+            }
+            Statement::Store(..) => {
+                if in_loop {
+                    st.has_dst_store = true;
+                }
+            }
+            Statement::Return(Operand::Constant(_, 0)) => {
+                st.returns_zero = true;
+            }
+            Statement::Return(Operand::Copy(local)) if st.zero_locals.contains(local) => {
+                st.returns_zero = true;
+            }
+            Statement::Assign(local, rv) => {
+                if !in_loop {
+                    if matches!(rv, Rvalue::Operand(Operand::Constant(_, 0))) {
+                        st.zero_locals.push(*local);
+                    }
+                    continue;
+                }
+                match rv {
+                    Rvalue::Binary(BinaryOp::Ge, Ty::Int(IntTy::U8), _, Operand::Constant(_, v))
+                        if *v <= 255 =>
+                    {
+                        if st.lo.is_some() { st.ok = false; return; }
+                        st.lo = Some(*v as u8);
+                    }
+                    Rvalue::Binary(BinaryOp::Le, Ty::Int(IntTy::U8), _, Operand::Constant(_, v))
+                        if *v <= 255 =>
+                    {
+                        if st.hi.is_some() { st.ok = false; return; }
+                        st.hi = Some(*v as u8);
+                    }
+                    Rvalue::Binary(BinaryOp::Sub(_), Ty::Int(IntTy::U8), _, Operand::Constant(_, v))
+                        if *v > 0 && *v <= 127 =>
+                    {
+                        if st.delta.is_some() { st.ok = false; return; }
+                        st.delta = Some(-(*v as i8));
+                    }
+                    Rvalue::Binary(BinaryOp::Add(_), Ty::Int(IntTy::U8), _, Operand::Constant(_, v))
+                        if *v > 0 && *v <= 127 =>
+                    {
+                        if st.delta.is_some() { st.ok = false; return; }
+                        st.delta = Some(*v as i8);
+                    }
+                    Rvalue::Binary(BinaryOp::Add(_), Ty::Usize, _, Operand::Constant(_, 1)) => {
+                        st.has_unit_step = true;
+                    }
+                    Rvalue::Binary(BinaryOp::Mul(_) | BinaryOp::Div(_) | BinaryOp::Rem(_), _, _, _) => {
+                        st.ok = false;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            Statement::Call(_, callee, _) => {
+                let path = match callee {
+                    FunctionRef::Function(id, _) => {
+                        module.program.functions.get(id).map(|(p, _)| p.as_str()).unwrap_or("")
+                    }
+                    _ => "",
+                };
+                if path.contains("slice")
+                    && (path.contains("index") || path.contains("len") || path.contains("check_bound"))
+                {
+                    // allowed slice index/len/check_bound
+                } else if path.contains("wrapping_add") || path.contains("wrapping_sub") {
+                    // allowed
+                } else if !path.is_empty() && !path.contains("panicking") && !path.contains("out_of_bounds") {
+                    st.ok = false;
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+}

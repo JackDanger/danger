@@ -439,6 +439,105 @@ fn emit_fn_proof_facts(out: &mut String, name: &str, item: &RustItem) {
             }
         }
     }
+
+    // Extract small bounded `while` loop trip count (1..=16) for full unrolling
+    // (`proofs/src/ContractElision.antt::loop_bound_unroll_sound`).
+    if let Some(bound) = detect_small_loop_bound(&item.body) {
+        out.push_str(&format!("loop_bound {name} {bound}\n"));
+    }
+}
+
+/// Detects a proved function's small bounded `while` loop of the form:
+///   `let mut v [: T] = INIT; ... while ... v < K { ... v = v + 1; }`
+/// (or `v <= K`, or `v += 1`) with `1 <= max_trips <= 16`.
+fn detect_small_loop_bound(tokens: &[crate::lexer::Token]) -> Option<u32> {
+    let mut inits: BTreeMap<&str, i128> = BTreeMap::new();
+    let mut i = 0usize;
+    let mut best: Option<u32> = None;
+    while i < tokens.len() {
+        // Match `let mut <var> [: <ty>] = <int> ;`
+        if tokens[i].text == "let" && i + 4 < tokens.len() && tokens[i + 1].text == "mut" {
+            let var = tokens[i + 2].text.as_str();
+            let mut j = i + 3;
+            while j < tokens.len() && tokens[j].text != "=" && tokens[j].text != ";" {
+                j += 1;
+            }
+            if j + 2 < tokens.len() && tokens[j].text == "=" && tokens[j + 2].text == ";" {
+                if let Ok(v) = tokens[j + 1].text.replace('_', "").parse::<i128>() {
+                    if (0..=64).contains(&v) {
+                        inits.insert(var, v);
+                    }
+                }
+            }
+        }
+        // Match `while <cond> { <body> }`
+        if tokens[i].text == "while" {
+            let cond_start = i + 1;
+            let mut brace = cond_start;
+            while brace < tokens.len() && tokens[brace].text != "{" {
+                brace += 1;
+            }
+            if brace < tokens.len() {
+                let mut depth = 1usize;
+                let mut body_end = brace + 1;
+                while body_end < tokens.len() && depth > 0 {
+                    if tokens[body_end].text == "{" {
+                        depth += 1;
+                    } else if tokens[body_end].text == "}" {
+                        depth -= 1;
+                    }
+                    body_end += 1;
+                }
+                let cond = &tokens[cond_start..brace];
+                let body = &tokens[brace + 1..body_end.saturating_sub(1)];
+                for c in 0..cond.len().saturating_sub(2) {
+                    let var = cond[c].text.as_str();
+                    let op = cond[c + 1].text.as_str();
+                    if (op == "<" || op == "<=") && inits.contains_key(var) {
+                        if let Ok(limit) = cond[c + 2].text.replace('_', "").parse::<i128>() {
+                            let init = inits[var];
+                            let trips = if op == "<" { limit - init } else { limit - init + 1 };
+                            if (1..=16).contains(&trips) && has_unit_increment(body, var) {
+                                let t = trips as u32;
+                                best = Some(best.map_or(t, |b| b.min(t)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+fn has_unit_increment(body: &[crate::lexer::Token], var: &str) -> bool {
+    let mut found = false;
+    for k in 0..body.len() {
+        if body[k].text != var {
+            continue;
+        }
+        // Check `var = var + 1`
+        if k + 4 < body.len()
+            && body[k + 1].text == "="
+            && body[k + 2].text == var
+            && body[k + 3].text == "+"
+            && body[k + 4].text == "1"
+        {
+            found = true;
+            continue;
+        }
+        // Check `var += 1`
+        if k + 2 < body.len() && body[k + 1].text == "+=" && body[k + 2].text == "1" {
+            found = true;
+            continue;
+        }
+        // Reject any other assignment to `var` inside the loop body.
+        if k + 1 < body.len() && matches!(body[k + 1].text.as_str(), "=" | "+=" | "-=" | "*=" | "/=") {
+            return false;
+        }
+    }
+    found
 }
 
 fn render_tokens(tokens: &[crate::lexer::Token]) -> String {

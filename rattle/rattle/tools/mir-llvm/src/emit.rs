@@ -2,6 +2,7 @@
 mod arch;
 mod asm;
 mod carryless;
+mod idioms;
 mod lanes;
 mod placement;
 mod tables;
@@ -1041,6 +1042,34 @@ impl<'p> Module<'p> {
         let relaxed = relaxing == Some(Relaxing::Access) && is_relaxed_atomic(function);
         let proof_facts = self.proof_facts.lookup_for_function(id, fn_path, function)?.cloned();
         let feature_set = self.feature_set_of(instance, id);
+        if matches!(function.entry, Entry::Start)
+            && let Some(idiom_code) = idioms::try_emit_proved_idiom(
+                self,
+                function,
+                &signature,
+                proof_facts.as_ref(),
+                feature_set,
+            )
+        {
+            let mut emitter = FunctionEmitter::new(self, environment.clone(), &signature);
+            emitter.reference_attributes = reference_attributes;
+            emitter.feature_set = feature_set;
+            let params = emitter.parameters_signature();
+            let return_type = signature.defined_return_type();
+            let ret_range_attr = proof_facts
+                .as_ref()
+                .and_then(|f| f.ret_range)
+                .and_then(|r| match signature.result {
+                    Pass::Scalar(ty) => format_llvm_range_attr(ty, r),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let attributes = self.function_attributes(feature_set, id);
+            let suffix = self.definition_suffix_with_section(id, &attributes);
+            return Ok(format!(
+                "define internal {ret_range_attr}{return_type} {name}({params}) {suffix} {{\n{idiom_code}}}\n"
+            ));
+        }
         let mut emitter = FunctionEmitter::new(self, environment.clone(), &signature);
         emitter.reference_attributes = reference_attributes;
         emitter.feature_set = feature_set;
@@ -2101,6 +2130,37 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             self.locals.push(LocalSlot { ty: concrete, layout, slot });
         }
         Ok(())
+    }
+
+    fn parameters_signature(&self) -> String {
+        let mut out = Vec::new();
+        let mut argument = 0;
+        if self.result_pass == Pass::Pointer {
+            out.push("ptr %result".to_string());
+        }
+        for (local, &pass) in self.parameter_passes.iter().enumerate() {
+            match pass {
+                Pass::Skip => {}
+                Pass::Scalar(scalar) => {
+                    let name = format!("%arg{argument}");
+                    let attributes = self.reference_attributes.get(local).map_or("", String::as_str);
+                    out.push(format!("{}{attributes} {name}", value_type(scalar)));
+                    argument += 1;
+                }
+                Pass::Slice(slice) => {
+                    let (start, length) = (format!("%arg{argument}"), format!("%arg{}", argument + 1));
+                    out.push(format!("ptr {} {start}", slice.attributes()));
+                    out.push(format!("i64 {length}"));
+                    argument += 2;
+                }
+                Pass::Pointer => {
+                    let name = format!("%arg{argument}");
+                    out.push(format!("ptr nocapture readonly {name}"));
+                    argument += 1;
+                }
+            }
+        }
+        out.join(", ")
     }
 
     fn prologue(&mut self, function: &Function) -> Result<()> {
@@ -3442,9 +3502,17 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         self.terminate(&branch);
     }
 
-    /// Ask LLVM to unroll a for-loop over a fresh pair if it can establish
-    /// the trip count. Never assert two iterations or skip the final check.
+    /// Ask LLVM to unroll a loop when either:
+    /// 1. Danger's SMT proof established a small trip-count bound (`loop_bound <= 16`,
+    ///    justified by `proofs/src/ContractElision.antt::loop_bound_unroll_sound`), or
+    /// 2. It is a for-loop over a fresh pair whose trip count LLVM can establish.
     fn loop_hint(&mut self, body: &[Statement]) -> String {
+        if self.proof_facts.as_ref().and_then(|f| f.loop_bound).is_some_and(|b| b > 0 && b <= 16) {
+            let id = self.module.loop_metadata;
+            self.module.loop_metadata += 1;
+            writeln!(self.module.globals, "!{id} = distinct !{{!{id}, !{{!\"llvm.loop.unroll.full\"}}}}").unwrap();
+            return format!(", !llvm.loop !{id}");
+        }
         let Some(pair) = self.fresh_pair.take() else { return String::new() };
         let [
             Statement::Assign(receiver, Rvalue::AddressOf(place)),
