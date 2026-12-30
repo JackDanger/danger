@@ -216,6 +216,39 @@ pub struct Rewriter<'a> {
     pub expansion_cache: Option<&'a Path>,
 }
 
+/// Proc-macro crates whose expansions are pure functions of their token stream
+/// (never reading files from `CARGO_MANIFEST_DIR` or external state), so their
+/// outputs can be safely memoized across edits.
+fn is_pure_proc_macro(package: &str) -> bool {
+    matches!(
+        package,
+        "serde_derive"
+            | "thiserror-impl"
+            | "clap_derive"
+            | "async-trait"
+            | "tokio-macros"
+            | "futures-macro"
+            | "pin-project-internal"
+            | "tracing-attributes"
+            | "prost-derive"
+            | "bytemuck_derive"
+            | "zerocopy-derive"
+            | "strum_macros"
+            | "num-derive"
+            | "derive_more"
+            | "derive_more-impl"
+            | "displaydoc"
+            | "bincode_derive"
+            | "borsh-derive"
+            | "rkyv_derive"
+            | "schemars_derive"
+            | "darling_macro"
+            | "enum-as-inner"
+            | "paste"
+            | "pastey"
+    )
+}
+
 impl Rewriter<'_> {
     /// A file's text, rewritten. `folder` is the file's folder, for `include!`.
     pub fn file(&mut self, text: &str, folder: &Path) -> Result<String, String> {
@@ -496,7 +529,10 @@ impl Rewriter<'_> {
         let program = self.macros.get(&found.package).ok_or_else(|| format!("no expander for {}", found.package))?;
         super::files::runs_in_order();
         self.expansions += 1;
-        let cache_at = self.expansion_cache.filter(|_| self.scope.out_dir.is_none()).and_then(|dir| {
+        let cache_at = self
+            .expansion_cache
+            .filter(|_| self.scope.out_dir.is_none() && is_pure_proc_macro(&found.package))
+            .and_then(|dir| {
             let stamp = crate::daemon::FileStamp::of(&program.expander)?;
             let mut hasher = super::UnitHasher::new("expand-v1");
             hasher.update_str(&program.expander.to_string_lossy());
