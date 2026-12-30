@@ -324,9 +324,9 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
         }
     };
     recent::end();
-    if let Some(said) = settled.as_mut().and_then(|s| s.said.take()) {
+    if let Some((code, said)) = settled.as_mut().and_then(|s| s.said.take()) {
         say(json, &said);
-        return Ok(ExitCode::from(SETTLED));
+        return Ok(ExitCode::from(code));
     }
     let mut answer = answer.unwrap_or_else(|why| Answer { code: INVALID, headline: why, ..Answer::default() });
     if let Some(spec) = super::SPEC.get() {
@@ -419,8 +419,8 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
         return Ok(ExitCode::from(answer.code));
     }
     let said = if json { answer.json() } else { answer.text() };
-    if let Some(settled) = settled.filter(|_| answer.code == SETTLED && answer.wrote.is_none()) {
-        settled.keep(&said);
+    if let Some(settled) = settled.filter(|_| matches!(answer.code, SETTLED | UNDECIDED) && answer.wrote.is_none()) {
+        settled.keep(answer.code, &said);
     }
     say(json, &said);
     Ok(ExitCode::from(answer.code))
@@ -437,6 +437,7 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         return answer_contracts_file(request);
     }
     let mut source = crate::Source::load(&request.file)?;
+    source.quiet_stderr = request.json;
     if let Some(r) = &source.program.restarts {
         return Err(format!("{}:{}: `restarts` is checked by `danger check` and `danger test`; no proof models a restart yet", request.file.display(), r.line));
     }
@@ -473,9 +474,9 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         return Ok(Answer { code: UNDECIDED, headline: f.message.clone(), ..Answer::default() });
     }
     let program = if request.only.is_empty() { program } else { std::borrow::Cow::Owned(only(request, program.into_owned())?) };
-    let alone = request.only.is_empty() && request.assume.is_empty() && request.tries.is_empty() && request.solver.is_none() && !request.dual_kernel && !request.fresh && request.receipt.is_none();
-    if alone && !searched(&request.file, &request.variants) {
-        *settled = Settled::of(&source, options, beside(&request.file), &program);
+    let alone = request.only.is_empty() && request.assume.is_empty() && request.tries.is_empty() && request.solver.is_none() && !request.dual_kernel && !request.fresh && request.receipt.is_none() && request.timeout.is_none();
+    if alone {
+        *settled = Settled::of(&source, options, beside(&request.file), &program, searched(&request.file, &request.variants));
         if settled.as_ref().is_some_and(|s| s.said.is_some()) {
             return Ok(Answer::default());
         }
@@ -874,6 +875,30 @@ fn decide_as(request: &Request, module: &str, program: &Program) -> Result<Answe
             out.notes.push(format!("warning: {} was checked with {}, and this run uses {}", file.display(), listed(others), super::solver()));
         }
         return Ok(out);
+    }
+    if !request.fresh
+        && request.tries.is_empty()
+        && request.only.is_empty()
+        && known.as_ref().is_some_and(|s| book.as_ref().is_some_and(|b| b.problems.is_empty()) && s.solvers.iter().all(|sol| sol == &super::solver()))
+    {
+        let check_job = Job { reduce: None, ..job.clone() };
+        let current = checked(request, &check_job, book.as_ref());
+        if current.saved == Some("current") {
+            let mut out = Answer { saved: Some("current"), ..Answer::default() };
+            concluded(request, &mut out, program, current.findings);
+            let declared: BTreeSet<&str> = stated(program).into_iter().map(|g| g.name).collect();
+            let selected = super::sorted(&request.variants);
+            if let Some(book) = &book {
+                out.facts = book
+                    .blocks
+                    .iter()
+                    .filter(|b| b.variants == selected && declared.contains(b.claim.as_str()))
+                    .map(|b| (b.claim.clone(), b.facts.iter().map(|f| f.text.clone()).collect()))
+                    .collect();
+            }
+            out.notes.push(format!("{} is unchanged", file.display()));
+            return Ok(out);
+        }
     }
     let mut out = Answer::default();
     if !request.tries.is_empty() {

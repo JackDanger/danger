@@ -17,8 +17,8 @@ pub struct Settled {
     about: String,
     facts: PathBuf,
     key: String,
-    /// What the command said before, if it would say so again.
-    pub said: Option<String>,
+    /// What the command said before and its exit code, if it would say so again.
+    pub said: Option<(u8, String)>,
     since: Instant,
 }
 
@@ -45,23 +45,30 @@ fn with_facts(about: &str, facts: &Path) -> Option<String> {
     }
 }
 
-/// The words that were kept under `key`, unless they are damaged.
-fn whole(kept: &str, key: &str) -> Option<String> {
-    let (of, rest) = kept.split_once('\n')?;
+/// The words and exit code kept under `key`, unless they are damaged.
+fn whole(kept: &str, key: &str) -> Option<(u8, String)> {
+    let rest = kept.strip_prefix("v2\n")?;
+    let (of, rest) = rest.split_once('\n')?;
+    let (code_str, rest) = rest.split_once('\n')?;
     let (sum, said) = rest.split_once('\n')?;
-    (of == key && sum == answers::key(key, said)).then(|| said.to_owned())
+    let code: u8 = code_str.parse().ok()?;
+    (of == key && sum == answers::key(&format!("{key}\n{code}"), said)).then(|| (code, said.to_owned()))
 }
 
 impl Settled {
     /// None if the answer may depend on something that has no name here. `options` are all that the
     /// command was given, and `program` is what is proved.
-    pub fn of(source: &crate::Source, options: &str, facts: PathBuf, program: &Program) -> Option<Settled> {
+    pub fn of(source: &crate::Source, options: &str, facts: PathBuf, program: &Program, searched: bool) -> Option<Settled> {
         let mut set: Vec<_> = std::env::vars_os().filter(|(name, _)| name.as_encoded_bytes().starts_with(b"DANGER_") && name != OWN).collect();
         set.sort();
         if set.iter().any(|(name, _)| name.as_encoded_bytes().starts_with(b"DANGER_PROVE_")) || has_more(&source.program) || has_more(program) {
             return None;
         }
-        let z3 = answers::name(&crate::formal::z3::prepare().ok()?, &["settled".to_owned()])?;
+        let solver = if searched {
+            "search".to_owned()
+        } else {
+            answers::name(&crate::formal::z3::prepare().ok()?, &["settled".to_owned()])?
+        };
         let danger = crate::daemon::current_exe_stamp();
         if danger == "-" {
             return None;
@@ -69,7 +76,7 @@ impl Settled {
         let here = std::env::current_dir().ok()?;
         let place = answers::key(&format!("{}\n{options}", here.display()), &source.display);
         let about = answers::key(
-            &format!("{z3}\n{danger}\n{}\n{set:?}\n{place}", crate::home::RUNTIME_HASH),
+            &format!("{solver}\n{danger}\n{}\n{set:?}\n{place}", crate::home::RUNTIME_HASH),
             &format!("{}\n{:?}\n{program:?}", source.text, source.program),
         );
         let key = with_facts(&about, &facts)?;
@@ -79,14 +86,15 @@ impl Settled {
     }
 
     /// Keeps what the command said, unless it changed the facts that it began with or was cut short.
-    pub fn keep(&self, said: &str) {
+    pub fn keep(&self, code: u8, said: &str) {
         if self.since.elapsed() >= SURE || super::super::solver::was_cut() || with_facts(&self.about, &self.facts).as_ref() != Some(&self.key) {
             return;
         }
         if let Some(dir) = self.file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = super::write(&self.file, &format!("{}\n{}\n{said}", self.key, answers::key(&self.key, said)));
+        let sum = answers::key(&format!("{}\n{code}", self.key), said);
+        let _ = super::write(&self.file, &format!("v2\n{}\n{code}\n{sum}\n{said}", self.key));
     }
 }
 
@@ -112,9 +120,12 @@ mod tests {
 
     #[test]
     fn damaged_words_are_not_given_again() {
-        let sum = answers::key("key", "proved\n");
-        assert_eq!(whole(&format!("key\n{sum}\nproved\n"), "key").as_deref(), Some("proved\n"));
-        assert_eq!(whole(&format!("key\n{sum}\nproved"), "key"), None);
-        assert_eq!(whole(&format!("key\n{sum}\nproved\n"), "other"), None);
+        let sum = answers::key("key\n0", "proved\n");
+        assert_eq!(whole(&format!("v2\nkey\n0\n{sum}\nproved\n"), "key"), Some((0, "proved\n".into())));
+        let sum2 = answers::key("key\n2", "open\n");
+        assert_eq!(whole(&format!("v2\nkey\n2\n{sum2}\nopen\n"), "key"), Some((2, "open\n".into())));
+        assert_eq!(whole(&format!("v2\nkey\n1\n{sum}\nproved\n"), "key"), None);
+        assert_eq!(whole(&format!("v2\nkey\n0\n{sum}\nproved"), "key"), None);
+        assert_eq!(whole(&format!("v2\nkey\n0\n{sum}\nproved\n"), "other"), None);
     }
 }
