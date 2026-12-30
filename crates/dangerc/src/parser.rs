@@ -86,7 +86,51 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     program.names = names;
     program.shapes = shapes;
     program.coverages = coverages;
+    see_from_modules(&mut program);
     Ok(program)
+}
+
+/// A `mod NAME { .. }` of the file sees the file's params, variants and shapes, as its functions do
+/// at the top: each that its body names, and neither declares nor imports itself, is imported with
+/// `use super::{..};` at its start.
+fn see_from_modules(program: &mut Program) {
+    let wide: BTreeSet<String> = program.params.iter().map(|p| p.name.clone()).chain(program.variants.iter().map(|v| v.name.clone())).chain(program.shapes.iter().map(|(n, _)| n.clone())).collect();
+    if wide.is_empty() {
+        return;
+    }
+    for item in program.rust_items.iter_mut().filter(|i| i.keyword == "mod") {
+        let Some(open) = item.body.iter().position(|t| t.is("{")) else { continue };
+        let body = &item.body[open..];
+        let mut own: BTreeSet<&str> = BTreeSet::new();
+        let mut in_use = false;
+        for (k, t) in body.iter().enumerate() {
+            if t.is("use") {
+                in_use = true;
+            } else if t.is(";") {
+                in_use = false;
+            }
+            let declares = matches!(t.text.as_str(), "fn" | "const" | "static" | "struct" | "enum" | "type" | "mod" | "trait" | "union");
+            if declares || in_use {
+                if let Some(n) = body.get(k + 1).filter(|n| n.is_ident()) {
+                    own.insert(n.text.as_str());
+                }
+            }
+            if in_use && t.is_ident() {
+                own.insert(t.text.as_str());
+            }
+        }
+        if body.windows(3).any(|w| w[0].is("super") && w[1].is("::") && w[2].is("*")) {
+            continue;
+        }
+        let named: Vec<String> =
+            body.iter().filter(|t| t.is_ident() && wide.contains(&t.text) && !own.contains(t.text.as_str())).map(|t| t.text.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+        if named.is_empty() {
+            continue;
+        }
+        let line = item.body[open].line;
+        let import = crate::sugar::toks(&format!("#[allow(unused_imports)] use super::{{{}}};", named.join(", ")), line);
+        item.body.splice(open + 1..open + 1, import);
+    }
 }
 
 fn written(tokens: Vec<Token>) -> Result<Program> {

@@ -910,16 +910,21 @@ fn claims_read_the_functions_of_another_file() {
         assert_ne!(p.run(claims, args).code, 0, "{args:?} reads the functions as they are now");
     }
     for (source, why) in [
-        (claims.replace("{next}", "{gone}"), "m.dg:1: ./decisions.dg declares no function, constant or type `gone`"),
+        (claims.replace("{next}", "{gone}"), "m.dg:1: ./decisions.dg declares no function, constant, type, param, variant, spec or record `gone`"),
         (claims.replace("{next}", "{next as f}"), "name each item as it is there"),
-        (format!("{claims}const LIMIT: u32 = 9;\n"), "need its `LIMIT`, and this file has another `LIMIT`"),
     ] {
         let run = p.run(&source, &["check"]);
         assert!(run.code == 4 && run.text.contains(why.trim_start_matches("m.dg:1: ./")), "{why}\n{}", run.text);
     }
+    // A constant of this file with the name of one that the functions need: theirs is renamed, and
+    // `decisions::LIMIT` names it here.
+    fs::write(p.0.join("decisions.dg"), decisions("")).unwrap();
+    let local = format!("{claims}const LIMIT: u32 = 9;\ninvariant ours: LIMIT == 9 && decisions::LIMIT == 4;\n");
+    let run = p.run(&local, &["check"]);
+    assert_eq!(run.code, 0, "{}", run.text);
     fs::write(p.0.join("other.dg"), "const LIMIT: u32 = 7;\nfn other(n: u32) -> bool { n < LIMIT }\n").unwrap();
-    let both = p.run(&format!("use other::other;\n{claims}"), &["check"]);
-    assert!(both.code == 4 && both.text.contains("another `LIMIT`"), "{}", both.text);
+    let both = p.run(&format!("use other::other;\n{claims}invariant sevens: other(6) && !other(7);\n"), &["check"]);
+    assert_eq!(both.code, 0, "{}", both.text);
     fs::write(p.0.join("other.dg"), "use m::next;\nshared y: u8 = 0;\nfn other() -> u8 { load y }\n").unwrap();
     let around = p.run(&format!("use other::other;\n{claims}"), &["check"]);
     assert!(around.code == 4 && around.text.contains("uses this file in turn"), "{}", around.text);

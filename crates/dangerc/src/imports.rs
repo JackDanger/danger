@@ -1,22 +1,56 @@
-//! `use decisions::{f, g};` takes functions from the `.dg` file beside this one.
+//! `use decisions::{f, g};` takes items from another `.dg` file.
 //!
 //! Their text, and that of every item that they need, replaces the `use` before the file is read, so
-//! the checker, the prover, an audit and a build all see the functions as if they stood here. A
-//! `use` of anything else, or of a module that the file declares itself, stays as it is.
+//! the checker, the prover, an audit and a build all see the items as if they stood here. A `use` of
+//! anything else, or of a module that the file declares itself, stays as it is.
+//!
+//! What a `use` can name: functions, constants, statics and types, and the Danger items `param`,
+//! `variant`, `spec`, `record`, `codes`, `names` and `shape`. An imported spec brings its params,
+//! variants and helpers, so `use table::Table;` lets this file write `refines Table { .. }`, set the
+//! params in its `model { .. }` and select the variants with `expect [..]` and `--variant`. Processes,
+//! shared state, claims and `expect` lines stay in their file: they are its tests, not its API.
+//!
+//! `use a::b::m::{..}` reads `a/b/m.dg`. The module is looked up beside this file, and then in each
+//! folder above it, up to and including the first one that holds a `.git`. The nearest one wins.
+//!
+//! `m::NAME` anywhere in the file names `NAME` of a used module `m`, and imports it. Where an
+//! imported constant, static or function has the name of another item of this file (or of an item
+//! imported from another module), the imported one is renamed and is reached as `m::NAME`. A param,
+//! variant or spec that clashes is refused, unless the two are written alike, as a variant always
+//! is: then they are one item. An imported variant that no `expect` of this file names is accepted
+//! here (`accept v: ".."`), because the expects of its own file run it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::ast::{Only, RustItem, Tokens};
 use crate::diag::{Error, Result};
-use crate::lexer::{lex, Token};
+use crate::lexer::{lex, Kind, Token};
 
 /// What one `use` asks for, and where it ends.
 struct Use {
     file: PathBuf,
-    /// All the functions of the file if empty.
+    /// The last segment of its path, by which this file names the module's items: `m` of `m::X`.
+    module: String,
+    /// All the functions of the file if empty and `all`.
     names: Vec<String>,
+    all: bool,
     end: usize,
+}
+
+/// The Danger items that a `use` can name, beside the Rust ones that the parser reads.
+const DANGER: [&str; 7] = ["param", "variant", "spec", "record", "codes", "names", "shape"];
+
+/// One item taken from another file.
+struct Item {
+    keyword: String,
+    /// The name it is known by: a function's, a spec's, a `codes` family's.
+    name: String,
+    /// Every top-level name it declares: one, or the constants and functions of a `codes`,
+    /// `names` or `record`.
+    provides: Vec<String>,
+    tokens: Tokens,
+    line: u32,
 }
 
 /// The tokens of `file` with the items that it uses from its neighbors.
@@ -24,67 +58,295 @@ pub fn resolve(tokens: Tokens, file: &Path) -> Result<Tokens> {
     within(tokens, file, &mut vec![file.to_owned()])
 }
 
-fn within(tokens: Tokens, file: &Path, around: &mut Vec<PathBuf>) -> Result<Tokens> {
-    let modules: BTreeSet<&str> = tokens.windows(2).filter(|w| w[0].is("mod")).map(|w| w[1].text.as_str()).collect();
-    let mut out: Tokens = Vec::with_capacity(tokens.len());
-    let mut here: BTreeMap<String, String> = BTreeMap::new();
-    let (mut at, mut depth) = (0, 0);
-    while at < tokens.len() {
-        let t = &tokens[at];
-        depth += i32::from(matches!(t.text.as_str(), "{" | "(" | "[")) - i32::from(matches!(t.text.as_str(), "}" | ")" | "]"));
-        let use_at = if depth == 0 && (at == 0 || matches!(tokens[at - 1].text.as_str(), ";" | "}")) {
-            if t.is("use") {
-                Some(at)
-            } else if t.is("pub") {
-                let mut next = at + 1;
-                if tokens.get(next).is_some_and(|t| t.is("(")) {
-                    let mut d = 0i32;
-                    while let Some(tok) = tokens.get(next) {
-                        d += i32::from(tok.is("(")) - i32::from(tok.is(")"));
-                        next += 1;
-                        if d == 0 {
-                            break;
-                        }
-                    }
-                }
-                tokens.get(next).is_some_and(|t| t.is("use")).then_some(next)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let Some(this) = use_at.map(|u| asked(&tokens, u, file, &modules)).transpose()?.flatten() else {
-            out.push(t.clone());
-            at += 1;
-            continue;
-        };
-        for item in items(&this, t.line, around)? {
-            let said = crate::lexer::render(&item.body);
-            let name = item.name.clone().filter(|_| !matches!(item.keyword.as_str(), "impl" | "use")).unwrap_or_else(|| said.clone());
-            if declares(&tokens, &name) || here.get(&name).is_some_and(|known| *known != said) {
-                return Err(Error::at(t.line, format!("the functions of {} need its `{name}`, and this file has another `{name}`. Rename one", this.file.display())));
-            }
-            if here.insert(name, said).is_none() {
-                out.extend(text(&item, t.line));
+/// Where a `use` statement starts at `at`, if one does (`use` or `pub use`, `pub(crate) use`).
+fn use_at(tokens: &[Token], at: usize) -> Option<usize> {
+    let t = &tokens[at];
+    if t.is("use") {
+        return Some(at);
+    }
+    if !t.is("pub") {
+        return None;
+    }
+    let mut next = at + 1;
+    if tokens.get(next).is_some_and(|t| t.is("(")) {
+        let mut d = 0i32;
+        while let Some(tok) = tokens.get(next) {
+            d += i32::from(tok.is("(")) - i32::from(tok.is(")"));
+            next += 1;
+            if d == 0 {
+                break;
             }
         }
-        at = this.end;
+    }
+    tokens.get(next).is_some_and(|t| t.is("use")).then_some(next)
+}
+
+fn within(tokens: Tokens, file: &Path, around: &mut Vec<PathBuf>) -> Result<Tokens> {
+    let modules: BTreeSet<&str> = tokens.windows(2).filter(|w| w[0].is("mod")).map(|w| w[1].text.as_str()).collect();
+    // The `use`s of other `.dg` files: where each starts, and what it asks for.
+    let mut uses: Vec<(usize, Use)> = Vec::new();
+    let mut depth = 0;
+    for at in 0..tokens.len() {
+        let t = &tokens[at];
+        let starts = depth == 0 && (at == 0 || matches!(tokens[at - 1].text.as_str(), ";" | "}"));
+        depth += i32::from(matches!(t.text.as_str(), "{" | "(" | "[")) - i32::from(matches!(t.text.as_str(), "}" | ")" | "]"));
+        if !starts {
+            continue;
+        }
+        if let Some(u) = use_at(&tokens, at) {
+            if let Some(this) = asked(&tokens, u, file, &modules)? {
+                uses.push((at, this));
+            }
+        }
+    }
+    if uses.is_empty() {
+        return Ok(tokens);
+    }
+    // `m::NAME` outside the `use`s names an item of a used module, and imports it.
+    let spans: Vec<std::ops::Range<usize>> = uses.iter().map(|(start, u)| *start..u.end).collect();
+    let inside_use = |k: usize| spans.iter().any(|span| span.contains(&k));
+    let mut paths: Vec<(usize, usize)> = Vec::new(); // (token index of `m`, use)
+    for k in 0..tokens.len().saturating_sub(2) {
+        let (m, colons, name) = (&tokens[k], &tokens[k + 1], &tokens[k + 2]);
+        if !(m.is_ident() && colons.is("::") && name.is_ident()) || (k > 0 && tokens[k - 1].is("::")) || inside_use(k) {
+            continue;
+        }
+        if let Some(u) = uses.iter().position(|(_, u)| u.module == m.text) {
+            paths.push((k, u));
+            if !uses[u].1.names.contains(&name.text) {
+                uses[u].1.names.push(name.text.clone());
+            }
+        }
+    }
+    let local = local_names(&tokens);
+    // What each module's names are called here: renamed where they clash.
+    let mut called: Vec<BTreeMap<String, String>> = vec![BTreeMap::new(); uses.len()];
+    let mut here: BTreeMap<String, String> = BTreeMap::new();
+    let mut emitted: Vec<Tokens> = Vec::with_capacity(uses.len());
+    let mut variants: Vec<(String, PathBuf)> = Vec::new();
+    for (u, (start, this)) in uses.iter().enumerate() {
+        let line = tokens[*start].line;
+        let items = items(this, line, around)?;
+        let mut renames: BTreeMap<String, String> = BTreeMap::new();
+        let mut keep: Vec<bool> = Vec::with_capacity(items.len());
+        for item in &items {
+            let said = crate::lexer::render(&item.tokens);
+            let mut kept = true;
+            for name in &item.provides {
+                let clash = local.get(name).map(|ours| ours != &said).or_else(|| here.get(name).map(|known| *known != said));
+                match clash {
+                    None => {}
+                    // The same text: one item, as two `variant v;` are.
+                    Some(false) => kept = false,
+                    Some(true) if renameable(item) => {
+                        renames.insert(name.clone(), format!("{}__{name}", this.module));
+                    }
+                    Some(true) => {
+                        return Err(Error::at(
+                            line,
+                            format!(
+                                "the items of {} need its {} `{name}`, and this file has another `{name}`. Rename one",
+                                this.file.display(),
+                                item.keyword
+                            ),
+                        ));
+                    }
+                }
+            }
+            keep.push(kept);
+        }
+        let mut out = Tokens::new();
+        for (item, kept) in items.iter().zip(keep) {
+            for name in &item.provides {
+                called[u].insert(name.clone(), renames.get(name).cloned().unwrap_or_else(|| name.clone()));
+            }
+            if !kept {
+                continue;
+            }
+            let renamed = rename(&item.tokens, &renames, line);
+            let said = crate::lexer::render(&item.tokens);
+            for name in &item.provides {
+                here.entry(renames.get(name).cloned().unwrap_or_else(|| name.clone())).or_insert_with(|| said.clone());
+            }
+            if item.keyword == "variant" {
+                variants.push((item.name.clone(), this.file.clone()));
+            }
+            out.extend(renamed);
+        }
+        emitted.push(out);
+    }
+    let mut out: Tokens = Vec::with_capacity(tokens.len());
+    let mut at = 0;
+    while at < tokens.len() {
+        if let Some(u) = uses.iter().position(|(start, _)| *start == at) {
+            out.extend(std::mem::take(&mut emitted[u]));
+            at = uses[u].1.end;
+            continue;
+        }
+        if let Some(&(_, u)) = paths.iter().find(|(k, _)| *k == at) {
+            let name = &tokens[at + 2];
+            let to = called[u].get(&name.text).cloned().unwrap_or_else(|| name.text.clone());
+            out.push(Token { text: to, ..name.clone() });
+            at += 3;
+            continue;
+        }
+        out.push(tokens[at].clone());
+        at += 1;
+    }
+    if around.len() == 1 {
+        out.extend(accepted(&out, &variants));
     }
     Ok(out)
 }
 
-/// Whether the file itself declares an item with this name.
-fn declares(tokens: &[Token], name: &str) -> bool {
-    const ITEMS: [&str; 9] = ["fn", "const", "static", "struct", "enum", "type", "trait", "param", "union"];
-    let mut depth = 0;
-    tokens.windows(2).any(|w| {
-        depth += i32::from(w[0].is("{")) - i32::from(w[0].is("}"));
-        depth == 0 && ITEMS.contains(&w[0].text.as_str()) && w[1].is(name)
-    })
+/// An `accept` for each imported variant that no `expect` or `accept` of the file names.
+fn accepted(tokens: &[Token], variants: &[(String, PathBuf)]) -> Tokens {
+    let mut named: BTreeSet<&str> = BTreeSet::new();
+    for (k, t) in tokens.iter().enumerate() {
+        if t.is("expect") && tokens.get(k + 1).is_some_and(|t| t.is("[")) {
+            named.extend(tokens[k + 2..].iter().take_while(|t| !t.is("]")).filter(|t| t.is_ident()).map(|t| t.text.as_str()));
+        }
+        if t.is("accept") && tokens.get(k + 2).is_some_and(|t| t.is(":")) {
+            named.insert(tokens[k + 1].text.as_str());
+        }
+    }
+    let mut out = Tokens::new();
+    let line = tokens.last().map_or(1, |t| t.line);
+    for (variant, file) in variants {
+        if named.insert(variant.as_str()) {
+            let from = file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            out.extend(crate::sugar::toks(&format!("accept {variant}: \"imported from {from}, whose expects run it\";"), line));
+        }
+    }
+    out
 }
 
-/// The `use` at `at`, if it names a `.dg` file beside `file`.
+/// Whether an item that clashes can take another name: a function, constant or static.
+fn renameable(item: &Item) -> bool {
+    matches!(item.keyword.as_str(), "fn" | "const" | "static") && item.provides.len() == 1
+}
+
+/// The tokens with each name in `renames` replaced, all on `line`. A field (after `.`) keeps its name.
+fn rename(tokens: &[Token], renames: &BTreeMap<String, String>, line: u32) -> Tokens {
+    let mut out: Tokens = Vec::with_capacity(tokens.len());
+    for t in tokens {
+        let to = (t.is_ident() && !out.last().is_some_and(|p: &Token| p.is(".")))
+            .then(|| renames.get(&t.text))
+            .flatten()
+            .cloned();
+        out.push(Token { text: to.unwrap_or_else(|| t.text.clone()), line, ..t.clone() });
+    }
+    out
+}
+
+/// The top-level names this file declares, each with the text of its item.
+fn local_names(tokens: &[Token]) -> BTreeMap<String, String> {
+    const ITEMS: [&str; 19] = [
+        "fn", "const", "static", "struct", "enum", "type", "trait", "param", "union", "variant", "spec", "shared", "aux", "ghost", "proc", "machine", "monitor",
+        "record", "shape",
+    ];
+    let mut out = BTreeMap::new();
+    for item in top_items(tokens) {
+        if !ITEMS.contains(&item.keyword.as_str()) && !matches!(item.keyword.as_str(), "codes" | "names") {
+            continue;
+        }
+        let said = crate::lexer::render(&item.tokens);
+        for name in provides(&item.keyword, &item.name, &item.tokens, &[]) {
+            out.insert(name, said.clone());
+        }
+    }
+    out
+}
+
+/// The top-level items of a file, by their keyword: each with its attributes, up to its `;` or the
+/// `}` that closes its body.
+fn top_items(tokens: &[Token]) -> Vec<Item> {
+    const BRACED: [&str; 17] =
+        ["fn", "struct", "enum", "union", "trait", "impl", "mod", "spec", "record", "codes", "names", "proc", "machine", "monitor", "refines", "model", "recovery"];
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        let start = at;
+        while tokens.get(at).is_some_and(|t| t.is("#")) {
+            // `#[..]`, or the file's own `#![..]`
+            let open = if tokens.get(at + 1).is_some_and(|t| t.is("!")) { at + 2 } else { at + 1 };
+            at = close(tokens, open).map_or(tokens.len(), |c| c + 1);
+        }
+        while tokens.get(at).is_some_and(|t| t.is("pub")) {
+            at += 1;
+            if tokens.get(at).is_some_and(|t| t.is("(")) {
+                at = close(tokens, at).map_or(tokens.len(), |c| c + 1);
+            }
+        }
+        let Some(keyword) = tokens.get(at).map(|t| t.text.clone()) else { break };
+        let name = tokens.get(at + 1).filter(|t| t.is_ident()).map(|t| t.text.clone()).unwrap_or_default();
+        let braced = BRACED.contains(&keyword.as_str());
+        let mut end = at;
+        let mut depth = 0i32;
+        while end < tokens.len() {
+            let t = &tokens[end];
+            if t.kind == Kind::Punct {
+                match t.text.as_str() {
+                    "{" | "(" | "[" => depth += 1,
+                    "}" | ")" | "]" => depth -= 1,
+                    _ => {}
+                }
+            }
+            end += 1;
+            if depth == 0 && t.is(";") {
+                break;
+            }
+            if depth == 0 && t.is("}") && braced {
+                if tokens.get(end).is_some_and(|t| t.is(";")) {
+                    end += 1;
+                }
+                break;
+            }
+        }
+        let line = tokens[at.min(tokens.len() - 1)].line;
+        out.push(Item { keyword, name, provides: Vec::new(), tokens: tokens[start..end].to_vec(), line });
+        at = end.max(start + 1);
+    }
+    out
+}
+
+/// The index of the bracket that closes the one at `open`.
+fn close(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (k, t) in tokens.iter().enumerate().skip(open) {
+        if t.kind != Kind::Punct {
+            continue;
+        }
+        match t.text.as_str() {
+            "{" | "(" | "[" => depth += 1,
+            "}" | ")" | "]" => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// The names an item declares. `codes`, `names` and `record` stand for constants and functions,
+/// which their expansion names; `context` holds the `codes` that a `record` may read.
+fn provides(keyword: &str, name: &str, tokens: &[Token], context: &[Token]) -> Vec<String> {
+    if !matches!(keyword, "codes" | "names" | "record") {
+        return if name.is_empty() { Vec::new() } else { vec![name.to_owned()] };
+    }
+    let declared = |tokens: Vec<Token>| -> BTreeSet<String> {
+        let Ok(expanded) = crate::parser::expanded(tokens) else { return BTreeSet::new() };
+        top_items(&expanded).into_iter().filter(|i| !i.name.is_empty() && i.keyword != "impl").map(|i| i.name).collect()
+    };
+    let before = declared(context.to_vec());
+    let after = declared(context.iter().chain(tokens).cloned().collect());
+    let mut out: Vec<String> = vec![name.to_owned()];
+    out.extend(after.difference(&before).filter(|n| *n != name).cloned());
+    out
+}
+
+/// The `use` at `at`, if it names a `.dg` file that this one can see.
 fn asked(tokens: &[Token], at: usize, file: &Path, modules: &BTreeSet<&str>) -> Result<Option<Use>> {
     let line = tokens[at].line;
     let Some(end) = tokens[at..].iter().position(|t| t.is(";")).map(|n| at + n) else { return Ok(None) };
@@ -95,28 +357,62 @@ fn asked(tokens: &[Token], at: usize, file: &Path, modules: &BTreeSet<&str>) -> 
         }
         path = rest;
     }
-    let [module, colons, names @ ..] = path else { return Ok(None) };
-    let beside = file.with_file_name(format!("{}.dg", module.text));
-    if !module.is_ident() || !colons.is("::") || modules.contains(module.text.as_str()) || !beside.is_file() {
+    // `a :: b :: m :: {..}`, `a :: m :: *` or `a :: m :: X`: the segments before the last name the file.
+    let mut segments: Vec<&Token> = Vec::new();
+    while let [segment, colons, rest @ ..] = path {
+        if !(segment.is_ident() && colons.is("::")) {
+            break;
+        }
+        segments.push(segment);
+        path = rest;
+    }
+    let names = path;
+    let Some(module) = segments.last() else { return Ok(None) };
+    if modules.contains(segments[0].text.as_str()) {
         return Ok(None);
     }
-    let inside = match names {
-        [open, inside @ .., close] if open.is("{") && close.is("}") => inside,
-        [all] if all.is("*") => &[],
-        [one] if one.is_ident() => names,
-        _ => return Err(Error::at(line, format!("name what this file uses from {} by itself, as in `use {}::{{f, g}};`", beside.display(), module.text))),
+    let relative: PathBuf = segments.iter().map(|s| s.text.as_str()).collect::<PathBuf>().with_extension("dg");
+    let Some(found) = look_up(file, &relative) else { return Ok(None) };
+    let shown = found.display();
+    let (inside, all) = match names {
+        [open, inside @ .., close] if open.is("{") && close.is("}") => (inside, false),
+        [star] if star.is("*") => (&[][..], true),
+        [one] if one.is_ident() => (names, false),
+        _ => return Err(Error::at(line, format!("name what this file uses from {shown} by itself, as in `use {}::{{f, g}};`", module.text))),
     };
     if let Some(odd) = inside.iter().enumerate().find(|(k, t)| if k % 2 == 0 { !t.is_ident() } else { !t.is(",") }) {
-        return Err(Error::at(line, format!("`{}` in a `use` of {}: name each item as it is there, as in `use {}::{{f, g}};`", odd.1.text, beside.display(), module.text)));
+        return Err(Error::at(line, format!("`{}` in a `use` of {shown}: name each item as it is there, as in `use {}::{{f, g}};`", odd.1.text, module.text)));
     }
     let names = inside.iter().step_by(2).map(|t| t.text.clone()).collect();
-    Ok(Some(Use { file: beside, names, end: end + 1 }))
+    Ok(Some(Use { file: found, module: module.text.clone(), names, all, end: end + 1 }))
+}
+
+/// `relative` beside `file`, or in the nearest folder above it, up to the first that holds a `.git`.
+fn look_up(file: &Path, relative: &Path) -> Option<PathBuf> {
+    let beside = file.with_file_name(relative);
+    if beside.is_file() {
+        return Some(beside);
+    }
+    let mut dir = file.parent()?.to_path_buf();
+    let mut absolute = if dir.as_os_str().is_empty() { std::env::current_dir().ok()? } else { dir.canonicalize().ok()? };
+    loop {
+        if absolute.join(".git").exists() {
+            return None;
+        }
+        absolute = absolute.parent()?.to_path_buf();
+        dir.push("..");
+        let candidate = dir.join(relative);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
 }
 
 /// The items that `this` names, and all that they need, in the order of their file.
-fn items(this: &Use, line: u32, around: &mut Vec<PathBuf>) -> Result<Vec<RustItem>> {
+fn items(this: &Use, line: u32, around: &mut Vec<PathBuf>) -> Result<Vec<Item>> {
     let shown = this.file.display();
-    if around.contains(&this.file) {
+    let same = |a: &Path, b: &Path| a == b || a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
+    if around.iter().any(|f| same(f, &this.file)) {
         return Err(Error::at(line, format!("{shown} uses this file in turn")));
     }
     let whole = std::fs::read_to_string(&this.file).map_err(|e| Error::at(line, format!("cannot read {shown}: {e}")))?;
@@ -124,32 +420,87 @@ fn items(this: &Use, line: u32, around: &mut Vec<PathBuf>) -> Result<Vec<RustIte
     around.push(this.file.clone());
     let tokens = within(lex(&whole).map_err(inside)?, &this.file, around).map_err(inside)?;
     around.pop();
-    let program = crate::parser::parse(tokens).map_err(inside)?;
-    let all = program.rust_items;
-    let named = |name: &str| all.iter().position(|i| i.keyword != "impl" && i.keyword != "use" && i.name.as_deref() == Some(name));
-    let mut wanted = Vec::new();
+    let program = crate::parser::parse(tokens.clone()).map_err(inside)?;
+
+    // The Danger items of the file, as written.
+    let tops = top_items(&tokens);
+    let codes: Tokens = tops.iter().filter(|i| i.keyword == "codes").flat_map(|i| i.tokens.clone()).collect();
+    let danger: Vec<Item> = tops
+        .into_iter()
+        .filter(|i| DANGER.contains(&i.keyword.as_str()) && !i.name.is_empty())
+        .map(|mut i| {
+            let context: &[Token] = if i.keyword == "codes" { &[] } else { &codes };
+            i.provides = provides(&i.keyword, &i.name, &i.tokens, context);
+            i
+        })
+        .collect();
+    let by_danger: BTreeMap<&str, usize> = danger.iter().enumerate().flat_map(|(k, i)| i.provides.iter().map(move |n| (n.as_str(), k))).collect();
+    // The Rust items, as the parser read them. Those that a `codes`, `names` or `record` stands for
+    // come with it instead.
+    let all: Vec<RustItem> = program.rust_items;
+    let rust_named = |name: &str| {
+        all.iter().position(|i| i.keyword != "impl" && i.keyword != "use" && i.name.as_deref() == Some(name)).filter(|_| !by_danger.contains_key(name))
+    };
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum At {
+        Danger(usize),
+        Rust(usize),
+    }
+    let named = |name: &str| by_danger.get(name).map(|&k| At::Danger(k)).or_else(|| rust_named(name).map(At::Rust));
+    let mut wanted: Vec<At> = Vec::new();
     for name in &this.names {
-        wanted.push(named(name).ok_or_else(|| Error::at(line, format!("{shown} declares no function, constant or type `{name}`")))?);
+        wanted.push(named(name).ok_or_else(|| {
+            Error::at(line, format!("{shown} declares no function, constant, type, param, variant, spec or record `{name}`"))
+        })?);
     }
-    if this.names.is_empty() {
-        wanted.extend((0..all.len()).filter(|k| matches!(all[*k].keyword.as_str(), "fn" | "const" | "struct" | "enum")));
+    if this.all {
+        wanted.extend((0..all.len()).filter(|k| matches!(all[*k].keyword.as_str(), "fn" | "const" | "struct" | "enum")).filter(|k| !all[*k].name.as_deref().is_some_and(|n| by_danger.contains_key(n))).map(At::Rust));
+        wanted.extend((0..danger.len()).filter(|k| matches!(danger[*k].keyword.as_str(), "record" | "codes" | "names")).map(At::Danger));
     }
-    let mut kept: BTreeSet<usize> = BTreeSet::new();
-    while let Some(k) = wanted.pop() {
-        if !kept.insert(k) {
+    let mut kept: BTreeSet<At> = BTreeSet::new();
+    while let Some(at) = wanted.pop() {
+        if !kept.insert(at) {
             continue;
         }
-        let item = &all[k];
-        if item.inlined {
-            return Err(Error::at(line, format!("`{}` of {shown} works on the shared state of that file, so no other file can use it", item.name.as_deref().unwrap_or_default())));
+        match at {
+            At::Danger(k) => {
+                let item = &danger[k];
+                wanted.extend(item.tokens.iter().filter(|t| t.is_ident() && !item.provides.contains(&t.text)).filter_map(|t| named(&t.text)));
+            }
+            At::Rust(k) => {
+                let item = &all[k];
+                if item.inlined {
+                    return Err(Error::at(line, format!("`{}` of {shown} works on the shared state of that file, so no other file can use it", item.name.as_deref().unwrap_or_default())));
+                }
+                wanted.extend(item.attrs.iter().chain(&item.body).filter(|t| t.is_ident()).filter_map(|t| named(&t.text)));
+                let own = item.name.as_deref().filter(|_| matches!(item.keyword.as_str(), "struct" | "enum" | "union" | "type"));
+                wanted.extend((0..all.len()).filter(|j| all[*j].keyword == "impl" && own.is_some_and(|own| implements(&all[*j], own))).map(At::Rust));
+            }
         }
-        wanted.extend(item.attrs.iter().chain(&item.body).filter(|t| t.is_ident()).filter_map(|t| named(&t.text)));
-        let own = item.name.as_deref().filter(|_| matches!(item.keyword.as_str(), "struct" | "enum" | "union" | "type"));
-        wanted.extend((0..all.len()).filter(|j| all[*j].keyword == "impl" && own.is_some_and(|own| implements(&all[*j], own))));
     }
-    let uses = (0..all.len()).filter(|k| all[*k].keyword == "use" && !kept.is_empty());
-    let kept: BTreeSet<usize> = uses.filter(|u| brings(&all[*u], kept.iter().map(|k| &all[*k]))).chain(kept.iter().copied()).collect();
-    Ok(all.into_iter().enumerate().filter(|(k, _)| kept.contains(k)).map(|(_, item)| item).collect())
+    let kept_rust: Vec<&RustItem> = kept.iter().filter_map(|at| if let At::Rust(k) = at { Some(&all[*k]) } else { None }).collect();
+    let uses: Vec<usize> = (0..all.len()).filter(|k| all[*k].keyword == "use" && !kept_rust.is_empty() && brings(&all[*k], kept_rust.iter().copied())).collect();
+    kept.extend(uses.into_iter().map(At::Rust));
+    let mut out: Vec<Item> = kept
+        .into_iter()
+        .map(|at| match at {
+            At::Danger(k) => {
+                let i = &danger[k];
+                Item { keyword: i.keyword.clone(), name: i.name.clone(), provides: i.provides.clone(), tokens: i.tokens.clone(), line: i.line }
+            }
+            At::Rust(k) => {
+                let i = &all[k];
+                let name = i.name.clone().filter(|_| !matches!(i.keyword.as_str(), "impl" | "use"));
+                let tokens = text(i);
+                let line = tokens.iter().map(|t| t.line).find(|l| *l > 0).unwrap_or(0);
+                // An `impl` or a `use` is known by its text: two alike are one.
+                let key = name.clone().unwrap_or_else(|| crate::lexer::render(&i.body));
+                Item { keyword: i.keyword.clone(), provides: vec![key.clone()], name: key, tokens, line }
+            }
+        })
+        .collect();
+    out.sort_by_key(|i| i.line);
+    Ok(out)
 }
 
 /// Whether this `impl` is for the type `name`.
@@ -163,14 +514,15 @@ fn brings<'a>(item: &RustItem, mut kept: impl Iterator<Item = &'a RustItem>) -> 
     kept.any(|k| k.body.iter().any(|t| names.contains(t.text.as_str()) && !t.is("use") && !t.is("pub")))
 }
 
-/// The text of an item as if it stood on `line`.
-fn text(item: &RustItem, line: u32) -> Tokens {
+/// The text of a Rust item, with the attribute that the parser took from it.
+fn text(item: &RustItem) -> Tokens {
     let only = match item.only {
         Some(Only::Model) => "#[model]",
         Some(Only::Native) => "#[native]",
         None => "",
     };
+    let line = item.body.first().map_or(0, |t| t.line);
     let mut out = crate::sugar::toks(only, line);
-    out.extend(item.attrs.iter().chain(&item.body).map(|t| Token { line, ..t.clone() }));
+    out.extend(item.attrs.iter().chain(&item.body).cloned());
     out
 }

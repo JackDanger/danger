@@ -1,0 +1,178 @@
+//! `use` takes params, variants, specs, codes and helpers from another `.dg` file, which may stand in
+//! a folder above this one, and `m::NAME` names an item of a used module.
+#![cfg(unix)]
+#[path = "support/start.rs"]
+mod start;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+struct Project(PathBuf);
+
+struct Run {
+    code: i32,
+    text: String,
+}
+
+impl Project {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("danger-use-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(path.join("app/sub")).unwrap();
+        // The lookup of a module stops at the folder that holds the repository.
+        fs::create_dir(path.join(".git")).unwrap();
+        Self(path)
+    }
+
+    fn file(&self, name: &str, text: &str) {
+        fs::write(self.0.join(name), text).unwrap();
+    }
+
+    fn run(&self, file: &str, args: &[&str]) -> Run {
+        let path = self.0.join(file);
+        let out = start::danger()
+            .current_dir(path.parent().unwrap())
+            .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .env("DANGER_TARGET_DIR", self.0.join("cache"))
+            .env("CARGO_TARGET_DIR", self.0.join("target"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .arg(args[0])
+            .arg(path.file_name().unwrap())
+            .args(&args[1..])
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        Run { code: out.status.code().unwrap(), text }
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A sequential counter with its param, variants, codes and helpers, and tests of its own.
+const TABLE: &str = r#"
+param ROWS: u64 = 2;
+variant strict;
+variant never_run;
+const STEP: u64 = 1;
+codes Rs: u64 { OK = 0, FULL = 1 }
+fn grow(x: u64) -> u64 { x + STEP }
+fn status(x: u64) -> u64 { if x < ROWS { RS_OK } else { RS_FULL } }
+spec Count {
+    var n: u64 = 0;
+    action add() when n < ROWS && !(strict && n == 1) && !(never_run && n == 7) { n = grow(n); }
+    invariant bounded: n <= ROWS;
+}
+shared hidden: u64 = 0;
+proc own { store hidden = 1; }
+expect [] spec Count => pass;
+expect [] => pass;
+"#;
+
+/// Refines the spec of a file one folder up. `table::` names its helpers and codes; the param is set
+/// here, the variant is selected here, and a constant of this file shares a name with one of table's.
+const MODEL: &str = r#"
+use table::Count;
+const STEP: u64 = 5;
+shared c: Mutex<u64> = 0;
+proc w[i in 0..3] {
+    lock x = c { if table::status(*x) == table::RS_OK { *x = table::grow(*x); } }
+}
+#[linearizable(w => add)]
+refines Count { n: *c }
+invariant local_step: STEP == 5 && table::STEP == 1;
+invariant top: *c < 3;
+model { ROWS = 3; }
+expect [] => violates top;
+expect [table::strict] => violates Count;
+"#;
+
+#[test]
+fn a_spec_its_params_and_variants_come_from_a_folder_above() {
+    let p = Project::new("spec");
+    p.file("app/table.dg", TABLE);
+    p.file("app/sub/model.dg", MODEL);
+    let run = p.run("app/sub/model.dg", &["test"]);
+    assert_eq!(run.code, 0, "{}", run.text);
+    // The param is the importer's 3, so a third add is allowed: `top` breaks, not `Count`.
+    assert!(run.text.contains("default       coarse  violates top"), "{}", run.text);
+    assert!(run.text.contains("+strict       coarse  violates Count"), "{}", run.text);
+    assert!(run.text.contains("spec Count            pass"), "{}", run.text);
+    // The variant is the importer's to select by name, as table's own expects select it.
+    let check = p.run("app/sub/model.dg", &["check", "--variant", "strict", "--brief"]);
+    assert_eq!(check.code, 1, "{}", check.text);
+    assert!(check.text.contains("\"verdict\":\"violates Count\""), "{}", check.text);
+    // table's processes, shared state and expects stay in table.dg.
+    let hidden = p.run("app/sub/model.dg", &["check", "--brief"]);
+    assert!(!hidden.text.contains("hidden") && !hidden.text.contains("own"), "{}", hidden.text);
+}
+
+#[test]
+fn an_imported_variant_that_an_expect_names_is_run_here() {
+    let p = Project::new("accept");
+    p.file("app/table.dg", TABLE);
+    // `never_run` comes with the spec. Unnamed, it is accepted (the first test); named, it runs.
+    let explicit = MODEL.replace("expect [table::strict] => violates Count;", "expect [table::strict] => violates Count;\nexpect [never_run] => violates top;");
+    p.file("app/sub/model.dg", &explicit);
+    let run = p.run("app/sub/model.dg", &["test"]);
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert!(run.text.contains("+never_run"), "{}", run.text);
+}
+
+#[test]
+fn a_clash_of_a_param_is_refused_and_a_missing_name_is_named() {
+    let p = Project::new("clash");
+    p.file("app/table.dg", TABLE);
+    p.file("app/sub/model.dg", &format!("param ROWS: u64 = 9;\n{MODEL}"));
+    let run = p.run("app/sub/model.dg", &["check"]);
+    assert_eq!(run.code, 4, "{}", run.text);
+    assert!(run.text.contains("need its param `ROWS`, and this file has another `ROWS`"), "{}", run.text);
+    p.file("app/sub/model.dg", &MODEL.replace("table::grow", "table::shrink"));
+    let run = p.run("app/sub/model.dg", &["check"]);
+    assert_eq!(run.code, 4, "{}", run.text);
+    assert!(run.text.contains("declares no function, constant, type, param, variant, spec or record `shrink`"), "{}", run.text);
+}
+
+#[test]
+fn a_nested_path_names_a_file_in_a_folder() {
+    let p = Project::new("nested");
+    fs::create_dir_all(p.0.join("app/lib")).unwrap();
+    p.file("app/lib/table.dg", TABLE);
+    p.file("app/sub/model.dg", &MODEL.replace("use table::Count;", "use lib::table::Count;"));
+    let run = p.run("app/sub/model.dg", &["test"]);
+    assert_eq!(run.code, 0, "{}", run.text);
+    // Beyond the repository's folder nothing is looked up: the `use` stays, and Rust refuses it.
+    let q = Project::new("outside");
+    q.file("table.dg", TABLE);
+    fs::create_dir_all(q.0.join("app/sub/.git")).unwrap();
+    q.file("app/sub/model.dg", MODEL);
+    let run = q.run("app/sub/model.dg", &["check"]);
+    assert_ne!(run.code, 0, "{}", run.text);
+}
+
+#[test]
+fn a_mod_sees_the_params_variants_and_shapes_of_its_file() {
+    let p = Project::new("mod");
+    p.file("app/m.dg", r#"
+param ROWS: u64 = 2;
+variant bump;
+shape WIDE: u64 = 2 prod 1000;
+mod helpers {
+    pub fn cap(x: u64) -> u64 { if bump { x + 1 } else if x < ROWS { x } else { WIDE } }
+}
+shared c: u64 = 0;
+proc p { store c = helpers::cap(2); }
+invariant small: c <= 2;
+expect [] => pass;
+expect [bump] => violates small;
+"#);
+    let run = p.run("app/m.dg", &["test"]);
+    assert_eq!(run.code, 0, "{}", run.text);
+    // A mod that imports one of them itself keeps its own `use`.
+    p.file("app/m.dg", &fs::read_to_string(p.0.join("app/m.dg")).unwrap().replace("mod helpers {", "mod helpers {\n    use super::ROWS;"));
+    let run = p.run("app/m.dg", &["test"]);
+    assert_eq!(run.code, 0, "{}", run.text);
+}

@@ -86,14 +86,48 @@ that a model has no such state. Declare what changes `shared`.
   These belong to the receiver, because that is where a network's behavior is observed. The
   native build delivers reliably, which is one of the behaviors the model allows.
 
-### Functions of another file
+### Items of another file
 
-`use decisions::{next, room};` takes functions, constants and types from `decisions.dg` in the same
-folder, with everything that they need. `use decisions::*;` takes all its functions. In a package,
-write `use super::decisions::{next, room};`, which is also valid Rust for the build. `check`, `prove`,
-`audit` and `.proof` files then judge the functions as they are in that file now, so claims about
-code that ships can live in a file of their own. A function that works on the shared state of its
-file stays there. A `param` that a function reads is the `param` of the file that makes the claims.
+`use decisions::{next, room};` takes functions, constants and types from `decisions.dg`, with
+everything that they need. `use decisions::*;` takes all its functions, constants, types, `record`s,
+`codes` and `names`. In a package, write `use super::decisions::{next, room};`, which is also valid
+Rust for the build. `check`, `prove`, `audit` and `.proof` files then judge the functions as they are
+in that file now, so claims about code that ships can live in a file of their own. A function that
+works on the shared state of its file stays there.
+
+A `use` also names the Danger items of a file: `param`, `variant`, `spec`, `record`, `codes`, `names`
+and `shape`. Each comes with all it mentions, so `use table::Table;` brings the spec with the params,
+variants, constants and helpers it reads:
+
+```dg
+use table::Table;               // spec Table, its params ROWS and MV, its variants, its helpers
+use ne_pin::{begin, turn, done};
+
+proc insert { lock e = env { e.w = begin(e.w, ne_pin::PROC_INSERT); } }
+#[linearizable(insert => insert_r0)]
+refines Table { .. }
+model { ROWS = 3; }             // an imported param is this file's to set
+expect [table::no_own_install] => violates Table;   // and an imported variant is this file's to select
+```
+
+- **Where a module is.** `use a::b::m::{..}` reads `a/b/m.dg`. It is looked up beside the file, and
+  then in each folder above it, up to the first folder that holds a `.git`. The nearest one wins, so
+  a model in `part/` can use `ne_pin.dg` one folder up without a link.
+- **`m::NAME`** anywhere in the file names `NAME` of the used module `m`, and imports it: a constant,
+  a code (`ne_pin::K_READ`, of `codes K`), a function or a variant in an `expect`.
+- **Clashes.** An imported constant, static or function whose name another item of this file has (or
+  one imported from another module) is renamed, and `m::NAME` names it. Two items written alike are
+  one, as two `variant v;` are. A param, variant, spec, type or `codes` that clashes is refused.
+- **What stays.** Processes, shared state, claims, `refines` and `expect` lines stay in their file:
+  they are its tests. `danger test` of the importer checks an imported spec by itself too.
+- **Variants.** An imported variant is this file's: `--variant v` and `expect [v]` select it, and the
+  imported helpers and spec read the setting. One that no `expect` of this file names is accepted
+  here, with `accept v: "imported from table.dg, whose expects run it";`, because its own file's
+  expects run it.
+- A `param` that a function reads is the `param` of the file that makes the claims.
+
+A `mod NAME { .. }` sees the params, variants and shapes of its file as the file's top-level
+functions do: Danger imports each that its body names with `use super::{..};`.
 
 ## Statements in a process
 

@@ -480,6 +480,12 @@ step and a `next`.
 
 ### Records and lints
 
+- **`use` as a module system: `pub`, `use m::X as Y`, and one copy per program.** `use` now imports
+  params, variants, specs, records, codes and shapes, finds modules in folders above, and renames
+  a clashing constant to `m__NAME` (docs/syntax.md, tests/use_imports.rs). But it is still textual.
+  Every item is visible, two importers of one module get two copies of it, `as` is refused, and a
+  spec that two models use is checked again in each. Done when `pub` marks a file's API, and a
+  `use` of a private item that another item needs is a warning.
 - **Drop a record's range check where the prover settles `panic`.** `inc_pack` and `inc_set_n`
   compare each value with its field in every build, a branch that `--release` keeps, so that a field
   never wraps. Done when a native build leaves out the checks of a program whose `panic` is proved,
