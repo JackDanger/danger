@@ -541,20 +541,6 @@ step and a `next`.
   keys, cover's result handle bound to a snapshot object, gc_collect's literal tombstone handle 7). Done when a
   step function can declare a parameter as a fresh handle and the prover checks that it is never compared equal
   to, or written over, a handle bound in the step's inputs.
-- **Lint: a masked accumulator in a state word (Track C, 2026-12-29).** `danger lint` (50a6) passed newengine
-  protocol_k10fix5r2.dg's `s[6] = (st[6] & 255) + (popc8(hid) & 255)`: a count carried across steps in a state word
-  and masked to 8 bits, which wraps at production once more than 255 parts are hidden (a real bug: the marker went
-  while hidden parts remained on other pages). The loop-based literal-cap check does not see it, because the count
-  grows across calls, not within one loop. Done when lint flags a state word (or any value returned and passed back
-  in) that is incremented and masked or wrapped by a literal below its production range.
-- **Lint: a literal handle equal to a shape (Track C, 2026-12-29).** The same lint passed gc_collect's
-  `ne_put(o, n, CREATE TOMBSTONE, 7, ...)`: a literal 7 = NX - 1 used as a *value* (a handle), not as a bound. It is
-  a model-reserved position that is a real part handle at NX = 64. Done when lint reports a literal equal to a
-  shape, or a shape - 1, passed as an argument or stored, not only literals that bound a range or a comparison.
-- **Lint: mark a file or a function as model-only (Track C, 2026-12-29).** On the full newengine module, 84 of 90
-  findings are in the model's own environment (env.dg, model.dg), whose world layout is fixed at the model shape by
-  design. Done when `shape` declarations can scope the lint to the shipped functions (for example `--only
-  protocol.dg`, or an attribute on the env functions), so that the shipped part is not lost in the harness's noise.
 
 ## Per-claim slice digest: finer than a name (newengine Track C, 2026-12-29)
 - **Shipped.** `danger digest FILE --claim C | --claims [--spec S] [--model M] [--variant V..] [--prove] [-- OPTS]`

@@ -397,6 +397,35 @@ pub(crate) fn not_shape_consts(tokens: &[Token]) -> Vec<(String, u32)> {
     out
 }
 
+/// The `#[model_only] fn NAME` items of a token stream.
+pub(crate) fn model_only_fns(tokens: &[Token]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if !(t.is("#") && tokens.get(i + 1).is_some_and(|n| n.is("[")) && tokens.get(i + 2).is_some_and(|n| n.is("model_only")) && tokens.get(i + 3).is_some_and(|n| n.is("]"))) {
+            continue;
+        }
+        let mut k = i + 4;
+        while tokens.get(k).is_some_and(|n| n.is("#")) && tokens.get(k + 1).is_some_and(|n| n.is("[")) {
+            k = close_of(tokens, k + 1) + 1;
+        }
+        if tokens.get(k).is_some_and(|n| n.is("pub")) {
+            k += 1;
+            if tokens.get(k).is_some_and(|n| n.is("(")) {
+                k = close_of(tokens, k) + 1;
+            }
+        }
+        while tokens.get(k).is_some_and(|n| matches!(n.text.as_str(), "const" | "unsafe" | "async")) {
+            k += 1;
+        }
+        if let (Some(f), Some(name)) = (tokens.get(k), tokens.get(k + 1)) {
+            if f.is("fn") && name.is_ident() {
+                out.insert(name.text.clone());
+            }
+        }
+    }
+    out
+}
+
 /// The lines of a source that carry a `// not_shape` comment.
 pub fn marked_lines(text: &str) -> BTreeSet<u32> {
     let marked = |l: &str| l.match_indices("//").any(|(at, _)| l[at + 2..].trim_start().strip_prefix("not_shape").is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')));
@@ -498,6 +527,173 @@ impl Linter<'_> {
         self.bounds(body);
         self.loops(body);
         self.sentinels(body);
+        self.masked_accumulators(body);
+        self.literal_handles(body);
+    }
+
+    /// `masked-accumulator`: a state word or function parameter incremented and masked/wrapped
+    /// below the largest production shape.
+    fn masked_accumulators(&mut self, body: &[Token]) {
+        let Some(biggest) = self.shapes.iter().filter(|s| s.prod > s.model).max_by_key(|s| s.prod) else {
+            return;
+        };
+        if biggest.prod < 4 {
+            return;
+        }
+        let Some(sig_open) = body.iter().position(|t| t.is("(")) else { return };
+        let sig_close = close_of(body, sig_open);
+        let mut params = BTreeSet::new();
+        let mut depth = 0i32;
+        for j in sig_open + 1..sig_close {
+            let t = &body[j];
+            match t.text.as_str() {
+                "(" | "[" | "{" | "<" => depth += 1,
+                ")" | "]" | "}" | ">" => depth -= 1,
+                _ if depth == 0 && t.is_ident() && body.get(j + 1).is_some_and(|n| n.is(":")) => {
+                    params.insert(t.text.clone());
+                }
+                _ => {}
+            }
+        }
+        let Some(body_open) = body[sig_close..].iter().position(|t| t.is("{")).map(|o| sig_close + o) else {
+            return;
+        };
+        let body_close = close_of(body, body_open);
+        let fn_body = &body[body_open + 1..body_close];
+        let mut start = 0usize;
+        let mut brace = 0i32;
+        let mut stmts: Vec<&[Token]> = Vec::new();
+        for (i, t) in fn_body.iter().enumerate() {
+            if t.is("{") {
+                brace += 1;
+            } else if t.is("}") {
+                brace -= 1;
+            }
+            if (t.is(";") || t.is("{") || t.is("}")) && brace >= 0 {
+                if start < i {
+                    stmts.push(&fn_body[start..i]);
+                }
+                start = i + 1;
+            }
+        }
+        if start < fn_body.len() {
+            stmts.push(&fn_body[start..]);
+        }
+        fn mask_cap(slice: &[Token], at: usize) -> Option<(u64, &Token)> {
+            let op = slice.get(at)?;
+            let lit = slice.get(at + 1)?;
+            let val = literal(lit)?;
+            if op.is("&") {
+                val.checked_add(1).filter(|v| *v >= 2 && v.is_power_of_two()).map(|cap| (cap, lit))
+            } else if op.is("%") && val >= 2 {
+                Some((val, lit))
+            } else {
+                None
+            }
+        }
+        for stmt in stmts {
+            let has_add = stmt.iter().any(|t| t.is("+") || t.is("+=") || t.is("wrapping_add") || t.is("saturating_add"));
+            if !has_add {
+                continue;
+            }
+            let rhs = match stmt.iter().position(|t| t.is("=") || t.is("+=")) {
+                Some(eq) => &stmt[eq + 1..],
+                None => stmt,
+            };
+            let is_local_zero = stmt.first().is_some_and(|t| t.is("let"));
+            if is_local_zero {
+                continue;
+            }
+            let reads_state_slot = rhs.iter().any(|t| t.is("["));
+            let reads_param = rhs.iter().enumerate().any(|(i, t)| {
+                t.is_ident()
+                    && params.contains(&t.text)
+                    && i.checked_sub(1).is_none_or(|p| !rhs[p].is(".") && !rhs[p].is("::"))
+            });
+            if !reads_state_slot && !reads_param {
+                continue;
+            }
+            for i in 0..rhs.len() {
+                if let Some((cap, lit)) = mask_cap(rhs, i) {
+                    if cap < biggest.prod {
+                        let applied_to_state = i > 0 && (rhs[i - 1].is("]") || rhs[i - 1].is(")") || (rhs[i - 1].is_ident() && params.contains(&rhs[i - 1].text)));
+                        if applied_to_state {
+                            self.report(
+                                lit.line,
+                                "masked-accumulator",
+                                format!(
+                                    "state accumulator masks/wraps at {cap}, below production shape `{}` ({} here, {} in production): values past {cap} will wrap in production",
+                                    biggest.name, biggest.model, biggest.prod
+                                ),
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `literal-handle`: a literal matching a shape (or shape - 1) passed as a call argument or
+    /// stored directly into an array/state slot.
+    fn literal_handles(&mut self, body: &[Token]) {
+        const KEYWORDS: [&str; 10] = ["if", "else", "while", "for", "match", "return", "in", "as", "let", "mut"];
+        let Some(body_open) = body.iter().position(|t| t.is("{")) else { return };
+        let body_close = close_of(body, body_open);
+        let fn_body = &body[body_open + 1..body_close];
+        let mut call_depth: Vec<bool> = Vec::new();
+        for (i, t) in fn_body.iter().enumerate() {
+            if t.is("(") {
+                let is_call = i > 0
+                    && fn_body[i - 1].is_ident()
+                    && !KEYWORDS.contains(&fn_body[i - 1].text.as_str())
+                    && i.checked_sub(2).is_none_or(|p| !fn_body[p].is("!"));
+                let is_macro = i >= 2 && fn_body[i - 1].is("!");
+                call_depth.push(is_call && !is_macro);
+                continue;
+            }
+            if t.is(")") {
+                call_depth.pop();
+                continue;
+            }
+            let Some(val) = literal(t) else { continue };
+            let like = self.like(val);
+            if like.is_empty() {
+                continue;
+            }
+            let after_arg = |idx: usize| -> bool {
+                let mut next = idx + 1;
+                if fn_body.get(next).is_some_and(|n| n.is("as")) {
+                    next += 2;
+                }
+                fn_body.get(next).is_some_and(|n| n.is(",") || n.is(")"))
+            };
+            let in_call_arg = call_depth.last() == Some(&true)
+                && i > 0
+                && (fn_body[i - 1].is("(") || fn_body[i - 1].is(","))
+                && after_arg(i);
+            let stored_in_slot = i >= 2
+                && fn_body[i - 1].is("=")
+                && fn_body[i - 2].is("]")
+                && {
+                    let mut next = i + 1;
+                    if fn_body.get(next).is_some_and(|n| n.is("as")) {
+                        next += 2;
+                    }
+                    fn_body.get(next).is_some_and(|n| n.is(";"))
+                };
+            if in_call_arg || stored_in_slot {
+                self.report(
+                    t.line,
+                    "literal-handle",
+                    format!(
+                        "literal `{}` used as a value matches the model's shape: {}. At production sizes this literal collides with a valid handle or slot; use a named constant or sentinel outside the shape range",
+                        t.text,
+                        like.join(" or ")
+                    ),
+                );
+            }
+        }
     }
 
     /// `literal-bound`: ranges and comparisons with a literal, or a plain constant, at a shape's size.
@@ -645,7 +841,18 @@ impl Linter<'_> {
 
 /// Every finding of the lint in a program, with the shapes it read. `marks` are the lines of a
 /// `// not_shape` comment.
+#[cfg(test)]
 pub fn lint(program: &Program, tokens: &[Token], prod: Option<&[Token]>, marks: &BTreeSet<u32>) -> Result<Report> {
+    lint_with_scope(program, tokens, prod, marks, None)
+}
+
+pub fn lint_with_scope(
+    program: &Program,
+    tokens: &[Token],
+    prod: Option<&[Token]>,
+    marks: &BTreeSet<u32>,
+    only_fns: Option<&BTreeSet<String>>,
+) -> Result<Report> {
     let shapes = shapes(program, tokens, prod)?;
     if shapes.is_empty() {
         return Ok(Report { shapes, ..Report::default() });
@@ -653,6 +860,7 @@ pub fn lint(program: &Program, tokens: &[Token], prod: Option<&[Token]>, marks: 
     let values = values(&consts(tokens), &BTreeMap::new());
     let shape_names: BTreeSet<&String> = shapes.iter().map(|s| &s.name).collect();
     let marked = not_shape_consts(tokens);
+    let model_only = model_only_fns(tokens);
     if let Some((name, line)) = marked.iter().find(|(n, _)| shape_names.contains(n)) {
         let s = shapes.iter().find(|s| &s.name == name).unwrap();
         return Err(Error::at(*line, format!("`{name}` is `#[not_shape]`, and production makes it {} where the model has {}: it is a shape. Remove the attribute", s.prod, s.model)));
@@ -682,21 +890,31 @@ pub fn lint(program: &Program, tokens: &[Token], prod: Option<&[Token]>, marks: 
         })
         .collect();
     for item in &program.rust_items {
-        if item.keyword != "fn" || item.only == Some(Only::Model) || item.name.as_ref().is_some_and(|n| generated.contains(n)) {
+        if item.keyword != "fn"
+            || item.only == Some(Only::Model)
+            || item.name.as_ref().is_some_and(|n| generated.contains(n) || model_only.contains(n))
+        {
             continue;
+        }
+        if let Some(allowed) = only_fns {
+            if !item.name.as_ref().is_some_and(|n| allowed.contains(n)) {
+                continue;
+            }
         }
         linter.function = item.name.clone().unwrap_or_default();
         linter.function(&item.body);
     }
     let mut warnings: Vec<(u32, String)> = Vec::new();
-    for (name, line) in &marked {
-        if !linter.used_consts.contains(name) {
-            warnings.push((*line, format!("`#[not_shape]` on `{name}` suppresses nothing: no bound the lint reads is `{name}`. Remove the attribute")));
+    if only_fns.is_none() {
+        for (name, line) in &marked {
+            if !linter.used_consts.contains(name) {
+                warnings.push((*line, format!("`#[not_shape]` on `{name}` suppresses nothing: no bound the lint reads is `{name}`. Remove the attribute")));
+            }
         }
-    }
-    for &line in marks {
-        if !linter.used_lines.contains(&line) {
-            warnings.push((line, "`// not_shape` suppresses nothing: the lint finds no bound on this line. Remove the comment".into()));
+        for &line in marks {
+            if !linter.used_lines.contains(&line) {
+                warnings.push((line, "`// not_shape` suppresses nothing: the lint finds no bound on this line. Remove the comment".into()));
+            }
         }
     }
     warnings.sort();
@@ -706,15 +924,41 @@ pub fn lint(program: &Program, tokens: &[Token], prod: Option<&[Token]>, marks: 
     Ok(Report { shapes, found, suppressed, warnings })
 }
 
+fn scope_fn_names(main_path: &Path, only_files: &[String]) -> std::result::Result<BTreeSet<String>, String> {
+    let mut allowed = BTreeSet::new();
+    let base = main_path.parent().unwrap_or_else(|| Path::new("."));
+    for raw in only_files {
+        let direct = Path::new(raw);
+        let path = if direct.exists() { direct.to_path_buf() } else { base.join(raw) };
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {raw}: {e}"))?;
+        let tokens = crate::lexer::lex(&text).map_err(|e| crate::located(&path.display().to_string(), &text, e))?;
+        let program = crate::parser::parse(tokens).map_err(|e| crate::located(&path.display().to_string(), &text, e))?;
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        for item in &program.rust_items {
+            if item.keyword == "fn" {
+                if let Some(name) = &item.name {
+                    allowed.insert(name.clone());
+                    if !stem.is_empty() {
+                        allowed.insert(format!("{stem}__{name}"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(allowed)
+}
+
 pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCode, String> {
     let args: Vec<String> = options.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let mut file = None;
     let mut prod = None;
+    let mut only_files = Vec::new();
     let mut json = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--prod" => prod = Some(it.next().ok_or("--prod takes a file of the production values of the shape's constants")?.clone()),
+            "--only" => only_files.push(it.next().ok_or("--only takes a .dg file whose functions to lint")?.clone()),
             "--json" | "--brief" => json = true,
             a if a.starts_with('-') => return Err(format!("unknown option `{a}`. See `danger help lint`.")),
             a => {
@@ -724,7 +968,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
             }
         }
     }
-    let file = file.ok_or("usage: danger lint FILE.dg [--prod SHAPE.dg] [--json]")?;
+    let file = file.ok_or("usage: danger lint FILE.dg [--prod SHAPE.dg] [--only FILE.dg].. [--json]")?;
     let path = Path::new(&file);
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {file}: {e}"))?;
     let at = |e: Error| crate::located(&file, &text, e);
@@ -738,8 +982,9 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
         Some(p) => Some(crate::lexer::lex(&std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"))?).map_err(|e| format!("{p}: {e}"))?),
         None => None,
     };
+    let only_fns = if only_files.is_empty() { None } else { Some(scope_fn_names(path, &only_files)?) };
     let marks = marked_lines(&text);
-    let Report { shapes, found, suppressed, warnings } = lint(&program, &tokens, prod_tokens.as_deref(), &marks).map_err(at)?;
+    let Report { shapes, found, suppressed, warnings } = lint_with_scope(&program, &tokens, prod_tokens.as_deref(), &marks, only_fns.as_ref()).map_err(at)?;
     if shapes.is_empty() {
         return Err(format!("{file} declares no shape parameter: write `shape NAME: u64 = MODEL prod PROD;`, or give the production values with --prod FILE"));
     }

@@ -30,6 +30,7 @@ pub fn rust_items(program: &Program, mode: Only) -> String {
             continue;
         }
         let mut attrs = item.attrs.clone();
+        strip_lint_attrs(&mut attrs);
         let mut default_impl = String::new();
         if matches!(item.keyword.as_str(), "struct" | "enum") {
             let mut derived = take_derives(&mut attrs);
@@ -123,13 +124,33 @@ pub fn functions(program: &Program) -> Result<String, String> {
         if item.module_source.is_some() {
             return Err(format!("`{name}` is a module of another file; --functions writes one file"));
         }
-        if !item.attrs.is_empty() {
-            writeln!(out, "{}", render(&item.attrs)).unwrap();
+        let mut attrs = item.attrs.clone();
+        strip_lint_attrs(&mut attrs);
+        if !attrs.is_empty() {
+            writeln!(out, "{}", render(&attrs)).unwrap();
         }
         let body = strip_body_contract_tokens(&item.body);
         writeln!(out, "{}\n", render(&body)).unwrap();
     }
     Ok(out)
+}
+
+fn strip_lint_attrs(attrs: &mut Vec<Token>) {
+    let mut kept = Vec::with_capacity(attrs.len());
+    let mut i = 0;
+    while i < attrs.len() {
+        if attrs[i].is("#")
+            && attrs.get(i + 1).is_some_and(|t| t.is("["))
+            && attrs.get(i + 2).is_some_and(|t| t.is("model_only"))
+            && attrs.get(i + 3).is_some_and(|t| t.is("]"))
+        {
+            i += 4;
+            continue;
+        }
+        kept.push(attrs[i].clone());
+        i += 1;
+    }
+    *attrs = kept;
 }
 
 /// Strips `#[invariant(...)]` and `#[decreases(...)]` attributes from function-body tokens so

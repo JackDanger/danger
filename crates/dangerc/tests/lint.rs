@@ -213,3 +213,71 @@ fn a_strict_bound_names_the_constant_at_its_own_value() {
     assert!(text.contains("the bound 1, so the comparison stops at 2"), "{text}");
     assert!(!text.contains("`ONE` (2)"), "{text}");
 }
+
+#[test]
+fn masked_accumulator_and_literal_handle_are_caught_and_suppressible() {
+    let file = written(
+        "track_c.dg",
+        "shape SL: usize = 6 prod 95;\n\
+         shape NX: u64 = 8 prod 64;\n\
+         const OW: usize = 1 + 16 + 4 * SL;\n\
+         fn popc8(x: u64) -> u64 { x }\n\
+         fn ne_put(o: [u64; 16], n: u64, op: u64, h: u64, extra: u64) -> u64 { o[0] + n + op + h + extra }\n\
+         fn acc_bad(st: [u64; 16], hid: u64) -> [u64; 16] {\n\
+             let mut s: [u64; 16] = st;\n\
+             s[6] = (st[6] & 255) + (popc8(hid) & 255);\n\
+             s\n\
+         }\n\
+         fn acc_sum(st: [u64; 16]) -> u64 { (st[0] + 1) & 15 }\n\
+         fn acc_param(cnt: u64) -> u64 { (cnt & 15) + 1 }\n\
+         fn acc_ok_mask_only(st: [u64; 16]) -> u64 { st[6] & 255 }\n\
+         fn acc_ok_wide(st: [u64; 16]) -> u64 { (st[0] + 1) & 511 }\n\
+         fn acc_suppressed(st: [u64; 16]) -> u64 { (st[0] + 1) & 15 } // not_shape\n\
+         fn handle_arg(o: [u64; 16], n: u64) -> u64 { ne_put(o, n, 1, 7, 0) }\n\
+         fn handle_store(st: [u64; 16], k: usize) -> [u64; 16] { let mut s: [u64; 16] = st; s[k] = 7; s }\n\
+         fn handle_ok(o: [u64; 16], n: u64) -> u64 { ne_put(o, n, 1, 99, 0) }\n\
+         fn handle_suppressed(o: [u64; 16], n: u64) -> u64 { ne_put(o, n, 1, 7, 0) } // not_shape\n",
+    );
+    let (code, text) = run(&["lint", file.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 1, "{text}");
+    let found = findings(&text);
+    let has = |f: &str, r: &str| found.iter().any(|(_, gf, gr)| gf == f && gr == r);
+    assert!(has("acc_bad", "masked-accumulator"), "{text}");
+    assert!(has("acc_sum", "masked-accumulator"), "{text}");
+    assert!(has("acc_param", "masked-accumulator"), "{text}");
+    assert!(!has("acc_ok_mask_only", "masked-accumulator"), "{text}");
+    assert!(!has("acc_ok_wide", "masked-accumulator"), "{text}");
+    assert!(!has("acc_suppressed", "masked-accumulator"), "{text}");
+    assert!(has("handle_arg", "literal-handle"), "{text}");
+    assert!(has("handle_store", "literal-handle"), "{text}");
+    assert!(!has("handle_ok", "literal-handle"), "{text}");
+    assert!(!has("handle_suppressed", "literal-handle"), "{text}");
+}
+
+#[test]
+fn model_only_and_only_file_scope_lint_findings() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lint-scope");
+    std::fs::create_dir_all(&dir).unwrap();
+    let proto = dir.join("protocol.dg");
+    let env_f = dir.join("env.dg");
+    let main_f = dir.join("main.dg");
+    std::fs::write(&proto, "pub fn proto_bad(x: u64) -> bool { x < 3 }\n#[model_only] pub fn proto_env(x: u64) -> bool { x < 3 }\n").unwrap();
+    std::fs::write(&env_f, "pub fn env_bad(x: u64) -> bool { x < 3 }\n").unwrap();
+    std::fs::write(&main_f, "shape NR: u64 = 3 prod 64;\nuse protocol::{proto_bad, proto_env};\nuse env::env_bad;\n#[model_only] fn local_env(x: u64) -> bool { x < 3 }\nshared s: u64 = 0;\nproc p { if proto_bad(0) && proto_env(0) && env_bad(0) && local_env(0) { store s = 1; } }\n").unwrap();
+
+    let (code_all, text_all) = run(&["lint", main_f.to_str().unwrap(), "--json"]);
+    assert_eq!(code_all, 1, "{text_all}");
+    let all = findings(&text_all);
+    assert!(all.iter().any(|(_, f, _)| f == "proto_bad"), "{text_all}");
+    assert!(all.iter().any(|(_, f, _)| f == "env_bad"), "{text_all}");
+    assert!(all.iter().all(|(_, f, _)| f != "proto_env" && f != "local_env"), "{text_all}");
+
+    let (code_only, text_only) = run(&["lint", main_f.to_str().unwrap(), "--only", "protocol.dg", "--json"]);
+    assert_eq!(code_only, 1, "{text_only}");
+    let only = findings(&text_only);
+    assert_eq!(only.len(), 1, "{text_only}");
+    assert_eq!(only[0].1, "proto_bad", "{text_only}");
+
+    let (check_code, check_text) = run(&["check", main_f.to_str().unwrap()]);
+    assert_eq!(check_code, 0, "{check_text}");
+}
