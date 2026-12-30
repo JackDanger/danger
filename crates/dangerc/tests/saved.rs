@@ -6,6 +6,7 @@ mod start;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 
 const PETERSON: &str = include_str!("../../../examples/peterson.dg");
 const TICKET: &str = "param N: usize = 8;
@@ -779,22 +780,25 @@ fn a_check_of_the_queue_does_not_ask_again_about_open_lines() {
     assert!(few + 4_000_000 < more, "{few} {more}");
 }
 
-/// The lines that may overflow or panic were asked about after the claims, and those that the file says are open one
-/// place after another. They are asked about while the claims are, so that hardly anything is left to ask by then.
+/// The file names one place that leaves a line open, and a check asked about each earlier place of the line all the
+/// same: 170 questions instead of 148. How many there are is the same each time only on one core.
 #[test]
-fn a_check_of_the_queue_asks_about_lines_while_it_asks_about_claims() {
-    if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
-        return;
-    }
+#[cfg(target_os = "linux")]
+fn a_check_of_the_queue_asks_nothing_about_lines_that_its_file_calls_open() {
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
-    let dir = Dir::new("lines-beside", &read("mpmc_queue.dg"));
+    let dir = Dir::new("lines-open", &read("mpmc_queue.dg"));
     dir.write("m.proof", &read("mpmc_queue.proof"));
-    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
-    let said = String::from_utf8_lossy(&out.stderr);
-    let (_, last) = said.rsplit_once("checking the claims").unwrap();
-    let asked = last.lines().filter(|l| l.contains(": query ") && !l.ends_with(", known")).count();
-    assert!(asked < 8, "{asked} questions were left to ask:\n{last}");
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let may = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap().trim();
+    let core = may.split([',', '-']).next().unwrap();
+    let prover = start::prover();
+    let mut one = Command::new("taskset");
+    one.args(["-c", core]).arg(prover.get_program()).envs(prover.get_envs().filter_map(|(k, v)| Some((k, v?))));
+    let out = one.current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let asked = String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.contains(": query ") && !l.ends_with(", known")).count();
+    assert!((1..160).contains(&asked), "{asked} questions");
 }
 
 /// The steps of Paxos for any number of acceptors and proposers take fifteen times the terms that they take for the sizes
