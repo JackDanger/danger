@@ -297,7 +297,14 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
                         });
                     }
                 }
-                program.refinements.push(mapping);
+                if mapping.from.is_some() {
+                    if !mapping.linearizable.is_empty() {
+                        return Err(Error::at(line, "a spec that refines a spec has no processes to linearize: each of its actions is a step"));
+                    }
+                    program.spec_refinements.push(mapping);
+                } else {
+                    program.refinements.push(mapping);
+                }
             }
             "monitor" if next_is_ident => {
                 p.expect_attrs_empty(&attrs, "monitor")?;
@@ -400,7 +407,7 @@ fn check_expected_verdicts(program: &Program) -> Result<()> {
                 return Err(Error::at(e.line, format!("`expect` names `{spec}.`, and there is no `spec {spec}`")));
             };
             for name in e.verdict.named() {
-                if !spec_claims(found).any(|c| c == name) {
+                if !spec_claims(found).any(|c| c == name) && !program.spec_refinements.iter().any(|r| r.spec == *name && r.from.as_deref() == Some(spec.as_str())) {
                     return Err(Error::at(e.line, format!("`spec {spec}` has no claim `{name}`")));
                 }
             }
@@ -1703,6 +1710,7 @@ impl Parser {
 
     fn refines(&mut self, line: u32) -> Result<Refines> {
         let spec = self.ident()?;
+        let from = if self.eat("from") { Some(self.ident()?) } else { None };
         self.expect("{")?;
         let mut fields = Vec::new();
         while !self.eat("}") {
@@ -1711,7 +1719,7 @@ impl Parser {
             fields.push((field, quantify(&self.until(&[",", "}"])?)?));
             self.eat(",");
         }
-        Ok(Refines { spec, fields, line, linearizable: Vec::new() })
+        Ok(Refines { spec, from, fields, line, linearizable: Vec::new() })
     }
 
     fn monitor(&mut self, line: u32) -> Result<Monitor> {

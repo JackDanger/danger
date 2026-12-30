@@ -283,6 +283,7 @@ pub fn generated(
     }
     for spec in &program.specs {
         out.push_str(&spec_code(spec, &program.refinements, &crate::vacuity::fixed_names(program), &names)?);
+        out.push_str(&spec_refinement_code(spec, program));
     }
 
     let claimed = crate::scopes::claimed(program, constraints);
@@ -1993,6 +1994,35 @@ fn model_impl(
     out
 }
 
+/// `refines T from S { field: EXPR, .. }`: S's state mapped to T's, which must be T's first state
+/// at the start, and on each step of S stay as it is or take a step of T. A function per spec, which
+/// its spec model's `refinements()` returns.
+fn spec_refinement_code(spec: &Spec, program: &Program) -> String {
+    let n = &spec.name;
+    let mut out = String::new();
+    let mut boxed = Vec::new();
+    for r in program.spec_refinements.iter().filter(|r| r.from.as_deref() == Some(n.as_str())) {
+        let t = &r.spec;
+        let view: String = spec
+            .vars
+            .iter()
+            .map(|v| if gen::is_copy_prim(&render(&v.ty)) { format!("let {0} = __s.{0}; ", v.name) } else { format!("let {0} = &__s.{0}; ", v.name) })
+            .collect();
+        let fields: Vec<String> = r.fields.iter().map(|(f, e)| format!("{f}: ({}).clone()", render(e))).collect();
+        writeln!(
+            out,
+            "#[allow(unused_variables, unused_parens, clippy::all)]\nfn __specmap_{n}_{t}(__s: &{n}) -> {t} {{ {view}{t} {{ {} }} }}\nfn __specinit_{n}_{t}(a: &{t}) -> bool {{ *a == {t}::init() }}\nfn __specnext_{n}_{t}(a: &{t}, b: &{t}) -> bool {{ a.successors().contains(b) }}",
+            fields.join(", ")
+        )
+        .unwrap();
+        boxed.push(format!(
+            "Box::new(danger_rt::check::RefinementOf::<{n}, {t}> {{ name: \"{t}\".to_string(), map: __specmap_{n}_{t}, init: __specinit_{n}_{t}, next: __specnext_{n}_{t} }})"
+        ));
+    }
+    writeln!(out, "fn __spec_refinements_{n}() -> Vec<Box<dyn __Refinement<{n}>>> {{ vec![{}] }}\n", boxed.join(", ")).unwrap();
+    out
+}
+
 /// The name and the `for` loop around one property's instances.
 fn instances(prop: &Property) -> (String, String, String) {
     match &prop.forall {
@@ -2286,7 +2316,9 @@ fn spec_code(spec: &Spec, refinements: &[Refines], fixed: &std::collections::BTr
     out.push_str("    fn properties() -> Vec<__LeadsTo<Self::State>> {\n        let mut all = Vec::new();\n");
     let props = properties_code(&spec.properties, &view, n).replace("__is_initial(__s)", &format!("*__s == {n}::init()"));
     out.push_str(&props);
-    out.push_str("        all\n    }\n    fn refinements() -> Vec<Box<dyn __Refinement<Self::State>>> { Vec::new() }\n");
+    out.push_str("        all\n    }\n");
+    // `refines T from THIS { .. }`: each is checked on every step of this spec (src/model.rs `spec_refinement_code`).
+    writeln!(out, "    fn refinements() -> Vec<Box<dyn __Refinement<Self::State>>> {{ __spec_refinements_{n}() }}").unwrap();
     if refined {
         writeln!(
             out,

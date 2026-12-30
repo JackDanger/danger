@@ -134,7 +134,7 @@ action      := ["fair" ["strong"]] "action" IDENT "(" [binding {"," binding}] ")
 split       := "split" "on" expr "in" domain {"," expr "in" domain}   (a hint for danger prove)
 domain      := INT ".." INT | INT "..=" INT | "[" INT {"," INT} "]"
 binding     := IDENT [":" type] "in" expr
-refines     := "refines" IDENT "{" IDENT ":" expr {"," IDENT ":" expr} [","] "}"
+refines     := "refines" IDENT ["from" IDENT] "{" IDENT ":" expr {"," IDENT ":" expr} [","] "}"
 monitor     := "monitor" IDENT "observes" type "{" {mvar | state} "}"
 
 model       := "model" [IDENT] "{" {IDENT "=" expr ";" | "constraint" expr ";"} "}"

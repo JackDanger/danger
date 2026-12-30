@@ -31,6 +31,8 @@ pub struct Program {
     /// `effect NAME(..) -> R by SPEC.ACTION;`, already written as items and statements (src/parser/effects.rs).
     pub effects: Vec<Effect>,
     pub refinements: Vec<Refines>,
+    /// `refines TARGET from SOURCE { .. }`: a spec that refines another spec, checked with `--spec SOURCE`.
+    pub spec_refinements: Vec<Refines>,
     pub monitors: Vec<Monitor>,
     pub models: Vec<ModelConfig>,
     pub expectations: Vec<Expectation>,
@@ -548,6 +550,8 @@ pub struct LinearizationPoint {
 pub struct Refines {
     pub linearizable: Vec<LinearizationPoint>,
     pub spec: String,
+    /// `from SOURCE`: the spec whose states are mapped, where the program's are without it.
+    pub from: Option<String>,
     pub fields: Vec<(String, Tokens)>,
     pub line: u32,
 }

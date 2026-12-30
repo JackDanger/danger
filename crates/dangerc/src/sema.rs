@@ -379,6 +379,26 @@ fn check_predicates(program: &Program) -> Result<()> {
             return Err(Error::at(r.line, format!("spec `{}` has no variable `{extra}`", r.spec)));
         }
     }
+    for r in &program.spec_refinements {
+        let source = r.from.as_deref().unwrap_or_default();
+        let Some(spec) = program.specs.iter().find(|s| s.name == r.spec) else {
+            return Err(Error::at(r.line, format!("`refines {} from {source}`: no spec `{}`", r.spec, r.spec)));
+        };
+        let Some(from) = program.specs.iter().find(|s| s.name == source) else {
+            return Err(Error::at(r.line, format!("`refines {} from {source}`: no spec `{source}`", r.spec)));
+        };
+        if from.name == spec.name {
+            return Err(Error::at(r.line, format!("`refines {0} from {0}`: a spec refines another spec", r.spec)));
+        }
+        let mapped: Vec<&str> = r.fields.iter().map(|(f, _)| f.as_str()).collect();
+        let vars: Vec<&str> = spec.vars.iter().map(|v| v.name.as_str()).collect();
+        if let Some(missing) = vars.iter().find(|v| !mapped.contains(v)) {
+            return Err(Error::at(r.line, format!("`refines {} from {source}` must map `{missing}`", r.spec)));
+        }
+        if let Some(extra) = mapped.iter().find(|f| !vars.contains(f)) {
+            return Err(Error::at(r.line, format!("spec `{}` has no variable `{extra}`", r.spec)));
+        }
+    }
     Ok(())
 }
 

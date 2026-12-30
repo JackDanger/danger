@@ -50,6 +50,7 @@ at the end.
 | `property NAME [for i in DOMAIN]: TEMPORAL;` | A liveness property, one instance per `i` with `for` |
 | `spec NAME { .. }` | An abstract transition system, TLA+-style |
 | `refines NAME { VAR: EXPR, .. }` | A refinement mapping from the program's state to the spec's |
+| `refines NAME from SPEC { VAR: EXPR, .. }` | A refinement mapping from one spec's state to another's, checked with `--spec SPEC` |
 | `monitor NAME observes TYPE { .. }` | A P-style specification machine, fed by `announce` |
 | `model [NAME] { CONST = EXPR; .. }` | Constants for checking; the unnamed block is the default, `--model NAME` picks another |
 | `accept CLAIM: "REASON";` | Lives with not knowing whether [a claim](claims.md#accepting-a-gap) holds. The reason is a plain string without escapes. An unknown claim, a second acceptance of the same claim and an acceptance of a settled claim are errors. |
@@ -380,6 +381,11 @@ refines Consensus { chosen: chosen.clone() }
   - every program step maps to a stutter or to a step of some enabled action.
 - **Safety only:** refinement is checked for safety alone. When the spec has fair actions,
   `danger check` says so: the program's liveness has to be stated as its own `property`.
+- **A spec that refines a spec:** `refines TARGET from SOURCE { VAR: EXPR, .. }` maps the
+  variables of `spec SOURCE` onto those of `spec TARGET`, so a chain of specs (an engine onto a
+  table) is checked one link at a time. `danger check --spec SOURCE` checks it with the same two
+  rules, and `expect [..] spec SOURCE => violates TARGET;` names it. `danger prove` refuses it for
+  now. The example is `crates/dangerc/tests/fixtures/spec_refines.dg`.
 
 ## Monitors
 

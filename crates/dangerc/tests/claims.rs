@@ -1333,6 +1333,30 @@ fn a_restart_loses_what_the_replica_only_held_in_memory() {
 }
 
 #[test]
+fn a_spec_may_refine_another_spec() {
+    let p = Project::new("spec-refines");
+    let source = include_str!("fixtures/spec_refines.dg");
+    let claim = |text: &str, args: &[&str]| {
+        let run = p.run(text, &[&["check", "--spec", "Engine", "--json"], args].concat());
+        (run.code, run.claim("Table"))
+    };
+    // Staging is a stutter of Table and a commit is one of its steps.
+    assert_eq!(claim(source, &[]), (0, "settled checked".to_string()));
+    // A commit that adds its part twice is no Table step.
+    assert_eq!(claim(source, &["--variant", "commits_twice"]), (1, "broken broken".to_string()));
+    // Nor is a step past Table's bound, and a start that Table never has is caught too.
+    assert_eq!(claim(&source.replace("done.len() < 2", "done.len() < 3"), &[]), (1, "broken broken".to_string()));
+    assert_eq!(claim(&source.replace("var done: Vec<u64> = vec![];", "var done: Vec<u64> = vec![1];"), &[]), (1, "broken broken".to_string()));
+    let tested = p.run(source, &["test"]);
+    assert_eq!(tested.code, 0, "{}", tested.text);
+    // Every field of the target is mapped, from a spec that exists, and no proof answers yet.
+    assert!(p.run(&source.replace("{ parts: done }", "{ }"), &["check", "--spec", "Engine"]).text.contains("must map `parts`"));
+    assert!(p.run(&source.replace("from Engine", "from Nope").replace("violates Table", "pass"), &["check", "--spec", "Engine"]).text.contains("no spec `Nope`"));
+    let prove = p.run(source, &["prove", "--spec", "Engine", "--json"]);
+    assert!(prove.code == 3 && prove.text.contains("no proof covers a spec that refines another spec"), "{}", prove.text);
+}
+
+#[test]
 fn a_for_loop_over_a_sequence_may_hold_a_lock() {
     let p = Project::new("for-iter");
     // Each form steps through the elements by index, which the model keeps between steps.

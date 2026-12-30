@@ -441,6 +441,14 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         return Err(format!("{}:{}: `restarts` is checked by `danger check` and `danger test`; no proof models a restart yet", request.file.display(), r.line));
     }
     source.validate_case(&request.variants, request.model.as_deref(), request.spec.as_deref())?;
+    if let Some(r) = request.spec.as_deref().and_then(|name| source.program.spec_refinements.iter().find(|r| r.from.as_deref() == Some(name))) {
+        return Ok(Answer {
+            code: REFUSED,
+            headline: format!("{}:{}: `refines {} from {}` is checked by `danger check --spec {}`; no proof covers a spec that refines another spec yet", request.file.display(), r.line, r.spec, r.from.as_deref().unwrap_or_default(), r.from.as_deref().unwrap_or_default()),
+            next: Some(format!("danger check {} --spec {}", request.file.display(), r.from.as_deref().unwrap_or_default())),
+            ..Answer::default()
+        });
+    }
     if source.program.procs.is_empty()
         && source.program.invariants.is_empty()
         && source.program.transitions.is_empty()
