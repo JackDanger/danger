@@ -144,6 +144,9 @@ pub struct Audit {
     /// Why the original itself could not be audited: `broken`, `refused`, `vacuous` or `undecided`, the
     /// claim, and the reason.
     pub stopped: Option<(String, String, String)>,
+    /// Why the audit has nothing to break, when the model has no process: its breaks are of
+    /// processes' statements, so a spec alone gets none, and no break is not a strong claim.
+    pub nothing: Option<String>,
     /// Acceptances of a gap that is not there, each with its line and what is so instead.
     pub stale: Vec<(String, u32, String)>,
     pub build_seconds: f64,
@@ -370,6 +373,9 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     }
     source.validate_case(&variants, model.as_deref(), None)?;
     let mut audit = Audit { variants, model, remarks: remarks(&source.program), ..Audit::default() };
+    if source.program.procs.is_empty() && !source.program.specs.is_empty() {
+        audit.nothing = Some("the model is a `spec` alone, and an audit breaks the statements of processes, not a spec's actions".into());
+    }
     let _lock = crate::home::lock(&source.crate_dir.join("audit"))?;
     let mir_reason = crate::cargo::models::reason(&source.program).or_else(|| {
         (!crate::covered::stands_alone(&source.program, &source.file, &source.text))

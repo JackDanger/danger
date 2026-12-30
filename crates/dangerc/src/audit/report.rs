@@ -37,6 +37,8 @@ fn verdict(audit: &Audit) -> (&'static str, u8) {
         ("weak", 2)
     } else if open(Status::Undecided) {
         ("undecided", 2)
+    } else if audit.nothing.is_some() && audit.findings.is_empty() {
+        ("nothing_to_break", 2)
     } else {
         ("strong", 0)
     }
@@ -251,6 +253,9 @@ pub fn short(request: &Request, audited: Result<Audit, String>) -> Short {
     }
     lines.extend(remarks.iter().map(|r| format!("weak claims: line {}: `{}`: {}", r.line, r.id, r.reason)));
     lines.extend(audit.stale.iter().map(|(id, line, why)| format!("line {line}: `accept {id}` accepts a gap that is not there: {why}")));
+    if lines.is_empty() && outcome == "nothing_to_break" {
+        lines.push(format!("claims not audited: {}", audit.nothing.as_deref().unwrap_or_default()));
+    }
     if lines.is_empty() && !undecided.is_empty() {
         lines.push(format!("claims partly audited: {} of {} breaks are undecided", undecided.len(), audit.findings.len()));
     }
@@ -481,7 +486,11 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
     if request.verbose {
         eprintln!("danger: audit checker build {:.2} s, run {:.2} s", audit.build_seconds, audit.run_seconds);
     }
-    println!("RESULT: {} ({:.2}s)", outcome.to_uppercase(), audit.build_seconds + audit.run_seconds);
+    if outcome == "nothing_to_break" {
+        println!("\nNothing to break: {}.", audit.nothing.as_deref().unwrap_or_default());
+        println!("  next: check the spec with a variant for each mistake that matters, and `expect [VARIANT] spec NAME => violates CLAIM;`");
+    }
+    println!("RESULT: {} ({:.2}s)", outcome.to_uppercase().replace('_', " "), audit.build_seconds + audit.run_seconds);
 }
 
 fn gap(request: &Request, f: &Finding) {

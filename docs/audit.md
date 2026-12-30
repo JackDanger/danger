@@ -97,6 +97,10 @@ line number, so it survives edits elsewhere in the file.
 
 The result is STRONG only if every break is noticed, refused, never run, the same or accepted.
 
+A model that is a `spec` alone has no process, so an audit has nothing to break: the result is
+NOTHING TO BREAK (exit 2), never STRONG. Write a `variant` for each mistake that matters and
+`expect [VARIANT] spec NAME => violates CLAIM;`.
+
 A break is unnoticed only if the broken program does at least one of these:
 
 - A process reads a value that it never read at that statement: with a `load`, a kept result of a

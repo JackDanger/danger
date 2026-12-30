@@ -600,10 +600,24 @@ fn a_model_that_takes_from_a_fresh_pool_is_audited_like_one_that_does_not() {
     let with = "spec S {\n    var a: u64 = 0;\n    var b: u64 = 0;\n    fresh K: u64 in b;\n    action t() when a == 0 { a = fresh!(K, 1); }\n    invariant i: a < 2;\n}\nexpect [] spec S => pass;\n";
     let (code, text) = suite.audit(with, &[]);
     assert!(!text.contains("calls code outside its file"), "{text}");
-    assert_eq!(code, 0, "{text}");
-    assert!(text.contains("RESULT: STRONG"), "{text}");
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("RESULT: NOTHING TO BREAK"), "{text}");
     let without = "spec S {\n    var a: u64 = 0;\n    var b: u64 = 0;\n    action t() when a == 0 { a = 1; }\n    invariant i: a < 2;\n}\nexpect [] spec S => pass;\n";
-    let (code, text) = suite.audit(without, &[]);
+    let (code, again) = suite.audit(without, &[]);
+    assert_eq!(code, 2, "{again}");
+    assert!(again.contains("RESULT: NOTHING TO BREAK"), "{again}");
+}
+
+/// An audit breaks the statements of processes. A model that is a spec alone has none, and no break
+/// is not a strong claim: it says so, never STRONG, and `danger test` says the claims are not audited.
+#[test]
+fn a_spec_alone_has_nothing_to_break_and_is_never_called_strong() {
+    let suite = Suite::new("spec-only");
+    let spec = "variant big;\nspec S {\n    var a: u64 = 0;\n    action t() when a < 3 { a = a + 1; }\n    action u() when big && a == 3 { a = 9; }\n    invariant i: a < 5;\n}\nexpect [] spec S => pass;\nexpect [big] spec S => violates i;\n";
+    let (code, text) = suite.audit(spec, &["--json"]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains(r#""outcome":"nothing_to_break""#) && !text.contains("no `expect` line runs this variant"), "{text}");
+    let (code, text) = suite.run(&["test", "m.dg"]);
     assert_eq!(code, 0, "{text}");
-    assert!(text.contains("RESULT: STRONG"), "{text}");
+    assert!(text.contains("claims not audited: the model is a `spec` alone"), "{text}");
 }
