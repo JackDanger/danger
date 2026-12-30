@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: cargo-verdict.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--trust-deps] [--check] DIR OUTPUT
+usage="usage: cargo-verdict.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--machine acquire-release|weak] [--trust-deps] [--check] DIR OUTPUT
 
 Checks Cargo crates in dependency order with a matching Rattle proof kit.
   A successful binary build gets a whole-program verdict by default.
@@ -13,13 +13,18 @@ Checks Cargo crates in dependency order with a matching Rattle proof kit.
   RATTLE_PROOFS, RATTLE_PROOFS_ROOT, DANGER_FORK_ROOT, CLANG and MIR_LLVM
   select the proof kit and tools as in rattle-verdict.sh"
 
-backend= target=x86_64 release= target_cpu= trust_deps= check= positional=()
+backend= target=x86_64 release= target_cpu= machine=acquire-release trust_deps= check= positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     --backend) backend=$2; shift 2 ;;
     --target) target=$2; shift 2 ;;
     --release) release=1; shift ;;
     --target-cpu) target_cpu=$2; shift 2 ;;
+    --machine)
+      case ${2:-} in
+        acquire-release|weak) machine=$2; shift 2 ;;
+        *) echo "--machine takes acquire-release or weak" >&2; exit 2 ;;
+      esac ;;
     --trust-deps) trust_deps=1; shift ;;
     --check) check=1; shift ;;
     -h|--help) echo "$usage"; exit 0 ;;
@@ -300,9 +305,11 @@ if [ "${#trusted_boundary[@]}" -eq 0 ]; then
       --output "$out/$name.rtm" "${all_ifaces[@]}" "$root"
     references+=(--references "$out/$name.rtm.references")
   done
+  machine_args=()
+  [ "$machine" = acquire-release ] || machine_args=(--machine "$machine")
   MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} CLANG=$clang \
     "$mir_llvm/compile.sh" --verified "$out/verdict" --sha256 "$sha256" "${references[@]}" \
-    --target "$target" --output "$out/$program" 2> "$out/compile.log" \
+    --target "$target" ${machine_args[@]+"${machine_args[@]}"} --output "$out/$program" 2> "$out/compile.log" \
     || { cat "$out/compile.log" >&2; exit 1; }
   if grep -q '^unsupported: ' "$out/compile.log"; then
     cat "$out/compile.log" >&2
@@ -311,7 +318,7 @@ if [ "${#trusted_boundary[@]}" -eq 0 ]; then
   fi
   mv -- "$out/$program" "$output"
   report "whole-program safety verdict"
-  echo "  verified MIR:     sha256 ${sha256:0:16} (compiled by mir-llvm --verified)" >&2
+  echo "  verified MIR:     sha256 ${sha256:0:16} (compiled by mir-llvm --verified, machine=$machine)" >&2
   exit 0
 fi
 

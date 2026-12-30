@@ -167,7 +167,7 @@ fn danger_options(
         }
         match flag {
             "--manifest-path" | "--package" | "--backend" | "--bin" | "--target"
-            | "--target-cpu" | "--libc" | "--output" | "--features" | "--variant" | "--model" | "--module"
+            | "--target-cpu" | "--machine" | "--libc" | "--output" | "--features" | "--variant" | "--model" | "--module"
             | "--spec" | "--explorer" | "--trace" | "--max-states" | "--edition" | "--arch"
             | "--memory-model" | "--only" | "--records" | "--namespace" | "--abi" | "--prod" | "--check" | "--protect-specs" | "--receipt" | "--refuse" => {
                 let value = inline
@@ -380,7 +380,7 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
                 force_cargo = true;
                 continue;
             }
-            "--unproved" | "--verdict" | "--trust-deps" | "--target-cpu" | "--variant"
+            "--unproved" | "--verdict" | "--trust-deps" | "--target-cpu" | "--machine" | "--variant"
             | "--model" | "-o" | "--output" | "-w" | "--watch" | "--module" | "--explorer" | "--spec" | "--fine"
             | "--quick" | "--list" | "--max-states" | "--no-liveness" | "--no-symmetry" | "--allow-slow-storage" | "--strict-vacuity" | "--edition" | "--json" | "--brief"
             | "--on-host" | "--rattle-deps" | "--arch" | "--memory-model" | "--strict"

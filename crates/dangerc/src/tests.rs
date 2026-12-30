@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::ast::{Only, Verdict};
-use crate::backend::{verdict_by_default, Backend, Build, Explore, Explorer, Target};
+use crate::backend::{verdict_by_default, Backend, Build, Explore, Explorer, Machine, Target};
 use crate::{lexer, model, native, parser, sema};
 
 fn compile(source: &str) -> Result<(String, String), String> {
@@ -46,7 +46,7 @@ fn the_native_program_is_one_file_that_rustc_builds_with_no_crate_and_its_varian
     std::fs::write(&source, &native_rs).unwrap();
     for (variants, expected) in [(vec![], "quiet 2\n"), (vec!["loud".to_string()], "loud 2\n")] {
         let output = dir.join(format!("test{}", variants.len()));
-        Build { source: &source, project_root: None, crate_name: "test", variants: &variants, backend: Backend::Rustc, target: Target::host(), release: false, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, output: &output }
+        Build { source: &source, project_root: None, crate_name: "test", variants: &variants, backend: Backend::Rustc, target: Target::host(), release: false, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, machine: Machine::AcquireRelease, output: &output }
             .run()
             .unwrap();
         let run = std::process::Command::new(&output).output().unwrap();
@@ -59,13 +59,13 @@ fn the_native_program_is_one_file_that_rustc_builds_with_no_crate_and_its_varian
 fn aarch64_rattle_is_allowed_unproved_and_rejects_verdict() {
     let source = std::path::Path::new("unused.rs");
     for backend in [Backend::Rattle, Backend::RattleO3] {
-        let unproved = Build { source, project_root: None, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, release: false, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, output: source };
+        let unproved = Build { source, project_root: None, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, release: false, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, machine: Machine::AcquireRelease, output: source };
         assert!(unproved.validate().is_ok());
-        let proved = Build { source, project_root: None, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, release: true, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: true, output: source };
+        let proved = Build { source, project_root: None, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, release: true, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: true, machine: Machine::AcquireRelease, output: source };
         assert!(proved.run().unwrap_err().contains("--verdict on aarch64"));
     }
     let foreign = if Target::host() == Target::X86_64 { Target::Aarch64 } else { Target::X86_64 };
-    let rustc = Build { source, project_root: None, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: foreign, release: false, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, output: source };
+    let rustc = Build { source, project_root: None, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: foreign, release: false, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, machine: Machine::AcquireRelease, output: source };
     assert!(rustc.run().unwrap_err().contains("builds for this machine only"));
     assert_eq!(Backend::parse("rattle-o3"), Ok(Backend::RattleO3));
     assert!(Backend::parse("gcc").is_err());
@@ -80,8 +80,112 @@ fn a_release_build_for_x86_64_with_a_rattle_or_llvm_back_end_carries_a_verdict_a
     assert!(!verdict_by_default(Backend::Llvm, Target::Aarch64, true));
     assert!(!verdict_by_default(Backend::Rustc, Target::X86_64, true));
     let source = std::path::Path::new("unused.rs");
-    let rustc = Build { source, project_root: None, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: Target::host(), release: true, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: true, output: source };
+    let rustc = Build { source, project_root: None, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: Target::host(), release: true, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: true, machine: Machine::AcquireRelease, output: source };
     assert!(rustc.run().unwrap_err().contains("rustc gives no verdict"));
+}
+
+#[test]
+fn verdict_weak_machine_cli_provenance_and_cache_isolation_on_aarch64() {
+    let dir = tempfile_dir("verdict-weak-aarch64");
+    let src = dir.join("relaxed.rs");
+    std::fs::write(&src, "fn main() {}\n").unwrap();
+    let out = dir.join("relaxed");
+
+    // Both `--machine weak` and `--memory-model weak` parse into `Machine::Weak`.
+    for flag in ["--machine", "--memory-model"] {
+        let inv = crate::parse_args_from(
+            [
+                "build",
+                &src.display().to_string(),
+                "--backend",
+                "llvm",
+                "--target",
+                "aarch64",
+                "--verdict",
+                flag,
+                "weak",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(inv.verdict, Some(true));
+        assert_eq!(inv.target, Some(Target::Aarch64));
+        assert_eq!(inv.machine, Some(Machine::Weak));
+    }
+
+    // Weak requires LLVM; non-LLVM backends reject it.
+    for bad in [Backend::Rattle, Backend::RattleO3, Backend::Rustc] {
+        let b = Build {
+            source: &src,
+            project_root: None,
+            crate_name: "relaxed",
+            variants: &[],
+            backend: bad,
+            target: Target::host(),
+            release: false,
+            draft: false,
+            rustc: Path::new("rustc"),
+            target_cpu: None,
+            verdict: false,
+            machine: Machine::Weak,
+            output: &out,
+        };
+        assert!(b.validate().unwrap_err().contains("--machine weak requires --backend llvm"));
+    }
+
+    // Build script forwards `--machine weak`, records `machine=weak` in provenance,
+    // and separates weak and acquire-release verdict cache keys/dirs.
+    let weak_build = Build {
+        source: &src,
+        project_root: None,
+        crate_name: "relaxed",
+        variants: &[],
+        backend: Backend::Llvm,
+        target: Target::Aarch64,
+        release: true,
+        draft: false,
+        rustc: Path::new("rustc"),
+        target_cpu: None,
+        verdict: true,
+        machine: Machine::Weak,
+        output: &out,
+    };
+    let acqrel_build = Build {
+        machine: Machine::AcquireRelease,
+        ..weak_build
+    };
+    let weak_script = weak_build.remote_script_for_test("2021", false).unwrap();
+    let acqrel_script = acqrel_build.remote_script_for_test("2021", false).unwrap();
+
+    let weak_cmd = weak_script.lines().last().unwrap();
+    let acqrel_cmd = acqrel_script.lines().last().unwrap();
+    assert!(
+        weak_cmd.contains("rattle-verdict.sh\" --crate-name relaxed --llvm --target aarch64 --machine weak --release"),
+        "expected weak verdict invocation, got:\n{weak_cmd}"
+    );
+    assert!(
+        !acqrel_cmd.contains("--machine weak"),
+        "acquire-release build must not pass --machine weak, got:\n{acqrel_cmd}"
+    );
+    assert!(weak_script.contains("relaxed-llvm-aarch64-release-weak-verdict"));
+    assert!(acqrel_script.contains("relaxed-llvm-aarch64-release-verdict"));
+    assert!(weak_script.contains("echo \"machine=$machine\""));
+    assert!(weak_script.contains("[ \"$machine\" = acquire-release ] || record=$record-$machine"));
+    assert!(weak_script.contains("[ \"$machine\" = acquire-release ] || machine_args=(--machine \"$machine\")"));
+
+    // Distinct provenance tags & cache suffixes; AArch64 post-link contract for weak allows
+    // acquire-only RMWs while keeping W^X/trap/sysreg invariants.
+    assert_eq!(Machine::Weak.provenance_tag(), "machine=weak");
+    assert_eq!(Machine::AcquireRelease.provenance_tag(), "machine=acquire-release");
+    assert_ne!(Machine::Weak.cache_suffix(), Machine::AcquireRelease.cache_suffix());
+    let weak_contract = crate::arm64_validate::OrderingContract::verified_weak();
+    let default_contract = crate::arm64_validate::OrderingContract::verified_default();
+    assert!(!weak_contract.forbid_relaxed_rmw);
+    assert!(default_contract.forbid_relaxed_rmw);
+    assert!(weak_contract.forbid_wx_segments && weak_contract.forbid_traps && weak_contract.forbid_privileged_sysregs);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -771,7 +875,7 @@ fn native_output(name: &str, source: &str, variants: &[&str], release: bool) -> 
     let output = dir.join(format!("program{}", std::env::consts::EXE_SUFFIX));
     let variants: Vec<String> = variants.iter().map(|v| (*v).to_owned()).collect();
     Build { source: &path, project_root: None, crate_name: "program", variants: &variants,
-        backend: Backend::Rustc, target: Target::host(), release, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, output: &output }
+        backend: Backend::Rustc, target: Target::host(), release, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, machine: Machine::AcquireRelease, output: &output }
         .run().unwrap();
     let result = std::process::Command::new(output).output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
@@ -940,7 +1044,7 @@ fn a_range_preserves_the_actual_sender_across_receive_sites() {
     Build {
         source: &input, project_root: None, crate_name: "range", variants: &[],
         backend: Backend::Rustc, target: Target::host(), release: true, draft: false, rustc: Path::new("rustc"), target_cpu: None,
-        verdict: false, output: &output,
+        verdict: false, machine: Machine::AcquireRelease, output: &output,
     }.run().unwrap();
     let run = std::process::Command::new(&output).output().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
@@ -1278,7 +1382,7 @@ fn interleaving_matches_scalar_execution_including_partial_groups() {
     for release in [false, true] {
         let output = dir.join(format!("run-{release}{}", std::env::consts::EXE_SUFFIX));
         Build { source: &path, project_root: None, crate_name: "independent", variants: &[],
-            backend: Backend::Rustc, target: Target::host(), release, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, output: &output }
+            backend: Backend::Rustc, target: Target::host(), release, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, machine: Machine::AcquireRelease, output: &output }
             .run().unwrap();
         let result = std::process::Command::new(output).output().unwrap();
         assert!(result.status.success());
@@ -1396,7 +1500,7 @@ fn what_one_process_uses_at_a_time_needs_no_atomic_step_and_no_lock() {
     std::fs::write(&input, &fast).unwrap();
     for release in [false, true] {
         let output = dir.join(format!("alone{release}{}", std::env::consts::EXE_SUFFIX));
-        Build { source: &input, project_root: None, crate_name: "alone", variants: &[], backend: Backend::Rustc, target: Target::host(), release, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, output: &output }
+        Build { source: &input, project_root: None, crate_name: "alone", variants: &[], backend: Backend::Rustc, target: Target::host(), release, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, machine: Machine::AcquireRelease, output: &output }
             .run()
             .unwrap();
         let run = std::process::Command::new(&output).output().unwrap();

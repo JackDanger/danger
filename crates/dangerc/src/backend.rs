@@ -122,6 +122,51 @@ impl Target {
     }
 }
 
+/// The memory-model machine whose runs a build's verdict covers.
+///
+/// `AcquireRelease` is Rattle's default machine: every atomic read acquires and
+/// every atomic write releases. `Weak` adds a relaxed mode where core's relaxed
+/// stores lower to LLVM `monotonic` (plain `str` on AArch64) while reads keep
+/// `acquire` (`ldar` / `ldapr`) so load buffering remains forbidden.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Machine {
+    #[default]
+    AcquireRelease,
+    Weak,
+}
+
+impl Machine {
+    pub fn parse(word: &str) -> Result<Self, String> {
+        match word {
+            "acquire-release" | "acq-rel" => Ok(Self::AcquireRelease),
+            "weak" => Ok(Self::Weak),
+            other => Err(format!("unknown machine `{other}` (expected acquire-release or weak)")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AcquireRelease => "acquire-release",
+            Self::Weak => "weak",
+        }
+    }
+
+    #[cfg(test)]
+    pub fn provenance_tag(self) -> &'static str {
+        match self {
+            Self::AcquireRelease => "machine=acquire-release",
+            Self::Weak => "machine=weak",
+        }
+    }
+
+    pub fn cache_suffix(self) -> &'static str {
+        match self {
+            Self::AcquireRelease => "",
+            Self::Weak => "-weak",
+        }
+    }
+}
+
 /// One native build of a single-file program (or a Rattle crate directory with sibling modules and proofs/).
 pub struct Build<'a> {
     pub source: &'a Path,
@@ -141,6 +186,8 @@ pub struct Build<'a> {
     pub target_cpu: Option<&'a str>,
     /// Rattle proves the program safe before the build, and a failed proof fails it.
     pub verdict: bool,
+    /// Memory-model machine for LLVM lowering and verdict provenance (`acquire-release` or `weak`).
+    pub machine: Machine,
     pub output: &'a Path,
 }
 
@@ -201,6 +248,12 @@ impl Build<'_> {
         if self.verdict && self.backend == Backend::Rustc {
             return Err("rustc gives no verdict: a verdict's executable is compiled from the MIR it proved, so --verdict needs rattle, rattle-o3 or llvm".to_string());
         }
+        if self.machine == Machine::Weak && self.backend != Backend::Llvm {
+            return Err(format!(
+                "--machine weak requires --backend llvm (not {})",
+                self.backend.name()
+            ));
+        }
         if self.backend == Backend::Rustc && self.source.extension().is_some_and(|e| e == "rt") {
             return Err("rustc cannot compile Rattle (.rt) programs; use --backend rattle, --backend rattle-o3, or --backend llvm".to_string());
         }
@@ -238,10 +291,12 @@ impl Build<'_> {
             _ => {
                 let bytes = self.remote_build(edition, false)?.download(false)?;
                 if self.verdict && self.target == Target::Aarch64 {
-                    crate::arm64_validate::validate_binary_bytes(
-                        &bytes,
-                        &crate::arm64_validate::OrderingContract::verified_default(),
-                    )?;
+                    let contract = if self.machine == Machine::Weak {
+                        crate::arm64_validate::OrderingContract::verified_weak()
+                    } else {
+                        crate::arm64_validate::OrderingContract::verified_default()
+                    };
+                    crate::arm64_validate::validate_binary_bytes(&bytes, &contract)?;
                 }
                 write_executable(self.output, &bytes)?;
             }
@@ -407,8 +462,9 @@ impl Build<'_> {
             Target::Aarch64 => " aarch64",
             Target::Riscv64 => " riscv64",
         };
+        let machine = if self.machine == Machine::Weak { " weak" } else { "" };
         let proof = if self.verdict { " with a verdict" } else if self.backend != Backend::Rustc { " (unproved)" } else { "" };
-        format!("{}{target}{proof}", self.backend.name())
+        format!("{}{target}{machine}{proof}", self.backend.name())
     }
 
     fn rustc_command(&self, edition: &str, options: &[&str]) -> Command {
@@ -502,8 +558,14 @@ impl Build<'_> {
             None => String::new(),
         };
         let proof = if self.verdict { "-verdict" } else { "" };
+        let machine_suffix = self.machine.cache_suffix();
+        let machine_flag = if self.machine == Machine::Weak {
+            format!(" --machine {}", self.machine.name())
+        } else {
+            String::new()
+        };
         let name = self.crate_name;
-        let stem = format!("{name}-{}-{}{}{proof}", self.backend.name(), self.target.name(), release.replace(" --", "-"));
+        let stem = format!("{name}-{}-{}{}{machine_suffix}{proof}", self.backend.name(), self.target.name(), release.replace(" --", "-"));
         let build_dir = format!("$builds/{stem}.XXXXXX");
         let host = host.with_locations(locations::Locations::standalone(&stem, name, self.source, self.project_root));
         let mut script = format!(
@@ -544,10 +606,10 @@ impl Build<'_> {
             }
         }
         script += &if self.verdict {
-            format!("bash \"$dir/rattle-verdict.sh\" --crate-name {name}{crate_dir_flag}{level}{release}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n")
+            format!("bash \"$dir/rattle-verdict.sh\" --crate-name {name}{crate_dir_flag}{level}{machine_flag}{release}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n")
         } else {
             format!(
-                "bash \"$dir/rattle-build.sh\" --backend {backend} --crate-name {name} --target {target}{release}{cpu}{panic}{proof_facts_flags}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n",
+                "bash \"$dir/rattle-build.sh\" --backend {backend} --crate-name {name} --target {target}{release}{cpu}{machine_flag}{panic}{proof_facts_flags}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n",
                 backend = self.backend.name(),
                 target = self.target.name(),
                 panic = if self.unwinds() && !library { " --panic-unwind" } else { "" },
@@ -564,6 +626,12 @@ impl Build<'_> {
             },
             target: self.target,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remote_script_for_test(&self, edition: &str, library: bool) -> Result<String, String> {
+        self.validate()?;
+        Ok(self.remote_build(edition, library)?.script)
     }
 }
 

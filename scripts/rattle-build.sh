@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--lib] [--crate-name NAME] [--edition YEAR] [--target x86_64|aarch64|riscv64] [--release] [--target-cpu NAME] [--no-alias-attributes] [--proof-facts FILE]... [--panic-unwind] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
+usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--lib] [--crate-name NAME] [--edition YEAR] [--target x86_64|aarch64|riscv64] [--release] [--target-cpu NAME] [--machine acquire-release|weak] [--no-alias-attributes] [--proof-facts FILE]... [--panic-unwind] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
 
 Builds a standalone program on the Rattle build host. With --lib, checks the library's interfaces
 and MIR without a main function or linker, then writes compiled to OUTPUT. With --release,
@@ -39,6 +39,11 @@ while [ $# -gt 0 ]; do
     --feature) features+=("$2"); shift 2 ;;
     --release) release=1; shift ;;
     --target-cpu) target_cpu=$2; shift 2 ;;
+    --machine)
+      case ${2:-} in
+        acquire-release|weak) emit_options+=("$1" "$2"); shift 2 ;;
+        *) echo "--machine takes acquire-release or weak" >&2; exit 2 ;;
+      esac ;;
     --no-alias-attributes) emit_options+=("$1"); shift ;;
     --proof-facts) emit_options+=("$1" "$2"); shift 2 ;;
     --panic-unwind) unwinds=1; shift ;;

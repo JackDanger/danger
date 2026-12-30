@@ -97,7 +97,11 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
     {
         return Err("--output applies only to build and run, `check --prove`, and `emit --functions`, `emit --records` and `emit --abi`".into());
     }
-    if (inv.target.is_some() || inv.verdict.is_some() || inv.trust_deps || inv.target_cpu.is_some())
+    if (inv.target.is_some()
+        || inv.verdict.is_some()
+        || inv.machine.is_some()
+        || inv.trust_deps
+        || inv.target_cpu.is_some())
         && !compile
     {
         return Err("target and proof options apply only to build and run".into());

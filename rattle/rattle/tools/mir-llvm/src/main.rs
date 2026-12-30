@@ -50,14 +50,14 @@ const USAGE: &str = "usage:
       and the emit fails if the MIR names another
   mir-llvm emit --verified PROGRAM --sha256 HEX [--references FILE]... [--features FILE]... [--hints FILE]...
                 [--target ..] [--target-cpu NAME] [--target-feature ..] [--no-alias-attributes]
-                --output FILE.ll
+                [--machine acquire-release|weak] --output FILE.ll
       the same, from the whole program that `rattle verdict --mir` verified, and from nothing else;
       it refuses the file unless its SHA-256 is HEX and the checksum the verdict wrote at its end
       holds. The `.references` files, which `rattle mir` writes for each crate, give reference
       parameters their alias attributes, its `.features` files their target features, and
       --hints accepts `.inline` files for inline and cold attributes unless --no-inline-hints
-      is set. --machine weak is refused until a verdict
-      records the machine it covers
+      is set. --machine weak lowers core's relaxed stores to monotonic (`str` on AArch64) when
+      the verdict's provenance records `machine=weak`
   mir-llvm dump FILTER MIR...
       print the functions and declarations whose names contain FILTER
   mir-llvm ops-test --crate NAME --template MIR --output FILE.rtm
@@ -170,9 +170,6 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
     }
     if hosted && (verified || unwinds) {
         return Err(format!("--hosted takes neither --verified nor --unwind: no verdict covers foreign code here, and hosted.c has no unwinder\n{USAGE}"));
-    }
-    if verified && machine == emit::Machine::Weak {
-        return Err(format!("--machine weak needs a verdict that records its machine\n{USAGE}"));
     }
     if library && verified {
         return Err(format!("--lib cannot be combined with --verified\n{USAGE}"));

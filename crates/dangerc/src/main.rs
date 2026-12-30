@@ -108,6 +108,7 @@ struct Invocation {
     edition: Option<String>,
     target_cpu: Option<String>,
     verdict: Option<bool>,
+    machine: Option<backend::Machine>,
     trust_deps: bool,
     output: Option<PathBuf>,
     bin: Option<String>,
@@ -225,6 +226,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         edition: None,
         target_cpu: None,
         verdict: None,
+        machine: None,
         trust_deps: false,
         output: None,
         bin: None,
@@ -301,6 +303,10 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             }
             "--verdict" => invocation.verdict = Some(true),
             "--unproved" => invocation.verdict = Some(false),
+            "--machine" => {
+                let value = args.next().ok_or("--machine takes acquire-release or weak")?;
+                invocation.machine = Some(backend::Machine::parse(&value)?);
+            }
             "--trust-deps" => invocation.trust_deps = true,
             "--target-cpu" => invocation.target_cpu = Some(args.next().ok_or("--target-cpu takes a name")?),
             "--output" => invocation.output = Some(PathBuf::from(args.next().ok_or("--output takes a path")?)),
@@ -318,12 +324,24 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
                 invocation.selection.locked = true;
                 invocation.selection.offline = true;
             }
-            "--arch" | "--memory-model" => {
+            "--arch" => {
                 let value = args.next().ok_or("--arch takes x86_64, aarch64, or rc11")?;
                 invocation.arch = Some(
                     formal::MemoryModel::parse(&value)
                         .ok_or_else(|| format!("unknown memory model `{value}` (expected x86_64, aarch64, or rc11)"))?,
                 );
+            }
+            "--memory-model" => {
+                let value = args.next().ok_or("--memory-model takes x86_64, aarch64, rc11, acquire-release, or weak")?;
+                if let Ok(machine) = backend::Machine::parse(&value) {
+                    invocation.machine = Some(machine);
+                } else if let Some(model) = formal::MemoryModel::parse(&value) {
+                    invocation.arch = Some(model);
+                } else {
+                    return Err(format!(
+                        "unknown memory model `{value}` (expected x86_64, aarch64, rc11, acquire-release, or weak)"
+                    ));
+                }
             }
             "--optimize" | "--synthesize-orderings" => invocation.optimize = true,
             "--prove" => invocation.prove = true,
@@ -738,6 +756,7 @@ impl Source {
             None
         };
         let rustc = protected.as_ref().map_or(rustc, |p| p.rustc.clone());
+        let machine = invocation.machine.unwrap_or_default();
         let build = backend::Build {
             source: &self.native_source(),
             project_root: None,
@@ -750,6 +769,7 @@ impl Source {
             rustc: &rustc,
             target_cpu: invocation.target_cpu.as_deref(),
             verdict: invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release)),
+            machine,
             output: &output,
         };
         if invocation.on_host { return build.execute("2021", &invocation.passthrough); }
@@ -987,6 +1007,10 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
     if invocation.bin.is_some() && invocation.bench.is_some() {
         return Err("--bin and --bench cannot be used together".to_string());
     }
+    let machine = invocation.machine.unwrap_or_default();
+    if machine == backend::Machine::Weak && backend != Backend::Llvm {
+        return Err(format!("--machine weak requires --backend llvm (not {})", backend.name()));
+    }
     let request = cargo::Request {
         manifest,
         bin: invocation.bin.clone(),
@@ -996,6 +1020,7 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
         target,
         release: invocation.release,
         verdict,
+        machine,
         trust_deps: invocation.trust_deps,
         target_cpu: invocation.target_cpu.clone(),
         output: invocation.output.clone(),
@@ -1282,9 +1307,11 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     let slow = base.join("slow");
     let draft = wanted_at_once(invocation, backend) && !slow.exists();
     let rustc = if backend == Backend::Rustc { compiler::real(&home.shared()) } else { PathBuf::from("rustc") };
+    let machine = invocation.machine.unwrap_or_default();
     let output = invocation.output.clone().unwrap_or_else(|| {
         let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
         let target_suffix = target.suffix();
+        let machine_suffix = machine.cache_suffix();
         let release = if invocation.release { "-release" } else { "" };
         if library && invocation.command == "build" {
             return base.join(format!("lib{}{variants}{release}.rlib", direct.crate_name));
@@ -1296,7 +1323,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
             _ => String::new(),
         };
         let draft = if draft { "-draft" } else { "" };
-        base.join(format!("{}{variants}-{}{target_suffix}{release}{draft}{suffix}", direct.crate_name, backend.name()))
+        base.join(format!("{}{variants}-{}{target_suffix}{machine_suffix}{release}{draft}{suffix}", direct.crate_name, backend.name()))
     });
     let options: &[&str] = match invocation.command.as_str() {
         "build" if library => &["--crate-type=lib"],
@@ -1317,6 +1344,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
         rustc: &rustc,
         target_cpu: invocation.target_cpu.as_deref(),
         verdict,
+        machine,
         output: &output,
     };
     if invocation.rattle_deps {

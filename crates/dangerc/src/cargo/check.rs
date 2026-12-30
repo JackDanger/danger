@@ -273,6 +273,7 @@ pub(crate) fn prepare_check(
         target,
         release: false,
         verdict: false,
+        machine: backend::Machine::AcquireRelease,
         trust_deps: false,
         target_cpu: None,
         output: None,

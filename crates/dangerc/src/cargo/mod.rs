@@ -73,6 +73,8 @@ pub struct Request {
     pub release: bool,
     /// Prove the package with Rattle's antt theorem/verdict pipeline before linking.
     pub verdict: bool,
+    /// Memory-model machine for LLVM lowering and verdict provenance (`acquire-release` or `weak`).
+    pub machine: backend::Machine,
     /// Allow unproved third-party dependency crates as explicit trusted boundaries while
     /// still requiring the root crate itself to pass its antt proof.
     pub trust_deps: bool,
@@ -777,6 +779,9 @@ fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Reques
     }
     if request.verdict && request.trust_deps {
         flags.push_str(" --trust-deps");
+    }
+    if request.machine == backend::Machine::Weak {
+        flags.push_str(" --machine weak");
     }
     if let Some(cpu) = &request.target_cpu {
         if !cpu.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {

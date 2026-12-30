@@ -287,6 +287,7 @@ pub(crate) fn build(
         target: build.target,
         release: build.release,
         verdict: false,
+        machine: backend::Machine::AcquireRelease,
         trust_deps: false,
         target_cpu: build.target_cpu.map(str::to_owned),
         output: None,

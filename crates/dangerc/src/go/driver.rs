@@ -1085,6 +1085,7 @@ fn make_model_invocation(
         edition: None,
         target_cpu: None,
         verdict: None,
+        machine: None,
         trust_deps: false,
         output: None,
         bin: None,

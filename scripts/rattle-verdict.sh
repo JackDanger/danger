@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-verdict.sh [-O3 | --llvm [--target x86_64|aarch64] [--target-cpu NAME]] [--lib] [--crate-name NAME] [--edition YEAR] [--crate-dir DIR] [--release] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
+usage="usage: rattle-verdict.sh [-O3 | --llvm [--target x86_64|aarch64] [--target-cpu NAME] [--machine acquire-release|weak]] [--lib] [--crate-name NAME] [--edition YEAR] [--crate-dir DIR] [--release] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
 
 Proves a single-file Danger native program safe with the Rattle fork, on the build host, and
 writes the executable that the verdict compiles. A failed proof fails the script. The steps are
@@ -45,7 +45,7 @@ its own. The script reruns itself as \`DANGER_LIMIT 10m bash ...\`: each example
   DANGER_LIMIT    a command that runs the rest of its arguments within the time limit its first
                   gives, and within whatever memory limit the host sets (default timeout)"
 
-arguments=("$@") level=() llvm='' check='' edition=2021 crate_name='' crate_dir='' target=x86_64 target_cpu=''
+arguments=("$@") level=() llvm='' check='' edition=2021 crate_name='' crate_dir='' target=x86_64 target_cpu='' machine=acquire-release
 options_in=() positional=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -61,6 +61,11 @@ while [ $# -gt 0 ]; do
     --crate-dir) crate_dir=$2; shift 2 ;;
     --target-cpu) target_cpu=$2; shift 2 ;;
     --target) target=$2; shift 2 ;;
+    --machine)
+      case ${2:-} in
+        acquire-release|weak) machine=$2; shift 2 ;;
+        *) echo "--machine takes acquire-release or weak" >&2; exit 2 ;;
+      esac ;;
     --release) options_in+=(release); shift ;;
     --feature) options_in+=("feature=$2"); shift 2 ;;
     -h|--help) echo "$usage"; exit 0 ;;
@@ -74,6 +79,7 @@ if [[ -n $check ]]; then
 fi
 [ -z "$llvm" ] || [ ${#level[@]} -eq 0 ] || { echo "$usage" >&2; exit 2; }
 [ -n "$llvm" ] || [ -z "$target_cpu" ] || { echo "$usage" >&2; exit 2; }
+[ -n "$llvm" ] || [ "$machine" = acquire-release ] || { echo "--machine weak requires --llvm" >&2; exit 2; }
 case $target in
   x86_64) ;;
   aarch64) [ -n "$llvm" ] || { echo "$usage" >&2; exit 2; } ;;
@@ -260,8 +266,10 @@ for option in hints features; do
     [ ! -f "$file" ] || sidecars+=("--$option" "$file")
   done
 done
+machine_args=()
+[ "$machine" = acquire-release ] || machine_args=(--machine "$machine")
 MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} CLANG=$clang "$mir_llvm/compile.sh" --verified "$work/verdict" \
-  --sha256 "$sha256" "${references[@]}" ${sidecars[@]+"${sidecars[@]}"} --target "$target" --output "$work/$name" 2> "$work/compile.log" \
+  --sha256 "$sha256" "${references[@]}" ${sidecars[@]+"${sidecars[@]}"} --target "$target" ${machine_args[@]+"${machine_args[@]}"} --output "$work/$name" 2> "$work/compile.log" \
   || { cat "$work/compile.log" >&2; exit 1; }
 [ -z "${RATTLE_KEEP_IR:-}" ] || cp "$work/$name.ll" "$output.ll"
 if grep -q '^unsupported: ' "$work/compile.log"; then
@@ -272,6 +280,7 @@ fi
 
 record=$records/$sha256
 [ "$target" = x86_64 ] || record=$record-$target
+[ "$machine" = acquire-release ] || record=$record-$machine
 if [ ! -d "$record" ]; then
   mkdir -p "$records"
   staging=$(mktemp -d "$records/.$sha256.XXXXXX")
@@ -287,6 +296,7 @@ if [ ! -d "$record" ]; then
       echo "tool $(hash256 "$(realpath "$file")") $file"
     done
     echo "target $target"
+    echo "machine=$machine"
     if [ "$target" = aarch64 ]; then default_cpu=armv8-a; else default_cpu=x86-64-v3; fi
     echo "cpu ${target_cpu:-${CPU:-$default_cpu}}"
   } > "$staging/provenance"

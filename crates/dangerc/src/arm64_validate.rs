@@ -646,6 +646,17 @@ impl OrderingContract {
             expected_text_sha256: None,
         }
     }
+
+    /// Contract enforced on AArch64 `--verdict --machine weak` executables:
+    /// relaxed stores lower to plain `str` and relaxed RMWs lower to acquire-only
+    /// forms (`ldadda`/`swpa`/`casa`), while W^X, trap, sysreg and indirect-branch
+    /// invariants remain enforced.
+    pub fn verified_weak() -> Self {
+        Self {
+            forbid_relaxed_rmw: false,
+            ..Self::verified_default()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

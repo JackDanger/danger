@@ -4720,6 +4720,49 @@ mod tests {
     }
 
     #[test]
+    fn proved_slice_step_emits_gep_inbounds_and_unproved_omits_it() {
+        let with_addr_id = crate::program::item_id(&["core", "ptr", "with_addr_inbounds"]);
+        let bare = step(vec![Operand::Copy(0), Operand::Copy(1)], 2);
+        let non_bare = step(vec![Operand::Copy(0), Operand::Constant(Ty::Usize, 8)], 2);
+
+        // Proved bare step (listed in verdict's `program.steps`, as called by `split_first_mut`)
+        // emits `getelementptr inbounds i8`.
+        let mut proved = Program::load(&[]).unwrap();
+        proved.functions.insert(with_addr_id, ("core::ptr::with_addr_inbounds".into(), bare.clone()));
+        proved.steps.insert(with_addr_id);
+        let mut module = Module::new(&proved, Target::Aarch64);
+        let inst = module.instance(with_addr_id, vec![]);
+        let ir = module.instance_text(inst, with_addr_id, &[], "@with_addr_inbounds").unwrap();
+        assert!(
+            ir.contains("getelementptr inbounds i8, ptr "),
+            "expected inbounds GEP for proved bare step, got:\n{ir}"
+        );
+
+        // Unproved bare step (not in `program.steps`) omits `inbounds`.
+        let mut unproved = Program::load(&[]).unwrap();
+        unproved.functions.insert(with_addr_id, ("core::ptr::with_addr_inbounds".into(), bare));
+        let mut module = Module::new(&unproved, Target::Aarch64);
+        let inst = module.instance(with_addr_id, vec![]);
+        let ir = module.instance_text(inst, with_addr_id, &[], "@with_addr_inbounds").unwrap();
+        assert!(
+            ir.contains("getelementptr i8, ptr ") && !ir.contains("getelementptr inbounds"),
+            "expected plain GEP for unproved step, got:\n{ir}"
+        );
+
+        // Even if listed in `program.steps`, a non-bare function omits `inbounds`.
+        let mut bad_shape = Program::load(&[]).unwrap();
+        bad_shape.functions.insert(with_addr_id, ("core::ptr::with_addr_inbounds".into(), non_bare));
+        bad_shape.steps.insert(with_addr_id);
+        let mut module = Module::new(&bad_shape, Target::Aarch64);
+        let inst = module.instance(with_addr_id, vec![]);
+        let ir = module.instance_text(inst, with_addr_id, &[], "@with_addr_inbounds").unwrap();
+        assert!(
+            ir.contains("getelementptr i8, ptr ") && !ir.contains("getelementptr inbounds"),
+            "expected plain GEP for non-bare step, got:\n{ir}"
+        );
+    }
+
+    #[test]
     fn reborrows_compare_the_projected_pointer_and_preserve_the_assumption() {
         fn ir(base: Ty, projections: Vec<Projection>) -> String {
             let pair = TypeDefinition {
@@ -4846,6 +4889,87 @@ mod tests {
         assert_eq!(AtomicOrder::AcquireRelease.read_modify_write(), "acq_rel");
         assert_eq!(AtomicOrder::AcquireRelease.compare_exchange(), ("acq_rel", "acquire"));
         assert_eq!(AtomicOrder::SeqCst.read_modify_write(), "seq_cst");
+    }
+
+    #[test]
+    fn weak_machine_emits_monotonic_relaxed_store_and_acquire_load_on_aarch64() {
+        let store_id = crate::program::item_id(&[
+            "core", "sync", "atomic", "plain", "impl-Atomic-u64", "relaxed_store",
+        ]);
+        let load_id = crate::program::item_id(&[
+            "core", "sync", "atomic", "plain", "impl-Atomic-u64", "relaxed_load",
+        ]);
+        let relaxed_store = Function {
+            generics: Generics::default(),
+            parameters: vec![Ty::RawPointer, Ty::Int(IntTy::U64)],
+            result: Ty::Unit,
+            variables: vec![Ty::Unit],
+            entry: Entry::Start,
+            body: vec![
+                Statement::Assign(
+                    2,
+                    Rvalue::Intrinsic(
+                        Intrinsic::AtomicStore(Ordering::AcquireRelease, Ty::Int(IntTy::U64)),
+                        vec![Operand::Copy(0), Operand::Copy(1)],
+                    ),
+                ),
+                Statement::Return(Operand::Constant(Ty::Unit, 0)),
+            ],
+        };
+        let relaxed_load = Function {
+            generics: Generics::default(),
+            parameters: vec![Ty::RawPointer],
+            result: Ty::Int(IntTy::U64),
+            variables: vec![Ty::Int(IntTy::U64)],
+            entry: Entry::Start,
+            body: vec![
+                Statement::Assign(
+                    1,
+                    Rvalue::Intrinsic(
+                        Intrinsic::AtomicLoad(Ordering::AcquireRelease, Ty::Int(IntTy::U64)),
+                        vec![Operand::Copy(0)],
+                    ),
+                ),
+                Statement::Return(Operand::Copy(1)),
+            ],
+        };
+        let mut program = Program::load(&[]).unwrap();
+        program.functions.insert(
+            store_id,
+            ("core::sync::atomic::plain::impl-Atomic-u64::relaxed_store".into(), relaxed_store),
+        );
+        program.functions.insert(
+            load_id,
+            ("core::sync::atomic::plain::impl-Atomic-u64::relaxed_load".into(), relaxed_load),
+        );
+
+        // Under Machine::Weak on AArch64: relaxed store -> `store atomic ... monotonic` (plain `str`),
+        // relaxed load -> `load atomic ... acquire` (`ldar` / `ldapr`, no load buffering).
+        let mut weak_mod = Module::new(&program, Target::Aarch64);
+        weak_mod.machine = Machine::Weak;
+        let s_inst = weak_mod.instance(store_id, vec![]);
+        let s_ir = weak_mod.instance_text(s_inst, store_id, &[], "@relaxed_store").unwrap();
+        assert!(
+            s_ir.contains("store atomic i64 ") && s_ir.contains(" monotonic, align 8"),
+            "expected monotonic store atomic under Machine::Weak, got:\n{s_ir}"
+        );
+        assert!(!s_ir.contains(" release, align 8"));
+        let l_inst = weak_mod.instance(load_id, vec![]);
+        let l_ir = weak_mod.instance_text(l_inst, load_id, &[], "@relaxed_load").unwrap();
+        assert!(
+            l_ir.contains("load atomic i64, ptr ") && l_ir.contains(" acquire, align 8"),
+            "expected acquire load atomic under Machine::Weak, got:\n{l_ir}"
+        );
+
+        // Under Machine::AcquireRelease on AArch64: relaxed store -> `store atomic ... release` (`stlr`).
+        let mut acqrel_mod = Module::new(&program, Target::Aarch64);
+        acqrel_mod.machine = Machine::AcquireRelease;
+        let s_inst = acqrel_mod.instance(store_id, vec![]);
+        let s_ir = acqrel_mod.instance_text(s_inst, store_id, &[], "@relaxed_store").unwrap();
+        assert!(
+            s_ir.contains("store atomic i64 ") && s_ir.contains(" release, align 8"),
+            "expected release store atomic under Machine::AcquireRelease, got:\n{s_ir}"
+        );
     }
 
     #[test]
