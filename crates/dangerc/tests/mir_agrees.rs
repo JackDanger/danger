@@ -422,3 +422,25 @@ fn an_audit_of_a_program_that_catches_panics_answers_as_a_check_of_each_broken_p
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// No other check runs the cases of these two files. It fails too once a pass stands for unwinding: take the note
+/// about that out of both files then.
+#[test]
+#[ignore = "needs a Rattle toolchain"]
+fn the_unwind_examples_end_as_they_expect_and_a_pass_stays_unconfirmed() {
+    let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mir_unwind_examples");
+    let cases: [(&str, &[&str], &str); 4] = [
+        ("unwind_linear.dg", &[], "RESULT: FAIL"),
+        ("unwind_linear.dg", &["--variant", "no_ticket"], "No failure was found, but"),
+        ("unwind_worker.dg", &["--variant", "torn"], "RESULT: FAIL"),
+        ("unwind_worker.dg", &[], "No failure was found, but"),
+    ];
+    for (name, variant, said) in cases {
+        for fine in [&[][..], &["--fine"]] {
+            let (_, text) = checked(&home.join("examples").join(name), &cache, "mir", &[variant, fine].concat());
+            assert!(text.contains(said) && !text.contains("RESULT: PASS"), "{name} {variant:?} {fine:?}\n{text}");
+            assert!(said != "RESULT: FAIL" || text.contains(if variant.is_empty() { "barrier" } else { "balanced" }), "{name} {fine:?}\n{text}");
+        }
+    }
+}

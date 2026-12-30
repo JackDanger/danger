@@ -8,6 +8,7 @@ root=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 DANGER_STATE_MEMORY_MB="${DANGER_STATE_MEMORY_MB:-8192}"
 export DANGER_STATE_MEMORY_MB
 quick=false
+complete=false
 parallel=false
 mir_unwind=false
 only=
@@ -15,18 +16,21 @@ skip=
 while (( $# )); do
     case $1 in
         --quick) quick=true ;;
+        --complete) complete=true ;;
         --parallel) parallel=true ;;
         --mir-unwind) mir_unwind=true ;;
         --only) only+=" ${2:?--only needs an example name} "; shift ;;
         --skip) skip+=" ${2:?--skip needs an example name} "; shift ;;
-        -h|--help) echo "usage: scripts/verify.sh [--quick] [--parallel] [--mir-unwind] [--only NAME]... [--skip NAME]..."; exit 0 ;;
+        -h|--help) echo "usage: scripts/verify.sh [--quick] [--complete] [--parallel] [--mir-unwind] [--only NAME]... [--skip NAME]..."; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
 done
 
+# The Cargo projects call nothing outside their models, so the local checker judges them.
+models=("$root"/examples/{mixed_cargo,cargo_companion} "$root"/examples/*.dg "$root"/bench/agent/*/*.dg "$root"/bench/native/*.dg)
 for name in $only $skip; do
-    if [[ ! -e $root/examples/$name ]]; then
+    if [[ " ${models[*]##*/} " != *" $name "* ]]; then
         echo "no such example: $name" >&2
         exit 2
     fi
@@ -34,6 +38,12 @@ done
 
 selected() {
     [[ ( -z $only || $only == *" $1 "* ) && $skip != *" $1 "* ]]
+}
+
+# With --complete, a case that got no verdict fails the run.
+judged() {
+    if ! $complete; then cat; return; fi
+    awk '{ print; fflush() } /^[0-9]+ matched.*(deferred|skipped)/ { gap = 1 } END { exit gap }'
 }
 
 check_example() {
@@ -49,7 +59,7 @@ check_example() {
         return
     fi
     "$root/danger" test "$example" "$@" -- --allow-slow-storage \
-        2> >(grep -v '^danger: ' >&2)
+        2> >(grep -v '^danger: ' >&2) | judged
 }
 
 # Give the largest state space its own worker. Only overlap one other
@@ -62,14 +72,7 @@ if $parallel && selected paxos.dg && [[ -f $root/examples/paxos.dg ]]; then
     pid=$!
 fi
 failed=
-# mixed_cargo is a Cargo project. Its models call nothing outside their files, so the local checker
-# judges them.
-if selected mixed_cargo && [[ -d $root/examples/mixed_cargo ]]; then
-    if ! check_example "$root/examples/mixed_cargo"; then
-        failed+=" mixed_cargo"
-    fi
-fi
-for example in "$root"/examples/*.dg; do
+for example in "${models[@]}"; do
     if ! selected "${example##*/}"; then continue; fi
     if [[ -n $pid && $example == "$root/examples/paxos.dg" ]]; then continue; fi
     if ! check_example "$example"; then
