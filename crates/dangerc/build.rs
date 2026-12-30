@@ -7,10 +7,25 @@ use std::fs;
 use std::path::Path;
 
 fn main() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let manifest = Path::new(&manifest_dir);
     let dir = manifest.join("..").join("danger-rt");
     println!("cargo:rerun-if-changed={}", dir.join("Cargo.toml").display());
-    println!("cargo:rerun-if-changed={}", dir.join("src").display());
+    watch_tree(&dir.join("src"));
+    println!("cargo:rerun-if-changed={}", manifest.join("Cargo.toml").display());
+    watch_tree(&manifest.join("src"));
+    println!("cargo:rerun-if-changed={}", manifest.join("../../AGENTS.md").display());
+    for extra in [
+        "../../scripts/cargo-build.sh",
+        "../../scripts/cargo-verdict.sh",
+        "../../scripts/cargo-check.sh",
+        "../../scripts/rattle-library.sh",
+        "../../scripts/rattle-build.sh",
+        "../../scripts/rattle-verdict.sh",
+        "../../bench/agent/counter/counter.dg",
+    ] {
+        println!("cargo:rerun-if-changed={}", manifest.join(extra).display());
+    }
     let hash = runtime_hash(&dir).expect("the runtime crate's sources can be read");
     println!("cargo:rustc-env=DANGER_RUNTIME_HASH={hash:016x}");
     commit(manifest);
@@ -31,6 +46,23 @@ fn main() {
             let rs = strip_dg_verification_items(&src);
             let stem = path.file_stem().and_then(|s| s.to_str()).expect("dg stem");
             fs::write(out_dir.join(format!("{stem}.rs")), rs).expect("write compiled .dg module");
+        }
+    }
+}
+
+fn watch_tree(dir: &Path) {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            watch_tree(&path);
+        } else {
+            println!("cargo:rerun-if-changed={}", path.display());
         }
     }
 }
