@@ -385,3 +385,32 @@ fn a_licensing_proof_counts_the_wrapped_value_of_an_overflow() {
     let out = build();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn danger_prove_trace_reports_solver_work_summary() {
+    if !start::live_z3() {
+        eprintln!("skipped: z3 is not on PATH");
+        return;
+    }
+    let p = Project::new("trace-summary");
+    fs::remove_file(p.0.join("bin/z3")).unwrap();
+    p.write(
+        "m.dg",
+        "shared x: u8 = 0;\nproc p { store x = 1; }\ninvariant ok: x <= 1;\nexpect [] => pass;\n",
+    );
+    let out = p
+        .cmd()
+        .env("DANGER_Z3", start::real_z3())
+        .env("DANGER_PROVE_TRACE", "1")
+        .args(["prove", "m.dg", "--fresh"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}\n{stderr}", String::from_utf8_lossy(&out.stdout));
+    assert!(stderr.contains("solver work summary"), "{stderr}");
+    for bucket in ["local_hit=", "local_miss=", "z3_query=", "z3_model=", "core_local=", "core_z3="] {
+        assert!(stderr.contains(bucket), "missing {bucket} in:\n{stderr}");
+    }
+    assert!(stderr.contains("units"), "{stderr}");
+    assert!(stderr.contains("ms"), "{stderr}");
+}

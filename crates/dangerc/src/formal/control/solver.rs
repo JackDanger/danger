@@ -83,9 +83,111 @@ pub fn tracing() -> bool {
     *ON.get_or_init(|| std::env::var_os("DANGER_PROVE_TRACE").is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
+#[derive(Clone, Copy)]
+enum AskKind {
+    Query,
+    Model,
+    Core,
+}
+
+#[derive(Default)]
+struct Bucket {
+    count: AtomicU64,
+    units: AtomicU64,
+    nanos: AtomicU64,
+}
+
+impl Bucket {
+    fn reset(&self) {
+        self.count.store(0, Relaxed);
+        self.units.store(0, Relaxed);
+        self.nanos.store(0, Relaxed);
+    }
+
+    fn record(&self, units: u64, elapsed: Duration) {
+        self.count.fetch_add(1, Relaxed);
+        self.units.fetch_add(units, Relaxed);
+        self.nanos.fetch_add(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX), Relaxed);
+    }
+
+    fn snap(&self) -> (u64, u64, u64) {
+        (self.count.load(Relaxed), self.units.load(Relaxed), self.nanos.load(Relaxed))
+    }
+}
+
+#[derive(Default)]
+struct TraceStats {
+    local_hit: Bucket,
+    local_miss: Bucket,
+    z3_query: Bucket,
+    z3_model: Bucket,
+    core_local: Bucket,
+    core_z3: Bucket,
+}
+
+impl TraceStats {
+    fn reset(&self) {
+        self.local_hit.reset();
+        self.local_miss.reset();
+        self.z3_query.reset();
+        self.z3_model.reset();
+        self.core_local.reset();
+        self.core_z3.reset();
+    }
+
+    fn format(&self) -> String {
+        let fmt_bucket = |name: &str, b: &Bucket| {
+            let (count, units, nanos) = b.snap();
+            format!("{name}={count} ({units} units, {:.1} ms)", nanos as f64 / 1e6)
+        };
+        format!(
+            "danger prove: solver work summary: {}, {}, {}, {}, {}, {}",
+            fmt_bucket("local_hit", &self.local_hit),
+            fmt_bucket("local_miss", &self.local_miss),
+            fmt_bucket("z3_query", &self.z3_query),
+            fmt_bucket("z3_model", &self.z3_model),
+            fmt_bucket("core_local", &self.core_local),
+            fmt_bucket("core_z3", &self.core_z3),
+        )
+    }
+}
+
+static TRACE_STATS: TraceStats = TraceStats {
+    local_hit: Bucket { count: AtomicU64::new(0), units: AtomicU64::new(0), nanos: AtomicU64::new(0) },
+    local_miss: Bucket { count: AtomicU64::new(0), units: AtomicU64::new(0), nanos: AtomicU64::new(0) },
+    z3_query: Bucket { count: AtomicU64::new(0), units: AtomicU64::new(0), nanos: AtomicU64::new(0) },
+    z3_model: Bucket { count: AtomicU64::new(0), units: AtomicU64::new(0), nanos: AtomicU64::new(0) },
+    core_local: Bucket { count: AtomicU64::new(0), units: AtomicU64::new(0), nanos: AtomicU64::new(0) },
+    core_z3: Bucket { count: AtomicU64::new(0), units: AtomicU64::new(0), nanos: AtomicU64::new(0) },
+};
+
+pub fn reset_trace_stats() {
+    TRACE_STATS.reset();
+}
+
+pub fn trace_summary() -> Option<String> {
+    tracing().then(|| TRACE_STATS.format())
+}
+
+struct KindGuard(AskKind);
+
+impl KindGuard {
+    fn enter(kind: AskKind) -> Self {
+        let prev = ASK_KIND.with(|k| k.replace(kind));
+        Self(prev)
+    }
+}
+
+impl Drop for KindGuard {
+    fn drop(&mut self) {
+        ASK_KIND.with(|k| k.set(self.0));
+    }
+}
+
 thread_local! {
     /// What the queries of this thread are about, for [`dump`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static ASK_KIND: std::cell::Cell<AskKind> = const { std::cell::Cell::new(AskKind::Query) };
 }
 
 /// Runs `f` with its queries labelled `label` in a dump.
@@ -612,13 +714,19 @@ impl Solver {
     /// if it came from a tactic that does not say.
     pub fn core(&mut self) -> Result<Option<Vec<usize>>, Halt> {
         if self.answered == OWN {
+            let started = tracing().then(Instant::now);
             let (core, work) = self.own_core();
-            self.written += work / SCALE;
+            let units = work / SCALE;
+            self.written += units;
             if core.is_some() {
+                if let Some(started) = started {
+                    TRACE_STATS.core_local.record(units, started.elapsed());
+                }
                 return Ok(core);
             }
             // Without a core, a proof keeps every fact, and each of them has to be proved again.
             let (command, most) = LADDER[0];
+            let _kind = KindGuard::enter(AskKind::Core);
             match self.ask(&Meter::new(REST, self.guard), command, most)? {
                 Verdict::Unsat => self.answered = command,
                 Verdict::Unknown => return Ok(None),
@@ -638,12 +746,16 @@ impl Solver {
     }
 
     fn named(&mut self) -> Result<Option<Vec<usize>>, Halt> {
+        let started = tracing().then(Instant::now);
         self.write("(get-unsat-core)\n")?;
         self.flush()?;
         let line = self.line()?;
         let names = line.strip_prefix('(').and_then(|l| l.strip_suffix(')'));
         let names = names.ok_or_else(|| Halt::Failed(format!("unexpected z3 answer: {line}")))?;
         self.talk.understood()?;
+        if let Some(started) = started {
+            TRACE_STATS.core_z3.record(0, started.elapsed());
+        }
         Ok(names.split_whitespace().map(|n| n.strip_prefix('h').and_then(|n| n.parse().ok())).collect())
     }
 
@@ -841,6 +953,7 @@ impl Solver {
         if self.off || self.expected && self.alone == Alone::Shown {
             return Ok(None);
         }
+        let started = tracing().then(Instant::now);
         let most = scale(MOST);
         let mut unread = true;
         let before = Before::of(&self.script, most);
@@ -851,12 +964,21 @@ impl Solver {
             said
         });
         (self.unread, self.before) = (unread, before);
-        meter.charge(work / SCALE)?;
+        let units = work / SCALE;
+        meter.charge(units)?;
         let verdict = match found {
             Some(true) => Verdict::Sat,
             Some(false) if self.alone == Alone::Any => Verdict::Unsat,
-            _ => return Ok(None),
+            _ => {
+                if let Some(started) = started {
+                    TRACE_STATS.local_miss.record(units, started.elapsed());
+                }
+                return Ok(None);
+            }
         };
+        if let Some(started) = started {
+            TRACE_STATS.local_hit.record(units, started.elapsed());
+        }
         self.answered = OWN;
         Ok(Some(verdict))
     }
@@ -886,6 +1008,14 @@ impl Solver {
         self.talk.understood()?;
         traced.done(verdict, self.counted, kept);
         self.took = self.counted.saturating_sub(before);
+        if let Some(started) = started {
+            let bucket = match ASK_KIND.with(|k| k.get()) {
+                AskKind::Query => &TRACE_STATS.z3_query,
+                AskKind::Model => &TRACE_STATS.z3_model,
+                AskKind::Core => &TRACE_STATS.core_z3,
+            };
+            bucket.record(self.took, started.elapsed());
+        }
         self.work += self.took;
         meter.charge(self.took)?;
         Ok(verdict)
@@ -1000,6 +1130,7 @@ impl Solver {
             }
             // z3 finds a counterexample too, if not the same.
             let meter = Meter::new(REST, self.guard);
+            let _kind = KindGuard::enter(AskKind::Model);
             let verdict = LADDER.iter().find_map(|&(command, most)| match self.ask(&meter, command, most) {
                 Ok(Verdict::Unknown) if command != INTEGERS => None,
                 _ if command == INTEGERS => None,
@@ -1574,5 +1705,32 @@ mod tests {
         println!("words: {count} formulas, {sat} with a model of the integers, {unsat} without one, as the words agree, {divided} that divide by a word");
         assert!(divided > 0, "no question that divides by a word was decided");
         assert!(sat * 10 > count && unsat * 20 > count, "too few to mean anything: {sat}, {unsat} of {count}");
+    }
+
+    #[test]
+    fn trace_stats_formats_all_six_buckets_and_resets() {
+        let stats = TraceStats::default();
+        stats.local_hit.record(12, Duration::from_millis(3));
+        stats.local_miss.record(4, Duration::from_millis(1));
+        stats.z3_query.record(250, Duration::from_millis(15));
+        stats.z3_model.record(80, Duration::from_millis(5));
+        stats.core_local.record(6, Duration::from_millis(2));
+        stats.core_z3.record(40, Duration::from_millis(7));
+        let line = stats.format();
+        assert!(line.contains("solver work summary"), "{line}");
+        for expected in [
+            "local_hit=1 (12 units, 3.0 ms)",
+            "local_miss=1 (4 units, 1.0 ms)",
+            "z3_query=1 (250 units, 15.0 ms)",
+            "z3_model=1 (80 units, 5.0 ms)",
+            "core_local=1 (6 units, 2.0 ms)",
+            "core_z3=1 (40 units, 7.0 ms)",
+        ] {
+            assert!(line.contains(expected), "{line}");
+        }
+        stats.reset();
+        let cleared = stats.format();
+        assert!(cleared.contains("local_hit=0 (0 units, 0.0 ms)"), "{cleared}");
+        assert!(cleared.contains("core_z3=0 (0 units, 0.0 ms)"), "{cleared}");
     }
 }

@@ -304,6 +304,16 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
     if let Some(all) = every(args) {
         return Ok(package::run(&all));
     }
+    struct SummaryGuard;
+    impl Drop for SummaryGuard {
+        fn drop(&mut self) {
+            if let Some(summary) = super::super::solver::trace_summary() {
+                eprintln!("{summary}");
+            }
+        }
+    }
+    super::super::solver::reset_trace_stats();
+    let _summary_guard = SummaryGuard;
     let mut settled = None;
     let mut receipt_ctx: Option<(PathBuf, PathBuf, Option<String>)> = None;
     let (json, answer) = match parse(args) {

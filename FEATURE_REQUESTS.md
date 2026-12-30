@@ -365,10 +365,6 @@ Where one does not hold yet, the gap is a request below.
   `Sat::propagate`, 22% of it for `termination.dg` and 7% for `two_phase_commit.dg`, so a faster one saves at most
   about 7% and 4% of all CPU time. Done when finding takes under 10 s and
   checking under 1 s on an idle machine.
-- **Account for repeated solver work in directed search.** The search can reuse
-  a checked local refutation and still ask Z3 to choose counterexamples. Done
-  when a trace reports time and work units separately for local hits, misses
-  and the remaining Z3 calls, including unsatisfiable cores.
 - **Keep the built-in solver's arithmetic between rounds.** `solver.dg` fills a new `LiaSolver` and `EufSolver`
   for each assignment that SAT finds and learns one lemma from it. With `DANGER_Z3=builtin` a check of
   `two_phase_commit.dg` takes about 20 s, nearly all of it in five questions about integers. Done when it takes
