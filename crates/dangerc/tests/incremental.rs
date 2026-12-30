@@ -1443,3 +1443,41 @@ mod daemon_watchdog_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+/// Whether `name` runs from PATH.
+fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
+}
+
+/// Rattle takes an export only as `#[unsafe(no_mangle)]`. The native program of a `.dg` file, its own
+/// entries and those its author wrote as `#[no_mangle]`, builds with the llvm back end and runs.
+#[test]
+fn a_dg_program_with_exports_builds_with_the_llvm_back_end() {
+    if !cfg!(unix) || !has_local_rattle_toolchain() {
+        return;
+    }
+    if !on_path("clang-19") || !on_path("ld.lld") {
+        eprintln!("skipped: the llvm back end needs clang-19 and ld.lld on PATH");
+        return;
+    }
+    let dir = temp_dir();
+    let target = dir.join("t");
+    fs::write(
+        dir.join("ex.dg"),
+        "shared total: u64 = 0;\n\
+         #[no_mangle]\npub extern \"C\" fn ex_twice(x: u64) -> u64 { x * 2 }\n\
+         proc adder[i in 0..3] {\n    fetch total += ex_twice(1);\n}\n",
+    )
+    .unwrap();
+    let out = run_danger(&["build", "ex.dg", "--backend", "llvm"], &dir, &target, &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let program = String::from_utf8_lossy(&out.stdout).lines().last().unwrap().trim().to_owned();
+    let native = fs::read_to_string(target.join("danger").read_dir().unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("ex-")).unwrap().path().join("ex.rs")).unwrap();
+    let tight: String = native.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(!tight.contains("#[no_mangle]") && tight.contains("#[unsafe(no_mangle)]pubextern\"C\"fnex_twice"), "{native}");
+    let run = Command::new(&program).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("ex: all non-daemon processes finished"), "{}", String::from_utf8_lossy(&run.stderr));
+    let _ = run_danger(&["daemon", "stop"], &dir, &target, &[]);
+    let _ = fs::remove_dir_all(&dir);
+}

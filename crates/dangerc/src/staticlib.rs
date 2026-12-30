@@ -56,6 +56,42 @@ pub fn exported_names(source: &str) -> Vec<String> {
     names.into_iter().collect()
 }
 
+/// `source` with each `#[no_mangle]` and `#[export_name = ".."]` written `#[unsafe(..)]`, as edition
+/// 2024 and Rattle ask, and as rustc takes in every edition. Comments and strings are left alone.
+pub fn unsafe_exports(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let tokens = spanned_tokens(&chars);
+    let mut out = String::with_capacity(source.len() + 64);
+    let mut copied = 0;
+    let mut i = 0;
+    while i < tokens.len() {
+        let is = |k: usize, c: char| matches!(tokens.get(k), Some((Token::Punct(p), _)) if *p == c);
+        let word = |k: usize| match tokens.get(k) {
+            Some((Token::Ident(w), _)) => Some(w.as_str()),
+            _ => None,
+        };
+        if is(i, '#') && is(i + 1, '[') {
+            let close = match word(i + 2) {
+                Some("no_mangle") if is(i + 3, ']') => Some(i + 3),
+                Some("export_name") if is(i + 3, '=') && matches!(tokens.get(i + 4), Some((Token::Str(_), _))) && is(i + 5, ']') => Some(i + 5),
+                _ => None,
+            };
+            if let Some(close) = close {
+                let (body, end) = (tokens[i + 2].1.start, tokens[close - 1].1.end);
+                out.extend(&chars[copied..body]);
+                out.push_str("unsafe(");
+                out.extend(&chars[body..end]);
+                out.push(')');
+                copied = end;
+                i = close;
+            }
+        }
+        i += 1;
+    }
+    out.extend(&chars[copied..]);
+    out
+}
+
 #[derive(Debug, PartialEq)]
 enum Token {
     Ident(String),
@@ -66,12 +102,17 @@ enum Token {
 /// Rust's tokens, enough to find attributes and item names: comments are dropped, and string and
 /// character literals are single tokens, so that neither can be mistaken for an attribute.
 fn rust_tokens(source: &str) -> Vec<Token> {
-    let chars: Vec<char> = source.chars().collect();
+    spanned_tokens(&source.chars().collect::<Vec<_>>()).into_iter().map(|(token, _)| token).collect()
+}
+
+/// [`rust_tokens`], each with the chars it spans.
+fn spanned_tokens(chars: &[char]) -> Vec<(Token, std::ops::Range<usize>)> {
     let mut tokens = Vec::new();
     let mut i = 0;
     let at = |i: usize| chars.get(i).copied().unwrap_or('\0');
     while i < chars.len() {
         let c = chars[i];
+        let start = i;
         if c.is_whitespace() {
             i += 1;
         } else if c == '/' && at(i + 1) == '/' {
@@ -94,9 +135,9 @@ fn rust_tokens(source: &str) -> Vec<Token> {
                     i += 1;
                 }
             }
-        } else if let Some((end, text)) = raw_string(&chars, i) {
-            tokens.push(Token::Str(text));
+        } else if let Some((end, text)) = raw_string(chars, i) {
             i = end;
+            tokens.push((Token::Str(text), start..i));
         } else if c == '"' || (c == 'b' || c == 'c') && at(i + 1) == '"' {
             let mut j = if c == '"' { i + 1 } else { i + 2 };
             let mut text = String::new();
@@ -109,8 +150,8 @@ fn rust_tokens(source: &str) -> Vec<Token> {
                 }
                 j += 1;
             }
-            tokens.push(Token::Str(text));
             i = j + 1;
+            tokens.push((Token::Str(text), start..i));
         } else if c == '\'' {
             // A character literal (`'a'`, `'\n'`, `'\u{1F600}'`) or a lifetime (`'a`).
             if at(i + 1) == '\\' {
@@ -128,7 +169,6 @@ fn rust_tokens(source: &str) -> Vec<Token> {
                 }
             }
         } else if c.is_alphanumeric() || c == '_' {
-            let start = i;
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
                 i += 1;
             }
@@ -142,10 +182,10 @@ fn rust_tokens(source: &str) -> Vec<Token> {
                 }
                 word = chars[start..i].iter().collect();
             }
-            tokens.push(Token::Ident(word));
+            tokens.push((Token::Ident(word), start..i));
         } else {
-            tokens.push(Token::Punct(c));
             i += 1;
+            tokens.push((Token::Punct(c), start..i));
         }
     }
     tokens
@@ -493,6 +533,20 @@ mod ar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exports_are_written_unsafe_outside_comments_and_strings() {
+        let source = "#[no_mangle]\npub extern \"C\" fn a() {}\n#[ export_name = \"b_c\" ] pub extern \"C\" fn b() {}\n\
+            #[unsafe(no_mangle)] pub extern \"C\" fn c() {}\n// #[no_mangle]\nconst S: &str = \"#[no_mangle]\";\n#[inline] fn d() {}\n";
+        let written = unsafe_exports(source);
+        assert_eq!(
+            written,
+            "#[unsafe(no_mangle)]\npub extern \"C\" fn a() {}\n#[ unsafe(export_name = \"b_c\") ] pub extern \"C\" fn b() {}\n\
+            #[unsafe(no_mangle)] pub extern \"C\" fn c() {}\n// #[no_mangle]\nconst S: &str = \"#[no_mangle]\";\n#[inline] fn d() {}\n"
+        );
+        assert_eq!(exported_names(&written), exported_names(source));
+        assert_eq!(unsafe_exports(&written), written);
+    }
 
     #[test]
     fn the_exports_are_the_no_mangle_and_export_name_items() {

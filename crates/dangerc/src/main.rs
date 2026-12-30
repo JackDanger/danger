@@ -704,6 +704,7 @@ impl Source {
         let native = generated.native.expect("native lowering requested");
         // rustc refuses the attribute, and unwinds without it.
         let asks = self.program.unwinds && backend != Backend::Rustc;
+        let native = crate::staticlib::unsafe_exports(&native);
         write_if_changed(&self.native_source(), &if asks { format!("#![panic(unwind)] {native}") } else { native })?;
         write_if_changed(&src.join("check.rs"), &generated.checker)?;
         Ok(generated.weak)

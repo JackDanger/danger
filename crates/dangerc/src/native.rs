@@ -441,7 +441,7 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str,
     // The processes start in `__dg_start`, which `main` calls, and which a host links as the C symbol
     // `{name}_danger_start` (`danger build FILE.dg --lib` writes a static library): it spawns every
     // process, waits for the non-daemon ones and returns 0, with the daemons still running.
-    writeln!(out, "#[no_mangle]\npub extern \"C\" fn {name}_danger_start() -> i32 {{ __dg_start() }}\n").unwrap();
+    writeln!(out, "#[unsafe(no_mangle)]\npub extern \"C\" fn {name}_danger_start() -> i32 {{ __dg_start() }}\n").unwrap();
     out.push_str("fn main() { std::process::exit(__dg_start()) }\n\n");
     out.push_str("fn __dg_start() -> i32 {\n    let started = std::time::Instant::now();\n");
     out.push_str("    let globals: &'static __Globals = Box::leak(Box::new(__Globals::new()));\n");

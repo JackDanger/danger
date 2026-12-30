@@ -509,14 +509,14 @@ pub fn entries(program: &Program, name: &str, rt: Runtime) -> String {
     }
     out.push_str("}\n\n");
     // The C entries.
-    writeln!(out, "#[no_mangle]\npub extern \"C\" fn {name}_start() -> i32 {{ __dg_lib::start() }}").unwrap();
-    writeln!(out, "#[no_mangle]\npub extern \"C\" fn {name}_join() -> i32 {{ __dg_lib::join() }}").unwrap();
-    writeln!(out, "#[no_mangle]\npub extern \"C\" fn {name}_shutdown(mode: i32) -> i32 {{ __dg_lib::shutdown(mode) }}").unwrap();
-    writeln!(out, "#[no_mangle]\npub extern \"C\" fn {name}_cancelled() -> i32 {{ danger_rt::native::life::CANCEL.load(std::sync::atomic::Ordering::SeqCst) as i32 }}").unwrap();
-    writeln!(out, "#[no_mangle]\npub extern \"C\" fn {name}_danger_start() -> i32 {{ match __dg_lib::start() {{ 0 => __dg_lib::join(), failed => failed }} }}").unwrap();
+    writeln!(out, "#[unsafe(no_mangle)]\npub extern \"C\" fn {name}_start() -> i32 {{ __dg_lib::start() }}").unwrap();
+    writeln!(out, "#[unsafe(no_mangle)]\npub extern \"C\" fn {name}_join() -> i32 {{ __dg_lib::join() }}").unwrap();
+    writeln!(out, "#[unsafe(no_mangle)]\npub extern \"C\" fn {name}_shutdown(mode: i32) -> i32 {{ __dg_lib::shutdown(mode) }}").unwrap();
+    writeln!(out, "#[unsafe(no_mangle)]\npub extern \"C\" fn {name}_cancelled() -> i32 {{ danger_rt::native::life::CANCEL.load(std::sync::atomic::Ordering::SeqCst) as i32 }}").unwrap();
+    writeln!(out, "#[unsafe(no_mangle)]\npub extern \"C\" fn {name}_danger_start() -> i32 {{ match __dg_lib::start() {{ 0 => __dg_lib::join(), failed => failed }} }}").unwrap();
     writeln!(
         out,
-        "/// # Safety\n/// `msg` points at `len` bytes, or `len` is 0.\n#[no_mangle]\npub unsafe extern \"C\" fn {name}_post(pid: u32, msg: *const u8, len: usize) -> i32 {{\n\
+        "/// # Safety\n/// `msg` points at `len` bytes, or `len` is 0.\n#[unsafe(no_mangle)]\npub unsafe extern \"C\" fn {name}_post(pid: u32, msg: *const u8, len: usize) -> i32 {{\n\
          \x20   use std::sync::atomic::Ordering::SeqCst;\n\
          \x20   use danger_rt::native::life;\n\
          \x20   life::POSTING.fetch_add(1, SeqCst);\n\
@@ -530,7 +530,7 @@ pub fn entries(program: &Program, name: &str, rt: Runtime) -> String {
     .unwrap();
     writeln!(
         out,
-        "/// # Safety\n/// `msg` points at `len` bytes, or `len` is 0; `reply` is null or points at a `u64`.\n#[no_mangle]\npub unsafe extern \"C\" fn {name}_call(pid: u32, msg: *const u8, len: usize, reply: *mut u64) -> i32 {{\n\
+        "/// # Safety\n/// `msg` points at `len` bytes, or `len` is 0; `reply` is null or points at a `u64`.\n#[unsafe(no_mangle)]\npub unsafe extern \"C\" fn {name}_call(pid: u32, msg: *const u8, len: usize, reply: *mut u64) -> i32 {{\n\
          \x20   let bytes: &[u8] = if len == 0 || msg.is_null() {{ &[] }} else {{ unsafe {{ std::slice::from_raw_parts(msg, len) }} }};\n\
          \x20   let mut got: u64 = 0;\n\
          \x20   let called = __dg_lib::call(pid as usize, bytes, &mut got);\n\
@@ -543,7 +543,7 @@ pub fn entries(program: &Program, name: &str, rt: Runtime) -> String {
         let start = gen::index_start(proc);
         writeln!(
             out,
-            "#[no_mangle]\npub extern \"C\" fn {name}_pid_{n}(index: u32) -> u32 {{ let k = (index as usize).wrapping_sub({start}); if k < pid::count_{n}() {{ (pid::base_{n}() + k) as u32 }} else {{ u32::MAX }} }}"
+            "#[unsafe(no_mangle)]\npub extern \"C\" fn {name}_pid_{n}(index: u32) -> u32 {{ let k = (index as usize).wrapping_sub({start}); if k < pid::count_{n}() {{ (pid::base_{n}() + k) as u32 }} else {{ u32::MAX }} }}"
         )
         .unwrap();
     }
