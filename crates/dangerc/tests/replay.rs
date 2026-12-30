@@ -129,6 +129,13 @@ fn strings_records_enums_and_results_cross_a_trace_as_json() {
         (r#"{"call": "widest", "args": [[[1, "Huge"]]]}"#, 4, "is no `Kind`: a variant's name, or an object of one (Wide, Compact, Packed, Ranged)"),
         (r#"{"call": "format_part_name", "args": [7]}"#, 4, "is no `PartName`, an object of its fields"),
     ];
+    // Every JSON escape is the character it stands for.
+    let escapes = r#"{"call": "format_part_name", "args": [{"partition": "a\b\f\n\r\t\"\\\/\u000c\u00e9\ud83d\ude00", "min_block": 1, "max_block": 2, "level": 0}], "result": "a\u0008\u000c\n\r\t\"\\/\f\u00e9\ud83d\ude00_1_2_0"}"#;
+    let (code, text) = replay_codec(&format!("{escapes}\n"));
+    assert_eq!(code, 0, "{text}");
+    let (code, text) = replay_codec("{\"call\": \"format_part_name\", \"args\": [{\"partition\": \"\\q\"}]}\n");
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("\\q is no JSON escape"), "{text}");
     for (line, want, said) in cases {
         let (code, text) = replay_codec(&format!("{line}\n"));
         assert_eq!(code, want, "{line}: {text}");

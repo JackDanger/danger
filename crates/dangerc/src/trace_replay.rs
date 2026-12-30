@@ -54,6 +54,11 @@ impl Json {
 struct Reader<'a> { s: &'a [u8], at: usize }
 
 impl Reader<'_> {
+    fn hex4(&mut self) -> Result<u32, String> {
+        let hex = std::str::from_utf8(self.s.get(self.at..self.at + 4).ok_or("a short \\u")?).map_err(|e| e.to_string())?;
+        self.at += 4;
+        u32::from_str_radix(hex, 16).map_err(|e| format!("\\u{hex}: {e}"))
+    }
     fn ws(&mut self) { while self.at < self.s.len() && (self.s[self.at] as char).is_ascii_whitespace() { self.at += 1; } }
     fn value(&mut self) -> Result<Json, String> {
         self.ws();
@@ -106,11 +111,22 @@ impl Reader<'_> {
                         b'\\' => {
                             let e = *self.s.get(self.at).ok_or("a string is not closed")?;
                             self.at += 1;
-                            out.push(match e { b'n' => '\n', b't' => '\t', b'r' => '\r', b'u' => {
-                                let hex = std::str::from_utf8(self.s.get(self.at..self.at + 4).ok_or("a short \\u")?).map_err(|e| e.to_string())?;
-                                self.at += 4;
-                                char::from_u32(u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?).unwrap_or('?')
-                            } other => other as char });
+                            out.push(match e {
+                                b'n' => '\n', b't' => '\t', b'r' => '\r', b'b' => '\u{8}', b'f' => '\u{c}', b'"' => '"', b'\\' => '\\', b'/' => '/',
+                                b'u' => {
+                                    let unit = self.hex4()?;
+                                    // A UTF-16 surrogate pair is one character, written as two escapes.
+                                    if (0xD800..0xDC00).contains(&unit) && self.s.get(self.at..self.at + 2) == Some(&b"\\u"[..]) {
+                                        self.at += 2;
+                                        let low = self.hex4()?;
+                                        if !(0xDC00..0xE000).contains(&low) { return Err(format!("\\u{unit:04x} is not followed by a low surrogate")); }
+                                        char::from_u32(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)).ok_or("a bad surrogate pair")?
+                                    } else {
+                                        char::from_u32(unit).ok_or_else(|| format!("\\u{unit:04x} is a lone surrogate"))?
+                                    }
+                                }
+                                other => return Err(format!("\\{} is no JSON escape", other as char)),
+                            });
                         }
                         _ => {
                             let start = self.at - 1;
