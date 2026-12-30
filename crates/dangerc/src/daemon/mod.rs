@@ -28,6 +28,14 @@ pub(crate) use self::stdlib::{
 use self::stdlib::STDLIB_LIST;
 
 const DEFAULT_IDLE_SECS: u64 = 1800;
+/// How long a daemon stays idle before it ends for a machine that is short of memory. It may hold a gigabyte.
+const SHORT_IDLE_SECS: u64 = 120;
+/// The time of the last activity while a build runs.
+const BUSY: u64 = u64::MAX;
+
+fn has_idled_enough(idle: u64, limit: u64, is_memory_short: impl FnOnce() -> bool) -> bool {
+    idle >= limit || (idle >= SHORT_IDLE_SECS && is_memory_short())
+}
 
 /// Resolve `.pfacts` paths for a Rattle build: prefers `RATTLE_PROOF_FACTS` when set,
 /// otherwise auto-detects a sibling `<source>.pfacts` (e.g. `foo.rs.pfacts`, as emitted by
@@ -798,7 +806,7 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
                 break;
             }
             let elapsed = now_secs().saturating_sub(watchdog_activity.load(Ordering::Relaxed));
-            if elapsed >= idle_secs {
+            if has_idled_enough(elapsed, idle_secs, danger_rt::check::memory_is_short) {
                 if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&watchdog_sock) {
                     let _ = s.write_all(b"STOP\n");
                 }
@@ -839,6 +847,7 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
                 let _ = stream.write_all(b"MISMATCH\n");
                 break;
             }
+            last_activity.store(BUSY, Ordering::Relaxed);
             if initial_round_pending {
                 initial_round_pending = false;
             } else {
@@ -880,6 +889,7 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
             if !diag.is_empty() {
                 let _ = stream.write_all(&diag);
             }
+            last_activity.store(now_secs(), Ordering::Relaxed);
         }
     }
 
@@ -895,7 +905,16 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_rattle_stderr, FileStamp};
+    use super::{filter_rattle_stderr, has_idled_enough, FileStamp};
+
+    #[test]
+    fn an_idle_daemon_ends_sooner_when_memory_is_short() {
+        assert!(!has_idled_enough(119, 1800, || true));
+        assert!(has_idled_enough(120, 1800, || true));
+        assert!(!has_idled_enough(1799, 1800, || false));
+        assert!(has_idled_enough(1800, 1800, || false));
+        assert!(has_idled_enough(5, 5, || false));
+    }
 
     #[test]
     fn file_stamp_roundtrips() {

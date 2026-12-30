@@ -12,6 +12,15 @@ pub(super) fn has_room_for(more: u64) -> bool {
     free().is_some_and(|free| fits(more, free))
 }
 
+/// Whether less than an eighth of the memory is free. `false` where the system does not say.
+pub fn is_short() -> bool {
+    free().is_some_and(is_little)
+}
+
+fn is_little(free: Free) -> bool {
+    free.bytes < free.of / 8
+}
+
 /// Has the allocator give blocks larger than this back as soon as they are freed. The tables of the tree are made
 /// anew as they grow, by any thread, and glibc would keep the old ones for the thread that made them.
 #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(unused_variables))]
@@ -144,6 +153,12 @@ mod tests {
         assert!(!fits(GIB + 1, free(6, 16)));
         assert!(!fits(1, free(1, 2)), "1 GiB stays free on a small machine");
         assert!(!fits(u64::MAX, free(6, 16)));
+    }
+
+    #[test]
+    fn less_than_an_eighth_is_short() {
+        assert!(is_little(Free { bytes: 2 * GIB - 1, of: 16 * GIB }));
+        assert!(!is_little(Free { bytes: 2 * GIB, of: 16 * GIB }));
     }
 
     #[test]
