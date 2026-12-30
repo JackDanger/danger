@@ -1646,11 +1646,16 @@ impl Lowerer<'_> {
             } else if self.proc.index.as_ref().is_none_or(|(index, ..)| index != name)
                 && self.hoisted.iter().any(|h| !h.aux && h.name == name && !crate::gen::is_copy_prim(&h.ty))
             {
-                // Aux code reads a real local through a copy: a move into aux state (`names = ns`) must not
-                // take the value the program keeps (it is written back to the frame after the step).
-                // The index and other words are numbers, which nothing moves; a copy of the index would
-                // also seem to tell processes apart.
-                write!(bound, "let {name} = {name}.clone(); ").unwrap();
+                // Aux code borrows a real local when it only reads it (`ns.len()`, `ns[i]`);
+                // otherwise it clones so a move into aux state (`names = ns`) does not take the
+                // value the program keeps (it is written back to the frame after the step).
+                // The index and other words are numbers, which nothing moves; a copy of the index
+                // would also seem to tell processes apart.
+                if crate::array_ref::aux_can_borrow_local(tokens, name) {
+                    write!(bound, "let {name} = &{name}; ").unwrap();
+                } else {
+                    write!(bound, "let {name} = {name}.clone(); ").unwrap();
+                }
                 taken.push(name);
             }
         }

@@ -2049,3 +2049,75 @@ fn a_local_that_only_a_string_reads_is_kept() {
         assert!(out.contains("INVARIANT VIOLATED: `small`"), "{out}");
     }
 }
+
+#[test]
+fn tuple_and_generic_structs_with_large_arrays_compile_and_check() {
+    let source = r#"
+struct TupleBuf([u64; 40], u64);
+struct GenBuf<T> {
+    items: [T; 40],
+    count: usize,
+}
+struct GenTuple<T>([T; 40]);
+
+shared done: u64 = 0;
+
+proc worker {
+    let mut tb: TupleBuf = TupleBuf::default();
+    tb.0[39] = 7;
+    tb.1 = 1;
+    let mut gb: GenBuf<u64> = GenBuf::default();
+    gb.items[39] = tb.0[39];
+    gb.count = 40;
+    let gt: GenTuple<u64> = GenTuple::default();
+    store done = gb.items[39] + tb.1 + gt.0[0];
+}
+
+invariant ok: done == 0 || done == 8;
+"#;
+    let (native_rs, model_rs) = compiles(source);
+    for rs in [&native_rs, &model_rs] {
+        assert!(rs.contains("impl Default for TupleBuf"), "missing TupleBuf Default:\n{rs}");
+        assert!(rs.contains("impl<T> Default for GenBuf<T> where T: Default"), "missing GenBuf Default:\n{rs}");
+        assert!(rs.contains("impl<T> Default for GenTuple<T> where T: Default"), "missing GenTuple Default:\n{rs}");
+        assert!(rs.contains("std::array::from_fn"), "expected from_fn in Default impls:\n{rs}");
+    }
+    let (code, _, out) = run_local_check("large_array_tuple_and_generic_structs", source);
+    assert_eq!(code, 0, "expected check to pass:\n{out}");
+}
+
+#[test]
+fn aux_block_borrows_read_only_local_and_clones_moved_local() {
+    let source = r#"
+shared step: u64 = 0;
+aux last_len: usize = 0;
+aux names: Vec<u64> = Vec::new();
+
+proc worker {
+    let ns: Vec<u64> = vec![1, 2, 3];
+    store step = 1;
+    aux { last_len = ns.len(); }
+    store step = 2;
+    aux { names = ns; }
+    store step = ns.len() as u64;
+}
+
+invariant ok: step <= 3 && last_len <= 3 && names.len() <= 3;
+"#;
+    let (_, model_rs) = compiles(source);
+    assert!(
+        model_rs.contains("let ns = &ns; { last_len = ns . len () ; }")
+            || model_rs.contains("let ns = &ns; "),
+        "read-only aux block should borrow `ns` without cloning:\n{model_rs}"
+    );
+    assert!(
+        model_rs.contains("let ns = ns.clone(); "),
+        "moving aux block should still clone `ns`:\n{model_rs}"
+    );
+    // Exactly one clone (for `names = ns`) and one borrow (for `ns.len()`).
+    assert_eq!(model_rs.matches("let ns = &ns;").count(), 1, "expected 1 borrow of ns:\n{model_rs}");
+    assert_eq!(model_rs.matches("let ns = ns.clone();").count(), 1, "expected 1 clone of ns:\n{model_rs}");
+
+    let (code, _, out) = run_local_check("aux_borrow_vs_clone", source);
+    assert_eq!(code, 0, "expected check to pass:\n{out}");
+}

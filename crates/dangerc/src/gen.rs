@@ -265,44 +265,210 @@ pub fn envelope(program: &Program, symbols: &Symbols) -> String {
     out
 }
 
-/// `impl Default` for a plain struct with named fields of which one is an array, or None (derive it).
-fn struct_default(name: &str, body: &[Token]) -> Option<String> {
-    let open = body.iter().position(|t| t.is("{"))?;
-    if body[..open].iter().any(|t| t.is("<") || t.is("where")) || !body.last()?.is("}") {
-        return None;
-    }
-    let mut fields = Vec::new();
-    let mut any_array = false;
-    for part in crate::sugar::split_top(&body[open + 1..body.len() - 1], ",") {
-        let mut at = 0;
-        while at < part.len() && part[at].is("#") {
-            at += 2; // `#` and its `[..]` group: split_top keeps the group's tokens, skip to its close
-            let mut depth = 1i32;
-            while at < part.len() && depth > 0 {
-                depth += part[at].is("[") as i32 - part[at].is("]") as i32;
-                at += 1;
-            }
-        }
-        if part.get(at).is_some_and(|t| t.is("pub")) {
-            at += 1;
-            if part.get(at).is_some_and(|t| t.is("(")) {
-                while at < part.len() && !part[at].is(")") {
-                    at += 1;
-                }
-                at += 1;
-            }
-        }
-        if at == part.len() {
+/// Splits `tokens` on top-level `sep`, tracking `()`, `[]`, `{}` and `<>` depth.
+fn split_top_angles(tokens: &[Token], sep: &str) -> Vec<Vec<Token>> {
+    let mut parts = vec![Vec::new()];
+    let mut depth = 0i32;
+    for t in tokens {
+        if depth == 0 && t.is(sep) {
+            parts.push(Vec::new());
             continue;
         }
-        let (field, colon, ty) = (part.get(at)?, part.get(at + 1)?, part.get(at + 2..)?);
-        if !field.is_ident() || !colon.is(":") || ty.is_empty() {
+        match t.text.as_str() {
+            "(" | "[" | "{" | "<" => depth += 1,
+            ")" | "]" | "}" | ">" if depth > 0 => depth -= 1,
+            ">>" if depth >= 2 => depth -= 2,
+            _ => {}
+        }
+        parts.last_mut().unwrap().push(t.clone());
+    }
+    parts
+}
+
+/// Skips leading `#[...]` attributes and `pub` / `pub(...)` visibility on a struct field.
+fn skip_field_prefix(part: &[Token]) -> usize {
+    let mut at = 0;
+    while at < part.len() && part[at].is("#") {
+        at += 2; // `#` and `[`
+        let mut depth = 1i32;
+        while at < part.len() && depth > 0 {
+            depth += part[at].is("[") as i32 - part[at].is("]") as i32;
+            at += 1;
+        }
+    }
+    if part.get(at).is_some_and(|t| t.is("pub")) {
+        at += 1;
+        if part.get(at).is_some_and(|t| t.is("(")) {
+            while at < part.len() && !part[at].is(")") {
+                at += 1;
+            }
+            at += 1;
+        }
+    }
+    at
+}
+
+/// `impl Default` for a named or tuple struct (plain or generic) that has an array field,
+/// using `std::array::from_fn` so arrays longer than 32 elements compile cleanly; or `None` to derive.
+fn struct_default(name: &str, body: &[Token]) -> Option<String> {
+    let struct_pos = body.iter().position(|t| t.is("struct"))?;
+    let name_pos = struct_pos + 1;
+    if !body.get(name_pos).is_some_and(|t| t.text == name) {
+        return None;
+    }
+    let mut pos = name_pos + 1;
+
+    // Optional generic parameters `<...>`.
+    let mut impl_params: Vec<String> = Vec::new();
+    let mut type_args: Vec<String> = Vec::new();
+    let mut type_params: Vec<String> = Vec::new();
+    if body.get(pos).is_some_and(|t| t.is("<")) {
+        let mut depth = 0i32;
+        let mut close = None;
+        let mut split_last = false;
+        for (i, t) in body.iter().enumerate().skip(pos) {
+            match t.text.as_str() {
+                "<" | "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth -= 1,
+                ">" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+                ">>" => {
+                    if depth == 2 {
+                        close = Some(i);
+                        split_last = true;
+                        break;
+                    }
+                    depth -= 2;
+                }
+                _ => {}
+            }
+        }
+        let close = close?;
+        let mut inner = body[pos + 1..close].to_vec();
+        if split_last {
+            inner.push(Token { kind: crate::lexer::Kind::Punct, text: ">".into(), line: body[close].line });
+        }
+        for param in split_top_angles(&inner, ",") {
+            if param.is_empty() {
+                continue;
+            }
+            // Strip any default `= DefaultTy` at depth 0 for the `impl<...>` header.
+            let mut depth = 0i32;
+            let eq = param.iter().position(|t| {
+                let hit = depth == 0 && t.is("=");
+                match t.text.as_str() {
+                    "<" | "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" | ">" if depth > 0 => depth -= 1,
+                    ">>" if depth >= 2 => depth -= 2,
+                    _ => {}
+                }
+                hit
+            });
+            let head = &param[..eq.unwrap_or(param.len())];
+            if head.is_empty() {
+                return None;
+            }
+            impl_params.push(render(head));
+            if head[0].is("const") {
+                let cname = head.get(1)?.text.clone();
+                type_args.push(cname);
+            } else if head[0].text.starts_with('\'') {
+                if head[0].text == "'" {
+                    type_args.push(format!("'{}", head.get(1)?.text));
+                } else {
+                    type_args.push(head[0].text.clone());
+                }
+            } else if head[0].is_ident() {
+                type_args.push(head[0].text.clone());
+                type_params.push(head[0].text.clone());
+            } else {
+                return None;
+            }
+        }
+        pos = close + 1;
+    }
+
+    let mut any_array = false;
+    let mut where_tokens: &[Token] = &[];
+    let ctor = if body.get(pos).is_some_and(|t| t.is("(")) {
+        // Tuple struct: `struct Name<..>(Ty1, Ty2) [where ..];`
+        let after_paren = crate::rename::group_end(body, pos);
+        if after_paren <= pos + 1 || !body.last()?.is(";") {
             return None;
         }
-        any_array |= ty[0].is("[");
-        fields.push(format!("{}: {}", field.text, default_of(ty)));
+        if body.get(after_paren).is_some_and(|t| t.is("where")) {
+            where_tokens = &body[after_paren + 1..body.len() - 1];
+        }
+        let mut inits = Vec::new();
+        for part in split_top_angles(&body[pos + 1..after_paren - 1], ",") {
+            let at = skip_field_prefix(&part);
+            if at >= part.len() {
+                continue;
+            }
+            let ty = &part[at..];
+            any_array |= ty[0].is("[");
+            inits.push(default_of(ty));
+        }
+        format!("Self({})", inits.join(", "))
+    } else {
+        // Named-field struct: `struct Name<..> [where ..] { field: Ty, .. }`
+        if body.get(pos).is_some_and(|t| t.is("where")) {
+            let mut depth = 0i32;
+            let open = (pos + 1..body.len()).find(|&i| {
+                let t = &body[i];
+                if depth == 0 && t.is("{") {
+                    return true;
+                }
+                match t.text.as_str() {
+                    "(" | "[" | "{" | "<" => depth += 1,
+                    ")" | "]" | "}" | ">" if depth > 0 => depth -= 1,
+                    ">>" if depth >= 2 => depth -= 2,
+                    _ => {}
+                }
+                false
+            })?;
+            where_tokens = &body[pos + 1..open];
+            pos = open;
+        }
+        if !body.get(pos).is_some_and(|t| t.is("{")) || !body.last()?.is("}") {
+            return None;
+        }
+        let mut fields = Vec::new();
+        for part in split_top_angles(&body[pos + 1..body.len() - 1], ",") {
+            let at = skip_field_prefix(&part);
+            if at >= part.len() {
+                continue;
+            }
+            let (field, colon, ty) = (part.get(at)?, part.get(at + 1)?, part.get(at + 2..)?);
+            if !field.is_ident() || !colon.is(":") || ty.is_empty() {
+                return None;
+            }
+            any_array |= ty[0].is("[");
+            fields.push(format!("{}: {}", field.text, default_of(ty)));
+        }
+        format!("Self {{ {} }}", fields.join(", "))
+    };
+
+    if !any_array {
+        return None;
     }
-    any_array.then(|| format!("impl Default for {name} {{ fn default() -> Self {{ {name} {{ {} }} }} }}\n", fields.join(", ")))
+    let impl_gen = if impl_params.is_empty() { String::new() } else { format!("<{}>", impl_params.join(", ")) };
+    let ty_gen = if type_args.is_empty() { String::new() } else { format!("<{}>", type_args.join(", ")) };
+    let mut where_parts: Vec<String> = Vec::new();
+    let existing_where = render(where_tokens).trim().trim_end_matches(',').trim().to_string();
+    if !existing_where.is_empty() {
+        where_parts.push(existing_where);
+    }
+    for tp in &type_params {
+        where_parts.push(format!("{tp}: Default"));
+    }
+    let where_clause = if where_parts.is_empty() { String::new() } else { format!(" where {}", where_parts.join(", ")) };
+    Some(format!("impl{impl_gen} Default for {name}{ty_gen}{where_clause} {{ fn default() -> Self {{ {ctor} }} }}\n"))
 }
 
 /// The default of a type: an array's by `std::array::from_fn`, at any length.

@@ -119,10 +119,85 @@ fn selected<'a>(program: &'a Program, command: &str, args: &[String]) -> Vec<&'a
         .collect()
 }
 
+pub(crate) fn default_workers() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from).min(4)
+}
+
+/// Runs `f` on each item in `items` across up to `max_workers` threads and returns the results
+/// in the exact order of `items`.
+pub(crate) fn run_parallel<T, R, F>(items: &[T], max_workers: usize, f: F) -> Result<Vec<R>, String>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> Result<R, String> + Sync,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = max_workers.max(1).min(items.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Result<R, String>>>> =
+        (0..items.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= items.len() {
+                    break;
+                }
+                let res = f(&items[idx]);
+                *slots[idx].lock().unwrap() = Some(res);
+            });
+        }
+    });
+    let mut out = Vec::with_capacity(items.len());
+    for slot in slots {
+        out.push(slot.into_inner().unwrap().unwrap()?);
+    }
+    Ok(out)
+}
+
+/// Extracts `--jobs N` / `--jobs=N` before `--`, returning the remaining args and optional count.
+fn take_jobs(args: Vec<String>) -> Result<(Vec<String>, Option<usize>), String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut jobs: Option<usize> = None;
+    let mut before = true;
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg == "--" {
+            before = false;
+            out.push(arg);
+            continue;
+        }
+        if before && arg == "--jobs" {
+            let val = it.next().ok_or("--jobs takes a positive integer")?;
+            let n: usize = val.parse().map_err(|_| format!("--jobs expects a positive integer, got `{val}`"))?;
+            if n == 0 {
+                return Err("--jobs must be at least 1".into());
+            }
+            jobs = Some(n);
+            continue;
+        }
+        if before {
+            if let Some(val) = arg.strip_prefix("--jobs=") {
+                let n: usize = val.parse().map_err(|_| format!("--jobs expects a positive integer, got `{val}`"))?;
+                if n == 0 {
+                    return Err("--jobs must be at least 1".into());
+                }
+                jobs = Some(n);
+                continue;
+            }
+        }
+        out.push(arg);
+    }
+    Ok((out, jobs))
+}
+
 pub(crate) fn run(args: Vec<String>) -> Result<ExitCode, String> {
     let command = args[0].clone();
     let json_out = args.iter().any(|a| a == "--json" || a == "--brief");
     let args: Vec<String> = args.into_iter().filter(|a| a != "--gates").collect();
+    let (args, jobs) = take_jobs(args)?;
     if option(&args, "--variant").is_some() {
         return Err("--gates runs each `expect` with its own variants: leave out --variant".into());
     }
@@ -137,52 +212,32 @@ pub(crate) fn run(args: Vec<String>) -> Result<ExitCode, String> {
             spec_selected(&program, &args).unwrap_or_else(|| "none".into())
         ));
     }
-    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(4).min(gates.len().max(1));
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let slots: Vec<std::sync::Mutex<Option<Result<_, String>>>> = (0..gates.len()).map(|_| std::sync::Mutex::new(None)).collect();
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| loop {
-                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if idx >= gates.len() {
-                    break;
+    let max_workers = jobs.unwrap_or_else(default_workers);
+    let rows = run_parallel(&gates, max_workers, |gate| {
+        let mut child = args.clone();
+        let at = child.iter().position(|a| a == "--").unwrap_or(child.len());
+        let mut added: Vec<String> = gate.variants.iter().flat_map(|v| ["--variant".to_string(), v.clone()]).collect();
+        let has_until = child.get(at..).is_some_and(|rest| rest.iter().any(|a| a == "--until" || a.starts_with("--until=")));
+        if let (Verdict::Violates(names), "check") = (&gate.verdict, command.as_str()) {
+            if !has_until {
+                // As `danger test`: the search goes on until each named claim is broken, or another is first.
+                let mut until = vec!["--".to_string(), "--until".to_string(), names.join(",")];
+                if at < child.len() {
+                    until.remove(0);
                 }
-                let gate = &gates[idx];
-                let mut child = args.clone();
-                let at = child.iter().position(|a| a == "--").unwrap_or(child.len());
-                let mut added: Vec<String> = gate.variants.iter().flat_map(|v| ["--variant".to_string(), v.clone()]).collect();
-                let has_until = child.get(at..).is_some_and(|rest| rest.iter().any(|a| a == "--until" || a.starts_with("--until=")));
-                if let (Verdict::Violates(names), "check") = (&gate.verdict, command.as_str()) {
-                    if !has_until {
-                        // As `danger test`: the search goes on until each named claim is broken, or another is first.
-                        let mut until = vec!["--".to_string(), "--until".to_string(), names.join(",")];
-                        if at < child.len() {
-                            until.remove(0);
-                        }
-                        child.extend(until);
-                    }
-                }
-                child.splice(at..at, added.drain(..));
-                let row = run_json(&child).map(|run| {
-                    let result = judge(&command, &gate.verdict, &run);
-                    let variants = format!("[{}]", gate.variants.join(", "));
-                    let states = run.json.get("states");
-                    let states = if let Json::Number(n) = states { format!(", {n} states") } else { String::new() };
-                    (gate.line, variants, gate.verdict.to_string(), result, run.code, states, run.args.join(" "))
-                });
-                *slots[idx].lock().unwrap() = Some(row);
-            });
+                child.extend(until);
+            }
         }
-    });
-    let mut rows = Vec::with_capacity(gates.len());
-    let mut failed = 0;
-    for slot in slots {
-        let row = slot.into_inner().unwrap().unwrap()?;
-        if row.3.is_err() {
-            failed += 1;
-        }
-        rows.push(row);
-    }
+        child.splice(at..at, added.drain(..));
+        run_json(&child).map(|run| {
+            let result = judge(&command, &gate.verdict, &run);
+            let variants = format!("[{}]", gate.variants.join(", "));
+            let states = run.json.get("states");
+            let states = if let Json::Number(n) = states { format!(", {n} states") } else { String::new() };
+            (gate.line, variants, gate.verdict.to_string(), result, run.code, states, run.args.join(" "))
+        })
+    })?;
+    let failed = rows.iter().filter(|row| row.3.is_err()).count();
     if json_out {
         let items: Vec<String> = rows
             .iter()
@@ -214,4 +269,54 @@ pub(crate) fn run(args: Vec<String>) -> Result<ExitCode, String> {
         println!("{} of {} gates hold", rows.len() - failed, rows.len());
     }
     Ok(if failed > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn parallel_preserves_input_order_when_later_items_finish_first() {
+        let items: Vec<usize> = (0..8).collect();
+        let out = run_parallel(&items, 4, |&i| {
+            // Earlier items sleep longer so higher indices finish first across workers.
+            std::thread::sleep(Duration::from_millis(((items.len() - i) * 4) as u64));
+            Ok(i * 10)
+        })
+        .unwrap();
+        assert_eq!(out, vec![0, 10, 20, 30, 40, 50, 60, 70]);
+    }
+
+    #[test]
+    fn parallel_reports_first_error_in_input_order() {
+        let items = [0usize, 1, 2, 3];
+        let err = run_parallel(&items, 4, |&i| {
+            if i == 1 {
+                std::thread::sleep(Duration::from_millis(20));
+                Err("err-1".into())
+            } else if i == 3 {
+                Err("err-3".into())
+            } else {
+                Ok(i)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err, "err-1");
+    }
+
+    #[test]
+    fn jobs_option_parses_and_strips_before_double_dash() {
+        let args = |s: &[&str]| s.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let (rest, jobs) = take_jobs(args(&["check", "a.dg", "--jobs", "3", "--", "--jobs", "9"])).unwrap();
+        assert_eq!(jobs, Some(3));
+        assert_eq!(rest, args(&["check", "a.dg", "--", "--jobs", "9"]));
+
+        let (rest, jobs) = take_jobs(args(&["check", "a.dg", "--jobs=2"])).unwrap();
+        assert_eq!(jobs, Some(2));
+        assert_eq!(rest, args(&["check", "a.dg"]));
+
+        assert!(take_jobs(args(&["check", "a.dg", "--jobs", "0"])).is_err());
+        assert!(take_jobs(args(&["check", "a.dg", "--jobs=abc"])).is_err());
+    }
 }

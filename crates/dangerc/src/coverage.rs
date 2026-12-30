@@ -338,65 +338,48 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
             specs.push((job_file, (model != "default").then(|| model.to_owned())));
         }
         let exe = std::env::current_exe().map_err(|e| format!("cannot find this danger: {e}"))?;
-        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(4).min(specs.len().max(1));
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let slots: Vec<std::sync::Mutex<Option<std::result::Result<Evidence, String>>>> = (0..specs.len()).map(|_| std::sync::Mutex::new(None)).collect();
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| loop {
-                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= specs.len() {
-                        break;
+        let batch = crate::gates::run_parallel(&specs, crate::gates::default_workers(), |(job_file, model)| {
+            let saved = results.as_ref().map(|d| d.join(result_name(job_file, model.as_deref(), &variants)));
+            let kept = saved.as_ref().filter(|p| !fresh && p.exists()).and_then(|p| std::fs::read_to_string(p).ok());
+            let (text, from_cache) = match kept {
+                Some(text) => (text, true),
+                None => {
+                    let mut cmd = vec!["check".to_owned(), job_file.display().to_string(), "--json".into()];
+                    if let Some(m) = model {
+                        cmd.extend(["--model".into(), m.clone()]);
                     }
-                    let (job_file, model) = &specs[idx];
-                    let saved = results.as_ref().map(|d| d.join(result_name(job_file, model.as_deref(), &variants)));
-                    let kept = saved.as_ref().filter(|p| !fresh && p.exists()).and_then(|p| std::fs::read_to_string(p).ok());
-                    let outcome = (|| -> std::result::Result<Evidence, String> {
-                        let (text, from_cache) = match kept {
-                            Some(text) => (text, true),
-                            None => {
-                                let mut cmd = vec!["check".to_owned(), job_file.display().to_string(), "--json".into()];
-                                if let Some(m) = model {
-                                    cmd.extend(["--model".into(), m.clone()]);
-                                }
-                                if let Some(s) = &spec {
-                                    cmd.extend(["--spec".into(), s.clone()]);
-                                }
-                                for v in &variants {
-                                    cmd.extend(["--variant".into(), v.clone()]);
-                                }
-                                if !passed.is_empty() {
-                                    cmd.push("--".into());
-                                    cmd.extend(passed.iter().cloned());
-                                }
-                                if !json {
-                                    eprintln!("coverage: danger {}", cmd.join(" "));
-                                }
-                                let output = Command::new(&exe).args(&cmd).output().map_err(|e| format!("cannot run danger check: {e}"))?;
-                                (String::from_utf8_lossy(&output.stdout).into_owned(), false)
-                            }
-                        };
-                        let path = saved.clone().unwrap_or_else(|| job_file.clone());
-                        let (covered, code) = match read_result(&path, &text) {
-                            Ok((_, _, _, covered, code)) => {
-                                if !from_cache {
-                                    if let Some(p) = &saved {
-                                        std::fs::write(p, &text).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
-                                    }
-                                }
-                                (Ok(covered), code)
-                            }
-                            Err(e) => (Err(e), -1),
-                        };
-                        Ok(Evidence { file: job_file.clone(), model: model.clone(), variants: variants.clone(), covered, code })
-                    })();
-                    *slots[idx].lock().unwrap() = Some(outcome);
-                });
-            }
-        });
-        for slot in slots {
-            evidence.push(slot.into_inner().unwrap().unwrap()?);
-        }
+                    if let Some(s) = &spec {
+                        cmd.extend(["--spec".into(), s.clone()]);
+                    }
+                    for v in &variants {
+                        cmd.extend(["--variant".into(), v.clone()]);
+                    }
+                    if !passed.is_empty() {
+                        cmd.push("--".into());
+                        cmd.extend(passed.iter().cloned());
+                    }
+                    if !json {
+                        eprintln!("coverage: danger {}", cmd.join(" "));
+                    }
+                    let output = Command::new(&exe).args(&cmd).output().map_err(|e| format!("cannot run danger check: {e}"))?;
+                    (String::from_utf8_lossy(&output.stdout).into_owned(), false)
+                }
+            };
+            let path = saved.clone().unwrap_or_else(|| job_file.clone());
+            let (covered, code) = match read_result(&path, &text) {
+                Ok((_, _, _, covered, code)) => {
+                    if !from_cache {
+                        if let Some(p) = &saved {
+                            std::fs::write(p, &text).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+                        }
+                    }
+                    (Ok(covered), code)
+                }
+                Err(e) => (Err(e), -1),
+            };
+            Ok(Evidence { file: job_file.clone(), model: model.clone(), variants: variants.clone(), covered, code })
+        })?;
+        evidence.extend(batch);
     } else if let Some(dir) = &results {
         let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
             .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
@@ -526,5 +509,27 @@ mod tests {
     fn a_column_that_names_no_goal_family_is_refused() {
         assert!(expand(tokens("coverage f for p in 1..3 { column \"0\": run when FAULTS == 0; }")).is_err());
         assert!(expand(tokens("coverage f for p in 1..3 { optional \"9\" p in [1]; column \"0\": run[p]; }")).is_err());
+    }
+
+    #[test]
+    fn parallel_coverage_jobs_preserve_deterministic_order() {
+        let specs: Vec<(PathBuf, Option<String>)> =
+            (0..6).map(|i| (PathBuf::from("m.dg"), Some(format!("model_{i}")))).collect();
+        let evidence = crate::gates::run_parallel(&specs, 4, |(file, model)| {
+            let idx: u64 = model.as_deref().unwrap().trim_start_matches("model_").parse().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis((6 - idx) * 4));
+            let mut covered = BTreeSet::new();
+            covered.insert(format!("run[{}]", idx + 1));
+            Ok(Evidence {
+                file: file.clone(),
+                model: model.clone(),
+                variants: Vec::new(),
+                covered: Ok(covered),
+                code: 0,
+            })
+        })
+        .unwrap();
+        let models: Vec<&str> = evidence.iter().map(|e| e.model.as_deref().unwrap()).collect();
+        assert_eq!(models, vec!["model_0", "model_1", "model_2", "model_3", "model_4", "model_5"]);
     }
 }

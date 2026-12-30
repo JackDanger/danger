@@ -158,6 +158,67 @@ pub fn guard_can_borrow_var(guard: &[Token], var: &str) -> bool {
     is_read_only_ref_safe(guard, var, &BTreeMap::new())
 }
 
+/// Whether an `aux` block can bind a hoisted non-`Copy` local `var` by shared reference
+/// (`let var = &var;`) instead of cloning (`let var = var.clone();`).
+///
+/// Conservatively returns `true` only when every occurrence of `var` is a read-only indexing
+/// expression (`var[i]` not assigned to or mutated) or a known `&self` method call (`var.len()`,
+/// `var.is_empty()`, `var.iter()`, etc.). Any move, assignment, mutable borrow, field move, or
+/// function-call pass returns `false` so the caller falls back to `.clone()`.
+pub fn aux_can_borrow_local(tokens: &[Token], var: &str) -> bool {
+    for i in 0..tokens.len() {
+        if tokens[i].is_ident() && tokens[i].text == var {
+            let prev = i.checked_sub(1).map(|j| tokens[j].text.as_str());
+            let prev2 = i.checked_sub(2).map(|j| tokens[j].text.as_str());
+            if matches!(prev, Some("let" | "for")) || (prev == Some("mut") && matches!(prev2, Some("let" | "for"))) {
+                return false;
+            }
+        }
+    }
+    for (i, t) in tokens.iter().enumerate() {
+        if !t.is_ident() || t.text != var {
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|j| tokens[j].text.as_str());
+        if matches!(prev, Some("." | "::")) {
+            continue;
+        }
+        // Struct literal field name `S { var: expr }` (not shorthand `S { var }`).
+        if tokens.get(i + 1).is_some_and(|n| n.is(":")) {
+            continue;
+        }
+        // Indexing read: `var[...]` not preceded by `mut`/`&mut`, not assigned to, and not calling
+        // an unknown method on the element (`var[i].push(..)`).
+        if tokens.get(i + 1).is_some_and(|n| n.is("[")) {
+            let is_mut = prev == Some("mut") || (i >= 2 && tokens[i - 2].is("&") && tokens[i - 1].is("mut"));
+            if is_mut {
+                return false;
+            }
+            let close = group_end(tokens, i + 1);
+            if tokens.get(close).is_some_and(|n| ASSIGN_OPS.contains(&n.text.as_str())) {
+                return false;
+            }
+            if tokens.get(close).is_some_and(|n| n.is(".")) {
+                let ok_method = tokens.get(close + 1).is_some_and(|m| m.is_ident() && SAFE_METHODS.contains(&m.text.as_str()))
+                    && tokens.get(close + 2).is_some_and(|p| p.is("("));
+                if !ok_method {
+                    return false;
+                }
+            }
+            continue;
+        }
+        // Known `&self` read-only method call: `var.len()`, `var.iter()`, etc.
+        if tokens.get(i + 1).is_some_and(|n| n.is("."))
+            && tokens.get(i + 2).is_some_and(|m| m.is_ident() && SAFE_METHODS.contains(&m.text.as_str()))
+            && tokens.get(i + 3).is_some_and(|p| p.is("("))
+        {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
 fn collect_candidates(program: &Program) -> Vec<FnCandidate> {
     program.rust_items.iter().filter_map(parse_fn_candidate).collect()
 }

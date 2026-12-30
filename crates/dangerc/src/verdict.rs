@@ -13,9 +13,11 @@
 //!
 //! Without `--verdict` the codes stay as they are, where 2 covers the last three kinds of undecided.
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use crate::cargo::json::Json;
+use crate::cli::toolchain::sha256_file;
 
 pub(crate) const GAVE_UP: u8 = 5;
 pub(crate) const WORK_LIMIT: u8 = 6;
@@ -79,6 +81,52 @@ pub(crate) fn of(json: &Json, code: i32) -> (&'static str, u8) {
     }
 }
 
+fn input_path<'a>(args: &'a [String], json: &'a Json) -> Option<&'a Path> {
+    if let Some(p) = json.get("input").str().filter(|p| !p.is_empty()).map(Path::new) {
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    args.iter()
+        .skip(1)
+        .take_while(|a| *a != "--")
+        .find(|a| !a.starts_with('-') && (a.ends_with(".dg") || a.ends_with(".rs")))
+        .map(Path::new)
+}
+
+fn input_sha256(args: &[String], json: &Json) -> Option<String> {
+    input_path(args, json).and_then(|p| sha256_file(p).ok())
+}
+
+fn binary_sha256() -> Option<String> {
+    std::env::current_exe().ok().and_then(|p| sha256_file(&p).ok())
+}
+
+fn format_verdict(json: &Json, code: i32, input_sha: Option<&str>, binary_sha: Option<&str>) -> (String, u8) {
+    let (verdict, verdict_code) = of(json, code);
+    let q = crate::cli::quoted;
+    let opt = |v: Option<&str>| v.map(q).unwrap_or_else(|| "null".into());
+    let open: Vec<String> = json
+        .get("claims")
+        .array()
+        .iter()
+        .filter(|c| !matches!(c.get("outcome").str(), Some("settled")))
+        .filter_map(|c| c.get("id").str().map(|id| format!("{{\"id\":{},\"outcome\":{}}}", q(id), q(c.get("outcome").str().unwrap_or("open")))))
+        .collect();
+    let unproved: Vec<String> = json.get("unproved").strings().iter().map(|s| q(s)).collect();
+    let out = format!(
+        "{{\"version\":1,\"verdict\":{},\"exit_code\":{verdict_code},\"command\":{},\"danger_exit_code\":{},\"input_sha256\":{},\"binary_sha256\":{},\"claims\":[{}],\"unproved\":[{}]}}",
+        q(verdict),
+        q(json.get("command").str().unwrap_or("")),
+        number(json.get("exit_code")).unwrap_or(code as i64),
+        opt(input_sha),
+        opt(binary_sha),
+        open.join(","),
+        unproved.join(",")
+    );
+    (out, verdict_code)
+}
+
 /// Runs the command with `--json` in place of `--verdict`, and prints one object: the verdict, its
 /// exit code, and the command's own outcome and open claims.
 pub(crate) fn run(args: Vec<String>) -> Result<ExitCode, String> {
@@ -94,25 +142,10 @@ pub(crate) fn run(args: Vec<String>) -> Result<ExitCode, String> {
         cut.push(a);
     }
     let run = crate::gates::run_json(&cut)?;
-    let (verdict, code) = of(&run.json, run.code);
-    let q = crate::cli::quoted;
-    let open: Vec<String> = run
-        .json
-        .get("claims")
-        .array()
-        .iter()
-        .filter(|c| !matches!(c.get("outcome").str(), Some("settled")))
-        .filter_map(|c| c.get("id").str().map(|id| format!("{{\"id\":{},\"outcome\":{}}}", q(id), q(c.get("outcome").str().unwrap_or("open")))))
-        .collect();
-    let unproved: Vec<String> = run.json.get("unproved").strings().iter().map(|s| q(s)).collect();
-    println!(
-        "{{\"version\":1,\"verdict\":{},\"exit_code\":{code},\"command\":{},\"danger_exit_code\":{},\"claims\":[{}],\"unproved\":[{}]}}",
-        q(verdict),
-        q(run.json.get("command").str().unwrap_or("")),
-        number(run.json.get("exit_code")).unwrap_or(run.code as i64),
-        open.join(","),
-        unproved.join(",")
-    );
+    let input_sha = input_sha256(&cut, &run.json);
+    let binary_sha = binary_sha256();
+    let (line, code) = format_verdict(&run.json, run.code, input_sha.as_deref(), binary_sha.as_deref());
+    println!("{line}");
     Ok(ExitCode::from(code))
 }
 
@@ -122,6 +155,10 @@ mod tests {
 
     fn verdict(text: &str, code: i32) -> &'static str {
         of(&Json::parse(text).unwrap(), code).0
+    }
+
+    fn is_sha256_hex(s: &str) -> bool {
+        s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }
 
     #[test]
@@ -141,5 +178,44 @@ mod tests {
         // and an undecided run whose output says "gave up" is only incomplete.
         assert_eq!(verdict(r#"{"exit_code":1,"stdout":"work limit"}"#, 1), "violated");
         assert_eq!(verdict(r#"{"exit_code":2,"stdout":"z3 gave up","stderr":"work limit","claims":[{"id":"x","outcome":"broken","reason":"b: gave up"}]}"#, 2), "incomplete");
+    }
+
+    #[test]
+    fn verdict_json_stamps_input_and_binary_sha256_and_tracks_input_changes() {
+        let dir = std::env::temp_dir().join(format!("danger-verdict-sha-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("model.dg");
+        std::fs::write(&file, "shared x: u64 = 0;\nproc p { store x = 1; }\n").unwrap();
+
+        let args = vec!["check".to_string(), file.display().to_string()];
+        let json = Json::parse(&format!(
+            "{{\"command\":\"check\",\"input\":{},\"exit_code\":0,\"claims\":[]}}",
+            crate::cli::quoted(&file.display().to_string())
+        ))
+        .unwrap();
+
+        let in1 = input_sha256(&args, &json).expect("input_sha256");
+        let bin1 = binary_sha256().expect("binary_sha256");
+        let (out1, code1) = format_verdict(&json, 0, Some(&in1), Some(&bin1));
+        assert_eq!(code1, 0);
+        let parsed1 = Json::parse(&out1).unwrap();
+        let got_in1 = parsed1.get("input_sha256").str().unwrap();
+        let got_bin1 = parsed1.get("binary_sha256").str().unwrap();
+        assert!(is_sha256_hex(got_in1), "invalid input_sha256: {got_in1}");
+        assert!(is_sha256_hex(got_bin1), "invalid binary_sha256: {got_bin1}");
+
+        // Changing the input file must change input_sha256 while binary_sha256 stays identical.
+        std::fs::write(&file, "shared x: u64 = 0;\nproc p { store x = 2; }\n").unwrap();
+        let in2 = input_sha256(&args, &json).expect("input_sha256");
+        let bin2 = binary_sha256().expect("binary_sha256");
+        let (out2, _) = format_verdict(&json, 0, Some(&in2), Some(&bin2));
+        let parsed2 = Json::parse(&out2).unwrap();
+        let got_in2 = parsed2.get("input_sha256").str().unwrap();
+        let got_bin2 = parsed2.get("binary_sha256").str().unwrap();
+        assert!(is_sha256_hex(got_in2), "invalid input_sha256: {got_in2}");
+        assert_ne!(got_in1, got_in2, "input_sha256 must change when input changes");
+        assert_eq!(got_bin1, got_bin2, "binary_sha256 must be stable for the same binary");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
