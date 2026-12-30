@@ -3,6 +3,7 @@
 #[path = "support/start.rs"]
 mod start;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
@@ -593,9 +594,11 @@ fn a_search_does_not_ask_for_more_where_less_failed() {
     let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--fresh"]).env("DANGER_PROVE_WORK", "25000000").env("DANGER_PROVE_TRACE", "1").output().unwrap();
     let trace = String::from_utf8_lossy(&out.stderr);
     let tried = |start: &str| -> Vec<String> { trace.lines().filter_map(|l| Some(l.strip_prefix("danger prove: ")?.strip_prefix(start)?.split(": ").next()?.to_owned())).collect() };
-    let answers = [", overflow Excluded", " with BLOCKS and SLOTS and WORKERS held, overflow Excluded"].map(|t| [t, t]).concat();
-    assert_eq!(tried("attempt at an answer"), answers, "{trace}");
-    assert_eq!(tried("attempt at the built-in claims")[4..], [", overflow Excluded", " with SLOTS held, overflow Excluded"], "{trace}");
+    // Two attempts run at once, and the first to end decides whether the same is asked again with other facts.
+    let answers = BTreeSet::from([", overflow Excluded", " with BLOCKS and SLOTS and WORKERS held, overflow Excluded"].map(String::from));
+    assert_eq!(BTreeSet::from_iter(tried("attempt at an answer")), answers, "{trace}");
+    let further = tried("attempt at the built-in claims").into_iter().find(|t| !t.contains("given facts") && t.ends_with("Wraps"));
+    assert_eq!(further, None, "{trace}");
 }
 
 /// Once the claims are proved at one size, the attempt at every size ends with the first that needs that size.
