@@ -47,8 +47,9 @@ fn failure(file: Option<&Path>, why: &str) -> String {
 pub fn error(json: bool, message: &str) {
     if json {
         crate::cli::brief::emit(&failure(None, message));
+    } else {
+        eprintln!("error: {message}");
     }
-    eprintln!("error: {message}");
 }
 
 fn step(taken: &Taken) -> String {

@@ -1503,8 +1503,9 @@ fn model_plans_retain_dependency_options_and_pure_rust_errors_offer_cargo_action
     let p = Project::new("replay-policy");
     p.file("Cargo.toml", APP);
     p.file("src/main.rs", RUST);
-    assert!(error(p.run(&["check", "--json", "--message-format=json"]))
-        .contains("--message-format=json"));
+    let asked = p.run(&["check", "--json", "--message-format=json"]);
+    assert!(!asked.status.success() && asked.stderr.is_empty(), "{}", String::from_utf8_lossy(&asked.stderr));
+    assert!(String::from_utf8_lossy(&asked.stdout).contains("--message-format=json"));
     assert!(error(p.run(&["test", "--list"])).contains("danger test -- --list"));
     p.file(
         "src/model.dg",

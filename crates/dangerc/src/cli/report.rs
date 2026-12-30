@@ -25,8 +25,9 @@ pub(crate) fn error(message: &str) {
         && args.take_while(|v| v != "--").any(|v| v.to_str().is_some_and(super::brief::asks_for_json))
     {
         super::brief::emit(&format!("{{\"version\":1,\"command\":{},\"outcome\":\"error\",\"verdict\":null,\"exit_code\":{INVALID},\"error\":{}}}", quoted(name), quoted(message)));
+    } else {
+        eprintln!("error: {message}");
     }
-    eprintln!("error: {message}");
 }
 
 pub(crate) fn command_text(argv: &[String]) -> String {
