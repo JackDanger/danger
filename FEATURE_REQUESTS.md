@@ -375,7 +375,11 @@ Where one does not hold yet, the gap is a request below.
   (`Attempts::go_ahead`), and the sum of the time of its questions does not tell what it waits for. Tried without
   gain where facts are chosen or a file is written: asking over integers first, giving each try to drop a fact at
   most twice the work of the proof, and asking about deadlocks beside panics and overflows, which take almost
-  nothing. A core over integers there gives more and longer facts. Not every overlap helps: starting both attempts
+  nothing. A core over integers there gives more and longer facts. Nor does it help to try the next facts to drop while
+  the slowest of eight is still out. About half the CPU time of `two_phase_commit.dg` and a third of that of
+  `termination.dg` is Danger's own and not z3's; another allocator (jemalloc), larger `MALLOC_*` thresholds and huge pages
+  make neither faster. Those two take 75 and 115 CPU-seconds, so on eight cores only less work gets them
+  under 10 s. Not every overlap helps: starting both attempts
   with guesses at the built-in claims at once in a program with mailboxes (without them it does help, see `beside.rs`),
   or those claims while the chosen facts are rechecked, makes
   `two_phase_commit.dg` or `termination.dg` slower, since the attempt beside them keeps the cores busy already. Asking z3 for a core
