@@ -102,8 +102,14 @@ static i64 call6(i64 number, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
     return rattle_system_call(number, a, b, c, d, e, f);
 }
 
+#ifdef RATTLE_HOSTED
+__attribute__((noreturn)) void abort(void);
+#endif
+
 __attribute__((noreturn)) void rattle_user_abort(void) {
-#if defined(__x86_64__)
+#if defined(RATTLE_HOSTED)
+    abort();
+#elif defined(__x86_64__)
     __asm__ volatile("ud2");
 #elif defined(__aarch64__)
     __asm__ volatile("udf #0");

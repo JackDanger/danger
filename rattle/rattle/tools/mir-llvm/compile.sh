@@ -179,10 +179,11 @@ publish_runtime_object() {
 }
 
 compile_hosted_runtime() {
-  local object=$1 key cached
+  local object=$1 key cached included
   local hosted_flags=("${runtime_machine[@]}" -fPIC -fno-stack-protector)
   init_runtime_cache "${hosted_flags[@]}"
-  key=$(runtime_cache_key "$here/runtime/hosted.c")
+  included=$(cat "$here/runtime/runtime.c" "$here/runtime/unwind.c" | hash_stdin)
+  key=$(runtime_cache_key "$here/runtime/hosted.c" "$included")
   cached="$rt_cache_dir/$key.o"
   if [[ -f $cached ]]; then
     cp -f "$cached" "$object"

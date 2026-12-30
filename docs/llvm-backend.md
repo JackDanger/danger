@@ -497,6 +497,13 @@ match Rattle's:
 `tests/programs/overflow.rs` panics with the same message and status 132 under all five
 runners.
 
+**A program that links native libraries ends as `rustc -C panic=abort` ends it:** `UserAbort` is libc's
+`abort`, SIGABRT and status 134, in `runtime/hosted.c`. Its messages differ from rustc's in four ways.
+They leave out `thread 'NAME' (ID)` and the note about `RUST_BACKTRACE`. A bad index or range is named
+without its numbers. A failed print names `library/std/src/fmt/printing.rt`, as rustc names its own
+library's file. A path in the package starts with `units/CRATE/`. `scripts/test-hosted-panics.py`
+compares 20 cases with Cargo's build of the same program.
+
 **Stack overflow exits 133, as in Rattle.** Rattle compares the stack limit in every prologue.
 The LLVM path uses guard pages and a signal handler instead:
 
