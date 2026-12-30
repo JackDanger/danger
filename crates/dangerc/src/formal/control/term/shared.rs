@@ -52,6 +52,13 @@ impl<V> Long<V> {
             old.append(&mut self.new);
         }
     }
+
+    /// Gives up what other copies have too.
+    pub fn part(&mut self) {
+        if Arc::strong_count(&self.old) > 1 {
+            self.old = Arc::default();
+        }
+    }
 }
 
 impl<V: Clone> Long<V> {
@@ -85,6 +92,15 @@ impl<K: Clone, V: Clone, H: Clone> Clone for Table<K, V, H> {
     }
 }
 
+impl<K, V, H: Default> Table<K, V, H> {
+    /// Gives up what other copies have too.
+    pub fn part(&mut self) {
+        if Arc::strong_count(&self.old) > 1 {
+            self.old = Arc::default();
+        }
+    }
+}
+
 impl<K: Eq + Hash, V, H: BuildHasher> Table<K, V, H> {
     pub fn get(&self, key: &K) -> Option<&V> {
         self.new.get(key).or_else(|| self.old.get(key))
@@ -102,6 +118,8 @@ impl<K: Eq + Hash, V, H: BuildHasher> Table<K, V, H> {
     /// Does nothing while another copy is in use.
     pub fn settle(&mut self) {
         if let Some(old) = Arc::get_mut(&mut self.old) {
+            // Without room for all of them, those in the order of one table crowd at the front of the other.
+            old.reserve(self.new.len());
             old.extend(self.new.drain());
         }
     }

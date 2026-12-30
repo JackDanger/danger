@@ -78,9 +78,17 @@ pub(super) fn decide<'j>(job: &Job<'j>, goals: &[Goal<'j>], offsets: &[String], 
     let Job { program, selected, .. } = *job;
     let mut terms = Terms::default();
     let setup = Setup { program, selected, unlimited: false, pinned: &[], offsets, witnesses: false, promise: None, asked: &[], most: None, facts: Vec::new(), ordered: false };
+    let asked = |system: &System<'_>, terms: &mut Terms| -> (Set, Vec<Question>) {
+        let params: Set = system.params.iter().map(|(_, t, _)| *t).collect();
+        let questions = goals.iter().enumerate().filter_map(|(place, goal)| question(system, terms, &params, place, goal)).collect();
+        (params, questions)
+    };
+    let mut own = Terms::default();
+    if steps::still(&setup, &mut own).map_or(true, |system| asked(&system, &mut own).1.is_empty()) {
+        return Ok(Vec::new());
+    }
     let Ok(system) = steps::build(&setup, &mut terms) else { return Ok(Vec::new()) };
-    let params: Set = system.params.iter().map(|(_, t, _)| *t).collect();
-    let questions: Vec<Question> = goals.iter().enumerate().filter_map(|(place, goal)| question(&system, &mut terms, &params, place, goal)).collect();
+    let (params, questions) = asked(&system, &mut terms);
     if questions.is_empty() {
         return Ok(Vec::new());
     }

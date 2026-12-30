@@ -779,6 +779,20 @@ fn a_check_of_the_queue_does_not_ask_again_about_open_lines() {
     assert!(few + 4_000_000 < more, "{few} {more}");
 }
 
+/// The steps of Paxos for any number of acceptors and proposers take fifteen times the terms that they take for the sizes
+/// that its proof holds, and a check built them twice only to see that its claims belong together.
+#[test]
+fn a_check_of_paxos_builds_the_steps_of_the_sizes_that_its_file_holds() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
+    let dir = Dir::new("sizes-held", &read("paxos.dg"));
+    dir.write("m.proof", &read("paxos.proof"));
+    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    let made: Vec<usize> = said.lines().filter(|l| l.contains("step of ")).filter_map(|l| l.split_once(" new terms")?.0.rsplit(' ').next()?.parse().ok()).collect();
+    assert!(!made.is_empty() && made.iter().sum::<usize>() < 20_000, "{made:?}");
+}
+
 /// A lemma that needs a later one was first asked about without it at every step, one step after the other. The file
 /// says which need all of them, so a check gets no counterexample to a claim that it goes on to prove.
 #[test]

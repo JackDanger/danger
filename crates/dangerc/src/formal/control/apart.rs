@@ -114,10 +114,20 @@ struct Group {
 
 /// The claims that share no state, apart, or nothing if some claim cannot be told from the others.
 fn groups(all: &Attempts<'_, '_>) -> Option<Vec<Group>> {
+    // Claims that share state in a program of one size share it in all, and one size is quick to look at.
+    let held: Vec<String> = all.job.seeds.iter().flat_map(|s| s.held.iter().cloned()).collect();
+    if !held.is_empty() {
+        grouped(all, &held)?;
+    }
+    grouped(all, &[])
+}
+
+/// These, with the model's values for the params in `pinned`.
+fn grouped(all: &Attempts<'_, '_>, pinned: &[String]) -> Option<Vec<Group>> {
     let Job { program, selected, seeds, .. } = *all.job;
     let mut terms = Terms::default();
     let asked = all.asked(seeds);
-    let system = steps::build(&steps::Setup { program, selected, unlimited: false, pinned: &[], offsets: &all.offsets, witnesses: false, promise: None, asked: &asked, facts: super::worded(program, seeds), most: None, ordered: false }, &mut terms).ok()?;
+    let system = steps::build(&steps::Setup { program, selected, unlimited: false, pinned, offsets: &all.offsets, witnesses: false, promise: None, asked: &asked, facts: super::worded(program, seeds), most: None, ordered: false }, &mut terms).ok()?;
     let parts = Parts::new(&terms, &system);
     let mut groups: Vec<(BTreeSet<Part>, BTreeSet<&str>, Group)> = Vec::new();
     for (g, goal) in all.goals.iter().enumerate() {

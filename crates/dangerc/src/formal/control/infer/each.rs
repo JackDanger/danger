@@ -163,15 +163,18 @@ impl Search<'_, '_> {
         done.sort_by_key(|(k, _)| *k);
         let from = self.terms.len();
         let mut out = Vec::with_capacity(steps.len());
+        let mut rest = Vec::with_capacity(done.len());
         for (_, made) in done {
             let (mut made, terms, seeks) = made?;
             let built = self.terms.len();
             let now = self.terms.absorb(&terms, from);
             made.rename(&now);
+            rest.push(terms);
             out.extend(made);
             self.seeks |= seeks;
             self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
         }
+        Terms::discard(rest);
         Ok(out)
     }
 }

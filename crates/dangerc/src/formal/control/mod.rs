@@ -856,7 +856,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             unsaid: written.unsaid,
             held,
         };
-        Ok(Tried {
+        let tried = Tried {
             missed: outcome.failures.len(),
             broken: outcome.failures.values().any(|f| f.real),
             over: outcome.failures.values().all(|f| f.reached),
@@ -870,7 +870,9 @@ impl<'t, 'j> Attempts<'t, 'j> {
             fates,
             limited,
             answers: beside::answers(program, self.goals.len(), &system, &outcome, overflow),
-        })
+        };
+        Terms::discard(vec![terms]);
+        Ok(tried)
     }
 
     /// One attempt, and a second one that covers wrapping arithmetic if the first leaves an

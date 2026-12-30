@@ -87,6 +87,9 @@ pub struct Terms {
 /// stays an SMT `select`, which is never wrong, only harder for the solver.
 const PICKING: usize = 1 << 16;
 
+/// How many terms take longer to free than a thread to start.
+const MANY: usize = 1 << 12;
+
 pub const BOOL: Sort = Sort::Scalar(Scalar::Bool);
 
 fn mask(width: u32) -> u64 {
@@ -1296,6 +1299,25 @@ impl Terms {
         earlier.settle();
         found.settle();
         picked.settle();
+    }
+
+    /// Frees terms that nobody needs any more, without waiting for it where there are many. The terms that they were
+    /// copied from can [`Self::settle`] at once.
+    pub fn discard(mut done: Vec<Terms>) {
+        for terms in &mut done {
+            let Self { nodes, plain, parts, known, earlier, found, picked, names: _, short: _, reads: _ } = terms;
+            nodes.part();
+            plain.part();
+            parts.part();
+            known.part();
+            earlier.part();
+            found.part();
+            picked.part();
+        }
+        if done.iter().map(Terms::len).sum::<usize>() > MANY {
+            // Where no thread can be had, they are freed here.
+            drop(std::thread::Builder::new().spawn(move || drop(done)));
+        }
     }
 
     /// Adds the terms that `copy` made since it was made of these, when there were `from` of them, in the order in

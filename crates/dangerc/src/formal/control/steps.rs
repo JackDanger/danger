@@ -491,16 +491,21 @@ fn at<X>(line: u32) -> impl FnOnce(crate::diag::Error) -> Result<X> {
 
 pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
     if !setup.program.fine && !setup.program.fair {
-        return Ok(assemble(setup, terms, None)?.0);
+        return Ok(assemble(setup, terms, None, true)?.0);
     }
-    let (_, lates) = assemble(setup, &mut Terms::default(), None)?;
+    let (_, lates) = assemble(setup, &mut Terms::default(), None, true)?;
     let lists: Vec<Lists> = lates.into_iter().map(|late| late.found.map(RefCell::into_inner).unwrap_or_default()).collect();
-    Ok(assemble(setup, terms, Some(&lists))?.0)
+    Ok(assemble(setup, terms, Some(&lists), true)?.0)
+}
+
+/// What a claim may read, without the steps, which take nearly all the time of [`build`].
+pub fn still<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
+    Ok(assemble(setup, terms, None, false)?.0)
 }
 
 /// Without `lists`, a program whose steps leave effects behind stands for no run yet: they only show which
 /// lists these are.
-fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -> Result<(System<'a>, Vec<Late<'a>>)> {
+fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, steps: bool) -> Result<(System<'a>, Vec<Late<'a>>)> {
     let program = setup.program;
     if program.unwinds {
         return refuse(1, "`#![panic(unwind)]`: a caught panic");
@@ -768,7 +773,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
     }
     shape.extend(genuine(&world, terms, &state));
     let (mut transitions, mut mirrored, mut stops) = (Vec::new(), Vec::new(), Vec::new());
-    for (slot, mover) in state.slots.iter().enumerate() {
+    for (slot, mover) in state.slots.iter().enumerate().filter(|_| steps) {
         let first = !world.procs[mover.set].symbolic || state.slots.iter().position(|s| s.set == mover.set) == Some(slot);
         let into = if first { &mut transitions } else { &mut mirrored };
         for (from, location) in locations[mover.set].iter().enumerate() {
