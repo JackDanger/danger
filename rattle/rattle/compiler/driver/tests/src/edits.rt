@@ -3,11 +3,14 @@
 
 //! Edits after which a session once differed from a clean build.
 
+use codegen::Unit;
 use driver::{Session, Tests};
 use engine::Mode;
 use files::Memory;
 use limits::{CompilationConfig, EffortConfig};
 use pool::Pool;
+use resolve::Interface;
+use std::sync::Arc;
 
 const ROOT: &str = "src/lib.rt";
 
@@ -483,5 +486,65 @@ fn a_test_comes_and_goes_with_its_second_name() {
 
         let interface = session.interface(&pool).expect("it compiles");
         assert!(interface.is_same(&clean.interface(&pool).expect("it compiles")));
+    }
+}
+
+/// What the twins of an impl for a `?Sized` parameter need of a library.
+const CORE: &str = "
+    #[lang = \"prelude\"] pub mod prelude { pub use crate::marker::Sized; }
+    pub mod marker { pub trait Sized {} }
+    #[lang = \"ref_str\"] pub struct RefStr<'a> { bytes: &'a [u8] }
+    #[lang = \"ref_slice\"] pub struct RefSlice<'a, T> { start: NonNull<T>, count: usize }
+    #[lang = \"non_null\"] pub struct NonNull<T>;
+    #[lang = \"copy\"] pub trait Copy {}
+    impl Copy for RefStr<'_> {}
+    impl<T> Copy for RefSlice<'_, T> {}
+    impl<T> Copy for NonNull<T> {}
+";
+
+fn session_over(mode: Mode, name: &str, below: Vec<Interface>, units: &[Arc<Unit>]) -> Session {
+    let (limits, effort) = (CompilationConfig::default(), EffortConfig::default());
+    Session::new(mode, name, limits, effort, below, units)
+}
+
+/// Such an impl is declared again for the wide pointers that a `.rs` file's `?Sized` lets in.
+#[test]
+fn an_impl_in_a_rust_file_has_its_twins_after_an_edit() {
+    let (pool, mut files) = (Pool::new(1), Memory::new());
+    files.insert(ROOT, CORE.as_bytes().to_vec());
+    let mut core = session_over(Mode::OneShot, "core", Vec::new(), &[]);
+    core.load(&files, ROOT, &pool).expect("it loads");
+    let interface = core.interface(&pool).expect("it resolves");
+    let unit = core.codegen_interface(&pool).expect("it compiles");
+
+    let start = "pub struct Held<'a, T: ?Sized> { it: &'a T }";
+    let of_reference = "pub trait Ptr { fn at(&self) -> u8; } impl<T: ?Sized> Ptr for &T { fn at(&self) -> u8 { 7 } } pub fn at(it: &str) -> u8 { it.at() }";
+    let own = "impl<T: ?Sized> Held<'_, T> { pub fn one(&self) -> u8 { 1 } } pub fn one(it: &Held<'_, [u8]>) -> u8 { it.one() }";
+    let with_more = "impl<T: ?Sized> Held<'_, T> { pub fn one(&self) -> u8 { 1 } pub fn two(&self) -> u8 { 2 } } pub fn one(it: &Held<'_, [u8]>) -> u8 { it.one() }";
+    let with_use = "impl<T: ?Sized> Held<'_, T> { pub fn one(&self) -> u8 { 1 } pub fn two(&self) -> u8 { 2 } } pub fn one(it: &Held<'_, [u8]>) -> u8 { it.two() } pub fn two(it: &Held<'_, u8>) -> u8 { it.two() }";
+    let changed = "impl<T: ?Sized> Held<'_, T> { pub fn one(&self) -> u16 { 1 } } pub fn one(it: &Held<'_, [u8]>) -> u16 { it.one() }";
+
+    let open = |mode| session_over(mode, "app", vec![interface.clone()], &[unit.clone()]);
+    let mut session = open(Mode::Incremental);
+    for text in [
+        String::from(start),
+        format!("{start} {of_reference}"),
+        format!("{start} {of_reference} {own}"),
+        format!("{start} {of_reference} {with_more}"),
+        format!("{start} {of_reference} {with_use}"),
+        format!("{start} {of_reference} {own}"),
+        format!("{start} {of_reference} {changed}"),
+        format!("{start} {changed}"),
+    ] {
+        let mut files = Memory::new();
+        files.insert(ROOT, b"#![dialect(Rust)] mod inner;".to_vec());
+        files.insert("src/inner.rs", text.as_bytes().to_vec());
+        let mut fresh = open(Mode::OneShot);
+        let clean = build(&mut fresh, &files);
+        assert_eq!(build(&mut session, &files), clean, "{text}");
+        clean.expect("it compiles");
+
+        let shown = |it: &mut Session| it.interface(&pool).expect("it resolves").to_bytes();
+        assert!(shown(&mut session) == shown(&mut fresh), "the interface of {text}");
     }
 }
