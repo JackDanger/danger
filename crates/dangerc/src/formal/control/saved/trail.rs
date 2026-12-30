@@ -12,7 +12,7 @@ use super::super::eval::Kind;
 
 /// The work of a question that is worth an entry. On three protocols these are a fifth to two thirds of the
 /// entries and nine tenths of the work.
-const COSTLY: u64 = 1_000_000;
+const COSTLY: u64 = 150_000;
 /// The only way of a question that nothing settled.
 const OPEN: u32 = 64;
 /// The most entries of a file.
@@ -24,10 +24,22 @@ const WIDTH: usize = 96;
 /// What one question needed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Needed {
-    /// The places of its hypotheses among those that it may use.
+    /// For each part of its claim.
+    pub parts: Vec<Part>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Part {
+    /// What settled it, or zero.
+    pub way: u32,
+    /// The places of its hypotheses among those that the question may use.
     pub places: Vec<u32>,
-    /// What settled each part of the claim, or zero.
-    pub ways: Vec<u32>,
+}
+
+impl Needed {
+    fn size(&self) -> usize {
+        self.parts.iter().map(|part| part.places.len()).sum()
+    }
 }
 
 /// A question, what it needed and its work.
@@ -81,12 +93,12 @@ pub fn grant(given: Vec<Kind>) {
 /// Whether the file says that nothing rules out `kind` in the question `name`.
 pub fn is_open(name: Name, kind: Kind) -> bool {
     let walked = WALKED.lock().unwrap();
-    walked.given.contains(&kind) && walked.known.get(&name.short()).is_some_and(|needed| needed.ways == [OPEN])
+    walked.given.contains(&kind) && walked.known.get(&name.short()).is_some_and(|needed| matches!(&needed.parts[..], [part] if part.way == OPEN))
 }
 
 /// What to note of such a question.
 pub fn open(name: Name) -> Note {
-    (name, Needed { places: Vec::new(), ways: vec![OPEN] }, COSTLY)
+    (name, Needed { parts: vec![Part { way: OPEN, places: Vec::new() }] }, COSTLY)
 }
 
 /// Starts every question from nothing again.
@@ -103,20 +115,25 @@ pub fn ask(name: Name) -> Option<Needed> {
     WALKED.lock().unwrap().known.get(&name.short()).cloned()
 }
 
+/// Whether a question that took `work` is worth an entry.
+pub fn is_costly(work: u64) -> bool {
+    work >= COSTLY
+}
+
 /// Notes what a question with a proof needed, after `work`.
 pub fn note((name, needed, work): Note) {
     let mut walked = WALKED.lock().unwrap();
     let name = name.short();
     let to = if walked.known.contains_key(&name) {
         &mut walked.used
-    } else if work >= COSTLY {
+    } else if is_costly(work) {
         &mut walked.new
     } else {
         return;
     };
     // Several attempts may ask the same, in any order.
     let kept = to.entry(name).or_insert_with(|| needed.clone());
-    if (needed.places.len(), &needed) < (kept.places.len(), kept) {
+    if (needed.size(), &needed) < (kept.size(), kept) {
         *kept = needed;
     }
 }
@@ -135,16 +152,18 @@ pub fn walked(old: &Trail, alone: bool) -> Trail {
 /// The lines of a file that say `trail`.
 pub fn written(trail: &Trail) -> Vec<String> {
     let mut bytes = Vec::new();
-    for (name, Needed { places, ways }) in trail {
+    for (name, needed) in trail {
         bytes.extend(name.to_le_bytes());
-        number(&mut bytes, places.len() as u32);
-        let mut next = 0;
-        for place in places {
-            number(&mut bytes, place - next);
-            next = place + 1;
+        number(&mut bytes, needed.parts.len() as u32);
+        for Part { way, places } in &needed.parts {
+            number(&mut bytes, *way);
+            number(&mut bytes, places.len() as u32);
+            let mut next = 0;
+            for place in places {
+                number(&mut bytes, place - next);
+                next = place + 1;
+            }
         }
-        number(&mut bytes, ways.len() as u32);
-        ways.iter().for_each(|way| number(&mut bytes, *way));
     }
     let letters: Vec<u8> = bytes
         .chunks(3)
@@ -168,17 +187,19 @@ pub fn read(text: &str) -> Option<Trail> {
     while !left.is_empty() {
         let (name, rest) = left.split_first_chunk::<4>()?;
         left = rest;
-        let count = taken(&mut left)?;
-        let mut next = 0u32;
-        let mut places = Vec::new();
-        for _ in 0..count {
-            let place = next.checked_add(taken(&mut left)?)?;
-            places.push(place);
-            next = place.checked_add(1)?;
+        let mut parts = Vec::new();
+        for _ in 0..taken(&mut left)? {
+            let (way, count) = (taken(&mut left)?, taken(&mut left)?);
+            let mut next = 0u32;
+            let mut places = Vec::new();
+            for _ in 0..count {
+                let place = next.checked_add(taken(&mut left)?)?;
+                places.push(place);
+                next = place.checked_add(1)?;
+            }
+            parts.push(Part { way, places });
         }
-        let count = taken(&mut left)?;
-        let ways = (0..count).map(|_| taken(&mut left)).collect::<Option<_>>()?;
-        trail.insert(u32::from_le_bytes(*name), Needed { places, ways });
+        trail.insert(u32::from_le_bytes(*name), Needed { parts });
     }
     Some(trail)
 }
@@ -224,7 +245,8 @@ mod tests {
     #[test]
     fn a_trail_reads_back_as_it_was_written() {
         for entries in 0..9u32 {
-            let needed = |k: u32| Needed { places: (0..k * 40).filter(|p| p % (k + 1) != 0).map(|p| p * p * 97).collect(), ways: (0..k % 4).map(|w| w * 45).collect() };
+            let part = |k: u32, w: u32| Part { way: w * 45, places: (w..k * 40).filter(|p| p % (k + 1) != 0).map(|p| p * p * 97).collect() };
+            let needed = |k: u32| Needed { parts: (0..k % 4).map(|w| part(k, w)).collect() };
             let trail: Trail = (0..entries).map(|k| (k.wrapping_mul(0x9e37_79b9), needed(k))).collect();
             let lines = written(&trail);
             assert!(lines.iter().all(|l| l.len() <= WIDTH), "{lines:?}");

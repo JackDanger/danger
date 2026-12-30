@@ -1,8 +1,9 @@
 //! How one claim is asked of the solver by itself: with few hypotheses first, then with all, and
 //! last in parts and by cases.
 
+use std::collections::{BTreeSet, HashMap};
 
-use super::super::solver::{number, Ask, Halt, Solver, Verdict};
+use super::super::solver::{number, Ask, Halt, Meter, Solver, Verdict};
 use super::super::saved::trail;
 use super::super::term::{Env, Scalar, Set, Sort, Terms, Value, T};
 use super::Search;
@@ -20,6 +21,8 @@ const LARGE: usize = 4;
 const SMALL: usize = 24;
 /// Added to the way that settled a question by its cases.
 const BY_CASES: u32 = 32;
+/// The most work for finding which hypotheses prove one part of a claim.
+const CORE: u64 = 12_000_000;
 
 /// What proved each claim at the steps before, which the question about the next step starts from.
 ///
@@ -94,35 +97,37 @@ impl Search<'_, '_> {
     /// Whether the claim follows from what is `known` and from `others`. It starts from `known`
     /// alone and what proved claim `like` before, and takes from `others` what each counterexample contradicts.
     pub(super) fn judged(&mut self, z3: &mut Solver, question: &Question<'_>, like: Option<usize>) -> Result<(Verdict, Option<Vec<T>>), Halt> {
-        let mut whole = true;
         let Question { known, others, stated, lemmas, claim, skolems } = *question;
+        let each = parts(&self.terms, &[claim]);
+        let first = [parts(&self.terms, stated).into_iter().collect(), parts(&self.terms, lemmas).into_iter().collect()];
+        let all = parts(&self.terms, &[known, others].concat());
+        let work = z3.work;
+        let name = known.iter().chain([&claim]).fold(trail::Name::of(all.len()), |name, t| name.and(&self.terms.text(*t)));
+        if let Some(needed) = trail::ask(name) {
+            if let Some((verdict, used)) = self.retraced(z3, &all, &first, (&each, skolems), &needed)? {
+                self.meter.note((name, needed, z3.work - work));
+                return Ok((verdict, used));
+            }
+        }
+        let mut whole = true;
         let mut used = parts(&self.terms, known);
         let mut left = parts(&self.terms, others);
         let own: Set = used.iter().copied().collect();
-        let (all, work) = (left.clone(), z3.work);
-        let name = known.iter().chain([&claim]).fold(trail::Name::of(all.len()), |name, t| name.and(&self.terms.text(*t)));
-        let told = trail::ask(name);
-        let mut hints = told.as_ref().map(|told| told.ways.clone()).unwrap_or_default().into_iter();
-        // Only a question that was asked part by part has an entry.
-        let apart = told.is_some();
-        let mut ways = Vec::new();
-        let told = told.map(|told| told.places.iter().filter_map(|k| all.get(*k as usize)).copied().collect());
-        let lesson: Set = told.or_else(|| like.map(|g| self.lessons.of(g))).unwrap_or_default();
+        let lesson: Set = like.map(|g| self.lessons.of(g)).unwrap_or_default();
         used.extend(left.iter().filter(|t| lesson.contains(t) && !own.contains(t)));
         left.retain(|t| !own.contains(t) && !lesson.contains(t));
-        let first = [parts(&self.terms, stated).into_iter().collect(), parts(&self.terms, lemmas).into_iter().collect()];
-        let each = parts(&self.terms, &[claim]);
-        if each.len() > 1 && !apart {
+        if each.len() > 1 {
             match self.pursued(z3, &mut used, &mut left, &first, claim, None, &mut 0)? {
                 Verdict::Unsat => return Ok((Verdict::Unsat, Some(used))),
                 Verdict::Sat => return Ok((Verdict::Sat, None)),
                 Verdict::Unknown => {}
             }
         }
+        let mut needed = Vec::new();
         for part in each {
-            let mut way = hints.next().unwrap_or_default();
+            let mut way = 0;
             let verdict = self.pursued(z3, &mut used, &mut left, &first, part, Some(skolems), &mut way)?;
-            ways.push(way);
+            needed.push((part, way, used.clone()));
             match verdict {
                 Verdict::Unsat => continue,
                 Verdict::Sat => return Ok((Verdict::Sat, None)),
@@ -131,19 +136,81 @@ impl Search<'_, '_> {
             if left.is_empty() {
                 return Ok((Verdict::Unknown, None));
             }
-            let all: Vec<T> = known.iter().chain(others).copied().collect();
-            let verdict = self.follow(z3, &all, &[part], Ask::Full)?;
+            let verdict = self.follow(z3, &[known, others].concat(), &[part], Ask::Full)?;
             if verdict != Verdict::Unsat {
                 return Ok((verdict, None));
             }
             whole = false;
         }
-        if whole {
-            let needed: Set = used.iter().copied().collect();
-            let places = (0..).zip(&all).filter(|(_, t)| needed.contains(*t)).map(|(k, _)| k).collect();
-            self.meter.note((name, trail::Needed { places, ways }, z3.work - work));
+        let work = z3.work - work;
+        if whole && trail::is_costly(work) {
+            let mut kept = Vec::new();
+            // The order in which a check that starts from the file sends them.
+            let order: HashMap<T, usize> = all.iter().enumerate().map(|(k, t)| (*t, k)).collect();
+            for (part, way, mut used) in needed {
+                used.sort_unstable_by_key(|t| order.get(t));
+                let (way, used) = if self.trims { self.trimmed(z3, &used, part, work)?.unwrap_or((way, used)) } else { (way, used) };
+                let used: Set = used.into_iter().collect();
+                kept.push(trail::Part { way, places: (0..).zip(&all).filter(|(_, t)| used.contains(*t)).map(|(k, _)| k).collect() });
+            }
+            self.meter.note((name, trail::Needed { parts: kept }, work));
         }
         Ok((Verdict::Unsat, whole.then_some(used)))
+    }
+
+    /// The verdict on each part of a claim from what the file says that it needs. Nothing if that does not tell.
+    #[allow(clippy::type_complexity)]
+    fn retraced(&mut self, z3: &mut Solver, all: &[T], first: &[Set; 2], (each, skolems): (&[T], &[T]), needed: &trail::Needed) -> Result<Option<(Verdict, Option<Vec<T>>)>, Halt> {
+        if each.len() != needed.parts.len() {
+            return Ok(None);
+        }
+        let mut whole: Vec<T> = Vec::new();
+        for (claim, trail::Part { way, places }) in each.iter().zip(&needed.parts) {
+            let mut used: Vec<T> = places.iter().filter_map(|k| all.get(*k as usize)).copied().collect();
+            let few: Set = used.iter().copied().collect();
+            let mut left: Vec<T> = all.iter().copied().filter(|t| !few.contains(t)).collect();
+            match self.pursued(z3, &mut used, &mut left, first, *claim, Some(skolems), &mut way.clone())? {
+                Verdict::Unsat => whole.extend(used),
+                Verdict::Sat => return Ok(Some((Verdict::Sat, None))),
+                Verdict::Unknown => return Ok(None),
+            }
+        }
+        Ok(Some((Verdict::Unsat, Some(parts(&self.terms, &whole)))))
+    }
+
+    /// The few of `used` from which z3 proves `claim`, and the way that proves it from those with the least work.
+    /// The attempt does not pay for it.
+    fn trimmed(&self, z3: &mut Solver, used: &[T], claim: T, work: u64) -> Result<Option<(u32, Vec<T>)>, Halt> {
+        let most = (2 * work).clamp(500_000, CORE);
+        let found = self.trimmed_within(z3, used, claim, (most, &self.meter.apart(3 * most)));
+        match found {
+            Err(Halt::Work) => Ok(None),
+            Err(Halt::Failed(why)) if super::super::solver::died(&why) => Ok(None),
+            found => found,
+        }
+    }
+
+    fn trimmed_within(&self, z3: &mut Solver, used: &[T], claim: T, (most, meter): (u64, &Meter)) -> Result<Option<(u32, Vec<T>)>, Halt> {
+        z3.reset()?;
+        let (mut declared, mut text) = (Set::default(), String::from("(set-option :produce-unsat-cores true)\n"));
+        for t in used.iter().chain([&claim]) {
+            self.terms.declare(*t, &mut declared, &mut text);
+        }
+        for (n, t) in used.iter().enumerate() {
+            text.push_str(&format!("(assert (! {} :named h{n}))\n", self.terms.text(*t)));
+        }
+        z3.send(&format!("{text}(assert (not {}))\n", self.terms.text(claim)))?;
+        let core = if z3.shows(most, meter)? { z3.core()? } else { None };
+        let Some(core) = core else { return Ok(None) };
+        let core: BTreeSet<usize> = core.into_iter().collect();
+        let few: Vec<T> = core.into_iter().filter_map(|n| used.get(n)).copied().collect();
+        z3.reset()?;
+        let mut declared = Set::default();
+        self.assume(z3, &few, &mut declared)?;
+        let mut text = String::new();
+        self.terms.declare(claim, &mut declared, &mut text);
+        z3.send(&format!("{text}(assert (or false (not {})))\n", self.terms.text(claim)))?;
+        Ok(z3.cheapest(most, meter)?.map(|way| (way, few)))
     }
 
     /// Whether `claim` follows from a few of `others`, and those that were tried. `Unknown` says that all

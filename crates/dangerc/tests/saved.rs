@@ -640,6 +640,16 @@ fn a_trail_saves_a_check_a_quarter_of_its_work() {
     assert!(with * 4 < without * 3, "{with} {without}");
 }
 
+/// The file names only what the proof of each part rests on. When it named all that the search had gathered,
+/// this check took 174 million units of work.
+#[test]
+fn a_check_of_paxos_asks_with_few_hypotheses() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
+    let (code, said, work) = checked("few", &read("paxos.dg"), &read("paxos.proof"));
+    assert!(code == Some(0) && work < 120_000_000, "{work}\n{said}");
+}
+
 /// The file also says what settled each question, so a check seldom tries what gives up. Without that, 99 such
 /// queries of this program give up.
 #[test]

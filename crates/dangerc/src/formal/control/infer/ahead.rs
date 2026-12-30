@@ -255,6 +255,7 @@ impl Search<'_, '_> {
             heard: Vec::new(),
             leans: None,
             lessons: self.lessons.clone(),
+            trims: self.trims,
         }
     }
 

@@ -196,11 +196,15 @@ const BRIEF_BV: usize = 4;
 const AGAIN: [(&str, u64); 5] = [("(check-sat)", 300_000), (FREED, 1_000_000), (SMT, 1_000_000), (EXPANDED, 1_000_000), (INTEGERS, 1_000_000)];
 /// Like [`AGAIN`] for a large pure bit-vector question.
 const AGAIN_BV: [(&str, u64); 4] = [("(check-sat)", 300_000), (FREED, 1_000_000), (BV_BLAST, 8_000_000), (INTEGERS, 1_000_000)];
+/// The most work for a way that a file names.
+const HINTED: u64 = 12_000_000;
 /// The work limit of a rung that may take all the work that the claim has left.
 const REST: u64 = u64::MAX;
 /// The same for whether many guesses hold at once.
 const MANY: [(&str, u64); 2] = [(SMT, 3_000_000), (BIT_BLAST, 3_000_000)];
 const SHORT: usize = 6;
+/// How many times less than its limit a way has to take for no other to be tried.
+const CHEAP: u64 = 8;
 /// Puts what equalities say in place first. Of 60 questions that the first rung left open it settled 36,
 /// at half the time of any other, and the plain solver 22 of the rest.
 const SOLVED: &str = "(check-sat-using (then simplify propagate-values solve-eqs smt))";
@@ -542,6 +546,32 @@ impl Solver {
         count.ok_or_else(|| Halt::Failed(format!("unexpected z3 answer: {line}")))
     }
 
+    /// Whether the plain solver proves the question within `most`, so that [`Self::core`] can tell from what.
+    pub fn shows(&mut self, most: u64, meter: &Meter) -> Result<bool, Halt> {
+        (self.answered, self.rung) = (LADDER[0].0, 0);
+        Ok(self.ask(meter, LADDER[0].0, most)? == Verdict::Unsat)
+    }
+
+    /// Which way of [`Self::check_step`] proves the question with the least work, and at most `most`: zero if
+    /// it takes no z3, and nothing if none does.
+    pub fn cheapest(&mut self, most: u64, meter: &Meter) -> Result<Option<u32>, Halt> {
+        if self.by_itself(meter)? == Some(Verdict::Unsat) {
+            return Ok(Some(0));
+        }
+        let (mut best, mut found) = (most, None);
+        for command in [LADDER[0].0, BIT_BLAST, FREED] {
+            // What another could save is less than what asking it takes.
+            if best < most / CHEAP {
+                break;
+            }
+            if self.ask(meter, command, best)? == Verdict::Unsat && self.took <= best {
+                (self.answered, best) = (command, self.took);
+                found = Some(self.way()).filter(|way| *way > 0).or(found);
+            }
+        }
+        Ok(found)
+    }
+
     /// The numbers `n` of the assertions named `h{n}` that the last answer, `unsat`, rests on. None
     /// if it came from a tactic that does not say.
     pub fn core(&mut self) -> Result<Option<Vec<usize>>, Halt> {
@@ -653,6 +683,15 @@ impl Solver {
             Ask::Many => &MANY,
             Ask::Most => &MANY[..1],
         };
+        // What a file says of a question may be a way that others of its effort do not take. No file may ask for more.
+        let every: &[(&'static str, u64)] = if bv { &STEP_BV } else { &STEP };
+        if let Some(way) = every.get(*from).filter(|(_, most)| *from >= ladder.len() && *most <= HINTED) {
+            let verdict = self.climb(&[&[*way], ladder].concat(), meter)?;
+            if verdict != Verdict::Unknown && self.answered != OWN && self.rung > 0 {
+                *from = self.rung - 1;
+            }
+            return Ok(verdict);
+        }
         let first = if *from < ladder.len() { *from } else { 0 };
         let verdict = self.climb(&[&ladder[first..], &ladder[..first]].concat(), meter)?;
         if verdict != Verdict::Unknown && self.answered != OWN {
@@ -1057,10 +1096,10 @@ mod tests {
     /// How far any other came before it ended depends on time, and a file must not.
     #[test]
     fn only_an_attempt_that_ends_by_itself_and_is_wanted_says_what_its_questions_needed() {
-        let said = |n: usize| trail::walked(&trail::Trail::new(), true).values().filter(|needed| needed.places == [n as u32]).count();
+        let said = |n: usize| trail::walked(&trail::Trail::new(), true).values().filter(|needed| needed.parts.iter().any(|part| part.places == [n as u32])).count();
         let run = |n: usize, ended: bool, ahead: &Option<Arc<Ahead>>| {
             let meter = Meter::new(100, Instant::now() + GUARD).of(ahead.clone());
-            meter.note((trail::Name::of(n), trail::Needed { places: vec![n as u32], ways: Vec::new() }, u64::MAX));
+            meter.note((trail::Name::of(n), trail::Needed { parts: vec![trail::Part { way: 0, places: vec![n as u32] }] }, u64::MAX));
             meter.settle(ended);
         };
         run(7_000_001, true, &None);

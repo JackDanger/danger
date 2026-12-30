@@ -546,6 +546,8 @@ pub struct Search<'s, 'a> {
     /// Kept where facts are chosen for a file.
     leans: Option<Leans>,
     lessons: ask::Lessons,
+    /// Look for the least that each costly question needs, since a file will say it.
+    trims: bool,
 }
 
 /// The facts on which the absence of each panic and overflow rests, in a program with messages.
@@ -686,6 +688,7 @@ pub fn run(
     meter: &Meter,
 ) -> Result<(Outcome, Terms), Halt> {
     let mut search = Search::new(system, terms, goals, meter);
+    search.trims = plan.reduce.is_some() && matches!(plan.source, Source::Given(_));
     let outcome = search.go(overflow, plan, refuted.clone())?;
     Ok((outcome, search.terms))
 }
@@ -780,7 +783,7 @@ impl<'s, 'a> Search<'s, 'a> {
             .iter()
             .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Stated::of(&mut terms, system, &now, &e)))
             .collect();
-        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default() }
+        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false }
     }
 }
 
