@@ -19,6 +19,8 @@ const GAINED: usize = 12;
 const LARGE: usize = 4;
 /// The most terms in a hypothesis that counts as small.
 const SMALL: usize = 24;
+/// The work of a first look at a question, past which it is asked over integers.
+const AT_ONCE: u64 = 150_000;
 /// Added to the way that settled a question by its cases.
 const BY_CASES: u32 = 32;
 /// The most work for finding which hypotheses prove one part of a claim.
@@ -325,7 +327,7 @@ impl Search<'_, '_> {
                 let agrees = used.iter().chain(case).all(&mut holds) && !holds(&claim);
                 return Ok(if agrees { Verdict::Sat } else { Verdict::Unknown });
             }
-            if rounds > ROUNDS || (self.integral && skolems.is_none() && trail::is_costly(z3.work - work)) {
+            if rounds > ROUNDS || (self.integral && skolems.is_none() && z3.work - work >= AT_ONCE) {
                 return Ok(Verdict::Unknown);
             }
             left.retain(|t| !gained.contains(t));

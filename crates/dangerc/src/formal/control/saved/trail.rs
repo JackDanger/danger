@@ -1,6 +1,6 @@
-//! What the costly questions of a proof needed, kept in its file: which hypotheses, and which way of asking.
+//! What the questions of a proof needed, but for the smallest, kept in its file: which hypotheses, and which way of asking.
 //!
-//! Most of the work of such a question goes to finding them. A check starts from what the file names
+//! Most of the work of a question goes to finding them. A check starts from what the file names
 //! and asks the solver all the same, so a wrong trail costs time and never proves a claim. Only a line that may
 //! overflow or panic is not asked about again, where every claim of the file allows for that ([`grant`]). An entry is found by the
 //! terms of its question ([`super::super::term::prints`]), so after an edit those of other questions still serve.
@@ -10,9 +10,10 @@ use std::sync::Mutex;
 
 use super::super::eval::Kind;
 
-/// The work of a question that is worth an entry. On three protocols these are a fifth to two thirds of the
-/// entries and nine tenths of the work.
-const COSTLY: u64 = 150_000;
+/// The work of a question that is worth an entry. What a question needs is found by one counterexample after
+/// another, each of which is asked for again by every check that has no entry. Less than this makes files longer
+/// and checks no faster.
+const COSTLY: u64 = 3_000;
 /// The only way of a question that nothing settled.
 const OPEN: u32 = 64;
 /// The most entries of a file.

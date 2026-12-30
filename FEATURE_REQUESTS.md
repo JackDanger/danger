@@ -353,7 +353,7 @@ Where one does not hold yet, the gap is a request below.
   part, so `panic`, `overflow` and `deadlock` stay open there. Done when they prove from the lemmas.
 - **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 32 CPU-seconds for
   `paxos.dg`, 110 for `termination.dg`, 57 for `two_phase_commit.dg`, 45 for `gzippy_ring.dg` and 23 for
-  `mpmc_queue.dg`, and `prove --check` 10, 12, 9, 0.7 and 9. Attempts that choose facts to save still find
+  `mpmc_queue.dg`, and `prove --check` 6.5, 8.5, 7.4, 0.9 and 8.2. Attempts that choose facts to save still find
   hypotheses by trial, over words: the few that a proof over integers rests on leave too little to choose
   from, and the files get longer facts. About two thirds of the work is z3 and most of the rest
   the built-in solver, half of which goes to making the clauses of a question. To measure this, give each run a new `DANGER_SHARED_DIR` and `DANGER_TARGET_DIR` and a new
@@ -367,7 +367,8 @@ Where one does not hold yet, the gap is a request below.
   for a verdict and a core at once; sparing z3 the kept questions that it answers again
   before a new one (under 1% of the wait); not asking the built-in solver again about a claim where it gave up; reading a
   claim once for all cells where it has no quantifier over them; and a third of the limit for z3's first try (8% fewer
-  units for `termination.dg`, no less time, and other facts). What stands in the way: a check of `paxos.dg` or
+  units for `termination.dg`, no less time, and other facts); in a check, asking z3 before the built-in solver, or giving
+  the latter a third of its limit. What stands in the way: a check of `paxos.dg` or
   `two_phase_commit.dg` spends over a second building the steps and reading the claims at each, one after the other
   (`Search::focus`), before most questions are asked, and the one attempt that proves the claims of `termination.dg` takes 19 s
   on a busy machine, half of it to choose the facts to save. Asking z3 for a core

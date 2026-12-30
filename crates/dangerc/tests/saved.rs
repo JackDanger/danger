@@ -631,7 +631,7 @@ fn attempted(line: &str) -> Option<u64> {
     line.split_once(" claims open, ")?.1.split(' ').next()?.parse().ok()
 }
 
-/// The trail names what the costly questions need, so a check need not find it again.
+/// The trail names what the questions need, so a check need not find it again.
 #[test]
 fn a_trail_saves_a_check_half_of_its_work() {
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
@@ -648,7 +648,7 @@ fn a_trail_saves_a_check_half_of_its_work() {
     };
     let (with, without) = work("paxos");
     assert!(with * 2 < without, "{with} {without}");
-    // Few of its questions are costly over integers, so there is less for a trail to save.
+    // Few of its questions take much over integers, so there is less for a trail to save.
     let (with, without) = work("two_phase_commit");
     assert!(with < without && without < 60_000_000, "{with} {without}");
 }
@@ -656,12 +656,13 @@ fn a_trail_saves_a_check_half_of_its_work() {
 /// The file names only what the proof of each part rests on. When it named all that the search had gathered,
 /// this check took 174 million units of work, and it asked again about lines of `aux` code that the file leaves open.
 /// With the counts of every kind of message in each question, and not only of those that it touches, it takes 93.
+/// With entries for costly questions only, it takes 39.
 #[test]
 fn a_check_of_paxos_asks_with_few_hypotheses() {
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
     let (code, said, work) = checked("few", &read("paxos.dg"), &read("paxos.proof"));
-    assert!(code == Some(0) && work < 60_000_000, "{work}\n{said}");
+    assert!(code == Some(0) && work < 24_000_000, "{work}\n{said}");
 }
 
 /// All hypotheses of a step are asked about at once, over integers. Where a few were found by trial, over words,
