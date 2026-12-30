@@ -131,7 +131,7 @@ fn each_verdict_has_an_exit_code_of_its_own() {
     assert!(text.contains("\"verdict\":\"pass\""), "{text}");
     let (code, text, err) = run(&["check", copy, "--spec", "Alloc", "--model", "small", "--variant", "no_cas", "--verdict"], &[]);
     assert_eq!(code, 1, "{text}{err}");
-    // A proof with no work to spend says so with 6, where without --verdict it exits 3.
+    // A proof with no work to spend says so with 6, where without --verdict it exits 2.
     let (code, text, err) = run(&["prove", copy, "--spec", "Alloc", "--fresh", "--verdict"], &[("DANGER_PROVE_WORK", "1")]);
     assert_eq!(code, 6, "{text}{err}");
     assert!(text.contains("\"verdict\":\"work_limit\""), "{text}");

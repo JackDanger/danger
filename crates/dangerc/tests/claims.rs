@@ -172,7 +172,7 @@ fn a_parameter_domain_too_wide_to_list_is_refused_and_breaks_no_claim() {
     let p = Project::new("wide_domain");
     let source = "spec Wide {\n    var x: u64 = 0;\n    action set(v in 0..18446744073709551615u64) { x = v; }\n    invariant same: x == x;\n}\n";
     let run = p.run(source, &["check", "--spec", "Wide", "--no-liveness"]);
-    assert_eq!(run.code, 4, "{}", run.text);
+    assert_eq!(run.code, 3, "{}", run.text);
     assert!(
         run.text.contains("action `set` ranges parameter `v` over `0 .. 18446744073709551615u64`, 18446744073709551615 values"),
         "{}",

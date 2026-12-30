@@ -1928,6 +1928,8 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     let Some((mut tried, pinned)) = best else {
         return match fallback {
             Some((tried, held)) => Ok(Report { until: BTreeSet::new(), findings: tried.findings, proved: false, broken: false, facts: None, unsaved: None, held, holds: BTreeMap::new(), more: false, open: BTreeMap::new(), refused: Vec::new(), fates: tried.fates, offer: None, next: None }),
+            // Whoever asks can then tell that more work may settle it.
+            None if !refusals.is_empty() && refusals.iter().all(|why| why.ends_with(SPENT)) => Err(Halt::Work),
             None => Err(Halt::Failed(refusals.join("; "))),
         };
     };
