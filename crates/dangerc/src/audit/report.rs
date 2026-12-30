@@ -84,7 +84,7 @@ fn next(request: &Request, audit: &Audit, k: usize) -> String {
     let finding = &audit.findings[k];
     if finding.status == Status::Undecided && audit.cut.as_deref() == Some("memory") {
         // The original takes three quarters of what --memory-mb gives.
-        let mb = (audit.bound.map_or(0, |(_, all)| all) / 3 * 4 >> 20).max(1).saturating_mul(4);
+        let mb = ((audit.bound.map_or(0, |(_, all)| all) / 3 * 4) >> 20).max(1).saturating_mul(4);
         return format!("give its states more memory with `{} --memory-mb {mb}`, or add a `model audit {{ .. }}` block with smaller values, which audits then use", command(request, audit, "audit"));
     }
     if finding.status == Status::Undecided && request.states.is_some() {
