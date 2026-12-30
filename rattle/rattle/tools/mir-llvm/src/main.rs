@@ -17,6 +17,7 @@ mod shard;
 mod system_calls;
 mod target;
 mod terms;
+mod tv;
 mod unwind;
 mod weak;
 
@@ -75,6 +76,7 @@ fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let outcome = match arguments.first().map(String::as_str) {
         Some("emit") => emit_command(&arguments[1..]),
+        Some("verify-codegen") => verify_codegen_command(&arguments[1..]),
         Some("dump") if arguments.len() >= 2 => dump_command(&arguments[1], &arguments[2..]),
         Some("erase") if arguments.len() == 3 => erase_command(&arguments[1], &arguments[2]),
         Some("roundtrip") => roundtrip_command(&arguments[1..]),
@@ -95,6 +97,8 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
     let mut feature_files = Vec::new();
     let mut hint_files = Vec::new();
     let mut proof_fact_files = Vec::new();
+    let mut verify_codegen = false;
+    let mut verify_codegen_fns = Vec::new();
     let mut target_cpu = None;
     let mut target_features = Vec::new();
     let mut target_triple = None;
@@ -123,6 +127,8 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
             "--features" => feature_files.push(words.next().ok_or(USAGE)?.clone()),
             "--hints" => hint_files.push(words.next().ok_or(USAGE)?.clone()),
             "--proof-facts" => proof_fact_files.push(words.next().ok_or(USAGE)?.clone()),
+            "--verify-codegen" => verify_codegen = true,
+            "--verify-codegen-fn" => verify_codegen_fns.push(words.next().ok_or(USAGE)?.clone()),
             "--target-cpu" => target_cpu = Some(words.next().ok_or(USAGE)?.clone()),
             "--target-triple" => target_triple = Some(words.next().ok_or(USAGE)?.clone()),
             "--target-datalayout" => target_datalayout = Some(words.next().ok_or(USAGE)?.clone()),
@@ -253,6 +259,19 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
             None => module.emit_program(main)?,
         };
         std::fs::write(&output, text).map_err(|e| format!("{output}: {e}"))?;
+        if verify_codegen {
+            let cert = tv::verify_codegen_file(
+                std::path::Path::new(&output),
+                target,
+                &module.proof_facts,
+                &verify_codegen_fns,
+            )?;
+            eprintln!(
+                "mir-llvm: verify-codegen OK ({} function(s) proved in Z3, digest={})",
+                cert.functions.len(),
+                &cert.overall_digest[..16],
+            );
+        }
     }
     if !module.intrinsic_fallbacks.is_empty() {
         let sites: Vec<String> = module
@@ -275,6 +294,40 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
         }
         eprintln!("{} functions are stubs that stop the program if they are called", module.failures.len());
     }
+    Ok(())
+}
+
+fn verify_codegen_command(arguments: &[String]) -> Result<(), String> {
+    let mut ll_path = None;
+    let mut target = Target::Aarch64;
+    let mut proof_fact_files = Vec::new();
+    let mut filter_fns = Vec::new();
+    let mut words = arguments.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--ll" => ll_path = words.next().cloned(),
+            "--target" => {
+                let name = words.next().ok_or(USAGE)?;
+                target = Target::parse(name).ok_or_else(|| format!("no target {name}"))?;
+            }
+            "--proof-facts" => proof_fact_files.push(words.next().ok_or(USAGE)?.clone()),
+            "--fn" => filter_fns.push(words.next().ok_or(USAGE)?.clone()),
+            _ => {
+                if ll_path.is_none() {
+                    ll_path = Some(word.clone());
+                } else {
+                    filter_fns.push(word.clone());
+                }
+            }
+        }
+    }
+    let ll_path = ll_path.ok_or("usage: mir-llvm verify-codegen FILE.ll [--target aarch64|x86_64] [--proof-facts FILE] [--fn NAME]...")?;
+    let mut facts = proofs::ProofFacts::default();
+    for path in &proof_fact_files {
+        facts.read_file(path)?;
+    }
+    let cert = tv::verify_codegen_file(std::path::Path::new(&ll_path), target, &facts, &filter_fns)?;
+    println!("{}", cert.to_json());
     Ok(())
 }
 

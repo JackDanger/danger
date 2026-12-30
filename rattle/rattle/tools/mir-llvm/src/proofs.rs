@@ -248,6 +248,30 @@ impl ProofFacts {
         self.by_name.get(short)
     }
 
+    pub fn target_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.by_name.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    pub fn lookup_by_name_substring(&self, llvm_fn_name: &str) -> Option<FnProofFacts> {
+        // Match exact short name, or `crate::short#hash` -> `short`
+        let base = llvm_fn_name.split('#').next().unwrap_or(llvm_fn_name);
+        let short = base.rsplit("::").next().unwrap_or(base);
+        if let Some(f) = self.by_name.get(short) {
+            return Some(f.clone());
+        }
+        if let Some(f) = self.by_name.get(base) {
+            return Some(f.clone());
+        }
+        for (k, v) in &self.by_name {
+            if short == k || llvm_fn_name.contains(k.as_str()) {
+                return Some(v.clone());
+            }
+        }
+        None
+    }
+
     /// Looks up proof facts for `function` and verifies that they carry a
     /// `mir_sha256` binding matching `function`'s actual decoded MIR digest.
     /// Returns `Err` if facts exist for this function without a binding or
