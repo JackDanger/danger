@@ -466,6 +466,167 @@ pub fn op_type(op: &Op, symbols: &Symbols, types: &BTreeMap<String, String>) -> 
 
 const PRIMS: &[&str] = &["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool"];
 
+fn is_int_prim(ty: &str) -> bool {
+    matches!(ty.trim(), "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize")
+}
+
+/// Whether `tokens` is an unsuffixed integer literal expression (such as `255`, `!255`, or `-1`)
+/// whose concrete integer type is decided by its uses.
+fn is_untyped_int_expr(tokens: &[Token]) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut has_num = false;
+    for t in tokens {
+        if t.kind == Kind::Literal && t.text.starts_with(|c: char| c.is_ascii_digit()) {
+            if PRIMS.iter().any(|p| t.text.ends_with(*p) && t.text.len() > p.len()) {
+                return false;
+            }
+            has_num = true;
+        } else if matches!(t.text.as_str(), "!" | "-" | "+" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | "(" | ")") {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    has_num
+}
+
+/// Infers the integer type of an untyped integer binding `name` from its uses in `rest`.
+fn infer_int_from_uses(name: &str, rest: &[Stmt], symbols: &Symbols, types: &BTreeMap<String, String>) -> Option<String> {
+    let atomic_ty = |place: &Place| symbols.atomics.get(&place.name).map(|(p, _)| p.clone()).filter(|p| is_int_prim(p));
+    for s in rest {
+        match &s.kind {
+            StmtKind::OpStmt(op) | StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } => match op {
+                Op::Store { place, value, .. } | Op::Swap { place, value, .. } | Op::Fetch { place, value, .. } => {
+                    if let Some(ty) = infer_int_from_expr(name, value, atomic_ty(place).as_deref(), symbols, types) {
+                        return Some(ty);
+                    }
+                }
+                Op::Cas { place, old, new, .. } => {
+                    let expected = atomic_ty(place);
+                    if let Some(ty) = infer_int_from_expr(name, old, expected.as_deref(), symbols, types)
+                        .or_else(|| infer_int_from_expr(name, new, expected.as_deref(), symbols, types))
+                    {
+                        return Some(ty);
+                    }
+                }
+                _ => {}
+            },
+            StmtKind::Let { name: bound, ty, rhs: Rhs::Expr(e), .. } => {
+                let expected = ty.as_ref().map(|t| render(t)).filter(|t| is_int_prim(t));
+                if let Some(ty) = infer_int_from_expr(name, e, expected.as_deref(), symbols, types) {
+                    return Some(ty);
+                }
+                if bound == name {
+                    return None;
+                }
+            }
+            StmtKind::If { cond, then, otherwise } => {
+                if let Some(ty) = infer_int_from_expr(name, cond, None, symbols, types)
+                    .or_else(|| infer_int_from_uses(name, then, symbols, types))
+                    .or_else(|| otherwise.as_deref().and_then(|o| infer_int_from_uses(name, o, symbols, types)))
+                {
+                    return Some(ty);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                if let Some(ty) = infer_int_from_expr(name, cond, None, symbols, types)
+                    .or_else(|| infer_int_from_uses(name, body, symbols, types))
+                {
+                    return Some(ty);
+                }
+            }
+            StmtKind::Loop { body } | StmtKind::Block(body) | StmtKind::Lock { body, .. } | StmtKind::For { body, .. } => {
+                if let Some(ty) = infer_int_from_uses(name, body, symbols, types) {
+                    return Some(ty);
+                }
+            }
+            StmtKind::Match { scrutinee, arms, .. } => {
+                if let Some(ty) = infer_int_from_expr(name, scrutinee, None, symbols, types) {
+                    return Some(ty);
+                }
+                for (_, body) in arms {
+                    if let Some(ty) = infer_int_from_uses(name, body, symbols, types) {
+                        return Some(ty);
+                    }
+                }
+            }
+            StmtKind::Rust(tokens) | StmtKind::Aux(tokens) => {
+                if let Some(ty) = infer_int_from_expr(name, tokens, None, symbols, types) {
+                    return Some(ty);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn infer_int_from_expr(
+    name: &str,
+    tokens: &[Token],
+    expected: Option<&str>,
+    symbols: &Symbols,
+    types: &BTreeMap<String, String>,
+) -> Option<String> {
+    let positions: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter(|&(i, t)| {
+            t.is_ident()
+                && t.text == name
+                && !tokens.get(i.wrapping_sub(1)).is_some_and(|p| p.is(".") || p.is("::"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if positions.is_empty() {
+        return None;
+    }
+    let binop = |t: &Token| matches!(t.text.as_str(), "&" | "|" | "^" | "+" | "-" | "*" | "/" | "%" | "==" | "!=" | "<" | "<=" | ">" | ">=");
+    let token_int_ty = |t: &Token| -> Option<String> {
+        if t.is_ident() {
+            return types
+                .get(&t.text)
+                .or(symbols.params.get(&t.text))
+                .or(symbols.consts.get(&t.text))
+                .or(symbols.auxes.get(&t.text))
+                .filter(|ty| is_int_prim(ty))
+                .cloned();
+        }
+        if t.kind == Kind::Literal {
+            return PRIMS
+                .iter()
+                .filter(|p| is_int_prim(p))
+                .find(|p| t.text.ends_with(**p) && t.text.len() > p.len())
+                .map(|p| (*p).to_string());
+        }
+        None
+    };
+    for &pos in &positions {
+        if pos >= 2 && binop(&tokens[pos - 1]) {
+            if let Some(ty) = token_int_ty(&tokens[pos - 2]) {
+                return Some(ty);
+            }
+        }
+        if pos + 2 < tokens.len() && binop(&tokens[pos + 1]) {
+            if let Some(ty) = token_int_ty(&tokens[pos + 2]) {
+                return Some(ty);
+            }
+        }
+    }
+    if let Some(expected) = expected.filter(|e| is_int_prim(e)) {
+        let cast_or_indexed = positions.iter().any(|&pos| {
+            tokens.get(pos + 1).is_some_and(|t| t.is("as"))
+                || (pos > 0 && tokens[pos - 1].is("["))
+        });
+        if !cast_or_indexed {
+            return Some(expected.to_string());
+        }
+    }
+    None
+}
+
 /// The type of an expression, when its first operand or its shape says it: a typed local, a param,
 /// a `const`, a function's declared return type, a suffixed literal, a trailing `as T`, a
 /// comparison, or one end of a range. `rustc` checks every guess, so a wrong one fails to compile
@@ -670,7 +831,7 @@ fn collect_hoisted(
     if lowered_level {
         check_destructured(stmts)?;
     }
-    for s in stmts {
+    for (idx, s) in stmts.iter().enumerate() {
         if let (true, Some((leaves, t))) = (lowered_level, s.leaves()) {
             let instead = match leaves {
                 Leaves::Process if t.is("?") => "a process returns nothing, so `match` on the value".to_string(),
@@ -716,7 +877,11 @@ fn collect_hoisted(
                 let ty = match (ty, rhs) {
                     (Some(ty), _) => Some(render(ty)),
                     (None, Rhs::Op(op)) => op_type(op, symbols, types),
-                    (None, Rhs::Expr(e)) => infer(e, symbols, types),
+                    (None, Rhs::Expr(e)) => infer(e, symbols, types).or_else(|| {
+                        is_untyped_int_expr(e)
+                            .then(|| infer_int_from_uses(name, &stmts[idx + 1..], symbols, types))
+                            .flatten()
+                    }),
                 };
                 if let Some(ty) = &ty {
                     types.insert(name.clone(), ty.clone());

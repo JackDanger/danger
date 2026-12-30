@@ -178,15 +178,72 @@ pub fn statements(tokens: &[Token], line: u32) -> Result<Block> {
     Ok(b)
 }
 
-/// What the string literal `text` spells.
+/// What the string or byte-string literal `text` spells (`".."`, `b".."`, `r#".."#`, `br#".."#`).
 pub fn quoted(text: &str) -> Option<String> {
-    let inside = text.strip_prefix('"')?.strip_suffix('"')?;
+    let body = text.strip_prefix('b').unwrap_or(text);
+    if let Some(raw) = body.strip_prefix('r') {
+        let hashes = raw.bytes().take_while(|&b| b == b'#').count();
+        let rest = raw.get(hashes..)?.strip_prefix('"')?;
+        let end = rest.len().checked_sub(1 + hashes)?;
+        if rest.as_bytes()[end] == b'"' && rest.as_bytes()[end + 1..].iter().all(|&b| b == b'#') {
+            return Some(rest[..end].to_owned());
+        }
+        return None;
+    }
+    let inside = body.strip_prefix('"')?.strip_suffix('"')?;
     let mut out = String::new();
     let mut chars = inside.chars();
     while let Some(c) = chars.next() {
-        out.push(if c == '\\' { chars.next()? } else { c });
+        if c == '\\' {
+            match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '0' => out.push('\0'),
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                '\'' => out.push('\''),
+                'x' => {
+                    let hi = chars.next()?.to_digit(16)?;
+                    let lo = chars.next()?.to_digit(16)?;
+                    out.push(((hi << 4) | lo) as u8 as char);
+                }
+                other => out.push(other),
+            }
+        } else {
+            out.push(c);
+        }
     }
     Some(out)
+}
+
+fn byte_char(text: &str) -> Option<u8> {
+    let inside = text.strip_prefix("b'")?.strip_suffix('\'')?;
+    let mut chars = inside.chars();
+    let c = chars.next()?;
+    let b = if c == '\\' {
+        match chars.next()? {
+            'n' => b'\n',
+            'r' => b'\r',
+            't' => b'\t',
+            '0' => b'\0',
+            '\\' => b'\\',
+            '\'' => b'\'',
+            '"' => b'"',
+            'x' => {
+                let hi = chars.next()?.to_digit(16)?;
+                let lo = chars.next()?.to_digit(16)?;
+                ((hi << 4) | lo) as u8
+            }
+            other if other.is_ascii() => other as u8,
+            _ => return None,
+        }
+    } else if c.is_ascii() {
+        c as u8
+    } else {
+        return None;
+    };
+    chars.next().is_none().then_some(b)
 }
 
 pub fn number(text: &str) -> Option<(i128, Option<String>)> {
@@ -293,6 +350,16 @@ impl<'a> Parser<'a> {
         while self.at < self.tokens.len() && self.peek() != "}" {
             let line = self.here();
             if self.eat(";") {
+                continue;
+            }
+            if self.eat("const") {
+                let name = self.ident()?;
+                self.expect(":")?;
+                let ty = Some(self.until(&["=", ";"]));
+                self.expect("=")?;
+                let value = Some(self.expr(true)?);
+                self.expect(";")?;
+                stmts.push(Item::Let { line, name, ty, value });
                 continue;
             }
             if self.eat("let") {
@@ -460,6 +527,9 @@ impl<'a> Parser<'a> {
             if let Some(text) = quoted(&t.text) {
                 return Ok(self.make(line, ExprKind::Text(text)));
             }
+            if let Some(b) = byte_char(&t.text) {
+                return Ok(self.make(line, ExprKind::Int(i128::from(b), Some("u8".to_owned()))));
+            }
             return match number(&t.text) {
                 Some((v, suffix)) => Ok(self.make(line, ExprKind::Int(v, suffix))),
                 None => refuse(line, format!("the literal `{}`", t.text)),
@@ -610,6 +680,32 @@ impl<'a> Parser<'a> {
         }
         while self.eat("::") {
             if self.peek() == "<" {
+                let last = name.rsplit("::").next().unwrap_or(&name);
+                if last == "Vec" {
+                    let mut depth = 0i32;
+                    let start = self.at;
+                    while let Some(t) = self.tokens.get(self.at) {
+                        if t.is("<") {
+                            depth += 1;
+                        } else if t.is(">") {
+                            depth -= 1;
+                            if depth == 0 {
+                                self.at += 1;
+                                break;
+                            }
+                        } else if t.is(">>") {
+                            depth -= 2;
+                            if depth <= 0 {
+                                self.at += 1;
+                                break;
+                            }
+                        }
+                        self.at += 1;
+                    }
+                    let generic = crate::lexer::render(&self.tokens[start..self.at]);
+                    name = format!("{name}::{generic}");
+                    continue;
+                }
                 return refuse(line, format!("the generic path `{name}::<..>`"));
             }
             name = format!("{name}::{}", self.ident()?);

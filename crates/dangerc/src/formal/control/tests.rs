@@ -2949,3 +2949,93 @@ fn a_lock_that_is_taken_for_ever_may_starve_whoever_waits_for_it() {
         assert!(!with(more, sends, "proc p mailbox<u8> { receive { _ => { } } store a = true; }", "b == 1 leads_to a"), "{more}");
     }
 }
+
+#[test]
+fn prover_settles_vec_with_capacity_const_tables_strings_and_bitwise_not() {
+    if !live_z3() {
+        return;
+    }
+    let check_proves = |name: &str, src: &str, _claim: &str| {
+        assert!(proves(src, &[]), "{name}: expected prover to settle without refusing");
+    };
+
+    // (a) Vec::with_capacity(..) + push + len
+    check_proves(
+        "vec_with_capacity",
+        "shared x: u64 = 0;\n\
+         proc p {\n\
+             let mut v: Vec<u64> = Vec::with_capacity(4);\n\
+             v.push(7);\n\
+             store x = v.len() as u64;\n\
+         }\n\
+         invariant ok: x <= 1;\n",
+        "ok",
+    );
+
+    // (b) const array table (top-level and local) and const slice table
+    check_proves(
+        "const_array_table",
+        "const TABLE: [u64; 4] = [1, 2, 3, 4];\n\
+         const SLICE_TABLE: &[u64] = &[10, 20, 30];\n\
+         shared x: u64 = 0;\n\
+         proc p {\n\
+             const LOCAL: [u64; 2] = [5, 6];\n\
+             let a: u64 = TABLE[2];\n\
+             let b: u64 = SLICE_TABLE[1];\n\
+             let c: u64 = LOCAL[0];\n\
+             store x = a + b + c;\n\
+         }\n\
+         invariant ok: x == 0 || x == 28;\n",
+        "ok",
+    );
+
+    // (c) string-literal & byte-string data in pin-table / slice-byte contexts
+    check_proves(
+        "string_and_bytes",
+        "const TAG: &[u8] = b\"abc\";\n\
+         const PINS: [(&str, u64); 2] = [(\"alpha\", 1), (\"beta\", 2)];\n\
+         shared x: u64 = 0;\n\
+         proc p {\n\
+             let b0: u8 = TAG[0];\n\
+             let label: &str = \"ok\";\n\
+             if b0 == 97 && label.len() == 2 {\n\
+                 store x = PINS[1].1;\n\
+             }\n\
+         }\n\
+         invariant ok: x == 0 || x == 2;\n",
+        "ok",
+    );
+
+    // (d) bitwise `!` of an untyped integer literal (`let m = !255; store x = v & m;`)
+    check_proves(
+        "bitwise_not_untyped_literal",
+        "shared x: u64 = 0;\n\
+         proc p {\n\
+             let v: u64 = 0x1ff;\n\
+             let m = !255;\n\
+             store x = v & m;\n\
+         }\n\
+         invariant ok: x == 0 || x == 0x100;\n",
+        "ok",
+    );
+
+    // Bitwise `!` of an untyped integer literal inside a helper function, plus `!flag` staying bool
+    check_proves(
+        "bitwise_not_fn_and_bool",
+        "shared x: u64 = 0;\n\
+         fn mask(v: u64) -> u64 {\n\
+             let m = !255;\n\
+             v & m\n\
+         }\n\
+         proc p {\n\
+             let flag: bool = false;\n\
+             let run = !flag;\n\
+             let v: u64 = 0x1ff;\n\
+             if run {\n\
+                 store x = mask(v);\n\
+             }\n\
+         }\n\
+         invariant ok: x == 0 || x == 0x100;\n",
+        "ok",
+    );
+}

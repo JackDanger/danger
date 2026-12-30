@@ -1186,7 +1186,10 @@ fn register_items(items: &[&RustItem], prefix: Option<&str>, world: &mut World, 
                     world.functions.insert(qname, f);
                 }
             }
-            "const" => {
+            "const" | "static" => {
+                if item.keyword == "static" && item.body.iter().take_while(|t| !t.is(":")).any(|t| t.is("mut")) {
+                    continue;
+                }
                 let line = item.body.first().map_or(0, |t| t.line);
                 let parts = (item.body.iter().position(|t| t.is(":")), item.body.iter().position(|t| t.is("=")));
                 let (Some(colon), Some(equals)) = parts else { continue };
@@ -1750,7 +1753,9 @@ pub(super) fn populate_world(program: &Program, selected: &[String], proved: &st
         let on = terms.bool(selected.contains(&v.name));
         world.constants.insert(v.name.clone(), Val::Bool(on));
     }
-    for item in program.rust_items.iter().filter(|i| i.keyword == "const") {
+    for item in program.rust_items.iter().filter(|i| {
+        i.keyword == "const" || (i.keyword == "static" && !i.body.iter().take_while(|t| !t.is(":")).any(|t| t.is("mut")))
+    }) {
         let line = item.body.first().map_or(0, |t| t.line);
         let parts = (item.body.iter().position(|t| t.is(":")), item.body.iter().position(|t| t.is("=")));
         let (Some(colon), Some(equals)) = parts else { continue };
@@ -2298,6 +2303,14 @@ fn blank(e: &mut Eval<'_>, v: &Val, name: &str) -> Val {
             let sort = e.terms.sort(*words);
             Val::Words { elem: elem.clone(), len: *len, words: e.terms.fresh(name, sort) }
         }
+        Val::Slice { elem, words, .. } => {
+            let sort = e.terms.sort(*words);
+            Val::Slice {
+                elem: elem.clone(),
+                len: e.terms.fresh(&format!("{name}.len()"), super::term::Sort::Scalar(super::term::Scalar::Bv(64))),
+                words: e.terms.fresh(name, sort),
+            }
+        }
         Val::Option { inner, .. } => {
             let some = e.terms.fresh(&format!("{name}.is_some()"), super::term::BOOL);
             Val::Option { some, inner: Box::new(blank(e, inner, &format!("{name}.unwrap()"))) }
@@ -2760,7 +2773,11 @@ fn satisfied(e: &mut Eval<'_>, closure: &Tokens, name: &str, v: Val, line: u32) 
 fn untyped(before: &Val, after: &Val) -> bool {
     match (before, after) {
         (Val::Opaque(_), _) | (_, Val::Opaque(_)) => false,
-        (Val::Bool(_), Val::Bool(_)) | (Val::Int { .. }, Val::Int { .. }) | (Val::Words { .. }, Val::Words { .. }) | (Val::Unit, Val::Unit) => false,
+        (Val::Bool(_), Val::Bool(_))
+        | (Val::Int { .. }, Val::Int { .. })
+        | (Val::Words { .. }, Val::Words { .. })
+        | (Val::Slice { .. }, Val::Slice { .. })
+        | (Val::Unit, Val::Unit) => false,
         (Val::Map(_), Val::Map(_)) | (Val::Set { .. }, Val::Set { .. }) | (Val::Pid { .. }, Val::Pid { .. }) => false,
         (Val::Enum { cases: a, .. }, Val::Enum { cases: b, .. }) => a.len() != b.len() || a.iter().zip(b).any(|(a, b)| !matches!(b, Val::Never) && untyped(a, b)),
         (Val::Struct(_, a), Val::Struct(_, b)) => a.iter().any(|(name, a)| b.get(name).is_none_or(|b| untyped(a, b))),

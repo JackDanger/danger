@@ -313,7 +313,10 @@ fn flatten(name: &str, v: &Val, (out, arrays): Found<'_>) {
             out.insert(format!("{name}.set"), (*set, Shape::Int(0, false)));
             out.insert(name.to_owned(), (*index, Shape::Int(0, false)));
         }
-        Val::Words { elem, words, len } => {
+        Val::Words { elem, words, len } | Val::Slice { elem, words, len } => {
+            if matches!(v, Val::Slice { .. }) {
+                out.insert(format!("{name}.len()"), (*len, Shape::Int(64, false)));
+            }
             let shape = match elem {
                 Ty::Int(w, signed) => Shape::Int(*w, *signed),
                 _ => Shape::Bool,

@@ -63,9 +63,27 @@ impl Writer<'_> {
             if number > 0 && body == original(&proc.name).block(&proc.body) {
                 continue;
             }
-            let start = (0..tokens.len()).find(|&i| tokens[i].is("proc") && tokens.get(i + 1).is_some_and(|t| t.is(&proc.name)))?;
+            let start = (0..tokens.len())
+                .find(|&i| (tokens[i].is("proc") || tokens[i].is("machine")) && tokens.get(i + 1).is_some_and(|t| t.is(&proc.name)))?;
             let open = start + opening(&tokens[start..])?;
-            changed.push((places[open]..places[matching_close(&tokens, open)?], format!("{{ {body}")));
+            let close = matching_close(&tokens, open)?;
+            if tokens[start].is("machine") {
+                changed.push((places[start]..places[start] + "machine".len(), "proc".into()));
+                let hot = if proc.hot_states.is_empty() {
+                    String::new()
+                } else {
+                    let states: Vec<String> = proc.hot_states.iter().map(|k| format!("__m.dg_state == {k}")).collect();
+                    format!(
+                        "\nproperty {}_leaves_hot_states: always eventually !{}.iter().any(|__m| {});",
+                        proc.name,
+                        proc.name,
+                        states.join(" || ")
+                    )
+                };
+                changed.push((places[open]..places[close] + 1, format!("{{ {body}}}{hot}")));
+            } else {
+                changed.push((places[open]..places[close], format!("{{ {body}")));
+            }
         }
         let program = &self.broken.program;
         let rules = program.invariants.iter().map(|i| ("invariant", &i.name, &i.expr)).chain(program.transitions.iter().map(|t| ("transition", &t.name, &t.expr)));
@@ -368,10 +386,11 @@ impl One<'_> {
             StmtKind::Send { target, message, when: _ } => write!(out, "send to {}: {}; ", self.code(target), self.code(message)),
             StmtKind::Receive { id: _, arms, defers, timeout } => {
                 out.push_str("receive { ");
-                for ReceiveArm { pattern, from, guard, body, total: _, line: _ } in arms {
+                for ReceiveArm { pattern, from, guard, body, total, line: _ } in arms {
+                    let attr = if *total { "#[total] " } else { "" };
                     let from = from.as_ref().map_or(String::new(), |from| format!(" from {from}"));
                     let guard = guard.as_ref().map_or(String::new(), |guard| format!(" if {}", self.code(guard)));
-                    write!(out, "{}{from}{guard} => {{ {} }} ", self.code(pattern), self.block(body))?;
+                    write!(out, "{attr}{}{from}{guard} => {{ {} }} ", self.code(pattern), self.block(body))?;
                 }
                 for defer in defers {
                     write!(out, "defer {}; ", self.code(defer))?;

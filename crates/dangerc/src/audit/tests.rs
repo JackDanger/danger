@@ -165,11 +165,7 @@ fn written_agrees(name: &str, text: &str) -> usize {
         if apart || matches!(finding.status, Status::Undecided | Status::Refused) {
             continue;
         }
-        let Some(text) = writer.file(k + 1) else {
-            let process = made.id.split('_').nth(1).unwrap();
-            assert!(whole.text.contains(&format!("machine {process}")), "{name}: {} cannot be written out", made.id);
-            continue;
-        };
+        let text = writer.file(k + 1).unwrap_or_else(|| panic!("{name}: {} cannot be written out", made.id));
         let one = quick(&source(&dir.0, &format!("{name}_{k}"), &text)).unwrap_or_else(|why| panic!("{name}: {}: {why}\n{text}", made.id));
         let failed = one.stopped.as_ref().is_some_and(|(how, _, _)| how == "broken");
         assert_eq!(failed, finding.status == Status::Noticed, "{name}: {} is {:?}, but its file is {:?}\n{text}", made.id, finding.status, one.stopped);
@@ -501,5 +497,87 @@ fn cargo_package_audit_handles_mixed_cargo_and_stages_package_models() {
             !why.contains("away from its package"),
             "package-calling model must not refuse as away from its package: {why}"
         );
+    }
+}
+
+#[test]
+fn an_audit_writes_and_detects_breaks_inside_a_machine() {
+    let model = "\
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Msg { Set(u8) }
+shared seen: u8 = 0;
+proc sender {
+    send to worker: Msg::Set(1);
+}
+machine worker daemon mailbox<Msg> {
+    start state Idle {
+        on Msg::Set(v) => {
+            if v == 1 {
+                store seen = v;
+            }
+            goto Done;
+        }
+    }
+    state Done {}
+}
+invariant ok: seen <= 1;
+property set_happens: always eventually seen == 1;
+expect [] => pass;
+";
+    let dir = Dir::new("machine_break");
+    let whole = source(&dir.0, "machine_break", model);
+    let found = audit(&whole, &Request { file: whole.file.clone(), quick: true, ..Request::default() }).unwrap();
+    assert!(found.stopped.is_none(), "machine audit stopped: {:?}", found.stopped);
+    let worker_breaks: Vec<_> = found.findings.iter().filter(|f| f.made.id.starts_with("break_worker_")).collect();
+    assert!(!worker_breaks.is_empty(), "expected breaks inside `machine worker`");
+    assert!(
+        worker_breaks.iter().any(|f| f.status == Status::Noticed),
+        "expected at least one noticed break inside `machine worker`: {worker_breaks:?}"
+    );
+
+    // Every break inside the machine (and the baseline `0`) writes out cleanly and parses back.
+    let mut program = helpers::with_sources(&whole.program, &whole.file).unwrap().for_search();
+    program.apply_model(found.model.as_deref()).unwrap();
+    let (symbols, mut infos) = sema::analyze(&program).unwrap();
+    let broken = breaks::all(&program, &symbols, &mut infos, &found.variants, true);
+    let writer = written::Writer { text: &whole.text, broken: &broken, symbols: &symbols };
+    let base = writer.file(0).expect("baseline machine file should write out");
+    assert!(base.contains("proc worker "), "machine should lower to proc when written out:\n{base}");
+    assert!(written_agrees("machine_break", model) > 0);
+
+    // A machine with `catch_unwind` also opens and writes out cleanly for MIR auditing.
+    let unwinding = "\
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Msg { Go(u8) }
+shared ok_flag: u8 = 0;
+proc sender { send to worker: Msg::Go(1); }
+machine worker daemon mailbox<Msg> {
+    start state Idle {
+        on Msg::Go(v) => {
+            let res = std::panic::catch_unwind(|| {
+                if v == 0 { panic!(\"zero\"); }
+            });
+            if res.is_ok() {
+                store ok_flag = v;
+            }
+            goto Done;
+        }
+    }
+    state Done {}
+}
+invariant ok: ok_flag <= 1;
+expect [] => pass;
+";
+    let uw_whole = source(&dir.0, "machine_unwind", unwinding);
+    let mut uw_prog = helpers::with_sources(&uw_whole.program, &uw_whole.file).unwrap().for_build(crate::ast::Only::Model);
+    uw_prog.procs.iter_mut().for_each(|p| p.body = written::opened(std::mem::take(&mut p.body)));
+    let (uw_sym, mut uw_infos) = sema::analyze(&uw_prog).unwrap();
+    let uw_broken = breaks::all(&uw_prog, &uw_sym, &mut uw_infos, &[], true);
+    let uw_writer = written::Writer { text: &uw_whole.text, broken: &uw_broken, symbols: &uw_sym };
+    let uw_base = uw_writer.file(0).expect("unwinding machine baseline should write out");
+    assert!(uw_base.contains("catch_unwind"), "expected catch_unwind preserved:\n{uw_base}");
+    for (k, made) in uw_broken.breaks.iter().enumerate() {
+        let written_src = uw_writer.file(k + 1).unwrap_or_else(|| panic!("unwinding machine break {} failed to write out", made.id));
+        crate::parser::parse(crate::lexer::lex(&written_src).unwrap()).unwrap_or_else(|e| panic!("written unwinding machine failed to parse: {e}\n{written_src}"));
     }
 }

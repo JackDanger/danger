@@ -790,7 +790,7 @@ fn shown(system: &System<'_>, terms: &mut Terms, state: &State, spec: &str) -> V
 fn words(terms: &mut Terms, name: &str, v: &Val, out: &mut Vec<(String, T)>) {
     match v {
         Val::Int { t, .. } | Val::Bool(t) => out.push((name.to_owned(), *t)),
-        Val::Words { len, words, .. } => {
+        Val::Words { len, words, .. } | Val::Slice { len, words, .. } => {
             let Some(n) = terms.as_bv(*len).filter(|n| *n <= SHOWN_WORDS) else { return };
             for k in 0..n {
                 let at = terms.bv(64, k);

@@ -90,6 +90,9 @@ pub struct Need {
     shift: u32,
     /// Whether a step negates it with `-`, which only a signed type has.
     minus: bool,
+    /// Whether a step applied bitwise `!`, so a negative `n = !x` stands for the `width`-bit
+    /// complement of `x` in both signed and unsigned integer types.
+    flipped: bool,
 }
 
 impl Need {
@@ -97,13 +100,18 @@ impl Need {
     /// its own, so only the width it needs counts.
     fn step(op: &str, x: i128, y: i128, v: i128) -> Need {
         match op {
-            "<<" | ">>" => Need { bits: bits(x).max(bits(v)), shift: y as u32 + 1, minus: false },
+            "<<" | ">>" => Need { bits: bits(x).max(bits(v)), shift: y as u32 + 1, minus: false, flipped: false },
             _ => Need { bits: bits(x).max(bits(y)).max(bits(v)), ..Need::default() },
         }
     }
 
     fn max(self, other: Need) -> Need {
-        Need { bits: self.bits.max(other.bits), shift: self.shift.max(other.shift), minus: self.minus || other.minus }
+        Need {
+            bits: self.bits.max(other.bits),
+            shift: self.shift.max(other.shift),
+            minus: self.minus || other.minus,
+            flipped: self.flipped || other.flipped,
+        }
     }
 
     /// What a range that ends at `n` needs beside this.
@@ -541,6 +549,27 @@ fn read_ty(text: &str) -> Ty {
         _ => {}
     }
     let Ok(tokens) = crate::lexer::lex(text) else { return Ty::Unknown(text.into()) };
+    if tokens.first().is_some_and(|t| t.is("&")) {
+        let mut rest = &tokens[1..];
+        if rest.first().is_some_and(|t| t.kind == crate::lexer::Kind::Lifetime) {
+            rest = &rest[1..];
+        }
+        if rest.first().is_some_and(|t| t.is("mut")) {
+            rest = &rest[1..];
+        }
+        if rest.len() == 1 && rest[0].is("str") {
+            return Ty::Slice(Box::new(Ty::Int(8, false)));
+        }
+        if rest.first().is_some_and(|t| t.is("[")) && rest.last().is_some_and(|t| t.is("]")) {
+            let parts = split_top(&rest[1..rest.len() - 1], ";");
+            if let [elem, len] = parts.as_slice() {
+                return Ty::Array(Box::new(parse_ty(&render(elem))), render(len));
+            }
+            if let [elem] = parts.as_slice() {
+                return Ty::Slice(Box::new(parse_ty(&render(elem))));
+            }
+        }
+    }
     let inside = |from: usize| render(&tokens[from..tokens.len() - 1]);
     if tokens.first().is_some_and(|t| t.is("[")) && tokens.last().is_some_and(|t| t.is("]")) {
         let parts = split_top(&tokens[1..tokens.len() - 1], ";");
@@ -561,6 +590,9 @@ fn read_ty(text: &str) -> Ty {
         }
         if tokens[0].is("BTreeSet") || tokens[0].is("HashSet") {
             return Ty::Set(Box::new(parse_ty(&inside(2))));
+        }
+        if tokens[0].is("Vec") {
+            return Ty::Slice(Box::new(parse_ty(&inside(2))));
         }
         if tokens[0].is("Option") {
             return Ty::Option(Box::new(parse_ty(&inside(2))));
@@ -809,6 +841,17 @@ impl<'w> Eval<'w> {
                 let no = self.terms.bool(false);
                 Val::Set { name: name.to_owned(), key: (**key).clone(), map: self.terms.constant_map(no) }
             }
+            Ty::Slice(elem) => match scalar_of(elem) {
+                Some(_) => {
+                    let default_word = match &**elem {
+                        Ty::Int(w, _) => self.terms.bv(*w, 0),
+                        Ty::Bool => self.terms.bool(false),
+                        _ => unreachable!(),
+                    };
+                    Val::Slice { elem: (**elem).clone(), len: self.terms.bv(64, 0), words: self.terms.constant_array(default_word) }
+                }
+                None => self.fresh(ty, name),
+            },
             Ty::Struct(s) => {
                 let resolved = self
                     .resolve_candidates(s)
@@ -888,6 +931,27 @@ impl<'w> Eval<'w> {
             (Val::Lits(all, need), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.chosen(&all, need, *w, *signed, line)? }),
             (Val::Int { signed, t }, Ty::Int(w, declared)) if signed != *declared || self.terms.width(t) != *w => refuse(line, MISTYPED),
             (v @ Val::Slice { .. }, Ty::Slice(_)) if self.val_matches_ty(&v, ty) => Ok(v),
+            (Val::Slice { elem: Ty::Unknown(s), len, .. }, Ty::Slice(elem)) if s.is_empty() && self.terms.as_bv(len) == Some(0) => {
+                self.empty_slice(elem, line)
+            }
+            (Val::Words { elem: actual, len, words }, Ty::Slice(elem)) if actual == **elem => {
+                Ok(Val::Slice { elem: actual, len, words })
+            }
+            (Val::Array(parts), Ty::Slice(elem)) => {
+                let parts: Vec<Val> = parts.into_iter().map(|p| self.coerce(p, elem, line)).collect::<Result<_>>()?;
+                let default_word = match &**elem {
+                    Ty::Int(w, _) => self.terms.bv(*w, 0),
+                    Ty::Bool => self.terms.bool(false),
+                    _ => return refuse(line, "a slice of compound values"),
+                };
+                let len = self.terms.bv(64, parts.len() as u64);
+                let mut words = self.terms.constant_array(default_word);
+                for (k, p) in parts.into_iter().enumerate() {
+                    let (k, p) = (self.terms.bv(64, k as u64), self.word(p, line)?);
+                    words = self.terms.store(words, k, p);
+                }
+                Ok(Val::Slice { elem: (**elem).clone(), len, words })
+            }
             (Val::Slice { .. }, _) | (_, Ty::Slice(_)) => refuse(line, "mismatched slice type"),
             (Val::Array(parts), Ty::Array(elem, len)) => {
                 let shape = self.array_len(len)?;
@@ -1013,7 +1077,7 @@ impl<'w> Eval<'w> {
     /// The literal `n` as a `width`-bit word, refused when it or a step that computed it does not
     /// fit, as rustc refuses it or the step overflows.
     pub fn literal(&mut self, n: i128, need: Need, width: u32, signed: bool, line: u32) -> Result<T> {
-        if !fits(n, width, signed) {
+        if !literal_fits(n, need, width, signed) {
             return refuse(line, format!("a literal {n} that does not fit a {width}-bit integer"));
         }
         if !need.holds(width, signed) {
@@ -1092,7 +1156,7 @@ impl<'w> Eval<'w> {
     /// The literal whose condition holds, as a `width`-bit word; refused when one, or a step that
     /// computed one, does not fit it.
     fn chosen(&mut self, all: &[(T, i128)], need: Need, width: u32, signed: bool, line: u32) -> Result<T> {
-        if let Some((_, n)) = all.iter().find(|(_, n)| !fits(*n, width, signed)) {
+        if let Some((_, n)) = all.iter().find(|(_, n)| !literal_fits(*n, need, width, signed)) {
             return refuse(line, format!("a literal {n} that does not fit a {width}-bit integer"));
         }
         if !need.holds(width, signed) {
@@ -1996,6 +2060,32 @@ impl<'w> Eval<'w> {
                 let parts = a.into_iter().zip(b).map(|(a, b)| self.equal(a, b, line)).collect::<Result<Vec<_>>>()?;
                 self.terms.and(&parts)
             }
+            (Val::Slice { elem, len, words }, Val::Array(parts))
+            | (Val::Array(parts), Val::Slice { elem, len, words })
+            | (Val::Words { elem, len, words }, Val::Array(parts))
+            | (Val::Array(parts), Val::Words { elem, len, words }) => {
+                let want_len = self.terms.bv(64, parts.len() as u64);
+                let mut eqs = vec![self.terms.eq(len, want_len)];
+                for (k, p) in parts.into_iter().enumerate() {
+                    let k = self.terms.bv(64, k as u64);
+                    let t = self.terms.select(words, k);
+                    let item = match &elem {
+                        Ty::Int(_, signed) => Val::Int { signed: *signed, t },
+                        _ => Val::Bool(t),
+                    };
+                    eqs.push(self.equal(item, p, line)?);
+                }
+                self.terms.and(&eqs)
+            }
+            (Val::Slice { elem: ea, len: la, words: wa }, Val::Slice { elem: eb, len: lb, words: wb })
+            | (Val::Slice { elem: ea, len: la, words: wa }, Val::Words { elem: eb, len: lb, words: wb })
+            | (Val::Words { elem: ea, len: la, words: wa }, Val::Slice { elem: eb, len: lb, words: wb })
+                if ea == eb =>
+            {
+                let same_len = self.terms.eq(la, lb);
+                let same_words = self.terms.eq(wa, wb);
+                self.terms.and(&[same_len, same_words])
+            }
             (Val::Option { some, inner }, Val::Option { some: other, inner: beside }) => {
                 let alike = self.terms.eq(some, other);
                 let inside = match (*inner, *beside) {
@@ -2105,6 +2195,20 @@ impl<'w> Eval<'w> {
             (ExprKind::Call(name, args), Ty::Set(key)) if args.is_empty() && matches!(name.as_str(), "BTreeSet::new" | "HashSet::new") => {
                 let no = self.terms.bool(false);
                 Ok(Val::Set { name: String::new(), key: (**key).clone(), map: self.terms.constant_map(no) })
+            }
+            (ExprKind::Call(name, args), Ty::Slice(elem)) if is_vec_ctor(name).is_some() => {
+                let (explicit, with_cap) = is_vec_ctor(name).unwrap();
+                if with_cap {
+                    let [cap] = args.as_slice() else {
+                        return refuse(e.line, format!("the call `{name}(..)`"));
+                    };
+                    let cap = self.typed(cap, &Ty::Int(64, false))?;
+                    let _ = self.int(cap, 64, e.line)?;
+                } else if !args.is_empty() {
+                    return refuse(e.line, format!("the call `{name}(..)`"));
+                }
+                let ty = explicit.as_ref().unwrap_or(elem);
+                self.empty_slice(ty, e.line)
             }
             (ExprKind::Call(name, args), ty)
                 if args.is_empty()
@@ -2343,7 +2447,7 @@ impl<'w> Eval<'w> {
             ExprKind::Int(n, None) => Ok(Val::lit(*n)),
             ExprKind::Int(n, Some(ty)) => self.coerce(Val::lit(*n), &parse_ty(ty), line),
             ExprKind::Bool(b) => Ok(Val::Bool(self.terms.bool(*b))),
-            ExprKind::Text(_) => refuse(line, "a string here"),
+            ExprKind::Text(text) => self.bytes_val(text.as_bytes()),
             ExprKind::Name(name) => match name.as_str() {
                 "None" => Ok(Val::Option { some: self.terms.bool(false), inner: Box::new(Val::Never) }),
                 "u8::MAX" | "u16::MAX" | "u32::MAX" | "u64::MAX" | "usize::MAX" => {
@@ -2590,7 +2694,11 @@ impl<'w> Eval<'w> {
     fn flipped(&mut self, v: Val, line: u32) -> Result<Val> {
         match v {
             Val::Bool(t) => Ok(Val::Bool(self.terms.not(t))),
-            Val::Lit(n, need) => Ok(Val::Lit(-n - 1, need)),
+            Val::Lit(n, need) => {
+                let raw = if n < 0 { -n - 1 } else { n };
+                let need = Need { bits: need.bits.max(bits(raw)), flipped: true, ..need };
+                Ok(Val::Lit(-n - 1, need))
+            }
             Val::Int { signed, t } => {
                 let w = self.terms.width(t);
                 let ones = self.terms.bv(w, u64::MAX);
@@ -3221,8 +3329,8 @@ impl<'w> Eval<'w> {
             (Val::Unit, Ty::Unit) => true,
             (Val::Bool(_), Ty::Bool) => true,
             (Val::Int { signed, t }, Ty::Int(w, s)) => *signed == *s && self.terms.width(*t) == *w,
-            (Val::Lit(n, need), Ty::Int(w, s)) => fits(*n, *w, *s) && need.holds(*w, *s),
-            (Val::Lits(all, need), Ty::Int(w, s)) => all.iter().all(|(_, n)| fits(*n, *w, *s)) && need.holds(*w, *s),
+            (Val::Lit(n, need), Ty::Int(w, s)) => literal_fits(*n, *need, *w, *s) && need.holds(*w, *s),
+            (Val::Lits(all, need), Ty::Int(w, s)) => all.iter().all(|(_, n)| literal_fits(*n, *need, *w, *s)) && need.holds(*w, *s),
             (Val::Struct(name, _), Ty::Struct(expected)) | (Val::Enum { name, .. }, Ty::Struct(expected)) => {
                 self.world.same_type(name, expected)
             }
@@ -3617,6 +3725,19 @@ impl<'w> Eval<'w> {
                 }
             }
         }
+        if let Some((explicit, with_cap)) = is_vec_ctor(name) {
+            if with_cap {
+                let [cap] = args else {
+                    return refuse(line, format!("the call `{name}(..)`"));
+                };
+                let cap = self.typed(cap, &Ty::Int(64, false))?;
+                let _ = self.int(cap, 64, line)?;
+            } else if !args.is_empty() {
+                return refuse(line, format!("the call `{name}(..)`"));
+            }
+            let elem = explicit.unwrap_or_else(|| Ty::Unknown(String::new()));
+            return self.empty_slice(&elem, line);
+        }
         match (name, args.iter().map(|a| &*a.kind).collect::<Vec<_>>().as_slice()) {
             ("locked", [ExprKind::Name(lock)]) => self.is_locked(lock, None, line),
             ("locked", [ExprKind::Index(array, at)]) => match &*array.kind {
@@ -3984,6 +4105,104 @@ impl<'w> Eval<'w> {
         Ok(())
     }
 
+    fn empty_slice(&mut self, elem: &Ty, line: u32) -> Result<Val> {
+        let resolved = self.resolve_ty(elem);
+        let default_word = match &resolved {
+            Ty::Int(w, _) => self.terms.bv(*w, 0),
+            Ty::Bool => self.terms.bool(false),
+            Ty::Unknown(s) if s.is_empty() => self.terms.bv(64, 0),
+            _ => return refuse(line, "a `Vec` of compound values"),
+        };
+        Ok(Val::Slice {
+            elem: resolved,
+            len: self.terms.bv(64, 0),
+            words: self.terms.constant_array(default_word),
+        })
+    }
+
+    fn bytes_val(&mut self, bytes: &[u8]) -> Result<Val> {
+        if bytes.len() <= 16 {
+            Ok(Val::Array(
+                bytes
+                    .iter()
+                    .map(|&b| Val::Int { signed: false, t: self.terms.bv(8, u64::from(b)) })
+                    .collect(),
+            ))
+        } else {
+            let zero = self.terms.bv(8, 0);
+            let mut words = self.terms.constant_array(zero);
+            for (k, &b) in bytes.iter().enumerate() {
+                let idx = self.terms.bv(64, k as u64);
+                let byte = self.terms.bv(8, u64::from(b));
+                words = self.terms.store(words, idx, byte);
+            }
+            Ok(Val::Words {
+                elem: Ty::Int(8, false),
+                len: self.terms.bv(64, bytes.len() as u64),
+                words,
+            })
+        }
+    }
+
+    fn mutate_slice(&mut self, base: &Expr, name: &str, args: &[Expr], line: u32) -> Result<Val> {
+        let Val::Slice { mut elem, len, mut words } = self.used(base)? else {
+            return refuse(line, format!("the method `{name}`"));
+        };
+        match (name, args) {
+            ("push", [item]) => {
+                let v = if matches!(&elem, Ty::Unknown(s) if s.is_empty()) {
+                    let v = self.expr(item)?;
+                    match &v {
+                        Val::Int { signed, t } => {
+                            let w = self.terms.width(*t);
+                            elem = Ty::Int(w, *signed);
+                            let zero = self.terms.bv(w, 0);
+                            words = self.terms.constant_array(zero);
+                        }
+                        Val::Bool(_) => {
+                            elem = Ty::Bool;
+                            let no = self.terms.bool(false);
+                            words = self.terms.constant_array(no);
+                        }
+                        _ => return refuse(line, "a `Vec` of compound values"),
+                    }
+                    v
+                } else {
+                    self.typed(item, &elem)?
+                };
+                let word = self.word(v, line)?;
+                let one = self.terms.bv(64, 1);
+                let next_words = self.terms.store(words, len, word);
+                let next_len = self.terms.bin("bvadd", len, one);
+                let overflow = self.terms.cmp("bvule", next_len, len);
+                self.site(overflow, line, Kind::Overflow);
+                self.assign(base, Val::Slice { elem, len: next_len, words: next_words })?;
+                Ok(Val::Unit)
+            }
+            ("pop", []) => {
+                let zero = self.terms.bv(64, 0);
+                let one = self.terms.bv(64, 1);
+                let nonempty = self.terms.cmp("bvugt", len, zero);
+                let prev = self.terms.bin("bvsub", len, one);
+                let next_len = self.terms.ite(nonempty, prev, len);
+                let t = self.terms.select(words, prev);
+                let inner = match &elem {
+                    Ty::Int(_, signed) => Val::Int { signed: *signed, t },
+                    Ty::Bool => Val::Bool(t),
+                    _ => return refuse(line, "a `Vec` of compound values"),
+                };
+                self.assign(base, Val::Slice { elem, len: next_len, words })?;
+                Ok(Val::Option { some: nonempty, inner: Box::new(inner) })
+            }
+            ("clear", []) => {
+                let zero = self.terms.bv(64, 0);
+                self.assign(base, Val::Slice { elem, len: zero, words })?;
+                Ok(Val::Unit)
+            }
+            _ => refuse(line, format!("the method `{name}`")),
+        }
+    }
+
     fn method(&mut self, base: &Expr, name: &str, args: &[Expr], line: u32) -> Result<Val> {
         if let (ExprKind::Name(of), "into_iter") = (&*base.kind, name) {
             if self.refers(of) || self.alias(of).is_some() {
@@ -3993,6 +4212,9 @@ impl<'w> Eval<'w> {
         let mut on = self.unsigned(|s| s.used(base))?;
         if matches!((&on, name, args), (Val::Option { .. }, "take", []) | (Val::Set { .. }, "insert", [_])) {
             return self.mutate(base, name, args, line);
+        }
+        if matches!((&on, name, args), (Val::Slice { .. }, "push", [_]) | (Val::Slice { .. }, "pop" | "clear", [])) {
+            return self.mutate_slice(base, name, args, line);
         }
         if let (Val::Procs(set), Some(label)) = (&on, name.strip_prefix("at_").or(matches!(name, "started" | "done").then_some(name))) {
             let _ = label;
@@ -4048,9 +4270,14 @@ impl<'w> Eval<'w> {
         match (on, name, args) {
             (Val::Opaque(what), ..) => refuse(line, what),
             (Val::Proc(k), ..) => self.located(k, name, line),
-            (v, "into_iter" | "iter" | "clone" | "copied" | "to_owned", []) => Ok(v),
+            (v, "into_iter" | "iter" | "clone" | "copied" | "to_owned" | "as_slice" | "as_bytes", []) => Ok(v),
             (Val::Words { len, .. } | Val::Slice { len, .. }, "len", []) => Ok(Val::Int { signed: false, t: len }),
             (Val::Array(parts), "len", []) => Ok(Val::Int { signed: false, t: self.terms.bv(64, parts.len() as u64) }),
+            (Val::Words { len, .. } | Val::Slice { len, .. }, "is_empty", []) => {
+                let zero = self.terms.bv(64, 0);
+                Ok(Val::Bool(self.terms.eq(len, zero)))
+            }
+            (Val::Array(parts), "is_empty", []) => Ok(Val::Bool(self.terms.bool(parts.is_empty()))),
             (domain, "all" | "any", [f]) => match &*f.kind {
                 ExprKind::Closure(var, body) if !matches!(domain, Val::Set { .. } | Val::Seq(_) | Val::Array(_)) => {
                     self.quantified(domain, name == "all", var, body, line)
@@ -4769,6 +4996,17 @@ impl<'w> Eval<'w> {
                 if let ([Item::Unpack { pattern, ty, value, .. }], None) = (b.stmts.as_slice(), &b.value) {
                     return self.unpack(pattern, ty.as_deref(), value, line);
                 }
+                if let ([Item::Let { name, ty, value: Some(value), .. }], None) = (b.stmts.as_slice(), &b.value) {
+                    let v = match ty {
+                        Some(ty) => self.typed(value, &self.resolve_ty(&parse_ty(&render(ty))))?,
+                        None => self.expr(value)?,
+                    };
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.insert(name.clone(), v);
+                        return Ok(());
+                    }
+                    return self.set_local(name, v, line);
+                }
                 self.block(&b, None).map(|_| ())
             }
             StmtKind::Send { target, message, .. } => self.send(target, message, line),
@@ -4959,11 +5197,47 @@ pub(super) fn span(domain: &Val) -> Need {
     of(lo).max(of(hi))
 }
 
+/// Whether `name` is a `Vec::new` or `Vec::with_capacity` constructor (optionally with a path
+/// prefix like `std::vec::` / `alloc::vec::` or turbofish `Vec::<T>::...`).
+/// Returns `(explicit_elem_ty, takes_capacity)`.
+fn is_vec_ctor(name: &str) -> Option<(Option<Ty>, bool)> {
+    let rest = name
+        .strip_prefix("std::vec::")
+        .or_else(|| name.strip_prefix("alloc::vec::"))
+        .unwrap_or(name);
+    let rest = rest.strip_prefix("Vec::")?;
+    if let Some(after) = rest.strip_prefix('<') {
+        let end = after.rfind(">::")?;
+        let elem = parse_ty(after[..end].trim());
+        let method = &after[end + 3..];
+        return match method {
+            "new" => Some((Some(elem), false)),
+            "with_capacity" => Some((Some(elem), true)),
+            _ => None,
+        };
+    }
+    match rest {
+        "new" => Some((None, false)),
+        "with_capacity" => Some((None, true)),
+        _ => None,
+    }
+}
+
 /// Whether rustc accepts the literal `n` as a `width`-bit integer. `-1` stands for `MAX` of an
 /// unsigned type.
 fn fits(n: i128, width: u32, signed: bool) -> bool {
     let width = width.min(127);
     if signed { -(1i128 << (width - 1)) <= n && n < 1i128 << (width - 1) } else { -1 <= n && n < 1i128 << width }
+}
+
+/// Like [`fits`], but allows a negative value `n = !x` produced by bitwise `!` on a non-negative
+/// integer literal `x` to fit an unsigned type whenever `x` fits that type.
+fn literal_fits(n: i128, need: Need, width: u32, signed: bool) -> bool {
+    if need.flipped && !need.minus && n < 0 {
+        fits(-n - 1, width, signed)
+    } else {
+        fits(n, width, signed)
+    }
 }
 
 /// Extracts the root variable name of an assignment target or `&mut` place expression.
