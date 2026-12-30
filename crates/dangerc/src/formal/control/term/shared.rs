@@ -101,7 +101,7 @@ impl<K, V, H: Default> Table<K, V, H> {
     }
 }
 
-impl<K: Eq + Hash, V, H: BuildHasher> Table<K, V, H> {
+impl<K: Eq + Hash, V, H: BuildHasher + Default> Table<K, V, H> {
     pub fn get(&self, key: &K) -> Option<&V> {
         self.new.get(key).or_else(|| self.old.get(key))
     }
@@ -120,7 +120,8 @@ impl<K: Eq + Hash, V, H: BuildHasher> Table<K, V, H> {
         if let Some(old) = Arc::get_mut(&mut self.old) {
             // Without room for all of them, those in the order of one table crowd at the front of the other.
             old.reserve(self.new.len());
-            old.extend(self.new.drain());
+            // A table that is only emptied keeps its places, and each copy would copy them.
+            old.extend(std::mem::take(&mut self.new));
         }
     }
 }
@@ -141,7 +142,7 @@ mod tests {
             list.settle();
             table.settle();
             let (mut other, mut seen) = (list.clone(), table.clone());
-            assert!(other.new.is_empty() && seen.new.is_empty());
+            assert!(other.new.is_empty() && seen.new.capacity() == 0, "a copy has nothing to copy");
             other.extend(&[1000, 1001]);
             seen.insert(0, 1000);
             let len = list.len();
@@ -151,6 +152,12 @@ mod tests {
             list.settle();
             assert!(list.iter().copied().eq(0..len as u32));
         }
+        let mut left = table.clone();
+        left.insert(0, 7);
+        left.part();
+        table.insert(200, 1);
+        table.settle();
+        assert!(table.new.is_empty() && left.get(&0) == Some(&7), "a copy that gave up its part holds nothing back");
         let kept = list.clone();
         list.push(20);
         list.settle();

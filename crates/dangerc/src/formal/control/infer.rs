@@ -568,6 +568,8 @@ pub struct Search<'s, 'a> {
     /// Ask about these claims alone. The others count as proved, so an attempt with this proves nothing.
     only: Option<BTreeSet<usize>>,
     prints: super::term::prints::Prints,
+    /// Whether the file that the proof follows says that all claims hold.
+    foretold: bool,
 }
 
 /// The facts on which the absence of each panic and overflow rests, in a program with messages.
@@ -809,7 +811,7 @@ impl<'s, 'a> Search<'s, 'a> {
             .iter()
             .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Stated::of(&mut terms, system, &now, &e)))
             .collect();
-        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false, integral: false, only: None, prints: Default::default() }
+        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false, integral: false, only: None, prints: Default::default(), foretold: false }
     }
 }
 
@@ -990,6 +992,8 @@ impl Search<'_, '_> {
                 self.focus(&mut cases, &pool, &alive, &asked, overflow)?;
             }
             phase.ends("focusing");
+            let apart = matches!(plan.source, Source::Witnessed(..) | Source::Checked(..));
+            self.foretold = plan.reduce.is_none() && !apart && trail::known() > 0 && proving.iter().zip(self.goals).any(|(p, g)| *p && !g.given);
             let names = std::mem::take(&mut self.names);
             let broken = self.broken(&start, &mut cases, (&pool, &alive, &proving), overflow, (plan.say != Say::Names).then_some((&names, plan.say)));
             self.names = names;
@@ -2074,11 +2078,26 @@ impl Search<'_, '_> {
         self.terms.settle();
         self.lessons = ask::Lessons::over(&self.terms, self.goals.len());
         let first = names.map(|(_, say)| say).filter(|say| *say != Say::Steps);
+        if self.foretold {
+            // The questions about them name these terms, whoever makes them.
+            for risk in ahead::risks(self.system, start, cases) {
+                for site in risk.all() {
+                    self.terms.not(site.when);
+                }
+            }
+        }
         'all: for n in 0..=cases.len() {
             if !asked_ahead && z3.missed() {
                 self.terms.settle();
                 let all: Vec<&Case> = [start].into_iter().chain(cases.iter()).collect();
-                self.ask_ahead(&ahead::Checked { all: &all, alive, proving, first }, n);
+                let checked = ahead::Checked { all: &all, alive, proving, first };
+                std::thread::scope(|scope| {
+                    // The file says that all claims hold, so what is asked after them can be asked now.
+                    if self.foretold {
+                        scope.spawn(|| self.open_ahead(&ahead::risks(self.system, start, cases), &BTreeSet::new(), alive, proving));
+                    }
+                    self.ask_ahead(&checked, n);
+                });
                 asked_ahead = true;
             }
             let step = n.checked_sub(1).map(|k| &self.system.transitions[k]);
@@ -2359,12 +2378,9 @@ impl Search<'_, '_> {
     }
 
     pub fn open(&mut self, start: &Case, cases: &[Case], alive: &[bool], proving: &[bool]) -> Result<BTreeSet<(u32, Kind)>, Halt> {
-        let mut open: BTreeSet<(u32, Kind)> = BTreeSet::new();
         let mut z3 = self.solver()?;
-        let system = self.system;
-        let steps = system.transitions.iter().map(|s| (s.when.as_slice(), s.sites.as_slice()));
-        let starts = [(system.starts.as_slice(), system.start_sites.as_slice())];
-        let all: Vec<ahead::Risk<'_>> = [start].into_iter().chain(cases).zip(starts.into_iter().chain(steps)).map(|(case, (when, sites))| ahead::Risk { case, when, sites }).collect();
+        let all = ahead::risks(self.system, start, cases);
+        let mut open = self.told(&all, alive, proving);
         let mut asked_ahead = false;
         for (n, risk) in all.iter().enumerate() {
             open.extend(risk.case.presumed.iter().map(|s| (s.line, s.kind)));
@@ -2377,7 +2393,7 @@ impl Search<'_, '_> {
                 self.open_ahead(&all[n..], &open, alive, proving);
             }
             let hypotheses = self.risked(risk, alive, proving);
-            for site in risk.sites.iter().chain(&risk.case.spilled) {
+            for site in risk.all() {
                 if open.contains(&(site.line, site.kind)) {
                     continue;
                 }

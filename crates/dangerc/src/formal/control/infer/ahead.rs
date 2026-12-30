@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use super::super::saved::trail;
+use super::super::steps::System;
 use super::super::term::Set;
 use super::super::solver::{Halt, Meter, Solver, Verdict};
 use super::ask::{Question, LAST_WAVE};
@@ -39,6 +40,19 @@ pub(super) struct Risk<'r> {
     pub case: &'r Case,
     pub when: &'r [super::T],
     pub sites: &'r [Site],
+}
+
+impl<'r> Risk<'r> {
+    pub(super) fn all(&self) -> impl Iterator<Item = &'r Site> + Clone {
+        self.sites.iter().chain(&self.case.spilled)
+    }
+}
+
+/// Those of the start and of each step.
+pub(super) fn risks<'r>(system: &'r System<'_>, start: &'r Case, cases: &'r [Case]) -> Vec<Risk<'r>> {
+    let steps = system.transitions.iter().map(|s| (s.when.as_slice(), s.sites.as_slice()));
+    let starts = [(system.starts.as_slice(), system.start_sites.as_slice())];
+    [start].into_iter().chain(cases).zip(starts.into_iter().chain(steps)).map(|(case, (when, sites))| Risk { case, when, sites }).collect()
 }
 
 /// One place where a step may overflow or panic, and what says that it does not.
@@ -163,20 +177,34 @@ impl Search<'_, '_> {
         let mut spots: Vec<Spot<'_>> = Vec::new();
         for risk in all {
             open.extend(risk.case.presumed.iter().map(|s| (s.line, s.kind)));
-            let sites = risk.sites.iter().chain(&risk.case.spilled).filter(|s| !open.contains(&(s.line, s.kind)));
+            let sites = risk.all().filter(|s| !open.contains(&(s.line, s.kind)));
             // In the order in which the check makes these terms, which their names tell.
             let safe: Vec<super::T> = sites.clone().map(|s| own.terms.not(s.when)).collect();
             spots.extend(sites.zip(&safe).map(|(s, safe)| Spot { risk, at: (s.line, s.kind), safe: *safe }));
         }
-        // The file names one process that may fail at a line. Nobody needs to know of the others.
-        let mut told = BTreeSet::new();
-        for spot in spots.iter().filter(|_| trail::grants()) {
-            if !told.contains(&spot.at) && trail::is_open(own.risk_named(spot.risk, &self.risked(spot.risk, alive, proving), spot.safe), spot.at.1) {
-                told.insert(spot.at);
-            }
-        }
+        let told = own.told(all, alive, proving);
         spots.retain(|spot| !told.contains(&spot.at));
         own.spots_ahead(spots, alive, proving);
+    }
+
+    /// The lines that the file says are open. It names one process that may fail at each, and nobody needs to know of
+    /// the others.
+    pub(super) fn told(&mut self, all: &[Risk<'_>], alive: &[bool], proving: &[bool]) -> BTreeSet<(u32, Kind)> {
+        let mut told = BTreeSet::new();
+        for risk in all.iter().filter(|_| trail::grants()) {
+            let mut hypotheses = None;
+            for site in risk.all() {
+                let at = (site.line, site.kind);
+                if !told.contains(&at) {
+                    let safe = self.terms.not(site.when);
+                    let hypotheses = hypotheses.get_or_insert_with(|| self.risked(risk, alive, proving));
+                    if trail::is_open(self.risk_named(risk, hypotheses, safe), site.kind) {
+                        told.insert(at);
+                    }
+                }
+            }
+        }
+        told
     }
 
     /// One process that may fail at a line leaves the line open, so each line is asked about once before any twice.
@@ -254,6 +282,7 @@ impl Search<'_, '_> {
             integral: self.integral,
             only: self.only.clone(),
             prints: Default::default(),
+            foretold: false,
         }
     }
 
