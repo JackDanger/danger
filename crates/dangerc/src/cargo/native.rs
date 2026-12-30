@@ -169,7 +169,7 @@ fn danger_options(
             "--manifest-path" | "--package" | "--backend" | "--bin" | "--target"
             | "--target-cpu" | "--libc" | "--output" | "--features" | "--variant" | "--model" | "--module"
             | "--spec" | "--explorer" | "--trace" | "--max-states" | "--edition" | "--arch"
-            | "--memory-model" | "--only" | "--records" | "--namespace" | "--abi" | "--prod" | "--check" | "--protect-specs" | "--receipt" => {
+            | "--memory-model" | "--only" | "--records" | "--namespace" | "--abi" | "--prod" | "--check" | "--protect-specs" | "--receipt" | "--refuse" => {
                 let value = inline
                     .map(OsString::from)
                     .or_else(|| iter.next())

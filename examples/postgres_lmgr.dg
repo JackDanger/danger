@@ -370,11 +370,10 @@ proc backend[p in 0..BACKENDS] {
                     let mut detached: bool = false;
                     lock g2 = part {
                         let len: u64 = g2.queue_len[tx_lock as usize];
-                        let mut k: u64 = 0;
                         let mut found: u64 = len;
-                        while k < len {
+                        for k in 0..3u64 {
+                            if k >= len { break; }
                             if g2.queue[(tx_lock * 3 + k) as usize] == p as i64 { found = k; }
-                            k += 1;
                         }
                         if found < len {
                             // not detached: RemoveFromWaitQueue (lock.c:2078)
@@ -544,11 +543,10 @@ proc backend[p in 0..BACKENDS] {
                         let mut detached1: bool = false;
                         lock g2 = part {
                             let len: u64 = g2.queue_len[tx_lock as usize];
-                            let mut k: u64 = 0;
                             let mut found: u64 = len;
-                            while k < len {
+                            for k in 0..3u64 {
+                                if k >= len { break; }
                                 if g2.queue[(tx_lock * 3 + k) as usize] == p as i64 { found = k; }
-                                k += 1;
                             }
                             if found < len {
                                 g2.granted_latch[hi(tx_lock, p as u64)] = false;
@@ -785,14 +783,19 @@ invariant queue_counts:
         part.queue_len[l as usize] == pending(&part, l)
     };
 
+invariant queue_slots_valid:
+    forall l in 0..2 {
+        forall k in 0..(part.queue_len[l as usize]) {
+            part.queue[(l * 3 + k) as usize] >= 0
+                && part.queue[(l * 3 + k) as usize] < BACKENDS as i64
+        }
+    };
+
 invariant queue_shape:
     forall l in 0..2 {
         forall k in 0..(part.queue_len[l as usize]) {
-            forall j in 0..(part.queue_len[l as usize]) {
-                !((k != j)
-                    && (part.queue[(l * 3 + k) as usize] >= 0)
-                    && (part.queue[(l * 3 + j) as usize] >= 0)
-                    && (part.queue[(l * 3 + k) as usize] == part.queue[(l * 3 + j) as usize]))
+            forall j in 0..k {
+                part.queue[(l * 3 + k) as usize] != part.queue[(l * 3 + j) as usize]
             }
         }
     };
@@ -835,7 +838,7 @@ invariant granted_to_holders:
     };
 
 // A backend that is about to release everything has counted for itself each lock that it was
-// granted, and one that is done has left nothing behind.
+// granted (including re-entrant ALREADY_HELD acquisitions), and one that is done has left nothing behind.
 invariant counted_at_release:
     forall p in 0..BACKENDS {
         !backend[p as usize].at(tx_release) || (forall l in 0..2 {
@@ -843,6 +846,37 @@ invariant counted_at_release:
                 ((part.hold[hi(l, p)] >> m) & 1 == 1) == (local_holds[li(l, p, m)] > 0)
             }
         })
+    };
+
+invariant reentrant_local_count:
+    forall p in 0..BACKENDS {
+        !(backend[p as usize].at(tx_release)
+            && !backend[p as usize].died0
+            && (!backend[p as usize].queued0 || backend[p as usize].got0)
+            && backend[p as usize].tx_got1
+            && backend[p as usize].tx_m1 == backend[p as usize].tx_m0)
+            || local_holds[li(backend[p as usize].tx_lock, p, backend[p as usize].tx_m0)] == 2
+    };
+
+// While a backend holds the partition lock right after a synchronous self-grant of mode `m`
+// (hold bit set, LOCALLOCK not yet incremented, not woken via latch), no other backend can
+// already be queued on `l` solely because of that just-granted mode `m`: any queued waiter
+// must have been blocked by a pre-existing grant of another mode held by `p`.
+invariant self_grant_atomicity:
+    forall p in 0..BACKENDS {
+        forall l in 0..2 {
+            forall m in 1..9 {
+                !(local_holds[li(l, p, m)] == 0
+                    && !part.granted_latch[hi(l, p)]
+                    && !backend[p as usize].have0
+                    && !backend[p as usize].have1)
+                    || (forall q in 0..BACKENDS {
+                        (q == p)
+                            || part.wait_mode[hi(l, q)] == 0
+                            || ((part.hold[hi(l, p)] & !(1 << m)) & conflict_tab(part.wait_mode[hi(l, q)])) != 0
+                    })
+            }
+        }
     };
 
 invariant nothing_left:
@@ -868,3 +902,4 @@ expect [no_own_subtract] => violates queue_settled;
 
 accept break_backend_bound_ticks0: "a backend may sleep one poll more or less before it looks for a deadlock";
 accept break_backend_bound_ticks1: "a backend may sleep one poll more or less before it looks for a deadlock";
+accept break_queue_shape_turned_part: "two concurrent waiters on one lock require BACKENDS >= 3; model audit runs with BACKENDS = 2";

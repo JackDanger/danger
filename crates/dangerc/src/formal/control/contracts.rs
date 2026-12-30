@@ -1022,6 +1022,9 @@ pub(crate) struct CheatProbeResult {
     /// Trivial cheat bodies (e.g. `"return 0"`, `"return x"`) that satisfy `#[requires] => #[ensures]`
     /// while being semantically distinct from the actual function body.
     pub accepted_cheats: Vec<String>,
+    /// Actionable `#[ensures(...)]` clauses verified in Z3 to hold on the actual function body
+    /// while ruling out accepted trivial cheats (for `danger audit --suggest`).
+    pub suggestions: Vec<String>,
     pub tested_candidates: usize,
 }
 
@@ -1041,6 +1044,116 @@ fn val_eq(terms: &mut Terms, a: &Val, b: &Val) -> Option<T> {
         }
         _ => None,
     }
+}
+
+fn single_expr_body(program: &Program, fn_name: &str) -> Option<String> {
+    let item = program
+        .rust_items
+        .iter()
+        .find(|i| i.keyword == "fn" && i.name.as_deref() == Some(fn_name))?;
+    let open = item.body.iter().position(|t| t.is("{"))?;
+    let inner = &item.body[open + 1..item.body.len().saturating_sub(1)];
+    let rendered = render(inner);
+    let trimmed = rendered.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 60
+        || trimmed.contains(';')
+        || trimmed.contains('\n')
+        || trimmed.contains("if ")
+        || trimmed.contains("while ")
+        || trimmed.contains("loop ")
+        || trimmed.contains("match ")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn suggest_for_cheat(
+    terms: &mut Terms,
+    z3: &mut Solver,
+    program: &Program,
+    fn_name: &str,
+    ret_name: &str,
+    raw_expr: &str,
+    cheat_val: &Val,
+    actual_ret: Option<&Val>,
+    pre: T,
+    body_assumptions: &[T],
+    param_scope: &BTreeMap<String, Val>,
+    param_leaves: &[Leaf],
+    meter: &Meter,
+) -> Option<String> {
+    let mut templates: Vec<(String, T, T)> = Vec::new();
+    if let Some(act) = actual_ret {
+        // 1. Direct inequality: `ret != <cheat>`
+        if let Some(eq_act) = val_eq(terms, act, cheat_val) {
+            let act_ne = terms.not(eq_act);
+            let cheat_ne = terms.bool(false);
+            templates.push((format!("{ret_name} != {raw_expr}"), act_ne, cheat_ne));
+        }
+        // 2. Integer ordering & guarded non-triviality templates.
+        if let (Val::Int { signed, t: act_t }, Val::Int { t: cheat_t, .. }) = (act, cheat_val) {
+            let lt_op = if *signed { "bvslt" } else { "bvult" };
+            let gt_act = terms.cmp(lt_op, *cheat_t, *act_t);
+            let gt_cheat = terms.bool(false);
+            templates.push((format!("{ret_name} > {raw_expr}"), gt_act, gt_cheat));
+
+            let lt_act = terms.cmp(lt_op, *act_t, *cheat_t);
+            let lt_cheat = terms.bool(false);
+            templates.push((format!("{ret_name} < {raw_expr}"), lt_act, lt_cheat));
+
+            for (p_name, p_val) in param_scope {
+                if let Val::Int { signed: ps, t: pt } = p_val {
+                    let pw = terms.width(*pt);
+                    let p_lt_op = if *ps { "bvslt" } else { "bvult" };
+                    let zero = terms.bv(pw, 0);
+                    let p_eq_0 = terms.eq(*pt, zero);
+                    if let Some(eq_act) = val_eq(terms, act, cheat_val) {
+                        let act_ne = terms.not(eq_act);
+                        let guard_act = terms.or(&[p_eq_0, act_ne]);
+                        let guard_cheat = p_eq_0;
+                        templates.push((format!("{p_name} == 0 || {ret_name} != {raw_expr}"), guard_act, guard_cheat));
+                    }
+                    if raw_expr == "0" {
+                        let two = terms.bv(pw, 2);
+                        let p_lt_2 = terms.cmp(p_lt_op, *pt, two);
+                        let aw = terms.width(*act_t);
+                        let azero = terms.bv(aw, 0);
+                        let act_gt_0 = terms.cmp(lt_op, azero, *act_t);
+                        let guard_act = terms.or(&[p_lt_2, act_gt_0]);
+                        let guard_cheat = p_lt_2;
+                        templates.push((format!("{p_name} < 2 || {ret_name} > 0"), guard_act, guard_cheat));
+                    }
+                }
+            }
+        }
+    }
+
+    for (clause, act_holds, cheat_holds) in templates {
+        let act_violated = terms.not(act_holds);
+        let cheat_violated = terms.not(cheat_holds);
+        let holds_for_actual = matches!(
+            ask_sat(terms, z3, body_assumptions, Some(act_violated), param_leaves, &[], meter),
+            Ok(Verdict::Unsat)
+        );
+        if !holds_for_actual {
+            continue;
+        }
+        let kills_cheat = matches!(
+            ask_sat(terms, z3, &[pre], Some(cheat_violated), param_leaves, &[], meter),
+            Ok(Verdict::Sat)
+        );
+        if kills_cheat {
+            return Some(format!("#[ensures(|{ret_name}| {clause})]"));
+        }
+    }
+
+    if let Some(body_expr) = single_expr_body(program, fn_name) {
+        return Some(format!("#[ensures(|{ret_name}| {ret_name} == {body_expr})]"));
+    }
+    Some(format!("#[ensures(|{ret_name}| {ret_name} != {raw_expr})]"))
 }
 
 fn body_is_trivial_literal(program: &Program, fn_name: &str, cheat_expr: &str) -> bool {
@@ -1179,6 +1292,8 @@ pub(crate) fn probe_cheats(program: &Program, selected: &[String]) -> Vec<CheatP
 
         let tested_candidates = candidates.len();
         let mut accepted_cheats = Vec::new();
+        let mut suggestions = Vec::new();
+        let ret_name = f.contract.ensures.first().map(|e| e.ret.as_str()).unwrap_or("ret");
 
         for (label, raw_expr, cheat_val) in candidates {
             let mut ens_terms = Vec::new();
@@ -1223,6 +1338,25 @@ pub(crate) fn probe_cheats(program: &Program, selected: &[String]) -> Vec<CheatP
             };
             if is_distinct {
                 accepted_cheats.push(label);
+                if let Some(s) = suggest_for_cheat(
+                    eval.terms,
+                    &mut z3,
+                    program,
+                    &fn_name,
+                    ret_name,
+                    &raw_expr,
+                    &cheat_val,
+                    actual_ret.as_ref(),
+                    pre,
+                    &body_assumptions,
+                    &param_scope,
+                    &param_leaves,
+                    &meter,
+                ) {
+                    if !suggestions.contains(&s) {
+                        suggestions.push(s);
+                    }
+                }
             }
         }
 
@@ -1231,6 +1365,7 @@ pub(crate) fn probe_cheats(program: &Program, selected: &[String]) -> Vec<CheatP
             line: fn_line,
             ensures_exprs,
             accepted_cheats,
+            suggestions,
             tested_candidates,
         });
     }

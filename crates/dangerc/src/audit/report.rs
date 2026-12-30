@@ -29,7 +29,7 @@ fn verdict(audit: &Audit) -> (&'static str, u8) {
         || audit.remarks.iter().any(|r| r.accepted.is_none())
         || audit.lemmas.iter().any(|l| l.status == LemmaStatus::Redundant && l.accepted.is_none())
         || audit.contracts.iter().any(|c| matches!(c.status, ContractAuditStatus::Redundant | ContractAuditStatus::Tautological))
-        || audit.cheats.iter().any(|c| c.status == CheatStatus::CheatAccepted && c.accepted.is_none())
+        || audit.cheats.iter().any(|c| (c.status == CheatStatus::CheatAccepted && c.accepted.is_none()) || !c.refused_regressed.is_empty())
     {
         ("weak", 2)
     } else if open(Status::Undecided) {
@@ -367,12 +367,31 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
             c.fn_name, c.line, c.expr, c.reason, c.fn_name
         );
     }
-    for ch in audit.cheats.iter().filter(|c| c.status == CheatStatus::CheatAccepted && c.accepted.is_none()) {
+    for ch in audit.cheats.iter().filter(|c| (c.status == CheatStatus::CheatAccepted && c.accepted.is_none()) || !c.refused_regressed.is_empty()) {
+        if !ch.refused_regressed.is_empty() {
+            println!(
+                "\nRefused cheat regression (`{}`):\n  {file}:{}: previously refused cheat {} is still accepted by `{}`",
+                ch.fn_name,
+                ch.line,
+                ch.refused_regressed.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "),
+                ch.fn_name,
+            );
+        } else {
+            println!(
+                "\nWeak contract (cheat_accepted for `{}`):\n  {file}:{}: {}",
+                ch.fn_name,
+                ch.line,
+                ch.reason,
+            );
+        }
+        if request.suggest && !ch.suggestions.is_empty() {
+            println!("  suggested contract strengthening:");
+            for s in &ch.suggestions {
+                println!("    {s}");
+            }
+        }
         println!(
-            "\nWeak contract (cheat_accepted for `{}`):\n  {file}:{}: {}\n  next: strengthen `#[ensures]` on `{}` to rule out {} (or write `accept cheat_{}: \"REASON\";`)",
-            ch.fn_name,
-            ch.line,
-            ch.reason,
+            "  next: strengthen `#[ensures]` on `{}` to rule out {} (or write `accept cheat_{}: \"REASON\";`)",
             ch.fn_name,
             ch.cheats.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "),
             ch.fn_name,
@@ -549,19 +568,30 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
         .cheats
         .iter()
         .map(|ch| {
-            let next = (ch.status == CheatStatus::CheatAccepted && ch.accepted.is_none()).then(|| {
-                format!(
-                    "strengthen `#[ensures]` on `{}` to rule out {}",
-                    ch.fn_name,
-                    ch.cheats.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ")
-                )
+            let next = ((ch.status == CheatStatus::CheatAccepted && ch.accepted.is_none()) || !ch.refused_regressed.is_empty()).then(|| {
+                if request.suggest && !ch.suggestions.is_empty() {
+                    format!(
+                        "add {} on `{}` to rule out {}",
+                        ch.suggestions.join(" and "),
+                        ch.fn_name,
+                        ch.cheats.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ")
+                    )
+                } else {
+                    format!(
+                        "strengthen `#[ensures]` on `{}` to rule out {}",
+                        ch.fn_name,
+                        ch.cheats.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ")
+                    )
+                }
             });
             format!(
-                "{{\"function\":{},\"line\":{},\"status\":\"{}\",\"cheats\":{},\"ensures\":{},\"tested\":{},\"reason\":{},\"accepted\":{},\"next\":{}}}",
+                "{{\"function\":{},\"line\":{},\"status\":\"{}\",\"cheats\":{},\"suggestions\":{},\"refused_regressed\":{},\"ensures\":{},\"tested\":{},\"reason\":{},\"accepted\":{},\"next\":{}}}",
                 quoted(&ch.fn_name),
                 ch.line,
                 ch.status.as_str(),
                 list(ch.cheats.iter().map(|s| quoted(s)).collect()),
+                list(ch.suggestions.iter().map(|s| quoted(s)).collect()),
+                list(ch.refused_regressed.iter().map(|s| quoted(s)).collect()),
                 list(ch.ensures.iter().map(|s| quoted(s)).collect()),
                 ch.tested,
                 quoted(&ch.reason),

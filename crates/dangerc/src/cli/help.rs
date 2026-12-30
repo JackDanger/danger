@@ -96,6 +96,10 @@ it and the break does not.
                      of these functions at a time instead, and report each
                      mutant that no claim kills (--only PREFIX, --limit N,
                      --jobs N, --no-explore)
+  --suggest          Emit Z3-verified `#[ensures(...)]` strengthening clauses
+                     that rule out any `cheat_accepted` trivial bodies
+  --refuse FILE      Persist rejected cheat bodies to FILE (JSON) and fail if
+                     any previously refused cheat is still accepted
 
 When a model declares `lemma`s, `danger audit` also runs lemma ablation
 to report which lemmas are load-bearing and which are redundant. For

@@ -65,7 +65,7 @@ fn open(all: &Json) -> Fields {
     }
     let cheats = all.get("cheats").array();
     if !cheats.is_empty() {
-        out.some("cheats", cheats.iter().filter(|c| todo(c)).map(|c| pick(c, &["function", "line", "status", "cheats", "reason", "next"])).collect());
+        out.some("cheats", cheats.iter().filter(|c| todo(c)).map(|c| pick(c, &["function", "line", "status", "cheats", "suggestions", "refused_regressed", "reason", "next"])).collect());
     }
     let left = |m: &&Json| !matches!(m.get("outcome").text(), "killed" | "equivalent" | "invalid");
     out.copy(all, &["score", "totals"]);

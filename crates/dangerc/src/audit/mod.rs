@@ -178,6 +178,10 @@ pub struct Request {
     pub protect_specs: Option<String>,
     /// `--receipt <file.json>`: emit a tamper-evident verification proof receipt.
     pub receipt: Option<PathBuf>,
+    /// `--suggest`: print Z3-verified contract-strengthening suggestions for `cheat_accepted` findings.
+    pub suggest: bool,
+    /// `--refuse <file.json>`: persist rejected cheat counterexamples and fail if any previously refused cheat is still accepted.
+    pub refuse: Option<PathBuf>,
     /// For `danger test`: a quick audit or none, and no claims to add.
     pub quick: bool,
 }
@@ -204,6 +208,8 @@ fn request(args: &[OsString]) -> Result<Request, String> {
             "--model" => request.model = Some(value("a name")?),
             "--protect-specs" => request.protect_specs = Some(value("a git ref")?),
             "--receipt" => request.receipt = Some(PathBuf::from(value("a file path")?)),
+            "--suggest" => request.suggest = true,
+            "--refuse" => request.refuse = Some(PathBuf::from(value("a file path")?)),
             "--max-states" => {
                 let n = value("a positive integer")?;
                 request.states = Some(n.replace('_', "").parse().ok().filter(|&n| n > 0).ok_or(format!("--max-states takes a positive integer, not `{n}`"))?);
@@ -280,7 +286,10 @@ fn contract_audit(request: &Request, program: &Program, display: &str) -> Result
     if contracts.is_empty() {
         return Err(format!("no contract of {display} is proved, so there is none to audit. Run `danger prove {display}` first"));
     }
-    let cheats = cheat::synthesize(program, &request.variants);
+    let mut cheats = cheat::synthesize(program, &request.variants);
+    if let Some(refuse_path) = &request.refuse {
+        cheat::apply_refuse(&mut cheats, refuse_path)?;
+    }
     Ok(Audit {
         variants: request.variants.clone(),
         model: request.model.clone(),
@@ -402,6 +411,9 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     if !request.quick && audit.stopped.is_none() && crate::formal::control::contracts::has_contracts(&source.program) {
         audit.contracts = crate::formal::control::contracts::audit(&source.program, &audit.variants);
         audit.cheats = cheat::synthesize(&source.program, &audit.variants);
+        if let Some(refuse_path) = &request.refuse {
+            cheat::apply_refuse(&mut audit.cheats, refuse_path)?;
+        }
     }
     Ok(audit)
 }

@@ -11,7 +11,12 @@
 //!
 //! Inspired by `Krshs90/rattle-guard`'s `cheat` synthesis (MIT).
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
 use crate::ast::Program;
+use crate::cargo::json::Json;
+use crate::cli::quoted;
 use crate::formal::control::contracts;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +43,10 @@ pub struct CheatAudit {
     pub status: CheatStatus,
     /// Trivial cheat bodies accepted by the contract (e.g. `["return 0", "return x"]`).
     pub cheats: Vec<String>,
+    /// Z3-verified `#[ensures(...)]` clauses that hold on the actual body and rule out accepted cheats.
+    pub suggestions: Vec<String>,
+    /// Previously refused cheats (from `--refuse <file>`) that are still accepted by this function.
+    pub refused_regressed: Vec<String>,
     pub ensures: Vec<String>,
     pub tested: usize,
     pub reason: String,
@@ -65,6 +74,8 @@ pub fn synthesize(program: &Program, selected: &[String]) -> Vec<CheatAudit> {
                     line: p.line,
                     status: CheatStatus::Rejected,
                     cheats: Vec::new(),
+                    suggestions: Vec::new(),
+                    refused_regressed: Vec::new(),
                     ensures: p.ensures_exprs,
                     tested: p.tested_candidates,
                     reason: format!(
@@ -85,6 +96,8 @@ pub fn synthesize(program: &Program, selected: &[String]) -> Vec<CheatAudit> {
                     line: p.line,
                     status: CheatStatus::CheatAccepted,
                     cheats: p.accepted_cheats,
+                    suggestions: p.suggestions,
+                    refused_regressed: Vec::new(),
                     ensures: p.ensures_exprs,
                     tested: p.tested_candidates,
                     reason: format!(
@@ -96,6 +109,51 @@ pub fn synthesize(program: &Program, selected: &[String]) -> Vec<CheatAudit> {
             }
         })
         .collect()
+}
+
+/// Loads previously refused cheat pairs (`function` -> set of cheat bodies) from `path`,
+/// flags any refused cheat that is still accepted in `audits` as a regression, merges any
+/// newly observed cheats into the refusal set, and persists the updated JSON file to `path`.
+pub fn apply_refuse(audits: &mut [CheatAudit], path: &Path) -> Result<(), String> {
+    let mut refused: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if path.exists() {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("--refuse: cannot read {}: {e}", path.display()))?;
+        let parsed = Json::parse(&text)
+            .map_err(|e| format!("--refuse: invalid JSON in {}: {e}", path.display()))?;
+        for entry in parsed.get("refused").array() {
+            if let (Some(fn_name), Some(cheat)) = (entry.get("function").str(), entry.get("cheat").str()) {
+                refused.entry(fn_name.to_string()).or_default().insert(cheat.to_string());
+            }
+        }
+    }
+
+    for audit in audits.iter_mut() {
+        if let Some(prev) = refused.get(&audit.fn_name) {
+            for c in &audit.cheats {
+                if prev.contains(c) && !audit.refused_regressed.contains(c) {
+                    audit.refused_regressed.push(c.clone());
+                }
+            }
+        }
+        for c in &audit.cheats {
+            refused.entry(audit.fn_name.clone()).or_default().insert(c.clone());
+        }
+    }
+
+    let mut entries = Vec::new();
+    for (fn_name, cheats) in &refused {
+        for c in cheats {
+            entries.push(format!("    {{\"function\":{},\"cheat\":{}}}", quoted(fn_name), quoted(c)));
+        }
+    }
+    let body = if entries.is_empty() {
+        "{\n  \"version\": 1,\n  \"refused\": []\n}\n".to_string()
+    } else {
+        format!("{{\n  \"version\": 1,\n  \"refused\": [\n{}\n  ]\n}}\n", entries.join(",\n"))
+    };
+    crate::write_if_changed(path, &body).map_err(|e| format!("--refuse: cannot write {}: {e}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -178,5 +236,79 @@ fn identity(x: u64) -> u64 {
         let audits = synthesize(&prog, &[]);
         assert_eq!(audits.len(), 1);
         assert_eq!(audits[0].status, CheatStatus::Rejected, "identity fn must not be flagged as a cheat: {:?}", audits[0]);
+    }
+
+    #[test]
+    fn suggests_verified_strengthening_for_accepted_cheats() {
+        let src = r#"
+#[requires(x < 100)]
+#[ensures(|ret| ret >= x)]
+fn bump(x: u64) -> u64 {
+    x + 1
+}
+
+#[requires(x <= 100)]
+#[ensures(|ret| ret <= 100)]
+fn halve(x: u64) -> u64 {
+    x / 2
+}
+"#;
+        let prog = parse_prog(src);
+        let audits = synthesize(&prog, &[]);
+        assert_eq!(audits.len(), 2);
+        let bump = audits.iter().find(|a| a.fn_name == "bump").expect("bump");
+        assert!(
+            bump.suggestions.iter().any(|s| s == "#[ensures(|ret| ret != x)]"),
+            "expected `#[ensures(|ret| ret != x)]` suggestion for bump: {:?}",
+            bump.suggestions
+        );
+        let halve = audits.iter().find(|a| a.fn_name == "halve").expect("halve");
+        assert!(
+            halve.suggestions.iter().any(|s| s.contains("ret > 0") || s.contains("x / 2")),
+            "expected verified strengthening suggestion for halve: {:?}",
+            halve.suggestions
+        );
+    }
+
+    #[test]
+    fn refuse_persists_cheats_and_detects_regressions() {
+        let weak_src = r#"
+#[requires(x < 100)]
+#[ensures(|ret| ret >= x)]
+fn bump(x: u64) -> u64 {
+    x + 1
+}
+"#;
+        let strong_src = r#"
+#[requires(x < 100)]
+#[ensures(|ret| ret == x + 1)]
+fn bump(x: u64) -> u64 {
+    x + 1
+}
+"#;
+        let dir = std::env::temp_dir().join(format!("danger-refuse-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let refuse_file = dir.join("refused.json");
+        let _ = std::fs::remove_file(&refuse_file);
+
+        // First run: records `return x` in refused.json (no prior regressions yet).
+        let mut first = synthesize(&parse_prog(weak_src), &[]);
+        apply_refuse(&mut first, &refuse_file).expect("first apply_refuse");
+        assert!(first[0].refused_regressed.is_empty());
+        let saved = std::fs::read_to_string(&refuse_file).expect("read refused.json");
+        assert!(saved.contains("\"bump\"") && saved.contains("\"return x\""), "saved: {saved}");
+
+        // Second run on still-weak contract: flags `return x` as a refused regression.
+        let mut second = synthesize(&parse_prog(weak_src), &[]);
+        apply_refuse(&mut second, &refuse_file).expect("second apply_refuse");
+        assert_eq!(second[0].refused_regressed, vec!["return x".to_string()]);
+
+        // Third run after strengthening: zero regressions, all cheats rejected.
+        let mut third = synthesize(&parse_prog(strong_src), &[]);
+        apply_refuse(&mut third, &refuse_file).expect("third apply_refuse");
+        assert_eq!(third[0].status, CheatStatus::Rejected);
+        assert!(third[0].refused_regressed.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
