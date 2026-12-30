@@ -16,18 +16,23 @@ use crate::definitions::index::{Ids, or_empty, push};
 use crate::names::{Binding, Names, Namespace};
 use crate::terms::trait_of;
 use crate::update::dependents::Dependents;
+use crate::update::difference::is_plain;
 use crate::update::moved::Moved;
 use base::{ItemId, KeyFilter};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use syntax::ParsedFile;
 use types::{Head, Item, ItemKind, Owner};
 use walk::Distinct;
 
 /// Where a function was in its file, and where an item in its body was and is, counted from its start.
-#[derive(Clone, Copy)]
+#[derive(Clone, Drop)]
 pub struct MovedInside {
     pub function: u32,
     pub from: u32,
     pub to: u32,
+    /// Its own file, if its text has changed. That file has yet to be updated.
+    pub changed: Option<Arc<ParsedFile>>,
 }
 
 #[derive(Drop)]
@@ -37,6 +42,8 @@ pub struct Changes {
     pub(crate) is_of_functions: bool,
     /// The edit has added items to a file, and left the others as they were.
     pub(crate) only_adds: bool,
+    /// A constant, a static or a `const fn` has another value or body, and no more than that.
+    pub(crate) has_new_values: bool,
     keys: HashSet<ItemId>,
     moved: Moved,
     /// An interface that has none of these modules and items stays the same. `None` says nothing.
@@ -76,6 +83,32 @@ impl Changes {
         changes
     }
 
+    /// What differs from these items, which the definitions have in another version. Nothing else may.
+    pub fn since(old: &[Item], definitions: &Definitions) -> Changes {
+        let (mut changes, mut pending) = (Changes::to(definitions), Vec::new());
+        for item in old {
+            let Some(new) = definitions.items().find(item.id()) else {
+                changes.is_everything = true;
+                return changes;
+            };
+            if is_same(item, new) {
+                continue;
+            }
+            if let Some(owner) = impl_around(item) {
+                let around = definitions.items().find(owner);
+                changes.note_if_of_trait(around, around);
+            }
+            changes.push_item(item, &mut pending);
+            changes.push_item(new, &mut pending);
+            changes.show_with(item.id());
+        }
+        pending.retain(
+            |id| !matches!(definitions.items().find(*id), Some(it) if is_plain(definitions.items(), it)),
+        );
+        changes.spread(definitions, pending);
+        changes
+    }
+
     /// `reads` is what a body looked up. An item with no written body reads just itself.
     pub fn touches(&self, reads: &[ItemId]) -> bool {
         self.is_everything
@@ -109,6 +142,10 @@ impl Changes {
         self.only_adds
     }
 
+    pub fn has_new_values(&self) -> bool {
+        self.has_new_values
+    }
+
     /// If so, the keys are all the ids that have come, gone or changed.
     pub fn is_listed(&self) -> bool {
         !self.is_everything
@@ -133,6 +170,7 @@ impl Changes {
             is_everything: false,
             is_of_functions: false,
             only_adds: false,
+            has_new_values: false,
             keys: HashSet::new(),
             moved: Moved::new(&KeyFilter::none()),
             showing: Some(HashSet::new()),
@@ -170,6 +208,11 @@ impl Changes {
         self.reaches_own(definitions)
             || has_header_read(&self.keys, definitions)
             || self.moved.reaches_headers(definitions)
+    }
+
+    /// Whether a header may have looked any of them up, and so have a constant's number in it.
+    pub fn may_be_in_headers(&self, definitions: &Definitions) -> bool {
+        self.is_everything || has_header_read(&self.keys, definitions)
     }
 
     pub fn keys(&self) -> &HashSet<ItemId> {

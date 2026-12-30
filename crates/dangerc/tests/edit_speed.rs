@@ -39,6 +39,7 @@ const fn table() -> [u32; 256] {
 }
 
 pub static TABLE: [u32; 256] = table();
+const SCALE: u64 = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
@@ -164,7 +165,7 @@ pub fn run(seed: u64) -> u64 {
     let bytes = seed.to_le_bytes();
     let first = read_u32(&bytes, 0).map_or(0, u64::from);
     let is_right = verify(&bytes, checksum(&bytes)).is_ok();
-    plain(first).wrapping_add(nested(&bytes)).wrapping_add(u64::from(is_right))
+    plain(first).wrapping_add(nested(&bytes)).wrapping_add(u64::from(is_right)).wrapping_add(SCALE * u64::from(checksum(&bytes)))
 }
 "#;
 
@@ -309,6 +310,17 @@ fn an_edit_of_a_large_package_is_quick() {
                 ("a function", "m300.rs", "wrapping_add(1000)", "wrapping_add(@)"),
                 ("a function with items in its body", "m301.rs", "let mut sum = 2000;", "let mut sum = @;"),
                 ("a function in the root", "main.rs", "let mut sum = 1u64;", "let mut sum = @u64;"),
+                ("a constant", "m302.rs", "const SCALE: u64 = 3;", "const SCALE: u64 = @;"),
+                ("a static", "m303.rs", "TABLE: [u32; 256] = table();", "TABLE: [u32; 256] = [@; 256];"),
+                ("a `const fn`", "m304.rs", "0xEDB8_8320 ^", "0xEDB8_@ ^"),
+                ("a constant in a function's body", "m305.rs", "const LIMIT: usize = 16;", "const LIMIT: usize = @ % 7 + 1;"),
+                ("a function in a function's body", "m306.rs", "sum.rotate_left(5) ^", "sum.rotate_left(5) ^ @ ^"),
+                (
+                    "a new function",
+                    "m307.rs",
+                    "pub fn run(seed: u64) -> u64 {",
+                    "fn added@(x: u64) -> u64 { x ^ @ }\npub fn run(seed: u64) -> u64 {\n    let seed = added@(seed);",
+                ),
             ][..],
         ),
         (

@@ -374,8 +374,8 @@ fn a_computed_table_outlives_edits_of_other_code() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// An edit of the statements around an item in a body moves the item. Each build after it has to give
-/// what a build from nothing does: the program's output, or the errors and where they are.
+/// An edit of the statements around an item in a body moves the item, and an edit of a value reaches
+/// only what computed with it. Each build after one has to give what a build from nothing does: the program's output, or the errors and where they are.
 #[test]
 fn edits_around_items_in_bodies_match_fresh_builds() {
     if !cfg!(unix) || !has_local_rattle_toolchain() {
@@ -419,6 +419,16 @@ fn edits_around_items_in_bodies_match_fresh_builds() {
         ("sum += 1;\n    sum += 1;", "let outer = 1; sum += outer;", "can't use the variables around it"),
         ("let outer = 1; sum += outer;\n    const", "{ const EXTRA: u32 = 7; sum += EXTRA; }\n    const", "21 9"),
         ("* FACTOR", "* FACTOR + 1", "22 9"),
+        ("FACTOR: u32 = 3;", "FACTOR: u32 = 4;", "25 9"),
+        ("outer(x) * FACTOR", "outer(x) * 3 * FACTOR", "41 9"),
+        (
+            "fn outer(x: u32) -> u32 { x + 1 }",
+            "const STEP: u32 = step(2);\nconst fn step(x: u32) -> u32 { x }\nfn outer(x: u32) -> u32 { x + STEP }",
+            "53 9",
+        ),
+        ("step(x: u32) -> u32 { x }", "step(x: u32) -> u32 { x + 1 }", "65 9"),
+        ("step(2);", "step(3 - 4);", "main.rs:2:"),
+        ("step(3 - 4);", "step(0);", "41 9"),
     ];
     for (at, (old, new, expected)) in edits.into_iter().enumerate() {
         assert!(text.contains(old), "{old}");

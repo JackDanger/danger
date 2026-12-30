@@ -36,10 +36,10 @@ Where one does not hold yet, the gap is a request below.
 
 ### Fast build
 
-- **Resolve only what an edit of a constant reaches.** `danger fast` resolves the whole crate again when
-  an edit changes a constant, a `const fn`, an item in a function's body, or a function whose own macro
-  writes items. In gzippy that takes about 150 ms, against 20 ms for other edits. Done when
-  `tests/edit_speed.rs` holds such an edit to 100 ms.
+- **Resolve only what an edit of a header in a body reaches.** `danger fast` resolves the whole crate again
+  when an edit changes the header of an item in a function's body, a constant that a header reads, or a
+  function whose own macro writes items. In a package of 92,000 lines that takes about 300 ms, against 20
+  to 40 ms for other edits. Done when `tests/edit_speed.rs` holds such an edit to 100 ms.
 - **Search less below a function with many callees.** The fast backend decides what to inline by
   searching all that a function reaches. A `main` that calls 24 functions, each of which calls 25 more,
   takes about 170 ms to make again after any edit below it. Done when that takes under 50 ms.

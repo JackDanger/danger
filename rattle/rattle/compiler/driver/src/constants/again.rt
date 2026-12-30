@@ -1,0 +1,95 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Computes the constants again after an edit that changes no header.
+//!
+//! It is the last round of [`super::resolve_and_compute`], which starts with every header's number known.
+//! An edit that a number could depend on needs the earlier rounds too, since it may have made the number
+//! depend on itself.
+
+use super::{Computing, Round};
+use crate::evaluate::evaluated_key;
+use crate::scope::Scope;
+use crate::scratch::Scratches;
+use base::ItemId;
+use lower::Lowered;
+use pool::Pool;
+use resolve::Changes;
+use std::collections::{HashMap, HashSet};
+use types::Initializer;
+
+type Values = HashMap<ItemId, Lowered>;
+
+/// Gives what differs in the constants' items, and whether they were all computed. If they weren't, the
+/// crate has to resolve again, which reports why.
+pub fn compute_again(scope: &mut Scope, scratches: &Scratches, pool: &Pool) -> (Changes, bool) {
+    let constants = scope.computing.written.clone();
+    let mut old = Vec::with_capacity(constants.len());
+    for &id in &constants {
+        if let Some(item) = scope.definitions.items().find(id)
+            && let Some((owner, _)) = item.constant()
+        {
+            old.push(item.clone());
+            let mut fresh = item.clone();
+            fresh.set_constant(owner, Initializer::Written);
+            fresh.set_variant(None);
+            scope.definitions.items_mut().insert(fresh);
+        }
+    }
+    let before = std::mem::replace(&mut scope.computing.values, HashMap::new());
+    scope.computing.forget_values();
+    (scope.is_revealed, scope.revealed) = (false, None);
+
+    let mut round = Round::new(scratches, pool);
+    round.reveal(scope);
+    round.start(scope, &constants);
+    round.compute_rest(scope, &constants);
+    let wanted = scope.computing.stand_ins.clone();
+    round.compute_numbers(scope, &wanted, &mut HashMap::new());
+
+    scope.computing.add_reads(&round.scratch.evaluation_reads);
+    scope.computing.claims = round.scratch.claims.clone();
+    let has_all = old.len() == constants.len() && round.errors.is_empty();
+    let mut changes = Changes::since(&old, &scope.definitions);
+    add_different(&before, &scope.computing.values, &mut changes);
+    add_different(&scope.computing.values, &before, &mut changes);
+    (changes, has_all)
+}
+
+/// Adds all that came with a value that the others lack. Whoever computes with it notes no more than its id.
+fn add_different(values: &Values, others: &Values, changes: &mut Changes) {
+    for (id, value) in values.iter() {
+        if matches!(others.get(id), Some(other) if other.is_same(value)) {
+            continue;
+        }
+        changes.add(evaluated_key(*id));
+        changes.add(evaluated_key(lower::value_id(*id)));
+        for (part, _) in value.functions() {
+            changes.add(evaluated_key(*part));
+        }
+        for (part, _) in value.declarations() {
+            changes.add(evaluated_key(*part));
+        }
+    }
+}
+
+impl Computing {
+    /// Leaves what [`Computing::add_all`] gave.
+    fn forget_values(&mut self) {
+        let mut fresh = Computing::new(self.imported.clone(), self.limits);
+        fresh.remembered = self.remembered.clone();
+        fresh.number_reads = self.number_reads.clone();
+        let old = std::mem::replace(self, fresh);
+
+        let (mut owners, mut others) = (HashMap::new(), HashSet::new());
+        for &id in &old.non_constants {
+            others.insert(id);
+        }
+        for &id in &old.items {
+            if !others.contains(&id) {
+                owners.insert(lower::value_id(id), id);
+            }
+        }
+        self.take_found(old, owners);
+    }
+}

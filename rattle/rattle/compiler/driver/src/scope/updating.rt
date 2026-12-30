@@ -5,6 +5,7 @@
 //! Brings a scope up to date after an edit, if that needs no new round.
 
 use crate::batch::{Kind, Member};
+use crate::constants::compute_again;
 use crate::error::Failure;
 use crate::evaluate::{EVALUATED, evaluated_key, evaluation_key, unnoted_key};
 use crate::macros;
@@ -29,7 +30,26 @@ pub(super) enum Update {
 }
 
 /// Stops at the first edit that it has to refuse.
-pub(super) fn update_in_place(session: &mut Session, pool: &Pool) -> Result<Update, Failure> {
+pub(super) fn update_in_place(
+    session: &mut Session,
+    pool: &Pool,
+    for_constants: &Pool,
+) -> Result<Update, Failure> {
+    let mut waiting = Vec::new();
+    let outcome = update_each(session, pool, for_constants, &mut waiting);
+    if !waiting.is_empty() {
+        mark_waiting(session, &waiting);
+    }
+    outcome
+}
+
+/// `waiting` gets the changes whose readers are still to be marked.
+fn update_each(
+    session: &mut Session,
+    pool: &Pool,
+    for_constants: &Pool,
+    waiting: &mut Vec<Changes>,
+) -> Result<Update, Failure> {
     let Some(edited) = session.edited.take() else {
         return Ok(Update::Refused);
     };
@@ -39,9 +59,10 @@ pub(super) fn update_in_place(session: &mut Session, pool: &Pool) -> Result<Upda
     session.are_outputs_kept = is_unused && edited.is_empty();
 
     // An update from below changes none of the crate's own items.
-    let mut keeps_items = true;
-    for (module, file) in files_of(session, &edited) {
-        let Some((changes, members)) = update_file(session, module, &file, pool) else {
+    let (mut keeps_items, mut keeps_values) = (true, true);
+    let mut files = files_of(session, &edited);
+    while let Some((module, file)) = files.pop() {
+        let Some((changes, members, inner)) = update_file(session, module, &file, pool) else {
             return Ok(Update::Refused);
         };
         forget_affected(session, &changes);
@@ -54,29 +75,86 @@ pub(super) fn update_in_place(session: &mut Session, pool: &Pool) -> Result<Upda
         };
         keeps_items &= changes.is_empty() && session.has_groups(module, &groups);
         session.set_batches(module, file, groups);
-        if !absorb(session, changes) {
-            return Ok(Update::Refused);
+        match absorb(session, changes, waiting) {
+            Absorbed::Whole => {}
+            Absorbed::ButValues => keeps_values = false,
+            Absorbed::Refused => return Ok(Update::Refused),
+        }
+        match inner {
+            Some(mut inner) => files.append(&mut inner),
+            None => return Ok(Update::Refused),
         }
     }
     if !session.are_outputs_kept {
         session.passes.scope.definitions.index_members_again();
     }
     Ok(match session.passes.scope.definitions.close(pool) {
+        Ok(()) if !keeps_values && !update_values(session, for_constants, waiting) => Update::Refused,
         Ok(()) if keeps_items => Update::Bodies,
         Ok(()) => Update::Items,
         Err(_) => Update::Refused,
     })
 }
 
-/// Gives `false` if the update isn't enough.
-fn absorb(session: &mut Session, mut changes: Changes) -> bool {
-    let is_enough = keeps_constants(session, &changes) && !takes_private_id(session, &changes);
+/// Whether an update of the items is enough.
+#[derive(Clone, Copy)]
+enum Absorbed {
+    Whole,
+    /// The constants have to be computed again.
+    ButValues,
+    Refused,
+}
+
+fn absorb(session: &mut Session, mut changes: Changes, waiting: &mut Vec<Changes>) -> Absorbed {
+    let (definitions, computing) = (
+        &session.passes.scope.definitions,
+        &session.passes.scope.computing,
+    );
+    let outcome = if takes_private_id(session, &changes) {
+        Absorbed::Refused
+    } else if !changes.has_new_values() && keeps_constants(session, &changes) {
+        Absorbed::Whole
+    } else if (changes.has_new_values() || changes.is_of_functions())
+        && !changes.may_be_in_headers(definitions)
+        && !changes.touches(&computing.number_reads)
+    {
+        Absorbed::ButValues
+    } else {
+        Absorbed::Refused
+    };
     // A value may have run what changed.
     if !changes.is_empty() {
-        add_values(&mut changes);
+        match outcome {
+            Absorbed::Refused => add_values(&mut changes),
+            _ => add_noted(&mut changes),
+        }
     }
-    note_changes(session, &changes);
-    is_enough
+    if matches!(outcome, Absorbed::ButValues) {
+        note_impls(session, &changes);
+        waiting.push(changes);
+    } else {
+        note_changes(session, &changes);
+    }
+    outcome
+}
+
+/// Computes the constants again, as a new round would. It gives `false` if one of them fails.
+fn update_values(session: &mut Session, pool: &Pool, waiting: &mut Vec<Changes>) -> bool {
+    let passes = &mut session.passes;
+    let (mut changes, has_all) = compute_again(&mut passes.scope, &passes.scratches, pool);
+    if session.claims.has_all(&session.passes.scope.computing.claims) {
+        session.lasting.forget_exported();
+    } else {
+        session.forget_outputs();
+    }
+    session.is_interface_stale = true;
+    add_noted(&mut changes);
+    note_impls(session, &changes);
+    waiting.push(changes);
+    mark_waiting(session, waiting);
+    waiting.clear();
+    session.keep_constants();
+    has_all
 }
 
 fn files_of(session: &Session, modules: &[ItemId]) -> Vec<(ItemId, Arc<ParsedFile>)> {
@@ -133,7 +211,8 @@ fn forget_affected(session: &mut Session, changes: &Changes) {
     if changes.is_empty() {
         return;
     }
-    if changes.is_of_functions() || changes.only_adds() {
+    // No header has a new value, so every layout stays.
+    if changes.is_of_functions() || changes.only_adds() || changes.has_new_values() {
         session.lasting.forget_exported();
     } else {
         session.forget_outputs();
@@ -148,7 +227,7 @@ fn stays_below(session: &Session, changes: &Changes) -> bool {
 /// Whether a future or a returned `impl Trait` may hold what has changed. It may then lose a marker that
 /// a body assumed, while all MIR stays the same.
 fn may_be_held(session: &Session, changes: &Changes) -> bool {
-    let readers = session.readers_of(changes);
+    let readers = session.readers_of(&[changes]);
     readers.iter().any(|it| it.kind == Kind::AsyncFunctions)
 }
 
@@ -197,6 +276,12 @@ fn add_values(changes: &mut Changes) {
     changes.add(unnoted_key());
 }
 
+/// For changes whose readers have all noted what they computed with.
+fn add_noted(changes: &mut Changes) {
+    changes.add_children(EVALUATED);
+    changes.add(unnoted_key());
+}
+
 /// Whether a new item has the id of a dependency's private one.
 fn takes_private_id(session: &Session, changes: &Changes) -> bool {
     for &id in changes.keys().iter() {
@@ -228,13 +313,13 @@ fn update_dependencies(session: &mut Session) -> Option<Changes> {
     Some(changes)
 }
 
-/// Also gives the file's items.
+/// Also gives the file's items, and what has changed in the bodies.
 fn update_file(
     session: &mut Session,
     module: ItemId,
     new: &Arc<ParsedFile>,
     pool: &Pool,
-) -> Option<(Changes, Vec<Member>)> {
+) -> Option<(Changes, Vec<Member>, Option<macros::Inner>)> {
     let old = session.batches.files.get(&module)?.file.clone();
 
     let mut located = Vec::new();
@@ -245,7 +330,11 @@ fn update_file(
     let scope = &mut session.passes.scope;
     let sites = macros::locate_sites(&scope.expansions, module, &mut located);
     let (before, after) = (source(module, &old), source(module, new));
-    let mut updated = scope.definitions.update_functions(before, &located, after);
+    let hoisted = scope.expansions.iter().position(|it| it.id == module);
+    let mut updated = match hoisted {
+        Some(_) => Some(scope.definitions.update_hoisted(before, &located, after)?),
+        None => scope.definitions.update_functions(before, &located, after),
+    };
     if updated.is_none() {
         updated = scope.definitions.add_items(before, &located, after, pool);
     }
@@ -258,24 +347,40 @@ fn update_file(
             .update_file(before, &located, after, pool)?,
     };
 
-    let members = macros::move_sites(
+    let (members, inner) = macros::move_sites(
         &mut scope.expansions,
         &sites,
         &locations,
         changes.moved_inside(),
     );
     scope.computing.move_sites(&members);
-    Some((changes, members))
+    if let Some(index) = hoisted
+        && let Some(expansion) = scope.expansions.get_mut(index)
+    {
+        expansion.file = new.clone();
+    }
+    Some((changes, members, inner))
 }
 
 /// Says whether anything had read what has changed.
 pub(super) fn note_changes(session: &mut Session, changes: &Changes) -> bool {
     let was_read = mark_affected(session, changes);
+    note_impls(session, changes);
+    was_read
+}
+
+fn mark_waiting(session: &mut Session, waiting: &[Changes]) {
+    session.is_interface_stale = true;
+    session.markers.forget();
+    let all: Vec<&Changes> = waiting.iter().collect();
+    session.mark_stale_by(&all);
+}
+
+fn note_impls(session: &mut Session, changes: &Changes) {
     for item in changes.old_impls() {
         session.passes.scope.impls.remove(item);
     }
     add_impls(&mut session.passes.scope.impls, changes.impls());
-    was_read
 }
 
 fn mark_affected(session: &mut Session, changes: &Changes) -> bool {

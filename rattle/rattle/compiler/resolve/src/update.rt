@@ -5,8 +5,9 @@
 //! Applying an edit to one file's plain functions, without resolving the crate again.
 //!
 //! A plain function is in a module or an inherent impl, isn't `async`, `const` or a test, and returns no
-//! `impl Trait`. No header depends on one, unless it is imported. The items in a function's body have to
-//! stay as they are, but what is around them may change.
+//! `impl Trait`. No header depends on one, unless it is imported. The items in a function's body are files
+//! of their own, which the caller then updates too. So may the values of constants and statics, and
+//! the bodies of `const fn`s, but then the crate's constants have to be computed again.
 //!
 //! `file` handles more kinds of edit, at more cost, and `dependencies` those to other crates.
 
@@ -27,13 +28,14 @@ use crate::definitions::Home;
 use crate::inferred::with_implied_lifetimes;
 use crate::names::{Binding, Namespace, Target};
 use crate::resolver::interfaces::is_in_doubt;
+use crate::constant::constant_bits;
 use crate::{Changes, Definitions, Error, Location, attributes, headers};
 use base::{ItemId, Name, Span};
 use changes::MovedInside;
 use std::collections::{HashMap, HashSet};
 use syntax::ItemKind as Written;
 use types::proved::Inference;
-use types::{FullName, Item, ItemKind};
+use types::{FullName, Head, Initializer, Item, ItemKind};
 
 impl Definitions {
     /// `located` has the id and span of each [`Location`] in `old`, which resolved with no errors.
@@ -47,6 +49,35 @@ impl Definitions {
         new: Source<'s>,
     ) -> Option<(Changes, Vec<Location<'s>>)> {
         let edit = Edit::plan(self, old, located, new)?;
+        Some(self.make(edit))
+    }
+
+    /// The same for an item in a function's body, whose names are in another module than its own. So
+    /// every header has to stay as it is.
+    pub fn update_hoisted<'s>(
+        &mut self,
+        old: Source<'_>,
+        located: &[(ItemId, Span)],
+        new: Source<'s>,
+    ) -> Option<(Changes, Vec<Location<'s>>)> {
+        let (before, after) = (Contents::of(self, old)?, Contents::of(self, new)?);
+        if before.functions.len() != after.functions.len()
+            || !before
+                .functions
+                .iter()
+                .zip(after.functions.iter())
+                .all(|(a, b)| a.key() == b.key())
+        {
+            return None;
+        }
+        let edit = Edit::plan(self, old, located, new)?;
+        if !edit.removed.is_empty() || !edit.defined.is_empty() {
+            return None;
+        }
+        Some(self.make(edit))
+    }
+
+    fn make<'s>(&mut self, edit: Edit<'s>) -> (Changes, Vec<Location<'s>>) {
         let mut changes = Changes::none();
         changes.is_of_functions = true;
         changes.moved_inside = edit.moved_inside;
@@ -67,7 +98,17 @@ impl Definitions {
         for item in edit.impls {
             self.items_mut().insert(item);
         }
-        Some((changes, edit.locations))
+        for item in edit.valued {
+            changes.has_new_values = true;
+            changes.is_of_functions = false;
+            changes.add_item(&item);
+            changes.show_with(item.id());
+            if let Some(owner) = self.home(item.id()).and_then(|home| home.owner) {
+                changes.show_with(owner);
+            }
+            self.items_mut().insert(item);
+        }
+        (changes, edit.locations)
     }
 
     fn replace_function(&mut self, item: Item, home: Home) {
@@ -100,6 +141,8 @@ struct Edit<'s> {
     defined: Vec<(Item, Home)>,
     /// Each inherent impl, with its members now.
     impls: Vec<Item>,
+    /// Those with another value or a `const fn`'s other body, before anything is computed for them.
+    valued: Vec<Item>,
     locations: Vec<Location<'s>>,
     moved_inside: Vec<MovedInside>,
 }
@@ -127,13 +170,14 @@ impl<'s> Edit<'s> {
             return None;
         }
 
-        let by_start = before.match_others(&after)?;
+        let (by_start, valued) = before.match_others(&after)?;
         let moved_inside = before.match_hoisting(&after)?;
         let mut edit = Edit {
             moved_inside,
             removed: Vec::new(),
             defined: Vec::new(),
             impls: Vec::new(),
+            valued: Vec::new(),
             locations: Vec::new(),
         };
 
@@ -155,6 +199,10 @@ impl<'s> Edit<'s> {
                 item,
                 origin,
             });
+            if valued.contains(&index) {
+                let old = definitions.items().find(id)?;
+                edit.valued.push(with_value_of(definitions, old, item)?);
+            }
             if let Written::Impl(it) = item.kind()
                 && it.trait_path().is_none()
                 && !new.needs_expanding(item)
@@ -273,6 +321,35 @@ fn with_members(header: &Item, members: Vec<ItemId>) -> Item {
     item
 }
 
+/// The item as resolving gives it for this text, whose header is the old one's. It is `None` if the
+/// constant would become one that is computed, or no longer be one.
+fn with_value_of(definitions: &Definitions, old: &Item, new: syntax::Item<'_>) -> Option<Item> {
+    let mut item = old.clone();
+    let value = match (new.kind(), old.kind()) {
+        (Written::Function(_), ItemKind::Function(it)) if it.is_const() => return Some(item),
+        (Written::Static { .. }, ItemKind::Static(_)) => return Some(item),
+        (Written::Const { value: Some(value), .. }, ItemKind::Const(_))
+            if difference::is_free_constant(definitions.items(), old) => value,
+        _ => return None,
+    };
+
+    let bits = match old.own_table().head_at(old.constant_ty()?) {
+        Head::Scalar(scalar) => constant_bits(scalar, value),
+        _ => None,
+    };
+    let (owner, initializer) = old.constant()?;
+    let initializer = match (initializer, bits) {
+        (Initializer::Bits(_), Some(bits)) => Initializer::Bits(types::WideBits::new(bits)),
+        (Initializer::Written | Initializer::Computed(_) | Initializer::AtEachUse, None) => {
+            item.set_variant(None);
+            Initializer::Written
+        }
+        _ => return None,
+    };
+    item.set_constant(owner, initializer);
+    Some(item)
+}
+
 fn declare<'s>(
     definitions: &Definitions,
     file: FileId,
@@ -357,6 +434,8 @@ struct Entry<'s> {
     parent: Option<usize>,
     /// Its text, up to its body or its first member.
     header: &'s str,
+    /// For a constant, a static or a `const fn`, the text up to its value or its body, if that may change.
+    before_value: Option<&'s str>,
 }
 
 impl<'s> Entry<'s> {
@@ -394,6 +473,7 @@ impl<'s> Contents<'s> {
     }
 
     fn add_all(&mut self, definitions: &Definitions, source: Source<'s>) -> Option<()> {
+        let may_change_values = source.file().items_in_constants().is_empty();
         let mut walk = crate::collect::nested::Nested::new(
             source.items(),
             (source.module(), None, true),
@@ -407,6 +487,7 @@ impl<'s> Contents<'s> {
                 module,
                 parent,
                 header: "",
+                before_value: None,
             };
             let (body, members, inner, is_plain_inside) = match item.kind() {
                 // An expansion has the whole of it, or a constant's value may depend on it.
@@ -442,6 +523,13 @@ impl<'s> Contents<'s> {
                 _ => body,
             };
             entry.header = text_before(source.text(), item.span(), inside)?;
+            if may_change_values
+                && !source.needs_expanding(item)
+                && !definitions.expands_early(item)
+                && let Some(value) = value_of(item)
+            {
+                entry.before_value = Some(text_before(source.text(), item.span(), Some(value))?);
+            }
 
             let position = self.others.len();
             if body.is_some() && body_with_items(item).is_some() {
@@ -492,11 +580,12 @@ impl<'s> Contents<'s> {
             if old.item.written().as_str() == new.item.written().as_str() {
                 continue;
             }
-            for (from, to) in moved_items(old.item, new.item)? {
+            for (from, to, changed) in moved_items(old.item, new.item)? {
                 all.push(MovedInside {
                     function: old.item.span().start(),
                     from,
                     to,
+                    changed,
                 });
             }
         }
@@ -510,24 +599,44 @@ impl<'s> Contents<'s> {
         }
     }
 
-    /// If the other items are all the same, this gives the index of each by where it starts here.
-    fn match_others(&self, after: &Contents<'_>) -> Option<HashMap<u32, usize>> {
+    /// If the other items are all the same but for some values, this gives the index of each by where it
+    /// starts here, and the indices of those with another value.
+    fn match_others(&self, after: &Contents<'_>) -> Option<(HashMap<u32, usize>, Vec<usize>)> {
         if self.others.len() != after.others.len() {
             return None;
         }
 
-        let mut by_start = HashMap::new();
+        let (mut by_start, mut valued) = (HashMap::new(), Vec::new());
         for index in 0..self.others.len() {
             let (old, new) = (
                 self.others.get(index).copied().unwrap(),
                 after.others.get(index).copied().unwrap(),
             );
-            if old.header != new.header || old.parent != new.parent {
+            if old.parent != new.parent {
                 return None;
+            }
+            if old.header != new.header {
+                if old.before_value.is_none() || old.before_value != new.before_value {
+                    return None;
+                }
+                valued.push(index);
             }
             by_start.insert(old.item.span().start(), index);
         }
-        Some(by_start)
+        Some((by_start, valued))
+    }
+}
+
+/// Where the value is, or a `const fn`'s body, if no header but its own can depend on what is in it.
+fn value_of(item: syntax::Item<'_>) -> Option<Span> {
+    match item.kind() {
+        Written::Const { value, .. } | Written::Static { value, .. } => Some(value?.span()),
+        Written::Function(it)
+            if item.is_const()
+                && !headers::returns_impl_trait(it)
+                && attributes::find(item.attributes(), "lang").is_none()
+                && body_with_items(item).is_none() => Some(it.body()?.span()),
+        _ => None,
     }
 }
 

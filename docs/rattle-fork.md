@@ -486,17 +486,22 @@ them into one workflow.
 
 ### Incremental builds
 
-`rattle build --incremental` has to give what a build from nothing gives, and it changes two things
+`rattle build --incremental` has to give what a build from nothing gives, and it changes three things
 for that to take 10 to 50 ms in a package of 100,000 lines:
 
 - **Computed values are kept** (`driver/src/evaluate/remembered.rt`). A constant or a static that took
   many steps to compute is kept with the MIR that it leads to. A later round that has the same MIR
   takes the value. Nothing tracks which edits matter: the comparison itself decides.
 - **More edits are made in place** (`resolve/src/update.rt`). An edit of the statements around the
-  items in a function's body only moves those items. The crate resolves again if an edit changes such
-  an item, the blocks around it, or a variable that could hide a name from it.
+  items in a function's body only moves those items, and an edit of such an item's own body changes
+  nothing else. The crate resolves again if an edit changes such an item's header, the blocks around it,
+  or a variable that could hide a name from it.
+- **A new value reaches only what computed with it** (`driver/src/constants/again.rt`). An edit of a
+  constant, a static or a `const fn` computes the constants again, but resolves nothing. Those whose
+  values differ from before mark the bodies that noted them. The crate resolves again if a header may
+  have read the constant, as the length in `[u8; SIZE]` does.
 
-To check a change to either, build `compiler/driver/tests/random_edits` and the program that
+To check a change to any of these, build `compiler/driver/tests/random_edits` and the program that
 `tests/generate` writes. It edits three crates at random and compares each rebuild with a clean one.
 `crates/dangerc/tests/incremental.rs` covers the same through `danger build`, and
 `crates/dangerc/tests/edit_speed.rs` holds edits of large packages to 100 ms.
