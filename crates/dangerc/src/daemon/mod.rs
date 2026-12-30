@@ -767,7 +767,8 @@ pub(crate) fn run_via_daemon(
         let Some(stream) = connected else {
             return run_direct_once(spec, rewrite_stderr);
         };
-        match talk_to_daemon(stream, &config_hash, rewrite_stderr)? {
+        // Another project's build may stop even a new daemon, to keep to the limit on all of them.
+        match talk_to_daemon(stream, &config_hash, rewrite_stderr).unwrap_or(DaemonReply::MismatchOrDead) {
             DaemonReply::Ok => return require_output(&spec.output, previous),
             DaemonReply::BuildFailed => {
                 return Err(format!(

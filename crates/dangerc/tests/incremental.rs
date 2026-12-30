@@ -400,6 +400,40 @@ fn foreign_calls_come_and_go() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The build goes on when its new daemon ends with the request unread, as one that is stopped to keep
+/// to the limit on daemons may.
+#[test]
+fn a_new_daemon_that_ends_at_once_fails_no_build() {
+    let Some(rattle) = std::env::var_os("RATTLE").filter(|_| cfg!(target_os = "linux") && has_local_rattle_toolchain()) else {
+        return;
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir();
+    let (pkg, wrapper) = (dir.join("app"), dir.join("rattle"));
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(pkg.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(pkg.join("src/main.rs"), "fn main() { println!(\"built\"); }\n").unwrap();
+    // Whether the client has connected when the daemon freezes is chance, so try a few times.
+    for at in 0..4 {
+        let (target, done) = (dir.join(format!("t{at}")), dir.join(format!("done{at}")));
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in *' --incremental '*) if [ ! -e '{0}' ]; then : > '{0}'; \
+             kill -STOP $PPID; sleep 0.5; kill -KILL $PPID; exit 1; fi;; esac\nexec '{1}' \"$@\"\n",
+            done.display(),
+            Path::new(&rattle).display()
+        );
+        fs::write(&wrapper, script).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = run_danger(&["fast"], &pkg, &target, &[("RATTLE", wrapper.to_str().unwrap())]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(done.exists(), "no daemon was started");
+        let run = Command::new(String::from_utf8_lossy(&out.stdout).lines().last().unwrap().trim()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "built");
+        let _ = run_danger(&["daemon", "stop"], &pkg, &target, &[]);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A table that the compiler computes is kept for as long as all that it is made of is the same.
 #[test]
 fn a_computed_table_outlives_edits_of_other_code() {
