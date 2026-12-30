@@ -306,6 +306,7 @@ pub struct Module<'p> {
     placement: placement::Placement,
     pub foreign: Option<Foreign>,
     extern_symbols: BTreeSet<String>,
+    extern_globals: BTreeSet<String>,
     frozen: HashMap<Concrete, bool>,
     pub layouts: Layouts,
     program: &'p Program,
@@ -345,6 +346,7 @@ impl<'p> Module<'p> {
             placement: placement::Placement::default(),
             foreign: None,
             extern_symbols: BTreeSet::new(),
+            extern_globals: BTreeSet::new(),
             frozen: HashMap::new(),
             layouts: Layouts::new(),
             program,
@@ -856,9 +858,18 @@ impl<'p> Module<'p> {
             sink(ModuleChunk::Text(line));
             sink(ModuleChunk::Text("\n"));
         }
-        for symbol in &self.extern_symbols {
+        for symbol in &self.extern_globals {
             let quoted = format!("@\"{symbol}\"");
             if !self.declarations.iter().any(|d| d.contains(&quoted)) {
+                let line = format!("{quoted} = external global i8\n");
+                sink(ModuleChunk::Text(&line));
+            }
+        }
+        for symbol in &self.extern_symbols {
+            let quoted = format!("@\"{symbol}\"");
+            if !self.declarations.iter().any(|d| d.contains(&quoted))
+                && !self.extern_globals.contains(symbol)
+            {
                 let line = format!("declare void {quoted}(...)\n");
                 sink(ModuleChunk::Text(&line));
             }
@@ -2684,6 +2695,12 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 Ok(Value::Scalar(Ty::RawPointer, self.module.instance_name(instance)))
             }
             Rvalue::CFunctionPointer(id) => {
+                if !self.module.program.functions.contains_key(id)
+                    && let Some(symbol) = self.module.program.foreign_symbols.get(id).cloned()
+                {
+                    self.module.extern_globals.insert(symbol.clone());
+                    return Ok(Value::Scalar(Ty::RawPointer, format!("@\"{symbol}\"")));
+                }
                 let (instance, _) = self.static_callee(&FunctionRef::Function(*id, Vec::new()))?;
                 Ok(Value::Scalar(Ty::RawPointer, self.module.instance_name(instance)))
             }
@@ -5267,5 +5284,29 @@ mod tests {
         assert!(ir.contains("std::fmt::Write::write_fmt<0xc9>#"), "{ir}");
         assert!(!ir.contains("0x12d>#"), "{ir}");
         assert!(!ir.contains("call void @rattle_unsupported()"), "{ir}");
+    }
+
+    #[test]
+    fn emits_foreign_static_for_c_function_pointer() {
+        let mut program = Program::load(&[]).unwrap();
+        let sym_id = crate::program::item_id(&["extern", "ring_core_0_17_14__avx2_available"]);
+        program.foreign_symbols.insert(sym_id, "ring_core_0_17_14__avx2_available".into());
+        let main = Function {
+            generics: Generics::default(),
+            parameters: vec![],
+            result: Ty::RawPointer,
+            variables: vec![Ty::RawPointer],
+            entry: Entry::Start,
+            body: vec![
+                Statement::Assign(0, Rvalue::CFunctionPointer(sym_id)),
+                Statement::Return(Operand::Copy(0)),
+            ],
+        };
+        program.functions.insert(1, ("app::main".into(), main));
+        let mut module = Module::new(&program, Target::X86_64);
+        let text = module.emit_program(1).unwrap();
+        assert!(module.failures.is_empty(), "{:?}", module.failures);
+        assert!(text.contains("@\"ring_core_0_17_14__avx2_available\" = external global i8"), "{text}");
+        assert!(text.contains("store ptr @\"ring_core_0_17_14__avx2_available\""), "{text}");
     }
 }

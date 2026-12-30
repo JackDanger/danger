@@ -12,6 +12,7 @@ pub struct Program {
     pub impl_names: HashMap<ItemId, String>,
     pub statics: HashMap<ItemId, (String, Static)>,
     pub thread_locals: HashMap<ItemId, (String, ThreadLocal)>,
+    pub foreign_symbols: HashMap<ItemId, String>,
     /// Each function's header from the `.references` file that `rattle mir` writes beside its MIR:
     /// one letter a parameter (`s` for `&T`, `u` for `&mut T`, `-` for any other) and the header,
     /// whose variables are the parameters' pointees.
@@ -46,6 +47,7 @@ impl Program {
             impl_names: HashMap::new(),
             statics: HashMap::new(),
             thread_locals: HashMap::new(),
+            foreign_symbols: HashMap::new(),
             references: HashMap::new(),
             steps: HashSet::new(),
         }
@@ -147,6 +149,9 @@ impl Program {
                     self.statics.insert(item.id, (name, item));
                 }
             }
+        }
+        for name in unit.foreign {
+            self.foreign_symbols.insert(item_id(&["extern", &name]), name);
         }
     }
 }
