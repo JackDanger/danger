@@ -25,6 +25,9 @@ pub struct Needed {
     pub ways: Vec<u32>,
 }
 
+/// A question, what it needed and its work.
+pub type Note = (Name, Needed, u64);
+
 pub type Trail = BTreeMap<u32, Needed>;
 
 #[derive(Default)]
@@ -38,7 +41,7 @@ struct Walked {
 static WALKED: Mutex<Walked> = Mutex::new(Walked { known: Trail::new(), used: Trail::new(), new: Trail::new() });
 
 /// Names a question by its text. It is the same in every build and on every machine.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Name(u64);
 
 impl Name {
@@ -77,7 +80,7 @@ pub fn ask(name: Name) -> Option<Needed> {
 }
 
 /// Notes what a question with a proof needed, after `work`.
-pub fn note(name: Name, needed: Needed, work: u64) {
+pub fn note((name, needed, work): Note) {
     let mut walked = WALKED.lock().unwrap();
     let name = name.short();
     let to = if walked.known.contains_key(&name) {

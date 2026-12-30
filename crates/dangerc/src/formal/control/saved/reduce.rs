@@ -180,9 +180,12 @@ fn without(
             need.owner.is_none_or(|o| !gone.contains(&o)) && !changed.get(n).unwrap_or(&need.used).is_disjoint(&gone)
         });
         let Some((n, need)) = shaken else { return Ok(Some(changed)) };
-        let own = Meter::new(DROPPING.min(meter.left()), meter.guard());
+        let own = meter.apart(DROPPING.min(meter.left()));
         let shown = support(search, z3, &own, need, &left, &Cost { needed: &left, text });
         meter.charge(own.spent())?;
+        if shown.is_ok() {
+            meter.absorb(&own);
+        }
         let shown = match shown {
             Err(Halt::Work) => None,
             shown => shown?,

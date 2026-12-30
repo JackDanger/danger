@@ -74,7 +74,7 @@ impl Search<'_, '_> {
         if workers < 2 {
             return;
         }
-        let meter = Meter::new(self.meter.left(), self.meter.guard());
+        let meter = self.meter.apart(self.meter.left());
         // Where each claim first failed. The check does not ask about it again after that.
         let failed: Vec<AtomicUsize> = self.goals.iter().map(|_| AtomicUsize::new(usize::MAX)).collect();
         // The first place at which the check may end.
@@ -134,7 +134,7 @@ impl Search<'_, '_> {
     /// Asks whether each step in `all` can overflow or panic, as if none did. `open` are the places
     /// known to.
     pub(super) fn open_ahead(&self, all: &[Risk<'_>], open: &BTreeSet<(u32, Kind)>, alive: &[bool], proving: &[bool]) {
-        let meter = Meter::new(self.meter.left(), self.meter.guard());
+        let meter = self.meter.apart(self.meter.left());
         let mut own = self.apart(&meter);
         let mut open = open.clone();
         let mut errands: Vec<(&Risk<'_>, Vec<super::T>)> = Vec::new();
@@ -209,7 +209,7 @@ impl Search<'_, '_> {
             return;
         }
         self.terms.settle();
-        let meter = Meter::new(self.meter.left(), self.meter.guard());
+        let meter = self.meter.apart(self.meter.left());
         let (own, next) = (self.apart(&meter), AtomicUsize::new(0));
         std::thread::scope(|scope| {
             for _ in 0..workers {

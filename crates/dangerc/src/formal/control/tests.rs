@@ -183,6 +183,24 @@ fn an_attempt_that_spends_its_work_is_known_the_next_time() {
     assert!(other(&[], &same, Overflow::Excluded));
 }
 
+/// It ends as if its work were spent, which says nothing of what it would find.
+#[test]
+fn an_attempt_that_nobody_waits_for_is_not_known_to_spend_its_work() {
+    if !live_z3() || std::env::var_os("DANGER_PROVE_ANSWERS").is_some() {
+        return;
+    }
+    let program = model(&TICKET.replace("invariant exclusion:", "shared unique_to_the_stopped: u32 = 0;\ninvariant exclusion:"));
+    let job = Job::new("test", &program, &[], BUDGET);
+    let all = super::Attempts::new(&job).unwrap();
+    let plan = Plan { source: Source::Plain, reduce: None, say: Say::Steps };
+    let ahead = std::sync::Arc::new(super::solver::Ahead::default());
+    ahead.stop();
+    let meter = Meter::new(BUDGET, all.guard).of(Some(ahead));
+    assert!(matches!(all.once(&[], &plan, Overflow::Excluded, None, &meter), Err(Halt::Work)));
+    let again = Meter::new(BUDGET, all.guard);
+    assert!(!Tiring::of(|| all.worded(&[], &plan, Overflow::Excluded, None, &again)).unwrap().is_known());
+}
+
 #[test]
 fn counts_the_updates_of_two_processes() {
     if !live_z3() {

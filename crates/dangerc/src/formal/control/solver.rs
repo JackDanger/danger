@@ -13,10 +13,11 @@ mod whole;
 #[allow(dead_code)]
 pub mod z3_dg;
 
+use super::saved::trail;
 use before::Before;
 pub use tiring::Tiring;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Each way to answer a query and the work it may take, cheapest first. The incremental solver
@@ -293,8 +294,36 @@ pub struct Meter {
     limit: u64,
     spent: AtomicU64,
     guard: Instant,
-    /// Set once nobody waits for the attempt any more.
-    stop: Option<Arc<AtomicBool>>,
+    /// What the attempt's costly questions needed so far.
+    notes: Mutex<Vec<trail::Note>>,
+    ahead: Option<Arc<Ahead>>,
+}
+
+/// An attempt that was begun ahead of its turn.
+#[derive(Default)]
+pub struct Ahead {
+    /// Nobody waits for it any more.
+    stopped: AtomicBool,
+    /// What it is to say if its turn comes.
+    notes: Mutex<Vec<trail::Note>>,
+}
+
+impl Ahead {
+    pub fn stop(&self) {
+        self.stopped.store(true, Relaxed);
+    }
+
+    /// Its turn came, in an attempt that may be ahead of its own.
+    pub fn wanted(&self, by: Option<&Ahead>) {
+        tell(std::mem::take(&mut *self.notes.lock().unwrap()), by);
+    }
+}
+
+fn tell(mut notes: Vec<trail::Note>, ahead: Option<&Ahead>) {
+    match ahead {
+        Some(ahead) => ahead.notes.lock().unwrap().append(&mut notes),
+        None => notes.into_iter().for_each(trail::note),
+    }
 }
 
 /// Whether something ended early for a reason that another run need not have: time, or a lost z3.
@@ -306,17 +335,38 @@ pub fn was_cut() -> bool {
 
 impl Meter {
     pub fn new(limit: u64, guard: Instant) -> Self {
-        Meter { limit, spent: AtomicU64::new(0), guard, stop: None }
+        Meter { limit, spent: AtomicU64::new(0), guard, notes: Mutex::default(), ahead: None }
     }
 
-    /// Has nothing left once `stop` is set.
-    pub fn stopped_by(self, stop: Option<Arc<AtomicBool>>) -> Self {
-        Meter { stop, ..self }
+    /// Has nothing left once `ahead` is stopped.
+    pub fn of(self, ahead: Option<Arc<Ahead>>) -> Self {
+        Meter { ahead, ..self }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.ahead.as_ref().is_some_and(|ahead| ahead.stopped.load(Relaxed))
+    }
+
+    pub fn note(&self, note: trail::Note) {
+        self.notes.lock().unwrap().push(note);
+    }
+
+    /// Takes over what `part` noted, which came to its end.
+    pub fn absorb(&self, part: &Meter) {
+        self.notes.lock().unwrap().append(&mut part.notes.lock().unwrap());
+    }
+
+    /// What the attempt noted counts if it `ended` by itself. How far another one came depends on time.
+    pub fn settle(&self, ended: bool) {
+        let notes = std::mem::take(&mut *self.notes.lock().unwrap());
+        if ended {
+            tell(notes, self.ahead.as_deref());
+        }
     }
 
     /// One with a limit of its own that ends with this one's attempt.
     pub fn apart(&self, limit: u64) -> Self {
-        Meter::new(limit, self.guard).stopped_by(self.stop.clone())
+        Meter::new(limit, self.guard).of(self.ahead.clone())
     }
 
     pub fn charge(&self, work: u64) -> Result<(), Halt> {
@@ -324,8 +374,7 @@ impl Meter {
             CUT.store(true, Relaxed);
             return Err(Halt::Clock);
         }
-        let stopped = self.stop.as_ref().is_some_and(|stop| stop.load(Relaxed));
-        if self.spent.fetch_add(work, Relaxed) + work > self.limit || stopped { Err(Halt::Work) } else { Ok(()) }
+        if self.spent.fetch_add(work, Relaxed) + work > self.limit || self.is_stopped() { Err(Halt::Work) } else { Ok(()) }
     }
 
     /// Spends all that is left, and more.
@@ -1007,6 +1056,25 @@ mod tests {
         assert_eq!(solver.by_itself(&meter).unwrap(), Some(Verdict::Unsat));
     }
 
+    /// How far any other came before it ended depends on time, and a file must not.
+    #[test]
+    fn only_an_attempt_that_ends_by_itself_and_is_wanted_says_what_its_questions_needed() {
+        let said = |n: usize| trail::walked(&trail::Trail::new(), true).values().filter(|needed| needed.places == [n as u32]).count();
+        let run = |n: usize, ended: bool, ahead: &Option<Arc<Ahead>>| {
+            let meter = Meter::new(100, Instant::now() + GUARD).of(ahead.clone());
+            meter.note((trail::Name::of(n), trail::Needed { places: vec![n as u32], ways: Vec::new() }, u64::MAX));
+            meter.settle(ended);
+        };
+        run(7_000_001, true, &None);
+        run(7_000_002, false, &None);
+        assert_eq!((said(7_000_001), said(7_000_002)), (1, 0));
+        let ahead = Arc::new(Ahead::default());
+        run(7_000_003, true, &Some(ahead.clone()));
+        assert_eq!(said(7_000_003), 0);
+        ahead.wanted(None);
+        assert_eq!(said(7_000_003), 1);
+    }
+
     /// No two numbers from 2 to 4095 have a prime of 23 bits as their product, which takes z3 a while to see.
     #[test]
     fn what_settled_a_question_settles_it_at_once_the_next_time() {
@@ -1077,11 +1145,11 @@ mod tests {
     /// So an attempt begun ahead of its turn ends soon after the one before it proves the claims.
     #[test]
     fn a_stopped_meter_has_nothing_left_and_neither_has_one_of_its_attempt() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let meter = Meter::new(100, Instant::now() + Duration::from_secs(60)).stopped_by(Some(stop.clone()));
+        let ahead = Arc::new(Ahead::default());
+        let meter = Meter::new(100, Instant::now() + Duration::from_secs(60)).of(Some(ahead.clone()));
         let apart = meter.apart(100);
         assert!(meter.charge(1).is_ok() && apart.charge(1).is_ok());
-        stop.store(true, Relaxed);
+        ahead.stop();
         assert!(matches!(meter.charge(1), Err(Halt::Work)) && matches!(apart.charge(1), Err(Halt::Work)));
     }
 

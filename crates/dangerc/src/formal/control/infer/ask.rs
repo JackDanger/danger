@@ -141,7 +141,7 @@ impl Search<'_, '_> {
         if whole {
             let needed: Set = used.iter().copied().collect();
             let places = (0..).zip(&all).filter(|(_, t)| needed.contains(*t)).map(|(k, _)| k).collect();
-            trail::note(name, trail::Needed { places, ways }, z3.work - work);
+            self.meter.note((name, trail::Needed { places, ways }, z3.work - work));
         }
         Ok((Verdict::Unsat, whole.then_some(used)))
     }

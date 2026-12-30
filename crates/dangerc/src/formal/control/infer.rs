@@ -1008,6 +1008,7 @@ impl Search<'_, '_> {
             let kept = Kept { start: &start, cases: &cases, pool: &pool, alive: &alive, proving: &proving, open: &open, leaned: leaned.as_ref(), meter: &meter };
             let facts = reduce::facts(self, &names, &kept);
             self.names = names;
+            self.meter.absorb(&meter);
             Some(facts?)
         } else {
             None
