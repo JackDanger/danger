@@ -79,6 +79,15 @@ fn analyzed(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
     crate::messages::check(program)?;
     check_fairness(program, &symbols)?;
     check_mailboxes(program, &symbols)?;
+    for item in &program.rust_items {
+        if item.keyword == "fn" && item.name.as_deref() == Some("main") {
+            let line = item.body.first().map_or(1, |t| t.line);
+            return Err(Error::at(
+                line,
+                "a `.dg` model cannot define `fn main()` (the checker generates its own entry point): declare concurrent processes with `proc name { .. }` and shared state with `shared x: T = ..;`",
+            ));
+        }
+    }
     for proc in &program.procs {
         walk(&proc.body, &mut |s| {
             if let Some(op) = s.op() {
@@ -729,6 +738,13 @@ pub fn infer(tokens: &[Token], symbols: &Symbols, types: &BTreeMap<String, Strin
             return unwrapped;
         }
     }
+    if first.is("(") {
+        if let Some(close) = matching_close(tokens, 0) {
+            if close + 1 < tokens.len() && arithmetic(tokens.get(close + 1)) {
+                return infer(&tokens[1..close], symbols, types);
+            }
+        }
+    }
     if first.is_ident() {
         let known = types.get(&first.text).or(symbols.params.get(&first.text)).or(symbols.consts.get(&first.text)).or(symbols.auxes.get(&first.text));
         if let Some(ty) = known {
@@ -743,7 +759,42 @@ pub fn infer(tokens: &[Token], symbols: &Symbols, types: &BTreeMap<String, Strin
             }
         }
     }
+    if !top_level.iter().any(|t| matches!(t.text.as_str(), "<<" | ">>") && t.kind == Kind::Punct) {
+        let parts = split_same_int_ops(tokens);
+        if parts.len() >= 2 {
+            for part in parts {
+                if !part.is_empty() {
+                    if let Some(ty) = infer(part, symbols, types) {
+                        if is_int_prim(&ty) {
+                            return Some(ty);
+                        }
+                    }
+                }
+            }
+        }
+    }
     None
+}
+
+fn split_same_int_ops(tokens: &[Token]) -> Vec<&[Token]> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, t) in tokens.iter().enumerate() {
+        if t.kind == Kind::Punct {
+            match t.text.as_str() {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" if depth == 0 => {
+                    parts.push(&tokens[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    parts.push(&tokens[start..]);
+    parts
 }
 
 fn matching_close(tokens: &[Token], open: usize) -> Option<usize> {
@@ -867,7 +918,7 @@ fn collect_hoisted(
                 let Some(ty) = infer(scrutinee, symbols, types) else {
                     return Err(Error::at(
                         s.line,
-                        "this matches a value across an interleaving point, so the value is part of the model state, and the prototype cannot infer its type: \
+                        "this matches a value across an interleaving point, so the value is part of the model state, and Danger cannot infer its type: \
                          bind it first, `let v: T = ..;`, and match on `v`",
                     ));
                 };
@@ -876,7 +927,7 @@ fn collect_hoisted(
                     if let Some(t) = pattern.iter().find(|t| t.is("mut") || t.is("ref")) {
                         return Err(Error::at(
                             t.line,
-                            format!("`{}` in a pattern whose arm contains an interleaving point (prototype limit): bind the name, then copy it with `let`", t.text),
+                            format!("`{}` in a pattern whose arm contains an interleaving point (checker limit): bind the name, then copy it with `let`", t.text),
                         ));
                     }
                     type_pattern(&pattern, &ty, types);
@@ -914,7 +965,7 @@ fn collect_hoisted(
                         let what = if name.starts_with("__dg_") { format!("`{}`", s.source) } else { format!("`let {name}`") };
                         return Err(Error::at(
                             s.line,
-                            format!("{what} needs a type: it lives across an interleaving point, so it is part of the model state, and the prototype cannot infer it"),
+                            format!("{what} needs a type: it lives across an interleaving point, so it is part of the model state, and Danger cannot infer it"),
                         ));
                     };
                     hoist(info, name, ty, *aux, s.line)?;
@@ -922,15 +973,15 @@ fn collect_hoisted(
             }
             StmtKind::For { var, iter, .. } if lowered_level && s.needs_lowering() => {
                 if !var.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                    return Err(Error::at(s.line, "a `for` loop containing an interleaving point binds one name (prototype limit)"));
+                    return Err(Error::at(s.line, "a `for` loop containing an interleaving point binds one name (checker limit)"));
                 }
                 if split_top(iter, "..").len() != 2 {
-                    return Err(Error::at(s.line, "a `for` loop containing an interleaving point must range over `lo..hi` (prototype limit)"));
+                    return Err(Error::at(s.line, "a `for` loop containing an interleaving point must range over `lo..hi` (checker limit)"));
                 }
                 let Some(ty) = infer(iter, symbols, types) else {
                     return Err(Error::at(
                         s.line,
-                        format!("`for {var}` contains an interleaving point, so `{var}` is model state, and the prototype cannot infer its type: suffix a literal (`0u64..`) or cast an end (`..n as u64`)"),
+                        format!("`for {var}` contains an interleaving point, so `{var}` is model state, and Danger cannot infer its type: suffix a literal (`0u64..`) or cast an end (`..n as u64`)"),
                     ));
                 };
                 let name = for_var(var, s.line);
@@ -1475,7 +1526,7 @@ impl Checker<'_> {
             }
             StmtKind::If { cond, then, otherwise } => {
                 if s.needs_lowering() && cond.first().is_some_and(|t| t.is("let")) {
-                    return Err(Error::at(s.line, "`if let` may not contain an interleaving point here (prototype limit): use `match`"));
+                    return Err(Error::at(s.line, "`if let` may not contain an interleaving point here (checker limit): use `match`"));
                 }
                 let cond_binders = if cond.first().is_some_and(|t| t.is("let")) {
                     if let Some(eq) = cond.iter().position(|t| t.is("=")) {
@@ -1543,4 +1594,41 @@ fn tuple_parameters_end_at_the_closure_boundary() {
     let tokens = crate::lexer::lex("items.map(|(slot, _)| f(*slot, 1)).chain(slot)").unwrap();
     let uses: Vec<_> = tokens.iter().filter(|t| t.is("slot")).map(|t| tuple_closure_binds(&tokens, t)).collect();
     assert_eq!(uses, [true, true, false]);
+}
+
+#[test]
+fn infers_arithmetic_with_leading_parens_and_literals_but_not_shift_rhs() {
+    let symbols = Symbols {
+        procs: BTreeMap::new(),
+        atomics: BTreeMap::new(),
+        mutexes: BTreeMap::new(),
+        lock_arrays: BTreeSet::new(),
+        auxes: BTreeMap::new(),
+        params: BTreeMap::from([("PER".into(), "u64".into())]),
+        consts: BTreeMap::new(),
+        fn_returns: BTreeMap::new(),
+        weak: BTreeSet::new(),
+        havoc: BTreeSet::new(),
+        message_types: Vec::new(),
+    };
+    let types = BTreeMap::from([("p".into(), "usize".into()), ("n".into(), "u64".into()), ("x".into(), "u32".into())]);
+    let check = |expr: &str, s: &Symbols, t: &BTreeMap<String, String>| {
+        infer(&crate::lexer::lex(expr).unwrap(), s, t)
+    };
+    assert_eq!(check("(p as u64) * 10 + n + 1", &symbols, &types).as_deref(), Some("u64"));
+    assert_eq!(check("1 + n", &symbols, &types).as_deref(), Some("u64"));
+    assert_eq!(check("2 * PER", &symbols, &types).as_deref(), Some("u64"));
+    assert_eq!(check("(x + 1) << 2", &symbols, &types).as_deref(), Some("u32"));
+    assert_eq!(check("1 << n", &symbols, &types), None);
+}
+
+#[test]
+fn rejects_fn_main_and_closure_in_lock_until() {
+    let with_main = crate::parser::parse(crate::lexer::lex("fn main() {}").unwrap()).unwrap();
+    let err = analyze(&with_main).err().unwrap();
+    assert!(err.message.contains("cannot define `fn main()`") && err.message.contains("proc"), "{}", err.message);
+
+    let lock_closure = crate::parser::parse(crate::lexer::lex("shared buf: Mutex<Vec<u64>> = Vec::new(); proc p { lock b = buf until |b| b.len() > 0 {} }").unwrap());
+    let err = lock_closure.err().unwrap();
+    assert!(err.message.contains("boolean expression") && err.message.contains("not a closure"), "{}", err.message);
 }

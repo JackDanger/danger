@@ -248,7 +248,7 @@ pub fn flatten(tokens: Tokens) -> Result<Tokens> {
         let mut out = Vec::new();
         for f in &s.fields {
             if len.is_some() && f.is_array {
-                return Err(Error::at(line, format!("`{name}` is an array of `{}`, whose field `{}` is an array too (prototype limit): use one array and compute the index", element.text, f.name)));
+                return Err(Error::at(line, format!("`{name}` is an array of `{}`, whose field `{}` is an array too (checker limit): use one array and compute the index", element.text, f.name)));
             }
             let base = format!("{name}_{}", f.name);
             let item = if names.contains(&base) { unused_name(&base, &mut names) } else { base };
@@ -293,7 +293,7 @@ pub fn flatten(tokens: Tokens) -> Result<Tokens> {
         }
     }
     if let Some(t) = out.iter().find(|t| t.is_ident() && used.contains(&t.text)) {
-        return Err(Error::at(t.line, format!("`{0}` is the type of a `shared` item, so nothing else may use it (prototype limit): an operation names a field, as `load q.head`", t.text)));
+        return Err(Error::at(t.line, format!("`{0}` is the type of a `shared` item, so nothing else may use it (checker limit): an operation names a field, as `load q.head`", t.text)));
     }
     places(&out, &flat)
 }

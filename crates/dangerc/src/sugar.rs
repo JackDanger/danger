@@ -206,7 +206,7 @@ pub fn clause_expr(tokens: &[Token], olds: &mut Vec<String>) -> Result<Tokens> {
             "∨" => "||",
             "¬" => "!",
             text if t.kind == Kind::Punct && !text.is_ascii() => {
-                return Err(Error::at(t.line, format!("the prototype cannot check a clause that uses `{text}`")));
+                return Err(Error::at(t.line, format!("Danger cannot check a clause that uses `{text}`")));
             }
             _ => {
                 out.push(t.clone());

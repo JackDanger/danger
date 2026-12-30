@@ -98,7 +98,7 @@ fn place(tokens: &[Token], at: &mut usize, line: u32) -> Result<Place> {
     if deeper {
         return Err(Error::at(
             line,
-            format!("`{name}`: in the prototype a place is a `shared` item or one element of a `shared` array"),
+            format!("`{name}`: a place must be a `shared` item or one element of a `shared` array"),
         ));
     }
     Ok(Place { name, index })

@@ -1620,7 +1620,7 @@ impl Lowerer<'_> {
                     }
                     cur = self.plain(s.line);
                 }
-                _ => return Err(Error::at(s.line, "this statement may not contain an interleaving point (prototype limit)")),
+                _ => return Err(Error::at(s.line, "this statement may not contain an interleaving point (checker limit)")),
             }
         }
         Ok(cur)

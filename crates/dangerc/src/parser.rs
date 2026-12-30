@@ -1410,7 +1410,7 @@ impl Parser {
             stops.extend(CLAUSE_WORDS);
             let pattern = self.until(&stops)?;
             if pattern.iter().any(|t| t.is("mut")) {
-                return Err(Error::at(at, "a receive pattern's bindings are immutable in the prototype: copy into a `let mut`"));
+                return Err(Error::at(at, "a receive pattern's bindings are immutable in the checker: copy into a `let mut`"));
             }
             let from = if self.eat("from") { Some(self.ident()?) } else { None };
             let guard = if self.eat("if") {
@@ -1585,7 +1585,7 @@ impl Parser {
         if self.peek_is(".") {
             return Err(Error::at(
                 line,
-                "fairness on a label, a `choose` branch or a mailbox action is not in the prototype: name a proc set or a member",
+                "fairness on a label, a `choose` branch or a mailbox action is not supported yet: name a proc set or a member",
             ));
         }
         self.expect(";")?;
@@ -1924,7 +1924,7 @@ impl Parser {
             "race" => {
                 return Err(Error::at(
                     line,
-                    "`race` needs an `unsafe` cell of non-atomic data, which the prototype does not have: its shared state is atomics and locks",
+                    "`race` needs an `unsafe` cell of non-atomic data, which Danger does not have: its shared state is atomics and locks",
                 ))
             }
             other => {
@@ -2102,6 +2102,14 @@ impl Parser {
                 };
                 let until = if self.eat("until") {
                     let cond = self.until(&["{"])?;
+                    if cond.first().is_some_and(|t| t.is("|") || t.is("||")) {
+                        return Err(Error::at(
+                            line,
+                            format!(
+                                "`lock {guard} = {lock} until ...` takes a boolean expression using `{guard}`, not a closure (drop `|{guard}|`, e.g. `lock {guard} = {lock} until {guard}.len() > 0 {{ .. }}`)"
+                            ),
+                        ));
+                    }
                     Some(self.hoister(line).forbid(&cond, "a `lock .. until` condition")?)
                 } else {
                     None
@@ -2255,7 +2263,7 @@ impl Parser {
                 self.bump();
                 let pattern = self.until(&["in", ":"])?;
                 if self.peek_is(":") {
-                    return Err(Error::at(line, "v3's `for` takes a pattern, not a type: the prototype infers the type from the range"));
+                    return Err(Error::at(line, "v3's `for` takes a pattern, not a type: Danger infers the type from the range"));
                 }
                 self.expect("in")?;
                 let iter = self.loop_head()?;
