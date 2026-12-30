@@ -462,3 +462,33 @@ fn wide_spec_domain_is_refused_before_building_and_omits_check_suggestion() {
     assert!(!prove_text.contains("To search the runs for one that breaks the claim"), "{prove_text}");
     assert!(!prove_text.contains("danger check"), "{prove_text}");
 }
+
+#[test]
+fn vec_macro_in_struct_constructor_proves() {
+    let model = r#"
+struct BitWriter {
+    out: Vec<u8>,
+    pos: usize,
+}
+impl BitWriter {
+    fn new(cap: usize) -> Self {
+        BitWriter { out: vec![0u8; cap.max(64)], pos: 0 }
+    }
+}
+fn check_writer(cap: usize) -> bool {
+    let w = BitWriter::new(cap);
+    let xs: Vec<u8> = vec![1u8, 2, 3];
+    let mut ys: Vec<u8> = vec![];
+    ys.push(7u8);
+    w.out.len() >= 64 && w.out[0] == 0 && xs.len() == 3 && xs[1] == 2 && ys.len() == 1 && ys[0] == 7
+}
+shared ok: bool = true;
+proc p {
+    let res = check_writer(8);
+    store ok = res;
+}
+invariant all_ok: ok;
+"#;
+    let text = Dir::new("vec-macro-ctor", model).prove(&[], 0);
+    assert!(text.contains("invariant `all_ok`: proved"), "{text}");
+}

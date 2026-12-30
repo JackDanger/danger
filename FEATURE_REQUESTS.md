@@ -435,19 +435,6 @@ Where one does not hold yet, the gap is a request below.
   ablates top-level and `spec`-scoped `lemma`s, and `--protect-specs` accepts Z3-proved semantic
   strengthenings (`new => old`). Done when `danger audit` also ablates `requires` preconditions, and `--protect-specs` handles bitwise
   and array predicates in semantic strengthening.
-### Prover reads more of the .rs/Cargo-like shapes ecosystems need (dz-port, 2026-12-29)
-
-`danger check` settles all seven dz-port .dg ports (dz-port STATUS.md records check PASS for
-bzippy2, deltazippy, jumpzippy, lazippy, lockzippy, ppmd7 and xzippy), but `danger prove` reads
-none of them: each is refused (exit 3) or left `not proved` (deltazippy) by the prover's front end,
-naming the shape it could not read. The four shapes below carry the refusal text this Danger
-(2812a8c3f) prints on them, re-measured here per shape. Done when `danger prove` answers
-every one of the seven files as `danger check` does, or reads past the named shape with a `stuck`
-step and a `next`.
-
-- **A struct constructor call** that allocates a field (`BitWriter::new(cap)` at bzippy2.dg:760 makes
-  `out: vec![0u8; cap.max(64)]`): the refusal lands on the constructor's `vec!`, so no encode-side
-  proof of bzippy2 can start. A constructor of plain fields proves today.
 ### Records and lints
 
 - **`use` as a module system: `pub`, `use m::X as Y`, and one copy per program.** `use` now imports

@@ -2196,6 +2196,9 @@ impl<'w> Eval<'w> {
                 let no = self.terms.bool(false);
                 Ok(Val::Set { name: String::new(), key: (**key).clone(), map: self.terms.constant_map(no) })
             }
+            (ExprKind::Macro(name, body), Ty::Slice(elem)) if name == "vec" => {
+                self.eval_vec_macro(body, Some(elem), e.line)
+            }
             (ExprKind::Call(name, args), Ty::Slice(elem)) if is_vec_ctor(name).is_some() => {
                 let (explicit, with_cap) = is_vec_ctor(name).unwrap();
                 if with_cap {
@@ -2783,6 +2786,7 @@ impl<'w> Eval<'w> {
                 self.require(holds, line);
                 Ok(Val::Unit)
             }
+            "vec" => self.eval_vec_macro(body, None, line),
             "panic" | "unreachable" | "todo" | "unimplemented" => {
                 let yes = self.terms.bool(true);
                 self.shown(parts.get(1..).unwrap_or_default(), yes, line);
@@ -4103,6 +4107,88 @@ impl<'w> Eval<'w> {
         let paused = (self.state.clone(), body_scopes, saved_stop, saved_skip, body_returned, exited, body_value);
         self.rejoin(from_body, paused, line)?;
         Ok(())
+    }
+
+    fn eval_vec_macro(&mut self, body: &[Token], expected_elem: Option<&Ty>, line: u32) -> Result<Val> {
+        if body.is_empty() {
+            return self.empty_slice(expected_elem.unwrap_or(&Ty::Unknown(String::new())), line);
+        }
+        let infer_scalar_ty = |s: &Self, v: &Val| match v {
+            Val::Int { signed, t } => Some(Ty::Int(s.terms.width(*t), *signed)),
+            Val::Bool(_) => Some(Ty::Bool),
+            Val::Lit(..) => Some(Ty::Int(32, true)),
+            _ => None,
+        };
+        let semi = split_top(body, ";");
+        if semi.len() == 2 && !semi[0].is_empty() && !semi[1].is_empty() {
+            let item_expr = expression(&semi[0], line)?;
+            let count_expr = expression(&semi[1], line)?;
+            let item = match expected_elem {
+                Some(elem) => self.typed(&item_expr, elem)?,
+                None => self.expr(&item_expr)?,
+            };
+            let elem_ty = match expected_elem {
+                Some(elem) => self.resolve_ty(elem),
+                None => match infer_scalar_ty(self, &item) {
+                    Some(ty) => ty,
+                    None => return refuse(line, "a `Vec` of compound values"),
+                },
+            };
+            if !matches!(elem_ty, Ty::Int(..) | Ty::Bool) {
+                return refuse(line, "a `Vec` of compound values");
+            }
+            let item = self.coerce(item, &elem_ty, line)?;
+            let w = self.word(item, line)?;
+            let count = self.typed(&count_expr, &Ty::Int(64, false))?;
+            let len = self.int(count, 64, line)?;
+            return Ok(Val::Slice { elem: elem_ty, len, words: self.terms.constant_array(w) });
+        }
+        if semi.len() > 2 {
+            return refuse(line, "the macro `vec!`");
+        }
+        let mut parts = split_top(body, ",");
+        if parts.last().is_some_and(Vec::is_empty) {
+            parts.pop();
+        }
+        if parts.iter().any(Vec::is_empty) {
+            return refuse(line, "the macro `vec!`");
+        }
+        let mut vals = Vec::with_capacity(parts.len());
+        for part in &parts {
+            let expr = expression(part, line)?;
+            let val = match expected_elem {
+                Some(elem) => self.typed(&expr, elem)?,
+                None => self.expr(&expr)?,
+            };
+            vals.push(val);
+        }
+        let elem_ty = match expected_elem {
+            Some(elem) => self.resolve_ty(elem),
+            None => {
+                let first_typed = vals.iter().find(|v| !matches!(v, Val::Lit(..)));
+                match first_typed.or(vals.first()) {
+                    Some(v) => match infer_scalar_ty(self, v) {
+                        Some(ty) => ty,
+                        None => return refuse(line, "a `Vec` of compound values"),
+                    },
+                    None => Ty::Unknown(String::new()),
+                }
+            }
+        };
+        let default_word = match &elem_ty {
+            Ty::Int(w, _) => self.terms.bv(*w, 0),
+            Ty::Bool => self.terms.bool(false),
+            _ => return refuse(line, "a `Vec` of compound values"),
+        };
+        let mut words = self.terms.constant_array(default_word);
+        for (k, v) in vals.into_iter().enumerate() {
+            let coerced = self.coerce(v, &elem_ty, line)?;
+            let w = self.word(coerced, line)?;
+            let at = self.terms.bv(64, k as u64);
+            words = self.terms.store(words, at, w);
+        }
+        let len = self.terms.bv(64, parts.len() as u64);
+        Ok(Val::Slice { elem: elem_ty, len, words })
     }
 
     fn empty_slice(&mut self, elem: &Ty, line: u32) -> Result<Val> {
