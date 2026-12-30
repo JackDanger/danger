@@ -406,6 +406,8 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
             broken: broken_n,
             scope,
             exit_code: answer.code,
+            arm64_validate_digest: None,
+            relink_deterministic: None,
         };
         if let Err(why) = crate::cli::receipt::write(&receipt_path, &r_input) {
             eprintln!("danger: {why}");

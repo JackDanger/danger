@@ -291,12 +291,22 @@ impl Build<'_> {
             _ => {
                 let bytes = self.remote_build(edition, false)?.download(false)?;
                 if self.verdict && self.target == Target::Aarch64 {
-                    let contract = if self.machine == Machine::Weak {
-                        crate::arm64_validate::OrderingContract::verified_weak()
-                    } else {
-                        crate::arm64_validate::OrderingContract::verified_default()
-                    };
-                    crate::arm64_validate::validate_binary_bytes(&bytes, &contract)?;
+                    let validation = crate::arm64_validate::validate_verdict_output(
+                        &bytes,
+                        self.output,
+                        self.machine == Machine::Weak,
+                    )?;
+                    if verbose {
+                        eprintln!(
+                            "danger: arm64-validate ok ({}, {} instructions, verdict {}, relink={})",
+                            validation.report.format.as_str(),
+                            validation.report.instruction_count,
+                            &validation.report.verdict_digest[..16],
+                            validation
+                                .relink_deterministic()
+                                .map_or("unchecked", |ok| if ok { "deterministic" } else { "mismatch" }),
+                        );
+                    }
                 }
                 write_executable(self.output, &bytes)?;
             }

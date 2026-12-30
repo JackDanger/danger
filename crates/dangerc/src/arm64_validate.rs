@@ -1926,23 +1926,315 @@ pub fn verify_deterministic_relink(
     })
 }
 
-const USAGE: &str = "usage: danger validate-arm64 BINARY [--relink BINARY2] [--require-dmb-ish] [--require-svc] [--strict-symbol SUBSTR] [--expect-text-sha256 HEX] [--allow-traps] [--allow-indirect-br] [--json]";
+/// Returns the normalized SHA-256 digest of two deterministically relinked
+/// AArch64 binaries (Mach-O `LC_UUID` and `LC_CODE_SIGNATURE` normalized),
+/// failing if executable text or normalized container bytes differ.
+#[allow(dead_code)]
+pub fn deterministic_relink_digest(binary_a: &[u8], binary_b: &[u8]) -> Result<String, String> {
+    Ok(verify_deterministic_relink(binary_a, binary_b)?.normalized_sha256)
+}
+
+/// Extracts an LLVM `@symbol` or `@"symbol"` identifier starting at `at_idx`.
+fn parse_llvm_symbol_at(line: &str, at_idx: usize) -> Option<String> {
+    let rest = line.get(at_idx + 1..)?;
+    if let Some(quoted_rest) = rest.strip_prefix('"') {
+        let end = quoted_rest.find('"')?;
+        let name = &quoted_rest[..end];
+        (!name.is_empty()).then(|| name.to_string())
+    } else {
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '$' | '-'))
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        (!name.is_empty()).then(|| name.to_string())
+    }
+}
+
+fn has_llvm_ordering_token(line: &str, tokens: &[&str]) -> bool {
+    line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tokens.contains(&tok))
+}
+
+/// Automatically extracts per-symbol `MirSymbolExpectation`s from an LLVM IR
+/// (`.ll`) dump emitted by `mir-llvm` during an AArch64 `--verdict` build.
+///
+/// Non-`internal`, non-`private` `define` blocks are inspected for:
+/// - acquire atomic loads (`load atomic ... acquire|acq_rel|seq_cst`),
+/// - release atomic stores (`store atomic ... release|acq_rel|seq_cst`),
+/// - acquire-release RMW / CAS (`atomicrmw|cmpxchg ... acq_rel|seq_cst`),
+/// - full memory barriers (`fence seq_cst|acq_rel` or inline `dmb ish`/`dmb sy`),
+/// - direct non-intrinsic calls (`call ... @callee(`),
+/// - return structure (`ret `).
+pub fn extract_mir_expectations_from_ir(ir: &str) -> Vec<MirSymbolExpectation> {
+    let mut expectations = Vec::new();
+    let mut current: Option<(MirSymbolExpectation, bool)> = None;
+
+    for raw_line in ir.lines() {
+        let line = raw_line.split(';').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if current.is_none() {
+            if let Some(rest) = line.strip_prefix("define ") {
+                let header_before_at = rest.split('@').next().unwrap_or("");
+                let is_local_linkage = header_before_at
+                    .split_whitespace()
+                    .any(|tok| matches!(tok, "internal" | "private"));
+                if is_local_linkage {
+                    continue;
+                }
+                if let Some(at_idx) = line.find('@') {
+                    if let Some(symbol) = parse_llvm_symbol_at(line, at_idx) {
+                        current = Some((
+                            MirSymbolExpectation {
+                                symbol,
+                                ..Default::default()
+                            },
+                            false,
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+
+        if line == "}" {
+            if let Some((mut exp, has_ret)) = current.take() {
+                if has_ret {
+                    exp.frame = FrameExpectation::MustReturn;
+                }
+                expectations.push(exp);
+            }
+            continue;
+        }
+
+        let Some((exp, has_ret)) = current.as_mut() else {
+            continue;
+        };
+
+        if line.contains("load atomic ")
+            && has_llvm_ordering_token(line, &["acquire", "acq_rel", "seq_cst"])
+        {
+            exp.min_acquire_loads += 1;
+        } else if line.contains("store atomic ")
+            && has_llvm_ordering_token(line, &["release", "acq_rel", "seq_cst"])
+        {
+            exp.min_release_stores += 1;
+        } else if (line.contains("atomicrmw ") || line.contains("cmpxchg "))
+            && has_llvm_ordering_token(line, &["acq_rel", "seq_cst"])
+        {
+            exp.min_rmw_acq_rel += 1;
+        } else if (line.starts_with("fence ")
+            && has_llvm_ordering_token(line, &["acq_rel", "seq_cst"]))
+            || line.contains("dmb ish")
+            || line.contains("dmb sy")
+        {
+            exp.min_dmb_ish += 1;
+        }
+
+        if (line.contains("call ") || line.contains("invoke ")) && !line.contains(" asm ") {
+            if let Some(at_idx) = line.find('@') {
+                if let Some(callee) = parse_llvm_symbol_at(line, at_idx) {
+                    if !callee.starts_with("llvm.")
+                        && !exp.expected_call_targets.iter().any(|c| c == &callee)
+                    {
+                        exp.expected_call_targets.push(callee);
+                    }
+                }
+            }
+        }
+
+        if line == "ret void" || line.starts_with("ret ") {
+            *has_ret = true;
+        }
+    }
+
+    expectations
+}
+
+/// Parses structured JSON `MirSymbolExpectation`s (either a JSON array of
+/// symbol objects or `{"symbols": [...]}`).
+pub fn extract_mir_expectations_from_json(text: &str) -> Result<Vec<MirSymbolExpectation>, String> {
+    use crate::cargo::json::Json;
+
+    let root = Json::parse(text).map_err(|e| format!("invalid MIR expectations JSON: {e}"))?;
+    let items = match &root {
+        Json::Array(arr) => arr.as_slice(),
+        Json::Object(_) => root.get("symbols").array(),
+        _ => {
+            return Err(
+                "MIR expectations JSON must be an array or an object with a `symbols` array".into(),
+            )
+        }
+    };
+
+    let opt_usize = |v: &Json| -> usize {
+        match v {
+            Json::Number(n) if n.is_finite() && *n >= 0.0 => *n as usize,
+            _ => 0,
+        }
+    };
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let symbol = item
+            .get("symbol")
+            .str()
+            .ok_or("MIR expectation entry missing string `symbol`")?
+            .to_string();
+        let frame = match item.get("frame").str().unwrap_or("any") {
+            "any" => FrameExpectation::Any,
+            "must_return" => FrameExpectation::MustReturn,
+            "balanced_frame_and_return" => FrameExpectation::BalancedFrameAndReturn,
+            other => {
+                return Err(format!(
+                    "unknown MIR expectation frame `{other}` for symbol `{symbol}`"
+                ))
+            }
+        };
+        let forbid_relaxed_ops = matches!(item.get("forbid_relaxed_ops"), Json::Bool(true));
+        out.push(MirSymbolExpectation {
+            symbol,
+            min_acquire_loads: opt_usize(item.get("min_acquire_loads")),
+            min_release_stores: opt_usize(item.get("min_release_stores")),
+            min_rmw_acq_rel: opt_usize(item.get("min_rmw_acq_rel")),
+            min_dmb_ish: opt_usize(item.get("min_dmb_ish")),
+            expected_call_targets: item.get("expected_call_targets").strings(),
+            frame,
+            forbid_relaxed_ops,
+        });
+    }
+    Ok(out)
+}
+
+/// Loads `MirSymbolExpectation`s from a file containing either LLVM IR (`.ll`)
+/// or structured JSON.
+pub fn extract_mir_expectations_from_file(path: &Path) -> Result<Vec<MirSymbolExpectation>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read MIR expectations {}: {e}", path.display()))?;
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        extract_mir_expectations_from_json(&text)
+    } else {
+        Ok(extract_mir_expectations_from_ir(&text))
+    }
+}
+
+/// Combined result of AArch64 post-link validation and optional deterministic
+/// relink verification.
+#[derive(Clone, Debug)]
+pub struct VerdictValidation {
+    pub report: ValidationReport,
+    pub relink: Option<RelinkReport>,
+}
+
+impl VerdictValidation {
+    pub fn relink_deterministic(&self) -> Option<bool> {
+        self.relink.as_ref().map(|_| true)
+    }
+}
+
+/// Validates a linked AArch64 `--verdict` binary against `contract` and
+/// `expectations`, and optionally verifies deterministic relinking against a
+/// second linked binary (`relink_binary`).
+pub fn validate_verdict_binary_with_relink(
+    binary: &[u8],
+    relink_binary: Option<&[u8]>,
+    contract: &OrderingContract,
+    expectations: &[MirSymbolExpectation],
+) -> Result<VerdictValidation, String> {
+    let report = validate_mir_against_binary(binary, contract, expectations)?;
+    let relink = match relink_binary {
+        Some(other) => Some(verify_deterministic_relink(binary, other)?),
+        None => None,
+    };
+    Ok(VerdictValidation { report, relink })
+}
+
+/// Validates an AArch64 `--verdict` binary using optional LLVM IR expectations
+/// and an optional second relink binary.
+#[allow(dead_code)]
+pub fn validate_verdict_with_ir(
+    binary: &[u8],
+    relink_binary: Option<&[u8]>,
+    llvm_ir: Option<&str>,
+    contract: &OrderingContract,
+) -> Result<VerdictValidation, String> {
+    let expectations = llvm_ir
+        .map(extract_mir_expectations_from_ir)
+        .unwrap_or_default();
+    validate_verdict_binary_with_relink(binary, relink_binary, contract, &expectations)
+}
+
+/// Automatic post-link validator called by standalone and Cargo AArch64
+/// `--verdict` builds. Picks up companion `<output>.ll` (LLVM IR expectations)
+/// and `<output>.relink` (deterministic relink binary) artifacts when present.
+pub fn validate_verdict_output(
+    bytes: &[u8],
+    output: &Path,
+    weak_machine: bool,
+) -> Result<VerdictValidation, String> {
+    let contract = if weak_machine {
+        OrderingContract::verified_weak()
+    } else {
+        OrderingContract::verified_default()
+    };
+    let mut ir_path = output.as_os_str().to_os_string();
+    ir_path.push(".ll");
+    let ir_path = PathBuf::from(ir_path);
+    let expectations = if ir_path.is_file() {
+        extract_mir_expectations_from_file(&ir_path)?
+    } else {
+        Vec::new()
+    };
+
+    let mut relink_path = output.as_os_str().to_os_string();
+    relink_path.push(".relink");
+    let relink_path = PathBuf::from(relink_path);
+    let relink_bytes = if relink_path.is_file() {
+        Some(
+            std::fs::read(&relink_path)
+                .map_err(|e| format!("cannot read relink binary {}: {e}", relink_path.display()))?,
+        )
+    } else {
+        None
+    };
+
+    validate_verdict_binary_with_relink(bytes, relink_bytes.as_deref(), &contract, &expectations)
+}
+
+const USAGE: &str = "usage: danger validate-arm64 BINARY [--relink|--relink-check BINARY2] [--mir-expectations FILE] [--weak] [--require-dmb-ish] [--require-svc] [--strict-symbol SUBSTR] [--expect-text-sha256 HEX] [--allow-traps] [--allow-indirect-br] [--receipt FILE] [--json]";
 
 /// CLI entrypoint for `danger validate-arm64`.
 pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     let mut binary: Option<PathBuf> = None;
     let mut relink: Option<PathBuf> = None;
+    let mut mir_expectations_path: Option<PathBuf> = None;
+    let mut receipt_path: Option<PathBuf> = None;
     let mut json = false;
     let mut contract = OrderingContract::verified_default();
 
     let mut iter = options.iter().map(|s| s.to_string_lossy().into_owned());
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--relink" => {
+            "--relink" | "--relink-check" => {
                 relink = Some(PathBuf::from(
-                    iter.next().ok_or("--relink takes a second binary path")?,
+                    iter.next()
+                        .ok_or("--relink-check takes a second binary path")?,
                 ));
             }
+            "--mir-expectations" => {
+                mir_expectations_path = Some(PathBuf::from(
+                    iter.next()
+                        .ok_or("--mir-expectations takes an LLVM IR (.ll) or JSON file path")?,
+                ));
+            }
+            "--receipt" => {
+                receipt_path = Some(PathBuf::from(
+                    iter.next().ok_or("--receipt takes a file path")?,
+                ));
+            }
+            "--weak" => contract.forbid_relaxed_rmw = false,
             "--require-dmb-ish" => contract.require_dmb_ish = true,
             "--require-svc" => contract.require_svc = true,
             "--allow-traps" => contract.forbid_traps = false,
@@ -1967,7 +2259,7 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
             }
             path => {
                 if binary.replace(PathBuf::from(path)).is_some() {
-                    return Err("`danger validate-arm64` takes one primary binary path (use --relink for a second)".into());
+                    return Err("`danger validate-arm64` takes one primary binary path (use --relink-check for a second)".into());
                 }
             }
         }
@@ -1976,9 +2268,30 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     let path = binary.ok_or(USAGE)?;
     let bytes = std::fs::read(&path)
         .map_err(|e| format!("cannot read AArch64 binary {}: {e}", path.display()))?;
-    let report = evaluate_binary(&bytes, &contract, &[])?;
+    let expectations = match &mir_expectations_path {
+        Some(exp_path) => extract_mir_expectations_from_file(exp_path)?,
+        None => Vec::new(),
+    };
+    let report = evaluate_binary(&bytes, &contract, &expectations)?;
 
     if !report.violations.is_empty() {
+        if let Some(rp) = &receipt_path {
+            let r_input = crate::cli::receipt::ReceiptInput {
+                command: "validate-arm64".into(),
+                input_path: path.clone(),
+                second_solver: None,
+                antt_audit: crate::cli::receipt::AnttAudit::default(),
+                claims: Vec::new(),
+                settled: 0,
+                open: 0,
+                broken: report.violations.len(),
+                scope: VALIDATION_SCHEMA.into(),
+                exit_code: 1,
+                arm64_validate_digest: Some(report.verdict_digest.clone()),
+                relink_deterministic: None,
+            };
+            crate::cli::receipt::write(rp, &r_input)?;
+        }
         if json {
             println!("{}", report.to_json(None));
             return Ok(ExitCode::from(1));
@@ -1993,6 +2306,33 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     } else {
         None
     };
+
+    if let Some(rp) = &receipt_path {
+        let r_input = crate::cli::receipt::ReceiptInput {
+            command: "validate-arm64".into(),
+            input_path: path.clone(),
+            second_solver: None,
+            antt_audit: crate::cli::receipt::AnttAudit::default(),
+            claims: report
+                .symbol_checks
+                .iter()
+                .map(|s| crate::cli::receipt::ClaimSummary {
+                    id: s.symbol.clone(),
+                    kind: "arm64-symbol".into(),
+                    status: if s.ok { "proved" } else { "violated" }.into(),
+                    scope: VALIDATION_SCHEMA.into(),
+                })
+                .collect(),
+            settled: report.symbol_checks.iter().filter(|s| s.ok).count().max(1),
+            open: 0,
+            broken: 0,
+            scope: VALIDATION_SCHEMA.into(),
+            exit_code: 0,
+            arm64_validate_digest: Some(report.verdict_digest.clone()),
+            relink_deterministic: relink_report.as_ref().map(|_| true),
+        };
+        crate::cli::receipt::write(rp, &r_input)?;
+    }
 
     if json {
         println!("{}", report.to_json(relink_report.as_ref()));
@@ -2931,5 +3271,224 @@ mod tests {
             err.contains("executable text at byte offset 0x8"),
             "unexpected relink error: {err}"
         );
+    }
+
+    #[test]
+    fn automatic_ir_expectation_extraction_validates_and_catches_atomic_frame_branch_tampers() {
+        let ir = r#"
+; ModuleID = 'verdict'
+define internal void @inlined_private_helper() {
+entry:
+  ret void
+}
+
+define dso_local void @worker_entry(ptr %p) {
+entry:
+  %v = load atomic i64, ptr %p acquire, align 8
+  call void @helper_publish(ptr %p, i64 %v)
+  call void @llvm.lifetime.end.p0(i64 8, ptr %p)
+  fence seq_cst
+  ret void
+}
+
+define void @"helper_publish"(ptr %p, i64 %v) {
+entry:
+  store atomic i64 %v, ptr %p release, align 8
+  %old = atomicrmw add ptr %p, i64 1 acq_rel, align 8
+  ret void
+}
+"#;
+
+        let expectations = extract_mir_expectations_from_ir(ir);
+        assert_eq!(expectations.len(), 2, "internal helper should be skipped");
+        assert_eq!(expectations[0].symbol, "worker_entry");
+        assert_eq!(expectations[0].min_acquire_loads, 1);
+        assert_eq!(expectations[0].min_dmb_ish, 1);
+        assert_eq!(expectations[0].expected_call_targets, vec!["helper_publish"]);
+        assert_eq!(expectations[0].frame, FrameExpectation::MustReturn);
+
+        assert_eq!(expectations[1].symbol, "helper_publish");
+        assert_eq!(expectations[1].min_release_stores, 1);
+        assert_eq!(expectations[1].min_rmw_acq_rel, 1);
+        assert_eq!(expectations[1].frame, FrameExpectation::MustReturn);
+
+        let bl_to_helper = encode_bl(0x101c - 0x100c);
+        let words = [
+            INSN_STP_FRAME,
+            INSN_MOV_FP_SP,
+            INSN_LDAR,
+            bl_to_helper,
+            INSN_DMB_ISH,
+            INSN_LDP_FRAME,
+            INSN_RET,
+            INSN_STLR,
+            INSN_LDADDAL,
+            INSN_RET,
+        ];
+        let contract = OrderingContract::verified_default();
+
+        let elf = build_synthetic_elf64(
+            &words,
+            &[("worker_entry", 0x1000, 28), ("helper_publish", 0x101c, 12)],
+        );
+        let macho = build_synthetic_macho64(
+            &words,
+            &[("_worker_entry", 0x1000), ("_helper_publish", 0x101c)],
+            [0xAA; 16],
+            b"sig-v1",
+        );
+
+        let elf_res = validate_verdict_with_ir(&elf, Some(&elf), Some(ir), &contract)
+            .expect("valid ELF64 binary with auto-extracted IR expectations must pass");
+        assert_eq!(elf_res.report.symbol_checks.len(), 2);
+        assert!(elf_res.report.symbol_checks.iter().all(|s| s.ok));
+        assert_eq!(elf_res.relink_deterministic(), Some(true));
+
+        let macho_relink = build_synthetic_macho64(
+            &words,
+            &[("_worker_entry", 0x1000), ("_helper_publish", 0x101c)],
+            [0xBB; 16],
+            b"sig-v2",
+        );
+        let macho_res =
+            validate_verdict_with_ir(&macho, Some(&macho_relink), Some(ir), &contract)
+                .expect("valid Mach-O64 binary with relink must pass");
+        assert_eq!(macho_res.relink_deterministic(), Some(true));
+        assert_eq!(
+            macho_res.relink.as_ref().unwrap().normalized_sha256,
+            deterministic_relink_digest(&macho, &macho_relink).unwrap()
+        );
+
+        // Tamper 1 (atomic): downgrade `ldar` -> `ldr` in worker_entry.
+        let mut tamper_atomic = words;
+        tamper_atomic[2] = INSN_LDR;
+        let bin = build_synthetic_elf64(
+            &tamper_atomic,
+            &[("worker_entry", 0x1000, 28), ("helper_publish", 0x101c, 12)],
+        );
+        let err = validate_mir_against_binary(&bin, &contract, &expectations)
+            .expect_err("downgraded ldar must fail");
+        assert!(err.contains("acquire loads"), "err: {err}");
+
+        // Tamper 2 (frame/return): erase `ret` in helper_publish.
+        let mut tamper_ret = words;
+        tamper_ret[9] = INSN_ADD_IMM;
+        let bin = build_synthetic_elf64(
+            &tamper_ret,
+            &[("worker_entry", 0x1000, 28), ("helper_publish", 0x101c, 12)],
+        );
+        let err = validate_mir_against_binary(&bin, &contract, &expectations)
+            .expect_err("missing ret must fail");
+        assert!(err.contains("missing required `ret`"), "err: {err}");
+
+        // Tamper 3 (branch/call): replace `bl helper_publish` with `nop`.
+        let mut tamper_branch = words;
+        tamper_branch[3] = INSN_NOP;
+        let bin = build_synthetic_elf64(
+            &tamper_branch,
+            &[("worker_entry", 0x1000, 28), ("helper_publish", 0x101c, 12)],
+        );
+        let err = validate_mir_against_binary(&bin, &contract, &expectations)
+            .expect_err("erased bl call must fail");
+        assert!(
+            err.contains("missing expected `bl` call target `helper_publish`"),
+            "err: {err}"
+        );
+    }
+
+    #[test]
+    fn deterministic_relink_digest_handles_elf_and_macho_and_rejects_single_word_mutation() {
+        let words = [INSN_STP_FRAME, INSN_STLR, INSN_LDAR, INSN_LDP_FRAME, INSN_RET];
+        let elf_a = build_synthetic_elf64(&words, &[("main", 0x1000, 20)]);
+        let elf_b = build_synthetic_elf64(&words, &[("main", 0x1000, 20)]);
+        let elf_digest =
+            deterministic_relink_digest(&elf_a, &elf_b).expect("identical ELF64 must pass");
+        assert_eq!(elf_digest.len(), 64);
+
+        let mut mutated_words = words;
+        mutated_words[1] = INSN_NOP;
+        let elf_mut = build_synthetic_elf64(&mutated_words, &[("main", 0x1000, 20)]);
+        let err = deterministic_relink_digest(&elf_a, &elf_mut)
+            .expect_err("single mutated word in ELF64 must fail relink check");
+        assert!(err.contains("byte offset 0x4"), "err: {err}");
+
+        let macho_a =
+            build_synthetic_macho64(&words, &[("_main", 0x1000)], [0x12; 16], b"adhoc-01");
+        let macho_b =
+            build_synthetic_macho64(&words, &[("_main", 0x1000)], [0x34; 16], b"adhoc-02");
+        let macho_digest = deterministic_relink_digest(&macho_a, &macho_b)
+            .expect("Mach-O64 differing only in UUID/signature must pass");
+        assert_eq!(macho_digest.len(), 64);
+
+        let macho_mut = build_synthetic_macho64(
+            &mutated_words,
+            &[("_main", 0x1000)],
+            [0x12; 16],
+            b"adhoc-01",
+        );
+        let err = deterministic_relink_digest(&macho_a, &macho_mut)
+            .expect_err("single mutated word in Mach-O64 must fail relink check");
+        assert!(err.contains("byte offset 0x4"), "err: {err}");
+    }
+
+    #[test]
+    fn cli_validate_arm64_with_mir_expectations_relink_and_receipt() {
+        let dir = std::env::temp_dir().join(format!(
+            "danger-arm64-cli-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let words = [INSN_STP_FRAME, INSN_STLR, INSN_LDAR, INSN_DMB_ISH, INSN_LDP_FRAME, INSN_RET];
+        let bin_a = build_synthetic_macho64(&words, &[("_kernel", 0x1000)], [0x01; 16], b"sigA");
+        let bin_b = build_synthetic_macho64(&words, &[("_kernel", 0x1000)], [0x02; 16], b"sigB");
+        let json_exp = r#"{"symbols":[{"symbol":"kernel","min_acquire_loads":1,"min_release_stores":1,"min_dmb_ish":1,"frame":"balanced_frame_and_return","forbid_relaxed_ops":true}]}"#;
+
+        let path_a = dir.join("kernel");
+        let path_b = dir.join("kernel.relink");
+        let path_exp = dir.join("kernel.exp.json");
+        let path_receipt = dir.join("kernel.receipt.json");
+        std::fs::write(&path_a, &bin_a).unwrap();
+        std::fs::write(&path_b, &bin_b).unwrap();
+        std::fs::write(&path_exp, json_exp).unwrap();
+
+        let code = run(&[
+            path_a.as_os_str().to_os_string(),
+            OsString::from("--relink-check"),
+            path_b.as_os_str().to_os_string(),
+            OsString::from("--mir-expectations"),
+            path_exp.as_os_str().to_os_string(),
+            OsString::from("--receipt"),
+            path_receipt.as_os_str().to_os_string(),
+            OsString::from("--json"),
+        ])
+        .expect("validate-arm64 CLI should succeed");
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        // Receipt must verify cleanly and embed arm64_validate_digest + relink_deterministic.
+        crate::cli::receipt::verify_receipt(&path_receipt, None)
+            .expect("emitted arm64-validate receipt must verify");
+        let raw = std::fs::read_to_string(&path_receipt).unwrap();
+        let parsed = crate::cargo::json::Json::parse(&raw).unwrap();
+        assert_eq!(parsed.get("arm64_validate_digest").text().len(), 64);
+        assert_eq!(
+            parsed.get("relink_deterministic"),
+            &crate::cargo::json::Json::Bool(true)
+        );
+
+        // Companion .ll / .relink auto-discovery via validate_verdict_output.
+        let ir_path = dir.join("kernel.ll");
+        std::fs::write(
+            &ir_path,
+            "define void @kernel(ptr %p) {\n  store atomic i64 1, ptr %p release, align 8\n  %v = load atomic i64, ptr %p acquire, align 8\n  fence seq_cst\n  ret void\n}\n",
+        )
+        .unwrap();
+        let auto = validate_verdict_output(&bin_a, &path_a, false)
+            .expect("validate_verdict_output should auto-load .ll and .relink");
+        assert_eq!(auto.report.symbol_checks.len(), 1);
+        assert_eq!(auto.relink_deterministic(), Some(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

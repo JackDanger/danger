@@ -122,6 +122,8 @@ pub fn print_all(package: &Path, models: &[Audited]) -> ExitCode {
             broken: 0,
             scope: "package audit".into(),
             exit_code: code,
+            arm64_validate_digest: None,
+            relink_deterministic: None,
         };
         if let Err(why) = crate::cli::receipt::write(receipt_path, &r_input) {
             error(models.first().is_some_and(|(r, _)| r.json), &why);
@@ -185,6 +187,8 @@ pub fn print(request: &Request, audit: &Audit) -> ExitCode {
             broken,
             scope: if audit.cut.is_none() { "complete audit".into() } else { "bounded audit".into() },
             exit_code: code,
+            arm64_validate_digest: None,
+            relink_deterministic: None,
         };
         if let Err(why) = crate::cli::receipt::write(receipt_path, &r_input) {
             error(request.json, &why);

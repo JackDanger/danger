@@ -384,6 +384,8 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
                 broken: 0,
                 scope,
                 exit_code: 0,
+                arm64_validate_digest: None,
+                relink_deterministic: None,
             },
             &proof,
         )?;

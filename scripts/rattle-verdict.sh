@@ -278,6 +278,38 @@ if grep -q '^unsupported: ' "$work/compile.log"; then
   exit 1
 fi
 
+arm64_verdict_digest=
+arm64_relink_ok=
+if [ "$target" = aarch64 ]; then
+  relink_args=()
+  if [ "${DANGER_ARM64_RELINK_CHECK:-1}" != 0 ]; then
+    MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} CLANG=$clang "$mir_llvm/compile.sh" --verified "$work/verdict" \
+      --sha256 "$sha256" "${references[@]}" ${sidecars[@]+"${sidecars[@]}"} --target "$target" ${machine_args[@]+"${machine_args[@]}"} --output "$work/$name.relink" 2> "$work/relink.log" \
+      || { cat "$work/relink.log" >&2; exit 1; }
+    relink_args=(--relink-check "$work/$name.relink")
+  fi
+  if command -v danger >/dev/null 2>&1; then
+    val_args=()
+    [ "$machine" = acquire-release ] || val_args+=(--weak)
+    [ ! -f "$work/$name.ll" ] || val_args+=(--mir-expectations "$work/$name.ll")
+    if val_json=$(danger validate-arm64 "$work/$name" ${relink_args[@]+"${relink_args[@]}"} ${val_args[@]+"${val_args[@]}"} --json); then
+      arm64_verdict_digest=$(printf '%s\n' "$val_json" | sed -n 's/.*"verdict_digest":"\([^"]*\)".*/\1/p')
+      [ ${#relink_args[@]} -eq 0 ] || arm64_relink_ok=true
+    else
+      echo "rattle-verdict: AArch64 post-link validation failed for $name" >&2
+      printf '%s\n' "$val_json" >&2
+      exit 1
+    fi
+  elif [ ${#relink_args[@]} -gt 0 ]; then
+    if cmp -s "$work/$name" "$work/$name.relink"; then
+      arm64_relink_ok=true
+    else
+      echo "rattle-verdict: AArch64 deterministic relink check failed for $name" >&2
+      exit 1
+    fi
+  fi
+fi
+
 record=$records/$sha256
 [ "$target" = x86_64 ] || record=$record-$target
 [ "$machine" = acquire-release ] || record=$record-$machine
@@ -299,6 +331,8 @@ if [ ! -d "$record" ]; then
     echo "machine=$machine"
     if [ "$target" = aarch64 ]; then default_cpu=armv8-a; else default_cpu=x86-64-v3; fi
     echo "cpu ${target_cpu:-${CPU:-$default_cpu}}"
+    [ -z "$arm64_verdict_digest" ] || echo "arm64-validate $arm64_verdict_digest"
+    [ -z "$arm64_relink_ok" ] || echo "relink-deterministic $arm64_relink_ok"
   } > "$staging/provenance"
   chmod -R a-w "$staging"
   chmod u+w "$staging"

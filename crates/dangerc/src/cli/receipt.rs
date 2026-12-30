@@ -48,6 +48,8 @@ pub struct ReceiptInput {
     pub broken: usize,
     pub scope: String,
     pub exit_code: u8,
+    pub arm64_validate_digest: Option<String>,
+    pub relink_deterministic: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +71,8 @@ struct CanonicalReceipt {
     scope: String,
     claims: Vec<ClaimSummary>,
     exit_code: u8,
+    arm64_validate_digest: Option<String>,
+    relink_deterministic: Option<bool>,
 }
 
 impl CanonicalReceipt {
@@ -114,6 +118,14 @@ impl CanonicalReceipt {
         if let Some(proof) = &self.alethe {
             fields.push_str(",\"alethe\":");
             fields.push_str(&quoted(proof));
+        }
+        if let Some(digest) = &self.arm64_validate_digest {
+            fields.push_str(",\"arm64_validate_digest\":");
+            fields.push_str(&quoted(digest));
+        }
+        if let Some(relink) = self.relink_deterministic {
+            fields.push_str(",\"relink_deterministic\":");
+            fields.push_str(if relink { "true" } else { "false" });
         }
         fields
     }
@@ -183,6 +195,8 @@ fn render(input: &ReceiptInput, alethe: Option<String>) -> Result<String, String
         scope: input.scope.clone(),
         claims: input.claims.clone(),
         exit_code: input.exit_code,
+        arm64_validate_digest: input.arm64_validate_digest.clone(),
+        relink_deterministic: input.relink_deterministic,
     };
     Ok(canonical.render())
 }
@@ -223,6 +237,14 @@ fn json_opt_str(v: &Json, field: &str) -> Result<Option<String>, String> {
         v.str()
             .map(|s| Some(s.to_owned()))
             .ok_or_else(|| format!("receipt field `{field}` must be a string or null"))
+    }
+}
+
+fn json_opt_bool(v: &Json, field: &str) -> Result<Option<bool>, String> {
+    match v {
+        Json::Null => Ok(None),
+        Json::Bool(b) => Ok(Some(*b)),
+        _ => Err(format!("receipt field `{field}` must be a boolean or null")),
     }
 }
 
@@ -277,6 +299,14 @@ pub fn verify_receipt(receipt_path: &Path, input_override: Option<&Path>) -> Res
         scope: json_str(claims_obj.get("scope"), "claims.scope")?,
         claims,
         exit_code: json_u8(root.get("exit_code"), "exit_code")?,
+        arm64_validate_digest: json_opt_str(
+            root.get("arm64_validate_digest"),
+            "arm64_validate_digest",
+        )?,
+        relink_deterministic: json_opt_bool(
+            root.get("relink_deterministic"),
+            "relink_deterministic",
+        )?,
     };
 
     if antt.get("clean") != &Json::Bool(canonical.antt_audit.clean()) {
@@ -374,6 +404,8 @@ mod tests {
             broken: 0,
             scope: "all values".into(),
             exit_code: 0,
+            arm64_validate_digest: None,
+            relink_deterministic: None,
         };
 
         write(&receipt_path, &input).unwrap();
@@ -406,6 +438,59 @@ mod tests {
         .unwrap();
         let err = verify_receipt(&receipt_path, None).unwrap_err();
         assert!(err.contains("input SHA-256 mismatch"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn receipt_embeds_arm64_validate_digest_and_relink_deterministic_and_detects_tampering() {
+        let dir = temp_dir("arm64-verdict");
+        let bin = dir.join("verdict.bin");
+        let receipt_path = dir.join("verdict.receipt.json");
+        std::fs::write(&bin, b"synthetic-aarch64-verdict-artifact").unwrap();
+
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+        let input = ReceiptInput {
+            command: "validate-arm64".into(),
+            input_path: bin.clone(),
+            second_solver: None,
+            antt_audit: AnttAudit::default(),
+            claims: vec![ClaimSummary {
+                id: "worker_entry".into(),
+                kind: "arm64-symbol".into(),
+                status: "proved".into(),
+                scope: crate::arm64_validate::VALIDATION_SCHEMA.into(),
+            }],
+            settled: 1,
+            open: 0,
+            broken: 0,
+            scope: crate::arm64_validate::VALIDATION_SCHEMA.into(),
+            exit_code: 0,
+            arm64_validate_digest: Some(digest.clone()),
+            relink_deterministic: Some(true),
+        };
+
+        write(&receipt_path, &input).unwrap();
+        verify_receipt(&receipt_path, None).expect("arm64 receipt must verify");
+
+        let raw = std::fs::read_to_string(&receipt_path).unwrap();
+        let parsed = Json::parse(&raw).unwrap();
+        assert_eq!(parsed.get("arm64_validate_digest").text(), digest);
+        assert_eq!(parsed.get("relink_deterministic"), &Json::Bool(true));
+
+        // Tampering with arm64_validate_digest must fail self-digest check.
+        let tampered_digest_path = dir.join("tampered-digest.receipt.json");
+        let tampered_digest = raw.replace(&digest, &"f".repeat(64));
+        std::fs::write(&tampered_digest_path, tampered_digest).unwrap();
+        let err = verify_receipt(&tampered_digest_path, None).unwrap_err();
+        assert!(err.contains("self-digest mismatch"), "unexpected error: {err}");
+
+        // Tampering with relink_deterministic must fail self-digest check.
+        let tampered_relink_path = dir.join("tampered-relink.receipt.json");
+        let tampered_relink = raw.replace("\"relink_deterministic\":true", "\"relink_deterministic\":false");
+        std::fs::write(&tampered_relink_path, tampered_relink).unwrap();
+        let err = verify_receipt(&tampered_relink_path, None).unwrap_err();
+        assert!(err.contains("self-digest mismatch"), "unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

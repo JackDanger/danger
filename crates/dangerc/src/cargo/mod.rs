@@ -1070,6 +1070,24 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
         let release = if request.release { "-release" } else { "" };
         work.join(format!("{}-{}{release}", prepared.program, request.backend.name()))
     });
+    if request.verdict && request.target == backend::Target::Aarch64 {
+        let validation = crate::arm64_validate::validate_verdict_output(
+            &built,
+            &output,
+            request.machine == backend::Machine::Weak,
+        )?;
+        if verbose {
+            eprintln!(
+                "danger: arm64-validate ok ({}, {} instructions, verdict {}, relink={})",
+                validation.report.format.as_str(),
+                validation.report.instruction_count,
+                &validation.report.verdict_digest[..16],
+                validation
+                    .relink_deterministic()
+                    .map_or("unchecked", |ok| if ok { "deterministic" } else { "mismatch" }),
+            );
+        }
+    }
     if let Some(dir) = output.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
