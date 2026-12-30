@@ -215,9 +215,6 @@ Where one does not hold yet, the gap is a request below.
   state, unfinished. Done when it finishes in minutes on 8 cores, with reduction or a smaller model.
 - **Check liveness of shape-mod pl.dg.** `lc/pl.dg` (the default scenario) with its `settles` claims
   does not finish in 2M states. Done when it finishes in minutes: the liveness benchmark beside the safety ones.
-- **Build an optimized audit checker only when it pays.** `danger audit` builds an optimized checker
-  beside an unoptimized one that takes longer than 2 s, and starts over once it is there. The build
-  costs 7 to 18 s of processor time. Done when an audit starts over only if it ends sooner for it.
 
 - **The MIR explorer checks the MIR that `--lib --backend llvm` ships.** The archive names the MIR it
   was compiled from (`.danger.mir`), but the MIR explorer's `rattle mir --danger-model` refuses

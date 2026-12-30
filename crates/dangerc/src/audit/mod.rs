@@ -161,8 +161,8 @@ pub struct Audit {
     long: bool,
 }
 
-/// How long an unoptimized checker runs before an optimized one is built beside it: as long as its
-/// own build took, and never less than this. Whichever is done first stops the other.
+/// How long an unoptimized checker runs before we decide whether to finish it or build an optimized
+/// one instead: at least this long, and never shorter than its own build took.
 const SOON: Duration = Duration::from_secs(2);
 /// A quick audit is bounded by its states.
 const UNBOUNDED: Duration = Duration::from_secs(600);
@@ -739,7 +739,8 @@ fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &
             done = crate::search::within(command, UNBOUNDED).map_err(|e| failed(&binary, e))?;
         } else {
             let total_breaks = only.map_or(audit.findings.len(), |(o, _)| o.len());
-            done = probe_audit(command, SOON.max(built), total_breaks).map_err(|e| failed(&binary, e))?;
+            let opt_build_estimate = (built * 5).clamp(Duration::from_secs(6), Duration::from_secs(18));
+            done = probe_audit(command, SOON.max(built), total_breaks, opt_build_estimate).map_err(|e| failed(&binary, e))?;
         }
         audit.run_seconds += started.elapsed().as_secs_f64();
         started = Instant::now();
@@ -762,10 +763,10 @@ fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &
     Ok(output.stdout)
 }
 
-/// Runs a draft audit checker up to `probe`; if it has already finished at least one third of
-/// `total_breaks`, gives it up to `probe * 3` to finish, else kills it immediately so `rustc -O`
-/// compiles without CPU or memory contention.
-fn probe_audit(mut cmd: Command, probe: Duration, total_breaks: usize) -> std::io::Result<Option<ExploreOutput>> {
+/// Runs a draft audit checker up to `probe`; if completed breaks extrapolate to a remaining time at
+/// most `opt_build_estimate`, extends once so we finish without paying to build `rustc -O`, else
+/// kills it immediately so the optimized build runs without CPU or memory contention.
+fn probe_audit(mut cmd: Command, probe: Duration, total_breaks: usize, opt_build_estimate: Duration) -> std::io::Result<Option<ExploreOutput>> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = quick::started(|| cmd.spawn())?;
     let completed = Arc::new(AtomicUsize::new(0));
@@ -801,11 +802,20 @@ fn probe_audit(mut cmd: Command, probe: Duration, total_breaks: usize) -> std::i
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if started.elapsed() >= deadline {
-            if !extended && total_breaks > 0 && completed.load(Ordering::Relaxed) * 3 >= total_breaks {
-                extended = true;
-                deadline = probe * 3;
-                continue;
+        let elapsed = started.elapsed();
+        if elapsed >= deadline {
+            let done_breaks = completed.load(Ordering::Relaxed);
+            if !extended && total_breaks > 0 && done_breaks > 0 {
+                let est_remaining = if done_breaks >= total_breaks {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs_f64(elapsed.as_secs_f64() * ((total_breaks - done_breaks) as f64) / (done_breaks as f64))
+                };
+                if est_remaining <= opt_build_estimate {
+                    extended = true;
+                    deadline = (elapsed + est_remaining + probe).min(opt_build_estimate * 2).max(elapsed + probe);
+                    continue;
+                }
             }
             child.kill()?;
             child.wait()?;
@@ -975,7 +985,7 @@ mod probe_tests {
 
     #[test]
     fn fast_audit_finishes_within_probe() {
-        let out = probe_audit(shell("printf 'break\\t1\\tnoticed\\td\\n'"), Duration::from_secs(5), 3).unwrap().unwrap();
+        let out = probe_audit(shell("printf 'break\\t1\\tnoticed\\td\\n'"), Duration::from_secs(5), 3, Duration::from_secs(6)).unwrap().unwrap();
         assert_eq!(out.exit_code, 0);
         assert!(out.stdout.starts_with("break\t1\t"));
     }
@@ -983,15 +993,23 @@ mod probe_tests {
     #[test]
     fn slow_zero_progress_audit_is_killed_promptly() {
         let started = Instant::now();
-        let out = probe_audit(shell("exec sleep 10"), Duration::from_millis(120), 6).unwrap();
+        let out = probe_audit(shell("exec sleep 10"), Duration::from_millis(120), 6, Duration::from_millis(600)).unwrap();
         assert!(out.is_none());
         assert!(started.elapsed() < Duration::from_millis(1000));
     }
 
     #[test]
-    fn progressing_audit_gets_extension_and_finishes() {
+    fn slow_trickle_audit_is_killed_when_remaining_exceeds_opt_build() {
+        let started = Instant::now();
+        let out = probe_audit(shell("printf 'break\\t1\\tnoticed\\td\\n'; exec sleep 10"), Duration::from_millis(120), 20, Duration::from_millis(400)).unwrap();
+        assert!(out.is_none());
+        assert!(started.elapsed() < Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn progressing_audit_finishes_when_remaining_beats_opt_build() {
         let script = "printf 'break\\t1\\tnoticed\\td\\nbreak\\t2\\tnoticed\\td\\n'; sleep 0.25; printf 'done\\n'";
-        let out = probe_audit(shell(script), Duration::from_millis(150), 6).unwrap().unwrap();
+        let out = probe_audit(shell(script), Duration::from_millis(120), 6, Duration::from_millis(600)).unwrap().unwrap();
         assert_eq!(out.exit_code, 0);
         assert!(out.stdout.contains("done\n"));
     }
