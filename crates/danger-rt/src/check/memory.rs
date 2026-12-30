@@ -3,9 +3,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const GIB: u64 = 1 << 30;
+/// How much of the memory that is free past 1 GiB is little: one part in this many.
+const LITTLE: u64 = 16;
 
-/// Whether `more` bytes fit twice over while a quarter of the machine, or 1 GiB, stays free. Searches
-/// that run side by side each ask again before they grow. `false` where the system does not say.
+/// Whether `more` bytes fit twice over while a quarter of the machine, or 1 GiB, stays free, or are little
+/// next to what is free past 1 GiB. Searches that run side by side each ask again before they grow. `false` where the system does not say.
 pub(super) fn has_room_for(more: u64) -> bool {
     free().is_some_and(|free| fits(more, free))
 }
@@ -70,8 +72,10 @@ struct Free {
     of: u64,
 }
 
+/// A search that may not grow reads its states back from disk, which takes twenty times as long and more
+/// memory than a small table that grows. What it may take so gets less each time that it does.
 fn fits(more: u64, free: Free) -> bool {
-    more.saturating_mul(2).saturating_add((free.of / 4).max(GIB)) <= free.bytes
+    more.saturating_mul(2).saturating_add((free.of / 4).max(GIB)) <= free.bytes || more.saturating_mul(LITTLE) <= free.bytes.saturating_sub(GIB)
 }
 
 #[cfg(target_os = "linux")]
@@ -139,6 +143,22 @@ mod tests {
         assert!(!fits(GIB + 1, free(6, 16)));
         assert!(!fits(1, free(1, 2)), "1 GiB stays free on a small machine");
         assert!(!fits(u64::MAX, free(6, 16)));
+    }
+
+    #[test]
+    fn a_small_table_grows_on_a_busy_machine() {
+        let free = |bytes| Free { bytes: bytes * GIB, of: 16 * GIB };
+        assert!(fits(128 * MIB, free(3)));
+        assert!(!fits(129 * MIB, free(3)));
+        assert!(!fits(1, free(1)), "1 GiB stays free");
+        assert!(!fits(1, free(0)));
+        // However often it asks, 1 GiB is left.
+        let (mut left, mut size) = (Free { bytes: 3 * GIB, of: 16 * GIB }, 4 * MIB);
+        while fits(size, left) {
+            left.bytes -= size;
+            size += size / 2;
+        }
+        assert!(left.bytes > 2 * GIB, "{}", left.bytes / MIB);
     }
 
     #[test]

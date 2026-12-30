@@ -139,8 +139,9 @@ danger check counter.dg --variant racy
 - `--every-failure` makes the local checker go on past the first broken claim. Without it the search stops about 20,000 states later, and a claim it has not broken by then is `unchecked`. With it the search goes to `--max-states` or its end, each claim that breaks gets its trace, and a claim that never breaks in a finished search holds.
 
 For large local searches, Danger keeps the visited states in RAM as long
-as a quarter of the machine, or 1 GiB, would stay free. It asks again each
-time they double, and a limit on the process's control group counts too.
+as a quarter of the machine, or 1 GiB, would stay free. A table that grows by
+at most a sixteenth of what is free past 1 GiB may always grow. Danger asks
+again each time, and a limit on the process's control group counts too.
 After that it writes older discovery records to a private temporary file.
 To use a specific volume, set `DANGER_STATE_DIR` to an existing directory
 on it. `DANGER_STATE_MEMORY_MB` sets a fixed approximate budget for the
