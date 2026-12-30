@@ -19,35 +19,37 @@ Usage: danger [+TOOLCHAIN] <COMMAND> [OPTIONS]
 Agents: run danger help agents, then danger help language.
 
 Start here
-  new        Create a Cargo project, a Rattle program (--rattle), or a .dg model (--model)
-  demo       See two workers lose an update, with the failing schedule
-  example    Browse bundled models or save one to edit
-  doctor     Inspect the project and its compiler setup
-  toolchain  Install or inspect the prebuilt Rattle + LLVM toolchain
+  new             Create a Cargo project, a Rattle program (--rattle), or a .dg model (--model)
+  demo            See two workers lose an update, with the failing schedule
+  example         Browse bundled models or save one to edit
+  doctor          Inspect the project and its compiler setup
+  toolchain       Install or inspect the prebuilt Rattle + LLVM toolchain
 
 Work on a project
-  build, b   Compile a project with the optimized Danger-native LLVM backend
-  fast       Compile incrementally with the fast Rattle dev backend
-  run, r     Build and run a program, passing arguments after --
-  check, c   Type-check Rust or model-check Go and .dg concurrency
-  prove      Prove a .dg model for runs of every length and save the facts it needs
-  test, t    Run Rust/Go tests or compare model results with expect lines
-  audit      Break a .dg model on purpose and show what its claims miss
-  lint       Find bounds a .dg model wrote at its own small size, not its shape
-  coverage   Show which goals each kind of model reached, and fail on an empty cell
-  sim        Sample a seeded schedule and shrink a failing trace
-  replay     Check a trace recorded outside Danger against the model's functions
-  digest     Print the semantic digest of a .dg file, which comments do not change
-  lock       Pin workspace models and .proof files in danger.lock.json (--check in CI)
-  certificate  Export or replay a Boolean Alethe proof
+  build, b        Compile a project with the optimized Danger-native LLVM backend
+  fast            Compile incrementally with the fast Rattle dev backend
+  run, r          Build and run a program, passing arguments after --
+  check, c        Type-check Rust or model-check Go and .dg concurrency
+  prove           Prove a .dg model for runs of every length and save the facts it needs
+  test, t         Run Rust/Go tests or compare model results with expect lines
+  audit           Break a .dg model on purpose and show what its claims miss
+  emit            Write the Rust or Go (--go) generated from a .dg model
+  cargo           Pass commands and options directly to Cargo
+
+Verify and CI
+  lint            Find bounds a .dg model wrote at its own small size, not its shape
+  coverage        Show which goals each kind of model reached, and fail on an empty cell
+  sim             Sample a seeded schedule and shrink a failing trace
+  replay          Check a trace recorded outside Danger against the model's functions
+  digest          Print the semantic digest of a .dg file, which comments do not change
+  lock            Pin workspace models and .proof files in danger.lock.json (--check in CI)
+  certificate     Export or replay a Boolean Alethe proof
   verify-receipt  Check digests and replay embedded certificates
-  bisect     Binary-search git history to find the first commit that broke a proof/check
-  emit       Write the Rust or Go (--go) generated from a .dg model
-  cargo      Pass commands and options directly to Cargo
+  bisect          Binary-search git history to find the first commit that broke a proof or check
 
 More tools
   fmt, clippy, doc, tree, add, clean and other common Cargo commands
-  completions  Generate tab completion for your shell
+  completions     Generate tab completion for your shell
 
 Try it
   danger demo
