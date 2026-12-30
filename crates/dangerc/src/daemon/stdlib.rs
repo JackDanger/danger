@@ -139,9 +139,8 @@ fn stdlib_key_cache_path(tc: &LocalToolchain, target: Target, release: bool) -> 
         )
         .as_bytes(),
     );
-    tc.mir_cache
-        .join("stdlib-built")
-        .join(format!(".key-cache-{}", &id[..16]))
+    // `stdlib-built` holds only libraries that were built here.
+    tc.mir_cache.join(format!(".stdlib-key-{}", &id[..16]))
 }
 
 fn try_cached_stdlib_key(cache_path: &Path, header_prefix: &str) -> Option<String> {
