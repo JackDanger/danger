@@ -384,7 +384,8 @@ Where one does not hold yet, the gap is a request below.
   not panics or deadlocks, so to end it there would give up proofs of those that outlive an overflow. Not every overlap helps: starting both attempts
   with guesses at the built-in claims at once in a program with mailboxes (without them it does help, see `beside.rs`),
   or those claims while the chosen facts are rechecked, makes
-  `two_phase_commit.dg` or `termination.dg` slower, since the attempt beside them keeps the cores busy already. Asking z3 for a core
+  `two_phase_commit.dg` or `termination.dg` slower, since the attempt beside them keeps the cores busy already. Nor does sifting the plain guesses during
+  the first attempt: `termination.dg` gains 2 s and `two_phase_commit.dg` loses as much. Asking z3 for a core
   first without mailboxes finds the proof of `mpmc_queue.dg` a fifth to a third sooner, but it repeats
   facts between claims, and each recheck from scratch then takes a twentieth longer. Done when finding takes under 10 s and
   checking under 1 s on an idle machine.
