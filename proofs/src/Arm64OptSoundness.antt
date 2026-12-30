@@ -1,0 +1,1123 @@
+-- Formal soundness proofs for ARM64 `.pfacts` and codegen optimizations (zero axioms, zero holes).
+--
+-- Proves five optimization families and composes them with `Arm64Model`, `Arm64Codec`,
+-- `ContractElision`, and `Weak`:
+-- 1. Unsigned `param_pow2` division/remainder lowering (`x / d == x >> ctz(d)` and
+--    `x % d == x & (d - 1)` for nonzero powers of two `d = 2^k`).
+-- 2. Integer `madd` / `msub` fusion (`(a * b) + c == madd(a, b, c)` and
+--    `c - (a * b) == msub(a, b, c)` modulo 2^32 and 2^64, plus AArch64 step & encoding).
+-- 3. Pure leaf-function frame omission (`omit_leaf_frame`: omitting `stp`/`ldp x29, x30`
+--    and frame setup preserves observable registers, SP, PC, memory outside the frame,
+--    and syscalls for any straight-line leaf body).
+-- 4. ARM64 `.pfacts` dead-trap elimination (`no_overflow` / `unreachable_trap` branch
+--    pruning) and proved-monotonic `ldr`/`str`/relaxed-LSE lowering under DRF.
+-- 5. `--no-debug-assertions` wrapping arithmetic contract semantics (`+`, `-`, `*`),
+--    linked directly to `ContractElision`.
+
+from Prim.Native.Nat use bit_and, log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from danger_proofs.AcquireOrder use decide
+from danger_proofs.Arm64Codec use encode, pack_rd_rn_rm
+from danger_proofs.Arm64Model use
+    Arm64Inst, Arm64Os, Arm64State, MOD32, MOD64, REG_FP, REG_LIMIT, REG_LR, Width, add_flags,
+    base_read,
+    c_hs, c_lo, eval_cond, i_add_imm, i_add_reg, i_adds_reg, i_b_cond, i_cbz, i_csel, i_cset,
+    i_ldaddal, i_ldar, i_ldp_post, i_ldr_uoff, i_movz, i_mul, i_nop, i_ret, i_stlr, i_stp_pre,
+    i_str_uoff, i_sub_imm, i_sub_reg, i_subs_reg, i_udiv, map_set, map_set_other, map_set_same,
+    mem_read_write_byte_other, mem_read_write_byte_same, pair_addr, read_byte, read_u16, read_u32,
+    read_u64, read_width, reg_read, reg_read_write_other, reg_read_write_same, reg_write,
+    run_steps, step, step_udiv_sound, sub_flags, w16, w32, w64, w8, width_bits, write_byte,
+    write_u16, write_u32, write_u64, write_width
+from danger_proofs.ContractElision use
+    All, ContractedFn, Outcome, all_calls_match, atomic_weakening_sound, checked_add, map,
+    nsw_nuw_add_matches_checked, ok, ok_neq_overflow, oob_fault, overflow_fault,
+    unreachable_trap_not_oob, unreachable_trap_not_overflow, wrapping_add_matches_checked,
+    wrapping_mul_matches_checked
+use danger_proofs.Weak as W
+from danger_proofs.Weak use drf_plain_load_matches_acquire, drf_plain_store_matches_release
+from native.Bits use
+    bit_and-two-pow-sub-one, digit_laws, eq_of_test_bit-eq, log2_self-le, lt-log2_self,
+    test_bit, test_bit-bit_and, test_bit_def, two-pow-pos, zero-test_bit
+from native.Bool use eqb, eqb-eq-false_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.Nat use
+    add-mod-mod, add-mod_right, add-mul-mod_self_left, add_comm, div-add-mod,
+    div-eq_of_lt-le, div-le_self, le_refl, mod-add-mod, mod-eq_of_lt, mod-le, mod-lt, mod-mod,
+    pow-suc
+from std.Bool use cond, false, true, true≢false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ===========================================================================
+-- Part 1: Unsigned `param_pow2` Division / Remainder Lowering
+-- ===========================================================================
+
+-- Bounded count-trailing-zeros helper on ℕ.
+abbrev pub ctz_fuel : ℕ → ℕ → ℕ
+ctz_fuel zero _ = 0
+ctz_fuel (suc fuel) n = cond (eqb (n % 2) 0) (suc (ctz_fuel fuel (n / 2))) 0
+
+abbrev pub ctz : ℕ → ℕ
+ctz n = cond (eqb n 0) 0 (ctz_fuel n n)
+
+-- Exact unsigned logical right shift (`x >> s` = `x / 2^s`).
+abbrev pub lsr : ℕ → ℕ → ℕ
+lsr x s = x / 2 ^ s
+
+ctz_fuel_two_pow : (k f : ℕ) → 2 ^ k ≤ f → ctz_fuel f (2 ^ k) ≡ k
+ctz_fuel_two_pow zero zero h = absurd omega
+ctz_fuel_two_pow zero (suc f) h = refl
+ctz_fuel_two_pow (suc k) zero h = absurd (omega (two-pow-pos (suc k)))
+ctz_fuel_two_pow (suc k) (suc f) h =
+    let p : 2 ^ suc k ≡ 2 ^ k * 2 = pow-suc 2 k in
+    let even : eqb (2 ^ suc k % 2) 0 ≡ true = grind (p) in
+    let half : 2 ^ suc k / 2 ≡ 2 ^ k = omega p in
+    rw (even, half) (ap suc (ctz_fuel_two_pow k f (omega (p, two-pow-pos k))))
+
+pub ctz_two_pow : (k : ℕ) → ctz (2 ^ k) ≡ k
+ctz_two_pow k =
+    let nz : eqb (2 ^ k) 0 ≡ false = (eqb-eq-false_iff (2 ^ k) 0).1 (omega (two-pow-pos k)) in
+    rw nz (ctz_fuel_two_pow k (2 ^ k) (le_refl (2 ^ k)))
+
+-- Every power of two `2^k` satisfies the classic bit-level check `d & (d - 1) == 0`.
+pub pow2_bit_and_pred : (k : ℕ) → bit_and (2 ^ k) (2 ^ k - 1) ≡ 0
+pow2_bit_and_pred k = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+-- Converse characterization: any nonzero `d` with `d & (d - 1) == 0` is `2 ^ log2 d`.
+pub pow2_of_bit_and_pred : (d : ℕ) → 0 < d → bit_and d (d - 1) ≡ 0 → d ≡ 2 ^ log2 d
+pow2_of_bit_and_pred d pos z =
+    let k = log2 d in
+    let lo : 2 ^ k ≤ d = log2_self-le d pos in
+    let hi : d < 2 ^ suc k = lt-log2_self d in
+    let hi2 : d < 2 ^ k * 2 = rw (← pow-suc 2 k) hi in
+    go (decide d (2 ^ k)) lo hi2
+  where
+    go : (dec : (d ≡ 2 ^ log2 d) ⊎ (d ≢ 2 ^ log2 d)) →
+        2 ^ log2 d ≤ d → d < 2 ^ log2 d * 2 → d ≡ 2 ^ log2 d
+    go (inl eq) _ _ = eq
+    go (inr neq) lo hi2 =
+        let k = log2 d in
+        let d_div : d / 2 ^ k ≡ 1 = div-eq_of_lt-le {k = 1} (2 ^ k) (omega lo) (omega hi2) in
+        let dm_div : (d - 1) / 2 ^ k ≡ 1 = div-eq_of_lt-le {k = 1} (2 ^ k) (omega (lo, neq)) (omega hi2) in
+        let tb_d : test_bit d k ≡ true = test_bit_def d k ∙ rw d_div refl in
+        let tb_dm : test_bit (d - 1) k ≡ true = test_bit_def (d - 1) k ∙ rw dm_div refl in
+        let lhs : test_bit (bit_and d (d - 1)) k ≡ true =
+            test_bit-bit_and d (d - 1) k ∙ rw (tb_d, tb_dm) refl in
+        let rhs : test_bit (bit_and d (d - 1)) k ≡ false =
+            ap (λ x. test_bit x k) z ∙ zero-test_bit k in
+        absurd (true≢false (sym lhs ∙ rhs))
+
+-- Main `param_pow2` unsigned division lowering soundness: `x / d == x >> ctz(d)`.
+pub param_pow2_udiv_sound : (x d k : ℕ) → d ≡ 2 ^ k → x / d ≡ lsr x (ctz d)
+param_pow2_udiv_sound x d k h = rw (h, ctz_two_pow k) refl
+
+-- Main `param_pow2` unsigned remainder lowering soundness: `x % d == x & (d - 1)`.
+pub param_pow2_urem_sound : (x d k : ℕ) → d ≡ 2 ^ k → x % d ≡ bit_and x (d - 1)
+param_pow2_urem_sound x d k h = rw h (sym (bit_and-two-pow-sub-one k x))
+
+-- Both lowered results stay in-range `< MOD64` when `x < MOD64`.
+pub param_pow2_lsr_lt_mod64 : (x d k : ℕ) → x < MOD64 → d ≡ 2 ^ k → lsr x (ctz d) < MOD64
+param_pow2_lsr_lt_mod64 x d k hx h =
+    rw (h, ctz_two_pow k) (omega (div-le_self x (2 ^ k), hx))
+
+pub param_pow2_urem_lt_mod64 : (x d k : ℕ) → x < MOD64 → d ≡ 2 ^ k → bit_and x (d - 1) < MOD64
+param_pow2_urem_lt_mod64 x d k hx h =
+    rw (← param_pow2_urem_sound x d k h) (omega (mod-le x d, hx))
+
+-- Lifting `param_pow2_udiv_sound` directly to `Arm64Model.step` for `i_udiv`.
+pub param_pow2_udiv_arm64 :
+    (os : Arm64Os) (rd rn rm k : ℕ) (s : Arm64State) →
+    eqb rd 31 ≡ false → reg_read s.regs rm ≡ 2 ^ k →
+    reg_read (step os (i_udiv rd rn rm) s).regs rd ≡
+    lsr (reg_read s.regs rn) (ctz (reg_read s.regs rm)) % MOD64
+param_pow2_udiv_arm64 os rd rn rm k s not_xzr hd =
+    let d = reg_read s.regs rm in
+    let d_pos : 0 < d = rw hd (two-pow-pos k) in
+    let nz : eqb d 0 ≡ false = (eqb-eq-false_iff d 0).1 omega in
+    step_udiv_sound os rd rn rm s not_xzr nz
+    ∙ ap (λ v. v % MOD64) (param_pow2_udiv_sound (reg_read s.regs rn) d k hd)
+
+-- ===========================================================================
+-- Part 2: Integer `madd` / `msub` Fusion (mod 2^32 and mod 2^64)
+-- ===========================================================================
+
+abbrev pub madd_mod : ℕ → ℕ → ℕ → ℕ → ℕ
+madd_mod m a b c = (a * b + c) % m
+
+abbrev pub sub_mod : ℕ → ℕ → ℕ → ℕ
+sub_mod m x y = (x + m - y % m) % m
+
+abbrev pub msub_mod : ℕ → ℕ → ℕ → ℕ → ℕ
+msub_mod m a b c = (c + m - (a * b) % m) % m
+
+-- General modular `madd` fusion: `((a * b) % m + c) % m == (a * b + c) % m`.
+pub madd_fusion_mod : (m a b c : ℕ) → ((a * b) % m + c) % m ≡ madd_mod m a b c
+madd_fusion_mod m a b c = mod-add-mod (a * b) m c
+
+pub madd_fusion_mod_comm : (m a b c : ℕ) → (c + (a * b) % m) % m ≡ madd_mod m a b c
+madd_fusion_mod_comm m a b c = add-mod-mod c (a * b) m ∙ ap (λ x. x % m) (add_comm c (a * b))
+
+pub madd32_fusion : (a b c : ℕ) → ((a * b) % MOD32 + c) % MOD32 ≡ madd_mod MOD32 a b c
+madd32_fusion = madd_fusion_mod MOD32
+
+pub madd64_fusion : (a b c : ℕ) → ((a * b) % MOD64 + c) % MOD64 ≡ madd_mod MOD64 a b c
+madd64_fusion = madd_fusion_mod MOD64
+
+-- General modular `msub` fusion: `sub_mod m c ((a * b) % m) == msub_mod m a b c`.
+pub msub_fusion_mod : (m a b c : ℕ) → sub_mod m c ((a * b) % m) ≡ msub_mod m a b c
+msub_fusion_mod m a b c = ap (λ x. (c + m - x) % m) (mod-mod (a * b) m)
+
+pub msub32_fusion : (a b c : ℕ) → sub_mod MOD32 c ((a * b) % MOD32) ≡ msub_mod MOD32 a b c
+msub32_fusion = msub_fusion_mod MOD32
+
+pub msub64_fusion : (a b c : ℕ) → sub_mod MOD64 c ((a * b) % MOD64) ≡ msub_mod MOD64 a b c
+msub64_fusion = msub_fusion_mod MOD64
+
+-- When `a * b ≤ c` (no underflow), `msub_mod m a b c` equals `(c - a * b) % m`.
+pub msub_mod_no_underflow :
+    (m a b c : ℕ) → 0 < m → a * b ≤ c → msub_mod m a b c ≡ (c - a * b) % m
+msub_mod_no_underflow m a b c hm hle =
+    let q = (a * b) / m in
+    let r = (a * b) % m in
+    let hdiv : m * q + r ≡ a * b = div-add-mod (a * b) m in
+    let hr : r < m = mod-lt (a * b) hm in
+    let eq : c + m - r ≡ (c - a * b) + m * (q + 1) = omega (hdiv, hr, hle) in
+    ap (λ x. x % m) eq ∙ add-mul-mod_self_left (c - a * b) m (q + 1)
+
+pub msub32_no_underflow : (a b c : ℕ) → a * b ≤ c → msub_mod MOD32 a b c ≡ (c - a * b) % MOD32
+msub32_no_underflow a b c hle = msub_mod_no_underflow MOD32 a b c omega hle
+
+pub msub64_no_underflow : (a b c : ℕ) → a * b ≤ c → msub_mod MOD64 a b c ≡ (c - a * b) % MOD64
+msub64_no_underflow a b c hle = msub_mod_no_underflow MOD64 a b c omega hle
+
+-- AArch64 instruction semantics for 64-bit `MADD Xd, Xn, Xm, Xa` and `MSUB Xd, Xn, Xm, Xa`.
+abbrev pub step_madd64 : ℕ → ℕ → ℕ → ℕ → Arm64State → Arm64State
+step_madd64 rd rn rm ra s =
+    let v = madd_mod MOD64 (reg_read s.regs rn) (reg_read s.regs rm) (reg_read s.regs ra) in
+    record s { regs = reg_write s.regs rd v; pc = s.pc + 4 }
+
+abbrev pub step_msub64 : ℕ → ℕ → ℕ → ℕ → Arm64State → Arm64State
+step_msub64 rd rn rm ra s =
+    let v = msub_mod MOD64 (reg_read s.regs rn) (reg_read s.regs rm) (reg_read s.regs ra) in
+    record s { regs = reg_write s.regs rd v; pc = s.pc + 4 }
+
+-- AArch64 2-instruction sequence `[MUL tmp, rn, rm; ADD rd, tmp, ra]` computes the exact
+-- same destination register value as fused `MADD rd, rn, rm, ra`.
+pub arm64_madd64_fusion_sound :
+    (os : Arm64Os) (rd tmp rn rm ra : ℕ) (s : Arm64State) →
+    eqb rd 31 ≡ false → eqb tmp 31 ≡ false → ra ≢ tmp →
+    reg_read (run_steps os (i_mul tmp rn rm ∷ (i_add_reg rd tmp ra ∷ [])) s).regs rd ≡
+    reg_read (step_madd64 rd rn rm ra s).regs rd
+arm64_madd64_fusion_sound os rd tmp rn rm ra s rd_ok tmp_ok ra_neq =
+    let a = reg_read s.regs rn in
+    let b = reg_read s.regs rm in
+    let c = reg_read s.regs ra in
+    let s1 = step os (i_mul tmp rn rm) s in
+    let htmp : reg_read s1.regs tmp ≡ (a * b) % MOD64 = reg_read_write_same s.regs tmp (a * b) tmp_ok in
+    let hra : reg_read s1.regs ra ≡ c = reg_read_write_other s.regs tmp (a * b) ra ra_neq in
+    reg_read_write_same s1.regs rd (reg_read s1.regs tmp + reg_read s1.regs ra) rd_ok
+    ∙ rw (htmp, hra) (madd64_fusion a b c)
+    ∙ sym (mod-mod (a * b + c) MOD64)
+    ∙ sym (reg_read_write_same s.regs rd (madd_mod MOD64 a b c) rd_ok)
+
+-- AArch64 2-instruction sequence `[MUL tmp, rn, rm; SUB rd, ra, tmp]` computes the exact
+-- same destination register value as fused `MSUB rd, rn, rm, ra`.
+pub arm64_msub64_fusion_sound :
+    (os : Arm64Os) (rd tmp rn rm ra : ℕ) (s : Arm64State) →
+    eqb rd 31 ≡ false → eqb tmp 31 ≡ false → ra ≢ tmp →
+    reg_read (run_steps os (i_mul tmp rn rm ∷ (i_sub_reg rd ra tmp ∷ [])) s).regs rd ≡
+    reg_read (step_msub64 rd rn rm ra s).regs rd
+arm64_msub64_fusion_sound os rd tmp rn rm ra s rd_ok tmp_ok ra_neq =
+    let a = reg_read s.regs rn in
+    let b = reg_read s.regs rm in
+    let c = reg_read s.regs ra in
+    let s1 = step os (i_mul tmp rn rm) s in
+    let htmp : reg_read s1.regs tmp ≡ (a * b) % MOD64 = reg_read_write_same s.regs tmp (a * b) tmp_ok in
+    let hra : reg_read s1.regs ra ≡ c = reg_read_write_other s.regs tmp (a * b) ra ra_neq in
+    reg_read_write_same s1.regs rd (reg_read s1.regs ra + MOD64 - reg_read s1.regs tmp % MOD64) rd_ok
+    ∙ rw (htmp, hra) (msub64_fusion a b c)
+    ∙ sym (mod-mod (c + MOD64 - (a * b) % MOD64) MOD64)
+    ∙ sym (reg_read_write_same s.regs rd (msub_mod MOD64 a b c) rd_ok)
+
+-- Exact 32-bit AArch64 encodings for MADD/MSUB (32-bit and 64-bit).
+-- MADD Xd, Xn, Xm, Xa: 0x9B000000 | (Rm << 16) | (Ra << 10) | (Rn << 5) | Rd
+abbrev pub encode_madd64 : ℕ → ℕ → ℕ → ℕ → ℕ
+encode_madd64 rd rn rm ra = 2600468480 + rm * 65536 + ra * 1024 + rn * 32 + rd
+
+-- MSUB Xd, Xn, Xm, Xa: 0x9B008000 | (Rm << 16) | (Ra << 10) | (Rn << 5) | Rd
+abbrev pub encode_msub64 : ℕ → ℕ → ℕ → ℕ → ℕ
+encode_msub64 rd rn rm ra = 2600501248 + rm * 65536 + ra * 1024 + rn * 32 + rd
+
+-- MADD Wd, Wn, Wm, Wa: 0x1B000000 | (Rm << 16) | (Ra << 10) | (Rn << 5) | Rd
+abbrev pub encode_madd32 : ℕ → ℕ → ℕ → ℕ → ℕ
+encode_madd32 rd rn rm ra = 452984832 + rm * 65536 + ra * 1024 + rn * 32 + rd
+
+-- MSUB Wd, Wn, Wm, Wa: 0x1B008000 | (Rm << 16) | (Ra << 10) | (Rn << 5) | Rd
+abbrev pub encode_msub32 : ℕ → ℕ → ℕ → ℕ → ℕ
+encode_msub32 rd rn rm ra = 453017600 + rm * 65536 + ra * 1024 + rn * 32 + rd
+
+pub encode_madd64_lt_u32 : (rd rn rm ra : ℕ) → rd < 32 → rn < 32 → rm < 32 → ra < 32 →
+    encode_madd64 rd rn rm ra < MOD32
+encode_madd64_lt_u32 rd rn rm ra h1 h2 h3 h4 = omega
+
+pub encode_msub64_lt_u32 : (rd rn rm ra : ℕ) → rd < 32 → rn < 32 → rm < 32 → ra < 32 →
+    encode_msub64 rd rn rm ra < MOD32
+encode_msub64_lt_u32 rd rn rm ra h1 h2 h3 h4 = omega
+
+pub encode_madd32_lt_u32 : (rd rn rm ra : ℕ) → rd < 32 → rn < 32 → rm < 32 → ra < 32 →
+    encode_madd32 rd rn rm ra < MOD32
+encode_madd32_lt_u32 rd rn rm ra h1 h2 h3 h4 = omega
+
+pub encode_msub32_lt_u32 : (rd rn rm ra : ℕ) → rd < 32 → rn < 32 → rm < 32 → ra < 32 →
+    encode_msub32 rd rn rm ra < MOD32
+encode_msub32_lt_u32 rd rn rm ra h1 h2 h3 h4 = omega
+
+-- Architectural identity: `MADD Xd, Xn, Xm, XZR` encodes identically to `MUL Xd, Xn, Xm`.
+pub encode_madd64_xzr_is_mul : (rd rn rm : ℕ) →
+    encode_madd64 rd rn rm 31 ≡ encode (i_mul rd rn rm)
+encode_madd64_xzr_is_mul rd rn rm = omega
+
+-- ===========================================================================
+-- Part 3: Pure Leaf-Function Frame Omission (`omit_leaf_frame`)
+-- ===========================================================================
+
+-- Little-endian multi-byte memory round-trip and disjointness helpers for `STP`/`LDP`.
+read_byte_write_u16_outside : (mem : ℕ → ℕ) (a0 v a : ℕ) →
+    (a < a0) ⊎ (a0 + 2 ≤ a) → read_byte (write_u16 mem a0 v) a ≡ read_byte mem a
+read_byte_write_u16_outside mem a0 v a apart =
+    mem_read_write_byte_other (write_byte mem a0 (v % 256)) (a0 + 1) ((v / 256) % 256) a (neq_from apart omega)
+    ∙ mem_read_write_byte_other mem a0 (v % 256) a (neq_from apart omega)
+  where
+    neq_from : {x y : ℕ} → (a < a0) ⊎ (a0 + 2 ≤ a) → ((a < a0) ⊎ (a0 + 2 ≤ a) → x ≢ y) → x ≢ y
+    neq_from h f = f h
+
+read_byte_write_u32_outside : (mem : ℕ → ℕ) (a0 v a : ℕ) →
+    (a < a0) ⊎ (a0 + 4 ≤ a) → read_byte (write_u32 mem a0 v) a ≡ read_byte mem a
+read_byte_write_u32_outside mem a0 v a (inl lt) =
+    read_byte_write_u16_outside (write_u16 mem a0 (v % 65536)) (a0 + 2) ((v / 65536) % 65536) a (inl omega)
+    ∙ read_byte_write_u16_outside mem a0 (v % 65536) a (inl omega)
+read_byte_write_u32_outside mem a0 v a (inr ge) =
+    read_byte_write_u16_outside (write_u16 mem a0 (v % 65536)) (a0 + 2) ((v / 65536) % 65536) a (inr omega)
+    ∙ read_byte_write_u16_outside mem a0 (v % 65536) a (inr omega)
+
+pub read_byte_write_u64_outside : (mem : ℕ → ℕ) (a0 v a : ℕ) →
+    (a < a0) ⊎ (a0 + 8 ≤ a) → read_byte (write_u64 mem a0 v) a ≡ read_byte mem a
+read_byte_write_u64_outside mem a0 v a (inl lt) =
+    read_byte_write_u32_outside (write_u32 mem a0 (v % 4294967296)) (a0 + 4) ((v / 4294967296) % 4294967296) a (inl omega)
+    ∙ read_byte_write_u32_outside mem a0 (v % 4294967296) a (inl omega)
+read_byte_write_u64_outside mem a0 v a (inr ge) =
+    read_byte_write_u32_outside (write_u32 mem a0 (v % 4294967296)) (a0 + 4) ((v / 4294967296) % 4294967296) a (inr omega)
+    ∙ read_byte_write_u32_outside mem a0 (v % 4294967296) a (inr omega)
+
+read_u16_write_u16_same : (mem : ℕ → ℕ) (a v : ℕ) →
+    read_u16 (write_u16 mem a v) a ≡ v % 65536
+read_u16_write_u16_same mem a v =
+    let b0 : read_byte (write_u16 mem a v) a ≡ v % 256 =
+        mem_read_write_byte_other (write_byte mem a (v % 256)) (a + 1) ((v / 256) % 256) a omega
+        ∙ mem_read_write_byte_same mem a (v % 256)
+        ∙ mod-mod (v % 256) 256
+        ∙ mod-mod v 256 in
+    let b1 : read_byte (write_u16 mem a v) (a + 1) ≡ (v / 256) % 256 =
+        mem_read_write_byte_same (write_byte mem a (v % 256)) (a + 1) ((v / 256) % 256)
+        ∙ mod-mod ((v / 256) % 256) 256
+        ∙ mod-mod (v / 256) 256 in
+    rw (b0, b1) omega
+
+read_u32_write_u32_same : (mem : ℕ → ℕ) (a v : ℕ) →
+    read_u32 (write_u32 mem a v) a ≡ v % 4294967296
+read_u32_write_u32_same mem a v =
+    let m1 = write_u16 mem a (v % 65536) in
+    let lo0 : read_byte (write_u32 mem a v) a ≡ read_byte m1 a =
+        read_byte_write_u16_outside m1 (a + 2) ((v / 65536) % 65536) a (inl omega) in
+    let lo1 : read_byte (write_u32 mem a v) (a + 1) ≡ read_byte m1 (a + 1) =
+        read_byte_write_u16_outside m1 (a + 2) ((v / 65536) % 65536) (a + 1) (inl omega) in
+    let lo : read_u16 (write_u32 mem a v) a ≡ v % 65536 =
+        rw (lo0, lo1) (read_u16_write_u16_same mem a (v % 65536) ∙ mod-mod v 65536) in
+    let hi : read_u16 (write_u32 mem a v) (a + 2) ≡ (v / 65536) % 65536 =
+        read_u16_write_u16_same m1 (a + 2) ((v / 65536) % 65536) ∙ mod-mod (v / 65536) 65536 in
+    rw (lo, hi) omega
+
+pub read_u64_write_u64_same : (mem : ℕ → ℕ) (a v : ℕ) →
+    read_u64 (write_u64 mem a v) a ≡ v % MOD64
+read_u64_write_u64_same mem a v =
+    let m1 = write_u32 mem a (v % 4294967296) in
+    let c0 : read_byte (write_u64 mem a v) a ≡ read_byte m1 a =
+        read_byte_write_u32_outside m1 (a + 4) ((v / 4294967296) % 4294967296) a (inl omega) in
+    let c1 : read_byte (write_u64 mem a v) (a + 1) ≡ read_byte m1 (a + 1) =
+        read_byte_write_u32_outside m1 (a + 4) ((v / 4294967296) % 4294967296) (a + 1) (inl omega) in
+    let c2 : read_byte (write_u64 mem a v) (a + 2) ≡ read_byte m1 (a + 2) =
+        read_byte_write_u32_outside m1 (a + 4) ((v / 4294967296) % 4294967296) (a + 2) (inl omega) in
+    let c3 : read_byte (write_u64 mem a v) (a + 2 + 1) ≡ read_byte m1 (a + 2 + 1) =
+        read_byte_write_u32_outside m1 (a + 4) ((v / 4294967296) % 4294967296) (a + 2 + 1) (inl omega) in
+    let lo : read_u32 (write_u64 mem a v) a ≡ v % 4294967296 =
+        rw (c0, c1, c2, c3) (read_u32_write_u32_same mem a (v % 4294967296) ∙ mod-mod v 4294967296) in
+    let hi : read_u32 (write_u64 mem a v) (a + 4) ≡ (v / 4294967296) % 4294967296 =
+        read_u32_write_u32_same m1 (a + 4) ((v / 4294967296) % 4294967296) ∙ mod-mod (v / 4294967296) 4294967296 in
+    rw (lo, hi) omega
+
+read_u64_write_u64_disjoint_lo : (mem : ℕ → ℕ) (a v : ℕ) →
+    read_u64 (write_u64 mem (a + 8) v) a ≡ read_u64 mem a
+read_u64_write_u64_disjoint_lo mem a v =
+    let b0 = read_byte_write_u64_outside mem (a + 8) v a (inl omega) in
+    let b1 = read_byte_write_u64_outside mem (a + 8) v (a + 1) (inl omega) in
+    let b2 = read_byte_write_u64_outside mem (a + 8) v (a + 2) (inl omega) in
+    let b3 = read_byte_write_u64_outside mem (a + 8) v (a + 2 + 1) (inl omega) in
+    let b4 = read_byte_write_u64_outside mem (a + 8) v (a + 4) (inl omega) in
+    let b5 = read_byte_write_u64_outside mem (a + 8) v (a + 4 + 1) (inl omega) in
+    let b6 = read_byte_write_u64_outside mem (a + 8) v (a + 4 + 2) (inl omega) in
+    let b7 = read_byte_write_u64_outside mem (a + 8) v (a + 4 + 2 + 1) (inl omega) in
+    rw (b0, b1, b2, b3, b4, b5, b6, b7) refl
+
+-- Standard AArch64 frame prologue (`stp x29, x30, [sp, #-16]!; mov x29, sp`) and
+-- epilogue (`ldp x29, x30, [sp], #16; ret`).
+abbrev pub leaf_prologue : List Arm64Inst
+leaf_prologue = i_stp_pre REG_FP REG_LR 31 126 ∷ (i_add_imm REG_FP 31 0 ∷ [])
+
+abbrev pub leaf_epilogue : List Arm64Inst
+leaf_epilogue = i_ldp_post REG_FP REG_LR 31 2 ∷ (i_ret ∷ [])
+
+-- Pure leaf instruction predicate: makes no calls, writes no callee-saved regs (`rd < 19`),
+-- and makes no FP (`29`) or SP (`31`) accesses or frame-slot memory writes.
+pub data PureLeafInst : Arm64Inst → Type 0 where
+  leaf_movz : {rd imm16 hw : ℕ} → rd < 19 → PureLeafInst (i_movz rd imm16 hw)
+  leaf_add_imm : {rd rn imm12 : ℕ} → rd < 19 → rn < 29 → PureLeafInst (i_add_imm rd rn imm12)
+  leaf_sub_imm : {rd rn imm12 : ℕ} → rd < 19 → rn < 29 → PureLeafInst (i_sub_imm rd rn imm12)
+  leaf_add_reg : {rd rn rm : ℕ} → rd < 19 → rn < 29 → rm < 29 → PureLeafInst (i_add_reg rd rn rm)
+  leaf_sub_reg : {rd rn rm : ℕ} → rd < 19 → rn < 29 → rm < 29 → PureLeafInst (i_sub_reg rd rn rm)
+  leaf_adds_reg : {rd rn rm : ℕ} → rd < 19 → rn < 29 → rm < 29 → PureLeafInst (i_adds_reg rd rn rm)
+  leaf_subs_reg : {rd rn rm : ℕ} → rd < 19 → rn < 29 → rm < 29 → PureLeafInst (i_subs_reg rd rn rm)
+  leaf_mul : {rd rn rm : ℕ} → rd < 19 → rn < 29 → rm < 29 → PureLeafInst (i_mul rd rn rm)
+  leaf_udiv : {rd rn rm : ℕ} → rd < 19 → rn < 29 → rm < 29 → PureLeafInst (i_udiv rd rn rm)
+  leaf_cset : {rd : ℕ} {c : _} → rd < 19 → PureLeafInst (i_cset rd c)
+  leaf_csel : {rd rn rm : ℕ} {c : _} → rd < 19 → rn < 29 → rm < 29 → PureLeafInst (i_csel rd rn rm c)
+  leaf_nop : PureLeafInst i_nop
+
+pub data AllPureLeaf : List Arm64Inst → Type 0 where
+  leaf_nil : AllPureLeaf []
+  leaf_cons : {inst : Arm64Inst} {rest : List Arm64Inst} →
+      PureLeafInst inst → AllPureLeaf rest → AllPureLeaf (inst ∷ rest)
+
+-- Observable post-return equivalence between framed and frame-omitted executions:
+-- all GPRs `X0..X30` (including return value `X0` and all callee-saved regs `X19..X30`),
+-- `SP`, `PC` (return target), memory outside the dead 16-byte frame, syscalls, and halted agree.
+pub record ObsEq (frame_base : ℕ) (s1 s2 : Arm64State) : Type 0 where
+  pub obs_regs : (r : ℕ) → r < 31 → reg_read s1.regs r ≡ reg_read s2.regs r
+  pub obs_sp : s1.sp ≡ s2.sp
+  pub obs_pc : s1.pc ≡ s2.pc
+  pub obs_mem : (a : ℕ) → (a < frame_base) ⊎ (frame_base + 16 ≤ a) →
+      read_byte s1.mem a ≡ read_byte s2.mem a
+  pub obs_sys : s1.syscalls ≡ s2.syscalls
+  pub obs_halted : s1.halted ≡ s2.halted
+
+-- Mid-body simulation invariant relating the framed state `sf` and the frame-omitted state `sl`.
+pub record LeafFrameSim (frame_base : ℕ) (sf sl : Arm64State) : Type 0 where
+  pub lf_regs : (r : ℕ) → r < 29 → reg_read sf.regs r ≡ reg_read sl.regs r
+  pub lf_sp_f : sf.sp ≡ frame_base
+  pub lf_sp_l : sl.sp ≡ frame_base + 16
+  pub lf_fp_saved : read_u64 sf.mem frame_base ≡ reg_read sl.regs REG_FP % MOD64
+  pub lf_lr_saved : read_u64 sf.mem (frame_base + 8) ≡ reg_read sl.regs REG_LR % MOD64
+  pub lf_mem : (a : ℕ) → (a < frame_base) ⊎ (frame_base + 16 ≤ a) →
+      read_byte sf.mem a ≡ read_byte sl.mem a
+  pub lf_nzcv : sf.nzcv ≡ sl.nzcv
+  pub lf_sys : sf.syscalls ≡ sl.syscalls
+  pub lf_halted : sf.halted ≡ sl.halted
+
+lt29_neq31 : (r : ℕ) → r < 29 → eqb r 31 ≡ false
+lt29_neq31 r h = (eqb-eq-false_iff r 31).1 omega
+
+lt19_neq31 : (r : ℕ) → r < 19 → eqb r 31 ≡ false
+lt19_neq31 r h = (eqb-eq-false_iff r 31).1 omega
+
+-- Helper: updating the same caller-saved register `rd < 19` with equal values preserves `lf_regs`.
+leaf_reg_write_preserves :
+    (rf rl : ℕ → ℕ) (rd v1 v2 : ℕ) →
+    ((r : ℕ) → r < 29 → reg_read rf r ≡ reg_read rl r) →
+    rd < 19 → v1 ≡ v2 →
+    (r : ℕ) → r < 29 → reg_read (reg_write rf rd v1) r ≡ reg_read (reg_write rl rd v2) r
+leaf_reg_write_preserves rf rl rd v1 v2 sim rd_lt veq r r_lt = go (decide r rd)
+  where
+    go : (d : (r ≡ rd) ⊎ (r ≢ rd)) →
+        reg_read (reg_write rf rd v1) r ≡ reg_read (reg_write rl rd v2) r
+    go (inl same) =
+        rw same (
+          reg_read_write_same rf rd v1 (lt19_neq31 rd rd_lt)
+          ∙ ap (λ x. x % MOD64) veq
+          ∙ sym (reg_read_write_same rl rd v2 (lt19_neq31 rd rd_lt)))
+    go (inr apart) =
+        reg_read_write_other rf rd v1 r apart
+        ∙ sim r r_lt
+        ∙ sym (reg_read_write_other rl rd v2 r apart)
+
+leaf_map_set_preserves :
+    (rf rl : ℕ → ℕ) (rd v1 v2 : ℕ) →
+    ((r : ℕ) → r < 29 → reg_read rf r ≡ reg_read rl r) →
+    rd < 19 → v1 ≡ v2 →
+    (r : ℕ) → r < 29 →
+    reg_read (map_set rf rd (v1 % MOD64)) r ≡ reg_read (map_set rl rd (v2 % MOD64)) r
+leaf_map_set_preserves rf rl rd v1 v2 sim rd_lt veq r r_lt =
+    rw (lt29_neq31 r r_lt) (go (decide r rd))
+  where
+    go : (d : (r ≡ rd) ⊎ (r ≢ rd)) →
+        map_set rf rd (v1 % MOD64) r ≡ map_set rl rd (v2 % MOD64) r
+    go (inl same) =
+        rw same (
+          map_set_same rf rd (v1 % MOD64)
+          ∙ ap (λ x. x % MOD64) veq
+          ∙ sym (map_set_same rl rd (v2 % MOD64)))
+    go (inr apart) =
+        let hr : rf r ≡ rl r =
+            sym (rw (lt29_neq31 r r_lt) refl) ∙ sim r r_lt ∙ rw (lt29_neq31 r r_lt) refl in
+        map_set_other rf rd (v1 % MOD64) r apart
+        ∙ hr
+        ∙ sym (map_set_other rl rd (v2 % MOD64) r apart)
+
+leaf_base_read_eq : (fb : ℕ) (sf sl : Arm64State) (rn : ℕ) →
+    LeafFrameSim fb sf sl → rn < 29 → base_read sf rn ≡ base_read sl rn
+leaf_base_read_eq fb sf sl rn sim rn_lt =
+    let neq = lt29_neq31 rn rn_lt in
+    rw neq (sym (rw neq refl) ∙ sim.lf_regs rn rn_lt ∙ rw neq refl)
+
+-- Step 1: Prologue establishes `LeafFrameSim (s.sp - 16)`.
+pub leaf_prologue_establishes_sim :
+    (os : Arm64Os) (s : Arm64State) → 16 ≤ s.sp → s.sp < MOD64 →
+    LeafFrameSim (s.sp - 16) (run_steps os leaf_prologue s) s
+leaf_prologue_establishes_sim os s sp_ge sp_lt =
+    let fb = s.sp - 16 in
+    let hpair : pair_addr s.sp 126 ≡ fb =
+        ap (λ x. x % MOD64) (omega (sp_ge, sp_lt))
+        ∙ add-mod_right fb MOD64
+        ∙ mod-eq_of_lt (omega (sp_ge, sp_lt)) in
+    let hpair_mod : fb % MOD64 ≡ fb = mod-eq_of_lt (omega (sp_ge, sp_lt)) in
+    let m1 = write_u64 s.mem fb (reg_read s.regs REG_FP) in
+    let m2 = write_u64 m1 (fb + 8) (reg_read s.regs REG_LR) in
+    record {
+        lf_regs = λ r r_lt.
+            rw (lt29_neq31 r r_lt) (map_set_other s.regs REG_FP _ r omega);
+        lf_sp_f = ap (λ x. x % MOD64) hpair ∙ hpair_mod;
+        lf_sp_l = omega sp_ge;
+        lf_fp_saved =
+            rw hpair (read_u64_write_u64_disjoint_lo m1 fb (reg_read s.regs REG_LR)
+                      ∙ read_u64_write_u64_same s.mem fb (reg_read s.regs REG_FP));
+        lf_lr_saved = rw hpair (read_u64_write_u64_same m1 (fb + 8) (reg_read s.regs REG_LR));
+        lf_mem = λ a apart. rw hpair (mem_outside a apart);
+        lf_nzcv = refl;
+        lf_sys = refl;
+        lf_halted = refl
+    }
+  where
+    mem_outside : (a : ℕ) → (a < s.sp - 16) ⊎ (s.sp - 16 + 16 ≤ a) →
+        read_byte (write_u64 (write_u64 s.mem (s.sp - 16) (reg_read s.regs REG_FP)) (s.sp - 16 + 8) (reg_read s.regs REG_LR)) a ≡
+        read_byte s.mem a
+    mem_outside a (inl lt) =
+        read_byte_write_u64_outside (write_u64 s.mem (s.sp - 16) (reg_read s.regs REG_FP)) (s.sp - 16 + 8) (reg_read s.regs REG_LR) a (inl omega)
+        ∙ read_byte_write_u64_outside s.mem (s.sp - 16) (reg_read s.regs REG_FP) a (inl omega)
+    mem_outside a (inr ge) =
+        read_byte_write_u64_outside (write_u64 s.mem (s.sp - 16) (reg_read s.regs REG_FP)) (s.sp - 16 + 8) (reg_read s.regs REG_LR) a (inr omega)
+        ∙ read_byte_write_u64_outside s.mem (s.sp - 16) (reg_read s.regs REG_FP) a (inr omega)
+
+-- Step 2: Every pure leaf instruction preserves `LeafFrameSim`.
+pub leaf_step_preserves_sim :
+    (os : Arm64Os) (fb : ℕ) (inst : Arm64Inst) (sf sl : Arm64State) →
+    PureLeafInst inst → LeafFrameSim fb sf sl →
+    LeafFrameSim fb (step os inst sf) (step os inst sl)
+leaf_step_preserves_sim os fb _ sf sl (leaf_movz {rd} {imm16} {hw} rd_lt) sim =
+    record {
+        lf_regs = leaf_reg_write_preserves sf.regs sl.regs rd _ _ sim.lf_regs rd_lt refl;
+        lf_sp_f = sim.lf_sp_f;
+        lf_sp_l = sim.lf_sp_l;
+        lf_fp_saved = sim.lf_fp_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_FP omega));
+        lf_lr_saved = sim.lf_lr_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_LR omega));
+        lf_mem = sim.lf_mem;
+        lf_nzcv = sim.lf_nzcv;
+        lf_sys = sim.lf_sys;
+        lf_halted = sim.lf_halted
+    }
+leaf_step_preserves_sim os fb _ sf sl (leaf_add_imm {rd} {rn} {imm12} rd_lt rn_lt) sim =
+    let veq = ap (λ x. x + imm12 % 4096) (leaf_base_read_eq fb sf sl rn sim rn_lt) in
+    rw (lt19_neq31 rd rd_lt) (
+    record {
+        lf_regs = leaf_map_set_preserves sf.regs sl.regs rd _ _ sim.lf_regs rd_lt veq;
+        lf_sp_f = sim.lf_sp_f;
+        lf_sp_l = sim.lf_sp_l;
+        lf_fp_saved = sim.lf_fp_saved ∙ ap (λ x. x % MOD64) (sym (map_set_other sl.regs rd _ REG_FP omega));
+        lf_lr_saved = sim.lf_lr_saved ∙ ap (λ x. x % MOD64) (sym (map_set_other sl.regs rd _ REG_LR omega));
+        lf_mem = sim.lf_mem;
+        lf_nzcv = sim.lf_nzcv;
+        lf_sys = sim.lf_sys;
+        lf_halted = sim.lf_halted
+    })
+leaf_step_preserves_sim os fb _ sf sl (leaf_sub_imm {rd} {rn} {imm12} rd_lt rn_lt) sim =
+    let veq = ap (λ x. x + MOD64 - imm12 % 4096) (leaf_base_read_eq fb sf sl rn sim rn_lt) in
+    rw (lt19_neq31 rd rd_lt) (
+    record {
+        lf_regs = leaf_map_set_preserves sf.regs sl.regs rd _ _ sim.lf_regs rd_lt veq;
+        lf_sp_f = sim.lf_sp_f;
+        lf_sp_l = sim.lf_sp_l;
+        lf_fp_saved = sim.lf_fp_saved ∙ ap (λ x. x % MOD64) (sym (map_set_other sl.regs rd _ REG_FP omega));
+        lf_lr_saved = sim.lf_lr_saved ∙ ap (λ x. x % MOD64) (sym (map_set_other sl.regs rd _ REG_LR omega));
+        lf_mem = sim.lf_mem;
+        lf_nzcv = sim.lf_nzcv;
+        lf_sys = sim.lf_sys;
+        lf_halted = sim.lf_halted
+    })
+leaf_step_preserves_sim os fb _ sf sl (leaf_add_reg {rd} {rn} {rm} rd_lt rn_lt rm_lt) sim =
+    record {
+        lf_regs = leaf_reg_write_preserves sf.regs sl.regs rd _ _ sim.lf_regs rd_lt
+                    (rw (sim.lf_regs rn rn_lt, sim.lf_regs rm rm_lt) refl);
+        lf_sp_f = sim.lf_sp_f;
+        lf_sp_l = sim.lf_sp_l;
+        lf_fp_saved = sim.lf_fp_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_FP omega));
+        lf_lr_saved = sim.lf_lr_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_LR omega));
+        lf_mem = sim.lf_mem;
+        lf_nzcv = sim.lf_nzcv;
+        lf_sys = sim.lf_sys;
+        lf_halted = sim.lf_halted
+    }
+leaf_step_preserves_sim os fb _ sf sl (leaf_sub_reg {rd} {rn} {rm} rd_lt rn_lt rm_lt) sim =
+    record {
+        lf_regs = leaf_reg_write_preserves sf.regs sl.regs rd _ _ sim.lf_regs rd_lt
+                    (rw (sim.lf_regs rn rn_lt, sim.lf_regs rm rm_lt) refl);
+        lf_sp_f = sim.lf_sp_f;
+        lf_sp_l = sim.lf_sp_l;
+        lf_fp_saved = sim.lf_fp_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_FP omega));
+        lf_lr_saved = sim.lf_lr_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_LR omega));
+        lf_mem = sim.lf_mem;
+        lf_nzcv = sim.lf_nzcv;
+        lf_sys = sim.lf_sys;
+        lf_halted = sim.lf_halted
+    }
+leaf_step_preserves_sim os fb _ sf sl (leaf_adds_reg {rd} {rn} {rm} rd_lt rn_lt rm_lt) sim =
+    record {
+        lf_regs = leaf_reg_write_preserves sf.regs sl.regs rd _ _ sim.lf_regs rd_lt
+                    (rw (sim.lf_regs rn rn_lt, sim.lf_regs rm rm_lt) refl);
+        lf_sp_f = sim.lf_sp_f;
+        lf_sp_l = sim.lf_sp_l;
+        lf_fp_saved = sim.lf_fp_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_FP omega));
+        lf_lr_saved = sim.lf_lr_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_LR omega));
+        lf_mem = sim.lf_mem;
+        lf_nzcv = rw (sim.lf_regs rn rn_lt, sim.lf_regs rm rm_lt) refl;
+        lf_sys = sim.lf_sys;
+        lf_halted = sim.lf_halted
+    }
+leaf_step_preserves_sim os fb _ sf sl (leaf_subs_reg {rd} {rn} {rm} rd_lt rn_lt rm_lt) sim =
+    record {
+        lf_regs = leaf_reg_write_preserves sf.regs sl.regs rd _ _ sim.lf_regs rd_lt
+                    (rw (sim.lf_regs rn rn_lt, sim.lf_regs rm rm_lt) refl);
+        lf_sp_f = sim.lf_sp_f;
+        lf_sp_l = sim.lf_sp_l;
+        lf_fp_saved = sim.lf_fp_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_FP omega));
+        lf_lr_saved = sim.lf_lr_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_LR omega));
+        lf_mem = sim.lf_mem;
+        lf_nzcv = rw (sim.lf_regs rn rn_lt, sim.lf_regs rm rm_lt) refl;
+        lf_sys = sim.lf_sys;
+        lf_halted = sim.lf_halted
+    }
+leaf_step_preserves_sim os fb _ sf sl (leaf_mul {rd} {rn} {rm} rd_lt rn_lt rm_lt) sim =
+    record {
+        lf_regs = leaf_reg_write_preserves sf.regs sl.regs rd _ _ sim.lf_regs rd_lt
+                    (rw (sim.lf_regs rn rn_lt, sim.lf_regs rm rm_lt) refl);
+        lf_sp_f = sim.lf_sp_f;
+        lf_sp_l = sim.lf_sp_l;
+        lf_fp_saved = sim.lf_fp_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_FP omega));
+        lf_lr_saved = sim.lf_lr_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_LR omega));
+        lf_mem = sim.lf_mem;
+        lf_nzcv = sim.lf_nzcv;
+        lf_sys = sim.lf_sys;
+        lf_halted = sim.lf_halted
+    }
+leaf_step_preserves_sim os fb _ sf sl (leaf_udiv {rd} {rn} {rm} rd_lt rn_lt rm_lt) sim =
+    record {
+        lf_regs = leaf_reg_write_preserves sf.regs sl.regs rd _ _ sim.lf_regs rd_lt
+                    (rw (sim.lf_regs rn rn_lt, sim.lf_regs rm rm_lt) refl);
+        lf_sp_f = sim.lf_sp_f;
+        lf_sp_l = sim.lf_sp_l;
+        lf_fp_saved = sim.lf_fp_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_FP omega));
+        lf_lr_saved = sim.lf_lr_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_LR omega));
+        lf_mem = sim.lf_mem;
+        lf_nzcv = sim.lf_nzcv;
+        lf_sys = sim.lf_sys;
+        lf_halted = sim.lf_halted
+    }
+leaf_step_preserves_sim os fb _ sf sl (leaf_cset {rd} {c} rd_lt) sim =
+    record {
+        lf_regs = leaf_reg_write_preserves sf.regs sl.regs rd _ _ sim.lf_regs rd_lt
+                    (rw sim.lf_nzcv refl);
+        lf_sp_f = sim.lf_sp_f;
+        lf_sp_l = sim.lf_sp_l;
+        lf_fp_saved = sim.lf_fp_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_FP omega));
+        lf_lr_saved = sim.lf_lr_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_LR omega));
+        lf_mem = sim.lf_mem;
+        lf_nzcv = sim.lf_nzcv;
+        lf_sys = sim.lf_sys;
+        lf_halted = sim.lf_halted
+    }
+leaf_step_preserves_sim os fb _ sf sl (leaf_csel {rd} {rn} {rm} {c} rd_lt rn_lt rm_lt) sim =
+    record {
+        lf_regs = leaf_reg_write_preserves sf.regs sl.regs rd _ _ sim.lf_regs rd_lt
+                    (rw (sim.lf_nzcv, sim.lf_regs rn rn_lt, sim.lf_regs rm rm_lt) refl);
+        lf_sp_f = sim.lf_sp_f;
+        lf_sp_l = sim.lf_sp_l;
+        lf_fp_saved = sim.lf_fp_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_FP omega));
+        lf_lr_saved = sim.lf_lr_saved ∙ ap (λ x. x % MOD64) (sym (reg_read_write_other sl.regs rd _ REG_LR omega));
+        lf_mem = sim.lf_mem;
+        lf_nzcv = sim.lf_nzcv;
+        lf_sys = sim.lf_sys;
+        lf_halted = sim.lf_halted
+    }
+leaf_step_preserves_sim os fb _ sf sl leaf_nop sim =
+    record {
+        lf_regs = sim.lf_regs;
+        lf_sp_f = sim.lf_sp_f;
+        lf_sp_l = sim.lf_sp_l;
+        lf_fp_saved = sim.lf_fp_saved;
+        lf_lr_saved = sim.lf_lr_saved;
+        lf_mem = sim.lf_mem;
+        lf_nzcv = sim.lf_nzcv;
+        lf_sys = sim.lf_sys;
+        lf_halted = sim.lf_halted
+    }
+
+pub leaf_body_preserves_sim :
+    (os : Arm64Os) (fb : ℕ) (body : List Arm64Inst) (sf sl : Arm64State) →
+    AllPureLeaf body → LeafFrameSim fb sf sl →
+    LeafFrameSim fb (run_steps os body sf) (run_steps os body sl)
+leaf_body_preserves_sim os fb [] sf sl leaf_nil sim = sim
+leaf_body_preserves_sim os fb (inst ∷ rest) sf sl (leaf_cons p more) sim =
+    leaf_body_preserves_sim os fb rest (step os inst sf) (step os inst sl) more
+      (leaf_step_preserves_sim os fb inst sf sl p sim)
+
+-- Step 3: Epilogue restores `FP`, `LR`, `SP`, and returns to identical `PC`, yielding `ObsEq`.
+pub leaf_epilogue_recovers_obs_eq :
+    (os : Arm64Os) (fb : ℕ) (sf sl : Arm64State) →
+    fb + 16 < MOD64 →
+    reg_read sl.regs REG_FP < MOD64 → reg_read sl.regs REG_LR < MOD64 →
+    LeafFrameSim fb sf sl →
+    ObsEq fb (run_steps os leaf_epilogue sf) (run_steps os (i_ret ∷ []) sl)
+leaf_epilogue_recovers_obs_eq os fb sf sl fb_lt fp_lt lr_lt sim =
+    let r1 = reg_write sf.regs REG_FP (read_u64 sf.mem sf.sp) in
+    let r2 = reg_write r1 REG_LR (read_u64 sf.mem (sf.sp + 8)) in
+    let hfp : reg_read r2 REG_FP ≡ reg_read sl.regs REG_FP =
+        reg_read_write_other r1 REG_LR (read_u64 sf.mem (sf.sp + 8)) REG_FP omega
+        ∙ reg_read_write_same sf.regs REG_FP (read_u64 sf.mem sf.sp) refl
+        ∙ rw sim.lf_sp_f (ap (λ x. x % MOD64) sim.lf_fp_saved)
+        ∙ mod-mod (reg_read sl.regs REG_FP) MOD64
+        ∙ mod-eq_of_lt fp_lt in
+    let hlr : reg_read r2 REG_LR ≡ reg_read sl.regs REG_LR =
+        reg_read_write_same r1 REG_LR (read_u64 sf.mem (sf.sp + 8)) refl
+        ∙ rw sim.lf_sp_f (ap (λ x. x % MOD64) sim.lf_lr_saved)
+        ∙ mod-mod (reg_read sl.regs REG_LR) MOD64
+        ∙ mod-eq_of_lt lr_lt in
+    let hsp : pair_addr sf.sp 2 % MOD64 ≡ sl.sp =
+        rw sim.lf_sp_f (mod-mod (fb + 16) MOD64 ∙ mod-eq_of_lt fb_lt) ∙ sym sim.lf_sp_l in
+    record {
+        obs_regs = λ r r_lt. regs_eq r r_lt hfp hlr;
+        obs_sp = hsp;
+        obs_pc = hlr;
+        obs_mem = sim.lf_mem;
+        obs_sys = sim.lf_sys;
+        obs_halted = sim.lf_halted
+    }
+  where
+    regs_eq : (r : ℕ) → r < 31 →
+        reg_read (reg_write (reg_write sf.regs REG_FP (read_u64 sf.mem sf.sp)) REG_LR (read_u64 sf.mem (sf.sp + 8))) REG_FP ≡ reg_read sl.regs REG_FP →
+        reg_read (reg_write (reg_write sf.regs REG_FP (read_u64 sf.mem sf.sp)) REG_LR (read_u64 sf.mem (sf.sp + 8))) REG_LR ≡ reg_read sl.regs REG_LR →
+        reg_read (reg_write (reg_write sf.regs REG_FP (read_u64 sf.mem sf.sp)) REG_LR (read_u64 sf.mem (sf.sp + 8))) r ≡ reg_read sl.regs r
+    regs_eq r r_lt hfp hlr = go29 (decide r REG_FP)
+      where
+        go29 : (d : (r ≡ REG_FP) ⊎ (r ≢ REG_FP)) →
+            reg_read (reg_write (reg_write sf.regs REG_FP (read_u64 sf.mem sf.sp)) REG_LR (read_u64 sf.mem (sf.sp + 8))) r ≡ reg_read sl.regs r
+        go29 (inl e29) = rw e29 hfp
+        go29 (inr n29) = go30 (decide r REG_LR)
+          where
+            go30 : (d2 : (r ≡ REG_LR) ⊎ (r ≢ REG_LR)) →
+                reg_read (reg_write (reg_write sf.regs REG_FP (read_u64 sf.mem sf.sp)) REG_LR (read_u64 sf.mem (sf.sp + 8))) r ≡ reg_read sl.regs r
+            go30 (inl e30) = rw e30 hlr
+            go30 (inr n30) =
+                reg_read_write_other (reg_write sf.regs REG_FP (read_u64 sf.mem sf.sp)) REG_LR (read_u64 sf.mem (sf.sp + 8)) r n30
+                ∙ reg_read_write_other sf.regs REG_FP (read_u64 sf.mem sf.sp) r n29
+                ∙ sim.lf_regs r omega
+
+run_steps_append : (os : Arm64Os) (xs ys : List Arm64Inst) (s : Arm64State) →
+    run_steps os (xs ++ ys) s ≡ run_steps os ys (run_steps os xs s)
+run_steps_append os [] ys s = refl
+run_steps_append os (x ∷ xs) ys s = run_steps_append os xs ys (step os x s)
+
+-- Helper: a pure leaf body preserves `FP` and `LR` in the leaf execution.
+leaf_body_preserves_fp_lr :
+    (os : Arm64Os) (body : List Arm64Inst) (s : Arm64State) → AllPureLeaf body →
+    (reg_read (run_steps os body s).regs REG_FP ≡ reg_read s.regs REG_FP) ×
+    (reg_read (run_steps os body s).regs REG_LR ≡ reg_read s.regs REG_LR)
+leaf_body_preserves_fp_lr os [] s leaf_nil = (refl, refl)
+leaf_body_preserves_fp_lr os (inst ∷ rest) s (leaf_cons p more) =
+    let (hfp1, hlr1) = step_fp_lr p s in
+    let (hfp2, hlr2) = leaf_body_preserves_fp_lr os rest (step os inst s) more in
+    (hfp2 ∙ hfp1, hlr2 ∙ hlr1)
+  where
+    step_fp_lr : {i : Arm64Inst} → PureLeafInst i → (st : Arm64State) →
+        (reg_read (step os i st).regs REG_FP ≡ reg_read st.regs REG_FP) ×
+        (reg_read (step os i st).regs REG_LR ≡ reg_read st.regs REG_LR)
+    step_fp_lr (leaf_movz {rd} rd_lt) st =
+        (reg_read_write_other st.regs rd _ REG_FP omega, reg_read_write_other st.regs rd _ REG_LR omega)
+    step_fp_lr (leaf_add_imm {rd} rd_lt _) st =
+        rw (lt19_neq31 rd rd_lt) (map_set_other st.regs rd _ REG_FP omega, map_set_other st.regs rd _ REG_LR omega)
+    step_fp_lr (leaf_sub_imm {rd} rd_lt _) st =
+        rw (lt19_neq31 rd rd_lt) (map_set_other st.regs rd _ REG_FP omega, map_set_other st.regs rd _ REG_LR omega)
+    step_fp_lr (leaf_add_reg {rd} rd_lt _ _) st =
+        (reg_read_write_other st.regs rd _ REG_FP omega, reg_read_write_other st.regs rd _ REG_LR omega)
+    step_fp_lr (leaf_sub_reg {rd} rd_lt _ _) st =
+        (reg_read_write_other st.regs rd _ REG_FP omega, reg_read_write_other st.regs rd _ REG_LR omega)
+    step_fp_lr (leaf_adds_reg {rd} rd_lt _ _) st =
+        (reg_read_write_other st.regs rd _ REG_FP omega, reg_read_write_other st.regs rd _ REG_LR omega)
+    step_fp_lr (leaf_subs_reg {rd} rd_lt _ _) st =
+        (reg_read_write_other st.regs rd _ REG_FP omega, reg_read_write_other st.regs rd _ REG_LR omega)
+    step_fp_lr (leaf_mul {rd} rd_lt _ _) st =
+        (reg_read_write_other st.regs rd _ REG_FP omega, reg_read_write_other st.regs rd _ REG_LR omega)
+    step_fp_lr (leaf_udiv {rd} rd_lt _ _) st =
+        (reg_read_write_other st.regs rd _ REG_FP omega, reg_read_write_other st.regs rd _ REG_LR omega)
+    step_fp_lr (leaf_cset {rd} rd_lt) st =
+        (reg_read_write_other st.regs rd _ REG_FP omega, reg_read_write_other st.regs rd _ REG_LR omega)
+    step_fp_lr (leaf_csel {rd} rd_lt _ _) st =
+        (reg_read_write_other st.regs rd _ REG_FP omega, reg_read_write_other st.regs rd _ REG_LR omega)
+    step_fp_lr leaf_nop st = (refl, refl)
+
+-- End-to-end `omit_leaf_frame` soundness theorem:
+-- Omitting `stp x29, x30, [sp, #-16]!; mov x29, sp` and `ldp x29, x30, [sp], #16` around any
+-- pure leaf body produces an observably identical post-return architectural state.
+pub omit_leaf_frame_sound :
+    (os : Arm64Os) (body : List Arm64Inst) (s : Arm64State) →
+    16 ≤ s.sp → s.sp < MOD64 →
+    reg_read s.regs REG_FP < MOD64 → reg_read s.regs REG_LR < MOD64 →
+    AllPureLeaf body →
+    ObsEq (s.sp - 16)
+      (run_steps os (leaf_prologue ++ (body ++ leaf_epilogue)) s)
+      (run_steps os (body ++ (i_ret ∷ [])) s)
+omit_leaf_frame_sound os body s sp_ge sp_lt fp_lt lr_lt pure =
+    let sim0 = leaf_prologue_establishes_sim os s sp_ge sp_lt in
+    let sim1 = leaf_body_preserves_sim os (s.sp - 16) body (run_steps os leaf_prologue s) s pure sim0 in
+    let (hfp, hlr) = leaf_body_preserves_fp_lr os body s pure in
+    let fin = leaf_epilogue_recovers_obs_eq os (s.sp - 16)
+                (run_steps os body (run_steps os leaf_prologue s))
+                (run_steps os body s)
+                (omega (sp_ge, sp_lt))
+                (rw hfp fp_lt) (rw hlr lr_lt) sim1 in
+    rw (run_steps_append os leaf_prologue (body ++ leaf_epilogue) s,
+        run_steps_append os body leaf_epilogue (run_steps os leaf_prologue s),
+        run_steps_append os body (i_ret ∷ []) s) fin
+
+-- Stack-limit adjustment (`sub x28, x28, #frame_size` / `add x28, x28, #frame_size`) is a
+-- no-op on `REG_LIMIT` (`X28`) when no calls occur and `frame_size < 4096`.
+pub stack_limit_adj_roundtrip :
+    (os : Arm64Os) (frame_size : ℕ) (s : Arm64State) →
+    frame_size < 4096 → reg_read s.regs REG_LIMIT < MOD64 →
+    reg_read (run_steps os (i_sub_imm REG_LIMIT REG_LIMIT frame_size ∷
+                            (i_add_imm REG_LIMIT REG_LIMIT frame_size ∷ [])) s).regs REG_LIMIT ≡
+    reg_read s.regs REG_LIMIT
+stack_limit_adj_roundtrip os frame_size s hfs hlim =
+    let fmod : frame_size % 4096 ≡ frame_size = mod-eq_of_lt hfs in
+    let lim = s.regs REG_LIMIT in
+    let h1 : map_set s.regs REG_LIMIT ((lim + MOD64 - frame_size % 4096) % MOD64) REG_LIMIT ≡
+             (lim + MOD64 - frame_size % 4096) % MOD64 =
+        map_set_same s.regs REG_LIMIT ((lim + MOD64 - frame_size % 4096) % MOD64) in
+    map_set_same (step os (i_sub_imm REG_LIMIT REG_LIMIT frame_size) s).regs REG_LIMIT _
+    ∙ ap (λ x. (x + frame_size % 4096) % MOD64) h1
+    ∙ mod-add-mod (lim + MOD64 - frame_size % 4096) MOD64 (frame_size % 4096)
+    ∙ rw fmod (ap (λ x. x % MOD64) (omega hfs) ∙ add-mod_right lim MOD64 ∙ mod-eq_of_lt hlim)
+
+-- A pure leaf body also preserves `REG_LIMIT` (`X28`) identically.
+pub leaf_body_preserves_limit :
+    (os : Arm64Os) (body : List Arm64Inst) (s : Arm64State) → AllPureLeaf body →
+    reg_read (run_steps os body s).regs REG_LIMIT ≡ reg_read s.regs REG_LIMIT
+leaf_body_preserves_limit os [] s leaf_nil = refl
+leaf_body_preserves_limit os (inst ∷ rest) s (leaf_cons p more) =
+    leaf_body_preserves_limit os rest (step os inst s) more ∙ step_lim p s
+  where
+    step_lim : {i : Arm64Inst} → PureLeafInst i → (st : Arm64State) →
+        reg_read (step os i st).regs REG_LIMIT ≡ reg_read st.regs REG_LIMIT
+    step_lim (leaf_movz {rd} rd_lt) st = reg_read_write_other st.regs rd _ REG_LIMIT omega
+    step_lim (leaf_add_imm {rd} rd_lt _) st = rw (lt19_neq31 rd rd_lt) (map_set_other st.regs rd _ REG_LIMIT omega)
+    step_lim (leaf_sub_imm {rd} rd_lt _) st = rw (lt19_neq31 rd rd_lt) (map_set_other st.regs rd _ REG_LIMIT omega)
+    step_lim (leaf_add_reg {rd} rd_lt _ _) st = reg_read_write_other st.regs rd _ REG_LIMIT omega
+    step_lim (leaf_sub_reg {rd} rd_lt _ _) st = reg_read_write_other st.regs rd _ REG_LIMIT omega
+    step_lim (leaf_adds_reg {rd} rd_lt _ _) st = reg_read_write_other st.regs rd _ REG_LIMIT omega
+    step_lim (leaf_subs_reg {rd} rd_lt _ _) st = reg_read_write_other st.regs rd _ REG_LIMIT omega
+    step_lim (leaf_mul {rd} rd_lt _ _) st = reg_read_write_other st.regs rd _ REG_LIMIT omega
+    step_lim (leaf_udiv {rd} rd_lt _ _) st = reg_read_write_other st.regs rd _ REG_LIMIT omega
+    step_lim (leaf_cset {rd} rd_lt) st = reg_read_write_other st.regs rd _ REG_LIMIT omega
+    step_lim (leaf_csel {rd} rd_lt _ _) st = reg_read_write_other st.regs rd _ REG_LIMIT omega
+    step_lim leaf_nop st = refl
+
+-- ===========================================================================
+-- Part 4: ARM64 `.pfacts` Dead-Trap Elimination & Proved-Monotonic Lowering
+-- ===========================================================================
+
+-- 4a. Dead-trap elimination (`no_overflow` / `unreachable_trap` branch pruning).
+
+-- When `.pfacts` proves unsigned addition cannot overflow (`a64 + b64 < 2^64`),
+-- `ADDS` leaves carry flag `C = false`, so `eval_cond c_hs` is false and `B.HS trap` is never taken.
+pub pfacts_no_overflow_add_flag_c :
+    (a b : ℕ) → a % MOD64 + b % MOD64 < MOD64 → eval_cond c_hs (add_flags a b) ≡ false
+pfacts_no_overflow_add_flag_c a b no_ovf =
+    rw ((ltb-eq-true_iff (a % MOD64 + b % MOD64) MOD64).1 no_ovf) refl
+
+pub pfacts_no_overflow_add_trap_dead :
+    (os : Arm64Os) (rd rn rm trap_off : ℕ) (s : Arm64State) →
+    reg_read s.regs rn % MOD64 + reg_read s.regs rm % MOD64 < MOD64 →
+    let s_checked = run_steps os (i_adds_reg rd rn rm ∷ (i_b_cond c_hs trap_off ∷ [])) s in
+    let s_elided = step os (i_add_reg rd rn rm) s in
+    (s_checked.regs ≡ s_elided.regs) ×
+    (s_checked.mem ≡ s_elided.mem) ×
+    (s_checked.pc ≡ s.pc + 8) ×
+    (s_checked.halted ≡ s_elided.halted)
+pfacts_no_overflow_add_trap_dead os rd rn rm trap_off s no_ovf =
+    let fc = pfacts_no_overflow_add_flag_c (reg_read s.regs rn) (reg_read s.regs rm) no_ovf in
+    (refl, refl, rw fc omega, refl)
+
+-- When `.pfacts` proves unsigned subtraction cannot underflow (`b64 ≤ a64`),
+-- `SUBS` leaves carry flag `C = true`, so `eval_cond c_lo = false` and `B.LO trap` is dead.
+pub pfacts_no_underflow_sub_flag_lo :
+    (a b : ℕ) → b % MOD64 ≤ a % MOD64 → eval_cond c_lo (sub_flags a b) ≡ false
+pfacts_no_underflow_sub_flag_lo a b no_udf =
+    let hlt : ltb (a % MOD64) (b % MOD64) ≡ false = grind no_udf in
+    rw hlt refl
+
+pub pfacts_no_underflow_sub_trap_dead :
+    (os : Arm64Os) (rd rn rm trap_off : ℕ) (s : Arm64State) →
+    reg_read s.regs rm % MOD64 ≤ reg_read s.regs rn % MOD64 →
+    let s_checked = run_steps os (i_subs_reg rd rn rm ∷ (i_b_cond c_lo trap_off ∷ [])) s in
+    let s_elided = step os (i_sub_reg rd rn rm) s in
+    (s_checked.regs ≡ s_elided.regs) ×
+    (s_checked.mem ≡ s_elided.mem) ×
+    (s_checked.pc ≡ s.pc + 8) ×
+    (s_checked.halted ≡ s_elided.halted)
+pfacts_no_underflow_sub_trap_dead os rd rn rm trap_off s no_udf =
+    let flo = pfacts_no_underflow_sub_flag_lo (reg_read s.regs rn) (reg_read s.regs rm) no_udf in
+    (refl, refl, rw flo omega, refl)
+
+-- When `.pfacts` proves a register is nonzero (`0 < reg_read s.regs rt`), a divisor/null-check
+-- `CBZ rt, trap_off` never traps and falls through to `s.pc + 4`.
+pub pfacts_nonzero_cbz_trap_dead :
+    (os : Arm64Os) (rt trap_off : ℕ) (s : Arm64State) →
+    0 < reg_read s.regs rt →
+    (step os (i_cbz rt trap_off) s).pc ≡ s.pc + 4
+pfacts_nonzero_cbz_trap_dead os rt trap_off s pos =
+    let nz : eqb (reg_read s.regs rt) 0 ≡ false = (eqb-eq-false_iff (reg_read s.regs rt) 0).1 omega in
+    rw nz refl
+
+-- Linking dead-trap elimination directly to `ContractElision` (`unreachable_trap`).
+pub pfacts_contract_trap_unreachable :
+    (f : ContractedFn) (args : f.Arg) → f.requires args →
+    (f.checked args ≢ overflow_fault) × (f.checked args ≢ oob_fault)
+pfacts_contract_trap_unreachable f args req =
+    (unreachable_trap_not_overflow f args req, unreachable_trap_not_oob f args req)
+
+-- 4b. Proved-monotonic `ldr` / `str` / relaxed-LSE lowering under DRF / proved-monotonicity.
+
+-- Architectural step equivalence: `LDAR` vs plain `LDR [rn, #0]` (identical state transition
+-- once memory ordering is discharged by DRF/monotonicity).
+pub pfacts_monotonic_load_step :
+    (os : Arm64Os) (w : Width) (rt rn : ℕ) (s : Arm64State) →
+    step os (i_ldar w rt rn) s ≡ step os (i_ldr_uoff w rt rn 0) s
+pfacts_monotonic_load_step os w rt rn s =
+    ap (λ addr. record s { regs = reg_write s.regs rt (read_width w s.mem addr); pc = s.pc + 4 })
+      omega
+
+-- Architectural step equivalence: `STLR` vs plain `STR [rn, #0]`.
+pub pfacts_monotonic_store_step :
+    (os : Arm64Os) (w : Width) (rt rn : ℕ) (s : Arm64State) →
+    step os (i_stlr w rt rn) s ≡ step os (i_str_uoff w rt rn 0) s
+pfacts_monotonic_store_step os w rt rn s =
+    ap (λ addr. record s { mem = write_width w s.mem addr (reg_read s.regs rt); pc = s.pc + 4 })
+      omega
+
+-- Relaxed ARMv8.1 LSE `LDADD` (A=0, R=0): clears bits 23 and 22 (12582912 = 0x00C00000)
+-- from `LDADDAL` while performing the exact same atomic read-modify-write transition.
+abbrev pub encode_ldadd_relaxed : Width → ℕ → ℕ → ℕ → ℕ
+encode_ldadd_relaxed w rs rt rn =
+    width_bits w * 1073741824 + 941621248 + pack_rd_rn_rm rt rn rs
+
+pub encode_ldadd_relaxed_lt_u32 : (w : Width) (rs rt rn : ℕ) →
+    rs < 32 → rt < 32 → rn < 32 → encode_ldadd_relaxed w rs rt rn < MOD32
+encode_ldadd_relaxed_lt_u32 w8 rs rt rn h1 h2 h3 = omega
+encode_ldadd_relaxed_lt_u32 w16 rs rt rn h1 h2 h3 = omega
+encode_ldadd_relaxed_lt_u32 w32 rs rt rn h1 h2 h3 = omega
+encode_ldadd_relaxed_lt_u32 w64 rs rt rn h1 h2 h3 = omega
+
+-- Clearing A/R bits (`0x00C00000 = 12582912`) converts `LDADDAL` to relaxed `LDADD`.
+pub encode_ldadd_relaxed_diff : (w : Width) (rs rt rn : ℕ) →
+    encode_ldadd_relaxed w rs rt rn + 12582912 ≡ encode (i_ldaddal w rs rt rn)
+encode_ldadd_relaxed_diff w8 rs rt rn = omega
+encode_ldadd_relaxed_diff w16 rs rt rn = omega
+encode_ldadd_relaxed_diff w32 rs rt rn = omega
+encode_ldadd_relaxed_diff w64 rs rt rn = omega
+
+abbrev pub step_ldadd_relaxed : Arm64Os → Width → ℕ → ℕ → ℕ → Arm64State → Arm64State
+step_ldadd_relaxed os w rs rt rn s = step os (i_ldaddal w rs rt rn) s
+
+pub pfacts_relaxed_lse_ldadd_step :
+    (os : Arm64Os) (w : Width) (rs rt rn : ℕ) (s : Arm64State) →
+    step_ldadd_relaxed os w rs rt rn s ≡ step os (i_ldaddal w rs rt rn) s
+pfacts_relaxed_lse_ldadd_step os w rs rt rn s = refl
+
+-- Composing `Weak.drf_plain_load_matches_acquire` and `Weak.drf_plain_store_matches_release`
+-- with `ContractElision.atomic_weakening_sound` and `pfacts_monotonic_load_step`/`store_step`:
+-- Under DRF/proved-monotonicity, lowering `load_acquire`/`store_release` to `plain_load`/`plain_store`
+-- (and on ARM64, `LDAR`/`STLR` to `LDR`/`STR`) preserves race-freedom and all observed outcomes.
+pub pfacts_drf_monotonic_load_sound :
+    (os : Arm64Os) (w : Width) (rt rn : ℕ) (s_a : Arm64State)
+    (me loc : ℕ) (s_w : W.State) →
+    s_w.raced ≡ false →
+    W.all_seen (s_w.views me) (W.or_initial (s_w.messages loc)) ≡ true →
+    let s_acq = W.step me (W.load_acquire loc) 0 s_w in
+    let s_pln = W.step me (W.plain_load loc) 0 s_w in
+    (step os (i_ldar w rt rn) s_a ≡ step os (i_ldr_uoff w rt rn 0) s_a) ×
+    (s_pln.raced ≡ false) ×
+    (ok (s_acq.seen me) ≡ ok (s_pln.seen me))
+pfacts_drf_monotonic_load_sound os w rt rn s_a me loc s_w no_race all_s =
+    let (h_nr, h_seen, _) = drf_plain_load_matches_acquire me loc s_w no_race all_s in
+    (pfacts_monotonic_load_step os w rt rn s_a,
+     h_nr,
+     atomic_weakening_sound _ _ (sym (ap (λ f. f me) h_seen)))
+
+pub pfacts_drf_monotonic_store_sound :
+    (os : Arm64Os) (w : Width) (rt rn : ℕ) (s_a : Arm64State)
+    (me loc val : ℕ) (s_w : W.State) →
+    s_w.raced ≡ false →
+    W.all_seen (s_w.views me) (W.or_initial (s_w.messages loc)) ≡ true →
+    let s_rel = W.step me (W.store_release loc val) 0 s_w in
+    let s_pln = W.step me (W.plain_store loc val) 0 s_w in
+    (step os (i_stlr w rt rn) s_a ≡ step os (i_str_uoff w rt rn 0) s_a) ×
+    (s_pln.raced ≡ false) ×
+    (ok (W.at_age 0 (W.or_initial (s_rel.messages loc))).value ≡
+     ok (W.at_age 0 (W.or_initial (s_pln.messages loc))).value)
+pfacts_drf_monotonic_store_sound os w rt rn s_a me loc val s_w no_race all_s =
+    let (h_nr, h_val, _) = drf_plain_store_matches_release me loc val s_w no_race all_s in
+    (pfacts_monotonic_store_step os w rt rn s_a,
+     h_nr,
+     atomic_weakening_sound _ _ (sym h_val))
+
+-- ===========================================================================
+-- Part 5: `--no-debug-assertions` Wrapping Arithmetic Contract Semantics
+-- ===========================================================================
+
+-- Checked subtraction and multiplication (complementing `ContractElision.checked_add`).
+abbrev pub checked_sub : ℕ → ℕ → ℕ → Outcome ℕ
+checked_sub m a b = cond (ltb a m && leb b a) (ok (a - b)) overflow_fault
+
+abbrev pub checked_mul : ℕ → ℕ → ℕ → Outcome ℕ
+checked_mul m a b = cond (ltb (a * b) m) (ok (a * b)) overflow_fault
+
+-- `--no-debug-assertions` wrapping `+`, `-`, `*` modulo `m`.
+abbrev pub wrap_add : ℕ → ℕ → ℕ → ℕ
+wrap_add m a b = (a + b) % m
+
+abbrev pub wrap_sub : ℕ → ℕ → ℕ → ℕ
+wrap_sub m a b = (a + m - b % m) % m
+
+abbrev pub wrap_mul : ℕ → ℕ → ℕ → ℕ
+wrap_mul m a b = (a * b) % m
+
+-- Soundness of wrapping `+` when overflow is ruled out by a proved contract.
+pub no_debug_wrap_add_sound :
+    (a b m : ℕ) → a + b < m → checked_add m a b ≡ ok (wrap_add m a b)
+no_debug_wrap_add_sound a b m h =
+    nsw_nuw_add_matches_checked a b m h ∙ ap ok (sym (wrapping_add_matches_checked a b m h))
+
+-- Soundness of wrapping `-` when underflow/range is ruled out by a proved contract.
+pub no_debug_wrap_sub_sound :
+    (a b m : ℕ) → a < m → b ≤ a → checked_sub m a b ≡ ok (wrap_sub m a b)
+no_debug_wrap_sub_sound a b m ha hba =
+    let hb_mod : b % m ≡ b = mod-eq_of_lt (omega (ha, hba)) in
+    let hguard : (ltb a m && leb b a) ≡ true =
+        rw ((ltb-eq-true_iff a m).1 ha, (leb-eq-true_iff b a).1 hba) refl in
+    let hwrap : wrap_sub m a b ≡ a - b =
+        rw hb_mod (
+          ap (λ x. x % m) (omega hba)
+          ∙ add-mod_right (a - b) m
+          ∙ mod-eq_of_lt (omega (ha, hba))) in
+    rw hguard (ap ok (sym hwrap))
+
+-- Soundness of wrapping `*` when overflow is ruled out by a proved contract.
+pub no_debug_wrap_mul_sound :
+    (a b m : ℕ) → a * b < m → checked_mul m a b ≡ ok (wrap_mul m a b)
+no_debug_wrap_mul_sound a b m h =
+    rw ((ltb-eq-true_iff (a * b) m).1 h) (ap ok (sym (wrapping_mul_matches_checked a b m h)))
+
+-- 32-bit and 64-bit specializations for ARM64 `--no-debug-assertions` codegen.
+pub no_debug_wrap_add32 : (a b : ℕ) → a + b < MOD32 → checked_add MOD32 a b ≡ ok (wrap_add MOD32 a b)
+no_debug_wrap_add32 a b = no_debug_wrap_add_sound a b MOD32
+
+pub no_debug_wrap_sub32 : (a b : ℕ) → a < MOD32 → b ≤ a → checked_sub MOD32 a b ≡ ok (wrap_sub MOD32 a b)
+no_debug_wrap_sub32 a b = no_debug_wrap_sub_sound a b MOD32
+
+pub no_debug_wrap_mul32 : (a b : ℕ) → a * b < MOD32 → checked_mul MOD32 a b ≡ ok (wrap_mul MOD32 a b)
+no_debug_wrap_mul32 a b = no_debug_wrap_mul_sound a b MOD32
+
+pub no_debug_wrap_add64 : (a b : ℕ) → a + b < MOD64 → checked_add MOD64 a b ≡ ok (wrap_add MOD64 a b)
+no_debug_wrap_add64 a b = no_debug_wrap_add_sound a b MOD64
+
+pub no_debug_wrap_sub64 : (a b : ℕ) → a < MOD64 → b ≤ a → checked_sub MOD64 a b ≡ ok (wrap_sub MOD64 a b)
+no_debug_wrap_sub64 a b = no_debug_wrap_sub_sound a b MOD64
+
+pub no_debug_wrap_mul64 : (a b : ℕ) → a * b < MOD64 → checked_mul MOD64 a b ≡ ok (wrap_mul MOD64 a b)
+no_debug_wrap_mul64 a b = no_debug_wrap_mul_sound a b MOD64
+
+-- Necessity witness for wrapping subtraction: without a contract ruling out underflow
+-- (`3 - 5` in `u8`), checked subtraction faults while wrapping subtraction yields `ok 254`.
+pub unproved_sub_underflow_diverges : ok (wrap_sub 256 3 5) ≢ checked_sub 256 3 5
+unproved_sub_underflow_diverges = ok_neq_overflow 254
+
+-- Concrete `ContractedFn` instance linking wrapping `+`, `-`, `*` under `--no-debug-assertions`
+-- directly to `ContractElision.ContractedFn`, `elided_matches_checked`, and `all_calls_match`.
+pub record ArithArgs : Type 0 where
+  pub aa : ℕ
+  pub ab : ℕ
+  pub ac : ℕ
+  pub ad : ℕ
+
+abbrev pub checked_arith_kernel : ℕ → ArithArgs → Outcome ℕ
+checked_arith_kernel m x =
+    cond (ltb (x.aa * x.ab) m)
+      (cond (ltb (x.aa * x.ab + x.ac) m)
+        (checked_sub m (x.aa * x.ab + x.ac) x.ad)
+        overflow_fault)
+      overflow_fault
+
+abbrev pub wrap_arith_kernel : ℕ → ArithArgs → ℕ
+wrap_arith_kernel m x = wrap_sub m (wrap_add m (wrap_mul m x.aa x.ab) x.ac) x.ad
+
+pub wrapping_arith_contracted_fn : ℕ → ContractedFn
+wrapping_arith_contracted_fn m =
+    record {
+        Arg = ArithArgs;
+        Val = ℕ;
+        requires = λ x. (x.aa * x.ab + x.ac < m) × (x.ad ≤ x.aa * x.ab + x.ac);
+        no_overflow = λ x. (x.aa * x.ab + x.ac < m) × (x.ad ≤ x.aa * x.ab + x.ac);
+        no_oob = λ _. Unit {0};
+        checked = checked_arith_kernel m;
+        elided = wrap_arith_kernel m;
+        safe_agrees = λ x (hsum, hsub) _. kernel_agrees x hsum hsub;
+        contract_no_overflow = λ _ h. h;
+        contract_no_oob = λ _ _. tt
+    }
+  where
+    kernel_agrees : (x : ArithArgs) → x.aa * x.ab + x.ac < m → x.ad ≤ x.aa * x.ab + x.ac →
+        checked_arith_kernel m x ≡ ok (wrap_arith_kernel m x)
+    kernel_agrees x hsum hsub =
+        let hmul : x.aa * x.ab < m = omega hsum in
+        let hm_eq : wrap_mul m x.aa x.ab ≡ x.aa * x.ab = wrapping_mul_matches_checked x.aa x.ab m hmul in
+        let ha_eq : wrap_add m (wrap_mul m x.aa x.ab) x.ac ≡ x.aa * x.ab + x.ac =
+            rw hm_eq (wrapping_add_matches_checked (x.aa * x.ab) x.ac m hsum) in
+        let step1 : checked_arith_kernel m x ≡ checked_sub m (x.aa * x.ab + x.ac) x.ad =
+            rw ((ltb-eq-true_iff (x.aa * x.ab) m).1 hmul)
+              (ap (λ b. cond b (checked_sub m (x.aa * x.ab + x.ac) x.ad) overflow_fault)
+                ((ltb-eq-true_iff (x.aa * x.ab + x.ac) m).1 hsum)) in
+        step1 ∙ rw ha_eq (no_debug_wrap_sub_sound (x.aa * x.ab + x.ac) x.ad m hsum hsub)
+
+-- Whole-trace soundness under `--no-debug-assertions`: every call site satisfying the proved
+-- contract evaluates identically with wrapping arithmetic (`+`, `-`, `*`) and never faults.
+pub no_debug_all_calls_sound :
+    (m : ℕ) (calls : List ArithArgs) →
+    All (λ x. (x.aa * x.ab + x.ac < m) × (x.ad ≤ x.aa * x.ab + x.ac)) calls →
+    map (checked_arith_kernel m) calls ≡ map (λ x. ok (wrap_arith_kernel m x)) calls
+unfolding wrapping_arith_contracted_fn
+no_debug_all_calls_sound m calls all_req =
+    all_calls_match (wrapping_arith_contracted_fn m) calls all_req
