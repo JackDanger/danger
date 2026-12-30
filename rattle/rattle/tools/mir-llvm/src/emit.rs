@@ -1623,6 +1623,29 @@ enum Scope {
     Loop { top: String, hint: String },
 }
 
+/// Consecutive variants with consecutive tags, as almost every enum has.
+struct TagRun {
+    first_variant: u32,
+    first_tag: u64,
+    length: u64,
+}
+
+impl TagRun {
+    /// `None` for one or two tags, which are as cheap to compare, or when a variant inside the run
+    /// has no tag and isn't the one that every other tag stands for.
+    fn of(variants: &[crate::layout::VariantLayout], fallback: u32, width: u64) -> Option<TagRun> {
+        let tagged: Vec<(usize, u64)> = variants.iter().enumerate().filter_map(|(index, v)| Some((index, v.tag?))).collect();
+        let (&(first, first_tag), &(last, _)) = (tagged.first()?, tagged.last()?);
+        let mask = if width >= 64 { u64::MAX } else { (1 << width) - 1 };
+        let in_step = |index: usize| match variants[index].tag {
+            Some(tag) => tag.wrapping_sub(first_tag) & mask == (index - first) as u64,
+            None => index == fallback as usize,
+        };
+        let is_run = tagged.len() > 2 && width <= 64 && (first..=last).all(in_step);
+        is_run.then_some(TagRun { first_variant: first as u32, first_tag, length: (last - first + 1) as u64 })
+    }
+}
+
 struct LocalSlot {
     ty: Concrete,
     layout: Rc<Layout>,
@@ -2585,6 +2608,9 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         let tag = self.fresh();
         self.line(&format!("{tag} = load i{width}, ptr {at}, align 1"));
         let fallback = layout.untagged().unwrap_or(0);
+        if let Some(run) = TagRun::of(&variants, fallback, width) {
+            return Ok(self.variant_in_run(&run, &tag, width, fallback));
+        }
         let mut current = fallback.to_string();
         for (index, variant) in variants.iter().enumerate().rev() {
             if let Some(value) = variant.tag {
@@ -2596,6 +2622,35 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             }
         }
         Ok(current)
+    }
+
+    /// The variant whose tag this is, by its distance from the run's first tag. It gives what
+    /// comparing the tag with each variant's in turn would, for every tag.
+    fn variant_in_run(&mut self, run: &TagRun, tag: &str, width: u64, fallback: u32) -> String {
+        let int = Ty::Int(int_of_width(width as u32));
+        let mut distance = tag.to_string();
+        if run.first_tag != 0 {
+            distance = self.fresh();
+            self.line(&format!("{distance} = sub i{width} {tag}, {}", constant_text(int, run.first_tag as u128)));
+        }
+        let mut variant = distance.clone();
+        if width != 32 {
+            variant = self.fresh();
+            let resize = if width < 32 { "zext" } else { "trunc" };
+            self.line(&format!("{variant} = {resize} i{width} {distance} to i32"));
+        }
+        if run.first_variant != 0 {
+            let moved = self.fresh();
+            self.line(&format!("{moved} = add i32 {variant}, {}", run.first_variant));
+            variant = moved;
+        }
+        if width < 64 && run.length == 1 << width {
+            return variant;
+        }
+        let (within, chosen) = (self.fresh(), self.fresh());
+        self.line(&format!("{within} = icmp ult i{width} {distance}, {}", constant_text(int, run.length as u128)));
+        self.line(&format!("{chosen} = select i1 {within}, i32 {variant}, i32 {fallback}"));
+        chosen
     }
 
     fn rvalue(&mut self, rvalue: &Rvalue, target: Concrete) -> Result<Value> {
@@ -5404,6 +5459,39 @@ mod tests {
         assert!(ir.contains("define internal i64 @dispatch.test(ptr %table, ptr %a0) inlinehint #0 {"), "{ir}");
         assert!(ir.contains("tail call i64 @"), "{ir}");
         assert!(ir.contains(", !prof !1"), "{ir}");
+    }
+
+    #[test]
+    fn a_run_of_tags_is_read_by_subtraction_and_other_tags_one_by_one() {
+        let variants = |tags: &[Option<u64>]| -> Vec<crate::layout::VariantLayout> {
+            tags.iter().map(|&tag| crate::layout::VariantLayout { fields: vec![], offsets: vec![], tag }).collect()
+        };
+        let compared = |variants: &[crate::layout::VariantLayout], fallback: u32, tag: u64| {
+            variants.iter().position(|v| v.tag == Some(tag)).map_or(fallback, |index| index as u32)
+        };
+        let by_run = |run: &TagRun, fallback: u32, tag: u64| {
+            let distance = tag.wrapping_sub(run.first_tag) & 0xff;
+            if distance < run.length { distance as u32 + run.first_variant } else { fallback }
+        };
+        let runs: [(&[Option<u64>], u32); 5] = [
+            (&[Some(0), Some(1), Some(2), Some(3)], 0),
+            (&[None, Some(254), Some(255), Some(0), Some(1)], 0),
+            (&[Some(7), None, Some(9), Some(10)], 1),
+            (&[Some(3), Some(4), Some(5), None], 3),
+            (&[None, Some(8), Some(9), Some(10)], 3),
+        ];
+        for (tags, fallback) in runs {
+            let variants = variants(tags);
+            let run = TagRun::of(&variants, fallback, 8).unwrap();
+            for tag in 0..256 {
+                assert_eq!(by_run(&run, fallback, tag), compared(&variants, fallback, tag), "{tags:?} {tag}");
+            }
+        }
+        let others: [&[Option<u64>]; 4] =
+            [&[Some(0), Some(1)], &[Some(0), Some(2), Some(4)], &[Some(1), None, Some(3), Some(4)], &[Some(2), Some(1), Some(0)]];
+        for tags in others {
+            assert!(TagRun::of(&variants(tags), 0, 8).is_none(), "{tags:?}");
+        }
     }
 
     /// A program with `count` impls of trait 100, whose method returns the impl's number, and a

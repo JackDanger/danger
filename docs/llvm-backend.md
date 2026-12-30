@@ -103,6 +103,13 @@ added:
 - `noalias` on slice parameters (see "Calls and ABI"), which rests on Rust's aliasing rules rather
   than on MIR's semantics
 
+A `match` reads the variant from the tag. When the variants' tags are consecutive, as in almost every
+enum, the emitter subtracts the first tag and selects the untagged variant for a tag outside the run.
+That gives what comparing the tag with each variant's in turn gives, for every tag, so it claims
+nothing new about invalid ones. LLVM kept the comparisons before the jump table of a `match`, which
+made regex-automata's PikeVM about 1.45 times as slow as under rustc. Two tags, or tags with
+gaps, are still compared one by one.
+
 ## ARM vector operations
 
 The [NEON table](../rattle/rattle/library/core/src/arch/README.md#aarch64)
