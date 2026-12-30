@@ -2377,7 +2377,7 @@ fn ordinary_install_discovers_all_models_and_can_replay_a_fault_without_a_module
             .output()
             .unwrap(),
     );
-    assert!(plan.contains(r#""explorer":"local","planned":8"#), "{plan}");
+    assert!(plan.contains(r#""explorer":"local","outcome":"planned","exit_code":0,"planned":8"#), "{plan}");
     assert!(!p.0.join("Cargo.lock").exists() && !p.0.join("cache").exists());
     let doctor = stdout(p.run(&["doctor"]));
     assert!(

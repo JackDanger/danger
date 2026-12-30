@@ -201,7 +201,7 @@ fn a_proof_that_runs_out_of_time_says_which_claims_are_open() {
     assert!(run.text.contains("walk_rounds"), "{}", run.text);
     let run = p.run_with(&["prove", "w.dg", "--spec", "FenceWalk", "--fresh", "--timeout", "3", "--brief"], &[("DANGER_PROVE_ANSWERS", "off")]);
     assert_eq!(run.code, 2, "{}", run.text);
-    assert!(run.text.contains("\"verdict\":\"timeout\"") && run.text.contains("{\"id\":\"walk_rounds\",\"outcome\":\"undecided\""), "{}", run.text);
+    assert!(run.text.contains("\"verdict\":\"timeout\"") && run.text.contains("{\"claim\":\"walk_rounds\",\"kind\":\"claim\",\"outcome\":\"undecided\""), "{}", run.text);
     let run = p.run(&["prove", "w.dg", "--timeout", "soon"]);
     assert_eq!(run.code, 4, "{}", run.text);
 }

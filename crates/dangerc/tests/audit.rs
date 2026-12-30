@@ -201,7 +201,7 @@ fn every_model_of_a_package_is_audited() {
     let (code, text) = suite.run(&["audit", "app/Cargo.toml"]);
     assert!(code == 2 && text.contains("PACKAGE: WEAK, 1 of 2 models have strong claims"), "{text}");
     let (code, text) = suite.run(&["audit", "app", "--brief"]);
-    assert!(code == 2 && text.contains("\"models\":[") && text.contains("\"id\":\"break_worker_split_count\"") && text.contains("app/src/loose.dg"), "{text}");
+    assert!(code == 2 && text.contains("\"models\":[") && text.contains("\"claim\":\"break_worker_split_count\"") && text.contains("app/src/loose.dg"), "{text}");
     let (code, text) = suite.run(&["audit", "app", "--variant", "twice", "--json"]);
     assert!(code == 2 && text.contains("loose.dg") && !text.contains("exact.dg"), "{text}");
     write("src/broken.dg", "shared a: u8 = 0;\nproc p { store a = 1; }\ninvariant zero: a == 0;\nexpect [] => pass;\n");

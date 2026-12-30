@@ -195,12 +195,12 @@ fn watch(request: &Request) {
             let next = format!("prove one claim at a time with --only CLAIM, or give it longer with --timeout {}", spent.saturating_mul(4));
             if json {
                 let open: Vec<String> =
-                    open.iter().map(|c| format!("{{\"id\":{},\"outcome\":\"undecided\",\"reason\":{},\"next\":{}}}", quoted(c), quoted(&reason), quoted(&next))).collect();
-                println!(
+                    open.iter().map(|c| format!("{{\"claim\":{},\"outcome\":\"undecided\",\"reason\":{},\"next\":{}}}", quoted(c), quoted(&reason), quoted(&next))).collect();
+                brief::emit(&format!(
                     "{{\"version\":1,\"command\":\"prove\",\"input\":{},\"outcome\":\"undecided\",\"verdict\":\"timeout\",\"exit_code\":2,\"seconds\":{spent},\"open\":[{}]}}",
                     quoted(&file.display().to_string()),
                     open.join(",")
-                );
+                ));
             } else {
                 println!("UNDECIDED: danger prove ran out of its {spent} s (--timeout) with {} still open: {}", open.len(), open.join(", "));
                 println!("  next: {next}");
@@ -1349,7 +1349,8 @@ impl Answer {
             format!("{{\"claim\":{},\"reason\":{}}}", id.map_or_else(|| "null".into(), quoted), quoted(&format!("{short}{more}")))
         });
         format!(
-            "{{\"version\":1,\"command\":\"prove\",\"status\":{},\"exit_code\":{},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"limits\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{},\"not_checked\":{},\"unproved\":[{}]}}",
+            "{{\"version\":1,\"command\":\"prove\",\"outcome\":{},\"status\":{},\"exit_code\":{},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"limits\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{},\"not_checked\":{},\"unproved\":[{}]}}",
+            quoted(status),
             quoted(status),
             self.code,
             quoted(&headline),

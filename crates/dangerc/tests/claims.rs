@@ -859,11 +859,11 @@ fn a_brief_round_is_a_few_lines_and_names_what_is_open() {
     let lost = source("let t = load n; store n = t + 1;", "");
     let broken = p.run(&lost, &["check", "--brief"]);
     let report = broken.text.lines().next().unwrap();
-    assert!(broken.code == 1 && report.contains(r#""open":[{"id":"all","line":5,"outcome":"broken""#) && report.contains(r#""full":"danger check m.dg --json""#), "{report}");
-    assert!(!report.contains(r#""id":"few""#) && report.len() < 900, "{report}");
+    assert!(broken.code == 1 && report.contains(r#""open":[{"claim":"all","kind":"claim","line":5,"outcome":"broken""#) && report.contains(r#""full":"danger check m.dg --json""#), "{report}");
+    assert!(!report.contains(r#""claim":"few""#) && report.len() < 900, "{report}");
     let test = p.run(&lost, &["test", "--brief"]);
     let report = test.text.lines().next().unwrap();
-    assert!(test.code == 1 && report.contains(r#""cases":[{"mode":"coarse","expected":"pass""#), "{report}");
+    assert!(test.code == 1 && report.contains(r#""open":[{"claim":"all","kind":"case""#) && report.contains(r#""mode":"coarse","expected":"pass""#), "{report}");
     let fixed = source("fetch n += 1;", "");
     let mut round = 0;
     for command in ["check", "test", "audit", "prove"] {
@@ -875,6 +875,31 @@ fn a_brief_round_is_a_few_lines_and_names_what_is_open() {
     assert!(round < 4000, "{round} bytes");
     let refused = p.run("proc {", &["prove", "--brief"]);
     assert!(refused.code == 4 && refused.text.starts_with('{'), "{}", refused.text);
+}
+
+/// `check`, `audit`, `prove` and `test` answer `--brief` in one envelope, broken or not.
+#[test]
+fn every_brief_answer_has_the_same_envelope() {
+    let p = Project::new("envelope");
+    let source = |step: &str| format!("shared n: u32 = 0;\nproc p[i in 0..2] {{ {step} }}\ninvariant all: !(p[0].done() && p[1].done()) || n == 2;\nexpect [] => pass;\n");
+    for (step, broken) in [("let t = load n; store n = t + 1;", true), ("fetch n += 1;", false)] {
+        for command in ["check", "audit", "prove", "test"] {
+            let run = p.run(&source(step), &[command, "--brief"]);
+            let report = run.text.lines().next().unwrap_or_default();
+            assert!(report.starts_with(&format!(r#"{{"version":1,"command":"{command}""#)), "{command}: {}", run.text);
+            assert!(report.ends_with(&format!(r#","full":"danger {command} m.dg --json"}}"#)), "{command}: {report}");
+            let at = |key: &str| report.find(key).unwrap_or_else(|| panic!("{command} has no `{key}`: {report}"));
+            assert!(at(r#","outcome":"#) < at(r#","exit_code":"#) && at(r#","exit_code":"#) < at(r#","open":["#) && at(r#","open":["#) < report.rfind(r#","next":["#).unwrap_or(0), "{command}: {report}");
+            assert!(report.contains(&format!(r#""exit_code":{}"#, run.code)), "{command}: {report}");
+            assert!(report.contains(r#""open":["#) && report.contains(r#""next":["#), "{command}: {report}");
+            if broken && command != "audit" {
+                assert!(report.contains(r#""open":[{"claim":"all""#) && report.contains(r#""reason":"#), "{command}: {report}");
+            }
+            if !broken {
+                assert!(run.code == 0 && report.contains(r#""open":[]"#), "{command}: {report}");
+            }
+        }
+    }
 }
 
 #[test]
