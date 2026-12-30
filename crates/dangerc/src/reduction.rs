@@ -95,7 +95,7 @@ fn updates<'a>(program: &'a Program, proc: &Proc, body: &[&'a Stmt], changing: &
             StmtKind::Let { name, rhs: Rhs::Op(op), .. } if !flow::uses(proc, name) => op,
             _ => return None,
         };
-        let Op::Fetch { place, order, kind, value } = op else { return None };
+        let Op::Fetch { place, order, kind, value, .. } = op else { return None };
         let word = program.shared.iter().find(|w| w.name == place.name)?;
         let (SharedKind::Atomic { prim } | SharedKind::AtomicArray { prim, .. }) = &word.kind else { return None };
         if word.durable

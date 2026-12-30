@@ -236,7 +236,7 @@ fn together(program: &Program) -> Option<String> {
                 Op::Store { order, .. } => (order, order.releases()),
                 Op::Swap { order, .. } | Op::Fetch { order, .. } => (order, order.acquires() && order.releases()),
                 Op::Cas { success, failure, .. } => (success, success.acquires() && success.releases() && failure.acquires()),
-                Op::Fence | Op::Choose(_) => return,
+                Op::Fence(_) | Op::Choose(_) => return,
             };
             if *order == Ordering::SeqCst {
                 strong.insert(place.name.clone());
@@ -410,7 +410,7 @@ fn word(shared: &Shared) -> Option<String> {
 }
 
 fn process(p: &Proc, names: &mut Names) -> Option<String> {
-    let Proc { name, index, daemon: _, unfair: _, dormant, total, may_panic, environment: _, mailbox, only: _, body, hot_states, line: _ } = p;
+    let Proc { name, index, daemon: _, unfair: _, dormant, total, may_panic, environment: _, gpu_domain: _, mailbox, only: _, body, hot_states, line: _ } = p;
     for (is, what) in [(*dormant, "dormant"), (*total, "total"), (*may_panic, "may_panic"), (!hot_states.is_empty(), "hot")] {
         if is {
             return Some(format!("`{what}` of `{name}`"));
@@ -491,19 +491,19 @@ fn statement(s: &Stmt, names: &mut Names) -> Option<String> {
             Op::Store { order, .. } if names.0.contains(UNWINDS) && *order != Ordering::SeqCst => at("this `store` in a program that unwinds"),
             Op::Swap { .. } | Op::Fetch { .. } | Op::Cas { .. } if names.0.contains(UNWINDS) => at("a read-modify-write in a program that unwinds"),
             _ if op.place().and_then(|p| p.index.as_ref()).is_some_and(|index| stray(index, names).is_some()) => at("an index"),
-            Op::Load { place: _, order: _, until: None } => None,
-            Op::Load { place: _, order: _, until: Some((name, cond)) } => {
+            Op::Load { place: _, order: _, until: None, .. } => None,
+            Op::Load { place: _, order: _, until: Some((name, cond)), .. } => {
                 let mut names = names.clone();
                 names.extend([name]);
                 stray(cond, &names).and_then(|found| at(&found))
             }
-            Op::Store { place: _, order: _, value } | Op::Swap { place: _, order: _, value } | Op::Fetch { place: _, order: _, kind: _, value } => plain(value),
-            Op::Cas { place: _, success, failure, weak: false, old, new } if (*success == Ordering::SeqCst) == (*failure == Ordering::SeqCst) => plain(old).or_else(|| plain(new)),
-            Op::Cas { place, success, failure: _, weak, old: _, new: _ } => {
+            Op::Store { place: _, order: _, value, .. } | Op::Swap { place: _, order: _, value, .. } | Op::Fetch { place: _, order: _, kind: _, value, .. } => plain(value),
+            Op::Cas { place: _, success, failure, weak: false, old, new, .. } if (*success == Ordering::SeqCst) == (*failure == Ordering::SeqCst) => plain(old).or_else(|| plain(new)),
+            Op::Cas { place, success, weak, .. } => {
                 let order = if *success == Ordering::SeqCst { String::new() } else { format!("@{}", success.word()) };
                 at(&format!("`cas{}{order} {}`", if *weak { "_weak" } else { "" }, place.name))
             }
-            Op::Fence => at("a `fence`"),
+            Op::Fence(_) => at("a `fence`"),
             Op::Choose(_) => at("a `choose` whose value nothing takes"),
         },
         StmtKind::Lock { guard, lock: _, index, until, body } => {

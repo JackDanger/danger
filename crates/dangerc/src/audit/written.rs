@@ -181,7 +181,7 @@ fn weakened(op: &Op) -> Op {
     match &mut op {
         Op::Load { order, .. } | Op::Store { order, .. } | Op::Swap { order, .. } | Op::Fetch { order, .. } => *order = Ordering::Relaxed,
         Op::Cas { success, failure, .. } => (*success, *failure) = (Ordering::Relaxed, Ordering::Relaxed),
-        Op::Fence | Op::Choose(_) => {}
+        Op::Fence(_) | Op::Choose(_) => {}
     }
     op
 }
@@ -248,13 +248,13 @@ impl One<'_> {
         let op = &if is_weakened { weakened(op) } else { op.clone() };
         let order = |order: &Ordering| if *order == Ordering::SeqCst { String::new() } else { format!("@{}", order.word()) };
         match op {
-            Op::Load { place, order: how, until } => {
+            Op::Load { place, order: how, until, .. } => {
                 let until = until.as_ref().map_or(String::new(), |(name, cond)| format!(" until |{}| {}", plain(name), self.code(cond)));
                 format!("load{} {}{until}", order(how), self.place(place))
             }
-            Op::Store { place, order: how, value } => format!("store{} {} = {}", order(how), self.place(place), self.code(value)),
-            Op::Swap { place, order: how, value } => format!("swap{} {} = {}", order(how), self.place(place), self.code(value)),
-            Op::Fetch { place, order: how, kind, value } => {
+            Op::Store { place, order: how, value, .. } => format!("store{} {} = {}", order(how), self.place(place), self.code(value)),
+            Op::Swap { place, order: how, value, .. } => format!("swap{} {} = {}", order(how), self.place(place), self.code(value)),
+            Op::Fetch { place, order: how, kind, value, .. } => {
                 let sign = match kind {
                     FetchOp::Add => "+=",
                     FetchOp::Sub => "-=",
@@ -264,11 +264,11 @@ impl One<'_> {
                 };
                 format!("fetch{} {} {sign} {}", order(how), self.place(place), self.code(value))
             }
-            Op::Cas { place, success, failure, weak, old, new } => {
+            Op::Cas { place, success, failure, weak, old, new, .. } => {
                 let word = if *weak { "cas_weak" } else { "cas" };
                 format!("{word}@{}/{} {}: {} => {}", success.word(), failure.word(), self.place(place), self.code(old), self.code(new))
             }
-            Op::Fence => "fence".into(),
+            Op::Fence(_) => "fence".into(),
             Op::Choose(range) => format!("choose({})", self.code(range)),
         }
     }

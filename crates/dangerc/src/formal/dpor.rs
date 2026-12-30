@@ -129,7 +129,7 @@ fn classify_op(op: &Op) -> TaggedOp {
         | Op::Cas { place, .. } => {
             TaggedOp { var: Some(place.name.clone()), writes: true, mover: Mover::Non }
         }
-        Op::Fence => TaggedOp { var: None, writes: true, mover: Mover::Non },
+        Op::Fence(_) => TaggedOp { var: None, writes: true, mover: Mover::Non },
         Op::Choose(_) => TaggedOp { var: None, writes: false, mover: Mover::Both },
     }
 }

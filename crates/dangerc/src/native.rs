@@ -556,11 +556,11 @@ impl Emitter<'_> {
 
     fn operation(&self, op: &Op) -> String {
         match op {
-            Op::Load { place, order, until: Some((name, cond)) } => self.load_until(place, *order, name, cond),
-            Op::Load { place, order, until: None } => format!("{}.load({})", self.place(place), order.rust()),
-            Op::Store { place, order, value } => format!("{}.store({}, {})", self.place(place), render(value), order.rust()),
-            Op::Swap { place, order, value } => format!("{}.swap({}, {})", self.place(place), render(value), order.rust()),
-            Op::Fetch { place, order, kind, value } => match kind.checked() {
+            Op::Load { place, order, until: Some((name, cond)), .. } => self.load_until(place, *order, name, cond),
+            Op::Load { place, order, until: None, .. } => format!("{}.load({})", self.place(place), order.rust()),
+            Op::Store { place, order, value, .. } => format!("{}.store({}, {})", self.place(place), render(value), order.rust()),
+            Op::Swap { place, order, value, .. } => format!("{}.swap({}, {})", self.place(place), render(value), order.rust()),
+            Op::Fetch { place, order, kind, value, .. } => match kind.checked() {
                 Some(check) => format!(
                     "{{ let __value = {}; let __previous = {}.{}(__value, {}); if cfg!(debug_assertions) {{ __previous.{check}(__value).expect(\"fetch {}= overflowed\"); }} __previous }}",
                     render(value),
@@ -571,7 +571,7 @@ impl Emitter<'_> {
                 ),
                 None => format!("{}.{}({}, {})", self.place(place), kind.method(), render(value), order.rust()),
             },
-            Op::Cas { place, success, failure, weak, old, new } => format!(
+            Op::Cas { place, success, failure, weak, old, new, .. } => format!(
                 "{}.{}({}, {}, {}, {})",
                 self.place(place),
                 if *weak { "compare_exchange_weak" } else { "compare_exchange" },
@@ -580,7 +580,7 @@ impl Emitter<'_> {
                 success.rust(),
                 failure.rust()
             ),
-            Op::Fence => "std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst)".into(),
+            Op::Fence(_) => "std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst)".into(),
             Op::Choose(range) => format!("__dg_choose({})", render(range)),
         }
     }

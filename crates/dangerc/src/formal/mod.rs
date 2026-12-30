@@ -49,6 +49,8 @@ pub enum MemoryModel {
     X86Tso,
     Arm64,
     Rc11,
+    Ptx,
+    Spirv,
 }
 
 impl MemoryModel {
@@ -57,6 +59,8 @@ impl MemoryModel {
             "x86_64" | "x86-tso" | "tso" => Some(Self::X86Tso),
             "aarch64" | "arm64" | "armv8" => Some(Self::Arm64),
             "rc11" | "c11" => Some(Self::Rc11),
+            "ptx" | "cuda" | "ptx-scopes" => Some(Self::Ptx),
+            "spirv" | "vulkan" | "spirv-memory" => Some(Self::Spirv),
             _ => None,
         }
     }
@@ -66,6 +70,8 @@ impl MemoryModel {
             Self::X86Tso => "x86_64 (TSO)",
             Self::Arm64 => "aarch64 (ARMv8)",
             Self::Rc11 => "rc11",
+            Self::Ptx => "ptx (PTX Scopes)",
+            Self::Spirv => "spirv (Vulkan/SPIR-V)",
         }
     }
 
@@ -74,6 +80,8 @@ impl MemoryModel {
             Self::X86Tso => "x86_64",
             Self::Arm64 => "aarch64",
             Self::Rc11 => "rc11",
+            Self::Ptx => "ptx",
+            Self::Spirv => "spirv",
         }
     }
 }

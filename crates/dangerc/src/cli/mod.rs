@@ -255,6 +255,7 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
         "lock" => return lockfile::run(options).map(Some),
         "bisect" => return bisect::run(options).map(Some),
         "validate-arm64" => return crate::arm64_validate::run(options).map(Some),
+        "validate-win64" => return crate::win64_validate::run(options).map(Some),
         "sim" => return sim::run(options).map(Some),
         "replay" => return crate::trace_replay::run(options).map(Some),
         "demo" => match options {

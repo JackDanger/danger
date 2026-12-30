@@ -114,17 +114,43 @@ fn expect(tokens: &[Token], at: &mut usize, text: &str, line: u32, hint: &str) -
     }
 }
 
+fn ordering_with_scope(tokens: &[Token], at: &mut usize, line: u32) -> Result<(Ordering, Option<MemScope>)> {
+    let order = ordering(tokens, at, line)?;
+    let scope = if tokens.get(*at).is_some_and(|t| t.is(".")) {
+        *at += 1;
+        let word = tokens.get(*at).map(|t| t.text.clone()).unwrap_or_default();
+        let scope = MemScope::parse(&word).ok_or_else(|| {
+            Error::at(
+                line,
+                format!("`.{word}` is not a memory scope: write cta, workgroup, queue_family, gpu, device or sys"),
+            )
+        })?;
+        *at += 1;
+        Some(scope)
+    } else {
+        None
+    };
+    Ok((order, scope))
+}
+
 /// Parses the operation at `tokens[start]`, and returns it with the index just past it.
 pub fn parse_op(tokens: &[Token], start: usize, line: u32) -> Result<(Op, usize)> {
     let word = tokens[start].text.clone();
     let mut at = start + 1;
     let mut orders = Vec::new();
+    let mut scope: Option<MemScope> = None;
     if tokens.get(at).is_some_and(|t| t.is("@")) {
         at += 1;
-        orders.push(ordering(tokens, &mut at, line)?);
+        let (ord, sc) = ordering_with_scope(tokens, &mut at, line)?;
+        orders.push(ord);
+        scope = sc;
         if tokens.get(at).is_some_and(|t| t.is("/")) {
             at += 1;
-            orders.push(ordering(tokens, &mut at, line)?);
+            let (ord2, sc2) = ordering_with_scope(tokens, &mut at, line)?;
+            orders.push(ord2);
+            if scope.is_none() {
+                scope = sc2;
+            }
         }
     }
     if orders.len() == 2 && !word.starts_with("cas") {
@@ -151,7 +177,7 @@ pub fn parse_op(tokens: &[Token], start: usize, line: u32) -> Result<(Op, usize)
             } else {
                 None
             };
-            Op::Load { place, order, until }
+            Op::Load { place, order, scope, until }
         }
         "store" | "swap" => {
             if word == "store" && matches!(order, Ordering::Acquire | Ordering::AcqRel) {
@@ -160,9 +186,9 @@ pub fn parse_op(tokens: &[Token], start: usize, line: u32) -> Result<(Op, usize)
             expect(tokens, &mut at, "=", line, &format!("v3 writes `{word} S = VALUE`"))?;
             let value = operand(tokens, &mut at, None, line, &format!("`{word}`"))?;
             if word == "store" {
-                Op::Store { place, order, value }
+                Op::Store { place, order, scope, value }
             } else {
-                Op::Swap { place, order, value }
+                Op::Swap { place, order, scope, value }
             }
         }
         "fetch" => {
@@ -171,7 +197,7 @@ pub fn parse_op(tokens: &[Token], start: usize, line: u32) -> Result<(Op, usize)
             })?;
             at += 1;
             let value = operand(tokens, &mut at, None, line, "`fetch`")?;
-            Op::Fetch { place, order, kind, value }
+            Op::Fetch { place, order, scope, kind, value }
         }
         _ => {
             expect(tokens, &mut at, ":", line, "v3 writes `cas S: OLD => NEW`")?;
@@ -182,7 +208,7 @@ pub fn parse_op(tokens: &[Token], start: usize, line: u32) -> Result<(Op, usize)
             if matches!(failure, Ordering::Release | Ordering::AcqRel) {
                 return Err(Error::at(line, format!("a `cas` cannot fail with `@{}`: a failed cas only loads", failure.word())));
             }
-            Op::Cas { place, success: order, failure, weak: word == "cas_weak", old, new }
+            Op::Cas { place, success: order, failure, scope, weak: word == "cas_weak", old, new }
         }
     };
     Ok((op, at))
@@ -489,31 +515,31 @@ impl Hoister<'_> {
             Ok(Place { name: place.name, index })
         };
         Ok(match op {
-            Op::Load { place, order, until } => {
+            Op::Load { place, order, scope, until } => {
                 if let Some((_, cond)) = &until {
                     if (0..cond.len()).any(|i| starts_op(cond, i)) {
                         return Err(Error::at(self.line, "a `load .. until` condition may not contain an operation"));
                     }
                 }
-                Op::Load { place: place_of(place, temps)?, order, until }
+                Op::Load { place: place_of(place, temps)?, order, scope, until }
             }
-            Op::Store { place, order, value } => {
+            Op::Store { place, order, scope, value } => {
                 let place = place_of(place, temps)?;
-                Op::Store { place, order, value: self.expression(&value, temps)? }
+                Op::Store { place, order, scope, value: self.expression(&value, temps)? }
             }
-            Op::Swap { place, order, value } => {
+            Op::Swap { place, order, scope, value } => {
                 let place = place_of(place, temps)?;
-                Op::Swap { place, order, value: self.expression(&value, temps)? }
+                Op::Swap { place, order, scope, value: self.expression(&value, temps)? }
             }
-            Op::Fetch { place, order, kind, value } => {
+            Op::Fetch { place, order, scope, kind, value } => {
                 let place = place_of(place, temps)?;
-                Op::Fetch { place, order, kind, value: self.expression(&value, temps)? }
+                Op::Fetch { place, order, scope, kind, value: self.expression(&value, temps)? }
             }
-            Op::Cas { place, success, failure, weak, old, new } => {
+            Op::Cas { place, success, failure, scope, weak, old, new } => {
                 let place = place_of(place, temps)?;
                 let old = self.expression(&old, temps)?;
                 let new = self.expression(&new, temps)?;
-                Op::Cas { place, success, failure, weak, old, new }
+                Op::Cas { place, success, failure, scope, weak, old, new }
             }
             other => other,
         })

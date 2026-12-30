@@ -411,7 +411,7 @@ impl Lowerer<'_, '_> {
     /// write: every op in the model is its own atomic step here, and the
     /// relational transition adds each recorded joint as a unit.
     fn leaf_op(&mut self, line: u32, op: &Op) -> Result<(), String> {
-        if matches!(op, Op::Fence) {
+        if matches!(op, Op::Fence(_)) {
             return Ok(());
         }
         let place = op
@@ -481,14 +481,14 @@ impl<'a> Lowerer<'_, 'a> {
                 _ => return Err(refused()),
             }
             let place = Place { name: name.text.clone(), index: None };
-            let fetch = |kind| Op::Fetch { place: place.clone(), order: Ordering::SeqCst, kind, value: value.to_owned() };
+            let fetch = |kind| Op::Fetch { place: place.clone(), order: Ordering::SeqCst, scope: None, kind, value: value.to_owned() };
             let op = match assign.text.as_str() {
                 "+=" => fetch(FetchOp::Add),
                 "-=" => fetch(FetchOp::Sub),
                 "|=" => fetch(FetchOp::Or),
                 "&=" => fetch(FetchOp::And),
                 "^=" => fetch(FetchOp::Xor),
-                "=" => Op::Store { place: place.clone(), order: Ordering::SeqCst, value: value.to_owned() },
+                "=" => Op::Store { place: place.clone(), order: Ordering::SeqCst, scope: None, value: value.to_owned() },
                 _ => return Err(refused()),
             };
             // The place must name a declared scalar ghost: aux code mutates

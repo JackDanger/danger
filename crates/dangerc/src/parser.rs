@@ -177,19 +177,20 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
                 program.variants.push(Variant { name, line });
             }
             "proc" | "machine" if next_is_ident => {
-                let (only, total, may_panic, environment) = proc_attributes(&attrs, &word, line)?;
-                if may_panic && !program.unwinds {
+                let pa = proc_attributes(&attrs, &word, line)?;
+                if pa.may_panic && !program.unwinds {
                     return Err(Error::at(line, format!("`#[may_panic]` needs `#![panic(unwind)]`: without it a panic aborts, so no `{word}` ends in `panicked`")));
                 }
                 p.bump();
                 let mut proc = if word == "proc" { p.proc_item(line)? } else { p.machine(line)? };
-                proc.only = only;
-                proc.total = total;
-                proc.may_panic = may_panic;
-                if environment && !proc.unfair {
+                proc.only = pa.only;
+                proc.total = pa.total;
+                proc.may_panic = pa.may_panic;
+                if pa.environment && !proc.unfair {
                     return Err(Error::at(line, format!("an `#[environment]` `{word}` is `unfair`: the world outside is never made to move")));
                 }
-                proc.environment = environment;
+                proc.environment = pa.environment;
+                proc.gpu_domain = pa.gpu_domain;
                 program.procs.push(proc);
             }
             "cover" if next_is_ident => {
@@ -576,9 +577,46 @@ fn by_index(name: String, iter: Tokens, mut body: Vec<Stmt>, written: &[Token], 
     Ok((k.clone(), crate::sugar::toks(&format!("0usize..{seq}.len()"), line), body))
 }
 
-fn proc_attributes(attrs: &[Token], what: &str, line: u32) -> Result<(Option<Only>, bool, bool, bool)> {
+fn parse_domain_attr(group: &[Token]) -> Option<(&str, u32)> {
+    // Matches `# [ name ( N ) ]`
+    if group.len() == 7
+        && group[0].is("#")
+        && group[1].is("[")
+        && group[2].is_ident()
+        && group[3].is("(")
+        && group[5].is(")")
+        && group[6].is("]")
+    {
+        let id = group[4].text.parse::<u32>().ok()?;
+        return Some((group[2].text.as_str(), id));
+    }
+    None
+}
+
+struct ProcAttrs {
+    only: Option<Only>,
+    total: bool,
+    may_panic: bool,
+    environment: bool,
+    gpu_domain: Option<GpuDomain>,
+}
+
+fn proc_attributes(attrs: &[Token], what: &str, line: u32) -> Result<ProcAttrs> {
     let (mut only, mut total, mut may_panic, mut environment) = (None, false, false, false);
+    let mut gpu_domain: Option<GpuDomain> = None;
     for group in attribute_groups(attrs) {
+        if let Some((kind, id)) = parse_domain_attr(&group) {
+            let dom = gpu_domain.get_or_insert_with(GpuDomain::default);
+            match kind {
+                "cta" | "workgroup" => dom.cta_or_wg = Some(id),
+                "queue_family" => dom.queue_family = Some(id),
+                "gpu" | "device" => dom.gpu_or_device = Some(id),
+                _ => {
+                    return Err(Error::at(line, format!("a `{what}` takes only `#[model]`, `#[native]`, `#[total]`, `#[may_panic]`, `#[environment]`, or GPU domain attributes (`#[cta(N)]`, `#[workgroup(N)]`, `#[queue_family(N)]`, `#[gpu(N)]`, `#[device(N)]`)")))
+                }
+            }
+            continue;
+        }
         match render(&group).as_str() {
             "# [ model ]" => only = Some(Only::Model),
             "# [ native ]" => only = Some(Only::Native),
@@ -586,14 +624,20 @@ fn proc_attributes(attrs: &[Token], what: &str, line: u32) -> Result<(Option<Onl
             "# [ may_panic ]" => may_panic = true,
             "# [ environment ]" => environment = true,
             _ => {
-                return Err(Error::at(line, format!("a `{what}` takes only `#[model]`, `#[native]`, `#[total]`, `#[may_panic]` or `#[environment]`")))
+                return Err(Error::at(line, format!("a `{what}` takes only `#[model]`, `#[native]`, `#[total]`, `#[may_panic]`, `#[environment]`, or GPU domain attributes (`#[cta(N)]`, `#[workgroup(N)]`, `#[queue_family(N)]`, `#[gpu(N)]`, `#[device(N)]`)")))
             }
         }
     }
     if total && may_panic {
         return Err(Error::at(line, format!("a `#[total]` `{what}` cannot panic, so it takes no `#[may_panic]`")));
     }
-    Ok((only, total, may_panic, environment))
+    Ok(ProcAttrs {
+        only,
+        total,
+        may_panic,
+        environment,
+        gpu_domain,
+    })
 }
 
 /// Rewrites `announce(E)` in `aux` code to hand `E` to every monitor; each keeps the events of the
@@ -1053,6 +1097,7 @@ impl Parser {
             total: false,
             may_panic: false,
             environment: false,
+            gpu_domain: None,
             mailbox: None,
             only: None,
             body: Vec::new(),
@@ -2119,7 +2164,20 @@ impl Parser {
             "fence" if next == ";" => {
                 self.bump();
                 self.bump();
-                self.one(StmtKind::OpStmt(Op::Fence))
+                self.one(StmtKind::OpStmt(Op::Fence(None)))
+            }
+            "fence" if next == "@" => {
+                self.bump();
+                self.bump();
+                let word = self.ident()?;
+                let scope = MemScope::parse(&word).ok_or_else(|| {
+                    Error::at(
+                        line,
+                        format!("`fence @{word}` is not a memory scope: write cta, workgroup, queue_family, gpu, device or sys"),
+                    )
+                })?;
+                self.expect(";")?;
+                self.one(StmtKind::OpStmt(Op::Fence(Some(scope))))
             }
             "if" => {
                 self.bump();

@@ -2638,7 +2638,7 @@ impl Run<'_, '_> {
                 write(e, kept)?;
                 Ok(Val::Result { ok: hit, good: Box::new(old), bad: Box::new(current) })
             }
-            Op::Fence | Op::Choose(_) => Ok(Val::Unit),
+            Op::Fence(_) | Op::Choose(_) => Ok(Val::Unit),
         }
     }
 
@@ -2673,7 +2673,7 @@ impl Run<'_, '_> {
                 let ok = e.terms.fresh("the cas succeeds", super::term::BOOL);
                 Ok(Val::Result { ok, good: Box::new(old), bad: Box::new(any(e)) })
             }
-            Op::Fence | Op::Choose(_) => Ok(Val::Unit),
+            Op::Fence(_) | Op::Choose(_) => Ok(Val::Unit),
         }
     }
 

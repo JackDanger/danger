@@ -71,7 +71,7 @@ fn op_tokens<'a>(op: &'a Op, visit: &mut dyn FnMut(&'a Token)) {
         | Op::Fetch { value: ts, .. }
         | Op::Choose(ts) => ts.iter().for_each(&mut *visit),
         Op::Cas { old, new, .. } => old.iter().chain(new).for_each(&mut *visit),
-        Op::Load { until: None, .. } | Op::Fence => {}
+        Op::Load { until: None, .. } | Op::Fence(_) => {}
     }
 }
 

@@ -313,6 +313,52 @@ pub struct Variant {
     pub line: u32,
 }
 
+/// GPU execution domain placement for a process (`#[cta(N)]`, `#[workgroup(N)]`,
+/// `#[queue_family(N)]`, `#[gpu(N)]`, `#[device(N)]`), matching `PtxScopes.antt`
+/// (`cta_of`, `gpu_of`) and `SpirvMemory.antt` (`wg_of`, `qf_of`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GpuDomain {
+    pub cta_or_wg: Option<u32>,
+    pub queue_family: Option<u32>,
+    pub gpu_or_device: Option<u32>,
+}
+
+/// GPU memory synchronization scope (`PtxScopes.antt` / `SpirvMemory.antt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemScope {
+    Cta,
+    Workgroup,
+    QueueFamily,
+    Gpu,
+    Device,
+    Sys,
+}
+
+impl MemScope {
+    pub fn parse(word: &str) -> Option<Self> {
+        Some(match word {
+            "cta" => Self::Cta,
+            "workgroup" | "wg" => Self::Workgroup,
+            "queue_family" | "qf" => Self::QueueFamily,
+            "gpu" | "gl" => Self::Gpu,
+            "device" | "dev" => Self::Device,
+            "sys" | "system" => Self::Sys,
+            _ => return None,
+        })
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Cta => "cta",
+            Self::Workgroup => "workgroup",
+            Self::QueueFamily => "queue_family",
+            Self::Gpu => "gpu",
+            Self::Device => "device",
+            Self::Sys => "sys",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Proc {
     pub name: String,
@@ -326,6 +372,8 @@ pub struct Proc {
     /// `#[environment]` on an `unfair` proc: the world outside, which may stop between its steps but
     /// not inside one, so each lock it takes it releases in the same step.
     pub environment: bool,
+    /// Optional GPU scope domain placement (`#[cta(N)]`, `#[workgroup(N)]`, `#[gpu(N)]`, etc.).
+    pub gpu_domain: Option<GpuDomain>,
     pub mailbox: Option<Mailbox>,
     pub only: Option<Only>,
     pub body: Vec<Stmt>,
@@ -748,18 +796,30 @@ impl FetchOp {
 /// `Choose` is an interleaving point.
 #[derive(Debug, Clone)]
 pub enum Op {
-    Load { place: Place, order: Ordering, until: Option<(String, Tokens)> },
-    Store { place: Place, order: Ordering, value: Tokens },
-    Swap { place: Place, order: Ordering, value: Tokens },
-    Fetch { place: Place, order: Ordering, kind: FetchOp, value: Tokens },
-    Cas { place: Place, success: Ordering, failure: Ordering, weak: bool, old: Tokens, new: Tokens },
-    Fence,
+    Load { place: Place, order: Ordering, scope: Option<MemScope>, until: Option<(String, Tokens)> },
+    Store { place: Place, order: Ordering, scope: Option<MemScope>, value: Tokens },
+    Swap { place: Place, order: Ordering, scope: Option<MemScope>, value: Tokens },
+    Fetch { place: Place, order: Ordering, scope: Option<MemScope>, kind: FetchOp, value: Tokens },
+    Cas { place: Place, success: Ordering, failure: Ordering, scope: Option<MemScope>, weak: bool, old: Tokens, new: Tokens },
+    Fence(Option<MemScope>),
     Choose(Tokens),
 }
 
 impl Op {
     pub fn is_interleaving_point(&self) -> bool {
         !matches!(self, Op::Choose(_))
+    }
+
+    pub fn scope(&self) -> Option<MemScope> {
+        match self {
+            Op::Load { scope, .. }
+            | Op::Store { scope, .. }
+            | Op::Swap { scope, .. }
+            | Op::Fetch { scope, .. }
+            | Op::Cas { scope, .. } => *scope,
+            Op::Fence(scope) => *scope,
+            Op::Choose(_) => None,
+        }
     }
 
     pub fn place(&self) -> Option<&Place> {
@@ -769,7 +829,7 @@ impl Op {
             | Op::Swap { place, .. }
             | Op::Fetch { place, .. }
             | Op::Cas { place, .. } => Some(place),
-            Op::Fence | Op::Choose(_) => None,
+            Op::Fence(_) | Op::Choose(_) => None,
         }
     }
 
@@ -779,7 +839,7 @@ impl Op {
             Op::Load { until, .. } => v.extend(until.iter().map(|(_, cond)| cond)),
             Op::Store { value, .. } | Op::Swap { value, .. } | Op::Fetch { value, .. } => v.push(value),
             Op::Cas { old, new, .. } => v.extend([old, new]),
-            Op::Fence => {}
+            Op::Fence(_) => {}
             Op::Choose(range) => v.push(range),
         }
         v
@@ -792,7 +852,7 @@ impl Op {
                 place.index.iter_mut().chain([value]).collect()
             }
             Op::Cas { place, old, new, .. } => place.index.iter_mut().chain([old, new]).collect(),
-            Op::Fence => Vec::new(),
+            Op::Fence(_) => Vec::new(),
             Op::Choose(range) => vec![range],
         }
     }
@@ -804,7 +864,7 @@ impl Op {
                 vec![*order]
             }
             Op::Cas { success, failure, .. } => vec![*success, *failure],
-            Op::Fence | Op::Choose(_) => Vec::new(),
+            Op::Fence(_) | Op::Choose(_) => Vec::new(),
         }
     }
 

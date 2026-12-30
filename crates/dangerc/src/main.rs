@@ -13,6 +13,7 @@ mod compiler;
 mod cone;
 mod daemon;
 mod diag;
+mod win64_validate;
 mod diagnose;
 mod endless;
 mod demo;
@@ -331,21 +332,21 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
                 invocation.selection.offline = true;
             }
             "--arch" => {
-                let value = args.next().ok_or("--arch takes x86_64, aarch64, or rc11")?;
+                let value = args.next().ok_or("--arch takes x86_64, aarch64, rc11, ptx, or spirv")?;
                 invocation.arch = Some(
                     formal::MemoryModel::parse(&value)
-                        .ok_or_else(|| format!("unknown memory model `{value}` (expected x86_64, aarch64, or rc11)"))?,
+                        .ok_or_else(|| format!("unknown memory model `{value}` (expected x86_64, aarch64, rc11, ptx, or spirv)"))?,
                 );
             }
             "--memory-model" => {
-                let value = args.next().ok_or("--memory-model takes x86_64, aarch64, rc11, acquire-release, or weak")?;
+                let value = args.next().ok_or("--memory-model takes x86_64, aarch64, rc11, ptx, spirv, acquire-release, or weak")?;
                 if let Ok(machine) = backend::Machine::parse(&value) {
                     invocation.machine = Some(machine);
                 } else if let Some(model) = formal::MemoryModel::parse(&value) {
                     invocation.arch = Some(model);
                 } else {
                     return Err(format!(
-                        "unknown memory model `{value}` (expected x86_64, aarch64, rc11, acquire-release, or weak)"
+                        "unknown memory model `{value}` (expected x86_64, aarch64, rc11, ptx, spirv, acquire-release, or weak)"
                     ));
                 }
             }

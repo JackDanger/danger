@@ -459,7 +459,7 @@ pub fn op_type(op: &Op, symbols: &Symbols, types: &BTreeMap<String, String>) -> 
     match op {
         Op::Load { .. } | Op::Swap { .. } | Op::Fetch { .. } => prim,
         Op::Cas { .. } => prim.map(|p| format!("Result<{p}, {p}>")),
-        Op::Store { .. } | Op::Fence => Some("()".into()),
+        Op::Store { .. } | Op::Fence(_) => Some("()".into()),
         Op::Choose(range) => infer(range, symbols, types),
     }
 }
@@ -1087,7 +1087,7 @@ impl Checker<'_> {
                 self.real(old)?;
                 self.real(new)
             }
-            Op::Fence => Ok(()),
+            Op::Fence(_) => Ok(()),
             Op::Choose(range) => self.real(range),
         }
     }

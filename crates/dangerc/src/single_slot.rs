@@ -26,6 +26,7 @@ fn load(s: &Stmt) -> Option<(&str, &Place)> {
                 place,
                 order: Ordering::SeqCst,
                 until: None,
+                ..
             }),
         ..
     } = &s.kind
@@ -40,6 +41,7 @@ fn store<'a>(s: &'a Stmt, value: &str) -> Option<&'a Place> {
         place,
         order: Ordering::SeqCst,
         value: expr,
+        ..
     }) = &s.kind
     else {
         return None;

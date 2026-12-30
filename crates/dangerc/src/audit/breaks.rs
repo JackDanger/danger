@@ -270,7 +270,7 @@ pub fn site(proc: &str, line: u32, op: &Op) -> u64 {
         Op::Swap { .. } => "swap",
         Op::Fetch { .. } => "fetch",
         Op::Cas { .. } => "cas",
-        Op::Fence | Op::Choose(_) => "",
+        Op::Fence(_) | Op::Choose(_) => "",
     };
     let text = format!("{proc} {line} {kind} {} {:?}", op.place().map_or(String::new(), shown), op.orderings());
     text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
@@ -587,7 +587,7 @@ impl Cutter<'_> {
             }
             let (line, name) = (s.line, shown(&place));
             let prim = self.symbols.atomics.get(&place.name).map(|(p, _)| p.clone()).unwrap_or_default();
-            let load = |order: Ordering| Op::Load { place: place.clone(), order, until: None };
+            let load = |order: Ordering| Op::Load { place: place.clone(), order, scope: None, until: None };
             let halves = |cutter: &mut Self, result: Option<&str>, order: Ordering, value: &dyn Fn(&str) -> Tokens| {
                 let (held, own) = match result {
                     Some(n) => (n.to_string(), false),
@@ -598,7 +598,7 @@ impl Cutter<'_> {
                     statement(
                         line,
                         &format!("store {name} (second half of `{source}`)"),
-                        StmtKind::OpStmt(Op::Store { place: place.clone(), order, value: value(&held) }),
+                        StmtKind::OpStmt(Op::Store { place: place.clone(), order, scope: None, value: value(&held) }),
                     ),
                 ];
                 if own {
@@ -643,7 +643,7 @@ impl Cutter<'_> {
                     let store = statement(
                         line,
                         &format!("store {name} (second half of `{source}`)"),
-                        StmtKind::OpStmt(Op::Store { place: place.clone(), order: *success, value: new.clone() }),
+                        StmtKind::OpStmt(Op::Store { place: place.clone(), order: *success, scope: None, value: new.clone() }),
                     );
                     let first = statement(line, &format!("load {name} (first half of `{source}`)"), StmtKind::Assign { name: held.clone(), op: load(*failure) });
                     let then = std::iter::once(store).chain(answer(format!("Ok({old})"))).collect();
@@ -652,11 +652,11 @@ impl Cutter<'_> {
                     cuts.push((number, vec![first, decide, rust(line, &format!("{held} = Default::default();"))]));
 
                     let number = self.new_break("unchecked", &place.name, line, format!("`{source}` writes without comparing"));
-                    let write = StmtKind::OpStmt(Op::Store { place: place.clone(), order: *success, value: new });
+                    let write = StmtKind::OpStmt(Op::Store { place: place.clone(), order: *success, scope: None, value: new });
                     let write = statement(line, &format!("store {name} (without comparing)"), write);
                     cuts.push((number, std::iter::once(write).chain(answer(format!("Ok({old})"))).collect()));
                 }
-                Op::Load { .. } | Op::Fence | Op::Choose(_) => {}
+                Op::Load { .. } | Op::Fence(_) | Op::Choose(_) => {}
             }
             return cuts;
         }

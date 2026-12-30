@@ -1026,21 +1026,21 @@ impl Lowerer<'_> {
             Op::Load { place, order, .. } => {
                 format!("{{ {}{} }}", self.access(place, "load", true, false, *order), self.loaded(place))
             }
-            Op::Store { place, order, value } => format!(
+            Op::Store { place, order, value, .. } => format!(
                 "{{ let __value = {}; {}{}{} = __value; }}",
                 render(value),
                 self.access(place, "store", false, true, *order),
                 self.written(place, "__value"),
                 place_model(place)
             ),
-            Op::Swap { place, order, value } => format!(
+            Op::Swap { place, order, value, .. } => format!(
                 "{{ let __value = {}; {}{}std::mem::replace(&mut {}, __value) }}",
                 render(value),
                 self.access(place, "swap", true, true, *order),
                 self.written(place, "__value"),
                 place_model(place)
             ),
-            Op::Fetch { place, order, kind, value } => format!(
+            Op::Fetch { place, order, kind, value, .. } => format!(
                 "{{ let __value = {}; {}let __previous = {}; let __next = {}; {}{} = __next; __previous }}",
                 render(value),
                 self.access(place, "fetch", true, true, *order),
@@ -1049,7 +1049,7 @@ impl Lowerer<'_> {
                 self.written(place, "__next"),
                 place_model(place)
             ),
-            Op::Cas { place, success, failure, weak, old, new } => {
+            Op::Cas { place, success, failure, weak, old, new, .. } => {
                 let spurious = if *weak { "__o.choose(2) == 1 && { __o.spurious = true; true }" } else { "false" };
                 format!(
                     "{{ let __old = {}; let __new = {}; let __seen = {}; if __seen == __old && !({spurious}) {{ {}{}{} = __new; Ok(__old) }} else {{ {}Err(__seen) }} }}",
@@ -1062,7 +1062,7 @@ impl Lowerer<'_> {
                     self.access(place, "cas", true, false, *failure),
                 )
             }
-            Op::Fence => "()".to_string(),
+            Op::Fence(_) => "()".to_string(),
             Op::Choose(range) => format!("__o.choose_range({})", render(range)),
         }
     }
@@ -1098,7 +1098,7 @@ impl Lowerer<'_> {
             None => String::new(),
         };
         match (op, target) {
-            (Op::Load { place, order, until: Some((name, cond)) }, target) => {
+            (Op::Load { place, order, until: Some((name, cond)), .. }, target) => {
                 let assign = target.map(|t| format!("{t} = __seen;")).unwrap_or_default();
                 let access = self.access(place, "load", true, false, *order);
                 let first_failure = if access.is_empty() {
