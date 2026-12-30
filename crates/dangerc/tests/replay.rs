@@ -225,3 +225,48 @@ fn ten_thousand_ops_with_eight_in_flight_are_searched_and_a_lost_write_among_the
     assert!(core.contains(r#""id": "lost""#) && core.contains(r#""id": "stale""#), "{text}");
     assert!(core.matches(r#""id""#).count() < 40, "{text}");
 }
+
+/// The shape of a soak's history: rounds of two dozen writes in flight at once on keys apart, hundreds
+/// of writes that never return and that nothing reads, and in each round a write invoked first that
+/// has to take effect after a clear invoked later, which returns sooner. Searched in the order the ops
+/// were invoked, the first write goes first, and every order of the others under it is searched before
+/// it moves; the op that has to take effect soonest goes first instead. The bound on the states is
+/// what keeps it so: about one a step, not one per order.
+#[test]
+fn a_soak_history_with_many_writes_in_flight_and_many_that_never_return_decides_in_few_states() {
+    let mut seed: u64 = 11;
+    let mut next = |n: u64| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) % n };
+    let (mut ops, mut t, mut id) = (Vec::new(), 0u64, 0u64);
+    let mut op = |action: &str, args: String, invoke: u64, complete: Option<u64>, result: String| {
+        id += 1;
+        let (complete, outcome) = complete.map_or(("null".to_string(), "info"), |c| (c.to_string(), "ok"));
+        ops.push(format!(r#"{{"id": {id}, "action": "{action}", "args": {{{args}}}, "invoke": {invoke}, "complete": {complete}, "outcome": "{outcome}", "result": {result}}}"#));
+    };
+    for round in 0..40u64 {
+        let x = 100 + round;
+        // Written first and returned last, it lands after the clear.
+        op("put", format!(r#""k": 0, "x": {x}"#), t, Some(t + 400), "null".into());
+        op("clear", r#""k": 0"#.into(), t + 1, Some(t + 50), "null".into());
+        for k in 1..25u64 {
+            op("put", format!(r#""k": {k}, "x": {}"#, x + k), t + 2 + k, Some(t + 100 + next(250)), "null".into());
+        }
+        for _ in 0..15 {
+            op("put", format!(r#""k": {}, "x": {}"#, 25 + next(7), 1_000_000 + next(1000)), t + 2 + next(300), None, "null".into());
+        }
+        t += 500;
+        for k in 0..25u64 {
+            op("get", format!(r#""k": {k}"#), t + k, Some(t + k + 1), format!(r#"{{"out": {}}}"#, if k == 0 { x } else { x + k }));
+        }
+        t += 50;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("history");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("soak.json");
+    std::fs::write(&file, format!("{{\"format\": \"a soak\", \"ops\": [\n{}\n]}}\n", ops.join(",\n"))).unwrap();
+    let dg = fixture("keys.dg");
+    let Output { status, stdout, .. } = start::danger().args(["replay", dg.to_str().unwrap(), "--spec", "Keys", "--history", file.to_str().unwrap()]).output().expect("danger runs");
+    let text = String::from_utf8_lossy(&stdout);
+    assert_eq!(status.code(), Some(0), "{text}");
+    let states: usize = text.split(" states searched").next().and_then(|t| t.rsplit('(').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{text}"));
+    assert!(states < 20_000, "{states} states for {} ops: {text}", ops.len());
+}

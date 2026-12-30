@@ -38,7 +38,13 @@ use crate::lexer::render;
 
 /// The search, in the generated replayer's module, over `HState` with `step`, `view` and `hist_effect`.
 pub(crate) const HISTORY: &str = r##"
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
+
+/// Whether the sorted `big` holds every element of the sorted `small`.
+fn covers(big: &[u32], small: &[u32]) -> bool {
+    let mut k = 0;
+    small.iter().all(|x| { while k < big.len() && big[k] < *x { k += 1; } k < big.len() && big[k] == *x })
+}
 
 struct HOp { line: usize, at: String, raw: String, id: String, effect: bool, name: String, args: Vec<Option<Json>>, result: Option<Json>, after: Option<Json>, invoke: i128, complete: Option<i128>, pending: bool, follows: Vec<usize> }
 
@@ -211,7 +217,10 @@ struct Frame { candidates: Vec<usize>, at: usize, choice: usize, state: Option<H
 struct Search<'a> {
     ops: &'a [HOp], must: &'a [bool], check: &'a [bool], n: usize,
     lin: Vec<bool>, unlin: BTreeSet<usize>, open: BTreeSet<(i128, usize)>, left: usize,
-    seen: HashSet<(usize, Vec<u32>, (u64, u64))>, budget: usize, gave_up: bool,
+    // Each place: the ops that must (or that another op follows) and are left, and the state; with the
+    // sets of the other ops left that it was explored with. One explored with more of them left covers
+    // it, since an op that may be left out only adds orders while it is left.
+    seen: HashMap<(usize, Vec<u32>, (u64, u64)), Vec<Vec<u32>>>, stored: usize, followed: Vec<bool>, budget: usize, gave_up: bool,
     path: Vec<(usize, usize)>, saved: Vec<HState>,
     // When it collects, every place where each op that must is linearized: what is left, and the state.
     ends: Option<Vec<(Vec<usize>, HState)>>,
@@ -227,12 +236,14 @@ impl<'a> Search<'a> {
     fn new(ops: &'a [HOp], n: usize, must: &'a [bool], check: &'a [bool], budget: usize, done: &[usize], deadline: Vec<Option<i128>>) -> Self {
         let mut lin = vec![false; n];
         for &i in done { lin[i] = true; }
+        let mut followed = vec![false; n];
+        for o in &ops[..n] { for &f in &o.follows { if f < n { followed[f] = true; } } }
         Search {
             ops, must, check, n,
             unlin: (0..n).filter(|&i| !lin[i]).collect(),
             open: (0..n).filter(|&i| must[i] && !lin[i]).filter_map(|i| ops[i].complete.map(|c| (c, i))).collect(),
             left: (0..n).filter(|&i| must[i] && !lin[i]).count(),
-            lin, seen: HashSet::new(), budget, gave_up: false, path: Vec::new(), saved: Vec::new(), ends: None, furthest: None, deadline, latest: vec![i128::MIN],
+            lin, seen: HashMap::new(), stored: 0, followed, budget, gave_up: false, path: Vec::new(), saved: Vec::new(), ends: None, furthest: None, deadline, latest: vec![i128::MIN],
         }
     }
 
@@ -269,26 +280,36 @@ impl<'a> Search<'a> {
         let mut frames: Vec<Frame> = Vec::new();
         loop {
             // At the depth of the path, in `cur`.
-            if self.seen.len() >= self.budget { self.gave_up = true; return false; }
+            if self.stored >= self.budget { self.gave_up = true; return false; }
             // Every op invoked after the earliest outstanding completion is unlinearized.
             let bound = self.open.iter().next().map_or(i128::MAX, |c| c.0);
             if let Some(&first) = self.open.iter().next() { if self.furthest.map_or(true, |f| first > f) { self.furthest = Some(first); } }
             let m = self.ops[..self.n].partition_point(|o| o.invoke <= bound);
-            let mut key: Vec<u32> = self.unlin.range(..m).map(|&i| i as u32).collect();
             let latest = *self.latest.last().unwrap();
-            // Which ops with a deadline are still open is part of the place.
-            if !self.deadline.is_empty() { key.push(u32::MAX); key.extend(self.unlin.range(..m).filter(|&&i| self.deadline[i].is_some_and(|d| d >= latest)).map(|&i| i as u32)); }
-            if self.seen.insert((m, key, digest(&cur))) {
+            let fixed = |i: usize| self.must[i] || self.followed[i];
+            let key: Vec<u32> = self.unlin.range(..m).filter(|&&i| fixed(i)).map(|&i| i as u32).collect();
+            // An op past its deadline can no longer be taken, so it is not among the options.
+            let options: Vec<u32> = self.unlin.range(..m)
+                .filter(|&&i| !fixed(i) && self.deadline.get(i).copied().flatten().map_or(true, |d| d >= latest))
+                .map(|&i| i as u32).collect();
+            let sets = self.seen.entry((m, key, digest(&cur))).or_default();
+            let new = !sets.iter().any(|seen| covers(seen, &options));
+            if new { sets.retain(|seen| !covers(&options, seen)); sets.push(options); self.stored += 1; }
+            if new {
                 if self.left == 0 {
                     match &mut self.ends {
                         None => return true,
                         Some(ends) => ends.push((self.unlin.iter().copied().collect(), cur.clone())),
                     }
                 }
-                let candidates: Vec<usize> = self.unlin.range(..m).copied()
+                // The ops that must come first: one that may be left out is taken only where it is needed.
+                let mut candidates: Vec<usize> = self.unlin.range(..m).copied()
                     .filter(|&i| self.ops[i].follows.iter().all(|&f| f < self.n && self.lin[f]))
                     .filter(|&i| self.deadline.get(i).copied().flatten().map_or(true, |d| d >= latest))
                     .collect();
+                // The op that has to take effect soonest first: one that completes later can still take
+                // effect after it, and so see more of what came before.
+                candidates.sort_by_key(|&i| (!fixed(i), self.ops[i].complete.unwrap_or(i128::MAX), i));
                 frames.push(Frame { candidates, at: 0, choice: 0, state: Some(cur.clone()) });
                 if frames.len() > EVERY { let old = frames.len() - 1 - EVERY; frames[old].state = None; }
             } else {
@@ -301,6 +322,8 @@ impl<'a> Search<'a> {
                 while f.at < f.candidates.len() {
                     let i = f.candidates[f.at];
                     let mut after = hop_apply(&self.ops[i], self.check[i], &cur);
+                    // An op that may be left out and here changes nothing is left: taking it only loses it.
+                    if !self.must[i] && !self.followed[i] { while f.choice < after.len() && after[f.choice] == cur { f.choice += 1; } }
                     if f.choice < after.len() {
                         let choice = f.choice;
                         f.choice += 1;
@@ -329,7 +352,7 @@ impl<'a> Search<'a> {
 fn search(ops: &[HOp], n: usize, required: &[bool], budget: usize) -> (Found, usize, Option<(i128, usize)>) {
     let mut s = Search::new(ops, n, required, required, budget, &[], Vec::new());
     let found = s.go(initial());
-    let seen = s.seen.len();
+    let seen = s.stored;
     (if found { Found::Order((0..n).filter(|&i| s.lin[i] && !required[i]).count()) } else if s.gave_up { Found::GaveUp } else { Found::None }, seen, s.furthest)
 }
 
