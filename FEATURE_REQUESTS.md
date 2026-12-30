@@ -265,10 +265,11 @@ Where one does not hold yet, the gap is a request below.
   the standard library with a nightly `cargo -Zbuild-std` (`crates/dangerc/src/protect.rs`), once a
   compiler, about a minute. Done when it needs no nightly toolchain (a stable `-Zbranch-protection`, or a
   protected std that Danger ships), and when the llvm back end sets `branch-target-enforcement` too.
-- **Compute more of an effect's answer.** A choice that the guard fixes by `c == EXPR` is computed
-  (`parser/effects.rs` `pinned`); every other choice is looped over its domain. Done when a choice
-  bounded by the guard (`c < ver`, `c >= lo && c <= hi`) loops over the bounds instead of the domain,
-  and an equality under a top-level `||` fixes the choice in each branch.
+- **Narrow a choice by a bound on another choice's expression.** A choice is fixed by `c == EXPR`,
+  cut by `c < EXPR`-style bounds, or a union of these under a `||` (`parser/effects.rs` `pinned`);
+  anything else is looped over its domain. Done when a bound on an expression of the choice
+  (`c + 1 < hi`, `c / 2 == h`) and a `!=` that leaves a small domain narrow it too, and when a range
+  domain of a non-integer type (`char`) is cut by bounds.
 - **Effects of richer types.** An effect's arguments and result are integers, bools, arrays and tuples
   (the C ABI the host links). Done when a `String`, struct or `Result` crosses it, in the same wire form
   as `STEM_post`.

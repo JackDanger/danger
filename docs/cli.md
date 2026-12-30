@@ -480,7 +480,13 @@ the result; without it, the result is the last choice (or the tuple of the last 
 result). A result is an integer, a bool, an array of them, or a tuple of up to 12 of those. A parameter of a bound action may have no domain (`v: u64`); such an action is taken only
 through its effects. A typed choice that the guard fixes by an equality among its top-level `&&`s
 (`out == ver[p]`) is computed and checked against its domain, not looped over, so a call costs only
-the choices the guard leaves free (`fixtures/hosted/pinned.dg`). The spec's state may be of any
+the choices the guard leaves free (`fixtures/hosted/pinned.dg`). A typed integer choice over a range
+that the guard bounds (`out >= lo && out < hi`, `out <= ver`, either way round) is looped over the
+range cut by those bounds. Under a `||` whose every side fixes or bounds the choice
+(`out == a || out == b`, `(out < 3 || out > top)`), it is looped over the union of what each side
+leaves, each value once; bounds beside the `||` cut each of its ranges. The guard is still checked
+for each value, so a bound it reads loosely costs time, not answers (`fixtures/choices/narrowed.dg`).
+An expression in a bound or an equality may name earlier choices, not later ones. The spec's state may be of any
 size, with params as array lengths (`fixtures/hosted/big.dg`). A domain or guard reads a word of the
 state by value and anything else by reference, or as a copy where it borrows it (`f(&v)`), in the
 checker and in replay alike.

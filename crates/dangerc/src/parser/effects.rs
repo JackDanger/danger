@@ -422,38 +422,116 @@ fn state(out: &mut String, spec: &Spec) {
     writeln!(out, "shared {n}: Mutex<__dg_spec_{n}> level 0 = __dg_spec_{n}_init();").unwrap();
 }
 
-/// The loops over the choices, with `inner` innermost.
-/// The choices that the guard fixes by an equality, `c == EXPR` or `EXPR == c` among its top-level
-/// `&&`s, where EXPR names neither `c` nor a later choice: each is computed, not looped over, so a
-/// call costs what the free choices do. Only a choice with a type is fixed, so that EXPR has it.
-fn pinned(effect: &Effect, guard: Option<&Tokens>) -> Vec<Option<Tokens>> {
-    let mut out = vec![None; effect.choices.len()];
-    let Some(guard) = guard else { return out };
-    let conjuncts = split_top(guard, "&&");
-    for (k, (c, _, ty)) in effect.choices.iter().enumerate() {
-        if ty.is_none() {
+/// One part of the values a guard leaves a choice: one value, or a range of the choice's domain cut
+/// by bounds (each `(EXPR, strict)`).
+#[derive(Clone)]
+enum Piece {
+    Value(Tokens),
+    Range { lower: Vec<(Tokens, bool)>, upper: Vec<(Tokens, bool)> },
+}
+
+/// The integer types, whose bounds can be moved by one.
+const INTEGERS: [&str; 12] = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
+
+/// `( E )` to `E`, where the parentheses hold the whole of it.
+fn unwrapped(tokens: &[Token]) -> &[Token] {
+    let mut t = tokens;
+    while t.len() >= 2 && t[0].is("(") && t[t.len() - 1].is(")") {
+        let inner = &t[1..t.len() - 1];
+        // `(a) + (b)` is not one parenthesis: the inner part must be balanced on its own.
+        let mut depth = 0i32;
+        if inner.iter().any(|x| {
+            depth += i32::from(x.is("(")) - i32::from(x.is(")"));
+            depth < 0
+        }) {
+            break;
+        }
+        t = inner;
+    }
+    t
+}
+
+/// What a conjunction of the guard leaves choice `c`, as pieces: a `c == EXPR` among its `&&`s is
+/// one value; a `||` of parts that each narrow `c` is the union of their pieces, with the bounds of
+/// the conjunction added to each range; bounds alone (`c >= EXPR`, `c < EXPR`, either way round)
+/// are one range. `bounded` says whether the choice's type and domain allow ranges at all.
+fn narrowed(tokens: &[Token], c: &str, free: &dyn Fn(&[Token]) -> bool, bounded: bool) -> Option<Vec<Piece>> {
+    let one = |side: &[Token]| matches!(side, [t] if t.text == *c);
+    let (mut lower, mut upper, mut union) = (Vec::new(), Vec::new(), None);
+    for conjunct in split_top(unwrapped(tokens), "&&") {
+        let conjunct = unwrapped(&conjunct).to_vec();
+        let parts = split_top(&conjunct, "||");
+        if parts.len() > 1 {
+            if union.is_none() {
+                union = parts.iter().map(|part| narrowed(part, c, free, bounded)).collect::<Option<Vec<_>>>().map(|u| u.concat());
+            }
             continue;
         }
-        let later: Vec<&str> = effect.choices[k..].iter().map(|x| x.0.as_str()).collect();
-        let free = |e: &[Token]| !e.is_empty() && !e.iter().any(|t| later.contains(&t.text.as_str()));
-        for conjunct in &conjuncts {
-            if !split_top(conjunct, "||").len().eq(&1) {
-                continue;
-            }
-            let sides = split_top(conjunct, "==");
-            let [left, right] = sides.as_slice() else { continue };
-            let one = |side: &Tokens| matches!(side.as_slice(), [t] if t.text == *c);
+        if let [left, right] = split_top(&conjunct, "==").as_slice() {
             if one(left) && free(right) {
-                out[k] = Some(right.clone());
-            } else if one(right) && free(left) {
-                out[k] = Some(left.clone());
+                return Some(vec![Piece::Value(right.clone())]);
             }
-            if out[k].is_some() {
+            if one(right) && free(left) {
+                return Some(vec![Piece::Value(left.clone())]);
+            }
+            continue;
+        }
+        if !bounded {
+            continue;
+        }
+        // `c >= E` and `E <= c` bound it below; `c <= E` and `E >= c` above.
+        for (op, below, strict) in [(">=", true, false), (">", true, true), ("<=", false, false), ("<", false, true)] {
+            if let [left, right] = split_top(&conjunct, op).as_slice() {
+                if one(left) && free(right) {
+                    if below { lower.push((right.clone(), strict)) } else { upper.push((right.clone(), strict)) }
+                } else if one(right) && free(left) {
+                    if below { upper.push((left.clone(), strict)) } else { lower.push((left.clone(), strict)) }
+                }
                 break;
             }
         }
     }
+    if let Some(mut pieces) = union {
+        for piece in &mut pieces {
+            if let Piece::Range { lower: l, upper: u } = piece {
+                l.extend(lower.iter().cloned());
+                u.extend(upper.iter().cloned());
+            }
+        }
+        return Some(pieces);
+    }
+    (!lower.is_empty() || !upper.is_empty()).then(|| vec![Piece::Range { lower, upper }])
+}
+
+/// What the guard leaves each choice, where it leaves less than the domain: a value it fixes by
+/// `c == EXPR`, a range it cuts by bounds, or the union of these under a `||`. EXPR names neither `c`
+/// nor a later choice. A narrowed choice is looped over only these values, each still checked
+/// against the domain and the guard, so a call costs what the guard allows, not what the domain
+/// holds. Only a choice with a type is narrowed, so that EXPR has it; a range needs an integer type
+/// and a domain that is a range.
+fn pinned(effect: &Effect, guard: Option<&Tokens>) -> Vec<Option<Vec<Piece>>> {
+    let mut out = vec![None; effect.choices.len()];
+    let Some(guard) = guard else { return out };
+    for (k, (c, domain, ty)) in effect.choices.iter().enumerate() {
+        let Some(ty) = ty else { continue };
+        let later: Vec<&str> = effect.choices[k..].iter().map(|x| x.0.as_str()).collect();
+        let free = |e: &[Token]| !e.is_empty() && !e.iter().any(|t| later.contains(&t.text.as_str()));
+        let bounded = matches!(ty.as_slice(), [t] if INTEGERS.contains(&t.text.as_str())) && range_of(domain).is_some();
+        out[k] = narrowed(guard, c, &free, bounded);
+    }
     out
+}
+
+/// A domain `A..B` or `A..=B`, as `(A, B, inclusive)`.
+fn range_of(domain: &[Token]) -> Option<(Tokens, Tokens, bool)> {
+    for (op, inclusive) in [("..=", true), ("..", false)] {
+        if let [a, b] = split_top(unwrapped(domain), op).as_slice() {
+            if !a.is_empty() && !b.is_empty() {
+                return Some((a.clone(), b.clone(), inclusive));
+            }
+        }
+    }
+    None
 }
 
 /// Whether `value` is in `domain`: a range by its bounds, anything else by its items.
@@ -465,11 +543,63 @@ fn within(domain: &[Token], value: &str) -> String {
     }
 }
 
-fn choice_loops(effect: &Effect, pins: &[Option<Tokens>], inner: &str) -> String {
+/// The values of choice `p`, of type `t`, that `pieces` leave: a statement that binds each piece's
+/// bounds, then an iterator that walks the pieces in turn and skips a value an earlier piece gave.
+/// A range is the domain cut by the bounds, one more or less where a bound is strict and there is
+/// room; a bound it keeps too wide is harmless, since the guard is still checked.
+fn piece_values(p: &str, t: &str, domain: &[Token], pieces: &[Piece]) -> (String, String) {
+    let mut bind = String::new();
+    let mut walks = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        let (walk, has) = match piece {
+            Piece::Value(v) => {
+                let name = format!("__dg_{p}_v{i}");
+                write!(bind, "let {name}: {t} = {}; ", render(v)).unwrap();
+                (format!("std::iter::once({name}.clone())"), format!("*__x == {name}"))
+            }
+            Piece::Range { lower, upper } => {
+                let (a, b, inclusive) = range_of(domain).expect("a bounded choice has a range domain");
+                let (lo, hi) = (format!("__dg_{p}_lo{i}"), format!("__dg_{p}_hi{i}"));
+                write!(bind, "let mut {lo}: {t} = {}; ", render(&a)).unwrap();
+                for (e, strict) in lower {
+                    let e = if *strict { format!("<{t}>::saturating_add({}, 1)", render(e)) } else { format!("({})", render(e)) };
+                    write!(bind, "{{ let __e: {t} = {e}; if __e > {lo} {{ {lo} = __e; }} }} ").unwrap();
+                }
+                write!(bind, "let mut {hi}: {t} = {}; ", render(&b)).unwrap();
+                for (e, strict) in upper {
+                    // The end of `A..B` is past its last value; that of `A..=B` is its last value.
+                    let e = match (inclusive, *strict) {
+                        (false, false) => format!("<{t}>::saturating_add({}, 1)", render(e)),
+                        (true, true) => format!("<{t}>::saturating_sub({}, 1)", render(e)),
+                        _ => format!("({})", render(e)),
+                    };
+                    write!(bind, "{{ let __e: {t} = {e}; if __e < {hi} {{ {hi} = __e; }} }} ").unwrap();
+                }
+                let dots = if inclusive { "..=" } else { ".." };
+                (format!("({lo}{dots}{hi})"), format!("({lo}{dots}{hi}).contains(__x)"))
+            }
+        };
+        let walk = if seen.is_empty() { walk } else { format!("{walk}.filter(|__x: &{t}| !({}))", seen.join(" || ")) };
+        walks.push(walk);
+        seen.push(has);
+    }
+    let first = walks.remove(0);
+    let chain = walks.into_iter().fold(first, |all, w| format!("{all}.chain({w})"));
+    (bind, chain)
+}
+
+/// The loops over the choices, with `inner` innermost: over the domain for a free choice, over
+/// what the guard leaves for a narrowed one.
+fn choice_loops(effect: &Effect, pins: &[Option<Vec<Piece>>], inner: &str) -> String {
     let mut code = String::new();
     for ((p, domain, ty), pin) in effect.choices.iter().zip(pins) {
         match (pin, ty) {
-            (Some(value), Some(t)) => write!(code, "{{ let {p}: {} = {}; if {} {{ ", render(t), render(value), within(domain, p)).unwrap(),
+            (Some(pieces), Some(t)) => {
+                let t = render(t);
+                let (bind, values) = piece_values(p, &t, domain, pieces);
+                write!(code, "{{ {bind}for {p} in {values} {{ let {p}: {t} = {p}; if {} {{ ", within(domain, p)).unwrap()
+            }
             _ => {
                 let typed = ty.as_ref().map(|t| format!("let {p}: {} = {p}; ", render(t))).unwrap_or_default();
                 write!(code, "for {p} in ({}).into_iter() {{ {typed}", render(domain)).unwrap();
@@ -478,7 +608,7 @@ fn choice_loops(effect: &Effect, pins: &[Option<Tokens>], inner: &str) -> String
     }
     code.push_str(inner);
     for pin in pins {
-        code.push_str(if pin.is_some() { " } }" } else { " }" });
+        code.push_str(if pin.is_some() { " } } }" } else { " }" });
     }
     code
 }
