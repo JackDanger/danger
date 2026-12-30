@@ -4,8 +4,7 @@ Danger is Rust plus a few keywords for shared state. You write the concurrent pa
 small `.dg` model with claims about it. `danger check` runs every schedule of the model and gives you
 the exact steps of any run that breaks a claim. `danger build` compiles the same file to native code.
 
-**Changing Danger itself?** Read [CONTRIBUTING.md](CONTRIBUTING.md#rules-for-every-change) first. Read
-[FEATURE_REQUESTS.md](FEATURE_REQUESTS.md) before you start, and add to it when you finish.
+**Changing Danger itself?** Read [CONTRIBUTING.md](CONTRIBUTING.md#rules-for-every-change) first.
 
 ## Start
 

@@ -528,7 +528,7 @@ Except where a proof is named, none of these is proved yet. Each is stated so th
 
 ## Results
 
-Measured on CT 222, one run at a time, each under a 6 GB address limit, with the fork's `-O3`
+Measured on a 24-core x86-64 Linux host, one run at a time, each under a 6 GB address limit, with the fork's `-O3`
 build. The programs are in the fork's `compiler/interpreter/explore/`. Every run with
 `--preemptions` also has `--opaque heap,global,alloc,std::sync::arc`. States are counted with dangling
 pointers merged (see the proof obligations), which left every verdict as it was and cut states

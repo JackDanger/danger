@@ -2,11 +2,11 @@
 
 Danger's fork of [`anthropics/rattle`](https://github.com/anthropics/rattle) lives directly in
 [`rattle/`](../rattle/) inside this repository (folded in from `JackDanger/danger-rattle`). The fork
-keeps Rattle's front end, borrow checker, MIR, back ends, query engine and proofs. It adds Danger's
-syntax ([syntax.md](syntax.md)), a library that gives the syntax its native meaning, and an explorer
-that gives the same MIR its model meaning. A second back end, on LLVM, reads the same MIR for
+keeps Rattle's front end, borrow checker, MIR, backends, query engine and proofs. It adds Danger's
+syntax ([syntax-v3.md](syntax-v3.md)), a library that gives the syntax its native meaning, and an explorer
+that gives the same MIR its model meaning. A second backend, on LLVM, reads the same MIR for
 release builds on any architecture; [syntax-v3.md](syntax-v3.md) sets the rules that keep one
-meaning across back ends. The standalone LLVM path in [roadmap.md](roadmap.md) is the fallback if
+meaning across backends. The standalone LLVM path in [roadmap.md](archive/roadmap.md) is the fallback if
 the fork cannot be built or kept up.
 
 Paths below are relative to `rattle/rattle/` in this repository.
@@ -20,7 +20,7 @@ Paths below are relative to `rattle/rattle/` in this repository.
 - **Memory:** resolving `std`'s names in stage 1 takes 17 GB whatever `JOB_MEMORY` says
   (`reference/stage0/README.md`), and the test suite needs 32 GiB.
 - **Rebuilds:** once a trusted `build/rattle` exists, `./bootstrap.sh build/rattle` rebuilds in
-  about 19 minutes on CT 222, and `dev/fastloop.sh` builds a dev compiler from it in seconds
+  about 19 minutes on such a host, and `dev/fastloop.sh` builds a dev compiler from it in seconds
   (below).
 - **No shortcut:** the repo publishes no prebuilt compiler and no proof cache.
 - **Proofs:** a verdict needs the standard library proved by Bazel with the same compiler: the
@@ -28,53 +28,29 @@ Paths below are relative to `rattle/rattle/` in this repository.
   so the disk cache materializes every file a kit takes, and with
   `--//bazel:library_debug_assertions=false` for a release library. `scripts/rattle-proof-kit.sh`
   (`--release-library` for the release one), run on the host, hard-links that compiler, the
-  library's contracts and theorems and the checked logic into `~/dg/proofs/<hash>`, and
+  library's contracts and theorems and the checked logic into `$DANGER_FORK_ROOT/proofs/<hash>`, and
   `scripts/rattle-verdict.sh` proves programs against `current`, or `current-release` for a release
-  build, under `light`. A kit must prove a trivial program and refuse a read out of bounds before
+  build. A kit must prove a trivial program and refuse a read out of bounds before
   it is linked, so a bootstrap that Bazel hasn't followed leaves the last good kit in place. A kit
   also holds the library's sources, which must rebuild the proved interfaces and bodies byte for
   byte, and their `.references` for LLVM verdicts; `--extend KIT` adds them to an older kit.
 
 The fork's CI must run on that host, since nothing smaller can run the gate.
 
-**The build host is CT 222, `danger-lang`, on diligence.**
-- **Resources:** 24 cores (cpuset `0-15,17-18,22-23,26-28,30`: 16 performance threads and 8
-  efficiency cores), 36 GiB of memory, 100 GB of disk, Debian 13.
-- **The checkout:** user `builder` owns it at `~/rattle`. The `fork` remote is the private repo,
-  and rustup supplies the toolchain that `antt/rust-toolchain.toml` pins.
-- **Every job takes a lane:** `~/bin/lane DURATION CMD` runs it under one of three lane locks
-  (`~/lane1.lock` to `~/lane3.lock`), in a 10G scope with no swap, under `timeout`.
-  - `lane --both` takes `~/heavy.lock` and every lane, at 24G. It is only for `./bootstrap.sh`
-    and Bazel runs over 10G.
-  - Proof checks and runs under 2G use `~/bin/light` (`~/light.lock`, 2G) or no lock.
-  - A runaway job is then killed inside the container instead of swapping diligence.
-    `~/BUILDING.md` on the host has the details.
+Point `DANGER_BUILD_HOST` at a shell on that host, and the scripts run there.
+
 - **Iterate with the fast loop; prove with the bootstrap:**
-  - `dev/fastloop.sh ~/fastloop/trusted/rattle` is stage 3 of the bootstrap alone, run by a
-    trusted compiler: no prover, no O3 and no stage comparison. Each step reruns only when its
-    inputs change. A one-line edit in `compiler/syntax` or `compiler/interpreter` gives a usable
-    compiler in 14.4 s, against about 19 minutes for the bootstrap (measured 2026-12-20 on 24
-    cores). The first build in a checkout takes 13.7 minutes, nine of them Cargo's image.
+  - `dev/fastloop.sh TRUSTED_RATTLE` is stage 3 of the bootstrap alone, run by a trusted
+    compiler: no prover, no O3 and no stage comparison. A one-line edit in `compiler/syntax` gives
+    a usable compiler in about 15 s, against about 19 minutes for the bootstrap.
   - The dev compiler runs `rattle mir`, `rattle interpret --explore` and `rattle build
-    --unproved` (`dev/smoke.sh`, 6 s). Bazel's rules take it with
-    `--//bazel:rattle=//build/fast:dev`, and the syntax and resolve tests pass on it in 14 s.
-  - `rattle build --incremental` can't build the compiler, since it rejects the `--image` that
-    links antt in.
+    --unproved` (`dev/smoke.sh`). Bazel's rules take it with `--//bazel:rattle=//build/fast:dev`.
   - A dev compiler proves nothing. The trusted bootstrap has to pass on the exact commit before
-    any push to `fork danger`.
-- **Bazel shares one disk cache and one repository cache** across checkouts (`~/.bazelrc`).
-  - It is safe because every Rattle action has the compiler binary as an input, so its digest
-    is in every key.
-  - Tests run with a trusted compiler on a cache that a dev compiler had filled re-ran every
-    compile step.
-- **The network workaround:**
-  - `lab-advmss.service` advertises an MSS of 1340 on the default route. Without it, TLS
-    handshakes with GitHub stall after the client hello on the lab's egress path through neurotic.
-  - Large records are lost on that path and path-MTU discovery does not recover them.
+    a release.
 
 ## Principles
 
-1. **Never fork the back ends.**
+1. **Never fork the backends.**
    - All native meaning comes from desugaring into ordinary Rattle that calls a Danger library.
    - The 490k lines of `compiler/backend` stay byte-identical to upstream, so every upstream speed
      and correctness fix merges cleanly.
@@ -105,7 +81,7 @@ lists what it lacks. Each gap that matters to Danger, and what the fork does abo
 
 | Rust has | Rattle | Danger on the fork |
 |---|---|---|
-| Speed from LLVM's optimizer | Its own O3 code generator; generics may run through witness tables unless specialized | Unmeasured. F2's gate compares against rustc, and a miss sends the native build to the LLVM fallback in [roadmap.md](roadmap.md) for release builds. |
+| Speed from LLVM's optimizer | Its own O3 code generator; generics may run through witness tables unless specialized | Unmeasured. F2's gate compares against rustc, and a miss sends the native build to the LLVM fallback in [roadmap.md](archive/roadmap.md) for release builds. |
 | Many targets (AArch64, macOS, Windows, embedded) | x86-64 Linux only | Inherited. ARM is where weak memory orderings cost the most, so adding it is also when `Relaxed` and acquire/release become worth modeling. |
 | `Relaxed` atomics | Strengthened to acquire/release | Five orderings in the grammar, modeled by both explorers and emitted exactly by LLVM ([syntax-v3.md](syntax-v3.md)). |
 | Unwinding, `catch_unwind`, destructors on panic | Panics abort | Matches Danger's model, where a panic is an assertion failure and ends the run. |
@@ -114,7 +90,7 @@ lists what it lacks. Each gap that matters to Danger, and what the fork does abo
 | crates.io, Cargo, build scripts, procedural macros | None | Inherited. A Danger program can use only Rattle's standard library and what is vendored as source. |
 | `union`, `repr(packed)`, `asm!` | Missing | Inherited. `static mut` and `include_bytes!` are in the Rust dialect only; Danger's `shared` state never needed `static mut`. |
 | Line tables and unwind tables for debuggers and profilers | Function names only | Inherited, so a native-side failure has no source line. The model side is unaffected: its traces name source lines. |
-| Maintenance, tooling, community | A research preview, unmaintained | The fork carries Rattle alone. Keeping the back ends byte-identical keeps upstream fixes mergeable if any arrive. |
+| Maintenance, tooling, community | A research preview, unmaintained | The fork carries Rattle alone. Keeping the backends byte-identical keeps upstream fixes mergeable if any arrive. |
 
 The prototype, which emits Rust, has every row's Rust column. The fork trades those for Rattle's
 compile speed, its proofs and its more permissive borrow checker.
@@ -138,7 +114,7 @@ These need answers before F1, because they shape the grammar.
 **Memory orderings are in the grammar.** [syntax-v3.md](syntax-v3.md#atomics-and-memory-orderings)
 gives Danger five orderings, with `seqcst` as the default. Both explorers run
 each as written, over a history of the writes to each atomic
-([explorer.md](explorer.md#relaxed-accesses)). The dev back end runs `relaxed` as acquire/release,
+([explorer.md](explorer.md#relaxed-accesses)). The dev backend runs `relaxed` as acquire/release,
 which only narrows behavior. LLVM emits each ordering exactly.
 
 ## Milestones
@@ -197,13 +173,13 @@ which only narrows behavior. LLVM emits each ordering exactly.
     `bench/mpmc_handwritten.rs` built by rustc with `-O`. Rattle has its own optimizer, not
     LLVM's, so this gate measures the requirement that Danger run as fast as Rust; matching
     hand-written Rattle would not.
-- **The prototype's route to the same back ends:** `danger build --backend rattle|rattle-o3|llvm`
+- **The prototype's route to the same backends:** `danger build --backend rattle|rattle-o3|llvm`
   compiles the prototype's emitted native Rust with the fork, and `scripts/backends.sh` compares
-  every example with the rustc build. That measures the gate's back ends before the desugaring
+  every example with the rustc build. That measures the gate's backends before the desugaring
   exists, but Rattle then checks the emitted Rust, not Danger's syntax. A release build with
-  Rattle's own back end also carries a verdict: Rattle proves the emitted file safe against the
+  Rattle's own backend also carries a verdict: Rattle proves the emitted file safe against the
   proved standard library, and the executable is the one the verdict compiles
-  ([README](../README.md#verdicts)).
+  ([backends.md](backends.md)).
 
 #### Design
 

@@ -195,13 +195,13 @@ Cargo build retains gzippy’s existing dependency choices.
 
 Each claim is marked:
 
-- **measured**: compiled or run on CT 222, as "What compiles" describes.
+- **measured**: compiled or run on an x86-64 Linux build host, as "What compiles" describes.
 - **read**: read in gzippy's code at the path given, under `src/`.
 - **inferred**: a judgment the code does not settle.
 
 **Last measured:**
 - gzippy `9ed28a254`;
-- for the front end and Rattle's back ends, the fork's dev compiler `d0e08b12`, built from
+- for the front end and Rattle's backends, the fork's dev compiler `d0e08b12`, built from
   `612ccab9d`;
 - for LLVM, the trusted compiler and `tools/mir-llvm` at `907d34a87`.
 
@@ -303,7 +303,7 @@ lines) is unchanged. The rest is the architecture-specific code.
   - The signal handler becomes a thread that takes SIGINT, SIGTERM and SIGHUP from
     `std::signal::Signals`, removes the partial output and exits with 128 plus the signal's
     number (`main.rs`). A shell sees the same status, but `waitpid` sees an exit and not a death
-    by the signal, since the back end's theorem has no run that ends by the program's own signal.
+    by the signal, since the backend's theorem has no run that ends by the program's own signal.
   - The `thiserror` derive becomes four hand-written impls (`error.rs`).
 - **Dependencies become stub crates** with the API gzippy uses, written against Danger's `std`:
   - `Mmap` reads the file. On silesia, a Cargo build that reads instead of mapping takes 9% longer
@@ -323,7 +323,7 @@ lines) is unchanged. The rest is the architecture-specific code.
 
 **Compile time** for the whole program, `std` included:
 
-| Back end | Time |
+| Backend | Time |
 |---|---|
 | Rattle dev | 1 s |
 | Rattle O3 | 3 s |
@@ -535,7 +535,7 @@ on the release path. There are two ways to keep it:
   - the parallel scheduler as Danger processes, with its properties checked and
     `crc32_combine` proved.
 - **Needs:** #11, and C2 or a rewrite of the scheduler's `thread::scope` as processes.
-- **Gate** (per Jack, 2026-12-20). Byte identity with the Cargo build is not required.
+- **Gate.** Byte identity with the Cargo build is not required.
   - **Correct:** at levels 0 to 12 and at `-p1`, `-p4` and `-p16`, every output passes `gzip -t`
     and decodes back to the exact input through libdeflate and through gzippy.
   - **Ratio:** each file is at most 0.1% larger than the Cargo build's output. Report the size
