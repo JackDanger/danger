@@ -34,6 +34,11 @@ all **1156 modified files**. The initial import also included 419 new files.
 - **LLVM backend (`rattle/tools/mir-llvm`):** MIR-to-LLVM IR compiler supporting x86-64 and
   AArch64, `inbounds` step/reference/unwind metadata, and vendored runtime components
   (`musl` math, LLVM `compiler-rt`, LLVM `libunwind`; see `NOTICE`).
+- **Native ARM64 & x86-64 proof-fact consumption and fast-build codegen:** Format-2
+  `mir_sha256`-verified `.pfacts` consumption in both ARM64 (`arm64/src/pfacts.rt`) and x86-64
+  (`build/objects/src/pfacts.rt`), `f32`/`f64`/`fsqrt`/`fneg` FP register caching and direct FP
+  loads/stores (`arm64/src/buf/copies/doubles.rt`), and 2x inner-loop unrolling for proved-safe
+  kernels (`arm64/src/emit.rt`).
 - **Developer tooling & AnTT fix:** Fast-loop iteration scripts (`rattle/dev/{fastloop,seed,smoke}.sh`)
   and artifact handling fix in `antt/crates/antt-elab/src/artifact.rs`.
 

@@ -1,26 +1,78 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 use super::{BRANCH_PRESERVED, BranchKind, COPY, DATA, DEST, LEFT, RIGHT, CodeBuf, fields};
 use crate::arm64::*;
 
-/// The scalar emitter uses D0 and D1 as scratch, returning a value in X0.
-/// Within a basic block, D16..D31 can retain results across such operations.
+/// The scalar emitter uses D0/D1 (f64) and S0/S1 (f32) as scratch, returning a value in X0.
+/// Within a basic block, D16..D31 / S16..S31 can retain results across such operations,
+/// and dead GPR loads/stores can be fused directly into FP loads/stores.
 /// Calls and unknown words end the lifetime of all cached values.
-fn double_op(words: &[u32], targets: &[bool], i: usize) -> Option<(u32, u32, u32)> {
+fn fp_binary_op(words: &[u32], targets: &[bool], i: usize) -> Option<(bool, u32, u32, u32)> {
     let a = *words.get(i)?;
-    if (a & !0x3e0) != fmov_from_gpr(true, 0, 0) { return None; }
+    let is_double = if (a & !0x3e0) == fmov_from_gpr(true, 0, 0) {
+        true
+    } else if (a & !0x3e0) == fmov_from_gpr(false, 0, 0) {
+        false
+    } else {
+        return None;
+    };
     let b = *words.get(i.wrapping_add(1))?;
-    if (b & !0x3e0) != fmov_from_gpr(true, 1, 0) { return None; }
+    if (b & !0x3e0) != fmov_from_gpr(is_double, 1, 0) { return None; }
     let op = *words.get(i.wrapping_add(2))?;
-    let compare = op == fcmp(true, 0, 1);
-    if !compare && op != fmul(true, 0, 0, 1) && op != fsub(true, 0, 0, 1)
-        && op != fadd(true, 0, 0, 1) && op != fdiv(true, 0, 0, 1) { return None; }
-    if !compare && *words.get(i.wrapping_add(3))? != fmov_to_gpr(true, X0, 0) { return None; }
+    let compare = op == fcmp(is_double, 0, 1);
+    if !compare
+        && op != fmul(is_double, 0, 0, 1)
+        && op != fsub(is_double, 0, 0, 1)
+        && op != fadd(is_double, 0, 0, 1)
+        && op != fdiv(is_double, 0, 0, 1)
+    {
+        return None;
+    }
+    if !compare && *words.get(i.wrapping_add(3))? != fmov_to_gpr(is_double, X0, 0) { return None; }
     let len = if compare { 3 } else { 4 };
     for d in 1..len {
         if *targets.get(i.wrapping_add(d))? { return None; }
     }
-    Some(((a >> 5) & 31, (b >> 5) & 31, op))
+    Some((is_double, (a >> 5) & 31, (b >> 5) & 31, op))
+}
+
+fn fp_unary_op(words: &[u32], targets: &[bool], i: usize) -> Option<(bool, u32, u32)> {
+    let a = *words.get(i)?;
+    let is_double = if (a & !0x3e0) == fmov_from_gpr(true, 0, 0) {
+        true
+    } else if (a & !0x3e0) == fmov_from_gpr(false, 0, 0) {
+        false
+    } else {
+        return None;
+    };
+    let op = *words.get(i.wrapping_add(1))?;
+    if op != fsqrt(is_double, 0, 0) && op != fneg(is_double, 0, 0) {
+        return None;
+    }
+    if *words.get(i.wrapping_add(2))? != fmov_to_gpr(is_double, X0, 0) { return None; }
+    if *targets.get(i.wrapping_add(1))? || *targets.get(i.wrapping_add(2))? { return None; }
+    Some((is_double, (a >> 5) & 31, op))
+}
+
+fn load_is_double(w: u32) -> Option<bool> {
+    if (w & 0xffc0_0000) == 0xf940_0000 || (w & 0xffe0_0c00) == 0xf840_0000 {
+        Some(true)
+    } else if (w & 0xffc0_0000) == 0xb940_0000 || (w & 0xffe0_0c00) == 0xb840_0000 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn store_is_double(w: u32) -> Option<bool> {
+    if (w & 0xffc0_0000) == 0xf900_0000 || (w & 0xffe0_0c00) == 0xf800_0000 {
+        Some(true)
+    } else if (w & 0xffc0_0000) == 0xb900_0000 || (w & 0xffe0_0c00) == 0xb800_0000 {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 #[partial]
@@ -29,6 +81,7 @@ fn remove_dead(
     targets: &[bool],
     remove: &mut [bool],
     transfers: &mut [u32],
+    transfer_double: &[bool],
     tests: &[u8],
 ) {
     let mut live = u32::MAX;
@@ -49,12 +102,14 @@ fn remove_dead(
         let bit = 1u32 << rd;
         if let Some(dest) = transfers.get_mut(i) {
             if *dest != 0 && live & bit == 0 {
-                // LDR/LDUR of an eight-byte value directly into a D register.
+                let _ = transfer_double.get(i);
+                // LDR/LDUR of a 4-byte or 8-byte value directly into an S/D register.
                 *instruction = (w & !31u32) | 0x0400_0000 | *dest;
                 *dest = 0;
             }
         }
-        let erasable = usage & COPY != 0 || w & 0xffff_fc00 == 0x9e66_0000;
+        let is_fmov_to = (w & 0xffff_fc00) == 0x9e66_0000 || (w & 0xffff_fc00) == 0x1e26_0000;
+        let erasable = usage & COPY != 0 || is_fmov_to;
         if !remove.get(i).copied().unwrap_or(true) {
             if erasable && rd != XZR && live & bit == 0 {
                 if let Some(flag) = remove.get_mut(i) { *flag = true; }
@@ -81,24 +136,31 @@ impl CodeBuf {
         let mut remove = vec![false; self.words.len()];
         let mut regs = [0usize; 32];
         let mut loaded = [usize::MAX; 16];
+        let mut slot_double = [true; 16];
         let mut transfers = vec![0u32; self.words.len()];
+        let mut transfer_double = vec![true; self.words.len()];
         // A register remembers the last result or load it still represents.
-        // Reuse a D register only while its stamp is in the last 16 assignments
-        // and no earlier than the last label, call or unknown instruction.
+        // Reuse an S/D register only while its stamp is in the last 16 assignments,
+        // has matching width (f32 vs f64), and is no earlier than the last label/call/unknown.
         let mut sequence = 1usize;
         let mut first = 1usize;
         let mut i = 0usize;
         while let Some(&w) = self.words.get(i) {
             if targets.get(i).copied().unwrap_or(true) { first = sequence; }
-            if let Some((a, b, mut op)) = double_op(&self.words, &targets, i) {
-                let compare = op == fcmp(true, 0, 1);
+            if let Some((is_double, a, b, mut op)) = fp_binary_op(&self.words, &targets, i) {
+                let compare = op == fcmp(is_double, 0, 1);
                 for (source, shift, pc) in [(a, 5, i), (b, 16, i.wrapping_add(1))] {
                     let stamp = regs.get(source as usize).copied().unwrap_or(0);
-                    if stamp >= first && sequence.wrapping_sub(stamp) <= 16 {
-                        let fp = 16 | ((stamp & 15) as u32);
+                    let idx = stamp & 15;
+                    if stamp >= first
+                        && sequence.wrapping_sub(stamp) <= 16
+                        && slot_double.get(idx).copied().unwrap_or(!is_double) == is_double
+                    {
+                        let fp = 16 | (idx as u32);
                         op = (op & !(31u32 << shift)) | (fp << shift);
-                        if let Some(&site) = loaded.get(stamp & 15) {
+                        if let Some(&site) = loaded.get(idx) {
                             if let Some(dest) = transfers.get_mut(site) { *dest = fp; }
+                            if let Some(td) = transfer_double.get_mut(site) { *td = is_double; }
                         }
                         if let Some(flag) = remove.get_mut(pc) { *flag = true; }
                     }
@@ -108,23 +170,75 @@ impl CodeBuf {
                     i = i.wrapping_add(3);
                     continue;
                 }
-                let result = 16 | ((sequence & 15) as u32);
+                let idx = sequence & 15;
+                let result = 16 | (idx as u32);
                 if let Some(word) = self.words.get_mut(i.wrapping_add(2)) { *word = op | result; }
                 if let Some(word) = self.words.get_mut(i.wrapping_add(3)) {
-                    *word = fmov_to_gpr(true, X0, result);
+                    *word = fmov_to_gpr(is_double, X0, result);
                 }
-                if let Some(loc) = loaded.get_mut(sequence & 15) { *loc = usize::MAX; }
+                if let Some(loc) = loaded.get_mut(idx) { *loc = usize::MAX; }
+                if let Some(sd) = slot_double.get_mut(idx) { *sd = is_double; }
                 regs[0] = sequence;
                 sequence = sequence.wrapping_add(1);
                 i = i.wrapping_add(4);
                 continue;
             }
+            if let Some((is_double, a, mut op)) = fp_unary_op(&self.words, &targets, i) {
+                let stamp = regs.get(a as usize).copied().unwrap_or(0);
+                let idx = stamp & 15;
+                if stamp >= first
+                    && sequence.wrapping_sub(stamp) <= 16
+                    && slot_double.get(idx).copied().unwrap_or(!is_double) == is_double
+                {
+                    let fp = 16 | (idx as u32);
+                    op = (op & !(31u32 << 5)) | (fp << 5);
+                    if let Some(&site) = loaded.get(idx) {
+                        if let Some(dest) = transfers.get_mut(site) { *dest = fp; }
+                        if let Some(td) = transfer_double.get_mut(site) { *td = is_double; }
+                    }
+                    if let Some(flag) = remove.get_mut(i) { *flag = true; }
+                }
+                let out_idx = sequence & 15;
+                let result = 16 | (out_idx as u32);
+                if let Some(word) = self.words.get_mut(i.wrapping_add(1)) { *word = op | result; }
+                if let Some(word) = self.words.get_mut(i.wrapping_add(2)) {
+                    *word = fmov_to_gpr(is_double, X0, result);
+                }
+                if let Some(loc) = loaded.get_mut(out_idx) { *loc = usize::MAX; }
+                if let Some(sd) = slot_double.get_mut(out_idx) { *sd = is_double; }
+                regs[0] = sequence;
+                sequence = sequence.wrapping_add(1);
+                i = i.wrapping_add(3);
+                continue;
+            }
+            // Direct FP store fusion: if storing a GPR whose value is already in a live FP
+            // register (produced by an FP op, not merely a load), store the FP register directly.
+            if let Some(is_double) = store_is_double(w) {
+                let rt = w & 31;
+                let stamp = regs.get(rt as usize).copied().unwrap_or(0);
+                let idx = stamp & 15;
+                if rt != XZR
+                    && stamp >= first
+                    && sequence.wrapping_sub(stamp) <= 16
+                    && slot_double.get(idx).copied().unwrap_or(!is_double) == is_double
+                    && loaded.get(idx).copied().unwrap_or(0) == usize::MAX
+                {
+                    let fp = 16 | (idx as u32);
+                    if let Some(word) = self.words.get_mut(i) {
+                        *word = (w & !31u32) | 0x0400_0000 | fp;
+                    }
+                    i = i.wrapping_add(1);
+                    continue;
+                }
+            }
             let usage = fields(w);
             if usage == 0 { first = sequence; }
             if usage & DEST != 0 && (w & 31) != XZR {
-                let stamp = if w & 0xffc0_0000 == 0xf940_0000 || w & 0xffe0_0c00 == 0xf840_0000 {
+                let stamp = if let Some(is_double) = load_is_double(w) {
                     let id = sequence;
-                    if let Some(loc) = loaded.get_mut(sequence & 15) { *loc = i; }
+                    let idx = sequence & 15;
+                    if let Some(loc) = loaded.get_mut(idx) { *loc = i; }
+                    if let Some(sd) = slot_double.get_mut(idx) { *sd = is_double; }
                     sequence = sequence.wrapping_add(1);
                     id
                 } else if usage & COPY != 0 {
@@ -146,14 +260,17 @@ impl CodeBuf {
                 };
             }
         }
-        remove_dead(&mut self.words, &targets, &mut remove, &mut transfers, &tests);
+        remove_dead(&mut self.words, &targets, &mut remove, &mut transfers, &transfer_double, &tests);
         let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
         let mut out = Vec::with_capacity(self.words.len());
         for (pc, &word) in self.words.iter().enumerate() {
             now.push(out.len());
             if !*remove.get(pc).unwrap_or(&false) { out.push(word); }
             let dest = *transfers.get(pc).unwrap_or(&0);
-            if dest != 0 { out.push(fmov_from_gpr(true, dest, word & 31)); }
+            if dest != 0 {
+                let is_double = *transfer_double.get(pc).unwrap_or(&true);
+                out.push(fmov_from_gpr(is_double, dest, word & 31));
+            }
         }
         now.push(out.len());
         self.reindex(&now);

@@ -183,6 +183,37 @@ fn is_dead_trap(body: &Body<'_>, fn_facts: Option<&FnProofFacts>) -> bool {
     false
 }
 
+/// True when `body` is a small, call-free, label-free inner loop body safe to emit twice (2x unroll).
+#[partial]
+fn can_unroll_2x(body: &Body<'_>, budget: &mut usize) -> bool {
+    for stmt in body.clone() {
+        if *budget == 0 {
+            return false;
+        }
+        *budget = budget.wrapping_sub(1);
+        match stmt {
+            Statement::Assign(_, _)
+            | Statement::Store(_, _)
+            | Statement::Exit(_)
+            | Statement::Return(_)
+            | Statement::Abort(_)
+            | Statement::Unreachable => {}
+            Statement::Block(inner) => {
+                if !can_unroll_2x(&inner, budget) {
+                    return false;
+                }
+            }
+            Statement::Cond(_, t, f) => {
+                if !can_unroll_2x(&t, budget) || !can_unroll_2x(&f, budget) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Identifies a `core::sync::atomic::plain` wrapper method and returns `(width, int_ty, op_kind)`.
 /// `op_kind`: 0=load, 1=store, 2=swap, 3=fetch_add, 4=fetch_sub, 5=fetch_and, 6=fetch_or, 7=fetch_xor.
 fn match_atomic_wrapper(callee_id: ItemId) -> Option<(Width, IntTy, u8)> {
@@ -3051,7 +3082,20 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let l_top = self.b.new_label();
                     self.b.bind(l_top);
                     self.exits.push(l_top);
+                    let unroll = self
+                        .fn_facts
+                        .map(|f| f.no_overflow || f.unreachable_trap)
+                        .unwrap_or(false)
+                        && {
+                            let mut budget: usize = 32;
+                            can_unroll_2x(&inner, &mut budget)
+                        };
                     self.emit_body(&inner, cur_depth)?;
+                    if unroll {
+                        self.local_ranges.clear();
+                        self.known_bools.clear();
+                        self.emit_body(&inner, cur_depth)?;
+                    }
                     let _ = self.exits.pop();
                     self.b.b(l_top);
                     self.local_ranges.clear();

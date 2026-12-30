@@ -16,6 +16,8 @@
 //!   atomic_order <path_or_name> <monotonic|relaxed|acquire|release|acq_rel>
 
 use base::ItemId;
+use encoding::{Decoder, to_payload};
+use mir::PackedFunction;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,13 +133,13 @@ impl ProofFacts {
 
     /// Loads `format 1` and `format 2` `.pfacts` files named in `RATTLE_PROOF_FACTS` (colon-separated paths).
     #[partial]
-    pub fn from_env() -> Self {
+    pub fn from_env() -> Result<Self, String> {
         let mut out = ProofFacts::empty();
         let Ok(raw) = std::env::var("RATTLE_PROOF_FACTS") else {
-            return out;
+            return Ok(out);
         };
         if raw.is_empty() {
-            return out;
+            return Ok(out);
         }
         for path in raw.split(':') {
             let trimmed = path.trim();
@@ -145,43 +147,62 @@ impl ProofFacts {
                 continue;
             }
             if let Ok(text) = std::fs::read_to_string(trimmed) {
-                let _ = out.add_text(&text);
+                out.add_text(trimmed, &text)?;
             }
         }
-        out
+        Ok(out)
     }
 
     #[partial]
-    pub fn add_text(&mut self, text: &str) -> bool {
-        let mut saw_header = false;
+    pub fn add_text(&mut self, path: &str, text: &str) -> Result<(), String> {
+        let mut version: u8 = 0;
+        let mut targets: Vec<String> = Vec::new();
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if !saw_header {
-                if line != "format 1" && line != "format 2" {
-                    return false;
+            if version == 0 {
+                if line == "format 1" {
+                    version = 1;
+                    continue;
+                } else if line == "format 2" {
+                    version = 2;
+                    continue;
+                } else {
+                    return Err(format!("{path}: expected `format 1` or `format 2` header"));
                 }
-                saw_header = true;
-                continue;
             }
             let parts = split_ws(line);
             let Some(kind) = parts.get(0).copied() else { continue; };
             let Some(target) = parts.get(1).copied() else { continue; };
             if kind == "bind" && parts.len() == 4 {
                 if let (Some(&tag), Some(&digest)) = (parts.get(2), parts.get(3)) {
-                    if tag == "mir_sha256" && is_hex_64(digest) {
-                        self.entry_mut(target).mir_sha256 = Some(String::from(digest));
+                    if tag == "mir_sha256" {
+                        if !is_hex_64(digest) {
+                            return Err(format!("{path}: invalid mir_sha256 digest `{digest}`"));
+                        }
+                        let lower = to_lower_ascii(digest);
+                        let entry = self.entry_mut(target);
+                        if let Some(existing) = &entry.mir_sha256 {
+                            if existing.as_str() != lower.as_str() {
+                                return Err(format!("{path}: conflicting mir_sha256 bind for `{target}`"));
+                            }
+                        } else {
+                            entry.mir_sha256 = Some(lower);
+                        }
                     }
                 }
             } else if kind == "no_overflow" && parts.len() == 2 {
+                targets.push(String::from(target));
                 self.entry_mut(target).no_overflow = true;
             } else if kind == "unreachable_trap" && parts.len() == 2 {
+                targets.push(String::from(target));
                 self.entry_mut(target).unreachable_trap = true;
             } else if kind == "ret_range" && parts.len() == 5 {
                 if let (Some(lo_s), Some(hi_s), Some(sign_s)) = (parts.get(2), parts.get(3), parts.get(4)) {
                     if let Some(r) = parse_range(lo_s, hi_s, sign_s) {
+                        targets.push(String::from(target));
                         self.entry_mut(target).ret_range = Some(r);
                     }
                 }
@@ -190,18 +211,21 @@ impl ProofFacts {
                     (parts.get(2), parts.get(3), parts.get(4), parts.get(5))
                 {
                     if let (Some(idx), Some(r)) = (parse_usize(idx_s), parse_range(lo_s, hi_s, sign_s)) {
+                        targets.push(String::from(target));
                         self.entry_mut(target).param_facts.push((idx, ParamFact::Range(r)));
                     }
                 }
             } else if kind == "param_pow2" && parts.len() == 3 {
                 if let Some(idx_s) = parts.get(2) {
                     if let Some(idx) = parse_usize(idx_s) {
+                        targets.push(String::from(target));
                         self.entry_mut(target).param_facts.push((idx, ParamFact::Pow2));
                     }
                 }
             } else if kind == "param_nonzero" && parts.len() == 3 {
                 if let Some(idx_s) = parts.get(2) {
                     if let Some(idx) = parse_usize(idx_s) {
+                        targets.push(String::from(target));
                         self.entry_mut(target).param_facts.push((idx, ParamFact::NonZero));
                     }
                 }
@@ -219,12 +243,30 @@ impl ProofFacts {
                         None
                     };
                     if let Some(o) = ord {
+                        targets.push(String::from(target));
                         self.entry_mut(target).atomic_order = Some(o);
                     }
                 }
             }
         }
-        saw_header
+        if version == 0 {
+            return Err(format!("{path}: expected `format 1` or `format 2` header"));
+        }
+        if version == 2 {
+            for target in &targets {
+                let bound = if let Some(id_bits) = parse_target_id(target.as_str()) {
+                    self.by_id.get(&id_bits).and_then(|e| e.mir_sha256.as_ref()).is_some()
+                } else {
+                    self.by_name.get(target).and_then(|e| e.mir_sha256.as_ref()).is_some()
+                };
+                if !bound {
+                    return Err(format!(
+                        "{path}: proof facts for `{target}` are not bound to a mir_sha256 digest"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[partial]
@@ -250,6 +292,70 @@ impl ProofFacts {
         let short = short_name(full_path);
         self.by_name.get(short)
     }
+
+    /// Looks up proof facts for `id`/`full_path` and verifies `mir_sha256` against
+    /// `pf`'s canonical packed MIR bytes whenever a format-2 digest binding is present.
+    #[partial]
+    pub fn verify_function(
+        &self,
+        id: ItemId,
+        full_path: &str,
+        pf: &PackedFunction,
+    ) -> Result<Option<&FnProofFacts>, String> {
+        let Some(facts) = self.lookup(id, full_path) else {
+            return Ok(None);
+        };
+        if let Some(expected) = &facts.mir_sha256 {
+            let actual = packed_function_sha256(pf);
+            if actual.as_str() != expected.as_str() {
+                return Err(format!(
+                    "proof facts for `{full_path}` have mir_sha256 mismatch: expected {}, got {}",
+                    expected.as_str(),
+                    actual.as_str(),
+                ));
+            }
+        }
+        Ok(Some(facts))
+    }
+}
+
+/// Computes the canonical lowercase hex SHA-256 digest of `pf`'s packed MIR bytes,
+/// matching `mir-llvm`'s `ProofFacts::function_mir_sha256`.
+#[partial]
+pub fn packed_function_sha256(pf: &PackedFunction) -> String {
+    let payload = to_payload(pf);
+    let mut dec = Decoder::new(&payload);
+    let mir_bytes = dec.read_bytes().unwrap_or(&[]);
+    let digest = crate::sha256::sha256(mir_bytes);
+    hex_32(&digest)
+}
+
+fn hex_32(bytes: &[u8; 32]) -> String {
+    let digits = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    let mut i: usize = 0;
+    while i < 32 {
+        let b = bytes[i];
+        let hi = digits[(b >> 4) as usize] as char;
+        let lo = digits[(b & 0x0f) as usize] as char;
+        out.push(hi);
+        out.push(lo);
+        i = i.wrapping_add(1);
+    }
+    out
+}
+
+fn to_lower_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        let c = if *b >= b'A' && *b <= b'F' {
+            (*b + (b'a' - b'A')) as char
+        } else {
+            *b as char
+        };
+        out.push(c);
+    }
+    out
 }
 
 fn short_name(full_path: &str) -> &str {
