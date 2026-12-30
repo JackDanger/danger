@@ -1529,6 +1529,20 @@ fn every_builtin(source: &str) -> [String; 3] {
 
 const FREE: &str = "param N: usize = 8; model { N = 2; }";
 
+/// Check refuses this program, whose first state divides by zero or goes below it, so no proof may call it free of that.
+#[test]
+fn what_an_unread_vec_starts_with_may_still_fail() {
+    if !live_z3() {
+        return;
+    }
+    let source = |start: &str| format!("param N: usize = 2;\nshared next: u64 = 0;\naux room: Vec<u64> = {start};\nproc p[i in 0..N] {{ fetch next |= 1; }}\ninvariant small: next <= 1;\n");
+    for fails in ["vec![1 / (N as u64 - N as u64); 2]", "vec![(N as u64) - 3; 2]", "vec![7, (N as u64) - 3]"] {
+        let [panic, overflow, _] = every_builtin(&source(fails));
+        assert!(panic != "whole" || overflow != "whole", "{fails}: {panic}; {overflow}");
+    }
+    assert_eq!(every_builtin(&source("Vec::new()")), ["whole"; 3]);
+}
+
 #[test]
 fn a_ticket_lock_keeps_its_claims_while_its_counters_wrap() {
     if !live_z3() {
