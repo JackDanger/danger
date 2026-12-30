@@ -917,4 +917,37 @@ mod tests {
             "error: mismatched types\nnote: keep me\n"
         );
     }
+
+    #[test]
+    fn stdlib_key_cache_invalidates_on_nested_edit_and_add() {
+        use super::stdlib::stdlib_key;
+        use crate::backend::{LocalToolchain, Target};
+        let root = std::env::temp_dir().join(format!("danger-stdlib-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let rattle = root.join("rattle-bin");
+        let sources = root.join("sources");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(&rattle, b"fake-rattle").unwrap();
+        for name in ["core", "os", "global", "access", "alloc", "heap", "std"] {
+            let sub = sources.join("library").join(name).join("src").join("nested");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("mod.rt"), b"pub fn f() {}\n").unwrap();
+        }
+        let tc = LocalToolchain { rattle, sources: sources.clone(), mir_cache: cache };
+        let k1 = stdlib_key(&tc, Target::Aarch64, false).unwrap();
+        // Second call hits the flat-stat cache and returns the exact same key.
+        let k2 = stdlib_key(&tc, Target::Aarch64, false).unwrap();
+        assert_eq!(k1, k2);
+        // Editing a nested file must invalidate the cached key.
+        let nested_file = sources.join("library/core/src/nested/mod.rt");
+        std::fs::write(&nested_file, b"pub fn f() { let _ = 1; }\n").unwrap();
+        let k3 = stdlib_key(&tc, Target::Aarch64, false).unwrap();
+        assert_ne!(k1, k3);
+        // Adding a brand-new nested file must also invalidate via directory FileStamp.
+        std::fs::write(sources.join("library/core/src/nested/extra.rt"), b"pub fn g() {}\n").unwrap();
+        let k4 = stdlib_key(&tc, Target::Aarch64, false).unwrap();
+        assert_ne!(k3, k4);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

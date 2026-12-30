@@ -87,6 +87,19 @@ impl Checks {
                             format!("AnTT static audit: unproved marker in {}:{}", file.display(), line),
                         ));
                     }
+                    for (file, line, ch) in &audit.confusables {
+                        findings.push(Finding::error(
+                            module,
+                            "antt-audit",
+                            Some(*line),
+                            format!(
+                                "AnTT static audit: suspicious Unicode confusable/bidi U+{:04X} in {}:{}",
+                                *ch as u32,
+                                file.display(),
+                                line
+                            ),
+                        ));
+                    }
                 }
             }
         }
@@ -504,19 +517,48 @@ impl Drop for Scratch {
 }
 
 /// Static zero-trust audit of `.antt` project files for admitted axioms, `?` proof holes,
-/// and `unproved` markers (adapted from `apenugon/maraca`, Apache-2.0).
+/// `unproved` markers (adapted from `apenugon/maraca`, Apache-2.0), and Trojan-Source BiDi /
+/// Unicode operator-and-identifier homoglyphs (adapted from `guizo-lang/guizo`, Apache-2.0,
+/// and `Krshs90/rattle-guard`, MIT).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct StaticAudit {
     pub files: usize,
     pub axioms: Vec<(PathBuf, u32)>,
     pub holes: Vec<(PathBuf, u32)>,
     pub unproved: Vec<(PathBuf, u32)>,
+    pub confusables: Vec<(PathBuf, u32, char)>,
 }
 
 impl StaticAudit {
     pub(crate) fn clean(&self) -> bool {
-        self.axioms.is_empty() && self.holes.is_empty() && self.unproved.is_empty()
+        self.axioms.is_empty()
+            && self.holes.is_empty()
+            && self.unproved.is_empty()
+            && self.confusables.is_empty()
     }
+}
+
+fn is_suspicious_confusable(c: char) -> bool {
+    matches!(
+        c,
+        // Trojan-Source BiDi overrides, isolates, and invisible formatting controls
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'
+            // Fullwidth & non-ASCII operator homoglyphs (e.g. fullwidth `+` U+FF0B)
+            | '\u{FF01}'..='\u{FF5E}'
+            | '\u{2795}'
+            | '\u{2796}'
+            // Cyrillic lookalikes for Latin ASCII letters (a, c, e, i, j, o, p, s, x, y, etc.)
+            | '\u{0410}'..='\u{044F}'
+            | '\u{0456}'
+            | '\u{0458}'
+            | '\u{0455}'
+    )
 }
 
 fn audit_project(dir: &Path) -> Result<StaticAudit, String> {
@@ -615,6 +657,9 @@ pub(crate) fn audit_antt_text(rel: &Path, text: &str, out: &mut StaticAudit) {
         }
         if has_word(&stripped, "unproved") || stripped.contains("proved = False") {
             out.unproved.push((rel.to_path_buf(), line_no));
+        }
+        if let Some(ch) = raw.chars().find(|&c| is_suspicious_confusable(c)) {
+            out.confusables.push((rel.to_path_buf(), line_no, ch));
         }
     }
 }
@@ -750,6 +795,12 @@ pub(crate) fn verify_contract_proof(
         if let Some((_, line)) = audit.unproved.first() {
             issues.push(format!("`unproved` marker at line {line}"));
         }
+        if let Some((_, line, ch)) = audit.confusables.first() {
+            issues.push(format!(
+                "suspicious Unicode confusable/bidi U+{:04X} at line {line}",
+                *ch as u32
+            ));
+        }
         return ProofBridgeResult::Rejected {
             reason: format!(
                 "AnTT static audit failed for `{}`: {}",
@@ -828,5 +879,18 @@ unproved
         let mut clean = StaticAudit::default();
         audit_antt_text(Path::new("Clean.antt"), "pub ok : Bool = true\n", &mut clean);
         assert!(clean.clean());
+    }
+
+    #[test]
+    fn static_audit_detects_unicode_homoglyphs_and_bidi() {
+        let mut audit = StaticAudit::default();
+        // Fullwidth `+` (U+FF0B), BiDi RLO (U+202E), and Cyrillic `а` (U+0430)
+        let src = "pub f : Nat = 2 \u{FF0B} 3\npub g : Bool = true -- \u{202E}\npub \u{0430} : Nat = 1\n";
+        audit_antt_text(Path::new("Homoglyph.antt"), src, &mut audit);
+        assert_eq!(audit.confusables.len(), 3);
+        assert_eq!(audit.confusables[0], (PathBuf::from("Homoglyph.antt"), 1, '\u{FF0B}'));
+        assert_eq!(audit.confusables[1], (PathBuf::from("Homoglyph.antt"), 2, '\u{202E}'));
+        assert_eq!(audit.confusables[2], (PathBuf::from("Homoglyph.antt"), 3, '\u{0430}'));
+        assert!(!audit.clean());
     }
 }

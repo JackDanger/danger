@@ -129,6 +129,122 @@ pub(crate) fn rattle_target_flag(target: Target) -> Option<&'static str> {
     }
 }
 
+fn stdlib_key_cache_path(tc: &LocalToolchain, target: Target, release: bool) -> PathBuf {
+    let id = sha256_bytes(
+        format!(
+            "stdlib-key-cache-v1\n{}\n{}\n{}\n{release}\n",
+            tc.rattle.display(),
+            tc.sources.display(),
+            rattle_target_flag(target).unwrap_or("x86_64-linux"),
+        )
+        .as_bytes(),
+    );
+    tc.mir_cache
+        .join("stdlib-built")
+        .join(format!(".key-cache-{}", &id[..16]))
+}
+
+fn try_cached_stdlib_key(cache_path: &Path, header_prefix: &str) -> Option<String> {
+    let text = fs::read_to_string(cache_path).ok()?;
+    let mut lines = text.lines();
+    let header = lines.next()?;
+    let rest = header.strip_prefix(header_prefix)?;
+    let key = rest.trim();
+    if key.len() != 16 {
+        return None;
+    }
+    let entries: Vec<(bool, FileStamp, &str)> = lines
+        .map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let kind = parts.next()?;
+            let stamp = FileStamp::decode(parts.next()?)?;
+            let path = parts.next()?;
+            Some((kind == "D", stamp, path))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 4);
+    let ok = if entries.len() < 128 || workers <= 1 {
+        entries.iter().all(|&(is_dir, expected, path)| {
+            let actual = fs::metadata(path)
+                .ok()
+                .and_then(|m| if is_dir { FileStamp::of_folder(&m) } else { FileStamp::from_meta(&m) });
+            actual == Some(expected)
+        })
+    } else {
+        let valid = std::sync::atomic::AtomicBool::new(true);
+        let chunk_size = entries.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            for chunk in entries.chunks(chunk_size) {
+                let valid = &valid;
+                scope.spawn(move || {
+                    for &(is_dir, expected, path) in chunk {
+                        if !valid.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let actual = fs::metadata(path).ok().and_then(|m| {
+                            if is_dir {
+                                FileStamp::of_folder(&m)
+                            } else {
+                                FileStamp::from_meta(&m)
+                            }
+                        });
+                        if actual != Some(expected) {
+                            valid.store(false, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        valid.load(Ordering::Relaxed)
+    };
+    ok.then(|| key.to_string())
+}
+
+fn write_cached_stdlib_key(
+    cache_path: &Path,
+    header_prefix: &str,
+    key: &str,
+    dirs: &[(PathBuf, FileStamp)],
+    files: &[(String, FileStamp)],
+    lib_dir: &Path,
+) {
+    let Some(parent) = cache_path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let mut out = String::with_capacity((dirs.len() + files.len()) * 96);
+    out.push_str(header_prefix);
+    out.push_str(key);
+    out.push('\n');
+    for (dir, st) in dirs {
+        out.push_str("D\t");
+        out.push_str(&st.encode());
+        out.push('\t');
+        out.push_str(&dir.to_string_lossy());
+        out.push('\n');
+    }
+    for (rel, st) in files {
+        out.push_str("F\t");
+        out.push_str(&st.encode());
+        out.push('\t');
+        out.push_str(&lib_dir.join(rel).to_string_lossy());
+        out.push('\n');
+    }
+    let tmp = parent.join(format!(".key-cache-tmp-{}", std::process::id()));
+    if fs::write(&tmp, out).is_ok() {
+        let _ = fs::rename(&tmp, cache_path);
+    }
+}
+
 /// Compute a fast fingerprint for `(rattle binary, library sources, target, release)`.
 pub(crate) fn stdlib_key(
     tc: &LocalToolchain,
@@ -145,20 +261,36 @@ pub(crate) fn stdlib_key(
         rattle_target_flag(target).unwrap_or("x86_64-linux"),
         release,
     );
+    let mut header_prefix = format!("v1\t{}\t", rattle_stamp.encode());
     // An installation manifest does not make the compiler's library trees
     // immutable. A nested module can change without touching either root.
     if let Some(root) = tc.sources.parent() {
         for name in ["manifest.txt", "manifest.json"] {
             if let Some(stamp) = FileStamp::of(&root.join(name)) {
-                material.push_str(&format!("{name}:{}\n", stamp.encode()));
+                let enc = stamp.encode();
+                material.push_str(&format!("{name}:{enc}\n"));
+                header_prefix.push_str(&enc);
+            } else {
+                header_prefix.push('-');
             }
+            header_prefix.push('\t');
         }
+    }
+    let cache_path = stdlib_key_cache_path(tc, target, release);
+    if let Some(cached) = try_cached_stdlib_key(&cache_path, &header_prefix) {
+        return Ok(cached);
     }
     let lib_dir = tc.sources.join("library");
     let mut files = Vec::with_capacity(512);
+    let mut dirs = Vec::with_capacity(200);
     let mut work_dirs = Vec::with_capacity(64);
     for (crate_name, _) in STDLIB_CRATES {
         let src_dir = lib_dir.join(crate_name).join("src");
+        if let Ok(meta) = fs::metadata(&src_dir) {
+            if let Some(st) = FileStamp::of_folder(&meta) {
+                dirs.push((src_dir.clone(), st));
+            }
+        }
         let entries = fs::read_dir(&src_dir)
             .map_err(|e| format!("cannot read {}: {e}", src_dir.display()))?;
         for entry in entries {
@@ -184,26 +316,27 @@ pub(crate) fn stdlib_key(
             .min(work_dirs.len());
         if workers <= 1 {
             for dir in &work_dirs {
-                collect_source_stamps(&lib_dir, dir, &mut files)?;
+                collect_source_stamps(&lib_dir, dir, &mut dirs, &mut files)?;
             }
         } else {
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let chunks = std::thread::scope(|scope| -> Result<Vec<Vec<(String, FileStamp)>>, String> {
+            let chunks = std::thread::scope(|scope| -> Result<Vec<(Vec<(PathBuf, FileStamp)>, Vec<(String, FileStamp)>)>, String> {
                 let mut handles = Vec::with_capacity(workers);
                 for _ in 0..workers {
                     let lib_dir = &lib_dir;
                     let work_dirs = &work_dirs;
                     let next = &next;
                     handles.push(scope.spawn(move || {
-                        let mut local = Vec::new();
+                        let mut local_dirs = Vec::new();
+                        let mut local_files = Vec::new();
                         loop {
                             let idx = next.fetch_add(1, Ordering::Relaxed);
                             if idx >= work_dirs.len() {
                                 break;
                             }
-                            collect_source_stamps(lib_dir, &work_dirs[idx], &mut local)?;
+                            collect_source_stamps(lib_dir, &work_dirs[idx], &mut local_dirs, &mut local_files)?;
                         }
-                        Ok::<_, String>(local)
+                        Ok::<_, String>((local_dirs, local_files))
                     }));
                 }
                 let mut out = Vec::with_capacity(workers);
@@ -216,8 +349,9 @@ pub(crate) fn stdlib_key(
                 }
                 Ok(out)
             })?;
-            for chunk in chunks {
-                files.extend(chunk);
+            for (dchunk, fchunk) in chunks {
+                dirs.extend(dchunk);
+                files.extend(fchunk);
             }
         }
     }
@@ -226,7 +360,7 @@ pub(crate) fn stdlib_key(
     // every library module dominates a warm build in a debug CLI.
     let mut bytes = material.into_bytes();
     bytes.reserve(files.len() * 96);
-    for (rel, st) in files {
+    for (rel, st) in &files {
         bytes.extend_from_slice(rel.as_bytes());
         bytes.push(0);
         let (dev, ino, sec, ns) = st.identity;
@@ -238,7 +372,9 @@ pub(crate) fn stdlib_key(
         bytes.extend_from_slice(&st.mtime_nsec.to_le_bytes());
         bytes.extend_from_slice(&st.size.to_le_bytes());
     }
-    Ok(sha256_bytes(&bytes)[..16].to_string())
+    let key = sha256_bytes(&bytes)[..16].to_string();
+    write_cached_stdlib_key(&cache_path, &header_prefix, &key, &dirs, &files, &lib_dir);
+    Ok(key)
 }
 
 fn stamp_source_entry(
@@ -267,8 +403,14 @@ fn stamp_source_entry(
 fn collect_source_stamps(
     base: &Path,
     dir: &Path,
+    dirs_out: &mut Vec<(PathBuf, FileStamp)>,
     out: &mut Vec<(String, FileStamp)>,
 ) -> Result<(), String> {
+    if let Ok(meta) = fs::metadata(dir) {
+        if let Some(st) = FileStamp::of_folder(&meta) {
+            dirs_out.push((dir.to_path_buf(), st));
+        }
+    }
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries {
@@ -276,7 +418,7 @@ fn collect_source_stamps(
         let ft = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
         let path = entry.path();
         if ft.is_dir() {
-            collect_source_stamps(base, &path, out)?;
+            collect_source_stamps(base, &path, dirs_out, out)?;
         } else if ft.is_file() || ft.is_symlink() {
             if let Some(item) = stamp_source_entry(base, &entry, &path, ft.is_symlink())? {
                 out.push(item);
