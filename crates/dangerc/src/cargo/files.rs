@@ -210,9 +210,25 @@ impl Alone {
         }
         let mut linked = Linked::default();
         let rewritten = self.rewriting(|root, rewriter| rewrite(Some(&self.memo), root, place, &plain_code(place, text), rewriter, &mut linked).ok())?;
-        // One that has generated code in it for the first time isn't among those to rewrite with that.
-        let made = std::mem::take(&mut linked.made);
-        (linked == Linked::default() && made.is_subset(&self.linked.made)).then_some(rewritten)
+        self.knows(&linked).then_some(rewritten)
+    }
+
+    /// Whether `linked`, of one file that was rewritten again, has nothing new, so that an edit of what
+    /// that file read is still found.
+    fn knows(&self, linked: &Linked) -> bool {
+        // It was read as staged, which is not always as it was when the whole crate was prepared.
+        let is_plain = |place: &PathBuf| {
+            place.is_absolute()
+                || self.scope.source_dir.as_ref().is_some_and(|(staged, package)| {
+                    let text = std::fs::read(package.join(place)).ok();
+                    text.is_some() && text == std::fs::read(staged.join(place)).ok()
+                })
+        };
+        !linked.is_tangled
+            && linked.again.is_empty()
+            && linked.made.is_subset(&self.linked.made)
+            && linked.read.is_subset(&self.linked.read)
+            && linked.read.iter().all(is_plain)
     }
 
     /// Every file of the build script's `OUT_DIR`, and every one with text of those, as staged. None if
@@ -243,8 +259,7 @@ impl Alone {
                 let text = if place.starts_with(copy) { Cow::Borrowed(text.as_str()) } else { plain_code(&place, &text) };
                 let mut linked = Linked::default();
                 let rewritten = rewrite(Some(&self.memo), root, &place, &text, rewriter, &mut linked).ok()?;
-                let made = std::mem::take(&mut linked.made);
-                if linked != Linked::default() || !made.is_subset(&self.linked.made) {
+                if !self.knows(&linked) {
                     return None;
                 }
                 all.push((place, rewritten.into_bytes()));

@@ -896,8 +896,18 @@ done
         p.write("app/src/main.rs", "include!(\"part.rs\");\nfn main() {}");
         for value in ["1", "2", "3"] {
             p.write("app/src/part.rs", &format!("const PART: u32 = {value};"));
+            p.write("app/src/other.rs", &format!("const OTHER: u32 = {value};"));
             let (source, _) = p.build(&[]);
             assert!(source.contains(&format!("PART: u32 = {value};")), "{source}");
+            // An edit of the file that includes it is quick, unless it then includes other files.
+            let other = "include!(\"other.rs\");\n";
+            for (at, (included, is_quick)) in [(other, false), (other, true), ("", false), ("", true)].into_iter().enumerate() {
+                p.write("app/src/main.rs", &format!("include!(\"part.rs\");\n{included}fn main() {{ let edit = {value}{at}; }}"));
+                let (source, log) = p.build(&[]);
+                assert!(source.contains(&format!("PART: u32 = {value};")) && source.contains(&format!("edit = {value}{at};")), "{source}");
+                assert_eq!(source.contains(&format!("OTHER: u32 = {value};")), !included.is_empty(), "{source}");
+                assert_eq!(log.contains("fast plan hit"), is_quick, "{value}{at}: {log}");
+            }
         }
     }
 
