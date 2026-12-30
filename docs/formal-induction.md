@@ -385,6 +385,8 @@ Where bits stall it, it reads the words as integers below their modulus, and a
 model of the integers counts only once the words agree to it. Of `a % CAP`, with
 `CAP` free, the integers know that two multiples of `CAP` are equal, `CAP`
 apart, or at least twice that. This settles neighbouring slots of a ring.
+Where a step takes more than a little work, it asks the integers about all hypotheses at once, and takes from
+their answer the few that the proof needs.
 
 Some bounds follow only from counting. If every number from `serving` to
 `next` is held by some worker, then `next` is at most `serving + N`. The search

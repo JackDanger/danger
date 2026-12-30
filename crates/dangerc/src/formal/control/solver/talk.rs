@@ -32,7 +32,7 @@ pub(super) struct Talk {
     /// Whether z3 had to be asked since nothing was kept.
     pub missed: bool,
     /// Whether the last question went to the process, and when.
-    put: bool,
+    pub put: bool,
     since: Instant,
     /// Held while the process works on a question.
     turn: Option<Turn>,

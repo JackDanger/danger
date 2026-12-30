@@ -13,6 +13,7 @@ mod directed;
 mod eventual;
 mod measured;
 mod messages;
+mod numbers;
 mod plain;
 mod pump;
 mod relevance;
@@ -548,6 +549,9 @@ pub struct Search<'s, 'a> {
     lessons: ask::Lessons,
     /// Look for the least that each costly question needs, since a file will say it.
     trims: bool,
+    /// Whether claims that take more than a little work are asked about over integers. The facts to save are chosen among those that a
+    /// question gathered, and a proof over integers rests on fewer than there are to choose from.
+    integral: bool,
     prints: super::term::prints::Prints,
 }
 
@@ -689,6 +693,7 @@ pub fn run(
     meter: &Meter,
 ) -> Result<(Outcome, Terms), Halt> {
     let mut search = Search::new(system, terms, goals, meter);
+    search.integral = plan.reduce.is_none() || matches!(plan.source, Source::Given(_) | Source::Checked(..));
     search.trims = plan.reduce.is_some() && matches!(plan.source, Source::Given(_));
     let outcome = search.go(overflow, plan, refuted.clone())?;
     Ok((outcome, search.terms))
@@ -784,7 +789,7 @@ impl<'s, 'a> Search<'s, 'a> {
             .iter()
             .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Stated::of(&mut terms, system, &now, &e)))
             .collect();
-        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false, prints: Default::default() }
+        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false, integral: false, prints: Default::default() }
     }
 }
 

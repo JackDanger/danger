@@ -620,24 +620,34 @@ fn checked(name: &str, source: &str, proof: &str) -> (Option<i32>, String, u64) 
     dir.write("m.proof", proof);
     let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
     let trace = String::from_utf8_lossy(&out.stderr);
-    let spent = |line: &str| line.split_once(" claims open, ")?.1.split(' ').next()?.parse::<u64>().ok();
-    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), trace.lines().filter_map(spent).sum())
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), trace.lines().filter_map(attempted).sum())
+}
+
+/// The work of an attempt that came to its end, if the line of a trace is about one.
+fn attempted(line: &str) -> Option<u64> {
+    line.split_once(" claims open, ")?.1.split(' ').next()?.parse().ok()
 }
 
 /// The trail names what the costly questions need, so a check need not find it again.
 #[test]
-fn a_trail_saves_a_check_a_quarter_of_its_work() {
+fn a_trail_saves_a_check_half_of_its_work() {
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
-    let proof = read("two_phase_commit.proof");
-    let (bare, _) = proof.split_once("trail {").unwrap();
-    let work = |name: &str, proof: &str| -> u64 {
-        let (code, said, work) = checked(name, &read("two_phase_commit.dg"), proof);
-        assert_eq!(code, Some(0), "{said}");
-        work
+    let work = |name: &str| -> (u64, u64) {
+        let (source, proof) = (read(&format!("{name}.dg")), read(&format!("{name}.proof")));
+        let (bare, _) = proof.split_once("trail {").unwrap();
+        let [with, without] = [("trail", proof.as_str()), ("no-trail", bare)].map(|(tag, proof)| {
+            let (code, said, work) = checked(&format!("{tag}-{name}"), &source, proof);
+            assert_eq!(code, Some(0), "{said}");
+            work
+        });
+        (with, without)
     };
-    let (with, without) = (work("trail", &proof), work("no-trail", bare));
-    assert!(with * 4 < without * 3, "{with} {without}");
+    let (with, without) = work("paxos");
+    assert!(with * 2 < without, "{with} {without}");
+    // Few of its questions are costly over integers, so there is less for a trail to save.
+    let (with, without) = work("two_phase_commit");
+    assert!(with < without && without < 60_000_000, "{with} {without}");
 }
 
 /// The file names only what the proof of each part rests on. When it named all that the search had gathered,
@@ -648,6 +658,21 @@ fn a_check_of_paxos_asks_with_few_hypotheses() {
     let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
     let (code, said, work) = checked("few", &read("paxos.dg"), &read("paxos.proof"));
     assert!(code == Some(0) && work < 90_000_000, "{work}\n{said}");
+}
+
+/// All hypotheses of a step are asked about at once, over integers. Where a few were found by trial, over words,
+/// the attempts of this search took 1300 million units of work.
+#[test]
+fn a_search_for_a_proof_of_paxos_asks_over_integers() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
+    let dir = Dir::new("search-paxos", &read("paxos.dg"));
+    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--fresh"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let trace = String::from_utf8_lossy(&out.stderr);
+    let work: u64 = trace.lines().filter_map(attempted).sum();
+    let facts = |proof: &str| proof.lines().filter(|l| !l.starts_with("//")).collect::<Vec<_>>().join("\n").split("trail {").next().map(str::to_owned);
+    assert_eq!(facts(&dir.proof().unwrap()), facts(&read("paxos.proof")));
+    assert!(work < 500_000_000, "{work}");
 }
 
 /// The file also says what settled each question, so a check seldom tries what gives up. Without that, 99 such
@@ -663,7 +688,7 @@ fn a_check_seldom_tries_a_costly_way_that_gives_up() {
     let limit = |line: &str| line.split_once(" rlimit ")?.1.split(':').next()?.parse::<u64>().ok();
     let costly: Vec<&str> = trace.lines().filter(|line| limit(line).is_some_and(|most| most >= 1_000_000)).collect();
     let gave_up = costly.iter().filter(|line| line.contains(": Unknown, ")).count();
-    assert!(costly.len() > 100 && gave_up < 50, "{gave_up} of {}", costly.len());
+    assert!(costly.len() > 50 && gave_up < 5, "{gave_up} of {}", costly.len());
 }
 
 /// The file says that line 6 may overflow, which its claim allows for. It is read as before without that.

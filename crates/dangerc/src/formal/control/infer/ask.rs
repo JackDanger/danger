@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::super::solver::{number, Ask, Halt, Meter, Solver, Verdict};
+use super::super::solver::{labelled, number, Ask, Halt, Meter, Solver, Verdict};
 use super::super::saved::trail;
 use super::super::term::{Env, Scalar, Set, Sort, Terms, Value, T};
 use super::Search;
@@ -97,6 +97,11 @@ impl Search<'_, '_> {
     /// Whether the claim follows from what is `known` and from `others`. It starts from `known`
     /// alone and what proved claim `like` before, and takes from `others` what each counterexample contradicts.
     pub(super) fn judged(&mut self, z3: &mut Solver, question: &Question<'_>, like: Option<usize>) -> Result<(Verdict, Option<Vec<T>>), Halt> {
+        let about = like.map_or("overflow or panic", |g| self.goals[g].name);
+        labelled(about, || self.answered(z3, question, like))
+    }
+
+    fn answered(&mut self, z3: &mut Solver, question: &Question<'_>, like: Option<usize>) -> Result<(Verdict, Option<Vec<T>>), Halt> {
         let Question { known, others, stated, lemmas, claim, skolems } = *question;
         let mut each = parts(&self.terms, &[claim]);
         each.sort_by_cached_key(|t| self.prints.of(&self.terms, *t));
@@ -131,14 +136,25 @@ impl Search<'_, '_> {
     fn sought(&mut self, z3: &mut Solver, question: &Question<'_>, like: Option<usize>, (name, all, first, each): (trail::Name, &[T], &[Set; 2], &[T])) -> Result<(Verdict, Option<Vec<T>>), Halt> {
         let Question { known, others, claim, skolems, .. } = *question;
         let work = z3.work;
+        let lesson: Set = like.map(|g| self.lessons.of(g)).unwrap_or_default();
+        if self.integral {
+            let (mut used, mut left): (Vec<T>, Vec<T>) = all.iter().partition(|t| lesson.contains(t) || known.contains(t));
+            match self.pursued(z3, &mut used, &mut left, first, claim, None, &mut 0)? {
+                Verdict::Unsat => return Ok((Verdict::Unsat, Some(used))),
+                Verdict::Sat => return Ok((Verdict::Sat, None)),
+                Verdict::Unknown => {}
+            }
+            if let Some(shown) = self.numbered(z3, known, &lesson, (name, all, first, each))? {
+                return Ok(shown);
+            }
+        }
         let mut whole = true;
         let mut used = parts(&self.terms, known);
         let mut left = parts(&self.terms, others);
         let own: Set = used.iter().copied().collect();
-        let lesson: Set = like.map(|g| self.lessons.of(g)).unwrap_or_default();
         used.extend(left.iter().filter(|t| lesson.contains(t) && !own.contains(t)));
         left.retain(|t| !own.contains(t) && !lesson.contains(t));
-        if each.len() > 1 {
+        if each.len() > 1 && !self.integral {
             match self.pursued(z3, &mut used, &mut left, first, claim, None, &mut 0)? {
                 Verdict::Unsat => return Ok((Verdict::Unsat, Some(used))),
                 Verdict::Sat => return Ok((Verdict::Sat, None)),
@@ -259,8 +275,8 @@ impl Search<'_, '_> {
     /// Whether a few hypotheses prove `claim`. They stay in `used`, since they may serve again. A
     /// question that is hard as a whole is split into cases. `Sat` says that some state agrees with
     /// every hypothesis and not with the claim, and `Unknown` that all have to be asked at once. Without
-    /// `skolems` it gives up as soon as a question is hard. `way` is what to try first, and becomes what
-    /// settled the question.
+    /// `skolems` it gives up as soon as a question is hard, or takes as much as asking over integers. `way`
+    /// is what to try first, and becomes what settled the question.
     #[allow(clippy::too_many_arguments)]
     fn pursued(&mut self, z3: &mut Solver, used: &mut Vec<T>, left: &mut Vec<T>, first: &[Set; 2], claim: T, skolems: Option<&[T]>, way: &mut u32) -> Result<Verdict, Halt> {
         let mut cases = vec![Vec::new()];
@@ -269,7 +285,7 @@ impl Search<'_, '_> {
         if !whole {
             cases = self.split(z3, &[&used[..], left].concat(), skolems.unwrap_or_default())?;
         }
-        let mut rounds = 0;
+        let (mut rounds, work) = (0, z3.work);
         let mut from = (told % BY_CASES).saturating_sub(1) as usize;
         let mut declared = Set::default();
         // What the solver has not heard yet of the question that it holds, if it holds one.
@@ -309,7 +325,7 @@ impl Search<'_, '_> {
                 let agrees = used.iter().chain(case).all(&mut holds) && !holds(&claim);
                 return Ok(if agrees { Verdict::Sat } else { Verdict::Unknown });
             }
-            if rounds > ROUNDS {
+            if rounds > ROUNDS || (self.integral && skolems.is_none() && trail::is_costly(z3.work - work)) {
                 return Ok(Verdict::Unknown);
             }
             left.retain(|t| !gained.contains(t));

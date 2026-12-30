@@ -26,7 +26,11 @@ pub fn record() {
     *ASKED.lock().unwrap() = Some(BTreeSet::new());
 }
 
-pub(super) fn note(script: &str) {
+pub fn is_recording() -> bool {
+    ASKED.lock().unwrap().is_some()
+}
+
+pub fn note(script: &str) {
     if let Some(all) = ASKED.lock().unwrap().as_mut() {
         all.insert(standing(script));
     }

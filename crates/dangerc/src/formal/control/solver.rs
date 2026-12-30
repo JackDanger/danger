@@ -129,8 +129,8 @@ fn dump(script: &str, tried: &[(&str, u64)], outcome: &str) {
     text.push_str(script);
     let last = tried.last().map_or("(check-sat)", |t| t.0);
     let last = match last {
-        INTEGERS | FLAT => "(check-sat)",
-        FLAT_SMT | PINNED => SMT,
+        FLAT => "(check-sat)",
+        INTEGERS | FLAT_SMT | PINNED => SMT,
         last => last,
     };
     let most = tried.last().map_or(0, |t| t.1);
@@ -559,6 +559,34 @@ impl Solver {
         Ok(false)
     }
 
+    /// What z3 says within `most` of the question over integers. `Unsat` holds for the words too, and [`Self::core`]
+    /// tells from what. `Sat` need not, and [`Self::numbers`] tells where.
+    pub fn check_integers(&mut self, most: u64, meter: &Meter) -> Result<Verdict, Halt> {
+        meter.charge(std::mem::take(&mut self.written))?;
+        let Some(whole) = whole::read(&self.script) else { return Ok(Verdict::Unknown) };
+        (self.answered, self.rung) = (INTEGERS, 0);
+        match self.over_integers(meter, most, &whole) {
+            // As in a ladder, a process that dies says nothing of the question.
+            Err(Halt::Failed(why)) if died(&why) => {
+                meter.charge(most)?;
+                self.again()?;
+                Ok(Verdict::Unknown)
+            }
+            said => said,
+        }
+    }
+
+    /// The words that `names` stand for in the last model over integers, where there is one below 2^64.
+    pub fn numbers(&mut self, names: &[String]) -> Result<Vec<Option<u64>>, Halt> {
+        let Some(z3) = &mut self.integers else { return Ok(vec![None; names.len()]) };
+        let values = z3.values(names)?;
+        Ok(values.iter().map(|v| match v.as_str() {
+            "true" => Some(1),
+            "false" => Some(0),
+            v => v.parse().ok(),
+        }).collect())
+    }
+
     /// Which way of [`Self::check_step`] proves the question with the least work, and at most `most`: zero if
     /// it takes no z3, and nothing if none does.
     pub fn cheapest(&mut self, most: u64, meter: &Meter) -> Result<Option<u32>, Halt> {
@@ -597,7 +625,7 @@ impl Solver {
             }
         }
         if self.answered == INTEGERS {
-            return self.integers.as_mut().map_or(Ok(None), |z3| z3.core());
+            return self.integers.as_mut().map_or(Ok(None), |z3| z3.named());
         }
         if self.answered == FLAT {
             return self.plain.as_mut().map_or(Ok(None), |z3| z3.core());
@@ -605,6 +633,10 @@ impl Solver {
         if ![LADDER[0].0, NAMED].contains(&self.answered) {
             return Ok(None);
         }
+        self.named()
+    }
+
+    fn named(&mut self) -> Result<Option<Vec<usize>>, Halt> {
         self.write("(get-unsat-core)\n")?;
         self.flush()?;
         let line = self.line()?;
@@ -720,7 +752,7 @@ impl Solver {
             return 0;
         }
         let ladder: &[(&'static str, u64)] = if self.script.len() >= LARGE_SCRIPT && pure_bv(&self.script) { &STEP_BV } else { &STEP };
-        let found = ladder.iter().position(|(command, most)| *command == self.answered && self.took <= scale(*most));
+        let found = ladder.iter().position(|(command, most)| *command == self.answered && (self.took <= scale(*most) || *command == INTEGERS));
         found.map_or(0, |rung| rung as u32 + 1)
     }
 
@@ -839,6 +871,7 @@ impl Solver {
         let started = tracing().then(Instant::now);
         self.write(&format!("(set-option :rlimit {most})\n{command}\n(set-option :rlimit 0)\n(get-info :rlimit)\n"))?;
         self.flush()?;
+        let kept = !self.talk.put;
         let traced = TracedAsk { started, label: LABEL.with(|l| l.borrow().clone()), bytes: self.script.len(), command, most, before: self.counted };
         let verdict = match self.line()?.as_str() {
             "sat" => Verdict::Sat,
@@ -850,7 +883,7 @@ impl Solver {
         let before = self.counted;
         self.counted = self.count()?;
         self.talk.understood()?;
-        traced.done(verdict, self.counted);
+        traced.done(verdict, self.counted, kept);
         self.took = self.counted.saturating_sub(before);
         self.work += self.took;
         meter.charge(self.took)?;
@@ -902,7 +935,7 @@ impl Solver {
         self.supposed(meter, most, &whole)
     }
 
-    fn supposed(&mut self, meter: &Meter, most: u64, whole: &whole::Whole) -> Result<Verdict, Halt> {
+    fn over_integers(&mut self, meter: &Meter, most: u64, whole: &whole::Whole) -> Result<Verdict, Halt> {
         let mut z3 = match self.integers.take() {
             Some(z3) => z3,
             None => Box::new(Solver::start(self.guard)?),
@@ -910,10 +943,20 @@ impl Solver {
         z3.reset()?;
         z3.write(&whole.script)?;
         meter.charge(std::mem::take(&mut z3.written))?;
-        let verdict = z3.ask(meter, LADDER[0].0, most)?;
-        z3.answered = LADDER[0].0;
-        let values = if verdict == Verdict::Sat { z3.values(&whole.words.iter().map(|w| w.whole.clone()).collect::<Vec<_>>())? } else { Vec::new() };
+        let verdict = z3.ask(meter, SMT, most)?;
+        z3.answered = SMT;
+        self.took = z3.took;
+        self.work += z3.took;
         self.integers = Some(z3);
+        Ok(verdict)
+    }
+
+    fn supposed(&mut self, meter: &Meter, most: u64, whole: &whole::Whole) -> Result<Verdict, Halt> {
+        let verdict = self.over_integers(meter, most, whole)?;
+        let values = match &mut self.integers {
+            Some(z3) if verdict == Verdict::Sat => z3.values(&whole.words.iter().map(|w| w.whole.clone()).collect::<Vec<_>>())?,
+            _ => Vec::new(),
+        };
         if verdict != Verdict::Sat {
             return Ok(verdict);
         }
@@ -1011,16 +1054,17 @@ struct TracedAsk<'c> {
 }
 
 impl TracedAsk<'_> {
-    fn done(&self, verdict: Verdict, counted: u64) {
+    fn done(&self, verdict: Verdict, counted: u64, kept: bool) {
         let Some(started) = self.started else { return };
         let command: String = self.command.chars().take(48).collect();
         eprintln!(
-            "danger prove: query [{}] {} KB, {command}.. rlimit {}: {verdict:?}, {} units, {:.0} ms",
+            "danger prove: query [{}] {} KB, {command}.. rlimit {}: {verdict:?}, {} units, {:.0} ms{}",
             if self.label.is_empty() { "query" } else { &self.label },
             self.bytes / 1024,
             self.most,
             counted.saturating_sub(self.before),
-            started.elapsed().as_secs_f64() * 1e3
+            started.elapsed().as_secs_f64() * 1e3,
+            if kept { ", known" } else { "" }
         );
     }
 }
@@ -1098,6 +1142,34 @@ mod tests {
         assert_eq!(solver.by_itself(&meter).unwrap(), None);
         solver.alone = Alone::Any;
         assert_eq!(solver.by_itself(&meter).unwrap(), Some(Verdict::Unsat));
+    }
+
+    /// Each word is at most the one before it, and no other solver sees that the last is at most the first in as
+    /// little work.
+    #[test]
+    fn integers_order_long_words_in_little_work_and_say_from_what() {
+        let Ok(mut solver) = Solver::start(Instant::now() + GUARD) else { return };
+        let meter = Meter::new(100_000_000, Instant::now() + GUARD);
+        let words: String = (0..40).map(|n| format!("(declare-const x{n} (_ BitVec 64))\n")).collect();
+        let order: String = (1..40).map(|n| format!("(assert (! (bvule x{} x{n}) :named h{n}))\n", n - 1)).collect();
+        let ask = |solver: &mut Solver, from: usize| {
+            solver.reset().unwrap();
+            solver.send(&format!("(set-option :produce-unsat-cores true)\n(set-option :smt.core.minimize true)\n{words}{order}(assert (bvult x39 x{from}))\n")).unwrap();
+        };
+        ask(&mut solver, 30);
+        assert_eq!(solver.check_integers(1_000_000, &meter).unwrap(), Verdict::Unsat);
+        let less = solver.work;
+        let mut core = solver.core().unwrap().unwrap();
+        core.sort_unstable();
+        assert_eq!(core, (31..40).collect::<Vec<_>>());
+        assert_eq!(solver.check_integers(1, &meter).unwrap(), Verdict::Unknown);
+        let before = solver.work;
+        assert_eq!(solver.ask(&meter, FREED, 50_000_000).unwrap(), Verdict::Unsat);
+        assert!(less * 4 < solver.work - before, "{less} {}", solver.work - before);
+        solver.reset().unwrap();
+        solver.send("(declare-const x (_ BitVec 64))\n(declare-const b Bool)\n(assert b)\n(assert (= (bvadd x (_ bv2 64)) (_ bv1 64)))\n").unwrap();
+        assert_eq!(solver.check_integers(1_000_000, &meter).unwrap(), Verdict::Sat);
+        assert_eq!(solver.numbers(&["x".into(), "b".into()]).unwrap(), [Some(u64::MAX), Some(1)]);
     }
 
     /// How far any other came before it ended depends on time, and a file must not.

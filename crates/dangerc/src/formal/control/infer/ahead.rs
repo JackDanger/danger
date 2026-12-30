@@ -269,6 +269,7 @@ impl Search<'_, '_> {
             leans: None,
             lessons: self.lessons.clone(),
             trims: self.trims,
+            integral: self.integral,
             prints: Default::default(),
         }
     }
