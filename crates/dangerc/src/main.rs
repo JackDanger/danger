@@ -33,6 +33,8 @@ mod lint;
 mod coverage;
 mod verdict;
 mod codes;
+#[cfg(test)]
+mod commit_files;
 mod digest;
 mod slice;
 mod fresh;

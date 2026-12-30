@@ -1,6 +1,7 @@
 // Records the hash of the runtime crate this binary is built with, so that it never compiles a
 // model against another one, and compiles the in-tree pure-Danger (.dg) Z3 solver modules.
 include!("src/runtime_hash.rs");
+include!("src/commit_files.rs");
 
 use std::fs;
 use std::path::Path;
@@ -37,25 +38,10 @@ fn main() {
 /// Names the commit a checkout build comes from in `DANGER_COMMIT`, so that `danger --version` tells
 /// a stale binary apart. Without git, or outside a checkout, it is left unset.
 fn commit(manifest: &Path) {
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(manifest)
-            .args(args)
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    };
-    for watched in ["HEAD", "packed-refs"] {
-        if let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", watched]) {
-            println!("cargo:rerun-if-changed={path}");
-        }
+    for file in commit_files(manifest) {
+        println!("cargo:rerun-if-changed={}", file.display());
     }
-    if let Some(head) = git(&["symbolic-ref", "-q", "HEAD"]).and_then(|r| git(&["rev-parse", "--path-format=absolute", "--git-path", &r])) {
-        println!("cargo:rerun-if-changed={head}");
-    }
-    if let Some(short) = git(&["rev-parse", "--short=12", "HEAD"]) {
+    if let Some(short) = git(manifest, &["rev-parse", "--short=12", "HEAD"]) {
         println!("cargo:rustc-env=DANGER_COMMIT={short}");
     }
 }
