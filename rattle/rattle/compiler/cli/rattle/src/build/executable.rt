@@ -5,8 +5,9 @@
 
 use super::stamp::Stamp;
 use cli::arguments::Arguments;
-use cli::{disk, steps};
+use cli::{disk, messages, steps};
 use codegen::{Program, Seen};
+use hosted::{Boundary, Image};
 use link::{Patch, Update};
 use object::Object;
 use pool::Pool;
@@ -16,14 +17,23 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 #[derive(Drop)]
+struct HostedCache {
+    image_path: String,
+    image_stamp: Stamp,
+    image: Image,
+    program_offset: u64,
+    is_library: bool,
+    stubs: Arc<Object>,
+    prepared: adapters::Prepared,
+}
+
+#[derive(Drop)]
 pub struct Executable {
     path: String,
-    /// Its name during a build, and after one that fails.
     partial: String,
-    /// What the last link left.
     last: Option<(Program, Stamp)>,
-    /// None of these needs an image.
     standalone: Seen,
+    hosted: Option<HostedCache>,
 }
 
 impl Executable {
@@ -34,10 +44,10 @@ impl Executable {
             partial: disk::partial_path(path),
             last: None,
             standalone: Seen::new(),
+            hosted: None,
         }
     }
 
-    /// Call this first, so that the old executable can't pass for that of a build that fails or crashes.
     #[never_panics]
     #[unconfined]
     pub fn set_aside(&self) -> Result<(), String> {
@@ -57,6 +67,10 @@ impl Executable {
         arguments: &Arguments<'_>,
         pool: &Pool,
     ) -> Result<(), String> {
+        if let Some(image_path) = arguments.single_image() {
+            return self.link_hosted(objects, image_path, arguments, pool);
+        }
+        self.hosted = None;
         self.check_needs_no_image(&objects)?;
 
         let mut program = match self.take_patchable() {
@@ -68,6 +82,111 @@ impl Executable {
             Err(error) => return Err(steps::link_error(arguments, &error)),
         }
 
+        if let Some(stamp) = Stamp::of(fs::symlink_metadata(&self.path)) {
+            self.last = Some((program, stamp));
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn link_hosted(
+        &mut self,
+        objects: Vec<Arc<Object>>,
+        image_path: &str,
+        arguments: &Arguments<'_>,
+        pool: &Pool,
+    ) -> Result<(), String> {
+        let image_stamp = Stamp::of(fs::symlink_metadata(image_path));
+        if let Some(mut cache) = self.hosted.take() {
+            if cache.image_path.as_str() == image_path
+                && Some(cache.image_stamp) == image_stamp
+                && let Some(linked_objects) =
+                    cache.prepared.try_update(&objects, cache.image.align())
+            {
+                let main_crate = if cache.is_library {
+                    None
+                } else {
+                    Some(arguments.crate_name)
+                };
+                let mut program = match self.take_patchable() {
+                    Some(program) => program,
+                    None => Program::new_hosted(
+                        main_crate,
+                        arguments.limits,
+                        arguments.runtime(),
+                        arguments.foreign_stack,
+                        Arc::clone(&cache.stubs),
+                    ),
+                };
+                let outcome = program.link_shared(linked_objects, pool);
+                self.hosted = Some(cache);
+                match outcome {
+                    Ok(update) => {
+                        if let Some(cache) = &self.hosted {
+                            self.write_hosted(update, &cache.image, cache.program_offset, image_path)?;
+                        }
+                    }
+                    Err(error) => return Err(steps::link_error(arguments, &error)),
+                }
+                if let Some(stamp) = Stamp::of(fs::symlink_metadata(&self.path)) {
+                    self.last = Some((program, stamp));
+                }
+                return Ok(());
+            }
+        }
+
+        self.last = None;
+        let raw_image = disk::read(image_path)?;
+        let image_stamp = Stamp::of(fs::symlink_metadata(image_path));
+        let mut image =
+            Image::new(raw_image).map_err(|error| steps::image_error(image_path, &error))?;
+
+        let unshared = link::unshare(&objects);
+        let boundary = Boundary::of(&unshared, arguments.crate_name)
+            .map_err(|error| format!("error: {}", messages::export_error(&error)))?;
+        let prepared = adapters::Prepared::new(&objects, &boundary.roots(), arguments.limits)
+            .map_err(|error| format!("error: {}", messages::adapter_error(&error)))?;
+        let linked_objects = prepared.objects();
+        let linked_unshared = link::unshare(&linked_objects);
+        let stubs = Arc::new(
+            image
+                .stubs(&boundary, &linked_unshared)
+                .map_err(|error| steps::image_error(image_path, &error))?,
+        );
+        let program_offset = image
+            .program_file_offset()
+            .ok_or_else(|| steps::image_error(image_path, &hosted::Error::Malformed))?;
+        let is_library = boundary.is_library();
+        let main_crate = if is_library {
+            None
+        } else {
+            Some(arguments.crate_name)
+        };
+
+        let mut program = Program::new_hosted(
+            main_crate,
+            arguments.limits,
+            arguments.runtime(),
+            arguments.foreign_stack,
+            Arc::clone(&stubs),
+        );
+        match program.link_shared(linked_objects, pool) {
+            Ok(update) => self.write_hosted(update, &image, program_offset, image_path)?,
+            Err(error) => return Err(steps::link_error(arguments, &error)),
+        }
+
+        if let Some(image_stamp) = image_stamp {
+            self.hosted = Some(HostedCache {
+                image_path: String::from(image_path),
+                image_stamp,
+                image,
+                program_offset,
+                is_library,
+                stubs,
+                prepared,
+            });
+        }
         if let Some(stamp) = Stamp::of(fs::symlink_metadata(&self.path)) {
             self.last = Some((program, stamp));
         }
@@ -91,7 +210,6 @@ impl Executable {
         outcome
     }
 
-    /// The file has to be as the last link left it. It can't be opened while it is running.
     #[never_panics]
     #[unconfined]
     fn take_patchable(&mut self) -> Option<Program> {
@@ -118,24 +236,54 @@ impl Executable {
                 disk::write_executable(&self.path, bytes)
             }
             Update::Patches(patches) => self
-                .patch(patches)
+                .patch(patches, 0)
                 .map_err(|error| disk::cannot("write", &self.path, &error)),
         }
     }
 
     #[never_panics]
     #[unconfined]
-    fn patch(&self, patches: &[Patch]) -> io::Result<()> {
-        write_patches(&self.open()?, patches)?;
+    fn write_hosted(
+        &self,
+        update: Update,
+        image: &Image,
+        program_offset: u64,
+        image_path: &str,
+    ) -> Result<(), String> {
+        match update {
+            Update::Whole(bytes) => {
+                let executable = image
+                    .clone()
+                    .join(bytes)
+                    .map_err(|error| steps::image_error(image_path, &error))?;
+                self.clean_up()?;
+                disk::write_executable(&self.path, &executable)
+            }
+            Update::Patches(patches) => self
+                .patch(&patches, program_offset)
+                .map_err(|error| disk::cannot("write", &self.path, &error)),
+        }
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn patch(&self, patches: &[Patch], base_offset: u64) -> io::Result<()> {
+        write_patches(&self.open()?, patches, base_offset)?;
         fs::rename(&self.partial, &self.path)
     }
 }
 
 #[never_panics]
 #[unconfined]
-fn write_patches(file: &File, patches: &[Patch]) -> io::Result<()> {
+fn write_patches(file: &File, patches: &[Patch], base_offset: u64) -> io::Result<()> {
     for patch in patches {
-        file.write_all_at(patch.bytes(), patch.offset())?;
+        let Some(offset) = base_offset.checked_add(patch.offset()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "patch offset overflow",
+            ));
+        };
+        file.write_all_at(patch.bytes(), offset)?;
     }
     Ok(())
 }

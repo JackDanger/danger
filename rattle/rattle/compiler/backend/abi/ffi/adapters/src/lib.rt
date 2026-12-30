@@ -25,6 +25,8 @@ use mir::PackedDeclaration;
 use object::{Contents, Declaration, Definition, Object, Symbol, foreign_id};
 use plan::Plan;
 use std::collections::HashSet;
+use std::hash::{FoldHasher, Hasher};
+use std::sync::Arc;
 
 /// This function's values take more than `MAX_TYPE_BYTES` together, or C can't pass one.
 #[derive(Debug, Drop)]
@@ -115,6 +117,243 @@ pub fn add(objects: Vec<Object>, limits: CompilationConfig) -> Result<Vec<Object
     imports.append(&mut declare_functions(&objects, &all));
     linked.push(Object::new(adapters, imports));
     Ok(linked)
+}
+
+#[derive(Drop)]
+struct CrateFingerprint {
+    original: Arc<Object>,
+    crossings: Vec<(ItemId, Vec<u8>)>,
+    foreign_imports: Vec<Name>,
+    descriptor_constants: Vec<(ItemId, ItemId)>,
+    tracked_declarations: Vec<(ItemId, Declaration)>,
+    recipes_hash: u64,
+}
+
+impl CrateFingerprint {
+    fn matches(&self, other: &CrateFingerprint, check_recipes: bool) -> bool {
+        same_crossings(&self.crossings, &other.crossings)
+            && same_names(&self.foreign_imports, &other.foreign_imports)
+            && same_pairs(&self.descriptor_constants, &other.descriptor_constants)
+            && same_declarations(&self.tracked_declarations, &other.tracked_declarations)
+            && (!check_recipes || self.recipes_hash == other.recipes_hash)
+    }
+}
+
+#[derive(Drop)]
+pub struct Prepared {
+    targets: pointers::Targets,
+    shared: Vec<Declaration>,
+    adapters: Arc<Object>,
+    per_crate: Vec<CrateFingerprint>,
+    redirected: Vec<Arc<Object>>,
+    crossing_functions: HashSet<ItemId>,
+    root_functions: HashSet<ItemId>,
+    crossing_targets: HashSet<ItemId>,
+    has_crossings: bool,
+}
+
+impl Prepared {
+    #[partial]
+    pub fn new(
+        objects: &[Arc<Object>],
+        roots: &[ItemId],
+        limits: CompilationConfig,
+    ) -> Result<Prepared, Error> {
+        let mut unshared = Vec::with_capacity(objects.len());
+        for object in objects {
+            unshared.push(Object::from_batches(
+                object.batches().to_vec(),
+                object.imports().to_vec(),
+            ));
+        }
+
+        let (all, items) = (crossings(&unshared), declared_items(&unshared, limits));
+        let mut types = Types::new(&items);
+
+        let (mut adapters, mut imports) = (Vec::new(), vec![enter()]);
+        for crossing in &all {
+            if matches!(crossing.role(), Role::Entry)
+                && crossing.header().get().generics.parameter_count > 0
+            {
+                continue;
+            }
+            adapters.push(define(&mut types, crossing)?);
+            if let Some(name) = imported_name(crossing) {
+                imports.push(Declaration::foreign(name.as_str()));
+            }
+        }
+
+        let mut shared = imports.clone();
+        for definition in &adapters {
+            shared.push(definition.declaration().clone());
+        }
+        let targets = pointers::Targets::new(&unshared, &all);
+
+        let mut crossing_functions = HashSet::new();
+        let mut crossing_targets = HashSet::new();
+        for crossing in &all {
+            crossing_functions.insert(crossing.function());
+            if pointers::code_of(crossing).is_some() {
+                crossing_targets.insert(crossing.function());
+            }
+        }
+        let mut root_functions = HashSet::new();
+        for &root in roots {
+            root_functions.insert(root);
+        }
+
+        let mut per_crate = Vec::with_capacity(objects.len());
+        let mut redirected = Vec::with_capacity(objects.len());
+        for object in objects {
+            let (fp, _) = fingerprint(
+                object,
+                &crossing_functions,
+                &root_functions,
+                &crossing_targets,
+            );
+            per_crate.push(fp);
+            redirected.push(Arc::new(targets.object(object, &shared)));
+        }
+
+        imports.append(&mut declare_functions(&unshared, &all));
+        let adapters = Arc::new(Object::new(adapters, imports));
+        Ok(Prepared {
+            targets,
+            shared,
+            adapters,
+            per_crate,
+            redirected,
+            crossing_functions,
+            root_functions,
+            crossing_targets,
+            has_crossings: !all.is_empty(),
+        })
+    }
+
+    pub fn try_update(
+        &mut self,
+        objects: &[Arc<Object>],
+        image_align: u64,
+    ) -> Option<Vec<Arc<Object>>> {
+        if objects.len() != self.per_crate.len() {
+            return None;
+        }
+        for (idx, object) in objects.iter().enumerate() {
+            let slot = self.per_crate.get_mut(idx)?;
+            if Arc::ptr_eq(&slot.original, object) {
+                continue;
+            }
+            let (fp, max_align) = fingerprint(
+                object,
+                &self.crossing_functions,
+                &self.root_functions,
+                &self.crossing_targets,
+            );
+            if max_align > image_align || !fp.matches(slot, self.has_crossings) {
+                return None;
+            }
+            let updated = Arc::new(self.targets.object(object, &self.shared));
+            *slot = fp;
+            let dest = self.redirected.get_mut(idx)?;
+            *dest = updated;
+        }
+        Some(self.objects())
+    }
+
+    pub fn objects(&self) -> Vec<Arc<Object>> {
+        let mut out = Vec::with_capacity(self.redirected.len().saturating_add(1));
+        for object in &self.redirected {
+            out.push(Arc::clone(object));
+        }
+        out.push(Arc::clone(&self.adapters));
+        out
+    }
+}
+
+fn fingerprint(
+    object: &Arc<Object>,
+    crossing_functions: &HashSet<ItemId>,
+    root_functions: &HashSet<ItemId>,
+    crossing_targets: &HashSet<ItemId>,
+) -> (CrateFingerprint, u64) {
+    let mut found_crossings = Vec::new();
+    let mut foreign_imports = Vec::new();
+    let mut descriptor_constants = Vec::new();
+    let mut tracked_declarations = Vec::new();
+    let mut max_align = 1u64;
+    let mut hasher = FoldHasher::default();
+
+    for import in object.imports() {
+        if import.is_foreign() && !import.name().as_str().ends_with("::adapter") {
+            foreign_imports.push(import.name().clone());
+        }
+    }
+    for batch in object.batches() {
+        for definition in batch.definitions() {
+            max_align = max_align.max(definition.contents().align());
+            match definition.symbol() {
+                Symbol::Static(id) => {
+                    if let Contents::Constant(data) = definition.contents()
+                        && let Some(first) = data.bytes().runs().first()
+                        && Crossing::is_in(id, first.parts().0)
+                    {
+                        found_crossings.push((id, data.bytes().to_vec()));
+                    }
+                    if let [pointer] = definition.contents().pointers()
+                        && let Symbol::Descriptors(function) = pointer.target()
+                        && crossing_targets.contains(&function)
+                    {
+                        descriptor_constants.push((id, function));
+                    }
+                }
+                Symbol::Function(id) => {
+                    if crossing_functions.contains(&id) || root_functions.contains(&id) {
+                        tracked_declarations.push((id, definition.declaration().clone()));
+                    }
+                }
+                Symbol::Recipe(id) => {
+                    hasher.write_u64(id.to_bits());
+                    let interface = definition.declaration().interface();
+                    hasher.write_usize(interface.len());
+                    hasher.write(interface);
+                }
+                _ => {}
+            }
+        }
+    }
+    (
+        CrateFingerprint {
+            original: Arc::clone(object),
+            crossings: found_crossings,
+            foreign_imports,
+            descriptor_constants,
+            tracked_declarations,
+            recipes_hash: hasher.finish(),
+        },
+        max_align,
+    )
+}
+
+fn same_crossings(a: &[(ItemId, Vec<u8>)], b: &[(ItemId, Vec<u8>)]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.0 == y.0 && x.1.as_slice() == y.1.as_slice())
+}
+
+fn same_names(a: &[Name], b: &[Name]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
+}
+
+fn same_pairs(a: &[(ItemId, ItemId)], b: &[(ItemId, ItemId)]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.0 == y.0 && x.1 == y.1)
+}
+
+fn same_declarations(a: &[(ItemId, Declaration)], b: &[(ItemId, Declaration)]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.0 == y.0 && x.1.matches(&y.1))
 }
 
 fn declare_functions(objects: &[Object], crossings: &[Crossing]) -> Vec<Declaration> {

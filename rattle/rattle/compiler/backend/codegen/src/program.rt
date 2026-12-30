@@ -184,15 +184,22 @@ fn hosted_fills(objects: &[Object], has_main: bool) -> Result<Fills, BuildError>
     fills::unproved(&[])
 }
 
-/// A program that is linked again after each edit. The linker's theorem doesn't cover its patches.
+#[derive(Drop)]
+enum ProgramMode {
+    Standalone(Declaration),
+    Hosted {
+        main: Option<Declaration>,
+        foreign_stack: u64,
+        stubs: Arc<Object>,
+    },
+}
+
 #[derive(Drop)]
 pub struct Program {
-    main: Declaration,
+    mode: ProgramMode,
     limits: CompilationConfig,
     config: RuntimeConfig,
-    /// What `runtime` makes before `main`.
     fills: Fills,
-    /// The batches that `fills` came of.
     holders: Holders,
     runtime: Vec<Arc<Object>>,
     relinker: Relinker,
@@ -202,7 +209,30 @@ impl Program {
     #[never_panics]
     pub fn new(main_crate: &str, limits: CompilationConfig, config: RuntimeConfig) -> Self {
         Program {
-            main: declare_main(main_crate),
+            mode: ProgramMode::Standalone(declare_main(main_crate)),
+            limits,
+            config,
+            fills: Fills::new(),
+            holders: Holders::new(),
+            runtime: Vec::new(),
+            relinker: Relinker::new(),
+        }
+    }
+
+    #[never_panics]
+    pub fn new_hosted(
+        main_crate: Option<&str>,
+        limits: CompilationConfig,
+        config: RuntimeConfig,
+        foreign_stack: u64,
+        stubs: Arc<Object>,
+    ) -> Self {
+        Program {
+            mode: ProgramMode::Hosted {
+                main: main_crate.map(|name| declare_main(name)),
+                foreign_stack,
+                stubs,
+            },
             limits,
             config,
             fills: Fills::new(),
@@ -214,36 +244,60 @@ impl Program {
 
     #[never_panics]
     fn renew_runtime(&mut self) -> Result<(), BuildError> {
-        // An error leaves no runtime, so that the next link looks again.
         let runtime = std::mem::replace(&mut self.runtime, Vec::new());
-        let fills = fills::unproved(&[self.holders.to_object()])?;
+        let fills = match &self.mode {
+            ProgramMode::Standalone(_) => fills::unproved(&[self.holders.to_object()])?,
+            ProgramMode::Hosted { main, .. } => {
+                hosted_fills(&[self.holders.to_object()], main.is_some())?
+            }
+        };
 
         if !runtime.is_empty() && self.fills.is_same(&fills) {
             self.runtime = runtime;
             return Ok(());
         }
 
-        let (main, reserve) = (self.main.clone(), tables::stack_reserve());
-        self.runtime = link::share(unproved_runtime(
-            main,
-            Starter::Linux,
-            &Calls::all(),
-            &fills,
-            self.limits,
-            self.config,
-            reserve,
-        ));
+        let built = match &self.mode {
+            ProgramMode::Standalone(main) => unproved_runtime(
+                main.clone(),
+                Starter::Linux,
+                &Calls::all(),
+                &fills,
+                self.limits,
+                self.config,
+                tables::stack_reserve(),
+            ),
+            ProgramMode::Hosted {
+                main,
+                foreign_stack,
+                ..
+            } => {
+                let reserve = hosted_reserve(*foreign_stack)?;
+                let standalone = unproved_runtime(
+                    hosted::entry(),
+                    Starter::Libc,
+                    &Calls::all(),
+                    &fills,
+                    self.limits,
+                    self.config,
+                    reserve,
+                );
+                match main {
+                    Some(main) => hosted::runtime(&standalone, main.clone(), reserve as i32),
+                    None => hosted::library_runtime(&standalone, self.config, reserve as i32),
+                }
+            }
+        };
+        self.runtime = link::share(built);
         self.fills = fills;
         Ok(())
     }
 
-    /// Takes every crate's object, in the same order each time.
     #[never_panics]
     pub fn link(&mut self, objects: Vec<Object>, pool: &Pool) -> Result<Update, BuildError> {
         self.link_shared(link::share(objects), pool)
     }
 
-    /// The same, but it needn't look inside an object that is itself shared with the last link.
     #[never_panics]
     pub fn link_shared(
         &mut self,
@@ -254,13 +308,22 @@ impl Program {
             self.renew_runtime()?;
         }
 
+        if let ProgramMode::Hosted { stubs, .. } = &self.mode {
+            objects.push(Arc::clone(stubs));
+        }
         objects.append(&mut self.runtime.clone());
+        let main_decl = match &self.mode {
+            ProgramMode::Standalone(main) => Some(main),
+            ProgramMode::Hosted { main, .. } => main.as_ref(),
+        };
         match self.relinker.link_shared(&objects, pool) {
             Ok(update) => Ok(update),
-            // Nothing is pruned here, so what a `main` would bring may be missed first.
-            Err(link::Error::Undefined(_)) if !define(&objects, self.main.symbol()) => Err(
-                BuildError::Link(link::Error::Undefined(self.main.name().clone())),
-            ),
+            Err(link::Error::Undefined(name)) => match main_decl {
+                Some(main) if !define(&objects, main.symbol()) => Err(BuildError::Link(
+                    link::Error::Undefined(main.name().clone()),
+                )),
+                _ => Err(BuildError::Link(link::Error::Undefined(name))),
+            },
             Err(error) => Err(BuildError::Link(error)),
         }
     }
