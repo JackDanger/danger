@@ -12,6 +12,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", dir.join("src").display());
     let hash = runtime_hash(&dir).expect("the runtime crate's sources can be read");
     println!("cargo:rustc-env=DANGER_RUNTIME_HASH={hash:016x}");
+    commit(manifest);
 
     let dg_dir = manifest.join("src/formal/control/solver/z3_dg");
     println!("cargo:rerun-if-changed={}", dg_dir.display());
@@ -30,6 +31,32 @@ fn main() {
             let stem = path.file_stem().and_then(|s| s.to_str()).expect("dg stem");
             fs::write(out_dir.join(format!("{stem}.rs")), rs).expect("write compiled .dg module");
         }
+    }
+}
+
+/// Names the commit a checkout build comes from in `DANGER_COMMIT`, so that `danger --version` tells
+/// a stale binary apart. Without git, or outside a checkout, it is left unset.
+fn commit(manifest: &Path) {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(manifest)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    for watched in ["HEAD", "packed-refs"] {
+        if let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", watched]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    if let Some(head) = git(&["symbolic-ref", "-q", "HEAD"]).and_then(|r| git(&["rev-parse", "--path-format=absolute", "--git-path", &r])) {
+        println!("cargo:rerun-if-changed={head}");
+    }
+    if let Some(short) = git(&["rev-parse", "--short=12", "HEAD"]) {
+        println!("cargo:rustc-env=DANGER_COMMIT={short}");
     }
 }
 

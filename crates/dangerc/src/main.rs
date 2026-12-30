@@ -181,7 +181,11 @@ fn keep_only(program: &mut Program, only: &[String]) -> Result<(), String> {
 }
 
 fn version() -> String {
-    let release = option_env!("DANGER_RELEASE_VERSION").unwrap_or("development");
+    let release = match (option_env!("DANGER_RELEASE_VERSION"), option_env!("DANGER_COMMIT")) {
+        (Some(release), _) => release.to_owned(),
+        (None, Some(commit)) => format!("development {commit}"),
+        (None, None) => "development".to_owned(),
+    };
     format!("Danger {release} ({} {})", std::env::consts::OS, std::env::consts::ARCH)
 }
 
