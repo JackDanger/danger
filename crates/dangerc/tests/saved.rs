@@ -655,12 +655,13 @@ fn a_trail_saves_a_check_half_of_its_work() {
 
 /// The file names only what the proof of each part rests on. When it named all that the search had gathered,
 /// this check took 174 million units of work, and it asked again about lines of `aux` code that the file leaves open.
+/// With the counts of every kind of message in each question, and not only of those that it touches, it takes 93.
 #[test]
 fn a_check_of_paxos_asks_with_few_hypotheses() {
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
     let (code, said, work) = checked("few", &read("paxos.dg"), &read("paxos.proof"));
-    assert!(code == Some(0) && work < 90_000_000, "{work}\n{said}");
+    assert!(code == Some(0) && work < 60_000_000, "{work}\n{said}");
 }
 
 /// All hypotheses of a step are asked about at once, over integers. Where a few were found by trial, over words,
