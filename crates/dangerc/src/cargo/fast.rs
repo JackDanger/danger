@@ -131,7 +131,7 @@ pub(super) fn try_local_rattle(
                     if built.reusable {
                         save_plan(&plan_path, &built)?;
                     }
-                    built
+                    *built
                 }
                 PlanBuild::NeedHostedImage(path) => return Ok(Outcome::NeedHostedImage(path)),
             }
@@ -282,7 +282,7 @@ pub(super) fn watch_local_rattle(
                     if built.reusable {
                         save_plan(&plan_path, &built)?;
                     }
-                    built
+                    *built
                 }
                 PlanBuild::NeedHostedImage(_) => {
                     return Err("`--watch` needs a hosted image first; run `danger fast` once to create it".into());
