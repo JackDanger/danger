@@ -459,10 +459,6 @@ step and a `next`.
   Every item is visible, two importers of one module get two copies of it, `as` is refused, and a
   spec that two models use is checked again in each. Done when `pub` marks a file's API, and a
   `use` of a private item that another item needs is a warning.
-- **Drop a record's range check where the prover settles `panic`.** `inc_pack` and `inc_set_n`
-  compare each value with its field in every build, a branch that `--release` keeps, so that a field
-  never wraps. Done when a native build leaves out the checks of a program whose `panic` is proved,
-  as it does for overflow checks with a checked proof.
 - **Nest a record in a field, and match on codes.** A slot's `aux: u24` holds a sub-layout (a 16-bit
   version and a flag at bit 16) that is still decoded by hand. `status: u3 of Rs` now holds only
   codes of a `codes` family, but a `match` on it is not checked to cover them. Done when `aux: Aux`

@@ -11,6 +11,15 @@ clippy::all)]\n";
 const DERIVES: &str = "Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord";
 
 pub fn rust_items(program: &Program, mode: Only) -> String {
+    rust_items_inner(program, mode, false)
+}
+
+pub fn rust_items_native(program: &Program, unchecked_records: bool) -> String {
+    rust_items_inner(program, Only::Native, unchecked_records)
+}
+
+fn rust_items_inner(program: &Program, mode: Only, unchecked_records: bool) -> String {
+    let drop_record_checks = mode == Only::Native && unchecked_records && !program.records.is_empty();
     let mut out = format!("pub const MODEL: bool = {};\n\n", mode == Only::Model);
     for p in &program.params {
         writeln!(out, "pub const {}: {} = {};", p.name, render(&p.ty), render(&p.value)).unwrap();
@@ -27,6 +36,12 @@ pub fn rust_items(program: &Program, mode: Only) -> String {
     }
     for (k, item) in program.rust_items.iter().enumerate() {
         if item.inlined || item.only.is_some_and(|only| only != mode) {
+            continue;
+        }
+        if drop_record_checks
+            && item.keyword == "fn"
+            && item.name.as_deref().is_some_and(|n| program.records.iter().any(|r| r.is_checked_fn(n)))
+        {
             continue;
         }
         let mut attrs = item.attrs.clone();
@@ -72,6 +87,11 @@ pub fn rust_items(program: &Program, mode: Only) -> String {
         } else {
             let body = strip_body_contract_tokens(&item.body);
             writeln!(out, "{}\n{default_impl}", render(&body)).unwrap();
+        }
+    }
+    if drop_record_checks {
+        for r in &program.records {
+            out.push_str(&r.unchecked_mutators());
         }
     }
     out

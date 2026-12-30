@@ -64,6 +64,10 @@ impl Record {
     /// The Rust items the record stands for. The program, `emit --functions` and
     /// `emit --records rust` all hold exactly this text.
     pub fn rust_items(&self) -> String {
+        self.rust_items_with(true)
+    }
+
+    pub fn rust_items_with(&self, checked: bool) -> String {
         let (p, w) = (self.prefix(), self.word.as_str());
         let upper = p.to_uppercase();
         let mut out = String::new();
@@ -79,25 +83,51 @@ impl Record {
             ));
         }
         out.push_str(&format!("pub const {upper}_MASK: {w} = {};\n", self.mask()));
-        // Packing: each value is checked against its field, then shifted into place.
-        let params: Vec<String> = self.fields.iter().map(|f| format!("{}: {}", f.name, value_type(f))).collect();
-        let mut body = String::new();
-        for f in self.fields.iter().filter(|f| !f.flag && (f.bits < self.width || f.codes.is_some())) {
-            body.push_str(&check(&self.name, f, &f.name));
-        }
-        let parts: Vec<String> = self.fields.iter().map(|f| placed(f, &f.name)).collect();
-        let packed = if parts.is_empty() { "0".to_string() } else { parts.join(" | ") };
-        out.push_str(&format!("pub fn {p}_pack({}) -> {w} {{ {body}{packed} }}\n", params.join(", ")));
+        out.push_str(&self.pack_fn(checked));
         for f in &self.fields {
             let read = shifted_down(f, "w");
             let getter = if f.flag { format!("({read} & 1) == 1") } else if f.bits == self.width { read } else { format!("{read} & {}", f.max()) };
             out.push_str(&format!("pub fn {p}_{}(w: {w}) -> {} {{ {getter} }}\n", f.name, value_type(f)));
-            let guard = if !f.flag && (f.bits < self.width || f.codes.is_some()) { check(&self.name, f, "v") } else { String::new() };
-            let keep = self.all_ones() & !f.mask();
-            out.push_str(&format!("pub fn {p}_set_{}(w: {w}, v: {}) -> {w} {{ {guard}(w & {keep}) | {} }}\n", f.name, value_type(f), placed(f, "v")));
+            out.push_str(&self.set_fn(f, checked));
         }
         out.push_str(&format!("pub fn {p}_fits(w: {w}) -> bool {{ (w & {}) == 0 }}\n", self.all_ones() & !self.mask()));
         out
+    }
+
+    pub fn is_checked_fn(&self, fn_name: &str) -> bool {
+        let p = self.prefix();
+        fn_name == format!("{p}_pack") || self.fields.iter().any(|f| fn_name == format!("{p}_set_{}", f.name))
+    }
+
+    pub fn unchecked_mutators(&self) -> String {
+        let mut out = self.pack_fn(false);
+        for f in &self.fields {
+            out.push_str(&self.set_fn(f, false));
+        }
+        out
+    }
+
+    fn pack_fn(&self, checked: bool) -> String {
+        let (p, w) = (self.prefix(), self.word.as_str());
+        let value_type = |f: &Field| if f.flag { "bool".to_string() } else { w.to_string() };
+        let params: Vec<String> = self.fields.iter().map(|f| format!("{}: {}", f.name, value_type(f))).collect();
+        let mut body = String::new();
+        if checked {
+            for f in self.fields.iter().filter(|f| !f.flag && (f.bits < self.width || f.codes.is_some())) {
+                body.push_str(&check(&self.name, f, &f.name));
+            }
+        }
+        let parts: Vec<String> = self.fields.iter().map(|f| placed(f, &f.name)).collect();
+        let packed = if parts.is_empty() { "0".to_string() } else { parts.join(" | ") };
+        format!("pub fn {p}_pack({}) -> {w} {{ {body}{packed} }}\n", params.join(", "))
+    }
+
+    fn set_fn(&self, f: &Field, checked: bool) -> String {
+        let (p, w) = (self.prefix(), self.word.as_str());
+        let value_type = if f.flag { "bool" } else { w };
+        let guard = if checked && !f.flag && (f.bits < self.width || f.codes.is_some()) { check(&self.name, f, "v") } else { String::new() };
+        let keep = self.all_ones() & !f.mask();
+        format!("pub fn {p}_set_{}(w: {w}, v: {value_type}) -> {w} {{ {guard}(w & {keep}) | {} }}\n", f.name, placed(f, "v"))
     }
 }
 

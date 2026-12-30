@@ -1510,6 +1510,56 @@ fn what_one_process_uses_at_a_time_needs_no_atomic_step_and_no_lock() {
 }
 
 #[test]
+fn proved_panic_drops_record_range_checks_in_native_only() {
+    let source = "record Slot packs u64 { a: u8, b: u8 }
+        shared cell: u64 = 0;
+        proc p {
+            let w = slot_pack(3, 5);
+            let w2 = slot_set_a(w, 9);
+            store cell = w2;
+            log!(\"{} {} {}\", slot_a(w2), slot_b(w2), slot_fits(w2));
+        }
+        invariant ok: true;";
+    let (plain, plain_model) = compiles(source);
+    assert!(plain.contains("does not fit in its 8 bits") && plain.contains("assert ! ( a <= 255") && plain.contains("assert ! ( v <= 255"), "{plain}");
+    assert!(plain_model.contains("does not fit in its 8 bits"));
+    let (unchecked, model) = compile_with(source, crate::facts::Facts::assumed).unwrap();
+    assert!(!unchecked.contains("does not fit in its 8 bits"), "{unchecked}");
+    for name in ["pub fn slot_pack(", "pub fn slot_a (", "pub fn slot_set_a(", "pub fn slot_fits ("] {
+        assert!(unchecked.contains(name), "missing {name} in {unchecked}");
+    }
+    assert!(model.contains("does not fit in its 8 bits"));
+    let tokens = lexer::lex(source).unwrap();
+    let program = parser::parse(tokens).unwrap().for_build(Only::Native);
+    let (symbols, _) = sema::analyze(&program).unwrap();
+    let lib_rs = native::standalone(&program, &symbols, &crate::facts::Facts::assumed(&program), "test", true);
+    assert!(lib_rs.contains("does not fit in its 8 bits"), "lib build must keep checks");
+    let dir = tempfile_dir("unchecked-records");
+    let input = dir.join("rec.rs");
+    let output = dir.join(format!("rec{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&input, &unchecked).unwrap();
+    Build { source: &input, project_root: None, crate_name: "rec", variants: &[], backend: Backend::Rustc, target: Target::host(), release: true, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, machine: Machine::AcquireRelease, output: &output }
+        .run()
+        .unwrap();
+    let run = std::process::Command::new(&output).output().unwrap();
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "9 5 true\n");
+    std::fs::remove_dir_all(dir).unwrap();
+    if crate::formal::live_z3() {
+        let proves_panic = |src: &str| {
+            let mut m = parser::parse(lexer::lex(src).unwrap()).unwrap().for_build(Only::Model);
+            m.apply_model(None).unwrap();
+            crate::formal::inductive("test", &m, &[])
+                .iter()
+                .filter_map(|f| f.certificate.as_ref())
+                .any(|c| c.kind == danger_rt::claims::Kind::Panic)
+        };
+        assert!(proves_panic(source));
+        assert!(!proves_panic(&source.replace("slot_pack(3, 5)", "slot_pack(300, 5)")));
+    }
+}
+
+#[test]
 fn pack_a_slot_beside_processes_that_cannot_see_it() {
     let source = "param END: u32 = 500; model { END = 2; }
         shared other: u64 = 0; shared data: u32 = 0; shared full: bool = false;
