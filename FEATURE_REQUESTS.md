@@ -606,9 +606,3 @@ step and a `next`.
   first lists the domain, at run time. Done when `danger check` names such a domain (a constant one, after
   `param`s and `const`s) before it builds the checker, and the `danger check` that `danger prove` suggests for
   a CTI (`formal/control/saved/command.rs`, `check_line`) is left out for such a spec.
-
-### Install and release
-
-- **The installer follows each release.** `install.sh` and `install.ps1` pin a version and the digest of its
-  `SHA256SUMS`, and each release has needed a hand edit. 0.1.29 was still pinned when 0.1.37 shipped.
-  Done looks like this: after publishing, the release workflow commits the new pin, or a CI check fails while the pin lags the latest tag.
