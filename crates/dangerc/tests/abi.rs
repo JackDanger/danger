@@ -125,3 +125,62 @@ fn check_says_whether_a_file_is_still_what_a_fresh_emit_writes() {
     let (code, _, err) = run(&["emit", path, "--check", h]);
     assert_eq!(code, 4, "{err}");
 }
+
+/// The identifiers of a C++ header that C and C++ reserve (a `__` anywhere, or `_` and a capital
+/// first), outside its comments and strings, but for the compiler's own macros the header reads.
+fn reserved(header: &str) -> Vec<String> {
+    const READ: [&str; 2] = ["__BYTE_ORDER__", "__ORDER_LITTLE_ENDIAN__"];
+    let mut found = Vec::new();
+    for line in header.lines() {
+        let code = line.split("//").next().unwrap();
+        let mut outside = String::new();
+        let mut quoted = false;
+        for c in code.chars() {
+            if c == '"' {
+                quoted = !quoted;
+            } else if !quoted {
+                outside.push(c);
+            }
+        }
+        for word in outside.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            let caps = word.strip_prefix('_').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_uppercase()));
+            if (word.contains("__") || caps) && !READ.contains(&word) {
+                found.push(word.to_owned());
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_cpp_header_declares_no_identifier_that_cpp_reserves() {
+    let dir = scratch("reserved");
+    // A module item renamed for a clash here, and an effect's own constant (`__DG_HOSTED`).
+    std::fs::write(dir.join("table.dg"), "const STEP: u64 = 1;\nfn grow(x: u64) -> u64 { x + STEP }\nshared hidden: u64 = 0;\nproc own { store hidden = 1; }\n").unwrap();
+    std::fs::write(dir.join("model.dg"), "use table::grow;\nconst STEP: u64 = 5;\nshared c: Mutex<u64> = 0;\nproc w { lock x = c { *x = table::grow(*x) + STEP; } }\nexpect [] => pass;\n").unwrap();
+    let effects = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hosted/effects.dg");
+    for (file, wanted) in [(dir.join("model.dg"), Some("table_m_STEP")), (effects, None)] {
+        let header = dir.join(format!("{}.h", file.file_stem().unwrap().to_str().unwrap()));
+        let (code, out, err) = run(&["emit", file.to_str().unwrap(), "--abi", "cpp", "-o", header.to_str().unwrap()]);
+        assert_eq!(code, 0, "{out}{err}");
+        let text = std::fs::read_to_string(&header).unwrap();
+        assert!(reserved(&text).is_empty(), "{:?} in\n{text}", reserved(&text));
+        if let Some(name) = wanted {
+            assert!(text.contains(name), "{text}");
+        }
+        // clang names these with -Wreserved-identifier; without clang, the header still compiles.
+        let (cxx, flags): (&str, &[&str]) = if Command::new("clang++").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            ("clang++", &["-Werror", "-Wreserved-identifier"])
+        } else {
+            ("c++", &["-Werror"])
+        };
+        let Ok(probe) = Command::new(cxx).arg("--version").output() else { continue };
+        if !probe.status.success() {
+            continue;
+        }
+        let host = header.with_extension("cpp");
+        std::fs::write(&host, format!("#include \"{}\"\nint main() {{ return 0; }}\n", header.file_name().unwrap().to_str().unwrap())).unwrap();
+        let built = Command::new(cxx).args(["-std=c++20", "-fsyntax-only"]).args(flags).arg(&host).output().unwrap();
+        assert!(built.status.success(), "{}\n{text}", String::from_utf8_lossy(&built.stderr));
+    }
+}

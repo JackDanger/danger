@@ -88,7 +88,8 @@ fn collect(program: &Program, prod: Option<&[Token]>) -> crate::diag::Result<Abi
         }
         match item.keyword.as_str() {
             "const" => {
-                if let Some(c) = constant(&item.body) {
+                // Danger's own (`__DG_HOSTED`): no part of the program's ABI, and a name that C and C++ reserve.
+                if let Some(c) = constant(&item.body).filter(|c| !c.name.starts_with("__")) {
                     if !consts.contains(&c.name) {
                         all_consts.push(Constant { name: c.name.clone(), ty: c.ty.clone(), expr: c.expr.clone() });
                         found.push(c);

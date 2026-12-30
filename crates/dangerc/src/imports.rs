@@ -202,7 +202,16 @@ fn within(tokens: Tokens, file: &Path, around: &mut Vec<PathBuf>) -> Result<Toke
                     // The same text: one item, as two `variant v;` are.
                     Some(false) => kept = false,
                     Some(true) if renameable(item) => {
-                        renames.insert(name.clone(), format!("{}__{name}", this.module));
+                        // `MODULE_m_NAME`, which no name of this file or the module's has: never a
+                        // `__`, which C and C++ reserve, and the header of `danger emit --abi cpp` names it.
+                        let taken = |c: &String| local.contains_key(c) || here.contains_key(c) || renames.values().any(|r| r == c) || items.iter().any(|i| i.provides.contains(c));
+                        let mut renamed = format!("{}_m_{name}", this.module);
+                        let mut k = 2;
+                        while taken(&renamed) {
+                            renamed = format!("{}_m{k}_{name}", this.module);
+                            k += 1;
+                        }
+                        renames.insert(name.clone(), renamed);
                     }
                     Some(true) => {
                         return Err(Error::at(
