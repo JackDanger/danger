@@ -2368,7 +2368,12 @@ fn progress<M: Audited>(original: &Original<M::State>, compares: bool) -> Result
 fn in_parallel<T: Send, C>(count: usize, each: impl Fn() -> C + Sync, work: impl Fn(&C, usize) -> T + Sync) -> Vec<T> {
     let next = AtomicUsize::new(0);
     let run = RUN.get();
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(THREADS).min(count.max(1));
+    let threads = std::env::var("DANGER_CHECK_THREADS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .clamp(1, THREADS)
+        .min(count.max(1));
     let mut all: Vec<(usize, T)> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {

@@ -267,15 +267,18 @@ impl<'s> Checker<'s> {
         ended.then_some(output)
     }
 
-    /// What an unoptimized checker finds, if it comes to an end before the optimized one is built.
+    /// What an unoptimized checker finds, if it finishes before `DRAFT_PROBE`. Otherwise it is
+    /// stopped before building the optimized checker so `rustc -O` runs without contention.
     fn quickly(&self, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>) -> Result<Option<ExploreOutput>, String> {
+        if self.maker.is_none() && self.source.has_optimized(self.model.as_deref(), &self.variants) {
+            return Ok(None);
+        }
         let binary = self.built(Tier::Quick)?;
         let slip = Slip::new(self.source)?;
-        let first = race(command(&binary, inv, case, limit, &slip), SOON, || self.built(Tier::Optimized)).map_err(|e| failed(self.source, &e))?;
-        let output = match first {
-            First::Ended(output) => reported(output, &slip, self.source, inv, case),
-            First::Built(optimized) => return optimized.map(|_| None),
+        let Some(output) = within(command(&binary, inv, case, limit, &slip), DRAFT_PROBE).map_err(|e| failed(self.source, &e))? else {
+            return Ok(None);
         };
+        let output = reported(output, &slip, self.source, inv, case);
         if output.report.as_ref().is_some_and(|r| r.states().is_some_and(|n| n < INTERPRETED)) {
             let _ = std::fs::remove_file(self.compiled(case));
         }
@@ -332,7 +335,11 @@ fn unless(mut cmd: Command, over: &dyn Fn() -> bool) -> std::io::Result<Option<E
     Ok(Some(ExploreOutput { exit_code: code_of(status), stdout: text(stdout), stderr: text(stderr), report: None }))
 }
 
+/// How long the draft checker runs before stopping so the optimized build runs uncontended.
+const DRAFT_PROBE: Duration = Duration::from_millis(1500);
+
 /// What came first of a search and of a build that would make it faster.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum First {
     Ended(ExploreOutput),
     Built(Result<PathBuf, String>),
@@ -340,6 +347,7 @@ pub(crate) enum First {
 
 /// Runs `cmd`, and if it is not over `soon`, builds something faster beside it. The one that is done
 /// first stops the other.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn race(cmd: Command, soon: Duration, build: impl FnOnce() -> Result<PathBuf, String>) -> std::io::Result<First> {
     let (ended, built) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let (tell, told) = std::sync::mpsc::channel();

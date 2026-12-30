@@ -12,13 +12,16 @@ mod written;
 mod tests;
 
 use std::ffi::OsString;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::ast::{Expectation, Program, Property, StmtKind, Tokens, Verdict};
+use crate::backend::{code_of, ExploreOutput};
 use crate::lexer::render;
-use crate::search::First;
 use crate::sema::{self, free_identifiers};
 use crate::{helpers, lexer, located, quick, write_if_changed, Source, CHECKER_PROFILE};
 use breaks::Break;
@@ -735,11 +738,8 @@ fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &
         if options.iter().any(|o| o == "--quick") {
             done = crate::search::within(command, UNBOUNDED).map_err(|e| failed(&binary, e))?;
         } else {
-            let optimized = || compiled(source, &audit.variants, &text, Build::Optimized);
-            match crate::search::race(command, SOON.max(built), optimized).map_err(|e| failed(&binary, e))? {
-                First::Ended(output) => done = Some(output),
-                First::Built(binary) => drop(binary?),
-            }
+            let total_breaks = only.map_or(audit.findings.len(), |(o, _)| o.len());
+            done = probe_audit(command, SOON.max(built), total_breaks).map_err(|e| failed(&binary, e))?;
         }
         audit.run_seconds += started.elapsed().as_secs_f64();
         started = Instant::now();
@@ -760,6 +760,64 @@ fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &
         return Err(format!("the audit's checker stopped ({}): {}", output.exit_code, output.stderr.trim()));
     }
     Ok(output.stdout)
+}
+
+/// Runs a draft audit checker up to `probe`; if it has already finished at least one third of
+/// `total_breaks`, gives it up to `probe * 3` to finish, else kills it immediately so `rustc -O`
+/// compiles without CPU or memory contention.
+fn probe_audit(mut cmd: Command, probe: Duration, total_breaks: usize) -> std::io::Result<Option<ExploreOutput>> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = quick::started(|| cmd.spawn())?;
+    let completed = Arc::new(AtomicUsize::new(0));
+    let out_reader = {
+        let completed = Arc::clone(&completed);
+        let pipe = child.stdout.take().expect("stdout piped");
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(pipe);
+            let mut buf = Vec::new();
+            let mut all = Vec::new();
+            while reader.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+                if buf.starts_with(b"break\t") {
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
+                all.extend_from_slice(&buf);
+                buf.clear();
+            }
+            String::from_utf8_lossy(&all).into_owned()
+        })
+    };
+    let err_reader = {
+        let mut pipe = child.stderr.take().expect("stderr piped");
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = pipe.read_to_end(&mut all);
+            String::from_utf8_lossy(&all).into_owned()
+        })
+    };
+    let started = Instant::now();
+    let mut extended = false;
+    let mut deadline = probe;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= deadline {
+            if !extended && total_breaks > 0 && completed.load(Ordering::Relaxed) * 3 >= total_breaks {
+                extended = true;
+                deadline = probe * 3;
+                continue;
+            }
+            child.kill()?;
+            child.wait()?;
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(Some(ExploreOutput { exit_code: code_of(status), stdout, stderr, report: None }))
 }
 
 /// Reads the checker's lines into the audit.
@@ -903,4 +961,38 @@ fn remarks(program: &Program) -> Vec<Remark> {
         }
     }
     all
+}
+
+#[cfg(all(test, unix))]
+mod probe_tests {
+    use super::*;
+
+    fn shell(text: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", text]);
+        command
+    }
+
+    #[test]
+    fn fast_audit_finishes_within_probe() {
+        let out = probe_audit(shell("printf 'break\\t1\\tnoticed\\td\\n'"), Duration::from_secs(5), 3).unwrap().unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(out.stdout.starts_with("break\t1\t"));
+    }
+
+    #[test]
+    fn slow_zero_progress_audit_is_killed_promptly() {
+        let started = Instant::now();
+        let out = probe_audit(shell("exec sleep 10"), Duration::from_millis(120), 6).unwrap();
+        assert!(out.is_none());
+        assert!(started.elapsed() < Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn progressing_audit_gets_extension_and_finishes() {
+        let script = "printf 'break\\t1\\tnoticed\\td\\nbreak\\t2\\tnoticed\\td\\n'; sleep 0.25; printf 'done\\n'";
+        let out = probe_audit(shell(script), Duration::from_millis(150), 6).unwrap().unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(out.stdout.contains("done\n"));
+    }
 }

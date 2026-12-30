@@ -1010,6 +1010,13 @@ impl Source {
         Ok(with(&quick, &text))
     }
 
+    fn has_optimized(&self, model: Option<&str>, variants: &[String]) -> bool {
+        let Ok(generated) = self.lower(model, false) else { return false };
+        let (runtime, shared, target, name) = (self.home.runtime(), self.home.shared(), self.home.work.join("danger-build"), format!("{}-{}-check", self.stem, self.key));
+        let quick = quick::Quick { made: quick::Made::Fast, runtime: &runtime, shared: &shared, target: &target, source: Path::new(""), name: &name, variants };
+        quick.is_built(&generated.checker)
+    }
+
     fn build_checker(&self, variants: &[String], tier: Tier) -> Result<PathBuf, String> {
         self.shows_its_state()?;
         self.known_variants(variants)?;
