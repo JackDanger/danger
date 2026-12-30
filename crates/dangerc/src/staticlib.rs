@@ -26,9 +26,11 @@
 //! `STEM_danger_start` and the other `STEM_*` entries, and how a `.dg` file's own
 //! `#[no_mangle] pub extern "C" fn` items are written. No list is kept by hand.
 //!
-//! The partial link and objcopy are the ones that ship with the Rust toolchain (`rust-lld` and
-//! `rust-objcopy` in `lib/rustlib/HOST/bin`), so any ELF target works on any host; `ld.lld` or `ld`, and
-//! `llvm-objcopy` or `objcopy` on `PATH`, are the fall backs.
+//! The partial link and objcopy for ELF are the ones that ship with the Rust toolchain (`rust-lld`
+//! and `rust-objcopy` in `lib/rustlib/HOST/bin`), so any ELF target works on any host; `ld.lld` or
+//! `ld`, and `llvm-objcopy` or `objcopy` on `PATH`, are the fall backs. On macOS (Mach-O), Apple's
+//! `ld -r -exported_symbols_list` partially links and localizes every non-exported symbol in one
+//! pass, and `libtool -static` (falling back to `ar rcs`) writes the sealed BSD archive.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -315,10 +317,13 @@ fn item_name(tokens: &[Token], mut i: usize) -> Option<String> {
 /// global symbols, exactly those of `exports` that the program defines, which this returns. `rustc` is
 /// the compiler whose toolchain's linker and objcopy are used.
 pub fn seal(archive: &Path, exports: &[String], rustc: &Path) -> Result<Vec<String>, String> {
-    if cfg!(any(target_vendor = "apple", windows)) {
-        return Err("--lib seals ELF static libraries only, so it builds on Linux (and other ELF systems) for now".into());
+    let raw = std::fs::read(archive).map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
+    let members = ar::members(&raw)?;
+    let is_macho = members.iter().any(|m| macho::is_macho64(m));
+    let is_elf = members.iter().any(|m| m.get(..4) == Some(b"\x7fELF"));
+    if !is_elf && !is_macho {
+        return Err("--lib seals ELF and Mach-O static libraries only for now".into());
     }
-    let tools = Tools::find(rustc)?;
     let dir = archive.parent().unwrap_or(Path::new("."));
     let base = archive.file_name().and_then(|n| n.to_str()).unwrap_or("lib.a");
     let pid = std::process::id();
@@ -326,11 +331,85 @@ pub fn seal(archive: &Path, exports: &[String], rustc: &Path) -> Result<Vec<Stri
     let sealed = dir.join(format!(".{base}.{pid}.sealed.o"));
     let keep = dir.join(format!(".{base}.{pid}.keep"));
     let written = dir.join(format!(".{base}.{pid}.a"));
-    let result = seal_with(&tools, archive, exports, &linked, &sealed, &keep, &written);
+    let result = if is_macho {
+        seal_macho(&members, archive, exports, &sealed, &keep, &written)
+    } else {
+        let tools = Tools::find(rustc)?;
+        seal_with(&tools, archive, exports, &linked, &sealed, &keep, &written)
+    };
     for temp in [&linked, &sealed, &keep, &written] {
         let _ = std::fs::remove_file(temp);
     }
     result
+}
+
+fn seal_macho(members: &[&[u8]], archive: &Path, exports: &[String], sealed: &Path, keep: &Path, written: &Path) -> Result<Vec<String>, String> {
+    let mut arch: Option<&'static str> = None;
+    let mut platform: Option<(&'static str, String, String)> = None;
+    let mut defined: BTreeSet<String> = BTreeSet::new();
+    for member in members {
+        if !macho::is_macho64(member) {
+            continue;
+        }
+        let obj = macho::symbols(member)?;
+        if arch.is_none() {
+            arch = Some(obj.arch);
+        }
+        if platform.is_none() {
+            platform = obj.platform;
+        }
+        for sym in obj.symbols {
+            if sym.defined && sym.external {
+                defined.insert(macho::c_name(&sym.name).to_owned());
+            }
+        }
+    }
+    let arch = arch.ok_or_else(|| format!("{} contains no 64-bit Mach-O objects", archive.display()))?;
+    let (plat, minos, sdk) = platform.unwrap_or_else(|| {
+        let ver = if arch == "arm64" { "11.0" } else { "10.15" };
+        ("macos", ver.to_owned(), ver.to_owned())
+    });
+    let exports: Vec<String> = exports.iter().filter(|e| defined.contains(e.as_str())).cloned().collect();
+    if exports.is_empty() {
+        return Err(format!("sealing {} found none of the expected exports in the archive", archive.display()));
+    }
+    let keep_text: String = exports.iter().map(|e| format!("_{e}\n")).collect();
+    std::fs::write(keep, &keep_text).map_err(|e| format!("cannot write {}: {e}", keep.display()))?;
+    let ld_bin = if Path::new("/usr/bin/ld").is_file() { Path::new("/usr/bin/ld") } else { Path::new("ld") };
+    let mut ld = Command::new(ld_bin);
+    ld.args(["-r", "-arch", arch, "-platform_version", plat, &minos, &sdk, "-exported_symbols_list"])
+        .arg(keep);
+    for name in &exports {
+        ld.arg("-u").arg(format!("_{name}"));
+    }
+    ld.arg(archive).arg("-o").arg(sealed);
+    run(ld, "Mach-O partial link")?;
+    let object = std::fs::read(sealed).map_err(|e| format!("cannot read {}: {e}", sealed.display()))?;
+    let after = macho::symbols(&object)?;
+    let global: BTreeSet<&str> = after.symbols.iter().filter(|s| s.defined && s.external).map(|s| macho::c_name(&s.name)).collect();
+    let wanted: BTreeSet<&str> = exports.iter().map(String::as_str).collect();
+    if global != wanted {
+        let extra: Vec<&&str> = global.difference(&wanted).take(8).collect();
+        let missing: Vec<&&str> = wanted.difference(&global).collect();
+        return Err(format!(
+            "sealing {} left the wrong global symbols: {} more than the exports ({extra:?}), {} missing ({missing:?})",
+            archive.display(),
+            global.len().saturating_sub(wanted.len()),
+            missing.len()
+        ));
+    }
+    let libtool = if Path::new("/usr/bin/libtool").is_file() { Some(Path::new("/usr/bin/libtool")) } else { None };
+    if let Some(libtool) = libtool {
+        let mut cmd = Command::new(libtool);
+        cmd.args(["-static", "-o"]).arg(written).arg(sealed);
+        run(cmd, "libtool archive")?;
+    } else {
+        let mut cmd = Command::new("ar");
+        cmd.args(["rcs"]).arg(written).arg(sealed);
+        run(cmd, "ar archive")?;
+    }
+    std::fs::rename(written, archive).map_err(|e| format!("cannot replace {}: {e}", archive.display()))?;
+    Ok(exports)
 }
 
 fn seal_with(tools: &Tools, archive: &Path, exports: &[String], linked: &Path, sealed: &Path, keep: &Path, written: &Path) -> Result<Vec<String>, String> {
@@ -534,7 +613,126 @@ pub mod elf {
     }
 }
 
-/// A System V (GNU) archive of one object, with the index that linkers look symbols up in.
+/// What sealing needs of a 64-bit little-endian Mach-O relocatable object: its arch, platform
+/// version, and symbol table.
+pub mod macho {
+    const MH_MAGIC_64: u32 = 0xFEED_FACF;
+    const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+    const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+    const LC_SYMTAB: u32 = 0x02;
+    const LC_VERSION_MIN_MACOSX: u32 = 0x24;
+    const LC_BUILD_VERSION: u32 = 0x32;
+    const N_STAB: u8 = 0xE0;
+    const N_TYPE: u8 = 0x0E;
+    const N_EXT: u8 = 0x01;
+
+    pub struct Symbol {
+        pub name: String,
+        pub external: bool,
+        pub defined: bool,
+    }
+
+    pub struct Object {
+        pub arch: &'static str,
+        pub platform: Option<(&'static str, String, String)>,
+        pub symbols: Vec<Symbol>,
+    }
+
+    pub fn is_macho64(bytes: &[u8]) -> bool {
+        bytes.get(..4) == Some(&MH_MAGIC_64.to_le_bytes())
+    }
+
+    /// Strips the leading Mach-O C symbol underscore, if present.
+    pub fn c_name(sym: &str) -> &str {
+        sym.strip_prefix('_').unwrap_or(sym)
+    }
+
+    fn fmt_version(v: u32) -> String {
+        let major = v >> 16;
+        let minor = (v >> 8) & 0xFF;
+        let patch = v & 0xFF;
+        if patch == 0 {
+            format!("{major}.{minor}")
+        } else {
+            format!("{major}.{minor}.{patch}")
+        }
+    }
+
+    pub fn symbols(bytes: &[u8]) -> Result<Object, String> {
+        if !is_macho64(bytes) {
+            return Err("not a 64-bit little-endian Mach-O object".into());
+        }
+        let u32_at = |o: usize| -> Result<u32, String> {
+            bytes.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or_else(truncated)
+        };
+        let cputype = u32_at(4)?;
+        let arch = match cputype {
+            CPU_TYPE_ARM64 => "arm64",
+            CPU_TYPE_X86_64 => "x86_64",
+            other => return Err(format!("unsupported Mach-O CPU type {other:#x}")),
+        };
+        let ncmds = u32_at(16)? as usize;
+        let mut cursor = 32usize;
+        let mut platform = None;
+        let mut symbols = Vec::new();
+        for _ in 0..ncmds {
+            let cmd = u32_at(cursor)?;
+            let cmdsize = u32_at(cursor + 4)? as usize;
+            if cmdsize < 8 || cursor + cmdsize > bytes.len() {
+                return Err(truncated());
+            }
+            if cmd == LC_BUILD_VERSION && cmdsize >= 24 {
+                let plat = match u32_at(cursor + 8)? {
+                    1 => "macos",
+                    2 => "ios",
+                    3 => "tvos",
+                    4 => "watchos",
+                    7 => "ios-simulator",
+                    8 => "tvos-simulator",
+                    9 => "watchos-simulator",
+                    _ => "macos",
+                };
+                let minos = fmt_version(u32_at(cursor + 12)?);
+                let sdk_raw = u32_at(cursor + 16)?;
+                let sdk = if sdk_raw == 0 { minos.clone() } else { fmt_version(sdk_raw) };
+                platform = Some((plat, minos, sdk));
+            } else if cmd == LC_VERSION_MIN_MACOSX && cmdsize >= 16 && platform.is_none() {
+                let minos = fmt_version(u32_at(cursor + 8)?);
+                let sdk_raw = u32_at(cursor + 12)?;
+                let sdk = if sdk_raw == 0 { minos.clone() } else { fmt_version(sdk_raw) };
+                platform = Some(("macos", minos, sdk));
+            } else if cmd == LC_SYMTAB && cmdsize >= 24 {
+                let symoff = u32_at(cursor + 8)? as usize;
+                let nsyms = u32_at(cursor + 12)? as usize;
+                let stroff = u32_at(cursor + 16)? as usize;
+                let strsize = u32_at(cursor + 20)? as usize;
+                let strtab = bytes.get(stroff..stroff + strsize).ok_or_else(truncated)?;
+                for i in 0..nsyms {
+                    let entry = symoff + i * 16;
+                    let n_strx = u32_at(entry)? as usize;
+                    let n_type = *bytes.get(entry + 4).ok_or_else(truncated)?;
+                    if (n_type & N_STAB) != 0 {
+                        continue;
+                    }
+                    let name = strtab.get(n_strx..).and_then(|s| s.split(|b| *b == 0).next()).ok_or_else(truncated)?;
+                    symbols.push(Symbol {
+                        name: String::from_utf8_lossy(name).into_owned(),
+                        external: (n_type & N_EXT) != 0,
+                        defined: (n_type & N_TYPE) != 0,
+                    });
+                }
+            }
+            cursor += cmdsize;
+        }
+        Ok(Object { arch, platform, symbols })
+    }
+
+    fn truncated() -> String {
+        "a truncated Mach-O object".into()
+    }
+}
+
+/// A System V (GNU) or BSD archive reader, plus a System V single-object writer.
 mod ar {
     fn header(out: &mut Vec<u8>, name: &str, size: usize) {
         out.extend(format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n", 0, 0, 0, 644).as_bytes());
@@ -551,7 +749,13 @@ mod ar {
             let head = &bytes[at..at + 60];
             let size: usize = std::str::from_utf8(&head[48..58]).ok().and_then(|s| s.trim().parse().ok()).ok_or("an archive member without a size")?;
             let body = bytes.get(at + 60..at + 60 + size).ok_or("a truncated archive")?;
-            if !matches!(&head[..2], b"/ " | b"//") {
+            if head.starts_with(b"#1/") {
+                let name_len: usize = std::str::from_utf8(&head[3..16]).ok().and_then(|s| s.trim().parse().ok()).ok_or("a BSD archive member without a name length")?;
+                let name = body.get(..name_len).ok_or("a truncated BSD archive member name")?;
+                if !name.starts_with(b"__.SYMDEF") {
+                    found.push(body.get(name_len..).ok_or("a truncated BSD archive member")?);
+                }
+            } else if !matches!(&head[..2], b"/ " | b"//") && !head.starts_with(b"__.SYMDEF") {
                 found.push(body);
             }
             at += 60 + size + size % 2;
@@ -666,13 +870,24 @@ mod tests {
         assert_eq!(seal(&archive, &names, rustc).unwrap(), ["sealme_danger_start"]);
         let sealed = std::fs::read(&archive).unwrap();
         assert!(sealed.len() < raw.len());
-        let object = elf::symbols(&sealed[8 + 60 + 4 + 4 + 20 + 60..]).unwrap();
-        let global: Vec<&str> = object.symbols.iter().filter(|s| s.defined && s.bind != elf::LOCAL).map(|s| s.name.as_str()).collect();
-        assert_eq!(global, ["sealme_danger_start"]);
-        assert!(!object.symbols.iter().any(|s| s.name == "sealme_left_out"));
-        assert!(object.symbols.iter().any(|s| s.name == "rust_eh_personality" && s.bind == elf::LOCAL && s.defined));
-        assert!(object.symbols.iter().any(|s| s.name == "_Unwind_RaiseException" && !s.defined));
-        assert_eq!(object.groups, 0);
+        let sealed_members = ar::members(&sealed).unwrap();
+        assert_eq!(sealed_members.len(), 1);
+        if macho::is_macho64(sealed_members[0]) {
+            let object = macho::symbols(sealed_members[0]).unwrap();
+            let global: Vec<&str> = object.symbols.iter().filter(|s| s.defined && s.external).map(|s| macho::c_name(&s.name)).collect();
+            assert_eq!(global, ["sealme_danger_start"]);
+            assert!(!object.symbols.iter().any(|s| macho::c_name(&s.name) == "sealme_left_out"));
+            assert!(object.symbols.iter().any(|s| macho::c_name(&s.name) == "rust_eh_personality" && !s.external && s.defined));
+            assert!(object.symbols.iter().any(|s| macho::c_name(&s.name) == "_Unwind_RaiseException" && !s.defined));
+        } else {
+            let object = elf::symbols(sealed_members[0]).unwrap();
+            let global: Vec<&str> = object.symbols.iter().filter(|s| s.defined && s.bind != elf::LOCAL).map(|s| s.name.as_str()).collect();
+            assert_eq!(global, ["sealme_danger_start"]);
+            assert!(!object.symbols.iter().any(|s| s.name == "sealme_left_out"));
+            assert!(object.symbols.iter().any(|s| s.name == "rust_eh_personality" && s.bind == elf::LOCAL && s.defined));
+            assert!(object.symbols.iter().any(|s| s.name == "_Unwind_RaiseException" && !s.defined));
+            assert_eq!(object.groups, 0);
+        }
         for f in std::fs::read_dir(&dir).unwrap() {
             let _ = std::fs::remove_file(f.unwrap().path());
         }

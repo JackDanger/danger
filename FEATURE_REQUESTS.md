@@ -254,10 +254,11 @@ Where one does not hold yet, the gap is a request below.
   `uint64_t`. Done when a reply of any type with a wire form comes back as bytes (`danger_put`).
 - **Seal `--lib` archives on every platform, and see every export.** `danger build --lib` makes every
   symbol but the Danger C ABI local (`crates/dangerc/src/staticlib.rs`, `tests/lib_symbols.rs`), for
-  ELF only: on macOS and Windows it refuses. Done when Mach-O seals with `ld -r
-  -exported_symbols_list` and COFF with an equivalent, each tested by a host that links two libraries.
-  Also: the exports are read from the native source, so a `#[no_mangle]` item that a macro expands to
-  is not exported (take them from rustc instead, as `cdylib` does), and the export list could be
+  ELF and Mach-O (via `ld -r -exported_symbols_list` + `libtool -static`), tested by hosts linking
+  two libraries; Windows COFF still refuses. Done when COFF seals with an equivalent and is tested by
+  a host that links two libraries. Also: the exports are read from the native source, so a `#[no_mangle]`
+  item that a macro expands to is not exported (take them from rustc instead, as `cdylib` does), and
+  the export list could be
   written beside the archive, with a C header of the `STEM_*` entries, for a host's build to check.
 
 ### Prover
