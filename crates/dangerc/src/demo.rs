@@ -122,7 +122,7 @@ pub fn run(full: bool) -> Result<ExitCode, String> {
             );
         }
         println!(
-            "\n  Both workers read {}. Both write {}. Only one increment counts.",
+            "\n  Both workers read {}. Both write {}. One increment is lost here.",
             race.read,
             race.read + 1
         );
