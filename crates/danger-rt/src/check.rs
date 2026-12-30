@@ -1538,12 +1538,13 @@ struct Claims<S> {
     properties: Vec<LeadsTo<S>>,
     persistence: Vec<Invariant<S>>,
     antecedents: Vec<Invariant<S>>,
+    constraints: Vec<Invariant<S>>,
 }
 
 impl<S> Common<S> {
     fn claims<M: Model<State = S>>(&self) -> Option<Claims<S>> {
         let (properties, persistence) = if self.live { (M::properties(), M::persistence()) } else { Default::default() };
-        self.judges.then(|| Claims { invariants: M::invariants(), refinements: M::refinements(), properties, persistence, antecedents: M::antecedents() })
+        self.judges.then(|| Claims { invariants: M::invariants(), refinements: M::refinements(), properties, persistence, antecedents: M::antecedents(), constraints: M::constraints() })
     }
 
     fn expand<M: Model<State = S>>(&self, claims: Option<&Claims<S>>, room: &mut tree::Room, Sent(mut share): Sent<Share<S>>) -> Sent<Share<S>> {
@@ -1561,13 +1562,20 @@ impl<S> Common<S> {
         share.states.clear();
         share.steps.clear();
         let mut read = tree::Read::default();
-        for &root in &share.roots {
+        for (id, &root) in (share.first..).zip(&share.roots) {
             tree.tree().read_over(root, &mut read).unwrap_or_else(|| replay_diverged());
             let state = Box::new(rows.decode(read.words()).unwrap_or_else(|| replay_diverged()));
+            // One that panics is left to the search, which says so.
+            let within = claims.and_then(|all| first_broken("constraint", &all.constraints, &state).ok()).map(|broken| broken.is_none());
+            // The search goes on from the first state in any case, and from no other outside.
+            if within == Some(false) && id != 0 {
+                share.states.push(Expansion { state: None, within, rest: None, events: share.steps.events.len(), saw: share.steps.saw.len() });
+                continue;
+            }
             let rest = expand::<M>(&state, Some(&read), &hand, (ask, Some(&mut tree)), None, &mut share.steps);
             // A wide state goes on from where its thread stopped, so the search needs it.
             let state = (self.here || rest.is_some()).then_some(state);
-            share.states.push(Expansion { state, rest, events: share.steps.events.len(), saw: share.steps.saw.len() });
+            share.states.push(Expansion { state, within, rest, events: share.steps.events.len(), saw: share.steps.saw.len() });
         }
         drop(tree);
         Sent(share)
@@ -1593,6 +1601,8 @@ struct Kept<S> {
 /// the [`Steps`].
 pub(crate) struct Expansion<S> {
     state: Option<Box<S>>,
+    /// Whether every constraint holds in the state, if its thread knows.
+    within: Option<bool>,
     events: usize,
     saw: usize,
     /// Where the steps go on, when the state had more than `WIDE`.
@@ -2169,7 +2179,7 @@ impl<M: Model> Explorer<M> {
             processes: self.processes,
             raw: !self.symmetry.is_none() && !self.refinements.is_empty(),
             states: !sides_fit(self.properties.len(), self.persistence.len()),
-            here: !self.constraints.is_empty() || !self.refinements.is_empty() && !self.judges(),
+            here: !(self.constraints.is_empty() && self.refinements.is_empty() || self.judges()),
             judges: self.judges(),
             live: self.liveness.is_some(),
             witnessed: Arc::clone(&self.witnessed),
@@ -2694,14 +2704,14 @@ impl<M: Model> Explorer<M> {
                     ready.states.clear();
                     ready.steps.clear();
                     let rest = self.expand_here(&state, None, &mut ready.steps);
-                    ready.states.push(Expansion { state: Some(Box::new((*state).clone())), rest, events: ready.steps.events.len(), saw: 0 });
+                    ready.states.push(Expansion { state: Some(Box::new((*state).clone())), within: None, rest, events: ready.steps.events.len(), saw: 0 });
                 }
             }
             let at = current.checked_sub(ready.first).expect("states are decided in the order of their numbers");
             let begun_at = at.checked_sub(1).map_or((0, 0), |before| (ready.states[before].events, ready.states[before].saw));
             let expansion = &mut ready.states[at];
             let mut turn = begun_at.0..expansion.events;
-            let (shipped, mut rest) = (expansion.state.take(), expansion.rest.take());
+            let (shipped, mut rest, within) = (expansion.state.take(), expansion.rest.take(), expansion.within);
             self.witnessed.note(&ready.steps.saw[begun_at.1..expansion.saw]);
             // Where the steps of the states after this one end, and more of a wide one go.
             let end = ready.steps.events.len();
@@ -2715,12 +2725,16 @@ impl<M: Model> Explorer<M> {
                     &**here.as_ref().unwrap()
                 }};
             }
-            let within = self.constraints.is_empty() || match first_broken("constraint", &self.constraints, here!()) {
-                Ok(broken) => broken.is_none(),
-                Err(why) => {
-                    self.unanswered(&why, current, None)?;
-                    return Ok(Verdict::Fail);
-                }
+            let within = match within {
+                Some(within) => within,
+                None if self.constraints.is_empty() => true,
+                None => match first_broken("constraint", &self.constraints, here!()) {
+                    Ok(broken) => broken.is_none(),
+                    Err(why) => {
+                        self.unanswered(&why, current, None)?;
+                        return Ok(Verdict::Fail);
+                    }
+                },
             };
             if current != 0 && !within {
                 cut += 1;
