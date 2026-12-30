@@ -657,6 +657,16 @@ impl OrderingContract {
             ..Self::verified_default()
         }
     }
+
+    /// Contract enforced on native AArch64 `--verdict --backend rattle` executables:
+    /// enforces W^X, atomic ordering (no relaxed RMW), no privileged sysregs, and no
+    /// unverified indirect `BR`, while permitting Rattle runtime `BRK` panic-trap stubs.
+    pub fn verified_rattle_arm64() -> Self {
+        Self {
+            forbid_traps: false,
+            ..Self::verified_default()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2201,6 +2211,29 @@ pub fn validate_verdict_output(
     };
 
     validate_verdict_binary_with_relink(bytes, relink_bytes.as_deref(), &contract, &expectations)
+}
+
+/// Validates a native AArch64 Rattle `--verdict` binary and writes a sibling
+/// `<output>.arm64-verdict.json` receipt.
+pub fn validate_rattle_arm64_verdict(
+    bytes: &[u8],
+    output: &Path,
+) -> Result<VerdictValidation, String> {
+    let contract = OrderingContract::verified_rattle_arm64();
+    let validation = validate_verdict_binary_with_relink(bytes, None, &contract, &[])?;
+    let mut receipt_path = output.as_os_str().to_os_string();
+    receipt_path.push(".arm64-verdict.json");
+    let receipt_path = PathBuf::from(receipt_path);
+    let receipt_json = format!(
+        "{{\n  \"schema\": \"{VALIDATION_SCHEMA}\",\n  \"format\": \"{}\",\n  \"instruction_count\": {},\n  \"text_sha256\": \"{}\",\n  \"verdict_digest\": \"{}\",\n  \"wx_ok\": true\n}}\n",
+        validation.report.format.as_str(),
+        validation.report.instruction_count,
+        validation.report.text_sha256,
+        validation.report.verdict_digest,
+    );
+    std::fs::write(&receipt_path, receipt_json)
+        .map_err(|e| format!("cannot write {}: {e}", receipt_path.display()))?;
+    Ok(validation)
 }
 
 const USAGE: &str = "usage: danger validate-arm64 BINARY [--relink|--relink-check BINARY2] [--mir-expectations FILE] [--weak] [--require-dmb-ish] [--require-svc] [--strict-symbol SUBSTR] [--expect-text-sha256 HEX] [--allow-traps] [--allow-indirect-br] [--receipt FILE] [--json]";

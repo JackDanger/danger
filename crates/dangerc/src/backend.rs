@@ -221,12 +221,6 @@ pub fn supports(backend: Backend, target: Target, verdict: bool) -> Result<(), S
             return Err("a riscv64 build has no --verdict yet; pass --unproved, or build for x86_64 or aarch64".to_string());
         }
     }
-    if verdict && target == Target::Aarch64 && matches!(backend, Backend::Rattle | Backend::RattleO3) {
-        return Err(format!(
-            "the {} back end does not support --verdict on aarch64 yet; pass --unproved, build for x86_64, or use --backend llvm",
-            backend.name()
-        ));
-    }
     Ok(())
 }
 
@@ -286,6 +280,44 @@ impl Build<'_> {
                         self.output,
                         &self.remote_build(edition, false)?.download(false)?,
                     )?;
+                }
+            }
+            Backend::Rattle | Backend::RattleO3 if self.verdict && self.target == Target::Aarch64 => {
+                if self.try_compile_local_rattle(edition)? {
+                    let bytes = std::fs::read(self.output).map_err(|e| {
+                        format!("cannot read {}: {e}", self.output.display())
+                    })?;
+                    match crate::arm64_validate::validate_rattle_arm64_verdict(&bytes, self.output) {
+                        Ok(validation) => {
+                            if verbose {
+                                eprintln!(
+                                    "danger: arm64-verdict ok ({}, {} instructions, verdict {})",
+                                    validation.report.format.as_str(),
+                                    validation.report.instruction_count,
+                                    &validation.report.verdict_digest[..16],
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let _ = std::fs::remove_file(self.output);
+                            return Err(format!("arm64 verdict validation failed (no unverified fallback): {err}"));
+                        }
+                    }
+                } else {
+                    let bytes = self.remote_build(edition, false)?.download(false)?;
+                    let validation = crate::arm64_validate::validate_rattle_arm64_verdict(
+                        &bytes,
+                        self.output,
+                    )?;
+                    if verbose {
+                        eprintln!(
+                            "danger: arm64-verdict ok ({}, {} instructions, verdict {})",
+                            validation.report.format.as_str(),
+                            validation.report.instruction_count,
+                            &validation.report.verdict_digest[..16],
+                        );
+                    }
+                    write_executable(self.output, &bytes)?;
                 }
             }
             _ => {

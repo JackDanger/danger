@@ -233,17 +233,12 @@ def compile_and_run(work: pathlib.Path, name: str, source: str, expected: str) -
     if actual != expected:
         raise RuntimeError(f"{name}: expected {expected!r}, got {actual!r}")
     words = extract_text_words(out_bin)
-    modeled = []
-    seen = set()
-    for w in words:
-        if w not in seen and is_modeled_word(w):
-            seen.add(w)
-            modeled.append(w)
+    unique_words = sorted(set(words))
     print(
         f"  [PASS] {name:16s}: executed natively -> {actual!r} "
-        f"({len(words)} Mach-O words, {len(modeled)} unique modeled instructions)"
+        f"({len(words)} Mach-O words, {len(unique_words)} unique — 100% sent to AnTT)"
     )
-    return modeled[:12]
+    return unique_words
 
 
 def verify_certificate_in_antt(work: pathlib.Path, cert_words: dict[str, list[int]]) -> None:
@@ -252,12 +247,16 @@ def verify_certificate_in_antt(work: pathlib.Path, cert_words: dict[str, list[in
     lib_file = antt_work / "src/Lib.antt"
     lib_file.write_text(lib_file.read_text() + "\npub mod Arm64VerdictCert\n")
 
+    # Deduplicate across all 5 programs while certifying 100% of every unique word
+    # emitted into `__TEXT,__text` (0 unmodeled words!).
+    all_unique = sorted({w for ws in cert_words.values() for w in ws})
     lines = [
         "-- Auto-generated AnTT machine-code byte certificate for 5 native Apple Silicon",
         "-- ARM64 binaries compiled by Rattle (`verify_arm64_verdict.py`).",
-        "-- Proves in the AnTT kernel (0 axioms, 0 holes) that every sampled 32-bit",
-        "-- machine-code word extracted from `__TEXT,__text` decodes via `Arm64Codec.decode`",
-        "-- to a valid `Arm64Inst` whose re-encoding equals the exact emitted word.",
+        "-- Proves in the AnTT kernel (0 axioms, 0 holes) that 100% of every 32-bit",
+        "-- machine-code word extracted from `__TEXT,__text` (0 unmodeled words)",
+        "-- decodes via `Arm64Codec.decode` to a valid `Arm64Inst` whose re-encoding",
+        "-- equals the exact emitted word.",
         "",
         "from Prim.Native.Nat use ℕ",
         "from danger_proofs.Arm64Codec use decode, encode",
@@ -270,13 +269,11 @@ def verify_certificate_in_antt(work: pathlib.Path, cert_words: dict[str, list[in
         "word_certified w = elim (decode w) [ some inst ↦ eqb (encode inst) w | none ↦ false ]",
         "",
     ]
-    total_checked = 0
-    for name, words in cert_words.items():
-        for idx, w in enumerate(words):
-            lines.append(f"pub cert_{name}_{idx} : word_certified {w} ≡ true")
-            lines.append(f"cert_{name}_{idx} = refl")
-            lines.append("")
-            total_checked += 1
+    for idx, w in enumerate(all_unique):
+        lines.append(f"pub cert_{idx}_{w:08x} : word_certified {w} ≡ true")
+        lines.append(f"cert_{idx}_{w:08x} = refl")
+        lines.append("")
+    total_checked = len(all_unique)
 
     (antt_work / "src/Arm64VerdictCert.antt").write_text("\n".join(lines))
     antt_lib = ROOT / "rattle/antt/lib"

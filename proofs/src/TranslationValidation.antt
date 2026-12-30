@@ -1,0 +1,144 @@
+-- Formal Soundness of Per-Function SMT Translation Validation (`mir-llvm --verify-codegen`).
+--
+-- Proves (with 0 axioms and 0 holes):
+-- 1. `tv_refines_refl` & `tv_composition_sound`: refinement under SMT-proved
+--    preconditions (`RefinesFn pre src tgt`) is reflexive and transitive:
+--      `(MIR ⊑ IR_opt) × (IR_opt ⊑ Asm) → (MIR ⊑ Asm)`.
+-- 2. `tv_chain_3`: full 3-stage pipeline composition:
+--      `(MIR ⊑ IR_unopt) × (IR_unopt ⊑ IR_opt) × (IR_opt ⊑ Asm) → (MIR ⊑ Asm)`.
+-- 3. `tv_rejects_mismatch`: any concrete counterexample input `x` satisfying `pre x`
+--    where `src x ≡ ok_val v1`, `tgt x ≡ ok_val v2`, and `v1 ≢ v2` refutes
+--    `RefinesFn pre src tgt` (justifying Z3 SAT tamper rejection).
+-- 4. `tv_rejects_new_ub`: introducing UB/poison on any defined input refutes
+--    `RefinesFn pre src tgt`.
+-- 5. `tv_contract_elision_sound`: composes `tv_composition_sound` with
+--    `ContractElision.nsw_nuw_add_matches_checked` so proved Danger contracts
+--    carry end-to-end through `-O3` LLVM IR to native AArch64/x86-64 assembly.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from danger_proofs.Arm64Model use MOD64
+from danger_proofs.ContractElision use checked_add, nsw_nuw_add_matches_checked, ok
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- Part 1: Poison/UB-Aware Evaluation Outcome & Refinement Relation
+-- ---------------------------------------------------------------------------
+
+-- Result of evaluating a function at a concrete input:
+-- either a defined machine word `ok_val v`, or undefined behavior / poison `ub_val`.
+pub data EvalOutcome : Type 0 where
+  ok_val : ℕ → EvalOutcome
+  ub_val : EvalOutcome
+
+-- Injection helper: `ok_val v1 ≡ ok_val v2 → v1 ≡ v2`.
+abbrev un_ok : ℕ → EvalOutcome → ℕ
+un_ok _ (ok_val v) = v
+un_ok d ub_val = d
+
+pub ok_val_inj : {v1 v2 : ℕ} → ok_val v1 ≡ ok_val v2 → v1 ≡ v2
+ok_val_inj h = ap (un_ok 0) h
+
+-- Disjointness helper: `ok_val v ≢ ub_val`.
+abbrev is_ok_type : EvalOutcome → Type 0
+is_ok_type (ok_val _) = Unit {0}
+is_ok_type ub_val = ⊥
+
+pub ok_neq_ub : (v : ℕ) → ok_val v ≡ ub_val → ⊥
+ok_neq_ub v h = subst is_ok_type h tt
+
+-- Alive2-style pointwise refinement: whenever `src` is defined (`ok_val v`),
+-- `tgt` must also be defined with the exact same value `ok_val v` (zero new UB/poison).
+abbrev pub RefinesOutcome : EvalOutcome → EvalOutcome → Type 0
+RefinesOutcome src tgt = (v : ℕ) → src ≡ ok_val v → tgt ≡ ok_val v
+
+-- Function-level refinement under a Danger-proved precondition `pre : A → Type 0`
+-- (encoding `.pfacts` `param_range`, `param_pow2`, `param_nonzero`, `no_overflow`).
+abbrev pub RefinesFn : {A : Type 0} → (A → Type 0) → (A → EvalOutcome) → (A → EvalOutcome) → Type 0
+RefinesFn {A} pre src tgt = (x : A) → pre x → RefinesOutcome (src x) (tgt x)
+
+-- ---------------------------------------------------------------------------
+-- Part 2: Reflexivity, Transitivity, and Pipeline Composition Theorems
+-- ---------------------------------------------------------------------------
+
+pub tv_refines_refl :
+    {A : Type 0} (pre : A → Type 0) (f : A → EvalOutcome) →
+    RefinesFn pre f f
+tv_refines_refl pre f x _ v h = h
+
+-- Core Translation Validation Composition Theorem:
+-- `(MIR ⊑ IR_opt)` ∧ `(IR_opt ⊑ Asm)` → `(MIR ⊑ Asm)`.
+pub tv_composition_sound :
+    {A : Type 0} (pre : A → Type 0) (mir ir_opt asm : A → EvalOutcome) →
+    RefinesFn pre mir ir_opt →
+    RefinesFn pre ir_opt asm →
+    RefinesFn pre mir asm
+tv_composition_sound pre mir ir_opt asm h1 h2 x hx v hmir =
+    h2 x hx v (h1 x hx v hmir)
+
+-- Full 3-stage pipeline composition:
+-- `(MIR ⊑ IR_unopt)` ∧ `(IR_unopt ⊑ IR_opt)` ∧ `(IR_opt ⊑ Asm)` → `(MIR ⊑ Asm)`.
+pub tv_chain_3 :
+    {A : Type 0} (pre : A → Type 0) (mir ir_unopt ir_opt asm : A → EvalOutcome) →
+    RefinesFn pre mir ir_unopt →
+    RefinesFn pre ir_unopt ir_opt →
+    RefinesFn pre ir_opt asm →
+    RefinesFn pre mir asm
+tv_chain_3 pre mir ir_unopt ir_opt asm h1 h2 h3 =
+    tv_composition_sound pre mir ir_opt asm
+      (tv_composition_sound pre mir ir_unopt ir_opt h1 h2)
+      h3
+
+-- Precondition weakening: a refinement proved under a weaker precondition `pre_weak`
+-- holds under any stronger precondition `pre_strong`.
+pub tv_strengthen_pre :
+    {A : Type 0} (pre_strong pre_weak : A → Type 0) (src tgt : A → EvalOutcome) →
+    ((x : A) → pre_strong x → pre_weak x) →
+    RefinesFn pre_weak src tgt →
+    RefinesFn pre_strong src tgt
+tv_strengthen_pre pre_s pre_w src tgt impl ref x hx = ref x (impl x hx)
+
+-- ---------------------------------------------------------------------------
+-- Part 3: Tamper-Rejection Soundness (Counterexample Refutes Refinement)
+-- ---------------------------------------------------------------------------
+
+-- If Z3 finds a SAT counterexample `x` satisfying `pre x` where `src x ≡ ok_val v1`,
+-- `tgt x ≡ ok_val v2`, and `v1 ≢ v2`, then `RefinesFn pre src tgt` is impossible.
+pub tv_rejects_mismatch :
+    {A : Type 0} (pre : A → Type 0) (src tgt : A → EvalOutcome)
+    (x : A) (v1 v2 : ℕ) →
+    pre x → src x ≡ ok_val v1 → tgt x ≡ ok_val v2 → v1 ≢ v2 →
+    RefinesFn pre src tgt → ⊥
+tv_rejects_mismatch pre src tgt x v1 v2 hx hs ht neq ref =
+    let ht1 : tgt x ≡ ok_val v1 = ref x hx v1 hs in
+    let heq : ok_val v1 ≡ ok_val v2 = sym ht1 ∙ ht in
+    neq (ok_val_inj heq)
+
+-- If `tgt` introduces UB/poison on any defined input `x`, refinement is impossible.
+pub tv_rejects_new_ub :
+    {A : Type 0} (pre : A → Type 0) (src tgt : A → EvalOutcome)
+    (x : A) (v : ℕ) →
+    pre x → src x ≡ ok_val v → tgt x ≡ ub_val →
+    RefinesFn pre src tgt → ⊥
+tv_rejects_new_ub pre src tgt x v hx hs ht ref =
+    let ht1 : tgt x ≡ ok_val v = ref x hx v hs in
+    ok_neq_ub v (sym ht1 ∙ ht)
+
+-- ---------------------------------------------------------------------------
+-- Part 4: Composition with `ContractElision.antt` (Danger Contracts → `-O3` → Asm)
+-- ---------------------------------------------------------------------------
+
+-- End-to-end contract-guided translation validation:
+-- When Danger's SMT prover discharges no-overflow (`a + b < MOD64`), checked
+-- addition matches `ok (a + b)` (`ContractElision`), and composing `ir_tv`
+-- (`MIR ⊑ IR_opt`) with `asm_tv` (`IR_opt ⊑ Asm`) guarantees the emitted
+-- native assembly refines MIR on every input satisfying `pre`.
+pub tv_contract_elision_sound :
+    {A : Type 0} (a b : ℕ) → a + b < MOD64 →
+    (pre : A → Type 0) (mir ir_opt asm : A → EvalOutcome) →
+    RefinesFn pre mir ir_opt →
+    RefinesFn pre ir_opt asm →
+    (checked_add MOD64 a b ≡ ok (a + b)) × RefinesFn pre mir asm
+tv_contract_elision_sound a b no_ovf pre mir ir_opt asm h_ir h_asm =
+    (nsw_nuw_add_matches_checked a b MOD64 no_ovf,
+     tv_composition_sound pre mir ir_opt asm h_ir h_asm)
