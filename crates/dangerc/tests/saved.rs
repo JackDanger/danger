@@ -585,6 +585,19 @@ fn the_proofs_beside_the_examples_are_current() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// What is not proved with every size held and up to an overflow is not tried with less.
+#[test]
+fn a_search_does_not_ask_for_more_where_less_failed() {
+    let source = fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/gzippy_ring.dg")).unwrap();
+    let dir = Dir::new("less-failed", &source);
+    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--fresh"]).env("DANGER_PROVE_WORK", "25000000").env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let trace = String::from_utf8_lossy(&out.stderr);
+    let tried = |start: &str| -> Vec<String> { trace.lines().filter_map(|l| Some(l.strip_prefix("danger prove: ")?.strip_prefix(start)?.split(": ").next()?.to_owned())).collect() };
+    let answers = [", overflow Excluded", " with BLOCKS and SLOTS and WORKERS held, overflow Excluded"].map(|t| [t, t]).concat();
+    assert_eq!(tried("attempt at an answer"), answers, "{trace}");
+    assert_eq!(tried("attempt at the built-in claims")[4..], [", overflow Excluded", " with SLOTS held, overflow Excluded"], "{trace}");
+}
+
 /// Once the claims are proved at one size, the attempt at every size ends with the first that needs that size.
 #[test]
 fn an_attempt_at_every_size_ends_at_the_first_claim_that_needs_one() {

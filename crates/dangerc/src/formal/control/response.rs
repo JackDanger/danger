@@ -230,22 +230,44 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
     let meter = Meter::new(super::solver::scale(MOST), all.guard);
     let overflows = if unwrapped { [Overflow::Excluded, Overflow::Wraps] } else { [Overflow::Wraps, Overflow::Excluded] };
     let mut tired = false;
-    for (pinned, arbitrary) in &turns {
-        let Some(promises) = each(program, property, promise, pinned, *arbitrary) else { continue };
-        for overflow in overflows {
+    let mut turns: Vec<_> = turns.into_iter().filter_map(|(pinned, arbitrary)| Some((each(program, property, promise, &pinned, arbitrary)?, pinned))).collect();
+    // The turn that holds the most sizes asks the least. It goes second, and what fails there fails in the others too.
+    let most = turns.iter().map(|(_, pinned)| pinned.len()).max();
+    if let Some(easiest) = turns.iter().rposition(|(_, pinned)| Some(pinned.len()) == most).filter(|k| *k > 0) {
+        turns[1..=easiest].rotate_right(1);
+    }
+    let more = turns.len() > 2;
+    let mut kept = None;
+    'turns: for (n, (promises, pinned)) in turns.iter().enumerate() {
+        for (k, overflow) in overflows.into_iter().enumerate() {
+            // It rests on less than the one before, which failed.
+            if k == 1 && overflow == Overflow::Wraps {
+                continue;
+            }
             let modes: &[bool] = if !all.helpers.is_empty() || seeds.is_some() || goals.len() > 1 { &[true, false] } else { &[false] };
             for &lean in modes {
                 let turn_meter = (!lean && modes.len() > 1).then(|| Meter::new(super::solver::scale(MOST), all.guard));
                 let active_meter = turn_meter.as_ref().unwrap_or(&meter);
                 let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (overflow, lean), seeds, active_meter)).collect();
                 match found {
+                    Ok(found) if n == 1 && more => {
+                        kept = Some(found);
+                        continue 'turns;
+                    }
                     Ok(found) => return Ok(together(found, property, program)),
                     Err(Halt::Failed(_)) => {}
                     Err(Halt::Work) if turn_meter.is_some() => tired = true,
+                    Err(Halt::Work) if kept.is_some() => break 'turns,
                     Err(halt) => return Err(halt),
                 }
             }
         }
+        if n == 1 {
+            break;
+        }
+    }
+    if let Some(found) = kept {
+        return Ok(together(found, property, program));
     }
     if tired { Err(Halt::Work) } else { Ok(None) }
 }

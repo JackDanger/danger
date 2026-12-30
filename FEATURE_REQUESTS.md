@@ -379,7 +379,7 @@ Where one does not hold yet, the gap is a request below.
 - **Prove the built-in claims of `paxos.dg`.** `votes.iter().filter(..).count()` in `chosen_by` is read only in
   part, so `panic`, `overflow` and `deadlock` stay open there. Done when they prove from the lemmas.
 - **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 130 CPU-seconds for
-  `paxos.dg`, 110 for `termination.dg`, 93 for `gzippy_ring.dg`, 85 for `two_phase_commit.dg` and 20 for
+  `paxos.dg`, 110 for `termination.dg`, 85 for `two_phase_commit.dg`, 44 for `gzippy_ring.dg` and 20 for
   `mpmc_queue.dg`, and `prove --check` 55, 21, 0.7, 9 and 10. About two thirds of it is z3 and most of the rest
   the built-in solver, half of which goes to making the clauses of a question. To measure this, give each run a new `DANGER_SHARED_DIR` and `DANGER_TARGET_DIR` and a new
   folder for the program. Most of what is left goes to attempts that spend their whole limit, and to asking which facts

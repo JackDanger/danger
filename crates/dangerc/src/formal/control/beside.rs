@@ -370,11 +370,14 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
         all.lost = !lost.is_empty();
         return Ok(found);
     }
+    // The sizes held where even the attempt that ends at an overflow ran out of work. One that goes on asks for more.
+    let mut tired: Vec<&[String]> = Vec::new();
     for (turn, (pinned, overflow)) in plan.into_iter().enumerate() {
         let skip_excluded = overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned) && !found.wanting().contains(&Id::Panic)));
         if found.covered(pinned, narrow.is_some() && turn > 1)
             || found.finished(narrow.is_some() && turn > 1)
             || skip_excluded
+            || (overflow == Overflow::Wraps && tired.contains(&pinned))
         {
             continue;
         }
@@ -420,7 +423,10 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
                 }
             }
             Err(Halt::Clock) => return Err(Halt::Clock),
-            Err(Halt::Work) => last = Err(Halt::Work),
+            Err(Halt::Work) => {
+                last = Err(Halt::Work);
+                tired.extend((overflow == Overflow::Excluded).then_some(pinned));
+            }
             Err(halt) => last = Err(halt),
         }
     }
