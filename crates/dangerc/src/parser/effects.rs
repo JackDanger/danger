@@ -47,11 +47,7 @@ fn depths(tokens: &[Token]) -> Vec<i32> {
         .iter()
         .map(|t| {
             let here = depth;
-            match t.text.as_str() {
-                "(" | "[" | "{" => depth += 1,
-                ")" | "]" | "}" => depth -= 1,
-                _ => {}
-            }
+            depth += deeper(t);
             here
         })
         .collect()
@@ -81,6 +77,15 @@ pub(crate) fn split_typed(tokens: &[Token], sep: &str) -> Vec<Tokens> {
         }
     }
     parts
+}
+
+/// How much deeper what follows a token is.
+fn deeper(token: &Token) -> i32 {
+    match token.text.as_str() {
+        "(" | "[" | "{" => 1,
+        ")" | "]" | "}" => -1,
+        _ => 0,
+    }
 }
 
 /// How a value crosses to the host in C: a scalar by value, an array by a pointer to its items.
@@ -428,11 +433,11 @@ pub(crate) fn given_only(domain: &[Token]) -> bool {
 /// The tokens with each domain-less parameter of an action given the empty domain of its type.
 fn bind_actions(mut tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Spec>)> {
     let mut specs = Vec::new();
-    let mut at = 0;
+    let (mut at, mut depth) = (0, 0);
     while at < tokens.len() {
-        let depth = depths(&tokens);
-        let is_spec = depth[at] == 0 && tokens[at].is("spec") && tokens.get(at + 1).is_some_and(Token::is_ident) && tokens.get(at + 2).is_some_and(|t| t.is("{"));
+        let is_spec = depth == 0 && tokens[at].is("spec") && tokens.get(at + 1).is_some_and(Token::is_ident) && tokens.get(at + 2).is_some_and(|t| t.is("{"));
         if !is_spec {
+            depth += deeper(&tokens[at]);
             at += 1;
             continue;
         }
@@ -479,6 +484,7 @@ fn bind_actions(mut tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Spec>)> {
         let mut parser = Parser { tokens: item[1..].to_vec(), ..Parser::default() };
         specs.push(parser.spec(tokens[at].line)?);
         let len = item.len();
+        depth += item.iter().map(deeper).sum::<i32>();
         tokens.splice(at..=end, item);
         at += len;
     }
