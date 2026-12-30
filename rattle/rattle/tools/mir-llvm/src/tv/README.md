@@ -496,6 +496,50 @@ small caller with the system C compiler and varies unused bits of Boolean
 and 16-bit arguments in 327,680 native calls. It tests variable shifts,
 dependent bounds, empty domains and a false solver-supplied witness.
 
+### Recheck the finished proof terms on Linux
+
+A second check is available for an object with MIR receipts. Build both
+AnTT tools from the same checkout. Use the environment from **Run it**.
+
+```sh
+cargo build --locked --release --manifest-path rattle/antt/Cargo.toml -p antt -p antt-core
+tv=rattle/rattle/tools/mir-llvm/src/tv
+python3 -B "$tv/check_core.py" kernels.o
+python3 -B "$tv/check_core_test.py"
+```
+
+The first command after the build replays code generation, compares every
+receipt digest, then elaborates the proof sources into a fresh cache.
+[`antt-core`](../../../../../antt/docs/core-checker.md) checks those
+finished terms with both the main and proved kernels, without the elaborator.
+It must show the exact statement for every receipt instance with no axioms.
+A statement hash refers to definitions by name. Compare `listing_sha256`
+as well. It covers all definition hashes printed for that statement,
+the statement line and its dependency report, each as UTF-8 with a
+final newline. The JSON records the native `nat` extension.
+`ANTT_CORE` can point to a separately installed checker. The two kernels
+share code and trust the native extension. The lifters and the connection
+between the lifted terms and the program still need the compiler replay.
+
+On a different build host, including macOS, run the replay there first.
+
+```sh
+python3 -B "$tv/check_core.py" kernels.o --prepare
+```
+
+Keep the printed SHA-256 digest with the trusted build record. Copy
+`kernels.o` and `kernels.o.tv/` to Linux. Set `REPLAY_SHA256` from that
+record, independently of the copy. A digest supplied by the sender of
+untrusted files provides no assurance about their origin.
+
+```sh
+python3 -B "$tv/check_core.py" kernels.o --from-replay "$REPLAY_SHA256"
+```
+
+This mode compares the object and all evidence files against the digest
+before checking the terms. It needs only Python and the two AnTT tools
+with their library. It reports the compiler replay as external.
+
 ### Overflow methods from Rattle MIR
 
 The CLI suite tests all 24 scalar overflow intrinsics on both targets and

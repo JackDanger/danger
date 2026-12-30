@@ -32,6 +32,17 @@ def bundle(path):
     return Path(str(path) + ".tv")
 
 
+def bindings(root):
+    """Bind the code, inputs and theorem to every indexed proof."""
+    fields = {key: digest(root / path) for key, path in (
+        ("inputs", "inputs.tv"), ("llvm", "input.ll"), ("opt-O3", "optimized.ll"),
+        ("object", "code.o"), ("objdump", "code.asm"), ("composition", "src/TranslationValidation.antt")
+    )}
+    instances = [line for line in (root / "src/Instances.antt").read_text().splitlines()
+                 if line.startswith("pub translation_")]
+    return fields, instances
+
+
 def evidence(root, name, fields, instances, crate="contracts"):
     """Cross-check receipt hashes and proof coverage separately from replay."""
     payload, claimed = (root / (name + ".tvcert")).read_bytes().rsplit(b"instance ", 1)
@@ -95,12 +106,7 @@ def audit(obj, llvm, kernels=KERNELS, crate="contracts"):
         require(sum(l.split()[-2:] == ["T", prefix + name] for l in symbols.splitlines()) == 1,
                 f"{obj} does not define {name} exactly once")
     require({p.stem for p in root.glob("*.tvcert")} == kernels, "wrong kernel selection")
-    fields = {key: digest(root / path) for key, path in (
-        ("inputs", "inputs.tv"), ("llvm", "input.ll"), ("opt-O3", "optimized.ll"),
-        ("object", "code.o"), ("objdump", "code.asm"), ("composition", "src/TranslationValidation.antt")
-    )}
-    instances = [line for line in (root / "src/Instances.antt").read_text().splitlines()
-                 if line.startswith("pub translation_")]
+    fields, instances = bindings(root)
     require(len(instances) == len(kernels), "wrong number of AnTT instances")
     identity, total = {}, 0
     for name in sorted(kernels):
