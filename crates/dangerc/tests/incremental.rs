@@ -47,6 +47,8 @@ fn run_danger(args: &[&str], cwd: &Path, target_dir: &Path, extra_env: &[(&str, 
         .env("DANGER_TARGET_DIR", target_dir)
         .env("MIR_CACHE", shared_mir_cache())
         .env_remove("DANGER_NO_DAEMON")
+        // Among the machine's daemons, this one could be stopped for another's sake, or another for its.
+        .env("DANGER_DAEMON_REGISTRY_DIR", target_dir.join("registry"))
         .env("DANGER_DAEMON_IDLE_SECS", "30");
     for (k, v) in extra_env {
         cmd.env(k, v);
