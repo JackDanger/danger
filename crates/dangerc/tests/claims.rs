@@ -1380,6 +1380,34 @@ expect [] spec Small => pass;
 }
 
 #[test]
+fn a_leads_to_gated_by_a_param_alone_is_off_where_the_param_turns_it_off() {
+    let p = Project::new("gated-leads-to");
+    let source = "param P: u64 = 0;
+spec S {
+    var x: u64 = 0;
+    fair action step() when x < 2 { x += 1; }
+    invariant gated_inv: P != 1 || x <= 2;
+    property gated_live: (P == 1 && x == 0) leads_to x == 2;
+}
+expect [] spec S => pass;
+";
+    let claim = |text: &str, args: &[&str]| {
+        let run = p.run(text, &[&["check", "--spec", "S", "--json"], args].concat());
+        (run.code, run.claim("gated_live"))
+    };
+    // With P = 0 the property is off on purpose, as the invariant is: not vacuous.
+    assert_eq!(claim(source, &[]), (0, "settled checked".to_string()));
+    assert_eq!(claim(source, &["-D", "P=1"]), (0, "settled checked".to_string()));
+    // Where the gate is on, the property is put to the test.
+    assert_eq!(claim(&source.replace("leads_to x == 2", "leads_to x == 5"), &["-D", "P=1"]).0, 1);
+    // A left side that reads the state and never holds is still never triggered.
+    let never = source.replace("(P == 1 && x == 0)", "(P == 0 && x == 7)");
+    assert_eq!(claim(&never, &[]), (2, "undecided unchecked".to_string()));
+    let tested = p.run(source, &["test"]);
+    assert_eq!(tested.code, 0, "{}", tested.text);
+}
+
+#[test]
 fn a_for_loop_over_a_sequence_may_hold_a_lock() {
     let p = Project::new("for-iter");
     // Each form steps through the elements by index, which the model keeps between steps.

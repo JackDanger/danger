@@ -707,7 +707,9 @@ and names each claim whose guard none made true in `untriggered`, with a line
 `but its guard .. held in none of them`. The run still passes: a scenario may leave a claim for
 another. `--strict-vacuity` makes each such claim undecided (`outcome: "vacuous"`, exit 2). A
 guard that reads only variants, params and constants (`SCEN != 6 || ..`, `probe == false || ..`)
-turns the claim off on purpose and is never reported.
+turns the claim off on purpose and is never reported. So does a `leads_to` whose left side is a
+conjunction with such a part (`(RGL == 1 && x == 0) leads_to ..`): where that part is false, the
+property holds at once and is not reported as never triggered.
 
 ### Boolean proof certificates
 

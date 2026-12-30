@@ -1944,7 +1944,7 @@ fn model_impl(
         writeln!(out, "            __Invariant {{ name: \"constraint {k}\".to_string(), holds: Box::new(|__s: &__State| {{ {view} {} }}) }},", render(c)).unwrap();
     }
     out.push_str("        ]\n    }\n\n    fn properties() -> Vec<__LeadsTo<__State>> {\n        let mut all = Vec::new();\n");
-    out.push_str(&properties_code(&program.properties, &view, "__State"));
+    out.push_str(&properties_code(&program.properties, &crate::vacuity::fixed_names(program), &view, "__State"));
     for m in &program.monitors {
         if m.states.iter().any(|s| s.hot) {
             writeln!(
@@ -2048,7 +2048,7 @@ fn instance_range(range: &[Token]) -> String {
     }
 }
 
-fn properties_code(properties: &[Property], view: &str, state: &str) -> String {
+fn properties_code(properties: &[Property], fixed: &std::collections::BTreeSet<String>, view: &str, state: &str) -> String {
     let mut out = String::new();
     for prop in properties {
         let (formula, within) = match &prop.formula {
@@ -2056,7 +2056,12 @@ fn properties_code(properties: &[Property], view: &str, state: &str) -> String {
             formula => (formula, "None".to_owned()),
         };
         let (p, q) = match formula {
-            Temporal::LeadsTo { p, q } => (render(p), render(q)),
+            // A left side gated by a param or variant alone is off on purpose where the gate is false:
+            // the property then holds at once, and is not reported as never triggered.
+            Temporal::LeadsTo { p, q } => match crate::vacuity::fixed_gate(p, fixed) {
+                Some((gate, rest)) => (format!("if {gate} {{ {rest} }} else {{ true }}"), format!("if {gate} {{ {} }} else {{ true }}", render(q))),
+                None => (render(p), render(q)),
+            },
             Temporal::AlwaysEventually { p } => ("true".to_string(), render(p)),
             Temporal::Eventually { p } => ("__is_initial(__s)".to_string(), render(p)),
             Temporal::EventuallyAlways { .. } | Temporal::Within { .. } => continue,
@@ -2317,7 +2322,7 @@ fn spec_code(spec: &Spec, refinements: &[Refines], sources: &[&str], fixed: &std
     out.push_str("        ]\n    }\n");
     out.push_str(&antecedents_code(&spec.invariants, &spec.covers, fixed, &view, n));
     out.push_str("    fn properties() -> Vec<__LeadsTo<Self::State>> {\n        let mut all = Vec::new();\n");
-    let props = properties_code(&spec.properties, &view, n).replace("__is_initial(__s)", &format!("*__s == {n}::init()"));
+    let props = properties_code(&spec.properties, fixed, &view, n).replace("__is_initial(__s)", &format!("*__s == {n}::init()"));
     out.push_str(&props);
     out.push_str("        all\n    }\n");
     // `refines T from THIS { .. }`: each is checked on every step of this spec (src/model.rs `spec_refinement_code`).

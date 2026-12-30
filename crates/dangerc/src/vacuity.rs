@@ -35,6 +35,23 @@ fn is_fixed(tokens: &[Token], fixed: &BTreeSet<String>) -> bool {
     })
 }
 
+/// The left side of a `leads_to`, `A && B`, cut into the conjuncts that read only variants, params
+/// and constants, and the rest (`true` when none). Where the fixed part is false in a run the
+/// property is off on purpose there, as an invariant's fixed guard is. None when no part is fixed.
+pub fn fixed_gate(expr: &[Token], fixed: &BTreeSet<String>) -> Option<(String, String)> {
+    let mut whole = expr;
+    while let Some(inner) = unwrapped(whole) {
+        whole = inner;
+    }
+    let parts = split_top(whole, "&&");
+    let (gate, rest): (Vec<&Tokens>, Vec<&Tokens>) = parts.iter().filter(|p| !p.is_empty()).partition(|p| is_fixed(p, fixed));
+    if gate.is_empty() {
+        return None;
+    }
+    let join = |ps: &[&Tokens]| ps.iter().map(|p| format!("({})", crate::lexer::render(p))).collect::<Vec<_>>().join(" && ");
+    Some((join(&gate), if rest.is_empty() { "true".to_string() } else { join(&rest) }))
+}
+
 /// The tokens inside one pair of parentheses that encloses all of them, if they have one.
 fn unwrapped(tokens: &[Token]) -> Option<&[Token]> {
     let (first, last) = (tokens.first()?, tokens.last()?);
