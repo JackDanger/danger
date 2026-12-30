@@ -4,6 +4,7 @@ mod asm;
 mod carryless;
 mod lanes;
 mod placement;
+mod tables;
 
 use crate::features::Features;
 use crate::foreign::{Foreign, ForeignCall, Role};
@@ -332,6 +333,9 @@ pub struct Module<'p> {
     dispatchers: BTreeMap<DispatchKey, (String, BTreeSet<Concrete>)>,
     part_queries: BTreeSet<(u32, bool)>,
     part_tables: BTreeSet<u32>,
+    /// The traits whose tables a `WithWitness` tells apart by number.
+    opened_traits: BTreeSet<ItemId>,
+    columns: tables::Columns,
     witness_requirements: HashMap<ItemId, Vec<WitnessRequirement>>,
     thread_locals: BTreeMap<ItemId, u64>,
     thread_local_size: u64,
@@ -369,13 +373,15 @@ impl<'p> Module<'p> {
             statics: BTreeMap::new(),
             static_queue: VecDeque::new(),
             // Reserve the first two metadata IDs for edges into a direct trap.
-            globals: "!0 = !{!\"branch_weights\", i32 1, i32 2000}\n!1 = !{!\"branch_weights\", i32 2000, i32 1}\n".to_string(),
-            loop_metadata: 2,
+            globals: "!0 = !{!\"branch_weights\", i32 1, i32 2000}\n!1 = !{!\"branch_weights\", i32 2000, i32 1}\n!2 = !{}\n".to_string(),
+            loop_metadata: 3,
             tables: BTreeMap::new(),
             identity_tables: HashMap::new(),
             dispatchers: BTreeMap::new(),
             part_queries: BTreeSet::new(),
             part_tables: BTreeSet::new(),
+            opened_traits: BTreeSet::new(),
+            columns: tables::Columns::default(),
             witness_requirements: HashMap::new(),
             thread_locals: BTreeMap::new(),
             thread_local_size: 0,
@@ -661,10 +667,11 @@ impl<'p> Module<'p> {
         main: ItemId,
         shard_dir: &std::path::Path,
         num_shards: usize,
+        copies: bool,
         cache: Option<&crate::shard::ShardCache<'_>>,
     ) -> Result<()> {
         let (main_name, ctors) = self.prepare_program(main);
-        self.emit_module_sharded(Some(&main_name), &ctors, shard_dir, num_shards, cache)
+        self.emit_module_sharded(Some(&main_name), &ctors, shard_dir, num_shards, copies, cache)
     }
 
     fn prepare_library(&mut self, crate_name: &str) {
@@ -691,10 +698,11 @@ impl<'p> Module<'p> {
         crate_name: &str,
         shard_dir: &std::path::Path,
         num_shards: usize,
+        copies: bool,
         cache: Option<&crate::shard::ShardCache<'_>>,
     ) -> Result<()> {
         self.prepare_library(crate_name);
-        self.emit_module_sharded(None, &[], shard_dir, num_shards, cache)
+        self.emit_module_sharded(None, &[], shard_dir, num_shards, copies, cache)
     }
 
     fn emit_module(&mut self, main_name: Option<&str>, ctors: &[String]) -> Result<String> {
@@ -712,6 +720,7 @@ impl<'p> Module<'p> {
         ctors: &[String],
         shard_dir: &std::path::Path,
         num_shards: usize,
+        copies: bool,
         cache: Option<&crate::shard::ShardCache<'_>>,
     ) -> Result<()> {
         let t0 = std::time::Instant::now();
@@ -721,7 +730,7 @@ impl<'p> Module<'p> {
             ModuleChunk::Defined(s) => sharder.push_defined_function(s),
         })?;
         eprintln!("mir-llvm: emit+classify {:.1}s", t0.elapsed().as_secs_f64());
-        sharder.write_to(shard_dir, num_shards, cache)
+        sharder.write_to(shard_dir, num_shards, copies, cache)
     }
 
     fn emit_module_chunks_into(
@@ -790,13 +799,14 @@ impl<'p> Module<'p> {
             .unwrap();
             sink(ModuleChunk::Text(&used_out));
         }
+        self.arrange_columns()?;
         let mut tables_out = String::new();
         for (witness, name) in &self.tables.clone() {
             let (size, align) = match self.layout(*witness) {
                 Ok(layout) => (layout.size, layout.align),
                 Err(_) => (0, 1),
             };
-            writeln!(tables_out, "{name} = internal constant {{ i64, i64 }} {{ i64 {size}, i64 {align} }}, align 8").unwrap();
+            writeln!(tables_out, "{name} = internal constant {}, align 8", self.columns.table_constant(*witness, size, align)).unwrap();
         }
         sink(ModuleChunk::Text(&tables_out));
         let stack_check = if self.target_triple.as_deref().is_some_and(|t| t.contains("apple-")) {
@@ -856,9 +866,14 @@ impl<'p> Module<'p> {
             let text = self.part_table_text(part);
             sink(ModuleChunk::Defined(text));
         }
-        for (key, (name, candidates)) in self.dispatchers.clone() {
-            let text = self.dispatcher_text(&key, &name, &candidates)?;
+        for trait_id in self.opened_traits.clone() {
+            let text = self.opened_index_text(trait_id)?;
             sink(ModuleChunk::Defined(text));
+        }
+        for (key, (name, candidates)) in self.dispatchers.clone() {
+            for text in self.dispatcher_texts(&key, &name, &candidates)? {
+                sink(ModuleChunk::Defined(text));
+            }
         }
         for text in std::mem::take(&mut self.function_texts).into_values() {
             sink(ModuleChunk::Defined(text));
@@ -1074,20 +1089,17 @@ impl<'p> Module<'p> {
 
     fn part_query_text(&mut self, part: u32, is_size: bool) -> String {
         let name = format!("@table.part.{part}.{}", if is_size { "size" } else { "align" });
-        let tables: Vec<(Concrete, String)> = self.tables.iter().map(|(w, n)| (*w, n.clone())).collect();
-        let mut entries = Vec::new();
-        for (witness, table) in tables {
-            let Ok(ty) = self.terms.part(witness, part) else { continue };
-            let Ok(layout) = self.layout(ty) else { continue };
-            let value = if is_size { layout.size } else { layout.align };
-            entries.push((table, value));
+        let column = if is_size { tables::Column::PartSize(part) } else { tables::Column::PartAlign(part) };
+        if let Some(slot) = self.columns.slot(&column) {
+            return self.slot_query_text(&name, slot, "i64");
         }
-        let attrs = if entries.len() <= 4 { "inlinehint " } else { "" };
-        let suffix = self.definition_suffix(attrs);
+        let entries = self.part_layouts(part, is_size);
+        let suffix = self.definition_suffix("inlinehint ");
         self.declare_abort("@rattle_unsupported");
         let mut text = format!("define internal i64 {name}(ptr %table) {suffix} {{\nstart:\n");
         let last = entries.len().saturating_sub(1);
-        for (index, (table, value)) in entries.iter().enumerate() {
+        for (index, (witness, value)) in entries.iter().enumerate() {
+            let table = &self.tables[witness];
             let prof = if index == last { ", !prof !1" } else { "" };
             writeln!(text, "  %is{index} = icmp eq ptr %table, {table}\n  br i1 %is{index}, label %hit{index}, label %next{index}{prof}\nhit{index}:\n  ret i64 {value}\nnext{index}:").unwrap();
         }
@@ -1224,18 +1236,15 @@ impl<'p> Module<'p> {
 
     fn part_table_text(&mut self, part: u32) -> String {
         let name = format!("@table.part.{part}.table");
-        let tables: Vec<(Concrete, String)> = self.tables.iter().map(|(w, n)| (*w, n.clone())).collect();
-        let mut entries = Vec::new();
-        for (witness, table) in tables {
-            let Ok(part_witness) = self.terms.part(witness, part) else { continue };
-            let part_table = self.table_for(part_witness);
-            entries.push((table, part_table));
+        if let Some(slot) = self.columns.slot(&tables::Column::PartTable(part)) {
+            return self.slot_query_text(&name, slot, "ptr");
         }
-        let attrs = if entries.len() <= 4 { "inlinehint " } else { "" };
-        let suffix = self.definition_suffix(attrs);
+        let entries = self.part_table_entries(part);
+        let suffix = self.definition_suffix("inlinehint ");
         let mut text = format!("define internal ptr {name}(ptr %table) {suffix} {{\nstart:\n");
         let last = entries.len().saturating_sub(1);
-        for (index, (table, part_table)) in entries.iter().enumerate() {
+        for (index, (witness, part_table)) in entries.iter().enumerate() {
+            let table = &self.tables[witness];
             let prof = if index == last { ", !prof !1" } else { "" };
             writeln!(text, "  %is{index} = icmp eq ptr %table, {table}\n  br i1 %is{index}, label %hit{index}, label %next{index}{prof}\nhit{index}:\n  ret ptr {part_table}\nnext{index}:").unwrap();
         }
@@ -1506,13 +1515,15 @@ impl<'p> Module<'p> {
         Ok(self.instance(function, arguments))
     }
 
-    fn dispatcher_text(&mut self, key: &DispatchKey, name: &str, candidates: &BTreeSet<Concrete>) -> Result<String> {
+    fn dispatcher_texts(&mut self, key: &DispatchKey, name: &str, candidates: &BTreeSet<Concrete>) -> Result<Vec<String>> {
         let (ret, args) = split_signature(&key.signature);
         let arguments: Vec<&str> = args.split(", ").filter(|a| !a.is_empty()).collect();
         let parameters: Vec<String> = arguments.iter().enumerate().map(|(i, a)| format!("{a} %a{i}")).collect();
         let forwarded = parameters.join(", ");
-        let attrs = if candidates.len() <= 4 { "inlinehint " } else { "" };
-        let suffix = self.definition_suffix(attrs);
+        let suffix = self.definition_suffix("inlinehint ");
+        if let Some(slot) = self.columns.slot(&tables::Column::Method(key.clone())) {
+            return Ok(self.slot_dispatcher_texts(name, slot, &ret, &forwarded, &suffix));
+        }
         let call = if self.unwind.is_none() { "tail call" } else { "call" };
         self.declare_abort("@rattle_unsupported");
         let mut text = format!("define internal {ret} {name}(ptr %table{}{}) {suffix} {{\nstart:\n", if parameters.is_empty() { "" } else { ", " }, forwarded);
@@ -1531,7 +1542,7 @@ impl<'p> Module<'p> {
             writeln!(text, "next{index}:").unwrap();
         }
         text.push_str("  call void @rattle_unsupported()\n  unreachable\n}\n");
-        Ok(text)
+        Ok(vec![text])
     }
 }
 
@@ -1821,15 +1832,24 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         *recorded = (*recorded).min(seen);
         let join = self.label();
         let chooses = u32::from(candidates.len() > 1);
-        for (witness, candidate) in candidates {
+        let numbered = candidates.len() > tables::COMPARED_TABLES;
+        let choose = self.label();
+        let mut cases = Vec::new();
+        if numbered {
+            self.module.opened_traits.insert(trait_id);
+            self.terminate(&format!("br label %{choose}"));
+        }
+        for (index, (witness, candidate)) in candidates.into_iter().enumerate() {
             let (is, open, next) = (self.fresh(), self.label(), self.label());
             let saved_code = self.code.len();
             let saved_allocas = self.allocas.len();
             let saved_terminated = self.terminated;
             let saved_scopes = self.scopes.len();
             let saved_storage = self.storage.len();
-            self.line(&format!("{is} = icmp eq ptr {table}, {candidate}"));
-            self.terminate(&format!("br i1 {is}, label %{open}, label %{next}"));
+            if !numbered {
+                self.line(&format!("{is} = icmp eq ptr {table}, {candidate}"));
+                self.terminate(&format!("br i1 {is}, label %{open}, label %{next}"));
+            }
             self.start_block(&open);
             let outer = self.environment.clone();
             let local_count = self.locals.len();
@@ -1855,7 +1875,18 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             if !self.terminated {
                 self.terminate(&format!("br label %{join}"));
             }
-            self.start_block(&next);
+            if numbered {
+                cases.push(format!("i64 {index}, label %{open}"));
+            } else {
+                self.start_block(&next);
+            }
+        }
+        if numbered {
+            self.start_block(&choose);
+            let (found, none) = (self.fresh(), self.label());
+            self.line(&format!("{found} = call i64 {}(ptr {table})", tables::opened_index(trait_id)));
+            self.terminate(&format!("switch i64 {found}, label %{none} [ {} ]", cases.join(" ")));
+            self.start_block(&none);
         }
         self.line("call void @llvm.trap()");
         self.terminate("unreachable");
@@ -5369,10 +5400,79 @@ mod tests {
             extra: vec![],
             signature: "i64 (ptr)".into(),
         };
-        let ir = module.dispatcher_text(&key, "@dispatch.test", &candidates).unwrap();
+        let ir = module.dispatcher_texts(&key, "@dispatch.test", &candidates).unwrap().concat();
         assert!(ir.contains("define internal i64 @dispatch.test(ptr %table, ptr %a0) inlinehint #0 {"), "{ir}");
         assert!(ir.contains("tail call i64 @"), "{ir}");
         assert!(ir.contains(", !prof !1"), "{ir}");
+    }
+
+    /// A program with `count` impls of trait 100, whose method returns the impl's number, and a
+    /// main that makes a table of each.
+    fn program_of_tables(count: u64) -> Program {
+        let mut program = Program::load(&[]).unwrap();
+        for number in 0..count {
+            let method = Function {
+                generics: Generics::default(),
+                parameters: vec![Ty::RawPointer],
+                result: Ty::Usize,
+                variables: vec![],
+                entry: Entry::Start,
+                body: vec![Statement::Return(Operand::Constant(Ty::Usize, number as u128))],
+            };
+            program.functions.insert(1000 + number, (format!("app::Shape{number}::area"), method));
+            let implementation = Impl {
+                trait_id: 100,
+                generics: Generics::default(),
+                parts: vec![],
+                methods: vec![Method { function: 1000 + number, arguments: vec![] }],
+                constants: vec![],
+            };
+            program.impls.insert(2000 + number, implementation);
+        }
+        let locals = 1..=count as u32;
+        let mut body: Vec<Statement> =
+            locals.clone().map(|local| Statement::Assign(local, Rvalue::TablePointer(local - 1))).collect();
+        body.push(Statement::Call(
+            0,
+            FunctionRef::Method(GenericArg::FromTable(Operand::Copy(1)), 100, 0, vec![]),
+            vec![Operand::Copy(1)],
+        ));
+        body.push(Statement::Return(Operand::Constant(Ty::Unit, 0)));
+        let main = Function {
+            generics: Generics { parameter_count: 0, terms: (0..count).map(|n| Term::Impl(2000 + n, vec![])).collect() },
+            parameters: vec![],
+            result: Ty::Unit,
+            variables: std::iter::once(Ty::Usize).chain(locals.map(|_| Ty::RawPointer)).collect(),
+            entry: Entry::Start,
+            body,
+        };
+        program.functions.insert(1, ("app::main".into(), main));
+        program
+    }
+
+    #[test]
+    fn a_dyn_call_compares_few_tables_and_loads_from_one_of_many() {
+        let dispatcher = |count: u64| {
+            let program = program_of_tables(count);
+            let mut module = Module::new(&program, Target::X86_64);
+            let ir = module.emit_program(1).unwrap();
+            assert!(module.failures.is_empty(), "{:?}", module.failures);
+            let start = ir.find("define internal i64 @dispatch.").unwrap();
+            let body = ir[start..].split("\n}\n").next().unwrap().to_string();
+            (ir, body)
+        };
+        let (_, few) = dispatcher(tables::COMPARED_TABLES as u64);
+        assert_eq!(few.matches("icmp eq ptr %table").count(), tables::COMPARED_TABLES, "{few}");
+        let (ir, many) = dispatcher(500);
+        assert!(!many.contains("icmp"), "{many}");
+        assert!(many.contains("load ptr, ptr %slot"), "{many}");
+        assert!(many.len() < 400, "{many}");
+        for number in 0..500 {
+            assert!(
+                ir.lines().any(|line| line.starts_with("@\"table.") && line.contains(&format!("ptr @\"app::Shape{number}::area#"))),
+                "no table holds method {number}"
+            );
+        }
     }
 
     #[test]

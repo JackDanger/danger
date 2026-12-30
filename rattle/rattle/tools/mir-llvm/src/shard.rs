@@ -108,7 +108,7 @@ fn extract_func_name(line: &str) -> Option<&str> {
     None
 }
 
-fn make_global_decl(line: &str) -> Option<(String, String)> {
+fn make_global_decl(line: &str, visibility: &str) -> Option<(String, String)> {
     let trimmed = line.trim_end_matches(['\r', '\n']);
     let name = extract_at_symbol(trimmed)?;
     if !trimmed.starts_with(name) {
@@ -168,19 +168,10 @@ fn make_global_decl(line: &str) -> Option<(String, String)> {
                 i += 1;
             }
             let ty = &body[..i];
-            return Some((name.to_string(), format!("{name} = external {tl}{kind}{ty}\n")));
+            return Some((name.to_string(), format!("{name} = external {visibility}{tl}{kind}{ty}\n")));
         }
     }
-    Some((name.to_string(), format!("{name} = external {rest}\n")))
-}
-
-fn rewrite_define_header(line: &str) -> String {
-    if let Some(rest) = line.strip_prefix("define ") {
-        let rest = strip_private_linkage(rest);
-        format!("define {rest}")
-    } else {
-        line.to_string()
-    }
+    Some((name.to_string(), format!("{name} = external {visibility}{rest}\n")))
 }
 
 fn rewrite_declare_line(line: &str) -> String {
@@ -203,7 +194,7 @@ fn rewrite_global_line(line: &str) -> String {
     if stripped.len() == trimmed.len() {
         line.to_string()
     } else {
-        format!("{lhs} {stripped}")
+        format!("{lhs} hidden {stripped}")
     }
 }
 
@@ -275,12 +266,185 @@ fn parse_meta_def(line: &str) -> Option<usize> {
     }
 }
 
+/// A constant's text up to this length is copied into each shard that reads it.
+const COPIED_CONSTANT_BYTES: usize = 4096;
+/// The lines of unoptimized IR up to which a function is copied into each shard that calls it.
+const COPIED_LINES: usize = 120;
+/// The same for a function that the program marks `#[inline]`.
+const COPIED_INLINE_LINES: usize = 600;
+
+/// A shard may take this much text for one group of functions, however small the program is.
+const SMALLEST_GROUP_LIMIT: usize = 1 << 16;
+
+/// A function's definition.
+struct Func {
+    name: String,
+    text: String,
+    /// Where the return type starts, after `define` and any private linkage.
+    signature: usize,
+    private: bool,
+    /// Whether a shard that calls the function gets a copy, for LLVM to inline.
+    copied: bool,
+}
+
+impl Func {
+    fn new(name: String, text: String) -> Self {
+        let start = "define ".len();
+        let private_linkage = text.get(start..).map_or(0, |rest| rest.len() - strip_private_linkage(rest).len());
+        let header = text.lines().next().unwrap_or_default();
+        let attributes = header.rfind(") ").map_or("", |at| &header[at..]);
+        let has = |word: &str| attributes.split(' ').any(|found| found == word);
+        let limit = if has("inlinehint") || has("alwaysinline") { COPIED_INLINE_LINES } else { COPIED_LINES };
+        let copied = private_linkage > 0
+            && !has("cold")
+            && !has("noinline")
+            && !attributes.contains(" section ")
+            && text.bytes().filter(|&byte| byte == b'\n').take(limit + 1).count() <= limit;
+        Func { name, text, signature: start + private_linkage, private: private_linkage > 0, copied }
+    }
+
+    fn definition(&self, linkage: Linkage) -> [&str; 2] {
+        let head = match linkage {
+            Linkage::Shared if self.private => "define hidden ",
+            Linkage::Shared => "define ",
+            Linkage::Internal => "define internal ",
+            Linkage::Copy => "define available_externally hidden ",
+        };
+        [head, &self.text[self.signature..]]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Linkage {
+    /// Other shards refer to it.
+    Shared,
+    /// Only its own shard does, so LLVM may specialize it, or drop it once inlined.
+    Internal,
+    /// Another shard has the definition. This one is for inlining.
+    Copy,
+}
+
+/// Which functions each shard holds.
+struct Partition {
+    shards: Vec<Vec<(usize, Linkage)>>,
+}
+
+impl Partition {
+    /// A function that only one other function refers to goes to that function's shard, so LLVM
+    /// inlines it as it would in one module. The rest go by their names' hashes, which keeps a
+    /// shard the same, and its object cached, when functions elsewhere change.
+    fn new(funcs: &[Func], refs: &[Vec<usize>], from_globals: &HashSet<usize>, count: usize, copies: bool) -> Self {
+        let mut referrers: Vec<Option<usize>> = vec![None; funcs.len()];
+        let mut is_root = vec![false; funcs.len()];
+        for (from, targets) in refs.iter().enumerate() {
+            for &to in targets {
+                if referrers[to].is_some() {
+                    is_root[to] = true;
+                }
+                referrers[to] = Some(from);
+            }
+        }
+        for (index, referrer) in referrers.iter().enumerate() {
+            is_root[index] |= referrer.is_none() || from_globals.contains(&index);
+        }
+        let total: usize = funcs.iter().map(|func| func.text.len()).sum();
+        let largest_group = ((total / count).next_power_of_two() / 2).max(SMALLEST_GROUP_LIMIT);
+        let mut home = vec![usize::MAX; funcs.len()];
+        let mut roots: Vec<usize> = (0..funcs.len()).filter(|&index| is_root[index]).collect();
+        roots.extend((0..funcs.len()).filter(|&index| !is_root[index]));
+        let mut queue = std::collections::VecDeque::from(roots);
+        while let Some(root) = queue.pop_front() {
+            if home[root] != usize::MAX {
+                continue;
+            }
+            let bucket = (fnv64(funcs[root].name.as_bytes()) as usize) % count;
+            let mut group = vec![root];
+            let mut size = 0;
+            while let Some(index) = group.pop() {
+                if home[index] != usize::MAX {
+                    continue;
+                }
+                size += funcs[index].text.len();
+                if size > largest_group && index != root {
+                    queue.push_front(index);
+                    continue;
+                }
+                home[index] = bucket;
+                group.extend(refs[index].iter().copied().filter(|&to| !is_root[to]));
+            }
+        }
+
+        let mut shards: Vec<Vec<usize>> = vec![Vec::new(); count];
+        for (index, &bucket) in home.iter().enumerate() {
+            shards[bucket].push(index);
+        }
+        let mut shared: Vec<bool> = (0..funcs.len()).map(|index| !funcs[index].private || from_globals.contains(&index)).collect();
+        let mut copied: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); count];
+        for (bucket, shard) in shards.iter().enumerate() {
+            let mut queue: Vec<usize> = shard.clone();
+            while let Some(index) = queue.pop() {
+                for &to in &refs[index] {
+                    if home[to] == bucket {
+                        continue;
+                    }
+                    shared[to] = true;
+                    if copies && funcs[to].copied && copied[bucket].insert(to) {
+                        queue.push(to);
+                    }
+                }
+            }
+        }
+        let shards = shards
+            .into_iter()
+            .zip(copied)
+            .map(|(own, copied)| {
+                let own = own.into_iter().map(|index| (index, if shared[index] { Linkage::Shared } else { Linkage::Internal }));
+                let mut all: Vec<(usize, Linkage)> = own.chain(copied.into_iter().map(|index| (index, Linkage::Copy))).collect();
+                all.sort_unstable_by(|a, b| funcs[a.0].name.cmp(&funcs[b.0].name));
+                all
+            })
+            .collect();
+        Partition { shards }
+    }
+}
+
+/// The functions that each function refers to, other than itself.
+fn function_refs(funcs: &[Func]) -> Vec<Vec<usize>> {
+    let by_name: HashMap<&str, usize> = funcs.iter().enumerate().map(|(index, func)| (func.name.as_str(), index)).collect();
+    let workers = std::thread::available_parallelism().map_or(8, |p| p.get());
+    let chunk = funcs.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        let by_name = &by_name;
+        let parts: Vec<_> = funcs
+            .chunks(chunk)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let refs_of = |func: &Func| {
+                        let (mut syms, mut metas) = (HashSet::new(), HashSet::new());
+                        scan_refs(&func.text, &mut syms, &mut metas);
+                        syms.remove(func.name.as_str());
+                        let mut refs: Vec<usize> = syms.iter().filter_map(|sym| by_name.get(sym).copied()).collect();
+                        refs.sort_unstable();
+                        refs
+                    };
+                    chunk.iter().map(refs_of).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        parts.into_iter().flat_map(|part| part.join().unwrap()).collect()
+    })
+}
+
 pub struct Sharder {
     header: String,
+    /// `module asm`, which defines its symbols in whichever one shard has it.
+    module_asm: String,
     globals_defs: String,
     global_decl_map: HashMap<String, String>,
+    /// The constants small enough to copy into each shard that reads them.
+    constant_copies: HashMap<String, String>,
     func_decl_map: HashMap<String, String>,
-    funcs: Vec<(String, String)>,
+    funcs: Vec<Func>,
     seen_funcs: HashSet<String>,
     dup_funcs: usize,
     attr_lines: String,
@@ -295,8 +459,10 @@ impl Sharder {
     pub fn new() -> Self {
         Self {
             header: String::new(),
+            module_asm: String::new(),
             globals_defs: String::new(),
             global_decl_map: HashMap::new(),
+            constant_copies: HashMap::new(),
             func_decl_map: HashMap::new(),
             funcs: Vec::new(),
             seen_funcs: HashSet::new(),
@@ -319,32 +485,37 @@ impl Sharder {
             && text.trim_end().ends_with('}')
         {
             self.seen_body = true;
-            // Rewrite leading `define internal ` / `define private ` in place without copying the body.
-            if text.starts_with("define internal ") {
-                text.replace_range(7..16, "");
-            } else if text.starts_with("define private ") {
-                text.replace_range(7..15, "");
-            }
             let first_nl = text.find('\n').unwrap_or(nl);
-            let header_line = &text[..first_nl];
-            let name = extract_func_name(header_line)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("__anon_{}", self.funcs.len()));
-            let sig = header_line.trim_end();
-            let sig = sig.strip_suffix('{').unwrap_or(sig).trim_end();
-            if let Some(rest) = sig.strip_prefix("define ") {
-                self.func_decl_map.insert(name.clone(), format!("declare {rest}\n"));
-            }
+            let name = self.declare_defined(&text[..first_nl]);
             if !text.ends_with('\n') {
                 text.push('\n');
             }
-            if self.seen_funcs.insert(name.clone()) {
-                self.funcs.push((name, text));
-            } else {
-                self.dup_funcs += 1;
-            }
+            self.push_func(name, text);
         } else {
             self.push_chunk(&text);
+        }
+    }
+
+    /// Records the declaration that other shards see of the function `header` defines.
+    fn declare_defined(&mut self, header: &str) -> String {
+        let name = extract_func_name(header)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("__anon_{}", self.funcs.len()));
+        let sig = header.trim_end();
+        let sig = sig.strip_suffix('{').unwrap_or(sig).trim_end();
+        if let Some(rest) = sig.strip_prefix("define ") {
+            let shown = strip_private_linkage(rest);
+            let visibility = if shown.len() < rest.len() { "hidden " } else { "" };
+            self.func_decl_map.insert(name.clone(), format!("declare {visibility}{shown}\n"));
+        }
+        name
+    }
+
+    fn push_func(&mut self, name: String, text: String) {
+        if self.seen_funcs.insert(name.clone()) {
+            self.funcs.push(Func::new(name, text));
+        } else {
+            self.dup_funcs += 1;
         }
     }
 
@@ -372,29 +543,16 @@ impl Sharder {
                 self.in_func = false;
                 let name = std::mem::take(&mut self.cur_func_name);
                 let body = std::mem::take(&mut self.cur_func_body);
-                if self.seen_funcs.insert(name.clone()) {
-                    self.funcs.push((name, body));
-                } else {
-                    self.dup_funcs += 1;
-                }
+                self.push_func(name, body);
             }
             return;
         }
 
         if line.starts_with("define ") {
             self.seen_body = true;
-            let rewritten = rewrite_define_header(line);
-            let name = extract_func_name(&rewritten)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("__anon_{}", self.funcs.len()));
-            let sig = rewritten.trim_end();
-            let sig = sig.strip_suffix('{').unwrap_or(sig).trim_end();
-            if let Some(rest) = sig.strip_prefix("define ") {
-                self.func_decl_map.insert(name.clone(), format!("declare {rest}\n"));
-            }
-            self.cur_func_name = name;
+            self.cur_func_name = self.declare_defined(line);
             self.cur_func_body.clear();
-            self.cur_func_body.push_str(&rewritten);
+            self.cur_func_body.push_str(line);
             self.in_func = true;
             return;
         }
@@ -411,7 +569,12 @@ impl Sharder {
         if line.starts_with('@') {
             self.seen_body = true;
             let rewritten = rewrite_global_line(line);
-            if let Some((name, decl)) = make_global_decl(&rewritten) {
+            let private = rewritten.len() != line.len();
+            if let Some((name, decl)) = make_global_decl(&rewritten.replacen("= hidden ", "= ", 1), if private { "hidden " } else { "" }) {
+                if private && line.len() <= COPIED_CONSTANT_BYTES && rewritten.contains("= hidden constant ") && !rewritten.contains(", section ") {
+                    let copy = rewritten.replacen("= hidden constant ", "= available_externally hidden constant ", 1);
+                    self.constant_copies.insert(name.clone(), copy);
+                }
                 self.global_decl_map.insert(name, decl);
             }
             self.globals_defs.push_str(&rewritten);
@@ -432,31 +595,40 @@ impl Sharder {
             return;
         }
 
+        if line.starts_with("module asm ") {
+            self.module_asm.push_str(line);
+            return;
+        }
+
         if !self.seen_body || line.trim_start().starts_with('%') {
             self.header.push_str(line);
         }
     }
 
-    pub fn write_to(self, out_dir: &Path, num_shards: usize, cache: Option<&ShardCache<'_>>) -> Result<(), String> {
+    pub fn write_to(self, out_dir: &Path, num_shards: usize, copies: bool, cache: Option<&ShardCache<'_>>) -> Result<(), String> {
         let t0 = Instant::now();
         fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
         if let Some(c) = cache {
             fs::create_dir_all(c.dir).map_err(|e| format!("{}: {e}", c.dir.display()))?;
         }
         let n = num_shards.min(self.funcs.len().max(1)).max(1);
-        let mut buckets: Vec<Vec<(String, String)>> = (0..n).map(|_| Vec::new()).collect();
         let total_funcs = self.funcs.len();
-        for (name, body) in self.funcs {
-            let bucket = (fnv64(name.as_bytes()) as usize) % n;
-            buckets[bucket].push((name, body));
-        }
-        for bucket in &mut buckets {
-            bucket.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        }
+        let funcs = &self.funcs;
+        let refs = function_refs(funcs);
+        let from_globals = {
+            let by_name: HashMap<&str, usize> = funcs.iter().enumerate().map(|(index, func)| (func.name.as_str(), index)).collect();
+            let (mut syms, mut metas) = (HashSet::new(), HashSet::new());
+            scan_refs(&self.globals_defs, &mut syms, &mut metas);
+            syms.iter().filter_map(|sym| by_name.get(sym).copied()).collect::<HashSet<usize>>()
+        };
+        let partition = Partition::new(funcs, &refs, &from_globals, n, copies);
+        let copied_funcs: usize = partition.shards.iter().flatten().filter(|(_, linkage)| *linkage == Linkage::Copy).count();
 
         let header = &self.header;
+        let module_asm = &self.module_asm;
         let globals_defs = &self.globals_defs;
         let global_decl_map = &self.global_decl_map;
+        let constant_copies = &self.constant_copies;
         let func_decl_map = &self.func_decl_map;
         let attr_lines = &self.attr_lines;
         let meta_defs = &self.meta_defs;
@@ -555,6 +727,7 @@ impl Sharder {
             let meta_ids = collect_meta(&meta_refs);
             let outcome = emit_or_hit(&globals_path, &|sink| {
                 sink(header.as_bytes());
+                sink(module_asm.as_bytes());
                 sink(globals_defs.as_bytes());
                 for &sym in &sorted_syms {
                     if let Some(decl) = func_decl_map.get(sym) {
@@ -577,7 +750,8 @@ impl Sharder {
             .unwrap_or(8)
             .min(n)
             .max(1);
-        let indexed: Vec<(usize, Vec<(String, String)>)> = buckets
+        let indexed: Vec<(usize, Vec<(usize, Linkage)>)> = partition
+            .shards
             .into_iter()
             .enumerate()
             .filter(|(_, b)| !b.is_empty())
@@ -596,11 +770,23 @@ impl Sharder {
                     let mut local = Vec::with_capacity(slice.len());
                     for (s, bucket) in slice {
                         let shard_path = out_dir.join(format!("shard_{s:02}.ll"));
-                        let defined: HashSet<&str> = bucket.iter().map(|(name, _)| name.as_str()).collect();
+                        let defined: HashSet<&str> = bucket.iter().map(|&(index, _)| funcs[index].name.as_str()).collect();
                         let mut sym_refs = HashSet::new();
                         let mut meta_refs = HashSet::new();
-                        for (_, body) in bucket {
-                            scan_refs(body, &mut sym_refs, &mut meta_refs);
+                        for &(index, _) in bucket {
+                            scan_refs(&funcs[index].text, &mut sym_refs, &mut meta_refs);
+                        }
+                        let mut copied_constants: HashSet<&str> = HashSet::new();
+                        let mut queue: Vec<&str> = if copies { sym_refs.iter().copied().collect() } else { Vec::new() };
+                        while let Some(sym) = queue.pop() {
+                            if let Some((name, constant)) = constant_copies.get_key_value(sym)
+                                && copied_constants.insert(name)
+                            {
+                                let mut found = HashSet::new();
+                                scan_refs(constant, &mut found, &mut meta_refs);
+                                queue.extend(&found);
+                                sym_refs.extend(found);
+                            }
                         }
                         let mut sorted_syms: Vec<&str> = sym_refs
                             .into_iter()
@@ -611,12 +797,16 @@ impl Sharder {
                         match emit_or_hit(&shard_path, &|sink| {
                             sink(header.as_bytes());
                             for &sym in &sorted_syms {
-                                if let Some(gdecl) = global_decl_map.get(sym) {
+                                if copied_constants.contains(sym) {
+                                    sink(constant_copies[sym].as_bytes());
+                                } else if let Some(gdecl) = global_decl_map.get(sym) {
                                     sink(gdecl.as_bytes());
                                 }
                             }
-                            for (_, body) in bucket {
-                                sink(body.as_bytes());
+                            for &(index, linkage) in bucket {
+                                for part in funcs[index].definition(linkage) {
+                                    sink(part.as_bytes());
+                                }
                             }
                             for &sym in &sorted_syms {
                                 if let Some(fdecl) = func_decl_map.get(sym) {
@@ -681,10 +871,11 @@ impl Sharder {
             let h = hits.load(Ordering::Relaxed);
             let m = misses.load(Ordering::Relaxed);
             eprintln!(
-                "shard-ll: globals={} funcs={} dup={} shards={}+globals hits={} misses={} ({:.1}s)",
+                "shard-ll: globals={} funcs={} dup={} copies={} shards={}+globals hits={} misses={} ({:.1}s)",
                 self.global_decl_map.len(),
                 total_funcs,
                 self.dup_funcs,
+                copied_funcs,
                 n,
                 h,
                 m,
@@ -692,10 +883,11 @@ impl Sharder {
             );
         } else {
             eprintln!(
-                "shard-ll: globals={} funcs={} dup={} shards={}+globals ({:.1}s)",
+                "shard-ll: globals={} funcs={} dup={} copies={} shards={}+globals ({:.1}s)",
                 self.global_decl_map.len(),
                 total_funcs,
                 self.dup_funcs,
+                copied_funcs,
                 n,
                 t0.elapsed().as_secs_f64()
             );
@@ -734,12 +926,12 @@ declare void @ext()
         sharder.push_chunk(ir);
         let dir = std::env::temp_dir().join(format!("mir-llvm-shard-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        sharder.write_to(&dir, 2, None).unwrap();
+        sharder.write_to(&dir, 2, false, None).unwrap();
 
         let globals = fs::read_to_string(dir.join("shard_globals.ll")).unwrap();
-        assert!(globals.contains("@g1 = constant i64 42"));
-        assert!(globals.contains("@g2 = global { i64, ptr }"));
-        assert!(globals.contains("declare void @f1() #0"));
+        assert!(globals.contains("@g1 = hidden constant i64 42"));
+        assert!(globals.contains("@g2 = hidden global { i64, ptr }"));
+        assert!(globals.contains("declare hidden void @f1() #0"));
         assert!(!globals.contains("declare void @f2()"));
         assert!(!globals.contains("!0 ="));
 
@@ -750,11 +942,88 @@ declare void @ext()
                 all_shards.push_str(&fs::read_to_string(p).unwrap());
             }
         }
-        assert!(all_shards.contains("define void @f1() #0"));
-        assert!(all_shards.contains("define void @f2() #0"));
-        assert!(all_shards.contains("@g1 = external constant i64"));
+        assert!(all_shards.contains("define hidden void @f1() #0"));
+        assert!(all_shards.contains("define internal void @f2() #0"));
+        assert!(all_shards.contains("@g1 = external hidden constant i64"));
         assert!(all_shards.contains("declare void @ext()"));
         assert!(all_shards.contains("!0 = distinct"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Writes `ir` as two shards and returns the file that defines `@caller`, and all of them.
+    fn shard_of_caller(ir: &str, copies: bool, label: &str) -> (String, String) {
+        let mut sharder = Sharder::new();
+        sharder.push_chunk(ir);
+        let dir = std::env::temp_dir().join(format!("mir-llvm-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        sharder.write_to(&dir, 2, copies, None).unwrap();
+        let files: Vec<String> = fs::read_dir(&dir).unwrap().map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap()).collect();
+        let _ = fs::remove_dir_all(&dir);
+        let caller = files.iter().find(|text| text.contains("void @caller() #0 {")).unwrap().clone();
+        (caller, files.concat())
+    }
+
+    const SMALL_CALLS: &str = "\
+target triple = \"x86_64-unknown-linux-gnu\"
+@limit = internal constant i64 42, align 8
+@rattle_main_function = constant ptr @caller
+@table = internal constant { ptr, ptr } { ptr @other, ptr @caller }, align 8
+attributes #0 = { nounwind }
+define internal void @caller() #0 {
+  %v = load i64, ptr @limit
+  call void @only_called_here()
+  call void @small()
+  call void @frozen()
+  ret void
+}
+define internal void @other() #0 {
+  call void @small()
+  call void @frozen()
+  ret void
+}
+define internal void @only_called_here() #0 {
+  ret void
+}
+define internal void @small() inlinehint #0 {
+  call void @smaller()
+  ret void
+}
+define internal void @smaller() #0 {
+  ret void
+}
+define internal void @frozen() cold #0 {
+  ret void
+}
+";
+
+    #[test]
+    fn module_assembly_is_in_one_shard() {
+        let ir = SMALL_CALLS.replacen('@', "module asm \"from_asm: ret\"\n@", 1);
+        let (_, all) = shard_of_caller(&ir, true, "asm");
+        assert_eq!(all.matches("module asm").count(), 1, "{all}");
+    }
+
+    #[test]
+    fn a_function_with_one_caller_is_internal_to_its_callers_shard() {
+        let (caller, _) = shard_of_caller(SMALL_CALLS, false, "group");
+        assert!(caller.contains("define internal void @only_called_here()"), "{caller}");
+        assert!(caller.contains("define hidden void @caller()"), "{caller}");
+    }
+
+    #[test]
+    fn small_callees_and_constants_are_copied_into_each_shard_for_inlining() {
+        // The names decide the shards, so try names until the callee's is not the caller's.
+        let (caller, small) = (0..64)
+            .find_map(|n| {
+                let small = format!("@small{n}(");
+                let ir = SMALL_CALLS.replace("@small(", &small);
+                let (caller, _) = shard_of_caller(&ir, false, "find");
+                caller.contains(&format!("declare hidden void {small})")).then(|| (shard_of_caller(&ir, true, "copies").0, small))
+            })
+            .unwrap();
+        assert!(caller.contains(&format!("define available_externally hidden void {small})")), "{caller}");
+        assert!(caller.contains("void @smaller() #0 {"), "{caller}");
+        assert!(!caller.contains("define available_externally hidden void @frozen()"), "{caller}");
+        assert!(caller.contains("@limit = available_externally hidden constant i64 42"), "{caller}");
     }
 }

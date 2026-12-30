@@ -129,6 +129,7 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
     let mut output = None;
     let mut shard_dir = None;
     let mut shards: usize = 64;
+    let mut shard_copies = false;
     let mut shard_cache = None;
     let mut cache_salt = String::new();
     let mut target = Target::X86_64;
@@ -162,6 +163,7 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
             }
             "--output" => output = words.next().cloned(),
             "--shard-dir" => shard_dir = words.next().cloned(),
+            "--shard-copies" => shard_copies = true,
             "--shard-cache" => shard_cache = words.next().cloned(),
             "--cache-salt" => cache_salt = words.next().ok_or(USAGE)?.clone(),
             "--shards" => {
@@ -319,8 +321,8 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
             salt: &cache_salt,
         });
         match lib_crate.as_deref() {
-            Some(name) => module.emit_library_sharded(name, dir, shards, cache.as_ref())?,
-            None => module.emit_program_sharded(main, dir, shards, cache.as_ref())?,
+            Some(name) => module.emit_library_sharded(name, dir, shards, shard_copies, cache.as_ref())?,
+            None => module.emit_program_sharded(main, dir, shards, shard_copies, cache.as_ref())?,
         }
     } else {
         let output = output.unwrap();

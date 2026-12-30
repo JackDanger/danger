@@ -219,6 +219,8 @@ if [ "$hosted" = true ] && [ "$library" = false ]; then
     # LLD can lower bitcode to non-PIC code even when passed -fPIC IR.
     if [[ -n $response_file && $lto == true && $opt != 0 && $opt != 1 ]]; then
       shard_lto=(-flto=thin)
+    elif [[ $opt != 0 && $opt != 1 ]]; then
+      emit_options+=(--shard-copies)
     fi
     jobs=${PARALLEL:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)}
     shard_cache=${DANGER_SHARD_CACHE:-$HOME/.cache/danger/llvm-shards}

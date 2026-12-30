@@ -316,18 +316,24 @@ arguments, and a worklist emits each instance once. Witnesses resolve as in the 
 - `Part(w, i)` is `impl.parts[i]`.
 - `Apply` appends arguments.
 
-`dyn` calls go through tables. A table global is `{size, align}`, one per concrete witness. A
-call through a table becomes a call to a dispatcher that compares the table pointer with every
-table the program creates and calls the matching instance. `size_of_val` on a `dyn` part works the
-same way (`@table.part.N.size`). Dispatchers are computed to a fixpoint, because a dispatched
-callee can create new tables. LLVM then inlines and devirtualizes them freely.
+`dyn` calls go through tables. A table global is `{size, align, slots...}`, one per concrete witness.
+A call through a table becomes a call to a dispatcher. When the program creates at most four tables
+that the call could meet, the dispatcher compares the table pointer with each and calls the matching
+instance directly, so LLVM can inline it. With more, it loads the method from the table's slot, as
+rustc does with a vtable. `size_of_val` on a `dyn` part works the same way (`@table.part.N.size`).
+Before the slots, every query compared all the tables in turn, so a `dyn` call cost more the larger
+the program. A table that has the right trait but no such method holds a function that stops the
+program in that slot. [`tables.rs`](../rattle/rattle/tools/mir-llvm/src/emit/tables.rs) assigns the
+slots: two queries share one when no table answers both. Dispatchers are computed to a fixpoint,
+because a dispatched callee can create new tables.
 
 Tables are compared by pointer. `IsSame` on two tables (as in `core::any` downcasts) is `icmp eq
 ptr`, since there is one global per concrete witness. `TablePart` from a runtime table goes
 through `@table.part.N.table`, which maps each table to its part's table.
 
 `WithWitness` (opening a `dyn` value's table, as in upcasts and opened boxes) emits its body once
-per table of that trait the program creates, and selects by table pointer. Another table can
+per table of that trait the program creates, and selects by table pointer, or past four tables by a
+`switch` on the number in the table's slot. Another table can
 appear after a function that opens one has been emitted. Such functions are re-emitted until the
 set of tables stops growing.
 
@@ -339,6 +345,23 @@ set of tables stops growing.
 2. Polymorphic recursion would make the monomorphizer loop. Rattle's own backend must already
    rule it out somewhere. Find where, and make the LLVM path rely on the same check rather than a
    depth limit.
+
+## Shards
+
+A program that links foreign code and has more than 5 MB of MIR is compiled as 64 LLVM modules in
+parallel, each cached by its content (`shard.rs`). LLVM inlines only within a module, so what goes
+where decides the speed of the program:
+
+- A function that only one other function refers to goes to that function's shard, unless the group
+  grows too large. The others go by a hash of their names, which keeps most shards cached after an edit.
+- A function that only its own shard refers to stays `internal`. The rest are `hidden`.
+- By default the shards are ThinLTO modules, and the linker inlines across them.
+- With `DANGER_NO_LTO=1` each shard is compiled to machine code on its own. It gets an
+  `available_externally` copy of each small function that it calls (up to 120 lines of IR, or 600
+  with an inline hint) and of each small constant that it reads.
+
+[`tests/sharded.sh`](../rattle/rattle/tools/mir-llvm/tests/sharded.sh) checks that a program prints
+the same in one module, in shards with copies and with ThinLTO.
 
 ## Control flow
 
