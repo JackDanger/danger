@@ -102,3 +102,36 @@ fn a_counterexample_of_check_names_its_arguments_and_replays_under_its_model() {
     assert_eq!(code, 4, "{text}");
     assert!(text.contains("no `model nope"), "{text}");
 }
+
+fn replay_codec(trace: &str) -> (i32, String) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("replay-codec");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("t{:x}.jsonl", trace.len() * 31 + trace.bytes().map(u64::from).sum::<u64>() as usize));
+    std::fs::write(&file, trace).unwrap();
+    let codec = fixture("codec.dg");
+    let Output { status, stdout, stderr } = start::danger().args(["replay", codec.to_str().unwrap(), "--trace", file.to_str().unwrap()]).output().expect("danger runs");
+    (status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)))
+}
+
+#[test]
+fn strings_records_enums_and_results_cross_a_trace_as_json() {
+    let golden = std::fs::read_to_string(fixture("codec.jsonl")).unwrap();
+    let (code, text) = replay_codec(&golden);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("REPLAYED: 6 steps, no divergence"), "{text}");
+    let cases = [
+        // A field of a struct in a Result, named by its path.
+        (r#"{"call": "parse_part_name", "args": ["all_1_5_2"], "result": {"Ok": {"level": 3}}}"#, 1, "result.Ok.level: trace 3, model 2"),
+        (r#"{"call": "parse_part_name", "args": ["all_1_5"], "result": {"Ok": {"level": 3}}}"#, 1, "result.Ok: the model has no such field"),
+        (r#"{"call": "format_part_name", "args": [{"partition": "p", "min_block": 1, "max_block": 2, "level": 0}], "result": "p_1_2_1"}"#, 1, "trace \"p_1_2_1\", model \"p_1_2_0\""),
+        (r#"{"call": "kinds", "args": [3], "result": ["Wide", "Compact", {"Packed": 9}]}"#, 1, "result[2].Packed: trace 9, model 2"),
+        // What no value of the type is: the trace is wrong, not the model.
+        (r#"{"call": "widest", "args": [[[1, "Huge"]]]}"#, 4, "is no `Kind`: a variant's name, or an object of one (Wide, Compact, Packed, Ranged)"),
+        (r#"{"call": "format_part_name", "args": [7]}"#, 4, "is no `PartName`, an object of its fields"),
+    ];
+    for (line, want, said) in cases {
+        let (code, text) = replay_codec(&format!("{line}\n"));
+        assert_eq!(code, want, "{line}: {text}");
+        assert!(text.contains(said), "{line}: {text}");
+    }
+}

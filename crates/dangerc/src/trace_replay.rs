@@ -18,9 +18,11 @@
 //! the model (an `assert!`, an overflow) at a step is a divergence too.
 //!
 //! The program is compiled with `rustc` as `danger emit --functions` writes it, with each variant
-//! false unless `--variant` names it. A function whose parameters are not plain values (references,
-//! generics) cannot be called from a trace.
+//! false unless `--variant` names it. Values are JSON by type, the program's structs and enums
+//! included (`program_types`); a function that takes `&mut`, `self` or a generic cannot be called from
+//! a trace.
 
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -180,6 +182,32 @@ impl<T: J, const N: usize> J for [T; N] {
 impl<T: J> J for Option<T> {
     fn from_j(j: &Json) -> Result<Self, String> { match j { Json::Null => Ok(None), other => T::from_j(other).map(Some) } }
     fn to_j(&self) -> Json { self.as_ref().map_or(Json::Null, J::to_j) }
+}
+impl J for String {
+    fn from_j(j: &Json) -> Result<Self, String> { match j { Json::Str(s) => Ok(s.clone()), other => Err(format!("{} is no string", other.show())) } }
+    fn to_j(&self) -> Json { Json::Str(self.clone()) }
+}
+impl J for char {
+    fn from_j(j: &Json) -> Result<Self, String> {
+        match j { Json::Str(s) if s.chars().count() == 1 => Ok(s.chars().next().unwrap()), other => Err(format!("{} is no char", other.show())) }
+    }
+    fn to_j(&self) -> Json { Json::Str(self.to_string()) }
+}
+impl<T: J> J for Box<T> {
+    fn from_j(j: &Json) -> Result<Self, String> { T::from_j(j).map(Box::new) }
+    fn to_j(&self) -> Json { (**self).to_j() }
+}
+impl<T: J, E: J> J for Result<T, E> {
+    fn from_j(j: &Json) -> Result<Self, String> {
+        match j {
+            Json::Obj(fs) if fs.len() == 1 && fs[0].0 == "Ok" => T::from_j(&fs[0].1).map(Ok).map_err(|e| format!("Ok: {e}")),
+            Json::Obj(fs) if fs.len() == 1 && fs[0].0 == "Err" => E::from_j(&fs[0].1).map(Err).map_err(|e| format!("Err: {e}")),
+            other => Err(format!("{} is no Result: {{\"Ok\": ..}} or {{\"Err\": ..}}", other.show())),
+        }
+    }
+    fn to_j(&self) -> Json {
+        match self { Ok(v) => Json::Obj(vec![("Ok".into(), v.to_j())]), Err(e) => Json::Obj(vec![("Err".into(), e.to_j())]) }
+    }
 }
 impl J for () {
     fn from_j(_: &Json) -> Result<Self, String> { Ok(()) }
@@ -341,58 +369,109 @@ fn replay() {
 }
 "##;
 
-/// Whether `tokens` is a type that the replayer's `J` trait implements.
-fn j_type(tokens: &[Token]) -> bool {
-    match tokens {
+/// `>>` as two `>`, so that a type's angle brackets can be counted.
+fn angles(tokens: &[Token]) -> Vec<Token> {
+    let mut out = Vec::new();
+    for t in tokens {
+        if t.is(">>") {
+            let mut one = t.clone();
+            one.text = ">".into();
+            out.push(one.clone());
+            out.push(one);
+        } else {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+/// The parts of `tokens` between the `sep`s outside any bracket, without empty ones.
+fn parts<'a>(tokens: &'a [Token], sep: &str) -> Vec<&'a [Token]> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for k in 0..=tokens.len() {
+        let end = k == tokens.len();
+        if !end {
+            match tokens[k].text.as_str() {
+                "(" | "[" | "<" | "{" => depth += 1,
+                ")" | "]" | ">" | "}" => depth -= 1,
+                _ => {}
+            }
+        }
+        if end || (depth == 0 && tokens[k].is(sep)) {
+            if k > start {
+                out.push(&tokens[start..k]);
+            }
+            start = k + 1;
+        }
+    }
+    out
+}
+
+/// Whether `tokens` is a type that the replayer's `J` trait implements: the plain values, `String`,
+/// `Vec`, arrays, `Option`, `Result`, `Box`, tuples, and the program's own structs and enums that
+/// `known` names.
+fn j_type(tokens: &[Token], known: &BTreeSet<String>) -> bool {
+    let tokens = angles(tokens);
+    let generic = |name: &str, arity: usize| -> Option<Vec<Vec<Token>>> {
+        match tokens.as_slice() {
+            [n, lt, inner @ .., gt] if n.is(name) && lt.is("<") && gt.is(">") => {
+                let args: Vec<Vec<Token>> = parts(inner, ",").into_iter().map(<[Token]>::to_vec).collect();
+                (args.len() == arity).then_some(args)
+            }
+            _ => None,
+        }
+    };
+    for (name, arity) in [("Vec", 1), ("Option", 1), ("Box", 1), ("Result", 2)] {
+        if let Some(args) = generic(name, arity) {
+            return args.iter().all(|a| j_type(a, known));
+        }
+    }
+    match tokens.as_slice() {
         [] => false,
-        [t] => matches!(
-            t.text.as_str(),
-            "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "bool"
-        ),
+        [t] => {
+            matches!(
+                t.text.as_str(),
+                "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "bool" | "char" | "String"
+            ) || known.contains(&t.text)
+        }
         [a, b] if a.is("(") && b.is(")") => true,
-        [name, lt, inner @ .., gt] if (name.is("Vec") || name.is("Option")) && lt.is("<") && gt.is(">") => j_type(inner),
         [open, inner @ .., close] if open.is("[") && close.is("]") => {
-            let mut depth = 0i32;
-            let semi = inner.iter().position(|t| {
-                match t.text.as_str() {
-                    "(" | "[" | "<" => depth += 1,
-                    ")" | "]" | ">" => depth -= 1,
-                    _ => {}
-                }
-                depth == 0 && t.is(";")
-            });
-            semi.is_some_and(|s| j_type(&inner[..s]) && !inner[s + 1..].is_empty())
+            let halves = parts(inner, ";");
+            matches!(halves.as_slice(), [ty, _] if j_type(ty, known))
         }
         [open, inner @ .., close] if open.is("(") && close.is(")") => {
-            let mut parts = Vec::new();
-            let mut depth = 0i32;
-            let mut start = 0;
-            for k in 0..=inner.len() {
-                let end = k == inner.len();
-                if !end {
-                    match inner[k].text.as_str() {
-                        "(" | "[" | "<" => depth += 1,
-                        ")" | "]" | ">" => depth -= 1,
-                        _ => {}
-                    }
-                }
-                if end || (depth == 0 && inner[k].is(",")) {
-                    let part = &inner[start..k];
-                    start = k + 1;
-                    if !part.is_empty() {
-                        parts.push(part);
-                    }
-                }
-            }
-            (2..=4).contains(&parts.len()) && parts.into_iter().all(j_type)
+            let items = parts(inner, ",");
+            (2..=12).contains(&items.len()) && items.into_iter().all(|p| j_type(p, known))
         }
         _ => false,
     }
 }
 
-/// `fn NAME(a: T, ..) -> R`: the types of a function's parameters and what it returns, when a trace
-/// can give each of them.
-fn signature(body: &[Token]) -> Option<(String, Vec<String>, String)> {
+/// A parameter's type as the replayer reads it from a trace, and whether the function borrows it:
+/// `&str` is read as a `String`, `&[T]` as a `Vec<T>` and `&T` as a `T`, and each is passed as `&`.
+fn param_type(ty: &[Token], known: &BTreeSet<String>) -> Option<(String, bool)> {
+    match ty {
+        [amp, rest @ ..] if amp.is("&") => {
+            if rest.first().is_some_and(|t| t.is("mut") || t.text.starts_with('\'')) {
+                return None;
+            }
+            match rest {
+                [t] if t.is("str") => Some(("String".into(), true)),
+                [open, inner @ .., close] if open.is("[") && close.is("]") && !inner.iter().any(|t| t.is(";")) => {
+                    j_type(inner, known).then(|| (format!("Vec<{}>", render(inner)), true))
+                }
+                _ => j_type(rest, known).then(|| (render(rest), true)),
+            }
+        }
+        _ => j_type(ty, known).then(|| (render(ty), false)),
+    }
+}
+
+/// `fn NAME(a: T, ..) -> R`: the types of a function's parameters, whether each is borrowed, and
+/// what it returns, when a trace can give each of them.
+fn signature(body: &[Token], known: &BTreeSet<String>) -> Option<(String, Vec<(String, bool)>, String)> {
     let at = body.iter().position(|t| t.is("fn"))?;
     let name = body.get(at + 1)?.text.clone();
     if !body.get(at + 2)?.is("(") {
@@ -402,8 +481,8 @@ fn signature(body: &[Token]) -> Option<(String, Vec<String>, String)> {
     let mut close = None;
     for (k, t) in body.iter().enumerate().skip(at + 2) {
         match t.text.as_str() {
-            "(" | "[" | "<" => depth += 1,
-            ")" | "]" | ">" => {
+            "(" | "[" => depth += 1,
+            ")" | "]" => {
                 depth -= 1;
                 if depth == 0 {
                     close = Some(k);
@@ -415,44 +494,212 @@ fn signature(body: &[Token]) -> Option<(String, Vec<String>, String)> {
     }
     let close = close?;
     let inside = &body[at + 3..close];
-    if inside.iter().any(|t| t.is("&") || t.is("&&") || t.is("impl") || t.is("self")) {
+    if inside.iter().any(|t| t.is("&&") || t.is("impl") || t.is("self")) {
         return None;
     }
     let mut params = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    for k in 0..=inside.len() {
-        let end = k == inside.len();
-        if !end {
-            match inside[k].text.as_str() {
-                "(" | "[" | "<" => depth += 1,
-                ")" | "]" | ">" => depth -= 1,
-                _ => {}
-            }
-        }
-        if end || (depth == 0 && inside[k].is(",")) {
-            let part = &inside[start..k];
-            start = k + 1;
-            if part.is_empty() {
-                continue;
-            }
-            let colon = part.iter().position(|t| t.is(":"))?;
-            let ty = &part[colon + 1..];
-            if !j_type(ty) {
-                return None;
-            }
-            params.push(render(ty));
-        }
+    for part in parts(inside, ",") {
+        let colon = part.iter().position(|t| t.is(":"))?;
+        params.push(param_type(&part[colon + 1..], known)?);
     }
     let open = (close..body.len()).find(|&k| body[k].is("{") || body[k].is("where"))?;
     let ret_tokens = if body.get(close + 1).is_some_and(|t| t.is("->")) { Some(&body[close + 2..open]) } else { None };
     if let Some(rt) = ret_tokens {
-        if !j_type(rt) {
+        if !j_type(rt, known) {
             return None;
         }
     }
     let ret = ret_tokens.map_or_else(|| "()".to_string(), render);
     Some((name, params, ret))
+}
+
+/// A struct's or a variant's fields: by name, by position, or none.
+#[derive(Debug)]
+enum Fields {
+    Named(Vec<(String, Vec<Token>)>),
+    Tuple(Vec<Vec<Token>>),
+    Unit,
+}
+
+impl Fields {
+    fn types(&self) -> Vec<&[Token]> {
+        match self {
+            Fields::Named(f) => f.iter().map(|(_, t)| t.as_slice()).collect(),
+            Fields::Tuple(f) => f.iter().map(Vec::as_slice).collect(),
+            Fields::Unit => Vec::new(),
+        }
+    }
+}
+
+/// A struct or an enum of the program, without generics.
+#[derive(Debug)]
+enum TypeDef {
+    Struct(String, Fields),
+    Enum(String, Vec<(String, Fields)>),
+}
+
+/// Without attributes (`#[..]`) and visibility (`pub`, `pub(crate)`).
+fn bare(tokens: &[Token]) -> &[Token] {
+    let mut at = 0;
+    loop {
+        if tokens.get(at).is_some_and(|t| t.is("#")) && tokens.get(at + 1).is_some_and(|t| t.is("[")) {
+            let mut depth = 0;
+            let mut k = at + 1;
+            while k < tokens.len() {
+                if tokens[k].is("[") { depth += 1 }
+                if tokens[k].is("]") { depth -= 1; if depth == 0 { break } }
+                k += 1;
+            }
+            at = k + 1;
+        } else if tokens.get(at).is_some_and(|t| t.is("pub")) {
+            at += 1;
+            if tokens.get(at).is_some_and(|t| t.is("(")) {
+                while at < tokens.len() && !tokens[at].is(")") { at += 1 }
+                at += 1;
+            }
+        } else {
+            return &tokens[at.min(tokens.len())..];
+        }
+    }
+}
+
+fn fields(tokens: &[Token]) -> Option<Fields> {
+    match tokens {
+        [] => Some(Fields::Unit),
+        [open, inner @ .., close] if open.is("{") && close.is("}") => {
+            let mut out = Vec::new();
+            for part in parts(inner, ",") {
+                let part = bare(part);
+                let [name, colon, ty @ ..] = part else { return None };
+                if !colon.is(":") || ty.is_empty() {
+                    return None;
+                }
+                out.push((name.text.clone(), ty.to_vec()));
+            }
+            Some(Fields::Named(out))
+        }
+        [open, inner @ .., close] if open.is("(") && close.is(")") => Some(Fields::Tuple(parts(inner, ",").into_iter().map(|p| bare(p).to_vec()).collect())),
+        _ => None,
+    }
+}
+
+fn type_def(body: &[Token]) -> Option<TypeDef> {
+    let body = bare(body);
+    let [keyword, name, rest @ ..] = body else { return None };
+    if rest.first().is_some_and(|t| t.is("<")) {
+        return None;
+    }
+    let rest = match rest.last() {
+        Some(t) if t.is(";") => &rest[..rest.len() - 1],
+        _ => rest,
+    };
+    match keyword.text.as_str() {
+        "struct" => Some(TypeDef::Struct(name.text.clone(), fields(rest)?)),
+        "enum" => {
+            let [open, inner @ .., close] = rest else { return None };
+            if !open.is("{") || !close.is("}") {
+                return None;
+            }
+            let mut variants = Vec::new();
+            for part in parts(inner, ",") {
+                let part = bare(part);
+                let [v, tail @ ..] = part else { return None };
+                // `A = 3`: a discriminant, which a trace does not name.
+                let tail = match tail.iter().position(|t| t.is("=")) { Some(eq) => &tail[..eq], None => tail };
+                variants.push((v.text.clone(), fields(tail)?));
+            }
+            Some(TypeDef::Enum(name.text.clone(), variants))
+        }
+        _ => None,
+    }
+}
+
+/// The program's structs and enums whose fields a trace can give, each time over those found, and
+/// `impl J` for each: a struct with named fields is an object by field, one with positions an array;
+/// an enum's variant is its name, or an object of its name with what it holds.
+fn program_types(program: &Program) -> (BTreeSet<String>, String) {
+    let defs: Vec<TypeDef> = program.rust_items.iter().filter(|i| i.keyword == "struct" || i.keyword == "enum").filter_map(|i| type_def(&i.body)).collect();
+    let mut known = BTreeSet::new();
+    loop {
+        let before = known.len();
+        for d in &defs {
+            let (name, all): (&String, Vec<&[Token]>) = match d {
+                TypeDef::Struct(n, f) => (n, f.types()),
+                TypeDef::Enum(n, vs) => (n, vs.iter().flat_map(|(_, f)| f.types()).collect()),
+            };
+            if !known.contains(name) {
+                let mut with = known.clone();
+                with.insert(name.clone());
+                if all.iter().all(|t| j_type(t, &with)) {
+                    known.insert(name.clone());
+                }
+            }
+        }
+        if known.len() == before {
+            break;
+        }
+    }
+    let mut out = String::new();
+    // Building a value: each field read from JSON, by name or position.
+    let build = |path: &str, f: &Fields, from: &str| -> String {
+        match f {
+            Fields::Unit => path.to_string(),
+            Fields::Named(fs) => {
+                let each: Vec<String> = fs.iter().map(|(n, t)| format!("{n}: <{}>::from_j({from}.get(\"{n}\").unwrap_or(&Json::Null)).map_err(|e| format!(\"{n}: {{e}}\"))?", render(t))).collect();
+                format!("{path} {{ {} }}", each.join(", "))
+            }
+            Fields::Tuple(ts) if ts.len() == 1 => format!("{path}(<{}>::from_j({from}).map_err(|e| format!(\"0: {{e}}\"))?)", render(&ts[0])),
+            Fields::Tuple(ts) => {
+                let each: Vec<String> = ts.iter().enumerate().map(|(k, t)| format!("<{}>::from_j(danger_items.get({k}).unwrap_or(&Json::Null)).map_err(|e| format!(\"{k}: {{e}}\"))?", render(t))).collect();
+                format!("{{ let Json::Arr(danger_items) = {from} else {{ return Err(format!(\"{{}} is no array\", {from}.show())) }}; {path}({}) }}", each.join(", "))
+            }
+        }
+    };
+    // Writing one: the fields bound by the pattern, as JSON.
+    let pattern = |path: &str, f: &Fields| -> (String, String) {
+        match f {
+            Fields::Unit => (path.to_string(), "Json::Null".into()),
+            Fields::Named(fs) => {
+                let names: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
+                let obj: Vec<String> = names.iter().map(|n| format!("(\"{n}\".to_string(), {n}.to_j())")).collect();
+                (format!("{path} {{ {} }}", names.join(", ")), format!("Json::Obj(vec![{}])", obj.join(", ")))
+            }
+            Fields::Tuple(ts) if ts.len() == 1 => (format!("{path}(danger_0)"), "danger_0.to_j()".into()),
+            Fields::Tuple(ts) => {
+                let names: Vec<String> = (0..ts.len()).map(|k| format!("danger_{k}")).collect();
+                (format!("{path}({})", names.join(", ")), format!("Json::Arr(vec![{}])", names.iter().map(|n| format!("{n}.to_j()")).collect::<Vec<_>>().join(", ")))
+            }
+        }
+    };
+    for d in &defs {
+        match d {
+            TypeDef::Struct(n, f) if known.contains(n) => {
+                let built = build(&format!("super::{n}"), f, "j");
+                let (pat, json) = pattern(&format!("super::{n}"), f);
+                let check = if matches!(f, Fields::Named(_)) { format!("if !matches!(j, Json::Obj(_)) {{ return Err(format!(\"{{}} is no `{n}`, an object of its fields\", j.show())); }} ") } else { String::new() };
+                writeln!(out, "impl J for super::{n} {{\n    fn from_j(j: &Json) -> Result<Self, String> {{ {check}Ok({built}) }}\n    #[allow(unused_variables)]\n    fn to_j(&self) -> Json {{ let {pat} = self; {json} }}\n}}").unwrap();
+            }
+            TypeDef::Enum(n, vs) if known.contains(n) => {
+                let mut from = String::new();
+                let mut to = String::new();
+                for (v, f) in vs {
+                    let path = format!("super::{n}::{v}");
+                    if matches!(f, Fields::Unit) {
+                        write!(from, "Json::Str(s) if s == \"{v}\" => Ok({path}), ").unwrap();
+                        write!(to, "{path} => Json::Str(\"{v}\".into()), ").unwrap();
+                    } else {
+                        write!(from, "Json::Obj(fs) if fs.len() == 1 && fs[0].0 == \"{v}\" => {{ let danger_v = &fs[0].1; Ok({}) }} ", build(&path, f, "danger_v")).unwrap();
+                        let (pat, json) = pattern(&path, f);
+                        write!(to, "{pat} => Json::Obj(vec![(\"{v}\".to_string(), {json})]), ").unwrap();
+                    }
+                }
+                let names: Vec<&str> = vs.iter().map(|(v, _)| v.as_str()).collect();
+                writeln!(out, "impl J for super::{n} {{\n    fn from_j(j: &Json) -> Result<Self, String> {{ match j {{ {from}other => Err(format!(\"{{}} is no `{n}`: a variant's name, or an object of one ({})\", other.show())) }} }}\n    #[allow(unused_variables)]\n    fn to_j(&self) -> Json {{ match self {{ {to}}} }}\n}}", names.join(", ")).unwrap();
+            }
+            _ => {}
+        }
+    }
+    (known, out)
 }
 
 /// The replayer's Rust: the program's functions, the spec as a state and a function per action,
@@ -465,6 +712,8 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
     let mut spec_mod = String::from("mod danger_spec {\nuse super::*;\n");
     out.push_str("mod danger_replay {\nuse super::*;\n");
     out.push_str(RUNTIME);
+    let (known, impls) = program_types(program);
+    out.push_str(&impls);
     // The functions a trace can call.
     out.push_str("\nfn call(name: &str, args: &[Json]) -> Result<Done, String> {\n    match name {\n");
     let mut callable = Vec::new();
@@ -472,9 +721,9 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
         if item.keyword != "fn" || item.inlined || item.only == Some(Only::Model) || item.name.as_deref().is_some_and(|n| n.starts_with("__dg")) {
             continue;
         }
-        let Some((name, params, ret)) = signature(&item.body) else { continue };
-        let got: Vec<String> = (0..params.len()).map(|k| format!("let a{k}: {} = arg(args, {k}, \"`{name}`\")?;", params[k])).collect();
-        let passed: Vec<String> = (0..params.len()).map(|k| format!("a{k}")).collect();
+        let Some((name, params, ret)) = signature(&item.body, &known) else { continue };
+        let got: Vec<String> = (0..params.len()).map(|k| format!("let a{k}: {} = arg(args, {k}, \"`{name}`\")?;", params[k].0)).collect();
+        let passed: Vec<String> = (0..params.len()).map(|k| if params[k].1 { format!("&a{k}") } else { format!("a{k}") }).collect();
         writeln!(
             out,
             "        \"{name}\" => {{ if args.len() != {0} {{ return Err(format!(\"`{name}` takes {0} arguments, the trace gives {{}}\", args.len())); }} {1} let r: {ret} = caught(move || super::{name}({2})).map_err(|p| format!(\"PANIC {{p}}\"))?; Ok(Done::Value(r.to_j())) }}",
@@ -537,7 +786,7 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
             writeln!(out, "        other => Err(format!(\"`spec {}` has no action `{{other}}` (it has: {})\")),\n    }}\n}}", spec.name, names.join(", ")).unwrap();
         }
     }
-    out.push_str(&effects(program)?);
+    out.push_str(&effects(program, &known)?);
     out.push_str("}\n");
     spec_mod.push_str("}\n");
     out.push_str(&spec_mod);
@@ -547,7 +796,7 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
 /// The replayer's `Effects`: for each spec that effects are bound to, the states that agree with the
 /// trace so far (a choice that `returns` hides may leave several), or none known after a trace whose
 /// first parts were dropped; and the step of an `effect` line.
-fn effects(program: &Program) -> Result<String, String> {
+fn effects(program: &Program, known: &BTreeSet<String>) -> Result<String, String> {
     let mut out = String::new();
     let specs: Vec<&Spec> = program.specs.iter().filter(|s| program.effects.iter().any(|e| e.spec == s.name)).collect();
     out.push_str("struct Effects { unchecked: usize, ");
@@ -563,7 +812,7 @@ fn effects(program: &Program) -> Result<String, String> {
     for spec in &specs {
         let s = &spec.name;
         // The state's variables as JSON, when each has a type a trace can give.
-        let readable = spec.vars.iter().all(|v| j_type(&v.ty));
+        let readable = spec.vars.iter().all(|v| j_type(&v.ty, known));
         let (view, set) = if readable {
             let fields: Vec<String> = spec.vars.iter().map(|v| format!("(\"{0}\".to_string(), danger_st.{0}.to_j())", v.name)).collect();
             let arms: String = spec.vars.iter().map(|v| format!("\"{0}\" => danger_st.{0} = J::from_j(v).map_err(|e| format!(\"{0}: {{e}}\"))?, ", v.name)).collect();
@@ -727,8 +976,15 @@ mod tests {
     #[test]
     fn a_signature_gives_the_types_a_trace_passes() {
         let tokens = crate::lexer::lex("fn ex_multi(w: [u64; WN], out: [u64; OW], inc: u64) -> [u64; WR] { w }").unwrap();
-        let (name, params, ret) = signature(&tokens).unwrap();
+        let none = BTreeSet::new();
+        let (name, params, ret) = signature(&tokens, &none).unwrap();
         assert_eq!((name.as_str(), params.len(), ret.replace(' ', "")), ("ex_multi", 3, "[u64;WR]".to_string()));
-        assert!(signature(&crate::lexer::lex("fn f(w: &[u64]) -> u64 { 0 }").unwrap()).is_none());
+        // A borrowed argument is read as what it borrows, and passed by reference.
+        let (_, params, _) = signature(&crate::lexer::lex("fn f(w: &[u64], s: &str) -> u64 { 0 }").unwrap(), &none).unwrap();
+        assert_eq!(params, vec![("Vec<u64>".to_string(), true), ("String".to_string(), true)]);
+        assert!(signature(&crate::lexer::lex("fn f(w: &mut Vec<u64>) -> u64 { 0 }").unwrap(), &none).is_none());
+        assert!(signature(&crate::lexer::lex("fn f(p: Part) -> u64 { 0 }").unwrap(), &none).is_none());
+        let known: BTreeSet<String> = ["Part".to_string()].into();
+        assert!(signature(&crate::lexer::lex("fn f(p: &Part) -> Result<Vec<Vec<Part>>, String> { 0 }").unwrap(), &known).is_some());
     }
 }

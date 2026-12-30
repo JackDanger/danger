@@ -401,6 +401,13 @@ of the program on the arguments and compares what it returns. `{"action": "put",
 others keep their values from the steps before, from the spec's first state), checks that each
 argument is in the action's domain and that its guard holds, runs it, and compares the variables
 `after` names. An object compares only the fields it names, and a number may be a `"0x.."` string.
+A value is JSON by its type: an integer, a bool, a `String` or `char` as a string, a `Vec`, array or
+tuple as an array, an `Option` as the value or `null`, a `Result` as `{"Ok": ..}` or `{"Err": ..}`,
+and the program's own structs and enums without generics as a struct's object of its fields (an
+array for a tuple struct) and an enum's variant by name (`"Wide"`) or as an object of its name and
+what it holds (`{"Packed": 3}`, `{"Ranged": {"lo": 1, "hi": 2}}`). A parameter may borrow: `&str`,
+`&[T]` and `&T` are read as `String`, `Vec<T>` and `T` (`fixtures/replay/codec.dg`). A function that
+takes `&mut`, `self` or a generic cannot be called from a trace.
 It exits 0 when every step agrees; 1 at the first that differs, with the line, the step and the first
 word that differs (`DIVERGED: line 4: action ack: after.ver: trace 1, model 2`), a guard that is
 false, an argument outside its domain, or a panic of the model; and 4 for a line it cannot read.
