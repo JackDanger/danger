@@ -128,7 +128,7 @@ impl Search<'_, '_> {
     /// usually tell.
     pub(super) fn averted(&mut self, z3: &mut Solver, risk: &Risk<'_>, hypotheses: &[super::T], safe: super::T, kind: Kind) -> Result<Verdict, Halt> {
         let known: Vec<super::T> = risk.when.iter().chain(&self.system.shape).copied().collect();
-        let name = known.iter().chain(hypotheses).chain([&safe]).fold(trail::Name::of(hypotheses.len()), |name, t| name.and(&self.terms.text(*t)));
+        let name = self.risk_named(risk, hypotheses, safe);
         if trail::is_open(name, kind) {
             return Ok(Verdict::Unknown);
         }
@@ -138,6 +138,11 @@ impl Search<'_, '_> {
             self.meter.note(trail::open(name));
         }
         Ok(verdict)
+    }
+
+    fn risk_named(&mut self, risk: &Risk<'_>, hypotheses: &[super::T], safe: super::T) -> trail::Name {
+        let known: Vec<super::T> = risk.when.iter().chain(&self.system.shape).chain(hypotheses).copied().collect();
+        self.named(hypotheses.len(), &known, safe)
     }
 
     /// Asks whether each step in `all` can overflow or panic, as if none did. `open` are the places
@@ -157,6 +162,14 @@ impl Search<'_, '_> {
             errands.extend((!safe.is_empty()).then_some((risk, safe)));
         }
         if !self.system.world.mail.families.is_empty() {
+            // The file names one process that may fail at a line. Nobody needs to know of the others.
+            let mut told = BTreeSet::new();
+            for spot in spots.iter().filter(|_| trail::grants()) {
+                if !told.contains(&spot.at) && trail::is_open(own.risk_named(spot.risk, &self.risked(spot.risk, alive, proving), spot.safe), spot.at.1) {
+                    told.insert(spot.at);
+                }
+            }
+            spots.retain(|spot| !told.contains(&spot.at));
             return own.spots_ahead(spots, alive, proving);
         }
         let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MOST).min(errands.len());
@@ -256,6 +269,7 @@ impl Search<'_, '_> {
             leans: None,
             lessons: self.lessons.clone(),
             trims: self.trims,
+            prints: Default::default(),
         }
     }
 

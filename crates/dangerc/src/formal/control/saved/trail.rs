@@ -3,7 +3,7 @@
 //! Most of the work of such a question goes to finding them. A check starts from what the file names
 //! and asks the solver all the same, so a wrong trail costs time and never proves a claim. Only a line that may
 //! overflow or panic is not asked about again, where every claim of the file allows for that ([`grant`]). An entry is found by the
-//! text of its question, so after an edit those of other questions still serve.
+//! terms of its question ([`super::super::term::prints`]), so after an edit those of other questions still serve.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -59,20 +59,20 @@ struct Walked {
 
 static WALKED: Mutex<Walked> = Mutex::new(Walked { known: Trail::new(), used: Trail::new(), new: Trail::new(), given: Vec::new() });
 
-/// Names a question by its text. It is the same in every build and on every machine.
+/// Names a question by what its terms say. It is the same in every build and on every machine.
 #[derive(Clone, Copy, Debug)]
 pub struct Name(u64);
 
 impl Name {
     pub fn of(places: usize) -> Name {
-        Name(0xcbf2_9ce4_8422_2325).and(&places.to_string())
+        Name(0xcbf2_9ce4_8422_2325).and(places as u64)
     }
 
-    pub fn and(self, text: &str) -> Name {
-        Name(text.bytes().chain([0]).fold(self.0, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)))
+    pub fn and(self, print: u64) -> Name {
+        Name(print.to_le_bytes().into_iter().fold(self.0, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)))
     }
 
-    fn short(self) -> u32 {
+    pub fn short(self) -> u32 {
         (self.0 ^ (self.0 >> 32)) as u32
     }
 }
@@ -88,6 +88,11 @@ pub fn follow(trail: &Trail) {
 /// So a wrong entry leaves such a line open and takes nothing from any claim.
 pub fn grant(given: Vec<Kind>) {
     WALKED.lock().unwrap().given = given;
+}
+
+/// Whether [`is_open`] may be so of any question.
+pub fn grants() -> bool {
+    !WALKED.lock().unwrap().given.is_empty()
 }
 
 /// Whether the file says that nothing rules out `kind` in the question `name`.

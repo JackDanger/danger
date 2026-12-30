@@ -80,10 +80,10 @@ fn a_wrong_trail_proves_nothing_and_hides_nothing() {
 
 #[test]
 fn a_file_grants_what_every_proof_of_it_is_given() {
-    use crate::formal::control::eval::Kind::{Overflow, Panic};
+    use crate::formal::control::eval::Kind::{Ghost, Overflow, Panic, Unread};
     let granted = |text: &str| Book::parse(text).granted();
     assert_eq!(granted("proof a { given overflow; given panic; }\nproof b { given overflow; }\nproof panic { open; }"), [Overflow]);
-    assert_eq!(granted("proof a { given panic; given overflow; }"), [Overflow, Panic]);
+    assert_eq!(granted("proof a { given panic; given overflow; }"), [Overflow, Panic, Unread, Ghost]);
     assert!(granted("proof a { given overflow; }\nproof b { }").is_empty());
 }
 

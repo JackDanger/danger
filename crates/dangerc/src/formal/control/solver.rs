@@ -222,6 +222,8 @@ const EXPANDED: &str = "(check-sat-using (then (using-params simplify :expand_se
 /// step function over long fixed arrays unrolls into exactly those, and without the expansion z3
 /// blasts every whole array.
 const BIT_BLAST: &str = "(check-sat-using (then (using-params simplify :expand_select_store true :expand_select_ite true) propagate-values solve-eqs (using-params simplify :expand_select_store true :expand_select_ite true) bit-blast sat))";
+/// Bit-blasting that changes no hypothesis into another, so it can tell which it used.
+const NAMED: &str = "(check-sat-using (then simplify propagate-values bit-blast sat))";
 /// Like [`BIT_BLAST`] for a pure bit-vector question with no arrays, dropping unconstrained words
 /// before blasting.
 const BV_BLAST: &str = "(check-sat-using (then simplify propagate-values solve-eqs elim-uncnstr simplify bit-blast sat))";
@@ -546,10 +548,15 @@ impl Solver {
         count.ok_or_else(|| Halt::Failed(format!("unexpected z3 answer: {line}")))
     }
 
-    /// Whether the plain solver proves the question within `most`, so that [`Self::core`] can tell from what.
+    /// Whether a way that can tell what it used proves the question within `most`. [`Self::core`] says what that was.
     pub fn shows(&mut self, most: u64, meter: &Meter) -> Result<bool, Halt> {
-        (self.answered, self.rung) = (LADDER[0].0, 0);
-        Ok(self.ask(meter, LADDER[0].0, most)? == Verdict::Unsat)
+        for command in [LADDER[0].0, NAMED] {
+            (self.answered, self.rung) = (command, 0);
+            if self.ask(meter, command, most)? == Verdict::Unsat {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Which way of [`Self::check_step`] proves the question with the least work, and at most `most`: zero if
@@ -559,7 +566,7 @@ impl Solver {
             return Ok(Some(0));
         }
         let (mut best, mut found) = (most, None);
-        for command in [LADDER[0].0, BIT_BLAST, FREED] {
+        for command in [LADDER[0].0, FREED, BIT_BLAST] {
             // What another could save is less than what asking it takes.
             if best < most / CHEAP {
                 break;
@@ -595,7 +602,7 @@ impl Solver {
         if self.answered == FLAT {
             return self.plain.as_mut().map_or(Ok(None), |z3| z3.core());
         }
-        if self.answered != LADDER[0].0 {
+        if ![LADDER[0].0, NAMED].contains(&self.answered) {
             return Ok(None);
         }
         self.write("(get-unsat-core)\n")?;

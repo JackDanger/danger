@@ -22,7 +22,7 @@ const SMALL: usize = 24;
 /// Added to the way that settled a question by its cases.
 const BY_CASES: u32 = 32;
 /// The most work for finding which hypotheses prove one part of a claim.
-const CORE: u64 = 12_000_000;
+const CORE: u64 = 20_000_000;
 
 /// What proved each claim at the steps before, which the question about the next step starts from.
 ///
@@ -98,17 +98,39 @@ impl Search<'_, '_> {
     /// alone and what proved claim `like` before, and takes from `others` what each counterexample contradicts.
     pub(super) fn judged(&mut self, z3: &mut Solver, question: &Question<'_>, like: Option<usize>) -> Result<(Verdict, Option<Vec<T>>), Halt> {
         let Question { known, others, stated, lemmas, claim, skolems } = *question;
-        let each = parts(&self.terms, &[claim]);
+        let mut each = parts(&self.terms, &[claim]);
+        each.sort_by_cached_key(|t| self.prints.of(&self.terms, *t));
         let first = [parts(&self.terms, stated).into_iter().collect(), parts(&self.terms, lemmas).into_iter().collect()];
-        let all = parts(&self.terms, &[known, others].concat());
+        let mut all = parts(&self.terms, &[known, others].concat());
+        all.sort_by_cached_key(|t| self.prints.of(&self.terms, *t));
         let work = z3.work;
-        let name = known.iter().chain([&claim]).fold(trail::Name::of(all.len()), |name, t| name.and(&self.terms.text(*t)));
-        if let Some(needed) = trail::ask(name) {
-            if let Some((verdict, used)) = self.retraced(z3, &all, &first, (&each, skolems), &needed)? {
-                self.meter.note((name, needed, z3.work - work));
+        let name = self.named(all.len(), known, claim);
+        let told = trail::ask(name);
+        if let Some(needed) = &told {
+            if let Some((verdict, used)) = self.retraced(z3, &all, &first, (&each, skolems), needed)? {
+                self.traced(name, like, z3.work - work, ("as the file says", verdict));
+                self.meter.note((name, needed.clone(), z3.work - work));
                 return Ok((verdict, used));
             }
         }
+        let found = self.sought(z3, question, like, (name, &all, &first, &each));
+        if let Ok((verdict, _)) = &found {
+            self.traced(name, like, z3.work - work, (if told.is_some() { "not as the file says" } else { "not in the file" }, *verdict));
+        }
+        found
+    }
+
+    fn traced(&self, name: trail::Name, like: Option<usize>, work: u64, (how, verdict): (&str, Verdict)) {
+        if trail::is_costly(work) && super::super::solver::tracing() {
+            eprintln!("danger prove: question {:08x} of `{}`, {how}: {verdict:?}, {work} units", name.short(), like.map_or("a line", |g| self.goals[g].name));
+        }
+    }
+
+    /// [`Self::judged`] without the file.
+    #[allow(clippy::type_complexity)]
+    fn sought(&mut self, z3: &mut Solver, question: &Question<'_>, like: Option<usize>, (name, all, first, each): (trail::Name, &[T], &[Set; 2], &[T])) -> Result<(Verdict, Option<Vec<T>>), Halt> {
+        let Question { known, others, claim, skolems, .. } = *question;
+        let work = z3.work;
         let mut whole = true;
         let mut used = parts(&self.terms, known);
         let mut left = parts(&self.terms, others);
@@ -117,16 +139,16 @@ impl Search<'_, '_> {
         used.extend(left.iter().filter(|t| lesson.contains(t) && !own.contains(t)));
         left.retain(|t| !own.contains(t) && !lesson.contains(t));
         if each.len() > 1 {
-            match self.pursued(z3, &mut used, &mut left, &first, claim, None, &mut 0)? {
+            match self.pursued(z3, &mut used, &mut left, first, claim, None, &mut 0)? {
                 Verdict::Unsat => return Ok((Verdict::Unsat, Some(used))),
                 Verdict::Sat => return Ok((Verdict::Sat, None)),
                 Verdict::Unknown => {}
             }
         }
         let mut needed = Vec::new();
-        for part in each {
+        for &part in each {
             let mut way = 0;
-            let verdict = self.pursued(z3, &mut used, &mut left, &first, part, Some(skolems), &mut way)?;
+            let verdict = self.pursued(z3, &mut used, &mut left, first, part, Some(skolems), &mut way)?;
             needed.push((part, way, used.clone()));
             match verdict {
                 Verdict::Unsat => continue,
@@ -151,11 +173,19 @@ impl Search<'_, '_> {
                 used.sort_unstable_by_key(|t| order.get(t));
                 let (way, used) = if self.trims { self.trimmed(z3, &used, part, work)?.unwrap_or((way, used)) } else { (way, used) };
                 let used: Set = used.into_iter().collect();
-                kept.push(trail::Part { way, places: (0..).zip(&all).filter(|(_, t)| used.contains(*t)).map(|(k, _)| k).collect() });
+                kept.push(trail::Part { way, places: (0..).zip(all).filter(|(_, t)| used.contains(*t)).map(|(k, _)| k).collect() });
             }
             self.meter.note((name, trail::Needed { parts: kept }, work));
         }
         Ok((Verdict::Unsat, whole.then_some(used)))
+    }
+
+    /// What a file calls the question whether `claim` follows from `known` and what else is among `many`.
+    pub(super) fn named(&mut self, many: usize, known: &[T], claim: T) -> trail::Name {
+        let mut prints: Vec<u64> = known.iter().map(|t| self.prints.of(&self.terms, *t)).collect();
+        prints.sort_unstable();
+        prints.push(self.prints.of(&self.terms, claim));
+        prints.into_iter().fold(trail::Name::of(many), trail::Name::and)
     }
 
     /// The verdict on each part of a claim from what the file says that it needs. Nothing if that does not tell.
@@ -182,7 +212,7 @@ impl Search<'_, '_> {
     /// The attempt does not pay for it.
     fn trimmed(&self, z3: &mut Solver, used: &[T], claim: T, work: u64) -> Result<Option<(u32, Vec<T>)>, Halt> {
         let most = (2 * work).clamp(500_000, CORE);
-        let found = self.trimmed_within(z3, used, claim, (most, &self.meter.apart(3 * most)));
+        let found = self.trimmed_within(z3, used, claim, (most, &self.meter.apart(4 * most)));
         match found {
             Err(Halt::Work) => Ok(None),
             Err(Halt::Failed(why)) if super::super::solver::died(&why) => Ok(None),

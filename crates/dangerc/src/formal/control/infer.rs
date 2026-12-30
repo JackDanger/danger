@@ -548,6 +548,7 @@ pub struct Search<'s, 'a> {
     lessons: ask::Lessons,
     /// Look for the least that each costly question needs, since a file will say it.
     trims: bool,
+    prints: super::term::prints::Prints,
 }
 
 /// The facts on which the absence of each panic and overflow rests, in a program with messages.
@@ -783,7 +784,7 @@ impl<'s, 'a> Search<'s, 'a> {
             .iter()
             .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Stated::of(&mut terms, system, &now, &e)))
             .collect();
-        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false }
+        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false, prints: Default::default() }
     }
 }
 

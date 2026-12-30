@@ -177,9 +177,13 @@ pub fn beside(source: &Path) -> PathBuf {
 impl Book {
     /// What every proof of the file says may happen.
     pub fn granted(&self) -> Vec<super::eval::Kind> {
-        use super::eval::Kind::{Overflow, Panic};
+        use super::eval::Kind::{Ghost, Overflow, Panic, Unread};
         let all = |claim: &str| self.blocks.iter().filter(|b| b.open.is_none()).all(|b| b.given.iter().any(|g| g == claim));
-        [("overflow", Overflow), ("panic", Panic)].into_iter().filter(|(claim, _)| all(claim)).map(|(_, kind)| kind).collect()
+        // Code that the prover does not read can do nothing but these two. A proof up to the first of either says of
+        // an assertion in `aux` code only that the prover leaves it to the exploration.
+        let both: &[&str] = &["overflow", "panic"];
+        let kinds: [(&[&str], _); 4] = [(&["overflow"], Overflow), (&["panic"], Panic), (both, Unread), (both, Ghost)];
+        kinds.into_iter().filter(|(claims, _)| claims.iter().all(|c| all(c))).map(|(_, kind)| kind).collect()
     }
 
     /// The book beside `source`, or nothing if there is none.

@@ -641,13 +641,13 @@ fn a_trail_saves_a_check_a_quarter_of_its_work() {
 }
 
 /// The file names only what the proof of each part rests on. When it named all that the search had gathered,
-/// this check took 174 million units of work.
+/// this check took 174 million units of work, and it asked again about lines of `aux` code that the file leaves open.
 #[test]
 fn a_check_of_paxos_asks_with_few_hypotheses() {
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
     let (code, said, work) = checked("few", &read("paxos.dg"), &read("paxos.proof"));
-    assert!(code == Some(0) && work < 120_000_000, "{work}\n{said}");
+    assert!(code == Some(0) && work < 90_000_000, "{work}\n{said}");
 }
 
 /// The file also says what settled each question, so a check seldom tries what gives up. Without that, 99 such
@@ -842,8 +842,8 @@ fn what_a_built_in_claim_needs_beside_mailboxes_is_found_and_saved() {
 /// overflow, and the prover looks for none.
 #[test]
 fn nothing_is_searched_for_what_the_prover_cannot_read() {
-    let source = "param N: usize = 2;\nshared next: u64 = 0;\nshared held: u64 = 0;\naux room: Vec<u64> = vec![0; N];\n\
-                  proc p[i in 0..N] {\n    let mine: u64 = fetch next += 1;\n    fetch held += mine;\n    aux { room.push(mine); }\n}\n\
+    let source = "param N: usize = 2;\nshared next: u64 = 0;\nshared held: u64 = 0;\naux room: u64 = \"0\".parse().unwrap();\n\
+                  proc p[i in 0..N] {\n    let mine: u64 = fetch next += 1;\n    fetch held += mine;\n}\n\
                   lemma taken: next >= 0;\ninvariant ahead: forall a in 0..N { !p[a].done() || p[a].mine < next };\n";
     let dir = Dir::new("unread_start", source);
     let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();

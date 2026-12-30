@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use shared::{Long, Table};
 
+pub mod prints;
 mod shared;
 
 pub type T = u32;
