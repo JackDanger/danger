@@ -128,17 +128,44 @@ impl Memo {
         self.dir.join(hasher.finish())
     }
 
-    fn known(&self, at: &Path, text: &str) -> Option<String> {
+    /// The rewritten text, and the files that it took in, if those are as they were.
+    fn known(&self, root: &Path, at: &Path, text: &str) -> Option<(String, BTreeSet<PathBuf>)> {
         let kept = std::fs::read_to_string(at).ok()?;
-        match kept.split_once('\n')? {
-            ("same", _) => Some(text.to_owned()),
-            ("text", rewritten) => Some(rewritten.to_owned()),
-            _ => None,
+        let (kind, mut rest) = kept.split_once('\n')?;
+        let count: usize = match kind {
+            "same" => return Some((text.to_owned(), BTreeSet::new())),
+            "text" => 0,
+            _ => kind.strip_prefix("read ")?.parse().ok()?,
+        };
+        let mut read = BTreeSet::new();
+        for _ in 0..count {
+            let (line, after) = rest.split_once('\n')?;
+            let (digest, path) = line.split_once(' ')?;
+            // It joins to an absolute path as that path.
+            let path = root.join(path);
+            if digest_of(&path)? != digest {
+                return None;
+            }
+            read.insert(path);
+            rest = after;
         }
+        Some((rest.to_owned(), read))
     }
 
-    fn keep(&self, at: &Path, text: &str, rewritten: &str) {
-        let kept = if rewritten == text { "same\n".to_owned() } else { format!("text\n{rewritten}") };
+    fn keep(&self, root: &Path, at: &Path, text: &str, rewritten: &str, read: &BTreeSet<PathBuf>) {
+        let mut kept = match read.len() {
+            0 if rewritten == text => "same\n".to_owned(),
+            0 => "text\n".to_owned(),
+            count => format!("read {count}\n"),
+        };
+        for path in read {
+            let place = path.strip_prefix(root).unwrap_or(path);
+            let (Some(digest), Some(place)) = (digest_of(path), place.to_str().filter(|it| !it.contains('\n'))) else { return };
+            kept.push_str(&format!("{digest} {place}\n"));
+        }
+        if kept != "same\n" {
+            kept.push_str(rewritten);
+        }
         let part = at.with_extension(format!("{}.part", std::process::id()));
         let written = std::fs::create_dir_all(&self.dir).and_then(|()| std::fs::write(&part, kept));
         if written.and_then(|()| std::fs::rename(&part, at)).is_err() {
@@ -147,22 +174,33 @@ impl Memo {
     }
 }
 
-/// The rewritten `text` of the file at `place` below `root`. The memo keeps only what depends on
-/// nothing else, and `linked` gets the rest.
+fn digest_of(path: &Path) -> Option<String> {
+    let mut hasher = super::UnitHasher::new("read");
+    hasher.update_str(&std::fs::read_to_string(path).ok()?);
+    Some(hasher.finish())
+}
+
+/// The rewritten `text` of the file at `place` below `root`, and `linked` gets what else it depends on.
 pub(super) fn rewrite(memo: Option<&Memo>, root: &Path, place: &Path, text: &str, rewriter: &mut Rewriter<'_>, linked: &mut Linked) -> Result<String, String> {
+    let made = rewriter.scope.out_dir.as_ref().map(|(made, _)| made.as_path());
     let at = memo.map(|memo| (memo, memo.place(place, text)));
-    if let Some(known) = at.as_ref().and_then(|(memo, at)| memo.known(at, text)) {
+    if let Some((known, read)) = at.as_ref().and_then(|(memo, at)| memo.known(root, at, text)) {
+        if !read.is_empty() {
+            linked.add(root, place, Links { read, in_order: false }, made);
+        }
         return Ok(known);
     }
     LINKS.take();
     let rewritten = rewriter.file(text, root.join(place).parent().unwrap_or(root));
     let links = LINKS.take();
     if let (Some((memo, at)), Ok(rewritten)) = (&at, &rewritten) {
-        if links.read.is_empty() && !links.in_order {
-            memo.keep(at, text, rewritten);
+        // Only builds write these, so none has changed since the rewrite read it.
+        let is_ours = |path: &PathBuf| path.starts_with(root) || made.is_some_and(|made| path.starts_with(made));
+        if !links.in_order && links.read.iter().all(is_ours) {
+            memo.keep(root, at, text, rewritten, &links.read);
         }
     }
-    linked.add(root, place, links, rewriter.scope.out_dir.as_ref().map(|(made, _)| made.as_path()));
+    linked.add(root, place, links, made);
     rewritten
 }
 
