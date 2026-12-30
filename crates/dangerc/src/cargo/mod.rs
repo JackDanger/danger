@@ -558,9 +558,11 @@ fn prepare_units(
             (None, None, None)
         };
 
-        // Without a procedural macro in reach, a file that names no other is rewritten by itself.
-        let memo = seed.filter(|_| scope.reach.values().all(Vec::is_empty)).map(|seed| files::Memo { dir: work.join("file-cache"), seed });
-        if let Some((cached_expansions, rewritten)) = cache_entry.as_deref().and_then(read_unit_cache_meta) {
+        let has_macros = scope.reach.values().any(|reached| !reached.is_empty());
+        let memo = seed.filter(|_| !immutable || !has_macros).map(|seed| files::Memo { dir: work.join("file-cache"), seed });
+        let mut linked = files::Linked::default();
+        let mut clean = true;
+        if let Some((cached_expansions, rewritten, cached_linked)) = cache_entry.as_deref().and_then(read_unit_cache_meta) {
             let stamp = keys_dir.join(&unit.name);
             let already_staged = copy.exists()
                 && cache_key.as_deref().is_some_and(|k| std::fs::read_to_string(&stamp).ok().as_deref() == Some(k));
@@ -574,6 +576,7 @@ fn prepare_units(
                 }
             }
             expansions += cached_expansions;
+            linked = cached_linked;
             // include! and type-form rewrites need staging even when
             // no procedural macro ran.
             unit_rewrote_any = rewritten;
@@ -593,21 +596,10 @@ fn prepare_units(
             let mut files = Vec::new();
             source_files(&copy, true, &mut files)?;
             files.sort();
-            let remembered = match &memo {
-                Some(memo) => memo.rewrite(&copy, &files, &mut rewriter)?,
-                None => None,
-            };
-            if let Some(changed) = remembered {
-                unit_rewrote_any |= changed;
-                files.clear();
-            } else {
-                order_by_mod_decls(&copy.join(&relative), &mut files);
-            }
-            let mut clean = true;
+            order_by_mod_decls(&copy.join(&relative), &mut files);
             for file in files {
                 let Ok(text) = std::fs::read_to_string(&file) else { continue };
-                let folder = file.parent().map(Path::to_path_buf).unwrap_or_default();
-                match rewriter.file(&text, &folder) {
+                match files::rewrite(memo.as_ref(), &copy, file.strip_prefix(&copy).unwrap_or(&file), &text, &mut rewriter, &mut linked) {
                     Ok(rewritten) if rewritten != text => {
                         unit_rewrote_any = true;
                         std::fs::write(&file, rewritten).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
@@ -634,7 +626,7 @@ fn prepare_units(
 
             if clean {
                 if let Some(entry) = &cache_entry {
-                    save_unit_cache(&cache_root, entry, &copy, unit_expansions, unit_rewrote_any)?;
+                    save_unit_cache(&cache_root, entry, &copy, unit_expansions, unit_rewrote_any, &linked)?;
                     if let Some(k) = &cache_key {
                         let _ = std::fs::write(keys_dir.join(&unit.name), k);
                     }
@@ -650,8 +642,12 @@ fn prepare_units(
         {
             direct_units.insert(unit.name.clone());
         }
-        if let Some(memo) = memo.filter(|_| !immutable && unit_model_check.is_none()) {
-            alone.push(files::Alone { unit: unit.name.clone(), root: relative.clone(), is_direct: direct_units.contains(&unit.name), scope: scope.clone(), memo });
+        if let Some(memo) = memo.filter(|_| !immutable && unit_model_check.is_none() && clean) {
+            let macros = scope.definitions.keys().filter_map(|package| Some((package.clone(), macros.get(package)?.clone()))).collect();
+            let resources = if linked.again.is_empty() { None } else { files::resources_of(&package.dir) };
+            linked.is_tangled |= resources.is_none() && !linked.again.is_empty();
+            let is_direct = direct_units.contains(&unit.name);
+            alone.push(files::Alone { unit: unit.name.clone(), root: relative.clone(), is_direct, scope: scope.clone(), memo, linked, macros, resources });
         }
 
         let name = &unit.name;

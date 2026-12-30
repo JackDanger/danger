@@ -5,11 +5,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::files::Linked;
+use super::json::Json;
 use super::metadata::Package;
 use super::rewrite::Scope;
 use super::{host, stage, Unit};
 
-const UNIT_CACHE_VERSION: &str = "v10";
+const UNIT_CACHE_VERSION: &str = "v11";
 static CACHE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub(super) struct UnitHasher(u128);
@@ -146,7 +148,7 @@ pub(super) fn link_or_copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn read_unit_cache_meta(cache_entry: &Path) -> Option<(usize, bool)> {
+pub(super) fn read_unit_cache_meta(cache_entry: &Path) -> Option<(usize, bool, Linked)> {
     if !cache_entry.join("unit").is_dir() {
         return None;
     }
@@ -154,10 +156,11 @@ pub(super) fn read_unit_cache_meta(cache_entry: &Path) -> Option<(usize, bool)> 
     let mut lines = text.lines();
     let expansions = lines.next()?.strip_prefix("expansions=")?.parse().ok()?;
     let rewritten = lines.next()?.strip_prefix("rewritten=")?.parse().ok()?;
-    Some((expansions, rewritten))
+    let linked = Linked::from_json(&Json::parse(lines.next()?.strip_prefix("linked=")?).ok()?)?;
+    Some((expansions, rewritten, linked))
 }
 
-pub(super) fn save_unit_cache(cache_root: &Path, cache_entry: &Path, unit_dir: &Path, expansions: usize, rewritten: bool) -> Result<(), String> {
+pub(super) fn save_unit_cache(cache_root: &Path, cache_entry: &Path, unit_dir: &Path, expansions: usize, rewritten: bool, linked: &Linked) -> Result<(), String> {
     std::fs::create_dir_all(cache_root).map_err(|e| format!("cannot create {}: {e}", cache_root.display()))?;
     let unique = CACHE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = cache_root.join(format!(".tmp-{}-{unique}", std::process::id()));
@@ -166,7 +169,7 @@ pub(super) fn save_unit_cache(cache_root: &Path, cache_entry: &Path, unit_dir: &
     }
     let result = (|| -> Result<(), String> {
         link_or_copy_dir(unit_dir, &tmp.join("unit"))?;
-        std::fs::write(tmp.join(".meta"), format!("expansions={expansions}\nrewritten={rewritten}\n"))
+        std::fs::write(tmp.join(".meta"), format!("expansions={expansions}\nrewritten={rewritten}\nlinked={}\n", linked.json()))
             .map_err(|e| format!("cannot write {}: {e}", tmp.join(".meta").display()))?;
         match std::fs::rename(&tmp, cache_entry) {
             Ok(()) => Ok(()),

@@ -35,6 +35,10 @@ impl MacroKind {
             MacroKind::Bang => "bang",
         }
     }
+
+    pub fn of_word(word: &str) -> Option<Self> {
+        [Self::Derive, Self::Attribute, Self::Bang].into_iter().find(|kind| kind.word() == word)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +65,7 @@ use self::instrument::instrument_package_sources;
 use self::templates::{EXPANDER, HYGIENE_PATCH, PROBE, SHIM};
 
 /// A procedural macro crate, ready to expand.
+#[derive(Clone)]
 pub struct MacroCrate {
     pub definitions: Vec<MacroDef>,
     pub expander: PathBuf,

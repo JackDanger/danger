@@ -672,6 +672,67 @@ done
         assert!(cached.contains("\"new\"") && !cached.contains("include!"), "{cached}");
     }
 
+    /// `include!` puts the text of `part.rs` in the staged `main.rs`.
+    #[test]
+    fn an_edit_of_an_included_source_reaches_the_file_that_includes_it() {
+        let p = Project::new();
+        p.write("app/src/main.rs", "include!(\"part.rs\");\nfn main() {}");
+        for value in ["1", "2", "3"] {
+            p.write("app/src/part.rs", &format!("const PART: u32 = {value};"));
+            let (source, _) = p.build(&[]);
+            assert!(source.contains(&format!("PART: u32 = {value};")), "{source}");
+        }
+    }
+
+    /// The macro reads a file of code and one of words, so an edit of either changes what it gives.
+    const READS: &str = r##"extern crate proc_macro;
+        use proc_macro::TokenStream;
+        #[proc_macro_derive(Reads)]
+        pub fn reads(item: TokenStream) -> TokenStream {
+            let folder = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+            let read = |file: &str| std::fs::read_to_string(format!("{folder}/{file}")).unwrap_or_default().replace('"', "'");
+            let name = item.to_string().split_whitespace().skip_while(|word| *word != "struct").nth(1).unwrap().trim_end_matches(';').to_string();
+            format!("impl {name} {{ const READ: &'static str = \"MARK {} {}\"; }}", read("words.txt"), read("src/other.rs")).parse().unwrap()
+        }"##;
+
+    #[test]
+    fn an_edit_expands_macros_again_with_all_that_they_read() {
+        let p = Project::new();
+        p.write("reads/Cargo.toml", "[workspace]\n[package]\nname='reads'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n[dependencies]\nproc-macro2='1'\n");
+        p.write("reads/src/lib.rs", READS);
+        p.write("app/Cargo.toml", "[workspace]\n[package]\nname='sample'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nreads={path='../reads'}\n");
+        p.write("app/words.txt", "word1");
+        p.write("app/src/other.rs", "pub const OTHER: u32 = 1;");
+        let main = |name: &str| format!("mod other;\n#[derive(reads::Reads)]\nstruct {name};\nfn main() {{}}");
+        p.write("app/src/main.rs", &main("One"));
+        let fetched = Command::new("cargo").arg("fetch").current_dir(p.0.join("app")).output().unwrap();
+        if !fetched.status.success() {
+            eprintln!("skipped, as proc-macro2 is not here: {}", String::from_utf8_lossy(&fetched.stderr));
+            return;
+        }
+        let (first, _) = p.build(&[]);
+        assert!(first.contains("impl One") && first.contains("MARK word1 pub const OTHER: u32 = 1;"), "{first}");
+
+        let edits = [
+            ("app/src/main.rs", main("Two"), "impl Two", true),
+            ("app/src/other.rs", "pub const OTHER: u32 = 2;".into(), "u32 = 2;", true),
+            ("app/words.txt", "word2".into(), "MARK word2", false),
+            ("app/src/other.rs", "#[derive(reads::Reads)] pub struct Other;".into(), "pub struct Other;", false),
+            ("app/src/other.rs", "#[derive(reads::Reads)] pub struct Again;".into(), "pub struct Again;", true),
+            ("reads/src/lib.rs", READS.replace("MARK", "SIGN"), "SIGN word2", false),
+        ];
+        for (file, text, expected, is_quick) in edits {
+            p.write(file, &text);
+            let (source, log) = p.build(&[]);
+            assert!(source.contains(expected), "{file}: {source}");
+            assert_eq!(log.contains("fast plan hit"), is_quick, "{file}: {log}");
+            let out = p.cmd().env("DANGER_TARGET_DIR", p.0.join("fresh")).output().unwrap();
+            let fresh = fs::read_to_string(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+            assert!(source.lines().skip(2).eq(fresh.lines().skip(2)), "{file}: {source}\n{fresh}");
+            fs::remove_dir_all(p.0.join("fresh")).unwrap();
+        }
+    }
+
     #[test]
     fn cargo_rechecks_script_inputs_and_environment() {
         let p = Project::new();

@@ -1,36 +1,111 @@
 //! What a build has already done to a file, and what it read, so that an edit repeats only its own work.
 
-use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 use super::cfg::Cfg;
+use super::host::{MacroCrate, MacroDef, MacroKind};
 use super::json::Json;
 use super::rewrite::{Rewriter, Scope};
 use crate::cli::quoted;
 use crate::daemon::FileStamp;
 
 thread_local! {
-    static READ_ANOTHER: Cell<bool> = const { Cell::new(false) };
+    static LINKS: RefCell<Links> = RefCell::default();
 }
 
 /// A rewrite calls this before it looks at any file but the one that it was given.
-pub(super) fn reads_another() {
-    READ_ANOTHER.set(true);
+pub(super) fn reads_another(path: &Path) {
+    LINKS.with_borrow_mut(|links| links.read.insert(plain(path)));
 }
 
-/// The rewritten text of single files, for units without procedural macros.
+/// A rewrite calls this before it does what depends on the files before it: a procedural macro
+/// numbers its expansions, can keep state, and can read any file of the package.
+pub(super) fn runs_in_order() {
+    LINKS.with_borrow_mut(|links| links.in_order = true);
+}
+
+/// `path` without `.` and `..`.
+fn plain(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                plain.pop();
+            }
+            part => plain.push(part),
+        }
+    }
+    plain
+}
+
+/// What one rewrite depended on besides its file.
+#[derive(Default)]
+struct Links {
+    read: BTreeSet<PathBuf>,
+    in_order: bool,
+}
+
+/// What the rewrites of a crate's files depended on besides each one's own text.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Linked {
+    /// The files that have to be rewritten after every edit, in this order.
+    pub again: Vec<PathBuf>,
+    /// The files whose text is part of another.
+    pub read: BTreeSet<PathBuf>,
+    /// Whether no edit can be repeated by itself.
+    pub is_tangled: bool,
+}
+
+impl Linked {
+    /// `root` is the crate's staged folder, and `place` the file's below it. Paths below `root` are
+    /// kept without it.
+    fn add(&mut self, root: &Path, place: &Path, links: Links) {
+        self.is_tangled |= links.in_order && !links.read.is_empty();
+        if links.in_order {
+            self.again.push(place.to_owned());
+        }
+        for path in links.read {
+            match path.strip_prefix(root) {
+                Ok(place) => self.read.insert(place.to_owned()),
+                // It leaves the staged folder, so it's not the path of a file that is edited.
+                Err(_) if root.parent().is_some_and(|units| path.starts_with(units)) => {
+                    self.is_tangled = true;
+                    false
+                }
+                Err(_) => self.read.insert(path),
+            };
+        }
+    }
+
+    fn reads(&self, place: &Path, path: &Path) -> bool {
+        self.is_tangled || self.read.contains(place) || self.read.contains(path)
+    }
+
+    pub(super) fn json(&self) -> String {
+        let paths = |paths: Vec<&PathBuf>| list(&paths.iter().map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>());
+        format!("{{\"again\":{},\"read\":{},\"is_tangled\":{}}}", paths(self.again.iter().collect()), paths(self.read.iter().collect()), self.is_tangled)
+    }
+
+    pub(super) fn from_json(json: &Json) -> Option<Self> {
+        let Json::Bool(is_tangled) = json.get("is_tangled") else { return None };
+        let paths = |key: &str| json.get(key).strings().into_iter().map(PathBuf::from);
+        Some(Self { again: paths("again").collect(), read: paths("read").collect(), is_tangled: *is_tangled })
+    }
+}
+
+fn list(items: &[String]) -> String {
+    format!("[{}]", items.iter().map(|item| quoted(item)).collect::<Vec<_>>().join(","))
+}
+
+/// The rewritten text of single files.
 pub(super) struct Memo {
     pub dir: PathBuf,
     /// Everything else that decides a rewrite.
     pub seed: String,
-}
-
-enum Known {
-    Same,
-    Text(String),
-    /// Its rewrite reads other files, so it depends on more than its own text.
-    Depends,
 }
 
 impl Memo {
@@ -41,69 +116,46 @@ impl Memo {
         self.dir.join(hasher.finish())
     }
 
-    fn known(&self, at: &Path) -> Option<Known> {
+    fn known(&self, at: &Path, text: &str) -> Option<String> {
         let kept = std::fs::read_to_string(at).ok()?;
-        let (kind, text) = kept.split_once('\n')?;
-        match kind {
-            "same" => Some(Known::Same),
-            "text" => Some(Known::Text(text.to_owned())),
-            "depends" => Some(Known::Depends),
+        match kept.split_once('\n')? {
+            ("same", _) => Some(text.to_owned()),
+            ("text", rewritten) => Some(rewritten.to_owned()),
             _ => None,
         }
     }
 
-    fn keep(&self, at: &Path, kind: &str, text: &str) {
+    fn keep(&self, at: &Path, text: &str, rewritten: &str) {
+        let kept = if rewritten == text { "same\n".to_owned() } else { format!("text\n{rewritten}") };
         let part = at.with_extension(format!("{}.part", std::process::id()));
-        let written = std::fs::create_dir_all(&self.dir).and_then(|()| std::fs::write(&part, format!("{kind}\n{text}")));
+        let written = std::fs::create_dir_all(&self.dir).and_then(|()| std::fs::write(&part, kept));
         if written.and_then(|()| std::fs::rename(&part, at)).is_err() {
             let _ = std::fs::remove_file(&part);
         }
     }
-
-    /// The rewritten `text` of the file at `place` below `root`, or None if it fails or needs the
-    /// text of another file.
-    fn one(&self, root: &Path, place: &Path, text: &str, rewriter: &mut Rewriter<'_>) -> Option<String> {
-        let at = self.place(place, text);
-        match self.known(&at) {
-            Some(Known::Same) => return Some(text.to_owned()),
-            Some(Known::Text(rewritten)) => return Some(rewritten),
-            Some(Known::Depends) => return None,
-            None => {}
-        }
-        READ_ANOTHER.set(false);
-        let rewritten = rewriter.file(text, root.join(place).parent().unwrap_or(root)).ok()?;
-        if READ_ANOTHER.get() {
-            self.keep(&at, "depends", "");
-            return None;
-        }
-        if rewritten == text {
-            self.keep(&at, "same", "");
-        } else {
-            self.keep(&at, "text", &rewritten);
-        }
-        Some(rewritten)
-    }
-
-    /// Rewrites `files`, which are below `root`, and says whether any changed. It gives None, with
-    /// every file as it was, if one of them cannot be rewritten by itself.
-    pub(super) fn rewrite(&self, root: &Path, files: &[PathBuf], rewriter: &mut Rewriter<'_>) -> Result<Option<bool>, String> {
-        let mut changed = Vec::new();
-        for file in files {
-            let Ok(text) = std::fs::read_to_string(file) else { continue };
-            let Some(rewritten) = self.one(root, file.strip_prefix(root).unwrap_or(file), &text, rewriter) else { return Ok(None) };
-            if rewritten != text {
-                changed.push((file, rewritten));
-            }
-        }
-        for (file, rewritten) in &changed {
-            std::fs::write(file, rewritten).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
-        }
-        Ok(Some(!changed.is_empty()))
-    }
 }
 
-/// A local crate whose files are each rewritten by themselves, so that an edit of one needs no
-/// other.
+/// The rewritten `text` of the file at `place` below `root`. The memo keeps only what depends on
+/// nothing else, and `linked` gets the rest.
+pub(super) fn rewrite(memo: Option<&Memo>, root: &Path, place: &Path, text: &str, rewriter: &mut Rewriter<'_>, linked: &mut Linked) -> Result<String, String> {
+    let at = memo.map(|memo| (memo, memo.place(place, text)));
+    if let Some(known) = at.as_ref().and_then(|(memo, at)| memo.known(at, text)) {
+        return Ok(known);
+    }
+    LINKS.take();
+    let rewritten = rewriter.file(text, root.join(place).parent().unwrap_or(root));
+    let links = LINKS.take();
+    if let (Some((memo, at)), Ok(rewritten)) = (&at, &rewritten) {
+        if links.read.is_empty() && !links.in_order {
+            memo.keep(at, text, rewritten);
+        }
+    }
+    linked.add(root, place, links);
+    rewritten
+}
+
+/// A local crate whose files can be rewritten one by one, so that an edit of one needs only it and
+/// those where a procedural macro runs.
 pub(super) struct Alone {
     pub unit: String,
     /// The crate's root file in its package.
@@ -112,6 +164,11 @@ pub(super) struct Alone {
     pub is_direct: bool,
     pub scope: Scope,
     pub memo: Memo,
+    pub linked: Linked,
+    /// The procedural macros in reach.
+    pub macros: HashMap<String, MacroCrate>,
+    /// The package's files that are not code, if a macro could have read one.
+    pub resources: Option<String>,
 }
 
 impl Alone {
@@ -120,34 +177,80 @@ impl Alone {
         path.strip_prefix(&self.scope.source_dir.as_ref()?.1).ok()
     }
 
+    pub(super) fn resources_hold(&self) -> bool {
+        self.resources.is_none() || self.scope.source_dir.as_ref().is_some_and(|(_, package)| resources_of(package) == self.resources)
+    }
+
+    /// Whether staging the file at `place` waits for [`Self::staged_again`].
+    pub(super) fn is_again(&self, place: &Path) -> bool {
+        self.linked.again.iter().any(|again| again == place)
+    }
+
     /// What staging makes of the file at `place` with this text, or None if the whole crate has to
     /// be prepared again.
-    pub(super) fn staged(&self, place: &Path, text: &str) -> Option<String> {
-        if place == self.root && super::macro_use_crates(text) != self.scope.macro_use {
+    pub(super) fn staged(&self, place: &Path, path: &Path, text: &str) -> Option<String> {
+        if self.linked.reads(place, path) || (place == self.root && super::macro_use_crates(text) != self.scope.macro_use) {
             return None;
         }
-        let plain = place.extension().filter(|e| *e == "dg").and_then(|_| crate::claims::plain_native(text));
-        let text = plain.as_deref().unwrap_or(text);
-        let (macros, mut expanders) = (HashMap::new(), HashMap::new());
-        let mut rewriter = Rewriter { scope: &self.scope, macros: &macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new() };
-        self.memo.one(&self.scope.source_dir.as_ref()?.0, place, text, &mut rewriter)
+        if self.is_again(place) {
+            return Some(text.to_owned());
+        }
+        let mut linked = Linked::default();
+        let rewritten = self.rewriting(|root, rewriter| rewrite(Some(&self.memo), root, place, &plain_code(place, text), rewriter, &mut linked).ok())?;
+        (linked == Linked::default()).then_some(rewritten)
+    }
+
+    /// Every file where a procedural macro runs, with its staged text, or None if the whole crate has
+    /// to be prepared again.
+    pub(super) fn staged_again(&self) -> Option<Vec<(&Path, String)>> {
+        let package = &self.scope.source_dir.as_ref()?.1;
+        self.rewriting(|root, rewriter| {
+            let mut staged = Vec::new();
+            for place in &self.linked.again {
+                let text = std::fs::read_to_string(package.join(place)).ok()?;
+                let mut linked = Linked::default();
+                staged.push((place.as_path(), rewrite(None, root, place, &plain_code(place, &text), rewriter, &mut linked).ok()?));
+                if linked.is_tangled || !linked.read.is_empty() {
+                    return None;
+                }
+            }
+            Some(staged)
+        })
+    }
+
+    fn rewriting<T>(&self, then: impl FnOnce(&Path, &mut Rewriter<'_>) -> Option<T>) -> Option<T> {
+        let mut expanders = HashMap::new();
+        let mut rewriter = Rewriter { scope: &self.scope, macros: &self.macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new() };
+        then(&self.scope.source_dir.as_ref()?.0, &mut rewriter)
     }
 
     pub(super) fn json(&self) -> String {
         let path = |path: &Path| quoted(&path.to_string_lossy());
-        let list = |items: &[String]| format!("[{}]", items.iter().map(|item| quoted(item)).collect::<Vec<_>>().join(","));
-        let pairs = |items: Vec<(&String, &String)>| format!("[{}]", items.iter().map(|(a, b)| format!("[{},{}]", quoted(a), quoted(b))).collect::<Vec<_>>().join(","));
+        let lists = |lists: Vec<Vec<String>>| format!("[{}]", lists.iter().map(|items| list(items)).collect::<Vec<_>>().join(","));
+        let pairs = |items: Vec<(&String, &String)>| lists(items.into_iter().map(|(a, b)| vec![a.clone(), b.clone()]).collect());
         let folders = |folders: &Option<(PathBuf, PathBuf)>| folders.as_ref().map_or("null".into(), |(a, b)| format!("[{},{}]", path(a), path(b)));
         let Scope { reach, definitions: _, macro_use, cfg, out_dir, source_dir, env } = &self.scope;
         let Cfg { features, options, valued, debug_assertions, target_arch, target_os, target_vendor } = cfg;
-        let externs: Vec<String> = reach.keys().cloned().collect();
+        let reach = reach.iter().map(|(name, reached)| {
+            std::iter::once(name.clone()).chain(reached.iter().flat_map(|(distance, package)| [distance.to_string(), package.clone()])).collect()
+        });
+        let definitions = self.macros.iter().flat_map(|(package, it)| {
+            it.definitions.iter().map(|MacroDef { kind, name, function, helpers }| {
+                [package, kind.word(), name, function].map(str::to_owned).into_iter().chain(helpers.iter().cloned()).collect()
+            })
+        });
+        let expanders = self.macros.iter().map(|(package, it)| vec![package.clone(), it.expander.to_string_lossy().into_owned()]);
         let fields = [
             ("unit", quoted(&self.unit)),
             ("root", path(&self.root)),
             ("is_direct", self.is_direct.to_string()),
             ("memo", path(&self.memo.dir)),
             ("seed", quoted(&self.memo.seed)),
-            ("externs", list(&externs)),
+            ("linked", self.linked.json()),
+            ("resources", self.resources.as_deref().map_or("null".into(), quoted)),
+            ("reach", lists(reach.collect())),
+            ("expanders", lists(expanders.collect())),
+            ("definitions", lists(definitions.collect())),
             ("macro_use", list(macro_use)),
             ("out_dir", folders(out_dir)),
             ("source_dir", folders(source_dir)),
@@ -179,13 +282,28 @@ impl Alone {
             target_os,
             target_vendor,
         };
+        let mut macros: HashMap<String, MacroCrate> =
+            pairs("expanders")?.into_iter().map(|(package, expander)| (package, MacroCrate { definitions: Vec::new(), expander: expander.into() })).collect();
+        for definition in json.get("definitions").array() {
+            let mut words = definition.strings().into_iter();
+            let found = macros.get_mut(&words.next()?)?;
+            let (kind, name, function) = (MacroKind::of_word(&words.next()?)?, words.next()?, words.next()?);
+            found.definitions.push(MacroDef { kind, name, function, helpers: words.collect() });
+        }
+        let mut reach = HashMap::new();
+        for reached in json.get("reach").array() {
+            let words = reached.strings();
+            let (name, packages) = words.split_first()?;
+            let packages = packages.chunks(2).map(|it| Some((it.first()?.parse().ok()?, it.get(1)?.clone()))).collect::<Option<Vec<_>>>()?;
+            reach.insert(name.clone(), packages);
+        }
         Some(Self {
             unit: json.get("unit").str()?.to_owned(),
             root: path("root")?,
             is_direct: is("is_direct")?,
             scope: Scope {
-                reach: json.get("externs").strings().into_iter().map(|name| (name, Vec::new())).collect(),
-                definitions: HashMap::new(),
+                reach,
+                definitions: macros.iter().map(|(package, it)| (package.clone(), it.definitions.clone())).collect(),
                 macro_use: json.get("macro_use").strings(),
                 cfg,
                 out_dir: folders("out_dir"),
@@ -193,8 +311,30 @@ impl Alone {
                 env: pairs("env")?.into_iter().collect(),
             },
             memo: Memo { dir: path("memo")?, seed: json.get("seed").str()?.to_owned() },
+            linked: Linked::from_json(json.get("linked"))?,
+            macros,
+            resources: json.get("resources").str().map(str::to_owned),
         })
     }
+}
+
+/// The text that staging starts from.
+fn plain_code<'a>(place: &Path, text: &'a str) -> Cow<'a, str> {
+    place.extension().filter(|e| *e == "dg").and_then(|_| crate::claims::plain_native(text)).map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+/// The names and stamps of the package's files that are not code.
+pub(super) fn resources_of(package: &Path) -> Option<String> {
+    let mut files = Vec::new();
+    super::collect_dir_files(package, package, true, &mut files).ok()?;
+    files.retain(|(_, path)| !super::stage::code(path));
+    files.sort();
+    Some(stamps_of(&files))
+}
+
+fn stamps_of(files: &[(String, PathBuf)]) -> String {
+    let stamps: Vec<String> = files.iter().map(|(place, file)| format!("{place} {}", FileStamp::of(file).map_or("absent".into(), FileStamp::encode))).collect();
+    super::host::digest(&[&stamps.join("\n")])
 }
 
 /// Files, folders and variables that something was made from, each as it was then.
@@ -249,8 +389,7 @@ pub(super) fn state_of(path: &Path) -> String {
         return "unreadable".into();
     }
     files.sort();
-    let stamps: Vec<String> = files.iter().map(|(place, file)| format!("{place} {}", FileStamp::of(file).map_or("absent".into(), FileStamp::encode))).collect();
-    super::host::digest(&[&stamps.join("\n")])
+    stamps_of(&files)
 }
 
 #[cfg(test)]

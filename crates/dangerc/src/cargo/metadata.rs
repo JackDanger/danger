@@ -2,7 +2,7 @@
 //! own registry, git and path sources without creating a second vendor tree.
 //! Only files needed by the alternate backend are staged for the build host.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -531,6 +531,17 @@ impl Graph {
 
     pub fn node(&self, id: &str) -> Node {
         self.nodes.get(id).cloned().unwrap_or_default()
+    }
+
+    /// `starts` and every package that they are built from.
+    pub fn reached_from(&self, starts: &[String]) -> BTreeSet<String> {
+        let (mut found, mut open) = (BTreeSet::new(), starts.to_vec());
+        while let Some(id) = open.pop() {
+            open.extend(self.nodes.get(&id).into_iter().flat_map(|node| &node.deps).map(|dep| dep.package.clone()));
+            found.insert(id.clone());
+            open.retain(|id| !found.contains(id));
+        }
+        found
     }
 
     /// Narrows per-package features and normal dependencies to what `cargo check` actually

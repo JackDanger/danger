@@ -438,7 +438,7 @@ impl Rewriter<'_> {
             if ident == "_" || ident == "self" || tokens.text.contains(&format!("macro_rules! {ident}")) {
                 continue;
             }
-            super::files::reads_another();
+            super::files::runs_in_order();
             if self.emitted_macro_stubs.insert(ident.clone()) {
                 if let Some((package, kind)) = self.direct_proc_macro(crate_name, &original) {
                     let key = super::host::digest(&[package]);
@@ -497,6 +497,7 @@ impl Rewriter<'_> {
         if let Some((_, out_dir)) = &self.scope.out_dir {
             expander.set_env("OUT_DIR", &out_dir.display().to_string())?;
         }
+        super::files::runs_in_order();
         self.expansions += 1;
         Ok(expander
             .expand(kind, &found.definition.name, self.expansions, attribute, item)?
@@ -782,7 +783,7 @@ impl Rewriter<'_> {
                                     None => folder.join(rel),
                                 }
                             };
-                            super::files::reads_another();
+                            super::files::reads_another(&file);
                             if file.is_file() {
                                 if name == "include_str" {
                                     if let Ok(content) = std::fs::read_to_string(&file) {
@@ -820,7 +821,7 @@ impl Rewriter<'_> {
             (None, None, _, Some(path)) => path,
             (None, None, _, None) => return Ok(Step::Continue(close + 1)),
         };
-        super::files::reads_another();
+        super::files::reads_another(&file);
         if in_macro.is_some() && !file.is_file() {
             return Ok(Step::Continue(close + 1));
         }

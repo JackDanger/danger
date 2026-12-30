@@ -9,7 +9,7 @@ use super::{
 use crate::backend::{self, Backend};
 use crate::cli::toolchain::sha256_bytes;
 use crate::daemon::{self, DirectRattleSpec, FileStamp};
-use super::files::Alone;
+use super::files::{Alone, Inputs};
 use super::json::Json;
 use super::listing::Listing;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const PLAN_VERSION: &str = "fast-plan-v7";
+const PLAN_VERSION: &str = "fast-plan-v8";
 
 struct FastPlan {
     // Only plans with a closed set of inputs may bypass Cargo next time.
@@ -38,6 +38,8 @@ struct FastPlan {
     /// Map staged crate name -> original package directory (for clean diagnostic paths).
     origins: HashMap<String, PathBuf>,
     alone: Vec<Alone>,
+    /// The local packages that the procedural macros are built from.
+    macro_sources: Inputs,
     /// The files that each local file names, for those that name any.
     names: BTreeMap<PathBuf, String>,
     user_specs: Vec<String>,
@@ -407,6 +409,13 @@ fn build_plan(
     graph.narrow_to_artifacts(&report.artifacts);
     let outputs = report.outputs;
     let (units_list, macros) = units(&graph, request)?;
+    let mut macro_sources = Inputs::default();
+    for package in graph.reached_from(&macros) {
+        let package = graph.package(&package)?;
+        if !is_immutable_package(&package.id) {
+            macro_sources.path(package.dir.clone());
+        }
+    }
     if verbose {
         eprintln!(
             "danger: build scripts {:.1} s, {} ran",
@@ -751,12 +760,7 @@ fn build_plan(
         ))
     };
 
-    let all_macros_immutable = macros.iter().all(|m| {
-        graph
-            .package(m)
-            .is_ok_and(|p| is_immutable_package(&p.id))
-    });
-    let reusable = all_macros_immutable && scripts_path.is_some();
+    let reusable = scripts_path.is_some();
     Ok(PlanBuild::Ready(Box::new(FastPlan {
         reusable,
         scripts: scripts_path.unwrap_or_default(),
@@ -772,6 +776,7 @@ fn build_plan(
         origins: prepared.origins,
         names: local_files_names,
         alone: prepared.alone,
+        macro_sources,
         user_specs,
         extra_options,
     })))
@@ -854,6 +859,9 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
     if !scripts::still_hold(&plan.scripts) {
         return false;
     }
+    if !plan.macro_sources.hold() || !plan.alone.iter().all(Alone::resources_hold) {
+        return false;
+    }
     let mut edited = HashSet::new();
     for (path, expected) in &plan.watched_files {
         if FileStamp::of(path) != *expected {
@@ -885,6 +893,9 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
             return false;
         }
     }
+    if restage_again(plan, &edited, &mut staged).is_none() {
+        return false;
+    }
     for (path, stamp) in &mut plan.watched_files {
         if edited.contains(path) || staged.contains(path) {
             *stamp = FileStamp::of(path);
@@ -914,7 +925,10 @@ fn restage(plan: &FastPlan, path: &Path, staged: &mut HashSet<PathBuf>) -> Optio
     for alone in &plan.alone {
         let Some(place) = alone.place(path) else { continue };
         known += 1;
-        let rewritten = alone.staged(place, &text)?;
+        let rewritten = alone.staged(place, path, &text)?;
+        if alone.is_again(place) {
+            continue;
+        }
         if alone.is_direct {
             if rewritten != text {
                 return None;
@@ -926,13 +940,32 @@ fn restage(plan: &FastPlan, path: &Path, staged: &mut HashSet<PathBuf>) -> Optio
         if !copy.is_file() {
             continue;
         }
-        if fs::read_to_string(&copy).ok()? != rewritten {
-            fs::write(&copy, rewritten).ok()?;
-        }
-        staged.insert(copy);
+        write_staged(copy, rewritten, staged)?;
     }
     // Every crate that could have the file has to be one that it can be restaged for.
     (known == plan.origins.values().filter(|dir| path.starts_with(dir)).count()).then_some(())
+}
+
+/// Expands the procedural macros of each crate with an edited file again. An expansion can depend on
+/// any file of the package and on those before it.
+fn restage_again(plan: &FastPlan, edited: &HashSet<PathBuf>, staged: &mut HashSet<PathBuf>) -> Option<()> {
+    for alone in &plan.alone {
+        if alone.linked.again.is_empty() || !edited.iter().any(|path| alone.place(path).is_some()) {
+            continue;
+        }
+        for (place, rewritten) in alone.staged_again()? {
+            write_staged(plan.stage_dir.join("units").join(&alone.unit).join(place), rewritten, staged)?;
+        }
+    }
+    Some(())
+}
+
+fn write_staged(copy: PathBuf, text: String, staged: &mut HashSet<PathBuf>) -> Option<()> {
+    if fs::read_to_string(&copy).ok()? != text {
+        fs::write(&copy, text).ok()?;
+        staged.insert(copy);
+    }
+    Some(())
 }
 
 /// What the file's text names, or None if it names no file.
@@ -1035,6 +1068,7 @@ fn save_plan(path: &Path, plan: &FastPlan) -> Result<(), String> {
     for alone in &plan.alone {
         out.push_str(&format!("alone={}\n", alone.json()));
     }
+    out.push_str(&format!("macro_sources={}\n", plan.macro_sources.json()));
     for (path, names) in &plan.names {
         out.push_str(&format!("names={}|{names}\n", path.display()));
     }
@@ -1075,6 +1109,7 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
     let mut origins = HashMap::new();
     let mut user_specs = Vec::new();
     let mut alone = Vec::new();
+    let mut macro_sources = None;
     let mut names = BTreeMap::new();
     let mut extra_options = Vec::new();
 
@@ -1108,6 +1143,7 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
                 let (k, v) = val.split_once('|')?;
                 origins.insert(k.to_string(), PathBuf::from(v));
             }
+            "macro_sources" => macro_sources = Some(Inputs::read(&Json::parse(val).ok()?)?),
             "alone" => alone.push(Alone::read(&Json::parse(val).ok()?)?),
             "names" => {
                 let (path, digest) = val.rsplit_once('|')?;
@@ -1136,6 +1172,7 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
         local,
         origins,
         alone,
+        macro_sources: macro_sources?,
         names,
         user_specs,
         extra_options,
