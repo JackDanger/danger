@@ -389,6 +389,8 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
         // The attempt before it takes its whole half, or else this one is not needed.
         all.left /= 2;
     }
+    let turns = plan.len();
+    let mailboxes = program.procs.iter().any(|p| p.mailbox.is_some());
     for (turn, (pinned, overflow)) in plan.into_iter().enumerate().filter(|(_, (pinned, _))| ahead.is_none_or(|only| only == *pinned)) {
         let skip_excluded = overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned) && !found.wanting().contains(&Id::Panic)));
         if found.covered(pinned, narrow.is_some() && turn > 1)
@@ -422,7 +424,18 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
         let source = Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), known);
         // Facts are chosen for the panics and the overflows, not for a deadlock.
         let reduce = all.job.reduce.filter(|_| has_known && !quick.wanting().is_empty() && !quick.wanting().contains(&Id::Deadlock));
-        let tried = assuming(all, pinned, &Plan { source, reduce, say: Say::Names }, overflow, seeds, &meter);
+        let plan = Plan { source, reduce, say: Say::Names };
+        // If it takes its whole half, and so does one for each other size after it, facts are worked back next.
+        let others = contexts.iter().skip_while(|c| **c != pinned).count();
+        let tried = if ahead.is_none() && all.job.reduce.is_some() && (!mailboxes || turn + 1 == turns) {
+            let mut then = found.clone();
+            super::meanwhile(all, |all| assuming(all, pinned, &plan, overflow, seeds, &meter), |mut own| {
+                own.left >>= others;
+                drop(deeper(&mut own, &mut then, most, seeds, &sifted, &witnessed));
+            })
+        } else {
+            assuming(all, pinned, &plan, overflow, seeds, &meter)
+        };
         all.left -= meter.spent();
         match tried {
             Ok(tried) => {
