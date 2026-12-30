@@ -232,6 +232,11 @@ fn danger_options(
                 options.push(flag.into())
             }
             _ => {
+                let is_dg = input.as_ref().is_some_and(|p| p.as_encoded_bytes().ends_with(b".dg"))
+                    || iter.clone().take_while(|a| a.as_os_str() != "--").any(|a| a.as_encoded_bytes().ends_with(b".dg"));
+                if is_dg {
+                    return Err(format!("unknown option `{text}`. See `danger {cmd} --help`."));
+                }
                 let hint = if matches!(cmd.as_str(), "check" | "test") {
                     format!(" For a Cargo project, omit the model options and use `danger {cmd} --cargo`.")
                 } else {
@@ -562,4 +567,46 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
         }
     }
     crate::cli::projects::cargo(&forwarded).map(Some)
+}
+
+#[cfg(test)]
+mod model_option_tests {
+    use super::*;
+
+    fn parsed(argv: &[&str]) -> Result<Vec<String>, String> {
+        let mut args: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        danger_options(&mut args, None, None)?;
+        Ok(args.into_iter().map(|a| a.to_string_lossy().into_owned()).collect())
+    }
+
+    #[test]
+    fn model_options_parse_identically_in_any_order() {
+        let orders = [
+            vec!["check", "m.dg", "--model", "small", "--spec", "S", "--no-liveness", "--max-states", "10"],
+            vec!["check", "m.dg", "--max-states", "10", "--no-liveness", "--model", "small", "--spec", "S"],
+            vec!["check", "--no-liveness", "--spec", "S", "--model=small", "m.dg", "--max-states=10"],
+            vec!["check", "--max-states", "10", "--model", "small", "--no-liveness", "--spec", "S", "m.dg"],
+        ];
+        for argv in orders {
+            let out = parsed(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(out.windows(2).any(|w| w == ["--model", "small"]), "{argv:?} -> {out:?}");
+            assert!(out.windows(2).any(|w| w == ["--spec", "S"]), "{argv:?} -> {out:?}");
+            assert!(out.contains(&"--no-liveness".to_owned()), "{argv:?} -> {out:?}");
+            assert!(out.windows(2).any(|w| w == ["--max-states", "10"]), "{argv:?} -> {out:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_option_on_dg_file_has_no_cargo_hint() {
+        let err = parsed(&["check", "m.dg", "--invariant"]).unwrap_err();
+        assert!(err.contains("unknown option `--invariant`"), "{err}");
+        assert!(!err.contains("Cargo"), "{err}");
+
+        let err_before = parsed(&["check", "--invariant", "m.dg"]).unwrap_err();
+        assert!(err_before.contains("unknown option `--invariant`"), "{err_before}");
+        assert!(!err_before.contains("Cargo"), "{err_before}");
+
+        let cargo_err = parsed(&["check", "Cargo.toml", "--invariant"]).unwrap_err();
+        assert!(cargo_err.contains("Cargo project"), "{cargo_err}");
+    }
 }

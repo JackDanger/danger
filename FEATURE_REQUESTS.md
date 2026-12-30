@@ -213,12 +213,6 @@ Where one does not hold yet, the gap is a request below.
   is expanded by them too, with the same state numbers.
 - **Finish pl.dg's insert scenario.** `--model insert --no-liveness` is past 37M states, at about 90 B a
   state, unfinished. Done when it finishes in minutes on 8 cores, with reduction or a smaller model.
-- **Take `--model` after the other options.** Reported: `--model` after `--no-liveness` or `--max-states`
-  fails with "unsupported option --model for this input". Not reproduced with this commit's `danger`:
-  `check pl.dg --max-states 10 --no-liveness --model pin` runs, as does `--no-liveness --spec Engine
-  --model merge0` on newengine `ne.dg`. The same words do come for an option that does not exist
-  (`--invariant`, shape-mod `lc/res/pq_safe`), with a hint about Cargo projects that does not fit a `.dg`
-  file. Done when a test holds every order of the model options and an unknown one is called unknown.
 - **Check liveness of shape-mod pl.dg.** `lc/pl.dg` (the default scenario) with its `settles` claims
   does not finish in 2M states. Done when it finishes in minutes: the liveness benchmark beside the safety ones.
 - **Build an optimized audit checker only when it pays.** `danger audit` builds an optimized checker
