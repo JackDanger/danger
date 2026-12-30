@@ -379,7 +379,9 @@ Where one does not hold yet, the gap is a request below.
   the slowest of eight is still out. About half the CPU time of `two_phase_commit.dg` and a third of that of
   `termination.dg` is Danger's own and not z3's; another allocator (jemalloc), larger `MALLOC_*` thresholds and huge pages
   make neither faster. Those two take 75 and 115 CPU-seconds, so on eight cores only less work gets them
-  under 10 s. Not every overlap helps: starting both attempts
+  under 10 s. The attempt at the built-in claims of `termination.dg` with numbers that wrap spends its whole limit, 7 to 9 s,
+  and proves nothing. Once its guesses are settled, 0.2 s of questions leave overflows open at 17 lines, but
+  not panics or deadlocks, so to end it there would give up proofs of those that outlive an overflow. Not every overlap helps: starting both attempts
   with guesses at the built-in claims at once in a program with mailboxes (without them it does help, see `beside.rs`),
   or those claims while the chosen facts are rechecked, makes
   `two_phase_commit.dg` or `termination.dg` slower, since the attempt beside them keeps the cores busy already. Asking z3 for a core
