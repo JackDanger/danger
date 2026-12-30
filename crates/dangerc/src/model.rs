@@ -950,6 +950,10 @@ impl Lowerer<'_> {
                 );
             }
         }
+        // The environment's step is whole: it may stop between steps, never holding a lock.
+        if self.proc.environment {
+            return format!("__unlock(__g, {index}, __me);{forget}");
+        }
         format!(
             "if danger_rt::fine() || (danger_rt::splits_locks() && {taken_here}) {{ __L.__pending.push(danger_rt::Pending::Unlock({index})); }} else {{ __unlock(__g, {index}, __me); }}{forget}"
         )

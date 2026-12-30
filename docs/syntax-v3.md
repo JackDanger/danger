@@ -82,7 +82,7 @@ item        := shared | aux_item | param | variant | proc | machine | invariant 
 shared      := "shared" IDENT ":" type ["level" expr] "=" expr ";"
 aux_item    := "aux" IDENT ":" type "=" expr ";"
 effect      := "effect" IDENT "(" [IDENT ":" type ("," IDENT ":" type)*] ")" ["->" type]
-               "by" IDENT "." IDENT ["returns" IDENT] ";"
+               "by" IDENT "." IDENT ["returns" IDENT] ["waits"] ";"
 param       := "param" IDENT ":" type "=" expr ";"
 variant     := "variant" IDENT ";"
 record      := ["pub"] "record" IDENT "packs" ("u8" | "u16" | "u32" | "u64") "{" [rfield {"," rfield} [","]] "}"
@@ -265,6 +265,8 @@ repeated name or string, and an entry named `count`, are refused.
 
 **Modifiers**
 - `daemon`: may block forever, and does not count as unfinished.
+- `#[environment]` on an `unfair` proc: the world outside. It may stop between its steps but not
+  inside one, so each lock it takes it releases in the same step. Effects' `SPEC_env` is one.
 - `unfair`: no fairness.
 - `dormant`: does not run until a `start`.
 - `mailbox<M>`: the thread receives `M`. With `reply R`, `from` binds a `Pid<R>` and every sender

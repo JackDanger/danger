@@ -409,7 +409,7 @@ fn word(shared: &Shared) -> Option<String> {
 }
 
 fn process(p: &Proc, names: &mut Names) -> Option<String> {
-    let Proc { name, index, daemon: _, unfair: _, dormant, total, may_panic, mailbox, only: _, body, hot_states, line: _ } = p;
+    let Proc { name, index, daemon: _, unfair: _, dormant, total, may_panic, environment: _, mailbox, only: _, body, hot_states, line: _ } = p;
     for (is, what) in [(*dormant, "dormant"), (*total, "total"), (*may_panic, "may_panic"), (!hot_states.is_empty(), "hot")] {
         if is {
             return Some(format!("`{what}` of `{name}`"));

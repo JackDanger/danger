@@ -1,4 +1,4 @@
-//! `effect NAME(a: T, ..) [-> R] by SPEC.ACTION [returns VAR];`: an effect that the host performs,
+//! `effect NAME(a: T, ..) [-> R] by SPEC.ACTION [returns VAR] [waits];`: an effect that the host performs,
 //! bound to an action of a spec that says what the host may do.
 //!
 //! The checker runs the action: a call is one step under the lock of the spec's state, the `shared`
@@ -117,7 +117,7 @@ fn blank(ty: &[Token]) -> String {
 /// where it ends (its `;`).
 fn declaration(tokens: &[Token], at: usize) -> Result<(Effect, usize)> {
     let line = tokens[at].line;
-    let bad = |why: &str| Error::at(line, format!("{why}: an effect is `effect NAME(a: T, ..) -> R by SPEC.ACTION;`, with `returns VAR` to give the spec's VAR after the action"));
+    let bad = |why: &str| Error::at(line, format!("{why}: an effect is `effect NAME(a: T, ..) -> R by SPEC.ACTION;`, with `returns VAR` to give the spec's VAR after the action, and `waits` before the `;` for a call that waits for an answer"));
     let name = tokens.get(at + 1).filter(|t| t.is_ident()).ok_or_else(|| bad("a name after `effect`"))?.text.clone();
     let open = at + 2;
     let close = close_of(tokens, open).ok_or_else(|| bad("its parameters"))?;
@@ -168,10 +168,14 @@ fn declaration(tokens: &[Token], at: usize) -> Result<(Effect, usize)> {
     } else {
         None
     };
+    let waits = tokens.get(k).is_some_and(|t| t.is("waits"));
+    if waits {
+        k += 1;
+    }
     if !tokens.get(k).is_some_and(|t| t.is(";")) {
         return Err(bad("`;` at the end"));
     }
-    let effect = Effect { name, params, ret, spec: spec.text.clone(), action: action.text.clone(), returns, action_params: Vec::new(), choices: Vec::new(), checked: Vec::new(), line };
+    let effect = Effect { name, params, ret, spec: spec.text.clone(), action: action.text.clone(), returns, action_params: Vec::new(), choices: Vec::new(), checked: Vec::new(), waits, line };
     Ok((effect, k))
 }
 
@@ -225,9 +229,15 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Effect>)> {
     for spec in specs.iter().filter(|s| used.contains(s.name.as_str())) {
         environment(&mut items, spec, &bound, &effects)?;
     }
-    let calls = calls(&rest, &effects)?;
+    let (calls, waiting) = calls(&rest, &effects)?;
     let mut out = toks(&items, first_line);
     out.extend(calls);
+    // A proc that waits in an effect's call is strongly fair, as a receive is: a call that an
+    // answer enables again and again is taken. A proc that is `unfair` or says its fairness keeps it.
+    let depth = depths(&out);
+    let said = |name: &str| (0..out.len()).any(|i| depth[i] == 0 && out[i].is("fair") && out.get(i + 2).is_some_and(|t| t.is(name)));
+    let strong: Vec<Token> = waiting.iter().filter(|n| !said(n)).flat_map(|name| toks(&format!("fair strong {name};"), first_line)).collect();
+    out.extend(strong);
     Ok((out, effects))
 }
 
@@ -369,6 +379,7 @@ fn environment(out: &mut String, spec: &Spec, bound: &BTreeSet<(String, String)>
             action_params: Vec::new(),
             choices: Vec::new(),
             checked: Vec::new(),
+            waits: false,
             line: action.line,
         };
         if let Some(e) = effects.iter().find(|e| e.name == effect.name) {
@@ -393,7 +404,7 @@ fn environment(out: &mut String, spec: &Spec, bound: &BTreeSet<(String, String)>
     for (k, e) in free.iter().enumerate() {
         write!(body, "if __dg_k < __dg_c{k} {{ __dg_eff_{e}_take(&mut *__dg_g, __dg_k); __dg_k = usize::MAX; }} else {{ __dg_k -= __dg_c{k}; }} ").unwrap();
     }
-    writeln!(out, "#[model] proc {s}_env daemon unfair {{ loop {{ lock __dg_g = {s} until ({enabled}) > 0 {{ {body}}} }} }}").unwrap();
+    writeln!(out, "#[model] #[environment] proc {s}_env daemon unfair {{ loop {{ lock __dg_g = {s} until ({enabled}) > 0 {{ {body}}} }} }}").unwrap();
     Ok(())
 }
 
@@ -648,8 +659,17 @@ fn __dg_traced<T: __DgJson>(name: &str, args: &[String], call: impl FnOnce() -> 
 
 /// Each call of an effect as statements: in the native build a call of the host, in the model the
 /// action, one step under the spec's lock.
-fn calls(tokens: &[Token], effects: &[Effect]) -> Result<Vec<Token>> {
+/// The tokens with each call written out, and the procs, not `unfair`, that make a call that waits.
+fn calls(tokens: &[Token], effects: &[Effect]) -> Result<(Vec<Token>, BTreeSet<String>)> {
     let depth = depths(tokens);
+    let mut waiting = BTreeSet::new();
+    // The proc or machine whose body holds `tokens[i]`, unless it is `unfair`.
+    let holder = |i: usize| -> Option<String> {
+        let at = (0..i).rev().find(|&j| depth[j] == 0 && (tokens[j].is("proc") || tokens[j].is("machine")) && tokens.get(j + 1).is_some_and(Token::is_ident))?;
+        let open = (at..i).find(|&j| tokens[j].is("{"))?;
+        let unfair = tokens[at..open].iter().any(|t| t.is("unfair"));
+        (!unfair).then(|| tokens[at + 1].text.clone())
+    };
     // Spec items are left as they are: an action does not call an effect.
     let mut in_spec = vec![false; tokens.len()];
     let mut i = 0;
@@ -727,12 +747,17 @@ fn calls(tokens: &[Token], effects: &[Effect]) -> Result<Vec<Token>> {
         let with = if names.is_empty() { String::new() } else { format!(", {list}") };
         let (s, n) = (&effect.spec, &effect.name);
         let assign = |value: &str| if effect.ret.is_some() { format!("__dg_r{fresh} = {value};") } else { format!("{value};") };
+        // `waits`: the call is disabled until the action allows an answer, as a `lock .. until` is.
+        if effect.waits {
+            waiting.extend(holder(i));
+        }
+        let wait = if effect.waits { format!(" until __dg_eff_{n}_count(&*__dg_s{fresh}{with}) > 0") } else { String::new() };
         if let Some(ret) = &effect.ret {
             writeln!(code, "let mut __dg_r{fresh}: {} = {};", render(ret), blank(ret)).unwrap();
         }
         writeln!(
             code,
-            "if __DG_HOSTED {{ {} }} else {{ lock __dg_s{fresh} = {s} {{ let __dg_n{fresh}: usize = __dg_eff_{n}_count(&*__dg_s{fresh}{with}); assert!(__dg_n{fresh} > 0, \"effect {n}: `{s}.{}` allows no answer here\"); let __dg_k{fresh}: usize = choose(0..__dg_n{fresh}); {} }} }}",
+            "if __DG_HOSTED {{ {} }} else {{ lock __dg_s{fresh} = {s}{wait} {{ let __dg_n{fresh}: usize = __dg_eff_{n}_count(&*__dg_s{fresh}{with}); assert!(__dg_n{fresh} > 0, \"effect {n}: `{s}.{}` allows no answer here (with `waits` the call would wait for one)\"); let __dg_k{fresh}: usize = choose(0..__dg_n{fresh}); {} }} }}",
             assign(&format!("__dg_eff_{n}({list})")),
             effect.action,
             assign(&format!("__dg_eff_{n}_take(&mut *__dg_s{fresh}{with}, __dg_k{fresh})"))
@@ -746,7 +771,7 @@ fn calls(tokens: &[Token], effects: &[Effect]) -> Result<Vec<Token>> {
         fresh += 1;
     }
     out.extend_from_slice(&tokens[emitted..]);
-    Ok(out)
+    Ok((out, waiting))
 }
 
 /// Whether an item is what an effect needs in a native build only: the host's C function, the call

@@ -321,6 +321,9 @@ pub struct Proc {
     pub total: bool,
     /// `#[may_panic]`: a panic that reaches its root ends it in `panicked`, not in a violation.
     pub may_panic: bool,
+    /// `#[environment]` on an `unfair` proc: the world outside, which may stop between its steps but
+    /// not inside one, so each lock it takes it releases in the same step.
+    pub environment: bool,
     pub mailbox: Option<Mailbox>,
     pub only: Option<Only>,
     pub body: Vec<Stmt>,
@@ -450,6 +453,8 @@ pub struct Effect {
     pub choices: Vec<(String, Tokens, Option<Tokens>)>,
     /// Whether each argument has a domain to be in (one without was given an empty domain).
     pub checked: Vec<bool>,
+    /// `waits`: a call waits until the action allows an answer, instead of failing the check.
+    pub waits: bool,
     pub line: u32,
 }
 

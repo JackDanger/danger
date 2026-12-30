@@ -175,7 +175,7 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
                 program.variants.push(Variant { name, line });
             }
             "proc" | "machine" if next_is_ident => {
-                let (only, total, may_panic) = proc_attributes(&attrs, &word, line)?;
+                let (only, total, may_panic, environment) = proc_attributes(&attrs, &word, line)?;
                 if may_panic && !program.unwinds {
                     return Err(Error::at(line, format!("`#[may_panic]` needs `#![panic(unwind)]`: without it a panic aborts, so no `{word}` ends in `panicked`")));
                 }
@@ -184,6 +184,10 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
                 proc.only = only;
                 proc.total = total;
                 proc.may_panic = may_panic;
+                if environment && !proc.unfair {
+                    return Err(Error::at(line, format!("an `#[environment]` `{word}` is `unfair`: the world outside is never made to move")));
+                }
+                proc.environment = environment;
                 program.procs.push(proc);
             }
             "cover" if next_is_ident => {
@@ -516,23 +520,24 @@ fn parse_fn_contract_attr(group: &[Token], contract: &mut FnContract) -> Result<
     Ok(true)
 }
 
-fn proc_attributes(attrs: &[Token], what: &str, line: u32) -> Result<(Option<Only>, bool, bool)> {
-    let (mut only, mut total, mut may_panic) = (None, false, false);
+fn proc_attributes(attrs: &[Token], what: &str, line: u32) -> Result<(Option<Only>, bool, bool, bool)> {
+    let (mut only, mut total, mut may_panic, mut environment) = (None, false, false, false);
     for group in attribute_groups(attrs) {
         match render(&group).as_str() {
             "# [ model ]" => only = Some(Only::Model),
             "# [ native ]" => only = Some(Only::Native),
             "# [ total ]" => total = true,
             "# [ may_panic ]" => may_panic = true,
+            "# [ environment ]" => environment = true,
             _ => {
-                return Err(Error::at(line, format!("a `{what}` takes only `#[model]`, `#[native]`, `#[total]` or `#[may_panic]`")))
+                return Err(Error::at(line, format!("a `{what}` takes only `#[model]`, `#[native]`, `#[total]`, `#[may_panic]` or `#[environment]`")))
             }
         }
     }
     if total && may_panic {
         return Err(Error::at(line, format!("a `#[total]` `{what}` cannot panic, so it takes no `#[may_panic]`")));
     }
-    Ok((only, total, may_panic))
+    Ok((only, total, may_panic, environment))
 }
 
 /// Rewrites `announce(E)` in `aux` code to hand `E` to every monitor; each keeps the events of the
@@ -991,6 +996,7 @@ impl Parser {
             dormant: false,
             total: false,
             may_panic: false,
+            environment: false,
             mailbox: None,
             only: None,
             body: Vec::new(),

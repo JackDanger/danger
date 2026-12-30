@@ -1230,6 +1230,54 @@ invariant bound: K.n <= 1;
     let bound = source.replace("proc cb", "effect k_expire() -> u64 by K.expire;\neffect k_spare(s: u64) by K.spare;\nproc cb");
     let run = p.run(&bound, &["check", "--json"]);
     assert_eq!((run.code, run.claim("never").as_str(), run.claim("bound").as_str()), (0, "settled checked", "settled checked"), "{}", run.text);
+    // The environment may stop, but never with the spec's lock held: a fair proc's liveness holds
+    // beside enabled free actions, with every step whole or split.
+    let live = "spec K {
+    var n: u64 = 0;
+    var noise: u64 = 0;
+    action tick(x: u64 in 0..1u64) when noise < 3 { noise = noise + 1; }
+    action ping(z: u64 in 0..3u64) when z == n + 1 { n = z; }
+}
+effect k_ping() -> u64 by K.ping;
+proc cb { let a: u64 = k_ping(); let b: u64 = k_ping(); }
+property pinged: eventually K.n == 2;
+";
+    for flags in [&["check", "--json"][..], &["check", "--json", "--fine"]] {
+        let run = p.run(live, flags);
+        assert_eq!((run.code, run.claim("pinged").as_str()), (0, "settled checked"), "{flags:?}: {}", run.text);
+    }
+}
+
+#[test]
+fn an_effect_that_waits_is_a_step_only_when_its_action_allows_an_answer() {
+    let p = Project::new("waits");
+    let source = include_str!("fixtures/hosted/waits.dg");
+    // The sync waits for the pump to take the queued event, and is fair once it may answer.
+    let run = p.run(source, &["check", "--json"]);
+    assert_eq!((run.code, run.claim("panic").as_str(), run.claim("replied").as_str()), (0, "settled checked", "settled checked"), "{}", run.text);
+    // Without `waits` a sync made while the event is queued has no answer, which is the bug it is.
+    let run = p.run(&source.replace("by Watch.sync waits;", "by Watch.sync;"), &["check", "--json"]);
+    assert_eq!((run.code, run.claim("panic").as_str()), (1, "broken broken"), "{}", run.text);
+    assert!(run.text.contains("`Watch.sync` allows no answer here"), "{}", run.text);
+    // With no pump the sync waits for ever: every proc is blocked, so it is a deadlock.
+    let run = p.run(&source.replace("proc pump", "proc pump unfair dormant"), &["check", "--json"]);
+    assert_eq!((run.code, run.claim("deadlock").as_str()), (1, "broken broken"), "{}", run.text);
+    // A call that an answer enables again and again is taken: the waiting proc is strongly fair.
+    let flip = "spec F {
+    var q: u64 = 0;
+    action up(x: u64 in 0..1u64) when q == 0 { q = 1; }
+    action down(x: u64 in 0..1u64) when q == 1 { q = 0; }
+    action sync(r: u64 in 0..1u64) when q == 0 { }
+}
+effect f_up() -> u64 by F.up waits;
+effect f_down() -> u64 by F.down waits;
+effect f_sync() -> u64 by F.sync waits;
+proc flip daemon { loop { let a: u64 = f_up(); let b: u64 = f_down(); } }
+proc client { let r: u64 = f_sync(); }
+property replied: eventually client.done();
+";
+    let run = p.run(flip, &["check", "--json"]);
+    assert_eq!((run.code, run.claim("replied").as_str()), (0, "settled checked"), "{}", run.text);
 }
 
 #[test]

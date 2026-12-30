@@ -519,6 +519,7 @@ fn fairness_items_name_procs() {
     let (_, model_rs) = compiles("shared x: u64 = 0;\nproc p { store x = 1; }\nfair strong p;");
     assert!(model_rs.contains("fn is_strong(pid: usize) -> bool {\n        if pid >= pid::base_p()"), "{model_rs}");
     rejected_with("proc p { }\nfair weak q;", "no proc or machine named `q`");
+    rejected_with("#[environment] proc p { }", "an `#[environment]` `proc` is `unfair`");
 }
 
 #[test]

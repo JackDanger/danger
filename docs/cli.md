@@ -483,9 +483,15 @@ state by value and anything else by reference, or as a copy where it borrows it 
 checker and in replay alike.
 
 In the model, a call to the effect is one step under the spec's lock: it fails when no answer is
-allowed. A spec action that no effect is bound to is the environment's step (an expiry, a lost
+allowed, which is a bug. An effect declared with `waits` before its `;`
+(`effect w_sync() -> u64 by Watch.sync waits;`) is a call that waits instead: the step is taken only
+when the action allows an answer, and until then the proc is blocked, as at a `lock .. until`. A
+state where every proc is blocked is a deadlock. A proc that makes such a call is strongly fair,
+as a receive is, unless it is `unfair` or a `fair` item says otherwise
+(`fixtures/hosted/waits.dg`: a sync reply that may not overtake a watch event a pump delivers). A spec action that no effect is bound to is the environment's step (an expiry, a lost
 message, another client): the model adds the `daemon unfair` proc `SPEC_env`, which, whenever such an
-action is enabled, may take it with any of its choices. Its parameters need domains. Being unfair,
+action is enabled, may take it with any of its choices, in one step that takes and releases the spec's lock (an
+`#[environment]` proc), so it can stop moving but never stop with the lock held. Its parameters need domains. Being unfair,
 it is never made to move, so no liveness claim rests on the environment; one that should binds an
 effect to the action and calls it from a fair proc. A bound action is taken
 only by its effect's calls, and the native build has no `SPEC_env`. In the native build and the `--lib` build it calls the host's `extern "C"` function of the
