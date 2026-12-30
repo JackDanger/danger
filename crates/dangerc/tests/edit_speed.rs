@@ -456,6 +456,24 @@ fn an_edit_of_a_large_package_is_quick() {
             ["    fn larger(&self, other: &Self) -> bool {", made],
             ["    fn added@(&self) -> u64 {\n        @\n    }\n    fn larger(&self, other: &Self) -> bool {", "names: HashMap::new() }"],
         ),
+        (
+            "another name for a constant",
+            "m318.rs",
+            [store, made],
+            ["pub const RENAMED_@: u64 = 5 + @;\n\npub fn uses_const() -> u64 {\n    RENAMED_@\n}\n\nimpl<T: Measure + Clone> Store<T> {", "names: HashMap::new() }"],
+        ),
+        (
+            "another name for a type alias",
+            "m319.rs",
+            [store, made],
+            ["pub type RenamedAlias@ = u64;\n\npub fn uses_alias(x: RenamedAlias@) -> u64 {\n    x ^ @\n}\n\nimpl<T: Measure + Clone> Store<T> {", "names: HashMap::new() }"],
+        ),
+        (
+            "another name for a trait",
+            "m324.rs",
+            [store, made],
+            ["pub trait RenamedTrait@ {\n    fn tag(&self) -> u64;\n}\n\nimpl RenamedTrait@ for Shape {\n    fn tag(&self) -> u64 {\n        @\n    }\n}\n\npub fn uses_trait() -> u64 {\n    Shape::Empty.tag()\n}\n\nimpl<T: Measure + Clone> Store<T> {", "names: HashMap::new() }"],
+        ),
     ] {
         let text = [old[0], old[1], run];
         let taken = rust.edit_all(file, &text, |index, n| match index {

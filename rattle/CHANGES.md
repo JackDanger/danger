@@ -11,7 +11,7 @@ demo directory (362 MiB) is omitted from this monorepo copy.
 Per Section 4(b) of the [Apache License, Version 2.0](LICENSE), all modified source, proof,
 script, build, and documentation files carry prominent modification notices (`Modified by Jack
 Danger for Danger, 2026`), and this document provides an overview and complete inventory of
-all **1156 modified files**. The initial import also included 419 new files.
+all **1165 modified files**. The initial import also included 419 new files.
 
 ## Summary of Fork Modifications and Extensions
 
@@ -39,6 +39,9 @@ all **1156 modified files**. The initial import also included 419 new files.
   (`build/objects/src/pfacts.rt`), `f32`/`f64`/`fsqrt`/`fneg` FP register caching and direct FP
   loads/stores (`arm64/src/buf/copies/doubles.rt`), and 2x inner-loop unrolling for proved-safe
   kernels (`arm64/src/emit.rt`).
+- **Incremental header edits:** In-place removal and renaming of types, type aliases, constants,
+  and traits (with their impls, trait methods, and `Computing` state) without resolving the whole
+  crate (`resolve/src/update/{gone,difference,file,replaced}.rt`, `driver/src/{constants,scope/steps,scope/updating}.rt`).
 - **Developer tooling & AnTT fix:** Fast-loop iteration scripts (`rattle/dev/{fastloop,seed,smoke}.sh`)
   and artifact handling fix in `antt/crates/antt-elab/src/artifact.rs`.
 
@@ -55,7 +58,7 @@ notice (modified by Jack Danger for Danger, 2026):
 - `rattle/tests/errors/tests/conditions.stderr` — Golden compiler stderr test fixture
 - `rattle/tests/errors/tests/in_macro.stderr` — Golden compiler stderr test fixture
 
-## Complete List of Modified Files (1156)
+## Complete List of Modified Files (1165)
 
 ### Root (2)
 
@@ -71,7 +74,7 @@ notice (modified by Jack Danger for Danger, 2026):
 - `x86-model/x86-user/antt/X86User/Exec/PlainHost.antt`
 - `x86-model/x86-user/lean/X86User/Exec/PlainHost.lean`
 
-### rattle/ (1151)
+### rattle/ (1160)
 
 - `rattle/bazel/BUILD.bazel`
 - `rattle/bazel/limits.bzl`
@@ -348,6 +351,7 @@ notice (modified by Jack Danger for Danger, 2026):
 - `rattle/compiler/cli/verified/src/front.rt`
 - `rattle/compiler/driver/src/bodies.rt`
 - `rattle/compiler/driver/src/checked.rt`
+- `rattle/compiler/driver/src/constants.rt`
 - `rattle/compiler/driver/src/constants/worker.rt`
 - `rattle/compiler/driver/src/error.rt`
 - `rattle/compiler/driver/src/imports.rt`
@@ -359,6 +363,8 @@ notice (modified by Jack Danger for Danger, 2026):
 - `rattle/compiler/driver/src/passes.rt`
 - `rattle/compiler/driver/src/passes/borrows.rt`
 - `rattle/compiler/driver/src/passes/failures.rt`
+- `rattle/compiler/driver/src/scope/updating.rt`
+- `rattle/compiler/driver/tests/src/edits.rt`
 - `rattle/compiler/elaborate/src/context/known.rt`
 - `rattle/compiler/elaborate/src/context/shapes.rt`
 - `rattle/compiler/elaborate/src/derived.rt`
@@ -480,6 +486,7 @@ notice (modified by Jack Danger for Danger, 2026):
 - `rattle/compiler/resolve/src/collect/options.rt`
 - `rattle/compiler/resolve/src/collect/source.rt`
 - `rattle/compiler/resolve/src/definitions.rt`
+- `rattle/compiler/resolve/src/definitions/named_traits.rt`
 - `rattle/compiler/resolve/src/error.rt`
 - `rattle/compiler/resolve/src/headers.rt`
 - `rattle/compiler/resolve/src/headers/extern_function.rt`
@@ -497,6 +504,11 @@ notice (modified by Jack Danger for Danger, 2026):
 - `rattle/compiler/resolve/src/scope.rt`
 - `rattle/compiler/resolve/src/scope/implicit.rt`
 - `rattle/compiler/resolve/src/steps/derived.rt`
+- `rattle/compiler/resolve/src/update.rt`
+- `rattle/compiler/resolve/src/update/changes.rt`
+- `rattle/compiler/resolve/src/update/difference.rt`
+- `rattle/compiler/resolve/src/update/file.rt`
+- `rattle/compiler/resolve/src/update/replaced.rt`
 - `rattle/compiler/resolve/tests/loader/BUILD.bazel`
 - `rattle/compiler/resolve/tests/loader/src/lib.rt`
 - `rattle/compiler/resolve/tests/src/errors.rt`
