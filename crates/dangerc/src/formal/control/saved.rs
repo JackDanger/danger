@@ -175,6 +175,13 @@ pub fn beside(source: &Path) -> PathBuf {
 }
 
 impl Book {
+    /// What every proof of the file says may happen.
+    pub fn granted(&self) -> Vec<super::eval::Kind> {
+        use super::eval::Kind::{Overflow, Panic};
+        let all = |claim: &str| self.blocks.iter().filter(|b| b.open.is_none()).all(|b| b.given.iter().any(|g| g == claim));
+        [("overflow", Overflow), ("panic", Panic)].into_iter().filter(|(claim, _)| all(claim)).map(|(_, kind)| kind).collect()
+    }
+
     /// The book beside `source`, or nothing if there is none.
     pub fn load(source: &Path) -> Option<Book> {
         let path = beside(source);

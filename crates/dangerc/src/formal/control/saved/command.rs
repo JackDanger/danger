@@ -795,7 +795,10 @@ fn decide_as(request: &Request, module: &str, program: &Program) -> Result<Answe
     let file = beside(&request.file);
     let book = Book::load(&request.file);
     match &book {
-        Some(book) if !request.fresh => trail::follow(&book.trail),
+        Some(book) if !request.fresh => {
+            trail::follow(&book.trail);
+            trail::grant(if request.check { book.granted() } else { Vec::new() });
+        }
         _ => trail::forget(),
     }
     let goals = stated(program);

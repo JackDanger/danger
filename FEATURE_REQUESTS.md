@@ -320,10 +320,9 @@ Where one does not hold yet, the gap is a request below.
   (`owed += 19`, `repaid += 9`) `mops + owed <= credit + repaid` proves alone. Done when an
   unsigned subtraction guarded by a lemma's lower bound proves like the addition it replaces.
 - **Check a saved proof about messages in seconds.** A check from an empty cache takes 9 CPU-seconds for
-  `examples/two_phase_commit.dg`, 19 for `examples/termination.dg` and 48 for `examples/paxos.dg` on a busy machine of 8 cores.
+  `examples/two_phase_commit.dg`, 19 for `examples/termination.dg` and 35 for `examples/paxos.dg` on a busy machine of 8 cores.
   The file names what each costly question needs and what settles it (`saved/trail.rs`). What is left are
-  the questions themselves, tries that give up on questions too cheap for an entry, and in `paxos.dg`
-  a tenth on where it may panic, which its file could say.
+  the questions themselves and tries that give up on questions too cheap for an entry.
   Done when uncached `--check` finishes in seconds and only encodes touched messages.
 - **Show overflows that need billions of steps beside weak orderings.** The engine follows one process
   that repeats a loop, or several that take turns (`infer/pump.rs`). A weak ordering or a mailbox leaves
@@ -348,7 +347,7 @@ Where one does not hold yet, the gap is a request below.
   part, so `panic`, `overflow` and `deadlock` stay open there. Done when they prove from the lemmas.
 - **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 130 CPU-seconds for
   `paxos.dg`, 110 for `termination.dg`, 85 for `two_phase_commit.dg`, 44 for `gzippy_ring.dg` and 20 for
-  `mpmc_queue.dg`, and `prove --check` 48, 19, 9, 0.7 and 10. About two thirds of it is z3 and most of the rest
+  `mpmc_queue.dg`, and `prove --check` 35, 19, 9, 0.7 and 10. About two thirds of it is z3 and most of the rest
   the built-in solver, half of which goes to making the clauses of a question. To measure this, give each run a new `DANGER_SHARED_DIR` and `DANGER_TARGET_DIR` and a new
   folder for the program. Most of what is left goes to attempts that spend their whole limit, and to asking which facts
   each step rests on once a proof is found (`saved/reduce.rs`). A repeated recheck takes 0.01 CPU-seconds

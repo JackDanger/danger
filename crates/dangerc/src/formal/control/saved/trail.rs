@@ -1,15 +1,20 @@
 //! What the costly questions of a proof needed, kept in its file: which hypotheses, and which way of asking.
 //!
 //! Most of the work of such a question goes to finding them. A check starts from what the file names
-//! and asks the solver all the same, so a wrong trail costs time and never proves a claim. An entry is found by the
+//! and asks the solver all the same, so a wrong trail costs time and never proves a claim. Only a line that may
+//! overflow or panic is not asked about again, where every claim of the file allows for that ([`grant`]). An entry is found by the
 //! text of its question, so after an edit those of other questions still serve.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use super::super::eval::Kind;
+
 /// The work of a question that is worth an entry. On three protocols these are a fifth to two thirds of the
 /// entries and nine tenths of the work.
 const COSTLY: u64 = 1_000_000;
+/// The only way of a question that nothing settled.
+const OPEN: u32 = 64;
 /// The most entries of a file.
 const MOST: usize = 1000;
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -36,9 +41,11 @@ struct Walked {
     /// Those of `known` that a question asked for.
     used: Trail,
     new: Trail,
+    /// What the file says may happen in every claim that it proves.
+    given: Vec<Kind>,
 }
 
-static WALKED: Mutex<Walked> = Mutex::new(Walked { known: Trail::new(), used: Trail::new(), new: Trail::new() });
+static WALKED: Mutex<Walked> = Mutex::new(Walked { known: Trail::new(), used: Trail::new(), new: Trail::new(), given: Vec::new() });
 
 /// Names a question by its text. It is the same in every build and on every machine.
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +70,23 @@ pub fn follow(trail: &Trail) {
     if !trail.is_empty() {
         WALKED.lock().unwrap().known.extend(trail.clone());
     }
+}
+
+/// Takes the file's word for the lines that it says may do one of `given`, which no claim of it rules out.
+/// So a wrong entry leaves such a line open and takes nothing from any claim.
+pub fn grant(given: Vec<Kind>) {
+    WALKED.lock().unwrap().given = given;
+}
+
+/// Whether the file says that nothing rules out `kind` in the question `name`.
+pub fn is_open(name: Name, kind: Kind) -> bool {
+    let walked = WALKED.lock().unwrap();
+    walked.given.contains(&kind) && walked.known.get(&name.short()).is_some_and(|needed| needed.ways == [OPEN])
+}
+
+/// What to note of such a question.
+pub fn open(name: Name) -> Note {
+    (name, Needed { places: Vec::new(), ways: vec![OPEN] }, COSTLY)
 }
 
 /// Starts every question from nothing again.
@@ -184,6 +208,18 @@ fn taken(left: &mut &[u8]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_is_taken_as_open_only_where_every_claim_allows_it() {
+        let name = Name::of(7_100_001);
+        let (_, needed, _) = open(name);
+        follow(&Trail::from([(name.short(), needed), (Name::of(7_100_002).short(), Needed::default())]));
+        assert!(!is_open(name, Kind::Overflow));
+        grant(vec![Kind::Overflow]);
+        assert!(is_open(name, Kind::Overflow) && !is_open(name, Kind::Panic) && !is_open(Name::of(7_100_002), Kind::Overflow));
+        grant(Vec::new());
+        assert!(!is_open(name, Kind::Overflow));
+    }
 
     #[test]
     fn a_trail_reads_back_as_it_was_written() {

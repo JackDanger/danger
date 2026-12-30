@@ -2288,7 +2288,7 @@ impl Search<'_, '_> {
                     continue;
                 }
                 let safe = self.terms.not(site.when);
-                let verdict = if few { self.averted(&mut z3, risk, &hypotheses, safe) } else { self.refute(&mut z3, &[safe], &mut declared) };
+                let verdict = if few { self.averted(&mut z3, risk, &hypotheses, safe, site.kind) } else { self.refute(&mut z3, &[safe], &mut declared) };
                 match verdict {
                     Ok(Verdict::Unsat) => {}
                     Ok(_) | Err(Halt::Work) => drop(open.insert((site.line, site.kind))),

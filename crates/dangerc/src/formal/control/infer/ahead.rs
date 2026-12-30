@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
+use super::super::saved::trail;
 use super::super::term::Set;
 use super::super::solver::{Alone, Halt, Meter, Solver, Verdict};
 use super::ask::{Question, LAST_WAVE};
@@ -125,10 +126,18 @@ impl Search<'_, '_> {
 
     /// Whether a step keeps clear of an overflow or panic, which `safe` says. A few of the `hypotheses`
     /// usually tell.
-    pub(super) fn averted(&mut self, z3: &mut Solver, risk: &Risk<'_>, hypotheses: &[super::T], safe: super::T) -> Result<Verdict, Halt> {
+    pub(super) fn averted(&mut self, z3: &mut Solver, risk: &Risk<'_>, hypotheses: &[super::T], safe: super::T, kind: Kind) -> Result<Verdict, Halt> {
         let known: Vec<super::T> = risk.when.iter().chain(&self.system.shape).copied().collect();
+        let name = known.iter().chain(hypotheses).chain([&safe]).fold(trail::Name::of(hypotheses.len()), |name, t| name.and(&self.terms.text(*t)));
+        if trail::is_open(name, kind) {
+            return Ok(Verdict::Unknown);
+        }
         let lemmas: Vec<super::T> = risk.case.known.iter().flatten().copied().collect();
-        Ok(self.judged(z3, &Question { known: &known, others: hypotheses, stated: &[], lemmas: &lemmas, claim: safe, skolems: &[] }, None)?.0)
+        let verdict = self.judged(z3, &Question { known: &known, others: hypotheses, stated: &[], lemmas: &lemmas, claim: safe, skolems: &[] }, None)?.0;
+        if verdict != Verdict::Unsat {
+            self.meter.note(trail::open(name));
+        }
+        Ok(verdict)
     }
 
     /// Asks whether each step in `all` can overflow or panic, as if none did. `open` are the places
@@ -192,7 +201,7 @@ impl Search<'_, '_> {
                             continue;
                         }
                         let hypotheses = own.risked(spot.risk, alive, proving);
-                        if own.averted(&mut z3, spot.risk, &hypotheses, spot.safe)? != Verdict::Unsat {
+                        if own.averted(&mut z3, spot.risk, &hypotheses, spot.safe, spot.at.1)? != Verdict::Unsat {
                             open.lock().unwrap().insert(spot.at);
                         }
                     }

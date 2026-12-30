@@ -614,6 +614,16 @@ fn an_attempt_at_every_size_ends_at_the_first_claim_that_needs_one() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("invariant `fewer`: proved for runs of every length, only with N = 3"));
 }
 
+/// The exit code of a check, what it prints and the work that it takes, which is the same on every machine.
+fn checked(name: &str, source: &str, proof: &str) -> (Option<i32>, String, u64) {
+    let dir = Dir::new(name, source);
+    dir.write("m.proof", proof);
+    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let trace = String::from_utf8_lossy(&out.stderr);
+    let spent = |line: &str| line.split_once(" claims open, ")?.1.split(' ').next()?.parse::<u64>().ok();
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), trace.lines().filter_map(spent).sum())
+}
+
 /// The trail names what the costly questions need, so a check need not find it again.
 #[test]
 fn a_trail_saves_a_check_a_quarter_of_its_work() {
@@ -622,13 +632,9 @@ fn a_trail_saves_a_check_a_quarter_of_its_work() {
     let proof = read("two_phase_commit.proof");
     let (bare, _) = proof.split_once("trail {").unwrap();
     let work = |name: &str, proof: &str| -> u64 {
-        let dir = Dir::new(name, &read("two_phase_commit.dg"));
-        dir.write("m.proof", proof);
-        let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
-        let trace = String::from_utf8_lossy(&out.stderr);
-        let spent = |line: &str| line.split_once(" claims open, ")?.1.split(' ').next()?.parse::<u64>().ok();
-        trace.lines().filter_map(spent).sum()
+        let (code, said, work) = checked(name, &read("two_phase_commit.dg"), proof);
+        assert_eq!(code, Some(0), "{said}");
+        work
     };
     let (with, without) = (work("trail", &proof), work("no-trail", bare));
     assert!(with * 4 < without * 3, "{with} {without}");
@@ -648,6 +654,26 @@ fn a_check_seldom_tries_a_costly_way_that_gives_up() {
     let costly: Vec<&str> = trace.lines().filter(|line| limit(line).is_some_and(|most| most >= 1_000_000)).collect();
     let gave_up = costly.iter().filter(|line| line.contains(": Unknown, ")).count();
     assert!(costly.len() > 100 && gave_up < 50, "{gave_up} of {}", costly.len());
+}
+
+/// The file says that line 6 may overflow, which its claim allows for. It is read as before without that.
+#[test]
+fn a_check_does_not_ask_again_about_a_line_that_the_file_leaves_open() {
+    let source = "enum Msg { Add { n: u8 } }\nshared low: u8 = 0;\nshared high: u8 = 1;\n\
+                  proc source[i in 0..2] daemon { send to sink: Msg::Add { n: 1 }; label again; send to sink: Msg::Add { n: 1 }; }\n\
+                  proc sink daemon mailbox<Msg> {\n    loop { receive { Msg::Add { n } => { fetch high += n; fetch low += n; } } }\n}\n\
+                  lemma small: forall Msg::Add { n } in sent { n == 1 };\ninvariant ahead: low < high;\n";
+    let dir = Dir::new("open-line", source);
+    dir.prove(&["--fresh"], 2);
+    let proof = dir.proof().unwrap();
+    let check = |name: &str, proof: &str| checked(name, source, proof);
+    let (code, said, few) = check("open-line-trail", &proof);
+    let (bare, _) = proof.split_once("// What the costly").unwrap();
+    let (_, same, more) = check("open-line-bare", bare);
+    assert!(code == Some(0) && said == same && said.contains("line 6: `overflow` is not proved"), "{said}\n{same}");
+    assert!(few < more, "{few} {more}");
+    let (code, said, _) = check("open-line-ungiven", &proof.replace("    given overflow;\n", ""));
+    assert!(code == Some(2) && said.contains("now it rests on `overflow`"), "{said}");
 }
 
 /// `few` holds of wrapping counters too, and `ahead` only until one wraps, so a check tries no more of it.

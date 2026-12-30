@@ -78,6 +78,15 @@ fn a_wrong_trail_proves_nothing_and_hides_nothing() {
     assert!(!proves(&["eager".to_owned()], BUDGET / 10));
 }
 
+#[test]
+fn a_file_grants_what_every_proof_of_it_is_given() {
+    use crate::formal::control::eval::Kind::{Overflow, Panic};
+    let granted = |text: &str| Book::parse(text).granted();
+    assert_eq!(granted("proof a { given overflow; given panic; }\nproof b { given overflow; }\nproof panic { open; }"), [Overflow]);
+    assert_eq!(granted("proof a { given panic; given overflow; }"), [Overflow, Panic]);
+    assert!(granted("proof a { given overflow; }\nproof b { }").is_empty());
+}
+
 /// Claims proved apart each say what they hold, and a check holds no more than that for each.
 #[test]
 fn a_file_says_what_each_claim_holds() {
