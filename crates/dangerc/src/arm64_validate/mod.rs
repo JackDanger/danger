@@ -1,0 +1,1209 @@
+//! Post-link AArch64 binary validation (`M7-validate` parity).
+//!
+//! Adapted from [`punnerud/rattle-mpe`](https://github.com/punnerud/rattle-mpe)
+//! (`M7-validate/`: `check_relink.py`, `mutations.py`, `Bridge.antt`,
+//! `Final.antt`, `Rebased.antt`, Apache-2.0).
+//!
+//! Validates linked AArch64 Mach-O (`__TEXT,__text`) and ELF64 (`.text`)
+//! executables after linking:
+//! 1. Decodes AArch64 32-bit instruction words across atomics & barriers
+//!    (`LDAR`/`LDAPR`, `STLR`, `LDAXR`/`STLXR`, `LDADDAL`/`SWPAL`/`CASAL`,
+//!    `DMB ISH`/`DMB ISHLD`, `DSB`, `ISB`, `SVC`), control flow (`B`, `BL`,
+//!    `BLR`, `BR`, `RET`, `CBZ`/`CBNZ`, `TBZ`/`TBNZ`, `B.cond`), stack frames
+//!    (`STP`/`LDP` with `SP`/`X29`/`X30`), address/arithmetic (`ADR`/`ADRP`,
+//!    `ADD`/`SUB`), and forbidden traps/privileged system registers (`BRK`,
+//!    `HLT`, `MRS`/`MSR` outside `TPIDR_EL0`, unverified indirect `BR`).
+//! 2. Enforces container security invariants: W^X (`LC_SEGMENT_64` `__TEXT`
+//!    and ELF64 `SHF_EXECINSTR`/`PT_LOAD` never writable+executable) and valid
+//!    entry points (`LC_MAIN` / `e_entry` inside executable text).
+//! 3. Performs per-symbol MIR-to-binary structural cross-checks
+//!    (`MirSymbolExpectation` + `validate_mir_against_binary`), verifying
+//!    atomic/barrier counts, direct `BL` call targets, stack-frame/return
+//!    structure, and absence of relaxed ops, backed by `proofs/src/ArmPostLink.antt`,
+//!    `proofs/src/Replay.antt`, `proofs/src/ArmHandovers.antt`, and
+//!    `proofs/src/ArmSpawnOrder.antt`.
+//! 4. Verifies deterministic relinking (`verify_deterministic_relink`): checks
+//!    that relinking the same inputs produces byte-identical executable text
+//!    segments and identical SHA-256 digests after Mach-O `LC_UUID` and
+//!    `LC_CODE_SIGNATURE` normalization.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use crate::cli::quoted;
+use crate::cli::toolchain::sha256_bytes;
+
+/// JSON schema identifier for `danger validate-arm64 --json` and `--receipt`.
+pub const VALIDATION_SCHEMA: &str = "danger-arm64-validate/v1";
+
+
+mod binary;
+mod decode;
+mod expectations;
+#[cfg(test)]
+mod tests;
+
+pub use self::binary::{normalize_binary_for_relink, BinaryFormat};
+pub use self::decode::{decode_word, BarrierDomain, DecodedInsn, SYSREG_TPIDR_EL0};
+#[cfg(test)]
+use self::decode::LseOp;
+pub use self::expectations::{
+    extract_mir_expectations_from_file, extract_mir_expectations_from_ir, FrameExpectation,
+    MirSymbolExpectation, OrderingContract, SymbolValidationSummary,
+};
+
+use self::binary::{parse_binary, symbol_at, symbol_matches_name, SymbolRange, TextSection};
+#[cfg(test)]
+use self::binary::{
+    CPU_TYPE_ARM64, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_AARCH64, LC_CODE_SIGNATURE, LC_MAIN,
+    LC_SEGMENT_64, LC_SYMTAB, LC_UUID, MH_MAGIC_64, PF_W, PF_X, PT_LOAD, SHF_EXECINSTR, SHF_WRITE,
+    SHT_SYMTAB,
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpcodeCounts {
+    pub ldar: usize,
+    pub ldapr: usize,
+    pub stlr: usize,
+    pub ldaxr: usize,
+    pub stlxr: usize,
+    pub ldxr: usize,
+    pub stxr: usize,
+    pub rmw_acq_rel: usize,
+    pub rmw_weak: usize,
+    pub cas_acq_rel: usize,
+    pub cas_weak: usize,
+    pub dmb_ish: usize,
+    pub dmb_ishld: usize,
+    pub dmb_sy: usize,
+    pub dsb: usize,
+    pub isb: usize,
+    pub svc: usize,
+    pub branch: usize,
+    pub call: usize,
+    pub indirect_call: usize,
+    pub indirect_branch: usize,
+    pub ret: usize,
+    pub cond_branch: usize,
+    pub frame_stp: usize,
+    pub frame_ldp: usize,
+    pub adr: usize,
+    pub add_sub: usize,
+    pub brk: usize,
+    pub hlt: usize,
+    pub sysreg_tpidr_el0: usize,
+    pub sysreg_other: usize,
+    pub nop: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Violation {
+    pub vaddr: u64,
+    pub word: u32,
+    pub symbol: Option<String>,
+    pub reason: String,
+}
+
+
+#[derive(Clone, Debug)]
+pub struct ValidationReport {
+    pub format: BinaryFormat,
+    pub text_bytes: usize,
+    pub instruction_count: usize,
+    pub text_sha256: String,
+    pub wx_ok: bool,
+    pub entry_point: Option<u64>,
+    pub counts: OpcodeCounts,
+    pub symbol_checks: Vec<SymbolValidationSummary>,
+    pub violations: Vec<Violation>,
+    pub verdict_digest: String,
+}
+
+impl ValidationReport {
+    /// Renders a deterministic structured JSON report suitable for CI and
+    /// `--receipt` embedding (`schema: "danger-arm64-validate/v1"`).
+    pub fn to_json(&self, relink: Option<&RelinkReport>) -> String {
+        let status = if self.violations.is_empty() {
+            "ok"
+        } else {
+            "failed"
+        };
+        let entry_json = match self.entry_point {
+            Some(addr) => quoted(&format!("{addr:#x}")),
+            None => "null".to_string(),
+        };
+        let symbols_json: Vec<String> = self
+            .symbol_checks
+            .iter()
+            .map(|s| {
+                let targets: Vec<String> = s.call_targets.iter().map(|t| quoted(t)).collect();
+                format!(
+                    "{{\"symbol\":{},\"start\":{},\"end\":{},\"instructions\":{},\"acquire_loads\":{},\"release_stores\":{},\"rmw_acq_rel\":{},\"dmb_ish\":{},\"frame_stp\":{},\"frame_ldp\":{},\"returns\":{},\"call_targets\":[{}],\"ok\":{}}}",
+                    quoted(&s.symbol),
+                    quoted(&format!("{:#x}", s.start)),
+                    quoted(&format!("{:#x}", s.end)),
+                    s.instructions,
+                    s.acquire_loads,
+                    s.release_stores,
+                    s.rmw_acq_rel,
+                    s.dmb_ish,
+                    s.frame_stp,
+                    s.frame_ldp,
+                    s.returns,
+                    targets.join(","),
+                    s.ok,
+                )
+            })
+            .collect();
+        let violations_json: Vec<String> = self
+            .violations
+            .iter()
+            .map(|v| {
+                let sym = v.symbol.as_deref().map_or_else(|| "null".to_string(), quoted);
+                format!(
+                    "{{\"vaddr\":{},\"word\":{},\"symbol\":{},\"reason\":{}}}",
+                    quoted(&format!("{:#x}", v.vaddr)),
+                    quoted(&format!("{:#010x}", v.word)),
+                    sym,
+                    quoted(&v.reason),
+                )
+            })
+            .collect();
+        let relink_json = match relink {
+            Some(r) => format!(
+                ",\"relink\":{{\"deterministic\":true,\"format\":{},\"text_bytes\":{},\"text_sha256\":{},\"normalized_sha256\":{}}}",
+                quoted(r.format.as_str()),
+                r.text_bytes,
+                quoted(&r.text_sha256),
+                quoted(&r.normalized_sha256),
+            ),
+            None => String::new(),
+        };
+        format!(
+            "{{\"schema\":{},\"status\":{},\"verdict_digest\":{},\"format\":{},\"wx_ok\":{},\"entry_point\":{},\"text_bytes\":{},\"instructions\":{},\"text_sha256\":{},\"counts\":{{\"ldar\":{},\"ldapr\":{},\"stlr\":{},\"ldaxr\":{},\"stlxr\":{},\"rmw_acq_rel\":{},\"cas_acq_rel\":{},\"dmb_ish\":{},\"dmb_ishld\":{},\"dmb_sy\":{},\"svc\":{},\"branch\":{},\"call\":{},\"indirect_call\":{},\"indirect_branch\":{},\"ret\":{},\"cond_branch\":{},\"frame_stp\":{},\"frame_ldp\":{},\"adr\":{},\"add_sub\":{},\"brk\":{},\"hlt\":{},\"sysreg_tpidr_el0\":{},\"sysreg_other\":{}}},\"symbols\":[{}],\"violations\":[{}]{relink_json}}}",
+            quoted(VALIDATION_SCHEMA),
+            quoted(status),
+            quoted(&self.verdict_digest),
+            quoted(self.format.as_str()),
+            self.wx_ok,
+            entry_json,
+            self.text_bytes,
+            self.instruction_count,
+            quoted(&self.text_sha256),
+            self.counts.ldar,
+            self.counts.ldapr,
+            self.counts.stlr,
+            self.counts.ldaxr,
+            self.counts.stlxr,
+            self.counts.rmw_acq_rel,
+            self.counts.cas_acq_rel,
+            self.counts.dmb_ish,
+            self.counts.dmb_ishld,
+            self.counts.dmb_sy,
+            self.counts.svc,
+            self.counts.branch,
+            self.counts.call,
+            self.counts.indirect_call,
+            self.counts.indirect_branch,
+            self.counts.ret,
+            self.counts.cond_branch,
+            self.counts.frame_stp,
+            self.counts.frame_ldp,
+            self.counts.adr,
+            self.counts.add_sub,
+            self.counts.brk,
+            self.counts.hlt,
+            self.counts.sysreg_tpidr_el0,
+            self.counts.sysreg_other,
+            symbols_json.join(","),
+            violations_json.join(","),
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RelinkReport {
+    pub format: BinaryFormat,
+    pub text_bytes: usize,
+    pub text_sha256: String,
+    pub normalized_sha256: String,
+}
+
+/// in the same symbol, optionally followed by `ADD`/`SUB`/`LDR` targeting `rn`).
+fn br_matches_switch_table(
+    section: &TextSection,
+    idx: usize,
+    rn: u8,
+    symbols: &[SymbolRange],
+) -> bool {
+    let cur_vaddr = section.vaddr + (idx as u64) * 4;
+    let cur_sym = symbol_at(symbols, cur_vaddr);
+    let lookback_start = idx.saturating_sub(6);
+    let mut saw_adr = false;
+    let mut writes_rn = false;
+    for prev_idx in lookback_start..idx {
+        let prev_vaddr = section.vaddr + (prev_idx as u64) * 4;
+        if symbol_at(symbols, prev_vaddr) != cur_sym {
+            continue;
+        }
+        let off = prev_idx * 4;
+        let prev_word = u32::from_le_bytes([
+            section.bytes[off],
+            section.bytes[off + 1],
+            section.bytes[off + 2],
+            section.bytes[off + 3],
+        ]);
+        match decode_word(prev_word) {
+            DecodedInsn::Adr { rd, .. } => {
+                saw_adr = true;
+                if rd == rn {
+                    writes_rn = true;
+                }
+            }
+            DecodedInsn::AddSubImm { rd, .. } | DecodedInsn::AddSubReg { rd, .. } => {
+                if rd == rn {
+                    writes_rn = true;
+                }
+            }
+            DecodedInsn::PlainLoad if (prev_word & 0x1F) as u8 == rn => {
+                writes_rn = true;
+            }
+            _ => {}
+        }
+    }
+    saw_adr && writes_rn
+}
+
+fn compute_verdict_digest(
+    format: BinaryFormat,
+    text_sha256: &str,
+    wx_ok: bool,
+    entry_point: Option<u64>,
+    counts: &OpcodeCounts,
+    symbol_checks: &[SymbolValidationSummary],
+    violations: &[Violation],
+) -> String {
+    let mut payload = format!(
+        "v1|{}|{}|wx={}|entry={:?}|ldar={}|ldapr={}|stlr={}|rmw={}|cas={}|dmb={}|br={}|bl={}|ret={}|stp={}|ldp={}|brk={}|hlt={}|sys={}",
+        format.as_str(),
+        text_sha256,
+        wx_ok,
+        entry_point,
+        counts.ldar,
+        counts.ldapr,
+        counts.stlr,
+        counts.rmw_acq_rel,
+        counts.cas_acq_rel,
+        counts.dmb_ish,
+        counts.branch,
+        counts.call,
+        counts.ret,
+        counts.frame_stp,
+        counts.frame_ldp,
+        counts.brk,
+        counts.hlt,
+        counts.sysreg_other,
+    );
+    for s in symbol_checks {
+        payload.push_str(&format!(
+            "|sym:{}@{:#x}..{:#x}:ok={}",
+            s.symbol, s.start, s.end, s.ok
+        ));
+    }
+    for v in violations {
+        payload.push_str(&format!("|viol:{:#x}:{:#x}:{}", v.vaddr, v.word, v.reason));
+    }
+    sha256_bytes(payload.as_bytes())
+}
+
+fn format_violations_error(report: &ValidationReport) -> String {
+    let mut msg = format!(
+        "AArch64 post-link validation failed ({} violation{}):",
+        report.violations.len(),
+        if report.violations.len() == 1 {
+            ""
+        } else {
+            "s"
+        }
+    );
+    for v in &report.violations {
+        let loc = match &v.symbol {
+            Some(sym) => format!("{sym} @ {:#x} ({:#010x})", v.vaddr, v.word),
+            None if v.vaddr != 0 => format!("{:#x} ({:#010x})", v.vaddr, v.word),
+            None => "binary".to_string(),
+        };
+        msg.push_str(&format!("\n  - {loc}: {}", v.reason));
+    }
+    msg
+}
+
+fn evaluate_binary(
+    bytes: &[u8],
+    contract: &OrderingContract,
+    expectations: &[MirSymbolExpectation],
+) -> Result<ValidationReport, String> {
+    let parsed = parse_binary(bytes)?;
+    let mut text_concat = Vec::new();
+    let mut counts = OpcodeCounts::default();
+    let mut violations = Vec::new();
+
+    let wx_ok = parsed.wx_violations.is_empty();
+    if contract.forbid_wx_segments {
+        for reason in &parsed.wx_violations {
+            violations.push(Violation {
+                vaddr: 0,
+                word: 0,
+                symbol: None,
+                reason: reason.clone(),
+            });
+        }
+    }
+    if let Some(reason) = &parsed.entry_violation {
+        violations.push(Violation {
+            vaddr: parsed.entry_point.unwrap_or(0),
+            word: 0,
+            symbol: None,
+            reason: reason.clone(),
+        });
+    }
+
+    for section in &parsed.sections {
+        if section.bytes.len() % 4 != 0 {
+            return Err(format!(
+                "executable section at {:#x} has unaligned length {} (not a multiple of 4)",
+                section.vaddr,
+                section.bytes.len()
+            ));
+        }
+        text_concat.extend_from_slice(&section.bytes);
+
+        for (idx, chunk) in section.bytes.as_chunks::<4>().0.iter().enumerate() {
+            let word = u32::from_le_bytes(*chunk);
+            let vaddr = section.vaddr + (idx as u64) * 4;
+            let sym = symbol_at(&parsed.symbols, vaddr);
+            let in_strict_sym = sym.is_some_and(|name| {
+                contract
+                    .strict_atomic_symbols
+                    .iter()
+                    .any(|pat| name.contains(pat))
+            });
+            let decoded = decode_word(word);
+
+            match decoded {
+                DecodedInsn::Ldar => counts.ldar += 1,
+                DecodedInsn::Ldapr => counts.ldapr += 1,
+                DecodedInsn::Stlr => counts.stlr += 1,
+                DecodedInsn::Ldaxr => counts.ldaxr += 1,
+                DecodedInsn::Stlxr => counts.stlxr += 1,
+                DecodedInsn::Ldxr => {
+                    counts.ldxr += 1;
+                    if contract.forbid_relaxed_rmw {
+                        violations.push(Violation {
+                            vaddr,
+                            word,
+                            symbol: sym.map(str::to_owned),
+                            reason: "relaxed exclusive load `ldxr` violates acquire-release ordering contract (expected `ldaxr`)".into(),
+                        });
+                    }
+                }
+                DecodedInsn::Stxr => {
+                    counts.stxr += 1;
+                    if contract.forbid_relaxed_rmw {
+                        violations.push(Violation {
+                            vaddr,
+                            word,
+                            symbol: sym.map(str::to_owned),
+                            reason: "relaxed exclusive store `stxr` violates acquire-release ordering contract (expected `stlxr`)".into(),
+                        });
+                    }
+                }
+                DecodedInsn::LseRmw {
+                    op,
+                    acquire,
+                    release,
+                } => {
+                    if acquire && release {
+                        counts.rmw_acq_rel += 1;
+                    } else {
+                        counts.rmw_weak += 1;
+                        if contract.forbid_relaxed_rmw {
+                            violations.push(Violation {
+                                vaddr,
+                                word,
+                                symbol: sym.map(str::to_owned),
+                                reason: format!(
+                                    "weak LSE atomic `{}` lacks acquire-release ordering (expected `{}`)",
+                                    op.mnemonic(acquire, release),
+                                    op.mnemonic(true, true)
+                                ),
+                            });
+                        }
+                    }
+                }
+                DecodedInsn::Cas { acquire, release } => {
+                    if acquire && release {
+                        counts.cas_acq_rel += 1;
+                    } else {
+                        counts.cas_weak += 1;
+                        if contract.forbid_relaxed_rmw {
+                            let got = match (acquire, release) {
+                                (true, false) => "casa",
+                                (false, true) => "casl",
+                                _ => "cas",
+                            };
+                            violations.push(Violation {
+                                vaddr,
+                                word,
+                                symbol: sym.map(str::to_owned),
+                                reason: format!(
+                                    "weak LSE compare-and-swap `{got}` lacks acquire-release ordering (expected `casal`)"
+                                ),
+                            });
+                        }
+                    }
+                }
+                DecodedInsn::Dmb(BarrierDomain::Ish) => counts.dmb_ish += 1,
+                DecodedInsn::Dmb(BarrierDomain::Ishld) => counts.dmb_ishld += 1,
+                DecodedInsn::Dmb(BarrierDomain::Sy) => counts.dmb_sy += 1,
+                DecodedInsn::Dmb(_) => {}
+                DecodedInsn::Dsb(_) => counts.dsb += 1,
+                DecodedInsn::Isb => counts.isb += 1,
+                DecodedInsn::Svc(_) => counts.svc += 1,
+                DecodedInsn::B { .. } => counts.branch += 1,
+                DecodedInsn::Bl { .. } => counts.call += 1,
+                DecodedInsn::Blr { .. } => counts.indirect_call += 1,
+                DecodedInsn::Br { rn } => {
+                    counts.indirect_branch += 1;
+                    if contract.forbid_unverified_indirect_br
+                        && !br_matches_switch_table(section, idx, rn, &parsed.symbols)
+                    {
+                        violations.push(Violation {
+                            vaddr,
+                            word,
+                            symbol: sym.map(str::to_owned),
+                            reason: format!(
+                                "unverified indirect branch `br x{rn}` does not match a local ADR/ADRP switch table"
+                            ),
+                        });
+                    }
+                }
+                DecodedInsn::Ret { .. } => counts.ret += 1,
+                DecodedInsn::Cbz { .. } | DecodedInsn::Tbz { .. } | DecodedInsn::BCond { .. } => {
+                    counts.cond_branch += 1;
+                }
+                DecodedInsn::Stp { is_frame, .. } => {
+                    if is_frame {
+                        counts.frame_stp += 1;
+                    }
+                }
+                DecodedInsn::Ldp { is_frame, .. } => {
+                    if is_frame {
+                        counts.frame_ldp += 1;
+                    }
+                }
+                DecodedInsn::Adr { .. } => counts.adr += 1,
+                DecodedInsn::AddSubImm { .. } | DecodedInsn::AddSubReg { .. } => {
+                    counts.add_sub += 1;
+                }
+                DecodedInsn::Brk(imm) => {
+                    counts.brk += 1;
+                    if contract.forbid_traps {
+                        violations.push(Violation {
+                            vaddr,
+                            word,
+                            symbol: sym.map(str::to_owned),
+                            reason: format!(
+                                "forbidden trap instruction `brk #{imm:#x}` in verified executable text"
+                            ),
+                        });
+                    }
+                }
+                DecodedInsn::Hlt(imm) => {
+                    counts.hlt += 1;
+                    if contract.forbid_traps {
+                        violations.push(Violation {
+                            vaddr,
+                            word,
+                            symbol: sym.map(str::to_owned),
+                            reason: format!(
+                                "forbidden halt trap `hlt #{imm:#x}` in verified executable text"
+                            ),
+                        });
+                    }
+                }
+                DecodedInsn::Mrs { sysreg, .. } => {
+                    if sysreg == SYSREG_TPIDR_EL0 {
+                        counts.sysreg_tpidr_el0 += 1;
+                    } else {
+                        counts.sysreg_other += 1;
+                        if contract.forbid_privileged_sysregs {
+                            violations.push(Violation {
+                                vaddr,
+                                word,
+                                symbol: sym.map(str::to_owned),
+                                reason: format!(
+                                    "unexpected system register read `mrs` (sysreg={sysreg:#06x}, only TPIDR_EL0 is permitted)"
+                                ),
+                            });
+                        }
+                    }
+                }
+                DecodedInsn::Msr { sysreg, .. } => {
+                    if sysreg == SYSREG_TPIDR_EL0 {
+                        counts.sysreg_tpidr_el0 += 1;
+                    } else {
+                        counts.sysreg_other += 1;
+                        if contract.forbid_privileged_sysregs {
+                            violations.push(Violation {
+                                vaddr,
+                                word,
+                                symbol: sym.map(str::to_owned),
+                                reason: format!(
+                                    "forbidden system register write `msr` (sysreg={sysreg:#06x}, only TPIDR_EL0 is permitted)"
+                                ),
+                            });
+                        }
+                    }
+                }
+                DecodedInsn::PlainLoad => {
+                    if in_strict_sym {
+                        violations.push(Violation {
+                            vaddr,
+                            word,
+                            symbol: sym.map(str::to_owned),
+                            reason: "plain `ldr` inside verified atomic symbol (expected `ldar` or `ldapr`)".into(),
+                        });
+                    }
+                }
+                DecodedInsn::PlainStore => {
+                    if in_strict_sym {
+                        violations.push(Violation {
+                            vaddr,
+                            word,
+                            symbol: sym.map(str::to_owned),
+                            reason: "plain `str` inside verified atomic symbol (expected `stlr`)".into(),
+                        });
+                    }
+                }
+                DecodedInsn::Nop => {
+                    counts.nop += 1;
+                    if in_strict_sym {
+                        violations.push(Violation {
+                            vaddr,
+                            word,
+                            symbol: sym.map(str::to_owned),
+                            reason: "unexpected `nop` inside verified atomic/barrier symbol (possible erased barrier)".into(),
+                        });
+                    }
+                }
+                DecodedInsn::Other => {}
+            }
+        }
+    }
+
+    // Per-symbol MIR-to-binary structural cross-checks.
+    let mut symbol_checks = Vec::with_capacity(expectations.len());
+    for exp in expectations {
+        let Some(sym_range) = parsed
+            .symbols
+            .iter()
+            .find(|s| symbol_matches_name(&s.name, &exp.symbol))
+        else {
+            violations.push(Violation {
+                vaddr: 0,
+                word: 0,
+                symbol: Some(exp.symbol.clone()),
+                reason: format!(
+                    "expected MIR symbol `{}` not found in linked binary",
+                    exp.symbol
+                ),
+            });
+            symbol_checks.push(SymbolValidationSummary {
+                symbol: exp.symbol.clone(),
+                start: 0,
+                end: 0,
+                instructions: 0,
+                acquire_loads: 0,
+                release_stores: 0,
+                rmw_acq_rel: 0,
+                dmb_ish: 0,
+                frame_stp: 0,
+                frame_ldp: 0,
+                returns: 0,
+                call_targets: Vec::new(),
+                ok: false,
+            });
+            continue;
+        };
+
+        let mut sym_insns = 0usize;
+        let mut sym_acq = 0usize;
+        let mut sym_rel = 0usize;
+        let mut sym_rmw = 0usize;
+        let mut sym_dmb = 0usize;
+        let mut sym_stp = 0usize;
+        let mut sym_ldp = 0usize;
+        let mut sym_ret = 0usize;
+        let mut sym_calls: Vec<String> = Vec::new();
+        let before_viols = violations.len();
+
+        for section in &parsed.sections {
+            for (idx, chunk) in section.bytes.as_chunks::<4>().0.iter().enumerate() {
+                let vaddr = section.vaddr + (idx as u64) * 4;
+                if vaddr < sym_range.start || vaddr >= sym_range.end {
+                    continue;
+                }
+                let word = u32::from_le_bytes(*chunk);
+                sym_insns += 1;
+                match decode_word(word) {
+                    DecodedInsn::Ldar | DecodedInsn::Ldapr | DecodedInsn::Ldaxr => sym_acq += 1,
+                    DecodedInsn::Stlr | DecodedInsn::Stlxr => sym_rel += 1,
+                    DecodedInsn::LseRmw {
+                        acquire: true,
+                        release: true,
+                        ..
+                    }
+                    | DecodedInsn::Cas {
+                        acquire: true,
+                        release: true,
+                    } => sym_rmw += 1,
+                    DecodedInsn::Dmb(BarrierDomain::Ish | BarrierDomain::Sy) => sym_dmb += 1,
+                    DecodedInsn::Stp { is_frame: true, .. } => sym_stp += 1,
+                    DecodedInsn::Ldp { is_frame: true, .. } => sym_ldp += 1,
+                    DecodedInsn::Ret { .. } => sym_ret += 1,
+                    DecodedInsn::Bl { offset } => {
+                        let target_vaddr = (vaddr as i64).wrapping_add(offset as i64) as u64;
+                        if let Some(target_sym) = symbol_at(&parsed.symbols, target_vaddr) {
+                            sym_calls.push(target_sym.to_string());
+                        }
+                    }
+                    DecodedInsn::PlainLoad | DecodedInsn::PlainStore | DecodedInsn::Nop
+                        if exp.forbid_relaxed_ops =>
+                    {
+                        violations.push(Violation {
+                            vaddr,
+                            word,
+                            symbol: Some(sym_range.name.clone()),
+                            reason: format!(
+                                "MIR symbol `{}` forbids relaxed/plain/nop instruction",
+                                exp.symbol
+                            ),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if sym_acq < exp.min_acquire_loads {
+            violations.push(Violation {
+                vaddr: sym_range.start,
+                word: 0,
+                symbol: Some(sym_range.name.clone()),
+                reason: format!(
+                    "MIR symbol `{}` has {} acquire loads, expected at least {}",
+                    exp.symbol, sym_acq, exp.min_acquire_loads
+                ),
+            });
+        }
+        if sym_rel < exp.min_release_stores {
+            violations.push(Violation {
+                vaddr: sym_range.start,
+                word: 0,
+                symbol: Some(sym_range.name.clone()),
+                reason: format!(
+                    "MIR symbol `{}` has {} release stores, expected at least {}",
+                    exp.symbol, sym_rel, exp.min_release_stores
+                ),
+            });
+        }
+        if sym_rmw < exp.min_rmw_acq_rel {
+            violations.push(Violation {
+                vaddr: sym_range.start,
+                word: 0,
+                symbol: Some(sym_range.name.clone()),
+                reason: format!(
+                    "MIR symbol `{}` has {} acquire-release RMW/CAS ops, expected at least {}",
+                    exp.symbol, sym_rmw, exp.min_rmw_acq_rel
+                ),
+            });
+        }
+        if sym_dmb < exp.min_dmb_ish {
+            violations.push(Violation {
+                vaddr: sym_range.start,
+                word: 0,
+                symbol: Some(sym_range.name.clone()),
+                reason: format!(
+                    "MIR symbol `{}` has {} DMB ISH/SY barriers, expected at least {}",
+                    exp.symbol, sym_dmb, exp.min_dmb_ish
+                ),
+            });
+        }
+        match exp.frame {
+            FrameExpectation::Any => {}
+            FrameExpectation::MustReturn => {
+                if sym_ret == 0 {
+                    violations.push(Violation {
+                        vaddr: sym_range.start,
+                        word: 0,
+                        symbol: Some(sym_range.name.clone()),
+                        reason: format!(
+                            "MIR symbol `{}` is missing required `ret` instruction",
+                            exp.symbol
+                        ),
+                    });
+                }
+            }
+            FrameExpectation::BalancedFrameAndReturn => {
+                if sym_ret == 0 {
+                    violations.push(Violation {
+                        vaddr: sym_range.start,
+                        word: 0,
+                        symbol: Some(sym_range.name.clone()),
+                        reason: format!(
+                            "MIR symbol `{}` is missing required `ret` instruction",
+                            exp.symbol
+                        ),
+                    });
+                }
+                if sym_stp == 0 || sym_ldp == 0 || sym_stp != sym_ldp {
+                    violations.push(Violation {
+                        vaddr: sym_range.start,
+                        word: 0,
+                        symbol: Some(sym_range.name.clone()),
+                        reason: format!(
+                            "MIR symbol `{}` has corrupted/unbalanced stack frame (frame stp={sym_stp}, ldp={sym_ldp})",
+                            exp.symbol
+                        ),
+                    });
+                }
+            }
+        }
+        for expected_callee in &exp.expected_call_targets {
+            if !sym_calls
+                .iter()
+                .any(|c| symbol_matches_name(c, expected_callee))
+            {
+                violations.push(Violation {
+                    vaddr: sym_range.start,
+                    word: 0,
+                    symbol: Some(sym_range.name.clone()),
+                    reason: format!(
+                        "MIR symbol `{}` is missing expected `bl` call target `{expected_callee}`",
+                        exp.symbol
+                    ),
+                });
+            }
+        }
+
+        let sym_ok = violations.len() == before_viols;
+        symbol_checks.push(SymbolValidationSummary {
+            symbol: sym_range.name.clone(),
+            start: sym_range.start,
+            end: sym_range.end,
+            instructions: sym_insns,
+            acquire_loads: sym_acq,
+            release_stores: sym_rel,
+            rmw_acq_rel: sym_rmw,
+            dmb_ish: sym_dmb,
+            frame_stp: sym_stp,
+            frame_ldp: sym_ldp,
+            returns: sym_ret,
+            call_targets: sym_calls,
+            ok: sym_ok,
+        });
+    }
+
+    let text_sha256 = sha256_bytes(&text_concat);
+    if contract.require_dmb_ish && counts.dmb_ish == 0 && counts.dmb_sy == 0 {
+        violations.push(Violation {
+            vaddr: 0,
+            word: 0,
+            symbol: None,
+            reason: "required `dmb ish` (or `dmb sy`) barrier not found in executable text".into(),
+        });
+    }
+    if contract.require_svc && counts.svc == 0 {
+        violations.push(Violation {
+            vaddr: 0,
+            word: 0,
+            symbol: None,
+            reason: "required `svc` syscall instruction not found in executable text".into(),
+        });
+    }
+    if let Some(expected) = &contract.expected_text_sha256 {
+        if !expected.eq_ignore_ascii_case(&text_sha256) {
+            violations.push(Violation {
+                vaddr: 0,
+                word: 0,
+                symbol: None,
+                reason: format!(
+                    "executable text SHA-256 mismatch: expected {expected}, got {text_sha256}"
+                ),
+            });
+        }
+    }
+
+    let verdict_digest = compute_verdict_digest(
+        parsed.format,
+        &text_sha256,
+        wx_ok,
+        parsed.entry_point,
+        &counts,
+        &symbol_checks,
+        &violations,
+    );
+
+    Ok(ValidationReport {
+        format: parsed.format,
+        text_bytes: text_concat.len(),
+        instruction_count: text_concat.len() / 4,
+        text_sha256,
+        wx_ok,
+        entry_point: parsed.entry_point,
+        counts,
+        symbol_checks,
+        violations,
+        verdict_digest,
+    })
+}
+
+/// Validates an AArch64 Mach-O or ELF64 binary in memory against `contract`.
+pub fn validate_binary_bytes(
+    bytes: &[u8],
+    contract: &OrderingContract,
+) -> Result<ValidationReport, String> {
+    let report = evaluate_binary(bytes, contract, &[])?;
+    if report.violations.is_empty() {
+        Ok(report)
+    } else {
+        Err(format_violations_error(&report))
+    }
+}
+
+/// Validates a linked AArch64 Mach-O or ELF64 binary against both the global
+/// `OrderingContract` (including W^X, `LC_MAIN`/`e_entry`, traps, and
+/// privileged sysregs) and per-symbol `MirSymbolExpectation`s.
+#[allow(dead_code)]
+pub fn validate_mir_against_binary(
+    bytes: &[u8],
+    contract: &OrderingContract,
+    expectations: &[MirSymbolExpectation],
+) -> Result<ValidationReport, String> {
+    let report = evaluate_binary(bytes, contract, expectations)?;
+    if report.violations.is_empty() {
+        Ok(report)
+    } else {
+        Err(format_violations_error(&report))
+    }
+}
+
+/// Reads a linked AArch64 binary from disk and validates it against `contract`.
+#[allow(dead_code)]
+pub fn validate_binary_file(
+    path: &Path,
+    contract: &OrderingContract,
+) -> Result<ValidationReport, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("cannot read AArch64 binary {}: {e}", path.display()))?;
+    validate_binary_bytes(&bytes, contract)
+}
+
+/// Verifies that two linked AArch64 binaries represent a deterministic relink:
+/// matching container format, byte-identical executable text segments, and
+/// identical SHA-256 after Mach-O UUID/signature normalization.
+pub fn verify_deterministic_relink(
+    binary_a: &[u8],
+    binary_b: &[u8],
+) -> Result<RelinkReport, String> {
+    let parsed_a = parse_binary(binary_a)?;
+    let parsed_b = parse_binary(binary_b)?;
+    if parsed_a.format != parsed_b.format {
+        return Err(format!(
+            "deterministic relink mismatch: format {} vs {}",
+            parsed_a.format.as_str(),
+            parsed_b.format.as_str()
+        ));
+    }
+    let text_a: Vec<u8> = parsed_a
+        .sections
+        .iter()
+        .flat_map(|s| s.bytes.iter().copied())
+        .collect();
+    let text_b: Vec<u8> = parsed_b
+        .sections
+        .iter()
+        .flat_map(|s| s.bytes.iter().copied())
+        .collect();
+    let sha_a = sha256_bytes(&text_a);
+    let sha_b = sha256_bytes(&text_b);
+    if text_a != text_b {
+        let diff_at = text_a
+            .iter()
+            .zip(text_b.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| text_a.len().min(text_b.len()));
+        return Err(format!(
+            "deterministic relink mismatch in executable text at byte offset {diff_at:#x}: {sha_a} vs {sha_b}"
+        ));
+    }
+    let norm_a = normalize_binary_for_relink(binary_a)?;
+    let norm_b = normalize_binary_for_relink(binary_b)?;
+    let norm_sha_a = sha256_bytes(&norm_a);
+    let norm_sha_b = sha256_bytes(&norm_b);
+    if norm_sha_a != norm_sha_b {
+        return Err(format!(
+            "deterministic relink mismatch outside executable text after normalization: {norm_sha_a} vs {norm_sha_b}"
+        ));
+    }
+    Ok(RelinkReport {
+        format: parsed_a.format,
+        text_bytes: text_a.len(),
+        text_sha256: sha_a,
+        normalized_sha256: norm_sha_a,
+    })
+}
+
+/// Returns the normalized SHA-256 digest of two deterministically relinked
+/// AArch64 binaries (Mach-O `LC_UUID` and `LC_CODE_SIGNATURE` normalized),
+/// failing if executable text or normalized container bytes differ.
+#[allow(dead_code)]
+pub fn deterministic_relink_digest(binary_a: &[u8], binary_b: &[u8]) -> Result<String, String> {
+    Ok(verify_deterministic_relink(binary_a, binary_b)?.normalized_sha256)
+}
+
+/// Combined result of AArch64 post-link validation and optional deterministic
+/// relink verification.
+#[derive(Clone, Debug)]
+pub struct VerdictValidation {
+    pub report: ValidationReport,
+    pub relink: Option<RelinkReport>,
+}
+
+impl VerdictValidation {
+    pub fn relink_deterministic(&self) -> Option<bool> {
+        self.relink.as_ref().map(|_| true)
+    }
+}
+
+/// Validates a linked AArch64 `--verdict` binary against `contract` and
+/// `expectations`, and optionally verifies deterministic relinking against a
+/// second linked binary (`relink_binary`).
+pub fn validate_verdict_binary_with_relink(
+    binary: &[u8],
+    relink_binary: Option<&[u8]>,
+    contract: &OrderingContract,
+    expectations: &[MirSymbolExpectation],
+) -> Result<VerdictValidation, String> {
+    let report = validate_mir_against_binary(binary, contract, expectations)?;
+    let relink = match relink_binary {
+        Some(other) => Some(verify_deterministic_relink(binary, other)?),
+        None => None,
+    };
+    Ok(VerdictValidation { report, relink })
+}
+
+/// Validates an AArch64 `--verdict` binary using optional LLVM IR expectations
+/// and an optional second relink binary.
+#[allow(dead_code)]
+pub fn validate_verdict_with_ir(
+    binary: &[u8],
+    relink_binary: Option<&[u8]>,
+    llvm_ir: Option<&str>,
+    contract: &OrderingContract,
+) -> Result<VerdictValidation, String> {
+    let expectations = llvm_ir
+        .map(extract_mir_expectations_from_ir)
+        .unwrap_or_default();
+    validate_verdict_binary_with_relink(binary, relink_binary, contract, &expectations)
+}
+
+/// Automatic post-link validator called by standalone and Cargo AArch64
+/// `--verdict` builds. Picks up companion `<output>.ll` (LLVM IR expectations)
+/// and `<output>.relink` (deterministic relink binary) artifacts when present.
+pub fn validate_verdict_output(
+    bytes: &[u8],
+    output: &Path,
+    weak_machine: bool,
+) -> Result<VerdictValidation, String> {
+    let contract = if weak_machine {
+        OrderingContract::verified_weak()
+    } else {
+        OrderingContract::verified_default()
+    };
+    let mut ir_path = output.as_os_str().to_os_string();
+    ir_path.push(".ll");
+    let ir_path = PathBuf::from(ir_path);
+    let expectations = if ir_path.is_file() {
+        extract_mir_expectations_from_file(&ir_path)?
+    } else {
+        Vec::new()
+    };
+
+    let mut relink_path = output.as_os_str().to_os_string();
+    relink_path.push(".relink");
+    let relink_path = PathBuf::from(relink_path);
+    let relink_bytes = if relink_path.is_file() {
+        Some(
+            std::fs::read(&relink_path)
+                .map_err(|e| format!("cannot read relink binary {}: {e}", relink_path.display()))?,
+        )
+    } else {
+        None
+    };
+
+    validate_verdict_binary_with_relink(bytes, relink_bytes.as_deref(), &contract, &expectations)
+}
+
+const USAGE: &str = "usage: danger validate-arm64 BINARY [--relink|--relink-check BINARY2] [--mir-expectations FILE] [--weak] [--require-dmb-ish] [--require-svc] [--strict-symbol SUBSTR] [--expect-text-sha256 HEX] [--allow-traps] [--allow-indirect-br] [--receipt FILE] [--json]";
+
+/// CLI entrypoint for `danger validate-arm64`.
+pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
+    let mut binary: Option<PathBuf> = None;
+    let mut relink: Option<PathBuf> = None;
+    let mut mir_expectations_path: Option<PathBuf> = None;
+    let mut receipt_path: Option<PathBuf> = None;
+    let mut json = false;
+    let mut contract = OrderingContract::verified_default();
+
+    let mut iter = options.iter().map(|s| s.to_string_lossy().into_owned());
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--relink" | "--relink-check" => {
+                relink = Some(PathBuf::from(
+                    iter.next()
+                        .ok_or("--relink-check takes a second binary path")?,
+                ));
+            }
+            "--mir-expectations" => {
+                mir_expectations_path = Some(PathBuf::from(
+                    iter.next()
+                        .ok_or("--mir-expectations takes an LLVM IR (.ll) or JSON file path")?,
+                ));
+            }
+            "--receipt" => {
+                receipt_path = Some(PathBuf::from(
+                    iter.next().ok_or("--receipt takes a file path")?,
+                ));
+            }
+            "--weak" => contract.forbid_relaxed_rmw = false,
+            "--require-dmb-ish" => contract.require_dmb_ish = true,
+            "--require-svc" => contract.require_svc = true,
+            "--allow-traps" => contract.forbid_traps = false,
+            "--allow-indirect-br" => contract.forbid_unverified_indirect_br = false,
+            "--strict-symbol" => {
+                contract.strict_atomic_symbols.push(
+                    iter.next()
+                        .ok_or("--strict-symbol takes a symbol name substring")?,
+                );
+            }
+            "--expect-text-sha256" => {
+                contract.expected_text_sha256 = Some(
+                    iter.next()
+                        .ok_or("--expect-text-sha256 takes a 64-character hex digest")?,
+                );
+            }
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown option `{other}` for `danger validate-arm64`\n{USAGE}"
+                ));
+            }
+            path => {
+                if binary.replace(PathBuf::from(path)).is_some() {
+                    return Err("`danger validate-arm64` takes one primary binary path (use --relink-check for a second)".into());
+                }
+            }
+        }
+    }
+
+    let path = binary.ok_or(USAGE)?;
+    let bytes = std::fs::read(&path)
+        .map_err(|e| format!("cannot read AArch64 binary {}: {e}", path.display()))?;
+    let expectations = match &mir_expectations_path {
+        Some(exp_path) => extract_mir_expectations_from_file(exp_path)?,
+        None => Vec::new(),
+    };
+    let report = evaluate_binary(&bytes, &contract, &expectations)?;
+
+    if !report.violations.is_empty() {
+        if let Some(rp) = &receipt_path {
+            let r_input = crate::cli::receipt::ReceiptInput {
+                command: "validate-arm64".into(),
+                input_path: path.clone(),
+                second_solver: None,
+                antt_audit: crate::cli::receipt::AnttAudit::default(),
+                claims: Vec::new(),
+                settled: 0,
+                open: 0,
+                broken: report.violations.len(),
+                scope: VALIDATION_SCHEMA.into(),
+                exit_code: 1,
+                arm64_validate_digest: Some(report.verdict_digest.clone()),
+                relink_deterministic: None,
+            };
+            crate::cli::receipt::write(rp, &r_input)?;
+        }
+        if json {
+            println!("{}", report.to_json(None));
+            return Ok(ExitCode::from(1));
+        }
+        return Err(format_violations_error(&report));
+    }
+
+    let relink_report = if let Some(other_path) = relink {
+        let other_bytes = std::fs::read(&other_path)
+            .map_err(|e| format!("cannot read relink binary {}: {e}", other_path.display()))?;
+        Some(verify_deterministic_relink(&bytes, &other_bytes)?)
+    } else {
+        None
+    };
+
+    if let Some(rp) = &receipt_path {
+        let r_input = crate::cli::receipt::ReceiptInput {
+            command: "validate-arm64".into(),
+            input_path: path.clone(),
+            second_solver: None,
+            antt_audit: crate::cli::receipt::AnttAudit::default(),
+            claims: report
+                .symbol_checks
+                .iter()
+                .map(|s| crate::cli::receipt::ClaimSummary {
+                    id: s.symbol.clone(),
+                    kind: "arm64-symbol".into(),
+                    status: if s.ok { "proved" } else { "violated" }.into(),
+                    scope: VALIDATION_SCHEMA.into(),
+                })
+                .collect(),
+            settled: report.symbol_checks.iter().filter(|s| s.ok).count().max(1),
+            open: 0,
+            broken: 0,
+            scope: VALIDATION_SCHEMA.into(),
+            exit_code: 0,
+            arm64_validate_digest: Some(report.verdict_digest.clone()),
+            relink_deterministic: relink_report.as_ref().map(|_| true),
+        };
+        crate::cli::receipt::write(rp, &r_input)?;
+    }
+
+    if json {
+        println!("{}", report.to_json(relink_report.as_ref()));
+    } else {
+        println!(
+            "arm64-validate: ok ({}, {} instructions, W^X {}, text sha256 {}, verdict {})",
+            report.format.as_str(),
+            report.instruction_count,
+            if report.wx_ok { "ok" } else { "failed" },
+            report.text_sha256,
+            &report.verdict_digest[..16],
+        );
+        if let Some(r) = relink_report {
+            println!(
+                "arm64-validate: deterministic relink ok (normalized sha256 {})",
+                r.normalized_sha256
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}

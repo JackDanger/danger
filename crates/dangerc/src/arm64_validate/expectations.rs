@@ -1,0 +1,299 @@
+//! Per-symbol MIR/LLVM-IR atomic/ordering expectation parsing and contracts.
+
+use std::path::Path;
+
+/// Expected stack-frame and return structure for a lowered MIR function symbol.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameExpectation {
+    /// No specific prologue/epilogue requirement.
+    #[default]
+    Any,
+    /// Must contain at least one `RET` instruction.
+    MustReturn,
+    /// Must contain balanced `STP`/`LDP` frame pair (`x29, x30, [sp, ...]`) and `RET`.
+    BalancedFrameAndReturn,
+}
+
+/// Per-symbol MIR-to-binary structural expectation (`M7-validate` parity).
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MirSymbolExpectation {
+    /// Symbol name (matches exact ELF name or Mach-O leading-underscore `_name`).
+    pub symbol: String,
+    /// Minimum expected acquire loads (`LDAR` / `LDAPR` / `LDAXR`).
+    pub min_acquire_loads: usize,
+    /// Minimum expected release stores (`STLR` / `STLXR`).
+    pub min_release_stores: usize,
+    /// Minimum expected acquire-release RMW / CAS (`LDADDAL` / `SWPAL` / `CASAL`).
+    pub min_rmw_acq_rel: usize,
+    /// Minimum expected `DMB ISH` / `DMB SY` barriers.
+    pub min_dmb_ish: usize,
+    /// Expected direct `BL` call target symbol names (resolved via `pc + offset`).
+    pub expected_call_targets: Vec<String>,
+    /// Expected return / stack-frame structure.
+    pub frame: FrameExpectation,
+    /// Forbid relaxed/plain memory ops (`LDXR`, `STXR`, weak LSE/CAS, plain `LDR`/`STR`, `NOP`).
+    pub forbid_relaxed_ops: bool,
+}
+
+/// Per-symbol summary emitted in `ValidationReport`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolValidationSummary {
+    pub symbol: String,
+    pub start: u64,
+    pub end: u64,
+    pub instructions: usize,
+    pub acquire_loads: usize,
+    pub release_stores: usize,
+    pub rmw_acq_rel: usize,
+    pub dmb_ish: usize,
+    pub frame_stp: usize,
+    pub frame_ldp: usize,
+    pub returns: usize,
+    pub call_targets: Vec<String>,
+    pub ok: bool,
+}
+
+/// Verification contract checked against an AArch64 executable's text sections.
+#[derive(Clone, Debug)]
+pub struct OrderingContract {
+    /// Forbid relaxed/partial-ordering atomic RMW instructions (`LDADD`, `LDADDA`,
+    /// `LDADDL`, `SWP`, `CAS`, `LDXR`, `STXR`), matching Danger's `Replay.antt`
+    /// requirement that every atomic update is acquire-release.
+    pub forbid_relaxed_rmw: bool,
+    /// Enforce W^X on executable segments/sections (`LC_SEGMENT_64` `__TEXT` and
+    /// ELF64 `SHF_EXECINSTR` / `PT_LOAD` must never be writable+executable).
+    pub forbid_wx_segments: bool,
+    /// Forbid trap opcodes (`BRK`, `HLT`) in executable text.
+    pub forbid_traps: bool,
+    /// Forbid `MRS`/`MSR` system register accesses outside `TPIDR_EL0`.
+    pub forbid_privileged_sysregs: bool,
+    /// Forbid indirect `BR` jumps that do not match a local `ADR`/`ADRP` switch table.
+    pub forbid_unverified_indirect_br: bool,
+    /// Require at least one `DMB ISH` or `DMB SY` barrier in executable text.
+    pub require_dmb_ish: bool,
+    /// Require at least one `SVC` instruction in executable text.
+    pub require_svc: bool,
+    /// Symbol name substrings whose bodies must not contain plain `LDR`/`STR`
+    /// or `NOP`-erased barriers (used to catch `stlr -> str`, `ldar -> ldr`,
+    /// and `dmb ish -> nop` tampers in verified atomic/barrier symbols).
+    pub strict_atomic_symbols: Vec<String>,
+    /// Optional expected SHA-256 hex digest of concatenated executable text bytes.
+    pub expected_text_sha256: Option<String>,
+}
+
+impl OrderingContract {
+    /// Default contract enforced on AArch64 `--verdict` executables.
+    pub fn verified_default() -> Self {
+        Self {
+            forbid_relaxed_rmw: true,
+            forbid_wx_segments: true,
+            forbid_traps: true,
+            forbid_privileged_sysregs: true,
+            forbid_unverified_indirect_br: true,
+            require_dmb_ish: false,
+            require_svc: false,
+            strict_atomic_symbols: Vec::new(),
+            expected_text_sha256: None,
+        }
+    }
+
+    /// Contract enforced on AArch64 `--verdict --machine weak` executables:
+    /// relaxed stores lower to plain `str` and relaxed RMWs lower to acquire-only
+    /// forms (`ldadda`/`swpa`/`casa`), while W^X, trap, sysreg and indirect-branch
+    /// invariants remain enforced.
+    pub fn verified_weak() -> Self {
+        Self {
+            forbid_relaxed_rmw: false,
+            ..Self::verified_default()
+        }
+    }
+}
+
+
+/// Extracts an LLVM `@symbol` or `@"symbol"` identifier starting at `at_idx`.
+fn parse_llvm_symbol_at(line: &str, at_idx: usize) -> Option<String> {
+    let rest = line.get(at_idx + 1..)?;
+    if let Some(quoted_rest) = rest.strip_prefix('"') {
+        let end = quoted_rest.find('"')?;
+        let name = &quoted_rest[..end];
+        (!name.is_empty()).then(|| name.to_string())
+    } else {
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '$' | '-'))
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        (!name.is_empty()).then(|| name.to_string())
+    }
+}
+
+fn has_llvm_ordering_token(line: &str, tokens: &[&str]) -> bool {
+    line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tokens.contains(&tok))
+}
+
+/// Automatically extracts per-symbol `MirSymbolExpectation`s from an LLVM IR
+/// (`.ll`) dump emitted by `mir-llvm` during an AArch64 `--verdict` build.
+///
+/// Non-`internal`, non-`private` `define` blocks are inspected for:
+/// - acquire atomic loads (`load atomic ... acquire|acq_rel|seq_cst`),
+/// - release atomic stores (`store atomic ... release|acq_rel|seq_cst`),
+/// - acquire-release RMW / CAS (`atomicrmw|cmpxchg ... acq_rel|seq_cst`),
+/// - full memory barriers (`fence seq_cst|acq_rel` or inline `dmb ish`/`dmb sy`),
+/// - direct non-intrinsic calls (`call ... @callee(`),
+/// - return structure (`ret `).
+pub fn extract_mir_expectations_from_ir(ir: &str) -> Vec<MirSymbolExpectation> {
+    let mut expectations = Vec::new();
+    let mut current: Option<(MirSymbolExpectation, bool)> = None;
+
+    for raw_line in ir.lines() {
+        let line = raw_line.split(';').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if current.is_none() {
+            if let Some(rest) = line.strip_prefix("define ") {
+                let header_before_at = rest.split('@').next().unwrap_or("");
+                let is_local_linkage = header_before_at
+                    .split_whitespace()
+                    .any(|tok| matches!(tok, "internal" | "private"));
+                if is_local_linkage {
+                    continue;
+                }
+                if let Some(at_idx) = line.find('@') {
+                    if let Some(symbol) = parse_llvm_symbol_at(line, at_idx) {
+                        current = Some((
+                            MirSymbolExpectation {
+                                symbol,
+                                ..Default::default()
+                            },
+                            false,
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+
+        if line == "}" {
+            if let Some((mut exp, has_ret)) = current.take() {
+                if has_ret {
+                    exp.frame = FrameExpectation::MustReturn;
+                }
+                expectations.push(exp);
+            }
+            continue;
+        }
+
+        let Some((exp, has_ret)) = current.as_mut() else {
+            continue;
+        };
+
+        if line.contains("load atomic ")
+            && has_llvm_ordering_token(line, &["acquire", "acq_rel", "seq_cst"])
+        {
+            exp.min_acquire_loads += 1;
+        } else if line.contains("store atomic ")
+            && has_llvm_ordering_token(line, &["release", "acq_rel", "seq_cst"])
+        {
+            exp.min_release_stores += 1;
+        } else if (line.contains("atomicrmw ") || line.contains("cmpxchg "))
+            && has_llvm_ordering_token(line, &["acq_rel", "seq_cst"])
+        {
+            exp.min_rmw_acq_rel += 1;
+        } else if (line.starts_with("fence ")
+            && has_llvm_ordering_token(line, &["acq_rel", "seq_cst"]))
+            || line.contains("dmb ish")
+            || line.contains("dmb sy")
+        {
+            exp.min_dmb_ish += 1;
+        }
+
+        if (line.contains("call ") || line.contains("invoke ")) && !line.contains(" asm ") {
+            if let Some(at_idx) = line.find('@') {
+                if let Some(callee) = parse_llvm_symbol_at(line, at_idx) {
+                    if !callee.starts_with("llvm.")
+                        && !exp.expected_call_targets.iter().any(|c| c == &callee)
+                    {
+                        exp.expected_call_targets.push(callee);
+                    }
+                }
+            }
+        }
+
+        if line == "ret void" || line.starts_with("ret ") {
+            *has_ret = true;
+        }
+    }
+
+    expectations
+}
+
+/// Parses structured JSON `MirSymbolExpectation`s (either a JSON array of
+/// symbol objects or `{"symbols": [...]}`).
+pub fn extract_mir_expectations_from_json(text: &str) -> Result<Vec<MirSymbolExpectation>, String> {
+    use crate::cargo::json::Json;
+
+    let root = Json::parse(text).map_err(|e| format!("invalid MIR expectations JSON: {e}"))?;
+    let items = match &root {
+        Json::Array(arr) => arr.as_slice(),
+        Json::Object(_) => root.get("symbols").array(),
+        _ => {
+            return Err(
+                "MIR expectations JSON must be an array or an object with a `symbols` array".into(),
+            )
+        }
+    };
+
+    let opt_usize = |v: &Json| -> usize {
+        match v {
+            Json::Number(n) if n.is_finite() && *n >= 0.0 => *n as usize,
+            _ => 0,
+        }
+    };
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let symbol = item
+            .get("symbol")
+            .str()
+            .ok_or("MIR expectation entry missing string `symbol`")?
+            .to_string();
+        let frame = match item.get("frame").str().unwrap_or("any") {
+            "any" => FrameExpectation::Any,
+            "must_return" => FrameExpectation::MustReturn,
+            "balanced_frame_and_return" => FrameExpectation::BalancedFrameAndReturn,
+            other => {
+                return Err(format!(
+                    "unknown MIR expectation frame `{other}` for symbol `{symbol}`"
+                ))
+            }
+        };
+        let forbid_relaxed_ops = matches!(item.get("forbid_relaxed_ops"), Json::Bool(true));
+        out.push(MirSymbolExpectation {
+            symbol,
+            min_acquire_loads: opt_usize(item.get("min_acquire_loads")),
+            min_release_stores: opt_usize(item.get("min_release_stores")),
+            min_rmw_acq_rel: opt_usize(item.get("min_rmw_acq_rel")),
+            min_dmb_ish: opt_usize(item.get("min_dmb_ish")),
+            expected_call_targets: item.get("expected_call_targets").strings(),
+            frame,
+            forbid_relaxed_ops,
+        });
+    }
+    Ok(out)
+}
+
+/// Loads `MirSymbolExpectation`s from a file containing either LLVM IR (`.ll`)
+/// or structured JSON.
+pub fn extract_mir_expectations_from_file(path: &Path) -> Result<Vec<MirSymbolExpectation>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read MIR expectations {}: {e}", path.display()))?;
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        extract_mir_expectations_from_json(&text)
+    } else {
+        Ok(extract_mir_expectations_from_ir(&text))
+    }
+}

@@ -1,0 +1,1134 @@
+use super::*;
+
+// Verified AArch64 machine words (checked against `clang -arch arm64 -march=armv8.3-a+lse`).
+const INSN_LDAR: u32 = 0xC8DF_FC20; // ldar x0, [x1]
+const INSN_LDAPR: u32 = 0xF8BF_C020; // ldapr x0, [x1]
+const INSN_STLR: u32 = 0xC89F_FC20; // stlr x0, [x1]
+const INSN_LDAXR: u32 = 0xC85F_FC20; // ldaxr x0, [x1]
+const INSN_LDXR: u32 = 0xC85F_7C20; // ldxr x0, [x1]
+const INSN_STLXR: u32 = 0xC802_FC20; // stlxr w2, x0, [x1]
+const INSN_STXR: u32 = 0xC802_7C20; // stxr w2, x0, [x1]
+const INSN_LDADDAL: u32 = 0xF8E0_0022; // ldaddal x0, x2, [x1]
+const INSN_LDADDA: u32 = 0xF8A0_0022; // ldadda x0, x2, [x1]
+const INSN_LDADDL: u32 = 0xF860_0022; // ldaddl x0, x2, [x1]
+const INSN_LDADD: u32 = 0xF820_0022; // ldadd x0, x2, [x1]
+const INSN_SWPAL: u32 = 0xF8E0_8022; // swpal x0, x2, [x1]
+const INSN_SWP: u32 = 0xF820_8022; // swp x0, x2, [x1]
+const INSN_CASAL: u32 = 0xC8E0_FC22; // casal x0, x2, [x1]
+const INSN_CASA: u32 = 0xC8E0_7C22; // casa x0, x2, [x1]
+const INSN_CAS: u32 = 0xC8A0_7C22; // cas x0, x2, [x1]
+const INSN_DMB_ISH: u32 = 0xD503_3BBF; // dmb ish
+const INSN_DMB_ISHLD: u32 = 0xD503_39BF; // dmb ishld
+const INSN_DMB_SY: u32 = 0xD503_3FBF; // dmb sy
+const INSN_DSB_ISH: u32 = 0xD503_3B9F; // dsb ish
+const INSN_ISB: u32 = 0xD503_3FDF; // isb
+const INSN_SVC_0: u32 = 0xD400_0001; // svc #0
+const INSN_LDR: u32 = 0xF940_0020; // ldr x0, [x1]
+const INSN_STR: u32 = 0xF900_0020; // str x0, [x1]
+const INSN_NOP: u32 = 0xD503_201F; // nop
+const INSN_RET: u32 = 0xD65F_03C0; // ret
+
+// Control flow, frame, address/arithmetic, traps, and system registers.
+const INSN_STP_FRAME: u32 = 0xA9BF_7BFD; // stp x29, x30, [sp, #-16]!
+const INSN_LDP_FRAME: u32 = 0xA8C1_7BFD; // ldp x29, x30, [sp], #16
+const INSN_MOV_FP_SP: u32 = 0x9100_03FD; // add x29, sp, #0
+const INSN_ADD_IMM: u32 = 0x9100_4020; // add x0, x1, #16
+const INSN_SUB_SP: u32 = 0xD100_83FF; // sub sp, sp, #32
+const INSN_ADD_REG: u32 = 0x8B02_0020; // add x0, x1, x2
+const INSN_SUB_REG: u32 = 0xCB02_0020; // sub x0, x1, x2
+const INSN_ADR_X16: u32 = 0x1000_0250; // adr x16, #72
+const INSN_ADRP_X16: u32 = 0x9000_0010; // adrp x16, 0
+const INSN_CBZ: u32 = 0xB400_0200; // cbz x0, +64
+const INSN_CBNZ: u32 = 0xB500_01E0; // cbnz x0, +60
+const INSN_TBZ: u32 = 0x3618_01C0; // tbz w0, #3, +56
+const INSN_TBNZ: u32 = 0xB718_01A0; // tbnz x0, #35, +52
+const INSN_B_EQ: u32 = 0x5400_0180; // b.eq +48
+const INSN_B_44: u32 = 0x1400_000B; // b +44
+const INSN_BL_40: u32 = 0x9400_000A; // bl +40
+const INSN_BLR_X8: u32 = 0xD63F_0100; // blr x8
+const INSN_BR_X16: u32 = 0xD61F_0200; // br x16
+const INSN_BR_X0: u32 = 0xD61F_0000; // br x0
+const INSN_MRS_TPIDR_EL0: u32 = 0xD53B_D040; // mrs x0, tpidr_el0
+const INSN_MRS_DAIF: u32 = 0xD53B_4220; // mrs x0, daif
+const INSN_MSR_DAIF: u32 = 0xD51B_4220; // msr daif, x0
+const INSN_BRK_0: u32 = 0xD420_0000; // brk #0
+const INSN_HLT_0: u32 = 0xD440_0000; // hlt #0
+
+fn encode_bl(byte_offset: i32) -> u32 {
+    assert_eq!(byte_offset % 4, 0);
+    let imm26 = ((byte_offset >> 2) as u32) & 0x03FF_FFFF;
+    0x9400_0000 | imm26
+}
+
+/// Builds a minimal valid AArch64 ELF64 binary with `.text`, `.symtab`,
+/// `.strtab`, and optional `PT_LOAD` program header / W^X / entry overrides.
+fn build_synthetic_elf64_ex(
+    words: &[u32],
+    syms: &[(&str, u64, u64)],
+    sh_flags: u64,
+    pt_load_flags: u32,
+    e_entry: u64,
+) -> Vec<u8> {
+    let mut text = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        text.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut strtab = vec![0u8];
+    let mut symtab = vec![0u8; 24]; // STN_UNDEF
+    for &(name, addr, size) in syms {
+        let name_off = strtab.len() as u32;
+        strtab.extend_from_slice(name.as_bytes());
+        strtab.push(0);
+        let mut ent = [0u8; 24];
+        ent[0..4].copy_from_slice(&name_off.to_le_bytes());
+        ent[4] = 0x12; // STB_GLOBAL | STT_FUNC
+        ent[6..8].copy_from_slice(&1u16.to_le_bytes()); // st_shndx = 1 (.text)
+        ent[8..16].copy_from_slice(&addr.to_le_bytes());
+        ent[16..24].copy_from_slice(&size.to_le_bytes());
+        symtab.extend_from_slice(&ent);
+    }
+
+    let phoff = 64usize;
+    let text_off = phoff + 56;
+    let sym_off = text_off + text.len();
+    let str_off = sym_off + symtab.len();
+    let shoff = str_off + strtab.len();
+
+    let mut buf = vec![0u8; 64];
+    buf[0..4].copy_from_slice(&ELF_MAGIC);
+    buf[4] = ELFCLASS64;
+    buf[5] = ELFDATA2LSB;
+    buf[6] = 1; // EV_CURRENT
+    buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    buf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[24..32].copy_from_slice(&e_entry.to_le_bytes());
+    buf[32..40].copy_from_slice(&(phoff as u64).to_le_bytes());
+    buf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    buf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    buf[60..62].copy_from_slice(&4u16.to_le_bytes()); // e_shnum
+
+    // Program header 0: PT_LOAD
+    let mut ph = [0u8; 56];
+    ph[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    ph[4..8].copy_from_slice(&pt_load_flags.to_le_bytes());
+    ph[8..16].copy_from_slice(&(text_off as u64).to_le_bytes());
+    ph[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    ph[32..40].copy_from_slice(&(text.len() as u64).to_le_bytes());
+    ph[40..48].copy_from_slice(&(text.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&ph);
+
+    buf.extend_from_slice(&text);
+    buf.extend_from_slice(&symtab);
+    buf.extend_from_slice(&strtab);
+
+    // Section 0: SHT_NULL
+    buf.extend_from_slice(&[0u8; 64]);
+    // Section 1: .text
+    let mut sh_text = [0u8; 64];
+    sh_text[4..8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+    sh_text[8..16].copy_from_slice(&sh_flags.to_le_bytes());
+    sh_text[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    sh_text[24..32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    sh_text[32..40].copy_from_slice(&(text.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&sh_text);
+    // Section 2: .symtab (link = 3)
+    let mut sh_sym = [0u8; 64];
+    sh_sym[4..8].copy_from_slice(&SHT_SYMTAB.to_le_bytes());
+    sh_sym[24..32].copy_from_slice(&(sym_off as u64).to_le_bytes());
+    sh_sym[32..40].copy_from_slice(&(symtab.len() as u64).to_le_bytes());
+    sh_sym[40..44].copy_from_slice(&3u32.to_le_bytes()); // sh_link -> .strtab
+    sh_sym[56..64].copy_from_slice(&24u64.to_le_bytes()); // sh_entsize
+    buf.extend_from_slice(&sh_sym);
+    // Section 3: .strtab
+    let mut sh_str = [0u8; 64];
+    sh_str[4..8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+    sh_str[24..32].copy_from_slice(&(str_off as u64).to_le_bytes());
+    sh_str[32..40].copy_from_slice(&(strtab.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&sh_str);
+    buf
+}
+
+fn build_synthetic_elf64(words: &[u32], syms: &[(&str, u64, u64)]) -> Vec<u8> {
+    build_synthetic_elf64_ex(words, syms, SHF_EXECINSTR, PF_X | 0x4, 0x1000)
+}
+
+/// Builds a minimal valid AArch64 Mach-O 64-bit binary with `__TEXT,__text`,
+/// `LC_MAIN`, `LC_UUID`, `LC_CODE_SIGNATURE`, and `LC_SYMTAB`.
+fn build_synthetic_macho64_ex(
+    words: &[u32],
+    syms: &[(&str, u64)],
+    uuid: [u8; 16],
+    sig_bytes: &[u8],
+    text_initprot: u32,
+    text_maxprot: u32,
+    entryoff_override: Option<u64>,
+) -> Vec<u8> {
+    let mut text = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        text.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut strtab = vec![0u8];
+    let mut symtab = Vec::new();
+    for &(name, addr) in syms {
+        let n_strx = strtab.len() as u32;
+        strtab.extend_from_slice(name.as_bytes());
+        strtab.push(0);
+        let mut nlist = [0u8; 16];
+        nlist[0..4].copy_from_slice(&n_strx.to_le_bytes());
+        nlist[4] = 0x0F; // N_SECT | N_EXT
+        nlist[5] = 1; // section 1
+        nlist[8..16].copy_from_slice(&addr.to_le_bytes());
+        symtab.extend_from_slice(&nlist);
+    }
+
+    // Load commands: LC_SEGMENT_64 (152), LC_MAIN (24), LC_UUID (24), LC_SYMTAB (24), LC_CODE_SIGNATURE (16)
+    let sizeofcmds: u32 = 152 + 24 + 24 + 24 + 16;
+    let text_off = 32 + sizeofcmds as usize;
+    let sym_off = text_off + text.len();
+    let str_off = sym_off + symtab.len();
+    let sig_off = str_off + strtab.len();
+
+    let mut buf = Vec::new();
+    // mach_header_64 (32 bytes)
+    buf.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
+    buf.extend_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes()); // cpusubtype
+    buf.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+    buf.extend_from_slice(&5u32.to_le_bytes()); // ncmds
+    buf.extend_from_slice(&sizeofcmds.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+    buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
+
+    // LC_SEGMENT_64 (72 bytes) + 1 section_64 (80 bytes)
+    // __TEXT vmaddr = 0x1000 - text_off (or vmaddr = 0x1000, fileoff = text_off)
+    let mut seg = [0u8; 72];
+    seg[0..4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    seg[4..8].copy_from_slice(&152u32.to_le_bytes());
+    seg[8..14].copy_from_slice(b"__TEXT");
+    seg[24..32].copy_from_slice(&0x1000u64.to_le_bytes()); // vmaddr
+    seg[32..40].copy_from_slice(&(text.len() as u64).to_le_bytes()); // vmsize
+    seg[40..48].copy_from_slice(&(text_off as u64).to_le_bytes()); // fileoff
+    seg[48..56].copy_from_slice(&(text.len() as u64).to_le_bytes()); // filesize
+    seg[56..60].copy_from_slice(&text_maxprot.to_le_bytes());
+    seg[60..64].copy_from_slice(&text_initprot.to_le_bytes());
+    seg[64..68].copy_from_slice(&1u32.to_le_bytes()); // nsects
+    buf.extend_from_slice(&seg);
+
+    let mut sect = [0u8; 80];
+    sect[0..6].copy_from_slice(b"__text");
+    sect[16..22].copy_from_slice(b"__TEXT");
+    sect[32..40].copy_from_slice(&0x1000u64.to_le_bytes()); // addr
+    sect[40..48].copy_from_slice(&(text.len() as u64).to_le_bytes()); // size
+    sect[48..52].copy_from_slice(&(text_off as u32).to_le_bytes()); // offset
+    buf.extend_from_slice(&sect);
+
+    // LC_MAIN (24 bytes)
+    let entryoff = entryoff_override.unwrap_or(text_off as u64);
+    buf.extend_from_slice(&LC_MAIN.to_le_bytes());
+    buf.extend_from_slice(&24u32.to_le_bytes());
+    buf.extend_from_slice(&entryoff.to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes()); // stacksize
+
+    // LC_UUID (24 bytes)
+    buf.extend_from_slice(&LC_UUID.to_le_bytes());
+    buf.extend_from_slice(&24u32.to_le_bytes());
+    buf.extend_from_slice(&uuid);
+
+    // LC_SYMTAB (24 bytes)
+    buf.extend_from_slice(&LC_SYMTAB.to_le_bytes());
+    buf.extend_from_slice(&24u32.to_le_bytes());
+    buf.extend_from_slice(&(sym_off as u32).to_le_bytes());
+    buf.extend_from_slice(&(syms.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(str_off as u32).to_le_bytes());
+    buf.extend_from_slice(&(strtab.len() as u32).to_le_bytes());
+
+    // LC_CODE_SIGNATURE (16 bytes)
+    buf.extend_from_slice(&LC_CODE_SIGNATURE.to_le_bytes());
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&(sig_off as u32).to_le_bytes());
+    buf.extend_from_slice(&(sig_bytes.len() as u32).to_le_bytes());
+
+    buf.extend_from_slice(&text);
+    buf.extend_from_slice(&symtab);
+    buf.extend_from_slice(&strtab);
+    buf.extend_from_slice(sig_bytes);
+    buf
+}
+
+fn build_synthetic_macho64(
+    words: &[u32],
+    syms: &[(&str, u64)],
+    uuid: [u8; 16],
+    sig_bytes: &[u8],
+) -> Vec<u8> {
+    // VM_PROT_READ (1) | VM_PROT_EXECUTE (4) = 5 (W^X compliant).
+    build_synthetic_macho64_ex(words, syms, uuid, sig_bytes, 0x5, 0x5, None)
+}
+
+#[test]
+fn decodes_all_verified_aarch64_atomic_and_barrier_opcodes() {
+    assert_eq!(decode_word(INSN_LDAR), DecodedInsn::Ldar);
+    assert_eq!(decode_word(INSN_LDAPR), DecodedInsn::Ldapr);
+    assert_eq!(decode_word(INSN_STLR), DecodedInsn::Stlr);
+    assert_eq!(decode_word(INSN_LDAXR), DecodedInsn::Ldaxr);
+    assert_eq!(decode_word(INSN_LDXR), DecodedInsn::Ldxr);
+    assert_eq!(decode_word(INSN_STLXR), DecodedInsn::Stlxr);
+    assert_eq!(decode_word(INSN_STXR), DecodedInsn::Stxr);
+    assert_eq!(
+        decode_word(INSN_LDADDAL),
+        DecodedInsn::LseRmw {
+            op: LseOp::Add,
+            acquire: true,
+            release: true,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_LDADDA),
+        DecodedInsn::LseRmw {
+            op: LseOp::Add,
+            acquire: true,
+            release: false,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_LDADDL),
+        DecodedInsn::LseRmw {
+            op: LseOp::Add,
+            acquire: false,
+            release: true,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_LDADD),
+        DecodedInsn::LseRmw {
+            op: LseOp::Add,
+            acquire: false,
+            release: false,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_SWPAL),
+        DecodedInsn::LseRmw {
+            op: LseOp::Swp,
+            acquire: true,
+            release: true,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_CASAL),
+        DecodedInsn::Cas {
+            acquire: true,
+            release: true,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_CASA),
+        DecodedInsn::Cas {
+            acquire: true,
+            release: false,
+        }
+    );
+    assert_eq!(decode_word(INSN_DMB_ISH), DecodedInsn::Dmb(BarrierDomain::Ish));
+    assert_eq!(
+        decode_word(INSN_DMB_ISHLD),
+        DecodedInsn::Dmb(BarrierDomain::Ishld)
+    );
+    assert_eq!(decode_word(INSN_DMB_SY), DecodedInsn::Dmb(BarrierDomain::Sy));
+    assert_eq!(decode_word(INSN_DSB_ISH), DecodedInsn::Dsb(BarrierDomain::Ish));
+    assert_eq!(decode_word(INSN_ISB), DecodedInsn::Isb);
+    assert_eq!(decode_word(INSN_SVC_0), DecodedInsn::Svc(0));
+    assert_eq!(decode_word(INSN_LDR), DecodedInsn::PlainLoad);
+    assert_eq!(decode_word(INSN_STR), DecodedInsn::PlainStore);
+    assert_eq!(decode_word(INSN_NOP), DecodedInsn::Nop);
+}
+
+#[test]
+fn decodes_control_flow_frames_arithmetic_traps_and_sysregs() {
+    assert_eq!(decode_word(INSN_B_44), DecodedInsn::B { offset: 44 });
+    assert_eq!(decode_word(INSN_BL_40), DecodedInsn::Bl { offset: 40 });
+    assert_eq!(decode_word(INSN_BLR_X8), DecodedInsn::Blr { rn: 8 });
+    assert_eq!(decode_word(INSN_BR_X16), DecodedInsn::Br { rn: 16 });
+    assert_eq!(decode_word(INSN_RET), DecodedInsn::Ret { rn: 30 });
+    assert_eq!(
+        decode_word(INSN_CBZ),
+        DecodedInsn::Cbz {
+            rt: 0,
+            offset: 64,
+            non_zero: false,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_CBNZ),
+        DecodedInsn::Cbz {
+            rt: 0,
+            offset: 60,
+            non_zero: true,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_TBZ),
+        DecodedInsn::Tbz {
+            rt: 0,
+            bit: 3,
+            offset: 56,
+            non_zero: false,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_TBNZ),
+        DecodedInsn::Tbz {
+            rt: 0,
+            bit: 35,
+            offset: 52,
+            non_zero: true,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_B_EQ),
+        DecodedInsn::BCond {
+            cond: 0,
+            offset: 48,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_STP_FRAME),
+        DecodedInsn::Stp {
+            rt: 29,
+            rt2: 30,
+            rn: 31,
+            is_frame: true,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_LDP_FRAME),
+        DecodedInsn::Ldp {
+            rt: 29,
+            rt2: 30,
+            rn: 31,
+            is_frame: true,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_ADR_X16),
+        DecodedInsn::Adr {
+            rd: 16,
+            is_page: false,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_ADRP_X16),
+        DecodedInsn::Adr {
+            rd: 16,
+            is_page: true,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_MOV_FP_SP),
+        DecodedInsn::AddSubImm {
+            rd: 29,
+            rn: 31,
+            is_sub: false,
+            set_flags: false,
+            is_64: true,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_ADD_IMM),
+        DecodedInsn::AddSubImm {
+            rd: 0,
+            rn: 1,
+            is_sub: false,
+            set_flags: false,
+            is_64: true,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_SUB_SP),
+        DecodedInsn::AddSubImm {
+            rd: 31,
+            rn: 31,
+            is_sub: true,
+            set_flags: false,
+            is_64: true,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_ADD_REG),
+        DecodedInsn::AddSubReg {
+            rd: 0,
+            rn: 1,
+            rm: 2,
+            is_sub: false,
+            set_flags: false,
+            is_64: true,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_SUB_REG),
+        DecodedInsn::AddSubReg {
+            rd: 0,
+            rn: 1,
+            rm: 2,
+            is_sub: true,
+            set_flags: false,
+            is_64: true,
+        }
+    );
+    assert_eq!(decode_word(INSN_BRK_0), DecodedInsn::Brk(0));
+    assert_eq!(decode_word(INSN_HLT_0), DecodedInsn::Hlt(0));
+    assert_eq!(
+        decode_word(INSN_MRS_TPIDR_EL0),
+        DecodedInsn::Mrs {
+            sysreg: SYSREG_TPIDR_EL0,
+            rt: 0,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_MRS_DAIF),
+        DecodedInsn::Mrs {
+            sysreg: 0xDA11,
+            rt: 0,
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_MSR_DAIF),
+        DecodedInsn::Msr {
+            sysreg: 0xDA11,
+            rt: 0,
+        }
+    );
+}
+
+#[test]
+fn valid_aarch64_elf_and_macho_binaries_pass_contract() {
+    let words = [
+        INSN_STP_FRAME,
+        INSN_MOV_FP_SP,
+        INSN_STLR,
+        INSN_LDAR,
+        INSN_LDAPR,
+        INSN_LDADDAL,
+        INSN_SWPAL,
+        INSN_CASAL,
+        INSN_LDAXR,
+        INSN_STLXR,
+        INSN_DMB_ISH,
+        INSN_DMB_ISHLD,
+        INSN_MRS_TPIDR_EL0,
+        INSN_SVC_0,
+        INSN_LDP_FRAME,
+        INSN_RET,
+    ];
+    let mut contract = OrderingContract::verified_default();
+    contract.require_dmb_ish = true;
+    contract.require_svc = true;
+    contract.strict_atomic_symbols = vec!["atomic_".to_string()];
+
+    let elf = build_synthetic_elf64(&words, &[("atomic_ops", 0x1000, (words.len() * 4) as u64)]);
+    let elf_report = validate_binary_bytes(&elf, &contract).expect("valid ELF64 should pass");
+    assert_eq!(elf_report.format, BinaryFormat::Elf64);
+    assert!(elf_report.wx_ok);
+    assert_eq!(elf_report.entry_point, Some(0x1000));
+    assert_eq!(elf_report.counts.ldar, 1);
+    assert_eq!(elf_report.counts.ldapr, 1);
+    assert_eq!(elf_report.counts.stlr, 1);
+    assert_eq!(elf_report.counts.rmw_acq_rel, 2);
+    assert_eq!(elf_report.counts.cas_acq_rel, 1);
+    assert_eq!(elf_report.counts.dmb_ish, 1);
+    assert_eq!(elf_report.counts.svc, 1);
+    assert_eq!(elf_report.counts.frame_stp, 1);
+    assert_eq!(elf_report.counts.frame_ldp, 1);
+    assert_eq!(elf_report.counts.ret, 1);
+    assert_eq!(elf_report.counts.sysreg_tpidr_el0, 1);
+
+    let macho = build_synthetic_macho64(
+        &words,
+        &[("_atomic_ops", 0x1000)],
+        [1u8; 16],
+        b"adhoc-sig-v1",
+    );
+    let macho_report =
+        validate_binary_bytes(&macho, &contract).expect("valid Mach-O64 should pass");
+    assert_eq!(macho_report.format, BinaryFormat::MachO64);
+    assert!(macho_report.wx_ok);
+    assert_eq!(macho_report.entry_point, Some(0x1000));
+    assert_eq!(macho_report.text_sha256, elf_report.text_sha256);
+
+    let json = macho_report.to_json(None);
+    assert!(json.contains("\"schema\":\"danger-arm64-validate/v1\""));
+    assert!(json.contains("\"status\":\"ok\""));
+    assert!(json.contains("\"wx_ok\":true"));
+    assert!(json.contains("\"verdict_digest\":\""));
+}
+
+#[test]
+fn mir_symbol_expectations_validate_frames_calls_and_atomics_and_catch_tampers() {
+    // Two functions laid out consecutively in .text:
+    // `worker_entry` @ 0x1000 (7 words = 28 bytes):
+    //   0x1000: stp x29, x30, [sp, #-16]!
+    //   0x1004: mov x29, sp
+    //   0x1008: ldar x0, [x1]
+    //   0x100c: bl +16 -> 0x101c (`helper_publish`)
+    //   0x1010: dmb ish
+    //   0x1014: ldp x29, x30, [sp], #16
+    //   0x1018: ret
+    // `helper_publish` @ 0x101c (3 words = 12 bytes):
+    //   0x101c: stlr x0, [x1]
+    //   0x1020: ldaddal x0, x2, [x1]
+    //   0x1024: ret
+    let bl_to_helper = encode_bl(0x101c - 0x100c);
+    let words = [
+        INSN_STP_FRAME,
+        INSN_MOV_FP_SP,
+        INSN_LDAR,
+        bl_to_helper,
+        INSN_DMB_ISH,
+        INSN_LDP_FRAME,
+        INSN_RET,
+        INSN_STLR,
+        INSN_LDADDAL,
+        INSN_RET,
+    ];
+    let expectations = vec![
+        MirSymbolExpectation {
+            symbol: "worker_entry".into(),
+            min_acquire_loads: 1,
+            min_dmb_ish: 1,
+            expected_call_targets: vec!["helper_publish".into()],
+            frame: FrameExpectation::BalancedFrameAndReturn,
+            forbid_relaxed_ops: true,
+            ..Default::default()
+        },
+        MirSymbolExpectation {
+            symbol: "helper_publish".into(),
+            min_release_stores: 1,
+            min_rmw_acq_rel: 1,
+            frame: FrameExpectation::MustReturn,
+            forbid_relaxed_ops: true,
+            ..Default::default()
+        },
+    ];
+    let contract = OrderingContract::verified_default();
+
+    let elf = build_synthetic_elf64(
+        &words,
+        &[("worker_entry", 0x1000, 28), ("helper_publish", 0x101c, 12)],
+    );
+    let elf_report = validate_mir_against_binary(&elf, &contract, &expectations)
+        .expect("valid ELF64 MIR expectations should pass");
+    assert_eq!(elf_report.symbol_checks.len(), 2);
+    assert!(elf_report.symbol_checks.iter().all(|s| s.ok));
+
+    let macho = build_synthetic_macho64(
+        &words,
+        &[("_worker_entry", 0x1000), ("_helper_publish", 0x101c)],
+        [3u8; 16],
+        b"sig",
+    );
+    let macho_report = validate_mir_against_binary(&macho, &contract, &expectations)
+        .expect("valid Mach-O64 MIR expectations should pass");
+    assert_eq!(macho_report.symbol_checks.len(), 2);
+    assert!(macho_report.symbol_checks[0]
+        .call_targets
+        .iter()
+        .any(|t| t == "_helper_publish"));
+
+    // Tamper 1: strip `ret` from `worker_entry` (replace with `add x0, x1, #16`).
+    let mut stripped_ret = words;
+    stripped_ret[6] = INSN_ADD_IMM;
+    for bin in [
+        build_synthetic_elf64(
+            &stripped_ret,
+            &[("worker_entry", 0x1000, 28), ("helper_publish", 0x101c, 12)],
+        ),
+        build_synthetic_macho64(
+            &stripped_ret,
+            &[("_worker_entry", 0x1000), ("_helper_publish", 0x101c)],
+            [3u8; 16],
+            b"sig",
+        ),
+    ] {
+        let err = validate_mir_against_binary(&bin, &contract, &expectations)
+            .expect_err("stripped RET must fail MIR cross-check");
+        assert!(err.contains("missing required `ret`"), "err: {err}");
+    }
+
+    // Tamper 2: corrupt stack frame (remove `ldp x29, x30, [sp], #16`).
+    let mut broken_frame = words;
+    broken_frame[5] = INSN_ADD_IMM;
+    for bin in [
+        build_synthetic_elf64(
+            &broken_frame,
+            &[("worker_entry", 0x1000, 28), ("helper_publish", 0x101c, 12)],
+        ),
+        build_synthetic_macho64(
+            &broken_frame,
+            &[("_worker_entry", 0x1000), ("_helper_publish", 0x101c)],
+            [3u8; 16],
+            b"sig",
+        ),
+    ] {
+        let err = validate_mir_against_binary(&bin, &contract, &expectations)
+            .expect_err("corrupted frame must fail MIR cross-check");
+        assert!(err.contains("corrupted/unbalanced stack frame"), "err: {err}");
+    }
+
+    // Tamper 3: remove `bl helper_publish` call target.
+    let mut missing_call = words;
+    missing_call[3] = INSN_ADD_IMM;
+    for bin in [
+        build_synthetic_elf64(
+            &missing_call,
+            &[("worker_entry", 0x1000, 28), ("helper_publish", 0x101c, 12)],
+        ),
+        build_synthetic_macho64(
+            &missing_call,
+            &[("_worker_entry", 0x1000), ("_helper_publish", 0x101c)],
+            [3u8; 16],
+            b"sig",
+        ),
+    ] {
+        let err = validate_mir_against_binary(&bin, &contract, &expectations)
+            .expect_err("missing BL call target must fail MIR cross-check");
+        assert!(
+            err.contains("missing expected `bl` call target `helper_publish`"),
+            "err: {err}"
+        );
+    }
+}
+
+#[test]
+fn switch_table_indirect_br_passes_while_unverified_br_fails() {
+    let contract = OrderingContract::verified_default();
+
+    // Valid jump-table sequence: adrp x16 + br x16
+    let valid_switch = [INSN_ADRP_X16, INSN_BR_X16, INSN_RET];
+    let elf_ok = build_synthetic_elf64(&valid_switch, &[("switch_fn", 0x1000, 12)]);
+    assert!(validate_binary_bytes(&elf_ok, &contract).is_ok());
+
+    // Unverified bare `br x0` with no preceding ADR/ADRP table computation
+    let bad_br = [INSN_ADD_IMM, INSN_BR_X0, INSN_RET];
+    let elf_bad = build_synthetic_elf64(&bad_br, &[("rogue_fn", 0x1000, 12)]);
+    let err = validate_binary_bytes(&elf_bad, &contract)
+        .expect_err("unverified indirect BR must fail");
+    assert!(err.contains("unverified indirect branch `br x0`"), "err: {err}");
+}
+
+#[test]
+fn security_tamper_mutations_catch_wx_entry_traps_and_privileged_sysregs() {
+    let contract = OrderingContract::verified_default();
+    let clean = [INSN_STLR, INSN_LDAR, INSN_RET];
+
+    // 1. W^X violation on Mach-O64 (`__TEXT` marked RWX = 0x7).
+    let macho_wx = build_synthetic_macho64_ex(
+        &clean,
+        &[("_main", 0x1000)],
+        [1u8; 16],
+        b"sig",
+        0x7, // RWX!
+        0x7,
+        None,
+    );
+    let err = validate_binary_bytes(&macho_wx, &contract)
+        .expect_err("Mach-O W^X violation must fail");
+    assert!(err.contains("Mach-O W^X violation"), "err: {err}");
+
+    // 2. W^X violation on ELF64 (SHF_WRITE | SHF_EXECINSTR and PT_LOAD PF_W | PF_X).
+    let elf_wx = build_synthetic_elf64_ex(
+        &clean,
+        &[("main", 0x1000, 12)],
+        SHF_WRITE | SHF_EXECINSTR,
+        PF_W | PF_X,
+        0x1000,
+    );
+    let err =
+        validate_binary_bytes(&elf_wx, &contract).expect_err("ELF64 W^X violation must fail");
+    assert!(err.contains("ELF64 W^X violation"), "err: {err}");
+
+    // 3. Corrupted Mach-O LC_MAIN entry point outside __TEXT,__text.
+    let macho_bad_entry = build_synthetic_macho64_ex(
+        &clean,
+        &[("_main", 0x1000)],
+        [1u8; 16],
+        b"sig",
+        0x5,
+        0x5,
+        Some(0xDEAD_0000),
+    );
+    let err = validate_binary_bytes(&macho_bad_entry, &contract)
+        .expect_err("Mach-O out-of-bounds LC_MAIN must fail");
+    assert!(err.contains("LC_MAIN entry point"), "err: {err}");
+
+    // 4. Corrupted ELF64 e_entry outside .text.
+    let elf_bad_entry = build_synthetic_elf64_ex(
+        &clean,
+        &[("main", 0x1000, 12)],
+        SHF_EXECINSTR,
+        PF_X | 0x4,
+        0xDEAD_0000,
+    );
+    let err = validate_binary_bytes(&elf_bad_entry, &contract)
+        .expect_err("ELF64 out-of-bounds e_entry must fail");
+    assert!(err.contains("ELF64 e_entry"), "err: {err}");
+
+    // 5. Injected forbidden opcodes: BRK, HLT, MRS/MSR outside TPIDR_EL0.
+    let forbidden: &[(&str, u32, &str)] = &[
+        ("injected brk #0", INSN_BRK_0, "forbidden trap instruction `brk"),
+        ("injected hlt #0", INSN_HLT_0, "forbidden halt trap `hlt"),
+        ("privileged mrs daif", INSN_MRS_DAIF, "unexpected system register read `mrs`"),
+        ("privileged msr daif", INSN_MSR_DAIF, "forbidden system register write `msr`"),
+    ];
+    for &(label, word, expected_substr) in forbidden {
+        let words = [INSN_STLR, word, INSN_RET];
+        let elf = build_synthetic_elf64(&words, &[("main", 0x1000, 12)]);
+        let elf_err = validate_binary_bytes(&elf, &contract)
+            .expect_err(&format!("ELF64 `{label}` was not caught"));
+        assert!(
+            elf_err.contains(expected_substr),
+            "unexpected ELF64 error for `{label}`: {elf_err}"
+        );
+
+        let macho = build_synthetic_macho64(&words, &[("_main", 0x1000)], [2u8; 16], b"sig");
+        let macho_err = validate_binary_bytes(&macho, &contract)
+            .expect_err(&format!("Mach-O64 `{label}` was not caught"));
+        assert!(
+            macho_err.contains(expected_substr),
+            "unexpected Mach-O64 error for `{label}`: {macho_err}"
+        );
+    }
+}
+
+#[test]
+fn negative_tamper_mutations_catch_100_percent_of_weakened_opcodes() {
+    // Baseline verified sequence:
+    // [0] stlr, [1] ldar, [2] ldapr, [3] ldaddal, [4] swpal, [5] casal,
+    // [6] ldaxr, [7] stlxr, [8] dmb ish, [9] svc #0, [10] ret
+    let baseline = [
+        INSN_STLR,
+        INSN_LDAR,
+        INSN_LDAPR,
+        INSN_LDADDAL,
+        INSN_SWPAL,
+        INSN_CASAL,
+        INSN_LDAXR,
+        INSN_STLXR,
+        INSN_DMB_ISH,
+        INSN_SVC_0,
+        INSN_RET,
+    ];
+    let mut contract = OrderingContract::verified_default();
+    contract.require_dmb_ish = true;
+    contract.require_svc = true;
+    contract.strict_atomic_symbols = vec!["verified_atomic".to_string()];
+
+    // Sanity check: baseline passes.
+    let base_elf = build_synthetic_elf64(
+        &baseline,
+        &[("verified_atomic_kernel", 0x1000, (baseline.len() * 4) as u64)],
+    );
+    assert!(validate_binary_bytes(&base_elf, &contract).is_ok());
+
+    // Every tamper mutation (`mutations.py` pattern) MUST be caught.
+    let mutations: &[(&str, usize, u32)] = &[
+        ("stlr -> str", 0, INSN_STR),
+        ("ldar -> ldr", 1, INSN_LDR),
+        ("ldapr -> ldr", 2, INSN_LDR),
+        ("ldaddal -> ldadd", 3, INSN_LDADD),
+        ("ldaddal -> ldadda (missing release)", 3, INSN_LDADDA),
+        ("ldaddal -> ldaddl (missing acquire)", 3, INSN_LDADDL),
+        ("swpal -> swp", 4, INSN_SWP),
+        ("casal -> cas", 5, INSN_CAS),
+        ("casal -> casa (missing release)", 5, INSN_CASA),
+        ("ldaxr -> ldxr", 6, INSN_LDXR),
+        ("stlxr -> stxr", 7, INSN_STXR),
+        ("dmb ish -> nop (erased barrier)", 8, INSN_NOP),
+        ("svc #0 -> nop (erased syscall)", 9, INSN_NOP),
+    ];
+
+    for &(label, index, tampered_word) in mutations {
+        let mut mutated = baseline;
+        mutated[index] = tampered_word;
+
+        let elf = build_synthetic_elf64(
+            &mutated,
+            &[("verified_atomic_kernel", 0x1000, (mutated.len() * 4) as u64)],
+        );
+        let elf_err = validate_binary_bytes(&elf, &contract)
+            .expect_err(&format!("ELF64 tamper `{label}` was not caught"));
+        assert!(
+            elf_err.contains("verified_atomic_kernel") || elf_err.contains("required"),
+            "unexpected error for `{label}`: {elf_err}"
+        );
+
+        let macho = build_synthetic_macho64(
+            &mutated,
+            &[("_verified_atomic_kernel", 0x1000)],
+            [7u8; 16],
+            b"sig",
+        );
+        assert!(
+            validate_binary_bytes(&macho, &contract).is_err(),
+            "Mach-O64 tamper `{label}` was not caught"
+        );
+    }
+}
+
+#[test]
+fn deterministic_relink_normalizes_macho_uuid_and_signature_but_catches_text_tamper() {
+    let words = [INSN_STLR, INSN_LDAR, INSN_DMB_ISH, INSN_RET];
+    let macho_a = build_synthetic_macho64(
+        &words,
+        &[("_main", 0x1000)],
+        [0x11; 16],
+        b"signature-run-1!",
+    );
+    // Same code, different UUID and different ad-hoc signature of same length.
+    let macho_b = build_synthetic_macho64(
+        &words,
+        &[("_main", 0x1000)],
+        [0x22; 16],
+        b"signature-run-2!",
+    );
+    let relink = verify_deterministic_relink(&macho_a, &macho_b)
+        .expect("legitimate relink with different UUID/signature should pass");
+    assert_eq!(relink.format, BinaryFormat::MachO64);
+    assert_eq!(relink.text_bytes, 16);
+
+    // Tamper one instruction in macho_b (`dmb ish -> nop`): relink check MUST fail!
+    let tampered_words = [INSN_STLR, INSN_LDAR, INSN_NOP, INSN_RET];
+    let macho_tampered = build_synthetic_macho64(
+        &tampered_words,
+        &[("_main", 0x1000)],
+        [0x11; 16],
+        b"signature-run-1!",
+    );
+    let err = verify_deterministic_relink(&macho_a, &macho_tampered)
+        .expect_err("tampered .text must fail deterministic relink check");
+    assert!(
+        err.contains("executable text at byte offset 0x8"),
+        "unexpected relink error: {err}"
+    );
+}
+
+#[test]
+fn automatic_ir_expectation_extraction_validates_and_catches_atomic_frame_branch_tampers() {
+    let ir = r#"
+; ModuleID = 'verdict'
+define internal void @inlined_private_helper() {
+entry:
+  ret void
+}
+
+define dso_local void @worker_entry(ptr %p) {
+entry:
+  %v = load atomic i64, ptr %p acquire, align 8
+  call void @helper_publish(ptr %p, i64 %v)
+  call void @llvm.lifetime.end.p0(i64 8, ptr %p)
+  fence seq_cst
+  ret void
+}
+
+define void @"helper_publish"(ptr %p, i64 %v) {
+entry:
+  store atomic i64 %v, ptr %p release, align 8
+  %old = atomicrmw add ptr %p, i64 1 acq_rel, align 8
+  ret void
+}
+"#;
+
+    let expectations = extract_mir_expectations_from_ir(ir);
+    assert_eq!(expectations.len(), 2, "internal helper should be skipped");
+    assert_eq!(expectations[0].symbol, "worker_entry");
+    assert_eq!(expectations[0].min_acquire_loads, 1);
+    assert_eq!(expectations[0].min_dmb_ish, 1);
+    assert_eq!(expectations[0].expected_call_targets, vec!["helper_publish"]);
+    assert_eq!(expectations[0].frame, FrameExpectation::MustReturn);
+
+    assert_eq!(expectations[1].symbol, "helper_publish");
+    assert_eq!(expectations[1].min_release_stores, 1);
+    assert_eq!(expectations[1].min_rmw_acq_rel, 1);
+    assert_eq!(expectations[1].frame, FrameExpectation::MustReturn);
+
+    let bl_to_helper = encode_bl(0x101c - 0x100c);
+    let words = [
+        INSN_STP_FRAME,
+        INSN_MOV_FP_SP,
+        INSN_LDAR,
+        bl_to_helper,
+        INSN_DMB_ISH,
+        INSN_LDP_FRAME,
+        INSN_RET,
+        INSN_STLR,
+        INSN_LDADDAL,
+        INSN_RET,
+    ];
+    let contract = OrderingContract::verified_default();
+
+    let elf = build_synthetic_elf64(
+        &words,
+        &[("worker_entry", 0x1000, 28), ("helper_publish", 0x101c, 12)],
+    );
+    let macho = build_synthetic_macho64(
+        &words,
+        &[("_worker_entry", 0x1000), ("_helper_publish", 0x101c)],
+        [0xAA; 16],
+        b"sig-v1",
+    );
+
+    let elf_res = validate_verdict_with_ir(&elf, Some(&elf), Some(ir), &contract)
+        .expect("valid ELF64 binary with auto-extracted IR expectations must pass");
+    assert_eq!(elf_res.report.symbol_checks.len(), 2);
+    assert!(elf_res.report.symbol_checks.iter().all(|s| s.ok));
+    assert_eq!(elf_res.relink_deterministic(), Some(true));
+
+    let macho_relink = build_synthetic_macho64(
+        &words,
+        &[("_worker_entry", 0x1000), ("_helper_publish", 0x101c)],
+        [0xBB; 16],
+        b"sig-v2",
+    );
+    let macho_res =
+        validate_verdict_with_ir(&macho, Some(&macho_relink), Some(ir), &contract)
+            .expect("valid Mach-O64 binary with relink must pass");
+    assert_eq!(macho_res.relink_deterministic(), Some(true));
+    assert_eq!(
+        macho_res.relink.as_ref().unwrap().normalized_sha256,
+        deterministic_relink_digest(&macho, &macho_relink).unwrap()
+    );
+
+    // Tamper 1 (atomic): downgrade `ldar` -> `ldr` in worker_entry.
+    let mut tamper_atomic = words;
+    tamper_atomic[2] = INSN_LDR;
+    let bin = build_synthetic_elf64(
+        &tamper_atomic,
+        &[("worker_entry", 0x1000, 28), ("helper_publish", 0x101c, 12)],
+    );
+    let err = validate_mir_against_binary(&bin, &contract, &expectations)
+        .expect_err("downgraded ldar must fail");
+    assert!(err.contains("acquire loads"), "err: {err}");
+
+    // Tamper 2 (frame/return): erase `ret` in helper_publish.
+    let mut tamper_ret = words;
+    tamper_ret[9] = INSN_ADD_IMM;
+    let bin = build_synthetic_elf64(
+        &tamper_ret,
+        &[("worker_entry", 0x1000, 28), ("helper_publish", 0x101c, 12)],
+    );
+    let err = validate_mir_against_binary(&bin, &contract, &expectations)
+        .expect_err("missing ret must fail");
+    assert!(err.contains("missing required `ret`"), "err: {err}");
+
+    // Tamper 3 (branch/call): replace `bl helper_publish` with `nop`.
+    let mut tamper_branch = words;
+    tamper_branch[3] = INSN_NOP;
+    let bin = build_synthetic_elf64(
+        &tamper_branch,
+        &[("worker_entry", 0x1000, 28), ("helper_publish", 0x101c, 12)],
+    );
+    let err = validate_mir_against_binary(&bin, &contract, &expectations)
+        .expect_err("erased bl call must fail");
+    assert!(
+        err.contains("missing expected `bl` call target `helper_publish`"),
+        "err: {err}"
+    );
+}
+
+#[test]
+fn deterministic_relink_digest_handles_elf_and_macho_and_rejects_single_word_mutation() {
+    let words = [INSN_STP_FRAME, INSN_STLR, INSN_LDAR, INSN_LDP_FRAME, INSN_RET];
+    let elf_a = build_synthetic_elf64(&words, &[("main", 0x1000, 20)]);
+    let elf_b = build_synthetic_elf64(&words, &[("main", 0x1000, 20)]);
+    let elf_digest =
+        deterministic_relink_digest(&elf_a, &elf_b).expect("identical ELF64 must pass");
+    assert_eq!(elf_digest.len(), 64);
+
+    let mut mutated_words = words;
+    mutated_words[1] = INSN_NOP;
+    let elf_mut = build_synthetic_elf64(&mutated_words, &[("main", 0x1000, 20)]);
+    let err = deterministic_relink_digest(&elf_a, &elf_mut)
+        .expect_err("single mutated word in ELF64 must fail relink check");
+    assert!(err.contains("byte offset 0x4"), "err: {err}");
+
+    let macho_a =
+        build_synthetic_macho64(&words, &[("_main", 0x1000)], [0x12; 16], b"adhoc-01");
+    let macho_b =
+        build_synthetic_macho64(&words, &[("_main", 0x1000)], [0x34; 16], b"adhoc-02");
+    let macho_digest = deterministic_relink_digest(&macho_a, &macho_b)
+        .expect("Mach-O64 differing only in UUID/signature must pass");
+    assert_eq!(macho_digest.len(), 64);
+
+    let macho_mut = build_synthetic_macho64(
+        &mutated_words,
+        &[("_main", 0x1000)],
+        [0x12; 16],
+        b"adhoc-01",
+    );
+    let err = deterministic_relink_digest(&macho_a, &macho_mut)
+        .expect_err("single mutated word in Mach-O64 must fail relink check");
+    assert!(err.contains("byte offset 0x4"), "err: {err}");
+}
+
+#[test]
+fn cli_validate_arm64_with_mir_expectations_relink_and_receipt() {
+    let dir = std::env::temp_dir().join(format!(
+        "danger-arm64-cli-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let words = [INSN_STP_FRAME, INSN_STLR, INSN_LDAR, INSN_DMB_ISH, INSN_LDP_FRAME, INSN_RET];
+    let bin_a = build_synthetic_macho64(&words, &[("_kernel", 0x1000)], [0x01; 16], b"sigA");
+    let bin_b = build_synthetic_macho64(&words, &[("_kernel", 0x1000)], [0x02; 16], b"sigB");
+    let json_exp = r#"{"symbols":[{"symbol":"kernel","min_acquire_loads":1,"min_release_stores":1,"min_dmb_ish":1,"frame":"balanced_frame_and_return","forbid_relaxed_ops":true}]}"#;
+
+    let path_a = dir.join("kernel");
+    let path_b = dir.join("kernel.relink");
+    let path_exp = dir.join("kernel.exp.json");
+    let path_receipt = dir.join("kernel.receipt.json");
+    std::fs::write(&path_a, &bin_a).unwrap();
+    std::fs::write(&path_b, &bin_b).unwrap();
+    std::fs::write(&path_exp, json_exp).unwrap();
+
+    let code = run(&[
+        path_a.as_os_str().to_os_string(),
+        OsString::from("--relink-check"),
+        path_b.as_os_str().to_os_string(),
+        OsString::from("--mir-expectations"),
+        path_exp.as_os_str().to_os_string(),
+        OsString::from("--receipt"),
+        path_receipt.as_os_str().to_os_string(),
+        OsString::from("--json"),
+    ])
+    .expect("validate-arm64 CLI should succeed");
+    assert_eq!(code, ExitCode::SUCCESS);
+
+    // Receipt must verify cleanly and embed arm64_validate_digest + relink_deterministic.
+    crate::cli::receipt::verify_receipt(&path_receipt, None)
+        .expect("emitted arm64-validate receipt must verify");
+    let raw = std::fs::read_to_string(&path_receipt).unwrap();
+    let parsed = crate::cargo::json::Json::parse(&raw).unwrap();
+    assert_eq!(parsed.get("arm64_validate_digest").text().len(), 64);
+    assert_eq!(
+        parsed.get("relink_deterministic"),
+        &crate::cargo::json::Json::Bool(true)
+    );
+
+    // Companion .ll / .relink auto-discovery via validate_verdict_output.
+    let ir_path = dir.join("kernel.ll");
+    std::fs::write(
+        &ir_path,
+        "define void @kernel(ptr %p) {\n  store atomic i64 1, ptr %p release, align 8\n  %v = load atomic i64, ptr %p acquire, align 8\n  fence seq_cst\n  ret void\n}\n",
+    )
+    .unwrap();
+    let auto = validate_verdict_output(&bin_a, &path_a, false)
+        .expect("validate_verdict_output should auto-load .ll and .relink");
+    assert_eq!(auto.report.symbol_checks.len(), 1);
+    assert_eq!(auto.relink_deterministic(), Some(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
