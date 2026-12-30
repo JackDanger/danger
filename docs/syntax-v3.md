@@ -133,7 +133,7 @@ storage     := ("durable" | "volatile") IDENT ":" type "=" literal ";"
 action      := ["fair" ["strong"]] "action" IDENT "(" [binding {"," binding}] ")" ["when" expr] [split] block
 split       := "split" "on" expr "in" domain {"," expr "in" domain}   (a hint for danger prove)
 domain      := INT ".." INT | INT "..=" INT | "[" INT {"," INT} "]"
-binding     := IDENT [":" type] "in" expr
+binding     := IDENT [":" type] "in" expr | IDENT ":" type      (no domain: only an effect or a history gives it)
 refines     := "refines" IDENT ["from" IDENT] "{" IDENT ":" expr {"," IDENT ":" expr} [","] "}"
 monitor     := "monitor" IDENT "observes" type "{" {mvar | state} "}"
 

@@ -423,6 +423,45 @@ The last line of the output is `VERDICT PASS checked=N unchecked=M`, or `VERDICT
 step=K`. The JSON report has `traces` and
 `verdict`.
 
+### History replay: linearizability
+
+`danger replay FILE.dg --spec S --history H [--unbounded NAME,..] [--by KEY] [--budget N]
+[--core-tries N] [--json]` asks whether a concurrent history of the real system is linearizable
+with respect to `spec S`: whether some order of its ops, consistent with their times, is a run of
+S's actions that gives every result the history saw. `H` is one JSON object a line, or one document
+whose `ops` is an array of them (a line or a document with a `history` or `format` key is a header).
+An op:
+
+| Field | Means |
+|---|---|
+| `effect` or `action` | An effect bound to S, whose `result` is compared with what the action allows; or an action of S. `action` names an effect when S has one of that name. |
+| `args` | An array, or an object by parameter name. A parameter it does not name is read from the op's own field of that name (`stmt`), then from its `result` object (`ids`); `mod_` reads `mod`. An action's parameter that none names and that has a domain is any value of the domain. |
+| `invoke`, `complete` | Integers, in any one unit; a float is rounded. Op A precedes op B when A completes before B is invoked. |
+| `outcome` | `ok`: it took effect within its interval. `info`: it may have taken effect at any time after its invoke, or never, and its result is not compared. `fail`: it did not, and is skipped. Without an `outcome`, a `complete` of `null` or `"pending": true` is `info`. |
+| `after` | For an action: the variables of S after it, compared as in a trace. |
+| `follows` | Ids of ops it comes after, whatever the times say. |
+| `id` | Its name in the report, and in `follows`. |
+
+A spec action's parameter may have no domain (`action select(r: u64 in 0..3u64, ids: Vec<u64>)`): it
+is given only by an effect or a history, and `danger check` never takes the action with it.
+`--unbounded NAME` lets the ops of that name take effect after they returned (an asynchronous
+mutation). `--by KEY` checks the ops with each value of their field `KEY` apart, which is sound only
+when S is a product of independent parts by that key.
+
+The search is Wing and Gong's with Lowe's memo: it remembers each set of linearized ops with the
+spec state it led to. With a bounded number of ops in flight it handles 10^4 ops in about a second
+(`ten_thousand_ops_with_eight_in_flight_are_searched_and_a_lost_write_among_them_is_found` in
+`crates/dangerc/tests/replay.rs`). It exits 0 with `LINEARIZABLE`; 1 with `UNLINEARIZABLE`, the
+shortest prefix by completion time that has no order (the op whose completion no order gets past),
+and its core; 2 with `UNDECIDED` when it sees `--budget` states (2,000,000 by default) first; and 4
+for an op it cannot read. The core is found a little before that op: every state that the ops before
+a cut can leave is collected, and each completed op after it, the latest first, may be left out
+while there is still no order. What stays has no order from any of those states even when every
+other op after the cut may not have happened. The report lists the core, the ops in flight at the
+cut and the states before it; `--json` gives the core's ops as `core`. Fixtures:
+`fixtures/replay/register.dg`, `register_ok.jsonl` and the planted `register_lost.jsonl`, and the
+documents `register_doc_ok.json` and `register_doc_lost.json`.
+
 ### A runtime that a host links
 
 `danger build FILE.dg --lib [-o librt.a]` writes the native program as a static library, with the

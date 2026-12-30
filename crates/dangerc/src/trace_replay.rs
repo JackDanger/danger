@@ -187,6 +187,15 @@ impl<T: J> J for Vec<T> {
     }
     fn to_j(&self) -> Json { Json::Arr(self.iter().map(J::to_j).collect()) }
 }
+impl<T: J + Ord> J for std::collections::BTreeSet<T> {
+    fn from_j(j: &Json) -> Result<Self, String> { Vec::<T>::from_j(j).map(|v| v.into_iter().collect()) }
+    fn to_j(&self) -> Json { Json::Arr(self.iter().map(J::to_j).collect()) }
+}
+// A map is an array of its `[key, value]` pairs, in the order of its keys.
+impl<K: J + Ord, V: J> J for std::collections::BTreeMap<K, V> {
+    fn from_j(j: &Json) -> Result<Self, String> { Vec::<(K, V)>::from_j(j).map(|v| v.into_iter().collect()) }
+    fn to_j(&self) -> Json { Json::Arr(self.iter().map(|(k, v)| Json::Arr(vec![k.to_j(), v.to_j()])).collect()) }
+}
 impl<T: J, const N: usize> J for [T; N] {
     fn from_j(j: &Json) -> Result<Self, String> {
         let items: Vec<T> = Vec::from_j(j)?;
@@ -311,8 +320,22 @@ fn replay() {
     let mut files: Vec<String> = Vec::new();
     let mut order: Vec<String> = Vec::new();
     let mut it = args.iter();
+    let (mut history, mut spec, mut by, mut budget, mut tries, mut unbounded) = (None, String::new(), None, 2_000_000usize, 200usize, Vec::<String>::new());
     while let Some(a) = it.next() {
-        if a == "--order" { order = it.next().map(|o| o.split(',').map(str::to_string).collect()).unwrap_or_default(); } else { files.push(a.clone()); }
+        match a.as_str() {
+            "--order" => order = it.next().map(|o| o.split(',').map(str::to_string).collect()).unwrap_or_default(),
+            "--history" => history = it.next().cloned(),
+            "--spec-name" => spec = it.next().cloned().unwrap_or_default(),
+            "--by" => by = it.next().cloned(),
+            "--budget" => budget = it.next().and_then(|n| n.parse().ok()).unwrap_or(budget),
+            "--core-tries" => tries = it.next().and_then(|n| n.parse().ok()).unwrap_or(tries),
+            "--unbounded" => unbounded = it.next().map(|o| o.split(',').map(str::to_string).collect()).unwrap_or_default(),
+            _ => files.push(a.clone()),
+        }
+    }
+    if let Some(file) = history {
+        history_main(&file, &spec, by.as_deref(), &unbounded, budget, tries);
+        return;
     }
     if files.iter().all(|f| rotated(f).is_some()) { files.sort_by_key(|f| rotated(f).unwrap()); }
     let several = files.len() > 1;
@@ -439,7 +462,7 @@ fn j_type(tokens: &[Token], known: &BTreeSet<String>) -> bool {
             _ => None,
         }
     };
-    for (name, arity) in [("Vec", 1), ("Option", 1), ("Box", 1), ("Result", 2)] {
+    for (name, arity) in [("Vec", 1), ("Option", 1), ("Box", 1), ("Result", 2), ("BTreeSet", 1), ("BTreeMap", 2)] {
         if let Some(args) = generic(name, arity) {
             return args.iter().all(|a| j_type(a, known));
         }
@@ -754,7 +777,7 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
     writeln!(out, "        other => Err(format!(\"the program has no function `{{other}}` that a trace can call (it can: {})\")),\n    }}\n}}", callable.join(", ")).unwrap();
     let state = crate::spec_proof::STATE;
     match spec {
-        None => out.push_str("struct NoSpec;\nfn initial() -> NoSpec { NoSpec }\nfn view(_: &NoSpec) -> Json { Json::Null }\nfn set(_: &mut NoSpec, _: &Json) -> Result<(), String> { Err(\"`before` needs --spec\".into()) }\nfn step(_: &mut NoSpec, name: &str, _: &[Json]) -> Result<Done, String> { Err(format!(\"`action {name}` needs --spec\")) }\n"),
+        None => out.push_str("fn history_main(_: &str, _: &str, _: Option<&str>, _: &[String], _: usize, _: usize) { println!(\"INVALID: a history needs --spec\"); std::process::exit(4) }\nstruct NoSpec;\nfn initial() -> NoSpec { NoSpec }\nfn view(_: &NoSpec) -> Json { Json::Null }\nfn set(_: &mut NoSpec, _: &Json) -> Result<(), String> { Err(\"`before` needs --spec\".into()) }\nfn step(_: &mut NoSpec, name: &str, _: &[Json]) -> Result<Done, String> { Err(format!(\"`action {name}` needs --spec\")) }\n"),
         Some(spec) => {
             let ty = format!("{}State", spec.name);
             let lower = spec.name.to_lowercase();
@@ -784,6 +807,7 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
                 let within: String = a
                     .params
                     .iter()
+                    .filter(|(_, domain)| !domain.is_empty() && !crate::parser::effects::given_only(domain))
                     .map(|(p, domain)| format!("if !({}).contains(&{p}) {{ return Ok(Done::Refused(format!(\"`{p}` = {{}} is outside its domain `{}`\", {p}))); }} ", render(domain), render(domain).replace('{', "{{").replace('}', "}}")))
                     .collect();
                 // A domain may read the spec's variables (`want in f(v)..f(v) + 1`).
@@ -791,9 +815,10 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
                 let domain_lets: String = spec.vars.iter().map(|v| if crate::gen::is_copy_prim(&render(&v.ty)) { format!("#[allow(unused_variables)] let {0}: {1} = danger_s.{0}; ", v.name, render(&v.ty)) } else if crate::array_ref::guard_can_borrow_var(&read_by, &v.name) { format!("#[allow(unused_variables)] let {0}: &{1} = &danger_s.{0}; ", v.name, render(&v.ty)) } else { format!("#[allow(unused_variables)] let {0}: {1} = danger_s.{0}.clone(); ", v.name, render(&v.ty)) }).collect();
                 let names: Vec<&str> = a.params.iter().map(|(p, _)| p.as_str()).collect();
                 let pass: String = names.iter().map(|p| format!(", {p}")).collect();
+                let cloned: String = names.iter().map(|p| format!(", {p}.clone()")).collect();
                 writeln!(
                     out,
-                    "        \"{0}\" => {{ if danger_args.len() != {1} {{ return Err(format!(\"`{0}` takes {1} arguments, the trace gives {{}}\", danger_args.len())); }} {got}{{ {domain_lets}{within}}} let danger_now = danger_s.clone(); if !caught(|| super::danger_spec::guard_{lower}_{0}(&danger_now{pass})).map_err(|p| format!(\"PANIC {{p}}\"))? {{ return Ok(Done::Refused(\"its guard is false in the state before it\".into())); }} *danger_s = caught(move || super::danger_spec::spec_{lower}_{0}(danger_now{pass})).map_err(|p| format!(\"PANIC {{p}}\"))?; Ok(Done::Value(Json::Null)) }}",
+                    "        \"{0}\" => {{ if danger_args.len() != {1} {{ return Err(format!(\"`{0}` takes {1} arguments, the trace gives {{}}\", danger_args.len())); }} {got}{{ {domain_lets}{within}}} let danger_now = danger_s.clone(); if !caught(|| super::danger_spec::guard_{lower}_{0}(&danger_now{cloned})).map_err(|p| format!(\"PANIC {{p}}\"))? {{ return Ok(Done::Refused(\"its guard is false in the state before it\".into())); }} *danger_s = caught(move || super::danger_spec::spec_{lower}_{0}(danger_now{pass})).map_err(|p| format!(\"PANIC {{p}}\"))?; Ok(Done::Value(Json::Null)) }}",
                     a.name,
                     a.params.len()
                 )
@@ -801,6 +826,9 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
             }
             let names: Vec<&str> = spec.actions.iter().map(|a| a.name.as_str()).collect();
             writeln!(out, "        other => Err(format!(\"`spec {}` has no action `{{other}}` (it has: {})\")),\n    }}\n}}", spec.name, names.join(", ")).unwrap();
+            out.push_str(&crate::trace_history::effect_states(program, spec, &ty));
+            out.push_str(&crate::trace_history::action_states(program, spec, &ty)?);
+            out.push_str(crate::trace_history::HISTORY);
         }
     }
     out.push_str(&effects(program, &known)?);
@@ -887,11 +915,20 @@ fn effects(program: &Program, known: &BTreeSet<String>) -> Result<String, String
 pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
     let args: Vec<String> = options.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let (mut file, mut traces, mut spec, mut model, mut variants, mut json, mut order) = (None, Vec::<PathBuf>::new(), None, None, Vec::new(), false, None);
+    let (mut history, mut searched) = (None::<PathBuf>, Vec::<String>::new());
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--trace" => traces.push(PathBuf::from(it.next().ok_or("--trace takes the recorded trace, one JSON object a line")?)),
             "--order" => order = Some(it.next().ok_or("--order takes the keys that order the lines of several traces, as `zxid,t`")?.clone()),
+            "--history" => history = Some(PathBuf::from(it.next().ok_or("--history takes the recorded history, one op a line")?)),
+            "--by" | "--budget" | "--core-tries" | "--unbounded" => {
+                let value = it.next().ok_or_else(|| format!("{arg} takes a value"))?;
+                if !["--by", "--unbounded"].contains(&arg.as_str()) && value.parse::<usize>().is_err() {
+                    return Err(format!("{arg} takes a number"));
+                }
+                searched.extend([arg.clone(), value.clone()]);
+            }
             "--spec" => spec = Some(it.next().ok_or("--spec takes the name of a spec")?.clone()),
             "--variant" => variants.push(it.next().ok_or("--variant takes a name")?.clone()),
             "--model" => model = Some(it.next().ok_or("--model takes the name of a `model` block")?.clone()),
@@ -904,12 +941,18 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
             }
         }
     }
-    let usage = "usage: danger replay FILE.dg --trace TRACE.jsonl [--trace MORE.jsonl].. [--order KEY,..] [--spec S] [--model M] [--variant V].. [--json]";
+    let usage = "usage: danger replay FILE.dg --trace TRACE.jsonl [--trace MORE.jsonl].. [--order KEY,..] [--spec S] [--model M] [--variant V].. [--json]\n       danger replay FILE.dg --spec S --history HISTORY.jsonl [--by KEY] [--unbounded NAME,..] [--budget N] [--core-tries N] [--model M] [--variant V].. [--json]";
     let file = file.ok_or(usage)?;
-    if traces.is_empty() {
+    if traces.is_empty() == history.is_none() {
         return Err(usage.into());
     }
-    let trace = traces[0].clone();
+    if history.is_some() && spec.is_none() {
+        return Err("--history checks the history against a spec: name it with --spec S".into());
+    }
+    if history.is_none() && !searched.is_empty() {
+        return Err(format!("{} goes with --history", searched[0]));
+    }
+    let trace = traces.first().or(history.as_ref()).unwrap().clone();
     let source = crate::Source::load(Path::new(&file))?;
     // The params as `danger check` sets them: the `model` block --model names, or the unnamed one.
     let mut program = source.program.clone();
@@ -927,7 +970,9 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
     let text = replayer(program, chosen).map_err(|why| format!("{file}: {why}"))?;
     let dir = source.crate_dir.join("replay");
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let key = crate::cli::toolchain::sha256_bytes(format!("{text}\n{variants:?}").as_bytes());
+    // A history's search runs many steps: it is worth an optimized build.
+    let optimized = history.is_some();
+    let key = crate::cli::toolchain::sha256_bytes(format!("{text}\n{variants:?}\n{optimized}").as_bytes());
     let bin = dir.join(format!("replay-{}", &key[..16]));
     if !bin.exists() {
         // Named by what it holds and by this process, so that two replays at once build apart. Not after a dot, since rustc drops an extension.
@@ -936,7 +981,11 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
         let building = dir.join(format!("replay-{}-{pid}", &key[..16]));
         std::fs::write(&main, &text).map_err(|e| format!("cannot write {}: {e}", main.display()))?;
         let mut rustc = std::process::Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()));
-        rustc.args(["--edition", "2021", "-C", "overflow-checks=on", "-o"]).arg(&building).arg(&main);
+        rustc.args(["--edition", "2021", "-C", "overflow-checks=on"]);
+        if optimized {
+            rustc.args(["-C", "opt-level=2"]);
+        }
+        rustc.arg("-o").arg(&building).arg(&main);
         for v in &variants {
             rustc.args(["--cfg", &format!("feature=\"{v}\"")]);
         }
@@ -949,6 +998,9 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
     }
     let mut command = std::process::Command::new(&bin);
     command.args(&traces);
+    if let Some(history) = &history {
+        command.arg("--history").arg(history).args(["--spec-name", spec.as_deref().unwrap_or_default()]).args(&searched);
+    }
     if let Some(order) = &order {
         command.args(["--order", order]);
     }
@@ -958,7 +1010,10 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
         said = String::from_utf8_lossy(&ran.stderr).trim().to_string();
     }
     let code = ran.status.code().unwrap_or(4);
-    let code = if [0, 1, 4].contains(&code) { code } else { 4 };
+    let code = if [0, 1, 2, 4].contains(&code) { code } else { 4 };
+    // The core of a history with no order, as the ops' own lines.
+    let core = said.lines().find_map(|l| l.strip_prefix("CORE ")).map(str::to_string);
+    said = said.lines().filter(|l| !l.starts_with("CORE ")).collect::<Vec<_>>().join("\n");
     if json {
         let q = crate::cli::quoted;
         let (said, verdict) = match said.split_once("\nVERDICT ") {
@@ -971,14 +1026,15 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
         };
         let line = detail.strip_prefix("line ").and_then(|r| r.split(':').next()).and_then(|n| n.parse::<u64>().ok());
         println!(
-            "{{\"version\":1,\"command\":\"replay\",\"input\":{},\"trace\":{},\"traces\":[{}],\"outcome\":{},\"exit_code\":{code},\"line\":{},\"detail\":{},\"verdict\":{}}}",
+            "{{\"version\":1,\"command\":\"replay\",\"input\":{},\"trace\":{},\"traces\":[{}],\"outcome\":{},\"exit_code\":{code},\"line\":{},\"detail\":{},\"verdict\":{},\"core\":{}}}",
             q(&file),
             q(&trace.display().to_string()),
             traces.iter().map(|t| q(&t.display().to_string())).collect::<Vec<_>>().join(","),
             q(&outcome),
             line.map_or("null".into(), |l| l.to_string()),
             q(&detail),
-            verdict.as_deref().map_or("null".into(), q)
+            verdict.as_deref().map_or("null".into(), q),
+            core.as_deref().unwrap_or("null")
         );
     } else {
         println!("{said}");

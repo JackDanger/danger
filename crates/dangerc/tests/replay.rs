@@ -142,3 +142,86 @@ fn strings_records_enums_and_results_cross_a_trace_as_json() {
         assert!(text.contains(said), "{line}: {text}");
     }
 }
+
+fn history(dg: &str, file: &Path, extra: &[&str]) -> (i32, String) {
+    let dg = fixture(dg);
+    let mut args = vec!["replay", dg.to_str().unwrap(), "--spec", "Reg", "--history", file.to_str().unwrap()];
+    args.extend_from_slice(extra);
+    let Output { status, stdout, stderr } = start::danger().args(&args).output().expect("danger runs");
+    (status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)))
+}
+
+#[test]
+fn a_concurrent_history_is_linearizable_when_some_order_within_its_times_gives_every_result() {
+    let (code, text) = history("register.dg", &fixture("register_ok.jsonl"), &[]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("LINEARIZABLE: the 7 ops") && text.contains("with 1 of its pending ops taking effect"), "{text}");
+    // A lost write: the read after the second write sees the first. The core is that write and the
+    // read: from the first state, even without the first write, no order gives the read its 1.
+    let (code, text) = history("register.dg", &fixture("register_lost.jsonl"), &["--json"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains(r#""outcome":"unlinearizable""#), "{text}");
+    let core = text.split(r#""core":"#).nth(1).unwrap_or_default();
+    for id in [r#""id": "w2""#, r#""id": "r2""#] {
+        assert!(core.contains(id), "{id}: {text}");
+    }
+    assert!(!core.contains(r#""id": "w1""#) && !core.contains(r#""id": "r1""#) && !core.contains(r#""id": "r3""#), "{text}");
+    // One document of ops with named arguments, outcomes, a parameter read from the result, and float times.
+    let (code, text) = history("register.dg", &fixture("register_doc_ok.json"), &[]);
+    assert_eq!(code, 0, "{text}");
+    let (code, text) = history("register.dg", &fixture("register_doc_lost.json"), &[]);
+    assert_eq!(code, 1, "{text}");
+    // An op whose effect may come after it returns: the later write may land after the read.
+    let (code, text) = history("register.dg", &fixture("register_doc_lost.json"), &["--unbounded", "set"]);
+    assert_eq!(code, 0, "{text}");
+    // A history it cannot read is invalid, and a search that runs out says so.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("history");
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad.jsonl");
+    std::fs::write(&bad, "{\"effect\": \"reg_write\", \"args\": [1], \"invoke\": 5, \"complete\": 2}\n").unwrap();
+    let (code, text) = history("register.dg", &bad, &[]);
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("it completes before it is invoked"), "{text}");
+    let (code, text) = history("register.dg", &fixture("register_ok.jsonl"), &["--budget", "2"]);
+    assert_eq!(code, 2, "{text}");
+}
+
+#[test]
+fn ten_thousand_ops_with_eight_in_flight_are_searched_and_a_lost_write_among_them_is_found() {
+    // A register's history: each op takes effect at a point inside its interval, about eight overlap.
+    let mut seed: u64 = 7;
+    let mut next = |n: u64| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) % n };
+    let mut ops: Vec<(u64, usize, bool, u64, u64, u64)> = Vec::new();
+    let mut t = 0;
+    for i in 0..10_000 {
+        t += 1 + next(3);
+        let point = t + next(11);
+        ops.push((point, i, next(2) == 0, next(4), t, point + next(11)));
+    }
+    ops.sort();
+    let (mut v, mut lines) = (0u64, Vec::new());
+    for &(_, i, write, x, invoke, complete) in &ops {
+        if write { v = x; }
+        let (name, args, result) = if write { ("reg_write", format!("[{x}]"), x) } else { ("reg_read", "[]".to_string(), v) };
+        lines.push((invoke, format!(r#"{{"id": {i}, "effect": "{name}", "args": {args}, "result": {result}, "invoke": {invoke}, "complete": {complete}}}"#)));
+    }
+    lines.sort();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("history");
+    std::fs::create_dir_all(&dir).unwrap();
+    let good = dir.join("10k.jsonl");
+    std::fs::write(&good, lines.iter().map(|l| l.1.clone() + "\n").collect::<String>()).unwrap();
+    let (code, text) = history("register.dg", &good, &[]);
+    assert_eq!(code, 0, "{text}");
+    // A write, then a read in quiet time that sees what was there before it.
+    let end = t + 100;
+    let mut planted = lines.clone();
+    planted.push((end, format!(r#"{{"id": "lost", "effect": "reg_write", "args": [{}], "result": {}, "invoke": {end}, "complete": {}}}"#, (v + 1) % 4, (v + 1) % 4, end + 1)));
+    planted.push((end + 2, format!(r#"{{"id": "stale", "effect": "reg_read", "args": [], "result": {v}, "invoke": {}, "complete": {}}}"#, end + 2, end + 3)));
+    let bad = dir.join("10k-lost.jsonl");
+    std::fs::write(&bad, planted.iter().map(|l| l.1.clone() + "\n").collect::<String>()).unwrap();
+    let (code, text) = history("register.dg", &bad, &["--json"]);
+    assert_eq!(code, 1, "{text}");
+    let core = text.split(r#""core":"#).nth(1).unwrap_or_default();
+    assert!(core.contains(r#""id": "lost""#) && core.contains(r#""id": "stale""#), "{text}");
+    assert!(core.matches(r#""id""#).count() < 40, "{text}");
+}

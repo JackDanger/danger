@@ -11,7 +11,7 @@ use crate::ops::{is_just_last_temp, starts_op, Hoister, Host};
 use crate::rename::{leaves, rename, unshadow, unused_name};
 use crate::sugar::{clause_expr, monitor_gotos, quantify, split_top, toks};
 
-mod effects;
+pub(crate) mod effects;
 pub use effects::host_only;
 pub mod effects_abi {
     pub use super::effects::{abi, parts, Abi};

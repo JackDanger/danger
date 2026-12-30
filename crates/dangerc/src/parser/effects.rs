@@ -187,6 +187,8 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Effect>)> {
         .filter(|&i| depth[i] == 0 && tokens[i].is("effect") && tokens.get(i + 1).is_some_and(Token::is_ident) && tokens.get(i + 2).is_some_and(|t| t.is("(")))
         .collect();
     if found.is_empty() {
+        // A spec's parameter without a domain is one that only a history gives (`danger replay --history`).
+        let (tokens, _) = bind_actions(tokens)?;
         return Ok((tokens, Vec::new()));
     }
     let mut effects = Vec::new();
@@ -210,7 +212,7 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Effect>)> {
     }
     rest.extend_from_slice(&tokens[k..]);
     let bound: BTreeSet<(String, String)> = effects.iter().map(|e| (e.spec.clone(), e.action.clone())).collect();
-    let (rest, specs) = bind_actions(rest, &bound)?;
+    let (rest, specs) = bind_actions(rest)?;
     for effect in &mut effects {
         let spec = specs.iter().find(|s| s.name == effect.spec).ok_or_else(|| Error::at(effect.line, format!("effect `{}`: no `spec {}` in this file", effect.name, effect.spec)))?;
         settle(effect, spec)?;
@@ -241,9 +243,15 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Effect>)> {
     Ok((out, effects))
 }
 
-/// The tokens with each domain-less parameter of a bound action given the empty domain of its
-/// type, and the specs the tokens declare.
-fn bind_actions(mut tokens: Vec<Token>, bound: &BTreeSet<(String, String)>) -> Result<(Vec<Token>, Vec<Spec>)> {
+/// The tokens with each domain-less parameter of an action given the empty domain of its type, and
+/// the specs the tokens declare. Such an action is taken only through an effect bound to it, or from
+/// a history that gives the parameter (`given_only`).
+pub(crate) fn given_only(domain: &[Token]) -> bool {
+    matches!(domain, [open, l, r, a, ..] if open.is("(") && l.is("[") && r.is("]") && a.is("as"))
+}
+
+/// The tokens with each domain-less parameter of an action given the empty domain of its type.
+fn bind_actions(mut tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Spec>)> {
     let mut specs = Vec::new();
     let mut at = 0;
     while at < tokens.len() {
@@ -259,7 +267,7 @@ fn bind_actions(mut tokens: Vec<Token>, bound: &BTreeSet<(String, String)>) -> R
         let mut i = 0;
         while i < item.len() {
             let here = item.get(i + 1).map(|t| t.text.clone()).unwrap_or_default();
-            if item[i].is("action") && bound.contains(&(name.clone(), here.clone())) && item.get(i + 2).is_some_and(|t| t.is("(")) {
+            if item[i].is("action") && item.get(i + 2).is_some_and(|t| t.is("(")) {
                 let open = i + 2;
                 let close = close_of(&item, open).unwrap_or(item.len() - 1);
                 let mut params = Vec::new();
