@@ -20,6 +20,8 @@ pub struct Record {
     /// The word: `u8`, `u16`, `u32` or `u64`.
     pub word: String,
     pub width: u32,
+    /// Highest bit offset used (including `_: uN` padding).
+    pub span: u32,
     pub fields: Vec<Field>,
     pub line: u32,
 }
@@ -33,6 +35,8 @@ pub struct Field {
     pub flag: bool,
     /// `f: uN of CODES`: the field holds one of the codes, by their name and type.
     pub codes: Option<(String, String)>,
+    /// `f: OtherRecord`: the field holds a packed nested record `(name, word_type)`.
+    pub nested: Option<(String, String)>,
     pub line: u32,
 }
 
@@ -71,7 +75,15 @@ impl Record {
         let (p, w) = (self.prefix(), self.word.as_str());
         let upper = p.to_uppercase();
         let mut out = String::new();
-        let value_type = |f: &Field| if f.flag { "bool".to_string() } else { w.to_string() };
+        let value_type = |f: &Field| {
+            if f.flag {
+                "bool".to_string()
+            } else if let Some((_, inner_w)) = &f.nested {
+                inner_w.clone()
+            } else {
+                w.to_string()
+            }
+        };
         for f in &self.fields {
             let n = f.name.to_uppercase();
             out.push_str(&format!(
@@ -86,7 +98,20 @@ impl Record {
         out.push_str(&self.pack_fn(checked));
         for f in &self.fields {
             let read = shifted_down(f, "w");
-            let getter = if f.flag { format!("({read} & 1) == 1") } else if f.bits == self.width { read } else { format!("{read} & {}", f.max()) };
+            let getter = if f.flag {
+                format!("({read} & 1) == 1")
+            } else if f.bits == self.width {
+                match &f.nested {
+                    Some((_, inner_w)) if inner_w != w => format!("({read}) as {inner_w}"),
+                    _ => read,
+                }
+            } else {
+                let masked = format!("{read} & {}", f.max());
+                match &f.nested {
+                    Some((_, inner_w)) if inner_w != w => format!("({masked}) as {inner_w}"),
+                    _ => masked,
+                }
+            };
             out.push_str(&format!("pub fn {p}_{}(w: {w}) -> {} {{ {getter} }}\n", f.name, value_type(f)));
             out.push_str(&self.set_fn(f, checked));
         }
@@ -107,40 +132,69 @@ impl Record {
         out
     }
 
+    fn field_value_type<'a>(&'a self, f: &'a Field) -> &'a str {
+        if f.flag {
+            "bool"
+        } else if let Some((_, inner_w)) = &f.nested {
+            inner_w.as_str()
+        } else {
+            self.word.as_str()
+        }
+    }
+
     fn pack_fn(&self, checked: bool) -> String {
         let (p, w) = (self.prefix(), self.word.as_str());
-        let value_type = |f: &Field| if f.flag { "bool".to_string() } else { w.to_string() };
-        let params: Vec<String> = self.fields.iter().map(|f| format!("{}: {}", f.name, value_type(f))).collect();
+        let params: Vec<String> = self.fields.iter().map(|f| format!("{}: {}", f.name, self.field_value_type(f))).collect();
         let mut body = String::new();
         if checked {
-            for f in self.fields.iter().filter(|f| !f.flag && (f.bits < self.width || f.codes.is_some())) {
-                body.push_str(&check(&self.name, f, &f.name));
+            for f in self.fields.iter().filter(|f| !f.flag && (f.bits < self.width || f.codes.is_some() || f.nested.is_some())) {
+                body.push_str(&check(&self.name, f, &f.name, w, self.width));
             }
         }
-        let parts: Vec<String> = self.fields.iter().map(|f| placed(f, &f.name)).collect();
+        let parts: Vec<String> = self.fields.iter().map(|f| placed(f, &f.name, w)).collect();
         let packed = if parts.is_empty() { "0".to_string() } else { parts.join(" | ") };
         format!("pub fn {p}_pack({}) -> {w} {{ {body}{packed} }}\n", params.join(", "))
     }
 
     fn set_fn(&self, f: &Field, checked: bool) -> String {
         let (p, w) = (self.prefix(), self.word.as_str());
-        let value_type = if f.flag { "bool" } else { w };
-        let guard = if checked && !f.flag && (f.bits < self.width || f.codes.is_some()) { check(&self.name, f, "v") } else { String::new() };
+        let value_type = self.field_value_type(f);
+        let guard = if checked && !f.flag && (f.bits < self.width || f.codes.is_some() || f.nested.is_some()) {
+            check(&self.name, f, "v", w, self.width)
+        } else {
+            String::new()
+        };
         let keep = self.all_ones() & !f.mask();
-        format!("pub fn {p}_set_{}(w: {w}, v: {value_type}) -> {w} {{ {guard}(w & {keep}) | {} }}\n", f.name, placed(f, "v"))
+        format!("pub fn {p}_set_{}(w: {w}, v: {value_type}) -> {w} {{ {guard}(w & {keep}) | {} }}\n", f.name, placed(f, "v", w))
     }
 }
 
-fn check(record: &str, f: &Field, value: &str) -> String {
-    let fits = format!("assert!({value} <= {}, \"`{record}.{}` does not fit in its {} bits\"); ", f.max(), f.name, f.bits);
-    match &f.codes {
-        Some((codes, ty)) => format!("{fits}assert!({}_known({value} as {ty}), \"`{record}.{}` is no `{codes}` code\"); ", snake(codes), f.name),
-        None => fits,
+fn check(record: &str, f: &Field, value: &str, word: &str, width: u32) -> String {
+    let mut out = String::new();
+    if f.bits < width {
+        let cmp_val = match &f.nested {
+            Some((_, inner_w)) if inner_w != word => format!("({value} as {word})"),
+            _ => value.to_string(),
+        };
+        out.push_str(&format!("assert!({cmp_val} <= {}, \"`{record}.{}` does not fit in its {} bits\"); ", f.max(), f.name, f.bits));
     }
+    if let Some((codes, ty)) = &f.codes {
+        out.push_str(&format!("assert!({}_known({value} as {ty}), \"`{record}.{}` is no `{codes}` code\"); ", snake(codes), f.name));
+    }
+    if let Some((nested, _)) = &f.nested {
+        out.push_str(&format!("assert!({}_fits({value}), \"`{record}.{}` has bits outside `{nested}`\"); ", snake(nested), f.name));
+    }
+    out
 }
 
-fn placed(f: &Field, value: &str) -> String {
-    let v = if f.flag { format!("(if {value} {{ 1 }} else {{ 0 }})") } else { value.to_string() };
+fn placed(f: &Field, value: &str, word: &str) -> String {
+    let v = if f.flag {
+        format!("(if {value} {{ 1 }} else {{ 0 }})")
+    } else if matches!(&f.nested, Some((_, inner_w)) if inner_w != word) {
+        format!("({value} as {word})")
+    } else {
+        value.to_string()
+    };
     if f.shift == 0 { v } else { format!("({v} << {})", f.shift) }
 }
 
@@ -202,7 +256,7 @@ pub fn expand(tokens: Vec<Token>, codes: &[crate::codes::Codes]) -> Result<(Vec<
         if out.last().is_some_and(|p: &Token| p.is("pub")) {
             out.pop();
         }
-        let (record, next) = parse_record(&tokens, i, codes)?;
+        let (record, next) = parse_record(&tokens, i, codes, &records)?;
         if let Some(other) = records.iter().find(|r| r.name == record.name || r.prefix() == record.prefix()) {
             return Err(Error::at(record.line, format!("a second `record {}`: line {} declares `{}` already", record.name, other.line, other.name)));
         }
@@ -216,7 +270,7 @@ pub fn expand(tokens: Vec<Token>, codes: &[crate::codes::Codes]) -> Result<(Vec<
     Ok((out, records))
 }
 
-fn parse_record(tokens: &[Token], start: usize, codes: &[crate::codes::Codes]) -> Result<(Record, usize)> {
+fn parse_record(tokens: &[Token], start: usize, codes: &[crate::codes::Codes], existing: &[Record]) -> Result<(Record, usize)> {
     let line = tokens[start].line;
     let name = tokens[start + 1].text.clone();
     let mut at = start + 3;
@@ -247,8 +301,15 @@ fn parse_record(tokens: &[Token], start: usize, codes: &[crate::codes::Codes]) -
             return Err(Error::at(fline, format!("`record {name}`: write the field as `{fname}: u8`, `{fname}: bool`, or `{fname}: u12 at 40`")));
         }
         let ty = tokens.get(at + 2).ok_or_else(|| Error::at(fline, "a field needs a width"))?;
+        let mut nested = None;
         let (bits, flag) = if ty.is("bool") {
-            (1, false)
+            (1, true)
+        } else if let Some(sub) = existing.iter().find(|r| r.name == ty.text && ty.is_ident()) {
+            if sub.span == 0 || sub.span > width {
+                return Err(Error::at(fline, format!("`{name}.{fname}: {}` needs {} bits, which does not fit in a {word}", sub.name, sub.span)));
+            }
+            nested = Some((sub.name.clone(), sub.word.clone()));
+            (sub.span, false)
         } else {
             let n = ty.text.strip_prefix('u').and_then(|n| n.parse::<u32>().ok()).filter(|_| ty.is_ident());
             match n {
@@ -257,11 +318,10 @@ fn parse_record(tokens: &[Token], start: usize, codes: &[crate::codes::Codes]) -
                     return Err(Error::at(fline, format!("`{name}.{fname}: u{n}` does not fit in a {word}: a field is 1 to {width} bits")))
                 }
                 None => {
-                    return Err(Error::at(fline, format!("`{name}.{fname}: {}`: a field is `uN` (1 to {width} bits) or `bool`", ty.text)))
+                    return Err(Error::at(fline, format!("`{name}.{fname}: {}`: a field is `uN` (1 to {width} bits), `bool`, or a record declared earlier", ty.text)))
                 }
             }
         };
-        let flag = flag || ty.is("bool");
         at += 3;
         // `f: uN of CODES`
         let mut of = None;
@@ -270,6 +330,9 @@ fn parse_record(tokens: &[Token], start: usize, codes: &[crate::codes::Codes]) -
             let Some(family) = codes.iter().find(|c| c.name == cname) else {
                 return Err(Error::at(fline, format!("`{name}.{fname} .. of {cname}`: no `codes {cname}` is declared before the record")));
             };
+            if nested.is_some() {
+                return Err(Error::at(fline, format!("`{name}.{fname}` holds a nested record and cannot also be `of {cname}`")));
+            }
             if flag {
                 return Err(Error::at(fline, format!("`{name}.{fname}` is a `bool`: only a `uN` field holds codes")));
             }
@@ -313,7 +376,7 @@ fn parse_record(tokens: &[Token], start: usize, codes: &[crate::codes::Codes]) -
             if matches!(fname.as_str(), "pack" | "fits") || fname.starts_with("set_") {
                 return Err(Error::at(fline, format!("`{name}.{fname}`: `pack`, `fits` and `set_..` name the functions the record makes")));
             }
-            fields.push(Field { name: fname, shift, bits, flag, codes: of, line: fline });
+            fields.push(Field { name: fname, shift, bits, flag, codes: of, nested, line: fline });
         }
         match tokens.get(at) {
             Some(t) if t.is(",") => at += 1,
@@ -325,7 +388,8 @@ fn parse_record(tokens: &[Token], start: usize, codes: &[crate::codes::Codes]) -
     if fields.is_empty() {
         return Err(Error::at(line, format!("`record {name}` has no fields")));
     }
-    Ok((Record { name, word, width, fields, line }, at))
+    let span = taken.iter().map(|(s, b, _)| s + b).max().unwrap_or(0);
+    Ok((Record { name, word, width, span, fields, line }, at))
 }
 
 /// The layout as one Rust file: the program's own items, and a struct with `unpack` and `pack`.
@@ -346,7 +410,7 @@ pub fn rust_body(records: &[Record], codes: &[crate::codes::Codes]) -> String {
         let (p, w) = (r.prefix(), r.word.as_str());
         out.push_str(&format!("// record {} packs {w}\n", r.name));
         out.push_str(&r.rust_items());
-        let ty = |f: &Field| if f.flag { "bool".to_string() } else { w.to_string() };
+        let ty = |f: &Field| f_val_ty(f, w);
         let fields: Vec<String> = r.fields.iter().map(|f| format!("pub {}: {}", f.name, ty(f))).collect();
         let reads: Vec<String> = r.fields.iter().map(|f| format!("{0}: {p}_{0}(w)", f.name)).collect();
         let args: Vec<String> = r.fields.iter().map(|f| format!("self.{}", f.name)).collect();
@@ -359,6 +423,16 @@ pub fn rust_body(records: &[Record], codes: &[crate::codes::Codes]) -> String {
         ));
     }
     out
+}
+
+fn f_val_ty(f: &Field, outer: &str) -> String {
+    if f.flag {
+        "bool".to_string()
+    } else if let Some((_, inner_w)) = &f.nested {
+        inner_w.clone()
+    } else {
+        outer.to_string()
+    }
 }
 
 /// The layout as a C++ header: constants, pack, unpack, a getter and a setter for each field.
@@ -385,7 +459,15 @@ pub fn cpp_body(records: &[Record], codes: &[crate::codes::Codes]) -> String {
     for r in records {
         let (p, upper) = (r.prefix(), r.prefix().to_uppercase());
         let w = format!("uint{}_t", r.width);
-        let ty = |f: &Field| if f.flag { "bool".to_string() } else { w.clone() };
+        let ty = |f: &Field| {
+            if f.flag {
+                "bool".to_string()
+            } else if let Some((_, inner_w)) = &f.nested {
+                format!("uint{}_t", width_of(inner_w).unwrap_or(r.width))
+            } else {
+                w.clone()
+            }
+        };
         let lit = |v: u64| format!("UINT64_C({v})");
         out.push_str(&format!("// record {} packs {}\n", r.name, r.word));
         for f in &r.fields {
@@ -400,15 +482,18 @@ pub fn cpp_body(records: &[Record], codes: &[crate::codes::Codes]) -> String {
         }
         out.push_str(&format!("constexpr {w} {upper}_MASK = {};\n", lit(r.mask())));
         let check = |f: &Field, v: &str| {
-            let fits = if f.flag || f.bits == r.width {
+            let mut s = if f.flag || f.bits == r.width {
                 String::new()
             } else {
-                format!("DANGER_RECORD_CHECK({v} <= {}, \"`{}.{}` does not fit in its {} bits\"); ", lit(f.max()), r.name, f.name, f.bits)
+                format!("DANGER_RECORD_CHECK({w}({v}) <= {}, \"`{}.{}` does not fit in its {} bits\"); ", lit(f.max()), r.name, f.name, f.bits)
             };
-            match &f.codes {
-                Some((codes, _)) => format!("{fits}DANGER_RECORD_CHECK({}_known({v}), \"`{}.{}` is no `{codes}` code\"); ", snake(codes), r.name, f.name),
-                None => fits,
+            if let Some((codes, _)) = &f.codes {
+                s.push_str(&format!("DANGER_RECORD_CHECK({}_known({v}), \"`{}.{}` is no `{codes}` code\"); ", snake(codes), r.name, f.name));
             }
+            if let Some((nested, _)) = &f.nested {
+                s.push_str(&format!("DANGER_RECORD_CHECK({}_fits({v}), \"`{}.{}` has bits outside `{nested}`\"); ", snake(nested), r.name, f.name));
+            }
+            s
         };
         let place = |f: &Field, v: &str| {
             let v = if f.flag { format!("{w}({v} ? 1 : 0)") } else { format!("{w}({v})") };
@@ -421,7 +506,11 @@ pub fn cpp_body(records: &[Record], codes: &[crate::codes::Codes]) -> String {
         let all = if r.width == 64 { u64::MAX } else { (1u64 << r.width) - 1 };
         for f in &r.fields {
             let read = if f.shift == 0 { "w".to_string() } else { format!("(w >> {})", f.shift) };
-            let getter = if f.flag { format!("(({read} & 1) == 1)") } else { format!("{w}({read} & {})", lit(f.max())) };
+            let getter = if f.flag {
+                format!("(({read} & 1) == 1)")
+            } else {
+                format!("{}({read} & {})", ty(f), lit(f.max()))
+            };
             out.push_str(&format!("[[nodiscard]] inline {} {p}_{}({w} w) {{ return {getter}; }}\n", ty(f), f.name));
             out.push_str(&format!(
                 "[[nodiscard]] inline {w} {p}_set_{}({w} w, {} v) {{ {}return {w}((w & {}) | {}); }}\n",
@@ -487,5 +576,23 @@ mod tests {
         // A `record` that is not an item stays what it was.
         let (same, none) = expand(crate::lexer::lex("fn record(x: u64) -> u64 { record(x) }").unwrap(), &[]).unwrap();
         assert!(none.is_empty() && crate::lexer::pretty(&same).contains("record(x)"));
+    }
+
+    #[test]
+    fn nested_record_packs_checks_and_emits_rust_and_cpp() {
+        let src = "record Aux packs u32 { ver: u16, flag: bool, _: u7 }\nrecord Slot packs u64 { tag: u8, aux: Aux }\n";
+        let (_, recs) = expand(crate::lexer::lex(src).unwrap(), &[]).unwrap();
+        assert_eq!(recs[0].span, 24);
+        assert_eq!(recs[1].fields[1].shift, 8);
+        assert_eq!(recs[1].fields[1].bits, 24);
+        assert_eq!(recs[1].fields[1].nested, Some(("Aux".to_string(), "u32".to_string())));
+        let rs = rust_body(&recs, &[]);
+        assert!(rs.contains("pub fn slot_pack(tag: u64, aux: u32) -> u64"), "{rs}");
+        assert!(rs.contains("assert!(aux_fits(aux), \"`Slot.aux` has bits outside `Aux`\")"), "{rs}");
+        assert!(rs.contains("pub fn slot_aux(w: u64) -> u32 { ((w >> 8) & 16777215) as u32 }"), "{rs}");
+        let cpp = cpp_body(&recs, &[]);
+        assert!(cpp.contains("uint32_t aux") && cpp.contains("aux_fits(aux)"), "{cpp}");
+        let bad = "record Wide packs u64 { a: u40 }\nrecord Small packs u32 { w: Wide }\n";
+        assert!(records(bad).unwrap_err().message.contains("needs 40 bits"));
     }
 }

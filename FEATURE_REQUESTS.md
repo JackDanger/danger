@@ -426,19 +426,10 @@ Where one does not hold yet, the gap is a request below.
   Every item is visible, two importers of one module get two copies of it, `as` is refused, and a
   spec that two models use is checked again in each. Done when `pub` marks a file's API, and a
   `use` of a private item that another item needs is a warning.
-- **Nest a record in a field, and match on codes.** A slot's `aux: u24` holds a sub-layout (a 16-bit
-  version and a flag at bit 16) that is still decoded by hand. `status: u3 of Rs` now holds only
-  codes of a `codes` family, but a `match` on it is not checked to cover them. Done when `aux: Aux`
-  packs a record of 24 bits, and a `match` over a field of codes names every code or says `_`.
 - **Ask the guards of more claims.** `danger check` reports an invariant `!G || C` whose guard no
   state reached (`UNTRIGGERED`), and a `leads_to` whose left side none did. A `transition`, a
   `forall` over processes (`forall p in w { !p.done() || .. }`) and the MIR explorer are not asked.
   Done when each is, and `danger prove` says when a proved claim's guard is unsatisfiable.
-- **Lint what a status means.** `danger lint` finds a bound written at the model's size, but not an
-  insert that reads every failed status as "the node is absent" (`!= RS_OK` where `== RS_NONODE` is
-  meant), because no declaration says which values a status has. Done when a status is a typed enum
-  field of a record (see above) and the lint reports a comparison that folds an error into another
-  value.
 - **Tell a shape from a coincidence.** The lint matches a literal against every shape of the same
   model size, so with `NH = CMAX = AMAX = 2` each `< 2` names all three, and sizes of 64 and up are
   left out because they read as word widths. Done when a model can mark which shape bounds an

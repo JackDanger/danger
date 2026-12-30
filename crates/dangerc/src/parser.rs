@@ -70,6 +70,7 @@ fn expand(tokens: Vec<Token>) -> Result<Expanded> {
     let (tokens, codes) = crate::codes::expand(tokens)?;
     let (tokens, names) = crate::names::expand(tokens)?;
     let (tokens, records) = crate::records::expand(tokens, &codes)?;
+    let tokens = crate::codes::check_matches(tokens, &codes, &records)?;
     let (tokens, shapes) = crate::lint::expand(tokens)?;
     let (tokens, coverages) = crate::coverage::expand(tokens)?;
     Ok((tokens, codes, names, records, shapes, coverages))

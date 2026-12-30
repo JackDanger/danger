@@ -281,3 +281,30 @@ fn model_only_and_only_file_scope_lint_findings() {
     let (check_code, check_text) = run(&["check", main_f.to_str().unwrap()]);
     assert_eq!(check_code, 0, "{check_text}");
 }
+
+#[test]
+fn status_fold_lint_catches_error_folding_comparisons() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lint-status-fold");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("status.dg");
+    std::fs::write(
+        &file,
+        "codes Rs: u8 { OK = 0, NONODE = 1, ERR = 2 }\n\
+         record Slot packs u64 { status: u3 of Rs }\n\
+         fn bad_ne(w: u64) -> bool { let st = slot_status(w); st != RS_OK }\n\
+         fn bad_gt(w: u64) -> bool { slot_status(w) > RS_OK }\n\
+         fn ok_eq(w: u64) -> bool { let st = slot_status(w); st == RS_NONODE }\n\
+         fn ok_match(w: u64) -> u64 { let st = slot_status(w); match st { RS_OK => 1, RS_NONODE => 2, RS_ERR => 3 } }\n\
+         fn ok_suppressed(w: u64) -> bool { let st = slot_status(w); st != RS_OK } // not_shape\n",
+    )
+    .unwrap();
+    let (code, text) = run(&["lint", file.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 1, "{text}");
+    let found = findings(&text);
+    let has = |f: &str, r: &str| found.iter().any(|(_, gf, gr)| gf == f && gr == r);
+    assert!(has("bad_ne", "status-fold"), "{text}");
+    assert!(has("bad_gt", "status-fold"), "{text}");
+    assert!(!has("ok_eq", "status-fold"), "{text}");
+    assert!(!has("ok_match", "status-fold"), "{text}");
+    assert!(!has("ok_suppressed", "status-fold"), "{text}");
+}

@@ -446,6 +446,8 @@ pub struct Report {
 
 struct Linter<'a> {
     shapes: &'a [Shape],
+    codes: &'a [crate::codes::Codes],
+    records: &'a [crate::records::Record],
     plain: BTreeMap<String, u64>,
     function: String,
     found: Vec<Finding>,
@@ -524,11 +526,127 @@ impl Linter<'_> {
     }
 
     fn function(&mut self, body: &[Token]) {
-        self.bounds(body);
-        self.loops(body);
-        self.sentinels(body);
-        self.masked_accumulators(body);
-        self.literal_handles(body);
+        if !self.shapes.is_empty() {
+            self.bounds(body);
+            self.loops(body);
+            self.sentinels(body);
+            self.masked_accumulators(body);
+            self.literal_handles(body);
+        }
+        if !self.codes.is_empty() && !self.records.is_empty() {
+            self.status_folds(body);
+        }
+    }
+
+    /// `status-fold`: comparing a `codes`-typed record field with `!=` or an ordering operator
+    /// against one code folds distinct codes (such as `NONODE` and `ERR`) together.
+    fn status_folds(&mut self, body: &[Token]) {
+        let mut getters: BTreeMap<String, &crate::codes::Codes> = BTreeMap::new();
+        for r in self.records {
+            let p = r.prefix();
+            for f in &r.fields {
+                if let Some((cname, _)) = &f.codes {
+                    if let Some(fam) = self.codes.iter().find(|c| c.name == *cname && c.entries.len() >= 3) {
+                        getters.insert(format!("{p}_{}", f.name), fam);
+                    }
+                }
+            }
+        }
+        if getters.is_empty() {
+            return;
+        }
+        let mut const_to_fam: BTreeMap<String, (&crate::codes::Codes, String)> = BTreeMap::new();
+        for fam in self.codes.iter().filter(|c| c.entries.len() >= 3) {
+            let upper = fam.prefix().to_uppercase();
+            for (n, _) in &fam.entries {
+                const_to_fam.insert(format!("{upper}_{n}"), (fam, format!("{upper}_{n}")));
+            }
+        }
+        let mut locals: BTreeMap<String, &crate::codes::Codes> = BTreeMap::new();
+        for i in 0..body.len() {
+            if body[i].is("let") {
+                let mut k = i + 1;
+                if body.get(k).is_some_and(|t| t.is("mut")) {
+                    k += 1;
+                }
+                if let Some(var) = body.get(k).filter(|t| t.is_ident()) {
+                    let mut eq = k + 1;
+                    while body.get(eq).is_some_and(|t| !t.is("=") && !t.is(";")) {
+                        eq += 1;
+                    }
+                    if body.get(eq).is_some_and(|t| t.is("=")) {
+                        let fam = body.get(eq + 1).filter(|t| t.is_ident()).and_then(|t| {
+                            if body.get(eq + 2).is_some_and(|p| p.is("(")) {
+                                getters.get(&t.text).copied()
+                            } else {
+                                None
+                            }
+                        });
+                        match fam {
+                            Some(f) => { locals.insert(var.text.clone(), f); }
+                            None => { locals.remove(&var.text); }
+                        }
+                    }
+                }
+            }
+            let op = body[i].text.as_str();
+            if !matches!(op, "!=" | "<" | "<=" | ">" | ">=") {
+                continue;
+            }
+            let getter_before = |pos: usize| -> Option<&crate::codes::Codes> {
+                let prev = body.get(pos.checked_sub(1)?)?;
+                if prev.is_ident() {
+                    return locals.get(&prev.text).copied();
+                }
+                if prev.is(")") {
+                    let mut d = 0i32;
+                    for j in (0..pos).rev() {
+                        if body[j].is(")") { d += 1; } else if body[j].is("(") {
+                            d -= 1;
+                            if d == 0 {
+                                return body.get(j.checked_sub(1)?).and_then(|f| getters.get(&f.text).copied());
+                            }
+                        }
+                    }
+                }
+                None
+            };
+            let getter_after = |pos: usize| -> Option<&crate::codes::Codes> {
+                let next = body.get(pos + 1)?;
+                if next.is_ident() {
+                    if body.get(pos + 2).is_some_and(|p| p.is("(")) {
+                        return getters.get(&next.text).copied();
+                    }
+                    return locals.get(&next.text).copied();
+                }
+                None
+            };
+            let match_fold = if let Some((fam, cname)) = body.get(i + 1).and_then(|t| const_to_fam.get(&t.text)) {
+                getter_before(i).filter(|f| f.name == fam.name).map(|f| (f, cname.as_str()))
+            } else if let Some((fam, cname)) = i.checked_sub(1).and_then(|p| body.get(p)).and_then(|t| const_to_fam.get(&t.text)) {
+                getter_after(i).filter(|f| f.name == fam.name).map(|f| (f, cname.as_str()))
+            } else {
+                None
+            };
+            if let Some((fam, cname)) = match_fold {
+                let upper = fam.prefix().to_uppercase();
+                let others: Vec<String> = fam
+                    .entries
+                    .iter()
+                    .map(|(n, _)| format!("{upper}_{n}"))
+                    .filter(|n| n != cname)
+                    .collect();
+                self.report(
+                    body[i].line,
+                    "status-fold",
+                    format!(
+                        "comparing `{}` value with `{op} {cname}` folds {} together; compare with `==` or match every code",
+                        fam.name,
+                        others.join(", ")
+                    ),
+                );
+            }
+        }
     }
 
     /// `masked-accumulator`: a state word or function parameter incremented and masked/wrapped
@@ -854,7 +972,8 @@ pub fn lint_with_scope(
     only_fns: Option<&BTreeSet<String>>,
 ) -> Result<Report> {
     let shapes = shapes(program, tokens, prod)?;
-    if shapes.is_empty() {
+    let has_codes = !program.codes.is_empty() && !program.records.is_empty();
+    if shapes.is_empty() && !has_codes {
         return Ok(Report { shapes, ..Report::default() });
     }
     let values = values(&consts(tokens), &BTreeMap::new());
@@ -868,6 +987,8 @@ pub fn lint_with_scope(
     let plain = values.into_iter().filter(|(name, _)| !shape_names.contains(name)).collect();
     let mut linter = Linter {
         shapes: &shapes,
+        codes: &program.codes,
+        records: &program.records,
         plain,
         function: String::new(),
         found: Vec::new(),
@@ -985,7 +1106,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
     let only_fns = if only_files.is_empty() { None } else { Some(scope_fn_names(path, &only_files)?) };
     let marks = marked_lines(&text);
     let Report { shapes, found, suppressed, warnings } = lint_with_scope(&program, &tokens, prod_tokens.as_deref(), &marks, only_fns.as_ref()).map_err(at)?;
-    if shapes.is_empty() {
+    if shapes.is_empty() && program.codes.is_empty() {
         return Err(format!("{file} declares no shape parameter: write `shape NAME: u64 = MODEL prod PROD;`, or give the production values with --prod FILE"));
     }
     let q = crate::cli::quoted;
