@@ -1190,7 +1190,9 @@ transition. Lipton reduction for the coarse steps is proved in `proofs/src/Reduc
 - A local that lives across an interleaving point needs a type when its initializer does not
   show one: an integer literal, `None`, a `match`, or most method calls. A local that shadows an
   outer one appears in traces as `NAME__2`, and a predicate that reads `NAME` reads the outer one.
-- A `for` loop containing an interleaving point ranges over `lo..hi` and binds one name.
+- A `for` loop containing an interleaving point ranges over `lo..hi`, or over a sequence named by
+  a local, `v.iter()`, `&v` or `v`, which is stepped through by index (each `x` reads `v[k]`); it
+  binds one name, which its body may not bind again.
 - `fair` names proc sets and members; labels, `choose` branches and mailbox actions are not
   actions yet.
 - A native panic unwinds the thread, so guards are dropped, where S8 says it aborts.

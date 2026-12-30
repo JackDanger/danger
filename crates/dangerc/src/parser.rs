@@ -532,6 +532,50 @@ fn parse_fn_contract_attr(group: &[Token], contract: &mut FnContract) -> Result<
     Ok(true)
 }
 
+/// `for x in v.iter()`, `for x in &v` and `for x in v` over a sequence `v`, whose body has an
+/// interleaving point, as `for __dg_kLINE_AT in 0usize..v.len()` with each `x` read as `(&v[k])`, or
+/// `(v[k].clone())` for the last: the model keeps the index between steps, where it could not keep a
+/// reference. The body cannot change `v` while it is borrowed, so each element is the one the
+/// iterator would give. Left as it is when the body has no interleaving point, the iterator is not
+/// over a name, or the body binds `x` again.
+fn by_index(name: String, iter: Tokens, mut body: Vec<Stmt>, written: &[Token], line: u32, at: usize) -> Result<(String, Tokens, Vec<Stmt>)> {
+    let var = name.as_str();
+    let ranged = crate::sugar::split_top(&iter, "..").len() == 2 || crate::sugar::split_top(&iter, "..=").len() == 2;
+    if ranged || !body.iter().any(Stmt::needs_lowering) || !var.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return Ok((name, iter, body));
+    }
+    let (seq, borrowed) = match iter.as_slice() {
+        [v, dot, m, open, close] if v.is_ident() && dot.is(".") && m.is("iter") && open.is("(") && close.is(")") => (v.text.clone(), true),
+        [amp, v] if amp.is("&") && v.is_ident() => (v.text.clone(), true),
+        [v] if v.is_ident() => (v.text.clone(), false),
+        _ => return Ok((name, iter, body)),
+    };
+    let binds = written.windows(2).any(|w| matches!(w[0].text.as_str(), "let" | "mut" | "for" | "|" | "lock" | "ref" | "@") && w[1].is(var))
+        || written.windows(2).any(|w| w[0].is(var) && (w[1].is("@") || w[1].is("|")));
+    if binds {
+        return Err(Error::at(line, format!("`for {var} in {}` holds an interleaving point, and its body binds `{var}` again: name one of them otherwise", render(&iter))));
+    }
+    let k = format!("__dg_k{line}_{at}");
+    let element = if borrowed { format!("(&{seq}[{k}])") } else { format!("({seq}[{k}].clone())") };
+    let element = crate::sugar::toks(&element, line);
+    walk_mut(&mut body, &mut |s| {
+        for tokens in s.tokens_mut() {
+            let mut out = Vec::with_capacity(tokens.len());
+            for (i, t) in tokens.iter().enumerate() {
+                let field = i > 0 && (tokens[i - 1].is(".") || tokens[i - 1].is("::"));
+                if t.is(var) && !field {
+                    out.extend(element.iter().cloned());
+                } else {
+                    out.push(t.clone());
+                }
+            }
+            *tokens = out;
+        }
+        Ok(())
+    })?;
+    Ok((k.clone(), crate::sugar::toks(&format!("0usize..{seq}.len()"), line), body))
+}
+
 fn proc_attributes(attrs: &[Token], what: &str, line: u32) -> Result<(Option<Only>, bool, bool, bool)> {
     let (mut only, mut total, mut may_panic, mut environment) = (None, false, false, false);
     for group in attribute_groups(attrs) {
@@ -2152,9 +2196,12 @@ impl Parser {
                 let (mut temps, iter) = self.hoister(line).hoist(&iter)?;
                 let mut pending = Vec::new();
                 temps.extend(self.loop_clauses(&mut pending)?);
+                let from = self.at;
                 let mut body = self.block()?;
+                let written = self.tokens[from..self.at].to_vec();
                 pending.append(&mut body);
-                temps.push(stmt(0, "", StmtKind::For { var: render(&pattern), iter, body: pending }));
+                let (var, iter, pending) = by_index(render(&pattern), iter, pending, &written, line, from)?;
+                temps.push(stmt(0, "", StmtKind::For { var, iter, body: pending }));
                 Ok(temps)
             }
             "match" => {

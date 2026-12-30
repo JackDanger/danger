@@ -1308,6 +1308,31 @@ fn a_restart_loses_what_the_replica_only_held_in_memory() {
 }
 
 #[test]
+fn a_for_loop_over_a_sequence_may_hold_a_lock() {
+    let p = Project::new("for-iter");
+    // Each form steps through the elements by index, which the model keeps between steps.
+    let source = "shared m: Mutex<u64> = 0;
+proc p {
+    let v: Vec<u64> = vec![1, 2];
+    for x in v.iter() { lock g = m { *g += *x; } }
+    let a: [u64; 3] = [1, 2, 3];
+    for x in &a { lock g = m { *g += *x; } }
+    let w: Vec<u64> = vec![5];
+    for y in w { lock g = m { *g += y; } }
+}
+invariant ok: *m <= 14;
+property total: eventually *m == 14;
+";
+    let run = p.run(source, &["check", "--json"]);
+    assert_eq!((run.code, run.claim("ok").as_str(), run.claim("total").as_str()), (0, "settled checked", "settled checked"), "{}", run.text);
+    let run = p.run(&source.replace("*m <= 14", "*m <= 13"), &["check", "--json"]);
+    assert_eq!((run.code, run.claim("ok").as_str()), (1, "broken broken"), "{}", run.text);
+    // A body that binds the name again is refused, not misread.
+    let run = p.run(&source.replace("lock g = m { *g += *x; } }\n    let a", "let x: u64 = 2; lock g = m { *g += x; } }\n    let a"), &["check"]);
+    assert!(run.text.contains("its body binds `x` again"), "{}", run.text);
+}
+
+#[test]
 fn a_spec_with_an_array_over_32_words_is_checked_through_its_effect() {
     let p = Project::new("wide-effect");
     let source = "spec Big {
