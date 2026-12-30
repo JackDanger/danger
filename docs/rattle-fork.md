@@ -513,6 +513,10 @@ for that to take 10 to 50 ms in a package of 100,000 lines:
   crate, and the type goes with its impls if none has it. An expansion's text has no space between its
   words, so there any place with those letters counts. Where other files use the type under its new name,
   that is added first, and the old one goes after they have changed.
+- **A file's private imports change with what uses them** (`imports_of` in `replaced.rt`). The changed items
+  may be in up to four places, and what is between them stays as it is. Only the file sees such an import, so
+  the driver looks for the names that go in its text and in what its own macros wrote. The crate resolves
+  again for a `pub use`, a glob import, or a file where a macro wrote a module.
 - **A trait may change its methods in place** (`has_no_other_reader` in `resolve/src/update/difference.rt`).
   A header elsewhere takes only a trait's parts and bounds from it, and those have to stay. The exceptions
   read the methods too: a derived impl, one for a type with no size, one that has an associated type in its

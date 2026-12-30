@@ -4,13 +4,15 @@
 
 //! Resolving the items of a file that an edit changes, while its other items keep their text.
 
-use crate::collect::{Source, impl_name};
+use crate::collect::{MOST_RUNS, Runs, Source, impl_name};
+use crate::names::Target;
 use crate::resolver::resolve_file;
 use crate::update::added::{moved, paths_before};
 use crate::update::difference::{Difference, Place, reads_methods_of};
 use crate::update::file::{
     Wrote, compare, imports_impls, is_subsequence, relies_on, removal_from, without,
 };
+use crate::update::gone::{NamesGone, push_names};
 use crate::update::{Contents, Derived, Renewed};
 use crate::{Definitions, Rounds};
 use base::{ItemId, Span};
@@ -19,20 +21,30 @@ use std::collections::{HashMap, HashSet};
 use syntax::ItemKind;
 use types::Sort;
 
-/// How often the range may grow.
+/// How often the parts may grow.
 const MOST_ROUNDS: usize = 4;
 
-/// The items from `start` to `old_end` became those from `start` to `new_end`.
+/// What is between them has to be a source's runs too.
+const MOST_PARTS: usize = MOST_RUNS - 1;
+
+/// The old items from `start` to `end` became the new ones from `new_start` to `new_end`.
 #[derive(Clone, Copy, PartialEq)]
-struct Range {
+struct Part {
     start: usize,
-    old_end: usize,
+    end: usize,
+    new_start: usize,
     new_end: usize,
+}
+
+/// The parts of a file that an edit changes, in order. The items between them are the same.
+#[derive(Clone, Drop, PartialEq)]
+struct Parts {
+    all: Vec<Part>,
 }
 
 impl Definitions {
     /// Like [`Self::update_file`], for a file whose other items may be anything, since they stay as they
-    /// are. The changed ones are next to each other, or whatever is between them resolves too.
+    /// are. If the changed ones are in too many places, some that are between them resolve too.
     pub fn replace_items<'s>(
         &mut self,
         old: Source<'_>,
@@ -40,7 +52,7 @@ impl Definitions {
         derived: &[Derived<'_>],
         new: Source<'s>,
         rounds: &'s [Rounds],
-        gone: &[String],
+        gone: &NamesGone,
         pool: &Pool,
     ) -> Option<Renewed<'s>> {
         if self.is_core()
@@ -52,32 +64,35 @@ impl Definitions {
         {
             return None;
         }
-        let range = self.range_of(old, located, derived, new)?;
-        let was = old.with_only(range.start, range.old_end);
-        let is = new.with_only(range.start, range.new_end);
+        let parts = self.parts_of(old, located, derived, new)?;
+        let was = old.with_runs(parts.runs(|it| (it.start, it.end)));
+        let is = new.with_runs(parts.runs(|it| (it.new_start, it.new_end)));
         let (before, after) = (Contents::of(self, was)?, Contents::of(self, is)?);
         if !before.is_replaceable(was)
             || !after.is_replaceable(is)
             || imports_impls(self, &after.modules(new.module()))
             || !is_subsequence(
-                &without(before.outlines(old.text(), true)?, gone),
+                &without(before.outlines(old.text(), true)?, &gone.types),
                 &after.outlines(new.text(), true)?,
             )
         {
             return None;
         }
 
+        let imported = self.imports_of(old, was, new, is)?;
         let spans = spans_of(was);
         let own = items_in(&spans, located, derived);
         let expanded: Vec<&Derived<'_>> = derived.iter().filter(|it| is_in(&spans, it.site)).collect();
         let sources: Vec<Source<'_>> = expanded.iter().map(|it| it.source).collect();
         let was_written = Wrote::of(self, old.module(), &sources)?;
-        let mut locations = moved(self, old, located, new, (range.start, range.old_end, range.new_end))?;
+        let old_rest = old.with_runs(parts.runs_between(|it| (it.start, it.end)));
+        let new_rest = new.with_runs(parts.runs_between(|it| (it.new_start, it.new_end)));
+        let mut locations = moved(self, located, was, old_rest, new_rest)?;
 
         for source in &sources {
             self.paths.release(source.module());
         }
-        let earlier = self.removal_of(old.module(), &own).swap(self);
+        let earlier = self.removal_of(old.module(), &own, &imported).swap(self);
         let (item_count, binding_count) = (self.items().added().len(), self.names().added().len());
         for (item, _) in &earlier.added {
             // A family's hidden trait is found without a path, so it has to go.
@@ -98,7 +113,7 @@ impl Definitions {
         let restored = earlier.swap(self);
 
         let (mut found, expansions) = found.filter(|_| only_added && has_traits)?;
-        if !was_written.allows(gone, &Wrote::by(self, new.module(), &expansions)?) {
+        if !was_written.allows(&gone.types, &Wrote::by(self, new.module(), &expansions)?) {
             return None;
         }
         locations.append(&mut found);
@@ -111,17 +126,17 @@ impl Definitions {
         })
     }
 
-    fn range_of(
+    fn parts_of(
         &self,
         old: Source<'_>,
         located: &[(ItemId, Span)],
         derived: &[Derived<'_>],
         new: Source<'_>,
-    ) -> Option<Range> {
-        let mut range = changed_between(old, new);
+    ) -> Option<Parts> {
+        let mut parts = Parts::between(old, new);
         for _ in 0..MOST_ROUNDS {
-            let mut wider = with_like_impls(range, old, new);
-            let spans = spans_of(old.with_only(wider.start, wider.old_end));
+            let mut wider = parts.with_like_impls(old, new);
+            let spans = spans_of(old.with_runs(wider.runs(|it| (it.start, it.end))));
             let own = items_in(&spans, located, derived);
             let (traits, others): (HashSet<_>, HashSet<_>) = own
                 .iter()
@@ -129,23 +144,68 @@ impl Definitions {
                 .partition(|id| self.items().has(*id, Sort::Trait));
             for item in self.items().added() {
                 if !own.contains(&item.id())
-                    && (relies_on(item, &others)
-                        || reads_methods_of(self, item, &traits))
+                    && (relies_on(item, &others) || reads_methods_of(self, item, &traits))
                 {
                     // One in another file can't resolve with these.
-                    wider = wider.with(index_of(item.id(), old, located, derived)?);
+                    wider.add(index_of(item.id(), old, located, derived)?);
                 }
             }
-            if wider == range {
-                return Some(range);
+            if wider == parts {
+                return Some(parts);
             }
-            range = wider;
+            parts = wider;
         }
         None
     }
 
-    /// Takes out these items of a module and the names that they have.
-    fn removal_of(&self, module: ItemId, own: &HashSet<ItemId>) -> Difference {
+    /// The names that the old part's imports bring in. It gives `None` if they may be of anything else too,
+    /// or if another file could see an import of either part.
+    fn imports_of(
+        &self,
+        old: Source<'_>,
+        was: Source<'_>,
+        new: Source<'_>,
+        is: Source<'_>,
+    ) -> Option<Vec<String>> {
+        let (mut names, mut later) = (Vec::new(), Vec::new());
+        if !push_imports(was, &mut names) || !push_imports(is, &mut later) {
+            return None;
+        }
+        if names.is_empty() && later.is_empty() {
+            return Some(names);
+        }
+        let whole = Contents::of(self, old)?;
+        if !whole.is_leaf()
+            || !Contents::of(self, new)?.is_leaf()
+            || self.has_unwritten_module(&whole.modules(old.module()))
+        {
+            return None;
+        }
+        let mut all = Vec::new();
+        push_imports(old, &mut all);
+        let is_only = |name: &String| {
+            all.iter().filter(|it| *it == name).count() == 1
+                && !old.items().iter().any(|it| name_of(it.item().kind()) == Some(name.as_str()))
+        };
+        names.iter().all(is_only).then_some(names)
+    }
+
+    /// Whether a macro wrote a module somewhere in the file. It may be in another file, and sees all that
+    /// the modules above it import.
+    fn has_unwritten_module(&self, written: &HashSet<ItemId>) -> bool {
+        self.names().added().iter().any(|binding| {
+            written.contains(&binding.parent)
+                && matches!(binding.target, Target::Module(id) if id == binding.key() && !written.contains(&id))
+        })
+    }
+
+    /// Takes out these items of a module and the names that they and its `imported` ones have.
+    fn removal_of(
+        &self,
+        module: ItemId,
+        own: &HashSet<ItemId>,
+        imported: &[String],
+    ) -> Difference {
         let mut difference = Difference::new();
         for &id in own {
             difference.removed.push(id);
@@ -156,7 +216,10 @@ impl Definitions {
                 && matches!(self.items().find(binding.target.id()), Some(item) if item.name() == binding.name.as_str());
             let is_variant = own.contains(&binding.parent)
                 && self.items().has(binding.parent, Sort::Data);
-            if is_name || is_variant {
+            let is_import = binding.parent == module
+                && !own.contains(&binding.target.id())
+                && imported.iter().any(|it| it.as_str() == binding.name.as_str());
+            if is_name || is_variant || is_import {
                 difference.unbound.push(binding.clone());
             }
         }
@@ -177,68 +240,147 @@ impl<'s> Contents<'s> {
                             | ItemKind::Trait(_)
                             | ItemKind::Impl(_)
                             | ItemKind::Function(_)
+                            | ItemKind::Use(_)
                     )
             })
     }
 }
 
-impl Range {
+impl Parts {
+    fn between(old: Source<'_>, new: Source<'_>) -> Parts {
+        let (before, after) = (old.items(), new.items());
+        let is_same = |a: usize, b: usize| {
+            before[a].item().written().as_str() == after[b].item().written().as_str()
+        };
+        let mut rest = 0usize;
+        let room = before.len().min(after.len());
+        while rest < room && is_same(before.len() - 1 - rest, after.len() - 1 - rest) {
+            rest += 1;
+        }
+        let (end, new_end) = (before.len() - rest, after.len() - rest);
+
+        let mut parts = Parts { all: Vec::new() };
+        // Up to where each file has been compared.
+        let (mut start, mut new_start) = (0usize, 0usize);
+        for index in 0..new_end {
+            if let Some(at) = (start..end).find(|at| is_same(*at, index)) {
+                parts.push(Part { start, end: at, new_start, new_end: index });
+                (start, new_start) = (at + 1, index + 1);
+            }
+        }
+        parts.push(Part { start, end, new_start, new_end });
+        parts.join();
+        parts
+    }
+
+    fn push(&mut self, part: Part) {
+        if part.start < part.end || part.new_start < part.new_end {
+            self.all.push(part);
+        }
+    }
+
+    /// Joins those with nothing between them, and then the closest ones until there are few enough.
+    fn join(&mut self) {
+        loop {
+            let mut closest: Option<(usize, usize)> = None;
+            for index in 1..self.all.len() {
+                let between = self.all[index].start - self.all[index - 1].end;
+                if closest.is_none_or(|it| between < it.0) {
+                    closest = Some((between, index));
+                }
+            }
+            match closest {
+                Some((between, index)) if between == 0 || self.all.len() > MOST_PARTS => {
+                    let later = self.all.remove(index);
+                    let earlier = &mut self.all[index - 1];
+                    (earlier.end, earlier.new_end) = (later.end, later.new_end);
+                }
+                _ => return,
+            }
+        }
+    }
+
     /// Also takes in an unchanged item, by its index in the old file.
-    fn with(self, index: usize) -> Range {
-        if index < self.start {
-            Range { start: index, ..self }
-        } else if index >= self.old_end {
-            let more = index.saturating_sub(self.old_end).saturating_add(1);
-            Range {
-                start: self.start,
-                old_end: self.old_end.saturating_add(more),
-                new_end: self.new_end.saturating_add(more),
-            }
-        } else {
-            self
+    fn add(&mut self, index: usize) {
+        if self.all.iter().any(|it| it.start <= index && index < it.end) {
+            return;
         }
+        let place = self.all.iter().take_while(|it| it.end <= index).count();
+        let new_index = match place.checked_sub(1) {
+            Some(before) => self.all[before].new_end + (index - self.all[before].end),
+            None => index,
+        };
+        self.all.insert(
+            place,
+            Part {
+                start: index,
+                end: index + 1,
+                new_start: new_index,
+                new_end: new_index + 1,
+            },
+        );
+        self.join();
+    }
+
+    fn runs(&self, side: fn(&Part) -> (usize, usize)) -> Runs {
+        let mut runs = [(0, 0); MOST_RUNS];
+        for (run, part) in runs.iter_mut().zip(self.all.iter()) {
+            *run = side(part);
+        }
+        runs
+    }
+
+    fn runs_between(&self, side: fn(&Part) -> (usize, usize)) -> Runs {
+        let (mut runs, mut start) = ([(0, 0); MOST_RUNS], 0usize);
+        for (index, part) in self.all.iter().enumerate() {
+            let (first, end) = side(part);
+            (runs[index], start) = ((start, first), end);
+        }
+        runs[self.all.len()] = (start, usize::MAX);
+        runs
+    }
+
+    /// Impls with the same header are numbered, so all of them go with a new one.
+    fn with_like_impls(&self, old: Source<'_>, new: Source<'_>) -> Parts {
+        let before = impl_names(old.with_runs(self.runs(|it| (it.start, it.end))));
+        let after = impl_names(new.with_runs(self.runs(|it| (it.new_start, it.new_end))));
+        let mut wider = self.clone();
+        for (index, origin) in old.items().iter().enumerate() {
+            if let ItemKind::Impl(it) = origin.item().kind() {
+                let name = impl_name(it);
+                let count = before.get(&name);
+                if count != after.get(&name) || matches!(count, Some(it) if *it > 1) {
+                    wider.add(index);
+                }
+            }
+        }
+        wider
     }
 }
 
-fn changed_between(old: Source<'_>, new: Source<'_>) -> Range {
-    let (before, after) = (old.items(), new.items());
-    let start = before
-        .iter()
-        .zip(after.iter())
-        .take_while(|(a, b)| a.item().written().as_str() == b.item().written().as_str())
-        .count();
-    let room = before.len().min(after.len()).saturating_sub(start);
-    let mut rest = 0usize;
-    while rest < room
-        && before[before.len() - 1 - rest].item().written().as_str()
-            == after[after.len() - 1 - rest].item().written().as_str()
-    {
-        rest += 1;
-    }
-    Range {
-        start,
-        old_end: before.len().saturating_sub(rest),
-        new_end: after.len().saturating_sub(rest),
-    }
-}
-
-/// Impls with the same header are numbered, so each later one goes with a new one.
-fn with_like_impls(range: Range, old: Source<'_>, new: Source<'_>) -> Range {
-    let before = impl_names(old.with_only(range.start, range.old_end));
-    let after = impl_names(new.with_only(range.start, range.new_end));
-    if before == after {
-        return range;
-    }
-    let (mut wider, items) = (range, old.items());
-    for index in range.old_end..items.len() {
-        if let ItemKind::Impl(it) = items[index].item().kind() {
-            let name = impl_name(it);
-            if before.get(&name) != after.get(&name) {
-                wider = wider.with(index);
-            }
+/// Says whether the names are all that the source's imports bring in.
+fn push_imports(source: Source<'_>, names: &mut Vec<String>) -> bool {
+    let mut has_all = true;
+    for origin in source.items() {
+        if let ItemKind::Use(import) = origin.item().kind() {
+            has_all &= push_names(import, names);
         }
     }
-    wider
+    has_all
+}
+
+fn name_of(kind: ItemKind<'_>) -> Option<&str> {
+    match kind {
+        ItemKind::Function(it) => Some(it.name().as_str()),
+        ItemKind::Struct(it) => Some(it.name().as_str()),
+        ItemKind::Enum(it) => Some(it.name().as_str()),
+        ItemKind::Trait(it) => Some(it.name().as_str()),
+        ItemKind::TypeAlias { name, .. }
+        | ItemKind::Module { name, .. }
+        | ItemKind::Const { name, .. }
+        | ItemKind::Static { name, .. } => Some(name.as_str()),
+        _ => None,
+    }
 }
 
 fn impl_names(source: Source<'_>) -> HashMap<String, usize> {

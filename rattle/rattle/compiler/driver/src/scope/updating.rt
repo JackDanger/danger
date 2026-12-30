@@ -15,7 +15,9 @@ use crate::scope::steps::{first_step, takes_out_types, type_names};
 use crate::session::Session;
 use base::{ItemId, Span};
 use pool::Pool;
-use resolve::{Changes, Derived, Expansion, Extension, Rounds, has_name};
+use resolve::{
+    Changes, Derived, Expansion, Extension, NamesGone, Rounds, has_name, imported_names,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use syntax::ParsedFile;
@@ -411,43 +413,49 @@ struct Updated {
     replaced: Vec<ItemId>,
 }
 
-/// The names of the types that the edit of this file takes out, as far as no text has them any more.
+/// The names of types and imports that the edit takes out of this file, as far as nothing may mean them.
 fn names_gone(
     session: &Session,
     module: ItemId,
     old: &ParsedFile,
     new: &ParsedFile,
-) -> Vec<String> {
-    let mut names = type_names(old);
-    if names.is_empty() {
-        return names;
+) -> NamesGone {
+    let mut gone = NamesGone {
+        types: type_names(old),
+        imports: imported_names(old.file()),
+    };
+    let text = new.source().as_str();
+    gone.types.retain(|it| !has_name(text, it.as_str()));
+    gone.imports.retain(|it| !has_name(text, it.as_str()));
+    if gone.types.is_empty() && gone.imports.is_empty() {
+        return gone;
     }
-    let kept = type_names(new);
-    names.retain(|it| !kept.contains(it) && !has_name(new.source().as_str(), it.as_str()));
-    if names.is_empty() {
-        return names;
-    }
+
     // What the file's own types derive comes from its text.
-    let mut own = HashSet::new();
-    own.insert(module);
-    for (_, expansion) in family_of(&session.passes.scope.expansions, module) {
-        own.insert(expansion.id);
-    }
-    // An expansion's text has no space between its words.
     let expansions = &session.passes.scope.expansions;
-    let expanded: HashSet<ItemId> = expansions.iter().map(|it| it.id).collect();
-    for (id, resolved) in session.batches.files.iter() {
-        if own.contains(id) {
-            continue;
-        }
-        let text = resolved.file.source().as_str();
-        if expanded.contains(id) {
-            names.retain(|it| !text.contains(it.as_str()));
+    let own: HashSet<ItemId> = family_of(expansions, module)
+        .iter()
+        .map(|(_, it)| it.id)
+        .collect();
+    // An expansion's text has no space between its words.
+    for it in expansions {
+        let text = it.file.source().as_str();
+        if own.contains(&it.id) {
+            // Only what is in the file can see its private imports.
+            gone.imports.retain(|it| !text.contains(it.as_str()));
         } else {
-            names.retain(|it| !has_name(text, it.as_str()));
+            gone.types.retain(|it| !text.contains(it.as_str()));
         }
     }
-    names
+    if !gone.types.is_empty() {
+        for (id, resolved) in session.batches.files.iter() {
+            if *id != module && !own.contains(id) {
+                let text = resolved.file.source().as_str();
+                gone.types.retain(|it| !has_name(text, it.as_str()));
+            }
+        }
+    }
+    gone
 }
 
 fn update_file(

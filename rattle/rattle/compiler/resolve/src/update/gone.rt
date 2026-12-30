@@ -1,10 +1,11 @@
 // Copyright 2026 Jack Danger
 // SPDX-License-Identifier: Apache-2.0
 
-//! The types that an edit takes out.
+//! The types and imports that an edit takes out.
 //!
 //! Whatever still depended on one would have to name it, or to name an item of the same file that does.
-//! So where its name is in none of a crate's text any more, no header can have it.
+//! So where its name is in none of a crate's text any more, no header can have it. Only its own file can
+//! see a private import, so there that file's text is enough, with what macros wrote.
 
 use crate::Definitions;
 use crate::definitions::crowded::impl_around;
@@ -13,7 +14,65 @@ use crate::update::changes::subject_of_impl;
 use base::ItemId;
 use std::collections::HashSet;
 use traits::Impls;
-use types::{Item, ItemKind, Sort};
+use syntax::{Import, ImportKind};
+use types::{Item, ItemKind, Sort, Visibility};
+
+/// The names that an edit takes out of a file, as far as nothing that may still mean them is left.
+#[derive(Drop)]
+pub struct NamesGone {
+    /// Those of types, which no text of the crate has.
+    pub types: Vec<String>,
+    /// Those of private imports, which neither the file nor an expansion has.
+    pub imports: Vec<String>,
+}
+
+impl NamesGone {
+    pub fn none() -> Self {
+        NamesGone {
+            types: Vec::new(),
+            imports: Vec::new(),
+        }
+    }
+}
+
+/// The names that a file's own imports bring in, but for those of a glob.
+pub fn imported_names(file: &syntax::File<'_>) -> Vec<String> {
+    let (items, mut names) = (file.items(), Vec::new());
+    for index in 0..items.len() {
+        if let Some(item) = items.get(index)
+            && let syntax::ItemKind::Use(import) = item.kind()
+        {
+            let _has_all = push_names(import, &mut names);
+        }
+    }
+    names
+}
+
+/// Says whether these are all that it brings in.
+pub(super) fn push_names(import: Import<'_>, names: &mut Vec<String>) -> bool {
+    let (mut pending, mut has_all) = (vec![(import, None)], true);
+    while let Some((import, outer)) = pending.pop() {
+        match import.kind() {
+            ImportKind::Name { name, alias } => {
+                let name = match (alias, outer) {
+                    (Some(alias), _) => alias.as_str(),
+                    (None, Some(outer)) if name.as_str() == "self" => outer,
+                    (None, _) => name.as_str(),
+                };
+                has_all &= name != "_" && name != "self";
+                names.push(String::from(name));
+            }
+            ImportKind::Glob => has_all = false,
+            ImportKind::Within { name, rest } => pending.push((rest, Some(name.as_str()))),
+            ImportKind::Group(all) => {
+                for index in 0..all.len() {
+                    pending.push((all.element(index), outer));
+                }
+            }
+        }
+    }
+    has_all
+}
 
 /// Whether a text has this name as a word. A comment's counts too.
 pub fn has_name(text: &str, name: &str) -> bool {
@@ -52,7 +111,7 @@ impl Gone {
     /// `removed` is what goes, and `kept` what comes back in another version.
     pub(super) fn of(
         definitions: &Definitions,
-        names: &[String],
+        names: &NamesGone,
         removed: &[ItemId],
         kept: &HashSet<ItemId>,
     ) -> Gone {
@@ -60,7 +119,7 @@ impl Gone {
             types: HashSet::new(),
             impls: HashSet::new(),
         };
-        if names.is_empty() {
+        if names.types.is_empty() {
             return gone;
         }
         let items = definitions.items();
@@ -71,7 +130,7 @@ impl Gone {
                 && !item.is_linked_type()
                 && !definitions.forms.mention(item.id())
                 && items.twin_of(item.id()).is_none()
-                && names.iter().any(|it| it.as_str() == item.name())
+                && names.types.iter().any(|it| it.as_str() == item.name())
             {
                 gone.types.insert(item.id());
             }
@@ -110,15 +169,29 @@ impl Gone {
         }
     }
 
-    pub(super) fn has_binding(&self, binding: &Binding, names: &[String]) -> bool {
-        let is_named = |id: ItemId| {
-            self.types.contains(&id)
-                && (binding.parent == id || names.iter().any(|it| it.as_str() == binding.name.as_str()))
-        };
-        binding.namespace != Namespace::Macros
-            && match binding.target {
-                Target::Item(id) | Target::Variant(id, _) => is_named(id),
-                Target::Module(_) => false,
+    pub(super) fn has_binding(
+        &self,
+        definitions: &Definitions,
+        binding: &Binding,
+        names: &NamesGone,
+    ) -> bool {
+        let is_among = |names: &[String]| names.iter().any(|it| it.as_str() == binding.name.as_str());
+        if binding.namespace == Namespace::Macros {
+            return false;
+        }
+        // A trait's methods are found by an import whose name nothing else has.
+        let target = binding.target.id();
+        if binding.visibility == Visibility::Within(binding.parent)
+            && is_among(&names.imports)
+            && !definitions.items().has(target, Sort::Trait)
+        {
+            return true;
+        }
+        match binding.target {
+            Target::Item(id) | Target::Variant(id, _) => {
+                self.types.contains(&id) && (binding.parent == id || is_among(&names.types))
             }
+            Target::Module(_) => false,
+        }
     }
 }

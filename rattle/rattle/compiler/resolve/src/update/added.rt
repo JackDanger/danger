@@ -4,7 +4,7 @@
 
 //! Resolving the items that an edit adds to a file whose other items keep their text.
 
-use crate::collect::{Source, impl_name};
+use crate::collect::{MOST_RUNS, Source, impl_name};
 use crate::names::NAMESPACES;
 use crate::resolver::resolve_file;
 use crate::scope::primitive;
@@ -14,7 +14,7 @@ use crate::update::file::{are_plain, imports_impls, removal_from};
 use crate::{Changes, Definitions, Error, Expansion, Location, Rounds};
 use base::{ItemId, Span};
 use pool::Pool;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use syntax::{ItemIn, ItemKind};
 use types::{FullName, Initializer, Item};
 
@@ -45,7 +45,10 @@ impl Definitions {
         {
             return None;
         }
-        let mut locations = moved(self, old, located, new, (start, start, end))?;
+        let mut others = [(0, 0); MOST_RUNS];
+        (others[0], others[1]) = ((0, start), (end, usize::MAX));
+        let nothing = old.with_only(0, 0);
+        let mut locations = moved(self, located, nothing, old, new.with_runs(others))?;
         let taken = paths_before(self, added, &locations)?;
 
         let (item_count, binding_count) = (self.items().added().len(), self.names().added().len());
@@ -108,14 +111,9 @@ pub(super) fn paths_before(
     added: Source<'_>,
     others: &[Location<'_>],
 ) -> Option<HashMap<String, u32>> {
-    let Some(first) = added.items().first().copied() else {
-        return Some(HashMap::new());
-    };
-    let start = first.item().span().start();
-    let earlier: HashSet<ItemId> = others
+    let starts: HashMap<ItemId, u32> = others
         .iter()
-        .filter(|it| it.item.span().start() < start)
-        .map(|it| it.id)
+        .map(|it| (it.id, it.item.span().start()))
         .collect();
 
     let mut taken = HashMap::new();
@@ -123,6 +121,8 @@ pub(super) fn paths_before(
         let ItemKind::Impl(it) = origin.item().kind() else {
             continue;
         };
+        let start = origin.item().span().start();
+        let is_earlier = |id: ItemId| matches!(starts.get(&id), Some(at) if *at < start);
         let name = impl_name(it);
         let module = match definitions.names().path_of(added.module()) {
             Some(path) => path.clone(),
@@ -131,7 +131,7 @@ pub(super) fn paths_before(
         let first = module.child(&name);
         let (mut path, mut count) = (first.clone(), 0u32);
         while definitions.items().find(path.id()).is_some() {
-            if !name.contains("-") || !earlier.contains(&path.id()) {
+            if !name.contains("-") || !is_earlier(path.id()) {
                 return None;
             }
             taken.entry(String::from(path.as_str())).or_insert(1);
@@ -167,33 +167,23 @@ fn added_between(old: Source<'_>, new: Source<'_>) -> Option<(usize, usize)> {
     (count > 0 && is_rest_same).then_some((start, start.saturating_add(count)))
 }
 
-/// Where the old items are now, but for those from the first to the second index. The new ones in their
-/// place end at the third.
+/// Where the old items are now, but for `gone`. The others of the old file and those of the new one are
+/// the same.
 pub(super) fn moved<'s>(
     definitions: &Definitions,
-    old: Source<'_>,
     located: &[(ItemId, Span)],
-    new: Source<'s>,
-    (start, old_end, end): (usize, usize, usize),
+    gone: Source<'_>,
+    was: Source<'_>,
+    is: Source<'s>,
 ) -> Option<Vec<Location<'s>>> {
-    let (was_first, was_last) = (
-        Contents::of(definitions, old.with_only(0, start))?,
-        Contents::of(definitions, old.with_only(old_end, usize::MAX))?,
-    );
-    let (first, last) = (
-        Contents::of(definitions, new.with_only(0, start))?,
-        Contents::of(definitions, new.with_only(end, usize::MAX))?,
-    );
+    let (before, after) = (Contents::of(definitions, was)?, Contents::of(definitions, is)?);
     let mut by_start = HashMap::new();
-    let functions = first.functions.iter().chain(last.functions.iter());
-    let others = first.others.iter().chain(last.others.iter());
-    let was_functions = was_first.functions.iter().chain(was_last.functions.iter());
-    let was_others = was_first.others.iter().chain(was_last.others.iter());
-    let was = was_functions.chain(was_others);
-    let gone = old.with_only(start, old_end).items();
-    for (earlier, later) in was.zip(functions.chain(others)) {
+    let old = before.functions.iter().chain(before.others.iter());
+    let new = after.functions.iter().chain(after.others.iter());
+    for (earlier, later) in old.zip(new) {
         by_start.insert(earlier.item.span().start(), later.origin);
     }
+    let gone = gone.items();
 
     let mut locations = Vec::with_capacity(located.len());
     for &(id, span) in located {
@@ -207,7 +197,7 @@ pub(super) fn moved<'s>(
         locations.push(Location {
             id,
             file: 0,
-            source: new.module(),
+            source: is.module(),
             item: origin.item(),
             origin,
         });
