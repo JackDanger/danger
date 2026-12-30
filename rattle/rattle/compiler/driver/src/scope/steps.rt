@@ -1,0 +1,98 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Takes an edit that adds items and changes others in steps, each of which can be made in place.
+
+use base::{SourceFile, Span};
+use resolve::Extension;
+use std::sync::Arc;
+use syntax::{Item, ItemKind, ParsedFile};
+
+/// The old text with the first of the new items in it, if the edit does more than add those. The rest of
+/// the edit is then another step. Any text would do, since each step is an edit of its own.
+pub(super) fn first_step(
+    old: &ParsedFile,
+    new: &ParsedFile,
+    extension: Extension,
+) -> Option<Arc<ParsedFile>> {
+    let (before, after) = (items_of(old), items_of(new));
+    if after.len() <= before.len() {
+        return None;
+    }
+    let (at, start, end) = first_added(&before, &after)?;
+
+    let text = old.source().as_str();
+    let place = before.get(at).map_or(text.len(), |it| it.span().start() as usize);
+    let (first, last) = (after.get(start)?, after.get(end.checked_sub(1)?)?);
+    let added = new
+        .source()
+        .as_str()
+        .get(first.span().start() as usize..end_of(last.span()))?;
+    let (above, below) = (text.get(..place)?, text.get(place..)?);
+    let source = SourceFile::new(format!("{above}\n{added}\n{below}")).ok()?;
+    // Such a file has names that would be keywords here.
+    if extension == Extension::Rs && expansion::rs_tokens(source.as_str()).is_some() {
+        return None;
+    }
+    let file = syntax::parse_source(source);
+    file.file().errors().is_empty().then_some(Arc::new(file))
+}
+
+fn items_of(file: &ParsedFile) -> Vec<Item<'_>> {
+    let items = file.file().items();
+    (0..items.len()).filter_map(|index| items.get(index)).collect()
+}
+
+fn end_of(span: Span) -> usize {
+    span.start() as usize + span.len() as usize
+}
+
+/// Where the first new items go among the old ones, and which they are. New functions don't count if
+/// nothing else is next to them, as the last step can add those.
+fn first_added(before: &[Item<'_>], after: &[Item<'_>]) -> Option<(usize, usize, usize)> {
+    let (mut at, mut index, mut found, mut has_more) = (0, 0, None, false);
+    while index < after.len() {
+        if let Some(old) = before.get(at)
+            && is_version_of(old, &after[index])
+        {
+            has_more |= old.written().as_str() != after[index].written().as_str();
+            (at, index) = (at + 1, index + 1);
+            continue;
+        }
+
+        let (start, mut has_other) = (index, false);
+        while index < after.len()
+            && !matches!(before.get(at), Some(old) if is_version_of(old, &after[index]))
+        {
+            has_other |= !matches!(after[index].kind(), ItemKind::Function(_));
+            index += 1;
+        }
+        if has_other && found.is_none() {
+            found = Some((at, start, index));
+        } else {
+            has_more = true;
+        }
+    }
+    if at < before.len() || !has_more {
+        return None;
+    }
+    found
+}
+
+/// Whether an edit in place may lead from one to the other.
+fn is_version_of(old: &Item<'_>, new: &Item<'_>) -> bool {
+    let (this, that) = (old.written().as_str(), new.written().as_str());
+    this == that
+        || match (old.kind(), new.kind()) {
+            (ItemKind::Function(a), ItemKind::Function(b)) => a.name().as_str() == b.name().as_str(),
+            (ItemKind::Const { name: a, .. }, ItemKind::Const { name: b, .. })
+            | (ItemKind::Static { name: a, .. }, ItemKind::Static { name: b, .. }) => {
+                a.as_str() == b.as_str()
+            }
+            (ItemKind::Impl(_), ItemKind::Impl(_))
+            | (ItemKind::Module { .. }, ItemKind::Module { .. }) => {
+                matches!((this.split_once('{'), that.split_once('{')), (Some(a), Some(b)) if a.0 == b.0)
+            }
+            _ => false,
+        }
+}

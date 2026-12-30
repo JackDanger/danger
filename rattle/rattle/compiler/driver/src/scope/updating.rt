@@ -11,6 +11,7 @@ use crate::evaluate::{EVALUATED, evaluated_key, evaluation_key, unnoted_key};
 use crate::macros;
 use crate::query::Key;
 use crate::scope::source;
+use crate::scope::steps::first_step;
 use crate::session::Session;
 use base::ItemId;
 use pool::Pool;
@@ -28,6 +29,9 @@ pub(super) enum Update {
     Bodies,
     Items,
 }
+
+/// How many steps before the last a build's edits may take. Each parses a file once more.
+const MOST_STEPS: usize = 4;
 
 /// Stops at the first edit that it has to refuse.
 pub(super) fn update_in_place(
@@ -60,14 +64,26 @@ fn update_each(
 
     // An update from below changes none of the crate's own items.
     let (mut keeps_items, mut keeps_values) = (true, true);
-    let mut files = files_of(session, &edited);
-    while let Some((module, file)) = files.pop() {
+    let (mut files, mut steps) = (files_of(session, &edited), 0);
+    while let Some((module, mut file)) = files.pop() {
+        let mut is_whole = true;
+        if steps < MOST_STEPS
+            && let Some(first) = step_to(session, module, &file)
+        {
+            files.push((module, file));
+            (file, is_whole, steps) = (first, false, steps + 1);
+        }
         let Some((changes, members, inner)) = update_file(session, module, &file, pool) else {
             return Ok(Update::Refused);
         };
         forget_affected(session, &changes);
         let groups = match session.batches.group(session.items(), &[members]) {
             Ok(groups) => groups,
+            // The file as it is may have no error.
+            Err(_) if !is_whole => {
+                mark_affected(session, &changes);
+                return Ok(Update::Refused);
+            }
             Err(failure) => {
                 mark_affected(session, &changes);
                 return Err(failure);
@@ -155,6 +171,11 @@ fn update_values(session: &mut Session, pool: &Pool, waiting: &mut Vec<Changes>)
     waiting.clear();
     session.keep_constants();
     has_all
+}
+
+fn step_to(session: &Session, module: ItemId, new: &ParsedFile) -> Option<Arc<ParsedFile>> {
+    let extension = session.modules.iter().find(|it| it.id() == module)?.extension();
+    first_step(&session.batches.files.get(&module)?.file, new, extension)
 }
 
 fn files_of(session: &Session, modules: &[ItemId]) -> Vec<(ItemId, Arc<ParsedFile>)> {

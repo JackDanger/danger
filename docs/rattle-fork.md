@@ -500,13 +500,20 @@ for that to take 10 to 50 ms in a package of 100,000 lines:
   constant, a static or a `const fn` computes the constants again, but resolves nothing. Those whose
   values differ from before mark the bodies that noted them. The crate resolves again if a header may
   have read the constant, as the length in `[u8; SIZE]` does.
+- **An added item or import is resolved alone** (`resolve/src/update/added.rt`), whatever else its file
+  has, if every name that it brings is new there. The crate resolves again for a glob import.
+- **An edit that adds items and changes others is made in steps** (`driver/src/scope/steps.rt`). Each
+  step is an edit of its own: first the old text with the new items in it, and then the rest.
+- **A search for a type's own member reads that type's** (`resolve/src/definitions/crowded.rt`). A new
+  `new` or `get` reaches the calls on its own type, and not each call of that name.
 - **A file with constants is resolved alone** (`resolve/src/resolver/file.rt`, `keep_values`). An added
   import, type or impl, or a new field, resolves its file and no other, and each constant keeps its value.
   The crate resolves again if a constant read something that changed, if a header in the file has a
   computed number, or if the file has a `macro_rules!`, an item in a body, or a derive that is expanded, such
   as `Debug`.
 
-To check a change to any of these, build `compiler/driver/tests/random_edits` and the program that
+To check a change to any of these, run the driver's own tests, which take about 10 s without Bazel:
+`rattle/rattle/dev/unit_tests.py COMPILER compiler/driver/tests`. Then build `compiler/driver/tests/random_edits` and the program that
 `tests/generate` writes. It edits three crates at random and compares each rebuild with a clean one.
 `crates/dangerc/tests/incremental.rs` covers the same through `danger build`, and
 `crates/dangerc/tests/edit_speed.rs` holds edits of large packages to 100 ms.

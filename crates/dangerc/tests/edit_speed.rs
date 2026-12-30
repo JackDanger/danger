@@ -341,5 +341,16 @@ fn an_edit_of_a_large_package_is_quick() {
             }
         }
     }
+    let run = "pub fn run(seed: u64) -> u64 {";
+    let taken = rust.edit("m308.rs", run, |n| {
+        let types: String = (1..=n)
+            .map(|n| format!("pub struct Added{n}(u64);\nimpl Added{n} {{\n    pub fn new() -> Self {{\n        Added{n}({n})\n    }}\n}}\n"))
+            .collect();
+        format!("{types}{run}\n    let seed = seed ^ Added{n}::new().0;")
+    });
+    println!("  one more type with a `new`, and its use: {taken:.1?}");
+    if taken > PROMISED {
+        slow.push(format!("one more type with a `new`, and its use: {taken:.1?}"));
+    }
     assert!(slow.is_empty(), "slower than {PROMISED:?}: {slow:#?}");
 }
