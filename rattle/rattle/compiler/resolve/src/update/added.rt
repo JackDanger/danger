@@ -4,7 +4,7 @@
 
 //! Resolving the items that an edit adds to a file whose other items keep their text.
 
-use crate::collect::Source;
+use crate::collect::{Source, impl_name};
 use crate::names::NAMESPACES;
 use crate::resolver::resolve_file;
 use crate::scope::primitive;
@@ -14,8 +14,9 @@ use crate::update::file::{imports_impls, removal_from};
 use crate::{Changes, Definitions, Error, Location};
 use base::{ItemId, Span};
 use pool::Pool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use syntax::{ItemIn, ItemKind};
+use types::{FullName, Initializer, Item};
 
 impl Definitions {
     /// Like [`Self::update_file`], for an edit that only adds items next to each other. The others may
@@ -36,25 +37,72 @@ impl Definitions {
             || !self.places.is_empty()
             || self.depends_on_macros(new)
             || contents.has_macros(added)
-            || !contents.crate_wide().is_empty()
+            || !contents.crate_wide_but_constants().is_empty()
             || imports_impls(self, &contents.modules(new.module()))
             || !self.are_plain_and_new(added)
         {
             return None;
         }
         let mut locations = moved(self, old, located, new, start, end)?;
+        let taken = self.paths_before(added, &locations)?;
 
         let (item_count, binding_count) = (self.items().added().len(), self.names().added().len());
         let glob_count = self.names().globs().len();
-        let found = resolve_file(self, added, &[], pool);
+        let found = resolve_file(self, added, &[], taken, pool);
         let later = removal_from(self, item_count, binding_count).swap(self);
         if self.names().globs().len() != glob_count {
             return None;
         }
-        locations.append(&mut found?);
+        let mut found = found?;
+        let ids: Vec<ItemId> = found.iter().map(|it| it.id).collect();
+        locations.append(&mut found);
         let mut changes = later.apply(self, Place::File)?;
         changes.only_adds = true;
+        changes.has_new_values = ids
+            .iter()
+            .any(|id| matches!(self.items().find(*id), Some(item) if is_new_constant(item)));
         Some((changes, locations))
+    }
+
+    /// An impl whose header is like an earlier one's is numbered after it. It gives `None` if a like one
+    /// comes later, or from a macro, since that would get another number.
+    fn paths_before(
+        &self,
+        added: Source<'_>,
+        others: &[Location<'_>],
+    ) -> Option<HashMap<String, u32>> {
+        let start = added.items().first()?.item().span().start();
+        let earlier: HashSet<ItemId> = others
+            .iter()
+            .filter(|it| it.item.span().start() < start)
+            .map(|it| it.id)
+            .collect();
+
+        let mut taken = HashMap::new();
+        for origin in added.items() {
+            let ItemKind::Impl(it) = origin.item().kind() else {
+                continue;
+            };
+            let name = impl_name(it);
+            let module = match self.names().path_of(added.module()) {
+                Some(path) => path.clone(),
+                None => FullName::root(self.krate()),
+            };
+            let first = module.child(&name);
+            let (mut path, mut count) = (first.clone(), 0u32);
+            while self.items().find(path.id()).is_some() {
+                if !name.contains("-") || !earlier.contains(&path.id()) {
+                    return None;
+                }
+                taken.entry(String::from(path.as_str())).or_insert(1);
+                count = count.checked_add(1)?;
+                path = module.child(&format!("{name}-{}", count.checked_add(1)?));
+            }
+            if count > 0 {
+                taken.insert(String::from(first.as_str()), count);
+            }
+        }
+        Some(taken)
     }
 
     fn are_plain_and_new(&self, added: Source<'_>) -> bool {
@@ -76,6 +124,8 @@ impl Definitions {
             ItemKind::Struct(it) => it.name(),
             ItemKind::Enum(it) => it.name(),
             ItemKind::Trait(it) => it.name(),
+            ItemKind::TypeAlias { name, .. } => name,
+            ItemKind::Const { name, .. } if name.as_str() != "_" => name,
             _ => return false,
         };
         let (names, name) = (self.names(), name.as_str());
@@ -85,6 +135,11 @@ impl Definitions {
                 .iter()
                 .all(|it| names.first(module, name, *it) == Err(Error::UnknownName))
     }
+}
+
+/// Whether it is yet to be computed.
+fn is_new_constant(item: &Item) -> bool {
+    matches!(item.constant(), Some((_, Initializer::Written)))
 }
 
 /// The positions of the first new item and of the one after the last.

@@ -342,15 +342,31 @@ fn an_edit_of_a_large_package_is_quick() {
         }
     }
     let run = "pub fn run(seed: u64) -> u64 {";
-    let taken = rust.edit("m308.rs", run, |n| {
-        let types: String = (1..=n)
-            .map(|n| format!("pub struct Added{n}(u64);\nimpl Added{n} {{\n    pub fn new() -> Self {{\n        Added{n}({n})\n    }}\n}}\n"))
-            .collect();
-        format!("{types}{run}\n    let seed = seed ^ Added{n}::new().0;")
-    });
-    println!("  one more type with a `new`, and its use: {taken:.1?}");
-    if taken > PROMISED {
-        slow.push(format!("one more type with a `new`, and its use: {taken:.1?}"));
+    // Each edit keeps what the ones before it added. `@` is its number.
+    for (what, file, added, used) in [
+        (
+            "one more type with a `new`, and its use",
+            "m308.rs",
+            "pub struct Added@(u64);\nimpl Added@ {\n    pub fn new() -> Self {\n        Added@(@)\n    }\n}\n",
+            "Added@::new().0",
+        ),
+        ("one more constant, and its use", "m309.rs", "pub const ADDED@: u64 = 5 + @;\n", "ADDED@"),
+        ("one more `type`, and its use", "m310.rs", "pub type Added@ = u64;\n", "(@ as Added@)"),
+        (
+            "one more impl of a type, and its use",
+            "m311.rs",
+            "impl Shape {\n    pub fn added@(&self) -> u64 {\n        @\n    }\n}\n",
+            "Shape::Empty.added@()",
+        ),
+    ] {
+        let taken = rust.edit(file, run, |n| {
+            let items: String = (1..=n).map(|n| added.replace('@', &n.to_string())).collect();
+            format!("{items}{run}\n    let seed = seed ^ {};", used.replace('@', &n.to_string()))
+        });
+        println!("  {what}: {taken:.1?}");
+        if taken > PROMISED {
+            slow.push(format!("{what}: {taken:.1?}"));
+        }
     }
     assert!(slow.is_empty(), "slower than {PROMISED:?}: {slow:#?}");
 }
