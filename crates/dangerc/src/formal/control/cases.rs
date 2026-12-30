@@ -119,6 +119,8 @@ pub type Compared = Vec<(String, Vec<u64>)>;
 /// The words that are not 0 in a state, or why there is none to show.
 type Before = Result<Vec<(String, u64)>, String>;
 
+pub(crate) type GiveUpInfo = (String, usize, Option<(String, u32, usize)>);
+
 /// The outcome of a proof by cases.
 pub(crate) struct Outcome {
     /// For each claim, its name, line, whether it is a lemma, and its fate.
@@ -140,7 +142,7 @@ pub(crate) struct Outcome {
     /// most telling first: each with the literals it is compared with.
     pub gave_up: Vec<(String, Compared)>,
     /// Largest case that z3 gave up on: `(step_shown, total_terms, Option<(subterm_label, line, delta_terms)>)`.
-    pub largest_giveup: Option<(String, usize, Option<(String, u32, usize)>)>,
+    pub largest_giveup: Option<GiveUpInfo>,
 }
 
 /// One case's answers in one round.
@@ -223,7 +225,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
     let mut overflowed_ctis = Vec::new();
     let (mut unknown_panics, mut unknown_overflows) = (Vec::new(), Vec::new());
     let mut gave_up = Vec::new();
-    let mut largest_giveup: Option<(String, usize, Option<(String, u32, usize)>)>;
+    let mut largest_giveup: Option<GiveUpInfo>;
     let mut settled;
     let mut unknown: Vec<Vec<String>> = vec![Vec::new(); goals.len()];
     loop {

@@ -885,7 +885,16 @@ fn step_down_expr(t: &str, expr: &str) -> String {
     }
 }
 
-fn tighten_code(bind: &mut String, t: &str, lo: &str, hi: &str, empty: &str, inclusive: bool, below: bool, strict: bool, bound_expr: &str) {
+struct RangeVars<'a> {
+    ty: &'a str,
+    lo: &'a str,
+    hi: &'a str,
+    empty: &'a str,
+    inclusive: bool,
+}
+
+fn tighten_code(bind: &mut String, rv: &RangeVars<'_>, below: bool, strict: bool, bound_expr: &str) {
+    let (t, lo, hi, empty, inclusive) = (rv.ty, rv.lo, rv.hi, rv.empty, rv.inclusive);
     let max_val = if t == "char" { "char::MAX".to_owned() } else { format!("<{t}>::MAX") };
     let min_val = if t == "char" { "'\\0'".to_owned() } else { format!("<{t}>::MIN") };
     if below {
@@ -933,12 +942,13 @@ fn piece_values(p: &str, t: &str, domain: &[Token], pieces: &[Piece]) -> (String
             Piece::Range { lower, upper, extras, exclude } => {
                 let (a, b, inclusive) = range_of(domain).expect("a bounded choice has a range domain");
                 let (lo, hi, empty) = (format!("__dg_{p}_lo{i}"), format!("__dg_{p}_hi{i}"), format!("__dg_{p}_empty{i}"));
+                let rv = RangeVars { ty: t, lo: &lo, hi: &hi, empty: &empty, inclusive };
                 write!(bind, "let mut {lo}: {t} = {}; let mut {hi}: {t} = {}; let mut {empty}: bool = false; ", render(&a), render(&b)).unwrap();
                 for (e, strict) in lower {
-                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, *strict, &format!("({})", render(e)));
+                    tighten_code(&mut bind, &rv, true, *strict, &format!("({})", render(e)));
                 }
                 for (e, strict) in upper {
-                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, *strict, &format!("({})", render(e)));
+                    tighten_code(&mut bind, &rv, false, *strict, &format!("({})", render(e)));
                 }
                 for cut in extras {
                     match cut {
@@ -946,7 +956,7 @@ fn piece_values(p: &str, t: &str, domain: &[Token], pieces: &[Piece]) -> (String
                             let op = if *add_to_rhs { "checked_add" } else { "checked_sub" };
                             let none_empty = !signed && ((*add_to_rhs && *below) || (!*add_to_rhs && !*below));
                             write!(bind, "{{ let __e: {t} = ({}); let __k: {t} = ({}); match <{t}>::{op}(__e, __k) {{ Some(__v) => {{ ", render(e), render(k)).unwrap();
-                            tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, *below, *strict, "__v");
+                            tighten_code(&mut bind, &rv, *below, *strict, "__v");
                             if none_empty {
                                 write!(bind, "}} None => {{ {empty} = true; }} }} }} ").unwrap();
                             } else {
@@ -956,7 +966,7 @@ fn piece_values(p: &str, t: &str, domain: &[Token], pieces: &[Piece]) -> (String
                         RangeCut::SubFromCmp { k, e, below, strict } => {
                             let none_empty = !signed && !*below;
                             write!(bind, "{{ let __k: {t} = ({}); let __e: {t} = ({}); match <{t}>::checked_sub(__k, __e) {{ Some(__v) => {{ ", render(k), render(e)).unwrap();
-                            tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, *below, *strict, "__v");
+                            tighten_code(&mut bind, &rv, *below, *strict, "__v");
                             if none_empty {
                                 write!(bind, "}} None => {{ {empty} = true; }} }} }} ").unwrap();
                             } else {
@@ -967,19 +977,19 @@ fn piece_values(p: &str, t: &str, domain: &[Token], pieces: &[Piece]) -> (String
                             write!(bind, "{{ let __d: {t} = ({}); let __h: {t} = ({}); if __d > 0 {{ ", render(d), render(h)).unwrap();
                             if signed {
                                 write!(bind, "if __h == 0 {{ let __dm1 = __d - 1; ").unwrap();
-                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, "-__dm1");
-                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, "__dm1");
+                                tighten_code(&mut bind, &rv, true, false, "-__dm1");
+                                tighten_code(&mut bind, &rv, false, false, "__dm1");
                                 write!(bind, "}} else if __h > 0 {{ if let Some(__base) = <{t}>::checked_mul(__h, __d) {{ ").unwrap();
-                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, "__base");
-                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, &format!("<{t}>::saturating_add(__base, __d - 1)"));
+                                tighten_code(&mut bind, &rv, true, false, "__base");
+                                tighten_code(&mut bind, &rv, false, false, &format!("<{t}>::saturating_add(__base, __d - 1)"));
                                 write!(bind, "}} }} else {{ if let Some(__base) = <{t}>::checked_mul(__h, __d) {{ ").unwrap();
-                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, &format!("<{t}>::saturating_sub(__base, __d - 1)"));
-                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, "__base");
+                                tighten_code(&mut bind, &rv, true, false, &format!("<{t}>::saturating_sub(__base, __d - 1)"));
+                                tighten_code(&mut bind, &rv, false, false, "__base");
                                 write!(bind, "}} }} ").unwrap();
                             } else {
                                 write!(bind, "match <{t}>::checked_mul(__h, __d) {{ Some(__base) => {{ ").unwrap();
-                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, "__base");
-                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, &format!("<{t}>::saturating_add(__base, __d - 1)"));
+                                tighten_code(&mut bind, &rv, true, false, "__base");
+                                tighten_code(&mut bind, &rv, false, false, &format!("<{t}>::saturating_add(__base, __d - 1)"));
                                 write!(bind, "}} None => {{ {empty} = true; }} }} ").unwrap();
                             }
                             write!(bind, "}} }} ").unwrap();
@@ -995,33 +1005,31 @@ fn piece_values(p: &str, t: &str, domain: &[Token], pieces: &[Piece]) -> (String
                             if signed {
                                 if *below {
                                     write!(bind, "if __t > 0 {{ if let Some(__b) = <{t}>::checked_mul(__t, __d) {{ ").unwrap();
-                                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, "__b");
+                                    tighten_code(&mut bind, &rv, true, false, "__b");
                                     write!(bind, "}} }} else if __t == 0 {{ ").unwrap();
-                                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, "-(__d - 1)");
+                                    tighten_code(&mut bind, &rv, true, false, "-(__d - 1)");
                                     write!(bind, "}} else if let Some(__b) = <{t}>::checked_mul(__t, __d) {{ ").unwrap();
-                                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, &format!("<{t}>::saturating_sub(__b, __d - 1)"));
+                                    tighten_code(&mut bind, &rv, true, false, &format!("<{t}>::saturating_sub(__b, __d - 1)"));
                                     write!(bind, "}} ").unwrap();
                                 } else {
                                     write!(bind, "if __t > 0 {{ if let Some(__b) = <{t}>::checked_mul(__t, __d) {{ ").unwrap();
-                                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, &format!("<{t}>::saturating_add(__b, __d - 1)"));
+                                    tighten_code(&mut bind, &rv, false, false, &format!("<{t}>::saturating_add(__b, __d - 1)"));
                                     write!(bind, "}} }} else if __t == 0 {{ ").unwrap();
-                                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, "__d - 1");
+                                    tighten_code(&mut bind, &rv, false, false, "__d - 1");
                                     write!(bind, "}} else if let Some(__b) = <{t}>::checked_mul(__t, __d) {{ ").unwrap();
-                                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, "__b");
+                                    tighten_code(&mut bind, &rv, false, false, "__b");
                                     write!(bind, "}} ").unwrap();
                                 }
                             } else if *below {
                                 write!(bind, "match <{t}>::checked_mul(__t, __d) {{ Some(__b) => {{ ").unwrap();
-                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, "__b");
+                                tighten_code(&mut bind, &rv, true, false, "__b");
                                 write!(bind, "}} None => {{ {empty} = true; }} }} ").unwrap();
                             } else {
                                 write!(bind, "if let Some(__b) = <{t}>::checked_mul(__t, __d) {{ ").unwrap();
-                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, &format!("<{t}>::saturating_add(__b, __d - 1)"));
+                                tighten_code(&mut bind, &rv, false, false, &format!("<{t}>::saturating_add(__b, __d - 1)"));
                                 write!(bind, "}} ").unwrap();
                             }
-                            if !signed && *below {
-                                write!(bind, "}} None => {{ {empty} = true; }} }} }} }} ").unwrap();
-                            } else if !signed && !*below && *strict {
+                            if !signed && (*below || *strict) {
                                 write!(bind, "}} None => {{ {empty} = true; }} }} }} }} ").unwrap();
                             } else {
                                 write!(bind, "}} None => {{}} }} }} }} ").unwrap();
@@ -1029,8 +1037,8 @@ fn piece_values(p: &str, t: &str, domain: &[Token], pieces: &[Piece]) -> (String
                         }
                         RangeCut::MulEq { d, e } => {
                             write!(bind, "{{ let __d: {t} = ({}); let __e: {t} = ({}); if __d != 0 {{ if __e % __d == 0 {{ let __q = __e / __d; ", render(d), render(e)).unwrap();
-                            tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, "__q");
-                            tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, "__q");
+                            tighten_code(&mut bind, &rv, true, false, "__q");
+                            tighten_code(&mut bind, &rv, false, false, "__q");
                             write!(bind, "}} else {{ {empty} = true; }} }} }} ").unwrap();
                         }
                     }
