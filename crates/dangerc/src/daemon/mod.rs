@@ -30,7 +30,8 @@ use self::stdlib::STDLIB_LIST;
 const DEFAULT_IDLE_SECS: u64 = 1800;
 
 /// Resolve `.pfacts` paths for a Rattle build: prefers `RATTLE_PROOF_FACTS` when set,
-/// otherwise auto-detects a sibling `<source>.pfacts` file when present.
+/// otherwise auto-detects a sibling `<source>.pfacts` (e.g. `foo.rs.pfacts`, as emitted by
+/// `danger check --prove --output`) or `<stem>.pfacts` (e.g. `foo.pfacts`) file when present.
 pub(crate) fn resolve_proof_facts(source: Option<&Path>) -> Option<String> {
     if let Ok(val) = std::env::var("RATTLE_PROOF_FACTS") {
         let trimmed = val.trim();
@@ -39,10 +40,11 @@ pub(crate) fn resolve_proof_facts(source: Option<&Path>) -> Option<String> {
         }
     }
     let src = source?;
-    let sibling = src.with_extension("pfacts");
-    if sibling.is_file() {
-        let canonical = sibling.canonicalize().unwrap_or(sibling);
-        return Some(canonical.to_string_lossy().into_owned());
+    for sibling in [src.with_added_extension("pfacts"), src.with_extension("pfacts")] {
+        if sibling.is_file() {
+            let canonical = sibling.canonicalize().unwrap_or(sibling);
+            return Some(canonical.to_string_lossy().into_owned());
+        }
     }
     None
 }
@@ -949,5 +951,30 @@ mod tests {
         let k4 = stdlib_key(&tc, Target::Aarch64, false).unwrap();
         assert_ne!(k3, k4);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_proof_facts_finds_added_and_replaced_extension() {
+        if std::env::var_os("RATTLE_PROOF_FACTS").is_some() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("danger-pfacts-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("sample.rs");
+        std::fs::write(&src, "fn main() {}\n").unwrap();
+        assert_eq!(super::resolve_proof_facts(Some(&src)), None);
+
+        let replaced = dir.join("sample.pfacts");
+        std::fs::write(&replaced, "format 1\n").unwrap();
+        let found_replaced = super::resolve_proof_facts(Some(&src)).unwrap();
+        assert!(found_replaced.ends_with("sample.pfacts"), "{found_replaced}");
+
+        let added = dir.join("sample.rs.pfacts");
+        std::fs::write(&added, "format 1\n").unwrap();
+        let found_added = super::resolve_proof_facts(Some(&src)).unwrap();
+        assert!(found_added.ends_with("sample.rs.pfacts"), "{found_added}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -80,6 +80,10 @@ impl Hints {
         matches!(self.inlining.get(&id), Some(Inlining::Inline | Inlining::Always))
     }
 
+    pub fn is_cold(&self, id: ItemId) -> bool {
+        self.cold.contains(&id)
+    }
+
     /// The function attributes for every instance of the function, each followed by a space.
     pub fn attributes(&self, id: ItemId) -> String {
         let mut attributes = String::new();

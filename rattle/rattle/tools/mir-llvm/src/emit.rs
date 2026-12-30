@@ -349,14 +349,11 @@ impl<'p> Module<'p> {
         }
     }
 
-    /// An abort routine is `nounwind` in an unwind program, so that inlining never turns the call
-    /// in a barrier's pad into an `invoke`.
+    /// An abort routine is `cold noreturn nounwind` in both abort and unwind modes: it never
+    /// returns or unwinds, and marking it `cold` tells LLVM's branch-probability, block-placement,
+    /// and inliner passes to keep panic/abort paths out of hot loops.
     fn declare_abort(&mut self, routine: &str) {
-        if self.unwind.is_some() {
-            self.declare(&format!("declare void {routine}() noreturn nounwind"));
-        } else {
-            self.declare(&format!("declare void {routine}() noreturn"));
-        }
+        self.declare(&format!("declare void {routine}() cold noreturn nounwind"));
     }
 
     fn instance(&mut self, id: ItemId, arguments: Vec<Concrete>) -> InstanceId {
@@ -832,8 +829,10 @@ impl<'p> Module<'p> {
         let (ret, args) = split_signature(&signature.type_string());
         let parameters: Vec<String> =
             args.split(", ").filter(|a| !a.is_empty()).enumerate().map(|(i, a)| format!("{a} %p{i}")).collect();
+        self.declare_abort("@rattle_unsupported");
+        let suffix = self.definition_suffix("cold ");
         Ok(format!(
-            "define internal {ret} {name}({}) {{\n  call void @rattle_unsupported()\n  unreachable\n}}\n",
+            "define internal {ret} {name}({}) {suffix} {{\n  call void @rattle_unsupported()\n  unreachable\n}}\n",
             parameters.join(", ")
         ))
     }
@@ -994,13 +993,22 @@ impl<'p> Module<'p> {
 
     fn part_query_text(&mut self, part: u32, is_size: bool) -> String {
         let name = format!("@table.part.{part}.{}", if is_size { "size" } else { "align" });
-        let mut text = format!("define internal i64 {name}(ptr %table) {{\nstart:\n");
         let tables: Vec<(Concrete, String)> = self.tables.iter().map(|(w, n)| (*w, n.clone())).collect();
-        for (index, (witness, table)) in tables.iter().enumerate() {
-            let Ok(ty) = self.terms.part(*witness, part) else { continue };
+        let mut entries = Vec::new();
+        for (witness, table) in tables {
+            let Ok(ty) = self.terms.part(witness, part) else { continue };
             let Ok(layout) = self.layout(ty) else { continue };
             let value = if is_size { layout.size } else { layout.align };
-            writeln!(text, "  %is{index} = icmp eq ptr %table, {table}\n  br i1 %is{index}, label %hit{index}, label %next{index}\nhit{index}:\n  ret i64 {value}\nnext{index}:").unwrap();
+            entries.push((table, value));
+        }
+        let attrs = if entries.len() <= 4 { "inlinehint " } else { "" };
+        let suffix = self.definition_suffix(attrs);
+        self.declare_abort("@rattle_unsupported");
+        let mut text = format!("define internal i64 {name}(ptr %table) {suffix} {{\nstart:\n");
+        let last = entries.len().saturating_sub(1);
+        for (index, (table, value)) in entries.iter().enumerate() {
+            let prof = if index == last { ", !prof !1" } else { "" };
+            writeln!(text, "  %is{index} = icmp eq ptr %table, {table}\n  br i1 %is{index}, label %hit{index}, label %next{index}{prof}\nhit{index}:\n  ret i64 {value}\nnext{index}:").unwrap();
         }
         text.push_str("  call void @rattle_unsupported()\n  unreachable\n}\n");
         text
@@ -1046,12 +1054,20 @@ impl<'p> Module<'p> {
 
     fn part_table_text(&mut self, part: u32) -> String {
         let name = format!("@table.part.{part}.table");
-        let mut text = format!("define internal ptr {name}(ptr %table) {{\nstart:\n");
         let tables: Vec<(Concrete, String)> = self.tables.iter().map(|(w, n)| (*w, n.clone())).collect();
-        for (index, (witness, table)) in tables.iter().enumerate() {
-            let Ok(part_witness) = self.terms.part(*witness, part) else { continue };
+        let mut entries = Vec::new();
+        for (witness, table) in tables {
+            let Ok(part_witness) = self.terms.part(witness, part) else { continue };
             let part_table = self.table_for(part_witness);
-            writeln!(text, "  %is{index} = icmp eq ptr %table, {table}\n  br i1 %is{index}, label %hit{index}, label %next{index}\nhit{index}:\n  ret ptr {part_table}\nnext{index}:").unwrap();
+            entries.push((table, part_table));
+        }
+        let attrs = if entries.len() <= 4 { "inlinehint " } else { "" };
+        let suffix = self.definition_suffix(attrs);
+        let mut text = format!("define internal ptr {name}(ptr %table) {suffix} {{\nstart:\n");
+        let last = entries.len().saturating_sub(1);
+        for (index, (table, part_table)) in entries.iter().enumerate() {
+            let prof = if index == last { ", !prof !1" } else { "" };
+            writeln!(text, "  %is{index} = icmp eq ptr %table, {table}\n  br i1 %is{index}, label %hit{index}, label %next{index}{prof}\nhit{index}:\n  ret ptr {part_table}\nnext{index}:").unwrap();
         }
         text.push_str("  call void @llvm.trap()\n  unreachable\n}\n");
         text
@@ -1325,16 +1341,22 @@ impl<'p> Module<'p> {
         let arguments: Vec<&str> = args.split(", ").filter(|a| !a.is_empty()).collect();
         let parameters: Vec<String> = arguments.iter().enumerate().map(|(i, a)| format!("{a} %a{i}")).collect();
         let forwarded = parameters.join(", ");
-        let mut text = format!("define internal {ret} {name}(ptr %table{}{}) {{\nstart:\n", if parameters.is_empty() { "" } else { ", " }, forwarded);
+        let attrs = if candidates.len() <= 4 { "inlinehint " } else { "" };
+        let suffix = self.definition_suffix(attrs);
+        let call = if self.unwind.is_none() { "tail call" } else { "call" };
+        self.declare_abort("@rattle_unsupported");
+        let mut text = format!("define internal {ret} {name}(ptr %table{}{}) {suffix} {{\nstart:\n", if parameters.is_empty() { "" } else { ", " }, forwarded);
+        let last = candidates.len().saturating_sub(1);
         for (index, &witness) in candidates.iter().enumerate() {
             let table = self.tables[&witness].clone();
             let target = self.dispatch_target(key, witness)?;
             let callee = self.instance_name(target);
-            writeln!(text, "  %is{index} = icmp eq ptr %table, {table}\n  br i1 %is{index}, label %call{index}, label %next{index}\ncall{index}:").unwrap();
+            let prof = if index == last { ", !prof !1" } else { "" };
+            writeln!(text, "  %is{index} = icmp eq ptr %table, {table}\n  br i1 %is{index}, label %call{index}, label %next{index}{prof}\ncall{index}:").unwrap();
             if ret == "void" {
-                writeln!(text, "  call void {callee}({forwarded})\n  ret void").unwrap();
+                writeln!(text, "  {call} void {callee}({forwarded})\n  ret void").unwrap();
             } else {
-                writeln!(text, "  %r{index} = call {ret} {callee}({forwarded})\n  ret {ret} %r{index}").unwrap();
+                writeln!(text, "  %r{index} = {call} {ret} {callee}({forwarded})\n  ret {ret} %r{index}").unwrap();
             }
             writeln!(text, "next{index}:").unwrap();
         }
@@ -1687,6 +1709,15 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         Ok(())
     }
 
+    fn ends_in_cold_or_trap(&self, stmts: &[Statement]) -> bool {
+        match stmts.last() {
+            Some(Statement::Abort(_) | Statement::Unreachable) => true,
+            Some(Statement::WithStorage(_, _, inner)) => self.ends_in_cold_or_trap(inner),
+            Some(Statement::Call(_, FunctionRef::Function(id, _), _)) => self.module.hints.is_cold(*id),
+            _ => false,
+        }
+    }
+
     fn abort_with(&mut self, kind: AbortKind) {
         let routine = match kind {
             AbortKind::UserAbort => "@rattle_user_abort",
@@ -1752,7 +1783,8 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                     }
                     Pass::Pointer => {
                         let name = format!("%arg{argument}");
-                        self.parameters.push(format!("ptr {name}"));
+                        // `{name}` is only read by the prologue memcpy below and never written or captured.
+                        self.parameters.push(format!("ptr nocapture readonly {name}"));
                         writeln!(
                             self.allocas,
                             "  call void @llvm.memcpy.p0.p0.i64(ptr align {} {}, ptr align {} {name}, i64 {}, i1 false)",
@@ -1771,7 +1803,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         }
         self.module.declare("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)");
         self.module.declare("declare void @llvm.trap()");
-        self.module.declare("declare void @rattle_unsupported()");
+        self.module.declare_abort("@rattle_unsupported");
         Ok(())
     }
 
@@ -2151,10 +2183,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 let (ty, test) = self.scalar_operand(test)?;
                 let test = if ty == Ty::Bool { test } else { self.convert_integer(ty, &test, 1, false) };
                 let (yes, no, join) = (self.label(), self.label(), self.label());
-                let is_trap = |stmts: &[Statement]| {
-                    matches!(stmts.last(), Some(Statement::Abort(_) | Statement::Unreachable))
-                };
-                let prof = match (is_trap(on_true), is_trap(on_false)) {
+                let prof = match (self.ends_in_cold_or_trap(on_true), self.ends_in_cold_or_trap(on_false)) {
                     (true, false) => ", !prof !0",
                     (false, true) => ", !prof !1",
                     _ => "",
@@ -4802,5 +4831,142 @@ mod tests {
         assert!(ir.contains("add nsw i32"), "{ir}");
         assert!(ir.contains("call void @llvm.assume(i1"), "{ir}");
         assert!(!ir.contains("@rattle_user_abort"), "{ir}");
+    }
+
+    #[test]
+    fn abort_declarations_are_cold_noreturn_nounwind() {
+        let f = Function {
+            generics: Generics::default(),
+            parameters: vec![],
+            result: Ty::Unit,
+            variables: vec![],
+            entry: Entry::Start,
+            body: vec![Statement::Abort(AbortKind::UserAbort)],
+        };
+        let mut program = Program::load(&[]).unwrap();
+        program.functions.insert(1, ("app::main".into(), f));
+        let mut module = Module::new(&program, Target::X86_64);
+        let ir = module.emit_program(1).unwrap();
+        assert!(ir.contains("declare void @rattle_user_abort() cold noreturn nounwind"), "{ir}");
+        assert!(ir.contains("declare void @rattle_unsupported() cold noreturn nounwind"), "{ir}");
+    }
+
+    #[test]
+    fn cond_weights_cold_callee_and_with_storage_trap() {
+        let panic_fn = Function {
+            generics: Generics::default(),
+            parameters: vec![],
+            result: Ty::Unit,
+            variables: vec![],
+            entry: Entry::Start,
+            body: vec![Statement::Abort(AbortKind::UserAbort)],
+        };
+        let f = Function {
+            generics: Generics::default(),
+            parameters: vec![Ty::Bool],
+            result: Ty::Unit,
+            variables: vec![Ty::Unit, Ty::RawPointer],
+            entry: Entry::Start,
+            body: vec![
+                Statement::Cond(
+                    Operand::Copy(0),
+                    vec![Statement::Call(1, FunctionRef::Function(99, vec![]), vec![])],
+                    vec![],
+                ),
+                Statement::Cond(
+                    Operand::Copy(0),
+                    vec![],
+                    vec![Statement::WithStorage(2, Ty::Usize, vec![Statement::Unreachable])],
+                ),
+                Statement::Return(Operand::Constant(Ty::Unit, 0)),
+            ],
+        };
+        let mut program = Program::load(&[]).unwrap();
+        program.functions.insert(1, ("app::check".into(), f));
+        program.functions.insert(99, ("core::panicking::panic".into(), panic_fn));
+        let mut module = Module::new(&program, Target::X86_64);
+        let hints_path = std::env::temp_dir().join(format!("mir-llvm-cold-test-{}.inline", std::process::id()));
+        std::fs::write(&hints_path, "format 1\ncold 0x63\n").unwrap();
+        module.hints.read_file(hints_path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&hints_path).unwrap();
+        let instance = module.instance(1, vec![]);
+        let ir = module.instance_text(instance, 1, &[], "@check").unwrap();
+        let branches: Vec<&str> = ir.lines().filter(|line| line.contains("br i1")).collect();
+        assert_eq!(branches.len(), 2, "{ir}");
+        assert!(branches[0].contains(", !prof !0"), "{ir}");
+        assert!(branches[1].contains(", !prof !1"), "{ir}");
+    }
+
+    #[test]
+    fn pointer_pass_param_is_nocapture_readonly() {
+        let pair = TypeDefinition {
+            generics: Generics::default(),
+            variants: vec![vec![Ty::Usize, Ty::Usize]],
+            repr: Repr {
+                orders: vec![vec![0, 1]],
+                discriminants: vec![0],
+                tag: None,
+                align: 1,
+                valid: None,
+                pack: None,
+                form: Form::Rust,
+            },
+            hides_niche: false,
+        };
+        let f = Function {
+            generics: Generics { parameter_count: 0, terms: vec![Term::Named(10, vec![])] },
+            parameters: vec![Ty::Term(0)],
+            result: Ty::Unit,
+            variables: vec![],
+            entry: Entry::Start,
+            body: vec![Statement::Return(Operand::Constant(Ty::Unit, 0))],
+        };
+        let mut program = Program::load(&[]).unwrap();
+        program.types.insert(10, ("app::Pair".into(), pair));
+        program.functions.insert(1, ("app::take_pair".into(), f));
+        let mut module = Module::new(&program, Target::X86_64);
+        let instance = module.instance(1, vec![]);
+        let ir = module.instance_text(instance, 1, &[], "@take_pair").unwrap();
+        assert!(ir.contains("define internal void @take_pair(ptr nocapture readonly %arg0)"), "{ir}");
+    }
+
+    #[test]
+    fn dispatcher_gets_target_attrs_inlinehint_tail_call_and_cold_fallback() {
+        let method = Function {
+            generics: Generics::default(),
+            parameters: vec![Ty::RawPointer],
+            result: Ty::Usize,
+            variables: vec![],
+            entry: Entry::Start,
+            body: vec![Statement::Return(Operand::Constant(Ty::Usize, 7))],
+        };
+        let mut program = Program::load(&[]).unwrap();
+        program.functions.insert(20, ("app::Square::area".into(), method));
+        program.impls.insert(
+            30,
+            Impl {
+                trait_id: 100,
+                generics: Generics::default(),
+                parts: vec![],
+                methods: vec![Method { function: 20, arguments: vec![] }],
+                constants: vec![],
+            },
+        );
+        let mut module = Module::new(&program, Target::X86_64);
+        let witness = module.terms.intern(Node::Witness(30, vec![]));
+        module.table_for(witness);
+        let mut candidates = BTreeSet::new();
+        candidates.insert(witness);
+        let key = DispatchKey {
+            trait_id: 100,
+            method: 0,
+            part: None,
+            extra: vec![],
+            signature: "i64 (ptr)".into(),
+        };
+        let ir = module.dispatcher_text(&key, "@dispatch.test", &candidates).unwrap();
+        assert!(ir.contains("define internal i64 @dispatch.test(ptr %table, ptr %a0) inlinehint #0 {"), "{ir}");
+        assert!(ir.contains("tail call i64 @"), "{ir}");
+        assert!(ir.contains(", !prof !1"), "{ir}");
     }
 }
