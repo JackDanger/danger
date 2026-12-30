@@ -14,6 +14,14 @@ pub(crate) struct BuildHost {
     locations: Option<Locations>,
 }
 
+#[cfg(test)]
+impl BuildHost {
+    /// One that never builds, for a test of what it would be sent.
+    pub(crate) fn unused() -> Self {
+        BuildHost { shell: "false".into(), environment: Vec::new(), place: "nowhere".into(), locations: None }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct LocalToolchain {
     pub(crate) rattle: PathBuf,

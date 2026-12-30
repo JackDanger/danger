@@ -541,12 +541,15 @@ impl Build<'_> {
     /// Sends the program (or crate directory) and `scripts/rattle-build.sh` to the build host's
     /// shell, which builds it there and writes the executable to standard output.
     fn remote_build(&self, edition: &str, library: bool) -> Result<RemoteBuild, String> {
+        self.remote_build_on(BuildHost::choose()?, edition, library)
+    }
+
+    fn remote_build_on(&self, host: BuildHost, edition: &str, library: bool) -> Result<RemoteBuild, String> {
         let edition_flag = match edition {
             "2021" => String::new(),
             "2015" | "2018" | "2024" => format!(" --edition {edition}"),
             _ => return Err("unsupported Rust edition".into()),
         };
-        let host = BuildHost::choose()?;
         for variant in self.variants {
             validate_feature_name("variant", variant)?;
         }
@@ -631,7 +634,7 @@ impl Build<'_> {
     #[cfg(test)]
     pub(crate) fn remote_script_for_test(&self, edition: &str, library: bool) -> Result<String, String> {
         self.validate()?;
-        Ok(self.remote_build(edition, library)?.script)
+        Ok(self.remote_build_on(BuildHost::unused(), edition, library)?.script)
     }
 }
 
@@ -1301,7 +1304,7 @@ mod tests {
         // Format 1 sibling `.pfacts` must NOT be forwarded to `mir-llvm --proof-facts`.
         let pfacts = dir.join("sample.rs.pfacts");
         std::fs::write(&pfacts, "format 1\nno_overflow main\n").unwrap();
-        let remote_v1 = build.remote_build("2021", false).unwrap();
+        let remote_v1 = build.remote_build_on(BuildHost::unused(), "2021", false).unwrap();
         let invoke_v1 = remote_v1.script.lines().last().unwrap();
         assert!(!invoke_v1.contains("--proof-facts"), "{invoke_v1}");
 
@@ -1312,7 +1315,7 @@ mod tests {
             format!("format 2\nbind sample::main mir_sha256 {digest}\nno_overflow sample::main\n"),
         )
         .unwrap();
-        let remote_v2 = build.remote_build("2021", false).unwrap();
+        let remote_v2 = build.remote_build_on(BuildHost::unused(), "2021", false).unwrap();
         let invoke_v2 = remote_v2.script.lines().last().unwrap();
         assert!(
             invoke_v2.contains("--proof-facts \"$dir/proof-0.pfacts\""),
