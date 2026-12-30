@@ -147,7 +147,7 @@ fn elim_inner(
             let inst = body.expand_lets(&env);
             elim_inner(&inst, sorts, skolem_counter, ground_terms)
         }
-        Term::Forall { vars, body, .. } => {
+        Term::Forall { vars, body, patterns } => {
             // 1. Exact finite-domain expansion for Bool & small BitVec (total domain <= 32).
             if let Some(domain_combos) = finite_domain_combos(vars, 32) {
                 let mut instances = Vec::with_capacity(domain_combos.len());
@@ -156,8 +156,42 @@ fn elim_inner(
                 }
                 return Term::and(instances);
             }
-            // 2. Ground-term E-matching instantiation over all ground terms of matching sort.
+            // 2. Explicit `:pattern` trigger-directed E-matching (matches pattern terms against ground terms).
             let mut instances = Vec::new();
+            if !patterns.is_empty() {
+                let bound_names: HashSet<&str> = vars.iter().map(|(n, _)| n.as_str()).collect();
+                let mut matched_envs: Vec<HashMap<String, Term>> = Vec::new();
+                for pat_group in patterns {
+                    let mut group_envs: Vec<HashMap<String, Term>> = vec![HashMap::new()];
+                    for pat in pat_group {
+                        let mut next_envs = Vec::new();
+                        for env in &group_envs {
+                            for gt in ground_terms {
+                                let mut cand = env.clone();
+                                if match_pattern(pat, gt, &bound_names, &mut cand) {
+                                    next_envs.push(cand);
+                                    if next_envs.len() >= 64 {
+                                        break;
+                                    }
+                                }
+                            }
+                            if next_envs.len() >= 64 {
+                                break;
+                            }
+                        }
+                        group_envs = next_envs;
+                    }
+                    for env in group_envs {
+                        if vars.iter().all(|(n, _)| env.contains_key(n)) {
+                            matched_envs.push(env);
+                        }
+                    }
+                }
+                for env in matched_envs {
+                    instances.push(elim_inner(&body.expand_lets(&env), sorts, skolem_counter, ground_terms));
+                }
+            }
+            // 3. Ground-term sort-based E-matching fallback over all ground terms of matching sort.
             let mut by_sort: HashMap<Sort, Vec<Term>> = HashMap::new();
             for gt in ground_terms {
                 if let Some(s) = infer_simple_sort(gt, sorts) {
@@ -306,5 +340,32 @@ fn default_ground(s: &Sort) -> Option<Term> {
         Sort::BitVec(w) => Some(Term::BitVec { val: 0, width: *w }),
         Sort::String => Some(Term::Str(String::new())),
         _ => None,
+    }
+}
+
+/// Structural pattern matcher for `:pattern` trigger-directed E-matching.
+fn match_pattern(
+    pat: &Term,
+    ground: &Term,
+    bound: &HashSet<&str>,
+    env: &mut HashMap<String, Term>,
+) -> bool {
+    match pat {
+        Term::Annot { inner, .. } => match_pattern(inner, ground, bound, env),
+        Term::Var(v) if bound.contains(v.as_str()) => match env.get(v) {
+            Some(prev) => prev == ground,
+            None => {
+                env.insert(v.clone(), ground.clone());
+                true
+            }
+        },
+        Term::App { op: pop, indices: pidx, args: pargs } => {
+            let Term::App { op: gop, indices: gidx, args: gargs } = ground else { return false };
+            if pop != gop || pidx != gidx || pargs.len() != gargs.len() {
+                return false;
+            }
+            pargs.iter().zip(gargs).all(|(p, g)| match_pattern(p, g, bound, env))
+        }
+        other => other == ground,
     }
 }

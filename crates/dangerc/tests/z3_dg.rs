@@ -50,7 +50,7 @@ fn every_z3_dg_module_spec_passes_danger_test() {
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("dg"))
         .collect();
     files.sort();
-    assert!(files.len() >= 10, "expected >= 10 pure-.dg Z3 modules, found {}", files.len());
+    assert!(files.len() >= 13, "expected >= 13 pure-.dg Z3 modules, found {}", files.len());
 
     let tmp_dir = std::env::temp_dir().join(format!("danger-z3dg-specs-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_dir);
@@ -416,21 +416,136 @@ fn incremental_push_pop_bv_cache_and_scoped_define_fun() {
 }
 
 #[test]
+fn ieee754_floating_point_qf_fp() {
+    let script = r#"
+(declare-const x Float32)
+(assert (fp.isNaN x))
+(assert (fp.eq x x))
+(check-sat)
+(reset)
+(assert (fp.eq (_ +zero 8 24) (_ -zero 8 24)))
+(check-sat)
+(reset)
+(declare-const a Float32)
+(declare-const b Float32)
+(assert (fp.lt a b))
+(assert (fp.lt b a))
+(check-sat)
+(reset)
+(simplify (fp.eq (fp.add RNE ((_ to_fp 11 53) RNE 1.5) ((_ to_fp 11 53) RNE 2.5)) ((_ to_fp 11 53) RNE 4.0)))
+(simplify (fp.isInfinite (fp.div RNE ((_ to_fp 11 53) RNE 1.0) (_ +zero 11 53))))
+"#;
+    let out = run_z3_dg(script);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "unsat", "NaN cannot fp.eq itself:\n{out}");
+    assert_eq!(lines[1], "sat", "+0.0 == -0.0 in IEEE-754:\n{out}");
+    assert_eq!(lines[2], "unsat", "fp.lt is asymmetric:\n{out}");
+    assert_eq!(lines[3], "true", "1.5 + 2.5 == 4.0:\n{out}");
+    assert_eq!(lines[4], "true", "1.0 / +0.0 is +oo:\n{out}");
+}
+
+#[test]
+fn nonlinear_arithmetic_qf_nia_and_qf_nra() {
+    let script = r#"
+(declare-const x Int)
+(assert (= (* x x) 2))
+(check-sat)
+(reset)
+(declare-const r Real)
+(assert (< (* r r) 0.0))
+(check-sat)
+(reset)
+(declare-const a Int)
+(declare-const b Int)
+(assert (= (* a b) 12))
+(assert (= (+ a b) 7))
+(assert (> a 0))
+(assert (> b 0))
+(check-sat)
+(get-value ((* a b) (+ a b)))
+"#;
+    let out = run_z3_dg(script);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "unsat", "x*x = 2 has no integer solution:\n{out}");
+    assert_eq!(lines[1], "unsat", "r*r < 0 has no real solution:\n{out}");
+    assert_eq!(lines[2], "sat", "a*b=12 and a+b=7 has solution (3,4):\n{out}");
+    assert_eq!(lines[3], "(((* a b) 12) ((+ a b) 7))", "model must satisfy a*b=12, a+b=7:\n{out}");
+}
+
+#[test]
+fn symbolic_word_equations_regex_extensionality_and_maxsmt() {
+    let script = r#"
+(declare-const x String)
+(assert (= (str.++ "dan" x) "danger"))
+(assert (distinct x "ger"))
+(check-sat)
+(reset)
+(declare-const s String)
+(assert (str.in_re s (re.union (str.to_re "a") (str.to_re "bb"))))
+(assert (= (str.len s) 3))
+(check-sat)
+(reset)
+(declare-const a (Array Int Int))
+(declare-const b (Array Int Int))
+(assert (= b (store a 5 (select a 5))))
+(assert (not (= a b)))
+(check-sat)
+(reset)
+(declare-const v Int)
+(assert (or (= v 1) (= v 2)))
+(assert-soft (= v 1) :weight 10)
+(assert-soft (= v 2) :weight 3)
+(check-sat)
+(get-value (v))
+"#;
+    let out = run_z3_dg(script);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "unsat", "Levi prefix stripping:\n{out}");
+    assert_eq!(lines[1], "unsat", "symbolic regex length bound:\n{out}");
+    assert_eq!(lines[2], "unsat", "array extensionality store(a,5,a[5]) == a:\n{out}");
+    assert_eq!(lines[3], "sat", "weighted MaxSMT:\n{out}");
+    assert_eq!(lines[4], "((v 1))", "weighted MaxSMT must satisfy weight-10 soft constraint:\n{out}");
+}
+
+#[test]
+fn quantifier_pattern_triggers() {
+    let script = r#"
+(declare-fun f (Int) Int)
+(declare-const a Int)
+(assert (forall ((x Int)) (! (=> (> (f x) 0) (> x 0)) :pattern ((f x)))))
+(assert (> (f a) 0))
+(assert (<= a 0))
+(check-sat)
+"#;
+    let out = run_z3_dg(script);
+    assert_eq!(out, "unsat", "pattern-triggered E-matching must instantiate x:=a:\n{out}");
+}
+
+#[test]
 fn builtin_z3_dg_proves_real_examples_without_external_z3() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for example in ["examples/peterson.dg", "examples/two_phase_commit.dg"] {
+    let cases: &[(&str, &[&str])] = &[
+        ("examples/peterson.dg", &[]),
+        ("examples/two_phase_commit.dg", &[]),
+        ("examples/crash_epochs.dg", &["--spec", "Journal"]),
+        ("examples/gzippy_ring.dg", &[]),
+    ];
+    for &(example, extra) in cases {
         let shared = std::env::temp_dir().join(format!(
             "danger-z3dg-shared-{}-{}",
             std::process::id(),
             example.replace('/', "_")
         ));
         let _ = std::fs::remove_dir_all(&shared);
+        let mut args = vec!["prove", example];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--check", "--brief"]);
         let out = Command::new(danger_bin())
             .current_dir(&root)
             .env("DANGER_Z3", "builtin")
             .env("DANGER_PROVE_ANSWERS", "off")
             .env("DANGER_SHARED_DIR", &shared)
-            .args(["prove", example, "--check", "--brief"])
+            .args(&args)
             .output()
             .expect("run danger prove with DANGER_Z3=builtin");
         let _ = std::fs::remove_dir_all(&shared);

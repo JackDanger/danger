@@ -1,0 +1,306 @@
+// Pure Danger (.dg) Nonlinear Integer & Real Arithmetic Engine (`QF_NIA` / `QF_NRA`):
+// Extracts nonlinear multiplications `(* a b)` into auxiliary variables `z = a * b`, emits
+// algebraic sign/zero/square axioms (`x * x >= 0`, `x = 0 => z = 0`, sign monotonicity), and
+// refines candidate LIA/LRA models via tangent-plane & exact integer case-splitting lemmas.
+
+spec NiaRefinement {
+    var products: u64 = 0;
+    var lemmas: u64 = 0;
+    var converged: bool = false;
+
+    action register_product() when !converged && products < 4 {
+        products = products + 1;
+    }
+
+    action add_tangent() when !converged && products > 0 && lemmas < 4 {
+        lemmas = lemmas + 1;
+    }
+
+    action finish() when !converged {
+        converged = true;
+    }
+
+    invariant bounded_lemmas: lemmas <= 4;
+    invariant lemmas_need_products: lemmas == 0 || products > 0;
+}
+expect [] spec NiaRefinement => pass;
+
+use super::big::{BigInt, BigRat};
+use super::smt2::{Sort, Term};
+use std::collections::HashMap;
+
+/// A lifted nonlinear multiplication `prod_var = lhs * rhs`.
+#[derive(Clone, Debug)]
+pub struct NonlinearProd {
+    pub prod_var: String,
+    pub lhs: Term,
+    pub rhs: Term,
+    pub is_int: bool,
+}
+
+/// Scans assertions for nonlinear multiplications `(* a b)` (where neither side is a numeric
+/// literal) and replaces each with a fresh variable `__nia_k` plus exact sign/zero/square axioms.
+pub fn extract_nonlinear_prods(
+    term: &Term,
+    sorts: &mut HashMap<String, Sort>,
+    prods: &mut Vec<NonlinearProd>,
+    memo: &mut HashMap<(Term, Term), String>,
+    axioms: &mut Vec<Term>,
+) -> Term {
+    match term {
+        Term::Annot { inner, named, patterns } => Term::Annot {
+            inner: Box::new(extract_nonlinear_prods(inner, sorts, prods, memo, axioms)),
+            named: named.clone(),
+            patterns: patterns.clone(),
+        },
+        Term::App { op, indices, args } => {
+            let largs: Vec<Term> = args
+                .iter()
+                .map(|a| extract_nonlinear_prods(a, sorts, prods, memo, axioms))
+                .collect();
+            if op == "*" && largs.len() >= 2 {
+                // Fold left, extracting any product of two non-constant subterms.
+                let mut acc = largs[0].clone();
+                for nxt in &largs[1..] {
+                    let c_acc = is_num_const(&acc);
+                    let c_nxt = is_num_const(nxt);
+                    if c_acc || c_nxt {
+                        acc = Term::app("*", vec![acc, nxt.clone()]);
+                    } else {
+                        let key = (acc.clone(), nxt.clone());
+                        if let Some(existing) = memo.get(&key) {
+                            acc = Term::Var(existing.clone());
+                        } else {
+                            let idx = prods.len() + 1;
+                            let name = format!("__nia_{idx}");
+                            let is_int = !is_real_expr(&acc, sorts) && !is_real_expr(nxt, sorts);
+                            sorts.insert(name.clone(), if is_int { Sort::Int } else { Sort::Real });
+                            memo.insert(key, name.clone());
+                            let z = Term::Var(name.clone());
+                            emit_basic_nia_axioms(&z, &acc, nxt, axioms);
+                            prods.push(NonlinearProd {
+                                prod_var: name,
+                                lhs: acc,
+                                rhs: nxt.clone(),
+                                is_int,
+                            });
+                            acc = z;
+                        }
+                    }
+                }
+                return acc;
+            }
+            Term::App { op: op.clone(), indices: indices.clone(), args: largs }
+        }
+        other => other.clone(),
+    }
+}
+
+fn is_num_const(t: &Term) -> bool {
+    match t {
+        Term::Int(_) | Term::Real(_) => true,
+        Term::App { op, args, .. } if op == "-" && args.len() == 1 => is_num_const(&args[0]),
+        _ => false,
+    }
+}
+
+fn is_real_expr(t: &Term, sorts: &HashMap<String, Sort>) -> bool {
+    match t {
+        Term::Real(_) => true,
+        Term::Var(v) => matches!(sorts.get(v), Some(Sort::Real)),
+        Term::App { op, args, .. } => op == "/" || args.iter().any(|a| is_real_expr(a, sorts)),
+        _ => false,
+    }
+}
+
+/// Emits sound algebraic axioms for `z = a * b`:
+/// - `a = 0 || b = 0 <=> z = 0`
+/// - `a = 1 => z = b`, `b = 1 => z = a`, `a = -1 => z = -b`
+/// - Sign rules (`a > 0 && b > 0 => z > 0`, `a < 0 && b < 0 => z > 0`, opposite signs => `z < 0`)
+/// - Square non-negativity (`a == b => z >= 0`, and for Int: `a != 0 => z >= 1`)
+fn emit_basic_nia_axioms(z: &Term, a: &Term, b: &Term, axioms: &mut Vec<Term>) {
+    let zero = Term::Int(BigInt::zero());
+    let one = Term::Int(BigInt::one());
+    let neg_one = Term::Int(BigInt::from_i64(-1));
+
+    // Zero product law
+    axioms.push(Term::app("=>", vec![Term::eq(a.clone(), zero.clone()), Term::eq(z.clone(), zero.clone())]));
+    axioms.push(Term::app("=>", vec![Term::eq(b.clone(), zero.clone()), Term::eq(z.clone(), zero.clone())]));
+    axioms.push(Term::app(
+        "=>",
+        vec![
+            Term::eq(z.clone(), zero.clone()),
+            Term::or(vec![Term::eq(a.clone(), zero.clone()), Term::eq(b.clone(), zero.clone())]),
+        ],
+    ));
+    // Unit identities
+    axioms.push(Term::app("=>", vec![Term::eq(a.clone(), one.clone()), Term::eq(z.clone(), b.clone())]));
+    axioms.push(Term::app("=>", vec![Term::eq(b.clone(), one.clone()), Term::eq(z.clone(), a.clone())]));
+    axioms.push(Term::app(
+        "=>",
+        vec![Term::eq(a.clone(), neg_one), Term::eq(z.clone(), Term::app("-", vec![zero.clone(), b.clone()]))],
+    ));
+    // Sign rules
+    axioms.push(Term::app(
+        "=>",
+        vec![
+            Term::and(vec![Term::app(">", vec![a.clone(), zero.clone()]), Term::app(">", vec![b.clone(), zero.clone()])]),
+            Term::app(">", vec![z.clone(), zero.clone()]),
+        ],
+    ));
+    axioms.push(Term::app(
+        "=>",
+        vec![
+            Term::and(vec![Term::app("<", vec![a.clone(), zero.clone()]), Term::app("<", vec![b.clone(), zero.clone()])]),
+            Term::app(">", vec![z.clone(), zero.clone()]),
+        ],
+    ));
+    axioms.push(Term::app(
+        "=>",
+        vec![
+            Term::and(vec![Term::app(">", vec![a.clone(), zero.clone()]), Term::app("<", vec![b.clone(), zero.clone()])]),
+            Term::app("<", vec![z.clone(), zero.clone()]),
+        ],
+    ));
+    axioms.push(Term::app(
+        "=>",
+        vec![
+            Term::and(vec![Term::app("<", vec![a.clone(), zero.clone()]), Term::app(">", vec![b.clone(), zero.clone()])]),
+            Term::app("<", vec![z.clone(), zero.clone()]),
+        ],
+    ));
+    // Square non-negativity: `a * a >= 0` (and for `a * a`: `z >= 2*k*a - k*k` tangent cuts at k = -2..=2)
+    if a == b {
+        axioms.push(Term::app(">=", vec![z.clone(), zero]));
+        for k in [-2i64, -1, 1, 2] {
+            let two_k = Term::Int(BigInt::from_i64(2 * k));
+            let k_sq = Term::Int(BigInt::from_i64(k * k));
+            axioms.push(Term::app(
+                ">=",
+                vec![z.clone(), Term::app("-", vec![Term::app("*", vec![two_k, a.clone()]), k_sq])],
+            ));
+        }
+    }
+}
+
+/// Given a candidate model evaluation `(zv, av, bv)` for `z = a * b` where `zv != av * bv`,
+/// generates sound refinement lemmas (exact value-binding + tangent plane + monotonicity cuts)
+/// that block the spurious model and guide the LIA/LRA solver to the true nonlinear solution.
+pub fn refine_violated_product(prod: &NonlinearProd, av: &BigRat, bv: &BigRat) -> Vec<Term> {
+    let mut lemmas = Vec::new();
+    let z = Term::Var(prod.prod_var.clone());
+    let a = &prod.lhs;
+    let b = &prod.rhs;
+
+    if prod.is_int {
+        let ai = av.floor();
+        let bi = bv.floor();
+        let at = Term::Int(ai.clone());
+        let bt = Term::Int(bi.clone());
+        // Exact linearization when `a == ai` or `b == bi`:
+        lemmas.push(Term::app(
+            "=>",
+            vec![Term::eq(a.clone(), at.clone()), Term::eq(z.clone(), Term::app("*", vec![at.clone(), b.clone()]))],
+        ));
+        lemmas.push(Term::app(
+            "=>",
+            vec![Term::eq(b.clone(), bt.clone()), Term::eq(z.clone(), Term::app("*", vec![bt.clone(), a.clone()]))],
+        ));
+        // For squares `a * a`, add exact convex tangent plane `z >= 2*ai*a - ai^2` AND
+        // exact integer secant upper bound between `ai` and `ai + 1`:
+        // `(ai <= a <= ai + 1) => z <= (2*ai + 1)*a - ai*(ai + 1)` (actually equality on integers!).
+        if a == b {
+            let two_a = &ai + &ai;
+            let a_sq = &ai * &ai;
+            lemmas.push(Term::app(
+                ">=",
+                vec![z.clone(), Term::app("-", vec![Term::app("*", vec![Term::Int(two_a.clone()), a.clone()]), Term::Int(a_sq)])],
+            ));
+            let ai_p1 = &ai + &BigInt::one();
+            let slope = &two_a + &BigInt::one();
+            let inter = &ai * &ai_p1;
+            lemmas.push(Term::app(
+                "=>",
+                vec![
+                    Term::and(vec![
+                        Term::app(">=", vec![a.clone(), at]),
+                        Term::app("<=", vec![a.clone(), Term::Int(ai_p1)]),
+                    ]),
+                    Term::eq(
+                        z,
+                        Term::app("-", vec![Term::app("*", vec![Term::Int(slope), a.clone()]), Term::Int(inter)]),
+                    ),
+                ],
+            ));
+        } else {
+            // Bilinear monotonicity / McCormick-style quadrant cuts around `(ai, bi)`:
+            let prod_ab = &ai * &bi;
+            // (a >= ai && b >= bi) => z >= bi*a + ai*b - ai*bi
+            let plane = Term::app(
+                "-",
+                vec![
+                    Term::app(
+                        "+",
+                        vec![
+                            Term::app("*", vec![bt.clone(), a.clone()]),
+                            Term::app("*", vec![at.clone(), b.clone()]),
+                        ],
+                    ),
+                    Term::Int(prod_ab),
+                ],
+            );
+            lemmas.push(Term::app(
+                "=>",
+                vec![
+                    Term::and(vec![Term::app(">=", vec![a.clone(), at.clone()]), Term::app(">=", vec![b.clone(), bt.clone()])]),
+                    Term::app(">=", vec![z.clone(), plane.clone()]),
+                ],
+            ));
+            lemmas.push(Term::app(
+                "=>",
+                vec![
+                    Term::and(vec![Term::app("<=", vec![a.clone(), at]), Term::app("<=", vec![b.clone(), bt])]),
+                    Term::app(">=", vec![z, plane]),
+                ],
+            ));
+        }
+    } else {
+        // Real tangent-plane / bilinear McCormick cuts at `(av, bv)`.
+        let at = Term::Real(av.clone());
+        let bt = Term::Real(bv.clone());
+        let prod_ab = av * bv;
+        let plane = Term::app(
+            "-",
+            vec![
+                Term::app(
+                    "+",
+                    vec![
+                        Term::app("*", vec![bt.clone(), a.clone()]),
+                        Term::app("*", vec![at.clone(), b.clone()]),
+                    ],
+                ),
+                Term::Real(prod_ab),
+            ],
+        );
+        lemmas.push(Term::app(
+            "=>",
+            vec![Term::eq(a.clone(), at.clone()), Term::eq(z.clone(), Term::app("*", vec![at.clone(), b.clone()]))],
+        ));
+        lemmas.push(Term::app(
+            "=>",
+            vec![Term::eq(b.clone(), bt.clone()), Term::eq(z.clone(), Term::app("*", vec![bt.clone(), a.clone()]))],
+        ));
+        if a == b {
+            lemmas.push(Term::app(">=", vec![z, plane]));
+        } else {
+            lemmas.push(Term::app(
+                "=>",
+                vec![
+                    Term::and(vec![Term::app(">=", vec![a.clone(), at]), Term::app(">=", vec![b.clone(), bt])]),
+                    Term::app(">=", vec![z, plane]),
+                ],
+            ));
+        }
+    }
+    lemmas
+}

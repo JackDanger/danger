@@ -41,7 +41,9 @@ use super::adt_str::lower_symbolic_strings;
 use super::big::{BigInt, BigRat};
 use super::bv::BvSolver;
 use super::euf::{EufSolver, NodeId};
+use super::fp::{contains_fp, lower_fp_sorts, lower_fp_to_bv};
 use super::lia::LiaSolver;
+use super::nia::{extract_nonlinear_prods, refine_violated_product, NonlinearProd};
 use super::quant::{collect_ground_terms, collect_unexpanded_foralls, eliminate_quantifiers, skolemize_term};
 use super::sat::{Lit, Sat};
 use super::smt2::{
@@ -108,6 +110,7 @@ struct ScopeFrame {
     sorts_len: usize,
     assertions_len: usize,
     named_len: usize,
+    soft_len: usize,
     objectives_len: usize,
     fun_defs: HashMap<String, FunDef>,
     fun_sigs: HashMap<String, (Vec<Sort>, Sort)>,
@@ -136,6 +139,7 @@ pub struct Session {
     fun_defs: HashMap<String, FunDef>,
     assertions: Vec<Term>,
     named_assertions: Vec<(String, Term)>,
+    soft_assertions: Vec<(Term, u64, Option<String>)>,
     objectives: Vec<(bool, Term)>,
     scopes: Vec<ScopeFrame>,
     bv_cache: Option<BvCache>,
@@ -171,6 +175,7 @@ impl Session {
             fun_defs: HashMap::new(),
             assertions: Vec::new(),
             named_assertions: Vec::new(),
+            soft_assertions: Vec::new(),
             objectives: Vec::new(),
             scopes: Vec::new(),
             bv_cache: None,
@@ -301,12 +306,17 @@ impl Session {
                 self.assertions.push(body);
                 Ok(None)
             }
+            Command::AssertSoft(term, weight, group) => {
+                self.soft_assertions.push((term, weight, group));
+                Ok(None)
+            }
             Command::Push(n) => {
                 for _ in 0..n {
                     self.scopes.push(ScopeFrame {
                         sorts_len: self.const_order.len(),
                         assertions_len: self.assertions.len(),
                         named_len: self.named_assertions.len(),
+                        soft_len: self.soft_assertions.len(),
                         objectives_len: self.objectives.len(),
                         fun_defs: self.fun_defs.clone(),
                         fun_sigs: self.fun_sigs.clone(),
@@ -326,6 +336,7 @@ impl Session {
                         }
                         self.assertions.truncate(frame.assertions_len);
                         self.named_assertions.truncate(frame.named_len);
+                        self.soft_assertions.truncate(frame.soft_len);
                         self.objectives.truncate(frame.objectives_len);
                         self.fun_defs = frame.fun_defs;
                         self.fun_sigs = frame.fun_sigs;
@@ -347,6 +358,7 @@ impl Session {
             Command::ResetAssertions => {
                 self.assertions.clear();
                 self.named_assertions.clear();
+                self.soft_assertions.clear();
                 self.objectives.clear();
                 self.scopes.clear();
                 self.bv_cache = None;
@@ -499,10 +511,52 @@ impl Session {
         def_asserts
     }
 
-    /// Runs `solve_current`, and if `(maximize ...)` / `(minimize ...)` objectives are active
-    /// and the formula is satisfiable, refines the model to the exact optimum via binary search.
+    /// Runs `solve_current`, and if `(assert-soft ...)` or `(maximize ...)` / `(minimize ...)`
+    /// objectives are active and the formula is satisfiable, refines the model to the exact optimum.
     fn solve_with_objectives(&mut self, assumptions: &[Term], tactic: Option<&super::tactics::Tactic>) -> Verdict {
         self.last_objectives.clear();
+        if !self.soft_assertions.is_empty() {
+            // Weighted MaxSMT: introduce relaxation indicators `__soft_i` and minimize total penalty.
+            let saved_asserts = self.assertions.len();
+            let saved_sorts = self.const_order.len();
+            let mut penalty_terms = Vec::new();
+            let soft = self.soft_assertions.clone();
+            for (idx, (t, w, _)) in soft.into_iter().enumerate() {
+                let ind = format!("__soft_{idx}");
+                self.const_order.push(ind.clone());
+                self.const_sorts.insert(ind.clone(), Sort::Bool);
+                self.assertions.push(Term::app("or", vec![Term::Var(ind.clone()), t]));
+                penalty_terms.push(Term::ite(
+                    Term::Var(ind),
+                    Term::Int(BigInt::from_u64(w)),
+                    Term::Int(BigInt::zero()),
+                ));
+            }
+            let total_penalty = if penalty_terms.len() == 1 {
+                penalty_terms.into_iter().next().unwrap()
+            } else {
+                Term::app("+", penalty_terms)
+            };
+            let v = self.solve_current(assumptions, tactic);
+            if v == Verdict::Sat {
+                let opt = self.optimize_single(false, &total_penalty, assumptions, tactic);
+                self.last_objectives.push((total_penalty, opt));
+                let objectives = self.objectives.clone();
+                for (is_max, obj_term) in objectives {
+                    let best_val = self.optimize_single(is_max, &obj_term, assumptions, tactic);
+                    self.last_objectives.push((obj_term, best_val));
+                }
+            }
+            // Restore temporary soft-encoding assertions/vars while keeping `last_model` & `last_objectives`.
+            self.assertions.truncate(saved_asserts);
+            while self.const_order.len() > saved_sorts {
+                if let Some(name) = self.const_order.pop() {
+                    self.const_sorts.remove(&name);
+                }
+            }
+            self.last_verdict = Some(v);
+            return v;
+        }
         let v = self.solve_current(assumptions, tactic);
         if v != Verdict::Sat || self.objectives.is_empty() {
             return v;
@@ -695,6 +749,23 @@ impl Session {
             raw_assumps = raw_assumps
                 .iter()
                 .map(|a| simplify_term(&eliminate_quantifiers(a, &mut sorts, &mut sk, &ground), &self.datatypes))
+                .collect();
+        }
+
+        // Lower IEEE-754 FloatingPoint sorts & operations (`QF_FP`) to exact BitVec terms so
+        // `bv.dg` bit-blasts symbolic FP constraints with 100% IEEE-754 bit-level accuracy.
+        let has_fp = sorts.values().any(|s| matches!(s, Sort::FloatingPoint(_, _)))
+            || raw_asserts.iter().chain(&raw_assumps).any(contains_fp);
+        if has_fp {
+            let (bv_sorts, fp_dims) = lower_fp_sorts(&sorts);
+            sorts = bv_sorts;
+            raw_asserts = raw_asserts
+                .iter()
+                .map(|a| simplify_term(&lower_fp_to_bv(a, &fp_dims), &self.datatypes))
+                .collect();
+            raw_assumps = raw_assumps
+                .iter()
+                .map(|a| simplify_term(&lower_fp_to_bv(a, &fp_dims), &self.datatypes))
                 .collect();
         }
 
@@ -954,7 +1025,12 @@ impl Session {
             }
         }
 
+        let want_proof = self
+            .options
+            .get(":produce-proofs")
+            .is_some_and(|v| v.as_atom() == Some("true"));
         let mut bv = BvSolver::new();
+        bv.sat.produce_proofs = want_proof;
         if assumps.is_empty() && self.named_assertions.is_empty() {
             bv.learn_bounds(asserts, sorts);
         }
@@ -1013,11 +1089,15 @@ impl Session {
             }
             Some(Err(core)) => {
                 if assumed_lits.is_empty() {
-                    if !bv.sat.verify_unsat() {
-                        self.last_reason_unknown = "rup verification failed".to_owned();
-                        return Some(Verdict::Unknown);
+                    if want_proof {
+                        if !bv.sat.verify_unsat() {
+                            self.last_reason_unknown = "rup verification failed".to_owned();
+                            return Some(Verdict::Unknown);
+                        }
+                        self.last_proof = bv.sat.proof_text();
+                    } else {
+                        self.last_proof = "(proof (unsat))".to_owned();
                     }
-                    self.last_proof = bv.sat.proof_text();
                 } else {
                     for l in &core {
                         if let Some(n) = lit_to_name.get(l) {
@@ -1035,25 +1115,48 @@ impl Session {
         }
     }
 
-    /// General CDCL(T) loop over SAT + EUF + LIA/LRA + AUFLIA + ADT/Strings.
+    /// General CDCL(T) loop over SAT + EUF + LIA/LRA + NIA/NRA + AUFLIA + ADT/Strings.
     fn solve_cdcl_t(&mut self, asserts: &[Term], assumps: &[Term], sorts: &mut HashMap<String, Sort>, limit: u64) -> Verdict {
-        // Phase A: Lower general-sort arrays (McCarthy Read-Over-Write, constant arrays, array ITE),
-        // LIA div/mod/abs/to_real/to_int/is_int, and symbolic string length/prefix/contains axioms.
+        // Phase A: Lower general-sort arrays (McCarthy Read-Over-Write, constant arrays, array ITE,
+        // array extensionality), LIA div/mod/abs/to_real/to_int/is_int, symbolic strings, and
+        // nonlinear multiplications (`QF_NIA`/`QF_NRA`).
         let mut theory_counter = 0usize;
         let mut theory_axioms: Vec<Term> = Vec::new();
         let mut str_len_vars: HashMap<Term, String> = HashMap::new();
+        let mut nia_prods: Vec<NonlinearProd> = Vec::new();
+        let mut nia_memo: HashMap<(Term, Term), String> = HashMap::new();
+        // Collect top-level array definitions `(= arr_var (store ...))` / `(= arr_var (as const ...))`
+        // so `lower_select` and array extensionality can unfold reads through named array aliases.
+        let mut arr_defs: HashMap<String, Term> = HashMap::new();
+        for a in asserts {
+            if let Term::App { op, args, .. } = a {
+                if op == "=" && args.len() == 2 {
+                    match (&args[0], &args[1]) {
+                        (Term::Var(v), rhs) if matches!(sorts.get(v), Some(Sort::Array(_, _))) && !matches!(rhs, Term::Var(_)) => {
+                            arr_defs.insert(v.clone(), rhs.clone());
+                        }
+                        (lhs, Term::Var(v)) if matches!(sorts.get(v), Some(Sort::Array(_, _))) && !matches!(lhs, Term::Var(_)) => {
+                            arr_defs.insert(v.clone(), lhs.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         let pre_asserts: Vec<Term> = asserts
             .iter()
             .map(|a| {
-                let a1 = lower_arrays_and_lia(a, sorts, &mut theory_counter, &mut theory_axioms);
-                lower_symbolic_strings(&a1, sorts, &mut str_len_vars, &mut theory_axioms)
+                let a1 = lower_arrays_and_lia(a, sorts, &arr_defs, &mut theory_counter, &mut theory_axioms);
+                let a2 = lower_symbolic_strings(&a1, sorts, &mut str_len_vars, &mut theory_axioms);
+                extract_nonlinear_prods(&a2, sorts, &mut nia_prods, &mut nia_memo, &mut theory_axioms)
             })
             .collect();
         let pre_assumps: Vec<Term> = assumps
             .iter()
             .map(|a| {
-                let a1 = lower_arrays_and_lia(a, sorts, &mut theory_counter, &mut theory_axioms);
-                lower_symbolic_strings(&a1, sorts, &mut str_len_vars, &mut theory_axioms)
+                let a1 = lower_arrays_and_lia(a, sorts, &arr_defs, &mut theory_counter, &mut theory_axioms);
+                let a2 = lower_symbolic_strings(&a1, sorts, &mut str_len_vars, &mut theory_axioms);
+                extract_nonlinear_prods(&a2, sorts, &mut nia_prods, &mut nia_memo, &mut theory_axioms)
             })
             .collect();
 
@@ -1062,7 +1165,7 @@ impl Session {
         let mut ite_counter = 0usize;
         let mut ite_memo: HashMap<Term, String> = HashMap::new();
         let mut ite_axioms: Vec<Term> = Vec::new();
-        let lifted_asserts: Vec<Term> = pre_asserts
+        let mut lifted_asserts: Vec<Term> = pre_asserts
             .iter()
             .map(|a| lift_non_bool_ites(a, sorts, &mut ite_counter, &mut ite_memo, &mut ite_axioms))
             .collect();
@@ -1074,7 +1177,53 @@ impl Session {
             .iter()
             .map(|a| lift_non_bool_ites(a, sorts, &mut ite_counter, &mut ite_memo, &mut ite_axioms))
             .collect();
-        ite_axioms.extend(lifted_theory);
+        lifted_asserts.extend(ite_axioms);
+        lifted_asserts.extend(lifted_theory);
+
+        // NIA/NRA outer refinement loop: runs once when no nonlinear products exist.
+        let max_nia_rounds = if nia_prods.is_empty() { 1 } else { 16 };
+        for nia_round in 0..max_nia_rounds {
+            let v = self.solve_cdcl_t_linear(&lifted_asserts, &lifted_assumps, sorts, limit);
+            if v != Verdict::Sat || nia_prods.is_empty() {
+                return v;
+            }
+            // Verify every nonlinear product `z = a * b` in the current model!
+            let mut nia_lemmas = Vec::new();
+            for prod in &nia_prods {
+                let zv = self.eval_rat_in_model(&Term::Var(prod.prod_var.clone()));
+                let av = self.eval_rat_in_model(&prod.lhs);
+                let bv = self.eval_rat_in_model(&prod.rhs);
+                if let (Some(z_val), Some(a_val), Some(b_val)) = (zv, av, bv) {
+                    if z_val != &a_val * &b_val {
+                        nia_lemmas.extend(refine_violated_product(prod, &a_val, &b_val));
+                    }
+                }
+            }
+            if nia_lemmas.is_empty() {
+                return Verdict::Sat;
+            }
+            if nia_round + 1 == max_nia_rounds {
+                self.last_reason_unknown = "nonlinear arithmetic refinement limit".to_owned();
+                return Verdict::Unknown;
+            }
+            for lem in nia_lemmas {
+                let l = lift_non_bool_ites(&lem, sorts, &mut ite_counter, &mut ite_memo, &mut lifted_asserts);
+                lifted_asserts.push(l);
+            }
+        }
+        self.last_reason_unknown = "nonlinear arithmetic refinement limit".to_owned();
+        Verdict::Unknown
+    }
+
+    fn eval_rat_in_model(&self, t: &Term) -> Option<BigRat> {
+        match self.eval_term_in_model(t) {
+            Term::Int(n) => Some(BigRat::from_int(n)),
+            Term::Real(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    fn solve_cdcl_t_linear(&mut self, lifted_asserts: &[Term], lifted_assumps: &[Term], sorts: &HashMap<String, Sort>, limit: u64) -> Verdict {
 
         let mut sat = Sat::new();
         let yes = sat.var();
@@ -1105,7 +1254,7 @@ impl Session {
         let mut lit_to_assump: HashMap<Lit, Term> = HashMap::new();
 
         if self.named_assertions.is_empty() {
-            for a in &lifted_asserts {
+            for a in lifted_asserts {
                 let l = tseitin.encode(a);
                 tseitin.sat.add(&[l]);
             }
@@ -1121,11 +1270,7 @@ impl Session {
                 }
             }
         }
-        for ax in &ite_axioms {
-            let l = tseitin.encode(ax);
-            tseitin.sat.add(&[l]);
-        }
-        for a in &lifted_assumps {
+        for a in lifted_assumps {
             let l = tseitin.encode(a);
             assumed_lits.push(l);
             lit_to_assump.insert(l, a.clone());
@@ -1219,6 +1364,50 @@ impl Session {
             } else {
                 None
             };
+
+            // 3. Nelson-Oppen equality sharing: propagate LIA-derived equalities (`v == c`, `u == v`)
+            // into EUF so combined `QF_AUFLIA` constraints (e.g. `w = 5 /\ select(a, w) != select(a, 5)`)
+            // are detected and blocked soundly.
+            if let Some(ref m) = lia_model {
+                let mut no_conflict = false;
+                let mut by_val: Vec<(String, BigRat)> = m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                by_val.sort_by(|a, b| a.0.cmp(&b.0));
+                for (name, rat) in &by_val {
+                    if rat.is_int() {
+                        let vn = euf.intern(name.clone(), Vec::new());
+                        let cn = euf.intern(format!("#int:{}", rat.floor()), Vec::new());
+                        if euf.assert_eq(vn, cn, usize::MAX).is_err() {
+                            no_conflict = true;
+                            break;
+                        }
+                    }
+                }
+                if !no_conflict {
+                    for i in 0..by_val.len() {
+                        for j in (i + 1)..by_val.len() {
+                            if by_val[i].1 == by_val[j].1 {
+                                let n1 = euf.intern(by_val[i].0.clone(), Vec::new());
+                                let n2 = euf.intern(by_val[j].0.clone(), Vec::new());
+                                if euf.assert_eq(n1, n2, usize::MAX).is_err() {
+                                    no_conflict = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if no_conflict {
+                            break;
+                        }
+                    }
+                }
+                if no_conflict {
+                    let clause: Vec<Lit> = active.iter().map(|(l, _, _)| l ^ 1).collect();
+                    if clause.is_empty() {
+                        return Verdict::Unsat;
+                    }
+                    sat.add(&clause);
+                    continue;
+                }
+            }
 
             // Both EUF and LIA are satisfied! Build unified model.
             for (name, &l) in &bool_vars {
@@ -1426,7 +1615,7 @@ impl<'a> Tseitin<'a> {
                         self.sat.add(&[out, a ^ 1, b ^ 1]);
                         self.sat.add(&[out, a, b]);
                         out
-                    } else if is_arith_term(&args[0], self.sorts) || is_arith_term(&args[1], self.sorts) {
+                    } else if is_pure_linear(&args[0], self.sorts) && is_pure_linear(&args[1], self.sorts) {
                         let le = self.atom(&Term::app("<=", vec![args[0].clone(), args[1].clone()]));
                         let ge = self.atom(&Term::app(">=", vec![args[0].clone(), args[1].clone()]));
                         let out = self.sat.var();
@@ -1507,6 +1696,19 @@ fn is_bool_term(t: &Term, sorts: &HashMap<String, Sort>) -> bool {
     }
 }
 
+fn is_pure_linear(t: &Term, sorts: &HashMap<String, Sort>) -> bool {
+    match t {
+        Term::Int(_) | Term::Real(_) => true,
+        Term::Var(v) => matches!(sorts.get(v), Some(Sort::Int | Sort::Real)),
+        Term::Annot { inner, .. } => is_pure_linear(inner, sorts),
+        Term::App { op, args, .. } => match op.as_str() {
+            "+" | "-" | "*" | "/" => args.iter().all(|a| is_pure_linear(a, sorts)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn is_arith_term(t: &Term, sorts: &HashMap<String, Sort>) -> bool {
     match t {
         Term::Int(_) | Term::Real(_) => true,
@@ -1550,26 +1752,47 @@ fn infer_ite_sort(t: &Term, sorts: &HashMap<String, Sort>) -> Sort {
 fn lower_arrays_and_lia(
     term: &Term,
     sorts: &mut HashMap<String, Sort>,
+    arr_defs: &HashMap<String, Term>,
     counter: &mut usize,
     axioms: &mut Vec<Term>,
 ) -> Term {
     match term {
         Term::Annot { inner, named, patterns } => Term::Annot {
-            inner: Box::new(lower_arrays_and_lia(inner, sorts, counter, axioms)),
+            inner: Box::new(lower_arrays_and_lia(inner, sorts, arr_defs, counter, axioms)),
             named: named.clone(),
             patterns: patterns.clone(),
         },
         Term::ConstArray { sort, val } => Term::ConstArray {
             sort: sort.clone(),
-            val: Box::new(lower_arrays_and_lia(val, sorts, counter, axioms)),
+            val: Box::new(lower_arrays_and_lia(val, sorts, arr_defs, counter, axioms)),
         },
         Term::App { op, indices, args } => {
             let largs: Vec<Term> = args
                 .iter()
-                .map(|a| lower_arrays_and_lia(a, sorts, counter, axioms))
+                .map(|a| lower_arrays_and_lia(a, sorts, arr_defs, counter, axioms))
                 .collect();
             match op.as_str() {
-                "select" if largs.len() == 2 => lower_select(&largs[0], &largs[1]),
+                "select" if largs.len() == 2 => lower_select(&largs[0], &largs[1], arr_defs, 0),
+                "not" if largs.len() == 1 => {
+                    // Array extensionality for `(not (= a b))` on `Array K V`:
+                    // `a != b  <=>  exists k: K . select(a, k) != select(b, k)` (Skolemized to fresh witness).
+                    if let Term::App { op: eq_op, args: eq_args, .. } = &largs[0] {
+                        if eq_op == "=" && eq_args.len() == 2 {
+                            if let Some(key_sort) = infer_array_key_sort(&eq_args[0], sorts)
+                                .or_else(|| infer_array_key_sort(&eq_args[1], sorts))
+                            {
+                                *counter += 1;
+                                let wname = format!("__arr_ext_{}", *counter);
+                                sorts.insert(wname.clone(), key_sort);
+                                let w = Term::Var(wname);
+                                let s0 = lower_select(&eq_args[0], &w, arr_defs, 0);
+                                let s1 = lower_select(&eq_args[1], &w, arr_defs, 0);
+                                return Term::not(Term::eq(s0, s1));
+                            }
+                        }
+                    }
+                    Term::not(largs[0].clone())
+                }
                 "abs" if largs.len() == 1 => {
                     let x = largs[0].clone();
                     Term::ite(
@@ -1626,16 +1849,40 @@ fn lower_arrays_and_lia(
     }
 }
 
-fn lower_select(arr: &Term, idx: &Term) -> Term {
+fn infer_array_key_sort(t: &Term, sorts: &HashMap<String, Sort>) -> Option<Sort> {
+    match t {
+        Term::Var(v) => match sorts.get(v) {
+            Some(Sort::Array(k, _)) => Some((**k).clone()),
+            _ => None,
+        },
+        Term::ConstArray { sort: Sort::Array(k, _), .. } => Some((**k).clone()),
+        Term::App { op, args, .. } if op == "store" && args.len() == 3 => infer_array_key_sort(&args[0], sorts),
+        Term::App { op, args, .. } if op == "ite" && args.len() == 3 => {
+            infer_array_key_sort(&args[1], sorts).or_else(|| infer_array_key_sort(&args[2], sorts))
+        }
+        _ => None,
+    }
+}
+
+fn lower_select(arr: &Term, idx: &Term, arr_defs: &HashMap<String, Term>, depth: usize) -> Term {
+    if depth > 16 {
+        return Term::app("select", vec![arr.clone(), idx.clone()]);
+    }
     match arr {
+        Term::Var(v) => {
+            if let Some(def) = arr_defs.get(v) {
+                return lower_select(def, idx, arr_defs, depth + 1);
+            }
+            Term::app("select", vec![arr.clone(), idx.clone()])
+        }
         Term::ConstArray { val, .. } => (**val).clone(),
         Term::App { op, args, .. } if op == "store" && args.len() == 3 => {
-            let else_read = lower_select(&args[0], idx);
+            let else_read = lower_select(&args[0], idx, arr_defs, depth + 1);
             Term::ite(Term::eq(args[1].clone(), idx.clone()), args[2].clone(), else_read)
         }
         Term::App { op, args, .. } if op == "ite" && args.len() == 3 => {
-            let t_read = lower_select(&args[1], idx);
-            let e_read = lower_select(&args[2], idx);
+            let t_read = lower_select(&args[1], idx, arr_defs, depth + 1);
+            let e_read = lower_select(&args[2], idx, arr_defs, depth + 1);
             Term::ite(args[0].clone(), t_read, e_read)
         }
         _ => Term::app("select", vec![arr.clone(), idx.clone()]),

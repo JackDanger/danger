@@ -1,0 +1,122 @@
+// Pure Danger (.dg) Drop-in Z3 CLI & Streaming SMT-LIB2 REPL (`danger z3`).
+// Replaces the Rust wrapper so 100% of Z3 logic (CLI, REPL, parser, theories, SAT, Opt) is in `.dg`.
+
+spec CliReplState {
+    var depth: u64 = 0;
+    var executed: u64 = 0;
+    var exited: bool = false;
+
+    action open_paren() when !exited && depth < 4 {
+        depth = depth + 1;
+    }
+
+    action close_paren() when !exited && depth > 0 {
+        depth = depth - 1;
+        if depth == 0 && executed < 4 {
+            executed = executed + 1;
+        }
+    }
+
+    action quit() when !exited && depth == 0 {
+        exited = true;
+    }
+
+    invariant bounded_depth: depth <= 4;
+    invariant exit_only_balanced: !exited || depth == 0;
+}
+expect [] spec CliReplState => pass;
+
+use super::solver::Session;
+use std::io::{BufRead as _, Write as _};
+
+/// Drop-in `danger z3` CLI entry point (`--version`, `-smt2`, `-in`, or `FILE.smt2`),
+/// implemented 100% in pure Danger (`.dg`).
+pub fn cli_main(args: &[String]) -> Result<(), String> {
+    let mut read_stdin = false;
+    let mut files: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--version" | "-version" => {
+                println!("Z3 version 5.5.0 - 64 bit (danger-z3-dg)");
+                return Ok(());
+            }
+            "-in" | "-smt2" => {
+                if arg == "-in" {
+                    read_stdin = true;
+                }
+            }
+            a if a.starts_with('-') || a.contains('=') => {}
+            file => files.push(file.to_owned()),
+        }
+    }
+
+    let mut session = Session::new();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+
+    if !files.is_empty() && !read_stdin {
+        for path in &files {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+            let replies = session.eval_script(&text)?;
+            for line in replies {
+                writeln!(out, "{line}").map_err(|e| e.to_string())?;
+            }
+        }
+        out.flush().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    // Streaming SMT-LIB2 REPL on stdin, executing each complete balanced S-expression immediately.
+    let stdin = std::io::stdin();
+    let mut buf = String::new();
+    let mut depth: i64 = 0;
+    let mut in_str = false;
+    let mut in_quote = false;
+    for line_res in stdin.lock().lines() {
+        let line = line_res.map_err(|e| e.to_string())?;
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if !in_str && !in_quote && ch == ';' {
+                break;
+            }
+            if !in_quote && ch == '"' {
+                if in_str && chars.peek() == Some(&'"') {
+                    buf.push(ch);
+                    buf.push(chars.next().unwrap());
+                    continue;
+                }
+                in_str = !in_str;
+            } else if !in_str && ch == '|' {
+                in_quote = !in_quote;
+            } else if !in_str && !in_quote {
+                if ch == '(' {
+                    depth += 1;
+                } else if ch == ')' {
+                    depth -= 1;
+                }
+            }
+            buf.push(ch);
+        }
+        buf.push('\n');
+        if depth <= 0 && !in_str && !in_quote && !buf.trim().is_empty() {
+            let chunk = std::mem::take(&mut buf);
+            depth = 0;
+            match session.eval_script(&chunk) {
+                Ok(replies) => {
+                    for reply in replies {
+                        writeln!(out, "{reply}").map_err(|e| e.to_string())?;
+                    }
+                    out.flush().map_err(|e| e.to_string())?;
+                }
+                Err(err) => {
+                    writeln!(out, "(error \"{}\")", err.replace('"', "'")).map_err(|e| e.to_string())?;
+                    out.flush().map_err(|e| e.to_string())?;
+                }
+            }
+            if session.is_exited() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}

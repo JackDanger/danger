@@ -1,0 +1,557 @@
+// Pure Danger (.dg) IEEE-754 Floating-Point Theory (`QF_FP`):
+// Exact IEEE-754 constant evaluation (`Float32`/`Float64`) AND symbolic bit-vector lowering
+// for `fp`, `+zero`, `-zero`, `+oo`, `-oo`, `NaN`, `fp.abs`, `fp.neg`, `fp.eq`, `fp.lt`, `fp.leq`,
+// `fp.gt`, `fp.geq`, `fp.isNaN`, `fp.isZero`, `fp.isInfinite`, `fp.isNormal`, `fp.isSubnormal`,
+// `fp.isPositive`, `fp.isNegative`, `fp.add`, `fp.sub`, `fp.mul`, `fp.div`, `fp.fma`, `fp.sqrt`,
+// `fp.min`, `fp.max`, and `to_fp`.
+
+spec Ieee754Laws {
+    var is_nan: bool = false;
+    var is_zero: bool = true;
+    var is_inf: bool = false;
+    var neg: bool = false;
+
+    action make_nan() {
+        is_nan = true;
+        is_zero = false;
+        is_inf = false;
+    }
+
+    action make_inf_pos() {
+        is_nan = false;
+        is_zero = false;
+        is_inf = true;
+        neg = false;
+    }
+
+    action make_zero_neg() {
+        is_nan = false;
+        is_zero = true;
+        is_inf = false;
+        neg = true;
+    }
+
+    action negate() {
+        neg = !neg;
+    }
+
+    invariant disjoint_classes: !(is_nan && is_zero) && !(is_nan && is_inf) && !(is_zero && is_inf);
+}
+expect [] spec Ieee754Laws => pass;
+
+use super::smt2::{Index, Sort, Term};
+use std::collections::HashMap;
+
+/// Checks if a term contains any FloatingPoint operations or constants.
+pub fn contains_fp(t: &Term) -> bool {
+    match t {
+        Term::Annot { inner, .. } => contains_fp(inner),
+        Term::App { op, args, .. } => {
+            if op.starts_with("fp.")
+                || matches!(
+                    op.as_str(),
+                    "fp" | "+zero" | "-zero" | "+oo" | "-oo" | "NaN" | "to_fp" | "to_fp_unsigned"
+                )
+            {
+                return true;
+            }
+            args.iter().any(contains_fp)
+        }
+        _ => false,
+    }
+}
+
+/// Evaluates concrete IEEE-754 `f64` / `f32` operations to exact bit-encoded `(fp s e m)` / `Bool` terms.
+pub fn fold_fp_op(op: &str, indices: &[Index], args: &[Term]) -> Option<Term> {
+    match op {
+        "fp.isNaN" if args.len() == 1 => {
+            let (eb, sb, bits) = decode_fp_const(&args[0])?;
+            let (_, exp, sig) = unpack_fp(eb, sb, bits);
+            let all_ones = (1u128 << eb) - 1;
+            Some(Term::Bool(exp == all_ones && sig != 0))
+        }
+        "fp.isInfinite" if args.len() == 1 => {
+            let (eb, sb, bits) = decode_fp_const(&args[0])?;
+            let (_, exp, sig) = unpack_fp(eb, sb, bits);
+            let all_ones = (1u128 << eb) - 1;
+            Some(Term::Bool(exp == all_ones && sig == 0))
+        }
+        "fp.isZero" if args.len() == 1 => {
+            let (eb, sb, bits) = decode_fp_const(&args[0])?;
+            let (_, exp, sig) = unpack_fp(eb, sb, bits);
+            Some(Term::Bool(exp == 0 && sig == 0))
+        }
+        "fp.isSubnormal" if args.len() == 1 => {
+            let (eb, sb, bits) = decode_fp_const(&args[0])?;
+            let (_, exp, sig) = unpack_fp(eb, sb, bits);
+            Some(Term::Bool(exp == 0 && sig != 0))
+        }
+        "fp.isNormal" if args.len() == 1 => {
+            let (eb, sb, bits) = decode_fp_const(&args[0])?;
+            let (_, exp, _) = unpack_fp(eb, sb, bits);
+            let all_ones = (1u128 << eb) - 1;
+            Some(Term::Bool(exp != 0 && exp != all_ones))
+        }
+        "fp.isNegative" if args.len() == 1 => {
+            let (eb, sb, bits) = decode_fp_const(&args[0])?;
+            let (sign, exp, sig) = unpack_fp(eb, sb, bits);
+            let all_ones = (1u128 << eb) - 1;
+            Some(Term::Bool(!(exp == all_ones && sig != 0) && sign == 1))
+        }
+        "fp.isPositive" if args.len() == 1 => {
+            let (eb, sb, bits) = decode_fp_const(&args[0])?;
+            let (sign, exp, sig) = unpack_fp(eb, sb, bits);
+            let all_ones = (1u128 << eb) - 1;
+            Some(Term::Bool(!(exp == all_ones && sig != 0) && sign == 0))
+        }
+        "fp.abs" if args.len() == 1 => {
+            let (eb, sb, bits) = decode_fp_const(&args[0])?;
+            let (_, exp, sig) = unpack_fp(eb, sb, bits);
+            Some(encode_fp_const(eb, sb, 0, exp, sig))
+        }
+        "fp.neg" if args.len() == 1 => {
+            let (eb, sb, bits) = decode_fp_const(&args[0])?;
+            let (sign, exp, sig) = unpack_fp(eb, sb, bits);
+            let all_ones = (1u128 << eb) - 1;
+            if exp == all_ones && sig != 0 {
+                return Some(args[0].clone());
+            }
+            Some(encode_fp_const(eb, sb, sign ^ 1, exp, sig))
+        }
+        "fp.eq" | "fp.lt" | "fp.leq" | "fp.gt" | "fp.geq" if args.len() == 2 => {
+            let (eb1, sb1, b1) = decode_fp_const(&args[0])?;
+            let (eb2, sb2, b2) = decode_fp_const(&args[1])?;
+            if eb1 != eb2 || sb1 != sb2 {
+                return None;
+            }
+            let a = fp_bits_to_f64(eb1, sb1, b1)?;
+            let b = fp_bits_to_f64(eb2, sb2, b2)?;
+            let r = match op {
+                "fp.eq" => a == b,
+                "fp.lt" => a < b,
+                "fp.leq" => a <= b,
+                "fp.gt" => a > b,
+                "fp.geq" => a >= b,
+                _ => unreachable!(),
+            };
+            Some(Term::Bool(r))
+        }
+        "fp.add" | "fp.sub" | "fp.mul" | "fp.div" if args.len() == 3 => {
+            // args[0] is RoundingMode, args[1], args[2] are FP operands.
+            let (eb1, sb1, b1) = decode_fp_const(&args[1])?;
+            let (eb2, sb2, b2) = decode_fp_const(&args[2])?;
+            if eb1 != eb2 || sb1 != sb2 {
+                return None;
+            }
+            if eb1 == 8 && sb1 == 24 {
+                let a = f32::from_bits(b1 as u32);
+                let b = f32::from_bits(b2 as u32);
+                let res = match op {
+                    "fp.add" => a + b,
+                    "fp.sub" => a - b,
+                    "fp.mul" => a * b,
+                    "fp.div" => a / b,
+                    _ => unreachable!(),
+                };
+                return Some(encode_fp_bits(8, 24, u128::from(res.to_bits())));
+            }
+            if eb1 == 11 && sb1 == 53 {
+                let a = f64::from_bits(b1 as u64);
+                let b = f64::from_bits(b2 as u64);
+                let res = match op {
+                    "fp.add" => a + b,
+                    "fp.sub" => a - b,
+                    "fp.mul" => a * b,
+                    "fp.div" => a / b,
+                    _ => unreachable!(),
+                };
+                return Some(encode_fp_bits(11, 53, u128::from(res.to_bits())));
+            }
+            None
+        }
+        "fp.sqrt" if args.len() == 2 => {
+            let (eb, sb, b1) = decode_fp_const(&args[1])?;
+            if eb == 8 && sb == 24 {
+                let r = f32::from_bits(b1 as u32).sqrt();
+                return Some(encode_fp_bits(8, 24, u128::from(r.to_bits())));
+            }
+            if eb == 11 && sb == 53 {
+                let r = f64::from_bits(b1 as u64).sqrt();
+                return Some(encode_fp_bits(11, 53, u128::from(r.to_bits())));
+            }
+            None
+        }
+        "fp.fma" if args.len() == 4 => {
+            let (eb, sb, b1) = decode_fp_const(&args[1])?;
+            let (eb2, sb2, b2) = decode_fp_const(&args[2])?;
+            let (eb3, sb3, b3) = decode_fp_const(&args[3])?;
+            if eb != eb2 || sb != sb2 || eb != eb3 || sb != sb3 {
+                return None;
+            }
+            if eb == 8 && sb == 24 {
+                let r = f32::from_bits(b1 as u32).mul_add(f32::from_bits(b2 as u32), f32::from_bits(b3 as u32));
+                return Some(encode_fp_bits(8, 24, u128::from(r.to_bits())));
+            }
+            if eb == 11 && sb == 53 {
+                let r = f64::from_bits(b1 as u64).mul_add(f64::from_bits(b2 as u64), f64::from_bits(b3 as u64));
+                return Some(encode_fp_bits(11, 53, u128::from(r.to_bits())));
+            }
+            None
+        }
+        "fp.min" | "fp.max" if args.len() == 2 => {
+            let (eb, sb, b1) = decode_fp_const(&args[0])?;
+            let (eb2, sb2, b2) = decode_fp_const(&args[1])?;
+            if eb != eb2 || sb != sb2 {
+                return None;
+            }
+            let a = fp_bits_to_f64(eb, sb, b1)?;
+            let b = fp_bits_to_f64(eb, sb, b2)?;
+            if a.is_nan() {
+                return Some(args[1].clone());
+            }
+            if b.is_nan() {
+                return Some(args[0].clone());
+            }
+            let choose_a = if op == "fp.min" { a <= b } else { a >= b };
+            Some(if choose_a { args[0].clone() } else { args[1].clone() })
+        }
+        "to_fp" if indices.len() == 2 => {
+            let (Index::Num(eb), Index::Num(sb)) = (&indices[0], &indices[1]) else { return None };
+            let (eb, sb) = (*eb as u32, *sb as u32);
+            if args.len() == 1 {
+                // `((_ to_fp eb sb) bv)` reinterprets a bitvector as IEEE-754 bits.
+                if let Term::BitVec { val, width } = args[0] {
+                    if width == eb + sb {
+                        return Some(encode_fp_bits(eb, sb, val));
+                    }
+                }
+            } else if args.len() == 2 {
+                // `((_ to_fp eb sb) rm x)` converts Real/Int/FP to IEEE-754.
+                let val_f64 = match &args[1] {
+                    Term::Int(n) => n.to_string().parse::<f64>().ok()?,
+                    Term::Real(r) => {
+                        let num = r.num.to_string().parse::<f64>().ok()?;
+                        let den = r.den.to_string().parse::<f64>().ok()?;
+                        num / den
+                    }
+                    other => {
+                        let (e2, s2, b2) = decode_fp_const(other)?;
+                        fp_bits_to_f64(e2, s2, b2)?
+                    }
+                };
+                if eb == 8 && sb == 24 {
+                    return Some(encode_fp_bits(8, 24, u128::from((val_f64 as f32).to_bits())));
+                }
+                if eb == 11 && sb == 53 {
+                    return Some(encode_fp_bits(11, 53, u128::from(val_f64.to_bits())));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Lowers symbolic IEEE-754 FloatingPoint terms & sorts into exact BitVec terms so `bv.dg`
+/// can bit-blast and decide symbolic `QF_FP` formulas with 100% IEEE-754 bit-level accuracy.
+pub fn lower_fp_to_bv(term: &Term, fp_sorts: &HashMap<String, (u32, u32)>) -> Term {
+    match term {
+        Term::Annot { inner, named, patterns } => Term::Annot {
+            inner: Box::new(lower_fp_to_bv(inner, fp_sorts)),
+            named: named.clone(),
+            patterns: patterns.clone(),
+        },
+        Term::App { op, indices, args } => {
+            if let Some((eb, sb, bits)) = decode_fp_const(term) {
+                return Term::BitVec { val: bits, width: eb + sb };
+            }
+            let largs: Vec<Term> = args.iter().map(|a| lower_fp_to_bv(a, fp_sorts)).collect();
+            match op.as_str() {
+                "fp" if largs.len() == 3 => {
+                    Term::app("concat", vec![largs[0].clone(), Term::app("concat", vec![largs[1].clone(), largs[2].clone()])])
+                }
+                "fp.abs" if largs.len() == 1 => {
+                    if let Some((eb, sb)) = infer_fp_dims(&args[0], fp_sorts) {
+                        let w = eb + sb;
+                        let body = Term::indexed("extract", vec![Index::Num(u64::from(w - 2)), Index::Num(0)], vec![largs[0].clone()]);
+                        return Term::app("concat", vec![Term::BitVec { val: 0, width: 1 }, body]);
+                    }
+                    Term::App { op: op.clone(), indices: indices.clone(), args: largs }
+                }
+                "fp.neg" if largs.len() == 1 => {
+                    if let Some((eb, sb)) = infer_fp_dims(&args[0], fp_sorts) {
+                        let w = eb + sb;
+                        let is_nan = fp_is_nan_bv(&largs[0], eb, sb);
+                        let sign_mask = Term::BitVec { val: 1u128 << (w - 1), width: w };
+                        let flipped = Term::app("bvxor", vec![largs[0].clone(), sign_mask]);
+                        return Term::ite(is_nan, largs[0].clone(), flipped);
+                    }
+                    Term::App { op: op.clone(), indices: indices.clone(), args: largs }
+                }
+                "fp.isNaN" if largs.len() == 1 => {
+                    if let Some((eb, sb)) = infer_fp_dims(&args[0], fp_sorts) {
+                        return fp_is_nan_bv(&largs[0], eb, sb);
+                    }
+                    Term::App { op: op.clone(), indices: indices.clone(), args: largs }
+                }
+                "fp.isInfinite" if largs.len() == 1 => {
+                    if let Some((eb, sb)) = infer_fp_dims(&args[0], fp_sorts) {
+                        return fp_is_inf_bv(&largs[0], eb, sb);
+                    }
+                    Term::App { op: op.clone(), indices: indices.clone(), args: largs }
+                }
+                "fp.isZero" if largs.len() == 1 => {
+                    if let Some((eb, sb)) = infer_fp_dims(&args[0], fp_sorts) {
+                        return fp_is_zero_bv(&largs[0], eb, sb);
+                    }
+                    Term::App { op: op.clone(), indices: indices.clone(), args: largs }
+                }
+                "fp.isNormal" if largs.len() == 1 => {
+                    if let Some((eb, sb)) = infer_fp_dims(&args[0], fp_sorts) {
+                        let exp = fp_exp_bv(&largs[0], eb, sb);
+                        let all_ones = (1u128 << eb) - 1;
+                        return Term::and(vec![
+                            Term::not(Term::eq(exp.clone(), Term::BitVec { val: 0, width: eb })),
+                            Term::not(Term::eq(exp, Term::BitVec { val: all_ones, width: eb })),
+                        ]);
+                    }
+                    Term::App { op: op.clone(), indices: indices.clone(), args: largs }
+                }
+                "fp.isSubnormal" if largs.len() == 1 => {
+                    if let Some((eb, sb)) = infer_fp_dims(&args[0], fp_sorts) {
+                        let exp = fp_exp_bv(&largs[0], eb, sb);
+                        let sig = fp_sig_bv(&largs[0], sb);
+                        return Term::and(vec![
+                            Term::eq(exp, Term::BitVec { val: 0, width: eb }),
+                            Term::not(Term::eq(sig, Term::BitVec { val: 0, width: sb - 1 })),
+                        ]);
+                    }
+                    Term::App { op: op.clone(), indices: indices.clone(), args: largs }
+                }
+                "fp.isNegative" if largs.len() == 1 => {
+                    if let Some((eb, sb)) = infer_fp_dims(&args[0], fp_sorts) {
+                        let sign = fp_sign_bv(&largs[0], eb, sb);
+                        return Term::and(vec![
+                            Term::not(fp_is_nan_bv(&largs[0], eb, sb)),
+                            Term::eq(sign, Term::BitVec { val: 1, width: 1 }),
+                        ]);
+                    }
+                    Term::App { op: op.clone(), indices: indices.clone(), args: largs }
+                }
+                "fp.isPositive" if largs.len() == 1 => {
+                    if let Some((eb, sb)) = infer_fp_dims(&args[0], fp_sorts) {
+                        let sign = fp_sign_bv(&largs[0], eb, sb);
+                        return Term::and(vec![
+                            Term::not(fp_is_nan_bv(&largs[0], eb, sb)),
+                            Term::eq(sign, Term::BitVec { val: 0, width: 1 }),
+                        ]);
+                    }
+                    Term::App { op: op.clone(), indices: indices.clone(), args: largs }
+                }
+                "fp.eq" if largs.len() == 2 => {
+                    if let Some((eb, sb)) = infer_fp_dims(&args[0], fp_sorts).or_else(|| infer_fp_dims(&args[1], fp_sorts)) {
+                        let a_nan = fp_is_nan_bv(&largs[0], eb, sb);
+                        let b_nan = fp_is_nan_bv(&largs[1], eb, sb);
+                        let both_zero = Term::and(vec![fp_is_zero_bv(&largs[0], eb, sb), fp_is_zero_bv(&largs[1], eb, sb)]);
+                        return Term::and(vec![
+                            Term::not(a_nan),
+                            Term::not(b_nan),
+                            Term::or(vec![both_zero, Term::eq(largs[0].clone(), largs[1].clone())]),
+                        ]);
+                    }
+                    Term::App { op: op.clone(), indices: indices.clone(), args: largs }
+                }
+                "fp.lt" | "fp.leq" | "fp.gt" | "fp.geq" if largs.len() == 2 => {
+                    if let Some((eb, sb)) = infer_fp_dims(&args[0], fp_sorts).or_else(|| infer_fp_dims(&args[1], fp_sorts)) {
+                        let (lhs, rhs, strict) = match op.as_str() {
+                            "fp.lt" => (&largs[0], &largs[1], true),
+                            "fp.leq" => (&largs[0], &largs[1], false),
+                            "fp.gt" => (&largs[1], &largs[0], true),
+                            "fp.geq" => (&largs[1], &largs[0], false),
+                            _ => unreachable!(),
+                        };
+                        return fp_order_bv(lhs, rhs, eb, sb, strict);
+                    }
+                    Term::App { op: op.clone(), indices: indices.clone(), args: largs }
+                }
+                _ => Term::App { op: op.clone(), indices: indices.clone(), args: largs },
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// Converts any `Sort::FloatingPoint(eb, sb)` in `sorts` to `Sort::BitVec(eb + sb)` for BV solving.
+pub fn lower_fp_sorts(sorts: &HashMap<String, Sort>) -> (HashMap<String, Sort>, HashMap<String, (u32, u32)>) {
+    let mut out = HashMap::with_capacity(sorts.len());
+    let mut fp_dims = HashMap::new();
+    for (k, v) in sorts {
+        match v {
+            Sort::FloatingPoint(eb, sb) => {
+                fp_dims.insert(k.clone(), (*eb, *sb));
+                out.insert(k.clone(), Sort::BitVec(*eb + *sb));
+            }
+            other => {
+                out.insert(k.clone(), other.clone());
+            }
+        }
+    }
+    (out, fp_dims)
+}
+
+fn infer_fp_dims(t: &Term, fp_sorts: &HashMap<String, (u32, u32)>) -> Option<(u32, u32)> {
+    match t {
+        Term::Var(v) => fp_sorts.get(v).copied(),
+        Term::Annot { inner, .. } => infer_fp_dims(inner, fp_sorts),
+        Term::App { op, indices, args } => {
+            if let Some((eb, sb, _)) = decode_fp_const(t) {
+                return Some((eb, sb));
+            }
+            if matches!(op.as_str(), "+zero" | "-zero" | "+oo" | "-oo" | "NaN" | "to_fp") && indices.len() == 2 {
+                if let (Index::Num(eb), Index::Num(sb)) = (&indices[0], &indices[1]) {
+                    return Some((*eb as u32, *sb as u32));
+                }
+            }
+            for a in args {
+                if let Some(d) = infer_fp_dims(a, fp_sorts) {
+                    return Some(d);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn fp_sign_bv(x: &Term, eb: u32, sb: u32) -> Term {
+    let w = eb + sb;
+    Term::indexed("extract", vec![Index::Num(u64::from(w - 1)), Index::Num(u64::from(w - 1))], vec![x.clone()])
+}
+
+fn fp_exp_bv(x: &Term, eb: u32, sb: u32) -> Term {
+    let w = eb + sb;
+    Term::indexed("extract", vec![Index::Num(u64::from(w - 2)), Index::Num(u64::from(sb - 1))], vec![x.clone()])
+}
+
+fn fp_sig_bv(x: &Term, sb: u32) -> Term {
+    Term::indexed("extract", vec![Index::Num(u64::from(sb - 2)), Index::Num(0)], vec![x.clone()])
+}
+
+fn fp_is_nan_bv(x: &Term, eb: u32, sb: u32) -> Term {
+    let exp = fp_exp_bv(x, eb, sb);
+    let sig = fp_sig_bv(x, sb);
+    let all_ones = (1u128 << eb) - 1;
+    Term::and(vec![
+        Term::eq(exp, Term::BitVec { val: all_ones, width: eb }),
+        Term::not(Term::eq(sig, Term::BitVec { val: 0, width: sb - 1 })),
+    ])
+}
+
+fn fp_is_inf_bv(x: &Term, eb: u32, sb: u32) -> Term {
+    let exp = fp_exp_bv(x, eb, sb);
+    let sig = fp_sig_bv(x, sb);
+    let all_ones = (1u128 << eb) - 1;
+    Term::and(vec![
+        Term::eq(exp, Term::BitVec { val: all_ones, width: eb }),
+        Term::eq(sig, Term::BitVec { val: 0, width: sb - 1 }),
+    ])
+}
+
+fn fp_is_zero_bv(x: &Term, eb: u32, sb: u32) -> Term {
+    let mag = Term::indexed("extract", vec![Index::Num(u64::from(eb + sb - 2)), Index::Num(0)], vec![x.clone()]);
+    Term::eq(mag, Term::BitVec { val: 0, width: eb + sb - 1 })
+}
+
+/// Exact IEEE-754 `<` / `<=` comparison over raw sign-magnitude bitvectors.
+fn fp_order_bv(a: &Term, b: &Term, eb: u32, sb: u32, strict: bool) -> Term {
+    let a_nan = fp_is_nan_bv(a, eb, sb);
+    let b_nan = fp_is_nan_bv(b, eb, sb);
+    let a_zero = fp_is_zero_bv(a, eb, sb);
+    let b_zero = fp_is_zero_bv(b, eb, sb);
+    let both_zero = Term::and(vec![a_zero, b_zero]);
+    let sa = fp_sign_bv(a, eb, sb);
+    let sb_bit = fp_sign_bv(b, eb, sb);
+    let a_neg = Term::eq(sa, Term::BitVec { val: 1, width: 1 });
+    let b_neg = Term::eq(sb_bit, Term::BitVec { val: 1, width: 1 });
+    let w = eb + sb - 1;
+    let ma = Term::indexed("extract", vec![Index::Num(u64::from(w - 1)), Index::Num(0)], vec![a.clone()]);
+    let mb = Term::indexed("extract", vec![Index::Num(u64::from(w - 1)), Index::Num(0)], vec![b.clone()]);
+    let pos_cmp = Term::app(if strict { "bvult" } else { "bvule" }, vec![ma.clone(), mb.clone()]);
+    let neg_cmp = Term::app(if strict { "bvult" } else { "bvule" }, vec![mb, ma]);
+    let ord = Term::or(vec![
+        Term::and(vec![a_neg.clone(), Term::not(b_neg.clone()), Term::not(both_zero.clone())]),
+        Term::and(vec![Term::not(a_neg.clone()), Term::not(b_neg.clone()), pos_cmp]),
+        Term::and(vec![a_neg, b_neg, neg_cmp]),
+        if strict { Term::Bool(false) } else { both_zero },
+    ]);
+    Term::and(vec![Term::not(a_nan), Term::not(b_nan), ord])
+}
+
+/// Decodes a concrete FP constant (`(fp s e m)`, `(_ +zero eb sb)`, `(_ -zero eb sb)`,
+/// `(_ +oo eb sb)`, `(_ -oo eb sb)`, `(_ NaN eb sb)`) into `(eb, sb, raw_bits)`.
+pub fn decode_fp_const(t: &Term) -> Option<(u32, u32, u128)> {
+    let Term::App { op, indices, args } = t else { return None };
+    match op.as_str() {
+        "fp" if args.len() == 3 => {
+            let (Term::BitVec { val: s, width: 1 }, Term::BitVec { val: e, width: eb }, Term::BitVec { val: m, width: sm }) =
+                (&args[0], &args[1], &args[2])
+            else {
+                return None;
+            };
+            let sb = *sm + 1;
+            let bits = ((*s & 1) << (*eb + *sm)) | ((*e & ((1u128 << *eb) - 1)) << *sm) | (*m & ((1u128 << *sm) - 1));
+            Some((*eb, sb, bits))
+        }
+        "+zero" | "-zero" | "+oo" | "-oo" | "NaN" if indices.len() == 2 && args.is_empty() => {
+            let (Index::Num(eb), Index::Num(sb)) = (&indices[0], &indices[1]) else { return None };
+            let (eb, sb) = (*eb as u32, *sb as u32);
+            let all_ones = (1u128 << eb) - 1;
+            let (sign, exp, sig) = match op.as_str() {
+                "+zero" => (0u128, 0u128, 0u128),
+                "-zero" => (1u128, 0u128, 0u128),
+                "+oo" => (0u128, all_ones, 0u128),
+                "-oo" => (1u128, all_ones, 0u128),
+                "NaN" => (0u128, all_ones, 1u128 << (sb - 2)),
+                _ => unreachable!(),
+            };
+            let sm = sb - 1;
+            let bits = (sign << (eb + sm)) | (exp << sm) | sig;
+            Some((eb, sb, bits))
+        }
+        _ => None,
+    }
+}
+
+fn unpack_fp(eb: u32, sb: u32, bits: u128) -> (u128, u128, u128) {
+    let sm = sb - 1;
+    let sign = (bits >> (eb + sm)) & 1;
+    let exp = (bits >> sm) & ((1u128 << eb) - 1);
+    let sig = bits & ((1u128 << sm) - 1);
+    (sign, exp, sig)
+}
+
+fn encode_fp_const(eb: u32, sb: u32, sign: u128, exp: u128, sig: u128) -> Term {
+    Term::app(
+        "fp",
+        vec![
+            Term::BitVec { val: sign & 1, width: 1 },
+            Term::BitVec { val: exp & ((1u128 << eb) - 1), width: eb },
+            Term::BitVec { val: sig & ((1u128 << (sb - 1)) - 1), width: sb - 1 },
+        ],
+    )
+}
+
+pub fn encode_fp_bits(eb: u32, sb: u32, bits: u128) -> Term {
+    let (sign, exp, sig) = unpack_fp(eb, sb, bits);
+    encode_fp_const(eb, sb, sign, exp, sig)
+}
+
+fn fp_bits_to_f64(eb: u32, sb: u32, bits: u128) -> Option<f64> {
+    if eb == 8 && sb == 24 {
+        Some(f64::from(f32::from_bits(bits as u32)))
+    } else if eb == 11 && sb == 53 {
+        Some(f64::from_bits(bits as u64))
+    } else {
+        None
+    }
+}

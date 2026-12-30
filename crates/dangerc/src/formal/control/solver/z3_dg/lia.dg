@@ -425,11 +425,106 @@ impl LiaSolver {
         }
     }
 
-    /// Solves QF_LRA / QF_LIA with Branch-and-Bound for integer variables.
+    /// Solves QF_LRA / QF_LIA with Gomory fractional cutting planes + Branch-and-Bound.
     /// Returns `Ok(Some(model))` on SAT, `Ok(None)` on Unknown, `Err(reasons)` on UNSAT.
     pub fn solve(&mut self, max_pivots: usize, max_branches: usize) -> Result<Option<HashMap<String, BigRat>>, Vec<usize>> {
+        // Phase 1: Try up to 4 rounds of Gomory fractional cutting planes before branching.
+        let mut used_cuts = false;
+        for _ in 0..4 {
+            match self.check_real(max_pivots) {
+                Ok(false) => return Ok(None),
+                Ok(true) => {}
+                Err(r) => return Err(if used_cuts { self.all_active_reasons() } else { r }),
+            }
+            match self.add_gomory_cut() {
+                Ok(true) => used_cuts = true,
+                Ok(false) => break,
+                Err(_) => return Err(self.all_active_reasons()),
+            }
+        }
         let mut branches = 0usize;
-        self.solve_bnb(max_pivots, max_branches, &mut branches)
+        match self.solve_bnb(max_pivots, max_branches, &mut branches) {
+            Err(r) if used_cuts && r.contains(&usize::MAX) => Err(self.all_active_reasons()),
+            other => other,
+        }
+    }
+
+    fn all_active_reasons(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for bound in self.lower.iter().chain(&self.upper).flatten() {
+            if bound.reason != usize::MAX {
+                out.push(bound.reason);
+            }
+        }
+        dedup_reasons(out)
+    }
+
+    /// Generates a valid Gomory fractional cut from a basic integer row whose current value is
+    /// fractional and whose non-basic variables sit at their bounds.
+    fn add_gomory_cut(&mut self) -> Result<bool, Vec<usize>> {
+        for ridx in 0..self.rows.len() {
+            let b = self.rows[ridx].basic;
+            if !self.is_int[b] || !self.val[b].d.is_zero() || self.val[b].r.is_int() {
+                continue;
+            }
+            let f0 = &self.val[b].r - &BigRat::from_int(self.val[b].r.floor());
+            let one_minus_f0 = &BigRat::one() - &f0;
+            let mut cut_coeffs: BTreeMap<VarId, BigRat> = BTreeMap::new();
+            let mut rhs = BigRat::one();
+            let mut all_at_bound = true;
+            for (&nb, a_j) in &self.rows[ridx].coeffs {
+                let at_lo = self.lower[nb].as_ref().is_some_and(|lo| lo.val == self.val[nb] && lo.val.d.is_zero());
+                let at_hi = self.upper[nb].as_ref().is_some_and(|hi| hi.val == self.val[nb] && hi.val.d.is_zero());
+                if !at_lo && !at_hi {
+                    all_at_bound = false;
+                    break;
+                }
+                if self.is_int[nb] {
+                    // For integer non-basic variable `nb`:
+                    // If at lower bound `l`: `a_j` contributes `f(-a_j)` to Gomory cut.
+                    // If at upper bound `u`: substitute `y = u - nb >= 0`.
+                    let eff = if at_lo { -a_j } else { a_j.clone() };
+                    let fj = &eff - &BigRat::from_int(eff.floor());
+                    if fj.is_zero() {
+                        continue;
+                    }
+                    let coeff = if fj <= f0 {
+                        &fj / &f0
+                    } else {
+                        &(&BigRat::one() - &fj) / &one_minus_f0
+                    };
+                    if at_lo {
+                        let l = &self.lower[nb].as_ref().unwrap().val.r;
+                        rhs = &rhs + &(&coeff * l);
+                        cut_coeffs.insert(nb, coeff);
+                    } else {
+                        let u = &self.upper[nb].as_ref().unwrap().val.r;
+                        rhs = &rhs - &(&coeff * u);
+                        cut_coeffs.insert(nb, -coeff);
+                    }
+                } else {
+                    // Continuous non-basic variable: standard MIR / Gomory mixed-integer coefficient.
+                    let eff = if at_lo { -a_j } else { a_j.clone() };
+                    let coeff = if eff.is_pos() { &eff / &f0 } else { &(-eff) / &one_minus_f0 };
+                    if at_lo {
+                        let l = &self.lower[nb].as_ref().unwrap().val.r;
+                        rhs = &rhs + &(&coeff * l);
+                        cut_coeffs.insert(nb, coeff);
+                    } else {
+                        let u = &self.upper[nb].as_ref().unwrap().val.r;
+                        rhs = &rhs - &(&coeff * u);
+                        cut_coeffs.insert(nb, -coeff);
+                    }
+                }
+            }
+            if !all_at_bound || cut_coeffs.is_empty() {
+                continue;
+            }
+            let terms: Vec<(VarId, BigRat)> = cut_coeffs.into_iter().collect();
+            self.add_ge(&terms, rhs, false, usize::MAX)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn solve_bnb(

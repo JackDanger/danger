@@ -177,6 +177,8 @@ pub enum Sort {
     Int,
     Real,
     BitVec(u32),
+    FloatingPoint(u32, u32),
+    RoundingMode,
     Array(Box<Sort>, Box<Sort>),
     String,
     RegLan,
@@ -191,6 +193,8 @@ impl fmt::Display for Sort {
             Sort::Int => write!(f, "Int"),
             Sort::Real => write!(f, "Real"),
             Sort::BitVec(w) => write!(f, "(_ BitVec {w})"),
+            Sort::FloatingPoint(eb, sb) => write!(f, "(_ FloatingPoint {eb} {sb})"),
+            Sort::RoundingMode => write!(f, "RoundingMode"),
             Sort::Array(k, v) => write!(f, "(Array {k} {v})"),
             Sort::String => write!(f, "String"),
             Sort::RegLan => write!(f, "RegLan"),
@@ -470,6 +474,7 @@ pub enum Command {
     DefineFunRec(String, Vec<(String, Sort)>, Sort, Term),
     DeclareDatatypes(Vec<DatatypeDecl>),
     Assert(Term),
+    AssertSoft(Term, u64, Option<String>),
     Push(usize),
     Pop(usize),
     Reset,
@@ -500,6 +505,11 @@ pub fn parse_sort(sexpr: &SExpr, aliases: &HashMap<String, (Vec<String>, Sort)>,
             "Real" => Ok(Sort::Real),
             "String" => Ok(Sort::String),
             "RegLan" => Ok(Sort::RegLan),
+            "RoundingMode" => Ok(Sort::RoundingMode),
+            "Float16" => Ok(Sort::FloatingPoint(5, 11)),
+            "Float32" => Ok(Sort::FloatingPoint(8, 24)),
+            "Float64" => Ok(Sort::FloatingPoint(11, 53)),
+            "Float128" => Ok(Sort::FloatingPoint(15, 113)),
             other => {
                 if let Some((params, body)) = aliases.get(other) {
                     if params.is_empty() {
@@ -519,6 +529,17 @@ pub fn parse_sort(sexpr: &SExpr, aliases: &HashMap<String, (Vec<String>, Sort)>,
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| format!("invalid BitVec width: {}", items[2]))?;
                 Ok(Sort::BitVec(w))
+            }
+            Some("_") if items.len() == 4 && items[1].as_atom() == Some("FloatingPoint") => {
+                let eb: u32 = items[2]
+                    .as_atom()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("invalid FloatingPoint eb: {}", items[2]))?;
+                let sb: u32 = items[3]
+                    .as_atom()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("invalid FloatingPoint sb: {}", items[3]))?;
+                Ok(Sort::FloatingPoint(eb, sb))
             }
             Some("Array") if items.len() == 3 => {
                 let k = parse_sort(&items[1], aliases, datatypes)?;
@@ -586,16 +607,30 @@ pub fn parse_term(sexpr: &SExpr, aliases: &HashMap<String, (Vec<String>, Sort)>,
             _ => Ok(Term::Var(s.clone())),
         },
         SExpr::List(items) if !items.is_empty() => {
-            // Indexed identifier as standalone term: `(_ bvN W)`
-            if items[0].as_atom() == Some("_") && items.len() == 3 {
-                if let Some(bv) = items[1].as_atom().and_then(|s| s.strip_prefix("bv")) {
-                    let val: u128 = bv.parse().map_err(|_| format!("invalid bv literal: {sexpr}"))?;
-                    let width: u32 = items[2]
-                        .as_atom()
-                        .and_then(|s| s.parse().ok())
-                        .ok_or_else(|| format!("invalid bv width: {sexpr}"))?;
-                    let mask = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
-                    return Ok(Term::BitVec { val: val & mask, width });
+            // Indexed identifier as standalone term: `(_ bvN W)` or `(_ +zero eb sb)` / `(_ NaN eb sb)` etc.
+            if items[0].as_atom() == Some("_") && items.len() >= 3 {
+                if items.len() == 3 {
+                    if let Some(bv) = items[1].as_atom().and_then(|s| s.strip_prefix("bv")) {
+                        let val: u128 = bv.parse().map_err(|_| format!("invalid bv literal: {sexpr}"))?;
+                        let width: u32 = items[2]
+                            .as_atom()
+                            .and_then(|s| s.parse().ok())
+                            .ok_or_else(|| format!("invalid bv width: {sexpr}"))?;
+                        let mask = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+                        return Ok(Term::BitVec { val: val & mask, width });
+                    }
+                }
+                if let Some(op) = items[1].as_atom() {
+                    let mut indices = Vec::with_capacity(items.len() - 2);
+                    for idx in &items[2..] {
+                        let a = idx.as_atom().ok_or_else(|| format!("invalid index: {idx}"))?;
+                        if let Ok(n) = a.parse::<u64>() {
+                            indices.push(Index::Num(n));
+                        } else {
+                            indices.push(Index::Sym(a.to_owned()));
+                        }
+                    }
+                    return Ok(Term::App { op: op.to_owned(), indices, args: Vec::new() });
                 }
             }
             // Constant array: `((as const (Array K V)) val)`
@@ -837,6 +872,25 @@ pub fn parse_command(
             Ok(Command::DeclareDatatypes(out))
         }
         "assert" if items.len() == 2 => Ok(Command::Assert(parse_term(&items[1], aliases, datatypes)?)),
+        "assert-soft" if items.len() >= 2 => {
+            let t = parse_term(&items[1], aliases, datatypes)?;
+            let mut weight = 1u64;
+            let mut group = None;
+            let mut i = 2;
+            while i + 1 < items.len() {
+                match items[i].as_atom() {
+                    Some(":weight") => {
+                        weight = items[i + 1].as_atom().and_then(|s| s.parse().ok()).unwrap_or(1);
+                    }
+                    Some(":id") => {
+                        group = items[i + 1].as_atom().map(ToOwned::to_owned);
+                    }
+                    _ => {}
+                }
+                i += 2;
+            }
+            Ok(Command::AssertSoft(t, weight, group))
+        }
         "push" => {
             let n = items.get(1).and_then(|s| s.as_atom()).and_then(|s| s.parse().ok()).unwrap_or(1);
             Ok(Command::Push(n))

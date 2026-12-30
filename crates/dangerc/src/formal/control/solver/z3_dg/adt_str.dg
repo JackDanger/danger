@@ -421,7 +421,45 @@ pub fn lower_symbolic_strings(
                     axioms.push(Term::app("=>", vec![pred.clone(), Term::app("<=", vec![lsub, ls])]));
                     pred
                 }
+                "str.in_re" if largs.len() == 2 => {
+                    // Symbolic regex membership: emit length bounds AND expand finite languages!
+                    let ls = str_len_var(&largs[0], sorts, len_vars, axioms);
+                    let pred = Term::app("str.in_re", largs.clone());
+                    if let Some((min_len, max_len)) = regex_len_bounds(&largs[1]) {
+                        if min_len > 0 {
+                            axioms.push(Term::app(
+                                "=>",
+                                vec![pred.clone(), Term::app(">=", vec![ls.clone(), Term::Int(BigInt::from_u64(min_len as u64))])],
+                            ));
+                        }
+                        if let Some(mx) = max_len {
+                            axioms.push(Term::app(
+                                "=>",
+                                vec![pred.clone(), Term::app("<=", vec![ls, Term::Int(BigInt::from_u64(mx as u64))])],
+                            ));
+                        }
+                    }
+                    if let Some(words) = regex_finite_words(&largs[1], 16) {
+                        if words.is_empty() {
+                            return Term::Bool(false);
+                        }
+                        let eqs: Vec<Term> = words
+                            .into_iter()
+                            .map(|w| lower_symbolic_strings(&Term::eq(largs[0].clone(), Term::Str(w)), sorts, len_vars, axioms))
+                            .collect();
+                        return Term::or(eqs);
+                    }
+                    pred
+                }
                 "=" if largs.len() == 2 => {
+                    // Word-equation constant prefix/suffix stripping (Levi's lemma):
+                    // `(= (str.++ "ab" x) "abcd")` -> `(= x "cd")`; `(= (str.++ "ab" x) "cd")` -> `false`
+                    if let Some(reduced) = strip_word_equation(&largs[0], &largs[1]) {
+                        return lower_symbolic_strings(&reduced, sorts, len_vars, axioms);
+                    }
+                    if let Some(reduced) = strip_word_equation(&largs[1], &largs[0]) {
+                        return lower_symbolic_strings(&reduced, sorts, len_vars, axioms);
+                    }
                     // If either side is a known String term, propagate length equality.
                     if is_str_term(&largs[0], sorts) || is_str_term(&largs[1], sorts) {
                         let l0 = str_len_var(&largs[0], sorts, len_vars, axioms);
@@ -483,4 +521,149 @@ fn str_len_var(
         vec![Term::eq(v.clone(), Term::Int(BigInt::zero())), Term::eq(s.clone(), Term::Str(String::new()))],
     ));
     v
+}
+
+/// Levi's lemma constant-prefix/suffix stripping for word equations like `(= (str.++ "ab" x) "abcd")`.
+fn strip_word_equation(lhs: &Term, rhs: &Term) -> Option<Term> {
+    let (Term::App { op, args, .. }, Term::Str(target)) = (lhs, rhs) else { return None };
+    if op != "str.++" || args.is_empty() {
+        return None;
+    }
+    if let Term::Str(pref) = &args[0] {
+        return match target.strip_prefix(pref.as_str()) {
+            None => Some(Term::Bool(false)),
+            Some(rest) => {
+                let tail = if args.len() == 1 {
+                    Term::Str(String::new())
+                } else if args.len() == 2 {
+                    args[1].clone()
+                } else {
+                    Term::app("str.++", args[1..].to_vec())
+                };
+                Some(Term::eq(tail, Term::Str(rest.to_owned())))
+            }
+        };
+    }
+    if let Some(Term::Str(suff)) = args.last() {
+        return match target.strip_suffix(suff.as_str()) {
+            None => Some(Term::Bool(false)),
+            Some(rest) => {
+                let head = if args.len() == 1 {
+                    Term::Str(String::new())
+                } else if args.len() == 2 {
+                    args[0].clone()
+                } else {
+                    Term::app("str.++", args[..args.len() - 1].to_vec())
+                };
+                Some(Term::eq(head, Term::Str(rest.to_owned())))
+            }
+        };
+    }
+    None
+}
+
+/// Computes exact `(min_len, Option<max_len>)` for an SMT-LIB2 regular language expression.
+fn regex_len_bounds(re: &Term) -> Option<(usize, Option<usize>)> {
+    let Term::App { op, args, .. } = re else { return None };
+    match op.as_str() {
+        "re.none" => Some((usize::MAX, Some(0))),
+        "re.allchar" => Some((1, Some(1))),
+        "re.all" => Some((0, None)),
+        "str.to_re" | "str.to.re" if args.len() == 1 => {
+            if let Term::Str(s) = &args[0] {
+                let n = s.chars().count();
+                return Some((n, Some(n)));
+            }
+            None
+        }
+        "re.range" if args.len() == 2 => Some((1, Some(1))),
+        "re.++" => {
+            let mut min_sum = 0usize;
+            let mut max_sum = Some(0usize);
+            for a in args {
+                let (mn, mx) = regex_len_bounds(a)?;
+                min_sum = min_sum.saturating_add(mn);
+                max_sum = match (max_sum, mx) {
+                    (Some(x), Some(y)) => Some(x.saturating_add(y)),
+                    _ => None,
+                };
+            }
+            Some((min_sum, max_sum))
+        }
+        "re.union" if !args.is_empty() => {
+            let mut mn = usize::MAX;
+            let mut mx = Some(0usize);
+            for a in args {
+                let (amn, amx) = regex_len_bounds(a)?;
+                mn = mn.min(amn);
+                mx = match (mx, amx) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    _ => None,
+                };
+            }
+            Some((mn, mx))
+        }
+        "re.*" if args.len() == 1 => Some((0, None)),
+        "re.+" if args.len() == 1 => {
+            let (mn, _) = regex_len_bounds(&args[0])?;
+            Some((mn, None))
+        }
+        "re.opt" if args.len() == 1 => {
+            let (_, mx) = regex_len_bounds(&args[0])?;
+            Some((0, mx))
+        }
+        _ => None,
+    }
+}
+
+/// Expands a finite regular language (up to `limit` words) into exact string literals.
+fn regex_finite_words(re: &Term, limit: usize) -> Option<Vec<String>> {
+    let Term::App { op, args, .. } = re else { return None };
+    match op.as_str() {
+        "re.none" => Some(Vec::new()),
+        "str.to_re" | "str.to.re" if args.len() == 1 => {
+            if let Term::Str(s) = &args[0] {
+                return Some(vec![s.clone()]);
+            }
+            None
+        }
+        "re.union" => {
+            let mut out = Vec::new();
+            for a in args {
+                let sub = regex_finite_words(a, limit)?;
+                out.extend(sub);
+                if out.len() > limit {
+                    return None;
+                }
+            }
+            out.sort();
+            out.dedup();
+            Some(out)
+        }
+        "re.++" => {
+            let mut cur = vec![String::new()];
+            for a in args {
+                let sub = regex_finite_words(a, limit)?;
+                let mut next = Vec::new();
+                for p in &cur {
+                    for s in &sub {
+                        next.push(format!("{p}{s}"));
+                        if next.len() > limit {
+                            return None;
+                        }
+                    }
+                }
+                cur = next;
+            }
+            Some(cur)
+        }
+        "re.opt" if args.len() == 1 => {
+            let mut out = regex_finite_words(&args[0], limit)?;
+            out.push(String::new());
+            out.sort();
+            out.dedup();
+            (out.len() <= limit).then_some(out)
+        }
+        _ => None,
+    }
 }
