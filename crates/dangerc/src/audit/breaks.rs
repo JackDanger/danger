@@ -228,8 +228,8 @@ fn branches_end(tokens: &[Token], start: usize) -> Option<usize> {
     // The block after the condition or scrutinee: the first `{` outside brackets.
     let body = |from: usize| {
         let mut depth = 0i32;
-        for i in from..tokens.len() {
-            match tokens[i].text.as_str() {
+        for (i, token) in tokens.iter().enumerate().skip(from) {
+            match token.text.as_str() {
                 "(" | "[" => depth += 1,
                 ")" | "]" => depth -= 1,
                 "{" if depth == 0 => return Some(i),
