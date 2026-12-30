@@ -214,14 +214,13 @@ grep -qx 'mir dep' "$log"
 grep -qx 'mir app' "$log"
 grep -q '^#!\[panic(unwind)\] pub fn v' "$work/stage9/units/dep/src/lib.rs"
 grep -q '^#!\[panic(unwind)\] fn main' "$work/stage9/units/app/src/main.rs"
-grep -q 'args=--unwind ' "$link_log"
+grep -q 'args=--unwind-as-rust ' "$link_log"
 
-# 9. A program with native links cannot unwind.
+# 9. A program with native links unwinds too, through its crates' own unsafe code.
 make_stage "$work/stage10" 'pub fn v() -> i32 { 2 }' 'fn main() { dep::v(); }'
 printf -- '-lz\n' > "$work/stage10/native-links.txt"
-if run_build "$work/stage10" "$work/out10" --panic-unwind-all 2> "$work/refused"; then
-  echo "expected a native link to refuse unwinding" >&2; exit 1
-fi
-grep -q 'cannot unwind yet' "$work/refused"
+: > "$link_log"
+run_build "$work/stage10" "$work/out10" --panic-unwind-all
+grep -q -- '--hosted --unwind-as-rust ' "$link_log"
 
 echo "test-cargo-cache.sh: ok"

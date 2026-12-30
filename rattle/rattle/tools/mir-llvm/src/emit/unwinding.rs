@@ -1,8 +1,9 @@
 use super::{FunctionEmitter, Module, Pad, Result, Signature, Value};
-use std::collections::HashSet;
-use crate::mir::{Function, FunctionRef, ItemId, Local, Statement, Ty};
-use crate::terms::Concrete;
-use crate::unwind::{Known, Plan, Sites, check_after};
+use std::collections::{HashMap, HashSet};
+use crate::mir::{Entry, Function, FunctionRef, ItemId, Local, Operand, Place, Rvalue, Statement, Ty};
+use crate::program::item_id;
+use crate::terms::{Concrete, Environment, Node};
+use crate::unwind::{Check, Droppable, Known, Plan, Role, Sites, check_after};
 
 /// What a function of an unwind program knows about where its calls land.
 #[derive(Default)]
@@ -13,6 +14,39 @@ pub(super) struct State {
     tail_depth: u32,
     barrier_label: Option<String>,
     exception_slot: Option<String>,
+    leaving: Leaving,
+    leaving_label: Option<String>,
+}
+
+/// What a panic does on its way out of a frame, after the frame's cleanup.
+#[derive(Clone, Default)]
+pub(super) enum Leaving {
+    #[default]
+    Plainly,
+    /// It marks the future as finished: `poll` holds the future's values in its own locals, and the
+    /// future would still drop its copies of them.
+    Poll { state: Place, finished: u32, drop: (ItemId, Vec<Concrete>) },
+}
+
+/// What is known of the types that locals of Rust crates have.
+#[derive(Default)]
+pub(super) struct Linear {
+    of_type: HashMap<Concrete, bool>,
+    has_drop_impl: HashMap<ItemId, bool>,
+}
+
+/// Where each call of a function lands.
+#[derive(Default)]
+pub(super) struct Landings {
+    pub(super) pad: Option<Pad>,
+    sites: Option<Sites>,
+    leaving: Leaving,
+}
+
+impl Landings {
+    fn all_on(pad: Pad) -> Landings {
+        Landings { pad: Some(pad), ..Landings::default() }
+    }
 }
 
 impl<'p> Module<'p> {
@@ -36,7 +70,10 @@ impl<'p> Module<'p> {
             return Err(format!("InTail's drop has the signature {}", signature.type_string()));
         }
         let witness = facts.drop_witness(&mut self.terms, ty, 0);
-        let is_linear = !facts.droppable(&self.terms, ty, &mut HashSet::new());
+        let mut is_linear = !facts.droppable(&self.terms, ty, &mut HashSet::new());
+        if is_linear && facts.reads_as_rust() {
+            is_linear = self.is_linear(ty, true, &mut HashSet::new())?;
+        }
         let body = match witness {
             Some(witness) => {
                 let (callee, callee_arguments) = self.terms.method(witness, trait_id, 0)?;
@@ -59,22 +96,161 @@ impl<'p> Module<'p> {
         Ok(Some(format!("define internal void {name}(ptr %value) {suffix} {{\n{body}}}\n")))
     }
 
-    /// The pad of a function whose every call lands on one, and the per-call barriers of the rest.
-    pub(super) fn unwind_plan(&mut self, id: ItemId, known: Option<Known>, function: &Function, arguments: &[Concrete]) -> (Option<Pad>, Option<Sites>) {
-        let Some(facts) = &self.unwind else { return (None, None) };
+    /// `tell` as a call of `std::rt::panic_from_core`, in a program that has it.
+    pub(super) fn tell_text(&mut self, name: &str, signature: &Signature) -> Result<Option<String>> {
+        let teller = item_id(&["std", "rt", "panic_from_core"]);
+        let Some((_, function)) = self.program.functions.get(&teller) else { return Ok(None) };
+        let environment = self.terms.instantiate(&function.generics, &[]);
+        let (asked, told) = (signature.type_string(), self.signature(&environment, function)?.type_string());
+        let Some(types) = asked.strip_prefix("void (").and_then(|rest| rest.strip_suffix(')')).filter(|_| asked == told) else {
+            return Err(format!("a panic of core has the signature {asked}, and std takes {told}"));
+        };
+        let taken = types.split(", ").enumerate().map(|(index, ty)| format!("{ty} %a{index}")).collect::<Vec<_>>().join(", ");
+        let instance = self.instance(teller, Vec::new());
+        let callee = self.instance_name(instance);
+        let suffix = self.definition_suffix("");
+        Ok(Some(format!("define internal void {name}({taken}) {suffix} {{\n  call void {callee}({taken})\n  unreachable\n}}\n")))
+    }
+
+    pub(super) fn landings(
+        &mut self,
+        id: ItemId,
+        known: Option<Known>,
+        environment: &Environment,
+        function: &Function,
+        arguments: &[Concrete],
+    ) -> Result<Landings> {
+        let Some(facts) = &self.unwind else { return Ok(Landings::default()) };
         if known == Some(Known::Attempt) {
-            return (Some(Pad::Catch), None);
+            return Ok(Landings::all_on(Pad::Catch));
         }
-        match facts.plan(&self.terms, id, function, arguments) {
-            Plan::Barrier => (Some(Pad::Barrier), None),
-            Plan::Sites(sites) => (None, Some(sites)),
+        let role = match facts.plan(&self.terms, id, function, arguments) {
+            Plan::Barrier => return Ok(Landings::all_on(Pad::Barrier)),
+            Plan::Sites(mut sites) => {
+                // The facts are of the generic function, and this instance's types may all have a `Drop`.
+                if facts.reads_as_rust() && sites.has_barriers() && !self.may_hold_linear(environment, function)? {
+                    sites.clear_barriers();
+                }
+                return Ok(Landings { sites: Some(sites), ..Landings::default() });
+            }
+            Plan::AsRust(role) => role,
+        };
+        if self.may_hold_linear(environment, function)? {
+            return Ok(Landings::all_on(Pad::Barrier));
         }
+        let leaving = match (role, &function.entry) {
+            (Role::Leaves, _) => Leaving::Plainly,
+            (Role::LeavesPoll { drop }, Entry::Resume(state, _, labels)) => {
+                Leaving::Poll { state: state.clone(), finished: *labels, drop: (drop, arguments.to_vec()) }
+            }
+            (Role::LeavesPoll { .. }, Entry::Start) => return Ok(Landings::all_on(Pad::Barrier)),
+        };
+        Ok(Landings { leaving, ..Landings::default() })
+    }
+
+    /// Whether a local can hold a value of a library type that must be used up, which unwinding would
+    /// lose. A Rust crate has one only where a macro of the library's writes it, as `thread_local!` does.
+    fn may_hold_linear(&mut self, environment: &Environment, function: &Function) -> Result<bool> {
+        for &ty in function.parameters.iter().chain(&function.variables) {
+            let ty = self.terms.resolve(environment, ty)?;
+            let is_linear = match self.linear.of_type.get(&ty) {
+                Some(&known) => known,
+                None => {
+                    let found = self.is_linear(ty, true, &mut HashSet::new())?;
+                    self.linear.of_type.insert(ty, found);
+                    found
+                }
+            };
+            if is_linear {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The facts call a type linear whenever its `Drop` impl has a bound that isn't `Drop`, as
+    /// `Vec`'s does. This looks for the impl itself. A library type without one is linear if it holds a
+    /// pointer, and otherwise as good as its fields, since it may be `Copy`.
+    fn is_linear(&mut self, ty: Concrete, may_point: bool, seen: &mut HashSet<Concrete>) -> Result<bool> {
+        let (id, arguments) = match self.terms.node(ty) {
+            Node::Scalar(ty) => return Ok(!may_point && matches!(ty, Ty::RawPointer | Ty::NonNull)),
+            Node::MaybeUninit(_) | Node::Const(_) | Node::Witness(..) => return Ok(false),
+            Node::Array(_, 0) => return Ok(false),
+            Node::Array(element, _) | Node::Simd(element, _) => {
+                let element = *element;
+                return self.is_linear(element, may_point, seen);
+            }
+            Node::Named(id, arguments) => (*id, arguments.clone()),
+        };
+        if !seen.insert(ty) {
+            return Ok(false);
+        }
+        let Some((name, definition)) = self.program.types.get(&id) else { return Ok(true) };
+        let is_plain = matches!(self.unwind.as_ref().and_then(|facts| facts.drop_of(id)), Some(Droppable::Always));
+        if is_plain {
+            return Ok(false);
+        }
+        let is_library = name.split_once("::").is_some_and(|(root, _)| LIBRARY.contains(&root));
+        let is_closure = name.rsplit("::").next().is_some_and(|last| last.starts_with("closure-"));
+        if is_library && !is_closure && self.has_drop_impl(id, name) {
+            for argument in arguments {
+                if self.is_linear(argument, true, seen)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        // Whatever holds a closure or a type of the program's, the pointers in it are its own.
+        let may_point = !is_library || is_closure;
+        let environment = self.terms.type_environment(id, &arguments)?;
+        for &field in definition.variants.iter().flatten() {
+            let field = self.terms.resolve(&environment, field)?;
+            if self.is_linear(field, may_point, seen)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn has_drop_impl(&mut self, id: ItemId, name: &str) -> bool {
+        if let Some(&known) = self.linear.has_drop_impl.get(&id) {
+            return known;
+        }
+        let (module, last) = name.rsplit_once("::").unwrap_or(("", name));
+        let derived = format!("{name}::impl-Drop");
+        let written = format!("{module}::impl-Drop-for-{last}");
+        let has_one = self.program.impl_names.values().any(|found| {
+            *found == derived || found.strip_prefix(&written).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+        });
+        self.linear.has_drop_impl.insert(id, has_one);
+        has_one
     }
 }
 
+const LIBRARY: [&str; 7] = ["core", "os", "access", "heap", "global", "alloc", "std"];
+
+/// The part of a future's `poll` that waits for another: the call of that one's `poll`, and what
+/// follows it, `Assign(tag, VariantOf(polled)); Switch(tag, [pending, ..])`. `lower`'s `suspend` writes
+/// it. Gives how the pending arm saves this future's values, up to its result and `Return`.
+fn saving_after(rest: &[Statement]) -> Option<&[Statement]> {
+    let [Statement::Call(polled, FunctionRef::Method(..), _), Statement::Assign(tag, Rvalue::VariantOf(Operand::Copy(of))), Statement::Switch(Operand::Copy(on), arms, _), ..] =
+        rest
+    else {
+        return None;
+    };
+    let [saving @ .., Statement::Assign(result, Rvalue::Construct(..)), Statement::Return(Operand::Copy(returned))] =
+        arms.first()?.body.as_slice()
+    else {
+        return None;
+    };
+    (of == polled && on == tag && returned == result && matches!(saving.last(), Some(Statement::Store(..)))).then_some(saving)
+}
+
 impl<'m, 'p> FunctionEmitter<'m, 'p> {
-    pub(super) fn set_sites(&mut self, sites: Option<Sites>) {
-        self.unwinding.sites = sites;
+    pub(super) fn set_landings(&mut self, landings: Landings) {
+        self.pad = landings.pad;
+        self.unwinding.sites = landings.sites;
+        self.unwinding.leaving = landings.leaving;
     }
 
     /// Where the call being written lands if it unwinds: nowhere, the function's own pad, a barrier,
@@ -104,7 +280,71 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         if self.is_barrier_site() {
             return Ok(Some(self.barrier_label()));
         }
-        Ok(self.unwinding.cleanup.take())
+        if let Some(cleanup) = self.unwinding.cleanup.take() {
+            return Ok(Some(cleanup));
+        }
+        if matches!(self.unwinding.leaving, Leaving::Plainly) {
+            return Ok(None);
+        }
+        let label = match self.unwinding.leaving_label.take() {
+            Some(label) => label,
+            None => self.label(),
+        };
+        self.unwinding.leaving_label = Some(label.clone());
+        Ok(Some(label))
+    }
+
+    /// Starts the block that a panic lands on, on its way through a cleanup.
+    fn start_cleanup(&mut self, label: &str) -> Result<()> {
+        self.start_block(label);
+        let slot = self.exception_slot();
+        let landed = self.fresh();
+        self.line(&format!("{landed} = landingpad {{ ptr, i32 }} cleanup"));
+        self.line(&format!("store {{ ptr, i32 }} {landed}, ptr {slot}"));
+        Ok(())
+    }
+
+    fn mark_finished(&mut self) -> Result<()> {
+        let Leaving::Poll { state, finished, .. } = self.unwinding.leaving.clone() else { return Ok(()) };
+        let ty = state.ty;
+        self.statement(&Statement::Store(state, Operand::Constant(ty, finished.into())))
+    }
+
+    /// Goes on unwinding out of the frame, once its cleanup has run.
+    fn leave(&mut self) {
+        let slot = self.exception_slot();
+        let exception = self.fresh();
+        self.line(&format!("{exception} = load {{ ptr, i32 }}, ptr {slot}"));
+        self.terminate(&format!("resume {{ ptr, i32 }} {exception}"));
+    }
+
+    /// Writes the call by which a future polls the one it waits for. When that panics, this future
+    /// saves its values as if it went on waiting, and drops itself.
+    fn polling_call(&mut self, call: &Statement, saving: &[Statement]) -> Result<()> {
+        let Leaving::Poll { drop: (id, arguments), .. } = self.unwinding.leaving.clone() else {
+            return Err("a future's poll that no plan covers".into());
+        };
+        let cleanup = self.label();
+        self.unwinding.cleanup = Some(cleanup.clone());
+        self.statement(call)?;
+        if self.unwinding.cleanup.take().is_some() {
+            return Ok(());
+        }
+        let after = self.label();
+        self.terminate(&format!("br label %{after}"));
+        self.start_cleanup(&cleanup)?;
+        self.unwinding.tail_depth += 1;
+        self.body(saving)?;
+        let instance = self.module.instance(id, arguments);
+        let name = self.module.instance_name(instance);
+        let frame = self.pointer_operand(&Operand::Copy(0))?;
+        self.call_never_unwinds = false;
+        self.call_line(None, &format!("void {name}(ptr {frame})"))?;
+        self.unwinding.tail_depth -= 1;
+        self.mark_finished()?;
+        self.leave();
+        self.start_block(&after);
+        Ok(())
     }
 
     fn is_barrier_site(&self) -> bool {
@@ -137,6 +377,13 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             return Ok(None);
         }
         let Some(call @ Statement::Call(..)) = rest.first() else { return Ok(None) };
+        if self.unwinding.tail_depth == 0
+            && matches!(self.unwinding.leaving, Leaving::Poll { .. })
+            && let Some(saving) = saving_after(rest)
+        {
+            self.polling_call(call, saving)?;
+            return Ok(Some(1));
+        }
         self.unwinding.site = self.unwinding.sites.as_ref().and_then(|sites| sites.index_of(call));
         let Some(check) = check_after(rest) else {
             let result = self.statement(call);
@@ -148,9 +395,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             let result = self.statement(call);
             self.unwinding.site = None;
             result?;
-            if let Some(deliver) = check.deliver {
-                self.statement(deliver)?;
-            }
+            self.after_call(&check)?;
             return Ok(Some(check.len));
         }
         let cleanup = self.label();
@@ -160,23 +405,17 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         let unused = self.unwinding.cleanup.take().is_some();
         result?;
         if unused {
-            if let Some(deliver) = check.deliver {
-                self.statement(deliver)?;
-            }
+            self.after_call(&check)?;
             return Ok(Some(check.len));
         }
-        if let Some(deliver) = check.deliver {
-            self.statement(deliver)?;
-        }
+        self.after_call(&check)?;
         let after = self.label();
         if !self.terminated {
             self.terminate(&format!("br label %{after}"));
         }
-        self.start_block(&cleanup);
-        let slot = self.exception_slot();
-        let landed = self.fresh();
-        self.line(&format!("{landed} = landingpad {{ ptr, i32 }} cleanup"));
-        self.line(&format!("store {{ ptr, i32 }} {landed}, ptr {slot}"));
+        self.start_cleanup(&cleanup)?;
+        self.mark_finished()?;
+        self.addresses(&check)?;
         self.unwinding.tail_depth += 1;
         let result = self.body(check.tail);
         self.unwinding.tail_depth -= 1;
@@ -187,6 +426,18 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         }
         self.start_block(&after);
         Ok(Some(check.len))
+    }
+
+    /// What a check has between its call and its test, once the call has returned.
+    fn after_call(&mut self, check: &Check) -> Result<()> {
+        if let Some(deliver) = check.deliver {
+            self.statement(deliver)?;
+        }
+        self.addresses(check)
+    }
+
+    fn addresses(&mut self, check: &Check) -> Result<()> {
+        check.addresses.iter().try_for_each(|statement| self.statement(statement))
     }
 
     /// The known functions whose calls `mir-llvm` writes itself in an unwind program.
@@ -200,10 +451,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 if self.unwinding.tail_depth == 0 {
                     return Err("resume outside a check's tail".into());
                 }
-                let slot = self.exception_slot();
-                let exception = self.fresh();
-                self.line(&format!("{exception} = load {{ ptr, i32 }}, ptr {slot}"));
-                self.terminate(&format!("resume {{ ptr, i32 }} {exception}"));
+                self.leave();
                 Ok(true)
             }
             Some(Known::Unwound) => Err("unwound outside a check".into()),
@@ -218,15 +466,21 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         }
     }
 
-    /// The barrier pad that a call of a passing function lands on when its own site is a barrier or
-    /// it is in a tail.
-    pub(super) fn write_unwind_pads(&mut self) {
-        let Some(label) = self.unwinding.barrier_label.clone() else { return };
+    /// The pads that calls with no cleanup of their own share: the barrier for a site that is one or
+    /// is in a tail, and the way out of a frame that a panic doesn't leave plainly.
+    pub(super) fn write_unwind_pads(&mut self) -> Result<()> {
+        if let Some(label) = self.unwinding.leaving_label.take() {
+            self.start_cleanup(&label)?;
+            self.mark_finished()?;
+            self.leave();
+        }
+        let Some(label) = self.unwinding.barrier_label.clone() else { return Ok(()) };
         self.module.declare_abort("@rattle_user_abort");
         self.start_block(&label);
         let landed = self.fresh();
         self.line(&format!("{landed} = landingpad {{ ptr, i32 }} filter [0 x ptr] zeroinitializer"));
         self.line("call void @rattle_user_abort()");
         self.terminate("unreachable");
+        Ok(())
     }
 }

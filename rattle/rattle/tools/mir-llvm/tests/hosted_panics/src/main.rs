@@ -17,11 +17,14 @@ impl Drop for Loud {
     }
 }
 
+/// Danger's `core` panics with a `String` where Rust's has a `&'static str`.
 fn text(e: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = e.downcast_ref::<&str>() {
         format!("str {s}")
     } else if let Some(s) = e.downcast_ref::<String>() {
-        format!("String {s}")
+        let is_fixed = s.starts_with("called `Option::unwrap()`") || s.starts_with("attempt to ");
+        let kind = if is_fixed { "str" } else { "String" };
+        format!("{kind} {s}")
     } else {
         "other".into()
     }
@@ -183,6 +186,25 @@ fn run(case: &str) {
             catch("local", || T.with(|t| -> i32 { t.set(2); panic!("local") }));
         }
         "once" => catch("once", || { static O: std::sync::OnceLock<i32> = std::sync::OnceLock::new(); *O.get_or_init(|| panic!("once")) }),
+        "lazy" => {
+            static LAZY: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| if black_box(true) { panic!("lazy") } else { 1 });
+            catch("lazy", || *LAZY);
+            panic::set_hook(Box::new(|_| {}));
+            println!("again {}", panic::catch_unwind(|| *LAZY).is_err());
+        }
+        "waiting" => {
+            let (cell, runs) = (std::sync::OnceLock::new(), std::sync::atomic::AtomicU32::new(0));
+            let make = || {
+                thread::sleep(std::time::Duration::from_millis(20));
+                if runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { panic!("the first") }
+                7
+            };
+            let made = thread::scope(|s| {
+                let all: Vec<_> = (0..4).map(|_| s.spawn(|| *cell.get_or_init(make))).collect();
+                all.into_iter().filter_map(|it| it.join().ok()).sum::<u32>()
+            });
+            println!("{made} {:?}", cell.get());
+        }
         "extend" => catch("extend", || { let mut v = vec![1]; v.extend((0..3).map(|i| if i == 2 { panic!("extend") } else { i })); v }),
         "fmt" => catch("fmt", || { struct B; impl std::fmt::Display for B { fn fmt(&self, _: &mut std::fmt::Formatter) -> std::fmt::Result { panic!("fmt") } } format!("{B}") }),
         "main_drop" => {

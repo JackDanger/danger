@@ -89,10 +89,7 @@ fi
 panic_options=() unwind_options=()
 if [ -n "$unwinds" ]; then
   panic_options=(--panic unwind) unwind_options=(--unwind)
-  if [ -s "$dir/native-links.txt" ]; then
-    echo "a program that links native libraries cannot unwind yet. Remove its panic setting, or use --backend rustc." >&2
-    exit 1
-  fi
+  [ -z "$unwinds_all" ] || unwind_options=(--unwind-as-rust)
 fi
 source "$(dirname -- "${BASH_SOURCE[0]}")/rattle-library.sh"
 
@@ -787,7 +784,7 @@ if [ -s "$dir/native-links.txt" ]; then
   if [ "${DANGER_NO_LTO:-0}" = 1 ]; then
     lto_args=(--no-lto)
   fi
-  MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --hosted ${lto_args[@]+"${lto_args[@]}"} --crate "$program" --target "$target" \
+  MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --hosted ${unwind_options[@]+"${unwind_options[@]}"} ${lto_args[@]+"${lto_args[@]}"} --crate "$program" --target "$target" \
     --response-file "$out/$program.hosted.rsp" --output "$out/$program.hosted.o" "${library_mir[@]}" "${mirs[@]}"
   if [ -s "$out/$program.hosted.rsp" ]; then
     link_lto_args=()

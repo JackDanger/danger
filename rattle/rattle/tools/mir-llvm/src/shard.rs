@@ -435,6 +435,9 @@ fn function_refs(funcs: &[Func]) -> Vec<Vec<usize>> {
     })
 }
 
+/// What ends the header of a function in a build that unwinds. A declaration takes none.
+const PERSONALITY: &str = " personality ptr @rattle_personality";
+
 pub struct Sharder {
     header: String,
     /// `module asm`, which defines its symbols in whichever one shard has it.
@@ -503,6 +506,7 @@ impl Sharder {
             .unwrap_or_else(|| format!("__anon_{}", self.funcs.len()));
         let sig = header.trim_end();
         let sig = sig.strip_suffix('{').unwrap_or(sig).trim_end();
+        let sig = sig.strip_suffix(PERSONALITY).unwrap_or(sig);
         if let Some(rest) = sig.strip_prefix("define ") {
             let shown = strip_private_linkage(rest);
             let visibility = if shown.len() < rest.len() { "hidden " } else { "" };
@@ -995,6 +999,25 @@ define internal void @frozen() cold #0 {
   ret void
 }
 ";
+
+    #[test]
+    fn a_declaration_has_no_personality() {
+        let ir = "\
+define void @caller() #0 {
+  call void @callee()
+  ret void
+}
+define void @callee() #0 personality ptr @rattle_personality {
+  call void asm \"nop\", \"\"()
+  ret void
+}
+declare i32 @rattle_personality(...)
+@table = constant ptr @callee
+";
+        let (_, all) = shard_of_caller(ir, false, "personality");
+        assert!(all.contains("define void @callee() #0 personality ptr @rattle_personality {"), "{all}");
+        assert!(all.contains("declare void @callee() #0\n"), "{all}");
+    }
 
     #[test]
     fn module_assembly_is_in_one_shard() {

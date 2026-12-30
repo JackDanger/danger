@@ -23,10 +23,12 @@ enum {
 
 static const u64 DANGER_CLASS = 0x01005245474e4144ul;
 
+#ifndef RATTLE_HOSTED
 #if defined(__x86_64__)
 enum { SYS_write = 1, SYS_exit_group = 231 };
 #elif defined(__aarch64__)
 enum { SYS_write = 64, SYS_exit_group = 94 };
+#endif
 #endif
 
 enum { STANDARD_ERROR = 2, UNWINDER_FAILURE_STATUS = 134 };
@@ -46,8 +48,19 @@ static __attribute__((noreturn)) void unwinder_failure(const char *why) {
     write_error(prefix, sizeof prefix - 1);
     write_error(why, text_length(why));
     write_error("\n", 1);
+#ifdef RATTLE_HOSTED
+    abort();
+#else
     rattle_system_call(SYS_exit_group, UNWINDER_FAILURE_STATUS, 0, 0, 0, 0, 0);
+#endif
     __builtin_unreachable();
+}
+
+/// The panic's own message, before this one, says where it began.
+static __attribute__((noreturn)) void end_at_barrier(void) {
+    static const char text[] = "fatal runtime error: the panic reached a function that it can't unwind through, aborting\n";
+    write_error(text, sizeof text - 1);
+    rattle_user_abort();
 }
 
 struct rattle_panic {
@@ -258,7 +271,7 @@ static _Unwind_Reason_Code enter_pad(struct _Unwind_Context *context, struct _Un
 static i64 first_catch(const u8 *record) {
     for (;;) {
         i64 filter = read_sleb128(&record);
-        if (filter < 0) rattle_user_abort();
+        if (filter < 0) end_at_barrier();
         if (filter > 0) return filter;
         const u8 *next_at = record;
         i64 next = read_sleb128(&record);
@@ -303,6 +316,8 @@ _Unwind_Reason_Code rattle_personality(int version, _Unwind_Action actions, u64 
     rattle_user_abort();
 }
 
+// The rest is what libunwind needs of a C library, which a hosted program has.
+#ifndef RATTLE_HOSTED
 struct elf_header {
     u8 identity[16];
     u16 type, machine;
@@ -473,3 +488,4 @@ int pthread_rwlock_unlock(u32 *lock) {
     }
     return 0;
 }
+#endif

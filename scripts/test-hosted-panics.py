@@ -7,7 +7,7 @@
 It builds rattle/rattle/tools/mir-llvm/tests/hosted_panics with each, runs each case, and compares
 the exit status, stdout, and stderr. In stderr it writes rustc's "thread 'NAME' (ID) panicked at"
 as Danger's "panicked at", and compares each place by its file and line, since the two count some
-columns differently. BLURRED lists the texts that Danger shortens on purpose.
+columns differently. BLURRED lists the texts that Danger writes in its own way.
 """
 
 import argparse
@@ -22,16 +22,23 @@ SOURCE = Path(__file__).resolve().parent.parent / "rattle/rattle/tools/mir-llvm/
 PACKAGE = "hosted_panics"
 ENDS = ("ok panic literal unwrap expect result index slice utf8 divide add assert refcell exit abort main_drop join "
         "stdout-closed stdout-full stdout-pipe").split()
+# These need a program that unwinds.
+CAUGHT = ("catch core drop poison hook nested extern map retain entry btree for_each boxed local once lazy waiting extend fmt "
+          "task later blocking block_on many").split()
 SHELL = {
     "stdout-closed": "{} ok >&-",
     "stdout-full": "{} stdout >/dev/full",
     "stdout-pipe": "{} stdout | head -1; exit ${{PIPESTATUS[0]}}",
 }
+STOPPED = "fatal runtime error: the panic reached a function that it can't unwind through, aborting"
 # What rustc says, and what Danger says for it.
 BLURRED = [
     (r"index out of bounds: the len is \d+ but the index is \d+", "index out of bounds"),
     (r"range end index \d+ out of range for slice of length \d+", "range out of bounds, or not on a char boundary"),
     (r"end byte index \d+ is not a char boundary; it is inside .*", "range out of bounds, or not on a char boundary"),
+    (r"end byte index \d+ is not a char boundary[^\n]*", "range out of bounds, or not on a char boundary"),
+    (r"(?:stack backtrace:\n(?:.*\n)*?)?panicked at .*\npanic in a destructor during cleanup\n(?:.*\n)*", STOPPED + "\n"),
+    (r"fatal runtime error: failed to initiate panic, error 3, aborting", STOPPED),
     (r"/rustc/\w+/library/std/src/io/stdio\.rs(:\d+)*", "library/std/src/fmt/printing.rt"),
 ]
 
@@ -88,8 +95,12 @@ def main():
     for panic in options.panic.split(","):
         for mode in options.modes.split(","):
             reference, tested = build(options, panic, mode)
-            for case in options.cases.split(",") if options.cases else ENDS:
+            cases = ENDS + CAUGHT if panic == "unwind" else ENDS
+            for case in options.cases.split(",") if options.cases else cases:
                 wanted, found = run(reference, case, True), run(tested, case, False)
+                if case == "extern" and mode == "dev":
+                    # rustc drops the function's locals here before it aborts, and in a release build doesn't.
+                    wanted, found = wanted[:1] + ("", ""), found[:1] + ("", "")
                 parts = [name for name, a, b in zip(("status", "stdout", "stderr"), wanted, found) if a != b]
                 print(f"{panic:7} {mode:8} {case:14} {wanted[0]!s:>5} {found[0]!s:>5}  {'differs: ' + ', '.join(parts) if parts else 'same'}")
                 if parts:

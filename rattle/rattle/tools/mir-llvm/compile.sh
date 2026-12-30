@@ -2,14 +2,16 @@
 # Modified by Jack Danger for Danger, 2026.
 set -euo pipefail
 
-usage="usage: compile.sh --crate NAME --output EXECUTABLE [--target x86_64|aarch64|riscv64] [--target-cpu NAME] [--target-feature +NAME[,..]] [--opt LEVEL] [--no-alias-attributes] [--no-inline-hints] [--machine acquire-release|weak] [--unwind] [--hosted [--shims FILE]] MIR...
+usage="usage: compile.sh --crate NAME --output EXECUTABLE [--target x86_64|aarch64|riscv64] [--target-cpu NAME] [--target-feature +NAME[,..]] [--opt LEVEL] [--no-alias-attributes] [--no-inline-hints] [--machine acquire-release|weak] [--unwind | --unwind-as-rust] [--hosted [--shims FILE]] MIR...
        compile.sh --verified PROGRAM --sha256 HEX [--references FILE]... [--features FILE]... [--hints FILE]... --output EXECUTABLE [OPTION]...
 
 The second form compiles the whole program that \`rattle verdict --mir\` verified, once its SHA-256 is
 HEX; see \`mir-llvm emit\`. --unwind is for MIR from \`rattle mir --panic unwind\`, with each file's facts
 beside it, and links an unwind program: the runtime with unwind tables,
 runtime/unwind.c and the vendored libunwind, which runtime/unwinder.sh builds once per target into
-UNWINDER_CACHE (default target/unwinder), and the header the unwinder finds frames by. Each MIR's
+UNWINDER_CACHE (default target/unwinder), and the header the unwinder finds frames by. With --hosted
+the unwinder is the C library's, which the final link takes from libgcc. --unwind-as-rust is --unwind
+where the Rust crates' own \`unsafe\` functions unwind too (mir-llvm's usage). Each MIR's
 inline and cold hints are read from MIR.inline beside it; --no-inline-hints is for MIR from a
 compiler that writes none.
 --machine weak, for a build whose semantics include Weak, makes a Relaxed store a plain str on
@@ -44,7 +46,7 @@ while [ $# -gt 0 ]; do
     --target-feature) target_features=$2; shift 2 ;;
     --no-lto) lto=false; shift ;;
     --no-alias-attributes|--no-inline-hints) emit_options+=("$1"); shift ;;
-    --unwind) unwind=true emit_options+=("$1"); shift ;;
+    --unwind|--unwind-as-rust) unwind=true emit_options+=("$1"); shift ;;
     --hosted) hosted=true emit_options+=("$1"); shift ;;
     --lib) library=true emit_options+=("$1"); shift ;;
     --shims) emit_options+=("$1" "$2"); shift 2 ;;
@@ -181,6 +183,7 @@ publish_runtime_object() {
 compile_hosted_runtime() {
   local object=$1 key cached included
   local hosted_flags=("${runtime_machine[@]}" -fPIC -fno-stack-protector)
+  [ "$unwind" = false ] || hosted_flags+=(-DRATTLE_UNWINDS -funwind-tables)
   init_runtime_cache "${hosted_flags[@]}"
   included=$(cat "$here/runtime/runtime.c" "$here/runtime/unwind.c" | hash_stdin)
   key=$(runtime_cache_key "$here/runtime/hosted.c" "$included")

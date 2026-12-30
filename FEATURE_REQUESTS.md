@@ -67,11 +67,12 @@ Where one does not hold yet, the gap is a request below.
   a program, name the setting that asked, and say to use `--backend llvm`. If the decision changes, the
   Rattle backends need landing pads and unwind tables, and their proofs a rule for a caught panic. Done when
   `tools/mir-llvm/tests/programs/unwind_*.rs` run alike with each.
-- **A panic of the library's core carries its text.** `unwrap()` and `expect(..)` on `None`, an index out
-  of range and an overflow unwind with `()` as the payload (`report` in `core/src/panicking.rt`), where
-  Rust's is a `&str` or a `String`. Done when `unwind_payloads.rs` covers each, and prints what rustc's build does.
-- **Unwind out of a sort.** A `sort_by` whose comparator panics under `catch_unwind` ends the LLVM build in
-  `Illegal instruction` (`tools/mir-llvm/tests/programs/unwind_std_sort_by.rs`). Rust catches it.
+- **A panic of the library's core carries Rust's type of payload.** `unwrap()` on `None`, an index out of range
+  and an overflow unwind with a `String` (`panic_from_core` in `std/src/rt.rt`). Rust gives a `&'static str`
+  when the text is fixed, and its text for an index or a range names the numbers. Done when
+  `unwind_payloads.rs` covers each, and prints what rustc's build does.
+- **Unwind out of a sort.** A `sort_by` whose comparator panics under `catch_unwind` aborts the LLVM build
+  (`tools/mir-llvm/tests/programs/unwind_std_sort_by.rs`). Rust catches it.
 
 ### Every architecture
 

@@ -26,7 +26,8 @@ use program::{Program, item_id};
 use target::Target;
 
 const USAGE: &str = "usage:
-  mir-llvm emit --crate NAME [--target x86_64|aarch64|riscv64] [--no-alias-attributes] [--unwind]
+  mir-llvm emit --crate NAME [--target x86_64|aarch64|riscv64] [--no-alias-attributes]
+                [--unwind | --unwind-as-rust]
                 [--no-inline-hints] [--machine acquire-release|weak] [--target-cpu NAME]
                 [--target-feature +NAME,-NAME..] [--hosted [--shims FILE]] --output FILE.ll MIR...
       write an LLVM module for the program whose main is NAME::main, from every crate's MIR;
@@ -34,7 +35,9 @@ const USAGE: &str = "usage:
       MIR.inline, which `rattle mir` writes, gives its functions rustc's inline and cold
       attributes; --no-inline-hints is for MIR from a compiler that writes none. --unwind is for
       MIR from `rattle mir --panic unwind`: a panic unwinds, and each MIR's facts, MIR.unwind, say
-      where it aborts instead. Every atomic keeps MIR's acquire, release and seq_cst, a Rust
+      where it aborts instead. --unwind-as-rust is --unwind for a program of Rust crates: a panic
+      leaves their `unsafe` functions and their futures too, as in rustc's build. An extern \"C\"
+      function and the library's own barriers still abort. Every atomic keeps MIR's acquire, release and seq_cst, a Rust
       `Relaxed` one included, since Rattle's machine has no relaxed mode. --machine weak is for a
       build whose semantics include `Weak`, Rattle's machine with a relaxed mode: in each function
       of Weak's core_relaxing_ids the access is relaxed, so a store is a plain monotonic one (`str`
@@ -135,6 +138,7 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
     let mut target = Target::X86_64;
     let mut alias_attributes = true;
     let mut unwinds = false;
+    let mut unwinds_as_rust = false;
     let mut inline_hints = true;
     let mut machine = emit::Machine::AcquireRelease;
     let mut hosted = false;
@@ -175,6 +179,10 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
             }
             "--no-alias-attributes" => alias_attributes = false,
             "--unwind" => unwinds = true,
+            "--unwind-as-rust" => {
+                unwinds = true;
+                unwinds_as_rust = true;
+            }
             "--hosted" => hosted = true,
             "--lib" => library = true,
             "--shims" => shims = Some(words.next().ok_or(USAGE)?.clone()),
@@ -215,8 +223,8 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
     if shims.is_some() && !hosted {
         return Err(format!("--shims goes with --hosted\n{USAGE}"));
     }
-    if hosted && (verified || unwinds) {
-        return Err(format!("--hosted takes neither --verified nor --unwind: no verdict covers foreign code here, and hosted.c has no unwinder\n{USAGE}"));
+    if hosted && verified {
+        return Err(format!("--hosted doesn't take --verified: no verdict covers foreign code here\n{USAGE}"));
     }
     if library && verified {
         return Err(format!("--lib cannot be combined with --verified\n{USAGE}"));
@@ -312,7 +320,7 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
         if verified {
             return Err(format!("--unwind takes MIR from `rattle mir --panic unwind`, not a verdict\n{USAGE}"));
         }
-        module.unwind = Some(unwind::Facts::read(&inputs)?);
+        module.unwind = Some(unwind::Facts::read(&inputs, unwinds_as_rust)?);
     }
     if let Some(dir) = shard_dir.as_deref() {
         let dir = std::path::Path::new(dir);

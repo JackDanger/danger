@@ -1,4 +1,4 @@
-use crate::mir::{Body, Function, FunctionRef, ItemId, Local, Operand, Statement};
+use crate::mir::{Body, Function, FunctionRef, ItemId, Local, Operand, Rvalue, Statement};
 use crate::program::item_id;
 use crate::terms::{Concrete, Node, Terms};
 
@@ -17,6 +17,7 @@ pub enum Known {
     Raise,
     Attempt,
     Caught,
+    Tell,
     Unwound,
     Resume,
     Unwinding,
@@ -29,6 +30,7 @@ impl Known {
             (Known::Raise, "raise"),
             (Known::Attempt, "attempt"),
             (Known::Caught, "caught"),
+            (Known::Tell, "tell"),
             (Known::Unwound, "unwound"),
             (Known::Resume, "resume"),
             (Known::Unwinding, "unwinding"),
@@ -87,6 +89,11 @@ struct Site {
 pub struct Facts {
     /// Each function that a panic may leave, by its id in MIR.
     passes: HashSet<ItemId>,
+    /// In a build whose crates unwind as rustc's do, the functions of its Rust crates that the facts
+    /// make barriers for a reason that rustc has none of. `Module::unwind_plan` still looks at the
+    /// types of their locals, since the facts list no site of theirs.
+    as_rust: HashMap<ItemId, Role>,
+    reads_as_rust: bool,
     /// How many calls a function's MIR has, for those whose barriers are per call.
     calls: HashMap<ItemId, usize>,
     sites: HashMap<ItemId, Vec<Site>>,
@@ -105,6 +112,37 @@ pub enum Plan {
     Barrier,
     /// A call lands on a barrier only if its place among the MIR's calls is listed.
     Sites(Sites),
+    /// No call is a barrier, if none of the function's locals can hold a linear value.
+    AsRust(Role),
+}
+
+/// What a panic does to a frame, beside its cleanup, where Rust crates unwind as rustc's do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// It leaves the frame.
+    Leaves,
+    /// It leaves the `poll` of a future, which can't be polled again and has nothing left to drop.
+    /// `drop` is that future's.
+    LeavesPoll { drop: ItemId },
+}
+
+/// Why a function of a Rust crate is a barrier in the facts, though rustc unwinds through it: its
+/// author wrote its `unsafe` for a language where any call may unwind.
+const NOT_A_BARRIER_IN_RUST: [&str; 5] = ["unsafe-call", "past-safety", "guarded-pointer", "linear", CHECKED_COROUTINE];
+
+/// A compiler from before 2026-12-30 says `coroutine`, and writes no checks in a future's `poll`. A
+/// panic there would leak the future's locals, a mutex's guard among them, so it aborts.
+const CHECKED_COROUTINE: &str = "checked-coroutine";
+
+/// The functions that `compiler/lower/src/coroutine.rt` makes beside the one that makes a future.
+fn roles_of_future(creator: ItemId) -> [(ItemId, Role); 3] {
+    let child = |path: [&str; 3]| path.iter().fold(creator, |id, name| crate::foreign::child_id(id, name));
+    let drop = child(["future", "impl-Drop", "drop"]);
+    [
+        (child(["future", "impl-Future", "poll"]), Role::LeavesPoll { drop }),
+        (child(["future", "impl-Future", "finish"]), Role::Leaves),
+        (drop, Role::Leaves),
+    ]
 }
 
 #[derive(Default)]
@@ -116,6 +154,14 @@ pub struct Sites {
 impl Sites {
     pub fn index_of(&self, statement: &Statement) -> Option<usize> {
         self.indices.get(&(statement as *const Statement)).copied()
+    }
+
+    pub fn has_barriers(&self) -> bool {
+        !self.barriers.is_empty()
+    }
+
+    pub fn clear_barriers(&mut self) {
+        self.barriers.clear();
     }
 
     pub fn is_barrier(&self, index: usize) -> bool {
@@ -135,16 +181,34 @@ impl Facts {
     /// Each line is `passes ID`, with the id in hexadecimal, `barrier ID REASON`, `mode MODE`,
     /// `calls ID N`, `site ID K`, `site ID K params I,J`, `drop TYPE always|never|params I,J`,
     /// `dropper TYPE IMPL tI|wI...`, `in-tail IMPL`, `drop-for-copy IMPL` or `drop-for-array IMPL`.
-    pub fn read(paths: &[String]) -> Result<Facts, String> {
-        let mut facts = Facts::default();
+    ///
+    /// With `as_rust`, the crates other than the library's unwind as rustc's do.
+    pub fn read(paths: &[String], as_rust: bool) -> Result<Facts, String> {
+        let mut facts = Facts { reads_as_rust: as_rust, ..Facts::default() };
         for path in paths {
             let facts_path = format!("{path}.unwind");
             let text = std::fs::read_to_string(&facts_path).map_err(|e| format!("{facts_path}: {e}"))?;
-            for line in text.lines() {
-                facts.add(line).ok_or_else(|| format!("{facts_path}: not a fact: {line}"))?;
-            }
+            facts.add_crate(&text, as_rust).map_err(|line| format!("{facts_path}: not a fact: {line}"))?;
         }
         Ok(facts)
+    }
+
+    fn add_crate(&mut self, text: &str, as_rust: bool) -> Result<(), String> {
+        let as_rust = as_rust && text.lines().next() == Some("mode unwind");
+        for line in text.lines() {
+            self.add(line).ok_or(line)?;
+            if as_rust
+                && let ["barrier", id, reason] = line.split(' ').collect::<Vec<_>>().as_slice()
+                && NOT_A_BARRIER_IN_RUST.contains(reason)
+            {
+                let id = hex(id).ok_or(line)?;
+                self.as_rust.insert(id, Role::Leaves);
+                if *reason == CHECKED_COROUTINE {
+                    self.as_rust.extend(roles_of_future(id));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn add(&mut self, line: &str) -> Option<()> {
@@ -224,6 +288,9 @@ impl Facts {
     /// The barriers of one instance. Facts that list sites without a count, or a count that is not
     /// the MIR's, make the whole function a barrier.
     pub fn plan(&self, terms: &Terms, id: ItemId, function: &Function, arguments: &[Concrete]) -> Plan {
+        if let Some(&role) = self.as_rust.get(&id) {
+            return Plan::AsRust(role);
+        }
         if self.is_barrier(id) {
             return Plan::Barrier;
         }
@@ -247,6 +314,15 @@ impl Facts {
             }
         }
         Plan::Sites(sites)
+    }
+
+
+    pub fn reads_as_rust(&self) -> bool {
+        self.reads_as_rust
+    }
+
+    pub fn drop_of(&self, id: ItemId) -> Option<&Droppable> {
+        self.drops.get(&id)
     }
 
     /// Whether a value of this type has a way to be dropped, so that unwinding past it leaks it
@@ -300,32 +376,32 @@ fn number_calls(body: &Body, indices: &mut HashMap<*const Statement, usize>) {
 }
 
 /// The check that follows a call that may unwind, if `rest` starts with one:
-/// `Call(..); [Store(place, Copy(dest));] Call(u, unwound, []); Cond(Copy(u), tail, [])`.
+/// `Call(..); [Store(place, Copy(dest));] Call(u, unwound, []); [Assign(x, AddressOf(..));] Cond(Copy(u), tail, [])`,
+/// with any number of those assignments. Lowering a future writes them, for its locals that live in its frame.
 pub struct Check<'a> {
     pub flag: Local,
     pub deliver: Option<&'a Statement>,
+    pub addresses: &'a [Statement],
     pub tail: &'a Body,
     pub len: usize,
 }
 
 pub fn check_after(rest: &[Statement]) -> Option<Check<'_>> {
-    match rest {
-        [
-            Statement::Call(..),
-            Statement::Call(flag, callee, arguments),
-            Statement::Cond(Operand::Copy(tested), tail, otherwise),
-            ..,
-        ] if Known::is(callee, Known::Unwound) && arguments.is_empty() && tested == flag && otherwise.is_empty() => {
-            Some(Check { flag: *flag, deliver: None, tail, len: 3 })
-        }
-        [
-            Statement::Call(dest, ..),
-            deliver @ Statement::Store(_, Operand::Copy(src)),
-            Statement::Call(flag, callee, arguments),
-            Statement::Cond(Operand::Copy(tested), tail, otherwise),
-            ..,
-        ] if src == dest && Known::is(callee, Known::Unwound) && arguments.is_empty() && tested == flag && otherwise.is_empty() => {
-            Some(Check { flag: *flag, deliver: Some(deliver), tail, len: 4 })
+    let (deliver, after) = match rest {
+        [Statement::Call(dest, ..), deliver @ Statement::Store(_, Operand::Copy(src)), after @ ..] if src == dest => (Some(deliver), after),
+        [Statement::Call(..), after @ ..] => (None, after),
+        _ => return None,
+    };
+    let [Statement::Call(flag, callee, arguments), after @ ..] = after else { return None };
+    if !Known::is(callee, Known::Unwound) || !arguments.is_empty() {
+        return None;
+    }
+    let count = after.iter().take_while(|statement| matches!(statement, Statement::Assign(_, Rvalue::AddressOf(_)))).count();
+    let (addresses, after) = after.split_at(count);
+    match after {
+        [Statement::Cond(Operand::Copy(tested), tail, otherwise), ..] if tested == flag && otherwise.is_empty() => {
+            let len = 3 + count + usize::from(deliver.is_some());
+            Some(Check { flag: *flag, deliver, addresses, tail, len })
         }
         _ => None,
     }
@@ -389,7 +465,8 @@ fn erase_checks(body: &mut Body, flags: &mut Vec<Local>, erased_terms: &mut Hash
             let has_deliver = check.deliver.is_some();
             let start = if has_deliver { index + 2 } else { index + 1 };
             flags.push(check.flag);
-            let mut removed: Vec<Statement> = body.drain(start..start + 2).collect();
+            let count = check.addresses.len();
+            let mut removed = vec![body.remove(start), body.remove(start + count)];
             visit_body_terms(&mut removed, &mut |term| {
                 erased_terms.insert(*term);
             });
@@ -403,7 +480,7 @@ fn erase_checks(body: &mut Body, flags: &mut Vec<Local>, erased_terms: &mut Hash
             if !has_deliver
                 && let [
                     Statement::Call(call_dest, ..),
-                    Statement::Assign(assign_dest, crate::mir::Rvalue::Operand(Operand::Copy(src))),
+                    Statement::Assign(assign_dest, Rvalue::Operand(Operand::Copy(src))),
                     ..,
                 ] = &body[index..]
                 && src == call_dest
@@ -715,7 +792,7 @@ fn nested(statement: &mut Statement) -> Vec<&mut Body> {
 }
 
 fn is_constant_write(statement: &Statement, local: Local) -> bool {
-    matches!(statement, Statement::Assign(target, crate::mir::Rvalue::Operand(Operand::Constant(..))) if *target == local)
+    matches!(statement, Statement::Assign(target, Rvalue::Operand(Operand::Constant(..))) if *target == local)
 }
 
 fn constant_writes(body: &Body, local: Local) -> usize {
@@ -952,7 +1029,7 @@ pub fn root_text(main_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mir::{Generics, Rvalue, Ty};
+    use crate::mir::{Generics, Place, Ty};
 
     fn call(target: Local, path: &[&str]) -> Statement {
         Statement::Call(target, FunctionRef::Function(item_id(path), Vec::new()), Vec::new())
@@ -979,6 +1056,29 @@ mod tests {
     }
 
     #[test]
+    fn a_rust_crate_passes_what_rustc_does() {
+        let unsafe_fn = "barrier 0x10 unsafe-call\nbarrier 0x11 extern-c\n";
+        let creator = item_id(&["app", "work"]);
+        let text = format!("mode unwind\n{unsafe_fn}barrier {creator:#x} {CHECKED_COROUTINE}\n");
+        let read = |text: &str, as_rust| {
+            let mut facts = Facts::default();
+            facts.add_crate(text, as_rust).unwrap();
+            facts.as_rust
+        };
+        let roles = read(&text, true);
+        let of_future = |path: [&str; 3]| item_id(&["app", "work", path[0], path[1], path[2]]);
+        let drop = of_future(["future", "impl-Drop", "drop"]);
+        assert_eq!(roles.get(&0x10), Some(&Role::Leaves));
+        assert_eq!(roles.get(&0x11), None);
+        assert_eq!(roles.get(&of_future(["future", "impl-Future", "poll"])), Some(&Role::LeavesPoll { drop }));
+        assert_eq!(roles.get(&drop), Some(&Role::Leaves));
+        assert!(!read(&text.replace(CHECKED_COROUTINE, "coroutine"), true).contains_key(&drop));
+        assert!(read(&text, false).is_empty());
+        assert!(read(&format!("mode library\n{unsafe_fn}"), true).is_empty());
+        assert!(read(&format!("mode abort\n{unsafe_fn}"), true).is_empty());
+    }
+
+    #[test]
     fn facts_read_droppers() {
         let mut facts = Facts::default();
         for line in ["dropper 0x20 0x30 t0 w0", "dropper 0x21 0x31", "in-tail 0x40", "drop-for-copy 0x41"] {
@@ -989,6 +1089,22 @@ mod tests {
         assert_eq!(facts.droppers[&0x21], (0x31, Vec::new()));
         assert_eq!(facts.in_tail(), Some(0x40));
         assert_eq!(facts.by_copy, Some(0x41));
+    }
+
+    #[test]
+    fn a_check_in_a_future_may_find_its_frame_first() {
+        let unwound = ["core", "panicking", "unwind", "unwound"];
+        let address = || Statement::Assign(4, Rvalue::AddressOf(Place { pointer: Operand::Copy(0), ty: Ty::Unit, projections: Vec::new() }));
+        let stored = || Statement::Store(Place { pointer: Operand::Copy(4), ty: Ty::Unit, projections: Vec::new() }, Operand::Copy(2));
+        let cond = || Statement::Cond(Operand::Copy(1), Vec::new(), Vec::new());
+        let body = [call(2, &["a", "f"]), stored(), call(1, &unwound), address(), address(), cond(), address()];
+        let check = check_after(&body).unwrap();
+        assert_eq!((check.flag, check.deliver.is_some(), check.addresses.len(), check.len), (1, true, 2, 6));
+        assert!(check_after(&[call(2, &["a", "f"]), call(1, &unwound), stored(), cond()]).is_none());
+        let mut body = body.to_vec();
+        erase_checks(&mut body, &mut Vec::new(), &mut HashSet::new());
+        let left = [call(2, &["a", "f"]), stored(), address(), address(), address()];
+        assert_eq!(format!("{body:?}"), format!("{left:?}"));
     }
 
     #[test]

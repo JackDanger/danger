@@ -26,10 +26,25 @@ frame aborts.
 
 - **Only the LLVM backend unwinds.** `rattle`, `rattle-o3`, `danger fast`
   and `--verdict` refuse a program with the setting.
-- **A program that links native libraries** cannot unwind yet.
+- **A program that links native libraries** unwinds with the C library's own
+  unwinder, from `libgcc_s`. A panic that reaches an `extern "C"` function
+  aborts, as in Rust.
 - **The payload is Rust's,** a `&'static str` when the text has no
   arguments and else a `String`. A panic of the library's core, such as
-  `unwrap()` on `None` or an overflow, still carries `()`.
+  `unwrap()` on `None` or an overflow, always carries a `String`, where
+  Rust's is a `&'static str` for a fixed text. It runs the panic hook.
+- **Your crates' `unsafe` code unwinds,** and so do `async` functions, with
+  the setting in `Cargo.toml`. rustc makes the same demand of that code: any
+  call in it may unwind. With `#![panic(unwind)]` alone, a function with
+  `unsafe` aborts the panic instead.
+- **Some of the standard library still aborts,** where a callback runs while
+  the library's own `unsafe` code has a structure open: some `sort_by` calls,
+  `Vec::clone`, `dedup_by_key`, `array::from_fn`, the `Ord` of a key in a
+  `BTreeMap` or `BinaryHeap`, the initializer of a `thread_local!`, the body
+  of `thread::scope` (not its threads), and a `Drop` that panics inside a
+  `Vec`, `Box` or `Arc`. After the panic's message the program prints `fatal
+  runtime error: the panic reached a function that it can't unwind through,
+  aborting`.
 - **Without the setting,** Danger warns when the workspace's own code calls
   `catch_unwind` or looks at the result of a thread's `join`. It does not
   report dependencies, so check for it if you use a server framework that
@@ -75,8 +90,8 @@ Each claim below is marked by how it is known:
 |---|---|---|
 | 1 | Where cleanup paths come from | The front end writes them as ordinary MIR: a check after each call that may unwind, guarding a tail of drops. No new statement. A few library functions with known ids give the checks their meaning. `mir-llvm` turns each check into an `invoke` and a landing pad. |
 | 2 | Linear values | A call site with a live linear value is a barrier. A panic whose search reaches a barrier aborts at the panic point, before any destructor runs. |
-| 3 | Runtime | LLVM's libunwind, linked statically, with Danger's own personality function in C. Two-phase. Exception objects come from a per-thread pool. |
-| 4 | Library | Safe library code, with no `unsafe` and no write to an invariant-carrying field, may be unwound through, decided by the compiler. Library code with `unsafe` is a barrier until a proof goal for it checks. No function is ever cleared by audit. The Rust dialect's `Mutex` poisons as Rust's does, and `join` returns `Err`. |
+| 3 | Runtime | LLVM's libunwind, linked statically, with Danger's own personality function in C. A program that links native libraries takes `libgcc_s` in its place. Two-phase. Exception objects come from a per-thread pool. |
+| 4 | Library | Safe library code, with no `unsafe` and no write to an invariant-carrying field, may be unwound through, decided by the compiler. Library code with `unsafe` is a barrier until a proof goal for it checks. No function is ever cleared by audit. A Rust crate's own `unsafe` code passes a panic on when `Cargo.toml` asks ("Rust crates that unwind as rustc's"). The Rust dialect's `Mutex` poisons as Rust's does, and `join` returns `Err`. |
 | 5 | Mixing | An abort crate's frames are barriers. Library functions are compiled once per caller mode, so an abort crate's code does not change. `extern "C"` is a barrier both ways. `"C-unwind"` is refused until the C ABI path exists. |
 | 6 | Model | A panic is local control flow, not a transition. A caught panic is ordinary behavior. A panic that reaches a barrier or a thread's root is a violation, as now. |
 | 7 | Speed | A program with no unwind crate gets byte-identical LLVM IR. An unwind crate pays what `rustc -O` pays: tables, cold code, and the poison check. |
@@ -449,6 +464,30 @@ type (direct, by method or through a pointer) and a raw pointer's `Deref`, and t
 exactly those two in the typed body. Rattle has no unions; a type with a written `Drop` counts as
 keeping an invariant.
 
+### Rust crates that unwind as rustc's
+
+The setting in `Cargo.toml` asks for what a Cargo build does, and its crates were written for
+rustc, where any call may unwind. `mir-llvm emit --unwind-as-rust` reads the same facts with three
+changes. `#![panic(unwind)]` and the library keep the rules above.
+
+- **`unsafe` in a Rust crate is no reason for a barrier.** Neither is a write to a guarded field. A
+  crate counts as one when its facts say `mode unwind`, which the library's never do. `extern "C"`
+  stays a barrier, and so does a function with a local that holds a linear value of the library's.
+- **Linear is decided per instance.** The facts are of a generic function, so `Vec<T, A>` is linear
+  there for its allocator's bound. With the concrete types at hand, `mir-llvm` looks for each
+  type's `Drop` impl, and clears a site when no local of the instance can hold a linear value.
+- **A panic leaves a future's `poll`.** The frame's locals are dropped by the tails in `poll`. A
+  panic out of the future it awaits first saves the locals as a suspension does, and then calls the
+  frame's `drop`. Either way the state becomes the finished one, so a later drop of the future
+  does nothing, and a later `poll` aborts.
+
+**A library function that calls back while its `unsafe` code holds something open** may stop the
+panic with `attempt`, put its state right, return, and let a caller with no `unsafe` go on with
+`core::panicking::unwind::again`. `LocalKey::with` and `SetOnce::set_with` do so in an unwind build.
+
+**A panic of `core`** first calls `core::panicking::unwind::tell`. In a program with `std` the back
+end makes that a call of `std::rt::panic_from_core`, which runs the hook and unwinds with the message.
+
 **A helper that returns.** A frame that writes no guarded field itself may call a helper that
 does, and then a callee that panics. The frame passes the panic on.
 - **Safe helpers are covered.** Rattle makes a `ghost` invariant a goal right after each field is
@@ -688,7 +727,7 @@ and behaves as in Rust wherever its frames are safe.
 reachable holds a value of its type. The cases not yet ruled out are an emptied `Box`
 (`Use::Emptied` in `drops.rt`), a pinned value, and a coroutine frame that unwinds in `poll`.
 Until the proof covers each, a site inside a coroutine's `poll` and a site with an emptied box
-in scope are barriers.
+in scope are barriers. Only a Rust crate's futures pass a panic on, as below, and with no proof.
 
 ### `Mutex` poisoning
 
@@ -1069,7 +1108,7 @@ implementation on bounded inputs.
   result needs a drop, the call writes into a temporary that is moved into the destination after
   the `Cond`. The tail ends `Call(_, resume, []); Unreachable`.
 - **Some calls have no check yet:** calls under an opening, calls inside a scope with a `finally`,
-  calls in coroutines, calls in derived bodies, and the elaborator's own drop calls. Each passes
+  calls in derived bodies, and the elaborator's own drop calls. Each passes
   the panic on and leaks what its frame holds. That is safe, because a linear value is still a
   barrier. The `Replace` tail is not written yet, so an assignment whose old value's drop panics
   is wrong until it is.

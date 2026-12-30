@@ -473,4 +473,8 @@ int main(int count, char **arguments, char **variables) {
     if (failed || pthread_join(thread, 0) != 0) rattle_resource_abort();
     exit(status);
 }
+
+#ifdef RATTLE_UNWINDS
+#include "unwind.c"
+#endif
 #endif

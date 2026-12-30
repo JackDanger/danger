@@ -301,6 +301,7 @@ pub struct Module<'p> {
     pub terms: Terms<'p>,
     pub alias_attributes: bool,
     /// In an unwind program, the facts that say where the barriers are.
+    linear: unwinding::Linear,
     pub unwind: Option<Facts>,
     /// The inline and cold attributes of the functions that MIR defines.
     pub hints: Hints,
@@ -350,6 +351,7 @@ impl<'p> Module<'p> {
             terms: Terms::new(program),
             alias_attributes: true,
             unwind: None,
+            linear: unwinding::Linear::default(),
             hints: Hints::default(),
             proof_facts: ProofFacts::default(),
             machine: Machine::AcquireRelease,
@@ -961,9 +963,14 @@ impl<'p> Module<'p> {
         match known {
             Some(Known::Raise) => return self.raise_text(name, &signature),
             Some(Known::Caught) => return self.caught_text(name, &environment, function, &signature),
+            Some(Known::Tell) => {
+                if let Some(text) = self.tell_text(name, &signature)? {
+                    return Ok(text);
+                }
+            }
             _ => {}
         }
-        let (pad, sites) = self.unwind_plan(id, known, function, arguments);
+        let landings = self.landings(id, known, &environment, function, arguments)?;
         let reference_attributes = self.reference_attributes(id, arguments, function, &environment);
         let relaxing = if self.machine == Machine::Weak { weak::relaxing(id) } else { None };
         let relaxed = relaxing == Some(Relaxing::Access) && is_relaxed_atomic(function);
@@ -977,8 +984,7 @@ impl<'p> Module<'p> {
         emitter.steps_in_bounds = program.steps.contains(&id) && is_bare_step(function);
         emitter.relaxed = relaxed;
         emitter.proof_facts = proof_facts.clone();
-        emitter.pad = pad;
-        emitter.set_sites(sites);
+        emitter.set_landings(landings);
         emitter.prologue(function)?;
         emitter.emit_param_assumes();
         if let Some(Relaxing::Fence(order)) = relaxing {
@@ -994,7 +1000,7 @@ impl<'p> Module<'p> {
         }
         emitter.abort_at_missing_labels();
         emitter.write_pad()?;
-        emitter.write_unwind_pads();
+        emitter.write_unwind_pads()?;
         let FunctionEmitter { allocas, code, parameters, .. } = emitter;
         let return_type = signature.defined_return_type();
         let ret_range_attr = proof_facts
