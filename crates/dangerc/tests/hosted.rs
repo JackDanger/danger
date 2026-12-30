@@ -333,7 +333,9 @@ fn strings_structs_enums_and_results_cross_to_the_host_in_the_wire_form() {
     }
     let text = std::fs::read_to_string(dir.join("OK.jsonl")).unwrap();
     assert!(text.contains(r#""effect":"cat_put","args":[{"name":"alpha","level":1}]"#), "{text}");
-    assert!(text.contains(r#""result":{"Ok":{"name":"alpha","level":1}}"#) && text.contains(r#""result":["alpha"]"#), "{text}");
+    assert!(text.contains(r#""result":{"Ok":{"name":"alpha","level":1}}"#), "{text}");
+    // The two clients run at once, so either name may be the one that is there.
+    assert!(["alpha", "beta"].iter().any(|name| text.contains(&format!(r#""result":["{name}""#))), "{text}");
     assert!(std::fs::read_to_string(dir.join("BUSY.jsonl")).unwrap().contains(r#""result":{"Err":{"Busy":"#));
     // A host that gives back a level it never kept: the program's assertion stops it, and replay
     // names the answer the spec does not allow.
