@@ -35,11 +35,17 @@ where you run the command. When a distribution includes both
 relocation. Explicit `ANTT_HOME` and `ANTT` settings take precedence.
 On Apple silicon the driver asks clang for the Darwin
 target and layout. Linux targets are `--target aarch64` and `--target x86_64`.
-`DANGER_TV_JOBS` limits parallel Z3 checks. The default is at most four.
-`DANGER_TV_TRACE=1` prints solver decisions and timings. AnTT checks the
-proof project concurrently with two workers by default. On a busy machine,
-start with `DANGER_TV_JOBS=2`. To give a large build server more parallel
-proof work, set `DANGER_TV_ANTT_JOBS=4`. Both settings accept 1 through 128.
+`DANGER_TV_TRACE=1` prints solver decisions and timings. The backend runs
+Z3 queries and AnTT checks concurrently for both MIR and standalone LLVM.
+A machine with at least six available CPUs defaults to three Z3 workers
+and three AnTT workers. With fewer CPUs, Z3 uses up to four available
+CPUs and AnTT uses two workers.
+
+Set `DANGER_TV_JOBS` for Z3 and `DANGER_TV_ANTT_JOBS` for AnTT. Both accept
+1 through 128. If you set only one limit, the other pool keeps its original
+default of up to four for Z3 or two for AnTT. For a busy machine or several
+concurrent builds, try setting both to one. AnTT checks the same proof files
+at every setting. Adding workers can increase peak memory.
 
 A small input for `kernels.rs` follows.
 
@@ -180,8 +186,10 @@ both the original file and the actual optimizer input.
 `example.ll.tvcert.json` identifies the two comparisons with the scope
 `llvm-to-object`. Its adjacent `.tv/` directory holds `.ircert` files, solver
 inputs, AnTT evidence and code. Repeat the standalone command with the
-same arguments to rebuild and compare the entire result. This mode cannot
-establish a MIR proof. A `.ll` primary output of `emit --verify-codegen`
+same arguments to rebuild and compare the entire result. Both translation
+steps must pass Z3 and AnTT for every selected function before the backend
+publishes the summary. A worker failure leaves the previous output intact.
+This mode cannot establish a MIR proof. A `.ll` primary output of `emit --verify-codegen`
 also has a JSON summary. Its scope is `mir-to-object` and the per-function
 files have the extension `.tvcert`. Check the receipts and all of the inputs
 during replay. The legacy JSON `overall_digest` covers only the code

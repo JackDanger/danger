@@ -1,6 +1,6 @@
 //! A solver batch must cover the whole chain even when the same query
 //! appears more than once. Keep roles independently of diagnostic labels.
-use super::Checker;
+use super::{Checker, Mode};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -91,13 +91,17 @@ impl Checker {
     }
 
     pub fn links(&self) -> Result<[Vec<usize>; 3], String> {
+        if self.mode != Mode::Mir {
+            return Err("missing MIR translation".into());
+        }
         self.map_links(Link::ALL)
     }
 
-    /// Standalone IR never supplies a MIR proof. Check these obligations
-    /// synchronously and keep this mode out of discharge() and Proof<T>.
+    /// Standalone IR has its own two-link publication gate. A result
+    /// must cover both links, even if the SMT queries are identical.
     pub fn standalone() -> Self {
         Self {
+            mode: Mode::Ir,
             required: [Link::Optimize, Link::Emit]
                 .map(Part::Compare)
                 .into_iter()
@@ -107,7 +111,7 @@ impl Checker {
     }
 
     pub fn ir_links(&self) -> Result<[Vec<usize>; 2], String> {
-        if self.pending
+        if self.mode != Mode::Ir
             || self
                 .checked
                 .first()

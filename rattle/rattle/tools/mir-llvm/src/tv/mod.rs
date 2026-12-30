@@ -25,14 +25,61 @@ use contract::Contracts;
 
 const MAX_BACKEDGES: u32 = 32;
 
-fn workers(key: &str, default: usize) -> Result<usize, String> {
-    match std::env::var(key) {
-        Err(std::env::VarError::NotPresent) => Ok(default),
-        value => value
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|n| (1..=128).contains(n))
-            .ok_or_else(|| format!("{key} requires a worker count from 1 to 128")),
+/// Default to six workers on a machine with at least six available CPUs.
+/// Keep either environment override independent of the other pool.
+#[derive(Debug, PartialEq)]
+struct Workers {
+    solvers: usize,
+    antt: usize,
+}
+
+impl Workers {
+    fn for_host(cpus: usize, solvers: Option<usize>, antt: Option<usize>) -> Self {
+        if cpus >= 6 && solvers.is_none() && antt.is_none() {
+            return Self {
+                solvers: 3,
+                antt: 3,
+            };
+        }
+        Self {
+            solvers: solvers.unwrap_or(cpus.clamp(1, 4)),
+            antt: antt.unwrap_or(2),
+        }
+    }
+
+    fn read() -> Result<Self, String> {
+        fn setting(key: &str) -> Result<Option<usize>, String> {
+            std::env::var_os(key)
+                .map(|s| {
+                    s.to_str()
+                        .and_then(|s| s.parse().ok())
+                        .filter(|n| (1..=128).contains(n))
+                        .ok_or_else(|| format!("{key} requires a worker count from 1 to 128"))
+                })
+                .transpose()
+        }
+        Ok(Self::for_host(
+            std::thread::available_parallelism().map_or(1, usize::from),
+            setting("DANGER_TV_JOBS")?,
+            setting("DANGER_TV_ANTT_JOBS")?,
+        ))
+    }
+}
+
+#[test]
+fn balance_six_workers_without_increasing_the_budget_or_overriding_limits() {
+    let counts = |cpus, solvers, antt| {
+        let w = Workers::for_host(cpus, solvers, antt);
+        (w.solvers, w.antt)
+    };
+    for n in 1..=5 {
+        assert_eq!(counts(n, None, None), (n.min(4), 2));
+    }
+    for n in [6, 8, 16, 256] {
+        assert_eq!(counts(n, None, None), (3, 3));
+        assert_eq!(counts(n, Some(1), None), (1, 2));
+        assert_eq!(counts(n, None, Some(1)), (4, 1));
+        assert_eq!(counts(n, Some(4), Some(2)), (4, 2));
     }
 }
 
@@ -80,11 +127,11 @@ impl Validation {
                 .map_err(|e| format!("TV {}: {e}", spec.path))?;
             pending.push((spec, goals));
         }
-        let proof = smt::discharge(&pending, || {
+        let proof = smt::discharge(&pending, |jobs| {
             for (spec, checker) in &pending {
                 certificates.record(program, spec, checker)?;
             }
-            certificates.check()
+            certificates.check(jobs)
         })?;
         Certificates::publish(proof)
     }

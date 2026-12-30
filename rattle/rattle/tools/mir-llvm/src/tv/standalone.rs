@@ -5,7 +5,7 @@ use super::abi::{Abi, DARWIN_LAYOUT};
 use super::bundle::Bundle;
 use super::certificate::Certificates;
 use super::contract::identifier;
-use super::{asm_tv, ir_tv, refine};
+use super::{asm_tv, ir_tv, refine, smt};
 use crate::proofs::{FnProofFacts, ProofFacts};
 use crate::target::Target;
 use std::collections::{BTreeMap, BTreeSet};
@@ -234,12 +234,19 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
         assembly: &asm,
     };
     let mut certificates = Certificates::new(&bundle, &raw, &optimized, &bytes, &disassembly)?;
+    let mut pending = Vec::with_capacity(specs.len());
     for spec in &specs {
         let proof =
             refine::standalone(spec, &code).map_err(|e| format!("TV {}: {e}", spec.path))?;
-        certificates.record_ir(spec, &proof)?;
+        pending.push((spec, proof));
     }
-    let json = certificates.finish_ir(&original)?;
+    let proof = smt::discharge_ir(&pending, |jobs| {
+        for (spec, checker) in &pending {
+            certificates.record_ir(spec, checker)?;
+        }
+        certificates.check(jobs)
+    })?;
+    let json = Certificates::publish_ir(proof, &original)?;
     print!("{json}");
     Ok(())
 }

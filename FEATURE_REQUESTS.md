@@ -90,6 +90,12 @@ Where one does not hold yet, the gap is a request below.
   `danger build --verify-codegen` proves both fields for these methods directly from
   Rust contracts and a false claim about either field produces a counterexample.
 
+- **Bound translation validation memory across concurrent builds.** Three workers
+  per checker reduced replay time for 15 SQLite functions on Apple silicon from
+  13.61 s to 9.57 s. Peak process memory rose from 545 to 672 MiB. Done when
+  simultaneous builds can share a memory budget while retaining every solver
+  check, AnTT proof and receipt.
+
 - **Replay translation checks for unchanged functions.** `mir-llvm replay-codegen` checks
   all 145 SMT queries and their AnTT proofs for the 15 SQLite kernels on each invocation.
   Done when a one-function edit checks only affected proofs and tests still reject a

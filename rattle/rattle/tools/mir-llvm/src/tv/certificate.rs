@@ -65,7 +65,12 @@ fn packaged_antt(compiler: &Path) -> Option<PathBuf> {
     (home.join("lib/native").is_dir() && home.join("target/release/antt").is_file()).then_some(home)
 }
 
+#[cfg(test)]
 pub(super) fn run_antt(root: &Path) -> Result<(), String> {
+    run_antt_with_jobs(root, super::Workers::read()?.antt)
+}
+
+fn run_antt_with_jobs(root: &Path, jobs: usize) -> Result<(), String> {
     let home = match std::env::var_os("ANTT_HOME") {
         Some(path) if path.is_empty() => return Err("ANTT_HOME cannot be empty".into()),
         Some(path) => PathBuf::from(path),
@@ -96,7 +101,7 @@ pub(super) fn run_antt(root: &Path) -> Result<(), String> {
         .to_str()
         .filter(|s| !s.contains(['"', '\\']) && !s.chars().any(char::is_control))
         .ok_or("unsupported AnTT library path")?;
-    let jobs = super::workers("DANGER_TV_ANTT_JOBS", 2)?.to_string();
+    let jobs = jobs.to_string();
     let project = root.join("antt-project.json");
     put(
         &project,
@@ -477,7 +482,7 @@ impl<'a> Certificates<'a> {
         Ok(())
     }
 
-    pub fn check(mut self) -> Result<Self, String> {
+    pub fn check(mut self, jobs: usize) -> Result<Self, String> {
         let root = &self.bundle.root;
         if self.native + self.count != self.questions || self.count == 0 {
             return Err("incomplete TV proof set".into());
@@ -486,7 +491,7 @@ impl<'a> Certificates<'a> {
         self.imports.push_str(&self.module);
         self.inventory
             .write(root.join("src/Instances.antt"), &self.imports)?;
-        run_antt(root)?;
+        run_antt_with_jobs(root, jobs)?;
         Ok(self)
     }
 
@@ -536,8 +541,8 @@ impl<'a> Certificates<'a> {
         )
     }
 
-    pub fn finish_ir(self, original: &str) -> Result<String, String> {
-        let mut done = self.check()?;
+    pub fn publish_ir(proof: Proof<Self, 2>, original: &str) -> Result<String, String> {
+        let mut done = proof.verified();
         let json = done.json(Some(original));
         let path = done.bundle.root.join("summary.json");
         done.inventory.write(path.clone(), &json)?;
@@ -545,7 +550,7 @@ impl<'a> Certificates<'a> {
         Ok(json)
     }
 
-    pub fn publish(proof: Proof<Self>) -> Result<(), String> {
+    pub fn publish(proof: Proof<Self, 3>) -> Result<(), String> {
         let checked = proof.verified();
         let json = checked.bundle.emits_ll().then(|| checked.json(None));
         checked.bundle.publish(checked.inventory, json.as_deref())?;

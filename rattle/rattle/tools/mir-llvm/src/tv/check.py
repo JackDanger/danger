@@ -200,6 +200,11 @@ def exercise(tmp):
         command.extend(("--proof-facts", premises))
         run(*command, "--fn", "inc_more", rejects="translation counterexample")
         run(*command, "--fn", "in", rejects="missing LLVM definition")
+        run(*command, "--fn", "inc", "--fn", "inc_more",
+            rejects="inc_more: ir-opt: translation counterexample")
+        run(*command, rejects="cannot run", overrides={"ANTT": str(tmp / "missing-antt")})
+        for key in ("DANGER_TV_JOBS", "DANGER_TV_ANTT_JOBS"):
+            run(*command, rejects=key, overrides={key: "129"})
         require(not report.exists() and not evidence.exists(), "published failed standalone TV")
         run(*command)
         data = json.loads(report.read_text())
@@ -210,7 +215,8 @@ def exercise(tmp):
         require(result["name"] == "inc" and result["z3_queries"] == 3 and
                 result["ircert_sha256"] == hashlib.sha256(receipt.read_bytes()).hexdigest() and
                 not list(evidence.glob("*.tvcert")), "wrong standalone evidence")
-        run(*command, "--fn", "inc")
+        run(*command, "--fn", "inc", overrides={"DANGER_TV_JOBS": "1", "DANGER_TV_ANTT_JOBS": "1"})
+        run(*command, "--fn", "inc", overrides={"DANGER_TV_JOBS": "3", "DANGER_TV_ANTT_JOBS": "3"})
         receipt.write_bytes(receipt.read_bytes() + b"\n")
         run(*command, rejects="TV replay mismatch")
     print("PASS  two standalone IR targets, exact domains, split assurance and tamper rejection")

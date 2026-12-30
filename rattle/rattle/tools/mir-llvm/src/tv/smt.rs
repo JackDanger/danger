@@ -206,10 +206,18 @@ pub(super) struct Obligation {
     parts: BTreeMap<Part, bool>,
 }
 
+#[derive(Default, PartialEq)]
+enum Mode {
+    #[default]
+    Immediate,
+    Mir,
+    Ir,
+}
+
 #[derive(Default)]
 pub(super) struct Checker {
     checked: Vec<Obligation>,
-    pending: bool,
+    mode: Mode,
     sample: Vec<u128>,
     active: Option<Part>,
     required: BTreeSet<Part>,
@@ -217,9 +225,10 @@ pub(super) struct Checker {
 
 /// Returned only after both the solver batch and independent native
 /// validation have succeeded. Publication requires this capability.
-pub(super) struct Proof<T>(T);
+/// The link count prevents an LLVM-only proof from authorizing a MIR receipt.
+pub(super) struct Proof<T, const LINKS: usize>(T);
 
-impl<T> Proof<T> {
+impl<T, const LINKS: usize> Proof<T, LINKS> {
     pub fn verified(self) -> T {
         self.0
     }
@@ -232,7 +241,7 @@ impl Checker {
     pub fn pending() -> Self {
         Self {
             checked: vec![],
-            pending: true,
+            mode: Mode::Mir,
             required: Link::ALL.into_iter().map(Part::Compare).collect(),
             ..Self::default()
         }
@@ -356,13 +365,14 @@ impl Checker {
     }
 
     fn run(&mut self, job: Obligation) -> Result<(), String> {
-        if !self.pending {
+        if self.mode == Mode::Immediate {
             job.solve()?
         }
         // Adjacent refinement steps often establish exactly the same
         // partition and safety obligations for the intermediate program.
         // Share a proof only for byte-identical queries AND AnTT goals.
-        if self.pending
+        // Standalone receipts preserve one query per comparison.
+        if self.mode == Mode::Mir
             && job.native.is_some()
             && let Some(prior) = self
                 .checked
@@ -444,13 +454,28 @@ impl Obligation {
     }
 }
 
+pub(super) fn discharge<T>(
+    batches: &[(&super::contract::Spec, Checker)],
+    check_native: impl FnOnce(usize) -> Result<T, String>,
+) -> Result<Proof<T, 3>, String> {
+    check_links(batches, Checker::links, check_native)
+}
+
+pub(super) fn discharge_ir<T>(
+    batches: &[(&super::contract::Spec, Checker)],
+    check_native: impl FnOnce(usize) -> Result<T, String>,
+) -> Result<Proof<T, 2>, String> {
+    check_links(batches, Checker::ir_links, check_native)
+}
+
 /// Schedule across functions so two long vector proofs need not serialize
 /// the build. Each query gets a fresh solver and its own time limit. Report
 /// failures in source order regardless of which worker finished first.
-pub(super) fn discharge<T>(
+fn check_links<T, const N: usize>(
     batches: &[(&super::contract::Spec, Checker)],
-    check_native: impl FnOnce() -> Result<T, String>,
-) -> Result<Proof<T>, String> {
+    links: fn(&Checker) -> Result<[Vec<usize>; N], String>,
+    check_native: impl FnOnce(usize) -> Result<T, String>,
+) -> Result<Proof<T, N>, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let jobs: Vec<_> = batches
         .iter()
@@ -469,20 +494,12 @@ pub(super) fn discharge<T>(
         return Err("missing domain or translation obligations".into());
     }
     for (spec, batch) in batches {
-        batch
-            .links()
-            .map_err(|e| format!("TV {}: {e}", spec.path))?;
+        links(batch).map_err(|e| format!("TV {}: {e}", spec.path))?;
     }
-    let n = super::workers(
-        "DANGER_TV_JOBS",
-        std::thread::available_parallelism()
-            .map(|x| x.get())
-            .unwrap_or(1)
-            .min(4),
-    )?;
+    let counts = super::Workers::read()?;
     let next = AtomicUsize::new(0);
     let (results, native) = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..n.min(jobs.len()))
+        let workers: Vec<_> = (0..counts.solvers.min(jobs.len()))
             .map(|_| {
                 scope.spawn(|| {
                     let mut results = Vec::new();
@@ -498,7 +515,7 @@ pub(super) fn discharge<T>(
             .collect();
         // Generate and check proofs inside a private staging directory
         // while the workers check the same immutable set of obligations.
-        let native = check_native();
+        let native = check_native(counts.antt);
         let mut ordered = vec![Err("undischarged translation obligation".to_owned()); jobs.len()];
         for worker in workers {
             for (i, result) in worker.join().map_err(|_| "TV solver worker failed")? {

@@ -37,7 +37,7 @@ fn batch(domain: bool, violation: bool) -> Checker {
 fn publication_requires_both_independent_verdicts() {
     let f = spec();
     let checked = |c: Checker, verdict: Result<usize, String>| {
-        discharge(&[(&f, c)], || verdict).map(Proof::verified)
+        discharge(&[(&f, c)], |_| verdict).map(Proof::verified)
     };
     assert_eq!(checked(batch(true, false), Ok(42)).unwrap(), 42);
     assert_eq!(
@@ -49,7 +49,7 @@ fn publication_requires_both_independent_verdicts() {
     let vacuous = checked(batch(false, false), Ok(42)).unwrap_err();
     assert!(vacuous.contains("inconsistent preconditions"), "{vacuous}");
     let mut empty = Checker::pending();
-    assert!(discharge(&[], || Ok(42)).is_err());
+    assert!(discharge(&[], |_| Ok(42)).is_err());
     empty.feasible(&Bv::bool(true)).unwrap();
     assert!(checked(empty, Ok(42)).is_err());
     let mut incomplete = batch(true, false);
@@ -77,7 +77,7 @@ fn repeated_obligations_retain_both_stage_names() {
     .unwrap();
     assert_eq!(c.checked.len(), 3);
     let f = spec();
-    let error = discharge(&[(&f, c)], || Ok(())).err().unwrap();
+    let error = discharge(&[(&f, c)], |_| Ok(())).err().unwrap();
     assert!(
         error.contains("third: translation counterexample"),
         "{error}"
@@ -145,7 +145,7 @@ fn no_comparison_can_be_elided_by_sharing_a_refutation() {
         let job = &mut c.checked[1];
         // Leave the label and the underlying proof unaltered.
         job.parts.remove(&Part::Compare(link));
-        let failure = discharge(&[(&spec(), c)], || Ok(())).err().unwrap();
+        let failure = discharge(&[(&spec(), c)], |_| Ok(())).err().unwrap();
         assert!(failure.contains("missing TV result"), "{failure}");
         let mut c = batch(true, false);
         // Auxiliary lemmas or coverage checks alone cannot suffice.
@@ -201,6 +201,80 @@ fn standalone_ir_cannot_authorize_a_mir_receipt() {
     }
     assert_eq!(c.ir_links().unwrap(), [vec![1], vec![2]]);
     assert!(c.links().is_err());
-    assert!(discharge(&[(&spec(), c)], || Ok(())).is_err());
+    assert!(discharge(&[(&spec(), c)], |_| Ok(())).is_err());
     assert!(batch(true, false).ir_links().is_err());
+}
+
+fn ir_batch(domain: bool, wrong: Option<Link>) -> Checker {
+    let mut c = Checker::standalone();
+    c.domain(&Bv::bool(domain), &[]).unwrap();
+    for link in [Link::Optimize, Link::Emit] {
+        c.at(Part::Compare(link), |c| {
+            c.result(link.name(), &Bv::bool(wrong == Some(link)))
+        })
+        .unwrap();
+    }
+    c
+}
+
+#[test]
+fn both_ir_steps_and_the_native_verdict_gate_standalone_publication() {
+    let f = spec();
+    // The MIR link is absent. The two backend predicates are both false.
+    let valid = || ir_batch(true, None);
+    let checked = |c, verdict: Result<u32, String>| {
+        discharge_ir(&[(&f, c)], |_| verdict).map(Proof::verified)
+    };
+    assert_eq!(checked(valid(), Ok(1)), Ok(1));
+    assert_eq!(
+        checked(valid(), Err("proof refused".into())),
+        Err("proof refused".into())
+    );
+    assert!(
+        checked(ir_batch(false, None), Ok(1))
+            .unwrap_err()
+            .contains("inconsistent preconditions")
+    );
+    assert!(checked(batch(true, false), Ok(1)).is_err());
+    for (i, link) in [Link::Optimize, Link::Emit].into_iter().enumerate() {
+        let error = checked(ir_batch(true, Some(link)), Ok(1)).unwrap_err();
+        assert!(
+            error.contains(&format!("{}: translation counterexample", link.name())),
+            "{error}"
+        );
+        let mut c = valid();
+        c.checked[i + 1].native = None;
+        assert!(checked(c, Ok(1)).unwrap_err().contains("missing term"));
+        let mut c = valid();
+        c.checked[i + 1].parts.insert(Part::Compare(link), false);
+        assert!(checked(c, Ok(1)).unwrap_err().contains("missing TV result"));
+    }
+}
+
+#[test]
+fn parallel_ir_failures_report_the_first_failing_function_and_stage() {
+    let mut f = spec();
+    let mut g = spec();
+    f.path = "demo::first".to_owned();
+    g.path = "demo::second".to_owned();
+    let both = [
+        (&f, ir_batch(true, Some(Link::Emit))),
+        (&g, ir_batch(true, Some(Link::Optimize))),
+    ];
+    let failure = discharge_ir(&both, |_| Err::<(), _>("other error".to_owned()))
+        .err()
+        .unwrap();
+    assert!(
+        failure.contains("demo::first: opt-asm: translation counterexample"),
+        "{failure}"
+    );
+    let second = [
+        (&f, ir_batch(true, None)),
+        (&g, ir_batch(true, Some(Link::Optimize))),
+    ];
+    let failure = discharge_ir(&second, |_| Ok(())).err().unwrap();
+    assert!(
+        failure.contains("demo::second: ir-opt: translation counterexample"),
+        "{failure}"
+    );
 }
