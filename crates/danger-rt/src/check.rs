@@ -17,6 +17,7 @@ pub mod audit;
 mod graph;
 mod history;
 mod memory;
+pub use memory::give_back_blocks_over;
 mod order;
 mod symmetry;
 pub mod within;
@@ -2581,7 +2582,7 @@ impl<M: Model> Explorer<M> {
                 }
             };
             let mut room = tree::Room::default();
-            memory::give_back_large_blocks();
+            memory::give_back_blocks_over(256 << 10);
             self.decide(options, &flow, &start, &mut |share| common.expand::<M>(claims.as_ref(), &mut room, share))
         })
     }

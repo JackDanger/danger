@@ -12,9 +12,9 @@ pub(super) fn has_room_for(more: u64) -> bool {
     free().is_some_and(|free| fits(more, free))
 }
 
-/// Has the allocator give large blocks back as soon as they are freed. The tables of the tree are made
+/// Has the allocator give blocks larger than this back as soon as they are freed. The tables of the tree are made
 /// anew as they grow, by any thread, and glibc would keep the old ones for the thread that made them.
-pub(super) fn give_back_large_blocks() {
+pub fn give_back_blocks_over(bytes: std::ffi::c_int) {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         extern "C" {
@@ -22,7 +22,7 @@ pub(super) fn give_back_large_blocks() {
         }
         const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
         // SAFETY: it sets a parameter of the allocator, which takes its own lock.
-        unsafe { mallopt(M_MMAP_THRESHOLD, 256 << 10) };
+        unsafe { mallopt(M_MMAP_THRESHOLD, bytes) };
     }
 }
 

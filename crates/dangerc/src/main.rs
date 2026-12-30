@@ -432,6 +432,10 @@ fn main() -> ExitCode {
     danger_rt::lifeline::hold();
     let mut args = std::env::args_os().skip(1);
     let all: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    // Each thread of a proof search has a solver, whose lists grow and go. The allocator kept a gigabyte of them.
+    if all.first().is_some_and(|command| command == "prove") {
+        danger_rt::check::give_back_blocks_over(1 << 20);
+    }
     let gated = matches!(all.first().map(String::as_str), Some("check" | "prove")) && all.iter().take_while(|a| *a != "--").any(|a| a == "--gates");
     let done = if gated && verdict::asked(&all) {
         Err("--verdict and --gates do not go together: a gate's answer is already its verdict".into())
