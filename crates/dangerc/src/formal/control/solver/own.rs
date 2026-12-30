@@ -14,6 +14,11 @@ use bits::Bits;
 use dag::{Dag, Map, Op, FALSE, N, TRUE};
 use sat::{Lit, Sat};
 
+/// How many literals the clauses of a question may have for each unit of the work it may take. Longer ones
+/// came to no answer, and took most of the time and gigabytes to write.
+const EACH: u64 = 25;
+/// The most that they may have in any question.
+const LITERALS: u64 = 1 << 25;
 /// How often what a question states outright is put in place of what it equals.
 const ROUNDS: usize = 12;
 /// The longest words to divide by one that is not known. In bits, longer ones seldom come to an end.
@@ -196,8 +201,7 @@ impl Own {
         let mut bits = Bits::new(&self.dag, std::mem::take(&mut self.sat));
         bits.bound(&left);
         left.iter().for_each(|n| bits.assert(*n));
-        bits.agree();
-        let answer = bits.sat.solve(&[], most);
+        let answer = if bits.agree(literals(most)) { bits.sat.solve(&[], most) } else { None };
         self.work += bits.sat.work + bits.sat.vars() as u64;
         let found = match answer {
             None => None,
@@ -208,7 +212,7 @@ impl Own {
                 verified.then_some(None)
             }
         };
-        self.sat = bits.sat;
+        self.sat = bits.sat.kept();
         found
     }
 
@@ -247,8 +251,8 @@ impl Own {
         bits.bound(&left);
         left.iter().for_each(|n| bits.assert(*n));
         let each: Vec<Lit> = named.iter().map(|n| bits.truth(*n)).collect();
-        bits.agree();
-        let mut core = bits.sat.solve(&each, most).and_then(Result::err);
+        let small = bits.agree(literals(most));
+        let mut core = if small { bits.sat.solve(&each, most).and_then(Result::err) } else { None };
         // The first ones stay, which are the simplest.
         for without in each.iter().rev() {
             let Some(all) = core.as_ref().filter(|c| c.contains(without)) else { continue };
@@ -258,7 +262,7 @@ impl Own {
             }
         }
         self.work += bits.sat.work + bits.sat.vars() as u64;
-        self.sat = bits.sat;
+        self.sat = bits.sat.kept();
         self.dag.cut(len);
         let core = core?;
         let mut out: Vec<usize> = core.iter().filter_map(|l| Some(names[each.iter().position(|e| e == l)?])).collect();
@@ -433,6 +437,10 @@ impl Own {
         }
         Err(Lost)
     }
+}
+
+fn literals(work: u64) -> usize {
+    work.saturating_mul(EACH).min(LITERALS) as usize
 }
 
 fn written(width: u32, value: u128) -> String {

@@ -153,13 +153,18 @@ impl<'d> Bits<'d> {
         self.sat.add(&clause);
     }
 
-    /// Says that every array has one value at each index.
-    pub fn agree(&mut self) {
+    /// Says that every array has one value at each index. False if that takes the clauses past `most` literals:
+    /// they do not say all then, and nothing may be asked of them.
+    #[must_use]
+    pub fn agree(&mut self, most: usize) -> bool {
         let mut all: Vec<(u128, Vec<(N, N)>)> = std::mem::take(&mut self.reads).into_iter().collect();
         all.sort_unstable();
         for (_, reads) in &all {
             for (k, (i, v)) in reads.iter().enumerate() {
                 for (j, w) in &reads[..k] {
+                    if self.sat.literals() > most {
+                        return false;
+                    }
                     let (i, j, v, w) = (self.of(*i), self.of(*j), self.of(*v), self.of(*w));
                     let same = self.same(&i, &j);
                     if same == NO {
@@ -173,6 +178,7 @@ impl<'d> Bits<'d> {
             }
         }
         self.reads = all.into_iter().collect();
+        self.sat.literals() <= most
     }
 
     fn of(&mut self, n: N) -> Vec<Lit> {

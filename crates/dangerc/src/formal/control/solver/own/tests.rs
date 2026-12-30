@@ -230,3 +230,20 @@ fn array_equality_and_distinct_are_exact() {
         (assert (distinct a b))\n";
     assert_eq!(Own::new().check(fallback, u64::MAX), None);
 }
+
+/// Each read of an array is compared with every other. That comes before the search and its limit.
+#[test]
+fn a_question_too_long_to_write_is_given_up_early() {
+    let mut script = String::from("(declare-const m (Array (_ BitVec 64) (_ BitVec 64)))\n");
+    for k in 0..300 {
+        script += &format!("(declare-const i{k} (_ BitVec 64))\n(assert (bvult (select m i{k}) (_ bv{} 64)))\n", 1000 + k);
+    }
+    let mut own = Own::new();
+    let long = format!("(push)\n{script}");
+    assert_eq!(own.check(&long, 10_000), None);
+    assert!(own.sat.literals() < literals(10_000) + 10_000, "{}", own.sat.literals());
+    // Nothing of it is left for the next question.
+    let next = format!("{long}(pop)\n(declare-const p Bool)\n(assert p)\n");
+    assert_eq!(own.check(&next, 10_000), Some(true));
+    assert_eq!(own.check(&format!("{next}(assert (not p))\n"), 10_000), Some(false));
+}

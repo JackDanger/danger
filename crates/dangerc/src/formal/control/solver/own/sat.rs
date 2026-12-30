@@ -17,6 +17,9 @@ struct Watch {
     other: Lit,
 }
 
+/// The most literals that a solver keeps the memory for. Most questions have fewer than a third of it.
+const KEPT: usize = 1 << 20;
+
 #[derive(Default)]
 pub struct Sat {
     /// Each clause: its length, how many levels it spans, and its literals. The first two are watched.
@@ -56,6 +59,12 @@ pub struct Sat {
 impl Sat {
     pub fn new() -> Self {
         Sat { bump: 1.0, ..Sat::default() }
+    }
+
+    /// This one for the next question to use the memory of, or an empty one after a long question: few are,
+    /// and each thread would keep the memory of its longest.
+    pub fn kept(self) -> Self {
+        if self.orig.capacity().max(self.proof.capacity()) > KEPT { Sat::new() } else { self }
     }
 
     /// One that knows nothing, in the memory of this one. Making the lists anew took longer than most searches.
@@ -99,6 +108,11 @@ impl Sat {
         self.place.push(NONE);
         self.insert(v);
         2 * v
+    }
+
+    /// How many literals the clauses that were added have, with a length for each.
+    pub fn literals(&self) -> usize {
+        self.orig.len()
     }
 
     pub fn add(&mut self, lits: &[Lit]) {
