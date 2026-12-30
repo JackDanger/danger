@@ -282,7 +282,9 @@ pub fn generated(
         out.push_str(&monitor_code(monitor));
     }
     for spec in &program.specs {
-        out.push_str(&spec_code(spec, &program.refinements, &crate::vacuity::fixed_names(program), &names)?);
+        // The specs that refine it: their states bound its search as the program's do.
+        let sources: Vec<&str> = program.spec_refinements.iter().filter(|r| r.spec == spec.name).filter_map(|r| r.from.as_deref()).collect();
+        out.push_str(&spec_code(spec, &program.refinements, &sources, &crate::vacuity::fixed_names(program), &names)?);
         out.push_str(&spec_refinement_code(spec, program));
     }
 
@@ -421,7 +423,7 @@ pub fn generated(
     }
     writeln!(out, "            __check::<__TheModel>(\"{name}\", options)\n        }}").unwrap();
     for spec in &program.specs {
-        let options = if program.refinements.iter().any(|r| r.spec == spec.name) {
+        let options = if program.refinements.iter().chain(&program.spec_refinements).any(|r| r.spec == spec.name) {
             format!("danger_rt::Options {{ within: Some(|| {{ let reached = __within_{}(); (reached.states.len(), reached.all) }}), ..options }}", spec.name)
         } else {
             "options".to_owned()
@@ -2137,9 +2139,10 @@ fn monitor_code(m: &Monitor) -> String {
 /// A spec: its state struct, one successor function per action (each parameter ranges over its
 /// domain, evaluated in the state before the step), and a model with one process per action, so
 /// `danger check --spec NAME` explores it as TLC would and `fair` actions get their fairness.
-fn spec_code(spec: &Spec, refinements: &[Refines], fixed: &std::collections::BTreeSet<String>, names: &types::Names) -> Result<String> {
+fn spec_code(spec: &Spec, refinements: &[Refines], sources: &[&str], fixed: &std::collections::BTreeSet<String>, names: &types::Names) -> Result<String> {
     let n = &spec.name;
-    let refined = refinements.iter().any(|r| r.spec == spec.name);
+    let by_program = refinements.iter().any(|r| r.spec == spec.name);
+    let refined = by_program || !sources.is_empty();
     let mut out = format!("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct {n} {{\n");
     for v in &spec.vars {
         writeln!(out, "    pub {}: {},", v.name, render(&v.ty)).unwrap();
@@ -2328,7 +2331,20 @@ fn spec_code(spec: &Spec, refinements: &[Refines], fixed: &std::collections::BTr
     }
     out.push_str("}\n\n");
     if refined {
-        writeln!(out, "static __WITHIN_{n}: std::sync::OnceLock<danger_rt::check::within::Reached<{n}>> = std::sync::OnceLock::new();\n\nfn __within_{n}() -> &'static danger_rt::check::within::Reached<{n}> {{ __WITHIN_{n}.get_or_init(|| danger_rt::check::within::reached::<__TheModel, {n}>(refmap_{n})) }}\n").unwrap();
+        // What the program and each spec that refines this one map to, together.
+        let mut each: Vec<String> = Vec::new();
+        if by_program {
+            each.push(format!("danger_rt::check::within::reached::<__TheModel, {n}>(refmap_{n})"));
+        }
+        for s in sources {
+            each.push(format!("danger_rt::check::within::reached::<__{s}SpecModel, {n}>(__specmap_{s}_{n})"));
+        }
+        writeln!(
+            out,
+            "static __WITHIN_{n}: std::sync::OnceLock<danger_rt::check::within::Reached<{n}>> = std::sync::OnceLock::new();\n\nfn __within_{n}() -> &'static danger_rt::check::within::Reached<{n}> {{ __WITHIN_{n}.get_or_init(|| {{ let mut __all = danger_rt::check::within::Reached {{ states: std::collections::HashSet::new(), all: true }}; for __r in [{}] {{ __all.states.extend(__r.states); __all.all &= __r.all; }} __all }}) }}\n",
+            each.join(", ")
+        )
+        .unwrap();
     }
     Ok(out)
 }

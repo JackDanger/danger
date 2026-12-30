@@ -370,7 +370,8 @@ refines Consensus { chosen: chosen.clone() }
 - `danger check --spec NAME` explores the spec alone, as TLC would, checking its invariants and
   properties under those assumptions. `danger test` does so for every spec that states any.
 - A spec may have actions that can always fire. If it goes on past a million states and the file
-  `refines` it, `--spec` searches it again up to the states that the program maps to. They act as a
+  `refines` it, or a spec `refines` it, `--spec` searches it again up to the states that the
+  program and those specs map to. They act as a
   `constraint`: a state outside of them is checked and not left, and the answer says so.
   `--max-states N` searches it without this bound.
 

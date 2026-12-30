@@ -1357,6 +1357,29 @@ fn a_spec_may_refine_another_spec() {
 }
 
 #[test]
+fn a_spec_that_another_spec_refines_is_bounded_by_what_that_spec_maps_to() {
+    let p = Project::new("spec-refined-bound");
+    // Big has three million states; Small maps onto one of them. `danger test` checks Big's
+    // invariant on its own, and past a million states searches it again within what Small maps to.
+    let source = "spec Big {
+    var x: u64 = 0;
+    invariant small: x <= 3000000;
+    action inc() when x < 3000000 { x += 1; }
+}
+spec Small {
+    var y: u64 = 0;
+    action flip() when y < 1 { y += 1; }
+}
+refines Big from Small { x: 0 }
+expect [] spec Small => pass;
+";
+    let big = p.run(source, &["check", "--spec", "Big"]);
+    assert!(big.code == 0 && big.text.contains("searched again up to the 1 states"), "{}", big.text);
+    let tested = p.run(source, &["test"]);
+    assert_eq!(tested.code, 0, "{}", tested.text);
+}
+
+#[test]
 fn a_for_loop_over_a_sequence_may_hold_a_lock() {
     let p = Project::new("for-iter");
     // Each form steps through the elements by index, which the model keeps between steps.
