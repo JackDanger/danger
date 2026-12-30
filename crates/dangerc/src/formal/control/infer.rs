@@ -552,6 +552,8 @@ pub struct Search<'s, 'a> {
     /// Whether claims that take more than a little work are asked about over integers. The facts to save are chosen among those that a
     /// question gathered, and a proof over integers rests on fewer than there are to choose from.
     integral: bool,
+    /// Ask about these claims alone. The others count as proved, so an attempt with this proves nothing.
+    only: Option<BTreeSet<usize>>,
     prints: super::term::prints::Prints,
 }
 
@@ -607,6 +609,9 @@ pub enum Source {
     /// yet at each place, and that a message is received once. The lemmas say the rest, and help to
     /// prove these facts only if told to.
     Outline { helped: bool },
+    /// The same without the lemmas' help, and these facts, to see whether one of these claims fails even so. Nothing
+    /// is proved here.
+    Doubted(Vec<usize>, Vec<Fact>),
     /// From the states in which a step breaks a claim, one after the other.
     Search,
     /// The linear relations and remainders that the states of small runs meet, or those with bounds
@@ -640,6 +645,7 @@ impl Source {
             Source::Plain => "with plain guesses",
             Source::Demanded(..) => "worked back from a built-in claim",
             Source::Outline { .. } => "with an outline",
+            Source::Doubted(..) => "with an outline at a few claims",
             Source::Given(_) => "with given facts",
             Source::Timed(_) => "with a deadline",
             Source::Sifted => "at the guesses alone",
@@ -694,6 +700,7 @@ pub fn run(
 ) -> Result<(Outcome, Terms), Halt> {
     let mut search = Search::new(system, terms, goals, meter);
     search.integral = plan.reduce.is_none() || matches!(plan.source, Source::Given(_) | Source::Checked(..));
+    search.only = if let Source::Doubted(few, _) = &plan.source { Some(few.iter().copied().collect()) } else { None };
     search.trims = plan.reduce.is_some() && matches!(plan.source, Source::Given(_));
     let outcome = search.go(overflow, plan, refuted.clone())?;
     Ok((outcome, search.terms))
@@ -789,7 +796,7 @@ impl<'s, 'a> Search<'s, 'a> {
             .iter()
             .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Stated::of(&mut terms, system, &now, &e)))
             .collect();
-        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false, integral: false, prints: Default::default() }
+        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false, integral: false, only: None, prints: Default::default() }
     }
 }
 
@@ -833,7 +840,7 @@ impl Search<'_, '_> {
                 self.unrefuted(&mut pool)?;
                 pool
             }
-            Source::Outline { .. } => {
+            Source::Outline { .. } | Source::Doubted(..) => {
                 let mut pool = plain::guesses(&mut self.terms, system, true);
                 pool.retain(|f| messages::obvious(system, &self.terms, f));
                 self.walk(FEW, &mut failures)?;
@@ -842,6 +849,9 @@ impl Search<'_, '_> {
                     failures.clear();
                 }
                 self.unrefuted(&mut pool)?;
+                if let Source::Doubted(_, more) = &plan.source {
+                    pool.extend(more.iter().filter(|f| builtin::fits(system, f)).cloned());
+                }
                 pool
             }
             Source::Given(facts) | Source::Checked(facts, ..) => facts.iter().filter(|f| builtin::fits(system, f)).cloned().collect(),
@@ -937,7 +947,7 @@ impl Search<'_, '_> {
                 if (0..self.goals.len()).any(|g| !self.goals[g].helper && !failures.contains_key(&g)) { self.directed(overflow, &failures, Vec::new(), &[])? } else { Vec::new() }
             }
         };
-        let alone = matches!(plan.source, Source::Outline { helped: false });
+        let alone = matches!(plan.source, Source::Outline { helped: false } | Source::Doubted(..));
         phase.ends("guesses");
         let mut cases = self.cases(&pool, overflow, alone)?;
         let start = self.start(&pool, overflow)?;
@@ -973,6 +983,9 @@ impl Search<'_, '_> {
             phase.ends("checking the claims");
             let broken = broken?;
             if broken.is_empty() {
+                if self.only.is_some() {
+                    return Err(Halt::Failed("none of a few claims fails".into()));
+                }
                 break;
             }
             if plan.say == Say::Every {
@@ -1708,6 +1721,10 @@ impl Search<'_, '_> {
         Ok(z3)
     }
 
+    fn is_apart(&self, g: usize) -> bool {
+        self.only.as_ref().is_some_and(|few| !few.contains(&g))
+    }
+
     fn hypotheses_base(&self, case: &Case, given: Vec<T>, alive: &[bool], proving: &[bool]) -> Vec<T> {
         let mut out = given;
         out.extend(&case.network);
@@ -2018,7 +2035,7 @@ impl Search<'_, '_> {
                 let goal = &self.goals[g];
                 let case = if n == 0 { start } else { &cases[n - 1] };
                 let Some(t) = case.claims[g] else { continue };
-                if !proving[g] || goal.given || out.contains_key(&g) || self.terms.as_bool(t) == Some(true) {
+                if !proving[g] || self.is_apart(g) || goal.given || out.contains_key(&g) || self.terms.as_bool(t) == Some(true) {
                     continue;
                 }
                 let mut real = step.is_none() && !self.system.start_drawn;
@@ -2064,7 +2081,7 @@ impl Search<'_, '_> {
                         told = true;
                     }
                     if grouped.insert(g) {
-                        let open = |h: &usize| proving[*h] && !out.contains_key(h) && case.claims[*h].is_some_and(|t| self.terms.as_bool(t) != Some(true));
+                        let open = |h: &usize| proving[*h] && !self.is_apart(*h) && !out.contains_key(h) && case.claims[*h].is_some_and(|t| self.terms.as_bool(t) != Some(true));
                         let like = |h: &usize| (*h == g || self.alike(g, *h)) && !self.singly(case, *h) && self.covers[*h].is_none() == self.covers[g].is_none();
                         let all: Vec<usize> = order.iter().copied().filter(|h| open(h) && like(h)).collect();
                         sure.extend(self.together(&mut z3, case, &all, &mut declared)?);

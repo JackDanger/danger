@@ -357,7 +357,7 @@ Where one does not hold yet, the gap is a request below.
 - **Prove the built-in claims of `paxos.dg`.** `votes.iter().filter(..).count()` in `chosen_by` is read only in
   part, so `panic`, `overflow` and `deadlock` stay open there. Done when they prove from the lemmas.
 - **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 32 CPU-seconds for
-  `paxos.dg`, 110 for `termination.dg`, 86 for `two_phase_commit.dg`, 51 for `gzippy_ring.dg` and 23 for
+  `paxos.dg`, 110 for `termination.dg`, 57 for `two_phase_commit.dg`, 45 for `gzippy_ring.dg` and 23 for
   `mpmc_queue.dg`, and `prove --check` 10, 10, 9, 0.7 and 9. Attempts that choose facts to save still find
   hypotheses by trial, over words: the few that a proof over integers rests on leave too little to choose
   from, and the files get longer facts. About two thirds of the work is z3 and most of the rest

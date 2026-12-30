@@ -255,7 +255,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
             )
         };
     }
-    let meter = Meter::new(all.left / 4, all.guard).of(all.ahead.clone());
+    let meter = Meter::new(all.left / 4, all.guard);
     let probe_pin = if !held.is_empty() { held.as_slice() } else { &[] };
     let mut terms = Terms::default();
     let system = match build!(probe_pin, false, &mut terms) {
@@ -330,7 +330,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
             if overflow == Overflow::Wraps && until.contains(&pinned) && found.unread() {
                 continue;
             }
-            let meter = Meter::new(all.left / 4, all.guard).of(all.ahead.clone());
+            let meter = Meter::new(all.left / 4, all.guard);
             // Another turn proves what the file says to hold only there.
             let there = |unless: &Vec<String>, c: &[String]| unless.iter().all(|p| c.contains(p));
             let later = seeds.filter(|_| all.job.reduce.is_none()).and_then(|s| s.open.get(kind(Id::Deadlock).slug())).is_some_and(|u| !there(u, pinned) && contexts.iter().any(|c| there(u, c)));
@@ -383,7 +383,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
         }
         if shared && !sifted.contains_key(pinned) {
             spent = false;
-            let meter = Meter::new(all.left / 2, all.guard).of(all.ahead.clone());
+            let meter = Meter::new(all.left / 2, all.guard);
             let tried = all.once(pinned, &Plan { source: Source::Sifted, reduce: None, say: Say::Names }, Overflow::Wraps, seeds, &meter);
             all.left -= meter.spent();
             let found = match tried {
@@ -401,7 +401,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
             continue;
         }
         let known = sifted.get(pinned).and_then(|known| known.clone());
-        let meter = Meter::new(all.left / 2, all.guard).of(all.ahead.clone());
+        let meter = Meter::new(all.left / 2, all.guard);
         let source = Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), known);
         // Facts are chosen for the panics and the overflows, not for a deadlock.
         let reduce = all.job.reduce.filter(|_| has_known && !quick.wanting().is_empty() && !quick.wanting().contains(&Id::Deadlock));
@@ -455,7 +455,7 @@ fn spelled(
     let few = ByClaim::from([(slug.clone(), facts)]);
     for facts in command::wider(all.job.program, &few).into_iter().chain([few]) {
         let given = seeds.cloned().unwrap_or_default().with(&facts);
-        let meter = Meter::new(all.left / 4, all.guard).of(all.ahead.clone());
+        let meter = Meter::new(all.left / 4, all.guard);
         let source = Source::Checked(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), news.clone());
         let tried = assuming(all, pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, Some(&given), &meter);
         all.left -= meter.spent();
@@ -532,7 +532,7 @@ fn demanded(
     sifted: Option<&[super::facts::Fact]>,
 ) -> Result<Vec<Fact>, Halt> {
     let overflow = if found.overflows() { Overflow::Wraps } else { Overflow::Excluded };
-    let meter = Meter::new(all.left / 2, all.guard).of(all.ahead.clone());
+    let meter = Meter::new(all.left / 2, all.guard);
     let source = Source::Demanded(ids.clone(), sifted.unwrap_or_default().to_vec());
     let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, seeds, &meter);
     all.left -= meter.spent();
@@ -613,7 +613,7 @@ fn beyond(
     let mut given = seeds.cloned().unwrap_or_default();
     given.add(facts);
     let source = Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), sifted.map(ToOwned::to_owned));
-    let meter = Meter::new(all.left / 2, all.guard).of(all.ahead.clone());
+    let meter = Meter::new(all.left / 2, all.guard);
     let tried = assuming(all, pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, Some(&given), &meter);
     all.left -= meter.spent();
     match tried {
@@ -642,7 +642,7 @@ fn assuming(all: &mut Attempts<'_, '_>, pinned: &[String], plan: &Plan, overflow
 
 /// The claims that need none of the model's constraints on its params.
 fn unlimited(all: &mut Attempts<'_, '_>, pinned: &[String], overflow: Overflow, most: Option<u64>, seeds: Option<&Seeds>, witnessed: bool) -> Result<Vec<Answer>, Halt> {
-    let meter = Meter::new((all.left / 4).min(UPGRADE), all.guard).of(all.ahead.clone());
+    let meter = Meter::new((all.left / 4).min(UPGRADE), all.guard);
     let most = most.filter(|_| overflow == Overflow::Wraps);
     let source = if witnessed {
         Source::Witnessed(all.helpers.clone(), most, None)

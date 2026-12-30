@@ -61,7 +61,7 @@ impl Search<'_, '_> {
         let mut errands: Vec<Errand> = Vec::new();
         let mut before = vec![0; self.goals.len()];
         for (place, case) in checked.all.iter().enumerate().skip(from) {
-            let open = |g: &usize| checked.proving[*g] && !self.goals[*g].given && case.claims[*g].is_some_and(|t| self.terms.as_bool(t) != Some(true));
+            let open = |g: &usize| checked.proving[*g] && !self.is_apart(*g) && !self.goals[*g].given && case.claims[*g].is_some_and(|t| self.terms.as_bool(t) != Some(true));
             let (apart, together): (Vec<usize>, Vec<usize>) = self.order(case).into_iter().filter(open).partition(|g| self.singly(case, *g));
             let (own, together): (Vec<usize>, Vec<usize>) = together.into_iter().partition(|g| self.goals[*g].by.is_some());
             errands.extend((!together.is_empty()).then_some(Errand { place, goals: together, wave: 0 }));
@@ -270,6 +270,7 @@ impl Search<'_, '_> {
             lessons: self.lessons.clone(),
             trims: self.trims,
             integral: self.integral,
+            only: self.only.clone(),
             prints: Default::default(),
         }
     }

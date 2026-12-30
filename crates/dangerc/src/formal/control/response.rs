@@ -227,7 +227,7 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
     if every.len() > pins.len() {
         turns.push((every, false));
     }
-    let meter = Meter::new(super::solver::scale(MOST), all.guard).of(all.ahead.clone());
+    let meter = Meter::new(super::solver::scale(MOST), all.guard);
     let overflows = if unwrapped { [Overflow::Excluded, Overflow::Wraps] } else { [Overflow::Wraps, Overflow::Excluded] };
     let mut tired = false;
     let mut turns: Vec<_> = turns.into_iter().filter_map(|(pinned, arbitrary)| Some((each(program, property, promise, &pinned, arbitrary)?, pinned))).collect();
@@ -246,7 +246,7 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
             }
             let modes: &[bool] = if !all.helpers.is_empty() || seeds.is_some() || goals.len() > 1 { &[true, false] } else { &[false] };
             for &lean in modes {
-                let turn_meter = (!lean && modes.len() > 1).then(|| Meter::new(super::solver::scale(MOST), all.guard).of(all.ahead.clone()));
+                let turn_meter = (!lean && modes.len() > 1).then(|| Meter::new(super::solver::scale(MOST), all.guard));
                 let active_meter = turn_meter.as_ref().unwrap_or(&meter);
                 let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (overflow, lean), seeds, active_meter)).collect();
                 match found {
@@ -326,7 +326,7 @@ fn one(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, claim: &T
     for (pinned, goals) in turns {
         let own = all.promised(goals.to_vec(), promise);
         for overflow in [Overflow::Wraps, Overflow::Excluded] {
-            let meter = Meter::new(5 * TRYING, own.guard).of(own.ahead.clone());
+            let meter = Meter::new(5 * TRYING, own.guard);
             let plan = Plan { source: Source::Timed(own.helpers.clone()), reduce: None, say: Say::Names };
             match own.once(pinned, &plan, overflow, None, &meter) {
                 Ok(mut tried) if tried.missed == 0 => {
