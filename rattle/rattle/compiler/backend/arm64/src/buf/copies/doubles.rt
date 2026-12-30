@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Modified by Jack Danger for Danger, 2026
 
-use super::{BRANCH_PRESERVED, BranchKind, COPY, DATA, DEST, LEFT, RIGHT, CodeBuf, fields};
+use super::{BRANCH_PRESERVED, BranchKind, COPY, DATA, DEST, FixupKind, LEFT, RIGHT, CodeBuf, fields};
 use crate::arm64::*;
 
 /// The scalar emitter uses D0/D1 (f64) and S0/S1 (f32) as scratch, returning a value in X0.
@@ -56,9 +56,15 @@ fn fp_unary_op(words: &[u32], targets: &[bool], i: usize) -> Option<(bool, u32, 
 }
 
 fn load_is_double(w: u32) -> Option<bool> {
-    if (w & 0xffc0_0000) == 0xf940_0000 || (w & 0xffe0_0c00) == 0xf840_0000 {
+    if (w & 0xffc0_0000) == 0xf940_0000
+        || (w & 0xffe0_0c00) == 0xf840_0000
+        || (w & 0xffe0_0c00) == 0xf860_0800
+    {
         Some(true)
-    } else if (w & 0xffc0_0000) == 0xb940_0000 || (w & 0xffe0_0c00) == 0xb840_0000 {
+    } else if (w & 0xffc0_0000) == 0xb940_0000
+        || (w & 0xffe0_0c00) == 0xb840_0000
+        || (w & 0xffe0_0c00) == 0xb860_0800
+    {
         Some(false)
     } else {
         None
@@ -66,14 +72,29 @@ fn load_is_double(w: u32) -> Option<bool> {
 }
 
 fn store_is_double(w: u32) -> Option<bool> {
-    if (w & 0xffc0_0000) == 0xf900_0000 || (w & 0xffe0_0c00) == 0xf800_0000 {
+    if (w & 0xffc0_0000) == 0xf900_0000
+        || (w & 0xffe0_0c00) == 0xf800_0000
+        || (w & 0xffe0_0c00) == 0xf820_0800
+    {
         Some(true)
-    } else if (w & 0xffc0_0000) == 0xb900_0000 || (w & 0xffe0_0c00) == 0xb800_0000 {
+    } else if (w & 0xffc0_0000) == 0xb900_0000
+        || (w & 0xffe0_0c00) == 0xb800_0000
+        || (w & 0xffe0_0c00) == 0xb820_0800
+    {
         Some(false)
     } else {
         None
     }
 }
+
+/// ABI argument/frame registers that a diverging (`-> !`) call before `brk #3` may read.
+const NORETURN_CALL_LIVE: u32 = 0x0001_01FF
+    | (1u32 << TLS_REG)
+    | (1u32 << BASE_REG)
+    | (1u32 << LIMIT_REG)
+    | (1u32 << FP)
+    | (1u32 << LR)
+    | (1u32 << SP);
 
 #[partial]
 fn remove_dead(
@@ -83,33 +104,49 @@ fn remove_dead(
     transfers: &mut [u32],
     transfer_double: &[bool],
     tests: &[u8],
+    trap_skip: &[usize],
+    branch_read: &[u32],
+    noreturn_call: &[bool],
 ) {
+    let mut live_at = vec![u32::MAX; words.len()];
     let mut live = u32::MAX;
     for (i, instruction) in words.iter_mut().enumerate().rev() {
         let w = *instruction;
         let usage = fields(w);
         if usage == 0 {
-            // MIR conditional successors only receive stack slots and
-            // preserved registers. X0 is needed for a register test only.
-            let preserved = BRANCH_PRESERVED;
-            live = match tests.get(i).copied() {
-                Some(1) => preserved | (1 << X0),
-                Some(2) => preserved,
-                _ => u32::MAX,
-            };
+            let skip_dest = trap_skip.get(i).copied().unwrap_or(0);
+            if w == brk(3) {
+                live = 0;
+            } else if skip_dest != 0 {
+                let dest_live = live_at.get(skip_dest).copied().unwrap_or(u32::MAX);
+                let read = branch_read.get(i).copied().unwrap_or(0);
+                live = live | dest_live | read;
+            } else if noreturn_call.get(i).copied().unwrap_or(false) {
+                live = NORETURN_CALL_LIVE;
+            } else {
+                // MIR conditional/statement successors only receive stack slots and
+                // preserved registers. X0 is needed for a register test only.
+                let preserved = BRANCH_PRESERVED;
+                live = match tests.get(i).copied() {
+                    Some(1) => preserved | (1 << X0),
+                    Some(2) => preserved,
+                    _ => u32::MAX,
+                };
+            }
         }
         let rd = w & 31;
         let bit = 1u32 << rd;
         if let Some(dest) = transfers.get_mut(i) {
             if *dest != 0 && live & bit == 0 {
                 let _ = transfer_double.get(i);
-                // LDR/LDUR of a 4-byte or 8-byte value directly into an S/D register.
+                // LDR/LDUR/register-offset LDR of a 4-byte or 8-byte value directly into S/D.
                 *instruction = (w & !31u32) | 0x0400_0000 | *dest;
                 *dest = 0;
             }
         }
         let is_fmov_to = (w & 0xffff_fc00) == 0x9e66_0000 || (w & 0xffff_fc00) == 0x1e26_0000;
-        let erasable = usage & COPY != 0 || is_fmov_to;
+        let is_uxtw = (w & 0xffff_fc00) == 0xd340_7c00;
+        let erasable = usage & COPY != 0 || is_fmov_to || is_uxtw;
         if !remove.get(i).copied().unwrap_or(true) {
             if erasable && rd != XZR && live & bit == 0 {
                 if let Some(flag) = remove.get_mut(i) { *flag = true; }
@@ -120,6 +157,7 @@ fn remove_dead(
                 if usage & DATA != 0 { live |= bit; }
             }
         }
+        if let Some(slot) = live_at.get_mut(i) { *slot = live; }
         if targets.get(i).copied().unwrap_or(true) { live = u32::MAX; }
     }
 }
@@ -127,26 +165,116 @@ fn remove_dead(
 impl CodeBuf {
     #[partial]
     pub(super) fn keep_doubles(&mut self) {
-        let mut targets = vec![false; self.words.len()];
+        let n = self.words.len();
+        let mut targets = vec![false; n];
         for label in &self.labels {
             if let Some(pos) = label {
                 if let Some(flag) = targets.get_mut(*pos) { *flag = true; }
             }
         }
-        let mut remove = vec![false; self.words.len()];
+        let mut target_count = vec![0u32; n];
+        let mut tests = vec![0u8; n];
+        let mut is_cond_branch = vec![false; n];
+        let mut branch_read = vec![0u32; n];
+        for patch in &self.patches {
+            if let Some(Some(dest)) = self.labels.get(patch.label).copied() {
+                if let Some(cnt) = target_count.get_mut(dest) {
+                    *cnt = cnt.wrapping_add(1);
+                }
+            }
+            let pc = patch.word_idx;
+            if let Some(kind) = tests.get_mut(pc) {
+                *kind = match patch.kind {
+                    BranchKind::Test(_) => 1,
+                    BranchKind::Flags(_) | BranchKind::StmtB => 2,
+                    _ => 0,
+                };
+            }
+            match patch.kind {
+                BranchKind::Test(_) => {
+                    if let Some(f) = is_cond_branch.get_mut(pc) { *f = true; }
+                    if let Some(r) = branch_read.get_mut(pc) { *r = 1u32 << X0; }
+                }
+                BranchKind::Flags(_) => {
+                    if let Some(f) = is_cond_branch.get_mut(pc) { *f = true; }
+                }
+                BranchKind::Cbz(rt) | BranchKind::Cbnz(rt) => {
+                    if let Some(r) = branch_read.get_mut(pc) { *r = 1u32 << rt; }
+                }
+                _ => {}
+            }
+        }
+        // Identify single-predecessor cold trap-skip branches (`b.cond L_ok; ...; brk #3; L_ok:`)
+        // so live FP registers survive across inline bounds checks.
+        let mut trap_skip = vec![0usize; n];
+        for patch in &self.patches {
+            let is_cond = matches!(
+                patch.kind,
+                BranchKind::Test(_)
+                    | BranchKind::Flags(_)
+                    | BranchKind::Cond(_)
+                    | BranchKind::Cbz(_)
+                    | BranchKind::Cbnz(_)
+            );
+            if !is_cond { continue; }
+            let j = patch.word_idx;
+            let Some(Some(dest)) = self.labels.get(patch.label).copied() else { continue; };
+            if dest > j.wrapping_add(1)
+                && dest < n
+                && target_count.get(dest).copied().unwrap_or(0) == 1
+                && self.words.get(dest.wrapping_sub(1)).copied() == Some(brk(3))
+            {
+                let mut clean = true;
+                let mut k = j.wrapping_add(1);
+                while k < dest {
+                    if target_count.get(k).copied().unwrap_or(0) != 0 {
+                        clean = false;
+                        break;
+                    }
+                    k = k.wrapping_add(1);
+                }
+                if clean {
+                    if let Some(slot) = trap_skip.get_mut(j) { *slot = dest; }
+                }
+            }
+        }
+        let mut noreturn_call = vec![false; n];
+        for fix in &self.fixups {
+            if matches!(fix.kind, FixupKind::Branch { .. }) {
+                let next = fix.word_idx.wrapping_add(1);
+                if self.words.get(next).copied() == Some(brk(3))
+                    && !targets.get(next).copied().unwrap_or(true)
+                {
+                    if let Some(slot) = noreturn_call.get_mut(fix.word_idx) { *slot = true; }
+                }
+            }
+        }
+        let mut remove = vec![false; n];
         let mut regs = [0usize; 32];
         let mut loaded = [usize::MAX; 16];
         let mut slot_double = [true; 16];
-        let mut transfers = vec![0u32; self.words.len()];
-        let mut transfer_double = vec![true; self.words.len()];
+        let mut transfers = vec![0u32; n];
+        let mut transfer_double = vec![true; n];
         // A register remembers the last result or load it still represents.
         // Reuse an S/D register only while its stamp is in the last 16 assignments,
         // has matching width (f32 vs f64), and is no earlier than the last label/call/unknown.
         let mut sequence = 1usize;
         let mut first = 1usize;
+        let mut skip_target = usize::MAX;
         let mut i = 0usize;
         while let Some(&w) = self.words.get(i) {
-            if targets.get(i).copied().unwrap_or(true) { first = sequence; }
+            if targets.get(i).copied().unwrap_or(true) && i != skip_target {
+                first = sequence;
+            }
+            skip_target = usize::MAX;
+            let skip_dest = trap_skip.get(i).copied().unwrap_or(0);
+            if skip_dest != 0 {
+                // Jump over the cold trap block straight to its unique continuation `skip_dest`
+                // while preserving `regs` and `D16..D31` / `S16..S31` live across the check.
+                skip_target = skip_dest;
+                i = skip_dest;
+                continue;
+            }
             if let Some((is_double, a, b, mut op)) = fp_binary_op(&self.words, &targets, i) {
                 let compare = op == fcmp(is_double, 0, 1);
                 for (source, shift, pc) in [(a, 5, i), (b, 16, i.wrapping_add(1))] {
@@ -232,7 +360,9 @@ impl CodeBuf {
                 }
             }
             let usage = fields(w);
-            if usage == 0 { first = sequence; }
+            if usage == 0 && !is_cond_branch.get(i).copied().unwrap_or(false) {
+                first = sequence;
+            }
             if usage & DEST != 0 && (w & 31) != XZR {
                 let stamp = if let Some(is_double) = load_is_double(w) {
                     let id = sequence;
@@ -243,6 +373,13 @@ impl CodeBuf {
                     id
                 } else if usage & COPY != 0 {
                     *regs.get(((w >> 16) & 31) as usize).unwrap_or(&0)
+                } else if (w & 0xffff_fc00) == 0xd340_7c00 {
+                    let src = *regs.get(((w >> 5) & 31) as usize).unwrap_or(&0);
+                    if src != 0 && !slot_double.get(src & 15).copied().unwrap_or(true) {
+                        src
+                    } else {
+                        0
+                    }
                 } else { 0 };
                 if let Some(reg) = regs.get_mut((w & 31) as usize) { *reg = stamp; }
             }
@@ -250,17 +387,17 @@ impl CodeBuf {
         }
         // Loads whose integer value is dead become floating-point loads.
         // If the integer value is still live, preserve it and copy the bits.
-        let mut tests = vec![0u8; self.words.len()];
-        for patch in &self.patches {
-            if let Some(kind) = tests.get_mut(patch.word_idx) {
-                *kind = match patch.kind {
-                    BranchKind::Test(_) => 1,
-                    BranchKind::Flags(_) => 2,
-                    _ => 0,
-                };
-            }
-        }
-        remove_dead(&mut self.words, &targets, &mut remove, &mut transfers, &transfer_double, &tests);
+        remove_dead(
+            &mut self.words,
+            &targets,
+            &mut remove,
+            &mut transfers,
+            &transfer_double,
+            &tests,
+            &trap_skip,
+            &branch_read,
+            &noreturn_call,
+        );
         let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
         let mut out = Vec::with_capacity(self.words.len());
         for (pc, &word) in self.words.iter().enumerate() {
