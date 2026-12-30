@@ -1,0 +1,154 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Takes back what a program with no theorem promises of its numbers.
+//!
+//! In Rattle `a + b` promises not to overflow and `n as u8` that the number fits, and O3 relies on
+//! both. Without a proof nothing shows that they hold, and a dev build wraps where they don't. So
+//! before O3 each becomes the operation that wraps, which gives the same number wherever the promise
+//! holds.
+
+use mir::{
+    ArmBuf, BinaryOp, Body, BodyBuf, Function, Mode, PackedFunction, Rvalue, Statement, Ty,
+};
+use mir_library::{Bodies, Defined, Source};
+use pool::Pool;
+
+/// The same crates, where every operation on integers wraps.
+#[partial]
+pub fn taken_back(crates: &[Bodies], pool: &Pool) -> Vec<Bodies> {
+    pool.map(crates, |bodies| {
+        Bodies::with_foreign(
+            all_wrapping(bodies.functions()),
+            bodies.declarations().to_vec(),
+            bodies.roots().to_vec(),
+            bodies.foreign().to_vec(),
+        )
+        .with_linked(all_wrapping(bodies.linked()))
+    })
+}
+
+#[partial]
+fn all_wrapping(functions: &[Defined]) -> Vec<Defined> {
+    let mut all = Vec::with_capacity(functions.len());
+    for defined in functions {
+        let mut next = defined.clone();
+        if let Some(source) = &defined.source
+            && let Some(function) = wrapping(&source.function)
+        {
+            next.source = Some(Source::new(function, source.summary.hint));
+        }
+        all.push(next);
+    }
+    all
+}
+
+/// The function, where every operation on integers wraps.
+#[partial]
+pub fn without_promises(packed: &PackedFunction) -> PackedFunction {
+    match wrapping(packed) {
+        Some(function) => function,
+        None => packed.clone(),
+    }
+}
+
+/// The function, if any of its operations changes.
+#[partial]
+fn wrapping(packed: &PackedFunction) -> Option<PackedFunction> {
+    let function = packed.get();
+    let mut body = BodyBuf::new();
+    if !rewrite(&function.body, &mut body) {
+        return None;
+    }
+    Some(PackedFunction::new(&Function {
+        generics: function.generics,
+        parameters: function.parameters,
+        result: function.result,
+        variables: function.variables,
+        entry: function.entry,
+        body: body.as_body(),
+    }))
+}
+
+/// Returns whether any operation changed.
+#[partial]
+fn rewrite(body: &Body<'_>, out: &mut BodyBuf) -> bool {
+    let mut changes = false;
+    for statement in body.clone() {
+        match statement {
+            Statement::Assign(to, value) => {
+                let (value, changed) = of_value(value);
+                changes |= changed;
+                out.push(&Statement::Assign(to, value));
+            }
+            Statement::Cond(test, yes, no) => {
+                let (mut first, mut second) = (BodyBuf::new(), BodyBuf::new());
+                changes |= rewrite(&yes, &mut first);
+                changes |= rewrite(&no, &mut second);
+                out.push_cond(test, &mut first, &mut second);
+            }
+            Statement::Block(inner) => {
+                let mut own = BodyBuf::new();
+                changes |= rewrite(&inner, &mut own);
+                out.push_block(&mut own);
+            }
+            Statement::Loop(inner) => {
+                let mut own = BodyBuf::new();
+                changes |= rewrite(&inner, &mut own);
+                out.push_loop(&mut own);
+            }
+            Statement::WithStorage(pointer, ty, inner) => {
+                let mut own = BodyBuf::new();
+                changes |= rewrite(&inner, &mut own);
+                out.push_storage(pointer, ty, &mut own);
+            }
+            Statement::WithWitness(table, id, terms, variables, inner) => {
+                let mut own = BodyBuf::new();
+                changes |= rewrite(&inner, &mut own);
+                out.push_witness(table, id, &terms, &variables, &mut own);
+            }
+            Statement::Switch(on, arms, otherwise) => {
+                let mut all = ArmBuf::new();
+                for arm in arms {
+                    let mut own = BodyBuf::new();
+                    changes |= rewrite(&arm.body, &mut own);
+                    all.push_arm(arm.keys, &mut own);
+                }
+                let mut last = BodyBuf::new();
+                changes |= rewrite(&otherwise, &mut last);
+                out.push_switch(on, &mut all, &mut last);
+            }
+            other => out.push(&other),
+        }
+    }
+    changes
+}
+
+fn of_value(value: Rvalue<'_>) -> (Rvalue<'_>, bool) {
+    match value {
+        Rvalue::Binary(op, ty, a, b) if is_integer(ty) => match wrapping_op(op) {
+            Some(op) => (Rvalue::Binary(op, ty, a, b), true),
+            None => (Rvalue::Binary(op, ty, a, b), false),
+        },
+        Rvalue::Cast(from, to, a) if is_integer(from) && is_integer(to) => {
+            (Rvalue::TruncatingCast(from, to, a), true)
+        }
+        other => (other, false),
+    }
+}
+
+/// Division stays, since no divisor of zero has a quotient to fall back on.
+fn wrapping_op(op: BinaryOp) -> Option<BinaryOp> {
+    match op {
+        BinaryOp::Add(Mode::Strict) => Some(BinaryOp::Add(Mode::Wrapping)),
+        BinaryOp::Sub(Mode::Strict) => Some(BinaryOp::Sub(Mode::Wrapping)),
+        BinaryOp::Mul(Mode::Strict) => Some(BinaryOp::Mul(Mode::Wrapping)),
+        BinaryOp::Shl(Mode::Strict) => Some(BinaryOp::Shl(Mode::Wrapping)),
+        BinaryOp::Shr(Mode::Strict) => Some(BinaryOp::Shr(Mode::Wrapping)),
+        _ => None,
+    }
+}
+
+fn is_integer(ty: Ty) -> bool {
+    matches!(ty, Ty::Usize | Ty::Isize | Ty::Int(_))
+}
