@@ -1,0 +1,725 @@
+-- Formal Soundness of Per-Function SMT Translation Validation (`mir-llvm --verify-codegen`).
+--
+-- Proves (with 0 axioms and 0 holes):
+-- 1. `tv_refines_refl` & `tv_composition_sound`: refinement under SMT-proved
+--    preconditions (`RefinesFn pre src tgt`) is reflexive and transitive:
+--      `(MIR ⊑ IR_opt) × (IR_opt ⊑ Asm) → (MIR ⊑ Asm)`.
+-- 2. `tv_chain_3`: full 3-stage pipeline composition:
+--      `(MIR ⊑ IR_unopt) × (IR_unopt ⊑ IR_opt) × (IR_opt ⊑ Asm) → (MIR ⊑ Asm)`.
+-- 3. `tv_rejects_mismatch`: any concrete counterexample input `x` satisfying `pre x`
+--    where `src x ≡ ok_val v1`, `tgt x ≡ ok_val v2`, and `v1 ≢ v2` refutes
+--    `RefinesFn pre src tgt` (justifying Z3 SAT tamper rejection).
+-- 4. `tv_rejects_new_ub`: introducing UB/poison on any defined input refutes
+--    `RefinesFn pre src tgt`.
+-- The project also relates this rule to checked addition in ContractElision.
+-- The portable portion includes heap refinement and the certificate instances.
+
+from native.Bridge use no_suc-le-zero
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌<◌, ◌≤◌, ◌+◌, ◌-◌, ◌%◌, ◌/◌, ◌^◌
+from native.Bits use bit_and_step, bit_and_self, bit_and-two-pow-sub-one, bit_and-eq-zero, bit_and_assoc, bit_and_comm, bit_and-zero, bit_or-eq-add
+from native.Nat use pow-suc, mod-eq_of_lt, mod-eq-sub-mod
+from native.Bool use ltb, eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, true, true≢false, not, ◌&&◌, ◌||◌
+from std.Logic use ◌↔◌, ◌≢◌
+from std.Path use ap, subst, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- Part 1: Poison/UB-Aware Evaluation Outcome & Refinement Relation
+-- ---------------------------------------------------------------------------
+
+-- Result of evaluating a function at a concrete input:
+-- either a defined machine word `ok_val v`, or undefined behavior / poison `ub_val`.
+pub data EvalOutcome : Type 0 where
+  ok_val : ℕ → EvalOutcome
+  ub_val : EvalOutcome
+
+-- Injection helper: `ok_val v1 ≡ ok_val v2 → v1 ≡ v2`.
+abbrev un_ok : ℕ → EvalOutcome → ℕ
+un_ok _ (ok_val v) = v
+un_ok d ub_val = d
+
+pub ok_val_inj : {v1 v2 : ℕ} → ok_val v1 ≡ ok_val v2 → v1 ≡ v2
+ok_val_inj h = ap (un_ok 0) h
+
+-- Disjointness helper: `ok_val v ≢ ub_val`.
+abbrev is_ok_type : EvalOutcome → Type 0
+is_ok_type (ok_val _) = Unit {0}
+is_ok_type ub_val = ⊥
+
+pub ok_neq_ub : (v : ℕ) → ok_val v ≡ ub_val → ⊥
+ok_neq_ub v h = subst is_ok_type h tt
+
+-- Alive2-style pointwise refinement: whenever `src` is defined (`ok_val v`),
+-- `tgt` must also be defined with the exact same value `ok_val v` (zero new UB/poison).
+abbrev pub RefinesOutcome : EvalOutcome → EvalOutcome → Type 0
+RefinesOutcome src tgt = (v : ℕ) → src ≡ ok_val v → tgt ≡ ok_val v
+
+-- Function-level refinement under a Danger-proved precondition `pre : A → Type 0`
+-- (encoding `.pfacts` `param_range`, `param_pow2`, `param_nonzero`, `no_overflow`).
+abbrev pub RefinesFn : {A : Type 0} → (A → Type 0) → (A → EvalOutcome) → (A → EvalOutcome) → Type 0
+RefinesFn {A} pre src tgt = (x : A) → pre x → RefinesOutcome (src x) (tgt x)
+
+-- ---------------------------------------------------------------------------
+-- Part 2: Reflexivity, Transitivity, and Pipeline Composition Theorems
+-- ---------------------------------------------------------------------------
+
+pub tv_refines_refl :
+    {A : Type 0} (pre : A → Type 0) (f : A → EvalOutcome) →
+    RefinesFn pre f f
+tv_refines_refl pre f x _ v h = h
+
+-- Core Translation Validation Composition Theorem:
+-- `(MIR ⊑ IR_opt)` ∧ `(IR_opt ⊑ Asm)` → `(MIR ⊑ Asm)`.
+pub tv_composition_sound :
+    {A : Type 0} (pre : A → Type 0) (mir ir_opt asm : A → EvalOutcome) →
+    RefinesFn pre mir ir_opt →
+    RefinesFn pre ir_opt asm →
+    RefinesFn pre mir asm
+tv_composition_sound pre mir ir_opt asm h1 h2 x hx v hmir =
+    h2 x hx v (h1 x hx v hmir)
+
+-- Full 3-stage pipeline composition:
+-- `(MIR ⊑ IR_unopt)` ∧ `(IR_unopt ⊑ IR_opt)` ∧ `(IR_opt ⊑ Asm)` → `(MIR ⊑ Asm)`.
+pub tv_chain_3 :
+    {A : Type 0} (pre : A → Type 0) (mir ir_unopt ir_opt asm : A → EvalOutcome) →
+    RefinesFn pre mir ir_unopt →
+    RefinesFn pre ir_unopt ir_opt →
+    RefinesFn pre ir_opt asm →
+    RefinesFn pre mir asm
+tv_chain_3 pre mir ir_unopt ir_opt asm h1 h2 h3 =
+    tv_composition_sound pre mir ir_opt asm
+      (tv_composition_sound pre mir ir_unopt ir_opt h1 h2)
+      h3
+
+-- Precondition weakening: a refinement proved under a weaker precondition `pre_weak`
+-- holds under any stronger precondition `pre_strong`.
+pub tv_strengthen_pre :
+    {A : Type 0} (pre_strong pre_weak : A → Type 0) (src tgt : A → EvalOutcome) →
+    ((x : A) → pre_strong x → pre_weak x) →
+    RefinesFn pre_weak src tgt →
+    RefinesFn pre_strong src tgt
+tv_strengthen_pre pre_s pre_w src tgt impl ref x hx = ref x (impl x hx)
+
+-- ---------------------------------------------------------------------------
+-- Part 3: Tamper-Rejection Soundness (Counterexample Refutes Refinement)
+-- ---------------------------------------------------------------------------
+
+-- If Z3 finds a SAT counterexample `x` satisfying `pre x` where `src x ≡ ok_val v1`,
+-- `tgt x ≡ ok_val v2`, and `v1 ≢ v2`, then `RefinesFn pre src tgt` is impossible.
+pub tv_rejects_mismatch :
+    {A : Type 0} (pre : A → Type 0) (src tgt : A → EvalOutcome)
+    (x : A) (v1 v2 : ℕ) →
+    pre x → src x ≡ ok_val v1 → tgt x ≡ ok_val v2 → v1 ≢ v2 →
+    RefinesFn pre src tgt → ⊥
+tv_rejects_mismatch pre src tgt x v1 v2 hx hs ht neq ref =
+    let ht1 : tgt x ≡ ok_val v1 = ref x hx v1 hs in
+    let heq : ok_val v1 ≡ ok_val v2 = sym ht1 ∙ ht in
+    neq (ok_val_inj heq)
+
+-- If `tgt` introduces UB/poison on any defined input `x`, refinement is impossible.
+pub tv_rejects_new_ub :
+    {A : Type 0} (pre : A → Type 0) (src tgt : A → EvalOutcome)
+    (x : A) (v : ℕ) →
+    pre x → src x ≡ ok_val v → tgt x ≡ ub_val →
+    RefinesFn pre src tgt → ⊥
+tv_rejects_new_ub pre src tgt x v hx hs ht ref =
+    let ht1 : tgt x ≡ ok_val v = ref x hx v hs in
+    ok_neq_ub v (sym ht1 ∙ ht)
+
+-- Per-function translation validation. Values are unsigned encodings at
+-- their ABI width. Memory is observed at every byte address. A fault
+-- (including poison at a use, ABI violation or an uncovered path) never
+-- validates, even against itself.
+
+-- Coverage is exact multiplicity one. Folding opposite branches preserves
+-- the number of active leaves in any surrounding multiset of paths.
+pub hits : Bool → ℕ
+hits false = 0
+hits true = 1
+
+pub merged_paths : (p q : Bool) →
+    hits (p && q) + hits (p && not q) ≡ hits p
+unfolding hits
+merged_paths false _ = refl
+merged_paths true false = refl
+merged_paths true true = refl
+
+pub jump_path : (p : Bool) → hits (p && true) ≡ hits p
+unfolding hits
+jump_path false = refl
+jump_path true = refl
+
+-- A selected edge is invalid when an earlier edge also matched
+-- or when this edge faults. Both checks have the same guard.
+pub guard_fault : (edge covered fault : Bool) →
+    (edge && (covered || fault)) ≡ ((edge && covered) || (edge && fault))
+guard_fault false _ _ = refl
+guard_fault true _ _ = refl
+
+-- Rotate [lo,hi) to [0,hi-lo) at the same word width. This is also
+-- valid when the interval crosses zero. No signed subtraction is used.
+before_lower : (m x lo : ℕ) → x < m → lo < m → x < lo →
+    (x + m - lo) % m ≡ x + m - lo
+before_lower m x lo small bound before = mod-eq_of_lt omega
+
+after_lower : (m x lo : ℕ) → x < m → lo < m → lo ≤ x →
+    (x + m - lo) % m ≡ x - lo
+after_lower m x lo small bound after =
+    mod-eq-sub-mod omega ∙ mod-eq_of_lt omega ∙ omega
+
+abbrev pub in_range : ℕ → ℕ → ℕ → ℕ → Bool
+in_range m x lo hi = ltb ((x + m - lo) % m) ((hi + m - lo) % m)
+
+pub range_exact : (m x lo hi : ℕ) → x < m → lo < m → hi < m →
+    in_range m x lo hi ≡
+      ((not (ltb x lo) && ltb x hi) || (ltb hi lo && (not (ltb x lo) || ltb x hi)))
+range_exact m x lo hi small lower upper =
+    grind_qf (before_lower m x lo small lower, after_lower m x lo small lower,
+              before_lower m hi lo upper lower, after_lower m hi lo upper lower)
+
+-- A mask bounds possible set bits, independent of the contract. For
+-- disjoint masks the packed value is the natural sum with no carries.
+inside_mask : (x m y : ℕ) → bit_and x m ≡ x → bit_and m y ≡ 0 → bit_and x y ≡ 0
+inside_mask x m y inside empty =
+    ap (λ z. bit_and z y) (sym inside) ∙ bit_and_assoc x m y
+    ∙ ap (bit_and x) empty ∙ bit_and-zero x
+
+pub packed_or : (a b m n : ℕ) → bit_and a m ≡ a → bit_and b n ≡ b →
+    bit_and m n ≡ 0 → bit_or a b ≡ a + b
+packed_or a b m n left right disjoint =
+    bit_or-eq-add a b (inside_mask a m b left
+        (bit_and_comm m b ∙ inside_mask b n m right (bit_and_comm n m ∙ disjoint)))
+
+-- A consecutive group of vector indices 1 .. 2^k - 1 is formed
+-- using LLVM 'or disjoint'. Offset zero is checked independently.
+-- No high bit of the address may silently wrap to a null pointer.
+abbrev pub LaneSafe : ℕ → ℕ → ℕ → Type 0
+LaneSafe base index j =
+    (bit_and index j ≡ 0) × (0 < (base + bit_or index j) % (2 ^ 64))
+
+abbrev pub RunSafe : ℕ → ℕ → ℕ → Type 0
+RunSafe base index k = (j : ℕ) → 0 < j → j < 2 ^ k → LaneSafe base index j
+
+pub cursor_step : (base index k : ℕ) → index % (2 ^ k) ≡ 0 →
+    (base + index) % (2 ^ 64) + (2 ^ k - 1) < 2 ^ 64 → RunSafe base index k
+cursor_step base index k aligned bound j pos narrow =
+    let disjoint : bit_and index j ≡ 0 = bit_and-eq-zero k index j aligned narrow in
+    (disjoint, omega (bit_or-eq-add index j disjoint))
+
+pub cursor_aligned : (base index k : ℕ) → 1 < 2 ^ k → RunSafe base index k →
+    index % (2 ^ k) ≡ 0
+cursor_aligned base index k width safe =
+    sym (bit_and-two-pow-sub-one k index) ∙ (safe (2 ^ k - 1) omega omega).0
+
+pub cursor_wrap : (base index k : ℕ) → RunSafe base index k →
+    2 ^ 64 - (base + index) % (2 ^ 64) < 2 ^ k → ⊥
+cursor_wrap base index k safe wraps =
+    let j = 2 ^ 64 - (base + index) % (2 ^ 64) in
+    let lane : LaneSafe base index j = safe j omega wraps in
+    omega (lane.1, bit_or-eq-add index j lane.0)
+
+-- This is the predicate used directly in generated vector refutations.
+-- The two directions justify compressing a complete, same-base run.
+abbrev pub cursor_fault : ℕ → ℕ → ℕ → Bool
+cursor_fault base index k =
+    not (eqb (index % (2 ^ k)) 0) || ltb (2 ^ 64 - 2 ^ k) ((base + index) % (2 ^ 64))
+
+pub cursor_sound : (base index k : ℕ) → 1 < 2 ^ k → 2 ^ k < 2 ^ 64 →
+    cursor_fault base index k ≡ false → RunSafe base index k
+cursor_sound base index k wide small valid =
+    cursor_step base index k grind_qf grind_qf
+
+pub cursor_complete : (base index k : ℕ) → 1 < 2 ^ k → RunSafe base index k →
+    cursor_fault base index k ≡ false
+cursor_complete base index k width safe =
+    grind_qf (cursor_aligned base index k width safe, cursor_wrap base index k safe)
+
+-- Count set bits in the low w bits, dropping one bit at each step.
+pub population : ℕ → ℕ → ℕ
+population zero _ = 0
+population (suc w) n = n % 2 + population w (n / 2)
+
+pub population_bound : (w n : ℕ) → population w n < suc w
+unfolding population
+population_bound zero _ = omega
+population_bound (suc w) n = omega (population_bound w (n / 2))
+
+population_zero : (w : ℕ) → population w 0 ≡ 0
+unfolding population
+population_zero zero = refl
+population_zero (suc w) = omega (population_zero w)
+
+low_bit : {P : Type 0} → (b : ℕ) → b < 2 → (b ≡ 0 → P) → (b ≡ 1 → P) → P
+low_bit zero h even odd = even refl
+low_bit (suc zero) h even odd = odd refl
+low_bit (suc (suc k)) h even odd = absurd omega
+
+pub population_mask : (w n : ℕ) → bit_and n (n - 1) ≡ 0 → population w n < 2
+unfolding population
+population_mask zero n masked = omega
+population_mask (suc w) n masked =
+    low_bit (n % 2) omega (λ low. omega (population_mask w (n / 2) (even low))) odd
+  where
+    upper : bit_and (n / 2) ((n - 1) / 2) ≡ 0
+    upper = omega (bit_and_step n (n - 1))
+
+    even : n % 2 ≡ 0 → bit_and (n / 2) (n / 2 - 1) ≡ 0
+    even low =
+        let halves : n / 2 - 1 ≡ (n - 1) / 2 = omega in
+        ap (λ m. bit_and (n / 2) m) halves ∙ upper
+
+    odd : n % 2 ≡ 1 → population (suc w) n < 2
+    odd low =
+        let halves : n / 2 ≡ (n - 1) / 2 = omega in
+        let empty : n / 2 ≡ 0 =
+            sym (bit_and_self (n / 2)) ∙ ap (λ m. bit_and (n / 2) m) halves ∙ upper in
+        omega (ap (population w) empty, population_zero w)
+
+population_empty : (w n : ℕ) → n < 2 ^ w → population w n ≡ 0 → n ≡ 0
+unfolding population
+population_empty zero n bound empty = omega
+population_empty (suc w) n bound empty =
+    let rest : n / 2 < 2 ^ w = omega (pow-suc 2 w) in
+    omega (population_empty w (n / 2) rest omega)
+
+pub population_one : (w n : ℕ) → n < 2 ^ w → 0 < n →
+    bit_and n (n - 1) ≡ 0 → population w n ≡ 1
+population_one w n bound pos masked =
+    low_bit (population w n) (population_mask w n masked)
+        (λ empty. absurd (omega (population_empty w n bound empty))) (λ one. one)
+
+-- The independent address in a counterexample is exactly a 64-bit
+-- word. No obligation for an unrepresentable address is needed.
+abbrev pub Address : Type 0
+Address = (k : ℕ) × (k < 2 ^ 64)
+
+origin : Address
+origin = (0, omega)
+
+abbrev pub Heap : Type 0
+Heap = Address → ℕ
+
+-- The encoding quantifies every initial heap as a function on naturals.
+-- Observations keep the low eight bits at each 64-bit address.
+abbrev pub observe : (ℕ → ℕ) → Heap
+observe h k = h k.0 % 256
+
+abbrev pub write_byte : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+write_byte h a b k = cond (eqb k a) b (h k)
+
+abbrev pub preserves_byte : (ℕ → ℕ) → ℕ → ℕ → Bool
+preserves_byte h a b = eqb (h a % 256) b
+
+write_at : (h : ℕ → ℕ) → (a b : ℕ) → b < 256 → write_byte h a b a % 256 ≡ b
+write_at h a b bounded = rw ((eqb-eq-true_iff a a).1 refl) (mod-eq_of_lt bounded)
+
+write_same : (h : ℕ → ℕ) → (a b k : ℕ) → b < 256 → preserves_byte h a b ≡ true →
+    write_byte h a b k % 256 ≡ h k % 256
+write_same h a b k bounded same = grind_qf
+
+-- Comparing just the overwritten byte is both necessary and sufficient
+-- for equality of the entire observable array with the original array.
+pub byte_store_exact : (h : ℕ → ℕ) → (a b : ℕ) → a < 2 ^ 64 → b < 256 →
+    (preserves_byte h a b ≡ true) ↔ (observe (write_byte h a b) ≡ observe h)
+byte_store_exact h a b address bounded =
+    ((λ same. fun_ext (λ k. write_same h a b k.0 bounded same)),
+     (λ same. (eqb-eq-true_iff (h a % 256) b).1
+        (sym (ap (λ f. f (a, address)) same) ∙ write_at h a b bounded)))
+
+-- In an induction step one side may write to an address different from
+-- the other side's. Both updates then have to preserve their old byte.
+abbrev pub same_updates : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → Bool
+same_updates h a b c d =
+    (eqb a c && eqb b d) || (preserves_byte h a b && preserves_byte h c d)
+
+paired_at : (h : ℕ → ℕ) → (a b c d k : ℕ) → b < 256 → d < 256 →
+    same_updates h a b c d ≡ true →
+    write_byte h a b k % 256 ≡ write_byte h c d k % 256
+paired_at h a b c d k left right same = grind_qf
+
+paired_needed : (h : ℕ → ℕ) → (a b c d : ℕ) → b < 256 → d < 256 →
+    write_byte h a b a % 256 ≡ write_byte h c d a % 256 →
+    write_byte h a b c % 256 ≡ write_byte h c d c % 256 →
+    same_updates h a b c d ≡ true
+paired_needed h a b c d left right first second = grind_qf
+
+pub paired_store_exact : (h : ℕ → ℕ) → (a b c d : ℕ) →
+    a < 2 ^ 64 → b < 256 → c < 2 ^ 64 → d < 256 →
+    (same_updates h a b c d ≡ true) ↔
+    (observe (write_byte h a b) ≡ observe (write_byte h c d))
+paired_store_exact h a b c d x left y right =
+    ((λ same. fun_ext (λ k. paired_at h a b c d k.0 left right same)),
+     (λ same. paired_needed h a b c d left right
+        (ap (λ f. f (a, x)) same) (ap (λ f. f (c, y)) same)))
+
+-- The vector case compares ordered sequences of updates. Taking one
+-- equal step preserves extensional equality, even on an earlier address.
+pub update_congruent : (h g : ℕ → ℕ) → (a b c d : ℕ) →
+    observe h ≡ observe g → a ≡ c → b ≡ d →
+    observe (write_byte h a b) ≡ observe (write_byte g c d)
+update_congruent h g a b c d heaps address value = fun_ext step
+  where
+    step : (k : Address) → observe (write_byte h a b) k ≡ observe (write_byte g c d) k
+    step k = grind_qf (ap (λ f. f k) heaps)
+
+pub data Outcome : Type 0 where
+  returned : ℕ → Heap → Outcome
+  fault : Outcome
+
+abbrev pub agrees : Outcome → Outcome → Address → Bool
+agrees (returned a m) (returned b n) k = eqb a b && eqb (m k) (n k)
+agrees (returned _ _) fault _ = false
+agrees fault _ _ = false
+
+abbrev pub SameResult : Outcome → Outcome → Type 0
+SameResult f g = (v : ℕ) × (m : Heap) × (f ≡ returned v m) × (g ≡ returned v m)
+
+both : (p q : Bool) → (p && q) ≡ true → (p ≡ true) × (q ≡ true)
+both true true clean = (refl, refl)
+both true false clean = absurd (false≢true clean)
+both false q clean = absurd (false≢true clean)
+
+-- For a symbolic execution the counterexample query includes the negation
+-- of this predicate. Pointwise equality at arbitrary addresses suffices
+-- for equality of the entire final store.
+pub observations_sound :
+    (f g : Outcome) → ((k : Address) → agrees f g k ≡ true) → SameResult f g
+observations_sound fault g clean = absurd (false≢true (clean origin))
+observations_sound (returned a m) fault clean = absurd (false≢true (clean origin))
+observations_sound (returned a m) (returned b n) clean =
+    (a, m, refl, rw (sym values, sym bytes) refl)
+  where
+    values : a ≡ b
+    values = (eqb-eq-true_iff a b).0 (both (eqb a b) (eqb (m origin) (n origin)) (clean origin)).0
+    bytes : m ≡ n
+    bytes = fun_ext (λ k. (eqb-eq-true_iff (m k) (n k)).0
+        (both (eqb a b) (eqb (m k) (n k)) (clean k)).1)
+
+abbrev pub Refines : {A : Type 0} → (A → Type 0) → (A → Outcome) → (A → Outcome) → Type 0
+Refines requires f g = (x : _) → requires x → SameResult (f x) (g x)
+
+pub compose : {A : Type 0} → (requires : A → Type 0) → (mir ir_opt asm : A → Outcome) →
+    Refines requires mir ir_opt → Refines requires ir_opt asm → Refines requires mir asm
+compose requires mir ir_opt asm first second x valid =
+    let p = first x valid in
+    let q = second x valid in
+    (p.0, p.1, p.2, q.3 ∙ sym q.2 ∙ p.3)
+
+abbrev pub NoCounterexample :
+    {A : Type 0} → (A → Type 0) → (A → Outcome) → (A → Outcome) → Type 0
+NoCounterexample requires f g = (x : _) → requires x → (k : Address) → agrees (f x) (g x) k ≡ true
+
+pub checked : {A : Type 0} → (requires : A → Type 0) → (mir raw opt asm : A → Outcome) →
+    NoCounterexample requires mir raw → NoCounterexample requires raw opt →
+    NoCounterexample requires opt asm → Refines requires mir asm
+checked requires mir raw opt asm a b c =
+    compose requires mir opt asm
+      (compose requires mir raw opt
+        (λ x h. observations_sound (mir x) (raw x) (a x h))
+        (λ x h. observations_sound (raw x) (opt x) (b x h)))
+      (λ x h. observations_sound (opt x) (asm x) (c x h))
+
+-- Concrete evaluation of the decision list in refine::scalar. The
+-- accumulated conflict bit records a second match or a fault on any
+-- selected edge. An inactive edge cannot hide a prior fault.
+pub data Exits : Type 0 where
+  none : Exits
+  branch : Exits → Bool → Bool → ℕ → Heap → Exits
+
+abbrev pub matched : Exits → Bool
+matched none = false
+matched (branch xs p _ _ _) = matched xs || p
+
+abbrev pub conflict : Exits → Bool
+conflict none = false
+conflict (branch xs p bad _ _) = conflict xs || (p && (matched xs || bad))
+
+abbrev pub selected : Exits → Outcome
+selected none = fault
+selected (branch xs false _ _ _) = selected xs
+selected (branch xs true _ v m) = returned v m
+
+-- The sole active exit is safe and has precisely the selected value
+-- and memory. Earlier rows cannot be shadowed by a second active row.
+pub data Only : Exits → Outcome → Type 0 where
+  current : {xs : Exits} {v : ℕ} {m : Heap} → matched xs ≡ false →
+    Only (branch xs true false v m) (returned v m)
+  earlier : {xs : Exits} {o : Outcome} {bad : Bool} {v : ℕ} {m : Heap} →
+    Only xs o → Only (branch xs false bad v m) o
+
+neither : (p q : Bool) → (p || q) ≡ false → (p ≡ false) × (q ≡ false)
+neither false false clean = (refl, refl)
+neither true q clean = absurd (true≢false clean)
+neither false true clean = absurd (true≢false clean)
+
+match_before : (p : Bool) → (p || false) ≡ true → p ≡ true
+match_before false clean = absurd (false≢true clean)
+match_before true clean = refl
+
+pub unique_exit : (xs : Exits) → matched xs ≡ true → conflict xs ≡ false →
+    Only xs (selected xs)
+unique_exit none has_match clean = absurd (false≢true has_match)
+unique_exit (branch xs false b v m) has_match clean =
+    earlier (unique_exit xs (match_before (matched xs) has_match) (neither (conflict xs) false clean).0)
+unique_exit (branch xs true false v m) has_match clean =
+    current (neither (matched xs) false (neither (conflict xs) (matched xs || false) clean).1).0
+unique_exit (branch xs true true v m) has_match clean =
+    absurd (true≢false (neither (matched xs) true
+        (neither (conflict xs) (matched xs || true) clean).1).1)
+
+-- The scalar and grouped implementations may use different numbers of
+-- instructions between cutpoints. Every subsequent segment represents
+-- strictly fewer pending bytes in the forward or reverse traversal.
+pub forward_progress : (i n w : ℕ) → 0 < w → i + w < n → n - (i + w) < n - i
+forward_progress i n w positive more = omega
+
+pub reverse_progress : (i stride : ℕ) → 0 < stride → stride < i → i - stride < i
+reverse_progress i stride positive more = omega
+
+-- Inductive validation can also compare all the implementations to one
+-- scalar specification. A defined common result makes these checks symmetric.
+pub from_common : {A : Type 0} → (requires : A → Type 0) → (source f g : A → Outcome) →
+    Refines requires source f → Refines requires source g → Refines requires f g
+from_common requires source f g left right x valid =
+    let p = left x valid in
+    let q = right x valid in
+    (p.0, p.1, p.3, q.3 ∙ sym q.2 ∙ p.2)
+
+-- A finite execution from a cutpoint. A step of a vectorized program may
+-- correspond to several scalar steps. The relation includes the live-in
+-- invariant, including the cursor, accumulator and byte memory.
+pub data Run {S : Type 0} (step : S → S → Type 0) (done : S → Outcome → Type 0) :
+    S → Outcome → Type 0 where
+  stop : {s : S} {o : Outcome} → done s o → Run step done s o
+  more : {s t : S} {o : Outcome} → step s t → Run step done t o → Run step done s o
+
+-- A matching sequence of scalar steps may have any positive length.
+pub data Steps {S : Type 0} (step : S → S → Type 0) : S → S → Type 0 where
+  one : {s t : S} → step s t → Steps step s t
+  many : {s t u : S} → step s t → Steps step t u → Steps step s u
+
+pub prefix_run : {S : Type 0} → (step : S → S → Type 0) → (done : S → Outcome → Type 0) →
+    {s t : S} → {o : Outcome} → Steps step s t → Run step done t o → Run step done s o
+prefix_run step done (one h) tail = more h tail
+prefix_run step done (many h hs) tail = more h (prefix_run step done hs tail)
+
+pub record Simulation (S T : Type 0) : Type 1 where
+  pub scalar : S → S → Type 0
+  pub machine : T → T → Type 0
+  pub finish_s : S → Outcome → Type 0
+  pub finish_m : T → Outcome → Type 0
+  pub live : S → T → Type 0
+  pub body : {s : S} → {t u : T} → live s t → machine t u →
+    (s' : S) × (Steps scalar s s') × (live s' u)
+  pub exit_agrees : {s : S} → {t : T} → {o : Outcome} → live s t → finish_m t o →
+    Run scalar finish_s s o
+
+pub simulate : {S T : Type 0} → (r : Simulation S T) →
+    {s : S} → {t : T} → {o : Outcome} → r.live s t → Run r.machine r.finish_m t o →
+    Run r.scalar r.finish_s s o
+simulate r live (stop last) = r.exit_agrees live last
+simulate r live (more step tail) =
+    let advance = r.body live step in
+    prefix_run r.scalar r.finish_s advance.1 (simulate r advance.2 tail)
+
+-- A covered cutpoint returns a defined answer or advances to a smaller
+-- rank. A partition gap, fault, bad transition or failure to decrease
+-- would produce a witness for one of the generated counterexample queries.
+pub data Progress {T : Type 0} (W : Type 0)
+    (step : T → T → Type 0) (done : T → Outcome → Type 0)
+    (rank : T → ℕ) (t : T) : Type 0 where
+  finished : (value : ℕ) → (heap : Heap) → done t (returned value heap) → Progress W step done rank t
+  advance : (u : T) → step t u → rank u < rank t → Progress W step done rank t
+  bad : W → Progress W step done rank t
+
+abbrev pub Matched : {S T : Type 0} → Simulation S T → S → T → Type 0
+Matched r s t =
+    (v : ℕ) × (m : Heap) ×
+    (Run r.scalar r.finish_s s (returned v m)) × (Run r.machine r.finish_m t (returned v m))
+
+abbrev pub CoveredSteps : {S T : Type 0} → Type 0 → Simulation S T → (T → ℕ) → Type 0
+CoveredSteps W r rank =
+    (s : _) → (t : _) → r.live s t → Progress W r.machine r.finish_m rank t
+
+less_fuel : (x y f : ℕ) → x < y → y < suc f → x < f
+less_fuel x y f smaller bounded = omega
+
+-- The bound is a proof argument. No unrolling limit is imposed on the
+-- length of a slice. Each grouped step may simulate many scalar steps.
+bounded_run : {S T W : Type 0} → (W → ⊥) → (r : Simulation S T) → (rank : T → ℕ) →
+    CoveredSteps W r rank → (fuel : ℕ) → (s : S) → (t : T) → r.live s t →
+    rank t < fuel → Progress W r.machine r.finish_m rank t → Matched r s t
+bounded_run reject r rank cover zero s t live bound choice = absurd (no_suc-le-zero bound)
+bounded_run reject r rank cover (suc f) s t live bound (bad w) = absurd (reject w)
+bounded_run reject r rank cover (suc f) s t live bound (finished v m last) =
+    (v, m, r.exit_agrees live last, stop last)
+bounded_run reject r rank cover (suc f) s t live bound (advance u step smaller) =
+    let a = r.body live step in
+    let tail = bounded_run reject r rank cover f a.0 u a.2
+                 (less_fuel (rank u) (rank t) f smaller bound) (cover a.0 u a.2) in
+    (tail.0, tail.1, prefix_run r.scalar r.finish_s a.1 tail.2, more step tail.3)
+
+abbrev pub Total : Type 0 → Type 1
+Total W = (S T : Type 0) → (r : Simulation S T) → (rank : T → ℕ) →
+    CoveredSteps W r rank → (s : S) → (t : T) → r.live s t → Matched r s t
+
+rank_bound : (n : ℕ) → n < suc n
+rank_bound n = omega
+
+pub total : {W : Type 0} → (W → ⊥) → Total W
+total reject S T r rank cover s t live =
+    bounded_run reject r rank cover (suc (rank t)) s t live (rank_bound (rank t)) (cover s t live)
+
+-- The Boolean form has the same polarity as a counterexample query.
+-- It must be false for every input and every observable byte.
+abbrev pub Excludes : {A : Type 0} → (A → Bool) → (A → Outcome) → (A → Outcome) → Type 0
+Excludes pre f g = (x : _) → (k : Address) → (pre x && not (agrees (f x) (g x) k)) ≡ false
+
+when_valid : (p q : Bool) → p ≡ true → (p && not q) ≡ false → q ≡ true
+when_valid false q valid excluded = absurd (false≢true valid)
+when_valid true false valid excluded = absurd (true≢false excluded)
+when_valid true true valid excluded = refl
+
+pub excludes_sound : {A : Type 0} → (pre : A → Bool) → (f g : A → Outcome) →
+    Excludes pre f g → NoCounterexample (λ x. pre x ≡ true) f g
+excludes_sound pre f g excluded x clean k =
+    when_valid (pre x) (agrees (f x) (g x) k) clean (excluded x k)
+
+-- Each leaf contains actual arguments, their word bounds and evidence
+-- that its counterexample test was true. Combine independent obligations
+-- without confusing the proof of one query with that of a different one.
+pub data Failure (L R : Type 0) : Type 0 where
+  left_bad : L → Failure L R
+  right_bad : R → Failure L R
+
+pub reject_pair : {P Q L R : Type 0} →
+    (P → L → ⊥) → (Q → R → ⊥) → (P × Q) → Failure L R → ⊥
+reject_pair l r proofs (left_bad x) = l proofs.0 x
+reject_pair l r proofs (right_bad x) = r proofs.1 x
+
+-- The trusted lifter must map each possible semantic disagreement to
+-- a violating input of one *particular* generated query. It supplies
+-- neither a refutation nor a refinement proof.
+abbrev pub Covers : {A : Type 0} → Type 0 → (A → Bool) →
+    (A → Outcome) → (A → Outcome) → Type 0
+Covers violation pre f g =
+    (x : _) → (k : Address) → (pre x && not (agrees (f x) (g x) k)) ≡ true → violation
+
+cannot_be_true : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+cannot_be_true false impossible = refl
+cannot_be_true true impossible = absurd (impossible refl)
+
+pub covered : {A W : Type 0} → (pre : A → Bool) → (f g : A → Outcome) →
+    (W → ⊥) → Covers W pre f g → Excludes pre f g
+covered pre f g reject lift x k =
+    cannot_be_true (pre x && not (agrees (f x) (g x) k)) (λ h. reject (lift x k h))
+
+-- Projecting a concrete disagreement to the generated obligations
+-- suffices to derive coverage, safety and a common result. This also
+-- applies when the checker splits coverage, safety and result queries.
+abbrev pub invalid : Exits → Bool
+invalid xs = not (matched xs) || conflict xs
+
+abbrev pub discrepancy : Exits → Exits → Address → Bool
+discrepancy xs ys k =
+    (invalid xs || invalid ys) || not (agrees (selected xs) (selected ys) k)
+
+negated : (p : Bool) → not p ≡ false → p ≡ true
+negated true h = refl
+negated false h = absurd (true≢false h)
+
+safe_exit : (xs : Exits) → invalid xs ≡ false → Only xs (selected xs)
+safe_exit xs clean =
+    let safe = neither (not (matched xs)) (conflict xs) clean in
+    unique_exit xs (negated (matched xs) safe.0) safe.1
+
+abbrev pub Scalar : Type 0 → Type 0
+Scalar W = (xs ys : Exits) → ((k : Address) → discrepancy xs ys k ≡ true → W) →
+    (Only xs (selected xs)) × (Only ys (selected ys)) ×
+    (SameResult (selected xs) (selected ys))
+
+pub scalar_sound : {W : Type 0} → (W → ⊥) → Scalar W
+scalar_sound reject xs ys lift =
+    (safe_exit xs safe.0, safe_exit ys safe.1,
+     observations_sound (selected xs) (selected ys)
+        (λ k. negated (agrees (selected xs) (selected ys) k) (parts k).1))
+  where
+    parts : (k : Address) → ((invalid xs || invalid ys) ≡ false) ×
+        (not (agrees (selected xs) (selected ys) k) ≡ false)
+    parts k = neither (invalid xs || invalid ys)
+        (not (agrees (selected xs) (selected ys) k))
+        (cannot_be_true (discrepancy xs ys k) (λ h. reject (lift k h)))
+
+    safe : (invalid xs ≡ false) × (invalid ys ≡ false)
+    safe = neither (invalid xs) (invalid ys) (parts origin).0
+
+-- The indices prevent splicing two different intermediate programs.
+-- The remaining premises interpret the domain witness and the lifting
+-- of disagreements for the programs indexed by these five digests.
+abbrev pub Digest : Type 0
+Digest = ℕ × ℕ × ℕ × ℕ
+
+-- Each link has its own violation type. The first comparison cannot
+-- discharge the last one, even if two of their queries are identical.
+abbrev pub Certificate : Type 0 → Type 0 → Type 0 → Type 0 →
+    Digest → Digest → Digest → Digest → Digest → Type 1
+Certificate sample first second third domain mir raw opt machine =
+    (A : Type 0) → (pre : Digest → A → Bool) → (run : Digest → A → Outcome) →
+    (sample → (x : A) × (pre domain x ≡ true)) →
+    Covers first (pre domain) (run mir) (run raw) →
+    Covers second (pre domain) (run raw) (run opt) →
+    Covers third (pre domain) (run opt) (run machine) →
+    ((x : A) × (pre domain x ≡ true)) ×
+      Refines (λ x. pre domain x ≡ true) (run mir) (run machine)
+
+pub attest : {S U V W : Type 0} → S → (U → ⊥) → (V → ⊥) → (W → ⊥) →
+    (domain mir raw opt machine : Digest) → Certificate S U V W domain mir raw opt machine
+attest sample lower optimize emit domain mir raw opt machine A pre run witness a b c =
+    (witness sample,
+     checked (λ x. pre domain x ≡ true) (run mir) (run raw) (run opt) (run machine)
+       (excludes_sound (pre domain) (run mir) (run raw)
+         (covered (pre domain) (run mir) (run raw) lower a))
+       (excludes_sound (pre domain) (run raw) (run opt)
+         (covered (pre domain) (run raw) (run opt) optimize b))
+       (excludes_sound (pre domain) (run opt) (run machine)
+         (covered (pre domain) (run opt) (run machine) emit c)))
+
+abbrev pub Discharged : Type 0 → Type 0 → Type 1
+Discharged P W = P × (W → ⊥) × Total W × Scalar W
+
+pub discharge : {P W : Type 0} → P → (P → W → ⊥) → Discharged P W
+discharge proofs eliminate = (proofs, eliminate proofs, total (eliminate proofs), scalar_sound (eliminate proofs))
+
+abbrev pub Evidence : Type 0 → Type 0 → Type 0 → Type 0 → Type 0 → Type 0 → Type 0 →
+    Digest → Digest → Digest → Digest → Digest → Type 1
+Evidence S P U Q V R W domain mir raw opt machine =
+    S × Discharged P U × Discharged Q V × Discharged R W ×
+    Certificate S U V W domain mir raw opt machine
+
+pub pack : {S P U Q V R W : Type 0} → S →
+    Discharged P U → Discharged Q V → Discharged R W →
+    (domain mir raw opt machine : Digest) → Evidence S P U Q V R W domain mir raw opt machine
+pack sample lower optimize emit domain mir raw opt machine =
+    (sample, lower, optimize, emit,
+     attest sample lower.1 optimize.1 emit.1 domain mir raw opt machine)
+
+-- Forgetting the heap in a successful receipt gives the scalar refinement
+-- above. A byte mismatch alone is enough to refute the stronger theorem.
+abbrev pub scalar_value : Outcome → EvalOutcome
+scalar_value (returned v _) = ok_val v
+scalar_value fault = ub_val
+
+pub scalar_refinement : {A : Type 0} → (pre : A → Type 0) → (f g : A → Outcome) →
+    Refines pre f g → RefinesFn pre (λ x. scalar_value (f x)) (λ x. scalar_value (g x))
+scalar_refinement pre f g valid x input v h =
+    let p = valid x input in ap scalar_value (p.3 ∙ sym p.2) ∙ h
+
+abbrev final_byte : Address → Outcome → ℕ
+final_byte k (returned _ h) = h k
+final_byte k fault = 0
+
+pub tv_rejects_changed_byte : {A : Type 0} → (pre : A → Type 0) → (f g : A → Outcome) →
+    (x : A) → (k : Address) → pre x → final_byte k (f x) ≢ final_byte k (g x) →
+    Refines pre f g → ⊥
+tv_rejects_changed_byte pre f g x k input diff valid =
+    let p = valid x input in diff (ap (final_byte k) (p.2 ∙ sym p.3))

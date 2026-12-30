@@ -49,6 +49,22 @@ const USAGE: &str = "usage:
       an opaque Rust value as its Box. An extern \"Rust\" import's symbol is its rattle_shim_ function,
       which `rattle shims` writes; with --shims FILE it is the one FILE defines for the import's path,
       and the emit fails if the MIR names another
+  mir-llvm emit --verify-codegen --crate NAME [--proof-facts FILE] [--target x86_64|aarch64]
+                --output FILE.o MIR...
+      prove the selected native exports through LLVM -O3, including actual disassembly.
+      A fact file selects its named functions and supplies the assumed input domain.
+      Without fact files, check all concrete functions of NAME. Optionally select exact
+      exports with repeated --verify-codegen-fn NAME. See src/tv/README.md.
+      FILE.ll selects the unoptimized IR as primary output. Both forms produce FILE.tv/
+      with the native object, inputs, SMT queries, AnTT checks and per-function .tvcert files
+  mir-llvm emit --verify-codegen --verified PROGRAM --sha256 HEX [--references FILE]...
+                --proof-facts FILE [--target ..] --output FILE.o
+      extract and validate the selected functions of the verdict's main crate.
+      Reads no additional bodies. Produces a library object, not an executable.
+  mir-llvm verify-codegen FILE.ll [--target aarch64|x86_64] [--proof-facts FILE] [--fn NAME]...
+      check the LLVM-to-object steps only for standalone scalar IR. No MIR claim.
+  mir-llvm replay-codegen FILE
+      repeat the translation and verification from FILE.tv/ and compare every artifact
   mir-llvm emit --verified PROGRAM --sha256 HEX [--references FILE]... [--features FILE]... [--hints FILE]...
                 [--target ..] [--target-cpu NAME] [--target-feature ..] [--no-alias-attributes]
                 [--machine acquire-release|weak] --output FILE.ll
@@ -75,8 +91,12 @@ const USAGE: &str = "usage:
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let outcome = match arguments.first().map(String::as_str) {
-        Some("emit") => emit_command(&arguments[1..]),
-        Some("verify-codegen") => verify_codegen_command(&arguments[1..]),
+        Some("emit") => emit_command(&arguments[1..], false),
+        Some("verify-codegen") => tv::standalone(&arguments[1..]),
+        Some("replay-codegen") if arguments.len() == 2 => tv::replay(&arguments[1]),
+        Some(option) if option.starts_with("--") && arguments.iter().any(|a| a == "--verify-codegen") => {
+            emit_command(&arguments, false)
+        }
         Some("dump") if arguments.len() >= 2 => dump_command(&arguments[1], &arguments[2..]),
         Some("erase") if arguments.len() == 3 => erase_command(&arguments[1], &arguments[2]),
         Some("roundtrip") => roundtrip_command(&arguments[1..]),
@@ -89,7 +109,7 @@ fn main() {
     }
 }
 
-fn emit_command(arguments: &[String]) -> Result<(), String> {
+fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
     let mut crate_name = None;
     let mut verdict = None;
     let mut sha256 = None;
@@ -97,8 +117,11 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
     let mut feature_files = Vec::new();
     let mut hint_files = Vec::new();
     let mut proof_fact_files = Vec::new();
-    let mut verify_codegen = false;
-    let mut verify_codegen_fns = Vec::new();
+    let mut selected = Vec::new();
+    let verify_codegen = arguments.iter().any(|a| a == "--verify-codegen");
+    if verify_codegen {
+        tv::check_arguments(arguments)?;
+    }
     let mut target_cpu = None;
     let mut target_features = Vec::new();
     let mut target_triple = None;
@@ -126,9 +149,10 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
             "--references" => references.push(words.next().ok_or(USAGE)?.clone()),
             "--features" => feature_files.push(words.next().ok_or(USAGE)?.clone()),
             "--hints" => hint_files.push(words.next().ok_or(USAGE)?.clone()),
+            "--verify-codegen" => {}
+            "--verify-codegen-fn" if verify_codegen => selected.push(words.next().ok_or(USAGE)?.clone()),
+            "--verify-codegen-fn" => return Err("--verify-codegen-fn needs --verify-codegen".into()),
             "--proof-facts" => proof_fact_files.push(words.next().ok_or(USAGE)?.clone()),
-            "--verify-codegen" => verify_codegen = true,
-            "--verify-codegen-fn" => verify_codegen_fns.push(words.next().ok_or(USAGE)?.clone()),
             "--target-cpu" => target_cpu = Some(words.next().ok_or(USAGE)?.clone()),
             "--target-triple" => target_triple = Some(words.next().ok_or(USAGE)?.clone()),
             "--target-datalayout" => target_datalayout = Some(words.next().ok_or(USAGE)?.clone()),
@@ -171,6 +195,21 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
         return Err(USAGE.to_string());
     }
     let verified = verdict.is_some();
+    let mut tv_verdict = None;
+    if verify_codegen {
+        if unwinds || shard_dir.is_some() || shims.is_some() || machine == emit::Machine::Weak {
+            return Err("--verify-codegen needs unsharded MIR and a supported machine".into());
+        }
+        if let Some(path) = &verdict {
+            if !inputs.is_empty() || proof_fact_files.is_empty() {
+                return Err("TV of a verdict requires --proof-facts and no additional MIR".into());
+            }
+            tv_verdict = Some(tv::Verdict::open(path, sha256.as_deref().ok_or(USAGE)?)?);
+        } else {
+            library = true;
+            hosted = true;
+        }
+    }
     if shims.is_some() && !hosted {
         return Err(format!("--shims goes with --hosted\n{USAGE}"));
     }
@@ -180,20 +219,40 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
     if library && verified {
         return Err(format!("--lib cannot be combined with --verified\n{USAGE}"));
     }
-    let lib_crate = if library {
+    let lib_crate = if let Some(whole) = &tv_verdict {
+        Some(whole.krate.clone())
+    } else if library {
         crate_name.clone()
     } else {
         None
     };
-    let (program, main) = match verdict {
-        Some(path) => {
+    let bundle = if verify_codegen {
+        if target_cpu.is_some() || !target_features.is_empty() || !alias_attributes || !inline_hints {
+            return Err("--verify-codegen needs the native target defaults".into());
+        }
+        let config = tv::Config {
+            selected: &selected,
+            verdict: tv_verdict.as_ref().map(|v| v.bytes.as_slice()),
+            krate: lib_crate.as_deref().ok_or(USAGE)?,
+            target,
+            triple: target_triple.as_deref().unwrap_or(target.triple()),
+            layout: target_datalayout.as_deref().unwrap_or(target.datalayout()),
+        };
+        let files = if verified { &mut references } else { &mut inputs };
+        Some(tv::Bundle::start(config, output.as_deref().ok_or(USAGE)?, replay, files, &mut proof_fact_files)?)
+    } else {
+        None
+    };
+    let (mut program, main) = match (tv_verdict, verdict) {
+        (Some(whole), _) => whole.program(&references)?,
+        (None, Some(path)) => {
             if crate_name.is_some() || !inputs.is_empty() {
                 return Err(format!("--verified takes the whole program from {path}, so no --crate or MIR\n{USAGE}"));
             }
             let sha256 = sha256.ok_or_else(|| format!("--verified needs the --sha256 that the verdict's file had\n{USAGE}"))?;
             verified_program(&path, &sha256, &references)?
         }
-        None => {
+        (None, None) => {
             if sha256.is_some() || !references.is_empty() || !feature_files.is_empty() || !hint_files.is_empty() {
                 return Err(format!("--sha256, --references, --features and --hints go with --verified\n{USAGE}"));
             }
@@ -205,6 +264,13 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
     if lib_crate.is_none() && !program.functions.contains_key(&main) {
         return Err(format!("no main, {main:#x}, in the MIR"));
     }
+    let mut validation = if let Some(bundle) = bundle {
+        Some(tv::Validation::prepare(
+            bundle, &mut program, lib_crate.as_deref().ok_or(USAGE)?, &proof_fact_files, &selected,
+        )?)
+    } else {
+        None
+    };
     let mut module = emit::Module::new(&program, target);
     module.alias_attributes = alias_attributes;
     module.machine = machine;
@@ -232,8 +298,12 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
             module.hints = hints::Hints::read(&inputs)?;
         }
     }
-    for path in &proof_fact_files {
-        module.proof_facts.read_file(path)?;
+    if let Some(tv) = &mut validation {
+        tv.lower(&mut module);
+    } else {
+        for path in &proof_fact_files {
+            module.proof_facts.read_file(path)?;
+        }
     }
     module.proof_facts.verify_program(&program)?;
     if unwinds {
@@ -255,23 +325,16 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
     } else {
         let output = output.unwrap();
         let text = match lib_crate.as_deref() {
-            Some(name) => module.emit_library(name)?,
+            Some(name) => module.emit_library(validation.as_ref().map_or(name, |tv| tv.root.as_str()))?,
             None => module.emit_program(main)?,
         };
-        std::fs::write(&output, text).map_err(|e| format!("{output}: {e}"))?;
-        if verify_codegen {
-            let cert = tv::verify_codegen_file(
-                std::path::Path::new(&output),
-                target,
-                &module.proof_facts,
-                &verify_codegen_fns,
-            )?;
-            eprintln!(
-                "mir-llvm: verify-codegen OK ({} function(s) proved in Z3, digest={})",
-                cert.functions.len(),
-                &cert.overall_digest[..16],
-            );
+        if let Some(tv) = validation {
+            if !module.failures.is_empty() {
+                return Err(format!("TV refused unsupported MIR: {}", module.failures.join(", ")));
+            }
+            return tv.verify(&program, text);
         }
+        std::fs::write(&output, text).map_err(|e| format!("{output}: {e}"))?;
     }
     if !module.intrinsic_fallbacks.is_empty() {
         let sites: Vec<String> = module
@@ -294,40 +357,6 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
         }
         eprintln!("{} functions are stubs that stop the program if they are called", module.failures.len());
     }
-    Ok(())
-}
-
-fn verify_codegen_command(arguments: &[String]) -> Result<(), String> {
-    let mut ll_path = None;
-    let mut target = Target::Aarch64;
-    let mut proof_fact_files = Vec::new();
-    let mut filter_fns = Vec::new();
-    let mut words = arguments.iter();
-    while let Some(word) = words.next() {
-        match word.as_str() {
-            "--ll" => ll_path = words.next().cloned(),
-            "--target" => {
-                let name = words.next().ok_or(USAGE)?;
-                target = Target::parse(name).ok_or_else(|| format!("no target {name}"))?;
-            }
-            "--proof-facts" => proof_fact_files.push(words.next().ok_or(USAGE)?.clone()),
-            "--fn" => filter_fns.push(words.next().ok_or(USAGE)?.clone()),
-            _ => {
-                if ll_path.is_none() {
-                    ll_path = Some(word.clone());
-                } else {
-                    filter_fns.push(word.clone());
-                }
-            }
-        }
-    }
-    let ll_path = ll_path.ok_or("usage: mir-llvm verify-codegen FILE.ll [--target aarch64|x86_64] [--proof-facts FILE] [--fn NAME]...")?;
-    let mut facts = proofs::ProofFacts::default();
-    for path in &proof_fact_files {
-        facts.read_file(path)?;
-    }
-    let cert = tv::verify_codegen_file(std::path::Path::new(&ll_path), target, &facts, &filter_fns)?;
-    println!("{}", cert.to_json());
     Ok(())
 }
 

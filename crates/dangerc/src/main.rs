@@ -471,7 +471,9 @@ fn main() -> ExitCode {
         danger_rt::check::give_back_blocks_over(1 << 20);
     }
     let gated = matches!(all.first().map(String::as_str), Some("check" | "prove")) && all.iter().take_while(|a| *a != "--").any(|a| a == "--gates");
-    let done = if gated && verdict::asked(&all) {
+    let done = if verified_codegen::requested(&all) {
+        verified_codegen::run()
+    } else if gated && verdict::asked(&all) {
         Err("--verdict and --gates do not go together: a gate's answer is already its verdict".into())
     } else if gated {
         gates::run(all)
@@ -1419,11 +1421,10 @@ fn prove_direct_contracts(invocation: &Invocation, file: &Path, text: &str) -> R
     prove_program_contracts(invocation, file, &program, None, Some(text))
 }
 
-fn prove_program_contracts(
+fn contract_report(
     invocation: &Invocation, file: &Path, program: &ast::Program,
     files: Option<&std::collections::BTreeMap<String, PathBuf>>,
-    source: Option<&str>,
-) -> Result<ExitCode, String> {
+) -> Result<(ExitCode, formal::control::contracts::ContractReport), String> {
     use formal::control::contracts::{self, ContractProofMethod, ContractVerdict};
     let display = file.display().to_string();
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("module");
@@ -1520,13 +1521,23 @@ fn prove_program_contracts(
             println!("{}: {line}{}", f.severity.label(), f.message);
         }
         println!(
-            "RESULT: {} ({} of {} function contracts proved)",
+            "{}: {} ({} of {} function contracts proved)",
+            if invocation.command == "build" { "CONTRACTS" } else { "RESULT" },
             outcome.to_uppercase(),
             report.proved.len(),
             report.results.len()
         );
     }
-    if code == 0 {
+    Ok((ExitCode::from(code), report))
+}
+
+fn prove_program_contracts(
+    invocation: &Invocation, file: &Path, program: &ast::Program,
+    files: Option<&std::collections::BTreeMap<String, PathBuf>>,
+    source: Option<&str>,
+) -> Result<ExitCode, String> {
+    let (code, report) = contract_report(invocation, file, program, files)?;
+    if code == ExitCode::SUCCESS {
         if let Some(out_path) = &invocation.output {
             let text = source.ok_or("--output requires one Rust source file")?;
             let stripped = cargo::contracts::strip_attributes(text)?;
@@ -1566,7 +1577,1285 @@ fn prove_program_contracts(
             );
         }
     }
-    Ok(ExitCode::from(code))
+    Ok(code)
+}
+
+/// The opt-in path never routes a source file through Cargo, falls back to a
+/// native build, or accepts pass-through compiler flags. A successful build
+/// must produce evidence for the exact set of source contracts just proved.
+mod verified_codegen {
+    use super::*;
+    use formal::control::contracts::{ContractProofMethod, ContractReport, ContractVerdict};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::process::Stdio;
+
+    const USAGE: &str = "danger build FILE.rs --release --verify-codegen [-o FILE.o] [--lib] [--backend llvm] [--target aarch64|x86_64]";
+    const LIBRARIES: &str = "core,os,access,heap,global,alloc,std";
+
+    pub(super) fn requested(args: &[String]) -> bool {
+        args.iter()
+            .take_while(|a| *a != "--")
+            .any(|a| a == "--verify-codegen" || a.starts_with("--verify-codegen="))
+    }
+
+    struct Request {
+        file: PathBuf,
+        output: PathBuf,
+        target: Target,
+    }
+    fn parse(args: &[String]) -> Result<Request, String> {
+        let mut args = args.iter().map(String::as_str);
+        if !matches!(args.next(), Some("build" | "b")) {
+            return Err(USAGE.into());
+        }
+        let mut file = None;
+        let mut output = None;
+        let mut target = Target::host();
+        let mut seen = BTreeSet::new();
+        while let Some(arg) = args.next() {
+            if !arg.starts_with('-') {
+                if file.replace(PathBuf::from(arg)).is_some() {
+                    return Err(USAGE.into());
+                }
+                continue;
+            }
+            let (key, inline) = arg
+                .split_once('=')
+                .map_or((arg, None), |(k, v)| (k, Some(v)));
+            let key = match key {
+                "-o" => "--output",
+                "-r" => "--release",
+                k => k,
+            };
+            if !seen.insert(key) {
+                return Err(format!("pass {key} only once"));
+            }
+            match key {
+                "--release" | "--verify-codegen" | "--lib" if inline.is_none() => {}
+                "--output" | "--backend" | "--target" => {
+                    let value = inline
+                        .or_else(|| args.next())
+                        .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                        .ok_or_else(|| format!("{key} requires a value"))?;
+                    match key {
+                        "--output" => output = Some(PathBuf::from(value)),
+                        "--target" => target = Target::parse(value)?,
+                        _ if value != "llvm" => {
+                            return Err("--verify-codegen requires --backend llvm".into());
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported option `{arg}` with --verify-codegen. {USAGE}"
+                    ));
+                }
+            }
+        }
+        let file = file
+            .filter(|f| f.extension().is_some_and(|e| e == "rs"))
+            .ok_or(USAGE)?;
+        if !seen.contains("--verify-codegen") || !seen.contains("--release") {
+            return Err(USAGE.into());
+        }
+        if target == Target::Riscv64 || !cfg!(any(target_os = "macos", target_os = "linux")) {
+            return Err("--verify-codegen supports arm64 macOS and aarch64 or x86_64 Linux".into());
+        }
+        let output = output.unwrap_or_else(|| file.with_extension("o"));
+        // mir-llvm reserves this extension for an IR-only primary output.
+        if output.extension().is_some_and(|ext| ext == "ll") {
+            return Err("--verify-codegen produces an object. Use -o FILE.o".into());
+        }
+        if output.is_dir()
+            || file == output
+            || output
+                .canonicalize()
+                .is_ok_and(|o| file.canonicalize().is_ok_and(|f| f == o))
+        {
+            return Err(format!(
+                "choose an object path distinct from {}",
+                file.display()
+            ));
+        }
+        Ok(Request {
+            file,
+            output,
+            target,
+        })
+    }
+
+    // Strip only parentheses that enclose the entire expression. For
+    // example, (a) && (b) must never be read as a single parenthesized atom.
+    fn ungroup(mut tokens: &[lexer::Token]) -> &[lexer::Token] {
+        while let [open, body @ .., close] = tokens {
+            if !open.is("(") || !close.is(")") {
+                break;
+            }
+            let mut depth = 0_i64;
+            if body.iter().any(|t| {
+                depth += i64::from(t.is("(")) - i64::from(t.is(")"));
+                depth < 0
+            }) || depth != 0
+            {
+                break;
+            }
+            tokens = body;
+        }
+        tokens
+    }
+
+    // Return complete top-level conjuncts, then the alternatives of a
+    // single conjunct. Mixed precedence must be explicit. In particular
+    // never read an unparenthesized a || b && c as (a || b) && c.
+    fn groups<'a>(expr: &'a [lexer::Token], separator: &str) -> Option<Vec<&'a [lexer::Token]>> {
+        let mut pending = vec![expr];
+        let mut atoms = Vec::new();
+        while let Some(tokens) = pending.pop() {
+            let tokens = ungroup(tokens);
+            if tokens.is_empty() {
+                return None;
+            }
+            let mut depth = 0_i64;
+            let mut start = 0;
+            let mut disjunction = false;
+            let base = pending.len();
+            for (i, t) in tokens.iter().enumerate() {
+                depth += i64::from(t.is("(")) - i64::from(t.is(")"));
+                if depth < 0 {
+                    return None;
+                }
+                if depth == 0 {
+                    disjunction |= t.is("||");
+                    if separator == "||" && t.is("&&") {
+                        return None;
+                    }
+                    if t.is(separator) {
+                        pending.push(&tokens[start..i]);
+                        start = i + 1;
+                    }
+                }
+            }
+            if depth != 0 || (separator == "&&" && disjunction && start != 0) {
+                return None;
+            }
+            if start == 0 {
+                atoms.push(tokens);
+            } else {
+                pending.push(&tokens[start..]);
+                pending[base..].reverse();
+            }
+        }
+        Some(atoms)
+    }
+
+    fn comparison_parts(
+        tokens: &[lexer::Token],
+    ) -> Option<(&[lexer::Token], &str, &[lexer::Token])> {
+        let at = tokens
+            .iter()
+            .position(|t| matches!(t.text.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">="))?;
+        Some((
+            ungroup(&tokens[..at]),
+            tokens[at].text.as_str(),
+            ungroup(&tokens[at + 1..]),
+        ))
+    }
+
+    fn domain_integer(tokens: &[lexer::Token]) -> Option<i128> {
+        let (neg, literal) = match tokens {
+            [n] => (false, n),
+            [minus, n] if minus.is("-") => (true, n),
+            _ => return None,
+        };
+        if !literal.text.as_bytes().first()?.is_ascii_digit() {
+            return None;
+        }
+        let text = literal.text.replace('_', "");
+        let value = if let Some(hex) = text.strip_prefix("0x") {
+            i128::from_str_radix(hex, 16).ok()?
+        } else {
+            text.parse::<i128>().ok()?
+        };
+        if neg {
+            value.checked_neg()
+        } else {
+            Some(value)
+        }
+    }
+
+    fn reversed(op: &str) -> &str {
+        match op {
+            "<" => ">",
+            "<=" => ">=",
+            ">" => "<",
+            ">=" => "<=",
+            same => same,
+        }
+    }
+
+    // Recover each precondition from its entire syntax. In particular,
+    // never use a bound from just one disjunct. A comparison between two
+    // arguments is a TV premise and cannot authorize a lowering change.
+    fn domains(
+        item: &ast::RustItem,
+        name: &str,
+        inferred: &mut BTreeSet<String>,
+    ) -> Result<BTreeSet<String>, String> {
+        let unsupported = || {
+            format!("{name}: --verify-codegen needs Boolean guards, guarded power-of-two masks, or comparisons of integer arguments, slice lengths or constants")
+        };
+        let mut expected = BTreeSet::new();
+        if item.contract.requires.is_empty() {
+            return Ok(expected);
+        }
+        let start = item
+            .body
+            .iter()
+            .position(|t| t.is("("))
+            .ok_or_else(unsupported)?;
+        let end = item
+            .body
+            .iter()
+            .position(|t| t.is(")"))
+            .ok_or_else(unsupported)?;
+        let args = item.body.get(start + 1..end).ok_or_else(unsupported)?;
+        let project = |tokens: &[lexer::Token]| -> Option<String> {
+            let (param, prefix) = match tokens {
+                [arg] => (arg, "arg"),
+                [arg, dot, len, open, close]
+                    if dot.is(".") && len.is("len") && open.is("(") && close.is(")") =>
+                {
+                    (arg, "len")
+                }
+                _ => return None,
+            };
+            let index = args.split(|t| t.is(",")).position(
+                |parts| matches!(parts, [p, colon, ..] if p.text == param.text && colon.is(":")),
+            )?;
+            Some(format!("{prefix}{index}"))
+        };
+        let scalar = |arg: &lexer::Token| {
+            args.split(|t| t.is(","))
+                .enumerate()
+                .find_map(|(index, parts)| {
+                    let [p, colon, ty] = parts else { return None };
+                    (p.text == arg.text && colon.is(":")).then_some((index, ty.text.as_str()))
+                })
+        };
+        let mut ranges = BTreeMap::new();
+        let mut powers = BTreeSet::new();
+        let mut nonzero = BTreeSet::new();
+        let mut normalized = BTreeSet::new();
+        for clause in &item.contract.requires {
+            for atom in groups(&clause.expr, "&&").ok_or_else(unsupported)? {
+                let alternatives = groups(atom, "||").ok_or_else(unsupported)?;
+                if alternatives.len() > 1 {
+                    if alternatives.len() > 64 {
+                        return Err(unsupported());
+                    }
+                    let mut parts = Vec::new();
+                    for tokens in alternatives {
+                        let (left, op, right) = comparison_parts(tokens).ok_or_else(unsupported)?;
+                        let (lhs, op, rhs) = if let Some(lhs) = project(left) {
+                            (lhs, op, right)
+                        } else {
+                            (project(right).ok_or_else(unsupported)?, reversed(op), left)
+                        };
+                        let rhs = match project(rhs) {
+                            Some(other) => other,
+                            None => {
+                                format!("const{}", domain_integer(rhs).ok_or_else(unsupported)?)
+                            }
+                        };
+                        parts.push(format!("{lhs} {op} {rhs}"));
+                    }
+                    // No individual disjunct authorizes a range or elision.
+                    let fact = format!("tv_compare {name} {}", parts.join(" || "));
+                    inferred.insert(fact.clone());
+                    expected.insert(fact);
+                    continue;
+                }
+                let boolean = match atom {
+                    [p] => Some((p, true)),
+                    [not, p] if not.is("!") => Some((p, false)),
+                    [a, op, b] if op.is("==") || op.is("!=") => {
+                        let value = |t: &lexer::Token| t.text.parse::<bool>().ok();
+                        value(b)
+                            .map(|v| (a, v ^ op.is("!=")))
+                            .or_else(|| value(a).map(|v| (b, v ^ op.is("!="))))
+                    }
+                    _ => None,
+                };
+                if let Some((arg, value)) = boolean {
+                    let Some((index, "bool")) = scalar(arg) else {
+                        return Err(unsupported());
+                    };
+                    let v = u8::from(value);
+                    let fact = format!("param_range {name} {index} {v} {v} u");
+                    inferred.insert(fact.clone());
+                    expected.insert(fact);
+                    continue;
+                }
+                let (left, op, right) = comparison_parts(atom).ok_or_else(unsupported)?;
+                // The bit test alone also accepts zero in wrapping arithmetic.
+                // Require an independent exclusion of zero before adding the
+                // stronger param_pow2 fact, irrespective of conjunct order.
+                let masked = match left {
+                    [x, and, open, y, sub, one, close]
+                        if and.is("&")
+                            && open.is("(")
+                            && x.text == y.text
+                            && sub.is("-")
+                            && one.text == "1"
+                            && close.is(")")
+                            && op == "=="
+                            && matches!(right, [n] if n.text == "0") =>
+                    {
+                        Some(x)
+                    }
+                    _ => None,
+                };
+                if let Some(x) = masked {
+                    let Some((index, "u8" | "u16" | "u32" | "u64" | "usize")) = scalar(x) else {
+                        return Err(unsupported());
+                    };
+                    powers.insert(index);
+                    continue;
+                }
+                let (param, lhs, op, rhs, swapped) = if let Some(lhs) = project(left) {
+                    (left, lhs, op, right, false)
+                } else {
+                    (
+                        right,
+                        project(right).ok_or_else(unsupported)?,
+                        reversed(op),
+                        left,
+                        true,
+                    )
+                };
+                let other = project(rhs);
+                if lhs.starts_with("len") || other.is_some() {
+                    let right = match (other, rhs) {
+                        (Some(projection), _) => projection,
+                        (None, [n]) if lhs.starts_with("len") => {
+                            let count = n
+                                .text
+                                .replace('_', "")
+                                .parse::<u64>()
+                                .map_err(|_| unsupported())?;
+                            format!("const{count}")
+                        }
+                        _ => return Err(unsupported()),
+                    };
+                    let fact = format!("tv_compare {name} {lhs} {op} {right}");
+                    inferred.insert(fact.clone());
+                    expected.insert(fact);
+                    continue;
+                }
+                let [param] = param else {
+                    return Err(unsupported());
+                };
+                let (index, ty) = scalar(param).ok_or_else(unsupported)?;
+                if swapped || clause.expr.iter().any(|t| t.is("(")) {
+                    normalized.insert(index);
+                }
+                let sign = match ty {
+                    "u8" | "u16" | "u32" | "u64" | "usize" => "u",
+                    "i8" | "i16" | "i32" | "i64" | "isize" => "s",
+                    _ => return Err(unsupported()),
+                };
+                let width = match ty {
+                    "u8" | "i8" => 8,
+                    "u16" | "i16" => 16,
+                    "u32" | "i32" => 32,
+                    _ => 64,
+                };
+                let value = domain_integer(rhs).ok_or_else(unsupported)?;
+                if op == "!=" && value != 0 {
+                    // A range cannot describe an excluded point in its
+                    // interior. Record it only as a validation premise.
+                    let fact = format!("tv_compare {name} {lhs} != const{value}");
+                    inferred.insert(fact.clone());
+                    expected.insert(fact);
+                    continue;
+                }
+                if op == "!=" {
+                    nonzero.insert(index);
+                    if normalized.contains(&index) {
+                        inferred.insert(format!("param_nonzero {name} {index}"));
+                    }
+                    expected.insert(format!("param_nonzero {name} {index}"));
+                    continue;
+                }
+                let (lo, hi) = ranges
+                    .entry((index, sign, width))
+                    .or_insert((i128::MIN, i128::MAX));
+                match op {
+                    "==" => {
+                        *lo = (*lo).max(value);
+                        *hi = (*hi).min(value)
+                    }
+                    ">=" => *lo = (*lo).max(value),
+                    "<=" => *hi = (*hi).min(value),
+                    ">" => *lo = (*lo).max(value.checked_add(1).ok_or_else(unsupported)?),
+                    "<" => *hi = (*hi).min(value.checked_sub(1).ok_or_else(unsupported)?),
+                    _ => return Err(unsupported()),
+                }
+            }
+        }
+        for ((index, sign, width), (lo, hi)) in ranges {
+            // The ordinary diagnostic summary only emits paired bounds.
+            // A missing side of the interval is the ABI type's endpoint.
+            let (min, max) = if sign == "s" {
+                (-(1_i128 << (width - 1)), (1_i128 << (width - 1)) - 1)
+            } else {
+                (0, (1_i128 << width) - 1)
+            };
+            let range = (lo.max(min), hi.min(max));
+            if range.0 > range.1 {
+                return Err(unsupported());
+            }
+            if range.0 > 0 || range.1 < 0 {
+                nonzero.insert(index);
+            }
+            let fact = format!("param_range {name} {index} {} {} {sign}", range.0, range.1);
+            if lo == i128::MIN || hi == i128::MAX || normalized.contains(&index) {
+                inferred.insert(fact.clone());
+            }
+            expected.insert(fact);
+        }
+        for index in powers {
+            if !nonzero.contains(&index) {
+                return Err(format!(
+                    "{name}: the power-of-two mask needs a separate nonzero guard"
+                ));
+            }
+            let fact = format!("param_pow2 {name} {index}");
+            expected.insert(fact.clone());
+            inferred.insert(fact);
+        }
+        Ok(expected)
+    }
+
+    fn validate(program: &Program, report: &ContractReport, facts: &str) -> Result<String, String> {
+        if report.proved.is_empty()
+            || report.results.len() != report.proved.len()
+            || report.results.iter().any(|r| {
+                !matches!(
+                    r.verdict,
+                    ContractVerdict::Proved {
+                        method: ContractProofMethod::Smt,
+                        vacuous_requires: false,
+                        ..
+                    }
+                )
+            })
+        {
+            return Err("--verify-codegen requires a nonempty set of nonvacuous SMT proofs".into());
+        }
+        let eligible = formal::control::elide::eligible_for_elision(program, report);
+        let mut names = BTreeSet::new();
+        let mut inferred = BTreeSet::new();
+        let mut expected = BTreeSet::new();
+        for item in &program.rust_items {
+            let name = item.name.as_deref().ok_or("missing function name")?;
+            let head = if item.body.first().is_some_and(|t| t.is("pub")) {
+                &item.body[1..]
+            } else {
+                &item.body[..]
+            };
+            if item.keyword != "fn"
+                || !head.first().is_some_and(|t| t.is("fn"))
+                || !head.get(2).is_some_and(|t| t.is("("))
+                || item.only.is_some()
+                || !item.attrs.is_empty()
+                || item.module_source.is_some()
+                || item.contract.is_empty()
+                || !names.insert(name.to_owned())
+            {
+                return Err(format!(
+                    "{name}: --verify-codegen supports single files of distinct contracted functions"
+                ));
+            }
+            let domain = domains(item, name, &mut inferred)?;
+            if eligible.contains(name) {
+                expected.insert(format!("no_overflow {name}"));
+                expected.insert(format!("unreachable_trap {name}"));
+            } else if !domain.is_empty() && item.body[0].is("pub") {
+                // External callers remain unverified. These parameter-only
+                // facts restrict TV and never authorize elision or llvm.assume.
+                inferred.extend(domain.iter().cloned());
+            } else {
+                return Err(format!("{name}: no checkable codegen contract"));
+            }
+            expected.extend(domain);
+        }
+        if names != report.proved {
+            return Err("source functions and contract proofs differ".into());
+        }
+        let mut lines = facts.lines();
+        if lines.next() != Some("format 1") {
+            return Err("unsupported proof facts".into());
+        }
+        for line in lines {
+            let mut fields = line.split_whitespace();
+            let kind = fields.next().ok_or("missing fact")?;
+            let name = fields.next().ok_or("missing fact name")?;
+            if !names.contains(name)
+                || (kind == "ret_range" && !eligible.contains(name))
+                || (kind != "ret_range" && !expected.remove(line))
+            {
+                return Err(format!("unexpected or repeated codegen fact `{line}`"));
+            }
+        }
+        if let Some(missing) = expected.difference(&inferred).next() {
+            return Err(format!(
+                "--verify-codegen cannot represent every proved contract. Missing `{missing}`"
+            ));
+        }
+        let mut complete = facts.to_owned();
+        for fact in expected {
+            if !complete.ends_with('\n') {
+                complete.push('\n');
+            }
+            complete.push_str(&fact);
+            complete.push('\n');
+        }
+        Ok(complete)
+    }
+
+    struct Stage(PathBuf);
+    impl Stage {
+        fn new(parent: &Path) -> Result<Self, String> {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            for n in 0..128 {
+                let path = parent.join(format!(".codegen-{}-{n}", std::process::id()));
+                match builder.create(&path) {
+                    Ok(()) => return Ok(Self(path)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(format!("{}: {e}", path.display())),
+                }
+            }
+            Err(format!(
+                "cannot reserve a private build directory under {}",
+                parent.display()
+            ))
+        }
+    }
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn absolute(path: &Path) -> Result<PathBuf, String> {
+        std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+    fn tool(tc: &backend::LocalToolchain, home: &Home) -> Result<PathBuf, String> {
+        let exe = |dir: PathBuf| dir.join("target/release/mir-llvm");
+        let path = if let Some(p) = std::env::var_os("MIR_LLVM").filter(|p| !p.is_empty()) {
+            let p = PathBuf::from(p);
+            if p.is_dir() {
+                exe(p)
+            } else {
+                p
+            }
+        } else {
+            // A locally built checkout can be newer than the installed
+            // Rattle distribution. Match the driver to its own backend first.
+            [
+                home.root.join("rattle/rattle/tools/mir-llvm"),
+                tc.sources.join("../mir-llvm"),
+                tc.sources.join("tools/mir-llvm"),
+            ]
+            .into_iter()
+            .map(exe)
+            .find(|p| p.is_file())
+            .ok_or("set MIR_LLVM to a mir-llvm executable with --verify-codegen support")?
+        };
+        path.canonicalize()
+            .map_err(|e| format!("MIR_LLVM {}: {e}", path.display()))
+    }
+
+    fn checked(cmd: &mut Command, step: &str) -> Result<(), String> {
+        let status = cmd
+            .stdin(Stdio::null())
+            .status()
+            .map_err(|e| format!("cannot run {step}: {e}"))?;
+        if !status.success() {
+            return Err(format!("{step} failed ({status})"));
+        }
+        Ok(())
+    }
+
+    fn lower(tc: &backend::LocalToolchain, target: Target, name: &str) -> Command {
+        let mut cmd = Command::new(&tc.rattle);
+        cmd.args([
+            "mir",
+            "--crate-name",
+            name,
+            "--no-debug-assertions",
+            name,
+            "--library-crates",
+            LIBRARIES,
+        ]);
+        if let Some(flag) = daemon::rattle_target_flag(target) {
+            cmd.args(["--target", flag]);
+        }
+        cmd
+    }
+    fn interface(
+        cmd: &mut Command,
+        interfaces: &BTreeMap<&str, PathBuf>,
+        name: &str,
+    ) -> Result<(), String> {
+        let path = interfaces
+            .get(name)
+            .ok_or_else(|| format!("missing release interface for {name}"))?;
+        cmd.arg("--interface")
+            .arg(path)
+            .arg("--codegen-interface")
+            .arg(path.with_extension("rtc"));
+        Ok(())
+    }
+
+    // The daemon caches release interfaces and native bodies. mir-llvm
+    // needs MIR too. Use the same target/compiler/library cache key and
+    // publish the seven MIR files and their sidecars as a single directory.
+    fn libraries(
+        tc: &backend::LocalToolchain,
+        target: Target,
+        user: &mut Command,
+    ) -> Result<Vec<PathBuf>, String> {
+        let (key, specs) = daemon::ensure_stdlib_built(tc, target, true)?;
+        let mut interfaces = BTreeMap::new();
+        for spec in &specs {
+            let (name, path) = spec.split_once('=').ok_or("invalid release library spec")?;
+            interfaces.insert(name, absolute(Path::new(path))?);
+        }
+        let parent = tc.mir_cache.join("tv-release");
+        let dir = parent.join(&key);
+        if !dir.is_dir() {
+            let stage = Stage::new(&parent)?;
+            for (name, deps) in [
+                ("core", ""),
+                ("os", "core"),
+                ("access", "core os"),
+                ("heap", "core access os"),
+                ("global", "core"),
+                ("alloc", "core global"),
+                ("std", "core access alloc global heap os"),
+            ] {
+                let mut cmd = lower(tc, target, name);
+                for dep in deps.split_whitespace() {
+                    interface(&mut cmd, &interfaces, dep)?
+                }
+                let file = stage.0.join(format!("{name}.rtm"));
+                let root = tc.sources.join("library").join(name).join("src/lib.rt");
+                checked(
+                    cmd.arg("--output").arg(&file).arg(root),
+                    &format!("rattle mir {name}"),
+                )?;
+                if !file.is_file() {
+                    return Err(format!("missing release MIR for {name}"));
+                }
+            }
+            if daemon::ensure_stdlib_built(tc, target, true)?.0 != key {
+                return Err("the release toolchain changed during MIR generation".into());
+            }
+            if let Err(err) = fs::rename(&stage.0, &dir) {
+                if !dir.is_dir() {
+                    return Err(format!("cannot publish release MIR: {err}"));
+                }
+            }
+        }
+        let mut mir = Vec::new();
+        for name in LIBRARIES.split(',') {
+            interface(user, &interfaces, name)?;
+            mir.push(dir.join(format!("{name}.rtm")));
+        }
+        Ok(mir)
+    }
+
+    fn darwin(cmd: &mut Command) -> Result<(), String> {
+        // Ask the host compiler for the active deployment target without
+        // applying any compiler flags or reading any files from the project.
+        let info = Command::new("clang")
+            .args([
+                "-arch",
+                "arm64",
+                "-S",
+                "-emit-llvm",
+                "-x",
+                "c",
+                "-",
+                "-o",
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot query the macOS target with clang: {e}"))?;
+        if !info.status.success() {
+            return Err(format!(
+                "clang target query failed: {}",
+                String::from_utf8_lossy(&info.stderr)
+            ));
+        }
+        let text = std::str::from_utf8(&info.stdout).map_err(|_| "invalid clang target output")?;
+        for (flag, prefix) in [
+            ("--target-triple", "target triple = \""),
+            ("--target-datalayout", "target datalayout = \""),
+        ] {
+            let value = text
+                .lines()
+                .find_map(|l| l.strip_prefix(prefix)?.strip_suffix('"'))
+                .ok_or("missing clang target information")?;
+            cmd.args([flag, value]);
+        }
+        Ok(())
+    }
+
+    fn verify(
+        req: &Request,
+        name: &str,
+        raw: &str,
+        stripped: &str,
+        facts: &str,
+        report: &ContractReport,
+    ) -> Result<(), String> {
+        let home = Home::find()?;
+        let mut tc = backend::BuildHost::choose()?.local_toolchain().ok_or(
+            "--verify-codegen needs a local Rattle toolchain with library sources. \
+             Set DANGER_TOOLCHAIN and unset DANGER_BUILD_HOST",
+        )?;
+        tc.rattle = absolute(&tc.rattle)?;
+        tc.sources = absolute(&tc.sources)?;
+        tc.mir_cache = absolute(&tc.mir_cache)?;
+        let mut emit = Command::new(tool(&tc, &home)?);
+        let mut user = lower(&tc, req.target, name);
+        let libs = libraries(&tc, req.target, &mut user)?;
+        let stage = Stage::new(&home.work.join("danger-build/codegen"))?;
+        let input = stage.0.join("input.rtm");
+        let pfacts = input.with_added_extension("pfacts");
+        for (path, text) in [
+            (input.with_added_extension("contracts.rs"), raw),
+            (input.with_added_extension("rs"), stripped),
+            (pfacts.clone(), facts),
+        ] {
+            fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        // Paths can appear in MIR source locations, so the verified source
+        // has a fixed relative name independent of staging or output paths.
+        checked(
+            user.current_dir(&stage.0)
+                .args(["--output", "input.rtm", "input.rtm.rs"]),
+            "rattle mir",
+        )?;
+        emit.args(["emit", "--verify-codegen", "--proof-facts"])
+            .arg(&pfacts)
+            .args([
+                "--lib",
+                "--hosted",
+                "--crate",
+                name,
+                "--target",
+                req.target.name(),
+            ]);
+        if cfg!(target_os = "macos") && req.target == Target::Aarch64 {
+            darwin(&mut emit)?;
+        }
+        let output = absolute(&req.output)?;
+        let completed = emit
+            .arg("--output")
+            .arg(&output)
+            .args(&libs)
+            .arg(&input)
+            // A managed, version-pinned solver may be absent from PATH.
+            // Keep the contract and the translation checks on the same Z3.
+            .env("DANGER_Z3", formal::z3::prepare()?)
+            .env("DANGER_TV_DRIVER", "1")
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(|e| format!("cannot run mir-llvm --verify-codegen: {e}"))?;
+        if !completed.status.success() {
+            return Err(format!(
+                "mir-llvm --verify-codegen failed ({})",
+                completed.status
+            ));
+        }
+        // A successful exit from an older or misconfigured backend cannot
+        // silently turn this command into an ordinary object build.
+        let bundle = output.with_added_extension("tv");
+        let inputs = bundle.join("inputs");
+        let archived = inputs.join(format!("{}.rtm", libs.len()));
+        let read = |path: &Path| {
+            fs::read(path).map_err(|e| format!("missing TV evidence {}: {e}", path.display()))
+        };
+        let bytes = read(&output)?;
+        if bytes.is_empty()
+            || bytes != read(&bundle.join("code.o"))?
+            || read(&archived)? != read(&input)?
+            || read(&archived.with_added_extension("rs"))? != stripped.as_bytes()
+            || read(&archived.with_added_extension("contracts.rs"))? != raw.as_bytes()
+            || read(&inputs.join("0.pfacts"))? != facts.as_bytes()
+        {
+            return Err(
+                "the translation evidence differs from the verified build inputs or object".into(),
+            );
+        }
+        let mut expected = format!(
+            "verified-codegen 1 {}\n",
+            cli::toolchain::sha256_bytes(&bytes)
+        );
+        for f in &report.proved {
+            let receipt = read(&bundle.join(format!("{f}.tvcert")))?;
+            if receipt.is_empty() {
+                return Err(format!("missing translation certificate for {f}"));
+            }
+            expected.push_str(&format!("{f} {}\n", cli::toolchain::sha256_bytes(&receipt)));
+        }
+        if completed.stdout != expected.as_bytes() {
+            return Err("missing or inconsistent mir-llvm verification report".into());
+        }
+        println!(
+            "Verified {} functions in {}. Evidence in {}",
+            report.proved.len(),
+            req.output.display(),
+            req.output.with_added_extension("tv").display()
+        );
+        Ok(())
+    }
+
+    /// Keep the actual bytes used by check --prove --output. Independently
+    /// compare the remaining tokens against the verifier's parsed bodies.
+    /// This also refuses extra model items or parser rewrites outside Rust.
+    fn source_for_mir(program: &Program, text: &str) -> Result<String, String> {
+        let stripped = cargo::contracts::strip_attributes(text)?;
+        let plain = lexer::lex(&stripped).map_err(|e| e.to_string())?;
+        let mut verified = Vec::new();
+        for item in &program.rust_items {
+            if item
+                .body
+                .windows(3)
+                .any(|w| w[0].is("#") && w[1].is("[") && !w[2].is("invariant"))
+            {
+                return Err("only loop invariants are supported inside verified functions".into());
+            }
+            let body = cargo::contracts::strip_attributes(&lexer::render(&item.body))?;
+            verified.extend(lexer::lex(&body).map_err(|e| e.to_string())?);
+        }
+        if plain
+            .iter()
+            .map(|t| &t.text)
+            .ne(verified.iter().map(|t| &t.text))
+            || plain
+                .iter()
+                .any(|t| matches!(t.text.as_str(), "#" | "unsafe" | "extern" | "mod"))
+            || plain.iter().filter(|t| t.is("fn")).count() != program.rust_items.len()
+            || plain.windows(3).any(|v| {
+                v[0].is_ident() && v[1].is("!") && matches!(v[2].text.as_str(), "(" | "{" | "[")
+            })
+        {
+            return Err("--verify-codegen requires plain standalone Rust functions without modules, macros or other attributes".into());
+        }
+        Ok(stripped)
+    }
+
+    // Called after the normal help dispatcher has printed a page. Restrict
+    // the extra section to build, including its short command and help alias.
+    pub(super) fn on_help_page(args: &[std::ffi::OsString]) {
+        let command = match args {
+            [help, cmd] if help == "help" => cmd,
+            [cmd, ..] => cmd,
+            [] => return,
+        };
+        if command == "build" || command == "b" {
+            help();
+        }
+    }
+
+    fn help() {
+        println!(
+            "\nVerified native objects\n  {USAGE}\n\
+             Prove each contract, then validate MIR, LLVM -O3 and the native object.\n\
+             Use a standalone Rust file with contracts on every function.\n\
+             FILE.o.tv/ holds the per-function .tvcert files and proofs.\n\
+             Replay with mir-llvm replay-codegen FILE.o.\n\
+             Requires a local Rattle toolchain, LLVM, Z3 and AnTT."
+        );
+    }
+
+    pub(super) fn run() -> Result<ExitCode, String> {
+        let mut raw: Vec<_> = std::env::args_os().skip(1).collect();
+        // Keep the normal +toolchain semantics, including help without
+        // invoking rustup. Do not forward a TV request to a Cargo plugin.
+        if raw
+            .first()
+            .is_some_and(|arg| arg.as_encoded_bytes().starts_with(b"+"))
+        {
+            if !matches!(raw.get(1).and_then(|cmd| cmd.to_str()), Some("build" | "b")) {
+                return Err(USAGE.into());
+            }
+            if let Some(code) = cli::projects::route(&mut raw)? {
+                return Ok(code);
+            }
+        }
+        let args = raw
+            .into_iter()
+            .map(|s| s.into_string().map_err(|_| "expected UTF-8 arguments"))
+            .collect::<Result<Vec<_>, _>>()?;
+        if matches!(args.first().map(String::as_str), Some("build" | "b"))
+            && args
+                .iter()
+                .take_while(|a| *a != "--")
+                .any(|a| matches!(a.as_str(), "--help" | "-h"))
+        {
+            help();
+            return Ok(ExitCode::SUCCESS);
+        }
+        let req = parse(&args)?;
+        if std::env::var_os("DANGER_Z3").is_some_and(|z| z == "builtin") {
+            return Err(
+                "--verify-codegen needs the pinned external Z3. Unset DANGER_Z3=builtin".into(),
+            );
+        }
+        let source = &req.file;
+        let display = source.display().to_string();
+        let text = fs::read_to_string(source).map_err(|e| format!("{display}: {e}"))?;
+        let locate = |e| located(&display, &text, e);
+        let tokens = lexer::lex(&text).map_err(locate)?;
+        let program = parser::parse(tokens).map_err(locate)?;
+        let invocation = Invocation {
+            command: "build".into(),
+            file: source.clone(),
+            ..Default::default()
+        };
+        let (code, report) = contract_report(&invocation, source, &program, None)?;
+        if code != ExitCode::SUCCESS {
+            return Ok(code);
+        }
+        let facts = formal::control::elide::emit_proof_facts(&program, &report);
+        let facts = validate(&program, &report, &facts)?;
+        let stripped = source_for_mir(&program, &text)?;
+        let name = sanitize_crate_name(
+            source
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or("missing crate name")?,
+        );
+        if LIBRARIES.split(',').any(|lib| lib == name) {
+            return Err(format!("reserved Rattle library name {name}"));
+        }
+        verify(&req, &name, &text, &stripped, &facts, &report)?;
+        Ok(ExitCode::SUCCESS)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn request(s: &str) -> Result<Request, String> {
+            let args: Vec<_> = s.split_whitespace().map(str::to_owned).collect();
+            parse(&args)
+        }
+
+        #[test]
+        fn codegen_compiles_the_checked_bodies_only() {
+            let text = "#[ensures(|r| r == n)]
+pub fn count(n:u32)->u32 { let mut i:u32 = 0;
+#[invariant(i<=n)]
+while i<n { i=i+1; } i }";
+            let program = parser::parse(lexer::lex(text).unwrap()).unwrap();
+            let clean = source_for_mir(&program, text).unwrap();
+            assert_eq!(clean, cargo::contracts::strip_attributes(text).unwrap());
+            assert!(!clean.contains("#["));
+            assert!(source_for_mir(&program, &text.replace("i+1", "i+2")).is_err());
+            assert!(source_for_mir(&program, &format!("mod unchecked;\n{text}")).is_err());
+            assert!(source_for_mir(&program, &format!("#[cfg(unix)]\n{text}")).is_err());
+        }
+
+        #[test]
+        fn codegen_flag_does_not_change_program_arguments() {
+            let args = ["run", "example.rs", "--", "--verify-codegen"].map(str::to_owned);
+            assert!(!requested(&args));
+            let args = ["build", "example.rs", "--verify-codegen=false"].map(str::to_owned);
+            assert!(requested(&args));
+            assert!(parse(&args).is_err());
+        }
+
+        #[test]
+        fn codegen_rejects_ambiguous_and_unverified_build_options() {
+            let base = "build kernel.rs --release --verify-codegen";
+            for bad in [
+                "run kernel.rs --release --verify-codegen",
+                "build kernel.rs --verify-codegen",
+                "build Cargo.toml --release --verify-codegen",
+                "build kernel.rt --release --verify-codegen",
+                "build kernel.rs --release --verify-codegen -o kernel.rs",
+            ] {
+                assert!(request(bad).is_err(), "{bad}")
+            }
+            for extra in [
+                "--backend rustc",
+                "--target riscv64",
+                "--trust-deps",
+                "--unproved",
+                "--proof-facts user.pfacts",
+                "-- --cfg custom",
+                "--variant broken",
+                "-o a.o --output b.o",
+                "--output=kernel.ll",
+                "--libc musl",
+                "--release",
+                "second.rs",
+            ] {
+                assert!(request(&format!("{base} {extra}")).is_err(), "{extra}");
+            }
+            if cfg!(any(target_os = "linux", target_os = "macos")) {
+                assert_eq!(request(base).unwrap().output, Path::new("kernel.o"));
+                let r = request(&format!(
+                    "{base} --lib --backend llvm --target aarch64 -o obj.o"
+                ))
+                .unwrap();
+                assert_eq!(r.target, Target::Aarch64);
+                assert_eq!(r.output, Path::new("obj.o"));
+            }
+        }
+
+        #[test]
+        fn codegen_uses_the_abi_endpoint_for_one_sided_ranges() {
+            for (ty, clause, range) in [
+                ("u8", "x < 200", "0 199 u"),
+                ("i16", "x > -5", "-4 32767 s"),
+                ("i32", "x <= 0", "-2147483648 0 s"),
+                ("u64", "x >= 42", "42 18446744073709551615 u"),
+            ] {
+                let source = format!(
+                    "#[requires({clause})] #[ensures(|r| r == x)] pub fn f(x: {ty}) -> {ty} {{ x }}"
+                );
+                let program = parser::parse(lexer::lex(&source).unwrap()).unwrap();
+                let report = formal::control::contracts::verify("kernel", &program, &[]);
+                let facts = formal::control::elide::emit_proof_facts(&program, &report);
+                let complete = validate(&program, &report, &facts).unwrap();
+                assert!(
+                    complete
+                        .lines()
+                        .any(|l| l == format!("param_range f 0 {range}")),
+                    "{complete}"
+                );
+            }
+        }
+
+        #[test]
+        fn codegen_retains_cross_parameter_and_slice_guards() {
+            let text = "#[requires(i < bytes.len() && bytes.len() > 0)]
+                #[ensures(|r| r <= 255)]
+                pub fn get(bytes: &[u8], i: usize) -> u32 { bytes[i] as u32 }
+                #[requires(x <= y)] #[ensures(|r| r == y - x)]
+                pub fn gap(x: u32, y: u32) -> u32 { y - x }";
+            let program = parser::parse(lexer::lex(text).unwrap()).unwrap();
+            let report = formal::control::contracts::verify("kernel", &program, &[]);
+            let complete = validate(&program, &report, "format 1\n").unwrap();
+            for premise in [
+                "tv_compare get arg1 < len0",
+                "tv_compare get len0 > const0",
+                "tv_compare gap arg0 <= arg1",
+            ] {
+                assert!(complete.lines().any(|s| s == premise), "{complete}");
+            }
+            for different in [
+                "i < bytes.len() || i == 0",
+                "i + 1 < bytes.len()",
+                "i < bytes.capacity()",
+            ] {
+                let source = text.replace("i < bytes.len()", different);
+                let other = parser::parse(lexer::lex(&source).unwrap()).unwrap();
+                assert!(
+                    validate(&other, &report, "format 1\n").is_err(),
+                    "{different}"
+                );
+            }
+        }
+
+        #[test]
+        fn codegen_normalizes_entire_conjuncts_and_checks_boolean_types() {
+            let facts = |clause: &str| {
+                let text = format!(
+                    "#[requires({clause})] #[ensures(|r| r == x)] pub fn f(x: u32, b: bool) -> u32 {{ x }}"
+                );
+                let p = parser::parse(lexer::lex(&text).unwrap()).unwrap();
+                domains(&p.rust_items[0], "f", &mut BTreeSet::new())
+            };
+            for (clause, expected) in [
+                ("b", 1),
+                ("b == true", 1),
+                ("false != b", 1),
+                ("!b", 0),
+                ("true != b", 0),
+                ("b == false", 0),
+            ] {
+                let expr = format!("(({clause}) && ((3 < x) && (9 >= x)))");
+                let result = facts(&expr).unwrap();
+                assert_eq!(
+                    result,
+                    BTreeSet::from([
+                        "param_range f 0 4 9 u".to_owned(),
+                        format!("param_range f 1 {expected} {expected} u"),
+                    ]),
+                    "{expr}"
+                );
+            }
+            assert_eq!(
+                facts("b && (x == 4 || x == 9)").unwrap(),
+                BTreeSet::from([
+                    "param_range f 1 1 1 u".into(),
+                    "tv_compare f arg0 == const4 || arg0 == const9".into(),
+                ])
+            );
+            for clause in [
+                "x",
+                "!x",
+                "x == false",
+                "0 == b",
+                "b && (x == 4 || x + 1 == 9)",
+                "(x == 4 || b) && (9 > x)",
+                "(x + 1) < 2",
+                "!(x < 3 && x != 0)",
+            ] {
+                assert!(facts(clause).is_err(), "{clause}");
+            }
+        }
+
+        #[test]
+        fn codegen_does_not_strengthen_a_disjunctive_domain() {
+            let text = "#[requires(y != 0 && (x != -2147483648 || y != -1))]
+                #[ensures(|r| r == x / y)] pub fn q(x: i32, y: i32) -> i32 { x / y }";
+            let program = parser::parse(lexer::lex(text).unwrap()).unwrap();
+            let report = formal::control::contracts::verify("guard", &program, &[]);
+            let complete = validate(&program, &report, "format 1\n").unwrap();
+            assert_eq!(
+                complete,
+                concat!(
+                    "format 1\nparam_nonzero q 1\n",
+                    "tv_compare q arg0 != const-2147483648 || arg1 != const-1\n"
+                )
+            );
+            for fact in [
+                "tv_compare q arg0 != const-2147483648",
+                "tv_compare q arg1 != const-1",
+                "param_range q 0 -2147483647 2147483647 s",
+                "no_overflow q",
+                "unreachable_trap q",
+            ] {
+                let supplied = format!("format 1\n{fact}\n");
+                assert!(validate(&program, &report, &supplied).is_err(), "{fact}");
+            }
+            let facts = |clause: &str| {
+                let text = format!(
+                    "#[requires({clause})] #[ensures(|r| r == x)] pub fn f(x: u32, y: u32) -> u32 {{ x }}"
+                );
+                let p = parser::parse(lexer::lex(&text).unwrap()).unwrap();
+                domains(&p.rust_items[0], "f", &mut BTreeSet::new())
+            };
+            assert_eq!(
+                facts("(0x5 < y || (x >= y || x == 2)) && (2 == x || y != 0)").unwrap(),
+                BTreeSet::from([
+                    "tv_compare f arg1 > const5 || arg0 >= arg1 || arg0 == const2".into(),
+                    "tv_compare f arg0 == const2 || arg1 != const0".into(),
+                ])
+            );
+            for mixed in [
+                "x == 2 || x == 3 && y != 9",
+                "x == 2 && x == 3 || y != 9",
+                "x == 2 || (x == 3 && y != 9)",
+                "(x != 0 || y != 0) && (x & (x - 1)) == 0",
+            ] {
+                assert!(facts(mixed).is_err(), "{mixed}");
+            }
+        }
+
+        #[test]
+        fn codegen_preserves_excluded_values_in_both_operand_orders() {
+            let text = "#[requires(x != -1 && 0 != x)] #[ensures(|r| r == x)]
+                pub fn f(x: i32) -> i32 { x }
+                #[requires(11 != y)] #[ensures(|r| r == y)]
+                pub fn g(y: u8) -> u8 { y }";
+            let program = parser::parse(lexer::lex(text).unwrap()).unwrap();
+            let report = formal::control::contracts::verify("guard", &program, &[]);
+            let complete = validate(&program, &report, "format 1\n").unwrap();
+            for guard in [
+                "param_nonzero f 0",
+                "tv_compare f arg0 != const-1",
+                "tv_compare g arg0 != const11",
+            ] {
+                assert!(complete.lines().any(|s| s == guard), "{complete}");
+            }
+            assert!(!complete.contains("no_overflow") && !complete.contains("param_range"));
+        }
+
+        #[test]
+        fn codegen_never_infers_nonzero_from_the_mask_alone() {
+            let facts = |clause: &str| {
+                let text = format!(
+                    "#[requires({clause})] #[ensures(|r| r == x)] pub fn f(x: u32, y: u32) -> u32 {{ x }}"
+                );
+                let p = parser::parse(lexer::lex(&text).unwrap()).unwrap();
+                domains(&p.rust_items[0], "f", &mut BTreeSet::new())
+            };
+            for clause in [
+                "x != 0 && (x & (x - 1)) == 0",
+                "x & (x - 1) == 0 && 0 != x",
+                "x > 0 && (x & (x - 1)) == 0",
+            ] {
+                assert!(
+                    facts(clause).unwrap().contains("param_pow2 f 0"),
+                    "{clause}"
+                );
+            }
+            for clause in [
+                "(x & (x - 1)) == 0",
+                "y != 0 && (x & (x - 1)) == 0",
+                "x != 0 && (y & (x - 1)) == 0",
+                "x != 0 && (x & (x - 2)) == 0",
+                "x != 0 && (x & (x - 1)) != 0",
+                "x != 0 || (x & (x - 1)) == 0",
+            ] {
+                assert!(facts(clause).is_err(), "{clause}");
+            }
+        }
+
+        #[test]
+        fn codegen_requires_exact_domains_and_complete_fact_coverage() {
+            let text = "#[requires(x >= 0 && x <= 31)] #[ensures(|r| r == x)] fn helper(x: i32) -> i32 { x }
+                #[ensures(|r| r == y)] pub fn second(y: u32) -> u32 { y }";
+            let program = parser::parse(lexer::lex(text).unwrap()).unwrap();
+            let report = formal::control::contracts::verify("kernel", &program, &[]);
+            let facts = formal::control::elide::emit_proof_facts(&program, &report);
+            validate(&program, &report, &facts).unwrap();
+            for invalid in [
+                facts.replace("0 31 s", "0 32 s"),
+                facts.replace("0 31 s", "1 31 s"),
+                facts.replace("no_overflow second\n", ""),
+                format!("{facts}param_nonzero helper 0\n"),
+                format!("{facts}no_overflow undeclared\n"),
+                String::from("format 1\n"),
+            ] {
+                assert!(validate(&program, &report, &invalid).is_err(), "{invalid}");
+            }
+            let disjunction = text.replace("x >= 0 && x <= 31", "x >= 0 && x <= 31 || x == 42");
+            let changed = parser::parse(lexer::lex(&disjunction).unwrap()).unwrap();
+            assert!(validate(&changed, &report, &facts).is_err());
+        }
+    }
 }
 
 fn drive() -> Result<ExitCode, String> {
@@ -1607,6 +2896,7 @@ fn drive_args(mut raw: Vec<std::ffi::OsString>) -> Result<ExitCode, String> {
         return Ok(result);
     }
     if let Some(result) = cli::early(&raw)? {
+        verified_codegen::on_help_page(&raw);
         return Ok(result);
     }
     if !proving {

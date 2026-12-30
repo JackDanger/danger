@@ -82,6 +82,11 @@ Where one does not hold yet, the gap is a request below.
   granularity inside the emitter so per-operation atomic weakening can be justified
   without function-level digests.
 
+- **Replay translation checks for unchanged functions.** `mir-llvm replay-codegen` checks
+  all 145 SMT queries and their AnTT proofs for the 15 SQLite kernels on each invocation.
+  Done when a one-function edit checks only affected proofs and tests still reject a
+  changed callee, contract, ABI, instruction, relocation or proof in any reused dependency.
+
 - **Select byte reductions per loop.** The verified x86-64-v3 driver cuts the AMD sieve median
   from 91.30 to 87.05 ms in [96 triples](bench/verified-2026-12-29/packed-epyc.csv). A 16-byte
   tail or a separate word reduction makes it repeat the normal pre-link compile. Done when

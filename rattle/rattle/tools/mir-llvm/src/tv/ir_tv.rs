@@ -1,1457 +1,808 @@
-// LLVM IR Translation Validation (`IR_unopt ⊑ IR_opt`) via Z3 bitvector+array SMT.
-//
-// Parses unoptimized `mir-llvm` LLVM IR and post-`-O3` LLVM IR for a function,
-// symbolically executes both CFGs (with stack-slot store-to-load forwarding,
-// `@llvm.assume`, `with.overflow` intrinsics, `nsw`/`nuw` poison checks,
-// `switch`/`br`/`phi`, and bounded loop unrolling over byte-addressed memory arrays),
-// and checks semantic refinement in Z3:
-//   `pre(args) ∧ src_defined ∧ (¬tgt_defined ∨ src_ret ≠ tgt_ret ∨ src_mem ≠ tgt_mem)`
-// `UNSAT` proves `IR_unopt ⊑ IR_opt` (identical return value & memory, zero new UB).
+//! Translation validation of scalar and byte-stream LLVM kernels.
+//!
+//! Interpret the *actual* module twice (before and after optimization). The
+//! verifier supplies LLVM-verified SSA; this decoder is intentionally strict
+//! about the smaller set of instructions, address spaces, attributes, and
+//! intrinsics for which it can produce obligations. No code is executed.
+//! Every branch partitions the incoming path, including paths into traps.
 
-use crate::proofs::FnProofFacts;
-use crate::tv::{bv_const, format_pfacts_preconditions, run_z3_check, Z3Verdict};
-use std::collections::HashMap;
+mod arith;
+mod assume;
+mod loops;
+mod memory;
+mod metadata;
+mod parse;
 
-const MAX_LOOP_UNROLL: usize = 3;
+use super::sym::*;
+use crate::target::Target;
+use arith::*;
+use memory::*;
+use metadata::Metadata;
+use parse::*;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug)]
-pub struct IrFunction {
-    #[allow(dead_code)]
-    pub name: String,
-    pub ret_bits: u32,
-    pub ret_signed_ext: bool,
-    pub ret_zero_ext: bool,
-    pub params: Vec<(String, u32, bool)>, // (name, bits, is_ptr)
-    pub blocks: Vec<(String, Vec<String>)>,
+type Result<T> = std::result::Result<T, String>;
+fn ensure(ok: bool, reason: &str) -> Result<()> {
+    if ok { Ok(()) } else { Err(reason.into()) }
 }
 
-/// Extract function name from a `define ... @NAME(` line.
-pub fn extract_defined_fn_name(line: &str) -> Option<String> {
-    if !line.trim_start().starts_with("define ") {
-        return None;
+struct Engine<'a> {
+    module: Module<'a>,
+    sig: &'a Sig,
+    args: &'a [Bv],
+    extend_result: bool,
+    darwin: bool,
+    steps: Cell<usize>,
+    backedge_limit: Option<u32>,
+}
+
+#[derive(Clone)]
+struct Frame {
+    state: State,
+    regs: BTreeMap<String, Val>,
+    stack: Vec<Slot>,
+    // Nested calls can read private arguments but cannot modify the caller's
+    // stack or leave pointers to deallocated slots in it.
+    floor: usize,
+    heap: bool,
+    // Only the root has a checked Rust borrowing signature. IR attributes or
+    // a helper call by themselves cannot establish an exclusive borrow.
+    exclusive: Option<usize>,
+    returned: Option<Bv>,
+}
+
+enum Stop {
+    Ret(State, Val),
+    Cut(String, Frame),
+    Bad(State),
+}
+
+impl Stop {
+    fn bad(mut state: State) -> Self {
+        state.require(&Bv::bool(false));
+        Self::Bad(state)
     }
-    let at = line.find('@')?;
-    let rest = &line[at + 1..];
-    if let Some(stripped) = rest.strip_prefix('"') {
-        let end = stripped.find('"')?;
-        Some(stripped[..end].to_string())
-    } else {
-        let end = rest.find('(')?;
-        Some(rest[..end].trim().to_string())
+    fn exit(self, width: u32) -> Result<Exit> {
+        match self {
+            Self::Bad(state) => Ok(Exit {
+                state,
+                value: Bv::lit(width.max(1), 0),
+            }),
+            Self::Ret(state, Val::Void) if width == 0 => Ok(Exit {
+                state,
+                value: Bv::bool(false),
+            }),
+            Self::Ret(_, _) if width == 0 => Err("unexpected LLVM scalar result".into()),
+            Self::Ret(state, v) => Ok(Exit {
+                state,
+                value: v.lane()?.x.clone(),
+            }),
+            Self::Cut(..) => Err("unexpected LLVM loop".into()),
+        }
     }
 }
 
-/// List all defined function names in an LLVM IR module.
-pub fn list_defined_functions(ir: &str) -> Vec<String> {
-    ir.lines().filter_map(extract_defined_fn_name).collect()
-}
-
-/// Parse a single named function from an LLVM IR module.
-pub fn parse_function(ir: &str, target_name: &str) -> Result<IrFunction, String> {
-    let mut lines = ir.lines().peekable();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with("define ") {
-            continue;
-        }
-        let Some(name) = extract_defined_fn_name(trimmed) else {
-            continue;
-        };
-        if name != target_name {
-            continue;
-        }
-        // Parse header: return type & params
-        let at = trimmed.find('@').ok_or("missing @ in define")?;
-        let before_at = &trimmed[..at];
-        let ret_zero_ext = before_at.contains("zeroext");
-        let ret_signed_ext = before_at.contains("signext");
-        let ret_bits = parse_ret_bits(before_at)?;
-
-        let after_at = &trimmed[at + 1..];
-        let name_end = if let Some(rest) = after_at.strip_prefix('"') {
-            rest.find('"').ok_or("unclosed quoted fn name")? + 2
-        } else {
-            0
-        };
-        let open_p = after_at[name_end..]
-            .find('(')
-            .map(|i| name_end + i)
-            .ok_or("missing '(' in define")?;
-        let close_p = find_matching_paren(after_at, open_p).ok_or("missing ')' in define")?;
-        let param_str = &after_at[open_p + 1..close_p];
-        let mut params = Vec::new();
-        if !param_str.trim().is_empty() {
-            for (idx, part) in split_top_level_commas(param_str).into_iter().enumerate() {
-                let p = part.trim();
-                let is_ptr = p.starts_with("ptr ") || p == "ptr";
-                let bits = if is_ptr {
-                    64
-                } else {
-                    parse_type_bits(p).unwrap_or(64)
+impl Frame {
+    fn value(&self, m: &Module, ty: Ty, c: &mut Cur) -> Result<Val> {
+        let token = c.next()?;
+        let v = if token.starts_with('%') {
+            self.regs
+                .get(token)
+                .ok_or_else(|| format!("unknown or non-live LLVM value {token}"))?
+                .clone()
+        } else if m.globals.contains(token) {
+            Val::Ptr(Pointer::new(Origin::Constant(token.into())))
+        } else if token == "poison" {
+            let Ty::Int(bits, n) = ty else {
+                return Err("unsupported LLVM poison".into());
+            };
+            Val::Int(vec![
+                Lane {
+                    x: Bv::lit(bits, 0),
+                    ok: Bv::bool(false)
                 };
-                let pname = p
-                    .split_whitespace()
-                    .rev()
-                    .find(|tok| tok.starts_with('%'))
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("%arg{idx}"));
-                params.push((pname, bits, is_ptr));
-            }
-        }
-
-        // Parse basic blocks until `}` (joining multi-line `switch ... [ ... ]` blocks)
-        let mut blocks: Vec<(String, Vec<String>)> = Vec::new();
-        let mut cur_label = "entry".to_string();
-        let mut cur_insts: Vec<String> = Vec::new();
-        let mut pending_switch: Option<String> = None;
-        for body_line in lines.by_ref() {
-            let t = body_line.trim();
-            if t == "}" && pending_switch.is_none() {
-                break;
-            }
-            if t.is_empty() || t.starts_with(';') {
-                continue;
-            }
-            // Strip trailing comments
-            let code = strip_comment(t).trim();
-            if code.is_empty() {
-                continue;
-            }
-            if let Some(mut sw) = pending_switch.take() {
-                sw.push(' ');
-                sw.push_str(code);
-                if code.contains(']') {
-                    cur_insts.push(sw);
+                n
+            ])
+        } else if token == "<" {
+            // LLVM 19 spells splats as complete typed lane lists. Decode
+            // every element, including any differing lane in a changed IR.
+            let Ty::Int(bits, n) = ty else {
+                return Err("expected LLVM vector".into());
+            };
+            ensure(n > 1, "unexpected LLVM scalar list")?;
+            let mut lanes = Vec::with_capacity(n);
+            for i in 0..n {
+                if i > 0 {
+                    c.take(",")?;
+                }
+                ensure(c.width()? == bits, "bad LLVM lane type")?;
+                lanes.push(if c.eat("poison") {
+                    Lane {
+                        x: Bv::lit(bits, 0),
+                        ok: Bv::bool(false),
+                    }
                 } else {
-                    pending_switch = Some(sw);
-                }
-                continue;
-            }
-            if code.starts_with("switch ") && code.contains('[') && !code.contains(']') {
-                pending_switch = Some(code.to_string());
-                continue;
-            }
-            if let Some(lbl) = is_label_line(code) {
-                if !cur_insts.is_empty() || !blocks.is_empty() {
-                    blocks.push((cur_label, cur_insts));
-                    cur_insts = Vec::new();
-                }
-                cur_label = lbl.to_string();
-            } else {
-                cur_insts.push(code.to_string());
-            }
-        }
-        if !cur_insts.is_empty() || blocks.is_empty() {
-            blocks.push((cur_label, cur_insts));
-        }
-
-        return Ok(IrFunction {
-            name,
-            ret_bits,
-            ret_signed_ext,
-            ret_zero_ext,
-            params,
-            blocks,
-        });
-    }
-    Err(format!("function `{target_name}` not found in LLVM IR"))
-}
-
-fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    for (i, c) in s[open_idx..].char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(open_idx + i);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' | '{' | '[' => depth += 1,
-            ')' | '}' | ']' => depth -= 1,
-            ',' if depth == 0 => {
-                out.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if start < s.len() {
-        out.push(&s[start..]);
-    }
-    out
-}
-
-fn strip_comment(s: &str) -> &str {
-    let mut in_quotes = false;
-    for (i, c) in s.char_indices() {
-        if c == '"' {
-            in_quotes = !in_quotes;
-        } else if c == ';' && !in_quotes {
-            return &s[..i];
-        }
-    }
-    s
-}
-
-fn is_label_line(code: &str) -> Option<&str> {
-    if code.ends_with(':') && !code.contains(' ') && !code.starts_with('%') {
-        Some(&code[..code.len() - 1])
-    } else {
-        None
-    }
-}
-
-fn parse_ret_bits(before_at: &str) -> Result<u32, String> {
-    // Scan tokens backwards from `@` to find the return type (`i1`/`i8`/`i16`/`i32`/`i64`/`ptr`/`void`).
-    let mut depth = 0i32;
-    let tokens: Vec<&str> = before_at.split_whitespace().collect();
-    for tok in tokens.iter().rev() {
-        if tok.contains(')') {
-            depth += 1;
-            continue;
-        }
-        if tok.contains('(') {
-            depth -= 1;
-            continue;
-        }
-        if depth > 0 {
-            continue;
-        }
-        if *tok == "ptr" {
-            return Ok(64);
-        }
-        if *tok == "void" {
-            return Ok(0);
-        }
-        if let Some(b) = parse_int_type(tok) {
-            return Ok(b);
-        }
-    }
-    Err(format!("unsupported return type in `{before_at}`"))
-}
-
-pub fn parse_int_type(tok: &str) -> Option<u32> {
-    let t = tok.trim_end_matches([',', ')']);
-    let rest = t.strip_prefix('i')?;
-    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    rest.parse::<u32>().ok()
-}
-
-fn parse_type_bits(s: &str) -> Option<u32> {
-    for tok in s.split_whitespace() {
-        if tok == "ptr" {
-            return Some(64);
-        }
-        if let Some(b) = parse_int_type(tok) {
-            return Some(b);
-        }
-    }
-    None
-}
-
-/// Symbolic value in SMT-LIB2 with Alive2-style deferred poison (`defined` = Bool expr).
-/// Poison only triggers UB when observed by `ret`, `br`, `switch`, `store`, or `load` address;
-/// unused arms of `select` do NOT trigger UB (allowing LLVM `-O3` speculative `add nsw` before `select`).
-#[derive(Clone, Debug)]
-pub struct SymVal {
-    pub expr: String,
-    pub bits: u32,
-    pub defined: String,
-}
-
-impl SymVal {
-    fn pure(expr: String, bits: u32) -> Self {
-        Self {
-            expr,
-            bits,
-            defined: "true".to_string(),
-        }
-    }
-}
-
-fn and_bool(a: &str, b: &str) -> String {
-    if a == "true" {
-        b.to_string()
-    } else if b == "true" {
-        a.to_string()
-    } else {
-        format!("(and {a} {b})")
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct SymEvalResult {
-    pub ret_expr: String,
-    pub ret_bits: u32,
-    pub defined_expr: String,
-    pub mem_expr: String,
-    pub uses_mem: bool,
-    pub assumptions: Vec<String>,
-}
-
-/// Symbolic state along a path through an LLVM IR function.
-#[derive(Clone, Debug)]
-struct SymState {
-    vals: HashMap<String, SymVal>,
-    agg_vals: HashMap<String, (SymVal, SymVal)>, // {iN, i1} from with.overflow
-    // Stack allocas: maps alloca SSA name -> (base_id, size_bytes)
-    allocas: HashMap<String, u64>,
-    // Symbolic stack slot memory: (alloca_id, byte_offset) -> SymVal (byte-level or scalar)
-    slot_mem: HashMap<(u64, u64), SymVal>,
-    // Pointer alias offsets: ptr SSA name -> (alloca_id, byte_offset)
-    ptr_slots: HashMap<String, (u64, u64)>,
-    // Heap/slice byte memory (SMT array: (Array (_ BitVec 64) (_ BitVec 8)))
-    mem: String,
-    uses_mem: bool,
-    defined: String,
-    assumptions: Vec<String>,
-    next_alloca: u64,
-}
-
-impl SymState {
-    fn new(params: &[(String, u32, bool)], mem_init: &str) -> Self {
-        let mut vals = HashMap::new();
-        for (i, (pname, bits, _is_ptr)) in params.iter().enumerate() {
-            vals.insert(pname.clone(), SymVal::pure(format!("arg{i}"), *bits));
-        }
-        Self {
-            vals,
-            agg_vals: HashMap::new(),
-            allocas: HashMap::new(),
-            slot_mem: HashMap::new(),
-            ptr_slots: HashMap::new(),
-            mem: mem_init.to_string(),
-            uses_mem: false,
-            defined: "true".to_string(),
-            assumptions: Vec::new(),
-            next_alloca: 1,
-        }
-    }
-
-    fn resolve(&self, op: &str, bits: u32) -> Result<SymVal, String> {
-        let tok = op.trim().trim_end_matches(',');
-        if tok == "true" {
-            return Ok(SymVal::pure("(_ bv1 1)".to_string(), 1));
-        }
-        if tok == "false" {
-            return Ok(SymVal::pure("(_ bv0 1)".to_string(), 1));
-        }
-        if tok == "undef" || tok == "poison" || tok == "null" {
-            return Ok(SymVal::pure(bv_const(0, bits), bits));
-        }
-        if let Some(v) = self.vals.get(tok) {
-            return Ok(v.clone());
-        }
-        if let Ok(n) = tok.parse::<i128>() {
-            return Ok(SymVal::pure(bv_const(n, bits), bits));
-        }
-        if tok.starts_with('@') {
-            // Static global address constant (deterministic non-zero pointer).
-            let hash = crate::sha256::hex_digest(tok.as_bytes());
-            let addr = u64::from_str_radix(&hash[..12], 16).unwrap_or(0x10000) | 0x1000;
-            return Ok(SymVal::pure(bv_const(addr as i128, bits), bits));
-        }
-        Err(format!("unresolved IR operand `{tok}` (expected i{bits})"))
-    }
-}
-
-/// Symbolically evaluate an `IrFunction` into a single SMT-LIB2 return/memory/definedness expression.
-/// Supports arbitrary acyclic CFGs (branches, switches, phis), same-module helper calls,
-/// and bounded loop unrolling.
-pub fn encode_ir_function(
-    func: &IrFunction,
-    module_ir: Option<&str>,
-    check_poison: bool,
-    mem_init: &str,
-) -> Result<SymEvalResult, String> {
-    let block_map: HashMap<&str, &Vec<String>> = func
-        .blocks
-        .iter()
-        .map(|(lbl, insts)| (lbl.as_str(), insts))
-        .collect();
-    let entry_label = func
-        .blocks
-        .first()
-        .map(|(l, _)| l.as_str())
-        .ok_or("function has no basic blocks")?;
-    let init_state = SymState::new(&func.params, mem_init);
-    let mut visit_counts: HashMap<String, usize> = HashMap::new();
-    eval_block(
-        func,
-        module_ir,
-        &block_map,
-        entry_label,
-        None,
-        init_state,
-        check_poison,
-        &mut visit_counts,
-        0,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_block(
-    func: &IrFunction,
-    module_ir: Option<&str>,
-    blocks: &HashMap<&str, &Vec<String>>,
-    label: &str,
-    prev_label: Option<&str>,
-    mut st: SymState,
-    check_poison: bool,
-    visit_counts: &mut HashMap<String, usize>,
-    depth: usize,
-) -> Result<SymEvalResult, String> {
-    if depth > 48 {
-        return Ok(SymEvalResult {
-            ret_expr: bv_const(0, func.ret_bits.max(1)),
-            ret_bits: func.ret_bits,
-            defined_expr: "false".to_string(),
-            mem_expr: st.mem,
-            uses_mem: st.uses_mem,
-            assumptions: st.assumptions,
-        });
-    }
-    let count = visit_counts.entry(label.to_string()).or_insert(0);
-    *count += 1;
-    if *count > MAX_LOOP_UNROLL {
-        *count -= 1;
-        // Loop bound reached: assume loop terminates within bound for bounded TV.
-        return Ok(SymEvalResult {
-            ret_expr: bv_const(0, func.ret_bits.max(1)),
-            ret_bits: func.ret_bits,
-            defined_expr: "false".to_string(),
-            mem_expr: st.mem,
-            uses_mem: st.uses_mem,
-            assumptions: st.assumptions,
-        });
-    }
-
-    let insts = blocks
-        .get(label)
-        .ok_or_else(|| format!("missing basic block `{label}`"))?;
-
-    // Collect phi updates first (all phis read predecessor state simultaneously).
-    let prev_vals = st.vals.clone();
-    let mut phi_updates: Vec<(String, SymVal)> = Vec::new();
-    for line in *insts {
-        if let Some((lhs, rhs)) = split_assign(line) {
-            if rhs.starts_with("phi ") {
-                let v = eval_phi(rhs, prev_label, &prev_vals, &st)?;
-                phi_updates.push((lhs.to_string(), v));
-            }
-        }
-    }
-    for (k, v) in phi_updates {
-        st.vals.insert(k, v);
-    }
-
-    for line in *insts {
-        // Skip phis (already evaluated)
-        if let Some((_, rhs)) = split_assign(line) {
-            if rhs.starts_with("phi ") {
-                continue;
-            }
-        }
-
-        // Terminators
-        if line.starts_with("ret ") {
-            *visit_counts.get_mut(label).unwrap() -= 1;
-            let rest = line["ret ".len()..].trim();
-            if rest == "void" {
-                return Ok(SymEvalResult {
-                    ret_expr: bv_const(0, 1),
-                    ret_bits: 0,
-                    defined_expr: st.defined,
-                    mem_expr: st.mem,
-                    uses_mem: st.uses_mem,
-                    assumptions: st.assumptions,
+                    Lane::new(literal(bits, c.next()?)?)
                 });
             }
-            let (ty_bits, val_tok) = parse_typed_operand(rest)?;
-            let v = st.resolve(val_tok, ty_bits)?;
-            return Ok(SymEvalResult {
-                ret_expr: v.expr,
-                ret_bits: v.bits,
-                defined_expr: and_bool(&st.defined, &v.defined),
-                mem_expr: st.mem,
-                uses_mem: st.uses_mem,
-                assumptions: st.assumptions,
-            });
-        }
-
-        if line == "unreachable" {
-            *visit_counts.get_mut(label).unwrap() -= 1;
-            return Ok(SymEvalResult {
-                ret_expr: bv_const(0, func.ret_bits.max(1)),
-                ret_bits: func.ret_bits,
-                defined_expr: "false".to_string(),
-                mem_expr: st.mem,
-                uses_mem: st.uses_mem,
-                assumptions: st.assumptions,
-            });
-        }
-
-        if line.starts_with("br label %") {
-            let target = line["br label %".len()..].split([',', ' ']).next().unwrap();
-            let res = eval_block(
-                func,
-                module_ir,
-                blocks,
-                target,
-                Some(label),
-                st,
-                check_poison,
-                visit_counts,
-                depth + 1,
-            );
-            *visit_counts.get_mut(label).unwrap() -= 1;
-            return res;
-        }
-
-        if line.starts_with("br i1 ") {
-            // br i1 %cond, label %t, label %f
-            let rest = &line["br i1 ".len()..];
-            let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
-            if parts.len() < 3 {
-                return Err(format!("malformed br: `{line}`"));
+            c.take(">")?;
+            Val::Int(lanes)
+        } else if token == "zeroinitializer" {
+            let Ty::Int(bits, n) = ty else {
+                return Err("unsupported LLVM zero initializer".into());
+            };
+            Val::Int(vec![Lane::new(Bv::lit(bits, 0)); n])
+        } else if token == "splat" {
+            let Ty::Int(bits, n) = ty else {
+                return Err("expected LLVM vector".into());
+            };
+            c.take("(")?;
+            ensure(c.width()? == bits, "invalid LLVM splat")?;
+            let v = literal(bits, c.next()?)?;
+            c.take(")")?;
+            Val::Int(vec![Lane::new(v); n])
+        } else {
+            let Ty::Int(bits, 1) = ty else {
+                return Err(format!("unsupported LLVM constant {token}"));
+            };
+            Val::scalar(literal(bits, token)?)
+        };
+        ensure(v.ty() == ty, "LLVM operand type mismatch")?;
+        Ok(v)
+    }
+    fn typed(&self, m: &Module, c: &mut Cur) -> Result<Val> {
+        let ty = c.ty()?;
+        self.value(m, ty, c)
+    }
+    fn assign(&mut self, dest: Option<&str>, v: Val) -> Result<()> {
+        match dest {
+            Some(id) if v.ty() != Ty::Void => {
+                self.regs.insert(id.into(), v);
             }
-            let cond_v = st.resolve(parts[0], 1)?;
-            let cond_bool = format!("(= {} (_ bv1 1))", cond_v.expr);
-            let t_lbl = parts[1]
-                .strip_prefix("label %")
-                .ok_or_else(|| format!("malformed br target: `{line}`"))?;
-            let f_lbl = parts[2]
-                .strip_prefix("label %")
-                .ok_or_else(|| format!("malformed br target: `{line}`"))?;
-            let r_true = eval_block(
-                func,
-                module_ir,
-                blocks,
-                t_lbl,
-                Some(label),
-                st.clone(),
-                check_poison,
-                visit_counts,
-                depth + 1,
+            None if v.ty() == Ty::Void => {}
+            _ => return Err("invalid LLVM assignment".into()),
+        }
+        Ok(())
+    }
+    fn attrs(&mut self, e: &Engine, a: &Attrs, v: &mut Val) -> Result<()> {
+        v.demand(&mut self.state);
+        if let Some((lo, hi)) = &a.range {
+            let x = &v.lane()?.x;
+            ensure(
+                lo.bits() == x.bits() && hi.bits() == x.bits() && lo != hi,
+                "invalid LLVM range",
             )?;
-            let r_false = eval_block(
-                func,
-                module_ir,
-                blocks,
-                f_lbl,
-                Some(label),
-                st,
-                check_poison,
-                visit_counts,
-                depth + 1,
-            )?;
-            *visit_counts.get_mut(label).unwrap() -= 1;
-            return Ok(merge_eval(&cond_bool, r_true, r_false));
+            // LLVM half-open ranges can wrap through zero.
+            self.state.require(&x.in_range(lo, hi));
         }
-
-        if line.starts_with("switch ") {
-            // switch i32 %val, label %default [ i32 C1, label %L1 ... ]
-            let res = eval_switch(func, module_ir, blocks, label, line, st, check_poison, visit_counts, depth)?;
-            *visit_counts.get_mut(label).unwrap() -= 1;
-            return Ok(res);
+        if let Some((bytes, or_null)) = a.dereferenceable {
+            v.ptr()?
+                .accessible(e, self, &Bv::lit(64, bytes.into()), or_null)?;
         }
-
-        // Bounded-loop cutoff for auto-vectorized SIMD bodies (e.g. `<8 x i8>` / `<16 x i8>`),
-        // which LLVM guards behind `n >= 8` (strictly beyond `MAX_LOOP_UNROLL`).
-        if line.contains("<4 x ") || line.contains("<8 x ") || line.contains("<16 x ") || line.contains("<2 x ") {
-            *visit_counts.get_mut(label).unwrap() -= 1;
-            return Ok(SymEvalResult {
-                ret_expr: bv_const(0, func.ret_bits.max(1)),
-                ret_bits: func.ret_bits,
-                defined_expr: "false".to_string(),
-                mem_expr: st.mem,
-                uses_mem: st.uses_mem,
-                assumptions: st.assumptions,
-            });
+        if a.nonnull || a.align.is_some() || a.readonly || a.writeonly || a.noalias || a.nocapture {
+            let Val::Ptr(p) = v else {
+                return Err("pointer attribute on non-pointer".into());
+            };
+            p.check(e, self, a.nonnull, a.align.unwrap_or(1))?;
+            p.read &= !a.writeonly;
+            p.write &= !a.readonly;
         }
-
-        // Non-terminator instructions
-        exec_inst(line, &mut st, module_ir, check_poison)?;
+        Ok(())
     }
 
-    *visit_counts.get_mut(label).unwrap() -= 1;
-    Err(format!("basic block `{label}` ended without terminator"))
+    fn phis(&mut self, e: &Engine, block: &[Inst], pred: &str) -> Result<usize> {
+        // All incoming operands refer to the same predecessor frame.
+        let mut updates = Vec::new();
+        for i in block.iter().take_while(|i| i.op == "phi") {
+            let mut c = Cur(&i.args);
+            let ty = c.ty()?;
+            let mut selected = None;
+            loop {
+                c.take("[")?;
+                let token = c.next()?;
+                c.take(",")?;
+                let from = c
+                    .next()?
+                    .strip_prefix('%')
+                    .ok_or("invalid LLVM phi label")?;
+                c.take("]")?;
+                if from == pred {
+                    ensure(selected.is_none_or(|t| t == token), "ambiguous LLVM phi")?;
+                    selected = Some(token);
+                }
+                if !c.eat(",") {
+                    break;
+                }
+            }
+            c.end()?;
+            let token = selected.ok_or("missing LLVM phi input")?;
+            updates.push((i.dest, self.value(&e.module, ty, &mut Cur(&[token]))?));
+        }
+        let count = updates.len();
+        for (dest, v) in updates {
+            self.assign(dest, v)?
+        }
+        Ok(count)
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_switch(
-    func: &IrFunction,
-    module_ir: Option<&str>,
-    blocks: &HashMap<&str, &Vec<String>>,
-    label: &str,
-    line: &str,
-    st: SymState,
-    check_poison: bool,
-    visit_counts: &mut HashMap<String, usize>,
-    depth: usize,
-) -> Result<SymEvalResult, String> {
-    // Handle single-line or compact switch
-    let rest = &line["switch ".len()..];
-    let bracket_open = rest.find('[').ok_or_else(|| format!("unsupported multi-line switch: `{line}`"))?;
-    let bracket_close = rest.rfind(']').ok_or_else(|| format!("malformed switch: `{line}`"))?;
-    let header = rest[..bracket_open].trim();
-    let cases_str = rest[bracket_open + 1..bracket_close].trim();
-    let hparts: Vec<&str> = header.split(',').map(str::trim).collect();
-    if hparts.len() < 2 {
-        return Err(format!("malformed switch header: `{line}`"));
-    }
-    let (bits, val_tok) = parse_typed_operand(hparts[0])?;
-    let scrut = st.resolve(val_tok, bits)?;
-    let def_lbl = hparts[1]
-        .strip_prefix("label %")
-        .ok_or_else(|| format!("malformed switch default: `{line}`"))?;
-
-    let mut acc = eval_block(
-        func,
-        module_ir,
-        blocks,
-        def_lbl,
-        Some(label),
-        st.clone(),
-        check_poison,
-        visit_counts,
-        depth + 1,
-    )?;
-
-    // Parse pairs `iN CONST, label %LBL`
-    let tokens: Vec<&str> = cases_str.split_whitespace().collect();
-    let mut i = 0;
-    while i + 3 < tokens.len() {
-        let c_bits = parse_int_type(tokens[i]).unwrap_or(bits);
-        let c_val = tokens[i + 1].trim_end_matches(',');
-        let c_sym = st.resolve(c_val, c_bits)?;
-        let c_lbl = tokens[i + 3].trim_start_matches('%');
-        let c_res = eval_block(
-            func,
-            module_ir,
-            blocks,
-            c_lbl,
-            Some(label),
-            st.clone(),
-            check_poison,
-            visit_counts,
-            depth + 1,
+impl<'a> Engine<'a> {
+    fn new(
+        text: &'a str,
+        sig: &'a Sig,
+        args: &'a [Bv],
+        target: Target,
+        darwin: bool,
+    ) -> Result<Self> {
+        ensure(
+            args.len() == sig.params.len() && matches!(sig.ret, 0 | 1 | 8 | 16 | 32 | 64),
+            "invalid LLVM signature",
         )?;
-        let cond = format!("(= {} {})", scrut.expr, c_sym.expr);
-        acc = merge_eval(&cond, c_res, acc);
-        i += 4;
+        for (p, x) in sig.params.iter().zip(args) {
+            ensure(x.bits() == p.bits(), "invalid LLVM parameter width")?;
+            if let Param::Ptr { len, .. } = p {
+                ensure(
+                    matches!(sig.params.get(*len), Some(Param::Int { bits: 64, .. })),
+                    "missing LLVM slice length",
+                )?;
+            }
+        }
+        Ok(Self {
+            module: Module::new(text, target, darwin)?,
+            sig,
+            args,
+            darwin,
+            extend_result: darwin || target == Target::X86_64,
+            steps: Cell::new(0),
+            backedge_limit: None,
+        })
     }
-    Ok(acc)
-}
-
-fn merge_eval(cond_bool: &str, t: SymEvalResult, f: SymEvalResult) -> SymEvalResult {
-    let mut assumptions = Vec::new();
-    for a in t.assumptions {
-        assumptions.push(format!("(=> {cond_bool} {a})"));
-    }
-    for a in f.assumptions {
-        assumptions.push(format!("(=> (not {cond_bool}) {a})"));
-    }
-    SymEvalResult {
-        ret_expr: format!("(ite {cond_bool} {} {})", t.ret_expr, f.ret_expr),
-        ret_bits: t.ret_bits,
-        defined_expr: format!("(ite {cond_bool} {} {})", t.defined_expr, f.defined_expr),
-        mem_expr: if t.uses_mem || f.uses_mem {
-            format!("(ite {cond_bool} {} {})", t.mem_expr, f.mem_expr)
+    fn root(&self) -> Result<(Function<'a>, Frame)> {
+        let f = self.module.function(&format!("@{}", self.sig.name))?;
+        let expected = if self.sig.ret == 0 {
+            Ty::Void
         } else {
-            t.mem_expr
-        },
-        uses_mem: t.uses_mem || f.uses_mem,
-        assumptions,
-    }
-}
-
-fn split_assign(line: &str) -> Option<(&str, &str)> {
-    let eq = line.find(" = ")?;
-    let lhs = line[..eq].trim();
-    if lhs.starts_with('%') {
-        Some((lhs, line[eq + 3..].trim()))
-    } else {
-        None
-    }
-}
-
-fn parse_typed_operand(s: &str) -> Result<(u32, &str), String> {
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    if parts.len() < 2 {
-        return Err(format!("expected typed operand, got `{s}`"));
-    }
-    // Skip attributes like noundef, signext, zeroext
-    let mut idx = 0;
-    while idx < parts.len() {
-        if parts[idx] == "ptr" {
-            return Ok((64, parts.get(idx + 1).ok_or("missing ptr operand")?.trim_end_matches(',')));
-        }
-        if let Some(b) = parse_int_type(parts[idx]) {
-            return Ok((b, parts.get(idx + 1).ok_or("missing int operand")?.trim_end_matches(',')));
-        }
-        idx += 1;
-    }
-    Err(format!("cannot parse type in `{s}`"))
-}
-
-fn eval_phi(
-    rhs: &str,
-    prev_label: Option<&str>,
-    prev_vals: &HashMap<String, SymVal>,
-    st: &SymState,
-) -> Result<SymVal, String> {
-    // phi i32 [ %a, %bb1 ], [ 0, %bb2 ]
-    let rest = rhs["phi ".len()..].trim();
-    let first_br = rest.find('[').ok_or_else(|| format!("malformed phi: `{rhs}`"))?;
-    let ty_str = rest[..first_br].trim();
-    let bits = if ty_str == "ptr" {
-        64
-    } else {
-        parse_int_type(ty_str).ok_or_else(|| format!("unsupported phi type `{ty_str}`"))?
-    };
-    let prev = prev_label.ok_or("phi in entry block")?;
-    let mut cursor = &rest[first_br..];
-    while let Some(open) = cursor.find('[') {
-        let close = cursor[open..].find(']').ok_or("unclosed phi bracket")? + open;
-        let inner = cursor[open + 1..close].trim();
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if parts.len() == 2 {
-            let lbl = parts[1].trim_start_matches('%');
-            if lbl == prev {
-                let val_tok = parts[0];
-                if let Some(v) = prev_vals.get(val_tok) {
-                    return Ok(v.clone());
-                }
-                return st.resolve(val_tok, bits);
-            }
-        }
-        cursor = &cursor[close + 1..];
-    }
-    Err(format!("phi missing predecessor `%{prev}` in `{rhs}`"))
-}
-
-fn exec_inst(
-    line: &str,
-    st: &mut SymState,
-    module_ir: Option<&str>,
-    check_poison: bool,
-) -> Result<(), String> {
-    // Void calls: @llvm.assume, @llvm.memmove, @llvm.memcpy, @llvm.lifetime.*
-    if line.starts_with("call void @llvm.assume(") {
-        if let Some(open) = line.find('(') {
-            if let Some(close) = line[open..].find(')') {
-                let arg = line[open + 1..open + close].trim();
-                if let Ok((1, tok)) = parse_typed_operand(arg) {
-                    if tok != "true" {
-                        if let Ok(v) = st.resolve(tok, 1) {
-                            st.assumptions.push(format!("(= {} (_ bv1 1))", v.expr));
-                        }
-                    }
-                }
-            }
-        }
-        return Ok(());
-    }
-    if line.starts_with("call void @llvm.lifetime")
-        || line.starts_with("call void @llvm.dbg")
-        || line.starts_with("call void @llvm.experimental")
-    {
-        return Ok(());
-    }
-    if line.starts_with("call void @llvm.memmove") || line.starts_with("call void @llvm.memcpy") {
-        // call void @llvm.memmove.p0.p0.i64(ptr align 8 %dst, ptr align 8 %src, i64 16, i1 false)
-        if let Some(open) = line.find('(') {
-            if let Some(close) = line[open..].rfind(')') {
-                let args: Vec<&str> = line[open + 1..open + close].split(',').map(str::trim).collect();
-                if args.len() >= 3 {
-                    let dst_tok = args[0].split_whitespace().last().unwrap_or("");
-                    let src_tok = args[1].split_whitespace().last().unwrap_or("");
-                    let len: u64 = args[2]
-                        .split_whitespace()
-                        .last()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
-                    if let (Some(&(dst_id, dst_off)), Some(&(src_id, src_off))) =
-                        (st.ptr_slots.get(dst_tok), st.ptr_slots.get(src_tok))
-                    {
-                        let snapshot: Vec<(u64, SymVal)> = st
-                            .slot_mem
-                            .iter()
-                            .filter(|&(&(id, off), _)| id == src_id && off >= src_off && off < src_off + len)
-                            .map(|(&(_, off), v)| (off - src_off, v.clone()))
-                            .collect();
-                        for (rel, v) in snapshot {
-                            st.slot_mem.insert((dst_id, dst_off + rel), v);
-                        }
-                    }
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    // Store instruction: store [atomic] TY VAL, ptr PTR [, align N]
-    if line.starts_with("store ") {
-        let rest = &line["store ".len()..];
-        let rest = rest.strip_prefix("atomic ").unwrap_or(rest);
-        let rest = rest.strip_prefix("volatile ").unwrap_or(rest);
-        let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
-        if parts.len() >= 2 {
-            let (bits, val_tok) = parse_typed_operand(parts[0])?;
-            let val = st.resolve(val_tok, bits)?;
-            let ptr_tok = parts[1]
-                .split_whitespace()
-                .find(|t| t.starts_with('%') || t.starts_with('@'))
-                .ok_or_else(|| format!("missing store ptr in `{line}`"))?;
-            if let Some(&(slot_id, off)) = st.ptr_slots.get(ptr_tok) {
-                st.slot_mem.insert((slot_id, off), val);
-            } else {
-                // Heap/slice memory store (little-endian bytes into SMT array)
-                let ptr_v = st.resolve(ptr_tok, 64)?;
-                st.uses_mem = true;
-                let nbytes = (bits / 8).max(1);
-                for b in 0..nbytes {
-                    let lo = b * 8;
-                    let hi = (lo + 7).min(bits - 1);
-                    let byte_expr = if bits == 8 {
-                        val.expr.clone()
-                    } else {
-                        format!("((_ extract {hi} {lo}) {})", val.expr)
-                    };
-                    let addr = if b == 0 {
-                        ptr_v.expr.clone()
-                    } else {
-                        format!("(bvadd {} {})", ptr_v.expr, bv_const(b as i128, 64))
-                    };
-                    st.mem = format!("(store {} {} {})", st.mem, addr, byte_expr);
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    // Assignments: %lhs = ...
-    let Some((lhs, rhs)) = split_assign(line) else {
-        return Ok(());
-    };
-
-    // alloca
-    if rhs.starts_with("alloca ") {
-        let id = st.next_alloca;
-        st.next_alloca += 1;
-        st.allocas.insert(lhs.to_string(), id);
-        st.ptr_slots.insert(lhs.to_string(), (id, 0));
-        st.vals.insert(
-            lhs.to_string(),
-            SymVal::pure(bv_const((0x7FFF_0000u64 + id * 0x100) as i128, 64), 64),
-        );
-        return Ok(());
-    }
-
-    // load [atomic] TY, ptr PTR
-    if rhs.starts_with("load ") {
-        let rest = &rhs["load ".len()..];
-        let rest = rest.strip_prefix("atomic ").unwrap_or(rest);
-        let rest = rest.strip_prefix("volatile ").unwrap_or(rest);
-        let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
-        let bits = parse_type_bits(parts[0]).unwrap_or(64);
-        let ptr_tok = parts
-            .get(1)
-            .and_then(|p| p.split_whitespace().find(|t| t.starts_with('%') || t.starts_with('@')))
-            .ok_or_else(|| format!("missing load ptr in `{line}`"))?;
-        if let Some(&(slot_id, off)) = st.ptr_slots.get(ptr_tok) {
-            let v = st
-                .slot_mem
-                .get(&(slot_id, off))
-                .cloned()
-                .unwrap_or_else(|| SymVal::pure(bv_const(0, bits), bits));
-            let adjusted = coerce_bits(&v, bits);
-            st.vals.insert(lhs.to_string(), adjusted);
-        } else {
-            let ptr_v = st.resolve(ptr_tok, 64)?;
-            st.uses_mem = true;
-            let nbytes = (bits / 8).max(1);
-            let mut expr = format!("(select {} {})", st.mem, ptr_v.expr);
-            for b in 1..nbytes {
-                let addr = format!("(bvadd {} {})", ptr_v.expr, bv_const(b as i128, 64));
-                expr = format!("(concat (select {} {}) {})", st.mem, addr, expr);
-            }
-            st.vals.insert(lhs.to_string(), SymVal::pure(expr, bits));
-        }
-        return Ok(());
-    }
-
-    // getelementptr [inbounds] [nuw] [nusw] TY, ptr BASE, i64 IDX
-    if rhs.starts_with("getelementptr ") {
-        let parts: Vec<&str> = rhs.split(',').map(str::trim).collect();
-        let elem_bytes: u64 = if parts[0].ends_with("i8") {
-            1
-        } else if parts[0].ends_with("i16") {
-            2
-        } else if parts[0].ends_with("i32") {
-            4
-        } else if parts[0].ends_with("i64") || parts[0].ends_with("ptr") {
-            8
-        } else {
-            1
+            Ty::Int(self.sig.ret, 1)
         };
-        let base_tok = parts
-            .get(1)
-            .and_then(|p| p.split_whitespace().find(|t| t.starts_with('%') || t.starts_with('@')))
-            .ok_or_else(|| format!("missing gep base in `{line}`"))?;
-        let idx_part = parts.last().copied().unwrap_or("i64 0");
-        let (idx_bits, idx_tok) = parse_typed_operand(idx_part).unwrap_or((64, "0"));
-        if let (Some(&(slot_id, off)), Ok(c_idx)) = (st.ptr_slots.get(base_tok), idx_tok.parse::<i64>()) {
-            let new_off = (off as i64 + c_idx * elem_bytes as i64).max(0) as u64;
-            st.ptr_slots.insert(lhs.to_string(), (slot_id, new_off));
-        }
-        let base_v = st.resolve(base_tok, 64)?;
-        let idx_v = st.resolve(idx_tok, idx_bits)?;
-        let idx64 = sext_to(&idx_v, 64);
-        let scaled = if elem_bytes == 1 {
-            idx64.expr
-        } else {
-            format!("(bvmul {} {})", idx64.expr, bv_const(elem_bytes as i128, 64))
+        ensure(
+            !f.internal && f.ret == expected,
+            "LLVM export or return type mismatch",
+        )?;
+        let ext = |bits: u32, signed: bool, extend: bool| {
+            (bits != 0 && bits < 32 && extend).then_some(signed)
         };
-        st.vals.insert(
-            lhs.to_string(),
-            SymVal::pure(format!("(bvadd {} {})", base_v.expr, scaled), 64),
-        );
-        return Ok(());
-    }
-
-    // extractvalue {iN, i1} %agg, 0|1
-    if rhs.starts_with("extractvalue ") {
-        if let Some((agg_part, idx_str)) = rhs.rsplit_once(',') {
-            let agg_tok = agg_part.trim().split_whitespace().last().unwrap_or("");
-            if let Some((v0, v1)) = st.agg_vals.get(agg_tok) {
-                let picked = if idx_str.trim() == "0" { v0.clone() } else { v1.clone() };
-                st.vals.insert(lhs.to_string(), picked);
-                return Ok(());
-            }
-        }
-    }
-
-    // Intrinsics & same-module helper calls
-    if rhs.starts_with("call ") || rhs.starts_with("tail call ") {
-        if exec_call_intrinsic(lhs, rhs, st, module_ir, check_poison)? {
-            return Ok(());
-        }
-    }
-
-    // freeze TY VAL
-    if rhs.starts_with("freeze ") {
-        let (bits, tok) = parse_typed_operand(&rhs["freeze ".len()..])?;
-        let v = st.resolve(tok, bits)?;
-        st.vals.insert(lhs.to_string(), v);
-        return Ok(());
-    }
-
-    // Casts: zext, sext, trunc, bitcast, ptrtoint, inttoptr
-    for cast_op in ["zext ", "sext ", "trunc ", "bitcast ", "ptrtoint ", "inttoptr "] {
-        if rhs.starts_with(cast_op) {
-            let rest = rhs[cast_op.len()..].trim();
-            let rest = rest.strip_prefix("nneg ").unwrap_or(rest);
-            let to_idx = rest.find(" to ").ok_or_else(|| format!("malformed cast `{line}`"))?;
-            let (src_bits, src_tok) = parse_typed_operand(rest[..to_idx].trim())?;
-            let dst_ty = rest[to_idx + 4..].trim();
-            let dst_bits = if dst_ty == "ptr" {
-                64
-            } else {
-                parse_int_type(dst_ty).ok_or_else(|| format!("bad cast dst `{dst_ty}`"))?
-            };
-            let v = st.resolve(src_tok, src_bits)?;
-            let out = match cast_op.trim() {
-                "zext" => zext_to(&v, dst_bits),
-                "sext" => sext_to(&v, dst_bits),
-                "trunc" => trunc_to(&v, dst_bits),
-                _ => coerce_bits(&v, dst_bits),
-            };
-            st.vals.insert(lhs.to_string(), out);
-            return Ok(());
-        }
-    }
-
-    // select i1 %c, TY %a, TY %b
-    if rhs.starts_with("select ") {
-        let rest = &rhs["select ".len()..];
-        let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
-        if parts.len() >= 3 {
-            let (_, c_tok) = parse_typed_operand(parts[0])?;
-            let (bits, a_tok) = parse_typed_operand(parts[1])?;
-            let (_, b_tok) = parse_typed_operand(parts[2])?;
-            let cv = st.resolve(c_tok, 1)?;
-            let av = st.resolve(a_tok, bits)?;
-            let bv = st.resolve(b_tok, bits)?;
-            let cond_b = format!("(= {} (_ bv1 1))", cv.expr);
-            st.vals.insert(
-                lhs.to_string(),
-                SymVal {
-                    expr: format!("(ite {cond_b} {} {})", av.expr, bv.expr),
-                    bits,
-                    defined: and_bool(
-                        &cv.defined,
-                        &format!("(ite {cond_b} {} {})", av.defined, bv.defined),
-                    ),
-                },
-            );
-            return Ok(());
-        }
-    }
-
-    // icmp PRED TY A, B
-    if rhs.starts_with("icmp ") {
-        let rest = rhs["icmp ".len()..].trim();
-        let rest = rest.strip_prefix("samesign ").unwrap_or(rest);
-        let mut ws = rest.split_whitespace();
-        let pred = ws.next().ok_or("missing icmp pred")?;
-        let after_pred = rest[pred.len()..].trim();
-        let parts: Vec<&str> = after_pred.split(',').map(str::trim).collect();
-        let (bits, a_tok) = parse_typed_operand(parts[0])?;
-        let b_tok = parts.get(1).ok_or("missing icmp rhs")?;
-        let av = st.resolve(a_tok, bits)?;
-        let bv = st.resolve(b_tok, bits)?;
-        let cmp_bool = match pred {
-            "eq" => format!("(= {} {})", av.expr, bv.expr),
-            "ne" => format!("(not (= {} {}))", av.expr, bv.expr),
-            "ult" => format!("(bvult {} {})", av.expr, bv.expr),
-            "ule" => format!("(bvule {} {})", av.expr, bv.expr),
-            "ugt" => format!("(bvugt {} {})", av.expr, bv.expr),
-            "uge" => format!("(bvuge {} {})", av.expr, bv.expr),
-            "slt" => format!("(bvslt {} {})", av.expr, bv.expr),
-            "sle" => format!("(bvsle {} {})", av.expr, bv.expr),
-            "sgt" => format!("(bvsgt {} {})", av.expr, bv.expr),
-            "sge" => format!("(bvsge {} {})", av.expr, bv.expr),
-            _ => return Err(format!("unsupported icmp predicate `{pred}`")),
-        };
-        st.vals.insert(
-            lhs.to_string(),
-            SymVal {
-                expr: format!("(ite {cmp_bool} (_ bv1 1) (_ bv0 1))"),
-                bits: 1,
-                defined: and_bool(&av.defined, &bv.defined),
-            },
-        );
-        return Ok(());
-    }
-
-    // Binary integer ops: add, sub, mul, udiv, sdiv, urem, srem, and, or, xor, shl, lshr, ashr
-    let op = rhs.split_whitespace().next().unwrap_or("");
-    if matches!(
-        op,
-        "add" | "sub" | "mul" | "udiv" | "sdiv" | "urem" | "srem" | "and" | "or" | "xor" | "shl" | "lshr" | "ashr"
-    ) {
-        let mut rest = rhs[op.len()..].trim();
-        let mut has_nsw = false;
-        let mut has_nuw = false;
-        loop {
-            if let Some(r) = rest.strip_prefix("nsw ") {
-                has_nsw = true;
-                rest = r.trim();
-            } else if let Some(r) = rest.strip_prefix("nuw ") {
-                has_nuw = true;
-                rest = r.trim();
-            } else if let Some(r) = rest.strip_prefix("exact ") {
-                rest = r.trim();
-            } else if let Some(r) = rest.strip_prefix("disjoint ") {
-                rest = r.trim();
-            } else {
-                break;
-            }
-        }
-        let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
-        let (bits, a_tok) = parse_typed_operand(parts[0])?;
-        let b_tok = parts.get(1).ok_or_else(|| format!("missing binary rhs in `{line}`"))?;
-        let av = st.resolve(a_tok, bits)?;
-        let bv = st.resolve(b_tok, bits)?;
-        let smt_op = match op {
-            "add" => "bvadd",
-            "sub" => "bvsub",
-            "mul" => "bvmul",
-            "udiv" => "bvudiv",
-            "sdiv" => "bvsdiv",
-            "urem" => "bvurem",
-            "srem" => "bvsrem",
-            "and" => "bvand",
-            "or" => "bvor",
-            "xor" => "bvxor",
-            "shl" => "bvshl",
-            "lshr" => "bvlshr",
-            "ashr" => "bvashr",
-            _ => unreachable!(),
-        };
-        let mut val_def = and_bool(&av.defined, &bv.defined);
-        if check_poison {
-            if has_nuw {
-                if let Some(cond) = no_unsigned_overflow(op, &av.expr, &bv.expr, bits) {
-                    val_def = and_bool(&val_def, &cond);
+        ensure(
+            f.attrs.signed == ext(self.sig.ret, self.sig.signed, self.extend_result),
+            "LLVM return ABI extension mismatch",
+        )?;
+        let mut vals = Vec::new();
+        for (i, (_, _, a)) in f.params.iter().enumerate() {
+            let p = self.sig.params.get(i).ok_or("too many LLVM arguments")?;
+            vals.push(match p {
+                Param::Ptr { writable, .. } => {
+                    ensure(a.signed.is_none(), "invalid pointer ABI extension")?;
+                    let mut p = Pointer::new(Origin::Slice(i));
+                    p.write = *writable;
+                    Val::Ptr(p)
                 }
-            }
-            if has_nsw {
-                if let Some(cond) = no_signed_overflow(op, &av.expr, &bv.expr, bits) {
-                    val_def = and_bool(&val_def, &cond);
+                Param::Int { bits, signed } => {
+                    ensure(
+                        a.signed == ext(*bits, *signed, self.darwin),
+                        "LLVM argument ABI extension mismatch",
+                    )?;
+                    Val::scalar(self.args[i].clone())
+                }
+            });
+        }
+        ensure(vals.len() == self.args.len(), "too few LLVM arguments")?;
+        let mut frame = self.setup(&f, vals, State::new(), Vec::new())?;
+        let mut mutable = self
+            .sig
+            .params
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| matches!(p, Param::Ptr { writable: true, .. }).then_some(i));
+        if let Some(i) = mutable.next()
+            && mutable.next().is_none()
+            && f.params[i].2.noalias
+        {
+            frame.exclusive = Some(i);
+        }
+        Ok((f, frame))
+    }
+    fn setup(&self, f: &Function, vals: Vec<Val>, state: State, stack: Vec<Slot>) -> Result<Frame> {
+        let heap = vals.iter().any(|v| {
+            matches!(
+                v,
+                Val::Ptr(Pointer {
+                    origin: Origin::Slice(_),
+                    ..
+                })
+            )
+        });
+        let mut frame = Frame {
+            state,
+            regs: BTreeMap::new(),
+            floor: stack.len(),
+            stack,
+            heap,
+            exclusive: None,
+            returned: None,
+        };
+        // A pointer found inside an argument is not itself a pointer
+        // argument. An argmem-only helper cannot use that pointer to read
+        // some other allocation. Restrict the inherited snapshot, keeping
+        // explicit arguments and the caller's original frame intact.
+        // A stack copy, GEP or nested call preserves these restrictions.
+        for slot in &mut frame.stack {
+            for cell in slot.cells.values_mut() {
+                if let Val::Ptr(p) = cell {
+                    p.read = false;
+                    p.write = false;
                 }
             }
         }
-        st.vals.insert(
-            lhs.to_string(),
-            SymVal {
-                expr: format!("({smt_op} {} {})", av.expr, bv.expr),
-                bits,
-                defined: val_def,
-            },
-        );
-        return Ok(());
-    }
-
-    Err(format!("unsupported LLVM IR instruction: `{line}`"))
-}
-
-fn exec_call_intrinsic(
-    lhs: &str,
-    rhs: &str,
-    st: &mut SymState,
-    module_ir: Option<&str>,
-    check_poison: bool,
-) -> Result<bool, String> {
-    let Some(at) = rhs.find('@') else {
-        return Ok(false);
-    };
-    let after_at = &rhs[at + 1..];
-    let name_end = if let Some(rest) = after_at.strip_prefix('"') {
-        let q = rest.find('"').ok_or("unclosed quoted callee")?;
-        q + 2
-    } else {
-        0
-    };
-    let Some(rel_open) = after_at[name_end..].find('(') else {
-        return Ok(false);
-    };
-    let open = name_end + rel_open;
-    let Some(close) = find_matching_paren(after_at, open) else {
-        return Ok(false);
-    };
-    let callee = after_at[..open].trim();
-    let args_str = &after_at[open + 1..close];
-    let args: Vec<&str> = split_top_level_commas(args_str)
-        .into_iter()
-        .map(str::trim)
-        .collect();
-
-    // @llvm.{u,s}{add,sub,mul}.with.overflow.iN
-    if callee.contains(".with.overflow.i") && args.len() == 2 {
-        let (bits, a_tok) = parse_typed_operand(args[0])?;
-        let (_, b_tok) = parse_typed_operand(args[1])?;
-        let av = st.resolve(a_tok, bits)?;
-        let bv = st.resolve(b_tok, bits)?;
-        let (res_op, ovf_expr) = if callee.starts_with("llvm.uadd") {
-            ("bvadd", format!("(not {})", no_unsigned_overflow("add", &av.expr, &bv.expr, bits).unwrap()))
-        } else if callee.starts_with("llvm.usub") {
-            ("bvsub", format!("(not {})", no_unsigned_overflow("sub", &av.expr, &bv.expr, bits).unwrap()))
-        } else if callee.starts_with("llvm.umul") {
-            ("bvmul", format!("(not {})", no_unsigned_overflow("mul", &av.expr, &bv.expr, bits).unwrap()))
-        } else if callee.starts_with("llvm.sadd") {
-            ("bvadd", format!("(not {})", no_signed_overflow("add", &av.expr, &bv.expr, bits).unwrap()))
-        } else if callee.starts_with("llvm.ssub") {
-            ("bvsub", format!("(not {})", no_signed_overflow("sub", &av.expr, &bv.expr, bits).unwrap()))
-        } else {
-            ("bvmul", format!("(not {})", no_signed_overflow("mul", &av.expr, &bv.expr, bits).unwrap()))
-        };
-        let v0 = SymVal::pure(format!("({res_op} {} {})", av.expr, bv.expr), bits);
-        let v1 = SymVal::pure(format!("(ite {ovf_expr} (_ bv1 1) (_ bv0 1))"), 1);
-        st.agg_vals.insert(lhs.to_string(), (v0, v1));
-        return Ok(true);
-    }
-
-    // @llvm.smax/smin/umax/umin
-    if (callee.starts_with("llvm.smax.")
-        || callee.starts_with("llvm.smin.")
-        || callee.starts_with("llvm.umax.")
-        || callee.starts_with("llvm.umin."))
-        && args.len() == 2
-    {
-        let (bits, a_tok) = parse_typed_operand(args[0])?;
-        let (_, b_tok) = parse_typed_operand(args[1])?;
-        let av = st.resolve(a_tok, bits)?;
-        let bv = st.resolve(b_tok, bits)?;
-        let cmp = if callee.starts_with("llvm.smax") {
-            "bvsgt"
-        } else if callee.starts_with("llvm.smin") {
-            "bvslt"
-        } else if callee.starts_with("llvm.umax") {
-            "bvugt"
-        } else {
-            "bvult"
-        };
-        st.vals.insert(
-            lhs.to_string(),
-            SymVal::pure(
-                format!("(ite ({cmp} {} {}) {} {})", av.expr, bv.expr, av.expr, bv.expr),
-                bits,
-            ),
-        );
-        return Ok(true);
-    }
-
-    // @llvm.ctlz.iN(val, is_zero_poison)
-    if callee.starts_with("llvm.ctlz.i") && !args.is_empty() {
-        let (bits, a_tok) = parse_typed_operand(args[0])?;
-        let av = st.resolve(a_tok, bits)?;
-        let mut expr = bv_const(bits as i128, bits);
-        for i in 0..bits {
-            let bit_pos = i;
-            let lz = bits - 1 - i;
-            expr = format!(
-                "(ite (= ((_ extract {bit_pos} {bit_pos}) {}) (_ bv1 1)) {} {expr})",
-                av.expr,
-                bv_const(lz as i128, bits)
-            );
-        }
-        st.vals.insert(lhs.to_string(), SymVal::pure(expr, bits));
-        return Ok(true);
-    }
-
-    // Standard Rattle core::slice helpers: `len(ptr, len) -> len`, `as_ptr/as_mut_ptr(ptr, len) -> ptr`
-    let callee_clean = callee.trim_matches('"');
-    if callee_clean.contains("core::slice::") && callee_clean.contains("::len<") && args.len() == 2 {
-        let (bits, tok) = parse_typed_operand(args[1])?;
-        let v = st.resolve(tok, bits)?;
-        st.vals.insert(lhs.to_string(), v);
-        return Ok(true);
-    }
-    if callee_clean.contains("core::slice::")
-        && (callee_clean.contains("::as_ptr<") || callee_clean.contains("::as_mut_ptr<"))
-        && args.len() == 2
-    {
-        let (bits, tok) = parse_typed_operand(args[0])?;
-        let v = st.resolve(tok, bits)?;
-        st.vals.insert(lhs.to_string(), v);
-        return Ok(true);
-    }
-    // Same-module helper function call inlining (e.g. `sqlite_logest_add` -> `logest_add_delta`)
-    if let Some(mod_ir) = module_ir {
-        if let Ok(helper_fn) = parse_function(mod_ir, callee_clean) {
-            let mut helper_state = SymState::new(&[], &st.mem);
-            for (i, (pname, pbits, _)) in helper_fn.params.iter().enumerate() {
-                if let Some(arg_str) = args.get(i) {
-                    let (abits, atok) = parse_typed_operand(arg_str)?;
-                    let av = st.resolve(atok, abits)?;
-                    helper_state.vals.insert(pname.clone(), coerce_bits(&av, *pbits));
-                }
+        ensure(vals.len() == f.params.len(), "wrong LLVM argument count")?;
+        for ((id, ty, a), mut v) in f.params.iter().zip(vals) {
+            ensure(v.ty() == *ty, "LLVM argument type mismatch")?;
+            if let Val::Ptr(p) = &mut v {
+                p.read &= f.allow_read;
+                p.write &= f.allow_write;
             }
-            let block_map: HashMap<&str, &Vec<String>> = helper_fn
-                .blocks
-                .iter()
-                .map(|(l, ins)| (l.as_str(), ins))
-                .collect();
-            let entry = helper_fn.blocks.first().map(|(l, _)| l.as_str()).unwrap_or("entry");
-            let mut visits = HashMap::new();
-            let res = eval_block(
-                &helper_fn,
-                module_ir,
-                &block_map,
-                entry,
-                None,
-                helper_state,
-                check_poison,
-                &mut visits,
-                0,
+            frame.attrs(self, a, &mut v)?;
+            if a.returned {
+                ensure(
+                    f.ret == *ty && frame.returned.is_none(),
+                    "invalid LLVM returned parameter",
+                )?;
+                frame.returned = Some(v.lane()?.x.clone());
+            }
+            frame.assign(Some(id), v)?;
+        }
+        Ok(frame)
+    }
+
+    fn call(
+        &self,
+        frame: Frame,
+        i: &Inst,
+        depth: usize,
+        ends: &mut Vec<Stop>,
+    ) -> Result<Vec<Frame>> {
+        let mut frame = frame;
+        let mut c = Cur(&i.args);
+        let result_attrs = c.attrs()?;
+        ensure(!result_attrs.returned, "unexpected returned on LLVM call")?;
+        let ty = c.ty()?;
+        let name = c.next()?;
+        c.take("(")?;
+        let mut args = Vec::new();
+        let mut extensions = Vec::new();
+        if !c.eat(")") {
+            loop {
+                let t = c.ty()?;
+                let attr = c.attrs()?;
+                ensure(
+                    !attr.noalias && !attr.returned,
+                    "unsupported LLVM call-site attribute",
+                )?;
+                extensions.push(attr.signed);
+                let mut v = frame.value(&self.module, t, &mut c)?;
+                frame.attrs(self, &attr, &mut v)?;
+                args.push(v);
+                if c.eat(")") {
+                    break;
+                }
+                c.take(",")?;
+            }
+        }
+        if name.starts_with("@llvm.") {
+            ensure(
+                result_attrs.signed.is_none() && extensions.iter().all(Option::is_none),
+                "unexpected LLVM intrinsic ABI extension",
             )?;
-            st.defined = format!("(and {} {})", st.defined, res.defined_expr);
-            st.vals.insert(lhs.to_string(), SymVal::pure(res.ret_expr, res.ret_bits));
-            return Ok(true);
+            self.module.intrinsic(name, args.len())?;
         }
+        if name == "@llvm.assume" && c.eat("[") {
+            ensure(
+                matches!(args.as_slice(), [v] if v.ty() == Ty::Int(1,1)
+                && v.lane()?.x.constant() == Some(1)),
+                "LLVM assume bundles require true",
+            )?;
+            frame.bundles(self, &mut c)?;
+        }
+        let metadata = Metadata::read(&self.module, &mut c, ty, false)?;
+        c.end()?;
+        let mut val = match name {
+            "@llvm.assume" => {
+                ensure(
+                    args.len() == 1 && args[0].ty() == Ty::Int(1, 1),
+                    "bad LLVM assumption",
+                )?;
+                frame.state.require(&args[0].lane()?.x);
+                Val::Void
+            }
+            "@llvm.memcpy.p0.p0.i64" | "@llvm.memmove.p0.p0.i64" => {
+                frame.transfer(self, &args, name.contains("memmove"))?;
+                Val::Void
+            }
+            "@llvm.lifetime.start.p0" | "@llvm.lifetime.end.p0" => {
+                frame.lifetime(&args, name.contains("start"))?;
+                Val::Void
+            }
+            _ if name.starts_with("@llvm.") => intrinsic(name, &args, ty)?,
+            _ => {
+                ensure(depth < 8, "recursive or deep LLVM call")?;
+                let callee = self.module.function(name)?;
+                ensure(
+                    self.darwin || callee.internal || callee.hidden,
+                    "interposable LLVM helper",
+                )?;
+                // The only pointer-accepting helpers in this subset take
+                // one slice or private argument. No pointer can escape.
+                // The call and the definition must agree on every ABI
+                // attribute. An internal narrow argument can also use
+                // LLVM's unextended convention on both sides.
+                let extension = |ty, declared: Option<bool>, used, required| {
+                    declared == used
+                        && match ty {
+                            Ty::Int(1 | 8 | 16, 1) => {
+                                callee.internal || declared.is_some() == required
+                            }
+                            Ty::Int(32 | 64, 1) | Ty::Void | Ty::Ptr => declared.is_none(),
+                            _ => false,
+                        }
+                };
+                ensure(
+                    args.iter().filter(|a| a.ty() == Ty::Ptr).count() <= 1
+                        && matches!(ty, Ty::Void | Ty::Int(_, 1))
+                        && callee.ret == ty
+                        && extension(
+                            ty,
+                            callee.attrs.signed,
+                            result_attrs.signed,
+                            self.extend_result,
+                        )
+                        && callee.params.len() == extensions.len()
+                        && callee
+                            .params
+                            .iter()
+                            .zip(extensions)
+                            .all(|((_, t, a), used)| {
+                                matches!(t, Ty::Ptr | Ty::Int(_, 1))
+                                    && extension(*t, a.signed, used, self.darwin)
+                            }),
+                    "unsupported or mismatched LLVM helper ABI",
+                )?;
+                let mut nested =
+                    self.setup(&callee, args, frame.state.clone(), frame.stack.clone())?;
+                nested.heap &= frame.heap;
+                let mut next = Vec::new();
+                for stop in self.run(&callee, nested, None, &BTreeSet::new(), depth + 1)? {
+                    match stop {
+                        Stop::Ret(state, mut v) => {
+                            let mut resumed = frame.clone();
+                            resumed.state = state;
+                            metadata.apply(&mut v, &mut resumed.state)?;
+                            resumed.attrs(self, &result_attrs, &mut v)?;
+                            resumed.assign(i.dest, v)?;
+                            next.push(resumed);
+                        }
+                        Stop::Bad(state) => ends.push(Stop::Bad(state)),
+                        Stop::Cut(..) => return Err("nested LLVM cutpoint".into()),
+                    }
+                }
+                return Ok(next);
+            }
+        };
+        ensure(val.ty() == ty, "wrong LLVM intrinsic result")?;
+        metadata.apply(&mut val, &mut frame.state)?;
+        frame.attrs(self, &result_attrs, &mut val)?;
+        frame.assign(i.dest, val)?;
+        Ok(vec![frame])
     }
 
-    Ok(false)
+    fn instruction(&self, f: &Function, frame: &mut Frame, i: &Inst, entry: bool) -> Result<()> {
+        let mut c = Cur(&i.args);
+        let v = match i.op {
+            "alloca" => {
+                ensure(entry, "non-entry LLVM allocation")?;
+                frame.alloca(
+                    &mut c,
+                    !f.lifetimes
+                        .contains(i.dest.ok_or("anonymous LLVM allocation")?),
+                )?
+            }
+            "load" => {
+                let mut v = frame.memory(self, &mut c, false)?;
+                Metadata::read(&self.module, &mut c, v.ty(), true)?
+                    .apply(&mut v, &mut frame.state)?;
+                v
+            }
+            "store" => frame.memory(self, &mut c, true)?,
+            "getelementptr" => frame.gep(self, &mut c)?,
+            op => frame.arith(&self.module, op, &mut c)?,
+        };
+        c.end()?;
+        frame.assign(i.dest, v)
+    }
+
+    fn branches(&self, frame: &mut Frame, i: &Inst) -> Result<Vec<(String, Bv)>> {
+        let mut c = Cur(&i.args);
+        let label = |c: &mut Cur| -> Result<String> {
+            c.take("label")?;
+            Ok(c.next()?
+                .strip_prefix('%')
+                .ok_or("invalid LLVM label")?
+                .into())
+        };
+        let mut jumps = Vec::new();
+        if i.op == "br" && c.0.first() == Some(&"label") {
+            jumps.push((label(&mut c)?, Bv::bool(true)));
+        } else {
+            let width = c.width()?;
+            let val = frame.value(&self.module, Ty::Int(width, 1), &mut c)?;
+            val.demand(&mut frame.state);
+            let x = &val.lane()?.x;
+            c.take(",")?;
+            let first = label(&mut c)?;
+            if i.op == "br" {
+                ensure(width == 1, "non-boolean LLVM branch")?;
+                c.take(",")?;
+                jumps.push((first, x.clone()));
+                jumps.push((label(&mut c)?, x.not()));
+            } else {
+                c.take("[")?;
+                let mut default = Bv::bool(true);
+                while !c.eat("]") {
+                    ensure(c.width()? == width, "mismatched LLVM switch")?;
+                    let eq = x.eqv(&literal(width, c.next()?)?);
+                    c.take(",")?;
+                    jumps.push((label(&mut c)?, eq.clone()));
+                    default = default.and(&eq.not());
+                }
+                jumps.push((first, default));
+            }
+        }
+        while c.eat(",") {
+            ensure(
+                matches!(c.next()?, "!prof" | "!llvm.loop") && c.next()?.starts_with('!'),
+                "unsupported LLVM branch metadata",
+            )?;
+        }
+        c.end()?;
+        Ok(jumps)
+    }
+
+    // Split after PHIs. A segment starts *with* its carried state; the
+    // incoming PHIs must not run a second time at the synthetic entry.
+    fn run(
+        &self,
+        f: &Function,
+        initial: Frame,
+        start: Option<&str>,
+        cuts: &BTreeSet<String>,
+        depth: usize,
+    ) -> Result<Vec<Stop>> {
+        let mut pending = vec![(
+            start.unwrap_or(f.entry).to_string(),
+            String::new(),
+            initial,
+            BTreeSet::new(),
+            start.is_some(),
+            self.backedge_limit,
+        )];
+        let mut ends = Vec::new();
+        while let Some((label, pred, mut frame, mut seen, resume, mut remaining)) = pending.pop() {
+            self.steps.set(self.steps.get() + 1);
+            ensure(
+                self.steps.get() <= 200_000,
+                "LLVM instruction budget exhausted",
+            )?;
+            let block = f
+                .blocks
+                .get(label.as_str())
+                .ok_or_else(|| format!("missing LLVM block {label}"))?;
+            // A short slice may only execute the scalar epilogue of a
+            // vectorized reduction. Retain the entire incoming path to
+            // any unmodeled vector operation as a coverage obligation, even
+            // if the unknown value would not be used until a later block.
+            if self.backedge_limit.is_some()
+                && block
+                    .iter()
+                    .any(|i| i.args.first() == Some(&"<") && Cur(&i.args).ty().is_err())
+            {
+                frame.state.incomplete =
+                    Some(format!("unsupported LLVM vector operation at {label}"));
+                ends.push(Stop::bad(frame.state));
+                continue;
+            }
+            let count = if resume {
+                block.iter().take_while(|i| i.op == "phi").count()
+            } else {
+                frame.phis(self, block, &pred)?
+            };
+            if !resume && cuts.contains(&label) {
+                ends.push(Stop::Cut(label, frame));
+                continue;
+            }
+            if !seen.insert(label.clone()) {
+                // A repeated block closes a cycle on this path. Preserve all
+                // SSA and stack state, including the parallel PHIs just read.
+                // Only the cycle detector resets. Never assume termination:
+                // any input needing one more traversal must be ruled out.
+                match remaining {
+                    None => return Err("cycle outside LLVM induction cutpoints".into()),
+                    Some(0) => {
+                        frame.state.incomplete = Some(format!("LLVM expansion limit at {label}"));
+                        ends.push(Stop::bad(frame.state));
+                        continue;
+                    }
+                    Some(n) => remaining = Some(n - 1),
+                }
+                seen.clear();
+                seen.insert(label.clone());
+            }
+            let (term, ops) = block[count..]
+                .split_last()
+                .ok_or("unterminated LLVM block")?;
+            ensure(
+                term.dest.is_none() && matches!(term.op, "br" | "switch" | "ret" | "unreachable"),
+                "invalid LLVM terminator",
+            )?;
+            if term.op == "unreachable" {
+                // The *whole* path must be infeasible. In particular we
+                // never trust a function name to mean a panic or assume.
+                ends.push(Stop::bad(frame.state));
+                continue;
+            }
+            let mut frames = vec![frame];
+            for i in ops {
+                self.steps.set(self.steps.get() + frames.len());
+                ensure(
+                    self.steps.get() <= 200_000,
+                    "LLVM instruction budget exhausted",
+                )?;
+                if i.op == "call" {
+                    let mut next = Vec::new();
+                    for frame in frames {
+                        next.extend(self.call(frame, i, depth, &mut ends)?);
+                    }
+                    frames = next;
+                } else {
+                    for frame in &mut frames {
+                        self.instruction(f, frame, i, label == f.entry)
+                            .map_err(|err| format!("{label}: {} {:?}: {err}", i.op, i.args))?;
+                    }
+                }
+            }
+            for mut frame in frames {
+                if term.op == "ret" {
+                    let mut c = Cur(&term.args);
+                    let mut v = if c.eat("void") {
+                        Val::Void
+                    } else {
+                        frame.typed(&self.module, &mut c)?
+                    };
+                    c.end()?;
+                    ensure(v.ty() == f.ret, "wrong LLVM return type")?;
+                    frame.attrs(self, &f.attrs, &mut v)?;
+                    // Prove the optimizer's promise on every exit. Never
+                    // substitute the parameter for the actual return.
+                    if let Some(argument) = &frame.returned {
+                        frame.state.require(&v.lane()?.x.eqv(argument));
+                    }
+                    ends.push(Stop::Ret(frame.state, v));
+                } else {
+                    for (next, condition) in self.branches(&mut frame, term)? {
+                        let mut fork = frame.clone();
+                        fork.state.assume(&condition);
+                        pending.push((next, label.clone(), fork, seen.clone(), false, remaining));
+                    }
+                }
+            }
+            ensure(
+                pending.len() + ends.len() <= 4096,
+                "LLVM path budget exhausted",
+            )?;
+        }
+        ensure(!ends.is_empty(), "no LLVM exits")?;
+        Ok(ends)
+    }
 }
 
-fn no_unsigned_overflow(op: &str, a: &str, b: &str, bits: u32) -> Option<String> {
-    let ext = bits + 1;
-    match op {
-        "add" => {
-            let sum = format!("(bvadd ((_ zero_extend 1) {a}) ((_ zero_extend 1) {b}))");
-            Some(format!("(= ((_ extract {bits} {bits}) {sum}) (_ bv0 1))"))
-        }
-        "sub" => Some(format!("(bvuge {a} {b})")),
-        "mul" => {
-            let ext_m = bits * 2;
-            let prod = format!("(bvmul ((_ zero_extend {bits}) {a}) ((_ zero_extend {bits}) {b}))");
-            Some(format!(
-                "(= ((_ extract {} {bits}) {prod}) {})",
-                ext_m - 1,
-                bv_const(0, bits)
-            ))
-        }
-        _ => {
-            let _ = ext;
-            None
-        }
-    }
+#[cfg(test)]
+pub fn lift(text: &str, sig: &Sig, args: &[Bv], target: Target, darwin: bool) -> Result<Vec<Exit>> {
+    lift_bounded(text, sig, args, target, darwin, super::MAX_BACKEDGES)
 }
 
-fn no_signed_overflow(op: &str, a: &str, b: &str, bits: u32) -> Option<String> {
-    match op {
-        "add" => {
-            let sum = format!("(bvadd ((_ sign_extend 1) {a}) ((_ sign_extend 1) {b}))");
-            Some(format!(
-                "(= ((_ extract {bits} {bits}) {sum}) ((_ extract {} {}) {sum}))",
-                bits - 1,
-                bits - 1
-            ))
-        }
-        "sub" => {
-            let diff = format!("(bvsub ((_ sign_extend 1) {a}) ((_ sign_extend 1) {b}))");
-            Some(format!(
-                "(= ((_ extract {bits} {bits}) {diff}) ((_ extract {} {}) {diff}))",
-                bits - 1,
-                bits - 1
-            ))
-        }
-        "mul" => {
-            let ext_m = bits * 2;
-            let prod = format!("(bvmul ((_ sign_extend {bits}) {a}) ((_ sign_extend {bits}) {b}))");
-            let trunc_sext = format!("((_ sign_extend {bits}) ((_ extract {} 0) {prod}))", bits - 1);
-            let _ = ext_m;
-            Some(format!("(= {prod} {trunc_sext})"))
-        }
-        _ => None,
-    }
+pub(super) fn lift_bounded(
+    text: &str,
+    sig: &Sig,
+    args: &[Bv],
+    target: Target,
+    darwin: bool,
+    limit: u32,
+) -> Result<Vec<Exit>> {
+    let mut e = Engine::new(text, sig, args, target, darwin)?;
+    // A pre-tested loop may execute the full budget and then its final
+    // guard. The induction path in segments() uses no unrolling budget.
+    e.backedge_limit = Some(limit);
+    let (f, initial) = e.root()?;
+    e.run(&f, initial, None, &BTreeSet::new(), 0)?
+        .into_iter()
+        .map(|s| s.exit(sig.ret))
+        .collect()
 }
 
-pub fn zext_to(v: &SymVal, dst: u32) -> SymVal {
-    if v.bits == dst {
-        v.clone()
-    } else if v.bits < dst {
-        SymVal {
-            expr: format!("((_ zero_extend {}) {})", dst - v.bits, v.expr),
-            bits: dst,
-            defined: v.defined.clone(),
+pub use loops::segments;
+
+/// The standalone LLVM command has no MIR types. It cannot infer a Rust
+/// borrow, allocation bound or aliasing promise from an opaque pointer.
+pub(super) fn scalar_exports(
+    text: &str,
+    abi: super::abi::Abi,
+    selected: &BTreeSet<String>,
+    facts: &BTreeMap<String, crate::proofs::FnProofFacts>,
+) -> Result<Vec<super::contract::Spec>> {
+    use crate::proofs::ParamFact;
+    let m = Module::new(text, abi.target, abi.darwin)?;
+    let mut names = selected.clone();
+    if names.is_empty() {
+        for key in m.defs.keys() {
+            let name = key.strip_prefix('@').ok_or("bad LLVM symbol")?;
+            ensure(super::contract::identifier(name), "unsupported LLVM symbol")?;
+            names.insert(name.to_string());
         }
-    } else {
-        trunc_to(v, dst)
     }
-}
-
-pub fn sext_to(v: &SymVal, dst: u32) -> SymVal {
-    if v.bits == dst {
-        v.clone()
-    } else if v.bits < dst {
-        SymVal {
-            expr: format!("((_ sign_extend {}) {})", dst - v.bits, v.expr),
-            bits: dst,
-            defined: v.defined.clone(),
+    ensure(!names.is_empty(), "no matching functions found in LLVM IR")?;
+    for name in facts.keys() {
+        ensure(
+            m.defs.contains_key(format!("@{name}").as_str()),
+            "missing LLVM fact target",
+        )?;
+    }
+    let width = |ty| match ty {
+        Ty::Int(w @ (1 | 8 | 16 | 32 | 64), 1) => Ok(w),
+        _ => Err("standalone TV requires integer scalar types".to_owned()),
+    };
+    let mut specs = Vec::new();
+    for name in names {
+        let f = m.function(&format!("@{name}"))?;
+        ensure(!f.internal, "standalone TV needs a visible function")?;
+        let facts = facts.get(&name).cloned().unwrap_or_default();
+        let mut params = Vec::new();
+        for (i, (_, ty, attr)) in f.params.iter().enumerate() {
+            let range = facts.param_facts.iter().find_map(|(at, fact)| match fact {
+                ParamFact::Range(r) if *at == i => Some(r.signed),
+                _ => None,
+            });
+            params.push(Param::Int {
+                bits: width(*ty)?,
+                signed: attr.signed.or(range).unwrap_or(false),
+            });
         }
-    } else {
-        trunc_to(v, dst)
+        let ret = if f.ret == Ty::Void { 0 } else { width(f.ret)? };
+        specs.push(super::contract::Spec {
+            id: crate::program::item_id(&[&name]),
+            path: name.clone(),
+            sig: Sig {
+                name,
+                params,
+                ret,
+                signed: f
+                    .attrs
+                    .signed
+                    .or(facts.ret_range.map(|r| r.signed))
+                    .unwrap_or(false),
+            },
+            facts,
+            comparisons: Vec::new(),
+        });
     }
+    Ok(specs)
 }
 
-pub fn trunc_to(v: &SymVal, dst: u32) -> SymVal {
-    if v.bits == dst {
-        v.clone()
-    } else if v.bits > dst {
-        SymVal {
-            expr: format!("((_ extract {} 0) {})", dst - 1, v.expr),
-            bits: dst,
-            defined: v.defined.clone(),
-        }
-    } else {
-        zext_to(v, dst)
-    }
-}
-
-fn coerce_bits(v: &SymVal, dst: u32) -> SymVal {
-    if v.bits == dst {
-        v.clone()
-    } else if v.bits < dst {
-        zext_to(v, dst)
-    } else {
-        trunc_to(v, dst)
-    }
-}
-
-/// Prove `IR_unopt ⊑ IR_opt` for `fn_name` in Z3.
-pub fn verify_ir_refinement(
-    src_ir: &str,
-    tgt_ir: &str,
-    fn_name: &str,
-    facts: Option<&FnProofFacts>,
-) -> Result<String, String> {
-    let src_fn = parse_function(src_ir, fn_name)?;
-    let tgt_fn = parse_function(tgt_ir, fn_name)?;
-    if src_fn.params.len() != tgt_fn.params.len() {
-        return Err(format!(
-            "ir_tv({fn_name}): parameter count mismatch ({} vs {})",
-            src_fn.params.len(),
-            tgt_fn.params.len()
-        ));
-    }
-
-    let src_eval = encode_ir_function(&src_fn, Some(src_ir), false, "mem0")?;
-    let tgt_eval = encode_ir_function(&tgt_fn, Some(tgt_ir), true, "mem0")?;
-
-    let mut smt = String::new();
-    let uses_mem = src_eval.uses_mem || tgt_eval.uses_mem;
-    smt.push_str(if uses_mem { "(set-logic QF_ABV)\n" } else { "(set-logic QF_BV)\n" });
-    let mut param_list = Vec::new();
-    for (i, (_, bits, _)) in src_fn.params.iter().enumerate() {
-        let name = format!("arg{i}");
-        smt.push_str(&format!("(declare-const {name} (_ BitVec {bits}))\n"));
-        param_list.push((name, *bits));
-    }
-    if src_eval.uses_mem || tgt_eval.uses_mem {
-        smt.push_str("(declare-const mem0 (Array (_ BitVec 64) (_ BitVec 8)))\n");
-    }
-    smt.push_str(&format_pfacts_preconditions(facts, &param_list));
-    for a in &src_eval.assumptions {
-        smt.push_str(&format!("(assert {a})\n"));
-    }
-    // Assert source is defined, and check whether target can either become UB or disagree on return/memory.
-    smt.push_str(&format!("(assert {})\n", src_eval.defined_expr));
-    let mut mismatch_terms = vec![
-        format!("(not {})", tgt_eval.defined_expr),
-        format!("(not (= {} {}))", src_eval.ret_expr, tgt_eval.ret_expr),
-    ];
-    if src_eval.uses_mem || tgt_eval.uses_mem {
-        // Also check final memory equality on a symbolic address `check_addr`
-        smt.push_str("(declare-const check_addr (_ BitVec 64))\n");
-        mismatch_terms.push(format!(
-            "(not (= (select {} check_addr) (select {} check_addr)))",
-            src_eval.mem_expr, tgt_eval.mem_expr
-        ));
-    }
-    smt.push_str(&format!("(assert (or {}))\n", mismatch_terms.join(" ")));
-    if uses_mem {
-        smt.push_str("(check-sat)\n");
-    } else {
-        smt.push_str("(check-sat-using (then simplify solve-eqs bit-blast sat))\n");
-    }
-
-    match run_z3_check(&smt)? {
-        Z3Verdict::Unsat => Ok("proved-unsat".to_string()),
-        Z3Verdict::Sat(model) => Err(format!(
-            "ir_tv REFUTED refinement for `{fn_name}` (Z3 SAT counterexample): {model}"
-        )),
-        Z3Verdict::Unknown(reason) => Err(format!(
-            "ir_tv undecided for `{fn_name}` (Z3 returned unknown): {reason}"
-        )),
-    }
-}
+#[cfg(test)]
+mod tests;
