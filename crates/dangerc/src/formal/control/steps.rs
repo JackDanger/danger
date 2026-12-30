@@ -6,6 +6,7 @@
 mod late;
 pub mod witness;
 
+use crate::formal::control::vals::Vals;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2032,7 +2033,7 @@ fn slots(world: &World, terms: &mut Terms, shape: &mut Vec<T>) -> Vec<Slot> {
         if !p.symbolic {
             let (lo, hi) = (terms.as_bv(p.lo).unwrap(), terms.as_bv(p.hi).unwrap());
             for n in lo..hi {
-                out.push(Slot { set, index: terms.bv(64, n), exists: terms.bool(true), pc, locals: BTreeMap::new() });
+                out.push(Slot { set, index: terms.bv(64, n), exists: terms.bool(true), pc, locals: Vals::new() });
             }
             continue;
         }
@@ -2053,7 +2054,7 @@ fn slots(world: &World, terms: &mut Terms, shape: &mut Vec<T>) -> Vec<Slot> {
             if me.is_some() {
                 shape.push(exists);
             }
-            out.push(Slot { set, index, exists, pc, locals: BTreeMap::new() });
+            out.push(Slot { set, index, exists, pc, locals: Vals::new() });
         }
     }
     out
@@ -2071,7 +2072,7 @@ fn initial(
     witnesses: bool,
 ) -> Result<Opening> {
     let slots = slots(world, terms, shape);
-    let mut e = Eval::new(world, terms, State { globals: BTreeMap::new(), slots });
+    let mut e = Eval::new(world, terms, State { globals: Vals::new(), slots });
     for s in &program.shared {
         let ty = match &s.kind {
             SharedKind::Mutex { inner, len: Some(len) } => Ty::Array(Box::new(parse_ty(&render(inner))), render(len)),
@@ -2499,14 +2500,14 @@ impl Run<'_, '_> {
     /// starts, since only the choice of an arm leads there and the message stays until the arm ends.
     fn enter(&self, e: &mut Eval<'_>, l: &Location<'_>) -> Result<Vec<T>> {
         let mut out = Vec::new();
-        e.scopes = vec![BTreeMap::new()];
+        e.scopes = vec![Vals::new()];
         for (id, arm) in &l.arms {
             let Some((has, from, message)) = self.kept(e, *id) else { continue };
             let (fits, bound) = e.takes((&arm.pattern, arm.from.as_deref(), None), &from, &message, arm.line)?;
             e.scopes.push(bound);
             out.extend([has, fits]);
         }
-        e.scopes.push(BTreeMap::new());
+        e.scopes.push(Vals::new());
         Ok(out)
     }
 

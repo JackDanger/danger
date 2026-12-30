@@ -5,6 +5,7 @@
 //! names where it may be used. A count needs finitely many candidates: every part of an element is
 //! either fixed by an equation in the filter or bounded by the inserts that the program makes.
 
+use crate::formal::control::vals::Vals;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -37,7 +38,7 @@ impl PartialEq for Seq {
 /// The names that a closure sees.
 #[derive(Clone, Debug)]
 pub struct Captured {
-    scopes: Vec<BTreeMap<String, Val>>,
+    scopes: Vec<Vals>,
     in_function: usize,
 }
 
@@ -271,7 +272,7 @@ impl Filter {
         let mut e = Eval::new(world, terms, state.clone());
         e.path.push(exists);
         e.path.extend(within);
-        let mut bound = BTreeMap::new();
+        let mut bound = Vals::new();
         let fits = e.fits(&self.pattern, &Val::Int { signed: false, t: index }, &mut bound, self.body.line)?;
         e.scopes.push(bound);
         let v = e.expr(&self.body)?;
@@ -452,7 +453,7 @@ impl<'w> Eval<'w> {
         Captured { scopes: self.scopes.clone(), in_function: self.in_function }
     }
 
-    fn inside<X>(&mut self, with: &Captured, bound: BTreeMap<String, Val>, run: impl FnOnce(&mut Self) -> X) -> X {
+    fn inside<X>(&mut self, with: &Captured, bound: Vals, run: impl FnOnce(&mut Self) -> X) -> X {
         let mut scopes = with.scopes.clone();
         scopes.push(bound);
         let scopes = std::mem::replace(&mut self.scopes, scopes);
@@ -571,7 +572,7 @@ impl<'w> Eval<'w> {
     /// `forall` or `exists` over a set, an array or a chain.
     pub fn over(&mut self, domain: Val, all: bool, pattern: &Pattern, body: &Expr, line: u32) -> Result<Val> {
         self.quantify_near(&domain, Some(body), all, line, &mut |s, e| {
-            let mut bound = BTreeMap::new();
+            let mut bound = Vals::new();
             let fits = s.fits(pattern, &e, &mut bound, line)?;
             if s.terms.as_bool(fits) != Some(true) {
                 return refuse(line, "a pattern here that not every element fits");
@@ -669,7 +670,7 @@ impl<'w> Eval<'w> {
             });
         }
         let locals = self.me.map(|me| self.state.slots[me].locals.values());
-        for v in self.scopes.iter().rev().flat_map(BTreeMap::values).chain(locals.into_iter().flatten()) {
+        for v in self.scopes.iter().rev().flat_map(|scope| scope.values()).chain(locals.into_iter().flatten()) {
             match v {
                 Val::Int { t, .. } => drop(out.words.insert(*t)),
                 Val::Pid { set, index } => out.words.extend([*set, *index]),
@@ -811,7 +812,7 @@ impl<'w> Eval<'w> {
                 Seq::Filter(inner, pattern, body, captured) => {
                     let mut found = self.elements(inner, generic, line)?;
                     for e in &mut found.all {
-                        let mut bound = BTreeMap::new();
+                        let mut bound = Vals::new();
                         self.fits(pattern, &e.value, &mut bound, line)?;
                         let v = self.computed(e, |s| {
                             s.inside(captured, bound, |s| {
@@ -826,7 +827,7 @@ impl<'w> Eval<'w> {
                 Seq::Map(inner, pattern, body, captured) => {
                     let mut found = self.elements(inner, generic, line)?;
                     for e in &mut found.all {
-                        let mut bound = BTreeMap::new();
+                        let mut bound = Vals::new();
                         self.fits(pattern, &e.value, &mut bound, line)?;
                         e.value = self.computed(e, |s| s.inside(captured, bound, |s| s.unsigned(|s| s.expr(body))))?;
                     }
@@ -1022,7 +1023,7 @@ impl<'w> Eval<'w> {
                     let mut out = Vec::new();
                     for at in keys {
                         let v = self.unflatten(key, &mut at.iter().copied(), line)?;
-                        let mut bound = BTreeMap::new();
+                        let mut bound = Vals::new();
                         self.fits(pattern, &v, &mut bound, line)?;
                         let positive = self.positive.take();
                         let kept = self.inside(captured, bound, |s| {
@@ -1098,7 +1099,7 @@ impl<'w> Eval<'w> {
                 (op == "==" && free).then_some(other)
             });
             let options: Vec<Vec<T>> = if let Some(e) = fixed {
-                let v = self.inside(captured, BTreeMap::new(), |s| s.typed(e, ty))?;
+                let v = self.inside(captured, Vals::new(), |s| s.typed(e, ty))?;
                 let mut at = Vec::new();
                 self.flatten(&v, ty, &mut at, line)?;
                 vec![at]

@@ -5,6 +5,7 @@
 
 pub(super) mod induction;
 
+use crate::formal::control::vals::Vals;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::syntax::{expression, known_expression, known_statements, refuse, Block, Expr, ExprKind, Item, LoopSpec, Pattern, Refusal, Result, MUTABLY};
@@ -49,7 +50,7 @@ pub enum Val {
     /// One of a few such literals, each under a condition that excludes the others, with what the
     /// steps of every one of them need.
     Lits(Vec<(T, i128)>, Need),
-    Struct(String, BTreeMap<String, Val>),
+    Struct(String, Vals),
     Array(Vec<Val>),
     /// Shared slice. Unlike a fixed array, selecting another binding
     /// changes both its length and its contents.
@@ -148,6 +149,19 @@ pub fn vague(v: &Val) -> bool {
     }
 }
 
+/// Whether `Eval::merge` gives `v` back for `v` on both branches: it refuses a few kinds of values whatever they are.
+fn merges_with_itself(v: &Val) -> bool {
+    match v {
+        Val::Lits(..) | Val::Range(..) | Val::Procs(_) | Val::Proc(_) | Val::Seq(_) => false,
+        Val::Struct(_, fields) => fields.values().all(merges_with_itself),
+        Val::Array(parts) | Val::Tuple(parts) | Val::Enum { cases: parts, .. } => parts.iter().all(merges_with_itself),
+        Val::Option { inner, .. } => merges_with_itself(inner),
+        Val::Result { good, bad, .. } => merges_with_itself(good) && merges_with_itself(bad),
+        Val::Unit | Val::Never | Val::Bool(_) | Val::Int { .. } | Val::Lit(..) | Val::Slice { .. } | Val::Words { .. } => true,
+        Val::Pid { .. } | Val::Map(_) | Val::Set { .. } | Val::Ref(_) | Val::Opaque(_) => true,
+    }
+}
+
 /// Whether `v` has a mutable reference in it, which has no meaning outside the block that names it.
 pub fn refers(v: &Val) -> bool {
     match v {
@@ -169,12 +183,12 @@ pub struct Slot {
     /// Whether the process exists: an indexed set may be smaller than its slots.
     pub exists: T,
     pub pc: T,
-    pub locals: BTreeMap<String, Val>,
+    pub locals: Vals,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
-    pub globals: BTreeMap<String, Val>,
+    pub globals: Vals,
     pub slots: Vec<Slot>,
 }
 
@@ -257,7 +271,7 @@ pub struct World {
     /// Imported type aliases mapping short or re-exported names to their canonical qualified name.
     pub aliases: BTreeMap<String, String>,
     /// Params, variants and constants.
-    pub constants: BTreeMap<String, Val>,
+    pub constants: Vals,
     /// An arbitrary process that a promise speaks of, and the sets of which it is the last slot.
     pub me: Option<(T, Vec<String>)>,
     /// The most that a param may be, where a constraint says so.
@@ -408,7 +422,7 @@ pub struct Eval<'w> {
     /// Active function contract being verified, if any.
     pub(super) active_contract: Option<ActiveContract>,
     /// Entry parameter scope for `old(...)` in `#[ensures]` and loop `#[invariant]`.
-    pub(super) old_scope: Option<BTreeMap<String, Val>>,
+    pub(super) old_scope: Option<Vals>,
     /// Path-local assumptions introduced after inductive loops (`inv && !cond`).
     pub(super) assumed: T,
     /// Some value here stands for any of several, so one choice of it does not make a real run.
@@ -436,7 +450,7 @@ pub struct Eval<'w> {
     pub partial: bool,
     /// The message that the step receives.
     pub incoming: Option<super::mail::Incoming>,
-    pub(super) scopes: Vec<BTreeMap<String, Val>>,
+    pub(super) scopes: Vec<Vals>,
     /// In how many searches that may end either way it is.
     pub(super) settling: usize,
     /// The words from which such a search through a set takes members to look at.
@@ -1188,29 +1202,31 @@ impl<'w> Eval<'w> {
         })
     }
 
-    pub fn merge_map(
-        &mut self,
-        c: T,
-        a: BTreeMap<String, Val>,
-        mut b: BTreeMap<String, Val>,
-        line: u32,
-    ) -> Result<BTreeMap<String, Val>> {
-        let mut out = BTreeMap::new();
-        for (name, v) in a {
-            let v = match b.remove(&name) {
-                Some(w) => {
-                    let v = self.merge(c, v, w, line)?;
-                    if vague(&v) {
-                        return refuse(line, UNWRITTEN);
-                    }
-                    v
-                }
-                None => v,
-            };
-            out.insert(name, v);
+    pub fn merge_map(&mut self, c: T, mut a: Vals, mut b: Vals, line: u32) -> Result<Vals> {
+        if a.shares(&b) && a.values().all(merges_with_itself) {
+            return Ok(a);
         }
-        out.extend(b);
-        Ok(out)
+        let mut changed = Vec::new();
+        for (name, v) in &a {
+            let Some(w) = b.get(name) else { continue };
+            if v == w && merges_with_itself(v) {
+                continue;
+            }
+            let v = self.merge(c, v.clone(), w.clone(), line)?;
+            if vague(&v) {
+                return refuse(line, UNWRITTEN);
+            }
+            changed.push((name.clone(), v));
+        }
+        let more = b.keys().any(|name| !a.contains_key(name));
+        if !changed.is_empty() {
+            a.extend(changed);
+        }
+        if more {
+            b.retain(|name, _| !a.contains_key(name));
+            a.extend(b);
+        }
+        Ok(a)
     }
 
     pub fn merge_state(&mut self, c: T, a: State, b: State, line: u32) -> Result<State> {
@@ -1990,7 +2006,7 @@ impl<'w> Eval<'w> {
                 self.terms.and(&[alike, inside])
             }
             (Val::Struct(name, a), Val::Struct(other, b)) if self.world.same_type(&name, &other) && a.len() == b.len() => {
-                let parts = a.into_values().zip(b.into_values()).map(|(a, b)| self.equal(a, b, line)).collect::<Result<Vec<_>>>()?;
+                let parts = a.into_iter().zip(b).map(|((_, a), (_, b))| self.equal(a, b, line)).collect::<Result<Vec<_>>>()?;
                 self.terms.and(&parts)
             }
             (Val::Unit, Val::Unit) => self.terms.bool(true),
@@ -2247,7 +2263,7 @@ impl<'w> Eval<'w> {
     }
 
     pub(super) fn applied(&mut self, var: &str, v: Val, body: &Expr, ty: Option<&Ty>) -> Result<Val> {
-        self.scopes.push(BTreeMap::from([(var.to_owned(), v)]));
+        self.scopes.push(Vals::from([(var.to_owned(), v)]));
         let out = self.maybe_typed(body, ty);
         self.scopes.pop();
         out
@@ -2505,7 +2521,7 @@ impl<'w> Eval<'w> {
                 let found = self.resolve_candidates(name).into_iter().find(|cand| self.world.structs.contains_key(cand));
                 let Some(struct_name) = found else { return refuse(line, format!("the type `{name}`")) };
                 let types = self.world.structs[&struct_name].clone();
-                let mut out = BTreeMap::new();
+                let mut out = Vals::new();
                 for (f, e) in fields {
                     let Some((_, ty)) = types.iter().find(|(n, _)| n == f) else { return refuse(line, format!("the field `{f}`")) };
                     out.insert(f.clone(), self.typed(e, ty)?);
@@ -2675,7 +2691,7 @@ impl<'w> Eval<'w> {
             self.site(yes, line, Kind::Panic);
             return Ok(Val::Never);
         };
-        let mut bound = BTreeMap::new();
+        let mut bound = Vals::new();
         let mut fits = self.fits(pattern, on, &mut bound, line)?;
         if let Some(guard) = guard {
             self.scopes.push(bound.clone());
@@ -2719,7 +2735,7 @@ impl<'w> Eval<'w> {
         Ok(Val::Enum { name: ty.to_owned(), tag: self.terms.bv(8, k as u64), cases })
     }
 
-    pub fn fits(&mut self, p: &Pattern, v: &Val, bound: &mut BTreeMap<String, Val>, line: u32) -> Result<T> {
+    pub fn fits(&mut self, p: &Pattern, v: &Val, bound: &mut Vals, line: u32) -> Result<T> {
         Ok(match (p, v) {
             (Pattern::Path(path, fields), Val::Enum { name, tag, cases }) => {
                 let Some((_, k)) = self.variant(path).filter(|(ty, _)| self.world.same_type(ty, name)) else {
@@ -2896,7 +2912,7 @@ impl<'w> Eval<'w> {
                 None => Val::Lit(n, need),
             };
             self.when_active(line, &mut |s| {
-                s.scopes.push(BTreeMap::from([(var.to_owned(), v.clone())]));
+                s.scopes.push(Vals::from([(var.to_owned(), v.clone())]));
                 let out = body(s);
                 s.scopes.pop();
                 out
@@ -2964,7 +2980,7 @@ impl<'w> Eval<'w> {
             let v = self.coerce(Val::Int { signed: false, t: n }, &ty, line)?;
             self.when_active(line, &mut |s| {
                 s.branch(inside, line, |s| {
-                    s.scopes.push(BTreeMap::from([(var.to_owned(), v.clone())]));
+                    s.scopes.push(Vals::from([(var.to_owned(), v.clone())]));
                     let out = body(s);
                     s.scopes.pop();
                     out.map(|()| Val::Unit)
@@ -3025,7 +3041,7 @@ impl<'w> Eval<'w> {
     }
 
     fn block(&mut self, b: &Block, ty: Option<&Ty>) -> Result<Val> {
-        self.scopes.push(BTreeMap::new());
+        self.scopes.push(Vals::new());
         let out = self.block_here(b, ty);
         self.scopes.pop();
         out
@@ -3076,7 +3092,7 @@ impl<'w> Eval<'w> {
             Some(ty) => self.typed(value, &self.resolve_ty(&parse_ty(&render(ty))))?,
             None => self.expr(value)?,
         };
-        let mut bound = BTreeMap::new();
+        let mut bound = Vals::new();
         self.fits(pattern, &v, &mut bound, line)?;
         match self.scopes.last_mut() {
             Some(scope) => scope.extend(bound),
@@ -3187,7 +3203,7 @@ impl<'w> Eval<'w> {
     }
 
     pub fn init_monitor(&mut self, struct_name: &str, mon: &MonitorDef, line: u32) -> Result<Val> {
-        let mut fields = BTreeMap::new();
+        let mut fields = Vals::new();
         let state = self.enumerated(&mon.state_enum, mon.start, Vec::new(), line)?;
         fields.insert("state".to_owned(), state);
         for (name, ty, init) in &mon.vars {
@@ -3264,7 +3280,7 @@ impl<'w> Eval<'w> {
         &mut self,
         base: &Expr,
         struct_name: String,
-        mut fields: BTreeMap<String, Val>,
+        mut fields: Vals,
         mon: &'w MonitorDef,
         arg: &Expr,
         line: u32,
@@ -3283,7 +3299,7 @@ impl<'w> Eval<'w> {
         let Some(Val::Enum { tag, .. }) = fields.get("state").cloned() else {
             return refuse(line, "the monitor's state");
         };
-        let mut scope = BTreeMap::new();
+        let mut scope = Vals::new();
         for (var_name, _, _) in &mon.vars {
             if let Some(v) = fields.get(var_name) {
                 scope.insert(var_name.clone(), v.clone());
@@ -3338,7 +3354,7 @@ impl<'w> Eval<'w> {
         if self.in_function >= 16 || expected_args != Some(args.len()) {
             return refuse(line, call_desc.to_owned());
         }
-        let mut scope = BTreeMap::new();
+        let mut scope = Vals::new();
         let (recv_base, rest_params) = if let Some((base, recv_val)) = receiver {
             let (param, _, ty) = &f.params[0];
             if refers(&recv_val) {
@@ -3617,9 +3633,9 @@ impl<'w> Eval<'w> {
     pub(super) fn eval_fn_body(
         &mut self,
         f: &Function,
-        scope: BTreeMap<String, Val>,
+        scope: Vals,
         line: u32,
-    ) -> Result<(Val, BTreeMap<String, Val>, T)> {
+    ) -> Result<(Val, Vals, T)> {
         let body = known_statements(&f.body, line)?;
         let no = self.terms.bool(false);
         let yes = self.terms.bool(true);
@@ -3658,7 +3674,7 @@ impl<'w> Eval<'w> {
     }
 
     /// Evaluates a contract clause expression as a value in `scope`.
-    pub(super) fn eval_clause_val(&mut self, tokens: &[Token], scope: BTreeMap<String, Val>, line: u32) -> Result<Val> {
+    pub(super) fn eval_clause_val(&mut self, tokens: &[Token], scope: Vals, line: u32) -> Result<Val> {
         let scopes = std::mem::replace(&mut self.scopes, vec![scope]);
         let stated = std::mem::replace(&mut self.stated, true);
         self.borrowed.push(BTreeSet::new());
@@ -3670,7 +3686,7 @@ impl<'w> Eval<'w> {
     }
 
     /// Evaluates a contract predicate (`#[requires]` / `#[ensures]`) as a boolean term in `scope`.
-    pub(super) fn eval_clause_bool(&mut self, tokens: &[Token], scope: BTreeMap<String, Val>, line: u32) -> Result<T> {
+    pub(super) fn eval_clause_bool(&mut self, tokens: &[Token], scope: Vals, line: u32) -> Result<T> {
         let v = self.eval_clause_val(tokens, scope, line)?;
         self.truth(v, line)
     }
@@ -3744,7 +3760,7 @@ impl<'w> Eval<'w> {
                 Ok(Val::Tuple(out))
             }
             Val::Struct(s, fields) => {
-                let mut out = BTreeMap::new();
+                let mut out = Vals::new();
                 for (k, fv) in fields {
                     out.insert(k.clone(), self.havoc_val(fv, &format!("{name}.{k}"), line)?);
                 }
@@ -4771,7 +4787,7 @@ impl<'w> Eval<'w> {
         let parsed = expression(&text, line)?;
         let ExprKind::Match(_, parsed) = *parsed.kind else { unreachable!() };
         let (pattern, guard, _) = &parsed[0];
-        let mut bound = BTreeMap::new();
+        let mut bound = Vals::new();
         let mut fits = self.fits(pattern, on, &mut bound, line)?;
         if let Some(guard) = guard {
             self.scopes.push(bound.clone());
@@ -4796,7 +4812,7 @@ impl<'w> Eval<'w> {
     }
 
     pub(super) fn sequence(&mut self, body: &[Stmt], types: &BTreeMap<String, Ty>) -> Result<()> {
-        self.scopes.push(BTreeMap::new());
+        self.scopes.push(Vals::new());
         for stmt in body {
             if let Err(e) = self.when_active(stmt.line, &mut |s| s.structured(stmt, false, types)) {
                 self.scopes.pop();
@@ -4919,7 +4935,7 @@ fn sized_by_context(e: &Expr, flips: bool) -> bool {
 /// loop, skipped the turn or returned, and with what value.
 /// Whether a term is a member of what is searched, and whether the search ends at it.
 pub(super) type Ends<'e, 'a> = dyn FnMut(&mut Eval<'a>, T) -> Result<(T, T)> + 'e;
-type Paused = (State, Vec<BTreeMap<String, Val>>, T, T, T, T, Val);
+type Paused = (State, Vec<Vals>, T, T, T, T, Val);
 
 /// Whether `e` is a literal that takes the type it is cast to, or a block that ends in one.
 fn written(e: &Expr) -> bool {

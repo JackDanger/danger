@@ -10,6 +10,7 @@
 //!
 //! What a step cannot do is receive a copy that nobody sent, or one copy twice.
 
+use crate::formal::control::vals::Vals;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::eval::{Eval, Kind, Reading, State, Ty, Val, World};
@@ -836,7 +837,7 @@ pub fn sorts(world: &World, f: &Family) -> Vec<Scalar> {
 }
 
 /// The key of a message, when it is the one meant, and the names that it binds.
-type Placed = (Vec<T>, Vec<T>, BTreeMap<String, Val>);
+type Placed = (Vec<T>, Vec<T>, Vals);
 
 /// Whether a predicate may speak of the messages of `f`.
 fn names(world: &World, asked: &Asked, f: &Family) -> bool {
@@ -962,7 +963,7 @@ impl<'w> Eval<'w> {
             Ty::Tuple(all) => Val::Tuple(all.iter().map(|ty| self.unflatten(ty, from, line)).collect::<Result<_>>()?),
             Ty::Option(inner) => Val::Option { some: next()?, inner: Box::new(self.unflatten(inner, from, line)?) },
             Ty::Struct(name) if world.structs.contains_key(name) => {
-                let mut fields = BTreeMap::new();
+                let mut fields = Vals::new();
                 for (f, ty) in &world.structs[name] {
                     fields.insert(f.clone(), self.unflatten(ty, from, line)?);
                 }
@@ -1244,7 +1245,7 @@ impl<'w> Eval<'w> {
         let message = self.message(f, values);
         for defer in defers {
             let pattern = message_pattern(defer, line)?;
-            let deferred = self.fits(&pattern, &message, &mut BTreeMap::new(), line)?;
+            let deferred = self.fits(&pattern, &message, &mut Vals::new(), line)?;
             if self.terms.as_bool(deferred) != Some(false) {
                 return Ok(true);
             }
@@ -1312,7 +1313,7 @@ impl<'w> Eval<'w> {
         self.path.clone_from(when);
         for defer in defers {
             let pattern = message_pattern(defer, line)?;
-            let deferred = self.fits(&pattern, &message, &mut BTreeMap::new(), line)?;
+            let deferred = self.fits(&pattern, &message, &mut Vals::new(), line)?;
             let wanted = self.terms.not(deferred);
             when.push(self.terms.implies(took, wanted));
         }
@@ -1453,9 +1454,9 @@ impl<'w> Eval<'w> {
     }
 
     /// Whether `arm` takes a message, with what it binds.
-    pub fn takes(&mut self, arm: (&[Token], Option<&str>, Option<&Tokens>), from: &Val, message: &Val, line: u32) -> Result<(T, BTreeMap<String, Val>)> {
+    pub fn takes(&mut self, arm: (&[Token], Option<&str>, Option<&Tokens>), from: &Val, message: &Val, line: u32) -> Result<(T, Vals)> {
         let (pattern, sender, guard) = arm;
-        let mut bound = BTreeMap::new();
+        let mut bound = Vals::new();
         let mut fits = self.fits(&message_pattern(pattern, line)?, message, &mut bound, line)?;
         if let Some(name) = sender {
             bound.insert(name.to_owned(), from.clone());
@@ -1679,7 +1680,7 @@ impl<'w> Eval<'w> {
         let around = self.probing;
         for (n, key) in keys.into_iter().enumerate() {
             self.probing |= n == tried;
-            let mut placed: Vec<Placed> = vec![(key, Vec::new(), BTreeMap::new())];
+            let mut placed: Vec<Placed> = vec![(key, Vec::new(), Vals::new())];
             for (at, name, set) in &ends {
                 let number = self.terms.bv(8, *set as u64);
                 let members: Vec<(T, T)> = self.state.slots.iter().filter(|s| s.set == *set).map(|s| (s.exists, s.index)).collect();
@@ -1795,7 +1796,7 @@ impl<'w> Eval<'w> {
                 let message = self.message(f, values);
                 let mut deferred = Vec::new();
                 for pattern in &patterns {
-                    deferred.push(self.fits(pattern, &message, &mut BTreeMap::new(), line)?);
+                    deferred.push(self.fits(pattern, &message, &mut Vals::new(), line)?);
                 }
                 let deferred = self.terms.or(&deferred);
                 if n < kept {
@@ -1833,7 +1834,7 @@ impl<'w> Eval<'w> {
         let mut deferred = Vec::new();
         for defer in defers {
             let Ok(pattern) = message_pattern(defer, line) else { return false };
-            let Ok(fits) = self.fits(&pattern, &message, &mut BTreeMap::new(), line) else { return false };
+            let Ok(fits) = self.fits(&pattern, &message, &mut Vals::new(), line) else { return false };
             deferred.push(fits);
         }
         let deferred = self.terms.or(&deferred);

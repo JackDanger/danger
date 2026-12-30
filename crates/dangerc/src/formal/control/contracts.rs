@@ -12,6 +12,7 @@
 
 mod subtyping;
 
+use crate::formal::control::vals::Vals;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -598,7 +599,7 @@ fn verify_attempt(
     search: Option<&mut Search>,
 ) -> ContractVerdict {
     let mut eval = Eval::new(world, terms, State::default());
-    let mut param_scope = BTreeMap::new();
+    let mut param_scope = Vals::new();
     let mut param_leaves = Vec::new();
     for (param_name, _by_ref, ty) in &f.params {
         if matches!(ty, Ty::Unknown(_)) {
@@ -979,8 +980,8 @@ fn is_tautological_ensures(
     let world = populate_world(program, selected, proved, &mut terms);
     let f = world.functions.get(fn_name)?;
     let mut eval = Eval::new(&world, &mut terms, State::default());
-    let mut entry_scope = BTreeMap::new();
-    let mut exit_scope = BTreeMap::new();
+    let mut entry_scope = Vals::new();
+    let mut exit_scope = Vals::new();
     let mut param_leaves = Vec::new();
     for (p, by_ref, ty) in &f.params {
         if matches!(ty, Ty::Unknown(_)) {
@@ -1085,7 +1086,7 @@ pub(crate) fn probe_cheats(program: &Program, selected: &[String]) -> Vec<CheatP
         let ensures_exprs: Vec<String> = f.contract.ensures.iter().map(|e| render(&e.expr)).collect();
 
         let mut eval = Eval::new(&world, &mut terms, State::default());
-        let mut param_scope = BTreeMap::new();
+        let mut param_scope = Vals::new();
         let mut param_leaves = Vec::new();
         let mut supported = true;
         for (p, by_ref, ty) in &f.params {

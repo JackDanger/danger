@@ -267,7 +267,7 @@ fn pair(
         None
     };
     let mut clauses = |f: &Function| {
-        let scope: BTreeMap<_, _> = f.params.iter().map(|p| p.0.clone()).zip(args.clone()).collect();
+        let scope: crate::formal::control::vals::Vals = f.params.iter().map(|p| p.0.clone()).zip(args.clone()).collect();
         let mut pre = Vec::new();
         let mut post = Vec::new();
         for r in &f.contract.requires {

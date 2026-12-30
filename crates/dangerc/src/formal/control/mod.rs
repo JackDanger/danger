@@ -26,6 +26,7 @@ mod syntax;
 pub(crate) use saved::searched;
 pub(crate) use syntax::quoted;
 mod term;
+mod vals;
 #[cfg(test)]
 mod tests;
 

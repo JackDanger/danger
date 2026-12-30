@@ -2,6 +2,7 @@
 //! until the step is over, and is then a step of its own. The explorer keeps them in a list. Here each
 //! list that a step may leave behind is a location, and locals keep what its effects need.
 
+use crate::formal::control::vals::Vals;
 use super::super::eval::{Eval, Ty, Val};
 use super::super::mail::{HEADER, scalars};
 use super::super::term::{Scalar, T};
@@ -125,7 +126,7 @@ impl Late<'_> {
     }
 
     /// Where a step ends that goes to `to` and leaves these effects behind, whose needs it keeps.
-    pub fn ends(&self, no: T, locals: &mut BTreeMap<String, Val>, to: Option<usize>, left: &[Left], line: u32) -> Result<Option<usize>> {
+    pub fn ends(&self, no: T, locals: &mut Vals, to: Option<usize>, left: &[Left], line: u32) -> Result<Option<usize>> {
         let sites: Vec<usize> = left.iter().map(|(site, _)| *site).collect();
         if let Some(found) = self.found.as_ref().filter(|_| !sites.is_empty()) {
             found.borrow_mut().insert((to, sites));
