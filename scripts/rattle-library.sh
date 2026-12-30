@@ -195,8 +195,18 @@ if [[ -n $from_sources ]]; then
   bazel_library="$library/no-bazel-library"
 fi
 if [[ -x $mir_llvm/library.sh ]] && { [[ ${#library_target[@]} -eq 0 ]] || grep -q -- '--target' "$mir_llvm/library.sh"; }; then
-  "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" \
-    --mode "$build_mode" ${library_target[@]+"${library_target[@]}"} ${panic_options[@]+"${panic_options[@]}"} --output "$library"
+  lib_err=$(mktemp "${TMPDIR:-/tmp}/danger-lib-err.XXXXXX")
+  if ! "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" \
+    --mode "$build_mode" ${library_target[@]+"${library_target[@]}"} ${panic_options[@]+"${panic_options[@]}"} --output "$library" 2>"$lib_err"; then
+    cat "$lib_err" >&2
+    if grep -q "library/core/" "$lib_err" && grep -Eq "unknown attribute|dst_form" "$lib_err"; then
+      echo "hint: the installed Rattle compiler ($rattle) lags $sources/library/core (missing #[dst_form] or newer core attributes). Refresh the toolchain with scripts/build-toolchain.sh or set RATTLE and RATTLE_SOURCES to matching versions." >&2
+    fi
+    rm -f "$lib_err"
+    exit 1
+  fi
+  cat "$lib_err" >&2
+  rm -f "$lib_err"
 elif [[ ! -s $library/std/std.rtm ]]; then
   mkdir -p "$(dirname -- "$library")"
   (

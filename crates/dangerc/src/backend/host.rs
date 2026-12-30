@@ -563,6 +563,13 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
     pub(crate) fn build(&self, script: String, description: &str) -> Result<Vec<u8>, String> {
         let out = self.run(script, Capture::Stdout)?;
         if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if let Some(hint) = Self::stale_toolchain_diagnostic(&stderr) {
+                return Err(format!(
+                    "{description} failed {} ({}).\n{hint}",
+                    self.place, out.status
+                ));
+            }
             return Err(format!(
                 "{description} failed {} ({}). See the diagnostic above.",
                 self.place, out.status
@@ -572,6 +579,23 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
             return Err(format!("{description} returned no artifact {}. Run `danger doctor` to check the toolchain.",self.place));
         }
         Ok(out.stdout)
+    }
+
+    /// Detects when an older installed Rattle compiler fails to parse newer `library/core`
+    /// attributes (such as `#[dst_form(...)]`) from a newer checkout.
+    pub(crate) fn stale_toolchain_diagnostic(stderr: &str) -> Option<String> {
+        let mentions_core = stderr.contains("library/core/") || stderr.contains("library\\core\\");
+        let unknown_core_attr = stderr.contains("unknown attribute")
+            || stderr.contains("cannot find attribute")
+            || stderr.contains("dst_form");
+        if mentions_core && unknown_core_attr {
+            Some(
+                "hint: the installed Rattle compiler lags this checkout's `library/core` (e.g., missing `#[dst_form]` support). Refresh the toolchain with `scripts/build-toolchain.sh` or set `RATTLE` and `RATTLE_SOURCES` to matching versions."
+                    .into(),
+            )
+        } else {
+            None
+        }
     }
 }
 
@@ -684,6 +708,21 @@ mod tests {
         assert_eq!(env_val("MIR_CACHE"), Some(tc.join("mir")));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_toolchain_diagnostic_flags_core_unknown_attribute_only() {
+        let core_err = "error: unknown attribute\n  --> /repo/rattle/library/core/src/convert/references.rt:12:3\n   |\n12 | #[dst_form(AsCustomDst)]\n";
+        let hint = BuildHost::stale_toolchain_diagnostic(core_err)
+            .expect("expected stale-toolchain diagnostic for library/core #[dst_form]");
+        assert!(hint.contains("lags this checkout's `library/core`"), "got: {hint}");
+        assert!(hint.contains("build-toolchain.sh"), "got: {hint}");
+
+        let user_err = "error: unknown attribute\n  --> src/main.rs:3:3\n   |\n3 | #[bogus_attr]\n";
+        assert!(
+            BuildHost::stale_toolchain_diagnostic(user_err).is_none(),
+            "ordinary user unknown-attribute error must not trigger stale-toolchain hint"
+        );
     }
 
     #[test]
