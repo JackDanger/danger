@@ -45,36 +45,11 @@ pub(crate) fn find(name: &str) -> Result<PathBuf, String> {
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     let Some((name, options)) = args.split_first() else {
         println!("Bundled models\n");
-        for file in bundled()? {
-            let name = file.file_stem().unwrap_or_default().to_string_lossy();
-            let description = match name.as_ref() {
-                "counter" => "Atomic increments and a lost update",
-                "bank" => "Transfers between accounts, each with its own lock",
-                "peterson" => "Mutual exclusion and starvation",
-                "byzantine_multicast" => "Authenticated voting under partial synchrony",
-                "gst_link" => "Retry before stabilization and bounded delivery afterward",
-                "alternating_bit" => "Reliable delivery over a lossy channel",
-                "epoch_reclamation" => "Concurrent memory reclamation",
-                "gzippy_ring" => "A bounded ring for parallel compression",
-                "mpmc_queue" => "A queue with multiple producers and consumers",
-                "paxos" => "Agreement in single-decree Paxos",
-                "even" => "The smallest proof: a byte that stays even",
-                "lemma_decomposition" => "A claim that needs a helper lemma",
-                "postgres_fastpath" => "PostgreSQL's fast-path locks",
-                "postgres_group" => "PostgreSQL's group locking",
-                "postgres_lmgr" => "PostgreSQL's lock manager",
-                "postgres_releaseprocess" => "PostgreSQL's release of every lock when a process exits",
-                "quorum_ack" => "Late replies, replayed from a log with --trace",
-                "s3_cleanup" => "A sweep that goes on after a failure",
-                "stale_generation" => "A late release of a lock, replayed from a log",
-                "three_counters" => "A search too large for memory (16 million states)",
-                "two_phase_commit" => "All commit or all abort, proved with lemmas about messages",
-                "termination" => "Distributed termination detection",
-                "unwind_linear" => "Linear resources during unwinding (experimental)",
-                "unwind_worker" => "Worker panics and unwinding (experimental)",
-                _ => "",
-            };
-            println!("  {name:<24} {description}");
+        let files = bundled()?;
+        let names: Vec<String> = files.iter().map(|f| f.file_stem().unwrap_or_default().to_string_lossy().into_owned()).collect();
+        let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+        for name in &names {
+            println!("  {name:<width$}  {}", describe(name).unwrap_or(""));
         }
         println!("\nSave and test a model\n  danger example counter -o counter.dg\n  danger test counter.dg\n\nThe language on one page\n  danger help language");
         return Ok(());
@@ -129,4 +104,58 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         _ => return Err("usage: danger example [NAME] [--path | -o FILE]".into()),
     }
     Ok(())
+}
+
+/// What a bundled example shows, in a line.
+fn describe(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "alternating_bit" => "Reliable delivery over a lossy channel",
+        "bank" => "Transfers between accounts, each with its own lock",
+        "byzantine_multicast" => "Authenticated voting under partial synchrony",
+        "counter" => "Atomic increments and a lost update",
+        "crash_epochs" => "Acknowledged writes that must outlive a server crash",
+        "epoch_reclamation" => "Concurrent memory reclamation",
+        "even" => "The smallest proof: a byte that stays even",
+        "fairness_probe" => "A process that starves at a lock held only briefly",
+        "gst_link" => "Retry before stabilization and bounded delivery afterward",
+        "gzippy_ring" => "A bounded ring for parallel compression",
+        "lemma_decomposition" => "A claim that needs a helper lemma",
+        "linear_counter" => "A shared counter that behaves like a sequential one",
+        "linear_queue" => "A two-slot queue whose calls take effect one at a time",
+        "mpmc_queue" => "A queue with multiple producers and consumers",
+        "paxos" => "Agreement in single-decree Paxos",
+        "peterson" => "Mutual exclusion and starvation",
+        "postgres_deadlock" => "PostgreSQL's deadlock detector",
+        "postgres_fastpath" => "PostgreSQL's fast-path locks",
+        "postgres_group" => "PostgreSQL's group locking",
+        "postgres_lmgr" => "PostgreSQL's lock manager",
+        "postgres_releaseprocess" => "PostgreSQL's release of every lock when a process exits",
+        "quorum_ack" => "Late replies, replayed from a log with --trace",
+        "redo_log" => "A redo record that keeps a credit through a power failure",
+        "s3_cleanup" => "A sweep that goes on after a failure",
+        "stale_generation" => "A late release of a lock, replayed from a log",
+        "termination" => "Distributed termination detection",
+        "three_counters" => "A search too large for memory (16 million states)",
+        "two_phase_commit" => "All commit or all abort, proved with lemmas about messages",
+        "unwind_linear" => "Linear resources during unwinding (experimental)",
+        "unwind_worker" => "Worker panics and unwinding (experimental)",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_bundled_example_says_what_it_shows() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let mut blank = Vec::new();
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            if path.extension().is_some_and(|e| e == "dg") && super::describe(&name).is_none_or(str::is_empty) {
+                blank.push(name);
+            }
+        }
+        assert!(blank.is_empty(), "add a line for each to `describe` in examples.rs: {blank:?}");
+    }
 }
