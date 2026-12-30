@@ -319,8 +319,9 @@ pub(crate) fn stdlib_key(
                 collect_source_stamps(&lib_dir, dir, &mut dirs, &mut files)?;
             }
         } else {
+            type StampChunk = (Vec<(PathBuf, FileStamp)>, Vec<(String, FileStamp)>);
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let chunks = std::thread::scope(|scope| -> Result<Vec<(Vec<(PathBuf, FileStamp)>, Vec<(String, FileStamp)>)>, String> {
+            let chunks = std::thread::scope(|scope| -> Result<Vec<StampChunk>, String> {
                 let mut handles = Vec::with_capacity(workers);
                 for _ in 0..workers {
                     let lib_dir = &lib_dir;
