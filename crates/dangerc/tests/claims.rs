@@ -1281,6 +1281,33 @@ property replied: eventually client.done();
 }
 
 #[test]
+fn a_restart_loses_what_the_replica_only_held_in_memory() {
+    let p = Project::new("restarts");
+    let source = include_str!("fixtures/hosted/restart_ack.dg");
+    let claim = |text: &str| {
+        let run = p.run(text, &["check", "--json"]);
+        (run.code, run.claim("acked_is_kept"))
+    };
+    // Acked while only in memory: the restart resets the memory, and the spec and the ack outlive it.
+    assert_eq!(claim(source), (1, "broken broken".to_string()));
+    // Without restarts the ack is always kept, in memory or in the store.
+    assert_eq!(claim(&source.replace("restarts 1;\n", "")), (0, "settled checked".to_string()));
+    // Flushed before the ack, it survives every restart.
+    let fixed = source.replace(
+        "    aux { acked = true; }            // ack\n    let x: u64 = st_put();           // flush\n",
+        "    let x: u64 = st_put();           // flush\n    aux { acked = true; }            // ack\n",
+    );
+    assert_ne!(fixed, source);
+    assert_eq!(claim(&fixed), (0, "settled checked".to_string()));
+    // Memory that a restart keeps (a disk) keeps the ack too.
+    assert_eq!(claim(&source.replace("restarts 1;", "restarts 2 keeps mem;")), (0, "settled checked".to_string()));
+    // A kept name is a shared item, and no proof answers for a restart yet.
+    assert!(p.run(&source.replace("restarts 1;", "restarts 1 keeps nothing;"), &["check"]).text.contains("no `shared` item is named `nothing`"));
+    let prove = p.run(source, &["prove"]);
+    assert!(prove.code != 0 && prove.text.contains("no proof models a restart yet"), "{}", prove.text);
+}
+
+#[test]
 fn a_spec_with_an_array_over_32_words_is_checked_through_its_effect() {
     let p = Project::new("wide-effect");
     let source = "spec Big {

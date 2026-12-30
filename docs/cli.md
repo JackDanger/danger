@@ -485,6 +485,15 @@ size, with params as array lengths (`fixtures/hosted/big.dg`). A domain or guard
 state by value and anything else by reference, or as a copy where it borrows it (`f(&v)`), in the
 checker and in replay alike.
 
+`restarts N;` (or `restarts N keeps NAME, ..;`) lets the whole program crash and start again, up
+to N times, at any step: every proc starts again from its first statement with fresh locals, every
+`shared` item takes its first value, the network is empty and no lock is held. The state of each
+spec that effects are bound to (the service outside the replica), all `aux` state (what was
+observed) and the `shared` items that `keeps` names (a disk) outlive it. A restart is a step of the
+unfair `#[environment]` proc `restart`; `aux __dg_restarts` counts them. `danger check` and `danger
+test` answer for it, and `danger prove` refuses the file (`fixtures/hosted/restart_ack.dg`: an ack
+given while the write is only in memory is lost).
+
 In the model, a call to the effect is one step under the spec's lock: it fails when no answer is
 allowed, which is a bug. An effect declared with `waits` before its `;`
 (`effect w_sync() -> u64 by Watch.sync waits;`) is a call that waits instead: the step is taken only

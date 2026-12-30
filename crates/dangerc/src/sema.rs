@@ -73,6 +73,7 @@ pub fn analyze(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
 fn analyzed(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
     let mut symbols = symbols(program)?;
     check_params(program, &symbols)?;
+    check_restarts(program)?;
     check_expectations(program)?;
     check_predicates(program)?;
     crate::messages::check(program)?;
@@ -376,6 +377,20 @@ fn check_predicates(program: &Program) -> Result<()> {
         }
         if let Some(extra) = mapped.iter().find(|f| !vars.contains(f)) {
             return Err(Error::at(r.line, format!("spec `{}` has no variable `{extra}`", r.spec)));
+        }
+    }
+    Ok(())
+}
+
+/// `restarts N keeps NAME, ..`: each kept name is a `shared` item, which a restart would reset.
+fn check_restarts(program: &Program) -> Result<()> {
+    let Some(r) = &program.restarts else { return Ok(()) };
+    for name in &r.keeps {
+        if program.auxes.iter().any(|a| &a.name == name) {
+            return Err(Error::at(r.line, format!("`restarts .. keeps {name}`: aux state is always kept")));
+        }
+        if !program.shared.iter().any(|s| &s.name == name) {
+            return Err(Error::at(r.line, format!("`restarts .. keeps {name}`: no `shared` item is named `{name}`")));
         }
     }
     Ok(())

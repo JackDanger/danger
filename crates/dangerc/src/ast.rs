@@ -51,6 +51,8 @@ pub struct Program {
     pub contracts: Vec<Contract>,
     /// Drift-resistant model-to-Rust bindings (`binds "path::item";`).
     pub bindings: Vec<RustBinding>,
+    /// `restarts N [keeps NAME, ..];` (src/parser/restarts.rs).
+    pub restarts: Option<Restarts>,
     /// Recovery blocks for crash-consistency analysis (`recovery { .. }`).
     pub recoveries: Vec<RecoveryBlock>,
     /// Explicit stratification of invariants (`local` vs `assumed`).
@@ -459,6 +461,15 @@ pub struct Effect {
 }
 
 /// `spec NAME { .. }`: an abstract transition system, TLA+-style.
+/// `restarts N [keeps NAME, ..];`: up to N restarts of the whole program, keeping spec state, aux
+/// state and the `shared` items named.
+#[derive(Debug, Clone)]
+pub struct Restarts {
+    pub count: Tokens,
+    pub keeps: Vec<String>,
+    pub line: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Spec {
     pub name: String,

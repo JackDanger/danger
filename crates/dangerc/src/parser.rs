@@ -17,6 +17,7 @@ pub mod effects_abi {
     pub use super::effects::{abi, parts, Abi};
 }
 mod storage;
+mod restarts;
 
 const RUST_ITEMS: &[&str] = &["use", "const", "static", "type", "struct", "enum", "fn", "impl", "trait", "mod", "extern"];
 
@@ -137,11 +138,12 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
     reject_reserved_and_v2(&tokens)?;
     // After the test for reserved names, which the items that effects need take.
     let (tokens, effects) = effects::expand(tokens)?;
+    let (tokens, restarts) = restarts::expand(tokens)?;
     let tokens = flatten(tokens)?;
     let functions = Rc::new(Functions::of(&tokens));
     let names = tokens.iter().filter(|t| t.is_ident()).map(|t| t.text.clone()).collect();
     let mut p = Parser { tokens, functions, names, ..Parser::default() };
-    let mut program = Program { unwinds: p.panic_setting()?, effects, ..Program::default() };
+    let mut program = Program { unwinds: p.panic_setting()?, effects, restarts, ..Program::default() };
     while !p.done() {
         let attrs = p.attributes()?;
         let line = p.line();

@@ -1449,6 +1449,26 @@ fn top_level_range(iter: &[Token]) -> Option<usize> {
 }
 
 
+/// The step of the proc `restart` (src/parser/restarts.rs): the state the program starts in, with
+/// the state of each spec that effects are bound to, every `aux` item and each kept `shared` item as
+/// they were, and one restart more. A kept mutex keeps its value; no one holds it.
+fn restart_step(program: &Program, restarts: &crate::ast::Restarts) -> String {
+    let specs: Vec<String> = program.effects.iter().map(|e| e.spec.clone()).collect();
+    let mut keep = String::new();
+    for sh in &program.shared {
+        if specs.contains(&sh.name) || restarts.keeps.contains(&sh.name) {
+            write!(keep, "__fresh.g.{0} = s.g.{0}.clone(); ", sh.name).unwrap();
+        }
+    }
+    for a in &program.auxes {
+        write!(keep, "__fresh.g.{0} = s.g.{0}.clone(); ", a.name).unwrap();
+    }
+    format!(
+        "        if pid == pid::base_restart() {{\n            if s.g.__dg_restarts >= ({}) as u64 {{ return __Status::Blocked; }}\n            let mut __fresh = <Self as danger_rt::Model>::init(); {keep}__fresh.g.__dg_restarts += 1; *s = __fresh;\n            return __Status::Ran;\n        }}\n",
+        render(&restarts.count)
+    )
+}
+
 fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraints: &[Tokens], symmetry: &str, remembered: &Remembered) -> String {
     let has_mail = !symbols.message_types.is_empty();
     let has_pending = has_mail || !symbols.mutexes.is_empty();
@@ -1513,6 +1533,9 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
     out.push_str("    }\n\n    fn location(s: &__State, pid: usize) -> String {\n");
     out.push_str(&dispatch(&|p| format!("return location_{0}(s.{0}[k].pc).to_string();", p.name)));
     out.push_str("    }\n\n    fn step(s: &mut __State, pid: usize, o: &mut danger_rt::Oracle) -> __Status {\n");
+    if let Some(restarts) = &program.restarts {
+        out.push_str(&restart_step(program, restarts));
+    }
     if has_mail {
         out.push_str("        let __State { g, net, .. } = s;\n");
         out.push_str(&dispatch(&|p| format!("return step_{0}(&mut s.{0}[k], g, net, pid, o);", p.name)));

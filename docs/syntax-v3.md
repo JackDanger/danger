@@ -84,6 +84,7 @@ aux_item    := "aux" IDENT ":" type "=" expr ";"
 effect      := "effect" IDENT "(" [IDENT ":" type ("," IDENT ":" type)*] ")" ["->" type]
                "by" IDENT "." IDENT ["returns" IDENT] ["waits"] ";"
 param       := "param" IDENT ":" type "=" expr ";"
+restarts    := "restarts" expr ["keeps" IDENT {"," IDENT}] ";"   (one per program; see docs/cli.md)
 variant     := "variant" IDENT ";"
 record      := ["pub"] "record" IDENT "packs" ("u8" | "u16" | "u32" | "u64") "{" [rfield {"," rfield} [","]] "}"
 rfield      := (IDENT | "_") ":" ("u1" .. "u64" ["of" IDENT] | "bool") ["at" INT]

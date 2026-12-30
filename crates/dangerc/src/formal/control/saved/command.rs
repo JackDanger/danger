@@ -432,6 +432,9 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         return answer_contracts_file(request);
     }
     let mut source = crate::Source::load(&request.file)?;
+    if let Some(r) = &source.program.restarts {
+        return Err(format!("{}:{}: `restarts` is checked by `danger check` and `danger test`; no proof models a restart yet", request.file.display(), r.line));
+    }
     source.validate_case(&request.variants, request.model.as_deref(), request.spec.as_deref())?;
     if source.program.procs.is_empty()
         && source.program.invariants.is_empty()
