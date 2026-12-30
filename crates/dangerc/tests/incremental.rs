@@ -492,27 +492,49 @@ fn a_computed_table_outlives_edits_of_other_code() {
     write("src/table.rs", &table(1, 3, "^ 5"));
     write("src/main.rs", &main(1));
 
-    let build = |expected: &str| {
-        let started = std::time::Instant::now();
-        let out = run_danger(&["build", "--backend", "rattle", "--unproved"], &pkg, &target, &[]);
-        let taken = started.elapsed();
+    // Rattle writes, for each build, how many computed values it took from an earlier one and how
+    // many steps its interpreter ran (`RATTLE_KEPT_LOG`), so the test reads the work done, not how
+    // long a busy machine took.
+    let log = dir.join("kept.log");
+    let log_env = log.to_str().unwrap().to_owned();
+    let build = |expected: &str| -> (u64, u64) {
+        let before = fs::read_to_string(&log).unwrap_or_default().lines().count();
+        let out = run_danger(&["build", "--backend", "rattle", "--unproved"], &pkg, &target, &[("RATTLE_KEPT_LOG", &log_env)]);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let run = Command::new(String::from_utf8_lossy(&out.stdout).lines().last().unwrap().trim()).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
-        taken
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().skip(before).collect();
+        assert!(
+            !lines.is_empty(),
+            "the Rattle toolchain wrote no line to RATTLE_KEPT_LOG: it is older than 43d3bea68, which counts what a build keeps. Build a newer one and name it with DANGER_TOOLCHAIN"
+        );
+        lines.iter().fold((0, 0), |(kept, steps), line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            match words[..] {
+                ["kept", k, "steps", s] => (kept + k.parse::<u64>().unwrap(), steps + s.parse::<u64>().unwrap()),
+                _ => panic!("`{line}` in RATTLE_KEPT_LOG is no `kept K steps S`: the Rattle toolchain is older than the one that counts the interpreter's steps. Build a newer one and name it with DANGER_TOOLCHAIN"),
+            }
+        })
     };
     build("1 true");
-    let computed = [(2, 3, "^ 5"), (2, 11, "^ 5"), (2, 11, "^ 6")].map(|(start, factor, step)| {
+    let table_edits = [(2, 3, "^ 5"), (2, 11, "^ 5"), (2, 11, "^ 6")].map(|(start, factor, step)| {
         write("src/table.rs", &table(start, factor, step));
         build("1 true")
     });
-    let kept = [2, 3, 4].map(|value| {
+    let main_edits = [2, 3, 4].map(|value| {
         write("src/main.rs", &main(value));
         build(&format!("{value} true"))
     });
-    // The quickest of each, since the machine may be busy.
-    let (computed, kept) = (computed.iter().min().unwrap(), kept.iter().min().unwrap());
-    assert!(*kept < *computed / 2, "{kept:?} with the table kept, {computed:?} with it computed");
+    // An edit of the table computes it again. An edit of `main` keeps it: what the interpreter runs
+    // then is `main`'s own constants, a small part of the table's cost.
+    let least = table_edits.iter().map(|it| it.1).min().unwrap();
+    let most = main_edits.iter().map(|it| it.1).max().unwrap();
+    assert!(least > 0, "an edit of the table ran no steps: {table_edits:?} (kept, steps) after edits of the table");
+    assert!(
+        most.saturating_mul(10) < least,
+        "an edit of main ran the interpreter about as long as an edit of the table did, so the table was computed again: {main_edits:?} (kept, steps) after edits of main, {table_edits:?} after edits of the table"
+    );
 
     let _ = run_danger(&["daemon", "stop"], &pkg, &target, &[]);
     let _ = fs::remove_dir_all(&dir);
