@@ -49,8 +49,6 @@ pub struct Scope {
     pub source_dir: Option<(PathBuf, PathBuf)>,
     /// Build script `cargo:rustc-env=KEY=VALUE` entries for `include!(env!("KEY"))`.
     pub env: HashMap<String, String>,
-    /// The published package whose source patches apply to these files.
-    pub patched: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

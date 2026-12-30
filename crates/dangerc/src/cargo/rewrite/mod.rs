@@ -228,10 +228,6 @@ impl Rewriter<'_> {
         } else {
             rewritten
         };
-        let rewritten = match &self.scope.patched {
-            Some(package) => super::patches::apply_owned(package, rewritten),
-            None => rewritten,
-        };
         super::forms::rewrite_unsized_ref_wrappers(rewritten)
     }
 

@@ -55,9 +55,8 @@ Where one does not hold yet, the gap is a request below.
 - **Print the lanes of a vector.** `{:?}` of `core::arch` vectors such as `uint8x16_t` and `__m128i` prints
   only the type's name (`simd_debug` in `library/std/src/fmt/values.rt`), where Rust prints the lanes, as in
   `uint8x8_t(1, 2, ..)`. Done when both print the same text.
-- **Every crate builds unchanged.** `crates/dangerc/src/cargo/patches.rs` edits the source of
-  listed third-party crates so that they build. Each patch marks a Rust feature Danger lacks. Done
-  when that table is empty.
+- **Build tokio 1.55.** tokio 1.55.1 calls `Pin::as_deref_mut`, which `alloc/src/pin.rt` lacks, so
+  `scripts/test-hosted-panics.py` pins 1.52.3. Done when that script passes with the newest tokio.
 - **Unwinding on every backend (blocked: needs a maintainer decision to change it).** The decision is that
   only LLVM unwinds, and only for a program that asks (`docs/unwinding.md`). The other backends refuse such
   a program, name the setting that asked, and say to use `--backend llvm`. If the decision changes, the

@@ -138,7 +138,7 @@ impl Alone {
         let list = |items: &[String]| format!("[{}]", items.iter().map(|item| quoted(item)).collect::<Vec<_>>().join(","));
         let pairs = |items: Vec<(&String, &String)>| format!("[{}]", items.iter().map(|(a, b)| format!("[{},{}]", quoted(a), quoted(b))).collect::<Vec<_>>().join(","));
         let folders = |folders: &Option<(PathBuf, PathBuf)>| folders.as_ref().map_or("null".into(), |(a, b)| format!("[{},{}]", path(a), path(b)));
-        let Scope { reach, definitions: _, macro_use, cfg, out_dir, source_dir, env, patched } = &self.scope;
+        let Scope { reach, definitions: _, macro_use, cfg, out_dir, source_dir, env } = &self.scope;
         let Cfg { features, options, valued, debug_assertions, target_arch, target_os, target_vendor } = cfg;
         let externs: Vec<String> = reach.keys().cloned().collect();
         let fields = [
@@ -152,7 +152,6 @@ impl Alone {
             ("out_dir", folders(out_dir)),
             ("source_dir", folders(source_dir)),
             ("env", pairs(env.iter().collect())),
-            ("patched", patched.as_ref().map_or("null".into(), |package| quoted(package))),
             ("features", list(features)),
             ("options", list(options)),
             ("valued", pairs(valued.iter().map(|(a, b)| (a, b)).collect())),
@@ -192,7 +191,6 @@ impl Alone {
                 out_dir: folders("out_dir"),
                 source_dir: folders("source_dir"),
                 env: pairs("env")?.into_iter().collect(),
-                patched: json.get("patched").str().map(str::to_owned),
             },
             memo: Memo { dir: path("memo")?, seed: json.get("seed").str()?.to_owned() },
         })
