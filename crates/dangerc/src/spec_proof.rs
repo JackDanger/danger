@@ -108,9 +108,6 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
         // has its parameters as literals, so the words it reads are known and its query is small.
         let types: Vec<String> = (0..a.params.len()).map(|k| param_type(program, spec, a, k, &a.params[k].1).unwrap_or_default()).collect();
         let combinations = if a.params.is_empty() && (!a.split.is_empty() || auto.contains_key(&a.name)) { Some(vec![Vec::new()]) } else { literal_combinations(a) };
-        if !a.split.is_empty() && combinations.is_none() {
-            return Err(format!("`spec {n}`: `split on` needs each parameter of `{}` to range over at most {SPLIT_MOST} integer literals", a.name));
-        }
         if let Some(all) = combinations {
             // A split whose domain ends in `| _` is open: one case for each value and one for the
             // rest, so it needs no cover. The others are closed: the guard keeps the word inside.
@@ -154,7 +151,7 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
                     SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case.clone(), shown.clone()));
                     let now = if copy { format!("*{STATE}") } else { format!("(*{STATE}).clone()") };
                     items.push((a.line, format!("proc {case} {{ loop {{ lock {STATE} = {n} {{ *{STATE} = spec_{lower}_{case}({now}); }} }} }}")));
-                    plan.cases.push(Case { process: case, shown, enabled: Some(format!("{enabled}(*{n})")), action: a.name.clone(), unit: unit.to_owned(), of: unit_shown.to_owned(), cell: cell.clone() });
+                    plan.cases.push(Case { process: case, shown, enabled: Some(format!("{enabled}(*{n})")), action: a.name.clone(), unit: unit.to_owned(), of: unit_shown.to_owned(), cell: cell.clone(), symbolic_params: Vec::new() });
                 }
                 // That the cells are all of the case: no step of it is in none of them.
                 let outside = format!("spec_{lower}_{unit}_cells");
@@ -175,7 +172,7 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
                     SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((name.clone(), shown.clone()));
                     let apply = format!("*{STATE} = spec_{lower}_{}({now}{args});", a.name);
                     items.push((a.line, format!("proc {name} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}")));
-                    plan.cases.push(Case { process: name.clone(), shown: shown.clone(), enabled: None, action: a.name.clone(), unit: name, of: shown, cell: Vec::new() });
+                    plan.cases.push(Case { process: name.clone(), shown: shown.clone(), enabled: None, action: a.name.clone(), unit: name, of: shown, cell: Vec::new(), symbolic_params: Vec::new() });
                     continue;
                 }
                 // That the guard keeps every split word in its domain.
@@ -209,8 +206,158 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
                     SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case.clone(), shown.clone()));
                     let apply = format!("*{STATE} = spec_{lower}_{case}({now});");
                     items.push((a.line, format!("proc {case} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}")));
-                    plan.cases.push(Case { process: case.clone(), shown: shown.clone(), enabled: Some(format!("{enabled}(*{n})")), action: a.name.clone(), unit: case, of: shown, cell: Vec::new() });
+                    plan.cases.push(Case { process: case.clone(), shown: shown.clone(), enabled: Some(format!("{enabled}(*{n})")), action: a.name.clone(), unit: case, of: shown, cell: Vec::new(), symbolic_params: Vec::new() });
                 }
+            }
+            continue;
+        }
+        if auto.contains_key(&a.name) || !a.split.is_empty() {
+            let param_names: Vec<&str> = a.params.iter().map(|(p, _)| p.as_str()).collect();
+            let (open, closed): (Vec<_>, Vec<_>) = a.split.iter().partition(|(_, d)| open_domain(d).is_some());
+            let mut split_factors: Vec<Vec<Cond>> = Vec::new();
+            let mut closed_state: Vec<(&Tokens, Vec<u64>)> = Vec::new();
+            let mut closed_param_missing: Vec<(String, String, Vec<u64>, bool)> = Vec::new();
+            for (on, domain) in &closed {
+                let values = split_values(domain).ok_or_else(|| format!("`spec {n}`: `split on {} in {}`: the values must be integer literals, as `0..4` or `[0, 2, 5]`", render(on), render(domain)))?;
+                let key = compact(on);
+                split_factors.push(values.iter().map(|v| Cond::Is(key.clone(), *v)).collect());
+                if let Some(pos) = param_names.iter().position(|p| *p == key) {
+                    let (_, pdom) = &a.params[pos];
+                    match split_values(pdom) {
+                        Some(dom_vals) => {
+                            let missing: Vec<u64> = dom_vals.into_iter().filter(|v| !values.contains(v)).collect();
+                            if !missing.is_empty() {
+                                closed_param_missing.push((key, types[pos].clone(), missing, false));
+                            }
+                        }
+                        None => closed_param_missing.push((key, types[pos].clone(), Vec::new(), true)),
+                    }
+                } else {
+                    closed_state.push((on, values));
+                }
+            }
+            for (on, domain) in &open {
+                let values = open_domain(domain).and_then(|d| split_values(&d)).ok_or_else(|| format!("`spec {n}`: `split on {} in {}`: the values before `| _` must be integer literals, as `0..4 | _`", render(on), render(domain)))?;
+                let key = compact(on);
+                let mut factor: Vec<Cond> = values.iter().map(|v| Cond::Is(key.clone(), *v)).collect();
+                factor.push(Cond::Outside(key, values));
+                split_factors.push(factor);
+            }
+            let cells: Vec<Vec<Cond>> = if let Some(cells) = auto.get(&a.name) {
+                cells.clone()
+            } else {
+                let mut prod: Vec<Vec<Cond>> = vec![Vec::new()];
+                for factor in &split_factors {
+                    prod = prod.into_iter().flat_map(|done| factor.iter().map(move |c| [done.clone(), vec![c.clone()]].concat())).collect();
+                }
+                prod
+            };
+            let state_lets: String = spec.vars.iter().map(|v| format!("let mut {}: {} = {}; ", v.name, render(&v.ty), take(&v.name))).collect();
+            let guard = a.guard.as_ref().map_or_else(|| "true".to_owned(), |g| render(g));
+            let mut each: Vec<String> = Vec::new();
+            let mut needs_state_cover = false;
+            for (c, cell) in cells.iter().enumerate() {
+                let case = format!("{}_s{c}", a.name);
+                let mut fixed_lets = String::new();
+                let mut fn_params = String::new();
+                let mut call_picks = String::new();
+                let mut some_checks = Vec::new();
+                let mut sym_params = Vec::new();
+                let mut holds_parts = Vec::new();
+                let mut state_fixed = String::new();
+                for ((p, domain), ty_str) in a.params.iter().zip(&types) {
+                    if let Some(Cond::Is(_, v)) = cell.iter().find(|cond| matches!(cond, Cond::Is(w, _) if w == p)) {
+                        write!(fixed_lets, "let {p}: {ty_str} = {v}; ").unwrap();
+                        if let Some(check) = nonempty(&reading(domain, &vars)) {
+                            let _ = check;
+                            if let Some((lo, hi)) = literal_range(domain) {
+                                if *v < lo || *v >= hi {
+                                    holds_parts.push("false".to_owned());
+                                }
+                            } else if let Some(vs) = split_values(domain) {
+                                if !vs.contains(v) {
+                                    holds_parts.push("false".to_owned());
+                                }
+                            } else {
+                                holds_parts.push(format!("({}).contains(&{v})", render(domain)));
+                            }
+                        }
+                    } else {
+                        write!(fn_params, ", {p}: {ty_str}").unwrap();
+                        write!(call_picks, ", choose({})", render(&reading(domain, &vars))).unwrap();
+                        if let Some(check) = nonempty(&reading(domain, &vars)) {
+                            some_checks.push(check);
+                        }
+                        sym_params.push((p.clone(), split_values(domain).filter(|v| v.len() <= 64)));
+                        for cond in cell.iter().filter(|cond| cond.word() == p) {
+                            holds_parts.push(cond.holds());
+                        }
+                    }
+                }
+                for cond in cell.iter().filter(|cond| !param_names.contains(&cond.word())) {
+                    holds_parts.push(cond.holds());
+                    if let Some(f) = cond.fixed(&vars) {
+                        state_fixed.push_str(&f);
+                    }
+                    needs_state_cover = true;
+                }
+                let mine: Vec<String> = cell.iter().filter(|cond| !param_names.contains(&cond.word())).map(Cond::holds).collect();
+                if !mine.is_empty() {
+                    each.push(format!("({})", mine.join(" && ")));
+                }
+                let holds = if holds_parts.is_empty() { "true".to_owned() } else { holds_parts.join(" && ") };
+                let named: Vec<String> = cell.iter().map(Cond::shown).collect();
+                let shown = if named.is_empty() { a.name.clone() } else { format!("{} with {}", a.name, named.join(", ")) };
+                let mut f = format!("#[allow(unused_mut, unused_variables)] fn spec_{lower}_{case}({STATE}: {ty}{fn_params}) -> {ty} {{ {fixed_lets}{state_lets}");
+                write!(f, "if {holds} {{ {state_fixed}if {guard} {{ {} }} }} {ty} {{ {} }} }}", render(&a.body), vars.join(", ")).unwrap();
+                items.push((a.line, f));
+                let enabled = if sym_params.is_empty() {
+                    let en = format!("spec_{lower}_{case}_enabled");
+                    items.push((a.line, format!("#[allow(unused_mut, unused_variables)] fn {en}({STATE}: {ty}) -> bool {{ {fixed_lets}{state_lets}if {holds} {{ {state_fixed}{guard} }} else {{ false }} }}")));
+                    Some(format!("{en}(*{n})"))
+                } else {
+                    None
+                };
+                SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case.clone(), shown.clone()));
+                let apply = format!("*{STATE} = spec_{lower}_{case}({now}{call_picks});");
+                let apply = if some_checks.is_empty() { apply } else { format!("if {} {{ {apply} }}", some_checks.join(" && ")) };
+                items.push((a.line, format!("proc {case} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}")));
+                plan.cases.push(Case { process: case, shown, enabled, action: a.name.clone(), unit: a.name.clone(), of: a.name.clone(), cell: cell.clone(), symbolic_params: sym_params });
+            }
+            if !closed_param_missing.is_empty() {
+                let outside = format!("spec_{lower}_{}_param_outside", a.name);
+                let mut checks = Vec::new();
+                for (p, ty_str, missing, dynamic) in &closed_param_missing {
+                    if *dynamic {
+                        checks.push("true".to_owned());
+                    } else {
+                        for v in missing {
+                            let mut all_p = String::new();
+                            for ((pn, _), pt) in a.params.iter().zip(&types) {
+                                if pn == p {
+                                    write!(all_p, "let {pn}: {pt} = {v}; ").unwrap();
+                                } else {
+                                    write!(all_p, "let {pn}: {pt} = 0; ").unwrap();
+                                }
+                            }
+                            let _ = ty_str;
+                            checks.push(format!("{{ {all_p}({guard}) }}"));
+                        }
+                    }
+                }
+                items.push((a.line, format!("#[allow(unused_mut, unused_variables)] fn {outside}({STATE}: {ty}) -> bool {{ {state_lets}{} }}", checks.join(" || "))));
+                plan.covers.push(Cover { shown: a.name.clone(), split: hint(&cells), outside: format!("{outside}(*{n})"), line: a.line, unit: a.name.clone(), cells: false });
+            } else if needs_state_cover && !closed_state.is_empty() {
+                let within: Vec<String> = closed_state.iter().map(|(on, vs)| format!("({})", vs.iter().map(|v| format!("({}) == {v}", render(on))).collect::<Vec<_>>().join(" || "))).collect();
+                let outside = format!("spec_{lower}_{}_outside", a.name);
+                let body = if a.params.is_empty() { format!("({guard}) && !({})", within.join(" && ")) } else { format!("!({})", within.join(" && ")) };
+                items.push((a.line, format!("#[allow(unused_mut, unused_variables)] fn {outside}({STATE}: {ty}) -> bool {{ {state_lets}{body} }}")));
+                plan.covers.push(Cover { shown: a.name.clone(), split: hint(&cells), outside: format!("{outside}(*{n})"), line: a.line, unit: a.name.clone(), cells: false });
+            } else if needs_state_cover && !each.is_empty() {
+                let outside = format!("spec_{lower}_{}_cells", a.name);
+                let body = if a.params.is_empty() { format!("({guard}) && !({})", each.join(" || ")) } else { format!("!({})", each.join(" || ")) };
+                items.push((a.line, format!("#[allow(unused_mut, unused_variables)] fn {outside}({STATE}: {ty}) -> bool {{ {state_lets}{body} }}")));
+                plan.covers.push(Cover { shown: a.name.clone(), split: hint(&cells), outside: format!("{outside}(*{n})"), line: a.line, unit: a.name.clone(), cells: true });
             }
             continue;
         }
@@ -220,7 +367,8 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
         let apply = format!("*{STATE} = spec_{lower}_{}({now}{picks});", a.name);
         let apply = if some.is_empty() { apply } else { format!("if {} {{ {apply} }}", some.join(" && ")) };
         items.push((a.line, format!("proc {} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}", a.name)));
-        plan.cases.push(Case { process: a.name.clone(), shown: a.name.clone(), enabled: None, action: a.name.clone(), unit: a.name.clone(), of: a.name.clone(), cell: Vec::new() });
+        let symbolic_params = a.params.iter().map(|(p, d)| (p.clone(), split_values(d).filter(|v| v.len() <= 64))).collect();
+        plan.cases.push(Case { process: a.name.clone(), shown: a.name.clone(), enabled: None, action: a.name.clone(), unit: a.name.clone(), of: a.name.clone(), cell: Vec::new(), symbolic_params });
     }
     let claims = spec.invariants.iter().map(|i| ("invariant", i)).chain(spec.lemmas.iter().map(|l| ("lemma", l)));
     for (keyword, claim) in claims {
@@ -359,6 +507,8 @@ pub(crate) struct Case {
     pub of: String,
     /// The conditions of its cell, none where the case is not split into cells.
     pub cell: Vec<Cond>,
+    /// Unfixed action parameters chosen by this process, with literal domain values when finite and small.
+    pub symbolic_params: Vec<(String, Option<Vec<u64>>)>,
 }
 
 /// That a split action's guard keeps each split word in its domain.
@@ -448,15 +598,32 @@ pub(crate) fn domain_text(values: &[u64]) -> String {
 /// The open splits that make `cells`, as a `split on` hint: each word with the values its cells
 /// split it on, in the order they first appear.
 pub(crate) fn hint(cells: &[Vec<Cond>]) -> String {
-    let mut words: Vec<(&str, &[u64])> = Vec::new();
+    let mut words: Vec<(&str, Vec<u64>, bool)> = Vec::new();
     for c in cells.iter().flatten() {
         if let Cond::Outside(w, vs) = c {
-            if !words.iter().any(|(x, _)| x == w) {
-                words.push((w, vs));
+            if !words.iter().any(|(x, _, _)| *x == w.as_str()) {
+                words.push((w.as_str(), vs.clone(), true));
             }
         }
     }
-    words.iter().map(|(w, vs)| format!("{w} in {} | _", domain_text(vs))).collect::<Vec<_>>().join(", ")
+    for c in cells.iter().flatten() {
+        if let Cond::Is(w, v) = c {
+            match words.iter_mut().find(|(x, _, _)| *x == w.as_str()) {
+                Some((_, vs, open)) => {
+                    if !*open && !vs.contains(v) {
+                        vs.push(*v);
+                        vs.sort_unstable();
+                    }
+                }
+                None => words.push((w.as_str(), vec![*v], false)),
+            }
+        }
+    }
+    words
+        .iter()
+        .map(|(w, vs, open)| if *open { format!("{w} in {} | _", domain_text(vs)) } else { format!("{w} in {}", domain_text(vs)) })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The values of an open split domain, `D | _`, without its `| _`.

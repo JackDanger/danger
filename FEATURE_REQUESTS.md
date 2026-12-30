@@ -278,12 +278,6 @@ Where one does not hold yet, the gap is a request below.
   records. Done when a generic caller can rely on the summary of a default or
   implemented method across modules, including its receiver updates.
 
-- **Auto-split on an action's parameters, not only state words (Track C, 2026-12-29).** newengine's TombRef
-  (`action call(h in 0..64, k in 0..65, f in 0..3, m in 0..3)`, state only `bad`) at the production shape ends
-  "z3 gave up ... across 1 step: `call`" after 1141 s with `--cases` (1 case, 848,328 terms, 8 jobs, work 16e9):
-  the auto-split looks only at state words, and there are none. Moving the parameters into state words set by a
-  `pick` action and writing `split on ph in 0..64 | _, pf in 0..3 | _` proves it in 7 s (261 cases, 520 terms at
-  most). Done when the split considers an action's parameters (with their domains) like state words.
 - **Prove writes to borrowed slices.** The [release pass](docs/cli.md)
   checks guarded reads against the actual length of a shared slice. Extend
   verification to a single write through `&mut [u8]`, showing the length is
@@ -499,15 +493,6 @@ Where one does not hold yet, the gap is a request below.
   later, when a search can be sharded across machines.
 - **Shape-parametric proofs.** Done when a loop claim is proved for every N (by symmetry or by
   induction over the shape), so that the production shape is no separate splice.
-- **Help when z3 gives up on a large total step (Track C, 2026-12-29).** `prove --spec Total --cases` at the
-  newengine production shape (SL 95, OW 397) reported "z3 gave up on `overflow` across call(2), call(20)", with
-  2.7M terms in one case, and "next: add a lemma that rules out each counterexample's state". A case that z3
-  gives up on is now split by itself, on the words its branches test (st[0], then inp[0]), and the prover names
-  the `split on W in D | _` hint that does the same. Still open: the `next` says "add a lemma" where there is no
-  counterexample, and the prover does not say which sub-term (the loop or the call) is too large. Done when a
-  give-up says "too large, not refuted" with its largest sub-term. A split rebuilds every cell's step from the
-  source: building the step once for all values of a split word and asking the solver once per cell would be
-  faster (see "Prove a spec whose action runs a whole protocol step").
 - **Spill-to-disk without a hard stop (Track C, 2026-12-29).** `check` with DANGER_STATE_DISK_MB stops at the cap
   ("INCOMPLETE, 27,262,976 states", tdrop_data) and loses the run. Done when a run can be resumed from its spill
   on a larger box, or the cap pauses rather than ends (see "resumable checking").

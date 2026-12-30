@@ -439,6 +439,10 @@ pub struct Eval<'w> {
     pub facts: Vec<T>,
     /// Upper bounds on unsigned terms introduced during evaluation, such as bounded `choose` draws.
     bounds: BTreeMap<T, u64>,
+    /// Fresh terms introduced by `choose(...)`, in evaluation order.
+    pub choices: Vec<T>,
+    /// Largest term-count delta recorded for a call or loop during evaluation: `(label, line, terms)`.
+    pub largest_subterm: Option<(String, u32, usize)>,
     pub reading: Reading,
     /// The keys at which a hypothesis about messages or a set is instantiated.
     pub known: Offered,
@@ -643,6 +647,8 @@ impl<'w> Eval<'w> {
             drawn: false,
             facts: Vec::new(),
             bounds: BTreeMap::new(),
+            choices: Vec::new(),
+            largest_subterm: None,
             reading: Reading::Claim(Vec::new()),
             known: Offered::default(),
             skolems: Vec::new(),
@@ -2131,6 +2137,7 @@ impl<'w> Eval<'w> {
                 }
                 _ => {
                     let picked = self.terms.fresh("choice", Sort::Scalar(Scalar::Bv(64)));
+                    self.choices.push(picked);
                     let all: Vec<(Vec<T>, i128)> = (a..b)
                         .map(|n| {
                             let at = self.terms.bv(64, n as u64);
@@ -2147,6 +2154,7 @@ impl<'w> Eval<'w> {
         let (ty, lo, hi) = self.range(*lo, *hi, line)?;
         let picked = self.fresh(&ty, "choice");
         let Val::Int { signed, t } = picked else { unreachable!() };
+        self.choices.push(t);
         let (lt, le) = if signed { ("bvslt", "bvsle") } else { ("bvult", "bvule") };
         let above = self.terms.cmp(le, lo, t);
         let below = self.terms.cmp(if inclusive { le } else { lt }, t, hi);
@@ -2644,10 +2652,13 @@ impl<'w> Eval<'w> {
             ExprKind::Closure(..) | ExprKind::Lambda(..) => refuse(line, "a closure here"),
             ExprKind::For(var, range, body) => {
                 let range = self.expr(range)?;
+                let before = self.terms.len();
                 self.for_loop(var, range, line, &mut |s| s.block(body, None).map(|_| ()))?;
+                self.note_subterm(|| format!("`for {var}` loop"), line, before);
                 Ok(Val::Unit)
             }
             ExprKind::While(cond, body, spec) => {
+                let before = self.terms.len();
                 let inferred = self.infer_while(cond, body, spec, line);
                 let spec = inferred.as_ref().unwrap_or(spec);
                 if !spec.invariants.is_empty() || !spec.decreases.is_empty() {
@@ -2660,14 +2671,17 @@ impl<'w> Eval<'w> {
                         s.when_active(line, &mut |s| s.block(body, None).map(|_| ()))
                     })?;
                 }
+                self.note_subterm(|| "`while` loop".to_owned(), line, before);
                 Ok(Val::Unit)
             }
             ExprKind::Loop(body, spec) => {
+                let before = self.terms.len();
                 if !spec.invariants.is_empty() || !spec.decreases.is_empty() {
                     self.verify_loop(None, body, spec, line)?;
                 } else {
                     self.repeat(line, &mut |s| s.block(body, None).map(|_| ()))?;
                 }
+                self.note_subterm(|| "`loop`".to_owned(), line, before);
                 Ok(Val::Unit)
             }
             ExprKind::Break => {
@@ -3637,6 +3651,7 @@ impl<'w> Eval<'w> {
         self.modules.push(f.module.clone());
         self.results.push(f.result.clone());
         self.borrowed.push(f.params.iter().filter(|(_, by_ref, _)| *by_ref).map(|(param, ..)| param.clone()).collect());
+        let before_call = self.terms.len();
         let tail = self.block(&body, Some(&f.result));
         self.borrowed.pop();
         self.results.pop();
@@ -3669,7 +3684,18 @@ impl<'w> Eval<'w> {
         if refers(&out) {
             return refuse(line, ESCAPES);
         }
-        self.coerce(out, &f.result, line)
+        let coerced = self.coerce(out, &f.result, line)?;
+        if !callee_name.starts_with("spec_") {
+            self.note_subterm(|| format!("call `{callee_name}`"), line, before_call);
+        }
+        Ok(coerced)
+    }
+
+    fn note_subterm(&mut self, label: impl FnOnce() -> String, line: u32, before: usize) {
+        let delta = self.terms.len().saturating_sub(before);
+        if delta > self.largest_subterm.as_ref().map_or(0, |x| x.2) {
+            self.largest_subterm = Some((label(), line, delta));
+        }
     }
 
     fn call(&mut self, name: &str, args: &[Expr], line: u32) -> Result<Val> {

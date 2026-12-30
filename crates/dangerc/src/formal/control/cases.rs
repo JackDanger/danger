@@ -139,6 +139,8 @@ pub(crate) struct Outcome {
     /// Each case that z3 gave up on, by its process, with the words that decide its branches, the
     /// most telling first: each with the literals it is compared with.
     pub gave_up: Vec<(String, Compared)>,
+    /// Largest case that z3 gave up on: `(step_shown, total_terms, Option<(subterm_label, line, delta_terms)>)`.
+    pub largest_giveup: Option<(String, usize, Option<(String, u32, usize)>)>,
 }
 
 /// One case's answers in one round.
@@ -159,6 +161,8 @@ struct Answers {
     millis: u128,
     /// Where z3 gave up on something, the words that decide the step's branches.
     words: Option<Vec<(String, Vec<u64>)>>,
+    /// Largest sub-term recorded when z3 gave up on this case.
+    largest: Option<(String, u32, usize)>,
 }
 
 /// Proves the claims of `program` with the variants `selected` on by the cases of `plan`, and that no
@@ -219,6 +223,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
     let mut overflowed_ctis = Vec::new();
     let (mut unknown_panics, mut unknown_overflows) = (Vec::new(), Vec::new());
     let mut gave_up = Vec::new();
+    let mut largest_giveup: Option<(String, usize, Option<(String, u32, usize)>)>;
     let mut settled;
     let mut unknown: Vec<Vec<String>> = vec![Vec::new(); goals.len()];
     loop {
@@ -309,6 +314,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
         unknown_panics.clear();
         unknown_overflows.clear();
         gave_up.clear();
+        largest_giveup = None;
         for u in &mut unknown {
             u.clear();
         }
@@ -343,6 +349,9 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
             }
             if let Some(words) = answers.words {
                 gave_up.push((plan.cases[k].process.clone(), words));
+                if largest_giveup.as_ref().is_none_or(|x| answers.terms > x.1) {
+                    largest_giveup = Some((plan.cases[k].shown.clone(), answers.terms, answers.largest));
+                }
             }
         }
         notes.push(format!(
@@ -374,7 +383,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
             (goal.name.to_owned(), goal.line, goal.lemma, fate)
         })
         .collect();
-    Ok(Outcome { claims, covers, panics, overflows: overflowed_ctis, unknown_panics, unknown_overflows, settled, notes, gave_up })
+    Ok(Outcome { claims, covers, panics, overflows: overflowed_ctis, unknown_panics, unknown_overflows, settled, notes, gave_up, largest_giveup })
 }
 
 /// The order in which to take cases: the actions in turn, and within an action a stride through its
@@ -562,7 +571,8 @@ fn case(program: &Program, selected: &[String], base: &Program, plan: &Plan, k: 
                 (answer, _) => answer,
             };
             if matches!(answer, Some(Err(()))) && out.words.is_none() {
-                out.words = Some(deciding(&system, &mut terms, t, spec));
+                out.words = Some(deciding(&system, &mut terms, t, spec, &plan.cases[k].symbolic_params));
+                out.largest = t.largest_subterm.clone();
             }
             match answer {
                 None => {}
@@ -625,26 +635,52 @@ const DECIDING: usize = 6;
 /// The most values of a word that a split of it takes.
 const SPLIT_VALUES: usize = 64;
 
-/// The words of the spec's state that the branches of the step `t` compare with literals, each with
-/// those literals: the more literals, and then the more comparisons, the earlier.
-fn deciding(system: &System<'_>, terms: &mut Terms, t: &steps::Transition, spec: &str) -> Vec<(String, Vec<u64>)> {
+/// The words of the spec's state and symbolic action parameters that decide the branches of `t`.
+fn deciding(system: &System<'_>, terms: &mut Terms, t: &steps::Transition, spec: &str, symbolic_params: &[(String, Option<Vec<u64>>)]) -> Vec<(String, Vec<u64>)> {
     let mut words = shown(system, terms, &system.state, spec);
     words.truncate(words.len() - system.params.len());
+    let mut param_domains: std::collections::BTreeMap<&str, Option<&[u64]>> = std::collections::BTreeMap::new();
+    for ((name, dom), choice_t) in symbolic_params.iter().zip(&t.choices) {
+        words.push((name.clone(), *choice_t));
+        param_domains.insert(name.as_str(), dom.as_deref());
+    }
     words.retain(|(_, w)| terms.is_word(*w) && terms.as_bv(*w).is_none());
     let roots: Vec<T> = t.when.iter().copied().chain(t.sites.iter().map(|s| s.when)).collect();
     let found = terms.compared(&roots, &words.iter().map(|(_, w)| *w).collect::<Vec<_>>());
-    // A word that the step tests for literals; the bounds it is compared with are values too, so
-    // that the cell for the rest is past them.
     let mut ranked: Vec<(String, Vec<u64>, usize, usize)> = words
-        .into_iter()
+        .iter()
         .zip(found)
         .filter(|(_, (equal, _, _))| !equal.is_empty())
-        .map(|((name, _), (equal, bounds, many))| (name, equal.len(), equal.into_iter().chain(bounds).collect::<BTreeSet<u64>>(), many))
-        .filter(|(_, _, values, _)| values.len() <= SPLIT_VALUES)
-        .map(|(name, equal, values, many)| (name, values.into_iter().collect(), equal, many))
+        .filter_map(|((name, _), (equal, bounds, many))| {
+            let mut values: Vec<u64> = equal.iter().copied().chain(bounds).collect::<BTreeSet<u64>>().into_iter().collect();
+            if let Some(Some(dom)) = param_domains.get(name.as_str()) {
+                values.retain(|v| dom.contains(v));
+                if values.is_empty() {
+                    return None;
+                }
+            }
+            (values.len() <= SPLIT_VALUES).then_some((name.clone(), values, equal.len(), many))
+        })
         .collect();
     ranked.sort_by(|a, b| b.2.cmp(&a.2).then(b.3.cmp(&a.3)));
-    ranked.into_iter().take(DECIDING).map(|(name, values, _, _)| (name, values)).collect()
+    let mut out: Vec<(String, Vec<u64>)> = ranked.into_iter().map(|(name, values, _, _)| (name, values)).collect();
+    let root_consts = terms.constants(&roots);
+    let mut fallback: Vec<(String, Vec<u64>)> = symbolic_params
+        .iter()
+        .zip(&t.choices)
+        .filter_map(|((name, dom), choice_t)| {
+            let vals = dom.as_ref()?;
+            if (2..=SPLIT_VALUES).contains(&vals.len()) && !out.iter().any(|(n, _)| n == name) && root_consts.contains(choice_t) {
+                Some((name.clone(), vals.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    fallback.sort_by_key(|(_, vals)| vals.len());
+    out.extend(fallback);
+    out.truncate(DECIDING);
+    out
 }
 
 /// Whether `given` imply `holds`.
@@ -869,7 +905,12 @@ pub(crate) fn prove_split(program: &Program, selected: &[String], plan: &Plan, s
                 continue;
             }
             unit.remove(at);
-            let children = values.iter().map(|v| Cond::Is(word.clone(), *v)).chain([Cond::Outside(word.clone(), values.clone())]);
+            let exact = c.symbolic_params.iter().any(|(p, dom)| p == word && dom.as_ref().is_some_and(|d| d.iter().all(|v| values.contains(v))));
+            let children: Vec<Cond> = if exact {
+                values.iter().map(|v| Cond::Is(word.clone(), *v)).collect()
+            } else {
+                values.iter().map(|v| Cond::Is(word.clone(), *v)).chain([Cond::Outside(word.clone(), values.clone())]).collect()
+            };
             for cond in children {
                 let cell: Vec<Cond> = c.cell.iter().cloned().chain([cond]).collect();
                 unit.push(cell.clone());
@@ -910,7 +951,7 @@ fn merged(levels: Vec<(Plan, Outcome)>, cells: &Cells, split_on: &[String]) -> O
         plan.cases.iter().find(|c| c.process == process).is_none_or(|c| cells.get(&c.unit).map_or(c.cell.is_empty(), |all| all.contains(&c.cell)))
     };
     let mut claims: Vec<(String, u32, bool, Fate)> = levels[0].1.claims.iter().map(|(n, l, lemma, _)| (n.clone(), *l, *lemma, Fate::Proved)).collect();
-    let mut out = Outcome { claims: Vec::new(), covers: Vec::new(), panics: Vec::new(), overflows: Vec::new(), unknown_panics: Vec::new(), unknown_overflows: Vec::new(), settled: true, notes: Vec::new(), gave_up: Vec::new() };
+    let mut out = Outcome { claims: Vec::new(), covers: Vec::new(), panics: Vec::new(), overflows: Vec::new(), unknown_panics: Vec::new(), unknown_overflows: Vec::new(), settled: true, notes: Vec::new(), gave_up: Vec::new(), largest_giveup: None };
     let mut names: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
     let mut still: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (plan, o) in &levels {
@@ -949,6 +990,11 @@ fn merged(levels: Vec<(Plan, Outcome)>, cells: &Cells, split_on: &[String]) -> O
         out.unknown_panics.extend(o.unknown_panics.into_iter().filter(|s| left(&plan, s)));
         out.unknown_overflows.extend(o.unknown_overflows.into_iter().filter(|s| left(&plan, s)));
         out.gave_up.extend(o.gave_up.into_iter().filter(|(p, _)| left_process(&plan, p)));
+        if let Some(cand) = o.largest_giveup {
+            if left(&plan, &cand.0) && out.largest_giveup.as_ref().is_none_or(|x| cand.1 > x.1) {
+                out.largest_giveup = Some(cand);
+            }
+        }
         out.settled &= o.settled;
         out.notes.extend(o.notes.into_iter().map(|n| if k == 0 { n } else { format!("split {k}: {n}") }));
     }

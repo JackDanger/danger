@@ -492,3 +492,44 @@ invariant all_ok: ok;
     let text = Dir::new("vec-macro-ctor", model).prove(&[], 0);
     assert!(text.contains("invariant `all_ok`: proved"), "{text}");
 }
+
+#[test]
+fn action_parameters_auto_split_and_giveup_names_largest_subterm() {
+    let model = r#"
+pub fn param_step(h: u64, k: u64, f: u64) -> u64 {
+    let mut v: u64 = k % 16;
+    for r in 0..6u64 {
+        if f == 0 { v = (v * 3) % 64; }
+        else if f == 1 { v = (v + 5) % 64; }
+        else if f == 2 { v = (v * 5 + 1) % 64; }
+        else if f == 3 { v = (v ^ h) % 64; }
+        else if f == 4 { v = (v * 7 + h % 8) % 64; }
+        else if f == 5 { v = (v + v / 3) % 64; }
+        else { v = v % 32; }
+    }
+    v * 1000
+}
+spec ParamsOnly {
+    var bad: bool = false;
+    action call(h: u64 in 0..6, k: u64 in 0..40, f: u64 in 0..6) {
+        if param_step(h, k, f) >= 64000 { bad = true; }
+    }
+    invariant ok: !bad;
+}
+"#;
+    const WORK: u64 = 100_000;
+    let dir = Dir::new("param-autosplit", model);
+    let nosplit = dir.prove_at(WORK, &["--cases", "--no-split"], 2);
+    assert!(nosplit.contains("too large, not refuted"), "{nosplit}");
+    assert!(nosplit.contains("largest sub-term:"), "{nosplit}");
+    assert!(!nosplit.contains("add a `lemma` to the spec that rules out each counterexample"), "{nosplit}");
+
+    let split = dir.prove_at(WORK, &["--cases"], 0);
+    assert!(split.contains("invariant `ok`: proved"), "{split}");
+    assert!(split.contains("z3 gave up, so the cases were split:"), "{split}");
+
+    let bad_model = model.replace("if param_step(h, k, f) >= 64000", "if param_step(h, k, f) >= 64000 || (f == 3 && h == 2 && k == 17)");
+    let bad_dir = Dir::new("param-autosplit-false", &bad_model);
+    let bad_text = bad_dir.prove_at(WORK, &["--cases"], 2);
+    assert!(!bad_text.contains("`ok`: proved"), "{bad_text}");
+}

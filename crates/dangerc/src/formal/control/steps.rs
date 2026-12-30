@@ -367,6 +367,10 @@ pub struct Transition {
     /// The step reads a value that stands for any of several.
     pub drawn: bool,
     pub tallied: witness::Tallied,
+    /// Fresh terms produced by `choose(...)` during this transition, in evaluation order.
+    pub choices: Vec<T>,
+    /// Largest term-count delta recorded for a call or loop during this transition.
+    pub largest_subterm: Option<(String, u32, usize)>,
 }
 
 /// A process about to step from a location: whether it can, and what may go wrong when it does.
@@ -2508,7 +2512,7 @@ impl Run<'_, '_> {
         let mut when = base;
         when.push(guard);
         when.append(&mut e.facts);
-        Ok((Some(Transition { slot: self.slot, from, when, next, sites: e.sites, drawn: e.drawn, arrival, tallied }), stop))
+        Ok((Some(Transition { slot: self.slot, from, when, next, sites: e.sites, drawn: e.drawn, arrival, tallied, choices: e.choices, largest_subterm: e.largest_subterm }), stop))
     }
 
     /// A wait for a value that the engine does not track.

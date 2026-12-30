@@ -1486,7 +1486,14 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
     for cti in &outcome.overflows {
         findings.push(builtin(Finding::error(module, analysis, None, format!("`overflow` is not proved: a step may overflow, from a state where every claim holds:\n{}", cti.text("    "))), "overflow", "a step may overflow", None));
     }
-    let gave_up = |what: &str, steps: &[String]| format!("`{what}` is not proved: z3 gave up on it across {} step{}: {}", steps.len(), if steps.len() == 1 { "" } else { "s" }, steps.iter().take(8).map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "));
+    let giveup_detail = match &outcome.largest_giveup {
+        Some((_, total, Some((desc, line, delta)))) => {
+            format!("too large, not refuted ({total} terms; largest sub-term: {desc} at line {line}, {delta} terms)")
+        }
+        Some((_, total, None)) => format!("too large, not refuted ({total} terms)"),
+        None => "too large, not refuted".to_owned(),
+    };
+    let gave_up = |what: &str, steps: &[String]| format!("`{what}` is not proved: z3 gave up on it across {} step{}: {} ({giveup_detail})", steps.len(), if steps.len() == 1 { "" } else { "s" }, steps.iter().take(8).map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "));
     if !outcome.unknown_panics.is_empty() {
         findings.push(builtin(Finding::error(module, analysis, None, gave_up("panic", &outcome.unknown_panics)), "panic", "z3 gave up on it", Some(danger_rt::claims::Cause::GaveUp)));
     }
@@ -1524,7 +1531,7 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
                 ),
             ),
             Fate::Initial(why) => Finding::error(module, analysis, Some(*line), format!("{kind} `{name}` is broken: {why}")),
-            Fate::Unknown(steps) => Finding::error(module, analysis, Some(*line), format!("{kind} `{name}` is not proved: z3 gave up on it across {} step{}: {}", steps.len(), if steps.len() == 1 { "" } else { "s" }, steps.iter().take(8).map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "))),
+            Fate::Unknown(steps) => Finding::error(module, analysis, Some(*line), format!("{kind} `{name}` is not proved: z3 gave up on it across {} step{}: {} ({giveup_detail})", steps.len(), if steps.len() == 1 { "" } else { "s" }, steps.iter().take(8).map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "))),
             Fate::Unsettled(why) => Finding::error(module, analysis, Some(*line), format!("{kind} `{name}` is not proved: {why}")),
         };
         let params: Vec<(String, crate::formal::ParamScope)> = program.params.iter().map(|p| (p.name.clone(), crate::formal::ParamScope::Every)).collect();
@@ -1543,7 +1550,17 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
     } else {
         format!("not proved: {proved} of {all} claims by cases")
     };
-    let next = (!settled).then(|| "add a `lemma` to the spec that rules out each counterexample's state before, then run this again".to_owned());
+    let has_cti = !outcome.panics.is_empty()
+        || !outcome.overflows.is_empty()
+        || !outcome.covers.is_empty()
+        || outcome.claims.iter().any(|c| matches!(c.3, Fate::Broken(_) | Fate::Initial(_)));
+    let next = (!settled).then(|| {
+        if !has_cti && !outcome.gave_up.is_empty() {
+            format!("too large, not refuted (no counterexample): split on a deciding word or action parameter (`split on ...`), or shrink the largest sub-term ({giveup_detail})")
+        } else {
+            "add a `lemma` to the spec that rules out each counterexample's state before, then run this again".to_owned()
+        }
+    });
     // Each claim is proved from states where every claim holds, so one stands only when they all do.
     let facts = if all_proved { outcome.claims.iter().map(|c| (c.0.clone(), Vec::new())).collect() } else { Vec::new() };
     Ok(Answer { code: if settled { SETTLED } else if broken { BROKEN } else { UNDECIDED }, cause, headline, findings, facts, notes: outcome.notes, next, ..Answer::default() })
