@@ -80,11 +80,12 @@ Where one does not hold yet, the gap is a request below.
   Done when a consumer can ask whether two proofs cover the same sizes, arithmetic
   and assumptions before composing them, with a diagnostic for each mismatch.
 
-- **Bind optimization proofs to each MIR operation.** Format 1 summaries cannot
-  identify a particular access or justify weakening an atomic. Done when the emitter
-  independently replays each derivation for the exact body, operands, width and target,
-  refuses stale proofs after a change of binding or control flow, and preserves
-  synchronization in a message-passing test with a relaxed-order counterexample.
+- **Replay optimization proofs per MIR operation.** Format 2 `.pfacts` now bind
+  every optimization fact to the canonical `mir_sha256` digest of each MIR function
+  (refusing unbound format-1 external files and stale digests in `mir-llvm`).
+  Remaining work: independently replay each derivation at individual MIR operation
+  granularity inside the emitter so per-operation atomic weakening can be justified
+  without function-level digests.
 
 - **Reuse unchanged runtime objects.** The freestanding LLVM driver builds 31 C objects
   before looking up its executable cache. Four workers cut a local AMD replay of that

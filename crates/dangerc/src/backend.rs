@@ -1291,6 +1291,7 @@ mod tests {
             target: Target::X86_64,
             release: true,
             target_cpu: None,
+            machine: Machine::AcquireRelease,
             verdict: false,
             draft: false,
             rustc: Path::new("rustc"),
