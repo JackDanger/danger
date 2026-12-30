@@ -137,7 +137,7 @@ grep -F '2 concurrency models' models >/dev/null
 grep -F '"kind":"model_checks"' checks.json >/dev/null
 grep -F '"passed":2,"failed":0,"complete":true' checks.json >/dev/null
 "$cli" test --list --json > cases.json
-grep -F '"explorer":"local","planned":8' cases.json >/dev/null
+grep -F '"explorer":"local","outcome":"planned","exit_code":0,"planned":8' cases.json >/dev/null
 
 # Compile the SAME path module in Cargo and the checker. A policy edit
 # must reach a repeat check even if the model itself hasn't changed.
