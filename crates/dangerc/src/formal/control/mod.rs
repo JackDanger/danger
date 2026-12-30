@@ -1292,18 +1292,18 @@ impl<'t, 'j> Attempts<'t, 'j> {
 
     /// Goes on from `tried` one claim at a time, each with an equal part of the work, so that one
     /// that needs too much takes nothing from the others. Claims that need no helper fact are proved
-    /// again beside each later one, which may rest on them. Says whether a proof holds the params.
+    /// again beside each later one, which may rest on them. Says whether a proof holds the params, as those in `tried`
+    /// do where it `holds` some.
     ///
     /// Several are tried at once, but they count in order, and only those tried beside every claim
     /// carried by then. So the outcome is that of one after another.
-    fn each(&mut self, tried: &mut Tried, attempts: &[(&[String], Plan)], seeds: Option<&Seeds>) -> Result<bool, Halt> {
+    fn each(&mut self, tried: &mut Tried, mut holds: bool, attempts: &[(&[String], Plan)], seeds: Option<&Seeds>) -> Result<bool, Halt> {
         let goals = self.goals.clone();
         let bare = Plan { source: Source::Given(Vec::new()), reduce: self.job.reduce, say: Say::Steps };
         let attempts: Vec<(&[String], Plan)> = [(&[][..], bare)].into_iter().chain(attempts.iter().cloned()).collect();
         let (settled, rest): (Vec<usize>, Vec<usize>) = (0..goals.len()).partition(|g| tried.proves(*g));
         let mut carried: Vec<Goal<'_>> = settled.iter().map(|g| goals[*g]).collect();
         let mut few: ByClaim = settled.iter().map(|g| (goals[*g].name.to_owned(), Vec::new())).collect();
-        let mut holds = false;
         let share = self.job.budget / 2 / rest.len().max(1) as u64;
         let mut rest: VecDeque<usize> = rest.into_iter().filter(|g| !tried.refuted.contains_key(g)).collect();
         // Those tried beside the carried claims as they are now, and how many to try at a time.
@@ -1756,7 +1756,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
             if saved.is_empty() {
                 saved.clone_from(&tried.fates);
             }
-            fallback = Some(tried);
+            fallback = Some((tried, held));
         }
         if job.search == Effort::None {
             return Err(Halt::Failed("the given facts could not be checked against this program".into()));
@@ -1800,23 +1800,30 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     if alone {
         all.left /= 2;
     }
-    let (mut best, refusals) = all.first(&attempts, seeds)?;
+    let (best, refusals) = all.first(&attempts, seeds)?;
+    let mut best: Option<(Tried, Vec<String>)> = best.map(|(tried, pinned)| (tried, pinned.to_vec()));
     if best.is_none() && job.search == Effort::Full {
         all.left = all.left.max(job.budget / 2);
         let started = match fallback.take() {
-            None => all.recheck(&Seeds::default(), &pins, None, Say::Steps)?.map(|(tried, _)| tried),
+            None => all.recheck(&Seeds::default(), &pins, None, Say::Steps)?,
             started => started,
         };
-        let started = started.or_else(|| alone.then(|| all.nothing(&refusals.join("; "))));
-        if let Some(mut started) = started {
-            let holds = alone && all.each(&mut started, &attempts, seeds)?;
+        let started = started.or_else(|| alone.then(|| (all.nothing(&refusals.join("; ")), Vec::new())));
+        if let Some((mut started, mut held)) = started {
+            if alone {
+                let holds = !held.is_empty() && (0..all.goals.len()).any(|g| started.proves(g));
+                if all.each(&mut started, holds, &attempts, seeds)? {
+                    held.extend(pins.iter().filter(|p| !held.contains(p)).cloned().collect::<Vec<_>>());
+                } else if started.missed == 0 {
+                    held.clear();
+                }
+            }
             if started.missed > 0 {
                 started.findings.push(Finding::info(job.module, "induction", None, format!("no proof found: {}", refusals.join("; "))));
             }
-            best = Some((started, if holds { &pins } else { no_pins }));
+            best = Some((started, held));
         }
     }
-    let mut best: Option<(Tried, Vec<String>)> = best.map(|(tried, pinned)| (tried, pinned.to_vec()));
     let bounds_proc = |param: &str| {
         program
             .procs
@@ -1917,7 +1924,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     }
     let Some((mut tried, pinned)) = best else {
         return match fallback {
-            Some(tried) => Ok(Report { until: BTreeSet::new(), findings: tried.findings, proved: false, broken: false, facts: None, unsaved: None, held: Vec::new(), holds: BTreeMap::new(), more: false, open: BTreeMap::new(), refused: Vec::new(), fates: tried.fates, offer: None, next: None }),
+            Some((tried, held)) => Ok(Report { until: BTreeSet::new(), findings: tried.findings, proved: false, broken: false, facts: None, unsaved: None, held, holds: BTreeMap::new(), more: false, open: BTreeMap::new(), refused: Vec::new(), fates: tried.fates, offer: None, next: None }),
             None => Err(Halt::Failed(refusals.join("; "))),
         };
     };

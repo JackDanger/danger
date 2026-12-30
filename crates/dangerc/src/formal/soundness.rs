@@ -268,6 +268,19 @@ fn facts_about_messages_prove_nothing_false() {
     assert!(claims * 20 > count && facts > 0 && lies > 0, "too few to mean anything: {claims}, {facts}, {lies} of {count}");
 }
 
+/// A search that ends without a proof of every claim says what the facts given to it came to. Two processes cannot
+/// break the first of these, three do, and the search forgot that it had looked at two.
+#[test]
+fn a_search_that_ends_early_says_for_how_many_processes_a_fact_holds() {
+    let source = "param N: usize = 2;\nshared x: u64 = 0;\nshared y: u64 = 0;\n\
+        proc p[w in 0..N] {\n    let mut t: u64 = 0;\n    loop {\n        t = fetch x += 1;\n        \
+        loop { let d = load y; if d == t + 0 { break; } }\n        t = load y;\n    }\n}\n\
+        invariant c0: ((0..N).filter(|i| p[*i].done() || p[*i].t == 0).count() as u64) <= (2);\n\
+        invariant c1: x <= y + N as u64 + 1;\n";
+    let texts = ["((0..N).filter(|i| p[*i].done() || p[*i].t == 0).count() as u64) <= (2)", "x <= y + N as u64 + 1"].map(String::from);
+    assert_eq!(control::covers(&parse(source), 20_000_000, &texts, true), Some(vec![Some(true), None]));
+}
+
 /// Protocols that hand out numbers, whose claims need facts that count. What is proved must hold
 /// for every number of processes that the proof covers.
 #[test]
