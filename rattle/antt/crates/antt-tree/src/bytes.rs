@@ -1,4 +1,5 @@
 // Copyright 2026 Anthropic PBC
+// Modified by RattleX Contributors (P0-04: reject LEB128 u64 overflow in <u64 as Bytes>::take, upstream #1446)
 // SPDX-License-Identifier: Apache-2.0
 
 //! Values as bytes and back. Numbers are written seven bits a byte, lowest first.
@@ -49,7 +50,10 @@ impl Bytes for u64 {
         let (mut n, mut shift) = (0u64, 0u32);
         loop {
             let byte = u8::take(r)?;
-            n |= u64::from(byte & 0x7f).checked_shl(shift)?;
+            if shift >= 64 || (shift == 63 && byte > 1) {
+                return None;
+            }
+            n |= u64::from(byte & 0x7f) << shift;
             if byte < 0x80 {
                 return Some(n);
             }
@@ -283,3 +287,18 @@ macro_rules! bytes_enum {
 }
 
 pub use {bytes_enum, bytes_struct};
+
+#[cfg(test)]
+mod tests {
+    use super::Bytes;
+
+    #[test]
+    fn leb128_u64_rejects_overflow_past_64_bits() {
+        let two_pow_64 = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        let mut s: &[u8] = &two_pow_64;
+        assert_eq!(u64::take(&mut s), None);
+        let u64_max = [0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        let mut s_max: &[u8] = &u64_max;
+        assert_eq!(u64::take(&mut s_max), Some(u64::MAX));
+    }
+}

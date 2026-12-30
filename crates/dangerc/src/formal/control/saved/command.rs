@@ -20,7 +20,7 @@ use crate::ast::{Only, Program, Temporal};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
-const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--protect-specs REF] [--json | --brief | --sarif], or danger prove FILE.dg|FILE.rs [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--solver PROGRAM] [--fresh] [--cases [--no-split]] [--only CLAIM [--assume LEMMA]...] [--protect-specs REF] [--receipt FILE] [--timeout SECS] [--json | --brief | --sarif]";
+const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--protect-specs REF] [--json | --brief | --sarif], or danger prove FILE.dg|FILE.rs [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--solver PROGRAM] [--dual-kernel] [--fresh] [--cases [--no-split]] [--only CLAIM [--assume LEMMA]...] [--protect-specs REF] [--receipt FILE] [--timeout SECS] [--json | --brief | --sarif]";
 
 /// How many characters of a reason the list of unproved claims keeps.
 const MOST_REASON: usize = 160;
@@ -41,6 +41,8 @@ struct Request {
     check: bool,
     /// Another solver that has to agree with every step of the proof.
     solver: Option<String>,
+    /// Independently recheck AnTT proofs with `antt-core` (fail closed if missing or rejected).
+    dual_kernel: bool,
     fresh: bool,
     /// Prove a spec case by case, as `split on` does.
     cases: bool,
@@ -124,6 +126,7 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
             "--spec" => out.spec = Some(value("a name")?),
             "--check" => out.check = true,
             "--solver" => out.solver = Some(value("a program, such as cvc5")?),
+            "--dual-kernel" => out.dual_kernel = true,
             "--fresh" => out.fresh = true,
             "--cases" => out.cases = true,
             "--no-split" => out.no_split = true,
@@ -460,7 +463,7 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         return Ok(Answer { code: UNDECIDED, headline: f.message.clone(), ..Answer::default() });
     }
     let program = if request.only.is_empty() { program } else { std::borrow::Cow::Owned(only(request, program.into_owned())?) };
-    let alone = request.only.is_empty() && request.assume.is_empty() && request.tries.is_empty() && request.solver.is_none() && !request.fresh && request.receipt.is_none();
+    let alone = request.only.is_empty() && request.assume.is_empty() && request.tries.is_empty() && request.solver.is_none() && !request.dual_kernel && !request.fresh && request.receipt.is_none();
     if alone && !searched(&request.file, &request.variants) {
         *settled = Settled::of(&source, options, beside(&request.file), &program);
         if settled.as_ref().is_some_and(|s| s.said.is_some()) {
@@ -508,7 +511,14 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
     if second.is_some() {
         second::record();
     }
-    let contract_report = super::super::contracts::verify(&source.stem, &program, &request.variants);
+    let contract_report = crate::formal::antt::with_dual_kernel(request.dual_kernel, || {
+        super::super::contracts::verify_at(&source.stem, &request.file, &program, &request.variants)
+    });
+    if request.dual_kernel {
+        if let Some(msg) = crate::formal::antt::recheck_project_dual_kernel(&request.file)? {
+            findings.push(Finding::pass(&source.stem, "antt", None, msg));
+        }
+    }
     let run = crate::Invocation { command: "prove".into(), file: request.file.clone(), variants: request.variants.clone(), model: request.model.clone(), ..crate::Invocation::default() };
     let whole = request.only.is_empty() && request.tries.is_empty() && spec.is_none();
     let saved = !request.fresh && searched(&request.file, &request.variants);
@@ -595,7 +605,9 @@ fn answer_contracts_program(request: &Request, module: &str, program: &Program) 
     if second.is_some() {
         second::record();
     }
-    let report = contracts::verify(module, program, &request.variants);
+    let report = crate::formal::antt::with_dual_kernel(request.dual_kernel, || {
+        contracts::verify_at(module, &request.file, program, &request.variants)
+    });
     if report.results.is_empty() {
         return Err(contracts::none_in(&request.file.display().to_string()));
     }

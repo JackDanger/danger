@@ -1,4 +1,5 @@
 // Copyright 2026 Anthropic PBC
+// Modified by RattleX Contributors (P0-04: reject LEB128 u128 overflow in Bytes::number, upstream #1446)
 // SPDX-License-Identifier: Apache-2.0
 
 //! The interface of kernels, and the bytes that cross it (`docs/kernel/wire.md`).
@@ -66,7 +67,10 @@ impl<'a> Bytes<'a> {
         let mut n = 0u128;
         for shift in (0..128).step_by(7) {
             let b = self.byte()?;
-            n |= u128::from(b & 0x7f).checked_shl(shift)?;
+            if shift == 126 && b > 3 {
+                return None;
+            }
+            n |= u128::from(b & 0x7f) << shift;
             if b < 0x80 {
                 return T::try_from(n).ok();
             }

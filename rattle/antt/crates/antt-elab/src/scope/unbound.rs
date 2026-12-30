@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by RattleX Contributors (2026): fixes taken from Open Rattle, see NOTICE (P0-04)
 
 //! What antt knows of a name that nothing binds, as data ([`NotInScope`]; docs/elaborator/messages-as-data.md).
 //!
@@ -931,7 +932,7 @@ impl Scoper<'_, '_> {
             };
             if before.contains('.') {
                 let begins = self.path_begins(Dotted::plain(&dashed));
-                let found = matches!(begins, Begins::Modules(e, name) if has_it(&e, name));
+                let found = matches!(begins, Begins::Modules(e, name, _) if has_it(&e, name));
                 return found.then_some(None);
             }
             match self.lookup_frames(&dashed) {

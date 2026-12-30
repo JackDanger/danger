@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Danger Contributors (2026): regression test for fullwidth/operator homoglyph rejection
 
 use crate::digest::Hashed as _;
 use crate::{FrontErrorKind, Session, door};
@@ -2818,6 +2819,8 @@ fn which_character_it_is_without_the_advice() {
         ('\u{5d0}', "right-to-left character U+05D0".to_string()),
         ('\u{1}', "control character U+0001".to_string()),
         ('\u{a0}', "whitespace character U+00A0".to_string()),
+        ('\u{ff0b}', "confusable lookalike character U+FF0B".to_string()),
+        ('\u{2795}', "confusable lookalike character U+2795".to_string()),
     ] {
         assert_eq!(
             forbidden_what(c),
@@ -2834,6 +2837,25 @@ fn which_character_it_is_without_the_advice() {
     }
     assert_eq!(forbidden_what('a'), None);
     assert_eq!(forbidden_what('\n'), None);
+}
+
+#[test]
+fn fullwidth_and_heavy_operator_homoglyphs_are_refused() {
+    use crate::lexer::check_characters;
+    for bad in [
+        "f : Type 0\nf = 2 \u{FF0B} 2\n",
+        "f : Type 0\nf = \u{FF15}\n",
+        "f : Type 0\nf = 2 \u{2795} 2\n",
+        "f : Type 0\nf = 5 \u{2796} 1\n",
+        "f : Type 0 -- \u{202E} spoofing\n",
+    ] {
+        let err = check_characters(bad).expect_err("confusable lookalike must be refused");
+        assert!(
+            err.message.contains("confusable lookalike") || err.message.contains("format control"),
+            "unexpected error for {bad:?}: {}",
+            err.message
+        );
+    }
 }
 
 /// A core text with a forbidden character anywhere in it is refused at that character, and admits

@@ -121,6 +121,7 @@ struct Invocation {
     arch: Option<formal::MemoryModel>,
     optimize: bool,
     prove: bool,
+    dual_kernel: bool,
     strict: bool,
     /// `--protect-specs <git-ref>`: fail if claims/specs were weakened relative to `<git-ref>`.
     protect_specs: Option<String>,
@@ -238,6 +239,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         arch: None,
         optimize: false,
         prove: false,
+        dual_kernel: false,
         strict: false,
         protect_specs: None,
         receipt: None,
@@ -345,6 +347,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             }
             "--optimize" | "--synthesize-orderings" => invocation.optimize = true,
             "--prove" => invocation.prove = true,
+            "--dual-kernel" => invocation.dual_kernel = true,
             "--strict" => invocation.strict = true,
             "--protect-specs" => {
                 invocation.protect_specs = Some(args.next().ok_or("--protect-specs takes a git ref")?);
@@ -398,6 +401,9 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             return Err("--only with --prove: run `danger prove FILE.dg --only CLAIM`, which proves that claim alone".into());
         }
         let _ = ONLY.set(only);
+    }
+    if invocation.dual_kernel && !invocation.prove {
+        return Err("--dual-kernel requires --prove (or `danger prove --dual-kernel`)".into());
     }
     if invocation.prove {
         let builds = matches!(invocation.command.as_str(), "build" | "run");
@@ -1408,7 +1414,9 @@ fn prove_program_contracts(
     use formal::control::contracts::{self, ContractProofMethod, ContractVerdict};
     let display = file.display().to_string();
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("module");
-    let report = contracts::verify_at(stem, file, program, &invocation.variants);
+    let report = formal::antt::with_dual_kernel(invocation.dual_kernel, || {
+        contracts::verify_at(stem, file, program, &invocation.variants)
+    });
     if report.results.is_empty() {
         return Err(contracts::none_in(&display));
     }

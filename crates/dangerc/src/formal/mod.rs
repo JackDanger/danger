@@ -468,7 +468,7 @@ impl Analysis {
         } else {
             None
         };
-        let antt = std::sync::Mutex::new(antt::Checks::default());
+        let antt = std::sync::Mutex::new(antt::Checks::new(inv.dual_kernel));
         let results: Vec<ModuleReport> = if prepared.len() > 1 {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = prepared
@@ -762,7 +762,12 @@ fn analyze_program_with_options_sync(name: &str, path: &Path, program: &Program,
     let mut inductive = unbounded::analyze_with_smt(name, &induction, lowered.as_ref(), &selected);
     let mut by_control = false;
     if let Some(lowered) = &lowered {
-        (inductive, by_control) = control::settle(name, path, &induction, &selected, inductive, lowered.is_ok(), spec);
+        let dual = proof
+            .as_ref()
+            .is_some_and(|c| c.lock().expect("antt checks mutex poisoned").dual_kernel_active());
+        (inductive, by_control) = antt::with_dual_kernel(dual, || {
+            control::settle(name, path, &induction, &selected, inductive, lowered.is_ok(), spec)
+        });
     }
     findings.extend(inductive);
     if proof.is_some() {

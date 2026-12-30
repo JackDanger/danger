@@ -6,6 +6,7 @@
 mod lower;
 mod report;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -28,6 +29,25 @@ enum Source<'a> {
     Generated(&'a Path, &'a Generated),
 }
 
+thread_local! {
+    /// When true, `#[antt_proof]` and project `.antt` checks require independent rechecking
+    /// by `antt-core` (failing closed if `antt-core` is missing or rejects).
+    static DUAL_KERNEL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with `--dual-kernel` mode enabled or disabled for contract proof checks.
+pub(crate) fn with_dual_kernel<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    let prev = DUAL_KERNEL.with(|cell| cell.replace(enabled));
+    let out = f();
+    DUAL_KERNEL.with(|cell| cell.set(prev));
+    out
+}
+
+/// Whether `--dual-kernel` mode is active on the current thread.
+pub(crate) fn dual_kernel_enabled() -> bool {
+    DUAL_KERNEL.with(Cell::get)
+}
+
 /// Deduplicate shared project and identical generated obligation checks only within this
 /// invocation. Retain exact bytes for the publication check, including new or removed files.
 #[derive(Default)]
@@ -36,9 +56,21 @@ pub(super) struct Checks {
     projects: BTreeMap<PathBuf, (Project, f64)>,
     generated_ok: BTreeMap<Vec<u8>, f64>,
     checker: Option<Checker>,
+    dual_kernel: bool,
 }
 
 impl Checks {
+    pub(super) fn new(dual_kernel: bool) -> Self {
+        Self {
+            dual_kernel,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn dual_kernel_active(&self) -> bool {
+        self.dual_kernel
+    }
+
     pub fn analyze(&mut self, module: &str, path: &Path, program: &Program, lowered: &Lowered<'_>) -> Vec<Finding> {
         let mut findings = Vec::new();
         let generated = Generated::new(module, program, lowered, &mut findings);
@@ -112,6 +144,15 @@ impl Checks {
                     self.checker = Some(c.clone());
                     c
                 }
+                Ok(None) if self.dual_kernel => {
+                    findings.push(Finding::error(
+                        module,
+                        "antt",
+                        None,
+                        "--dual-kernel requested, but AnTT is not installed. Set ANTT, ANTT_CORE, and ANTT_HOME",
+                    ));
+                    return findings;
+                }
                 Ok(None) if project.is_none() => {
                     findings.push(Finding::info(
                         module,
@@ -139,12 +180,15 @@ impl Checks {
 
         if let Some(dir) = project {
             match self.check_project(&checker, &dir) {
-                Ok((n, secs)) => findings.push(Finding::pass(
-                    module,
-                    "antt",
-                    None,
-                    format!("AnTT kernel checked {n} project file(s) under {} ({secs:.2}s)", dir.display()),
-                )),
+                Ok((n, secs)) => {
+                    let dual = if self.dual_kernel { " + antt-core dual-kernel" } else { "" };
+                    findings.push(Finding::pass(
+                        module,
+                        "antt",
+                        None,
+                        format!("AnTT kernel{dual} checked {n} project file(s) under {} ({secs:.2}s)", dir.display()),
+                    ));
+                }
                 Err(e) => findings.push(Finding::error(
                     module,
                     "antt",
@@ -168,16 +212,17 @@ impl Checks {
             } else {
                 let started = Instant::now();
                 let files = Files::from([(PathBuf::from("Lib.antt"), bytes.clone())]);
-                match checker.run("danger_dg_proofs", &files, Source::Generated(path, &generated)) {
+                match checker.run("danger_dg_proofs", &files, Source::Generated(path, &generated), self.dual_kernel) {
                     Ok(()) => {
                         let secs = started.elapsed().as_secs_f64();
                         self.generated_ok.insert(bytes, secs);
+                        let dual = if self.dual_kernel { " (+ antt-core dual-kernel)" } else { "" };
                         findings.push(Finding::pass(
                             module,
                             "antt",
                             None,
                             format!(
-                                "AnTT verified {} initial predicate(s) and {} exhaustive byte update lemma(s) ({secs:.2}s)",
+                                "AnTT verified {} initial predicate(s) and {} exhaustive byte update lemma(s){dual} ({secs:.2}s)",
                                 generated.initial, generated.steps
                             ),
                         ));
@@ -215,7 +260,7 @@ impl Checks {
             files.insert(PathBuf::from("Lib.antt"), root.into_bytes());
         }
         let started = Instant::now();
-        checker.run(&project.name, &files, Source::Project(dir))?;
+        checker.run(&project.name, &files, Source::Project(dir), self.dual_kernel)?;
         let secs = started.elapsed().as_secs_f64();
         let count = project.files.len();
         self.projects.insert(dir.to_owned(), (project, secs));
@@ -346,6 +391,7 @@ impl Project {
 #[derive(Clone)]
 struct Checker {
     bin: PathBuf,
+    home: PathBuf,
     lib: PathBuf,
 }
 
@@ -389,11 +435,95 @@ impl Checker {
         }
         Ok(Some(Self {
             bin,
+            home,
             lib: lib.canonicalize().map_err(|e| e.to_string())?,
         }))
     }
 
-    fn run(&self, name: &str, files: &Files, source: Source<'_>) -> Result<(), String> {
+    /// Resolves the `antt-core` independent kernel checker binary. Fails closed if
+    /// `ANTT_CORE` points to a missing path or if no `antt-core` binary can be found.
+    fn find_core(&self) -> Result<PathBuf, String> {
+        if let Some(core) = env::var_os("ANTT_CORE") {
+            let path = PathBuf::from(core);
+            if path.is_file() {
+                return Ok(path);
+            }
+            return Err(format!(
+                "--dual-kernel: ANTT_CORE points to `{}`, which does not exist or is not a file",
+                path.display()
+            ));
+        }
+        let exe_name = if cfg!(windows) { "antt-core.exe" } else { "antt-core" };
+        let sibling = self.bin.with_file_name(exe_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+        for rel in [
+            format!("target/release/{exe_name}"),
+            format!("target/debug/{exe_name}"),
+        ] {
+            let candidate = self.home.join(rel);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        Err(format!(
+            "--dual-kernel requested, but `antt-core` was not found beside `{}` or under `{}` (set ANTT_CORE or build `cargo build --release -p antt-core`)",
+            self.bin.display(),
+            self.home.display()
+        ))
+    }
+
+    /// Independently rechecks a staged AnTT source directory using `antt-core` (with no elaborator).
+    /// Populates a fresh private cache directory via `ANTT_CACHE_DIR=<fresh> antt check <src>`,
+    /// then invokes `antt-core --kernel <both|new> --allow-native-ext nat <fresh>`.
+    fn recheck_with_antt_core(&self, src: &Path, work_dir: &Path, label: &str) -> Result<(), String> {
+        let core_bin = self.find_core()?;
+        let cache = work_dir.join("core-cache");
+        fs::create_dir_all(&cache)
+            .map_err(|e| format!("--dual-kernel: cannot create cache dir for `antt-core`: {e}"))?;
+        let jobs = antt_jobs().to_string();
+        let emit = danger_rt::lifeline::output(
+            Command::new(&self.bin)
+                .env("ANTT_CACHE_DIR", &cache)
+                .args(["check", "-j", &jobs])
+                .arg(src),
+        )
+        .map_err(|e| format!("--dual-kernel: failed to run AnTT at {}: {e}", self.bin.display()))?;
+        if !emit.status.success() {
+            let stderr = String::from_utf8_lossy(&emit.stderr);
+            let stdout = String::from_utf8_lossy(&emit.stdout);
+            let detail = stderr
+                .lines()
+                .chain(stdout.lines())
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("AnTT rejected the proof");
+            return Err(format!("--dual-kernel: `antt check` rejected {label}: {detail}"));
+        }
+        // On Linux, `antt-core --kernel both` checks with both the main (`new`) and proved kernels.
+        // On macOS/other platforms, `proved` is Linux-only, so `antt-core --kernel new` rechecks
+        // every `.oantt` item from an empty kernel with no elaborator.
+        let kernel = if cfg!(target_os = "linux") { "both" } else { "new" };
+        let recheck = danger_rt::lifeline::output(
+            Command::new(&core_bin)
+                .args(["--kernel", kernel, "--allow-native-ext", "nat", "-j", &jobs])
+                .arg(&cache),
+        )
+        .map_err(|e| format!("--dual-kernel: failed to run `antt-core` at {}: {e}", core_bin.display()))?;
+        if !recheck.status.success() {
+            let stderr = String::from_utf8_lossy(&recheck.stderr);
+            let stdout = String::from_utf8_lossy(&recheck.stdout);
+            let detail = stderr
+                .lines()
+                .chain(stdout.lines())
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("antt-core rejected the proof");
+            return Err(format!("--dual-kernel: `antt-core` rejected {label}: {detail}"));
+        }
+        Ok(())
+    }
+
+    fn run(&self, name: &str, files: &Files, source: Source<'_>, dual_kernel: bool) -> Result<(), String> {
         let dir = Scratch::new().map_err(|e| format!("cannot create AnTT work directory: {e}"))?;
         let src = dir.0.join("src");
         for (relative, bytes) in files {
@@ -418,10 +548,14 @@ impl Checker {
         let jobs = antt_jobs().to_string();
         let output = danger_rt::lifeline::output(Command::new(&self.bin).args(["report", "--declared", "--no-cache", "-j", &jobs]).arg(&src))
             .map_err(|e| format!("failed to run AnTT at {}: {e}", self.bin.display()))?;
-        report::check(output, &dir.0, name, files, source)
+        report::check(output, &dir.0, name, files, source)?;
+        if dual_kernel {
+            self.recheck_with_antt_core(&src, &dir.0, name)?;
+        }
+        Ok(())
     }
 
-    fn check_contract_file(&self, file_path: &Path, text: &str) -> Result<(), String> {
+    fn check_contract_file(&self, file_path: &Path, text: &str, dual_kernel: bool) -> Result<(), String> {
         let dir = Scratch::new().map_err(|e| format!("cannot create AnTT work directory: {e}"))?;
         let src = dir.0.join("src");
         let (project_name, target_file) = if let Some(parent) = file_path.parent() {
@@ -484,6 +618,9 @@ impl Checker {
                 .find(|l| !l.trim().is_empty())
                 .unwrap_or("AnTT rejected the proof");
             return Err(format!("`antt check --no-cache` rejected {}: {detail}", file_path.display()));
+        }
+        if dual_kernel {
+            self.recheck_with_antt_core(&src, &dir.0, &file_path.display().to_string())?;
         }
         Ok(())
     }
@@ -757,10 +894,21 @@ pub(crate) fn has_theorem_declaration(text: &str, theorem: &str) -> bool {
 /// 2. Runs the static zero-axiom / zero-hole / zero-`unproved` audit (`audit_antt_text`).
 /// 3. Verifies `theorem` is declared in that `.antt` file.
 /// 4. When `antt` is available, runs `antt check --no-cache` on the file.
+/// 5. When `--dual-kernel` is enabled, independently rechecks via `antt-core` (failing closed if
+///    `antt` or `antt-core` is missing or rejects).
 pub(crate) fn verify_contract_proof(
     source_path: &Path,
     rel_path: &str,
     theorem: &str,
+) -> ProofBridgeResult {
+    verify_contract_proof_with_dual_kernel(source_path, rel_path, theorem, dual_kernel_enabled())
+}
+
+pub(crate) fn verify_contract_proof_with_dual_kernel(
+    source_path: &Path,
+    rel_path: &str,
+    theorem: &str,
+    dual_kernel: bool,
 ) -> ProofBridgeResult {
     let candidate = Path::new(rel_path);
     let file_path = if candidate.is_absolute() {
@@ -820,15 +968,18 @@ pub(crate) fn verify_contract_proof(
         };
     }
 
-    // 3. When AnTT is available, kernel-check with `antt check --no-cache`.
+    // 3. When AnTT is available, kernel-check with `antt check --no-cache` (and `antt-core` when `--dual-kernel`).
     match Checker::find() {
-        Ok(Some(checker)) => match checker.check_contract_file(&file_path, &text) {
+        Ok(Some(checker)) => match checker.check_contract_file(&file_path, &text, dual_kernel) {
             Ok(()) => ProofBridgeResult::Verified {
                 kernel_checked: true,
                 file: file_path,
                 theorem: theorem.to_owned(),
             },
             Err(reason) => ProofBridgeResult::Rejected { reason },
+        },
+        Ok(None) if dual_kernel => ProofBridgeResult::Rejected {
+            reason: "--dual-kernel requested, but AnTT is not installed. Set ANTT, ANTT_CORE, and ANTT_HOME".into(),
         },
         Ok(None) => ProofBridgeResult::Verified {
             kernel_checked: false,
@@ -837,6 +988,36 @@ pub(crate) fn verify_contract_proof(
         },
         Err(reason) => ProofBridgeResult::Rejected { reason },
     }
+}
+
+/// Independently rechecks any project `.antt` files beside `model_path` with `antt` + `antt-core`.
+/// Returns `Ok(Some(summary))` if a project was found and passed both checkers, `Ok(None)` if no
+/// `proofs/src` project exists beside `model_path`, or `Err(reason)` (failing closed) if static
+/// audit, `antt`, or `antt-core` fails or is missing.
+pub(crate) fn recheck_project_dual_kernel(model_path: &Path) -> Result<Option<String>, String> {
+    let Some(dir) = find_project(model_path)? else {
+        return Ok(None);
+    };
+    let audit = audit_project(&dir)?;
+    if !audit.clean() {
+        return Err(format!(
+            "--dual-kernel: AnTT static audit failed under {} ({} axiom(s), {} hole(s), {} unproved, {} confusable(s))",
+            dir.display(),
+            audit.axioms.len(),
+            audit.holes.len(),
+            audit.unproved.len(),
+            audit.confusables.len(),
+        ));
+    }
+    let checker = Checker::find()?.ok_or_else(|| {
+        "--dual-kernel requested, but AnTT is not installed. Set ANTT, ANTT_CORE, and ANTT_HOME".to_owned()
+    })?;
+    let mut checks = Checks::new(true);
+    let (n, secs) = checks.check_project(&checker, &dir)?;
+    Ok(Some(format!(
+        "AnTT + antt-core dual-kernel checked {n} project file(s) under {} ({secs:.2}s)",
+        dir.display()
+    )))
 }
 
 #[cfg(test)]
@@ -892,5 +1073,122 @@ unproved
         assert_eq!(audit.confusables[1], (PathBuf::from("Homoglyph.antt"), 2, '\u{202E}'));
         assert_eq!(audit.confusables[2], (PathBuf::from("Homoglyph.antt"), 3, '\u{0430}'));
         assert!(!audit.clean());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dual_kernel_passes_and_fails_closed_on_missing_or_rejecting_antt_core() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        // Serialize env-var mutations across tests in this module.
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let scratch = Scratch::new().expect("create scratch dir");
+        let home = scratch.0.join("antt-home");
+        fs::create_dir_all(home.join("lib/native")).expect("create fake antt lib");
+
+        // Fake `antt` binary: accepts `check`, writes a marker `.oantt` into ANTT_CACHE_DIR when set.
+        let fake_antt = scratch.0.join("fake-antt");
+        fs::write(
+            &fake_antt,
+            "#!/bin/sh\nif [ -n \"$ANTT_CACHE_DIR\" ]; then\n  touch \"$ANTT_CACHE_DIR/ok.oantt\"\nfi\nexit 0\n",
+        )
+        .expect("write fake-antt");
+        fs::set_permissions(&fake_antt, fs::Permissions::from_mode(0o755)).expect("chmod fake-antt");
+
+        // Fake `antt-core` binary that accepts.
+        let fake_core_ok = scratch.0.join("fake-antt-core-ok");
+        fs::write(&fake_core_ok, "#!/bin/sh\necho 'passed'\nexit 0\n").expect("write fake-core-ok");
+        fs::set_permissions(&fake_core_ok, fs::Permissions::from_mode(0o755)).expect("chmod ok");
+
+        // Fake `antt-core` binary that rejects even though `antt` accepted.
+        let fake_core_reject = scratch.0.join("fake-antt-core-reject");
+        fs::write(
+            &fake_core_reject,
+            "#!/bin/sh\necho 'kernel mismatch: refused item' >&2\nexit 1\n",
+        )
+        .expect("write fake-core-reject");
+        fs::set_permissions(&fake_core_reject, fs::Permissions::from_mode(0o755)).expect("chmod reject");
+
+        let proof_file = scratch.0.join("Safe.antt");
+        fs::write(&proof_file, "pub ok_thm : Bool\nok_thm = true\n").expect("write proof");
+        let rs_file = scratch.0.join("mod.rs");
+        fs::write(&rs_file, "").expect("write rs");
+
+        let prev_home = env::var_os("ANTT_HOME");
+        let prev_antt = env::var_os("ANTT");
+        let prev_core = env::var_os("ANTT_CORE");
+
+        let restore = |k: &str, v: Option<std::ffi::OsString>| unsafe {
+            match v {
+                Some(val) => env::set_var(k, val),
+                None => env::remove_var(k),
+            }
+        };
+
+        // 1. Pass: both `antt` and `antt-core` accept.
+        unsafe {
+            env::set_var("ANTT_HOME", &home);
+            env::set_var("ANTT", &fake_antt);
+            env::set_var("ANTT_CORE", &fake_core_ok);
+        }
+        let pass = verify_contract_proof_with_dual_kernel(&rs_file, "Safe.antt", "ok_thm", true);
+        assert!(
+            matches!(pass, ProofBridgeResult::Verified { kernel_checked: true, .. }),
+            "expected dual-kernel pass, got {pass:?}"
+        );
+
+        // 2. Fail-closed: `antt` passes, but `antt-core` rejects.
+        unsafe {
+            env::set_var("ANTT_CORE", &fake_core_reject);
+        }
+        let rej = verify_contract_proof_with_dual_kernel(&rs_file, "Safe.antt", "ok_thm", true);
+        match rej {
+            ProofBridgeResult::Rejected { reason } => {
+                assert!(
+                    reason.contains("antt-core") && reason.contains("kernel mismatch"),
+                    "unexpected rejection reason: {reason}"
+                );
+            }
+            other => panic!("expected fail-closed rejection when antt-core rejects, got {other:?}"),
+        }
+
+        // 3. Fail-closed: `ANTT_CORE` points to a missing binary.
+        let missing_core = scratch.0.join("does-not-exist-antt-core");
+        unsafe {
+            env::set_var("ANTT_CORE", &missing_core);
+        }
+        let missing = verify_contract_proof_with_dual_kernel(&rs_file, "Safe.antt", "ok_thm", true);
+        match missing {
+            ProofBridgeResult::Rejected { reason } => {
+                assert!(
+                    reason.contains("ANTT_CORE") && reason.contains("--dual-kernel"),
+                    "unexpected missing-core reason: {reason}"
+                );
+            }
+            other => panic!("expected fail-closed rejection when ANTT_CORE is missing, got {other:?}"),
+        }
+
+        // 4. Fail-closed: `ANTT` itself is missing when `--dual-kernel` is requested.
+        unsafe {
+            env::remove_var("ANTT");
+            env::remove_var("ANTT_CORE");
+        }
+        let no_antt = verify_contract_proof_with_dual_kernel(&rs_file, "Safe.antt", "ok_thm", true);
+        match no_antt {
+            ProofBridgeResult::Rejected { reason } => {
+                assert!(
+                    reason.contains("--dual-kernel") && reason.contains("AnTT is not installed"),
+                    "unexpected no-antt reason: {reason}"
+                );
+            }
+            other => panic!("expected fail-closed rejection when AnTT is absent, got {other:?}"),
+        }
+
+        restore("ANTT_HOME", prev_home);
+        restore("ANTT", prev_antt);
+        restore("ANTT_CORE", prev_core);
     }
 }

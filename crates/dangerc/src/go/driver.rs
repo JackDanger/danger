@@ -1097,6 +1097,7 @@ fn make_model_invocation(
         arch: None,
         optimize: false,
         prove: false,
+        dual_kernel: false,
         strict: false,
         functions: false,
         records: None,

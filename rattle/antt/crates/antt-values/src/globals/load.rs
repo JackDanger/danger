@@ -1,4 +1,5 @@
 // Copyright 2026 Anthropic PBC
+// Modified by RattleX Contributors (P0-04: reject LEB128 u128 overflow in Reader::wide, upstream #1446)
 // SPDX-License-Identifier: Apache-2.0
 
 //! From the bytes of a part to terms, on trust: one pass reads the nodes, and one builds them when what they name is there.
@@ -44,6 +45,9 @@ impl<'a> Reader<'a> {
         let mut v = 0;
         for shift in (0..128).step_by(7) {
             let b = self.u8()?;
+            if shift == 126 && b > 3 {
+                return Err(CUT);
+            }
             v |= u128::from(b & 127) << shift;
             if b < 128 {
                 return Ok(v);
@@ -599,4 +603,21 @@ fn literal(b: &mut Builder, x: Extension, payload: &[u8]) -> Option<Tm> {
             b.mk(Node::Str(s))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reader;
+
+    #[test]
+    fn leb128_wide_rejects_overflow_past_128_bits() {
+        let mut two_pow_128 = [0x80u8; 19];
+        two_pow_128[18] = 0x04;
+        assert!(Reader(&two_pow_128).wide().is_err());
+        assert!(Reader(&two_pow_128).uint().is_err());
+
+        let mut u128_max = [0xffu8; 19];
+        u128_max[18] = 0x03;
+        assert_eq!(Reader(&u128_max).wide().unwrap(), u128::MAX);
+    }
 }

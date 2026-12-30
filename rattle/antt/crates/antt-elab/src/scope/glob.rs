@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by RattleX & Danger Contributors (2026): E280 soundness fix ported from Open Rattle / RattleX (Apache-2.0)
 
 //! The glob, `use a.b.*` (docs/packaging.md §1.1): every name that the file may see of a module below its own.
 //!
@@ -324,7 +325,13 @@ impl<'a, 't> Scoper<'a, 't> {
             // (a child covers an item of its name: [`takes_the_name`])
             match named.items.contains(spelling) || named.children.contains(&Unmarked::of(spelling))
             {
-                true => self.joins_the_named_item(glob, &table, same),
+                true => {
+                    self.joins_the_named_item(glob, &table, same);
+                    // (a child of the name is there from the first line on)
+                    if named.items.contains(spelling) {
+                        (self.hidden).not_yet(spelling, same, &mut self.ops);
+                    }
+                }
                 false => self.brings_an_item(glob, &table, same, &mut came_by.items)?,
             }
         }

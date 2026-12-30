@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by RattleX Contributors (2026): fixes taken from Open Rattle, see NOTICE (P0-04)
 
 //! The operator-shaped names in scope, indexed for mixfix resolution (spec §2.4, R1/R2): which
 //! of them a name part belongs to, which begin with a given part in each role, which a section
@@ -35,6 +36,8 @@ struct Entry {
     pending: u32,
     /// block frames binding it, and those whose lines bring one operator under it (not an ambiguous set)
     frames: u32,
+    /// how often it stands in [`super::Hiddens`]: it is read here, and refused
+    hidden: u32,
     /// it stands in [`OpIndex::changed`]
     changed: bool,
     /// it was entered into the part maps, or taken out, since [`OpIndex::take_changed`] was last called
@@ -43,11 +46,14 @@ struct Entry {
 
 impl Entry {
     fn bound(&self) -> bool {
-        self.frames > 0 || self.pending > 0 || !self.locals.is_empty()
+        self.bound_at(u32::MAX)
     }
 
     fn bound_at(&self, watermark: u32) -> bool {
-        self.frames > 0 || self.pending > 0 || self.locals.first().is_some_and(|&s| s < watermark)
+        self.frames > 0
+            || self.pending > 0
+            || self.hidden > 0
+            || self.locals.first().is_some_and(|&s| s < watermark)
     }
 
     fn parts(&self) -> impl Iterator<Item = &str> {
@@ -77,6 +83,8 @@ pub(super) enum Layer {
     Pending,
     /// a name of a block frame, or what its lines bring
     Frame,
+    /// a name that cannot be used here ([`super::Hiddens`]). Its parts stay parts, so that a text which it reads is refused, and not read by other operators
+    Hidden,
 }
 
 #[derive(Default)]
@@ -131,6 +139,7 @@ impl OpIndex {
             }
             Layer::Pending => e.pending += 1,
             Layer::Frame => e.frames += 1,
+            Layer::Hidden => e.hidden += 1,
         }
         if !matches!(layer, Layer::Local(_)) {
             self.generation += 1;
@@ -156,6 +165,7 @@ impl OpIndex {
             }
             Layer::Pending => e.pending -= 1,
             Layer::Frame => e.frames -= 1,
+            Layer::Hidden => e.hidden -= 1,
         }
         let bound = e.bound();
         if !matches!(layer, Layer::Local(_)) {
@@ -245,6 +255,7 @@ impl OpIndex {
             locals: Vec::new(),
             pending: 0,
             frames: 0,
+            hidden: 0,
             changed: false,
             relisted: false,
         });

@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Danger Contributors (2026): escape confusable operator/digit/letter lookalikes to match `lexer::is_forbidden`
 
 //! A quoted text, `"…"`: how one is read and how one is written. One pair of
 //! functions for the surface lexer, `antt fmt`, the printer and the native extensions whose literals
@@ -14,7 +15,7 @@
 //! a character stands raw, but for `\\`, `\"`, the four short escapes `\n \r \t \0`, and the characters that antt
 //! allows in no text ([`escaped`]), which are written `\u{…}` in lower case with no leading zero.
 
-use crate::lexer::invisible;
+use crate::lexer::{invisible, is_confusable_lookalike};
 
 /// Why a quoted text cannot be read, and at which byte of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +165,7 @@ fn escaped(c: char) -> bool {
         '\0'..='\u{1f}' | '\u{7f}'..='\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
         | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}')
         || invisible(c).is_some()
+        || is_confusable_lookalike(c)
 }
 
 #[cfg(test)]

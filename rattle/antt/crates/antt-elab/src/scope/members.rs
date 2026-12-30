@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by RattleX Contributors (2026): fixes taken from Open Rattle, see NOTICE (P0-04)
 
 //! The members of a type, of a definition or of a module, behind a dot.
 
@@ -44,7 +45,7 @@ impl<'a, 't> Scoper<'a, 't> {
             return None;
         }
         let head = match self.path_begins(name) {
-            Begins::Modules(exports, rest) => {
+            Begins::Modules(exports, rest, _) => {
                 match self.asked.named(&exports, rest.rsplit_once('.')?.0)[..] {
                     [row] => row.global,
                     _ => return None,
@@ -497,7 +498,7 @@ impl<'a, 't> Scoper<'a, 't> {
     ) -> crate::message::Message {
         let why = why.into();
         match (self.asked).for_what_only_a_refusal_tells(|| self.path_begins(name)) {
-            Begins::Modules(exports, rest) => match self.barred_below(&exports, rest, name) {
+            Begins::Modules(exports, rest, _) => match self.barred_below(&exports, rest, name) {
                 Some(barred) => barred,
                 // (the same words whether or not something else in the file has had that table fetched)
                 None => {

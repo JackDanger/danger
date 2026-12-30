@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Danger Contributors (2026): reject fullwidth ASCII and heavy-plus/minus operator homoglyphs in `is_forbidden`
 
 //! Tokens. The lexer also knows the two whitespace-sensitive rules of the format: a projection
 //! `t.f` has no white space around the dot and a binder's dot has some after it, and a
@@ -243,13 +244,39 @@ pub fn invisible(c: char) -> Option<Invisible> {
     }
 }
 
+/// True if `c` is a fullwidth ASCII operator/digit/letter or heavy plus/minus visual homoglyph
+/// that mimics an ASCII operator, numeral, or identifier (e.g. `＋` U+FF0B, `４` U+FF14, `５` U+FF15,
+/// `➕` U+2795). Fullwidth braces `｛`/`｝` (U+FF5B/U+FF5D) are excluded because separation-logic
+/// libraries use them for Iris notation.
+pub(crate) fn is_confusable_lookalike(c: char) -> bool {
+    matches!(
+        c,
+        '\u{FF0A}'
+            | '\u{FF0B}'
+            | '\u{FF0D}'
+            | '\u{FF0F}'
+            | '\u{FF10}'..='\u{FF19}'
+            | '\u{FF1C}'..='\u{FF1E}'
+            | '\u{FF21}'..='\u{FF3A}'
+            | '\u{FF41}'..='\u{FF5A}'
+            | '\u{2795}'
+            | '\u{2796}'
+    )
+}
+
 /// True if `c` may not appear anywhere in antt text, core or surface, code or comment. People review
 /// antt text by eye, so a text holds only what a reader sees: the space, the newline, and
-/// characters that are neither control characters, nor other white space, nor [`invisible`].
+/// characters that are neither control characters, nor other white space, nor [`invisible`], nor
+/// confusable fullwidth/operator lookalikes.
 pub fn is_forbidden(c: char) -> bool {
     match c.is_ascii() {
         true => c != '\n' && c.is_ascii_control(),
-        false => c.is_control() || c.is_whitespace() || invisible(c).is_some(),
+        false => {
+            c.is_control()
+                || c.is_whitespace()
+                || invisible(c).is_some()
+                || is_confusable_lookalike(c)
+        }
     }
 }
 
@@ -281,6 +308,9 @@ pub fn forbidden(c: char) -> Option<String> {
         ),
         (_, Some(Invisible::RightToLeft)) => format!(
             "right-to-left character U+{code:04X}: displays lay out such characters, and the numbers and symbols next to them, from right to left, so a line can read in another order than it is written; use a left-to-right character (mathematics' ℵ ℶ ℷ ℸ are U+2135..2138)"
+        ),
+        (_, None) if is_confusable_lookalike(c) => format!(
+            "confusable lookalike character U+{code:04X}: visually mimics an ASCII operator, digit, or identifier; use the ASCII character instead"
         ),
         (_, None) if c.is_control() => {
             format!("control character U+{code:04X}: it is not drawn; delete it")

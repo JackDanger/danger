@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by RattleX & Danger Contributors (2026): E269/E280 soundness fixes ported from Open Rattle / RattleX (Apache-2.0)
 
 //! `Scope`: what the scope checker finds. So far: most of what it finds at one leaf of a `use` line
 //! (`Scoper::import_item`); a dotted name of a term that leads into a module which has no such name; a dotted name that is all a module's path, that a module bars, before whose last dot nothing is in scope, or whose first name a declaration hides; a field that the file may not name; a name that is a row of the module's table already, whoever wants it again; and much of what it refuses of a declaration, a
@@ -136,6 +137,13 @@ pub enum Finding in Scope {
         own: NamedItem,
         /// the name under which the module is brought in
         module: Box<NamedItem>,
+    },
+    /// A qualified operator part leads into a module that shares its name with a record or data type whose member covers that operator.
+    CoveredModuleOperator = "covered-module-operator" {
+        written: NamedItem,
+        owner: Box<NamedItem>,
+        operator: Box<NamedItem>,
+        of_type: Box<NamedItem>,
     },
     /// A host lends a name behind a type that has a member of that name.
     LentNameIsAMemberToo = "lent-name-is-a-member-too" { written: NamedItem, owner: NamedItem },
@@ -841,6 +849,14 @@ pub enum Finding in Scope {
         first_level: u32,
         other: Box<NamedItem>,
         other_level: u32,
+    },
+    /// An operator is written that begins with the same part as one that cannot be used here: a block hides that one, the file declares its name further down, or a host refuses it. The two do not
+    /// have one fixity (two prefix operators: one level), so the text may be meant for the other. The error's place is the part.
+    FirstPartSharedWithAHiddenOperator = "first-name-part-shared-with-a-hidden-operator" {
+        /// the operator that is written
+        used: Box<OperatorInScope>,
+        /// the other one, which cannot be used here. It has no fixity too where the file's globs offer it with several
+        hidden: Box<OperatorInScope>,
     },
     /// NO ERROR, BUT A NOTE ON A DECLARATION THAT WAS NOT CHECKED (`ScopeErrorKind::NotChecked`). An expression cannot be read, and in it a name is written as an operator
     /// that an `open` line which was refused would have brought, with its fixity. The place is that name's first part, or the whole section of it. (The session keeps such a note's words alone: a caller of the scope checker
@@ -3694,6 +3710,27 @@ impl Worded for Finding {
                         "`; rename it, or bring the module in under another name (`use … as …`)",
                     );
             }
+            Finding::CoveredModuleOperator {
+                written,
+                owner,
+                operator,
+                of_type,
+            } => {
+                ticked(to, written);
+                to.words(": `")
+                    .name(owner)
+                    .words(".")
+                    .name(operator)
+                    .words("` is a member of ");
+                ticked(to, of_type);
+                to.words(", which covers the module's ");
+                ticked(to, operator);
+                to.words(" (write `")
+                    .name(owner)
+                    .words(".")
+                    .name(operator)
+                    .words("` prefix for the member, or bring the module in under another name)");
+            }
             Finding::LentNameIsAMemberToo { written, owner } => {
                 ticked(to, written);
                 to.words(" is ambiguous: ");
@@ -4644,6 +4681,17 @@ impl Worded for Finding {
                 to.words(" and ");
                 ticked(to, other);
                 to.words(" share their first name part but not a level; give them one, or apply one prefix");
+            }
+            Finding::FirstPartSharedWithAHiddenOperator { used, hidden } => {
+                ticked(to, &used.operator);
+                to.words(" and ");
+                ticked(to, &hidden.operator);
+                to.words(" share their first name part but not a fixity, and ");
+                ticked(to, &hidden.operator);
+                to.words(" is hidden here; give them the same fixity, or apply ");
+                ticked(to, &used.operator);
+                to.words(" prefix (`");
+                applied_prefix(to, &used.operator);
             }
             Finding::OperatorOfARefusedOpen { operator } => {
                 to.words("not checked: ");

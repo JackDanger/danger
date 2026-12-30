@@ -1,4 +1,5 @@
 // Copyright 2026 Anthropic PBC
+// Modified by RattleX Contributors (P0-04: reject JSON u32/usize overflow instead of truncating, upstream #1452)
 // SPDX-License-Identifier: Apache-2.0
 
 //! The interface object: what a module tells its importers of its names. A row names another row of the object by its place in `globals`, and
@@ -32,7 +33,13 @@ fn string(v: &Value) -> Result<String, String> {
 }
 
 fn place(v: &Value) -> Result<usize, String> {
-    Ok(v.as_u64().ok_or("not an index")? as usize)
+    let n = v.as_u64().ok_or("not an index")?;
+    usize::try_from(n).map_err(|_| format!("index out of range: {n}"))
+}
+
+fn count32(v: &Value, what: &'static str) -> Result<u32, String> {
+    let n = v.as_u64().ok_or(what)?;
+    u32::try_from(n).map_err(|_| format!("{what} out of range: {n}"))
 }
 
 fn mark(row: &Value, key: &str) -> Result<bool, String> {
@@ -102,7 +109,7 @@ impl Fixity {
             Some("right") => Assoc::Right,
             _ => Assoc::Non,
         };
-        let level = level.as_u64().ok_or("fixity level")? as u32;
+        let level = count32(level, "fixity level")?;
         Ok(Some(Fixity { assoc, level }))
     }
 }
@@ -222,7 +229,7 @@ impl Kind {
             },
             Value::Object(o) if o.contains_key("field") => Kind::Field {
                 record: place(&o["field"])?,
-                index: (v["index"].as_u64()).ok_or("a field without its index")? as u32,
+                index: count32(&v["index"], "a field without its index")?,
                 fixity: Fixity::of_json(&v["fixity"])?,
                 public: v["pub"].as_bool().ok_or("a field without its mark")?,
                 opened: v["opened"].as_bool(),
@@ -268,7 +275,7 @@ impl StandsFor {
     }
 
     fn of_json(v: &Value) -> Result<StandsFor, String> {
-        let number = |key: &'static str| Ok::<_, String>(v[key].as_u64().ok_or(key)? as u32);
+        let number = |key: &'static str| count32(&v[key], key);
         Ok(if let Some(name) = v.get("def") {
             StandsFor::Def(string(name)?)
         } else if let Some(name) = v.get("sealed") {
@@ -430,7 +437,7 @@ impl Global {
         };
         let block = |it: &Value| {
             let it = it.as_array().filter(|it| it.len() == 3).ok_or("block")?;
-            let number = |k: usize| it[k].as_u64().map(|n| n as u32).ok_or(["b", "l", "p"][k]);
+            let number = |k: usize| count32(&it[k], ["b", "l", "p"][k]);
             Ok::<_, String>([number(0)?, number(1)?, number(2)?])
         };
         let at_least = |it: &Value| {
@@ -611,15 +618,19 @@ impl Derived {
 
     pub fn of_json(row: &Value) -> Result<Derived, String> {
         let ap = |it: &Value| {
-            let con = it[0].as_u64().ok_or("ap constructor")? as u32;
+            let con = count32(&it[0], "ap constructor")?;
             Ok::<_, String>((con, string(&it[1])?))
         };
         let tail = |it: &Value| match it.as_array().map(Vec::as_slice) {
-            Some([at, name]) => Ok((at.as_u64().ok_or("tail position")? as usize, string(name)?)),
+            Some([at, name]) => {
+                let n = at.as_u64().ok_or("tail position")?;
+                let pos = usize::try_from(n).map_err(|_| format!("tail position out of range: {n}"))?;
+                Ok((pos, string(name)?))
+            }
             _ => Err("tail".to_string()),
         };
         let tails = |it: &Value| {
-            let con = it[0].as_u64().ok_or("tails constructor")? as u32;
+            let con = count32(&it[0], "tails constructor")?;
             let all = it[1].as_array().ok_or("tails")?.iter().map(tail);
             Ok::<_, String>((con, all.collect::<Result<_, _>>()?))
         };
@@ -631,7 +642,7 @@ impl Derived {
         }
         Ok(Derived {
             data: string(&row["data"])?,
-            sort: row["sort"].as_u64().ok_or("sort")? as u32,
+            sort: count32(&row["sort"], "sort")?,
             ap: list(row, "ap")?.iter().map(ap).collect::<Result<_, _>>()?,
             tails: (list(row, "tails")?.iter().map(tails)).collect::<Result<_, _>>()?,
             named,
@@ -671,6 +682,10 @@ impl Interface {
             list(v, key)?.iter().map(of).collect()
         }
         let taken_at = v[TAKEN_AT].as_object().into_iter().flatten();
+        let takes = match v.get(TAKES) {
+            None | Some(Value::Null) => 0,
+            Some(n) => count32(n, TAKES)?,
+        };
         Ok(Interface {
             globals: all(v, "globals", |it| {
                 Ok((Declared::of_json(it)?, Global::of_json(it)?))
@@ -682,7 +697,7 @@ impl Interface {
             beside_a_child: Object(v).beside_a_child()?,
             taken_at: (taken_at.map(|(spelling, it)| Ok((spelling.clone(), string(it)?))))
                 .collect::<Result<_, String>>()?,
-            takes: Object(v).takes(),
+            takes,
             blocks: Object(v).blocks()?,
         })
     }

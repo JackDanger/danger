@@ -224,6 +224,7 @@ fn danger_options(
             | "--optimize"
             | "--synthesize-orderings"
             | "--prove"
+            | "--dual-kernel"
             | "--strict"
             | "--functions"
                 if inline.is_none() =>
