@@ -1,4 +1,5 @@
 //! Build a test plan with one exact expected verdict per case and explorer.
+use crate::ast::{walk, Program, SharedKind, StmtKind};
 use crate::backend::{Explore, ExploreOutput};
 use crate::cli::report::{Case, Report};
 use crate::search::{self, Checker, Show};
@@ -8,7 +9,40 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::RwLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+fn fine_matches_coarse(program: &Program, inv: &Invocation, case: &Case) -> bool {
+    if inv.trace.is_some()
+        || case.spec.is_some()
+        || case.expected.proves()
+        || program.unwinds
+        || program.restarts.is_some()
+        || program.shared.iter().any(|s| matches!(s.kind, SharedKind::Mutex { .. }))
+        || program.procs.iter().any(|p| p.mailbox.is_some())
+    {
+        return false;
+    }
+    let mut uses_lock_or_send = false;
+    for proc in &program.procs {
+        walk(&proc.body, &mut |stmt| {
+            if matches!(stmt.kind, StmtKind::Lock { .. } | StmtKind::Send { .. }) {
+                uses_lock_or_send = true;
+            }
+        });
+    }
+    !uses_lock_or_send
+}
+
+fn paired_fine(program: &Program, inv: &Invocation, coarse: &Case, next: Option<&Case>) -> bool {
+    let Some(fine) = next else { return false };
+    coarse.mode == "coarse"
+        && fine.mode == "fine"
+        && coarse.variants == fine.variants
+        && coarse.model == fine.model
+        && coarse.spec == fine.spec
+        && coarse.expected == fine.expected
+        && fine_matches_coarse(program, inv, coarse)
+}
 
 fn cases(source: &Source, report: &mut Report<'_>, inv: &Invocation, local: bool) -> Vec<Case> {
     let mut cases = Vec::new();
@@ -168,14 +202,24 @@ fn local_package(
         for (module, source, checks) in plans {
             let label = cargo::models::label(&module);
             let mut weak = false;
-            for (case, id) in checks {
-                let (checker, is_weak) = batch.checker(&id, &source)?;
+            let mut k = 0;
+            while k < checks.len() {
+                let (case, id) = &checks[k];
+                let paired = paired_fine(&source.program, inv, case, checks.get(k + 1).map(|(c, _)| c));
+                let (checker, is_weak) = batch.checker(id, &source)?;
                 weak |= is_weak;
                 let started = Instant::now();
-                let progress = report.checking(&case);
-                let output = local_check(&checker, inv, &case, progress.0)?;
+                let progress = report.checking(case);
+                let output = local_check(&checker, inv, case, progress.0)?;
                 drop(progress);
-                report.record(Some(label), &case, output, started.elapsed());
+                if paired {
+                    report.record(Some(label), case, output.clone(), started.elapsed());
+                    report.record(Some(label), &checks[k + 1].0, output, Duration::ZERO);
+                    k += 2;
+                } else {
+                    report.record(Some(label), case, output, started.elapsed());
+                    k += 1;
+                }
             }
             weak_note(weak, inv);
         }
@@ -253,32 +297,52 @@ fn file_cases(
         }
         uses.push(checkers.len() - 1);
     }
+    let mut groups: Vec<(usize, Option<usize>)> = Vec::new();
+    let mut k = 0;
+    while k < cases.len() {
+        if paired_fine(&source.program, inv, &cases[k], cases.get(k + 1)) {
+            groups.push((k, Some(k + 1)));
+            k += 2;
+        } else {
+            groups.push((k, None));
+            k += 1;
+        }
+    }
     let (watched, shown) = (report.watched(), AtomicUsize::new(0));
-    let run = |k: usize| {
+    let run = |g: usize| {
+        let k = groups[g].0;
         let started = Instant::now();
-        let progress = watched && shown.load(Ordering::Relaxed) == k;
+        let progress = watched && shown.load(Ordering::Relaxed) == g;
         (local_check(&checkers[uses[k]], inv, &cases[k], progress), started.elapsed())
     };
-    // Those that run now read it, and one that needs all the memory writes it.
     let (apart, beside) = (RwLock::new(()), width(&cases) > 1);
-    let among = |k: usize| {
+    let among = |g: usize| {
         let _beside = apart.read().unwrap_or_else(|e| e.into_inner());
-        run(k)
+        run(g)
     };
-    side_by_side(cases.len(), width(&cases), among, |k, wait| {
+    let mut last_model: Option<&Option<String>> = None;
+    side_by_side(groups.len(), width(&cases), among, |g, wait| {
+        let (k, fine_idx) = groups[g];
         let case = &cases[k];
-        shown.store(k, Ordering::Relaxed);
+        shown.store(g, Ordering::Relaxed);
         let progress = report.checking(case);
-        if k == 0 || cases[k - 1].model != case.model {
+        if last_model != Some(&case.model) {
             weak |= source.lower(case.model.as_deref(), false)?.weak;
+            last_model = Some(&case.model);
         }
         let (mut output, mut took) = wait();
         if beside && output.as_ref().is_ok_and(short_of_memory) {
             let _alone = apart.write().unwrap_or_else(|e| e.into_inner());
-            (output, took) = run(k);
+            (output, took) = run(g);
         }
         drop(progress);
-        report.record(module, case, output?, took);
+        let out = output?;
+        if let Some(fk) = fine_idx {
+            report.record(module, case, out.clone(), took);
+            report.record(module, &cases[fk], out, Duration::ZERO);
+        } else {
+            report.record(module, case, out, took);
+        }
         Ok(())
     })?;
     weak_note(weak, inv);
@@ -419,5 +483,21 @@ mod tests {
         assert!(short_of_memory(&output(2, "give the search more memory with DANGER_STATE_MEMORY_MB, or pass")));
         assert!(!short_of_memory(&output(1, "INVARIANT VIOLATED")));
         assert!(!short_of_memory(&output(2, "stopped at --max-states 100")));
+    }
+
+    #[test]
+    fn fine_mode_is_paired_only_without_locks_or_mailboxes() {
+        let parse = |src: &str| crate::parser::parse(crate::lexer::lex(src).unwrap()).unwrap();
+        let inv = Invocation::default();
+        let coarse = Case { mode: "coarse", variants: Vec::new(), model: None, spec: None, expected: Verdict::Pass };
+        let fine = Case { mode: "fine", variants: Vec::new(), model: None, spec: None, expected: Verdict::Pass };
+        let atomic = parse("shared x: u64 = 0; proc p { fetch x += 1; } invariant ok: x <= 1;");
+        let mutex = parse("shared m: Mutex<u64> = 0; proc p { lock g = m { *g += 1; } }");
+        let mail = parse("enum M { Go } proc p mailbox<M> { receive { M::Go => {} } } proc q { send to p: M::Go; }");
+        assert!(paired_fine(&atomic, &inv, &coarse, Some(&fine)));
+        assert!(!paired_fine(&mutex, &inv, &coarse, Some(&fine)));
+        assert!(!paired_fine(&mail, &inv, &coarse, Some(&fine)));
+        let traced = Invocation { trace: Some("t.json".into()), ..Invocation::default() };
+        assert!(!paired_fine(&atomic, &traced, &coarse, Some(&fine)));
     }
 }

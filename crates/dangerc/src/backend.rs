@@ -864,6 +864,7 @@ pub struct Explore<'a> {
     pub stream: bool,
 }
 
+#[derive(Clone)]
 pub struct ExploreOutput {
     pub exit_code: i32,
     pub stdout: String,
