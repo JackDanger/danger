@@ -5,16 +5,16 @@
 -- `ContractElision.antt` so proved Danger contracts carry down to the emitted
 -- ARM64 bytes (zero axioms, zero holes).
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from danger_proofs.AcquireOrder use decide
-from danger_proofs.Arm64Codec use ValidInst, decode, encode, encode_lt_u32
+from danger_proofs.Arm64Codec use ValidInst, decode, decode_encode_sound, encode, encode_lt_u32
 from danger_proofs.Arm64Model use
-    Arm64Inst, Arm64Os, Arm64State, MOD32, MOD64, REG_LR, SyscallEvent, Width,
+    Arm64Inst, Arm64Os, Arm64State, MOD32, MOD64, REG_FP, REG_LR, REG_XZR, SyscallEvent, Width,
     base_read, branch_target19, branch_target26, os_linux, os_macos, i_add_imm, i_add_reg, i_b_rel, i_bl_rel, i_cbz,
-    i_dmb_ish, i_ldaddal, i_ldar, i_ldr_uoff, i_movz, i_mul, i_nop, i_ret, i_stlr,
-    i_str_uoff, i_sub_reg, i_svc, i_udiv, map_set, map_set_other, map_set_same,
+    i_dmb_ish, i_ldaddal, i_ldar, i_ldp_post, i_ldr_uoff, i_movz, i_mul, i_nop, i_ret, i_stlr,
+    i_stp_pre, i_str_uoff, i_sub_reg, i_svc, i_udiv, map_set, map_set_other, map_set_same,
     read_width, reg_read, reg_read_write_other, reg_write, reg_read_write_same, run_steps, step,
-    syscall_nr_reg, width_bytes, width_modulus, write_width
+    syscall_nr_reg, w32, width_bytes, width_modulus, write_width
 from danger_proofs.ContractElision use checked_add, nsw_nuw_add_matches_checked, ok
 from native.Bool use eqb, eqb-eq-false_iff
 from std.Bool use Bool, cond, false
@@ -487,4 +487,152 @@ pub contract_to_arm64_sound :
     ((mir_run os prog ms).m_syscalls ≡ (run_steps os (map lower_stmt prog) st_a).syscalls)
 contract_to_arm64_sound a b no_ovf os prog ms st_a valid sim =
     let fin = trace_refinement os prog ms st_a valid sim in
+    (nsw_nuw_add_matches_checked a b MOD64 no_ovf, fin.sim_regs 0 omega, fin.sim_sys)
+
+-- ---------------------------------------------------------------------------
+-- Part 5: Memory-Fetched Execution, Mach-O `__TEXT,__text` Image Loading,
+--         and Step-Indexed CFG & Loop Refinement
+-- ---------------------------------------------------------------------------
+
+-- Fetch the 32-bit little-endian instruction word at `s.pc` from `s.mem`,
+-- decode it with `Arm64Codec.decode`, and execute one `Arm64Model.step`.
+abbrev pub fetch_step : Arm64Os → Arm64State → Option Arm64State
+fetch_step os s = exec_word os (read_width w32 s.mem s.pc) s
+
+-- Total decode-encode composition for any valid MIR statement loaded at `st_a.pc`.
+pub fetch_step_sound :
+    (os : Arm64Os) (st : MirStmt) (ms : MirState) (st_a : Arm64State) →
+    ValidMir st → Simulates ms st_a →
+    read_width w32 st_a.mem st_a.pc ≡ encode (lower_stmt st) →
+    fetch_step os st_a ≡ some (step os (lower_stmt st) st_a) ×
+    Simulates (mir_step os st ms) (step os (lower_stmt st) st_a)
+fetch_step_sound os st ms st_a v sim hmem =
+    let hdec : decode (encode (lower_stmt st)) ≡ some (lower_stmt st) =
+        decode_encode_sound (lower_stmt st) (lower_valid st v) in
+    let hf : fetch_step os st_a ≡ some (step os (lower_stmt st) st_a) =
+        rw (hmem, hdec) refl in
+    (hf, step_refinement os st ms st_a v sim)
+
+-- A PC-indexed CFG / loop program (supports arbitrary branches, loops, calls, returns).
+abbrev pub MirProgram : Type 0
+MirProgram = ℕ → Option MirStmt
+
+-- Mach-O `__TEXT,__text` image-loading predicate: every MIR statement at `pc` is
+-- well-formed and its 32-bit little-endian encoding sits in `mem` at address `pc`.
+abbrev pub ImageLoaded : MirProgram → (ℕ → ℕ) → Type 0
+ImageLoaded prog mem =
+    (pc : ℕ) (st : MirStmt) → prog pc ≡ some st →
+    ValidMir st × (read_width w32 mem pc ≡ encode (lower_stmt st))
+
+-- W^X / read-only `__TEXT,__text` preservation: data stores never overwrite code bytes.
+abbrev pub PreservesImage : Arm64Os → MirProgram → Type 0
+PreservesImage os prog =
+    (st : MirStmt) (s : Arm64State) →
+    ImageLoaded prog s.mem → ImageLoaded prog (step os (lower_stmt st) s).mem
+
+-- Step-indexed MIR CFG execution (supports loops, branches, termination & non-termination).
+abbrev pub mir_run_fuel : Arm64Os → MirProgram → ℕ → MirState → MirState
+mir_run_fuel os prog zero ms = ms
+mir_run_fuel os prog (suc k) ms =
+    elim (prog ms.m_pc) [
+        some st ↦ mir_run_fuel os prog k (mir_step os st ms)
+      | none ↦ ms
+    ]
+
+-- Step-indexed ARM64 memory-fetched execution (fetches & decodes from `s.mem` at `s.pc`).
+abbrev pub arm_run_fuel : Arm64Os → ℕ → Arm64State → Arm64State
+arm_run_fuel os zero s = s
+arm_run_fuel os (suc k) s =
+    elim (fetch_step os s) [
+        some s' ↦ arm_run_fuel os k s'
+      | none ↦ s
+    ]
+
+-- Step-indexed CFG & loop refinement: for ANY fuel `k`, if every reached PC stays
+-- within the loaded `__TEXT,__text` image (or halts cleanly outside), then memory-fetched
+-- ARM64 execution simulates MIR CFG execution bit-for-bit across arbitrary loops & branches.
+pub cfg_fuel_refinement :
+    (os : Arm64Os) (prog : MirProgram) →
+    PreservesImage os prog →
+    (k : ℕ) (ms : MirState) (st_a : Arm64State) →
+    Simulates ms st_a →
+    ImageLoaded prog st_a.mem →
+    ((pc : ℕ) → prog pc ≡ none → decode (read_width w32 st_a.mem pc) ≡ none) →
+    ((st : MirStmt) (s : Arm64State) →
+      ((pc : ℕ) → prog pc ≡ none → decode (read_width w32 s.mem pc) ≡ none) →
+      ((pc : ℕ) → prog pc ≡ none → decode (read_width w32 (step os (lower_stmt st) s).mem pc) ≡ none)) →
+    Simulates (mir_run_fuel os prog k ms) (arm_run_fuel os k st_a)
+cfg_fuel_refinement os prog wx zero ms st_a sim img no_code pres_nc = sim
+cfg_fuel_refinement os prog wx (suc k) ms st_a sim img no_code pres_nc =
+    go (prog ms.m_pc) refl (λ ms' s' sim' img' nc'. cfg_fuel_refinement os prog wx k ms' s' sim' img' nc' pres_nc)
+  where
+    go : (opt : Option MirStmt) → prog ms.m_pc ≡ opt →
+        ((ms' : MirState) (s' : Arm64State) → Simulates ms' s' → ImageLoaded prog s'.mem →
+          ((pc : ℕ) → prog pc ≡ none → decode (read_width w32 s'.mem pc) ≡ none) →
+          Simulates (mir_run_fuel os prog k ms') (arm_run_fuel os k s')) →
+        Simulates
+          (elim opt [ some st ↦ mir_run_fuel os prog k (mir_step os st ms) | none ↦ ms ])
+          (arm_run_fuel os (suc k) st_a)
+    go (some st) hpc ih =
+        let hpc_a : prog st_a.pc ≡ some st = rw (sym sim.sim_pc) hpc in
+        let (v, hmem) = img st_a.pc st hpc_a in
+        let (hf, sim') = fetch_step_sound os st ms st_a v sim hmem in
+        let img' = wx st st_a img in
+        let nc' = pres_nc st st_a no_code in
+        rw hf (ih (mir_step os st ms) (step os (lower_stmt st) st_a) sim' img' nc')
+    go none hpc ih =
+        let hpc_a : prog st_a.pc ≡ none = rw (sym sim.sim_pc) hpc in
+        let hdec : decode (read_width w32 st_a.mem st_a.pc) ≡ none = no_code st_a.pc hpc_a in
+        let hf : fetch_step os st_a ≡ none = rw hdec refl in
+        rw hf sim
+
+-- ---------------------------------------------------------------------------
+-- Part 6: AAPCS64 `STP`/`LDP` Call-Frame Preservation
+-- ---------------------------------------------------------------------------
+
+-- Pushing a 16-byte frame (`STP X29, X30, [SP, #-16]!`, raw7 = 126 = -2 mod 128)
+-- followed by popping it (`LDP X29, X30, [SP], #16`, raw7 = 2) restores `SP` exactly
+-- whenever `16 ≤ s.sp` and `s.sp < MOD64`.
+pub stp_ldp_sp_preserved :
+    (os : Arm64Os) (s : Arm64State) →
+    16 ≤ s.sp → s.sp < MOD64 →
+    (step os (i_ldp_post REG_FP REG_LR REG_XZR 2)
+      (step os (i_stp_pre REG_FP REG_LR REG_XZR 126) s)).sp ≡ s.sp
+stp_ldp_sp_preserved os s hlo hhi = omega
+
+-- Any callee body `body` that preserves `SP` and does not clobber the saved
+-- `[SP, SP+16)` frame slot restores the exact caller `SP` after `LDP X29, X30, [SP], #16`.
+pub stp_body_ldp_sp_preserved :
+    (os : Arm64Os) (s s_body : Arm64State) →
+    16 ≤ s.sp → s.sp < MOD64 →
+    s_body.sp ≡ (step os (i_stp_pre REG_FP REG_LR REG_XZR 126) s).sp →
+    (step os (i_ldp_post REG_FP REG_LR REG_XZR 2) s_body).sp ≡ s.sp
+stp_body_ldp_sp_preserved os s s_body hlo hhi hsp =
+    rw hsp (stp_ldp_sp_preserved os s hlo hhi)
+
+-- ---------------------------------------------------------------------------
+-- Part 7: End-to-End Composition (Contracts + Memory-Fetched CFG + ARM64 Bytes)
+-- ---------------------------------------------------------------------------
+
+-- Complete end-to-end verdict soundness:
+-- Danger's SMT no-overflow contract (`ContractElision`) + total AArch64 codec
+-- (`Arm64Codec.decode_encode_sound`) + memory-fetched CFG/loop refinement
+-- (`cfg_fuel_refinement`) guarantee identical `X0` return value and identical
+-- syscall traces for arbitrary fuel `k`.
+pub full_arm64_verdict_sound :
+    (a b : ℕ) → a + b < MOD64 →
+    (os : Arm64Os) (prog : MirProgram) →
+    PreservesImage os prog →
+    (k : ℕ) (ms : MirState) (st_a : Arm64State) →
+    Simulates ms st_a →
+    ImageLoaded prog st_a.mem →
+    ((pc : ℕ) → prog pc ≡ none → decode (read_width w32 st_a.mem pc) ≡ none) →
+    ((st : MirStmt) (s : Arm64State) →
+      ((pc : ℕ) → prog pc ≡ none → decode (read_width w32 s.mem pc) ≡ none) →
+      ((pc : ℕ) → prog pc ≡ none → decode (read_width w32 (step os (lower_stmt st) s).mem pc) ≡ none)) →
+    (checked_add MOD64 a b ≡ ok (a + b)) ×
+    ((mir_run_fuel os prog k ms).m_locals 0 ≡ reg_read (arm_run_fuel os k st_a).regs 0) ×
+    ((mir_run_fuel os prog k ms).m_syscalls ≡ (arm_run_fuel os k st_a).syscalls)
+full_arm64_verdict_sound a b no_ovf os prog wx k ms st_a sim img nc pnc =
+    let fin = cfg_fuel_refinement os prog wx k ms st_a sim img nc pnc in
     (nsw_nuw_add_matches_checked a b MOD64 no_ovf, fin.sim_regs 0 omega, fin.sim_sys)
