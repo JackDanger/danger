@@ -494,10 +494,6 @@ step and a `next`.
 - **Cover goals of the prover and the MIR explorer.** `cover` goals are asked by the explorer of
   `danger check`; the MIR explorer and `danger audit` do not ask them, and `danger prove` cannot say
   that a goal is unreachable. Done when each answers for goals as it does for claims.
-- **Say gave up and work limit apart without reading reasons.** `--verdict` tells `gave_up` from
-  `work_limit` by danger's own words in the reasons of open claims, and a proof that spent its work
-  before it found helper facts still exits 3 without it. Done when the prover keeps a typed cause
-  with each open claim and the JSON carries it, and `--verdict` reads only that.
 - **Fresh handles without naming each place.** `fresh Key: u64 in objs, snap except 0;` and
   `fresh!(Key, v)` check a new handle against the places the pool names, in a spec or a program's
   plain variables. The places are the author's to list: one left out (a snapshot) hides the bug. Done

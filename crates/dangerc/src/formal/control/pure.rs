@@ -63,7 +63,7 @@ enum Answer {
     Never,
     /// With these values of the params.
     When(Vec<u64>),
-    Unknown(String),
+    Unknown(String, Option<danger_rt::claims::Cause>),
 }
 
 struct Ruling {
@@ -203,8 +203,8 @@ impl Asker<'_, '_> {
                 Ok(answer)
             }
             Err(Halt::Clock) => Err(Halt::Clock),
-            Err(Halt::Work) => Ok(Answer::Unknown("z3 spent its work limit on it".into())),
-            Err(Halt::Failed(why)) => Ok(Answer::Unknown(why)),
+            Err(Halt::Work) => Ok(Answer::Unknown("z3 spent its work limit on it".into(), Some(danger_rt::claims::Cause::WorkLimit))),
+            Err(Halt::Failed(why)) => Ok(Answer::Unknown(why, None)),
         }
     }
 
@@ -251,7 +251,7 @@ impl Asker<'_, '_> {
             match self.ask(z3, &possible, (&lemmas, Ask::Short), meter)? {
                 Answer::Never => {}
                 Answer::When(values) => return Ok(Some(Answer::When(values))),
-                Answer::Unknown(_) => {
+                Answer::Unknown(_, _) => {
                     let Some(widest) = (0..within.len()).max_by_key(|k| within[*k].1 .1 - within[*k].1 .0) else { return Ok(None) };
                     let (lo, hi) = within[widest].1;
                     if lo == hi {
@@ -287,7 +287,7 @@ impl Asker<'_, '_> {
         z3.send(&format!("{text}(assert (or false {}))\n", broken.join(" ")))?;
         Ok(match z3.check_alone(effort, meter)? {
             Verdict::Unsat => Answer::Never,
-            Verdict::Unknown => Answer::Unknown("z3 gave up on it".into()),
+            Verdict::Unknown => Answer::Unknown("z3 gave up on it".into(), Some(danger_rt::claims::Cause::GaveUp)),
             Verdict::Sat => {
                 let names: Vec<String> = params.iter().map(|t| self.terms.text(*t)).collect();
                 let values: Option<Vec<u64>> = z3.values(&names)?.iter().map(|v| number(v)).collect();
@@ -359,7 +359,7 @@ fn concluded<'j>(job: &Job<'j>, asker: &Asker<'_, '_>, q: &Question, goal: Goal<
         let what = if *kind == Kind::Overflow { "overflows" } else { "panics" };
         let (real, reason, values) = match answer {
             Answer::When(values) => (asker.starts(values), format!("evaluating `{}` {what}", goal.name), asker.named(values)),
-            Answer::Unknown(why) => (false, format!("whether evaluating `{}` {what} is open: {why}", goal.name), Vec::new()),
+            Answer::Unknown(why, _) => (false, format!("whether evaluating `{}` {what} is open: {why}", goal.name), Vec::new()),
             Answer::Never => continue,
         };
         let example = (!values.is_empty()).then(|| shown(&values));
@@ -377,10 +377,10 @@ fn concluded<'j>(job: &Job<'j>, asker: &Asker<'_, '_>, q: &Question, goal: Goal<
             let (real, values) = (asker.starts(&values), asker.named(&values));
             let reason = if real { "it is false for some params, whatever the program does" } else { "it is false for some params, though a panic or overflow at the start may keep any run from them" };
             let example = Some(shown(&values));
-            let failure = Failure { round: 0, real, reached: real, reason: reason.into(), example, values, movers: Vec::new(), stuck: None };
+            let failure = Failure { round: 0, real, reached: real, reason: reason.into(), example, values, movers: Vec::new(), stuck: None, cause: None };
             outcome.failures.insert(0, failure);
         }
-        Answer::Unknown(why) => return decided(false, None, undecided(job, &goal, &why), gaps),
+        Answer::Unknown(why, cause) => return decided(false, None, undecided(job, &goal, &why, cause), gaps),
     }
     let refuted = outcome.failures.get(&0).cloned();
     let finding = report(job, &[goal], asker.system, &outcome, overflow, "").swap_remove(0);
@@ -388,7 +388,7 @@ fn concluded<'j>(job: &Job<'j>, asker: &Asker<'_, '_>, q: &Question, goal: Goal<
 }
 
 /// What to say of a claim that the solver leaves open. No fact about a run would help.
-fn undecided(job: &Job<'_>, goal: &Goal<'_>, why: &str) -> Finding {
+fn undecided(job: &Job<'_>, goal: &Goal<'_>, why: &str, cause: Option<danger_rt::claims::Cause>) -> Finding {
     let reason = format!("{why}, and it reads only params, so no induction or helper fact can help");
     let next = format!("split `{}` into claims about fewer cases or simpler functions, limit the params with a `constraint`, or rely on `danger check` for the model's values", goal.name);
     let (analysis, noun) = named(goal);
@@ -396,5 +396,5 @@ fn undecided(job: &Job<'_>, goal: &Goal<'_>, why: &str) -> Finding {
     if goal.lemma {
         return finding;
     }
-    finding.about(Subject { kind: danger_rt::claims::Kind::Invariant, id: goal.name.to_owned(), reason, stuck: None, elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: false, trace: None, next })
+    finding.about(Subject { kind: danger_rt::claims::Kind::Invariant, id: goal.name.to_owned(), reason, stuck: None, elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: false, cause, trace: None, next })
 }

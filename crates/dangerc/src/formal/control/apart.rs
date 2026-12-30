@@ -221,8 +221,9 @@ fn joined(all: &mut Attempts<'_, '_>, groups: &[Group], said: Vec<Said>) -> Resu
         let report = match said.report {
             Err(Halt::Clock) => return Err(Halt::Clock),
             Err(halt) => {
+                let cause = matches!(halt, Halt::Work).then_some(danger_rt::claims::Cause::WorkLimit);
                 let reason = if let Halt::Failed(reason) = halt { reason } else { SPENT.into() };
-                let goals = group.goals.iter().map(|g| super::unsettled(all.job, &all.goals[*g], &reason)).collect();
+                let goals = group.goals.iter().map(|g| super::unsettled(all.job, &all.goals[*g], &reason, cause)).collect();
                 Report { findings: goals, ..Report::default() }
             }
             Ok(report) => report,

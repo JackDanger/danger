@@ -34,7 +34,7 @@ fn methods(item: &RustItem) -> Option<BTreeMap<String, RustItem>> {
 }
 
 fn undecided(reason: &str) -> ContractVerdict {
-    ContractVerdict::Undecided { reason: reason.into() }
+    ContractVerdict::Undecided { reason: reason.into(), cause: None }
 }
 
 pub(super) fn check(module: &str, program: &Program, selected: &[String], report: &mut ContractReport) {

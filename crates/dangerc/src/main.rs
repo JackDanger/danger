@@ -1551,7 +1551,7 @@ fn contract_report(
                         format!("{badge} [`{file}::{theorem}`] ({clause_summary})")
                     }
                 };
-                claims_out.push((id, r.line, "settled", reason, None, String::new()));
+                claims_out.push((id, r.line, "settled", reason, None, None, String::new()));
             }
             ContractVerdict::Broken { kind, line, reason, counterexample } => {
                 any_broken = true;
@@ -1560,17 +1560,19 @@ fn contract_report(
                     *line,
                     "broken",
                     format!("{kind}: {reason}"),
+                    None,
                     Some(counterexample.clone()),
                     format!("fix `{}` or strengthen its `#[requires]` preconditions", r.name),
                 ));
             }
-            ContractVerdict::Undecided { reason } => {
+            ContractVerdict::Undecided { reason, cause } => {
                 any_undecided = true;
                 claims_out.push((
                     id,
                     r.line,
                     "undecided",
                     reason.clone(),
+                    *cause,
                     None,
                     format!("simplify `{}` or add helper contracts", r.name),
                 ));
@@ -1588,12 +1590,13 @@ fn contract_report(
         let claims_json: Vec<String> = claims_out
             .iter()
             .zip(&report.results)
-            .map(|((id, line, out, reason, trace, next), result)| {
+            .map(|((id, line, out, reason, cause, trace, next), result)| {
                 let source = files.and_then(|map| map.get(&result.name)).map_or(file, PathBuf::as_path);
                 let trace_json = trace.as_deref().map_or_else(|| "null".into(), cli::quoted);
                 let next_json = if next.is_empty() { "null".into() } else { cli::quoted(next) };
+                let cause_json = cause.map_or_else(String::new, |c| format!(",\"cause\":{}", cli::quoted(c.slug())));
                 format!(
-                    "{{\"kind\":\"contract\",\"id\":{},\"file\":{},\"line\":{line},\"outcome\":{},\"reason\":{},\"trace\":{trace_json},\"next\":{next_json}}}",
+                    "{{\"kind\":\"contract\",\"id\":{},\"file\":{},\"line\":{line},\"outcome\":{},\"reason\":{}{cause_json},\"trace\":{trace_json},\"next\":{next_json}}}",
                     cli::quoted(id),
                     cli::quoted(&source.display().to_string()),
                     cli::quoted(out),

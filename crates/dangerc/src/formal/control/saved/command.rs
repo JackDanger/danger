@@ -226,6 +226,7 @@ fn claims_of(file: &Path, spec: Option<&str>) -> Vec<String> {
 #[derive(Default)]
 struct Answer {
     code: u8,
+    cause: Option<danger_rt::claims::Cause>,
     headline: String,
     findings: Vec<Finding>,
     /// Each suggested fact, its result in one word, and the explanation.
@@ -916,7 +917,7 @@ fn decide_as(request: &Request, module: &str, program: &Program) -> Result<Answe
             let report = match entire(&job) {
                 Ok(report) => report,
                 Err(Halt::Failed(_) | Halt::Work) => continue,
-                Err(halt) => return Ok(Answer { code: REFUSED, headline: halt.to_string(), ..Answer::default() }),
+                Err(halt) => return Ok(Answer { code: if matches!(halt, Halt::Failed(_)) { REFUSED } else { UNDECIDED }, cause: matches!(halt, Halt::Work).then_some(danger_rt::claims::Cause::WorkLimit), headline: halt.to_string(), ..Answer::default() }),
             };
             out.tries = tried(&report);
             out.runs = report.fates.iter().filter_map(|(fact, fate)| Some((fact.text.clone(), contradicting(fate)?))).collect();
@@ -935,7 +936,7 @@ fn decide_as(request: &Request, module: &str, program: &Program) -> Result<Answe
     }
     (job.search, job.most) = (Effort::Full, scale(BUDGET));
     match entire(&job) {
-        Err(halt) => Ok(Answer { code: if matches!(halt, Halt::Failed(_)) { REFUSED } else { UNDECIDED }, headline: halt.to_string(), ..out }),
+        Err(halt) => Ok(Answer { code: if matches!(halt, Halt::Failed(_)) { REFUSED } else { UNDECIDED }, cause: matches!(halt, Halt::Work).then_some(danger_rt::claims::Cause::WorkLimit), headline: halt.to_string(), ..out }),
         Ok(report) => {
             if out.tries.is_empty() {
                 out.tries = tried(&report);
@@ -1001,7 +1002,7 @@ fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
     }
     let report = match entire(job) {
         Ok(report) => report,
-        Err(halt) => return Answer { code: REFUSED, headline: halt.to_string(), next, ..Answer::default() },
+        Err(halt) => return Answer { code: if matches!(halt, Halt::Failed(_)) { REFUSED } else { UNDECIDED }, cause: matches!(halt, Halt::Work).then_some(danger_rt::claims::Cause::WorkLimit), headline: halt.to_string(), next, ..Answer::default() },
     };
     if !report.proved {
         return stale(format!("{} no longer proves every claim", file.display()), report.findings);
@@ -1371,8 +1372,9 @@ impl Answer {
         let findings = self.findings.iter().map(|f| {
             let subject = f.subject.as_ref();
             let field = |v: Option<&String>| v.map_or_else(|| "null".into(), |v| quoted(v));
+            let cause = subject.and_then(|s| s.cause).map_or_else(|| "null".into(), |c| quoted(c.slug()));
             format!(
-                "{{\"severity\":{},\"analysis\":{},\"claim\":{},\"line\":{},\"message\":{},\"counterexample\":{},\"stuck\":{},\"next\":{}}}",
+                "{{\"severity\":{},\"analysis\":{},\"claim\":{},\"line\":{},\"message\":{},\"counterexample\":{},\"stuck\":{},\"cause\":{cause},\"next\":{}}}",
                 quoted(f.severity.label()),
                 quoted(f.analysis),
                 field(subject.map(|s| &s.id).or(f.certificate.as_ref().map(|c| &c.invariant))),
@@ -1387,23 +1389,25 @@ impl Answer {
         let facts = self.facts.iter().map(|(claim, facts)| format!("{{\"claim\":{},\"facts\":{}}}", quoted(claim), list(facts)));
         let open = self.open.iter().map(|o| format!("{{\"claim\":{},\"given\":{},\"reason\":{}}}", quoted(&o.claim), list(&o.given), quoted(&o.why)));
         // Last and short, so that whoever keeps only the end of the output has each of them.
-        let mut unproved: Vec<(Option<&str>, &str)> = Vec::new();
+        let mut unproved: Vec<(Option<&str>, &str, Option<danger_rt::claims::Cause>)> = Vec::new();
         for f in self.findings.iter().filter(|f| f.severity != Severity::Pass && f.severity != Severity::Info) {
-            unproved.push(f.subject.as_ref().map_or((None, &f.message), |about| (Some(&about.id), &about.reason)));
+            unproved.push(f.subject.as_ref().map_or((None, f.message.as_str(), None), |about| (Some(about.id.as_str()), about.reason.as_str(), about.cause)));
         }
         for open in &self.open {
-            if !unproved.iter().any(|(id, _)| *id == Some(&open.claim)) {
-                unproved.push((Some(&open.claim), &open.why));
+            if !unproved.iter().any(|(id, _, _)| *id == Some(&open.claim)) {
+                unproved.push((Some(&open.claim), &open.why, None));
             }
         }
-        let unproved = unproved.into_iter().map(|(id, reason)| {
+        let unproved = unproved.into_iter().map(|(id, reason, cause)| {
             let reason = reason.lines().next().unwrap_or_default();
             let short: String = reason.chars().take(MOST_REASON).collect();
             let more = if short.len() < reason.len() { "…" } else { "" };
-            format!("{{\"claim\":{},\"reason\":{}}}", id.map_or_else(|| "null".into(), quoted), quoted(&format!("{short}{more}")))
+            let cause_field = cause.map_or_else(String::new, |c| format!(",\"cause\":{}", quoted(c.slug())));
+            format!("{{\"claim\":{},\"reason\":{}{cause_field}}}", id.map_or_else(|| "null".into(), quoted), quoted(&format!("{short}{more}")))
         });
+        let top_cause = self.cause.map_or_else(String::new, |c| format!(",\"cause\":{}", quoted(c.slug())));
         format!(
-            "{{\"version\":1,\"command\":\"prove\",\"outcome\":{},\"status\":{},\"exit_code\":{},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"limits\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{},\"not_checked\":{},\"unproved\":[{}]}}",
+            "{{\"version\":1,\"command\":\"prove\",\"outcome\":{},\"status\":{},\"exit_code\":{}{top_cause},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"limits\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{},\"not_checked\":{},\"unproved\":[{}]}}",
             quoted(status),
             quoted(status),
             self.code,
@@ -1427,7 +1431,7 @@ impl Answer {
 }
 
 /// `finding`, of the built-in claim `id`, which a proof by cases did not prove.
-fn builtin(finding: Finding, id: &str, reason: &str) -> Finding {
+fn builtin(finding: Finding, id: &str, reason: &str, cause: Option<danger_rt::claims::Cause>) -> Finding {
     let kind = if id == "panic" { danger_rt::claims::Kind::Panic } else { danger_rt::claims::Kind::Overflow };
     finding.about(crate::formal::claims::Subject {
         kind,
@@ -1438,7 +1442,8 @@ fn builtin(finding: Finding, id: &str, reason: &str) -> Finding {
         run: None,
         movers: Vec::new(),
         taken: false,
-        declined: false,
+        declined: cause.is_some(),
+        cause,
         trace: None,
         next: "add a `lemma` to the spec that rules out the state before".to_owned(),
     })
@@ -1459,28 +1464,34 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
     let mut findings = Vec::new();
     let analysis = "z3-cases";
     let covered = outcome.covers.is_empty();
+    let mut cause = None;
     for (action, split, state) in &outcome.covers {
         let why = match state {
             Ok(values) => {
                 let shown: Vec<String> = values.iter().take(48).map(|(n, v)| format!("{n} = {v}")).collect();
                 format!("a state where every claim holds and the guard does, but a split word is outside its domain:\n    before (words that are not 0): {}", if shown.is_empty() { "nothing".to_owned() } else { shown.join(", ") })
             }
-            Err(why) => why.clone(),
+            Err(why) => {
+                if why.contains("gave up") {
+                    cause = Some(danger_rt::claims::Cause::GaveUp);
+                }
+                why.clone()
+            }
         };
         findings.push(Finding::error(module, analysis, None, format!("the split of `{action}` on {split} does not cover its steps: {why}")));
     }
     for cti in &outcome.panics {
-        findings.push(builtin(Finding::error(module, analysis, None, format!("`panic` is not proved: a step may panic, from a state where every claim holds:\n{}", cti.text("    "))), "panic", "a step may panic"));
+        findings.push(builtin(Finding::error(module, analysis, None, format!("`panic` is not proved: a step may panic, from a state where every claim holds:\n{}", cti.text("    "))), "panic", "a step may panic", None));
     }
     for cti in &outcome.overflows {
-        findings.push(builtin(Finding::error(module, analysis, None, format!("`overflow` is not proved: a step may overflow, from a state where every claim holds:\n{}", cti.text("    "))), "overflow", "a step may overflow"));
+        findings.push(builtin(Finding::error(module, analysis, None, format!("`overflow` is not proved: a step may overflow, from a state where every claim holds:\n{}", cti.text("    "))), "overflow", "a step may overflow", None));
     }
     let gave_up = |what: &str, steps: &[String]| format!("`{what}` is not proved: z3 gave up on it across {} step{}: {}", steps.len(), if steps.len() == 1 { "" } else { "s" }, steps.iter().take(8).map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "));
     if !outcome.unknown_panics.is_empty() {
-        findings.push(builtin(Finding::error(module, analysis, None, gave_up("panic", &outcome.unknown_panics)), "panic", "z3 gave up on it"));
+        findings.push(builtin(Finding::error(module, analysis, None, gave_up("panic", &outcome.unknown_panics)), "panic", "z3 gave up on it", Some(danger_rt::claims::Cause::GaveUp)));
     }
     if !outcome.unknown_overflows.is_empty() {
-        findings.push(builtin(Finding::error(module, analysis, None, gave_up("overflow", &outcome.unknown_overflows)), "overflow", "z3 gave up on it"));
+        findings.push(builtin(Finding::error(module, analysis, None, gave_up("overflow", &outcome.unknown_overflows)), "overflow", "z3 gave up on it", Some(danger_rt::claims::Cause::GaveUp)));
     }
     // From states where every claim holds, which is every reachable state once each claim is proved.
     let all_proved = outcome.settled && outcome.claims.iter().all(|c| matches!(c.3, Fate::Proved)) && outcome.covers.is_empty();
@@ -1535,7 +1546,7 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
     let next = (!settled).then(|| "add a `lemma` to the spec that rules out each counterexample's state before, then run this again".to_owned());
     // Each claim is proved from states where every claim holds, so one stands only when they all do.
     let facts = if all_proved { outcome.claims.iter().map(|c| (c.0.clone(), Vec::new())).collect() } else { Vec::new() };
-    Ok(Answer { code: if settled { SETTLED } else if broken { BROKEN } else { UNDECIDED }, headline, findings, facts, notes: outcome.notes, next, ..Answer::default() })
+    Ok(Answer { code: if settled { SETTLED } else if broken { BROKEN } else { UNDECIDED }, cause, headline, findings, facts, notes: outcome.notes, next, ..Answer::default() })
 }
 
 /// The name of the claim that stands in for the declared ones when `--only` names built-in claims

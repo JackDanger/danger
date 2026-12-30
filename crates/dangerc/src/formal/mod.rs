@@ -630,7 +630,7 @@ impl Analysis {
 /// when the claim is proved and every split covers its steps, else the claim as its subject.
 pub(crate) fn by_cases_of(finding: Finding, claim: &str, fate: &control::cases::Fate, covered: bool, variants: &[String], params: &[(String, ParamScope)]) -> Finding {
     use control::cases::Fate;
-    let subject = |reason: String, stuck: Option<String>, taken: bool, declined: bool, next: &str| claims::Subject {
+    let subject = |reason: String, stuck: Option<String>, taken: bool, declined: bool, cause: Option<danger_rt::claims::Cause>, next: &str| claims::Subject {
         kind: danger_rt::claims::Kind::Invariant,
         id: claim.to_owned(),
         reason,
@@ -640,6 +640,7 @@ pub(crate) fn by_cases_of(finding: Finding, claim: &str, fate: &control::cases::
         movers: Vec::new(),
         taken,
         declined,
+        cause,
         trace: None,
         next: next.into(),
     };
@@ -657,14 +658,14 @@ pub(crate) fn by_cases_of(finding: Finding, claim: &str, fate: &control::cases::
             outlives_panics: true,
             given: Vec::new(),
         }),
-        Fate::Proved => finding.about(subject("a split does not cover its steps".into(), None, false, false, "split the action so that its cases cover every step")),
+        Fate::Proved => finding.about(subject("a split does not cover its steps".into(), None, false, false, None, "split the action so that its cases cover every step")),
         Fate::Broken(ctis) => {
             let stuck = ctis.iter().map(|c| c.text("    ")).collect::<Vec<_>>().join("\n");
-            finding.about(subject("it is not inductive".into(), Some(stuck), false, false, "state the missing helper fact as a `lemma` in the spec"))
+            finding.about(subject("it is not inductive".into(), Some(stuck), false, false, None, "state the missing helper fact as a `lemma` in the spec"))
         }
-        Fate::Initial(why) => finding.about(subject(why.clone(), None, true, false, "fix the spec or the claim")),
-        Fate::Unknown(steps) => finding.about(subject(format!("z3 gave up on {} step(s)", steps.len()), None, false, true, "")),
-        Fate::Unsettled(why) => finding.about(subject(why.clone(), None, false, false, "")),
+        Fate::Initial(why) => finding.about(subject(why.clone(), None, true, false, None, "fix the spec or the claim")),
+        Fate::Unknown(steps) => finding.about(subject(format!("z3 gave up on {} step(s)", steps.len()), None, false, true, Some(danger_rt::claims::Cause::GaveUp), "")),
+        Fate::Unsettled(why) => finding.about(subject(why.clone(), None, false, false, None, "")),
     }
 }
 

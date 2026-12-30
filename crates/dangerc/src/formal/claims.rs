@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use danger_rt::claims::{Claim, Kind, Scope, Status};
+use danger_rt::claims::{Cause, Claim, Kind, Scope, Status};
 
 use super::{Arithmetic, Certificate, Engine, Finding, MemoryOrder, ParamScope, Severity};
 use crate::ast::{Program, SharedKind};
@@ -28,6 +28,8 @@ pub struct Subject {
     pub taken: bool,
     /// The prover does not read the program, or ran out of work: it says nothing of the claim.
     pub declined: bool,
+    /// Typed cause when Z3 gave up or spent its work limit.
+    pub cause: Option<Cause>,
     /// Optional concrete counterexample trace (e.g. from an SMT contract refutation).
     pub trace: Option<String>,
     pub next: String,
@@ -188,6 +190,7 @@ pub(crate) fn answers(findings: &[Finding], program: &Program, variants: &[Strin
                 line: finding.line,
                 status,
                 reason,
+                cause: None,
                 next: String::new(),
                 accepted: None,
             });
@@ -205,6 +208,7 @@ pub(crate) fn answers(findings: &[Finding], program: &Program, variants: &[Strin
                 line: finding.line,
                 status,
                 reason,
+                cause: about.cause,
                 next: about.next.clone(),
                 accepted: None,
             });
@@ -225,6 +229,7 @@ pub(crate) fn answers(findings: &[Finding], program: &Program, variants: &[Strin
                 line: claim.expr.first().map(|t| t.line),
                 status: Status::Unchecked,
                 reason: format!("the prover declined: {}", refusals.join("; ")),
+                cause: None,
                 next: String::new(),
                 accepted: None,
             });
@@ -287,7 +292,7 @@ mod tests {
 
     #[test]
     fn a_failed_proof_carries_its_stuck_step_and_an_unnamed_finding_answers_nothing() {
-        let subject = Subject { kind: Kind::Invariant, id: "i".into(), reason: "r".into(), stuck: Some("s".into()), elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: false, trace: None, next: "n".into() };
+        let subject = Subject { kind: Kind::Invariant, id: "i".into(), reason: "r".into(), stuck: Some("s".into()), elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: false, cause: None, trace: None, next: "n".into() };
         let declined = Finding::warn("m", "induction", None, "long").about(Subject { declined: true, ..subject.clone() });
         let failed = Finding::error("m", "unbounded", Some(3), "long").about(subject);
         let all = answers(&[failed, Finding::pass("m", "scope", None, "x")], &program(""), &[]);

@@ -247,12 +247,14 @@ pub struct Failure {
     pub movers: Vec<String>,
     /// The step that the proof cannot rule out.
     pub stuck: Option<Stuck>,
+    /// Typed cause when Z3 gave up or spent its work limit.
+    pub cause: Option<danger_rt::claims::Cause>,
 }
 
 impl Failure {
     /// Of a claim that is not tried, and so cannot be assumed.
     pub fn untried() -> Failure {
-        Failure { round: 0, real: false, reached: false, reason: "not tried".into(), example: None, values: Vec::new(), movers: Vec::new(), stuck: None }
+        Failure { round: 0, real: false, reached: false, reason: "not tried".into(), example: None, values: Vec::new(), movers: Vec::new(), stuck: None, cause: None }
     }
 }
 
@@ -1046,12 +1048,12 @@ impl Search<'_, '_> {
         if matches!(plan.source, Source::Timed(_)) && !failures.keys().any(|g| !self.goals[*g].helper) && !self.moves(&builtin::Known { pool: &pool, alive: &alive, proving: &proving })? {
             let last = self.goals.len() - 1;
             let reason = "nothing shows that some process can step before the answer".to_owned();
-            failures.insert(last, Failure { round, real: false, reached: false, reason, example: None, values: Vec::new(), movers: Vec::new(), stuck: None });
+            failures.insert(last, Failure { round, real: false, reached: false, reason, example: None, values: Vec::new(), movers: Vec::new(), stuck: None, cause: None });
         }
         if matches!(plan.source, Source::Eventual { .. }) && !failures.keys().any(|g| !self.goals[*g].helper) {
             if let Some(reason) = self.eventually(&builtin::Known { pool: &pool, alive: &alive, proving: &proving }, overflow)? {
                 let last = self.goals.iter().rposition(|g| !g.helper).unwrap_or(0);
-                failures.insert(last, Failure { round, real: false, reached: false, reason, example: None, values: Vec::new(), movers: Vec::new(), stuck: None });
+                failures.insert(last, Failure { round, real: false, reached: false, reason, example: None, values: Vec::new(), movers: Vec::new(), stuck: None, cause: None });
             }
         }
         self.leans = plan.reduce.filter(|_| system.partial()).map(|_| Leans::default());
@@ -2188,6 +2190,7 @@ impl Search<'_, '_> {
                 let mut real = step.is_none() && !self.system.start_drawn;
                 // It fails only if nothing but what the proof looks at counts.
                 let mut unfound = false;
+                let mut work_limited = false;
                 let verdict = if self.singly(case, g) {
                     (ready, told, held) = (false, false, None);
                     let lost: BTreeSet<usize> = out.keys().copied().collect();
@@ -2252,7 +2255,10 @@ impl Search<'_, '_> {
                         // step one it could not rule out.
                         z3.send(&format!("(push)\n(assert (or false (not {})))\n", self.terms.text(t)))?;
                         verdict = match z3.check_doubled(self.meter) {
-                            Err(Halt::Work) => Verdict::Unknown,
+                            Err(Halt::Work) => {
+                                work_limited = true;
+                                Verdict::Unknown
+                            }
                             other => other?,
                         };
                         z3.send("(pop)\n")?;
@@ -2275,7 +2281,8 @@ impl Search<'_, '_> {
                 let failure = match verdict {
                     Verdict::Unsat => None,
                     Verdict::Unknown => {
-                        Some(Failure { round: 0, real: false, reached: false, reason: format!("z3 gave up on it{}", self.during(step)), example: None, stuck: None, values: Vec::new(), movers: Vec::new() })
+                        let cause = Some(if work_limited { danger_rt::claims::Cause::WorkLimit } else { danger_rt::claims::Cause::GaveUp });
+                        Some(Failure { round: 0, real: false, reached: false, reason: format!("z3 gave up on it{}", self.during(step)), example: None, stuck: None, cause, values: Vec::new(), movers: Vec::new() })
                     }
                     Verdict::Sat => {
                         let reason = match step {
@@ -2285,7 +2292,7 @@ impl Search<'_, '_> {
                             Some(_) if goal.step => format!("a step breaks it{}", self.during(step)),
                             Some(_) => format!("it is not inductive{}", self.during(step)),
                         };
-                        Some(Failure { round: 0, real, reached: real, reason, example: None, stuck: None, values: Vec::new(), movers: Vec::new() })
+                        Some(Failure { round: 0, real, reached: real, reason, example: None, stuck: None, cause: None, values: Vec::new(), movers: Vec::new() })
                     }
                 };
                 if let Some(failure) = failure {

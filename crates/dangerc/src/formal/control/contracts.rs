@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
 
-use danger_rt::claims::Kind as ClaimKind;
+use danger_rt::claims::{Cause, Kind as ClaimKind};
 
 use super::eval::induction::Search;
 use super::eval::{ActiveContract, Eval, Function, Kind as SiteKind, State, Ty, Val};
@@ -94,6 +94,7 @@ pub enum ContractVerdict {
     },
     Undecided {
         reason: String,
+        cause: Option<Cause>,
     },
 }
 
@@ -161,6 +162,7 @@ pub fn verify_at(
                             movers: Vec::new(),
                             taken: false,
                             declined: true,
+                            cause: None,
                             trace: None,
                             next: "ensure Z3 is available (`danger doctor`)".into(),
                         }),
@@ -168,7 +170,7 @@ pub fn verify_at(
                 report.results.push(FnContractResult {
                     name,
                     line,
-                    verdict: ContractVerdict::Undecided { reason: reason.clone() },
+                    verdict: ContractVerdict::Undecided { reason: reason.clone(), cause: None },
                 });
             }
             return report;
@@ -279,12 +281,13 @@ fn record_verdict(
                     movers: Vec::new(),
                     taken: true,
                     declined: false,
+                    cause: None,
                     trace: Some(counterexample.clone()),
                     next: format!("fix `{name}` or strengthen its `#[requires]` preconditions"),
                 }),
             );
         }
-        ContractVerdict::Undecided { reason } => {
+        ContractVerdict::Undecided { reason, cause } => {
             report.findings.push(
                 Finding::warn(module, "contract", Some(line), format!("contract `{name}` is undecided: {reason}")).about(Subject {
                     kind: ClaimKind::Contract,
@@ -296,6 +299,7 @@ fn record_verdict(
                     movers: Vec::new(),
                     taken: false,
                     declined: true,
+                    cause: *cause,
                     trace: None,
                     next: format!("simplify `{name}`, add helper contracts, or attach `#[antt_proof(\"path/to/File.antt::theorem\")]`"),
                 }),
@@ -533,6 +537,7 @@ fn verify_one(
         Some(f) => verify_fn(&world, f, name, fn_line, &mut terms, z3, guard),
         None => ContractVerdict::Undecided {
             reason: format!("function `{name}` uses unsupported signature syntax (e.g. generics)"),
+            cause: None,
         },
     };
     if matches!(smt_verdict, ContractVerdict::Undecided { .. }) {
@@ -611,6 +616,7 @@ fn verify_attempt(
         if matches!(ty, Ty::Unknown(_)) {
             return ContractVerdict::Undecided {
                 reason: format!("parameter `{param_name}` has an unsupported type"),
+                cause: None,
             };
         }
         let val = eval.fresh(ty, param_name);
@@ -623,7 +629,7 @@ fn verify_attempt(
     for req in &f.contract.requires {
         match eval.eval_clause_bool(&req.expr, param_scope.clone(), req.line) {
             Ok(t) => req_terms.push(t),
-            Err(why) => return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what) },
+            Err(why) => return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what), cause: None },
         }
     }
     let pre = if req_terms.is_empty() {
@@ -639,7 +645,7 @@ fn verify_attempt(
     for dec in &f.contract.decreases {
         match eval.eval_clause_val(&dec.expr, param_scope.clone(), dec.line) {
             Ok(val) => entry_measures.push((val, dec.line)),
-            Err(why) => return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what) },
+            Err(why) => return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what), cause: None },
         }
     }
     if !entry_measures.is_empty() {
@@ -660,7 +666,7 @@ fn verify_attempt(
     eval.path.push(pre);
     let (ret_val, exit_scope, final_assumed) = match eval.eval_fn_body(f, param_scope.clone(), fn_line) {
         Ok(v) => v,
-        Err(why) => return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what) },
+        Err(why) => return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what), cause: None },
     };
     eval.active_contract = None;
     let mut search = eval.search.take();
@@ -692,7 +698,7 @@ fn verify_attempt(
             Ok(t) => ensures_terms.push((ens.line, render(&ens.expr), t)),
             Err(why) => {
                 eval.old_scope = None;
-                return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what) };
+                return ContractVerdict::Undecided { reason: format!("line {}: {}", why.line, why.what), cause: None };
             }
         }
     }
@@ -727,7 +733,7 @@ fn verify_attempt(
             Ok(Verdict::Sat) => {
                 if let (Some(id), Some(search)) = (&ob.candidate, &mut search) {
                     search.rejected.insert(id.clone());
-                    return ContractVerdict::Undecided { reason: format!("discarded candidate {} at line {}", id.1, id.0) };
+                    return ContractVerdict::Undecided { reason: format!("discarded candidate {} at line {}", id.1, id.0), cause: None };
                 }
                 let cex = extract_counterexample(z3, eval.terms, &param_leaves, &extra_leaves, &[], None);
                 return ContractVerdict::Broken {
@@ -740,9 +746,13 @@ fn verify_attempt(
             Ok(Verdict::Unknown) => {
                 return ContractVerdict::Undecided {
                     reason: format!("solver gave up on {} (line {})", ob.detail, ob.line),
+                    cause: Some(Cause::GaveUp),
                 };
             }
-            Err(halt) => return ContractVerdict::Undecided { reason: halt.to_string() },
+            Err(halt) => return ContractVerdict::Undecided {
+                cause: matches!(halt, Halt::Work).then_some(Cause::WorkLimit),
+                reason: halt.to_string(),
+            },
         }
     }
 
@@ -769,9 +779,13 @@ fn verify_attempt(
             Ok(Verdict::Unknown) => {
                 return ContractVerdict::Undecided {
                     reason: format!("solver gave up checking safety at line {}", site.line),
+                    cause: Some(Cause::GaveUp),
                 };
             }
-            Err(halt) => return ContractVerdict::Undecided { reason: halt.to_string() },
+            Err(halt) => return ContractVerdict::Undecided {
+                cause: matches!(halt, Halt::Work).then_some(Cause::WorkLimit),
+                reason: halt.to_string(),
+            },
         }
     }
 
@@ -798,9 +812,13 @@ fn verify_attempt(
             Ok(Verdict::Unknown) => {
                 return ContractVerdict::Undecided {
                     reason: format!("solver gave up on postcondition `{ens_text}` (line {ens_line})"),
+                    cause: Some(Cause::GaveUp),
                 };
             }
-            Err(halt) => return ContractVerdict::Undecided { reason: halt.to_string() },
+            Err(halt) => return ContractVerdict::Undecided {
+                cause: matches!(halt, Halt::Work).then_some(Cause::WorkLimit),
+                reason: halt.to_string(),
+            },
         }
     }
 

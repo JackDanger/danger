@@ -824,6 +824,7 @@ fn unanswered(kind: Kind, id: &str, line: Option<u32>) -> Claim {
         line,
         status: Status::Unchecked,
         reason: UNANSWERED.to_owned(),
+        cause: None,
         next: String::new(),
         accepted: None,
     }
@@ -1382,6 +1383,9 @@ fn json(Row { claim, outcome }: &Row, file: &str) -> String {
     );
     if let Some((name, value)) = evidence {
         out.push_str(&format!(",\"{name}\":{}", text(value)));
+    }
+    if let Some(cause) = claim.cause {
+        out.push_str(&format!(",\"cause\":{}", quoted(cause.slug())));
     }
     out.push('}');
     out

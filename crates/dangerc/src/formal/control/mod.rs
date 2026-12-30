@@ -1397,8 +1397,8 @@ impl<'t, 'j> Attempts<'t, 'j> {
     }
 
     /// What to go on from when no attempt says anything of any claim.
-    fn nothing(&self, reason: &str) -> Tried {
-        let findings: Vec<Finding> = self.goals.iter().map(|g| unsettled(self.job, g, reason)).collect();
+    fn nothing(&self, reason: &str, cause: Option<danger_rt::claims::Cause>) -> Tried {
+        let findings: Vec<Finding> = self.goals.iter().map(|g| unsettled(self.job, g, reason, cause)).collect();
         Tried {
             missed: self.goals.len(),
             broken: false,
@@ -1536,7 +1536,7 @@ fn goals_alone(job: &Job<'_>, goals: &[Goal<'_>]) -> bool {
 }
 
 /// What to say of a claim for which every attempt ended early.
-fn unsettled(job: &Job<'_>, goal: &Goal<'_>, reason: &str) -> Finding {
+fn unsettled(job: &Job<'_>, goal: &Goal<'_>, reason: &str, cause: Option<danger_rt::claims::Cause>) -> Finding {
     let (analysis, kind) = if goal.step { ("transition", claims::Kind::Transition) } else { ("unbounded", claims::Kind::Invariant) };
     let next = if reason.starts_with("line ") {
         "the prover cannot read that line, and no fact helps. Write it another way for the proof, or rely on `danger check`".to_owned()
@@ -1547,7 +1547,7 @@ fn unsettled(job: &Job<'_>, goal: &Goal<'_>, reason: &str) -> Finding {
     if job.program.lemmas.iter().any(|l| l.name == goal.name) {
         return finding;
     }
-    finding.about(Subject { kind, id: goal.name.to_owned(), reason: reason.to_owned(), stuck: None, elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: false, trace: None, next })
+    finding.about(Subject { kind, id: goal.name.to_owned(), reason: reason.to_owned(), stuck: None, elsewhere: false, run: None, movers: Vec::new(), taken: false, declined: false, cause, trace: None, next })
 }
 
 fn prove(job: &Job<'_>) -> Result<Report, Halt> {
@@ -1661,8 +1661,9 @@ fn search(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     } else {
         match in_order(all) {
             Err(halt @ (Halt::Failed(_) | Halt::Work)) if job.search == Effort::Full => {
+                let cause = matches!(halt, Halt::Work).then_some(danger_rt::claims::Cause::WorkLimit);
                 let reason = if let Halt::Failed(reason) = halt { reason } else { SPENT.into() };
-                Report { findings: all.nothing(&reason).findings, proved: false, facts: None, ..bare() }
+                Report { findings: all.nothing(&reason, cause).findings, proved: false, facts: None, ..bare() }
             }
             report => report?,
         }
@@ -1810,7 +1811,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
             None => all.recheck(&Seeds::default(), &pins, None, Say::Steps)?,
             started => started,
         };
-        let started = started.or_else(|| alone.then(|| (all.nothing(&refusals.join("; ")), Vec::new())));
+        let started = started.or_else(|| alone.then(|| (all.nothing(&refusals.join("; "), None), Vec::new())));
         if let Some((mut started, mut held)) = started {
             if alone {
                 let holds = !held.is_empty() && (0..all.goals.len()).any(|g| started.proves(g));
@@ -2014,6 +2015,7 @@ fn stuck_at(module: &str, goal: &Goal<'_>, f: &infer::Failure, elsewhere: bool, 
         movers: f.movers.clone(),
         taken: false,
         declined: false,
+        cause: f.cause,
         trace: None,
         next,
     })

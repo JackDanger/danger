@@ -104,7 +104,7 @@ pub fn audit(program: &Program, selected: &[String]) -> Vec<ContractAudit> {
                         reason: format!("load-bearing: dropping this precondition fails ({reason})"),
                     });
                 }
-                ContractVerdict::Undecided { reason } => {
+                ContractVerdict::Undecided { reason, .. } => {
                     results.push(ContractAudit {
                         fn_name: fn_name.clone(),
                         clause_kind: "requires",

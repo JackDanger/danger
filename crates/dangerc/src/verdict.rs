@@ -34,24 +34,16 @@ pub(crate) fn number(json: &Json) -> Option<i64> {
     }
 }
 
-/// What danger itself said of the claims it could not settle: the message, and the reason of each
-/// claim that is neither settled nor broken. The output of the program (`stdout`, `stderr`, traces)
-/// is never read.
-fn reasons(json: &Json, out: &mut Vec<String>) {
-    out.extend(json.get("message").str().map(str::to_owned));
-    out.extend(json.get("error").str().map(str::to_owned));
-    for key in ["claims", "open", "unproved", "results", "models", "cases"] {
+/// Typed prover causes (`gave_up` or `work_limit`) from danger's own structured fields.
+/// Free-text reasons, stdout, stderr, and traces are never inspected.
+fn causes<'a>(json: &'a Json, out: &mut Vec<&'a str>) {
+    if let Some(cause) = json.get("cause").str() {
+        out.push(cause);
+    }
+    for key in ["claims", "findings", "open", "unproved", "results", "models", "cases"] {
         for item in json.get(key).array() {
-            match item {
-                Json::Str(text) => out.push(text.clone()),
-                Json::Object(_) => {
-                    if !matches!(item.get("outcome").str(), Some("broken" | "settled")) {
-                        out.extend(item.get("reason").str().map(str::to_owned));
-                        out.extend(item.get("why").str().map(str::to_owned));
-                    }
-                    reasons(item, out);
-                }
-                _ => {}
+            if matches!(item, Json::Object(_)) && !matches!(item.get("outcome").str(), Some("broken" | "settled")) {
+                causes(item, out);
             }
         }
     }
@@ -66,12 +58,12 @@ pub(crate) fn of(json: &Json, code: i32) -> (&'static str, u8) {
         4 => return ("invalid", 4),
         _ => {}
     }
-    let mut said = Vec::new();
-    reasons(json, &mut said);
-    if said.iter().any(|r| r.contains("work limit") || r.contains("spent its work")) {
+    let mut found = Vec::new();
+    causes(json, &mut found);
+    if found.contains(&"work_limit") {
         return ("work_limit", WORK_LIMIT);
     }
-    if said.iter().any(|r| r.contains("gave up") || r.contains("answered unknown") || r.contains("z3 could not decide")) {
+    if found.contains(&"gave_up") {
         return ("gave_up", GAVE_UP);
     }
     match code {
@@ -165,19 +157,20 @@ mod tests {
     fn each_kind_of_undecided_has_its_own_verdict() {
         assert_eq!(verdict(r#"{"exit_code":0}"#, 0), "pass");
         assert_eq!(verdict(r#"{"exit_code":1}"#, 1), "violated");
-        assert_eq!(verdict(r#"{"exit_code":3,"message":"cannot prove: the search for helper facts spent its work limit"}"#, 3), "work_limit");
-        assert_eq!(verdict(r#"{"exit_code":2,"claims":[{"id":"a","outcome":"open","reason":"z3 spent its work limit on it"}]}"#, 2), "work_limit");
-        assert_eq!(verdict(r#"{"exit_code":2,"claims":[{"id":"a","outcome":"open","reason":"`panic` is not proved: z3 gave up on it across 1 step"}]}"#, 2), "gave_up");
+        assert_eq!(verdict(r#"{"exit_code":2,"cause":"work_limit"}"#, 2), "work_limit");
+        assert_eq!(verdict(r#"{"exit_code":2,"claims":[{"id":"a","outcome":"open","cause":"work_limit"}]}"#, 2), "work_limit");
+        assert_eq!(verdict(r#"{"exit_code":2,"findings":[{"claim":"panic","cause":"gave_up"}]}"#, 2), "gave_up");
         assert_eq!(verdict(r#"{"exit_code":2,"claims":[{"id":"a","outcome":"open","reason":"the search stopped at 10 states"}]}"#, 2), "incomplete");
         assert_eq!(verdict(r#"{"exit_code":3,"message":"cannot follow a raw pointer"}"#, 3), "refused");
+        assert_eq!(verdict(r#"{"exit_code":2,"message":"the search spent its work limit","claims":[{"id":"a","outcome":"open","reason":"z3 gave up"}]}"#, 2), "incomplete");
     }
 
     #[test]
     fn what_the_program_printed_decides_nothing() {
         // A broken claim, a trace and the program's output that names a work limit: still violated,
         // and an undecided run whose output says "gave up" is only incomplete.
-        assert_eq!(verdict(r#"{"exit_code":1,"stdout":"work limit"}"#, 1), "violated");
-        assert_eq!(verdict(r#"{"exit_code":2,"stdout":"z3 gave up","stderr":"work limit","claims":[{"id":"x","outcome":"broken","reason":"b: gave up"}]}"#, 2), "incomplete");
+        assert_eq!(verdict(r#"{"exit_code":1,"stdout":"work limit","cause":"work_limit"}"#, 1), "violated");
+        assert_eq!(verdict(r#"{"exit_code":2,"stdout":"z3 gave up","stderr":"work limit","claims":[{"id":"x","outcome":"broken","cause":"gave_up"}]}"#, 2), "incomplete");
     }
 
     #[test]

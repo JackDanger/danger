@@ -255,7 +255,7 @@ impl Found {
     fn broke(&mut self, kind: Kind, id: &str, line: Option<u32>, reason: String) {
         let trace = Some(evidence().trim_matches('\n').to_owned());
         let status = Answer::Broken { trace };
-        self.broken.push(Claim { kind, id: id.to_owned(), line, status, reason, next: String::new(), accepted: None });
+        self.broken.push(Claim { kind, id: id.to_owned(), line, status, reason, cause: None, next: String::new(), accepted: None });
     }
 }
 
@@ -853,7 +853,7 @@ fn settle(
             (Some(guard), Answer::Checked { .. }) => format!("{reason}, but its guard `{guard}` held in none of them"),
             _ => reason,
         };
-        Claim { kind, id, line: None, status, reason, next, accepted: None }
+        Claim { kind, id, line: None, status, reason, cause: None, next, accepted: None }
     });
     Answers { claims: claims.collect(), refused, states: Some(states as u64), cut: found.cut, stopped: matches!(verdict, Verdict::Incomplete), growing }
 }

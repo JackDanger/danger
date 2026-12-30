@@ -543,7 +543,7 @@ fn unanswered(report: &Report, reason: &str, next: &str) -> Answers {
 }
 
 fn answer(kind: Kind, id: &str, status: Status, reason: &str, next: &str) -> Claim {
-    Claim { kind, id: id.to_owned(), line: None, status, reason: reason.to_owned(), next: next.to_owned(), accepted: None }
+    Claim { kind, id: id.to_owned(), line: None, status, reason: reason.to_owned(), cause: None, next: next.to_owned(), accepted: None }
 }
 
 /// A short search, then the proof, then with `on` the rest of the search if it could still settle

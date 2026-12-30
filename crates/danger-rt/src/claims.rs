@@ -88,6 +88,22 @@ impl Status {
     }
 }
 
+/// Why the prover left a claim open without refuting it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    GaveUp,
+    WorkLimit,
+}
+
+impl Cause {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::GaveUp => "gave_up",
+            Self::WorkLimit => "work_limit",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claim {
     pub kind: Kind,
@@ -97,6 +113,8 @@ pub struct Claim {
     pub status: Status,
     /// Why it has this status, in one sentence.
     pub reason: String,
+    /// Typed prover cause when left open by Z3 giving up or spending its work limit.
+    pub cause: Option<Cause>,
     /// The one thing to do next. Empty once settled.
     pub next: String,
     /// The source's reason for living without an answer.
@@ -417,6 +435,7 @@ impl Answers {
                 line: if at == "-" { None } else { Some(at.parse().ok()?) },
                 status,
                 reason: unescape(reason)?,
+                cause: None,
                 next: unescape(next)?,
                 accepted: read_optional(accepted)?,
             });
@@ -461,7 +480,7 @@ mod tests {
     }
 
     fn claim(id: &str, status: Status) -> Claim {
-        Claim { kind: Kind::Invariant, id: id.into(), line: None, status, reason: String::new(), next: String::new(), accepted: None }
+        Claim { kind: Kind::Invariant, id: id.into(), line: None, status, reason: String::new(), cause: None, next: String::new(), accepted: None }
     }
 
     fn proved(scope: Scope, given: &[&str]) -> Status {
