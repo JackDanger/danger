@@ -670,8 +670,19 @@ pub fn lint(program: &Program, tokens: &[Token], prod: Option<&[Token]>, marks: 
         used_consts: BTreeSet::new(),
         used_lines: BTreeSet::new(),
     };
+    // What a `record` writes: its fit checks compare with the field's largest value, which is the
+    // field's width, not the model's shape.
+    let generated: BTreeSet<String> = program
+        .records
+        .iter()
+        .flat_map(|r| {
+            let p = r.prefix();
+            let fields = r.fields.iter().flat_map(|f| [format!("{p}_{}", f.name), format!("{p}_set_{}", f.name)]).collect::<Vec<_>>();
+            [format!("{p}_pack"), format!("{p}_fits"), format!("{p}_unpack")].into_iter().chain(fields)
+        })
+        .collect();
     for item in &program.rust_items {
-        if item.keyword != "fn" || item.only == Some(Only::Model) {
+        if item.keyword != "fn" || item.only == Some(Only::Model) || item.name.as_ref().is_some_and(|n| generated.contains(n)) {
             continue;
         }
         linter.function = item.name.clone().unwrap_or_default();
@@ -791,5 +802,20 @@ mod tests {
         let ow = shapes.iter().find(|s| s.name == "OW").unwrap();
         assert_eq!((ow.model, ow.prod, ow.declared), (41, 397, false));
         assert!(shapes.iter().all(|s| s.name != "K"));
+    }
+
+    #[test]
+    fn a_records_fit_checks_are_its_widths_not_a_shape() {
+        // `a: u1` checks `a <= 1`, a bound that stops at 2, the model's NH; it is the field's width.
+        let source = "pub const NH: u64 = 2;\nrecord R packs u64 { a: u1, b: u8 }\npub fn f(x: u64) -> u64 { r_pack(x & 1, 0) }\npub fn g(h: u64) -> bool { h <= 1 }\n";
+        let prod = crate::lexer::lex("pub const NH: u64 = 64;").unwrap();
+        let tokens = crate::lexer::lex(source).unwrap();
+        let program = crate::parser::parse(tokens.clone()).unwrap();
+        let (tokens, codes) = crate::codes::expand(tokens).unwrap();
+        let (tokens, _) = expand(crate::records::expand(tokens, &codes).unwrap().0).unwrap();
+        let report = lint(&program, &tokens, Some(&prod), &BTreeSet::new()).unwrap();
+        let functions: Vec<&str> = report.found.iter().map(|f| f.function.as_str()).collect();
+        // The same bound written by hand is still found.
+        assert_eq!(functions, vec!["g"], "{:?}", report.found.iter().map(|f| &f.message).collect::<Vec<_>>());
     }
 }
