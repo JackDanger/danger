@@ -94,6 +94,11 @@ impl<K: Eq + Hash, V, H: BuildHasher> Table<K, V, H> {
         self.new.insert(key, value);
     }
 
+    /// What this copy has beyond what it shares, in any order.
+    pub fn news(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.new.iter()
+    }
+
     /// Does nothing while another copy is in use.
     pub fn settle(&mut self) {
         if let Some(old) = Arc::get_mut(&mut self.old) {

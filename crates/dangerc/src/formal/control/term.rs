@@ -1272,6 +1272,19 @@ impl Known for Memo {
 
 const SAMPLED_INDEXES: u64 = 64;
 
+/// What the terms of a copy are called where [`Terms::absorb`] put them.
+pub struct Renamed {
+    /// Those before this one have the same name in both.
+    from: usize,
+    to: Vec<T>,
+}
+
+impl Renamed {
+    pub fn of(&self, t: T) -> T {
+        (t as usize).checked_sub(self.from).map_or(t, |at| self.to[at])
+    }
+}
+
 impl Terms {
     /// Lets the copies made from now on share all terms that there are.
     pub fn settle(&mut self) {
@@ -1283,6 +1296,47 @@ impl Terms {
         earlier.settle();
         found.settle();
         picked.settle();
+    }
+
+    /// Adds the terms that `copy` made since it was made of these, when there were `from` of them, in the order in
+    /// which it made them. A constant that it made up becomes another one here.
+    pub fn absorb(&mut self, copy: &Terms, from: usize) -> Renamed {
+        let mut names = copy.names.iter().filter(|(t, _)| *t as usize >= from);
+        let mut now = Renamed { from, to: Vec::with_capacity(copy.len() - from) };
+        for t in from..copy.len() {
+            let (node, sort) = &copy.nodes[t];
+            let here = match node {
+                Node::Var(_) => {
+                    let (_, name) = names.next().expect("each constant has a name");
+                    self.fresh(name, *sort)
+                }
+                Node::Bool(_) | Node::Bv(..) => self.add(node.clone(), *sort),
+                Node::Constant(value) => self.add(Node::Constant(now.of(*value)), *sort),
+                Node::Lambda(bound, body) => self.add(Node::Lambda(now.of(*bound), now.of(*body)), *sort),
+                Node::App(op, args) => {
+                    let mut args: Vec<T> = args.iter().map(|a| now.of(*a)).collect();
+                    if matches!(op.as_str(), "and" | "or" | "=") {
+                        args.sort_unstable();
+                    }
+                    let here = self.app(op, &args, *sort);
+                    if op == "get" {
+                        let reads = self.reads.entry(args[0]).or_default();
+                        if !reads.contains(&here) {
+                            reads.push(here);
+                        }
+                    }
+                    here
+                }
+            };
+            now.to.push(here);
+        }
+        for ((array, index), value) in copy.picked.news() {
+            self.picked.insert((now.of(*array), now.of(*index)), now.of(*value));
+        }
+        for ((map, key), value) in copy.found.news() {
+            self.found.insert((now.of(*map), key.iter().map(|t| now.of(*t)).collect()), now.of(*value));
+        }
+        now
     }
 
     /// What [`Self::select`] found that `array` reads at `index`.
@@ -1676,6 +1730,44 @@ mod tests {
             memo.clear();
             vars.iter().zip(&given).for_each(|(t, v)| memo.put(*t, Value::Word(*v)));
             assert_eq!(terms.value(open, &mut memo, &mut pick), Value::Word(terms.as_bv(folded).unwrap()));
+        }
+    }
+
+    /// Two copies each make up a constant and build a term with it. Where the terms are put back together, both terms
+    /// have the value that they had in their copy, and the constants are two.
+    #[test]
+    fn a_term_of_a_copy_means_the_same_where_it_is_put_back() {
+        for seed in 1..1000 {
+            let mut terms = Terms::default();
+            let mut dice = Dice(seed * 0x9e37_79b9);
+            let word = Sort::Scalar(Scalar::Bv(8));
+            let shared: Vec<T> = (0..2).map(|_| terms.fresh("v", word)).collect();
+            build(&mut terms, &shared, &mut dice, 3);
+            terms.settle();
+            let from = terms.len();
+            let made: Vec<(Terms, T, T)> = (0..2)
+                .map(|_| {
+                    let mut copy = terms.clone();
+                    let own = copy.fresh("own", word);
+                    let built = build(&mut copy, &[shared[0], shared[1], own], &mut dice, 4);
+                    (copy, own, built)
+                })
+                .collect();
+            let mut constants = Set::default();
+            for (copy, own, built) in &made {
+                let now = terms.absorb(copy, from);
+                assert!(constants.insert(now.of(*own)), "seed {seed}: one constant for two");
+                assert!(shared.iter().all(|t| now.of(*t) == *t));
+                for _ in 0..8 {
+                    let values: Vec<u64> = (0..3).map(|_| dice.roll(256)).collect();
+                    let value = |terms: &Terms, own: T, built: T| {
+                        let mut memo = Memo::new(terms.len());
+                        [shared[0], shared[1], own].iter().zip(&values).for_each(|(t, v)| memo.put(*t, Value::Word(*v)));
+                        terms.word(built, &mut memo, &mut |_| panic!("every constant is given"))
+                    };
+                    assert_eq!(value(&terms, now.of(*own), now.of(*built)), value(copy, *own, *built), "seed {seed}: {}", copy.inline(*built));
+                }
+            }
         }
     }
 }

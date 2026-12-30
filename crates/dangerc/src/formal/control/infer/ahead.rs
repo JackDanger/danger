@@ -271,7 +271,7 @@ impl Search<'_, '_> {
     }
 
     /// A search for the same claims that shares nothing that changes.
-    fn apart<'m>(&'m self, meter: &'m Meter) -> Search<'m, 'm> {
+    pub(super) fn apart<'m>(&'m self, meter: &'m Meter) -> Search<'m, 'm> {
         Search {
             system: self.system,
             terms: self.terms.clone(),

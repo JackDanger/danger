@@ -10,6 +10,7 @@ mod ask;
 mod builtin;
 mod demands;
 mod directed;
+mod each;
 mod eventual;
 mod measured;
 mod messages;
@@ -343,6 +344,17 @@ struct Chosen {
     skolems: Vec<T>,
     partial: bool,
     sought: bool,
+}
+
+/// The constants that a claim reads and where it may overflow, unless each step has to read it again.
+type GoalReads = Option<(Set, Vec<Site>)>;
+
+/// What a look at the claims of one step adds to its case.
+struct Focused {
+    lenses: Vec<Option<Lens>>,
+    given: Vec<T>,
+    spilled: Vec<Site>,
+    presumed: Vec<Site>,
 }
 
 /// The hypotheses about a step, read at the few messages that one claim and the step speak of.
@@ -1145,7 +1157,7 @@ impl Search<'_, '_> {
         // The leaf terms of `system.state` that each non-step goal reads: a step that writes none
         // of them preserves the goal identically.
         let generic = self.generic.clone();
-        let mut goal_reads: Vec<Option<(Set, Vec<Site>)>> = Vec::with_capacity(self.goals.len());
+        let mut goal_reads: Vec<GoalReads> = Vec::with_capacity(self.goals.len());
         for (g, goal) in self.goals.iter().enumerate() {
             if !mail || goal.step || self.covers[g].is_some() {
                 goal_reads.push(None);
@@ -1163,165 +1175,177 @@ impl Search<'_, '_> {
             }
         }
         let pool_families: BTreeSet<usize> = pool.iter().filter_map(|p| Some(p.said.as_ref()?.family)).collect();
+        let (goal_reads, pool_families) = (&goal_reads, &pool_families);
+        let one = |own: &mut Search<'_, '_>, step: &Transition| own.case(step, (pool, pool_families, goal_reads), overflow, alone);
+        if mail {
+            return self.each_step(|own, place| one(own, &system.transitions[place]));
+        }
         let mut out = Vec::with_capacity(system.transitions.len());
         for step in &system.transitions {
             let built = self.terms.len();
-            let mut pre = system.state.clone();
-            pre.slots[step.slot].pc = self.terms.bv(16, step.from as u64);
-            let mut given = step.when.clone();
-            given.extend(&system.shape);
-            given.extend(&step.tallied.bounds);
-            let mut sides = step.tallied.sides.clone();
-            sides.extend(system.witnesses.related(&system.world, &mut self.terms, &pre));
-            sides.retain(|group| group.iter().all(|s| self.terms.as_bool(s.gives) != Some(true)));
-            sides.sort_unstable();
-            sides.dedup();
-            for site in &step.sites {
-                if site.kind == Kind::Panic || (site.kind == Kind::Overflow && overflow == Overflow::Excluded) {
-                    given.push(self.terms.not(site.when));
-                }
-            }
-            let groups = system.world.mail.groups(&system.state);
-            let mut keys = Keys::new();
-            for &f in &pool_families {
-                if let Some(g) = self.generic.get(&group(f)) {
-                    keys.insert(group(f), g.clone());
-                }
-            }
-            for choice in step.arrival.iter().flat_map(|a| &a.choices) {
-                keys.entry(group(choice.family)).or_default().push(choice.key.clone());
-            }
-            let kept = self.working_on(&pre, step.slot, &mut keys)?;
-            named(&self.terms, &groups, &given, &mut keys);
-            let own = given.len();
-            let (before, after) = (watched(&mut self.terms, system, &pre), watched(&mut self.terms, system, &step.next));
-            let fresh = self.cells();
-            let implied = self.implied((&after, &step.next), fresh[0]);
-            let writes = step_writes(&self.terms, &system.state, &step.next);
-            let mut stated = Vec::with_capacity(self.goals.len());
-            for (g, goal) in self.goals.iter().enumerate() {
-                if let (Some(w), Some((r, base_over))) = (&writes, &goal_reads[g]) {
-                    if r.is_disjoint(w) {
-                        if overflow == Overflow::Excluded && !goal.helper && !base_over.is_empty() && quantifiers(system, goal) == 0 {
-                            let over: Vec<T> = base_over.iter().map(|s| s.when).collect();
-                            let over = self.terms.or(&over);
-                            let fine = self.terms.not(over);
-                            given.push(fine);
-                        }
-                        stated.push(Claim {
-                            holds: self.terms.bool(true),
-                            overflows: Vec::new(),
-                            spared: Vec::new(),
-                            panics: Vec::new(),
-                            skolems: Vec::new(),
-                            sought: false,
-                            tried: Vec::new(),
-                            unshown: false,
-                            unsettled: false,
-                            partial: false,
-                            read: Vec::new(),
-                        });
-                        continue;
-                    }
-                }
-                let old = (!goal.helper).then_some(&pre);
-                let mut c = self.stated_by(&step.next, old, goal, Reading::Claim(Vec::new()), overflow, (&keys, &[]))?;
-                if let Some(kept) = self.covers[g].as_ref().and_then(|c| c.kept(&mut self.terms, system, (&before, &pre), (&after, &step.next), fresh[0])) {
-                    let any: Vec<T> = [kept].into_iter().chain(implied[g].as_ref().map(|i| i.flag)).chain(c.spared.iter().map(|s| s.when)).collect();
-                    c.holds = self.terms.or(&any);
-                }
-                stated.push(c);
-            }
-            let mut roots: Vec<T> = if mail { step.when.clone() } else { stated.iter().map(|c| c.holds).collect() };
-            if !mail {
-                roots.extend(stated.iter().flat_map(|c| &c.skolems));
-                roots.extend(&given);
-            }
-            if mail {
-                roots.extend(sides.iter().flatten().map(|s| s.unless));
-            }
-            named(&self.terms, &groups, &roots, &mut keys);
-            for v in view(&self.terms, &step.next).arrays.values() {
-                roots.extend(words(v));
-            }
-            if !mail {
-                roots.push(after.slots[step.slot].pc);
-                roots.extend(after.slots[step.slot].locals.values().map(|l| l.0));
-            }
-            let sought = stated.iter().any(|c| c.sought);
-            let mut held = Vec::new();
-            if sought {
-                held.extend(before.slots[step.slot].locals.values().filter(|(_, shape)| *shape == super::cover::LONG).map(|l| l.0));
-            }
-            let mut at = self.places(&roots, &held);
-            at.extend(&fresh);
-            let Assumed { known, members, mut network, spilled: presumable } = if alone {
-                let mut net_roots = roots.clone();
-                net_roots.extend(&given);
-                let asked: Vec<T> = sides.iter().flatten().map(|s| s.unless).collect();
-                let met = if mail && !asked.is_empty() { system.world.mail.witnesses(&system.world, &mut self.terms, &pre, &asked, &mut keys, &mut BTreeSet::new()) } else { Vec::new() };
-                let mut network = self.network(&pre, &keys, &net_roots)?;
-                network.extend(met);
-                Assumed { known: vec![None; self.goals.len()], members: Vec::new(), network, spilled: Vec::new() }
-            } else {
-                self.assumed(&pre, &roots, &mut keys, &at, overflow)?
-            };
-            network.extend(kept);
-            if sought {
-                self.seeks = true;
-                let mut among: Vec<T> = self.terms.indexes(&known.iter().flatten().copied().collect::<Vec<T>>());
-                among.extend(&at);
-                among.extend(members);
-                among.sort_unstable();
-                among.dedup();
-                for (c, goal) in stated.iter_mut().zip(self.goals).filter(|(c, _)| c.sought) {
-                    let old = (!goal.helper).then_some(&pre);
-                    *c = self.stated_by(&step.next, old, goal, Reading::Claim(among.clone()), overflow, (&keys, &c.skolems))?;
-                }
-            }
-            let (mut claims, mut spilled, mut chosen, mut risky) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            for (g, (c, goal)) in stated.into_iter().zip(self.goals).enumerate() {
-                chosen.push(Chosen { skolems: c.skolems.clone(), partial: c.partial, sought: c.sought });
-                if goal.step {
-                    risky.extend(c.overflows.iter().chain(&c.panics).map(|s| (g, s.clone())));
-                }
-                claims.push(Some(self.exact(c, overflow, goal, &mut given, &mut spilled)));
-            }
-            let mut presumed = Vec::new();
-            if mail && overflow == Overflow::Excluded {
-                given.extend(presumable.iter().filter(|(_, s)| s.reached == Reached::Always).map(|(_, s)| self.terms.not(s.when)));
-                presumed.extend(presumable.into_iter().filter(|(g, _)| chosen[*g].partial).map(|(_, s)| s));
-            }
-            let (counts, tallies) = self.counted(pool, (&after, &step.next), &implied);
-            let terms = &mut self.terms;
-            let (before, after) = (watched(terms, system, &pre), watched(terms, system, &step.next));
-            let generic = &self.generic;
-            out.push(Case {
-                own,
-                given,
-                before: pool.iter().map(|g| instances(terms, system, (&before, &pre), g, &at, &keys)).collect(),
-                after: pool.iter().map(|g| shown(terms, system, Some(&before), (&after, &step.next), g, &fresh, generic)).collect(),
-                counts,
-                tallies,
-                implied,
-                focus: Vec::new(),
-                chosen,
-                claims,
-                known,
-                network,
-                keys,
-                spilled,
-                presumed,
-                at,
-                risky,
-                sides,
-                denied: BTreeSet::new(),
-                settled: Vec::new(),
-                aside: None,
-            });
+            out.push(one(self, step)?);
             self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
         }
         Ok(out)
+    }
+
+    /// One step, with what is known before it.
+    fn case(&mut self, step: &Transition, (pool, pool_families, goal_reads): (&[Fact], &BTreeSet<usize>, &[GoalReads]), overflow: Overflow, alone: bool) -> Result<Case, Halt> {
+        let system = self.system;
+        let mail = !system.world.mail.families.is_empty();
+        let mut pre = system.state.clone();
+        pre.slots[step.slot].pc = self.terms.bv(16, step.from as u64);
+        let mut given = step.when.clone();
+        given.extend(&system.shape);
+        given.extend(&step.tallied.bounds);
+        let mut sides = step.tallied.sides.clone();
+        sides.extend(system.witnesses.related(&system.world, &mut self.terms, &pre));
+        sides.retain(|group| group.iter().all(|s| self.terms.as_bool(s.gives) != Some(true)));
+        sides.sort_unstable();
+        sides.dedup();
+        for site in &step.sites {
+            if site.kind == Kind::Panic || (site.kind == Kind::Overflow && overflow == Overflow::Excluded) {
+                given.push(self.terms.not(site.when));
+            }
+        }
+        let groups = system.world.mail.groups(&system.state);
+        let mut keys = Keys::new();
+        for &f in pool_families {
+            if let Some(g) = self.generic.get(&group(f)) {
+                keys.insert(group(f), g.clone());
+            }
+        }
+        for choice in step.arrival.iter().flat_map(|a| &a.choices) {
+            keys.entry(group(choice.family)).or_default().push(choice.key.clone());
+        }
+        let kept = self.working_on(&pre, step.slot, &mut keys)?;
+        named(&self.terms, &groups, &given, &mut keys);
+        let own = given.len();
+        let (before, after) = (watched(&mut self.terms, system, &pre), watched(&mut self.terms, system, &step.next));
+        let fresh = self.cells();
+        let implied = self.implied((&after, &step.next), fresh[0]);
+        let writes = step_writes(&self.terms, &system.state, &step.next);
+        let mut stated = Vec::with_capacity(self.goals.len());
+        for (g, goal) in self.goals.iter().enumerate() {
+            if let (Some(w), Some((r, base_over))) = (&writes, &goal_reads[g]) {
+                if r.is_disjoint(w) {
+                    if overflow == Overflow::Excluded && !goal.helper && !base_over.is_empty() && quantifiers(system, goal) == 0 {
+                        let over: Vec<T> = base_over.iter().map(|s| s.when).collect();
+                        let over = self.terms.or(&over);
+                        let fine = self.terms.not(over);
+                        given.push(fine);
+                    }
+                    stated.push(Claim {
+                        holds: self.terms.bool(true),
+                        overflows: Vec::new(),
+                        spared: Vec::new(),
+                        panics: Vec::new(),
+                        skolems: Vec::new(),
+                        sought: false,
+                        tried: Vec::new(),
+                        unshown: false,
+                        unsettled: false,
+                        partial: false,
+                        read: Vec::new(),
+                    });
+                    continue;
+                }
+            }
+            let old = (!goal.helper).then_some(&pre);
+            let mut c = self.stated_by(&step.next, old, goal, Reading::Claim(Vec::new()), overflow, (&keys, &[]))?;
+            if let Some(kept) = self.covers[g].as_ref().and_then(|c| c.kept(&mut self.terms, system, (&before, &pre), (&after, &step.next), fresh[0])) {
+                let any: Vec<T> = [kept].into_iter().chain(implied[g].as_ref().map(|i| i.flag)).chain(c.spared.iter().map(|s| s.when)).collect();
+                c.holds = self.terms.or(&any);
+            }
+            stated.push(c);
+        }
+        let mut roots: Vec<T> = if mail { step.when.clone() } else { stated.iter().map(|c| c.holds).collect() };
+        if !mail {
+            roots.extend(stated.iter().flat_map(|c| &c.skolems));
+            roots.extend(&given);
+        }
+        if mail {
+            roots.extend(sides.iter().flatten().map(|s| s.unless));
+        }
+        named(&self.terms, &groups, &roots, &mut keys);
+        for v in view(&self.terms, &step.next).arrays.values() {
+            roots.extend(words(v));
+        }
+        if !mail {
+            roots.push(after.slots[step.slot].pc);
+            roots.extend(after.slots[step.slot].locals.values().map(|l| l.0));
+        }
+        let sought = stated.iter().any(|c| c.sought);
+        let mut held = Vec::new();
+        if sought {
+            held.extend(before.slots[step.slot].locals.values().filter(|(_, shape)| *shape == super::cover::LONG).map(|l| l.0));
+        }
+        let mut at = self.places(&roots, &held);
+        at.extend(&fresh);
+        let Assumed { known, members, mut network, spilled: presumable } = if alone {
+            let mut net_roots = roots.clone();
+            net_roots.extend(&given);
+            let asked: Vec<T> = sides.iter().flatten().map(|s| s.unless).collect();
+            let met = if mail && !asked.is_empty() { system.world.mail.witnesses(&system.world, &mut self.terms, &pre, &asked, &mut keys, &mut BTreeSet::new()) } else { Vec::new() };
+            let mut network = self.network(&pre, &keys, &net_roots)?;
+            network.extend(met);
+            Assumed { known: vec![None; self.goals.len()], members: Vec::new(), network, spilled: Vec::new() }
+        } else {
+            self.assumed(&pre, &roots, &mut keys, &at, overflow)?
+        };
+        network.extend(kept);
+        if sought {
+            self.seeks = true;
+            let mut among: Vec<T> = self.terms.indexes(&known.iter().flatten().copied().collect::<Vec<T>>());
+            among.extend(&at);
+            among.extend(members);
+            among.sort_unstable();
+            among.dedup();
+            for (c, goal) in stated.iter_mut().zip(self.goals).filter(|(c, _)| c.sought) {
+                let old = (!goal.helper).then_some(&pre);
+                *c = self.stated_by(&step.next, old, goal, Reading::Claim(among.clone()), overflow, (&keys, &c.skolems))?;
+            }
+        }
+        let (mut claims, mut spilled, mut chosen, mut risky) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (g, (c, goal)) in stated.into_iter().zip(self.goals).enumerate() {
+            chosen.push(Chosen { skolems: c.skolems.clone(), partial: c.partial, sought: c.sought });
+            if goal.step {
+                risky.extend(c.overflows.iter().chain(&c.panics).map(|s| (g, s.clone())));
+            }
+            claims.push(Some(self.exact(c, overflow, goal, &mut given, &mut spilled)));
+        }
+        let mut presumed = Vec::new();
+        if mail && overflow == Overflow::Excluded {
+            given.extend(presumable.iter().filter(|(_, s)| s.reached == Reached::Always).map(|(_, s)| self.terms.not(s.when)));
+            presumed.extend(presumable.into_iter().filter(|(g, _)| chosen[*g].partial).map(|(_, s)| s));
+        }
+        let (counts, tallies) = self.counted(pool, (&after, &step.next), &implied);
+        let terms = &mut self.terms;
+        let (before, after) = (watched(terms, system, &pre), watched(terms, system, &step.next));
+        let generic = &self.generic;
+        Ok(Case {
+            own,
+            given,
+            before: pool.iter().map(|g| instances(terms, system, (&before, &pre), g, &at, &keys)).collect(),
+            after: pool.iter().map(|g| shown(terms, system, Some(&before), (&after, &step.next), g, &fresh, generic)).collect(),
+            counts,
+            tallies,
+            implied,
+            focus: Vec::new(),
+            chosen,
+            claims,
+            known,
+            network,
+            keys,
+            spilled,
+            presumed,
+            at,
+            risky,
+            sides,
+            denied: BTreeSet::new(),
+            settled: Vec::new(),
+            aside: None,
+        })
     }
 
     fn implied(&mut self, after: (&View, &State), at: T) -> Vec<Option<Implied>> {
@@ -1432,14 +1456,23 @@ impl Search<'_, '_> {
 
     /// Finds for each claim what the step's hypotheses say of the messages it speaks of.
     fn focus(&mut self, cases: &mut [Case], pool: &[Fact], alive: &[bool], proving: &[bool], overflow: Overflow) -> Result<(), Halt> {
-        let system = self.system;
-        for (step, case) in system.transitions.iter().zip(cases) {
-            let built = self.terms.len();
-            for (g, goal) in self.goals.iter().enumerate() {
-                let lens = if proving[g] { self.focus_one((step, case), g, (pool, alive), overflow, if goal.lemma && goal.by.is_none() { Among::Upto(g) } else { Among::Of(g) })? } else { None };
-                case.focus.push(lens);
+        let (system, goals) = (self.system, self.goals);
+        let whole: &[Case] = cases;
+        let seen = self.each_step(|own, place| {
+            let (step, mut case) = (&system.transitions[place], whole[place].clone());
+            let before = (case.given.len(), case.spilled.len(), case.presumed.len());
+            let mut lenses = Vec::with_capacity(goals.len());
+            for (g, goal) in goals.iter().enumerate() {
+                let among = if goal.lemma && goal.by.is_none() { Among::Upto(g) } else { Among::Of(g) };
+                lenses.push(if proving[g] { own.focus_one((step, &mut case), g, (pool, alive), overflow, among)? } else { None });
             }
-            self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
+            Ok(Focused { lenses, given: case.given.split_off(before.0), spilled: case.spilled.split_off(before.1), presumed: case.presumed.split_off(before.2) })
+        })?;
+        for (case, found) in cases.iter_mut().zip(seen) {
+            case.focus.extend(found.lenses);
+            case.given.extend(found.given);
+            case.spilled.extend(found.spilled);
+            case.presumed.extend(found.presumed);
         }
         Ok(())
     }
