@@ -270,35 +270,220 @@ fn parse_meta_def(line: &str) -> Option<usize> {
 const COPIED_CONSTANT_BYTES: usize = 4096;
 const COPIED_LINES: usize = 120;
 const COPIED_INLINE_LINES: usize = 600;
+const MAX_MODULE_SEGS: usize = 4;
+const STD_SPLITS: usize = 16;
+const FIXED_META_END: usize = 3;
 
-fn module_prefix(name: &str) -> &str {
+fn is_generic_crate(c: &str) -> bool {
+    matches!(
+        c,
+        "core"
+            | "alloc"
+            | "std"
+            | "tokio"
+            | "tracing"
+            | "futures"
+            | "futures_core"
+            | "futures_util"
+            | "pin_project_lite"
+            | "smallvec"
+            | "hashbrown"
+            | "indexmap"
+            | "serde"
+            | "serde_core"
+            | "chrono"
+            | "itertools"
+    )
+}
+
+fn is_stop_segment(seg: &str) -> bool {
+    seg.starts_with("closure-")
+        || seg.starts_with("block-")
+        || seg.starts_with("impl-")
+        || seg.starts_with("unnamed-constant-")
+        || matches!(seg, "async-block" | "future" | "Fn" | "FnMut" | "FnOnce" | "Drop")
+        || seg.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase())
+}
+
+fn is_fn_body_segment(seg: &str) -> bool {
+    seg.starts_with("closure-") || seg.starts_with("block-") || matches!(seg, "async-block" | "future")
+}
+
+fn clean_module_path(path: &str) -> &str {
+    let (parent, tail_is_body) = match path.rfind("::") {
+        Some(pos) => (&path[..pos], is_fn_body_segment(&path[pos + 2..])),
+        None => return path,
+    };
+    let mut ends: [usize; MAX_MODULE_SEGS] = [0; MAX_MODULE_SEGS];
+    let mut count = 0usize;
+    let mut start = 0usize;
+    let mut stopped_by_body = false;
+    let bytes = parent.as_bytes();
+    loop {
+        let mut end = start;
+        while end + 1 < bytes.len() && !(bytes[end] == b':' && bytes[end + 1] == b':') {
+            end += 1;
+        }
+        if end + 1 >= bytes.len() {
+            end = bytes.len();
+        }
+        let seg = &parent[start..end];
+        if is_stop_segment(seg) {
+            stopped_by_body = is_fn_body_segment(seg);
+            break;
+        }
+        if count < MAX_MODULE_SEGS {
+            ends[count] = end;
+            count += 1;
+        }
+        if end == bytes.len() || count == MAX_MODULE_SEGS {
+            break;
+        }
+        start = end + 2;
+    }
+    if (stopped_by_body || (tail_is_body && count > 0 && ends[count - 1] == parent.len())) && count >= 2 {
+        count -= 1;
+    }
+    if count == 0 {
+        let first_end = parent.find("::").unwrap_or(parent.len());
+        &parent[..first_end]
+    } else {
+        &parent[..ends[count - 1]]
+    }
+}
+
+fn owner_module_prefix(name: &str) -> &str {
     let s = name.strip_prefix("@\"").unwrap_or_else(|| name.strip_prefix('@').unwrap_or(name));
     let s = s.strip_suffix('"').unwrap_or(s);
     let end = s.find(['<', '#']).unwrap_or(s.len());
-    let path = &s[..end];
-    let Some(last_sep) = path.rfind("::") else {
-        return path;
-    };
-    let parent = &path[..last_sep];
-    let mut seps = 0usize;
-    let mut idx = 0usize;
-    let bytes = parent.as_bytes();
-    while idx + 1 < bytes.len() {
-        if bytes[idx] == b':' && bytes[idx + 1] == b':' {
-            seps += 1;
-            if seps == 3 {
-                return &parent[..idx];
+    let base = clean_module_path(&s[..end]);
+    let base_crate = base.split("::").next().unwrap_or(base);
+    if is_generic_crate(base_crate)
+        && let Some(lt) = s.find('<')
+    {
+        let args_end = s.rfind('#').filter(|&p| p > lt).unwrap_or(s.len());
+        let args = &s[lt + 1..args_end];
+        let ab = args.as_bytes();
+        let mut i = 0usize;
+        while i < ab.len() {
+            if ab[i].is_ascii_lowercase() && (i == 0 || !(ab[i - 1].is_ascii_alphanumeric() || ab[i - 1] == b'_' || ab[i - 1] == b':')) {
+                let pstart = i;
+                while i < ab.len() && (ab[i].is_ascii_alphanumeric() || matches!(ab[i], b'_' | b'-' | b':')) {
+                    i += 1;
+                }
+                let cand = &args[pstart..i];
+                if let Some(sep) = cand.find("::") {
+                    let c = &cand[..sep];
+                    if !is_generic_crate(c) && !c.starts_with("generated_") {
+                        return clean_module_path(cand);
+                    }
+                }
+            } else {
+                i += 1;
             }
-            idx += 2;
-        } else {
-            idx += 1;
         }
     }
-    parent
+    base
 }
 
-/// A shard may take this much text for one group of functions, however small the program is.
-const SMALLEST_GROUP_LIMIT: usize = 1 << 16;
+fn fallback_bucket(name: &str, count: usize) -> usize {
+    let key = owner_module_prefix(name);
+    if key.is_empty() {
+        return (fnv64(name.as_bytes()) as usize) % count;
+    }
+    let key_crate = key.split("::").next().unwrap_or(key);
+    if is_generic_crate(key_crate) && count > 1 {
+        let splits = STD_SPLITS.min(count);
+        let sub = (fnv64(name.as_bytes()) as usize) % splits;
+        ((fnv64(key.as_bytes()) as usize).wrapping_add(sub.wrapping_mul(0x9e3779b9))) % count
+    } else {
+        (fnv64(key.as_bytes()) as usize) % count
+    }
+}
+
+fn collect_ordered_meta_ids(text: &str, map: &mut FxHashMap<usize, usize>, next_id: &mut usize) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < len {
+        let b = bytes[i];
+        if b == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+            in_str = !in_str;
+            i += 1;
+        } else if !in_str && b == b'!' {
+            i += 1;
+            let num_start = i;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > num_start
+                && (i == len || !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_'))
+                && let Ok(id) = text[num_start..i].parse::<usize>()
+                && id >= FIXED_META_END
+            {
+                map.entry(id).or_insert_with(|| {
+                    let assigned = *next_id;
+                    *next_id += 1;
+                    assigned
+                });
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn rewrite_meta_ids(text: &str, map: &FxHashMap<usize, usize>, sink: &mut dyn FnMut(&[u8])) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut last = 0usize;
+    let mut in_str = false;
+    let mut num_buf = [0u8; 24];
+    while i < len {
+        let b = bytes[i];
+        if b == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+            in_str = !in_str;
+            i += 1;
+        } else if !in_str && b == b'!' {
+            let bang = i;
+            i += 1;
+            let num_start = i;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > num_start
+                && (i == len || !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_'))
+                && let Ok(id) = text[num_start..i].parse::<usize>()
+                && let Some(&mapped) = map.get(&id)
+            {
+                if bang > last {
+                    sink(&bytes[last..bang]);
+                }
+                let mut n = mapped;
+                let mut pos = num_buf.len();
+                loop {
+                    pos -= 1;
+                    num_buf[pos] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                pos -= 1;
+                num_buf[pos] = b'!';
+                sink(&num_buf[pos..]);
+                last = i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if last < len {
+        sink(&bytes[last..]);
+    }
+}
 
 struct Func {
     name: String,
@@ -362,64 +547,60 @@ struct Partition {
 }
 
 impl Partition {
-    /// A function that only one other function refers to goes to that function's shard, so LLVM
-    /// inlines it as it would in one module. The rest go by their names' hashes, which keeps a
-    /// shard the same, and its object cached, when functions elsewhere change.
     fn new(funcs: &[Func], refs: &[&[usize]], from_globals: &HashSet<usize>, count: usize, copies: bool) -> Self {
-        let mut referrers: Vec<Option<usize>> = vec![None; funcs.len()];
-        let mut is_root = vec![false; funcs.len()];
-        for (from, targets) in refs.iter().enumerate() {
+        let mut caller_count: Vec<u8> = vec![0; funcs.len()];
+        for targets in refs {
             for &to in *targets {
-                if referrers[to].is_some() {
-                    is_root[to] = true;
-                }
-                referrers[to] = Some(from);
+                caller_count[to] = caller_count[to].saturating_add(1);
             }
         }
-        for (index, referrer) in referrers.iter().enumerate() {
-            is_root[index] |= referrer.is_none() || from_globals.contains(&index);
-        }
-        let total: usize = funcs.iter().map(|func| func.text.len()).sum();
-        let largest_group = ((total / count).next_power_of_two() / 2).max(SMALLEST_GROUP_LIMIT);
-        let max_module_bytes = largest_group;
-        let mut module_bytes: FxHashMap<&str, usize> = FxHashMap::default();
-        for (index, func) in funcs.iter().enumerate() {
-            if is_root[index] {
-                *module_bytes.entry(module_prefix(&func.name)).or_insert(0) += func.text.len();
+        let propagatable: Vec<bool> = (0..funcs.len())
+            .map(|i| {
+                funcs[i].private
+                    && !from_globals.contains(&i)
+                    && caller_count[i] > 0
+                    && (funcs[i].name.contains('<') || (caller_count[i] == 1 && !funcs[i].name.contains("::")))
+            })
+            .collect();
+
+        const UNKNOWN: usize = usize::MAX;
+        const MULTI: usize = usize::MAX - 1;
+        let mut state: Vec<usize> = vec![UNKNOWN; funcs.len()];
+        let mut queue = std::collections::VecDeque::new();
+        for i in 0..funcs.len() {
+            if !propagatable[i] {
+                state[i] = fallback_bucket(&funcs[i].name, count);
+                queue.push_back(i);
             }
         }
-        let mut home = vec![usize::MAX; funcs.len()];
-        let mut roots: Vec<usize> = (0..funcs.len()).filter(|&index| is_root[index]).collect();
-        roots.extend((0..funcs.len()).filter(|&index| !is_root[index]));
-        let mut queue = std::collections::VecDeque::from(roots);
-        while let Some(root) = queue.pop_front() {
-            if home[root] != usize::MAX {
-                continue;
-            }
-            let prefix = module_prefix(&funcs[root].name);
-            let mbytes = module_bytes.get(prefix).copied().unwrap_or(0);
-            let bucket = if mbytes <= max_module_bytes && !prefix.is_empty() {
-                (fnv64(prefix.as_bytes()) as usize) % count
-            } else {
-                let splits = mbytes.div_ceil(max_module_bytes).max(1);
-                let sub = (fnv64(funcs[root].name.as_bytes()) as usize) % splits;
-                ((fnv64(prefix.as_bytes()) as usize).wrapping_add(sub.wrapping_mul(0x9e3779b9))) % count
-            };
-            let mut group = vec![root];
-            let mut size = 0;
-            while let Some(index) = group.pop() {
-                if home[index] != usize::MAX {
+        while let Some(u) = queue.pop_front() {
+            let su = state[u];
+            for &v in refs[u] {
+                if !propagatable[v] || state[v] == MULTI {
                     continue;
                 }
-                size += funcs[index].text.len();
-                if size > largest_group && index != root {
-                    queue.push_front(index);
+                let next = if su == MULTI {
+                    MULTI
+                } else if state[v] == UNKNOWN {
+                    su
+                } else if state[v] == su {
                     continue;
-                }
-                home[index] = bucket;
-                group.extend(refs[index].iter().copied().filter(|&to| !is_root[to]));
+                } else {
+                    MULTI
+                };
+                state[v] = next;
+                queue.push_back(v);
             }
         }
+        let home: Vec<usize> = (0..funcs.len())
+            .map(|i| {
+                if state[i] < count {
+                    state[i]
+                } else {
+                    fallback_bucket(&funcs[i].name, count)
+                }
+            })
+            .collect();
 
         let mut shards: Vec<Vec<usize>> = vec![Vec::new(); count];
         for (index, &bucket) in home.iter().enumerate() {
@@ -970,6 +1151,27 @@ impl Sharder {
                             .collect();
                         sorted_syms.sort_unstable();
                         let meta_ids = collect_meta(&meta_refs);
+                        let mut meta_remap: FxHashMap<usize, usize> = FxHashMap::default();
+                        let mut ordered_meta_ids: Vec<usize> = Vec::new();
+                        if meta_ids.iter().any(|&id| id >= FIXED_META_END) {
+                            let mut next_id = FIXED_META_END;
+                            for &(index, _) in bucket {
+                                if scans[index].meta_refs.iter().any(|&id| id >= FIXED_META_END) {
+                                    collect_ordered_meta_ids(&funcs[index].text, &mut meta_remap, &mut next_id);
+                                }
+                            }
+                            for &mid in &meta_ids {
+                                if mid >= FIXED_META_END {
+                                    meta_remap.entry(mid).or_insert_with(|| {
+                                        let assigned = next_id;
+                                        next_id += 1;
+                                        assigned
+                                    });
+                                }
+                            }
+                            ordered_meta_ids = meta_ids.clone();
+                            ordered_meta_ids.sort_unstable_by_key(|&id| meta_remap.get(&id).copied().unwrap_or(id));
+                        }
                         match emit_or_hit(&shard_path, &|sink| {
                             sink(header.as_bytes());
                             for &sym in &sorted_syms {
@@ -979,9 +1181,22 @@ impl Sharder {
                                     sink(gdecl.as_bytes());
                                 }
                             }
-                            for &(index, linkage) in bucket {
-                                for part in funcs[index].definition(linkage) {
-                                    sink(part.as_bytes());
+                            if meta_remap.is_empty() {
+                                for &(index, linkage) in bucket {
+                                    for part in funcs[index].definition(linkage) {
+                                        sink(part.as_bytes());
+                                    }
+                                }
+                            } else {
+                                for &(index, linkage) in bucket {
+                                    let parts = funcs[index].definition(linkage);
+                                    if scans[index].meta_refs.iter().any(|&id| id >= FIXED_META_END) {
+                                        sink(parts[0].as_bytes());
+                                        rewrite_meta_ids(parts[1], &meta_remap, sink);
+                                    } else {
+                                        sink(parts[0].as_bytes());
+                                        sink(parts[1].as_bytes());
+                                    }
                                 }
                             }
                             for &sym in &sorted_syms {
@@ -994,9 +1209,17 @@ impl Sharder {
                                 }
                             }
                             sink(attr_lines.as_bytes());
-                            for &mid in &meta_ids {
-                                if let Some(line) = meta_defs.get(&mid) {
-                                    sink(line.as_bytes());
+                            if meta_remap.is_empty() {
+                                for &mid in &meta_ids {
+                                    if let Some(line) = meta_defs.get(&mid) {
+                                        sink(line.as_bytes());
+                                    }
+                                }
+                            } else {
+                                for &mid in &ordered_meta_ids {
+                                    if let Some(line) = meta_defs.get(&mid) {
+                                        rewrite_meta_ids(line, &meta_remap, sink);
+                                    }
                                 }
                             }
                         }) {
@@ -1224,5 +1447,88 @@ declare i32 @rattle_personality(...)
         assert!(caller.contains("void @smaller() #0 {"), "{caller}");
         assert!(!caller.contains("define available_externally hidden void @frozen()"), "{caller}");
         assert!(caller.contains("@limit = available_externally hidden constant i64 42"), "{caller}");
+    }
+
+    #[test]
+    fn clean_module_path_groups_closures_and_impls() {
+        assert_eq!(
+            owner_module_prefix("@\"bixby_picture::capacity::plan_with_pickups::closure-48::FnMut::call_mut#45ab\""),
+            "bixby_picture::capacity"
+        );
+        assert_eq!(
+            owner_module_prefix("@\"bixby_picture::capacity::ProjectSuggestion::impl-Drop::drop#922e\""),
+            "bixby_picture::capacity"
+        );
+        assert_eq!(
+            owner_module_prefix("@\"bixby_dashboard::dashboard::pages::picture::render::closure-4::async-block::future::impl-Drop::drop#82eb\""),
+            "bixby_dashboard::dashboard::pages::picture"
+        );
+        assert_eq!(
+            owner_module_prefix("@\"alloc::alloc::allocate_one<tracing::instrument::Instrumented<bixby_dashboard::dashboard::briefing::api_briefing::closure-4>>#e6a3\""),
+            "bixby_dashboard::dashboard::briefing"
+        );
+    }
+
+    #[test]
+    fn loop_metadata_ids_are_canonicalized_per_shard() {
+        let ir = "\
+target triple = \"x86_64-unknown-linux-gnu\"
+!0 = !{!\"branch_weights\", i32 1, i32 2000}
+!7 = distinct !{!7, !{!\"llvm.loop.unroll.full\"}}
+attributes #0 = { nounwind }
+define void @caller() #0 {
+entry:
+  br label %entry, !llvm.loop !7
+}
+";
+        let (caller, _) = shard_of_caller(ir, false, "meta-canon");
+        assert!(caller.contains("!llvm.loop !3"), "{caller}");
+        assert!(caller.contains("!3 = distinct !{!3, !{!\"llvm.loop.unroll.full\"}}"), "{caller}");
+        assert!(!caller.contains("!7"), "{caller}");
+    }
+
+    #[test]
+    fn multi_caller_generic_stays_in_single_caller_module_shard() {
+        let ir = "\
+target triple = \"x86_64-unknown-linux-gnu\"
+attributes #0 = { nounwind }
+define void @\"app::mod_a::fn1#1\"() #0 {
+  call void @\"alloc::vec::push<u32>#1\"()
+  ret void
+}
+define void @\"app::mod_a::fn2#2\"() #0 {
+  call void @\"alloc::vec::push<u32>#1\"()
+  ret void
+}
+define internal void @\"alloc::vec::push<u32>#1\"() #0 {
+  call void @\"alloc::vec::grow<u32>#2\"()
+  ret void
+}
+define internal void @\"alloc::vec::grow<u32>#2\"() #0 {
+  ret void
+}
+";
+        let mut sharder = Sharder::new();
+        sharder.push_chunk(ir);
+        let dir = std::env::temp_dir().join(format!("mir-llvm-generic-local-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        sharder.write_to(&dir, 64, false, None).unwrap();
+        let files: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.unwrap().path();
+                if p.file_name().unwrap().to_str().unwrap().starts_with("shard_")
+                    && !p.file_name().unwrap().to_str().unwrap().contains("globals")
+                {
+                    Some(fs::read_to_string(p).unwrap())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(files.len(), 1, "all functions should land in app::mod_a's single shard");
+        assert!(files[0].contains("define internal void @\"alloc::vec::push<u32>#1\"()"));
+        assert!(files[0].contains("define internal void @\"alloc::vec::grow<u32>#2\"()"));
     }
 }
