@@ -84,6 +84,12 @@ Where one does not hold yet, the gap is a request below.
   granularity inside the emitter so per-operation atomic weakening can be justified
   without function-level digests.
 
+- **Prove overflow methods at the Rust contract boundary.** Translation validation checks
+  the low word and flag of signed and unsigned add, subtract and multiply from Rattle
+  MIR. The contract checker still reports `overflowing_add` as undecided. Done when
+  `danger build --verify-codegen` proves both fields for these methods directly from
+  Rust contracts and a false claim about either field produces a counterexample.
+
 - **Replay translation checks for unchanged functions.** `mir-llvm replay-codegen` checks
   all 145 SMT queries and their AnTT proofs for the 15 SQLite kernels on each invocation.
   Done when a one-function edit checks only affected proofs and tests still reject a

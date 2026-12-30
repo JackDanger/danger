@@ -93,6 +93,50 @@ else:
 """
 
 
+def overflow(tmp, llvm, mirror):
+    # One module per target. Optimize and prove the overflow flag on all
+    # 24 overloads, including the implicit AX result of a byte multiply.
+    definitions = {}
+    for width in (8, 16, 32, 64):
+        ty = f"i{width}"
+        pair = f"{{{ty}, i1}}"
+        for op in ("sadd", "uadd", "ssub", "usub", "smul", "umul"):
+            intrinsic = f"@llvm.{op}.with.overflow.{ty}"
+            name = f"check_{op}{width}"
+            definitions[name] = (
+                f"declare {pair} {intrinsic}({ty}, {ty})\n"
+                f"define i32 @{name}({ty} %a, {ty} %b) {{\nentry:\n"
+                f"  %p = call {pair} {intrinsic}({ty} %a, {ty} %b)\n"
+                f"  %ov = extractvalue {pair} %p, 1\n"
+                f"  %{name} = zext i1 %ov to i32\n"
+                f"  ret i32 %{name}\n}}\n")
+    for target in ("aarch64", "x86_64"):
+        path = tmp / f"overflow-{target}.ll"
+        path.write_text("".join(definitions.values()))
+        run(mirror, "verify-codegen", path, "--target", target)
+        report = json.loads(Path(str(path) + ".tvcert.json").read_text())
+        require(sorted(f["name"] for f in report["functions"]) == sorted(definitions),
+                "missing overflow proof")
+        print("PASS  24 signed and unsigned overflow flags for", target)
+        # Swap only the callee, leaving both declarations intact. Also
+        # suppress the observed flag, independently in the real backend.
+        for tool, label, name, old, new in (
+            ("opt", "ir-opt", "check_sadd32", "@llvm.sadd.with.overflow.i32(i32 %a, i32 %b)",
+             "@llvm.uadd.with.overflow.i32(i32 %a, i32 %b)"),
+            ("llc", "opt-asm", "check_smul64", "ret i32 %check_smul64", "ret i32 0"),
+        ):
+            bad = tmp / f"wrong-{tool}-{target}.ll"
+            shutil.copyfile(path, bad)
+            run(mirror, "verify-codegen", bad, "--target", target, "--fn", name,
+                rejects=f"{label}: translation counterexample",
+                overrides={"LLVM_BIN": str(tmp / tool), "TV_LLVM": str(llvm),
+                           "TV_MUTATE_FROM": old, "TV_MUTATE_TO": new})
+            require(not Path(str(bad) + ".tvcert.json").exists() and
+                    not Path(str(bad) + ".tvcert.json.tv").exists(),
+                    "published an incorrect overflow result")
+            print("PASS  rejected incorrect overflow flag for", target, label)
+
+
 def relocated(tmp, llvm, mirror, obj):
     # Reproduce the optional scripts/release.sh layout away from the build
     # tree. The real checker leaves a marker via its launcher so an accidental
@@ -255,6 +299,8 @@ exec "$@"
         require(not out.exists() and not (wrappers / "incorrect.o.tv").exists(),
                 "failed validation published an artifact")
         print("PASS  rejected incorrect code at", label)
+
+    overflow(tmp, llvm, mirror)
 
     platform_probe = {"LLVM_BIN": str(tmp / "llc"), "TV_LLVM": str(llvm),
                       "TV_ABI_PROBE": "platform"}

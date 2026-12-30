@@ -1425,3 +1425,178 @@ entry:
         .feasible(&bad(&format!("{intrinsic}\n!0 = !{{i32 0, i32 32}}"), &s))
         .unwrap();
 }
+
+#[test]
+fn overflow_tuples_match_mathematical_results_on_both_sides_of_each_boundary() {
+    let mut checker = Checker::default();
+    for w in [8, 16, 32, 64] {
+        let modulus = 1u128 << w;
+        let sign = modulus / 2;
+        let edges = [0, 1, 2, sign - 1, sign, sign + 1, modulus - 1];
+        let signed = |x: u128| (x ^ sign) as i128 - sign as i128;
+        for op in ["add", "sub", "mul"] {
+            let mut mismatch = Bv::bool(false);
+            for x in edges {
+                for y in edges {
+                    let result = match op {
+                        "add" => x + y,
+                        "sub" => x.wrapping_sub(y),
+                        _ => x * y,
+                    };
+                    let exact = match op {
+                        "add" => signed(x) + signed(y),
+                        "sub" => signed(x) - signed(y),
+                        _ => signed(x) * signed(y),
+                    };
+                    for (prefix, overflow) in [
+                        ("s", !(-(sign as i128)..sign as i128).contains(&exact)),
+                        ("u", result >= modulus),
+                    ] {
+                        let args = [x, y].map(|n| Val::scalar(Bv::lit(w, n)));
+                        let name = format!("@llvm.{prefix}{op}.with.overflow.i{w}");
+                        let Val::Overflow(low, flag) =
+                            intrinsic(&name, &args, Ty::Overflow(w)).unwrap()
+                        else {
+                            panic!("lost the overflow tuple");
+                        };
+                        mismatch = mismatch
+                            .or(&low.ok.and(&flag.ok).not())
+                            .or(&low.x.ne(&Bv::lit(w, result % modulus)))
+                            .or(&flag.x.ne(&Bv::bool(overflow)));
+                    }
+                }
+            }
+            checker.exclude(&format!("{op} i{w}"), &mismatch).unwrap();
+        }
+    }
+}
+
+#[test]
+fn overflow_requires_the_exact_declaration_and_propagates_poison_to_both_fields() {
+    let sig = scalar();
+    let valid = format!(
+        "declare {{ i32, i1 }} @llvm.ssub.with.overflow.i32(i32, i32)\n{}",
+        body(
+            "%a = call {i32, i1} @llvm.ssub.with.overflow.i32(i32 %x, i32 1)
+              %r = extractvalue {i32, i1} %a, 0
+              ret i32 %r"
+        )
+    );
+    let flag = valid.replace(
+        "%r = extractvalue {i32, i1} %a, 0",
+        "%b = extractvalue {i32, i1} %a, 1\n%r = zext i1 %b to i32",
+    );
+    let mut checker = Checker::default();
+    for ir in [&valid, &flag] {
+        checker.exclude("wrapping pair", &bad(ir, &sig)).unwrap();
+        checker
+            .feasible(&bad(
+                &ir.replace("i32 %x, i32 1", "i32 %x, i32 poison"),
+                &sig,
+            ))
+            .unwrap();
+    }
+    for invalid in [
+        valid.replace("i32, i32)", "i32, i64)"),
+        valid.replace("i32, i1 }", "i32, i8 }"),
+        valid.replace("overflow.i32", "overflow.i64"),
+        valid.replace("overflow.i32", "overflow.i32.extra"),
+        valid.replace("ssub", "sdiv"),
+        valid.replace("%a, 0", "%a, 2"),
+        valid.replace("i32 %x, i32 1", "i32 %x, i8 1"),
+    ] {
+        assert!(decode(&invalid, &sig).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn a_private_result_returns_only_the_bytes_written_on_that_path() {
+    let sig = scalar();
+    let caller = body(
+        "%out = alloca [8 x i8], align 8
+         store i32 99, ptr %out, align 4
+         call void @helper(ptr %out, i32 %x)
+         %r = load i32, ptr %out, align 4
+         ret i32 %r",
+    );
+    let helper = |instructions: &str| {
+        format!(
+            "{caller}
+define internal void @helper(ptr %out, i32 %arg) {{
+entry:
+    {instructions}
+    ret void
+}}"
+        )
+    };
+    let store = "store i32 %arg, ptr %out, align 4";
+    let direct = helper(store);
+    let nested = format!(
+        "{}
+define internal void @write(ptr %s, i32 %v) {{
+entry:
+    store i32 %v, ptr %s, align 4
+    ret void
+}}",
+        helper("call void @write(ptr %out, i32 %arg)")
+    );
+    for text in [&direct, &nested] {
+        let exits = decode(text, &sig).unwrap();
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0].value, sig.args()[0]);
+    }
+    let split = helper(
+        "%yes = icmp eq i32 %arg, 0
+         br i1 %yes, label %replace, label %leave
+         replace:
+         store i32 %arg, ptr %out, align 4
+         ret void
+         leave:",
+    );
+    let exits = decode(&split, &sig).unwrap();
+    assert_eq!(exits.len(), 2);
+    let zero = Bv::lit(32, 0);
+    let expected = sig.args()[0].eqv(&zero).ite(&zero, &Bv::lit(32, 99));
+    let mut checker = Checker::default();
+    for exit in exits {
+        checker
+            .exclude(
+                "path-specific return slot",
+                &exit
+                    .state
+                    .path
+                    .and(&exit.value.ne(&expected).or(&exit.state.bad)),
+            )
+            .unwrap();
+    }
+    for invalid in [
+        direct.replace("ptr %out, i32 %arg)", "ptr readonly %out, i32 %arg)"),
+        direct.replace(
+            "call void @helper(ptr %out",
+            "call void @helper(ptr readonly %out",
+        ),
+        nested.replace(
+            "@helper(ptr %out, i32 %arg)",
+            "@helper(ptr readonly %out, i32 %arg)",
+        ),
+        direct.replace("align 4\n    ret void", "align 16\n    ret void"),
+        helper("%p = getelementptr i8, ptr %out, i64 6\nstore i32 %arg, ptr %p, align 1"),
+        helper("store i8 1, ptr %out, align 1"),
+        helper("%local = alloca [1 x i8], align 1\nstore ptr %local, ptr %out, align 8"),
+        helper("store ptr %out, ptr %out, align 8"),
+        format!(
+            "{}\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)",
+            helper(
+                "%slot = alloca [8 x i8], align 8
+                    store ptr %slot, ptr %slot, align 8
+                    call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr %slot, i64 8, i1 false)"
+            )
+        ),
+        format!(
+            "{}\ndeclare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)",
+            helper("call void @llvm.lifetime.end.p0(i64 8, ptr %out)")
+        ),
+    ] {
+        assert!(decode(&invalid, &sig).is_err(), "{invalid}");
+    }
+}

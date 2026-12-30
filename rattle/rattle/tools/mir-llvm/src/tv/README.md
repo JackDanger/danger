@@ -246,6 +246,15 @@ and do not authenticate a publisher.
   encoder can use addition only when the operands have disjoint possible
   one bits. It derives the masks from constants and operations. The
   `packed_or` theorem establishes the rule under those mask bounds.
+* For the signed and unsigned [LLVM overflow intrinsics](https://llvm.org/docs/LangRef.html#arithmetic-with-overflow-intrinsics),
+  both the low result and overflow bit are defined on overflow. The
+  validator checks add, subtract and multiply on 8-, 16-, 32- and 64-bit
+  words. AnTT proves `product_low_eq` for operands widened before a
+  multiply. A high-half read retains its shift. The machine checks include
+  [IMUL](https://www.felixcloutier.com/x86/imul) and its defined CF and OF
+  flags, [SMULH](https://www.scs.stanford.edu/~zyedidia/arm64/smulh.html)
+  and the exact signedness and width of an
+  [extended comparison](https://www.scs.stanford.edu/~zyedidia/arm64/cmp_subs_addsub_ext.html).
 * Each [assumption bundle](https://llvm.org/docs/LangRef.html#assume-operand-bundles)
   for `noundef`, `nonnull`, alignment or dereferenceability must hold at the
   call. This includes the optional alignment offset and dynamic byte counts.
@@ -270,7 +279,11 @@ and do not authenticate a publisher.
   even if the return values agree. The `scalar_refinement` theorem
   derives the scalar relation by forgetting the final heap.
 * A helper can read through an explicit pointer parameter with the
-  required permissions. Loading a pointer stored inside a caller's
+  required permissions. For a void helper returning a tuple through a
+  private first argument, only that one stack allocation can be updated.
+  Each returning path carries its own integer fields and padding. A helper
+  cannot end its caller's allocation lifetime or return a pointer in the
+  slot, even via a copy. Loading a pointer stored inside a caller's
   stack cell gives no permission to follow it to another allocation,
   including through a local copy or nested call. This conservatively
   enforces the [LLVM argument memory restriction](https://llvm.org/docs/LangRef.html#fnattr-memory).
@@ -474,6 +487,27 @@ the same LLVM pipeline run separately. On Linux x86-64 it also links a
 small caller with the system C compiler and varies unused bits of Boolean
 and 16-bit arguments in 327,680 native calls. It tests variable shifts,
 dependent bounds, empty domains and a false solver-supplied witness.
+
+### Overflow methods from Rattle MIR
+
+The CLI suite tests all 24 scalar overflow intrinsics on both targets and
+rejects swapped signedness and a missing overflow flag. To also check the
+three translation steps for the Rattle methods, use the bundle and MIR
+cache of an existing release build from the same toolchain. Set
+`MIR_CACHE` to the directory containing `tv-release` and `stdlib-built`.
+Supply a new output directory. Omit `--native` on a cross build.
+
+```sh
+python3 -B rattle/rattle/tools/mir-llvm/src/tv/check_overflow.py \
+    kernels.o.tv --output overflow-results --rattle "$DANGER_TOOLCHAIN/bin/rattle" \
+    --cache "$MIR_CACHE" --native
+```
+
+The 72 functions return the low word, convert the flag to a word or use
+both fields in a branch. This test supplies its own `.pfacts` and starts
+at MIR. The frontend can still report an undecided contract for these
+methods. The native check compares the results with Python integers for
+every byte pair and for boundary and random inputs at the wider sizes.
 
 ### SQLite kernel integration test
 

@@ -32,7 +32,7 @@ def bundle(path):
     return Path(str(path) + ".tv")
 
 
-def evidence(root, name, fields, instances):
+def evidence(root, name, fields, instances, crate="contracts"):
     """Cross-check receipt hashes and proof coverage separately from replay."""
     payload, claimed = (root / (name + ".tvcert")).read_bytes().rsplit(b"instance ", 1)
     key = "translation_" + hashlib.sha256(payload).hexdigest()
@@ -40,7 +40,7 @@ def evidence(root, name, fields, instances):
     slots = [i for i, line in enumerate(instances) if line.startswith("pub " + key + " : ")]
     require(len(slots) == 1, f"missing or ambiguous proof instance for {name}")
     lines = payload.decode().splitlines()
-    require(lines[:2] == ["tvcert 1", "symbol contracts::" + name], f"wrong function {name}")
+    require(lines[:2] == ["tvcert 1", f"symbol {crate}::{name}"], f"wrong function {name}")
     for field, sha in fields.items():
         require(lines.count(f"{field} {sha}") == 1, f"wrong {field} binding for {name}")
 
@@ -75,7 +75,7 @@ def evidence(root, name, fields, instances):
     return lines, count
 
 
-def audit(obj, llvm):
+def audit(obj, llvm, kernels=KERNELS, crate="contracts"):
     """Check the actual object, an ordinary LLVM control and each binding."""
     root = bundle(obj)
     triple = (root / "inputs.tv").read_text().splitlines()[3]
@@ -91,20 +91,20 @@ def audit(obj, llvm):
     require(sha == digest(control / "code.o"), "installed object differs from control")
     symbols = run(llvm / "llvm-nm", "--defined-only", "--extern-only", obj)
     prefix = "_" if "apple" in triple else ""
-    for name in KERNELS:
+    for name in kernels:
         require(sum(l.split()[-2:] == ["T", prefix + name] for l in symbols.splitlines()) == 1,
                 f"{obj} does not define {name} exactly once")
-    require({p.stem for p in root.glob("*.tvcert")} == KERNELS, "wrong kernel selection")
+    require({p.stem for p in root.glob("*.tvcert")} == kernels, "wrong kernel selection")
     fields = {key: digest(root / path) for key, path in (
         ("inputs", "inputs.tv"), ("llvm", "input.ll"), ("opt-O3", "optimized.ll"),
         ("object", "code.o"), ("objdump", "code.asm"), ("composition", "src/TranslationValidation.antt")
     )}
     instances = [line for line in (root / "src/Instances.antt").read_text().splitlines()
                  if line.startswith("pub translation_")]
-    require(len(instances) == len(KERNELS), "wrong number of AnTT instances")
+    require(len(instances) == len(kernels), "wrong number of AnTT instances")
     identity, total = {}, 0
-    for name in sorted(KERNELS):
-        lines, count = evidence(root, name, fields, instances)
+    for name in sorted(kernels):
+        lines, count = evidence(root, name, fields, instances, crate)
         total += count
         keys = ("item ", "mir ", "abi ", "contract ")
         parts = [line for line in lines if line.startswith(keys)]

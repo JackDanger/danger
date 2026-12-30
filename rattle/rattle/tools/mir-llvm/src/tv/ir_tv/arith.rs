@@ -198,6 +198,27 @@ fn fits(op: &str, x: &Bv, y: &Bv, r: &Bv, signed: bool) -> Result<Bv> {
     })
 }
 
+/// LLVM returns the low word and a separate overflow bit. Both fields
+/// are defined even when the corresponding nsw/nuw operation would poison.
+pub(super) fn overflow_intrinsic(name: &str) -> Option<(&str, bool, u32)> {
+    let (kind, suffix) = name
+        .strip_prefix("@llvm.")?
+        .split_once(".with.overflow.i")?;
+    let bits = match suffix {
+        "8" => 8,
+        "16" => 16,
+        "32" => 32,
+        "64" => 64,
+        _ => return None,
+    };
+    let (signed, op) = if let Some(op) = kind.strip_prefix('s') {
+        (true, op)
+    } else {
+        (false, kind.strip_prefix('u')?)
+    };
+    matches!(op, "add" | "sub" | "mul").then_some((op, signed, bits))
+}
+
 /// Scalar overloads with the same return and first operand type. Do not
 /// accept a suggestive prefix or a differently mangled width.
 pub(super) fn scalar_intrinsic(name: &str) -> Option<(&str, u32)> {
@@ -303,23 +324,48 @@ pub(super) fn intrinsic(name: &str, args: &[Val], ty: Ty) -> Result<Val> {
             .ok_or("empty LLVM reduction")?;
         return Ok(Val::Int(vec![sum]));
     }
+    let (op, signed, w) =
+        overflow_intrinsic(name).ok_or_else(|| format!("unsupported LLVM call {name}"))?;
     let [x, y] = args else {
-        return Err(format!("unsupported LLVM call {name}"));
+        return Err("invalid overflow intrinsic arity".into());
     };
+    ensure(
+        ty == Ty::Overflow(w) && x.ty() == Ty::Int(w, 1) && y.ty() == x.ty(),
+        "mismatched LLVM overflow tuple or operands",
+    )?;
     let a = x.lane()?;
     let b = y.lane()?;
-    let w = a.x.bits();
-    ensure(w == b.x.bits(), "mismatched LLVM operands")?;
     let ok = a.ok.and(&b.ok);
-    if name == format!("@llvm.umul.with.overflow.i{w}") && ty == Ty::Overflow(w) {
-        let x = a.x.mul(&b.x);
-        let overflow = fits("mul", &a.x, &b.x, &x, false)?.not();
-        return Ok(Val::Overflow(
-            Lane { x, ok: ok.clone() },
-            Lane { x: overflow, ok },
-        ));
-    }
-    Err(format!("unsupported LLVM intrinsic {name}"))
+    let low = match op {
+        "add" => a.x.add(&b.x),
+        "sub" => a.x.sub(&b.x),
+        "mul" => a.x.mul(&b.x),
+        _ => return Err("unexpected LLVM overflow operation".into()),
+    };
+    // A signed product fits iff its upper bits replicate the sign bit
+    // of the truncated product. Keep that comparison explicit in both
+    // the bitvector and AnTT obligations.
+    let overflow = if op == "mul" && signed {
+        // An i8 product also fits exactly in a 32-bit temporary.
+        let wide = (w * 2).max(32);
+        let full = a.x.sext(wide).mul(&b.x.sext(wide));
+        if w == 64 {
+            // At doubleword width, test the upper word against bit 63
+            // replicated through every bit. The low word is x*y mod 2^64.
+            full.extract(127, 64).ne(&low.ashr(&Bv::lit(64, 63)))
+        } else {
+            full.ne(&full.trunc(w).sext(wide))
+        }
+    } else {
+        fits(op, &a.x, &b.x, &low, signed)?.not()
+    };
+    Ok(Val::Overflow(
+        Lane {
+            x: low,
+            ok: ok.clone(),
+        },
+        Lane { x: overflow, ok },
+    ))
 }
 
 impl Frame {

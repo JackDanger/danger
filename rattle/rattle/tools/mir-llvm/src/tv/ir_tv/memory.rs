@@ -155,7 +155,7 @@ impl Pointer {
                 let (id, off) = self.local()?;
                 let slot = f.slot(id)?;
                 ensure(
-                    !write || id >= f.floor,
+                    !write || id >= f.floor || f.out == Some(id),
                     "mutating caller stack through helper",
                 )?;
                 ensure(
@@ -192,6 +192,9 @@ pub(super) struct Slot {
     pub cells: BTreeMap<u32, Val>,
 }
 impl Slot {
+    pub fn integers_only(&self) -> bool {
+        self.cells.values().all(|v| matches!(v, Val::Int(_)))
+    }
     fn clear(&mut self, off: u32, n: u32) {
         self.cells
             .retain(|&k, v| k >= off + n || k + v.ty().bytes().unwrap_or(self.size) <= off)
@@ -403,6 +406,10 @@ impl Frame {
             overlap || d != s || doff >= soff + n || soff >= doff + n,
             "overlapping LLVM memcpy",
         )?;
+        ensure(
+            d >= self.floor || self.stack[s].integers_only(),
+            "LLVM pointer escape through result copy",
+        )?;
         let mut copied = Vec::new();
         for (&k, v) in self.stack[s].cells.range(soff..soff + n) {
             if k + v.ty().bytes()? <= soff + n {
@@ -491,6 +498,10 @@ impl Frame {
             let (id, off) = p.local()?;
             let slot = &mut self.stack[id];
             if let Some(v) = data {
+                ensure(
+                    id >= self.floor || matches!(v, Val::Int(_)),
+                    "LLVM pointer escape through result store",
+                )?;
                 v.demand(&mut self.state);
                 slot.clear(off, bytes);
                 slot.cells.insert(off, v);

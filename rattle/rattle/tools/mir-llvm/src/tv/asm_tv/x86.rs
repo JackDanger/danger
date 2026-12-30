@@ -307,20 +307,36 @@ impl Machine {
                 return Ok(Flow::Continue);
             }
             ("div" | "idiv", [src]) => return self.divide(ctx, src, op == "idiv"),
-            ("mul", [src]) => {
+            ("mul" | "imul", [src]) => {
                 let bits = width(src)?;
-                if !matches!(bits, 32 | 64) {
-                    return Err("unsupported narrow x86 multiply".into());
-                }
                 // Either input may alias either output. Finish both reads
-                // (including an effective address) before writing RDX:RAX.
-                let a = self.read("rax", bits)?.zext(bits * 2);
-                let b = self.operand(ctx, src, bits)?.zext(bits * 2);
+                // (including an effective address) before writing AX or DX:AX.
+                let signed = op == "imul";
+                let wide = if signed { (bits * 2).max(32) } else { bits * 2 };
+                let a = extend(&self.read("rax", bits)?, wide, signed);
+                let b = extend(&self.operand(ctx, src, bits)?, wide, signed);
                 let product = a.mul(&b);
+                let low = product.trunc(bits);
                 let high = product.extract(bits * 2 - 1, bits);
-                let carry = high.ne(&lit(bits, 0));
-                self.write("rax", product.trunc(bits).zext(64));
-                self.write("rdx", high.zext(64));
+                let carry = if signed {
+                    product.ne(&low.sext(wide))
+                } else {
+                    high.ne(&lit(bits, 0))
+                };
+                // Byte multiply defines AX alone. Word multiply preserves
+                // both parent registers above bit 15.
+                match bits {
+                    8 => self.put(ctx, "ax", product.trunc(16))?,
+                    16 => {
+                        self.put(ctx, "ax", low)?;
+                        self.put(ctx, "dx", high)?;
+                    }
+                    32 | 64 => {
+                        self.write("rax", low.zext(64));
+                        self.write("rdx", high.zext(64));
+                    }
+                    _ => return Err("unsupported x86 multiply width".into()),
+                }
                 self.flags = Flags {
                     c: Some(carry.clone()),
                     v: Some(carry),
@@ -354,10 +370,25 @@ impl Machine {
                 let bits = width(dst)?;
                 let a = self.operand(ctx, lhs, bits)?;
                 let b = self.operand(ctx, rhs, bits)?;
-                // Only the low product is modeled. Refuse later consumers
-                // of CF or OF rather than use stale flags.
-                self.flags = Flags::default();
-                (*dst, a.mul(&b))
+                // The two- and three-operand forms set CF and OF when the
+                // signed full product is not the sign extension of the low
+                // half. No other arithmetic flag is defined by IMUL.
+                let value = a.mul(&b);
+                let wide = bits * 2;
+                let full = a.sext(wide).mul(&b.sext(wide));
+                let overflow = if bits == 64 {
+                    // A 128-bit result fits when its high word consists
+                    // entirely of copies of the truncated result's sign.
+                    full.extract(127, 64).ne(&sign(&value).sext(64))
+                } else {
+                    full.ne(&full.trunc(bits).sext(wide))
+                };
+                self.flags = Flags {
+                    c: Some(overflow.clone()),
+                    v: Some(overflow),
+                    ..Flags::default()
+                };
+                (*dst, value)
             }
             ("cmp" | "test", [lhs, rhs]) => {
                 let bits = width(lhs)?;

@@ -409,6 +409,21 @@ impl<'a> Module<'a> {
         }
         let pure = "{ nocallback nofree nosync nounwind speculatable willreturn memory(none) }";
         let total = "{ nocallback nocreateundeforpoison nofree nosync nounwind speculatable willreturn memory(none) }";
+        if let Some((_, _, bits)) = overflow_intrinsic(name) {
+            // mir-llvm writes {i32, i1}, while opt prints { i32, i1 }.
+            // Compare tokens, including both field and operand widths.
+            let decl = format!("declare {{i{bits}, i1}} {name}(i{bits}, i{bits})");
+            let valid = group.is_none_or(|attrs| {
+                let attrs = attrs
+                    .strip_prefix("{ mustprogress ")
+                    .or_else(|| attrs.strip_prefix("{ "));
+                attrs.is_some_and(|s| s == &pure[2..] || s == &total[2..])
+            });
+            return ensure(
+                arity == 2 && valid && tokens(sig)? == tokens(&decl)?,
+                "unexpected LLVM overflow intrinsic declaration",
+            );
+        }
         if let Some((op, bits)) = scalar_intrinsic(name) {
             let (n, params) = match op {
                 "ctpop" | "bswap" => (1, format!("i{bits}")),
@@ -453,9 +468,7 @@ impl<'a> Module<'a> {
             | "declare void @llvm.lifetime.end.p0(ptr captures(none))" => {
                 "{ nocallback nofree nosync nounwind willreturn memory(argmem: readwrite) }"
             }
-            "declare i32 @llvm.vector.reduce.add.v4i32(<4 x i32>)"
-            | "declare {i32, i1} @llvm.umul.with.overflow.i32(i32, i32)"
-            | "declare {i64, i1} @llvm.umul.with.overflow.i64(i64, i64)" => pure,
+            "declare i32 @llvm.vector.reduce.add.v4i32(<4 x i32>)" => pure,
             _ => return Err(format!("unsupported LLVM intrinsic declaration {decl}")),
         };
         ensure(
@@ -606,6 +619,7 @@ impl<'a> Module<'a> {
                 match name {
                     Ok(s)
                         if scalar_intrinsic(s).is_some()
+                            || overflow_intrinsic(s).is_some()
                             || matches!(s, "@llvm.assume" | "@llvm.vector.reduce.add.v4i32") =>
                     {
                         op

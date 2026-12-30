@@ -42,9 +42,11 @@ struct Frame {
     state: State,
     regs: BTreeMap<String, Val>,
     stack: Vec<Slot>,
-    // Nested calls can read private arguments but cannot modify the caller's
-    // stack or leave pointers to deallocated slots in it.
+    // Ancestor slots are read-only except for the single private result
+    // of a void helper. That slot can contain integer fields and padding
+    // but never a pointer into a frame which is about to disappear.
     floor: usize,
+    out: Option<usize>,
     heap: bool,
     // Only the root has a checked Rust borrowing signature. IR attributes or
     // a helper call by themselves cannot establish an exclusive borrow.
@@ -53,7 +55,7 @@ struct Frame {
 }
 
 enum Stop {
-    Ret(State, Val),
+    Ret(State, Val, Option<(usize, Slot)>),
     Cut(String, Frame),
     Bad(State),
 }
@@ -69,12 +71,13 @@ impl Stop {
                 state,
                 value: Bv::lit(width.max(1), 0),
             }),
-            Self::Ret(state, Val::Void) if width == 0 => Ok(Exit {
+            Self::Ret(state, Val::Void, None) if width == 0 => Ok(Exit {
                 state,
                 value: Bv::bool(false),
             }),
-            Self::Ret(_, _) if width == 0 => Err("unexpected LLVM scalar result".into()),
-            Self::Ret(state, v) => Ok(Exit {
+            Self::Ret(_, _, None) if width == 0 => Err("unexpected LLVM scalar result".into()),
+            Self::Ret(_, _, Some(_)) => Err("unexpected private LLVM result at entry".into()),
+            Self::Ret(state, v, None) => Ok(Exit {
                 state,
                 value: v.lane()?.x.clone(),
             }),
@@ -325,6 +328,7 @@ impl<'a> Engine<'a> {
             state,
             regs: BTreeMap::new(),
             floor: stack.len(),
+            out: None,
             stack,
             heap,
             exclusive: None,
@@ -475,14 +479,41 @@ impl<'a> Engine<'a> {
                             }),
                     "unsupported or mismatched LLVM helper ABI",
                 )?;
+                // A tuple returned by mir-llvm is written through the
+                // first argument. Scope permission to this call, this one
+                // allocation and this return path. Ordinary access checks
+                // still enforce alignment, read/write attributes and bounds.
+                let out = match args.first() {
+                    Some(Val::Ptr(Pointer {
+                        origin: Origin::Stack(id),
+                        offset,
+                        write: true,
+                        ..
+                    })) if ty == Ty::Void
+                        && offset.constant() == Some(0)
+                        && (*id >= frame.floor || frame.out == Some(*id))
+                        && frame.stack.get(*id).is_some_and(Slot::integers_only) =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                };
                 let mut nested =
                     self.setup(&callee, args, frame.state.clone(), frame.stack.clone())?;
+                nested.out = out;
                 nested.heap &= frame.heap;
                 let mut next = Vec::new();
                 for stop in self.run(&callee, nested, None, &BTreeSet::new(), depth + 1)? {
                     match stop {
-                        Stop::Ret(state, mut v) => {
+                        Stop::Ret(state, mut v, written) => {
                             let mut resumed = frame.clone();
+                            if let Some((id, slot)) = written {
+                                ensure(
+                                    out == Some(id) && slot.integers_only(),
+                                    "invalid LLVM output slot",
+                                )?;
+                                resumed.stack[id] = slot;
+                            }
                             resumed.state = state;
                             metadata.apply(&mut v, &mut resumed.state)?;
                             resumed.attrs(self, &result_attrs, &mut v)?;
@@ -693,7 +724,8 @@ impl<'a> Engine<'a> {
                     if let Some(argument) = &frame.returned {
                         frame.state.require(&v.lane()?.x.eqv(argument));
                     }
-                    ends.push(Stop::Ret(frame.state, v));
+                    let written = frame.out.map(|id| (id, frame.stack.swap_remove(id)));
+                    ends.push(Stop::Ret(frame.state, v, written));
                 } else {
                     for (next, condition) in self.branches(&mut frame, term)? {
                         let mut fork = frame.clone();

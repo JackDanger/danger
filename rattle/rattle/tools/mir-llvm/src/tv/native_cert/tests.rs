@@ -830,3 +830,52 @@ fn a_pair_of_byte_stores_may_be_equal_at_different_addresses() {
     other.store(&a, &b);
     assert!(render(&left.ne(&other.array)).is_err());
 }
+
+#[test]
+fn low_word_product_lemma_cannot_certify_a_changed_operand_or_a_high_word() {
+    use super::super::certificate::{THEOREM, run_antt};
+    let root = arena();
+    let src = root.0.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("Lib.antt"),
+        "pub mod TranslationValidation\npub mod Product\n",
+    )
+    .unwrap();
+    fs::write(src.join("TranslationValidation.antt"), THEOREM).unwrap();
+
+    let a = Bv::var(8, "a");
+    let b = Bv::var(8, "b");
+    let full = a.sext(32).mul(&b.sext(32));
+    let low = full.zext(64).trunc(32).trunc(8);
+    let expected = a.mul(&b);
+    let file = src.join("Product.antt");
+    let correct = render(&low.ne(&expected)).unwrap();
+    assert!(correct.contains("(product_low 256 16777216 "));
+    assert!(correct.contains("grind product_low_eq"));
+    fs::write(&file, correct).unwrap();
+    run_antt(&root.0).unwrap();
+
+    let high = full.extract(15, 8);
+    let dropped = full.trunc(4).zext(16).trunc(8);
+    for (word, uses_lemma) in [
+        (a.sext(32).mul(&a.sext(32)).trunc(8), true),
+        (high, false),
+        (dropped, false),
+    ] {
+        let wrong = word.ne(&expected);
+        let proof = render(&wrong).unwrap();
+        // The four-bit cut must be retained even if evaluating that
+        // inner four-bit result also uses the product lemma.
+        assert_eq!(proof.contains("(product_low 256 "), uses_lemma);
+        super::super::smt::Checker::default()
+            .feasible(&wrong)
+            .unwrap();
+        fs::write(&file, proof).unwrap();
+        let rejected = run_antt(&root.0).unwrap_err();
+        assert!(
+            rejected.contains("NoProofFound") && rejected.contains("Product.antt"),
+            "{rejected}"
+        );
+    }
+}

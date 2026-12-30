@@ -211,15 +211,27 @@ fn binary(op: &str, kind: char, d: u32, n: u32, rhs: &str, extra: &[&str]) -> Op
         };
         return Some(head | fields);
     }
-    let m = reg(rhs, kind)?;
-    if !logical && matches!(extra, ["sxth"] | ["uxth"]) {
-        // This interpreter accepts the 32-bit source form.
-        if kind != 'w' || rd_sp || n == 31 {
+    if !logical
+        && let [ext] = extra
+        && !ext.contains(' ')
+    {
+        // In extended-register arithmetic Rn=31 denotes SP and Rd=31
+        // denotes SP for ADD/SUB. Neither is a general-purpose value.
+        if rd_sp || n == 31 {
             return None;
         }
-        let extend = if extra[0] == "sxth" { 5 } else { 1 };
-        return Some(head | 0x0b20_0000 | m << 16 | extend << 13);
+        let option = match *ext {
+            "uxtb" => 0,
+            "uxth" => 1,
+            "uxtw" if kind == 'x' => 2,
+            "sxtb" => 4,
+            "sxth" => 5,
+            "sxtw" if kind == 'x' => 6,
+            _ => return None,
+        };
+        return Some(head | 0x0b20_0000 | reg(rhs, 'w')? << 16 | option << 13);
     }
+    let m = reg(rhs, kind)?;
     let shift = match extra {
         [] => 0,
         [s] => {
@@ -307,7 +319,9 @@ pub(super) fn encode(i: &Insn) -> Option<u32> {
         ("udiv" | "sdiv", [_, a, b]) => {
             0x1ac0_0800 | u32::from(op == "sdiv") << 10 | rm(b)? | rn(a)? | d
         }
-        ("umulh", [_, a, b]) if kind == 'x' => 0x9bc0_7c00 | rm(b)? | rn(a)? | d,
+        ("smulh" | "umulh", [_, a, b]) if kind == 'x' => {
+            0x9b40_7c00 | u32::from(op == "umulh") << 23 | rm(b)? | rn(a)? | d
+        }
         ("mul", [_, a, b]) => 0x1b00_7c00 | rm(b)? | rn(a)? | d,
         ("madd" | "msub", [_, a, b, c]) => {
             0x1b00_0000 | u32::from(op == "msub") << 15 | rm(b)? | reg(c, kind)? << 10 | rn(a)? | d

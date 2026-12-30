@@ -164,6 +164,8 @@ fn conflicting_or_untracked_options_never_disable_validation() {
         "--output --verify-codegen",
         "--verify-codegen --output first.o --output second.o",
         "--verify-codegen --shard-cache cache",
+        "--verify-codegen --shard-copies",
+        "--verify-codegen --shards 64",
         "--verify-codegen --target x86_64 --target aarch64",
         "--verify-codegen --verified proof",
         "--verify-codegen --target-cpu host",

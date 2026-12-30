@@ -74,9 +74,6 @@ fn shifted(x: &Bv, extra: &[&str]) -> Result<Bv> {
             Err("extra operands".into())
         };
     };
-    if matches!(*shift, "sxth" | "uxth") {
-        return Ok(extend(&x.trunc(16), x.bits(), *shift == "sxth"));
-    }
     let (kind, k) = shift.split_once(' ').ok_or("expected shift")?;
     let k = number(k)?;
     if k >= u64::from(x.bits()) {
@@ -111,6 +108,17 @@ impl Machine {
             return Err(format!("unexpected {bits}-bit operand {s}"));
         }
         Ok(x)
+    }
+
+    fn arm_rhs(&self, src: &str, bits: u32, extra: &[&str]) -> Result<Bv> {
+        let width = match extra {
+            ["sxtb" | "uxtb"] => 8,
+            ["sxth" | "uxth"] => 16,
+            ["sxtw" | "uxtw"] if bits == 64 => 32,
+            _ => return shifted(&self.arm_operand(src, bits)?, extra),
+        };
+        let word = self.arm_operand(src, 32)?;
+        Ok(extend(&word.trunc(width), bits, extra[0].starts_with('s')))
     }
 
     fn arm_put(&mut self, dst: &str, x: Bv) -> Result<()> {
@@ -406,7 +414,7 @@ impl Machine {
             }
             ("cmp" | "cmn" | "tst", [lhs, rhs, extra @ ..]) => {
                 let a = self.arm_read(lhs)?;
-                let b = shifted(&self.arm_operand(rhs, a.bits())?, extra)?;
+                let b = self.arm_rhs(rhs, a.bits(), extra)?;
                 self.flags = match op {
                     "tst" => Flags::logic(&a.and(&b)),
                     "cmp" => Flags::arith(&a, &b, &a.sub(&b), true, ctx.target),
@@ -419,7 +427,7 @@ impl Machine {
             ) => {
                 let bits = reg(dst)?.1;
                 let a = self.arm_operand(lhs, bits)?;
-                let b = shifted(&self.arm_operand(rhs, bits)?, extra)?;
+                let b = self.arm_rhs(rhs, bits, extra)?;
                 let v = match op {
                     "add" | "adds" => a.add(&b),
                     "sub" | "subs" => a.sub(&b),
@@ -433,9 +441,10 @@ impl Machine {
                 }
                 self.arm_put(dst, v)?;
             }
-            ("umulh", [dst, lhs, rhs]) => {
-                let a = self.arm_operand(lhs, 64)?.zext(128);
-                let b = self.arm_operand(rhs, 64)?.zext(128);
+            ("smulh" | "umulh", [dst, lhs, rhs]) => {
+                let signed = op == "smulh";
+                let a = extend(&self.arm_operand(lhs, 64)?, 128, signed);
+                let b = extend(&self.arm_operand(rhs, 64)?, 128, signed);
                 self.arm_put(dst, a.mul(&b).extract(127, 64))?;
             }
             ("smull" | "umull", [dst, lhs, rhs]) => {

@@ -62,6 +62,28 @@ struct Printer {
     byte: Option<Vec<Bv>>,
 }
 
+// A 32-bit register write can pass through the 64-bit parent before
+// an 8-bit read. Follow only extensions and low extracts that preserve
+// every requested bit. High-half reads must keep their right shift.
+fn low_product(mut v: &Bv, bits: u32) -> Option<(&Bv, &Bv)> {
+    for _ in 0..16 {
+        if v.bits() <= bits {
+            return None;
+        }
+        match &v.0.term {
+            Term::Extend(_, inner) | Term::Extract(_, 0, inner) => v = inner,
+            Term::Op("bvmul", xs) => {
+                let [x, y] = xs.as_slice() else {
+                    return None;
+                };
+                return (x.bits() == v.bits() && y.bits() == v.bits()).then_some((x, y));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 impl Printer {
     // Exact word identities keep the arithmetic goal small. For instance
     // a store preserves its input array iff the overwritten byte is equal.
@@ -146,6 +168,20 @@ impl Printer {
         if let Term::Extract(hi, 0, a) = &v.0.term
             && *hi + 1 == bits
         {
+            // Keep the signed extensions and both reductions visible
+            // in the kernel query. product_low_eq proves their effect
+            // even when a machine multiply is wider than the LLVM word.
+            if bits > 1
+                && let Some((x, y)) = low_product(a, bits)
+            {
+                let factor = pow2(x.bits() - bits);
+                let x = self.expr(x, next)?;
+                let y = self.expr(y, next)?;
+                return Ok(Some(format!(
+                    "(product_low {} {factor} {x} {y})",
+                    pow2(bits)
+                )));
+            }
             if let Term::Extend(_, x) = &a.0.term
                 && x.bits() == bits
             {
@@ -826,7 +862,15 @@ pub(super) fn render_proof(formula: &Bv, vector: bool) -> Result<Source> {
         p.lets
     )
     .unwrap();
-    let tactic = if code.contains("(population ") {
+    let tactic = if code.contains("(product_low ") {
+        if code.contains("(population ") {
+            "grind (product_low_eq, bit_laws, population_bound, population_mask, population_one)"
+        } else if code.contains("bit_and") || code.contains("bit_xor") || code.contains("bit_or") {
+            "grind (product_low_eq, bit_laws)"
+        } else {
+            "grind product_low_eq"
+        }
+    } else if code.contains("(population ") {
         "grind (bit_laws, population_bound, population_mask, population_one)"
     } else if code.contains("bit_and") || code.contains("bit_xor") || code.contains("bit_or") {
         "grind bit_laws"
@@ -984,7 +1028,7 @@ fn with_imports(code: &str) -> String {
         ("native.Bits", "bit_laws"),
         (
             "tv.TranslationValidation",
-            "population population_bound population_mask population_one cursor_fault in_range preserves_byte same_updates write_byte",
+            "product_low product_low_eq population population_bound population_mask population_one cursor_fault in_range preserves_byte same_updates write_byte",
         ),
         (
             "std.Bool",

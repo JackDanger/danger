@@ -38,8 +38,16 @@ fn cast(x: &Bv, w: u32, signed: bool) -> Bv {
 
 fn arithmetic(op: WideOp, x: &Bv, y: &Bv, signed: bool) -> Result<(Bv, Bv)> {
     let w = x.bits();
-    let a = cast(x, w * 2, signed);
-    let b = cast(y, w * 2, signed);
+    // Signed byte products fit in either a halfword or a word. Use a
+    // full 32-bit temporary for them, as with the native widening multiply.
+    let product = matches!(op, WideOp::OverflowingMul);
+    let wide = if signed && product {
+        (w * 2).max(32)
+    } else {
+        w * 2
+    };
+    let a = cast(x, wide, signed);
+    let b = cast(y, wide, signed);
     let full = match op {
         WideOp::OverflowingAdd => a.add(&b),
         WideOp::OverflowingSub => a.sub(&b),
@@ -47,7 +55,13 @@ fn arithmetic(op: WideOp, x: &Bv, y: &Bv, signed: bool) -> Result<(Bv, Bv)> {
         _ => return Err("unsupported wide MIR operator".into()),
     };
     let r = full.trunc(w);
-    let overflow = cast(&r, w * 2, signed).ne(&full);
+    let overflow = if signed && product && w == 64 {
+        // All upper bits must be equal to the low word's sign bit.
+        let sign = x.mul(y).extract(63, 63);
+        full.extract(127, 64).ne(&sign.sext(64))
+    } else {
+        cast(&r, wide, signed).ne(&full)
+    };
     Ok((r, overflow))
 }
 
@@ -360,6 +374,12 @@ impl<'a> Machine<'a> {
         Ok(match r {
             Operand(x) => f.get(*x)?,
             StaticPointer(id) if self.program.statics.contains_key(id) => Value::Static(*id),
+            // A Boolean cast to any integer preserves the values 0 and 1.
+            // Wider exact casts on other types have their own obligations.
+            Cast(Ty::Bool, dst, x) if *dst != Ty::Bool => {
+                let x = f.typed(*x, Ty::Bool)?;
+                Value::Word(*dst, x.zext(scalar(*dst)?.0))
+            }
             TruncatingCast(src, dst, x) => {
                 let (bits, signed) = scalar(*src)?;
                 let x = f.typed(*x, *src)?;

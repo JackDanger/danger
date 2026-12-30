@@ -1204,3 +1204,98 @@ fn unit_return_ignores_result_register_but_still_checks_stack_and_memory() {
         .remove(0);
     assert!(bad.state.incomplete.is_some());
 }
+
+#[test]
+fn implicit_multiply_snapshots_inputs_and_preserves_unwritten_bits() {
+    let x = Bv::var(32, "arg0");
+    let mut checker = super::super::smt::Checker::default();
+    let mut check = |insns: &str, expected: Bv| {
+        let rows = scalar(&format!("{X86}{insns}"), Target::X86_64).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].state.incomplete.is_none());
+        let wrong = rows[0].state.bad.or(&rows[0].value.ne(&expected));
+        checker.exclude("x86 partial multiply", &wrong).unwrap();
+    };
+    let upper = x.extract(31, 16);
+    let byte = x.trunc(8).sext(16);
+    // One-operand IMUL reads AL twice, writes AH:AL, and leaves EAX[31:16].
+    check(
+        "0: 89 f8\tmov\teax, edi\n2: f6 e8\timul\tal\n4: c3\tret",
+        upper.concat(&byte.mul(&byte)),
+    );
+    let word = x.trunc(16).zext(32);
+    // DX is both the multiplier and the high half of the destination.
+    check(
+        "0: 89 fa\tmov\tedx, edi\n2: 89 f8\tmov\teax, edi\n4: 66 f7 e2\tmul\tdx\n7: 89 d0\tmov\teax, edx\n9: c3\tret",
+        upper.concat(&word.mul(&word).extract(31, 16)),
+    );
+    for (set, mnemonic) in [("90", "seto"), ("92", "setb")] {
+        check(
+            &format!(
+                "0: 6b c7 ff\timul\teax, edi, -1\n3: 0f {set} c0\t{mnemonic}\tal\n6: 0f b6 c0\tmovzx\teax, al\n9: c3\tret"
+            ),
+            x.eqv(&lit(32, 1 << 31)).zext(32),
+        );
+    }
+    for body in [
+        "0: 6b c7 ff\timul\teax, edi, -1\n3: 0f 94 c0\tsete\tal\n6: c3\tret",
+        "0: 89 f8\tmov\teax, edi\n2: f6 e8\tmul\tal\n4: c3\tret",
+        "0: 89 f8\tmov\teax, edi\n2: f6 e8\timul\tal\n4: 0f 98 c0\tsets\tal\n7: c3\tret",
+    ] {
+        assert_rejected(&format!("{X86}{body}"), Target::X86_64);
+    }
+}
+
+#[test]
+fn arm_signed_fields_must_agree_with_bytes_and_use_the_right_source_width() {
+    let mut checker = super::super::smt::Checker::default();
+    let x = Bv::var(32, "arg0");
+    for (bits, extension, rhs) in [
+        ("0b208000", "sxtb", x.trunc(8).sext(32)),
+        ("0b200000", "uxtb", x.trunc(8).zext(32)),
+    ] {
+        let text = format!("{ARM}0: {bits}\tadd\tw0, w0, w0, {extension}\n4: d65f03c0\tret");
+        let row = &scalar(&text, Target::Aarch64).unwrap()[0];
+        checker
+            .exclude(
+                "extended byte",
+                &row.state.bad.or(&row.value.ne(&x.add(&rhs))),
+            )
+            .unwrap();
+        assert_rejected(&text.replace(extension, "sxth"), Target::Aarch64);
+    }
+    let word = Param::Int {
+        bits: 64,
+        signed: false,
+    };
+    let sig = Sig {
+        name: "f".into(),
+        params: vec![word.clone(), word],
+        ret: 64,
+        signed: false,
+    };
+    let text = format!("{ARM}0: 9b417c00\tsmulh\tx0, x0, x1\n4: d65f03c0\tret");
+    let max = lit(64, u64::MAX);
+    let args = [max.clone(), lit(64, 2)];
+    let rows = lift(&text, &sig, &args, Target::Aarch64, true).unwrap();
+    checker
+        .exclude(
+            "high half of -1 times 2",
+            &rows[0].state.bad.or(&rows[0].value.ne(&max)),
+        )
+        .unwrap();
+    assert_rejected(&text.replace("smulh", "umulh"), Target::Aarch64);
+    for (bits, extension, result) in [("eb20c01f", "sxtw", 1), ("eb20401f", "uxtw", 0)] {
+        let code = format!(
+            "{ARM}0: {bits}\tcmp\tx0, w0, {extension}\n4: 1a9f17e0\tcset\tw0, eq\n8: d65f03c0\tret"
+        );
+        let rows = lift(&code, &sig, &args, Target::Aarch64, true).unwrap();
+        checker
+            .exclude(
+                "extended word",
+                &rows[0].state.bad.or(&rows[0].value.ne(&lit(64, result))),
+            )
+            .unwrap();
+        assert_rejected(&code.replace("x0, w0", "x0, x0"), Target::Aarch64);
+    }
+}

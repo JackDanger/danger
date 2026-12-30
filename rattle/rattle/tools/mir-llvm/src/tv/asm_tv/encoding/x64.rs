@@ -247,7 +247,8 @@ impl Reader<'_> {
                         let name = match group {
                             2 => "not",
                             3 => "neg",
-                            4 if matches!(size, 32 | 64) => "mul",
+                            4 => "mul",
+                            5 => "imul",
                             6 => "div",
                             7 => "idiv",
                             _ => return None,
