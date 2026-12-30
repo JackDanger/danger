@@ -890,6 +890,8 @@ impl Solver {
         meter.charge(std::mem::take(&mut z3.written))?;
         let verdict = z3.ask(meter, command, most)?;
         z3.answered = command;
+        self.took = z3.took;
+        self.work += z3.took;
         self.plain = Some(z3);
         Ok(verdict)
     }

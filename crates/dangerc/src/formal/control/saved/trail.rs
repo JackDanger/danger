@@ -2,7 +2,8 @@
 //!
 //! Most of the work of a question goes to finding them. A check starts from what the file names
 //! and asks the solver all the same, so a wrong trail costs time and never proves a claim. Only a line that may
-//! overflow or panic is not asked about again, where every claim of the file allows for that ([`grant`]). An entry is found by the
+//! overflow or panic is not asked about again, where every claim of the file allows for that ([`grant`]), and several claims
+//! that the solver gave up on together are asked about one by one. An entry is found by the
 //! terms of its question ([`super::super::term::prints`]), so after an edit those of other questions still serve.
 
 use std::collections::BTreeMap;
@@ -128,7 +129,12 @@ pub fn is_open(name: Name, kind: Kind) -> bool {
     walked.given.contains(&kind) && walked.known.get(&name.short()).is_some_and(|needed| matches!(&needed.parts[..], [part] if part.way == OPEN))
 }
 
-/// What to note of such a question.
+/// Whether the file says that it is of no use to ask the question `name`, since the solver gives up on it.
+pub fn is_vain(name: Name) -> bool {
+    ask(name).is_some_and(|needed| matches!(&needed.parts[..], [part] if part.way == OPEN))
+}
+
+/// What to note of a question that nothing settled.
 pub fn open(name: Name) -> Note {
     (name, Needed { parts: vec![Part { way: OPEN, places: Vec::new() }] }, COSTLY)
 }

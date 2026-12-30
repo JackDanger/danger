@@ -124,36 +124,29 @@ impl Search<'_, '_> {
         self.hypotheses(risk.case, risk.when.iter().chain(&self.system.shape).copied().collect(), alive, proving)
     }
 
-    /// Whether a step keeps clear of an overflow or panic, which `safe` says. A few of the `hypotheses`
-    /// usually tell.
+    /// Whether a step keeps clear of an overflow or panic, which `safe` says. Where a program has messages, a few of
+    /// the `hypotheses` usually tell. Each question stands by itself, so that its answer serves whoever asks it next.
     pub(super) fn averted(&mut self, z3: &mut Solver, risk: &Risk<'_>, hypotheses: &[super::T], safe: super::T, kind: Kind) -> Result<Verdict, Halt> {
         let known: Vec<super::T> = risk.when.iter().chain(&self.system.shape).copied().collect();
         let name = self.risk_named(risk, hypotheses, safe);
         if trail::is_open(name, kind) {
             return Ok(Verdict::Unknown);
         }
-        let lemmas: Vec<super::T> = risk.case.known.iter().flatten().copied().collect();
-        let verdict = self.judged(z3, &Question { known: &known, others: hypotheses, stated: &[], lemmas: &lemmas, claim: safe, skolems: &[] }, None)?.0;
-        if verdict != Verdict::Unsat {
+        let few = !self.system.world.mail.families.is_empty();
+        let work = z3.work;
+        let verdict = if few {
+            let lemmas: Vec<super::T> = risk.case.known.iter().flatten().copied().collect();
+            self.judged(z3, &Question { known: &known, others: hypotheses, stated: &[], lemmas: &lemmas, claim: safe, skolems: &[] }, None)?.0
+        } else {
+            z3.reset()?;
+            let mut declared = Set::default();
+            self.assume(z3, hypotheses, &mut declared)?;
+            self.refute(z3, &[safe], &mut declared)?
+        };
+        if verdict != Verdict::Unsat && (few || trail::is_costly(z3.work - work)) {
             self.meter.note(trail::open(name));
         }
         Ok(verdict)
-    }
-
-    /// The same where the solver holds all hypotheses, as `declared` says.
-    pub(super) fn averted_by_all(&mut self, z3: &mut Solver, risk: &Risk<'_>, hypotheses: &[super::T], (safe, kind): (super::T, Kind), declared: &mut Set) -> Result<Verdict, Halt> {
-        let name = self.risk_named(risk, hypotheses, safe);
-        if trail::is_open(name, kind) {
-            return Ok(Verdict::Unknown);
-        }
-        let work = z3.work;
-        let verdict = self.refute(z3, &[safe], declared);
-        // Also after work ran out: the next line must not be asked about as if this one failed.
-        z3.send("(pop)\n")?;
-        if matches!(verdict, Ok(Verdict::Sat | Verdict::Unknown)) && trail::is_costly(z3.work - work) {
-            self.meter.note(trail::open(name));
-        }
-        verdict
     }
 
     fn risk_named(&mut self, risk: &Risk<'_>, hypotheses: &[super::T], safe: super::T) -> trail::Name {
@@ -183,41 +176,10 @@ impl Search<'_, '_> {
             }
         }
         spots.retain(|spot| !told.contains(&spot.at));
-        if !self.system.world.mail.families.is_empty() {
-            return own.spots_ahead(spots, alive, proving);
-        }
-        let errands: Vec<&[Spot<'_>]> = spots.chunk_by(|a, b| std::ptr::eq(a.risk, b.risk)).collect();
-        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MOST).min(errands.len());
-        if workers < 2 {
-            return;
-        }
-        let (own, next, open) = (&own, AtomicUsize::new(0), Mutex::new(BTreeSet::new()));
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| -> Result<(), Halt> {
-                    let mut z3 = own.solver()?;
-                    while let Some(spots) = errands.get(next.fetch_add(1, Relaxed)) {
-                        z3.reset()?;
-                        let mut declared = Set::default();
-                        own.assume(&mut z3, &own.risked(spots[0].risk, alive, proving), &mut declared)?;
-                        for spot in *spots {
-                            if open.lock().unwrap().contains(&spot.at) {
-                                continue;
-                            }
-                            if own.refute(&mut z3, &[spot.safe], &mut declared)? != Verdict::Unsat {
-                                open.lock().unwrap().insert(spot.at);
-                            }
-                            z3.send("(pop)\n")?;
-                        }
-                    }
-                    Ok(())
-                });
-            }
-        });
+        own.spots_ahead(spots, alive, proving);
     }
 
-    /// The same for steps with messages, where each question starts from few hypotheses. One process
-    /// that may fail at a line leaves the line open, so each line is asked about once before any twice.
+    /// One process that may fail at a line leaves the line open, so each line is asked about once before any twice.
     fn spots_ahead(&self, spots: Vec<Spot<'_>>, alive: &[bool], proving: &[bool]) {
         let mut seen: BTreeMap<(u32, Kind), usize> = BTreeMap::new();
         let mut turns: Vec<(usize, Spot<'_>)> = spots.into_iter().map(|s| (*seen.entry(s.at).and_modify(|n| *n += 1).or_default(), s)).collect();
@@ -325,7 +287,7 @@ impl Search<'_, '_> {
         let mut declared = Set::default();
         let (mut ready, mut told, mut rested) = (false, false, None);
         let open: Vec<usize> = errand.goals.iter().copied().filter(|g| failed[*g].load(Relaxed) >= errand.place).collect();
-        let (mut grouped, mut sure) = (BTreeSet::new(), BTreeSet::new());
+        let (mut grouped, mut sure, mut assumed) = (BTreeSet::new(), BTreeSet::new(), 0);
         for &g in &open {
             let Some(claim) = case.claims[g] else { continue };
             let verdict = if self.singly(case, g) {
@@ -338,13 +300,14 @@ impl Search<'_, '_> {
                     let hypotheses = self.against(case, g, alive, proving, &BTreeSet::new());
                     z3.reset()?;
                     self.assume(z3, &hypotheses, &mut declared)?;
+                    assumed = hypotheses.len();
                 }
                 if self.covers[g].is_none() && !std::mem::replace(&mut told, true) {
                     self.assume(z3, &self.after(case, alive, &self.usable(g, proving), true), &mut declared)?;
                 }
                 if grouped.insert(g) {
                     let like: Vec<usize> = open.iter().copied().filter(|h| self.covers[*h].is_none() == self.covers[g].is_none()).collect();
-                    sure.extend(self.together(z3, case, &like, &mut declared)?);
+                    sure.extend(self.together(z3, case, &like, (assumed, &mut declared))?);
                     grouped.extend(like);
                 }
                 if sure.contains(&g) {

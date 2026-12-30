@@ -39,6 +39,7 @@ use super::mail::{group, Seen};
 use super::saved::reduce::{self, Kept, Written};
 use super::saved::run::{self, Run};
 use super::saved::stuck::{self, Stuck};
+use super::saved::trail;
 use super::saved::written::{self, Names};
 use super::saved;
 use super::solver::{Alone, number, Ask, Halt, Meter, Solver, Verdict};
@@ -1857,8 +1858,9 @@ impl Search<'_, '_> {
         z3.send(&format!("(push)\n(assert (or false {}))\n", parts.join(" ")))
     }
 
-    /// Those of `goals` that z3 agrees follow, asked about all at once. They share what was assumed.
-    fn together(&self, z3: &mut Solver, case: &Case, goals: &[usize], declared: &mut Set) -> Result<BTreeSet<usize>, Halt> {
+    /// Those of `goals` that z3 agrees follow, asked about all at once. They share what was `assumed`, which is
+    /// so many hypotheses.
+    fn together(&mut self, z3: &mut Solver, case: &Case, goals: &[usize], (assumed, declared): (usize, &mut Set)) -> Result<BTreeSet<usize>, Halt> {
         let mut held: Vec<(usize, T)> = Vec::new();
         for (g, t) in goals.iter().filter_map(|g| Some((*g, case.claims[*g]?))) {
             self.doubt(z3, &[t], declared)?;
@@ -1870,8 +1872,20 @@ impl Search<'_, '_> {
         if held.len() < 2 {
             return Ok(BTreeSet::new());
         }
-        self.doubt(z3, &held.iter().map(|h| h.1).collect::<Vec<T>>(), declared)?;
+        let claims: Vec<T> = held.iter().map(|h| h.1).collect();
+        let known: Vec<T> = case.given.iter().chain(&claims).copied().collect();
+        let no = self.terms.bool(false);
+        let name = self.named(assumed, &known, no);
+        if trail::is_vain(name) {
+            self.meter.note(trail::open(name));
+            return Ok(BTreeSet::new());
+        }
+        self.doubt(z3, &claims, declared)?;
+        let work = z3.work;
         let verdict = z3.check_once(self.meter)?;
+        if verdict == Verdict::Unknown && trail::is_costly(z3.work - work) {
+            self.meter.note(trail::open(name));
+        }
         z3.send("(pop)\n")?;
         Ok(if verdict == Verdict::Unsat { held.into_iter().map(|h| h.0).collect() } else { BTreeSet::new() })
     }
@@ -2059,6 +2073,7 @@ impl Search<'_, '_> {
             let mut declared = Set::default();
             let mut ready = false;
             let mut told = false;
+            let mut assumed = 0;
             // The claim whose hypotheses the solver holds.
             let mut held: Option<usize> = None;
             let order = self.order(if n == 0 { start } else { &cases[n - 1] });
@@ -2107,6 +2122,7 @@ impl Search<'_, '_> {
                         z3.reset()?;
                         declared.clear();
                         self.assume(&mut z3, &hypotheses, &mut declared)?;
+                        assumed = hypotheses.len();
                         ready = true;
                     }
                     if !told && self.covers[g].is_none() {
@@ -2117,7 +2133,7 @@ impl Search<'_, '_> {
                         let open = |h: &usize| proving[*h] && !self.is_apart(*h) && !out.contains_key(h) && case.claims[*h].is_some_and(|t| self.terms.as_bool(t) != Some(true));
                         let like = |h: &usize| (*h == g || self.alike(g, *h)) && !self.singly(case, *h) && self.covers[*h].is_none() == self.covers[g].is_none();
                         let all: Vec<usize> = order.iter().copied().filter(|h| open(h) && like(h)).collect();
-                        sure.extend(self.together(&mut z3, case, &all, &mut declared)?);
+                        sure.extend(self.together(&mut z3, case, &all, (assumed, &mut declared))?);
                         grouped.extend(all);
                     }
                     if sure.contains(&g) {
@@ -2345,19 +2361,12 @@ impl Search<'_, '_> {
                 self.open_ahead(&all[n..], &open, alive, proving);
             }
             let hypotheses = self.risked(risk, alive, proving);
-            let few = !system.world.mail.families.is_empty();
-            let mut declared = Set::default();
-            if !few {
-                z3.reset()?;
-                self.assume(&mut z3, &hypotheses, &mut declared)?;
-            }
             for site in risk.sites.iter().chain(&risk.case.spilled) {
                 if open.contains(&(site.line, site.kind)) {
                     continue;
                 }
                 let safe = self.terms.not(site.when);
-                let verdict = if few { self.averted(&mut z3, risk, &hypotheses, safe, site.kind) } else { self.averted_by_all(&mut z3, risk, &hypotheses, (safe, site.kind), &mut declared) };
-                match verdict {
+                match self.averted(&mut z3, risk, &hypotheses, safe, site.kind) {
                     Ok(Verdict::Unsat) => {}
                     Ok(_) | Err(Halt::Work) => drop(open.insert((site.line, site.kind))),
                     Err(Halt::Failed(why)) if super::solver::died(&why) => drop(open.insert((site.line, site.kind))),

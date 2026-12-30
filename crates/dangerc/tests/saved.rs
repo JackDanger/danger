@@ -779,6 +779,24 @@ fn a_check_of_the_queue_does_not_ask_again_about_open_lines() {
     assert!(few + 4_000_000 < more, "{few} {more}");
 }
 
+/// Several claims at once are more than z3 takes, which cost it half a second in every check. The file says so, and a
+/// check asks about each of them alone.
+#[test]
+fn a_check_of_the_queue_does_not_ask_what_z3_gives_up_on() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
+    let (source, proof) = (read("mpmc_queue.dg"), read("mpmc_queue.proof"));
+    let given_up = |name: &str, proof: &str| {
+        let dir = Dir::new(name, &source);
+        dir.write("m.proof", proof);
+        let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.contains("rlimit 300000: Unknown")).count()
+    };
+    assert_eq!(given_up("queue-told", &proof), 0);
+    assert!(given_up("queue-untold", proof.split_once("// What the questions").unwrap().0) > 0);
+}
+
 /// Whether some process can always step rests on all facts at once. The file names the few that show it, and a file that
 /// names others for it costs a check work and nothing else.
 #[test]
