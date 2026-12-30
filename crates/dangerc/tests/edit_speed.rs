@@ -267,7 +267,7 @@ impl Package {
 
     fn danger(&self, args: &[&str]) -> (Duration, String) {
         let mut command = start::with_toolchain();
-        command.args(args).current_dir(&self.dir).env("DANGER_TARGET_DIR", self.dir.join("t")).env("MIR_CACHE", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/mir"));
+        command.args(args).current_dir(&self.dir).env("DANGER_TARGET_DIR", self.dir.join("target")).env("MIR_CACHE", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/mir"));
         let started = Instant::now();
         let out = command.output().unwrap();
         let taken = started.elapsed();
@@ -338,7 +338,7 @@ impl Package {
 
 impl Drop for Package {
     fn drop(&mut self) {
-        let _ = start::with_toolchain().args(["daemon", "stop"]).current_dir(&self.dir).env("DANGER_TARGET_DIR", self.dir.join("t")).output();
+        let _ = start::with_toolchain().args(["daemon", "stop"]).current_dir(&self.dir).env("DANGER_TARGET_DIR", self.dir.join("target")).output();
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -471,6 +471,13 @@ fn an_edit_of_a_large_package_is_quick() {
     println!("  another name for a type that two files use: {taken:.1?}");
     if taken > PROMISED {
         slow.push(format!("another name for a type that two files use: {taken:.1?}"));
+    }
+    // Such a script has to run after each edit.
+    fs::write(rust.dir.join("build.rs"), "fn main() { println!(\"cargo:rustc-cfg=told\"); }\n").unwrap();
+    let taken = rust.edit("m302.rs", run, |n| format!("{run}\n    let seed = seed ^ {n};"));
+    println!("  a function beside a build script that names no input: {taken:.1?}");
+    if taken > PROMISED {
+        slow.push(format!("a function beside a build script that names no input: {taken:.1?}"));
     }
     assert!(slow.is_empty(), "slower than {PROMISED:?}: {slow:#?}");
 }

@@ -35,6 +35,7 @@ pub(crate) mod rattle;
 mod rattle_graph;
 pub use native::dispatch;
 pub(crate) use native::protect_program_args;
+mod rerun;
 mod rewrite;
 pub(crate) use rewrite::unquote;
 mod scripts;

@@ -8,9 +8,11 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::files::Inputs;
+use super::files::{Inputs, state_of};
 use super::json::Json;
 use super::metadata::{Graph, Selection};
+use super::rerun::{Run, Script, runs_in};
+use super::unit_cache::contents_of;
 use crate::cli::quoted;
 
 fn host_target_triple() -> Option<String> {
@@ -64,6 +66,8 @@ pub struct Output {
 pub struct Report {
     pub outputs: HashMap<String, Output>,
     pub artifacts: HashMap<String, Vec<String>>,
+    /// The local scripts that ran now.
+    runs: Vec<Run>,
 }
 
 fn danger_target_arch(triple: &str) -> Option<&'static str> {
@@ -139,27 +143,72 @@ pub fn remembered(
     parts.extend(variables);
     let key = crate::cli::toolchain::sha256_bytes(parts.join("\0").as_bytes());
     let path = work.join(format!("scripts-{}.json", &key[..24]));
-    if let Some((report, _)) = recall(&path).filter(|(_, inputs)| inputs.hold()) {
-        return Ok((report, Some(path)));
+    let mut before = Kept::read(&path);
+    if before.as_mut().is_some_and(|kept| kept.holds(&path)) {
+        return Ok((before.unwrap_or_default().report, Some(path)));
     }
     let _ = std::fs::remove_file(&path);
     let started = std::time::SystemTime::now();
-    let report = run(graph, work, selection, bin, release, allow_root_error)?;
-    let Some(inputs) = inputs(graph, &report, started) else { return Ok((report, None)) };
-    let part = path.with_extension(format!("{}.part", std::process::id()));
-    let text = format!("{{\"inputs\":{},\"report\":{}}}", inputs.json(), report.json());
-    let kept = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &path)).is_ok();
-    Ok((report, kept.then_some(path)))
+    let states: HashMap<&str, String> = local_scripts(graph).map(|package| (package.id.as_str(), state_of(&package.dir))).collect();
+    let mut report = run(graph, work, selection, bin, release, allow_root_error)?;
+    // Cargo tells of no run where it needed none.
+    report.runs.extend(before.into_iter().flat_map(|kept| kept.scripts).map(|script| script.run));
+    let Some((inputs, scripts)) = inputs(graph, &report, started, &states) else { return Ok((report, None)) };
+    let kept = Kept { report, inputs, scripts };
+    let is_written = kept.write(&path);
+    Ok((kept.report, is_written.then_some(path)))
+}
+
+fn local_scripts(graph: &Graph) -> impl Iterator<Item = &super::metadata::Package> {
+    graph.packages.values().filter(|package| package.build_script.is_some() && !super::is_immutable_package(&package.id))
 }
 
 /// Whether a report that `remembered` kept at `path` is still what Cargo would say.
 pub fn still_hold(path: &Path) -> bool {
-    recall(path).is_some_and(|(_, inputs)| inputs.hold())
+    Kept::read(path).is_some_and(|mut kept| kept.holds(path))
 }
 
-fn recall(path: &Path) -> Option<(Report, Inputs)> {
-    let kept = Json::parse(&std::fs::read_to_string(path).ok()?).ok()?;
-    Some((Report::read(kept.get("report")), Inputs::read(kept.get("inputs"))?))
+#[derive(Default)]
+struct Kept {
+    report: Report,
+    inputs: Inputs,
+    /// Those that named no input.
+    scripts: Vec<Script>,
+}
+
+impl Kept {
+    /// If not, it is forgotten, so that no script runs for this twice.
+    fn holds(&mut self, path: &Path) -> bool {
+        if !self.inputs.hold() {
+            return false;
+        }
+        let before: Vec<String> = self.scripts.iter().map(|script| script.state.clone()).collect();
+        if !self.scripts.iter_mut().all(Script::holds) {
+            let _ = std::fs::remove_file(path);
+            return false;
+        }
+        if self.scripts.iter().zip(&before).any(|(script, state)| script.state != *state) {
+            // Without this they only run again.
+            self.write(path);
+        }
+        true
+    }
+
+    fn write(&self, path: &Path) -> bool {
+        let scripts: Vec<String> = self.scripts.iter().map(Script::json).collect();
+        let text = format!("{{\"inputs\":{},\"report\":{},\"scripts\":[{}]}}", self.inputs.json(), self.report.json(), scripts.join(","));
+        let part = path.with_extension(format!("{}.part", std::process::id()));
+        std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, path)).is_ok()
+    }
+
+    fn read(path: &Path) -> Option<Self> {
+        let kept = Json::parse(&std::fs::read_to_string(path).ok()?).ok()?;
+        Some(Self {
+            report: Report::read(kept.get("report")),
+            inputs: Inputs::read(kept.get("inputs"))?,
+            scripts: kept.get("scripts").array().iter().map(Script::read).collect::<Option<_>>()?,
+        })
+    }
 }
 
 /// The file in which Cargo keeps what a script printed, given the folder of its run. Cargo 1.101 moved it.
@@ -168,9 +217,10 @@ fn printed(run: &Path) -> Option<PathBuf> {
 }
 
 /// What decides whether Cargo runs a script of `graph` again: what each script printed, or its whole
-/// package if it named nothing. None if that cannot be told, or if a file changed since `started`.
-fn inputs(graph: &Graph, report: &Report, started: std::time::SystemTime) -> Option<Inputs> {
-    let mut found = Inputs::default();
+/// package if it named nothing. `states` has those of the packages from before. None if that cannot be
+/// told, or if a file changed since `started`.
+fn inputs(graph: &Graph, report: &Report, started: std::time::SystemTime, states: &HashMap<&str, String>) -> Option<(Inputs, Vec<Script>)> {
+    let (mut found, mut scripts) = (Inputs::default(), Vec::new());
     for file in super::metadata::cargo_config_files() {
         found.path(file);
     }
@@ -207,9 +257,10 @@ fn inputs(graph: &Graph, report: &Report, started: std::time::SystemTime) -> Opt
             found.path(script.clone());
         }
         let Some(output) = report.outputs.get(&package.id) else { continue };
-        let printed = printed(output.out_dir.as_ref()?.parent()?)?;
+        let out_dir = output.out_dir.as_ref()?;
+        let printed = printed(out_dir.parent()?)?;
         let printed_text = std::fs::read_to_string(&printed).ok()?;
-        found.path(printed);
+        found.path(printed.clone());
         let mut is_told = false;
         for line in printed_text.lines() {
             let Some((name, value)) = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:")).and_then(|l| l.split_once('=')) else { continue };
@@ -227,11 +278,24 @@ fn inputs(graph: &Graph, report: &Report, started: std::time::SystemTime) -> Opt
             }
             is_told = true;
         }
-        if !is_told && is_local {
-            found.path(package.dir.clone());
+        if is_told || !is_local {
+            continue;
+        }
+        let state = states.get(package.id.as_str())?.clone();
+        let is_its_run = |run: &&Run| run.variable("OUT_DIR").is_some_and(|dir| Path::new(dir) == out_dir) && run.program.is_file();
+        match report.runs.iter().find(is_its_run) {
+            Some(run) => scripts.push(Script {
+                folder: package.dir.clone(),
+                state,
+                run: run.clone(),
+                printed,
+                out_dir: out_dir.clone(),
+                made: contents_of(out_dir)?,
+            }),
+            None => found.path(package.dir.clone()),
         }
     }
-    Some(found)
+    Some((found, scripts))
 }
 
 /// Runs `cargo check` on the graph's root package, which runs every build script, and returns
@@ -283,6 +347,10 @@ pub fn run(
     }
     if release {
         command.arg("--release");
+    }
+    let tells_runs = local_scripts(graph).next().is_some();
+    if tells_runs {
+        command.arg("-vv");
     }
     let mut child = command.spawn().map_err(|e| format!("cannot run cargo check: {e}"))?;
     let stdout = child.stdout.take().ok_or("cargo check has no standard output")?;
@@ -346,7 +414,11 @@ pub fn run(
         }
     }
     let status = child.wait().map_err(|e| format!("cargo check failed: {e}"))?;
-    let errors = errors.join().unwrap_or_default();
+    let mut errors = errors.join().unwrap_or_default();
+    let runs = if tells_runs { runs_in(&errors) } else { Vec::new() };
+    if tells_runs {
+        errors = without_details(&errors);
+    }
     if !status.success() && !(allow_root_error && root_error && !other_error && status.code() == Some(101)) {
         let install = format!("rustup target add {}", platform.triple);
         let hint = if cross && has_scripts && !rendered.contains(&install)
@@ -360,7 +432,13 @@ pub fn run(
             "Cargo could not prepare this package for Rattle.\n{hint}{rendered}{errors}"
         ));
     }
-    Ok(Report { outputs, artifacts })
+    Ok(Report { outputs, artifacts, runs })
+}
+
+/// Cargo's own words, without what `-vv` adds to them.
+fn without_details(told: &str) -> String {
+    let is_detail = |line: &&str| ["     Running `", "       Dirty ", "       Fresh ", "["].iter().any(|start| line.starts_with(start));
+    told.lines().filter(|line| !is_detail(line)).flat_map(|line| [line, "\n"]).collect()
 }
 
 impl Report {
@@ -387,6 +465,7 @@ impl Report {
         Self {
             outputs: json.get("outputs").array().iter().map(|item| (id(item), read_output(item))).collect(),
             artifacts: json.get("artifacts").array().iter().map(|item| (id(item), item.get("features").strings())).collect(),
+            runs: Vec::new(),
         }
     }
 }

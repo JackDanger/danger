@@ -113,6 +113,13 @@ fn hash_dir_tree(hasher: &mut UnitHasher, root: &Path, skip_copy_excluded: bool,
     Ok(())
 }
 
+/// A digest of each file below a folder, or None if one can't be read.
+pub(super) fn contents_of(folder: &Path) -> Option<String> {
+    let mut hasher = UnitHasher::new("contents");
+    hash_dir_tree(&mut hasher, folder, false, false).ok()?;
+    Some(hasher.finish())
+}
+
 pub(super) fn is_immutable_package(package_id: &str) -> bool {
     !package_id.starts_with("path+")
         && !package_id.contains("(path+")

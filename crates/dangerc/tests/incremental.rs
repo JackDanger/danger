@@ -312,6 +312,64 @@ fn an_edit_of_a_staged_crate_restages_one_file() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A build script that names no input runs after each edit, but Cargo only where it does something else.
+#[test]
+fn an_edit_runs_a_build_script_that_names_no_input() {
+    if !cfg!(unix) || !has_local_rattle_toolchain() {
+        return;
+    }
+    let dir = temp_dir();
+    let (pkg, target) = (dir.join("app"), dir.join("t"));
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    let write = |name: &str, text: &str| fs::write(pkg.join(name), text).unwrap();
+    write("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndescription = \"it's `one`\"\n");
+    write(
+        "build.rs",
+        r#"use std::{env, fs, io::Write};
+        fn main() {
+            let made = format!("pub const MADE: u32 = {};", fs::read_to_string("made.txt").unwrap().trim());
+            fs::write(env::var("OUT_DIR").unwrap() + "/made.rs", made).unwrap();
+            println!("cargo:rustc-env=NOTE={}{}", fs::read_to_string("note.txt").unwrap().trim(), env::var("TARGET").unwrap().len() > 3);
+            assert_eq!(env::var("CARGO_PKG_DESCRIPTION").unwrap(), "it's `one`");
+            writeln!(fs::OpenOptions::new().create(true).append(true).open("../runs").unwrap(), "run").unwrap();
+        }"#,
+    );
+    write("note.txt", "a");
+    write("made.txt", "1");
+    write("src/main.rs", "mod value;\ninclude!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\nfn main() { println!(\"{}:{}:{}\", env!(\"NOTE\"), MADE, value::value()); }\n");
+    let value = |value: u32| write("src/value.rs", &format!("pub fn value() -> u32 {{ {value} }}\n"));
+    value(1);
+
+    let runs = || fs::read_to_string(dir.join("runs")).unwrap().lines().count();
+    let build = |expected: &str, is_planned: bool, more: usize| {
+        let before = if dir.join("runs").exists() { runs() } else { 0 };
+        let out = run_danger(&["fast", "--verbose"], &pkg, &target, &[]);
+        let errors = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{errors}");
+        let run = Command::new(String::from_utf8_lossy(&out.stdout).lines().last().unwrap().trim()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+        assert_eq!(errors.contains("fast plan hit"), is_planned, "{expected}: {errors}");
+        assert_eq!(runs() - before, more, "{expected}");
+    };
+    build("atrue:1:1", false, 1);
+    build("atrue:1:1", true, 0);
+    value(2);
+    build("atrue:1:2", true, 1);
+    value(3);
+    build("atrue:1:3", true, 1);
+    build("atrue:1:3", true, 0);
+    // Danger sees that it does something else, and then Cargo runs it.
+    write("note.txt", "bc");
+    build("bctrue:1:3", false, 2);
+    write("made.txt", "22");
+    build("bctrue:22:3", false, 2);
+    value(4);
+    build("bctrue:22:4", true, 1);
+
+    let _ = run_danger(&["daemon", "stop"], &pkg, &target, &[]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A table that the compiler computes is kept for as long as all that it is made of is the same.
 #[test]
 fn a_computed_table_outlives_edits_of_other_code() {

@@ -239,7 +239,8 @@ fn value_of(name: &str) -> String {
     std::env::var_os(name).map_or("unset".into(), |value| super::host::digest(&[&value.to_string_lossy()]))
 }
 
-fn state_of(path: &Path) -> String {
+/// Of a folder, it has the stamp of each file below.
+pub(super) fn state_of(path: &Path) -> String {
     if !path.is_dir() {
         return FileStamp::of(path).map_or("absent".into(), FileStamp::encode);
     }
