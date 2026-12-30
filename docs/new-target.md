@@ -40,7 +40,7 @@ instruction selection.
   host ([power.md](power.md#aarch64-verdicts)). `backend::supports` refuses `--verdict` for a target until the
   three points above hold.
 
-## A back end of Rattle's own
+## A backend of Rattle's own
 
 This is the long way. It gives fast debug builds, and builds without LLVM. `compiler/backend/arm64` is the example:
 
@@ -49,5 +49,5 @@ This is the long way. It gives fast debug builds, and builds without LLVM. `comp
 - an ELF writer, a start-up path and the runtime's functions (`linux_elf.rt`, `linux_runtime.rt`);
 - the frames of its functions, for `tools/stack-depth`.
 
-It has no proof. A verdict for a back end needs a model of the processor and a proof as x86-64 has, and that is
+It has no proof. A verdict for a backend needs a model of the processor and a proof as x86-64 has, and that is
 most of the work.

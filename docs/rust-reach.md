@@ -71,7 +71,7 @@ Remaining highest-leverage blockers (see [corpus/report.md](../corpus/report.md)
 The Rust dialect now accepts these four, and `std` gains one call. A `.rt` file still refuses each
 of the four.
 
-| Feature | Semantics in the dialect | Back ends | Proofs |
+| Feature | Semantics in the dialect | Backends | Proofs |
 |---|---|---|---|
 | `static mut` | A static in writable memory whose place is behind a `*mut`. Naming it needs `unsafe`, except under `&raw`, and it need not be `Sync`. | Both, with no new lowering: it is the static's address, as for any static | Code that touches one is proved by hand, as raw-pointer code is |
 | `include_bytes!` | A `&'static [u8; N]` of the file's bytes, read with the source, from a literal path | Both: it is a byte string | Unchanged |
@@ -92,11 +92,11 @@ and 12 programs that use none of them build byte for byte the same.
 The dialect reads all of these. The differential programs are `inline_asm.rs`, `global_asm.rs`,
 `c_enums.rs`, `unions.rs` and `packed.rs` under `tools/mir-llvm/tests/programs`.
 
-| Feature | Meaning | Back ends | What a verdict covers |
+| Feature | Meaning | Backends | What a verdict covers |
 |---|---|---|---|
 | `repr(C)`, `repr(C, uN)` on an enum without fields | A 32-bit tag, or the written one, through MIR's existing tag layout | Both | Unchanged. It needs no new proof |
 | `repr(C)` on an enum with fields | MIR's `c_payloads` form: a tag, and then every variant at one offset, as C's union of them | Both | Unchanged |
-| `asm!`, `global_asm!` | LLVM inline or module assembly with rustc's x86-64 constraints and options. A `const` must be an integer literal, and `sym` is refused | LLVM. On Rattle's back ends, reaching an `asm!` aborts, so a path that checks for the feature first still runs | Nothing after an `asm!`: MIR sees an abort there. The assembly is trusted, as LLVM is |
+| `asm!`, `global_asm!` | LLVM inline or module assembly with rustc's x86-64 constraints and options. A `const` must be an integer literal, and `sym` is refused | LLVM. On Rattle's backends, reaching an `asm!` aborts, so a path that checks for the feature first still runs | Nothing after an `asm!`: MIR sees an abort there. The assembly is trusted, as LLVM is |
 | `union` | MIR's `overlaid` form: each field a variant at offset 0, no tag or niche, and any bytes are a value. A field read reinterprets bytes, in `unsafe` | Both | A field read is proved by hand |
 | `repr(packed)`, `packed(n)` | MIR's `pack`: field alignment capped before placement. A reference to an unaligned field is refused, and a field read or write goes through MIR's `Unaligned` projection | Both | Unchanged for code that doesn't name a packed field |
 
@@ -139,7 +139,7 @@ versions of it are in the graph, the name and the version. The fork options carr
 | A dependency renamed by `package =`, or a second version of a crate | `--extern CRATE/ALIAS=NAME`, new in the fork: the source's name for the dependency |
 | `cargo:rustc-env`, `OUT_DIR`, `CARGO_PKG_*`, `CARGO_MANIFEST_DIR` | `--env CRATE/NAME=VALUE`. `OUT_DIR` points at a copy of the build script's output inside the crate. |
 | The edition; `--release` | `--edition`; `--no-debug-assertions` on every crate |
-| `cargo:rustc-link-lib` | Refused: Danger's back ends link no native code |
+| `cargo:rustc-link-lib` | Refused: Danger's backends link no native code |
 
 The fork's `cargo_options_test` covers `--cfg` and `--extern`.
 
@@ -276,16 +276,16 @@ Columns:
 
 | Step | What | gzippy | Corpus (blocks / alone) | Days | Cumulative | Corpus, upper bound | Corpus, expected |
 |---|---|---|---|---|---|---|---|
-| 0 | Measurement: a run fails when a crate that compiled regresses. Dev-dependencies go into the lock. A second metric builds each crate's tests that compile and runs them on both back ends against rustc. | | | 5 | 5 | 16.0% | 16% |
+| 0 | Measurement: a run fails when a crate that compiled regresses. Dev-dependencies go into the lock. A second metric builds each crate's tests that compile and runs them on both backends against rustc. | | | 5 | 5 | 16.0% | 16% |
 | 1 | `std` system calls and allocation: `writev`, `vmsplice`, `fcntl`, `lseek`, `sysconf`, `process::Command`, `env::set_var`, `read_volatile`, and `GlobalAlloc` with a thin-pointer allocator API. Also the rest of the corpus's std gap. Each is a library addition in `os::linux` and `std`, proved safe like the rest of `std`. | Replaces libc's wrappers and rpmalloc | 27 / 14 | 12 | 17 | 23.0% | 20% |
-| 1a | A file mapping: a MIR operation `map_file` beside `map_pages`, whose pages read as the file's bytes, with refinement proofs on both back ends. Then `mmap`, `munmap` and `madvise` as `unsafe` calls, and a read-only private mapping type. MIR knows only anonymous pages today, so a read through a mapped file has no meaning a proof could use. | Maps its input, which it copies today | none | 8 | 25 | 23.0% | 20% |
-| 1b | Dying by a received signal: a MIR ending "killed by signal N", beside `exit_group`, with refinement proofs in the back end's `Signals` proofs. Then `Signals` can end the process by the signal it received, after cleanup. The back end's theorem doesn't count an executable that signals itself as killed, so a system call alone would make that theorem false. No `sigaction` handler is added: a handler runs at any point and can't be verified. | Removes its partial output on SIGINT and dies by the signal; today it exits with 128 plus the number | none | 4 | 29 | 23.0% | 20% |
-| 2 | `core::arch`, `#[target_feature]` and `is_x86_feature_detected!`. The intrinsics gzippy and the corpus name are calls that only LLVM lowers, to `llvm.x86.*`. On Rattle's back ends, detection answers false, so code that checks at run time takes its portable path there. Only code that skips the check is refused. | Its 6 `#[target_feature]` functions and 10 checks | 8 / 3 and 7 / 4 | 6 | 35 | 26.5% | 21% |
-| 3 | `asm!` as LLVM inline assembly. On Rattle's back ends it is refused, unless detection already keeps it from running. | The BMI2 Huffman loop | 7 / 1 | 3 | 38 | 27.0% | 22% |
+| 1a | A file mapping: a MIR operation `map_file` beside `map_pages`, whose pages read as the file's bytes, with refinement proofs on both backends. Then `mmap`, `munmap` and `madvise` as `unsafe` calls, and a read-only private mapping type. MIR knows only anonymous pages today, so a read through a mapped file has no meaning a proof could use. | Maps its input, which it copies today | none | 8 | 25 | 23.0% | 20% |
+| 1b | Dying by a received signal: a MIR ending "killed by signal N", beside `exit_group`, with refinement proofs in the backend's `Signals` proofs. Then `Signals` can end the process by the signal it received, after cleanup. The backend's theorem doesn't count an executable that signals itself as killed, so a system call alone would make that theorem false. No `sigaction` handler is added: a handler runs at any point and can't be verified. | Removes its partial output on SIGINT and dies by the signal; today it exits with 128 plus the number | none | 4 | 29 | 23.0% | 20% |
+| 2 | `core::arch`, `#[target_feature]` and `is_x86_feature_detected!`. The intrinsics gzippy and the corpus name are calls that only LLVM lowers, to `llvm.x86.*`. On Rattle's backends, detection answers false, so code that checks at run time takes its portable path there. Only code that skips the check is refused. | Its 6 `#[target_feature]` functions and 10 checks | 8 / 3 and 7 / 4 | 6 | 35 | 26.5% | 21% |
+| 3 | `asm!` as LLVM inline assembly. On Rattle's backends it is refused, unless detection already keeps it from running. | The BMI2 Huffman loop | 7 / 1 | 3 | 38 | 27.0% | 22% |
 | 4 | Unsized types. Rattle has none: `&str`, `&[T]` and `Box<dyn A>` are two-word structs. Gzippy's subset (`NonNull<[u8]>`, `slice_from_raw_parts`, `*const dyn Any`) comes first, as a two-word raw pointer. Then come the corpus's cases: impls for `str`, `[T]` or `dyn A` of another crate's trait or with an associated type, and `type Target = [T]`. Each such impl is accepted only where it maps one to one onto an impl for the reference. Where it would change which impl runs (`Index::Output = str`, `ToOwned`), it is refused. | Its allocator and vectored writes | 48 / 18 | 20 | 58 | 36.0% | 26% |
-| 5 | `Simd<T, N>` lowered to LLVM vectors, not lane by lane, on the LLVM back end. Its MIR is unchanged, so Rattle's back ends keep their lowering. | Its SIMD speed | none | 5 | 63 | 36.0% | 26% |
+| 5 | `Simd<T, N>` lowered to LLVM vectors, not lane by lane, on the LLVM backend. Its MIR is unchanged, so Rattle's backends keep their lowering. | Its SIMD speed | none | 5 | 63 | 36.0% | 26% |
 | 6 | `union`. A new definition kind with every field at offset 0, which the layout code already does for enum payloads. Reading a field is `unsafe`, as in Rust, and a field with a destructor must be `ManuallyDrop`. A read is a reinterpretation of bytes, so it is proved by hand. Unblocks `memchr`, and through it the regex stack. | `memchr` | 26 / 10 | 4 | 67 | 42.0% | 29% |
-| 7 | C variadic declarations. `fn open(path: *const c_char, flags: c_int, ...)` lowers to a `varargs` call on LLVM. On Rattle's back ends, a call passes integer and pointer arguments by the System V convention, with `%al` set to 0, the count of vector registers it uses. A float argument is refused there. | `libc` | 18 / 6 | 3 | 70 | 45.5% | 31% |
+| 7 | C variadic declarations. `fn open(path: *const c_char, flags: c_int, ...)` lowers to a `varargs` call on LLVM. On Rattle's backends, a call passes integer and pointer arguments by the System V convention, with `%al` set to 0, the count of vector registers it uses. A float argument is refused there. | `libc` | 18 / 6 | 3 | 70 | 45.5% | 31% |
 | 8 | The cheap corpus causes: `serde_core`'s modules inside a macro, `Drop` bounds, `include!`, `log`'s `Location`, the syntax gaps (bare 2015 trait objects, an impl for a `dyn`), `u128` const generics, `repr(C)` and `repr(u8)` on enums, and `repr(packed)`. Also a `final` std method that a crate overrides, which is refused with a message naming the method, never silently rerouted. | `same-file` | 54 / 21 together | 22 | 92 | 60.0% | 38% |
 | 9 | Procedural macros and Cargo dependency resolution. Each macro runs on the host in an expander that rustc compiles, unsandboxed as under Cargo. Expanders and their libraries are cached by an input hash. | `thiserror` | 49 / 19 | 20 | 112 | 73.5% | 45% |
 | 10 | Trait resolution gaps, fixed one typeck message at a time | | 38 / 10 | 10 | 122 | 91.5% | 54% |
@@ -298,23 +298,23 @@ Columns:
   for byte the same, and `scripts/unchanged.sh` checks this before each push. A feature that
   costs speed is refused, never slowed down.
 - **No silent change of meaning.** A case where the dialect would run different code than rustc is
-  refused, not rerouted. Each feature gets a differential test against rustc on every back end it
+  refused, not rerouted. Each feature gets a differential test against rustc on every backend it
   supports.
 - **What a verdict covers.** A crate built through these steps is unproved. Its unsafe code, like
   `union`, `static mut` and raw pointers in `memchr`, `smallvec` and `hashbrown`, gets a verdict
   only from a hand proof. A hand proof has to be redone when the vendored version changes. The
-  LLVM back end also assumes that such code obeys Tree Borrows, which nothing checks. Proving
+  LLVM backend also assumes that such code obeys Tree Borrows, which nothing checks. Proving
   third-party unsafe code is not in these estimates. Each such crate needs its own estimate before
   its verdict is promised.
 - **Back-end reach.** Steps 2, 3 and 7 keep programs that check for features at run time working
-  on Rattle's back ends. A program that uses an intrinsic, `asm!` or a float variadic without a
-  check runs only on LLVM. The programs metric reports results per back end, so such a loss shows.
+  on Rattle's backends. A program that uses an intrinsic, `asm!` or a float variadic without a
+  check runs only on LLVM. The programs metric reports results per backend, so such a loss shows.
 
 ## The answer, and what it rests on
 
 How long until an existing Rust program runs with Danger depends on the program:
 - **A single-file program with no dependencies:** today, if it is in the dialect's reach. 79% of
-  the programs measured run identically on rustc and both back ends.
+  the programs measured run identically on rustc and both backends.
 - **gzippy:** after steps 1 to 5, about 13 agent-weeks. Its port tree already builds and runs with
   stubs ([gzippy-port.md](gzippy-port.md)); these steps replace the stubs.
 - **A typical crate from crates.io:** about 26 agent-weeks of serial work for 58–100% of the top 200

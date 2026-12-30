@@ -1,4 +1,4 @@
-# Proof track: what the LLVM back end assumes and how each assumption becomes a theorem
+# Proof track: what the LLVM backend assumes and how each assumption becomes a theorem
 
 An LLVM release build carries a Rattle verdict ([power.md](power.md), "No guarantee lost"), but
 mir-llvm adds claims the verdict does not cover. Each section names one, states the obligation
@@ -45,8 +45,8 @@ says nothing about it yet. Walking by index instead doesn't help: with `generic_
 `iter_mut` loops written as `values[i]` loops, LLVM's `-O3` IR has the same 9 `<4 x i64>`
 operations, against 154 with `inbounds` on the step.
 
-A new MIR intrinsic, faulting or only flagged, would need every verified back end's lowering
-proofs to change, and the back ends would no longer match upstream's byte for byte. The statement
+A new MIR intrinsic, faulting or only flagged, would need every verified backend's lowering
+proofs to change, and the backends would no longer match upstream's byte for byte. The statement
 instead goes through a contract and one theorem:
 
 - **`core::ptr::with_addr_inbounds<#[may_dangle] T>(start, address)`** (`library/core/src/ptr.rt`)
@@ -431,7 +431,7 @@ principle 1 ([rattle-fork.md](rattle-fork.md)) keeps that tree byte-identical to
   `acquire_release_fence`. A call to one of them is a single `Weak` step, the relaxed step or the
   fence above, and its body is not entered.
   - Core's `load`, `store` and the others call these functions for `Ordering::Relaxed`.
-  - Their bodies stay the `acquire_release` intrinsics, so Rattle's x86-64 back end compiles them,
+  - Their bodies stay the `acquire_release` intrinsics, so Rattle's x86-64 backend compiles them,
     and today's machine runs them, exactly as now.
   - mir-llvm knows only `core::sync::atomic::fence` by path. It does not know `acquire_fence`,
     `release_fence` or `acquire_release_fence`. It already weakens any `relaxed_*` body in an

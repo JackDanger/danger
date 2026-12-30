@@ -69,7 +69,7 @@ uses a different backend.
 | rustc | The same handwritten `.rs` | `rustc --edition=2021 -O` |
 
 This measures the cost of the source abstraction and the runtime together.
-For a comparison of code generators on one input, see [the backend benchmarks](../docs/llvm-backend.md#benchmark-the-f2-gate).
+For a comparison of code generators on one input, see [the backend benchmarks](../docs/llvm-backend.md#benchmarks).
 
 ## December 21, 2026
 
@@ -96,7 +96,28 @@ runs. All 30 Danger medians beat both baselines in this sample.
 
 The eight-worker programs used median CPU equivalents of 6.54 for Danger
 via rustc, 7.49 via Rattle O3, 7.87 for handwritten Rattle and 7.78 for
-handwritten rustc. See the [shared-cache and eight-worker table](../README.md#native-performance).
+handwritten rustc.
+
+### Summary
+
+Danger's build is **1.4×–4× faster than `rustc`** on the five programs that still do their work at run time, and **20×–58× faster** on the three where the compiler removes it. The last column says which is which.
+
+Median **milliseconds per run** on an Intel Core i9-14900K and an AMD EPYC 7282. Lower is faster. The Rust builds used rustc 1.100.1.
+
+| Workload | Intel Danger | Rattle | rustc | AMD Danger | Rattle | rustc | What the measured build did |
+|---|---:|---:|---:|---:|---:|---:|---|
+| [Shared counter](agent/counter/counter.dg) | _0.79_ | 57.20 | 45.77 | _1.16_ | 42.89 | 42.12 | **Removes the work:** each worker adds once |
+| [Peterson’s lock](../examples/peterson.dg) | _34.04_ | 39.38 | 50.98 | _19.69_ | 27.81 | 34.73 | Same work, better polling |
+| [Single-slot handoff](agent/handoff/handoff.dg) | _28.11_ | 28.78 | 39.21 | _23.18_ | 23.24 | 36.94 | Same transfers, one atomic word instead of two |
+| [Fixed-input checksum](agent/checksum/checksum.dg) | _0.78_ | 34.81 | 35.21 | _1.14_ | 26.50 | 27.63 | **Removes the work:** computed at compile time |
+| [Self-delivery](native/inbox.dg) | _4.59_ | 9.92 | 12.31 | _7.91_ | 11.21 | 14.60 | Same deliveries, without the queue or its allocations |
+| [Two-thread stream](native/stream.dg) | _1.71_ | 5.00 | 5.08 | _2.67_ | 4.99 | 10.76 | Same digest, sends batched |
+| [Single-owner mutex](native/ordinary_lock.dg) | _0.73_ | 24.83 | 25.07 | _1.12_ | 22.79 | 24.31 | **Removes the work:** locks once, not per iteration |
+| [Eight workers, runtime inputs](agent/blocks/blocks.dg) | — | — | — | _24.20_ | 83.18 | 85.08 | Same work, eight keys at a time |
+
+The first seven workloads ran on two cores sharing an L3 cache. The last used eight physical cores across four L3 caches.
+
+Danger can [combine unobserved increments](../PROTOTYPE.md#unobserved-increments), [compute a fixed checksum at compile time](../PROTOTYPE.md#closed-scalar-folds), and [store a readiness flag and a bounded payload in one atomic word](../PROTOTYPE.md#a-single-reusable-slot). In the eight-worker case, workers claim blocks at runtime. The rewrites that remove work match specific shapes: a counter that adds 2, or a second counter beside the first, keeps its loop today. Since the December 21 run, the compiler has learned to publish the handoff once and to send only the stream's first message, so a new measurement of those two would also count removed work. These are unproved builds, and the results cover the measured programs and machines.
 
 ### Separate L3 caches, median milliseconds
 

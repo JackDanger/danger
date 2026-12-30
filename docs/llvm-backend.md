@@ -1,6 +1,6 @@
-# The LLVM back end
+# The LLVM backend
 
-Danger has two back ends over one MIR. Rattle's own back end (dev and O3) is for the edit loop.
+Danger has two backends over one MIR. Rattle's own backend (dev and O3) is for the edit loop.
 LLVM is for the speed of pure Rust and for AArch64. This note says how MIR maps to LLVM IR, what
 the first working version does, what it measured, and what still needs the proof track.
 
@@ -10,7 +10,7 @@ are relative to the repository root.
 
 ## Where it lives and why
 
-The back end is a separate Rust tool, `tools/mir-llvm`. It reads the `.rtm` files that
+The backend is a separate Rust tool, `tools/mir-llvm`. It reads the `.rtm` files that
 `rattle mir` writes and prints an LLVM module. `compile.sh` runs it, then `clang-19` and `lld`.
 
 It is not yet Rattle code in `compiler/llvm`, for three reasons:
@@ -19,7 +19,7 @@ It is not yet Rattle code in `compiler/llvm`, for three reasons:
 - `compiler/backend` stays byte-identical to upstream, and the build host's shared checkout is
   never touched.
 - The tool reads MIR through the same serialized form that `rattle interpret` reads
-  (`compiler/cli/src/mir_file.rt`). So it sees exactly what Rattle's back ends see, with no
+  (`compiler/cli/src/mir_file.rt`). So it sees exactly what Rattle's backends see, with no
   in-memory shortcut.
 
 Porting it into `compiler/llvm` as Rattle, so that it can carry contracts, is the step after the
@@ -78,7 +78,7 @@ Both successors remain in the IR.
 ## Types and layout
 
 Layout is not LLVM's. `layout.rs` ports Rattle's algorithm, so that every value has the same
-bytes, size, alignment and niches as under Rattle's back end. Statics, tables and
+bytes, size, alignment and niches as under Rattle's backend. Statics, tables and
 `size_of`/`align_of` then agree, and so do enum tags written by one function and read by
 another.
 
@@ -202,10 +202,10 @@ Danger still emits the original pointer update.
 
 ## Calls and ABI
 
-Inside the program, the LLVM back end uses its own calling convention. Rattle's native ABI uses
+Inside the program, the LLVM backend uses its own calling convention. Rattle's native ABI uses
 reserved registers: r14 holds the thread-local offset and r15 the stack limit (see
-`compiler/backend/x86`). It only has to be consistent within one back end, because a program is
-compiled whole by exactly one back end, std included. So the LLVM path does not reproduce it.
+`compiler/backend/x86`). It only has to be consistent within one backend, because a program is
+compiled whole by exactly one backend, std included. So the LLVM path does not reproduce it.
 
 - **Scalars** are passed and returned by value.
 - **Slices** (`core::slice::RefSlice<T>` and `MutSlice<T>`) are passed as rustc passes them: the
@@ -273,7 +273,7 @@ for measurement.
 **The price:** `unsafe` code must obey Rust's aliasing rules (Tree Borrows). Code that writes
 through a `&T` or `&[T]`, or reaches what a `&mut` points to through another pointer during the
 call, is undefined behavior on this path. MIR's semantics does not forbid it, and neither the interpreter,
-the checker nor Rattle's back end detects it. Rattle's standard library was written against
+the checker nor Rattle's backend detects it. Rattle's standard library was written against
 Rattle's model, not Tree Borrows. So its `unsafe` code is checked for this only by the
 differential tests. **Open item for the proof track:** state Tree Borrows' rule for function
 arguments as a MIR-level obligation on `unsafe` code, and prove the library meets it, or find
@@ -336,7 +336,7 @@ set of tables stops growing.
 1. Closed-world dispatch, table identity by pointer and `WithWitness` by enumeration are sound
    only if every table a program can reach is created by code the emitter saw. That holds for a whole-program static link with no dynamic loading. It needs
    stating as a theorem before plugins or `dlopen` exist.
-2. Polymorphic recursion would make the monomorphizer loop. Rattle's own back end must already
+2. Polymorphic recursion would make the monomorphizer loop. Rattle's own backend must already
    rule it out somewhere. Find where, and make the LLVM path rely on the same check rather than a
    depth limit.
 
@@ -624,7 +624,7 @@ controls, which race plain accesses, show none.
 | `wide_shift_and_sum.rs` | a 128-bit shift amount, and `sum` of `i32`s that overflows (panics in debug, wraps in release) |
 | `overflow_relations.rs` | comparisons that `nsw`/`nuw` would fold, such as `x + 1 > x` at `MAX` |
 | `number_edges.rs`, `library_edges.rs` | integer and float edges, casts, ranges, `step_by`, parsing |
-| `nan_bits.rs` | that each NaN-producing operation gives a NaN; its payload and sign are unspecified, and differ even between Rattle's own back ends |
+| `nan_bits.rs` | that each NaN-producing operation gives a NaN; its payload and sign are unspecified, and differ even between Rattle's own backends |
 | `arguments.rs` | `std::env::args()` |
 | `any_type_id.rs` | `Any` with `usize` and `u64` |
 | `option_bool_array.rs` | the size of `Option<[bool; 4]>` |
@@ -692,7 +692,7 @@ How each construct is lowered:
 
 **Not covered: calls through `extern "C" fn` pointers.** A `CFunctionPointer` compiles to the
 Rattle function's own address, and an indirect C call uses the internal calling convention. That
-is right only while both ends are Rattle code. No back end can run a program that calls one:
+is right only while both ends are Rattle code. No backend can run a program that calls one:
 Rattle dev requires an `--image`, O3 refuses ("a proved program has no foreign code"), and the
 interpreter faults. So there is no differential test for it. Real C interop needs the C ABI on
 both ends.
@@ -714,7 +714,7 @@ Setup:
   holds.
 - 11 interleaved rounds, giving medians. Wall time is taken from the program's own `Instant`.
 - Every build targets `x86-64-v3`: LLVM with `-march`, rustc with `-C target-cpu`, so both may
-  use AVX2. `danger build --target-cpu NAME` passes the same choice to every back end.
+  use AVX2. `danger build --target-cpu NAME` passes the same choice to every backend.
 - "Release" is what `danger build --release` builds: overflow wraps (`--no-debug-assertions` for
   Rattle, `-C overflow-checks=off` for rustc) and bounds checks stay.
 
@@ -736,7 +736,7 @@ apart, ran in 614 and 779 ms, and checked `rustc -O` has run in both 618 and 776
 ±25% on a tight loop as placement noise on this CPU.
 
 † The queue is bound by contention, with runs from 491 to 701 ms, a spread of about a third in
-every build. It does not discriminate between back ends, so the `volatile` on its `SeqCst`
+every build. It does not discriminate between backends, so the `volatile` on its `SeqCst`
 operations costs nothing measurable here.
 
 `alias_kernel.rs` passes `&mut [u32]` and `&[u32]` slices, and thin references, to
@@ -828,7 +828,7 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    ordering would change `compiler/backend`, and a side file naming atomics by position could not
    be checked against the MIR, so a lowering change would silently weaken the wrong operation. The
    design: core gains `#[inline]` `relaxed_load`, `relaxed_store` and `relaxed_fetch_*`, whose
-   bodies are today's acquire/release intrinsics, so MIR, its proofs and the back end are unchanged,
+   bodies are today's acquire/release intrinsics, so MIR, its proofs and the backend are unchanged,
    and `mir-llvm` would recognize them by path and weaken them as far as the proof below allows.
    Today no weakening refines the machine (below), so `mir-llvm` recognizes none. Core waits on
    one change and one lemma for the proof track. The change: core's spec for `Relaxed` stops

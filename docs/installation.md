@@ -43,7 +43,15 @@ danger build --help
 
 The demo runs two precompiled model checkers without Rust, a network connection or a writable compiler cache. It succeeds when the atomic counter passes and the deliberately broken one loses an update. `danger demo --trace` shows the complete schedule. `danger demo --source` prints the program used to build the checkers. Redirect output or set `NO_COLOR=1` to disable color.
 
-The standard archive includes the CLI, local checker runtime, examples and compiled demo. On Apple Silicon macOS and Linux x86-64, install the optional prebuilt Rattle + LLVM toolchain in one command with `danger toolchain install` (see [Backends](backends.md)). `danger doctor` can report a missing optional Rattle setup on a working Rust installation.
+The standard archive includes the CLI, local checker runtime, examples and compiled demo. `danger build` needs the prebuilt toolchain. On Apple Silicon macOS and Linux x86-64:
+
+```sh
+danger toolchain install
+sudo apt install clang-19 lld-19 llvm-19   # Linux only: Debian 12, Ubuntu 24.04 or later
+danger doctor --backend llvm               # says what is missing
+```
+
+Older Debian and Ubuntu releases get clang 19 from [apt.llvm.org](https://apt.llvm.org). See [Backends](backends.md) for more.
 
 ## Shell completion
 
@@ -104,7 +112,7 @@ Bazel, or separate Rattle checkout is needed for these commands.
 
 | Host | Linker setup | Launcher |
 |---|---|---|
-| Apple silicon or Intel Mac | `xcode-select --install` | `./danger` |
-| Linux on x86-64 or Arm64 | Debian/Ubuntu users can run `sudo apt install build-essential`. On Fedora use `sudo dnf install gcc`. | `./danger` |
+| Apple Silicon or Intel Mac | `xcode-select --install` | `./danger` |
+| Linux on x86-64 or ARM64 | Debian/Ubuntu users can run `sudo apt install build-essential`. On Fedora use `sudo dnf install gcc`. | `./danger` |
 | Windows x64 | Visual Studio Build Tools with Desktop development with C++ and a Windows SDK, plus the MSVC Rust toolchain | `.\danger.cmd` in PowerShell or cmd |
 | Other x86-64 Rust hosts | A linker for your native Rust target | Replace `./danger` with `cargo run --locked --release -p dangerc --` |

@@ -7,7 +7,7 @@ what a verdict from that section does and does not establish. Those statements f
 [power.md](power.md), which is the reference for what is proved, what is checked and what is
 trusted.
 
-Start with the [one-line install](../README.md#getting-started) and `danger demo`.
+Start with the [one-line install](installation.md) and `danger demo`.
 To follow along outside a checkout, run these commands in an empty directory.
 
 ```sh
@@ -32,6 +32,7 @@ breadth first. It ends with one `RESULT` line:
 | `FAIL` | One did, and the output above it says which, then prints a shortest trace to it. | 1 |
 | `INCOMPLETE` | The search reached `--max-states` first. Nothing failed in what was explored. | 2 |
 | `REFUSED` | The program uses an ordering weaker than `seqcst` in a way the checker cannot cover (section 5), or a step depends on something other than the state. | 3 |
+| `error` | The input is invalid, or a tool is missing. Nothing was checked. | 4 |
 
 A trace starts with the initial state. Each step then names the process that moved, the
 statement it moved from, the statement it stopped at, and every variable that changed, as
@@ -351,7 +352,7 @@ already returned is waiting behind an unfinished one. Crossbeam's fix passes. Pu
 sequence number before the item lets a consumer read a torn slot.
 
 **What the native build does with orderings.** `danger build` with `rustc` emits each ordering as
-Rust's. The Rattle back ends run `relaxed` as acquire and release. The LLVM back end does too: on
+Rust's. The Rattle backends run `relaxed` as acquire and release. The LLVM backend does too: on
 x86-64 that costs nothing, and on AArch64 a relaxed load becomes `ldar` or `ldapr` and a relaxed
 store `stlr`, because a plain `ldr` or `str` would allow behaviors the checker's model forbids
 (power.md, "No speed lost"). A native run on x86-64 cannot show a weak-memory bug; only the checker

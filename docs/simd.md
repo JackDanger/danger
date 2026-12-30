@@ -1,6 +1,6 @@
-# SIMD on both back ends
+# SIMD on both backends
 
-How vector code compiles, and is proved, on Rattle's verified back end and on the LLVM back end;
+How vector code compiles, and is proved, on Rattle's verified backend and on the LLVM backend;
 what gzippy's hot spots still need; and the order in which to build it. Compiler paths are relative to [`rattle/rattle/`](../rattle/rattle/).
 Paths beginning with `docs/`, `proofs/`, `examples/`, `crates/` or `bench/`
 are relative to the repository root.
@@ -83,7 +83,7 @@ The Rust-reach agent owns `core::arch::x86_64`: the types (`__m128i` is `[u8; 16
 `__m256i` is `[u8; 32]` aligned to 32), each intrinsic's Rust signature, `#[target_feature]`,
 `MIR.features`, `cfg(target_feature)` and detection. This design supplies each intrinsic's
 **body**, written with `core::intrinsics`' vector operations on `Simd` views of those bytes, so
-that Rattle's back ends compile every intrinsic, a verdict covers a program that calls one, and
+that Rattle's backends compile every intrinsic, a verdict covers a program that calls one, and
 its meaning reduces lane by lane to the scalar operators.
 
 A body converts with `transmute` to the lane type, does one or two vector operations, and
@@ -113,7 +113,7 @@ work on unsigned lanes, since MIR's `Shr` on a signed lane is arithmetic.
 | `_mm_unpacklo_epi8`, `_mm_unpackhi_epi8`, `_mm_alignr_epi8`, the byte shifts | One `simd_swizzle` of the 32 bytes of both operands, whose indices past the table give 0 |
 | `_mm_sad_epu8`, `_mm_madd_epi16`, `_mm_maddubs_epi16`, `_mm256_mulhi_epu16`, packing, `_pdep_u64`, `_pext_u64` | A loop over the lanes' array: no single vector operation says it |
 | `_mm256_i32gather_epi32` | `Gather`. O3 declines it, so a caller that inlines it runs on the baseline generator |
-| `_mm_prefetch` | Nothing: it changes no value, and MIR has no prefetch. Only the LLVM back end can keep the hint |
+| `_mm_prefetch` | Nothing: it changes no value, and MIR has no prefetch. Only the LLVM backend can keep the hint |
 | `_mm256_zeroupper` | Nothing: O3 already places `vzeroupper` itself |
 | `_mm256_clmulepi64_epi128` (`vpclmulqdq`) | Two `_mm_clmulepi64_si128` bodies, one per half |
 
@@ -130,10 +130,10 @@ trailing `i32`, so a Rust caller's source does not compile against them yet; the
 ### Detection and `cfg(target_feature)`
 
 The Rust-reach agent owns both. The bodies make every answer correct; the choice is about speed,
-and the MIR is shared by both back ends, so the answer has to vary per back end where MIR can't
+and the MIR is shared by both backends, so the answer has to vary per backend where MIR can't
 see it: in `__cpuid_count`, which mir-llvm replaces with the instruction.
 
-- **Rattle's back ends.** `__cpuid_count`'s body reports the features whose intrinsics O3
+- **Rattle's backends.** `__cpuid_count`'s body reports the features whose intrinsics O3
   compiles to their instruction: `sse2`, `ssse3`, `sse4.1`, `sse4.2`, `popcnt`, and `pclmulqdq`
   once M2 lands. It reports no `avx2` until O3 compiles the AVX2 intrinsics gzippy calls without
   falling back: `_mm256_i32gather_epi32` would take its caller to the baseline generator and run
@@ -142,12 +142,12 @@ see it: in `__cpuid_count`, which mir-llvm replaces with the instruction.
 - **LLVM.** The real `cpuid` and `xgetbv`, so a release build runs the fastest path the machine
   has.
 - **`cfg(target_feature)`** holds for `fxsr`, `sse` and `sse2` on x86-64, as on rustc, and for nothing
-  else until a per-back-end MIR exists: a `cfg` changes the MIR both back ends compile.
+  else until a per-backend MIR exists: a `cfg` changes the MIR both backends compile.
 
-`#[target_feature]` changes nothing on Rattle's back ends: their code is for the level whatever
+`#[target_feature]` changes nothing on Rattle's backends: their code is for the level whatever
 the attribute says. mir-llvm reads `MIR.features` and gives the function `"target-features"`.
 
-### Rattle's back end, in stages
+### Rattle's backend, in stages
 
 1. **Lane by lane, everywhere (exists).** Every `VectorOp` compiles with the baseline and dev
    generators, and most at O3 as SSE and AVX2. M1 adds no MIR, so the new intrinsics compile on
@@ -181,14 +181,14 @@ the attribute says. mir-llvm reads `MIR.features` and gives the function `"targe
 3. **What the `core::arch` bodies reach (M3).** Build each kernel with `--notes`, which names
    every function O3 hands to the baseline generator and why, and give O3 each operation a gzippy
    kernel hands over, smallest first. `Gather` is the known one.
-4. **`vpclmulqdq` is not planned for Rattle's back ends.** No code generator reads a processor
+4. **`vpclmulqdq` is not planned for Rattle's backends.** No code generator reads a processor
    option, Haswell and Zen 1 and 2 lack the instruction, and a binary that used it unconditionally
    would die with `SIGILL` there. It needs a code generator and theorem parametrized by level,
    and dispatch between levels, which is larger than the rest of this plan. Two 128-bit
    `pclmulqdq` per 256 bits is the route; an `asm fn` kernel, which a verdict already selects by
    `--processor`, is the alternative if that is too slow.
 
-**AArch64 has no verified back end.** NEON comes only through LLVM, by the mapping below. A
+**AArch64 has no verified backend.** NEON comes only through LLVM, by the mapping below. A
 verified AArch64 generator is its own project, larger than all of this.
 
 ### LLVM: what each operation lowers to
@@ -262,7 +262,7 @@ one line: `runtime/src/calls.rt` gained `sched_setaffinity` (fork commit `f69a3b
 - **What is lost:**
   - the theorem is no longer upstream's word for word. Its hypothesis on the processor gains
     PCLMULQDQ, which every covered processor has, and it is re-proved on every bootstrap;
-  - upstream's back-end fixes no longer merge without conflict in the files M2 touches. Upstream
+  - upstream's backend fixes no longer merge without conflict in the files M2 touches. Upstream
     is a research preview with no maintenance promised, so the expected cost is small;
   - the F0 CI job that fails on any difference from upstream becomes a check against a listed set
     of fork changes, and [power.md](power.md)'s row "byte-identical" becomes "re-proved, with
@@ -302,10 +302,10 @@ this plan (the build host's compiler and mir-llvm, 2026-12-20):
 | `simd_memchr` (`position`) | 129.7 ms | 220.3 ms | 221.0 ms | **117.1 ms** |
 
 - **Rattle O3's loop vectorizer already takes `matchfinder_rebase`**, and matches `rustc -O`.
-  Nothing in this plan is needed for it on Rattle's back end.
+  Nothing in this plan is needed for it on Rattle's backend.
 - **LLVM runs the rebase 17 times slower** than either. The loop stays scalar there; the slice
   iterator's missing `nonnull` ([gzippy-port.md](gzippy-port.md)) is the known suspect. This is
-  the LLVM back end's largest gap measured on gzippy's kernels.
+  the LLVM backend's largest gap measured on gzippy's kernels.
 - The table CRC-32 is where gzippy's decode spends without `pclmulqdq`; Rattle O3 leads both.
 - `position` is a loop with an early exit, which no compiler here vectorizes; `memchr` needs
   explicit lanes, M1b's `memchr_sse2.rs`.

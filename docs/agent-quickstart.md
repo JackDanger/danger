@@ -8,8 +8,8 @@ In a Rust checkout, run `danger` to see the available checks. A bare `danger che
 ## What works out of the box (macOS, Linux, Windows)
 
 - **Local model checker (`danger check` / `danger test --json`):** Explores the bounded schedules of each self-contained `.dg` model using local `cargo` and `rustc`. It checks sequentially consistent schedules. It does not cover every weak-memory execution.
-- **Ordinary Cargo wrapper (`danger build` / `check` / `test`):** Delegates untouched to your installed `cargo`/`rustc` with zero runtime overhead. Plain `danger check --workspace --json` gives agents structured JSON around `cargo check` (`outcome: "type_checked"`), **not** schedule exploration.
-- **Optional Linux x86-64 Rattle backend:** Direct Rust MIR exploration (`--explorer mir`), mixed `.rs` + `mod foo;` `.dg` crates ([`examples/mixed_cargo`](../examples/mixed_cargo)), and whole-program memory-safety proofs (`--verdict`) require a Linux Rattle toolchain (see [backends.md](backends.md)).
+- **Cargo commands (`danger check` / `test`):** Wrap your installed Cargo. Plain `danger check --workspace --json` gives agents structured JSON around `cargo check` (`outcome: "type_checked"`), **not** schedule exploration. `danger build` compiles with Danger's LLVM backend; add `--backend rustc` to use rustc.
+- **Prebuilt toolchain (Apple Silicon macOS, x86-64 Linux):** `danger toolchain install` adds the LLVM and Rattle backends. Rust MIR exploration (`--explorer mir`), mixed `.rs` + `.dg` crates ([`examples/mixed_cargo`](../examples/mixed_cargo)) and memory-safety proofs (`--verdict`) need it (see [backends.md](backends.md)).
 
 ## Copy-paste prompt for Claude Code / Codex
 
@@ -20,15 +20,15 @@ In a Rust checkout, run `danger` to see the available checks. A bare `danger che
 ```markdown
 ## Concurrency verification (Danger)
 - Before merging tricky lock/atomic/queue/state-machine changes, model the coordination protocol
-  in a small self-contained `.dg` file under `models/`.
+  in a small self-contained `.dg` file under `src/`.
 - Run `danger help agents` and `danger help language` before writing a new model.
 - Always include at least one positive `expect [] => pass;` and one fault-injection
   `expect [bug_variant] => violates <invariant>;` so the model proves it can catch the bug.
-- `danger check models/<file>.dg --json` answers each claim in `claims[]`. Follow `next` until none is
+- `danger check src/<file>.dg --json` answers each claim in `claims[]`. Follow `next` until none is
   `undecided` or `broken`. A `stuck` step of a failed proof is not a bug: the program may never take it.
-- Verify with `danger test models/<file>.dg --json` and require `.complete and .failed == 0`.
+- Verify with `danger test src/<file>.dg --json` and require `.complete and .failed == 0`.
   (Note: the local explorer runs each `expect` in both `coarse` and `fine` atomicity modes, so 2 `expect` lines produce 4 checks.)
-- Then run `danger audit models/<file>.dg --json`. A pass means little if the claims say too little: the
+- Then run `danger audit src/<file>.dg --json`. A pass means little if the claims say too little: the
   audit breaks the program on purpose and lists each break no claim notices, with a checked line to add
   in `next`. Repeat until `.exit_code == 0`. Never weaken a claim to make a run pass.
 - Replay any failing case with the exact argv array in `.results[].replay`.

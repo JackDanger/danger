@@ -1,11 +1,11 @@
 # From prototype to a standalone compiler on LLVM
 
-Danger is being built as a fork of Rattle ([rattle-fork.md](rattle-fork.md)). This page is the
+Danger is being built as a fork of Rattle ([rattle-fork.md](../rattle-fork.md)). This page is the
 fallback, to follow if the fork cannot be built or maintained.
 
 The goal: a `danger` toolchain whose only outside dependency is LLVM (its libraries, `lld` and
 `compiler-rt`). No rustc, no C compiler, no Rattle, at build time or run time. Code written in
-Danger itself, such as a debug back end or a linker, does not count against that.
+Danger itself, such as a debug backend or a linker, does not count against that.
 
 ## Where Rattle's compile speed comes from
 
@@ -13,7 +13,7 @@ Rattle's README states its speed as a goal (debug builds 10x faster than rustc, 
 edit to binary in incremental mode) and publishes no benchmark. Its source shows how it means to get
 there:
 
-1. **No LLVM.** Rattle has its own x86-64 back end with three code generators:
+1. **No LLVM.** Rattle has its own x86-64 backend with three code generators:
    - `baseline`, one pass per function;
    - `quick`, for dev builds, with linear-scan register allocation;
    - `optimizing`, for O3.
@@ -33,12 +33,12 @@ there:
    keywords found by perfect hash. A first pass reads only each item's outline, skipping bodies.
 7. **A parallel work pool.** It uses guided self-scheduling.
 8. **Proofs off the fast path.** `--unproved` skips them, and dev mode rechecks only what changed.
-9. **One target.** Rattle supports only x86-64 Linux without glibc, so it needs only one back end.
+9. **One target.** Rattle supports only x86-64 Linux without glibc, so it needs only one backend.
 
 The lesson for Danger: the dev-build speed comes mostly from items 1 and 5, and LLVM provides
 neither. LLVM can make release binaries as fast as Rust's. On its own it cannot make Rattle-class
 debug builds: it is slow even at `-O0`, and `lld` does no incremental linking. Danger therefore
-needs two back ends, one written in Danger and one on LLVM, as Rattle has two of its own.
+needs two backends, one written in Danger and one on LLVM, as Rattle has two of its own.
 
 ## What the prototype borrows from Rust
 
@@ -127,28 +127,28 @@ reason.
 - Until M3b exists, debug builds also go through LLVM, at `-O0` with FastISel and one codegen unit
   per function, compiled in parallel.
 - The model lowering moves from Rust text to DIR. The model compiles to native code through the
-  same back end and links against the explorer.
+  same backend and links against the explorer.
 
 *Gates:*
 - **Native and model agree.** For every example and variant, the native binary and the model agree.
   The model's traces replay on the native binary under a deterministic scheduler.
 - **No speed regression.** The MPMC benchmark runs within noise of the hand-written Rust version.
 
-### M3b: a dev back end written in Danger
+### M3b: a dev backend written in Danger
 
-For x86-64 and AArch64, write a back end in Danger for dev builds, following Rattle's design:
+For x86-64 and AArch64, write a backend in Danger for dev builds, following Rattle's design:
 - **Two code generators.** A one-pass baseline generator, and a quick generator with linear-scan
   register allocation.
 - **Specialization.** Fuel-bounded specialization and inlining in a single walk over DIR.
 - **Machine code and binaries.** An assembler, an ELF and Mach-O writer, and an executable laid out
   with slack so that an edit can patch it in place.
 
-**Shared ABI.** It must match the LLVM back end's ABI exactly. Objects from both then link
+**Shared ABI.** It must match the LLVM backend's ABI exactly. Objects from both then link
 together, and the standard library ships prebuilt by LLVM at O3, so dev builds still run fast
 library code. Other targets keep LLVM `-O0` for dev builds: slow builds, but working.
 
 *Gates:*
-- **Same behavior.** Every example and variant behaves the same under both back ends, and so does
+- **Same behavior.** Every example and variant behaves the same under both backends, and so does
   a differential fuzzer over DIR.
 - **Mixed builds.** Mixed builds (dev code with the O3 standard library) pass `verify.sh`.
 
@@ -176,7 +176,7 @@ Rewrite the explorer in Danger and add what the prototype lacks:
 - **State-space reductions:**
   - symmetry reduction over `proc` index sets;
   - partial-order reduction, using the mover classes DIR already computes.
-- **Disk-backed state storage.** The [local checker](explorer.md#local-state-storage)
+- **Disk-backed state storage.** The [local checker](../explorer.md#local-state-storage)
   already pages discovery records and liveness edges to disk. Extend paging to
   the MIR component table and cycle-search stack.
 
@@ -213,7 +213,7 @@ then builds itself to a fixed point, then passes `verify.sh`.
 
 ### M7: compile speed comparable to Rattle
 
-The skeleton (M1), witness tables (M1) and the dev back end (M3b) supply most of the speed. M7
+The skeleton (M1), witness tables (M1) and the dev backend (M3b) supply most of the speed. M7
 closes the edit-to-binary loop:
 
 - `danger build --watch` recompiles only the functions whose DIR changed, then patches the running

@@ -3,7 +3,7 @@
 ## Built: the native route
 
 `rattle/rattle/dev/aarch64-native.sh` builds a native AArch64 Linux `rattle` on an AArch64 Linux
-machine, without an x86-64 host. It takes the fork's own ARM64 back end, not mir-llvm:
+machine, without an x86-64 host. It takes the fork's own ARM64 backend, not mir-llvm:
 
 1. A trusted compiler writes every compiler crate's interfaces and MIR with
    `--target aarch64-linux`. The first one can be a released x86-64 toolchain's `bin/rattle` under
@@ -22,7 +22,7 @@ Measured on 8 Neoverse-V2 cores with 30 GiB, from the 0.1.24 x86-64 archive (202
 | 1, over 0.1.24's library | 0.1.24 under qemu | 366 s | 768 s | 64 s | 20 min |
 | 2, this checkout | stage 1, native | 230 s | 775 s | 969 s | 33 min |
 
-Once the compiler exists, `danger fast` (Rattle's ARM64 back end) and `danger build` (`rattle mir`,
+Once the compiler exists, `danger fast` (Rattle's ARM64 backend) and `danger build` (`rattle mir`,
 mir-llvm, `clang-19 -O3` and lld) find it in `build/aarch64/` with no settings, and both build for
 the host by default. The compiler is a dev build that no theorem covers. Proofs still need x86-64.
 
@@ -33,7 +33,7 @@ drives, or an AArch64 host under `RUN_UNDER=qemu-x86_64-static` for the MIR-writ
 
 It builds `rattle` for `aarch64-unknown-linux-gnu` through mir-llvm: the route user programs
 already take to AArch64. `rattle mir` writes each crate's MIR. `tools/mir-llvm` turns the whole
-program's MIR into LLVM IR, and `clang-19 --target=aarch64` compiles it. No new back end is
+program's MIR into LLVM IR, and `clang-19 --target=aarch64` compiles it. No new backend is
 needed. `danger`, `danger-rt` and mir-llvm are Rust crates, which cargo already builds for
 AArch64 (`scripts/release.sh`). Only the compiler takes the new route.
 
@@ -173,13 +173,13 @@ It does, as the 0.1.27 archive shows:
   prebuilds and re-verifies its standard library.
 - `danger build --backend llvm` builds and runs for the machine itself.
 - `danger build --backend rattle` and `--backend rattle-o3` also build and run for `--target
-  aarch64`: the fork's own back ends emit AArch64 too.
+  aarch64`: the fork's own backends emit AArch64 too.
 
 It does not:
 - **Verdicts.** The AArch64 archive has no proof kits. A kit pins the compiler that Bazel's
   library proofs ran with, which is the bootstrap's x86-64 `rattle`. An AArch64 `rattle` is a
   different executable of the same sources, compiled by mir-llvm and LLVM rather than by Rattle's
-  back end. Whether such a compiler may check verdicts is a decision. So is whether a verdict
+  backend. Whether such a compiler may check verdicts is a decision. So is whether a verdict
   proved against Rattle's x86-64 machine covers AArch64's weaker memory model.
   [publishing.md](publishing.md) lists both.
 

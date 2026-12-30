@@ -1,6 +1,6 @@
 # Danger grammar v3
 
-This is the grammar the prototype implements ([v2](syntax.md) is superseded); the Rattle fork's
+This is the grammar `danger` implements ([v2](syntax.md) is superseded); the Rattle fork's
 proved parser has the items listed under
 [changes made for the proved parser](#changes-made-for-the-proved-parser).
 [The prototype](#the-prototype) lists what `dangerc` implements of this page, what it checks
@@ -9,7 +9,7 @@ that `scripts/verify.sh` checks.
 
 The goal it is written against: a language strictly better than Rust and than Rattle, built in a
 tight edit-run loop, and compiled to the fastest code available on any architecture, with one
-meaning on every back end. [The ledger](#strictly-better-the-ledger) says where v3 reaches that
+meaning on every backend. [The ledger](#strictly-better-the-ledger) says where v3 reaches that
 and where it does not.
 
 ## Principles
@@ -17,16 +17,16 @@ and where it does not.
 1. **One meaning, in two parts.** A program's meaning is a deterministic core and a
    nondeterministic envelope.
    - **The core** is everything a single thread computes: arithmetic, casts, layout, aborts and
-     their kinds, the order of a thread's own operations. Every back end must agree on it bit for
+     their kinds, the order of a thread's own operations. Every backend must agree on it bit for
      bit.
    - **The envelope** is what the semantics leaves open: scheduling, which message a weakly ordered
      read returns, `choose`, addresses, NaN payloads, and when a resource abort (stack, heap,
-     tables) strikes. A back end may narrow the envelope and may never widen it.
-   - A program that a back end cannot run with that meaning is rejected for that back end. It is
+     tables) strikes. A backend may narrow the envelope and may never widen it.
+   - A program that a backend cannot run with that meaning is rejected for that backend. It is
      never run differently.
 2. **Grammar carries meaning. Attributes carry advice or layout.** Inlining, specialization,
-   prefetch, profiles and wake-up strategy are attributes that any back end may ignore. Nothing a
-   back end may ignore is in the grammar, and nothing in the grammar may be ignored.
+   prefetch, profiles and wake-up strategy are attributes that any backend may ignore. Nothing a
+   backend may ignore is in the grammar, and nothing in the grammar may be ignored.
 3. **A proof may remove a check or license an optimization. A missing proof never changes
    meaning, only speed.** Overflow, bounds and cast checks are in the program until a checked
    proof removes them. No build mode removes them.
@@ -409,7 +409,7 @@ legal. Moves, borrows of locals and drops are both-movers and are invisible to o
   requires `M: Clone`: the duplicate is a clone made at delivery.
 - A linear message that can never be received is a `leak` verdict in `danger check`: one queued
   at a thread that has finished, or deferred in a state the thread never leaves, at termination or
-  quiescence. Natively such a message is leaked without running anything, under both back ends.
+  quiescence. Natively such a message is leaked without running anything, under both backends.
   This matches Rattle, where linearity forbids forgetting a value by accident and does not forbid
   a leak through a queue.
 - A message that no arm handles is an assertion failure, as in v2.
@@ -439,7 +439,7 @@ have no `aux` state. A proc body captures only globals and its index.
   with it. A read of an atomic from `aux` code or from a predicate sees the latest write in the
   explorer's global order, whatever the memory ordering of the program's own reads.
 
-**S8. Panics.** A panic aborts the process under both back ends. No destructor runs, no lock is
+**S8. Panics.** A panic aborts the process under both backends. No destructor runs, no lock is
 poisoned, and no linear value is consumed. In the model a panic is a terminal failure state. A
 `#[total]` proc cannot panic.
 
@@ -496,26 +496,26 @@ proved for all values of the params. The body of such an invariant may call only
 whose `ensures` defines their result, since a clause cannot call Rattle code. This is the least
 certain part of v3: see [risk 2](#risks-and-open-questions).
 
-## Dual back-end semantics
+## Dual backend semantics
 
 ### The pipeline
 
 ```
 .dg ─ parse ─ resolve ─ typeck ─ lower ─ MIR⁺ ─ borrowck ─┬─ strengthen ─ Rattle dev / O3 (x86-64)
-                                                          ├─ LLVM back end (any target)
+                                                          ├─ LLVM backend (any target)
                                                           └─ explorer (danger check)
 ```
 
 - **MIR⁺ is Rattle's MIR with one addition:** a `relaxed` ordering on atomic accesses, defined in
   `logic/semantics/machine/History.antt` beside acquire and release.
 - **`strengthen` is a MIR-to-MIR pass outside `compiler/backend`.** It rewrites `relaxed` to
-  acquire or release. Rattle's back ends then see only the MIR they already prove, and stay
+  acquire or release. Rattle's backends then see only the MIR they already prove, and stay
   byte-identical to upstream.
-- **The LLVM back end is a new crate beside Rattle's.** It reads the same borrow-checked MIR⁺ and
+- **The LLVM backend is a new crate beside Rattle's.** It reads the same borrow-checked MIR⁺ and
   writes LLVM bitcode, which `opt`, `llc` and `lld` turn into a binary as external tools. The
   compiler stays a Rattle program with no foreign code linked in.
 - **Release with LLVM compiles the whole program, the standard library included, from MIR.** It
-  shares no objects with Rattle's back ends, so it needs no shared ABI.
+  shares no objects with Rattle's backends, so it needs no shared ABI.
 
 A better alternative was considered and rejected: emitting Rust for `rustc`, as the prototype does.
 It gets LLVM and every target at once, but Rust's meaning is not Danger's (release builds wrap on
@@ -526,7 +526,7 @@ on `rustc` again.
 
 Danger exposes the five orderings, models them, and never strengthens them in the meaning.
 
-| Source | MIR⁺ | Rattle back ends | LLVM |
+| Source | MIR⁺ | Rattle backends | LLVM |
 |---|---|---|---|
 | `seqcst` (default) | SeqCst, the shared global view | as today | `seq_cst` |
 | `acquire`, `release`, `acqrel` | acquire, release: Rattle's view semantics, unchanged | as today | `acquire`, `release`, `acq_rel` |
@@ -535,7 +535,7 @@ Danger exposes the five orderings, models them, and never strengthens them in th
 **Why a dev build may be stronger.** Every run under acquire and release is a run under relaxed.
 A strengthened build narrows the envelope, which principle 1 allows. The cost is that a native
 test on x86-64 cannot show a bug that needs a weak behavior. Only the explorer shows those, and
-every `danger test` on a program with a weak ordering prints that native runs on this back end do
+every `danger test` on a program with a weak ordering prints that native runs on this backend do
 not exercise it.
 
 **How the checker explores weak orderings.**
@@ -561,7 +561,7 @@ not exercise it.
 
 **No load buffering, by construction.** The view semantics has no promises, so it forbids a
 thread reading a value that depends on its own later store. Danger defines `relaxed` that way, as
-RC11 does, and every back end must emit code that keeps it so.
+RC11 does, and every backend must emit code that keeps it so.
 - **On x86-64 nothing is needed:** TSO never reorders a load after a later store.
 - **On AArch64 it does not hold by itself.** `proofs/src/LoadBuffering.antt` checks the
   load-buffering test against the ARMv8 axiomatic model (Pulte et al., POPL 2018):
@@ -571,7 +571,7 @@ RC11 does, and every back end must emit code that keeps it so.
 
   LLVM lowers a `monotonic` load and store on AArch64 to a plain `ldr` and `str`, so LLVM's
   `monotonic` is weaker than Danger's `relaxed`.
-- **The LLVM back end therefore emits a Danger `relaxed` load on AArch64 as an LLVM `acquire`
+- **The LLVM backend therefore emits a Danger `relaxed` load on AArch64 as an LLVM `acquire`
   load:** `ldapr` where the target has RCpc (ARMv8.3), `ldar` otherwise. Relaxed stores stay
   `monotonic`. This narrows behavior, which principle 1 allows, and costs little on cores with
   `ldapr`.
@@ -580,7 +580,7 @@ RC11 does, and every back end must emit code that keeps it so.
 **Proofs and `relaxed`.** Rattle's program logic reasons about acquire and release. Until it has
 rules for relaxed accesses, a function containing `@relaxed` is outside the proved fragment: it is
 checked, not proved, and the verdict says so. Functions that use only `seqcst`, `acquire` and
-`release` keep their proofs under both back ends, because both implement exactly the semantics
+`release` keep their proofs under both backends, because both implement exactly the semantics
 the proofs are about.
 
 ### Overflow, bounds, casts and floats
@@ -591,7 +591,7 @@ let wrap:
 - Default and dev builds panic.
 - `danger build --release` wraps, exactly as `rustc -O` does.
 
-The front end decides, so every back end compiles the same MIR. Without debug assertions, the
+The front end decides, so every backend compiles the same MIR. Without debug assertions, the
 fork's elaborator makes the Rust dialect's operators wrap; `--release` passes
 `--no-debug-assertions` for the program and builds the standard library the same way. The library
 is Rattle-dialect, so its integer `sum` and `product` still panic on overflow in release, where
@@ -621,20 +621,20 @@ guarantee where it costs nothing at run time: before a program is built.
 
 ### Panics and aborts
 
-Both back ends abort. MIR defines five kinds of abort: `user_abort`, stack, heap, types and
+Both backends abort. MIR defines five kinds of abort: `user_abort`, stack, heap, types and
 tables. The LLVM runtime must report each kind as Rattle's runtime does, with the same message on
-standard error and the same way of dying, so that a test harness cannot tell the back ends apart.
+standard error and the same way of dying, so that a test harness cannot tell the backends apart.
 When a resource abort strikes is in the envelope: MIR already says each may strike at any point
 that reserves the resource.
 
 ### Generics
 
 Generic code means what MIR says: a function that takes types, constants and witnesses as
-arguments. Specializing it is an optimization under both back ends.
+arguments. Specializing it is an optimization under both backends.
 
 - **Rattle dev** specializes within a fuel budget and otherwise passes witness tables.
 - **LLVM** monomorphizes every instantiation it can enumerate, and compiles the rest through
-  tables with its own runtime for them. It must not reject a program that Rattle's back ends
+  tables with its own runtime for them. It must not reject a program that Rattle's backends
   accept: polymorphic recursion and types that grow at run time fall back to tables, and abort
   with `type_overflow` at the same depth, since the depth limit is part of the build's settings.
 - **Nothing observable may depend on which was chosen.** Function-pointer equality and type ids
@@ -644,17 +644,17 @@ arguments. Specializing it is an optimization under both back ends.
 
 ### `asm fn`, contracts and proofs: what an LLVM build trusts
 
-| | Rattle back end, proved build | LLVM build |
+| | Rattle backend, proved build | LLVM build |
 |---|---|---|
 | Source to MIR | Trusted front end | The same |
 | Contracts, safety, `#[total]`, levels | Proved about MIR | The same proofs, about the same MIR |
-| MIR to machine code | Rattle's back-end theorem | **Trusted:** the MIR-to-LLVM lowering, LLVM, `lld` |
+| MIR to machine code | Rattle's backend theorem | **Trusted:** the MIR-to-LLVM lowering, LLVM, `lld` |
 | `asm fn` on its own processor | Verified machine code | The same bytes, emitted as a naked function |
 | `asm fn` elsewhere | The reference body, and the verdict says so | The reference body, compiled by LLVM |
 | Proof-licensed facts | Used by O3 | Used as `nsw`, `inbounds`, `noalias`, ranges, only where the proof was checked in this build |
 | Model verdicts | About MIR⁺ | About the same MIR⁺ |
 
-A verdict names its back end. "Proved, Rattle O3" carries Rattle's theorem to the executable.
+A verdict names its backend. "Proved, Rattle O3" carries Rattle's theorem to the executable.
 "Proved, LLVM" carries it to MIR and names the trusted translation. The user picks per build; the
 proofs and the model results are the same artifacts either way.
 
@@ -676,23 +676,23 @@ proofs and the model results are the same artifacts either way.
 8. **Target refusal.** A program that uses an atomic wider than the target has, an `asm fn` with
    no reference, or a system call the target lacks is rejected for that target at build time.
 
-### Testing that the back ends agree
+### Testing that the backends agree
 
 1. **MIR differential fuzzing.** Random sequential MIR functions run on the interpreter, Rattle
    dev, Rattle O3 and LLVM on each target. Results and abort kinds must match bit for bit.
 2. **The examples' native runs.** Each of the six examples prints a deterministic summary, such
-   as the consumer's checksum. Every back end and target must print the same lines for every
+   as the consumer's checksum. Every backend and target must print the same lines for every
    variant that passes.
 3. **Replay.** Each counterexample from `danger check`, and a sample of passing schedules, is
-   replayed on each back end under the controlled scheduler. The sequence of visible events must
+   replayed on each backend under the controlled scheduler. The sequence of visible events must
    equal the model's.
-4. **Conformance.** Free-running binaries from each back end log their visible events, and
+4. **Conformance.** Free-running binaries from each backend log their visible events, and
    `danger conform` checks each log is a behavior of the model.
 5. **Litmus tests on real hardware.** A suite of small weak-memory programs runs on AArch64 and
    RISC-V machines. Every observed outcome must be one the explorer allows, and no outcome the
    semantics forbids, load buffering first among them, may ever appear.
 6. **The compiler as a test.** The compiler built by LLVM must emit the same bytes as the
-   compiler built by Rattle O3, when both compile the compiler with the Rattle back end.
+   compiler built by Rattle O3, when both compile the compiler with the Rattle backend.
 
 ### The tight loop
 
@@ -711,19 +711,19 @@ in CI.
 | Mover classes, footprints, robustness | Whole-program analysis | Computed only by `danger check`. |
 | Proofs, `#[inductive]`, `#[total]` | AnTT on the build path | Dev builds run `--unproved`. Checks that a proof would remove stay in, so the meaning is unchanged. |
 | Weak orderings | A second compile for the strong form | `strengthen` is a function-local rewrite. |
-| The LLVM back end | Seconds to minutes | Never used by the dev loop on x86-64 Linux. |
+| The LLVM backend | Seconds to minutes | Never used by the dev loop on x86-64 Linux. |
 
-The dev loop exists only where Rattle's dev back end does, which is x86-64 Linux. On any other
+The dev loop exists only where Rattle's dev backend does, which is x86-64 Linux. On any other
 host a dev build is LLVM at `-O0`, which is not inside the budget.
 
 ### What stays out of the grammar
 
 | Feature | Where it lives | Why |
 |---|---|---|
-| Layout: `repr(C)`, `repr(align(N))` on types, `#[align(N)]` on `shared` items, packing, field order | Attributes, resolved by the front end into MIR's layout | Layout is meaning, but it is a property of a type, and both back ends receive it finished. |
+| Layout: `repr(C)`, `repr(align(N))` on types, `#[align(N)]` on `shared` items, packing, field order | Attributes, resolved by the front end into MIR's layout | Layout is meaning, but it is a property of a type, and both backends receive it finished. |
 | SIMD | `Simd<T, N>`, MIR's vector type | Lane semantics are in the core. LLVM may also vectorize loops, since it may not reassociate floats. |
 | Processor-specific code | `asm fn` with a reference body | The reference is the meaning everywhere. |
-| Prefetch, branch hints, inlining, specialization, profiles | Attributes and library functions | Advice. A back end may ignore them. |
+| Prefetch, branch hints, inlining, specialization, profiles | Attributes and library functions | Advice. A backend may ignore them. |
 | Specialized impls that behave differently | Not offered | A generic function must mean one thing at every type. |
 
 ## Strictly better: the ledger
@@ -735,18 +735,18 @@ what closing the gap takes.
 
 | Rust's advantage | v3's answer | Standing |
 |---|---|---|
-| LLVM's optimizer | The LLVM back end, plus facts no Rust compiler has: a proved range, a proved non-overflow, a proved bound. | Equal on unproved code, except where rustc's `inbounds` on place projections lets LLVM vectorize a slice loop (`bench/generic_dispatch.rs`), which waits on a lemma. Ahead where proofs exist. |
+| LLVM's optimizer | The LLVM backend, plus facts no Rust compiler has: a proved range, a proved non-overflow, a proved bound. | Equal on unproved code, except where rustc's `inbounds` on place projections lets LLVM vectorize a slice loop (`bench/generic_dispatch.rs`), which waits on a lemma. Ahead where proofs exist. |
 | `noalias` from `&mut` | Rust's rules, as rustc emits them: `noalias` on a `&mut T` or `&mut [T]` parameter, and `noalias readonly` on a `&T` or `&[T]` whose `T` has no `UnsafeCell`, with `align` and, for a thin reference, `dereferenceable`. The price: `unsafe` code must obey Rust's aliasing rules (Tree Borrows), which neither MIR nor the checker enforces. MIR erases thin references to `NonNull`, so their kind travels in the `.references` file that `rattle mir` writes beside the MIR ([llvm-backend.md](llvm-backend.md), "Calls and ABI"). Closures, coroutines and drop glue get none. | Equal, except for closures' and coroutines' thin-reference parameters. |
 | Many targets | LLVM for code. The runtime and `os` layer are x86-64 Linux system calls and must be ported per target. | **Behind** until ported. AArch64 Linux first, then RISC-V, then macOS. |
 | `Relaxed` and weak orderings | Five orderings in the grammar, explored by the checker, emitted exactly by LLVM. | Ahead of both: Rust cannot check them, Rattle strengthens them. |
-| Unwinding, `catch_unwind` | A panic aborts unless the program asks for unwinding, which the LLVM back end builds ([unwinding.md](unwinding.md#ask-for-unwinding)). | Equal for a program that asks, on LLVM. No verdict covers an unwinding program. By default ahead in what can be verified: no poisoned locks, no half-run destructors. |
-| Run-time checks | Rust's rule. Default and dev builds panic on overflow, and `--release` builds wrap, on every back end, so a release binary pays for no check that `rustc -O` skips. Bounds and division checks stay in every build, as in Rust. `danger check` reports any reachable overflow as `OVERFLOW`. | Equal to Rust in what a build does. Ahead in that the checker finds the overflows a release build would wrap. |
+| Unwinding, `catch_unwind` | A panic aborts unless the program asks for unwinding, which the LLVM backend builds ([unwinding.md](unwinding.md#ask-for-unwinding)). | Equal for a program that asks, on LLVM. No verdict covers an unwinding program. By default ahead in what can be verified: no poisoned locks, no half-run destructors. |
+| Run-time checks | Rust's rule. Default and dev builds panic on overflow, and `--release` builds wrap, on every backend, so a release binary pays for no check that `rustc -O` skips. Bounds and division checks stay in every build, as in Rust. `danger check` reports any reachable overflow as `OVERFLOW`. | Equal to Rust in what a build does. Ahead in that the checker finds the overflows a release build would wrap. |
 | Compile-time errors for oversized or recursive types | Inherited from Rattle: some abort at run time. LLVM monomorphization reports the ones it meets as warnings. | **Behind.** Closing it takes a front-end check for the non-generic case. |
 | crates.io and Cargo | `.rs` modules are read as the Rust dialect, so vendored Rust source that avoids procedural macros, build scripts, `union` and `asm!` compiles. A `danger vendor` tool would resolve and lock dependencies, expand procedural macros and build scripts once with `rustc` at vendor time, and store the expanded source. Crates with `unsafe` come in unproved, and verdicts say so. | **Behind**, and it stays behind for crates that need unsupported language features. |
 | Procedural macros, build scripts | Not on the build path, by design. Expanded at vendor time only. | Behind in convenience, ahead in build determinism and speed. |
-| `static mut`, `union`, `repr(packed)`, `asm!`, `include_bytes!` | `shared` replaces `static mut`, and `asm fn` replaces `asm!` with verified code. The Rust dialect reads `static mut`, `include_bytes!`, `union`, `repr(packed)` and `repr(C)` enums on every back end, and `asm!` and `global_asm!` as trusted, LLVM-only assembly, which stops with a message on Rattle's back ends. | Equal in what compiles. See [rust-reach.md](rust-reach.md#asm-reprc-on-enums-union-and-reprpacked). |
+| `static mut`, `union`, `repr(packed)`, `asm!`, `include_bytes!` | `shared` replaces `static mut`, and `asm fn` replaces `asm!` with verified code. The Rust dialect reads `static mut`, `include_bytes!`, `union`, `repr(packed)` and `repr(C)` enums on every backend, and `asm!` and `global_asm!` as trusted, LLVM-only assembly, which stops with a message on Rattle's backends. | Equal in what compiles. See [rust-reach.md](rust-reach.md#asm-reprc-on-enums-union-and-reprpacked). |
 | Debug information | The LLVM path emits DWARF line and unwind tables if MIR statements keep their source spans, which I did not verify. The dev path has function names only. Panics carry their source location in the message under both. Counterexamples replay deterministically against the native binary. | Equal on LLVM if spans survive. **Behind** on the dev path. |
-| Field reordering for size | A front-end layout rule, the same under both back ends. | Equal once written. |
+| Field reordering for size | A front-end layout rule, the same under both backends. | Equal once written. |
 | Maturity, tooling, community | None. | **Behind**, and no design closes it. |
 
 ### What Rattle has
@@ -754,7 +754,7 @@ what closing the gap takes.
 | Rattle's advantage | v3's answer | Standing |
 |---|---|---|
 | Proofs of user code | Kept. Clauses extend to handlers, machine laws and loops. | Equal, and ahead for concurrent code, which gets checked properties where proofs are out of reach. |
-| A back-end theorem | Kept for Rattle's back ends. The LLVM path trades it for speed and targets, and says so in the verdict. | Equal by choice of back end. **Behind** on LLVM. |
+| A backend theorem | Kept for Rattle's backends. The LLVM path trades it for speed and targets, and says so in the verdict. | Equal by choice of backend. **Behind** on LLVM. |
 | Linear types | Kept, and extended to messages. | Ahead. |
 | Leveled mutexes | Kept, with levels in the source and nesting checked at compile time. | Ahead in ergonomics. |
 | Named impls, trait laws, closure contracts, Polonius | Inherited unchanged. | Equal. |
@@ -1098,7 +1098,7 @@ What changed in the program, beyond spelling:
 - **`CAP` is a param,** so the arrays are declared with it and initialized by index, and
   `initial_sequence` is gone.
 - **`#[align(64)]`** keeps the two positions on separate cache lines. It is layout, set by
-  the front end, the same under both back ends.
+  the front end, the same under both backends.
 - The failed `cas` still reloads `enqueue_pos`, as v2 did, so the steps are v2's. Using the value
   in `Err` would save a load and is the better program.
 
@@ -1111,7 +1111,7 @@ each state. `received` and `result` carry types for the prototype's inference, a
 
 `dangerc` compiles a `.dg` file into two Rust programs, as v2 did: a native build on OS threads
 and `std` atomics, and a model that `danger-rt` explores. The native build is one file that
-rustc, the Rattle fork's own back end and its LLVM back end all compile. [PROTOTYPE.md](../PROTOTYPE.md) gives the
+rustc, the Rattle fork's own backend and its LLVM backend all compile. [PROTOTYPE.md](../PROTOTYPE.md) gives the
 lowering. This section says how the prototype differs from the rest of this page.
 
 **Implemented as specified:** every item and statement in [the grammar](#the-grammar) except
@@ -1273,7 +1273,7 @@ The changes, and why:
 
 Ranked by what they would cost in three years.
 
-1. **`relaxed` without load buffering holds only because each back end lowers it with care.** On
+1. **`relaxed` without load buffering holds only because each backend lowers it with care.** On
    AArch64 the proof in `proofs/src/LoadBuffering.antt` shows that LLVM's own `monotonic` allows
    load buffering, so relaxed loads become acquire loads there. Every new weakly ordered target
    needs the same proof, and its litmus test on hardware, before it is supported.
@@ -1286,7 +1286,7 @@ Ranked by what they would cost in three years.
    global properties stay bounded, and the "beyond the bounds" table keeps only its first five
    rows.
 3. **Extending MIR's trusted semantics forks the one thing the plan said not to fork.** MIR⁺ adds
-   `relaxed` to `History.antt` and its proofs. The back ends stay byte-identical, but the logic
+   `relaxed` to `History.antt` and its proofs. The backends stay byte-identical, but the logic
    does not, and every upstream change to the machine semantics becomes a merge by hand. The
    alternative, carrying orderings as metadata beside unchanged MIR, would mean proofs and LLVM
    binaries talk about different programs, which is worse.
@@ -1315,7 +1315,7 @@ Ranked by what they would cost in three years.
     belongs to an operation in its caller. That is well defined and easy to misread. A lint for
     `aux` code that precedes every operation in its function would help.
 12. **The dev loop is x86-64 Linux only.** On an ARM laptop the loop is emulation or LLVM `-O0`.
-    A second dev back end is Rattle-sized work.
+    A second dev backend is Rattle-sized work.
 13. **Checked operators cost speed until proved.** Rust's release builds do not pay for overflow
     checks. Danger's do, by principle 3. Benchmarks against Rust must be read with that in mind,
     and the answer to a hot loop is a proof or `wrapping_add`, not a flag.

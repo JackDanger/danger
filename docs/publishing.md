@@ -1,6 +1,6 @@
 # Publishing Danger
 
-Danger releases consist of **two coordinated artifacts sets**:
+Danger releases consist of **two coordinated sets of artifacts**:
 
 1. **CLI archives** (`danger-VERSION-TARGET.tar.gz` + `SHA256SUMS`) built and published by [`.github/workflows/release.yml`](../.github/workflows/release.yml).
 2. **Prebuilt Rattle + `mir-llvm` toolchain archives** (`danger-rattle-VERSION-TARGET.tar.gz`, per-archive `.sha256`, and `TOOLCHAIN_SHA256SUMS`) built and verified by [`.github/workflows/release-toolchain.yml`](../.github/workflows/release-toolchain.yml) using [`scripts/package-rattle-toolchain.sh`](../scripts/package-rattle-toolchain.sh).

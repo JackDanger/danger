@@ -6,7 +6,7 @@ Run `danger` to see commands for the nearest project. Use `danger help build` fo
 
 | Input | `danger build` and `danger run` | `danger check` | `danger test` |
 |---|---|---|---|
-| Rust package or workspace | Cargo | `cargo check` | `cargo test` |
+| Rust package or workspace | Danger LLVM, or rustc with `--backend rustc` | `cargo check` | `cargo test` |
 | Standalone `.rs` | rustc | rustc type check | `rustc --test` and the test binary |
 | Standalone `.dg` | Generate native Rust and compile it | Local model checker | Compare expectations in coarse and fine modes |
 | Rattle program or a directory with `src/main.rt` | Rattle on Linux | Rattle MIR explorer | Use `danger check` |
@@ -426,7 +426,7 @@ step=K`. The JSON report has `traces` and
 ### A runtime that a host links
 
 `danger build FILE.dg --lib [-o librt.a]` writes the native program as a static library, with the
-rustc back end. It prints nothing while it runs. Its C entries, for `rt.dg` with stem `rt`:
+rustc backend. It prints nothing while it runs. Its C entries, for `rt.dg` with stem `rt`:
 
 | Entry | Does | Returns |
 |---|---|---|
@@ -548,7 +548,7 @@ shares), and the host functions of the `extern "C"` blocks, which the host defin
 
 Rust's `staticlib` is an archive of every crate's objects with their symbols as the crates left them,
 and hidden visibility would not help, since a hidden global is still one name to a static link. So the
-build seals rustc's archive, whichever back end compiled it: a partial link (`ld -r`, with `-u` for each
+build seals rustc's archive, whichever backend compiled it: a partial link (`ld -r`, with `-u` for each
 export) of the objects that the exports reach into one relocatable object;
 `objcopy --keep-global-symbols` on it, which also drops the section groups (a COMDAT group such as
 `DW.ref.rust_eh_personality` would otherwise let the host's link keep one library's copy for both) and

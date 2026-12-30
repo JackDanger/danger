@@ -1,6 +1,6 @@
 # Unwinding
 
-The MIR interpreter and the LLVM back end support unwinding for programs
+The MIR interpreter and the LLVM backend support unwinding for programs
 that ask for it. Other programs abort on panic without running destructors
 ([syntax-v3.md](syntax-v3.md), S8).
 
@@ -24,7 +24,7 @@ first lines. rustc refuses that attribute. In a Cargo package it covers
 only the crate that says it, and a panic that reaches another crate's
 frame aborts.
 
-- **Only the LLVM back end unwinds.** `rattle`, `rattle-o3`, `danger fast`
+- **Only the LLVM backend unwinds.** `rattle`, `rattle-o3`, `danger fast`
   and `--verdict` refuse a program with the setting.
 - **A program that links native libraries** cannot unwind yet.
 - **The payload is Rust's,** a `&'static str` when the text has no
@@ -99,7 +99,7 @@ reaches the library's. A build without it compiles today's library, byte for byt
 
 No crate unwinds unless it says so, a `.rs` root included, so that a program's meaning never
 changes because a build switch flipped. `rustc` refuses the attribute, so a comparison with
-`rustc` strips the line, and the `.dg` emitter writes it only for the LLVM back end, and only when
+`rustc` strips the line, and the `.dg` emitter writes it only for the LLVM backend, and only when
 the `.dg` program asks.
 
 - **`cfg(panic = "unwind")` and `cfg(panic = "abort")`** hold as the build's setting says. A `.rt`
@@ -120,9 +120,9 @@ the `.dg` program asks.
 - **How `danger build` sets it.** The manifest setting passes `--panic unwind` for the program and its
   library, and writes the attribute into every crate's staged root. The attribute alone passes
   the same option and leaves the other crates as barriers.
-- **Rattle's back ends refuse `--panic unwind`.** The steps that write Rattle code (`build`,
+- **Rattle's backends refuse `--panic unwind`.** The steps that write Rattle code (`build`,
   `object`, `link`) refuse the option. The interpreter accepts it when the MIR and
-  its facts were built in the same mode. This follows principle 1 of syntax-v3: a back end that cannot run a program with
+  its facts were built in the same mode. This follows principle 1 of syntax-v3: a backend that cannot run a program with
   its meaning rejects it. `compiler/backend` is not touched.
 - **Barriers are decided by `mir-llvm` from the compiler's facts in the `.rtu` file** ("Where
   barriers come from", section 2), never from MIR alone. The library is
@@ -140,7 +140,7 @@ the `.dg` program asks.
 - `compiler/mir/src/body.rt` proves its packed form against `Rattle.mir.specs.Internal.Shapes`
   and gives each statement a meaning in `RattleLanguage.Syntax` (**read**: the `ghost` imports and
   the `ensures` clauses of `BodyBuf`). A new variant changes the trusted semantics that the
-  back-end theorem is about.
+  backend theorem is about.
 - Lexical nesting cannot express the cleanup. The set of values to drop changes when a value is
   moved inside a nested branch. A nested form then needs either a copy of the outer cleanup or a
   drop flag written on the non-panic path. Rust's own MIR builder uses a tree of drops for this
@@ -149,13 +149,13 @@ the `.dg` program asks.
 **Cleanup computed by `mir-llvm` is ruled out by what MIR no longer knows.**
 
 - `Operand` is `Copy(Local)`, `Constant` or `WideConstant` (**read**:
-  `compiler/mir/src/rvalue.rt`). MIR does not distinguish a move from a copy, so a back end
+  `compiler/mir/src/rvalue.rt`). MIR does not distinguish a move from a copy, so a backend
   cannot tell a full local from an emptied one.
 - Which parts of a variable are full at each point is computed by `Flow` over the elaborator's
   draft (**read**: `compiler/elaborate/src/drops/moves.rt`, `Fullness::{Empty, Full, Either}`),
   with variables split wherever a part is moved. None of it survives lowering.
 - `mir::Impl` has a trait id and no implementing type (**read**: `compiler/mir/src/item.rt`). A
-  back end cannot find the `Drop` witness for a type that no bound names.
+  backend cannot find the `Drop` witness for a type that no bound names.
 
 ### What the code already has
 
@@ -713,7 +713,7 @@ today. What changes is that the result can be `Err`.
 
 **The flag exists only in a program that has an unwind crate.** Within one program the layout
 is shared by both flavors, since an abort crate and an unwind crate may share a `Mutex`. Unwind
-programs are built only by the LLVM back end, which compiles the whole program, so the layout is
+programs are built only by the LLVM backend, which compiles the whole program, so the layout is
 chosen per program. A program with no unwind crate keeps today's `Mutex<T>`, byte for byte and
 instruction for instruction. In an unwind program the flag fits in the padding after the futex
 word when `T` is aligned to 8 bytes, and otherwise `Mutex<T>` grows by up to 4 bytes there,
@@ -889,13 +889,13 @@ same function in a program with no unwind crate.
 No check is added to a call or a return. Unwinding is driven by tables, as in rustc.
 
 **The gate** ([CONTRIBUTING.md](../CONTRIBUTING.md#rules-for-every-change): release speed is never traded away): each program in
-`bench/`, with `#![panic(unwind)]` added and built by the LLVM back end, runs within measurement
+`bench/`, with `#![panic(unwind)]` added and built by the LLVM backend, runs within measurement
 noise of the same program built by `rustc -O`, whose default is also to unwind. A bench that
 fails the gate blocks the milestone that caused it.
 
 ## 8. Verdicts
 
-An unwind build has a second meaning and no back-end theorem. A verdict for one says so, and says
+An unwind build has a second meaning and no backend theorem. A verdict for one says so, and says
 how far the first meaning's results carry.
 
 ```
@@ -904,7 +904,7 @@ mutual_exclusion: holds                         checked, workers = 3
   panics:     none reachable within these bounds
               so this run set equals the abort meaning's (Landing.antt,
               runs_agree_before_the_first_raise)
-  back end:   LLVM. Trusted: mir-llvm, LLVM 19, lld, runtime.c, unwind.c, libunwind
+  backend:   LLVM. Trusted: mir-llvm, LLVM 19, lld, runtime.c, unwind.c, libunwind
 ```
 
 When a panic is reachable, the `panics` line changes:
@@ -986,7 +986,7 @@ a barrier.
   prints the same lines as the same file built by `rustc`;
 - every existing program's `.ll` is byte-identical to before;
 - `differential.sh` still reports 0 disagreements;
-- the library's MIR under Rattle's back ends passes the upstream tests;
+- the library's MIR under Rattle's backends passes the upstream tests;
 - `rattle build` on a crate with `#![panic(unwind)]` fails with the message of "The setting".
 
 **U4. Tails.** A new `compiler/elaborate/src/drops/unwind.rt` adds an unwind exit to `Tails` at each call and plans

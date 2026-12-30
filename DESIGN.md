@@ -239,7 +239,7 @@ Dekker-style code that an SC checker passes. Therefore:
 * the location is declared `#[model(havoc)]`: every load of it returns an arbitrary value of its type
   (or declared range) and every CAS may fail. This over-approximates RC11 behaviors of that location
   and is the intended treatment of statistics counters. (That the remaining `SeqCst` accesses stay SC
-  is a proof obligation, see `docs/design-review.md`.)
+  is a proof obligation, see `docs/archive/design-review.md`.)
 * `#[model(assume_sc)]` overrides the refusal and is printed in every result as an unsound
   assumption.
 
@@ -682,5 +682,5 @@ diverges, the divergence is deliberate and reported:
   example variant, which is the prototype's empirical check that its step placement is sound.
 
 See `PROTOTYPE.md` for the prototype's syntax and `examples/` for programs where the checker
-finds bugs that are very hard to find any other way. `docs/design-review.md` records the review that
+finds bugs that are very hard to find any other way. `docs/archive/design-review.md` records the review that
 produced the rules above and the open questions.

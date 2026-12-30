@@ -1,4 +1,4 @@
-> **Superseded by [v3](syntax-v3.md)**, which the prototype implements; this page describes v2.
+> **Superseded by [v3](syntax-v3.md)**, which `danger` implements. This page describes v2; its claims about messages still apply.
 
 # Danger's surface syntax
 
@@ -6,7 +6,7 @@ Danger is Rattle plus a small set of items and statements for concurrency and sp
 Everything else is Rattle, unchanged: expressions, types, traits, generics, closures, `requires` and
 `ensures` contracts, and macros. (The prototype hands that part to rustc, which accepts the same
 text.) This page is the reference for what the prototype implements. Fable's review of the first
-draft is in [syntax-review.md](syntax-review.md); [what came of it](#decisions-from-the-review) is
+draft is in [the review](archive/syntax-review.md); [what came of it](#decisions-from-the-review) is
 at the end.
 
 ## Principles

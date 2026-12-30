@@ -1,6 +1,6 @@
 # Backends
 
-Run `danger help backends` for setup and `danger build --help` for compiler flags. The standard installation contains the CLI, local checker runtime, examples and compiled demo. A bare `danger build` of a Cargo package uses `llvm`, which needs the [prebuilt toolchain](#install-the-prebuilt-rattle--llvm-toolchain) and, on Linux, clang 19 and lld (`sudo apt install clang-19 lld-19 llvm-19`). `danger run`, `danger test`, virtual workspaces, `-p` and flags that only Cargo knows use the Cargo and rustc you have installed, as does `--backend rustc`. A panic aborts on every back end but rustc's unless the program [asks for unwinding](unwinding.md#ask-for-unwinding).
+Run `danger help backends` for setup and `danger build --help` for compiler flags. The standard installation contains the CLI, local checker runtime, examples and compiled demo. A bare `danger build` of a Cargo package uses `llvm`, which needs the [prebuilt toolchain](#install-the-prebuilt-rattle--llvm-toolchain) and, on Linux, clang 19 and lld (`sudo apt install clang-19 lld-19 llvm-19`). `danger run`, `danger test`, virtual workspaces, `-p` and flags that only Cargo knows use the Cargo and rustc you have installed, as does `--backend rustc`. A panic aborts on every backend but rustc's unless the program [asks for unwinding](unwinding.md#ask-for-unwinding).
 
 | `--backend` | Compiler | Targets |
 |---|---|---|
@@ -29,7 +29,7 @@ rattle/rattle/dev/aarch64-native.sh --library ~/seed/rattle/library ~/seed/rattl
 The script writes `build/aarch64/rattle` with `libantt_facade.so` beside it
 (the compiler binds AnTT through `DT_RUNPATH $ORIGIN`). `danger fast` and
 `danger build` then find it with no environment variables, and both default
-to the host's AArch64 target. `danger build` with the `llvm` back end also
+to the host's AArch64 target. `danger build` with the `llvm` backend also
 needs clang-19 and lld-19 (`apt install clang-19 lld-19`).
 
 For a standalone `.dg`, the CLI generates one native Rust file with its runtime embedded. Both local rustc and Rattle compile that file. A mixed Cargo package with `.dg` modules uses the fork's own lowering with a Rattle backend. A `.rt` file or project chooses `rattle` by default, `rattle-o3` for `--release` or `llvm` for `--target aarch64` or `riscv64`. Choose `--explorer` separately when checking a model.
@@ -42,11 +42,11 @@ default Cargo build on that release. When packaging on Apple silicon,
 `scripts/package-rattle-toolchain.sh` builds and runs a release program
 with the staged compiler and library to test prefetch and file cloning.
 
-The ARM64 Rattle back end accepts a single `prfm` data hint such as
+The ARM64 Rattle backend accepts a single `prfm` data hint such as
 `asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack))`.
 It evaluates the address once and issues the requested load or store hint
 for L1, L2 or L3. The template must use one register with no displacement
-or outputs. Use the LLVM back end for general inline assembly.
+or outputs. Use the LLVM backend for general inline assembly.
 
 [ArmPrefetch.antt](../proofs/src/ArmPrefetch.antt) proves that the instruction
 word preserves the address and opcode fields and encodes all three hint
@@ -222,7 +222,7 @@ script compares less there:
 interleaved rounds, wall time from the program's own clock, on the build host (16 vCPUs, load
 average about 6 from other work):
 
-| Back end | Median (ms) | Min | Max | vs rustc |
+| Backend | Median (ms) | Min | Max | vs rustc |
 |---|---|---|---|---|
 | `rustc -O` | 545.1 | 489.5 | 591.5 | |
 | Rattle dev | 568.3 | 531.8 | 610.0 | +4.3% |
@@ -231,15 +231,15 @@ average about 6 from other work):
 | LLVM, AArch64 under qemu | 584.2 | 426.1 | 624.8 | emulated; not a speed |
 
 All four native builds are within 10% of rustc. As in
-[docs/llvm-backend.md](llvm-backend.md#benchmark-the-f2-gate), the queue is bound by
-contention, not code generation, so this does not rank the back ends. Rattle runs `relaxed` as
-acquire and release, and so does the LLVM back end, which reads Rattle's MIR.
+[docs/llvm-backend.md](llvm-backend.md#benchmarks), the queue is bound by
+contention, not code generation, so this does not rank the backends. Rattle runs `relaxed` as
+acquire and release, and so does the LLVM backend, which reads Rattle's MIR.
 
 ### Verdicts
 
 A standalone x86-64 release build with `rattle`, `rattle-o3` or `llvm` requests a **verdict**
 by default. Rattle must prove the emitted file, runtime included, safe against its proved standard library.
-With Rattle's back ends the executable is the one the verdict compiles; with `llvm` it is compiled
+With Rattle's backends the executable is the one the verdict compiles; with `llvm` it is compiled
 from the whole-program MIR the verdict wrote. A failed proof fails the build. An
 unproved Rattle build has known type-checker holes through which safe code can corrupt memory
 (Rattle's threat model, "Safe code can corrupt memory in an unproved build"); a verdict rules them
