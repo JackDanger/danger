@@ -117,7 +117,9 @@ impl Search<'_, '_> {
         let told = trail::ask(name);
         if let Some(needed) = &told {
             z3.expected = true;
-            let retraced = self.retraced(z3, &all, &first, (&each, skolems), needed);
+            // One entry may stand for the claim as a whole, if a glance settled that.
+            let (each, skolems) = if needed.parts.len() == 1 && each.len() > 1 { (std::slice::from_ref(&claim), None) } else { (&each[..], Some(skolems)) };
+            let retraced = self.retraced(z3, &all, &first, (each, skolems), needed);
             z3.expected = false;
             if let Some((verdict, used)) = retraced? {
                 self.traced(name, like, z3.work - work, ("as the file says", verdict));
@@ -146,8 +148,12 @@ impl Search<'_, '_> {
         let lesson: Set = like.map(|g| self.lessons.of(g)).unwrap_or_default();
         if self.integral {
             let (mut used, mut left): (Vec<T>, Vec<T>) = all.iter().partition(|t| lesson.contains(t) || known.contains(t));
-            match self.pursued(z3, &mut used, &mut left, first, claim, None, &mut 0)? {
-                Verdict::Unsat => return Ok((Verdict::Unsat, Some(used))),
+            let mut way = 0;
+            match self.pursued(z3, &mut used, &mut left, first, claim, None, &mut way)? {
+                Verdict::Unsat => {
+                    self.keep(z3, (name, all), &[(claim, way, used.clone())], z3.work - work)?;
+                    return Ok((Verdict::Unsat, Some(used)));
+                }
                 Verdict::Sat => return Ok((Verdict::Sat, None)),
                 Verdict::Unknown => {}
             }
@@ -187,18 +193,8 @@ impl Search<'_, '_> {
             }
             whole = false;
         }
-        let work = z3.work - work;
-        if whole && trail::is_costly(work) {
-            let mut kept = Vec::new();
-            // The order in which a check that starts from the file sends them.
-            let order: HashMap<T, usize> = all.iter().enumerate().map(|(k, t)| (*t, k)).collect();
-            for (part, way, mut used) in needed {
-                used.sort_unstable_by_key(|t| order.get(t));
-                let (way, used) = if self.trims { self.trimmed(z3, &used, part, work)?.unwrap_or((way, used)) } else { (way, used) };
-                let used: Set = used.into_iter().collect();
-                kept.push(trail::Part { way, places: (0..).zip(all).filter(|(_, t)| used.contains(*t)).map(|(k, _)| k).collect() });
-            }
-            self.meter.note((name, trail::Needed { parts: kept }, work));
+        if whole {
+            self.keep(z3, (name, all), &needed, z3.work - work)?;
         }
         Ok((Verdict::Unsat, whole.then_some(used)))
     }
@@ -213,7 +209,7 @@ impl Search<'_, '_> {
 
     /// The verdict on each part of a claim from what the file says that it needs. Nothing if that does not tell.
     #[allow(clippy::type_complexity)]
-    fn retraced(&mut self, z3: &mut Solver, all: &[T], first: &[Set; 2], (each, skolems): (&[T], &[T]), needed: &trail::Needed) -> Result<Option<(Verdict, Option<Vec<T>>)>, Halt> {
+    fn retraced(&mut self, z3: &mut Solver, all: &[T], first: &[Set; 2], (each, skolems): (&[T], Option<&[T]>), needed: &trail::Needed) -> Result<Option<(Verdict, Option<Vec<T>>)>, Halt> {
         if each.len() != needed.parts.len() {
             return Ok(None);
         }
@@ -222,7 +218,7 @@ impl Search<'_, '_> {
             let mut used: Vec<T> = places.iter().filter_map(|k| all.get(*k as usize)).copied().collect();
             let few: Set = used.iter().copied().collect();
             let mut left: Vec<T> = all.iter().copied().filter(|t| !few.contains(t)).collect();
-            match self.pursued(z3, &mut used, &mut left, first, *claim, Some(skolems), &mut way.clone())? {
+            match self.pursued(z3, &mut used, &mut left, first, *claim, skolems, &mut way.clone())? {
                 Verdict::Unsat => whole.extend(used),
                 Verdict::Sat => return Ok(Some((Verdict::Sat, None))),
                 Verdict::Unknown => return Ok(None),
@@ -237,7 +233,7 @@ impl Search<'_, '_> {
         let Some(needed) = trail::ask(name) else { return Ok(false) };
         let work = z3.work;
         z3.expected = true;
-        let shown = self.retraced(z3, &all, &Default::default(), (&[no], &[]), &needed);
+        let shown = self.retraced(z3, &all, &Default::default(), (&[no], Some(&[])), &needed);
         z3.expected = false;
         let shown = matches!(shown?, Some((Verdict::Unsat, _)));
         if shown {
@@ -257,6 +253,25 @@ impl Search<'_, '_> {
             let places = (0..).zip(&all).filter(|(_, t)| few.contains(*t)).map(|(k, _)| k).collect();
             self.meter.note((name, trail::Needed { parts: vec![trail::Part { way, places }] }, work));
         }
+        Ok(())
+    }
+
+    /// Notes for each part of a claim what proved it, and by which way, if that is worth an entry.
+    fn keep(&self, z3: &mut Solver, (name, all): (trail::Name, &[T]), needed: &[(T, u32, Vec<T>)], work: u64) -> Result<(), Halt> {
+        if !trail::is_costly(work) {
+            return Ok(());
+        }
+        // The order in which a check that starts from the file sends them.
+        let order: HashMap<T, usize> = all.iter().enumerate().map(|(k, t)| (*t, k)).collect();
+        let mut kept = Vec::new();
+        for (part, way, used) in needed {
+            let mut used = used.clone();
+            used.sort_unstable_by_key(|t| order.get(t));
+            let (way, used) = if self.trims { self.trimmed(z3, &used, *part, work)?.unwrap_or((*way, used)) } else { (*way, used) };
+            let used: Set = used.into_iter().collect();
+            kept.push(trail::Part { way, places: (0..).zip(all).filter(|(_, t)| used.contains(*t)).map(|(k, _)| k).collect() });
+        }
+        self.meter.note((name, trail::Needed { parts: kept }, work));
         Ok(())
     }
 

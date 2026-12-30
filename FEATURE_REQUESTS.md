@@ -349,8 +349,8 @@ Where one does not hold yet, the gap is a request below.
   part, so `panic`, `overflow` and `deadlock` stay open there. Done when they prove from the lemmas.
 - **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 31 CPU-seconds for
   `paxos.dg`, 95 for `termination.dg`, 67 for `two_phase_commit.dg`, 41 for `gzippy_ring.dg` and 21 for
-  `mpmc_queue.dg`, and `prove --check` 6.0, 7.9, 6.4, 0.9 and 3.8, which on eight busy cores is 1.8, 1.9, 1.8, 0.3 and
-  1.4 seconds. Attempts that choose facts to save still find
+  `mpmc_queue.dg`, and `prove --check` 5.7, 7.5, 5.7, 0.9 and 3.7, which on eight busy cores is 1.6, 1.5, 1.5, 0.3 and
+  1.2 seconds. Attempts that choose facts to save still find
   hypotheses by trial, over words: the few that a proof over integers rests on leave too little to choose
   from, and the files get longer facts. About two thirds of the work is z3 and most of the rest
   the built-in solver, half of which goes to making the clauses of a question. To measure this, give each run a new `DANGER_SHARED_DIR` and `DANGER_TARGET_DIR` and a new
@@ -364,8 +364,9 @@ Where one does not hold yet, the gap is a request below.
   for a verdict and a core at once; sparing z3 the kept questions that it answers again
   before a new one (under 1% of the wait); not asking the built-in solver again about a claim where it gave up; reading a
   claim once for all cells where it has no quantifier over them; and a third of the limit for z3's first try (8% fewer
-  units for `termination.dg`, no less time, and other facts); in a check, asking z3 before the built-in solver, or giving
-  the latter a third of its limit. What stands in the way: a check of `paxos.dg` or
+  units for `termination.dg`, no less time, and other facts); in a check, asking z3 before the built-in solver, giving
+  the latter a third of its limit, or putting 4 to 48 small questions to z3 as one, which takes from a third less to
+  two thirds more of its time. What stands in the way: a check of `paxos.dg` or
   `two_phase_commit.dg` spends about half a second building the steps and reading the claims at each
   (`infer/each.rs`) before most questions are asked, and the one attempt that proves the claims of `termination.dg` takes 19 s
   on a busy machine, half of it to choose the facts to save. Asking z3 for a core

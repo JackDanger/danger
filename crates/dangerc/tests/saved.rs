@@ -779,6 +779,24 @@ fn a_check_of_the_queue_does_not_ask_again_about_open_lines() {
     assert!(few + 4_000_000 < more, "{few} {more}");
 }
 
+/// A lemma that needs a later one was first asked about without it at every step, one step after the other. The file
+/// says which need all of them, so a check gets no counterexample to a claim that it goes on to prove.
+#[test]
+fn a_check_of_termination_starts_from_all_lemmas_where_one_needs_them() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
+    let (source, proof) = (read("termination.dg"), read("termination.proof"));
+    let refuted = |name: &str, proof: &str| {
+        let dir = Dir::new(name, &source);
+        dir.write("m.proof", proof);
+        let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.contains("of `token_held`") && l.contains(": Sat, ")).count()
+    };
+    assert_eq!(refuted("lemmas-told", &proof), 0);
+    assert!(refuted("lemmas-untold", proof.split_once("// What the questions").unwrap().0) > 3);
+}
+
 /// Several claims at once are more than z3 takes, which cost it half a second in every check. The file says so, and a
 /// check asks about each of them alone.
 #[test]

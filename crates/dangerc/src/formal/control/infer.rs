@@ -1464,7 +1464,14 @@ impl Search<'_, '_> {
             let before = (case.given.len(), case.spilled.len(), case.presumed.len());
             let mut lenses = Vec::with_capacity(goals.len());
             for (g, goal) in goals.iter().enumerate() {
-                let among = if goal.lemma && goal.by.is_none() { Among::Upto(g) } else { Among::Of(g) };
+                let mut among = if goal.lemma && goal.by.is_none() { Among::Upto(g) } else { Among::Of(g) };
+                if let (true, Among::Upto(_), Some(claim)) = (proving[g], among, case.claims[g]) {
+                    let name = own.wants_all(step, claim);
+                    if trail::is_vain(name) {
+                        own.meter.note(trail::open(name));
+                        among = Among::All;
+                    }
+                }
                 lenses.push(if proving[g] { own.focus_one((step, &mut case), g, (pool, alive), overflow, among)? } else { None });
             }
             Ok(Focused { lenses, given: case.given.split_off(before.0), spilled: case.spilled.split_off(before.1), presumed: case.presumed.split_off(before.2) })
@@ -1476,6 +1483,11 @@ impl Search<'_, '_> {
             case.presumed.extend(found.presumed);
         }
         Ok(())
+    }
+
+    /// What a file calls the question whether a lemma follows at `step` from no later lemma, which is asked first.
+    fn wants_all(&mut self, step: &Transition, claim: T) -> trail::Name {
+        self.named(usize::MAX, &step.when, claim)
     }
 
     /// Finds what the hypotheses say of the messages that the questions about counts speak of.
@@ -2104,6 +2116,10 @@ impl Search<'_, '_> {
                                 let case = &cases[n - 1];
                                 let others = self.against(case, g, alive, proving, &lost);
                                 (verdict, used) = self.focused(&mut z3, case, g, &others)?;
+                                if verdict == Verdict::Unsat {
+                                    let name = self.wants_all(step, t);
+                                    self.meter.note(trail::open(name));
+                                }
                             }
                         }
                     }
