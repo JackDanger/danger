@@ -56,6 +56,8 @@ pub(super) struct Linked {
     pub again: Vec<PathBuf>,
     /// The files whose text is part of another.
     pub read: BTreeSet<PathBuf>,
+    /// The files that have text of the build script's `OUT_DIR` in them, and of no other file.
+    pub made: BTreeSet<PathBuf>,
     /// Whether no edit can be repeated by itself.
     pub is_tangled: bool,
 }
@@ -63,7 +65,12 @@ pub(super) struct Linked {
 impl Linked {
     /// `root` is the crate's staged folder, and `place` the file's below it. Paths below `root` are
     /// kept without it.
-    fn add(&mut self, root: &Path, place: &Path, links: Links) {
+    fn add(&mut self, root: &Path, place: &Path, links: Links, out_dir: Option<&Path>) {
+        let is_made = |path: &PathBuf| out_dir.is_some_and(|made| path.starts_with(made));
+        if !links.in_order && !links.read.is_empty() && links.read.iter().all(is_made) {
+            self.made.insert(place.to_owned());
+            return;
+        }
         self.is_tangled |= links.in_order && !links.read.is_empty();
         if links.in_order {
             self.again.push(place.to_owned());
@@ -87,13 +94,19 @@ impl Linked {
 
     pub(super) fn json(&self) -> String {
         let paths = |paths: Vec<&PathBuf>| list(&paths.iter().map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>());
-        format!("{{\"again\":{},\"read\":{},\"is_tangled\":{}}}", paths(self.again.iter().collect()), paths(self.read.iter().collect()), self.is_tangled)
+        format!(
+            "{{\"again\":{},\"read\":{},\"made\":{},\"is_tangled\":{}}}",
+            paths(self.again.iter().collect()),
+            paths(self.read.iter().collect()),
+            paths(self.made.iter().collect()),
+            self.is_tangled
+        )
     }
 
     pub(super) fn from_json(json: &Json) -> Option<Self> {
         let Json::Bool(is_tangled) = json.get("is_tangled") else { return None };
         let paths = |key: &str| json.get(key).strings().into_iter().map(PathBuf::from);
-        Some(Self { again: paths("again").collect(), read: paths("read").collect(), is_tangled: *is_tangled })
+        Some(Self { again: paths("again").collect(), read: paths("read").collect(), made: paths("made").collect(), is_tangled: *is_tangled })
     }
 }
 
@@ -150,7 +163,7 @@ pub(super) fn rewrite(memo: Option<&Memo>, root: &Path, place: &Path, text: &str
             memo.keep(at, text, rewritten);
         }
     }
-    linked.add(root, place, links);
+    linked.add(root, place, links, rewriter.scope.out_dir.as_ref().map(|(made, _)| made.as_path()));
     rewritten
 }
 
@@ -197,7 +210,47 @@ impl Alone {
         }
         let mut linked = Linked::default();
         let rewritten = self.rewriting(|root, rewriter| rewrite(Some(&self.memo), root, place, &plain_code(place, text), rewriter, &mut linked).ok())?;
-        (linked == Linked::default()).then_some(rewritten)
+        // One that has generated code in it for the first time isn't among those to rewrite with that.
+        let made = std::mem::take(&mut linked.made);
+        (linked == Linked::default() && made.is_subset(&self.linked.made)).then_some(rewritten)
+    }
+
+    /// Every file of the build script's `OUT_DIR`, and every one with text of those, as staged. None if
+    /// the whole crate has to be prepared again.
+    pub(super) fn staged_made(&self) -> Option<Vec<(PathBuf, Vec<u8>)>> {
+        let ((staged, package), (made, copy)) = (self.scope.source_dir.as_ref()?, self.scope.out_dir.as_ref()?);
+        // A macro may read any file there.
+        if self.is_direct || self.linked.is_tangled || !self.linked.again.is_empty() {
+            return None;
+        }
+        let copy = copy.strip_prefix(staged).ok()?;
+        let mut files = Vec::new();
+        super::collect_dir_files(made, made, true, &mut files).ok()?;
+        let mut places: Vec<(PathBuf, PathBuf)> = files.into_iter().map(|(name, file)| (copy.join(name), file)).collect();
+        let is_code = |place: &Path| place.extension().is_some_and(|it| it == "rs" || it == "dg");
+        for place in self.linked.made.iter().filter(|place| !place.starts_with(copy)) {
+            places.push((place.clone(), package.join(place)));
+        }
+        self.rewriting(|root, rewriter| {
+            let mut all = Vec::new();
+            for (place, file) in places {
+                let bytes = std::fs::read(file).ok()?;
+                if !is_code(&place) {
+                    all.push((place, bytes));
+                    continue;
+                }
+                let text = String::from_utf8(bytes).ok()?;
+                let text = if place.starts_with(copy) { Cow::Borrowed(text.as_str()) } else { plain_code(&place, &text) };
+                let mut linked = Linked::default();
+                let rewritten = rewrite(Some(&self.memo), root, &place, &text, rewriter, &mut linked).ok()?;
+                let made = std::mem::take(&mut linked.made);
+                if linked != Linked::default() || !made.is_subset(&self.linked.made) {
+                    return None;
+                }
+                all.push((place, rewritten.into_bytes()));
+            }
+            Some(all)
+        })
     }
 
     /// Every file where a procedural macro runs, with its staged text, or None if the whole crate has
@@ -362,6 +415,10 @@ impl Inputs {
     }
 
     /// The same inputs as they are now.
+    pub(super) fn state(&self, path: &Path) -> Option<&str> {
+        self.paths.get(path).map(String::as_str)
+    }
+
     pub(super) fn now(&self) -> Self {
         Self {
             paths: self.paths.keys().map(|path| (path.clone(), state_of(path))).collect(),

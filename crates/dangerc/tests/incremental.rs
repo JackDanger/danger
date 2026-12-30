@@ -312,7 +312,7 @@ fn an_edit_of_a_staged_crate_restages_one_file() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// A build script that names no input runs after each edit, but Cargo only where it does something else.
+/// A build script that names no input runs once after each edit, and what it does then is used.
 #[test]
 fn an_edit_runs_a_build_script_that_names_no_input() {
     if !cfg!(unix) || !has_local_rattle_toolchain() {
@@ -358,11 +358,11 @@ fn an_edit_runs_a_build_script_that_names_no_input() {
     value(3);
     build("atrue:1:3", true, 1);
     build("atrue:1:3", true, 0);
-    // Danger sees that it does something else, and then Cargo runs it.
+    // It does something else, which is taken over as it is.
     write("note.txt", "bc");
-    build("bctrue:1:3", false, 2);
+    build("bctrue:1:3", false, 1);
     write("made.txt", "22");
-    build("bctrue:22:3", false, 2);
+    build("bctrue:22:3", true, 1);
     value(4);
     build("bctrue:22:4", true, 1);
 
@@ -719,6 +719,10 @@ done
         }
 
         fn cmd(&self) -> Command {
+            self.cmd_of("rattle")
+        }
+
+        fn cmd_of(&self, backend: &str) -> Command {
             let mut cmd = start::with_toolchain();
             cmd.current_dir(self.0.join("app"))
                 .env_remove("DANGER_BUILD_HOST").env_remove("DANGER_TOOLCHAIN")
@@ -731,12 +735,16 @@ done
                 .env("RATTLE", self.0.join("tools/rattle"))
                 .env("RATTLE_SOURCES", self.0.join("tools/sources"))
                 .env("DANGER_NO_DAEMON", "1")
-                .args(["build", "--backend", "rattle", "--unproved", "--verbose"]);
+                .args(["build", "--backend", backend, "--unproved", "--verbose"]);
             cmd
         }
 
         fn build(&self, args: &[&str]) -> (String, String) {
-            let out = self.cmd().args(args).output().unwrap();
+            Self::built(self.cmd().args(args))
+        }
+
+        fn built(cmd: &mut Command) -> (String, String) {
+            let out = cmd.output().unwrap();
             let stderr = String::from_utf8(out.stderr).unwrap();
             assert!(out.status.success(), "{stderr}");
             let file = String::from_utf8(out.stdout).unwrap();
@@ -824,6 +832,60 @@ done
             let (source, log) = p.build(&[]);
             assert!(source.contains(expected) && (!file.ends_with("main.rs") || source.contains(text)), "{file}: {source}");
             assert_eq!(log.contains("fast plan hit"), is_quick, "{file}: {log}");
+        }
+    }
+
+    /// The script makes code and data from `words.txt`, and `main.rs` has both in it.
+    #[test]
+    fn an_edit_of_what_a_build_script_reads_restages_what_it_makes() {
+        let p = Project::new();
+        p.write("app/build.rs", r#"fn main() {
+            println!("cargo:rerun-if-changed=words.txt");
+            let words = std::fs::read_to_string("words.txt").unwrap();
+            let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+            std::fs::write(out.join("words.rs"), format!("const WORDS: &str = {words:?};")).unwrap();
+            std::fs::write(out.join("raw.txt"), &words).unwrap();
+            if words.contains("more") { std::fs::write(out.join("more.txt"), "").unwrap(); }
+            if words.contains("set") { println!("cargo:rustc-env=SET={words}"); }
+        }"#);
+        let main = |name: &str| {
+            format!("include!(concat!(env!(\"OUT_DIR\"), \"/words.rs\"));\nconst RAW: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/raw.txt\"));\nfn main() {{ let {name} = 1; }}")
+        };
+        p.write("app/src/main.rs", &main("first"));
+        let edits = [
+            ("one", "first", "rattle", false),
+            ("two", "first", "rattle", true),
+            ("two", "second", "rattle", true),
+            // Both backends' plans are made from what the script did last.
+            ("two", "second", "rattle-o3", false),
+            ("three", "second", "rattle", true),
+            ("three", "second", "rattle-o3", true),
+            ("more", "second", "rattle", false),
+            ("set", "third", "rattle", false),
+        ];
+        for (at, (words, name, backend, is_quick)) in edits.into_iter().enumerate() {
+            p.write("app/words.txt", words);
+            p.write("app/src/main.rs", &main(name));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let (source, log) = Project::built(&mut p.cmd_of(backend));
+            assert!(source.contains(&format!("WORDS: &str = \"{words}\"")) && source.contains(name), "{at}: {source}\n{log}");
+            assert_eq!(source.contains("SET=set"), words == "set", "{at}: {source}");
+            assert_eq!(log.contains("fast plan hit"), is_quick, "{at}: {log}");
+            let mut raw = Vec::new();
+            find(&p.0.join("t"), "raw.txt", &mut raw);
+            let staged: Vec<_> = raw.iter().filter(|path| path.to_string_lossy().contains("inc-stage")).collect();
+            assert!(staged.iter().any(|path| fs::read_to_string(path).unwrap() == words), "{at}: {staged:?}");
+        }
+    }
+
+    fn find(dir: &Path, name: &str, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                find(&path, name, found);
+            } else if path.file_name().is_some_and(|it| it == name) {
+                found.push(path);
+            }
         }
     }
 

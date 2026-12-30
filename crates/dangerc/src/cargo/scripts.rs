@@ -3,7 +3,7 @@
 //! profile included, and reports what each printed as a `build-script-executed` message. Danger
 //! keeps those reports, so a script's `cargo:` lines mean what they mean under Cargo.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -117,7 +117,7 @@ fn cross_cc_hint(errors: &str, host_triple: Option<&str>, platform_triple: &str)
 }
 
 /// The same as `run`, without Cargo while nothing changed that a build script reads. It also gives
-/// the file that says what those inputs are, for `still_hold`, unless they cannot all be known.
+/// the file that says what those inputs are, for `said_now`, unless they cannot all be known.
 pub fn remembered(
     graph: &Graph,
     work: &Path,
@@ -125,7 +125,7 @@ pub fn remembered(
     bin: Option<&str>,
     release: bool,
     allow_root_error: bool,
-) -> Result<(Report, Option<PathBuf>), String> {
+) -> Result<(Report, Option<(PathBuf, Said)>), String> {
     let mut parts = vec![
         crate::daemon::current_exe_stamp().to_string(),
         format!("{:?} {bin:?} {release} {allow_root_error} {}", graph.manifest, graph.platform.triple),
@@ -144,9 +144,10 @@ pub fn remembered(
     parts.extend(variables);
     let key = crate::cli::toolchain::sha256_bytes(parts.join("\0").as_bytes());
     let path = work.join(format!("scripts-{}.json", &key[..24]));
-    let mut before = Kept::read(&path);
-    if before.as_mut().is_some_and(|kept| kept.holds(&path)) {
-        return Ok((before.unwrap_or_default().report, Some(path)));
+    let before = Kept::read(&path);
+    if let Some(kept) = Kept::current(&path, work) {
+        let said = kept.said();
+        return Ok((kept.report, Some((path, said))));
     }
     let _ = std::fs::remove_file(&path);
     let started = std::time::SystemTime::now();
@@ -156,8 +157,8 @@ pub fn remembered(
     report.runs.extend(before.into_iter().flat_map(|kept| kept.scripts).map(|script| script.run));
     let Some((inputs, scripts)) = inputs(graph, &report, started, &states) else { return Ok((report, None)) };
     let kept = Kept { report, inputs, scripts };
-    let is_written = kept.write(&path);
-    Ok((kept.report, is_written.then_some(path)))
+    let (is_written, said) = (kept.write(&path), kept.said());
+    Ok((kept.report, is_written.then_some((path, said))))
 }
 
 fn local_scripts(graph: &Graph) -> impl Iterator<Item = &super::metadata::Package> {
@@ -172,9 +173,18 @@ pub fn link_libc(outputs: &mut HashMap<String, Output>, package: &str) {
     }
 }
 
-/// Whether a report that `remembered` kept at `path` is still what Cargo would say.
-pub fn still_hold(path: &Path) -> bool {
-    Kept::read(path).is_some_and(|mut kept| kept.holds(path))
+/// What the scripts of a report did, to compare with what a plan was made from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Said {
+    /// A digest of all but what is in the folders of `made`.
+    pub report: String,
+    /// The `OUT_DIR` of each local script, with a digest of what is there.
+    pub made: BTreeMap<PathBuf, String>,
+}
+
+/// What the scripts of the report that `remembered` kept at `path` do now. None if Cargo has to say.
+pub fn said_now(path: &Path, work: &Path) -> Option<Said> {
+    Kept::current(path, work).map(|kept| kept.said())
 }
 
 #[derive(Default)]
@@ -186,21 +196,38 @@ struct Kept {
 }
 
 impl Kept {
-    /// If not, it is forgotten, so that no script runs for this twice.
-    fn holds(&mut self, path: &Path) -> bool {
-        if !self.inputs.hold() {
-            return false;
+    /// The one at `path`, with what each script does now that has to run again. If only Cargo can tell,
+    /// it is forgotten, so that no script runs for this twice.
+    fn current(path: &Path, work: &Path) -> Option<Self> {
+        let mut kept = Self::read(path)?;
+        if !kept.inputs.hold() {
+            return None;
         }
-        let before: Vec<Inputs> = self.scripts.iter().map(|script| script.inputs.clone()).collect();
-        if !self.scripts.iter_mut().all(Script::holds) {
+        let before: Vec<Inputs> = kept.scripts.iter().map(|script| script.inputs.clone()).collect();
+        if kept.renew(work).is_none() {
             let _ = std::fs::remove_file(path);
-            return false;
+            return None;
         }
-        if self.scripts.iter().zip(&before).any(|(script, inputs)| script.inputs != *inputs) {
-            // Without this they only run again.
-            self.write(path);
+        // Without this they only run again.
+        let is_same = kept.scripts.iter().zip(&before).all(|(script, inputs)| script.inputs == *inputs);
+        (is_same || kept.write(path)).then_some(kept)
+    }
+
+    fn renew(&mut self, work: &Path) -> Option<()> {
+        for script in &mut self.scripts {
+            let mut outputs = self.report.outputs.values_mut().filter(|output| output.out_dir.as_ref() == Some(&script.out_dir));
+            let (Some(output), None) = (outputs.next(), outputs.next()) else { return None };
+            output.env = script.renew(&output.env, work)?;
         }
-        true
+        Some(())
+    }
+
+    fn said(&self) -> Said {
+        Said {
+            // Cargo may also have run the script of a package that isn't local.
+            report: super::host::digest(&[&self.report.json(), &self.inputs.json()]),
+            made: self.scripts.iter().map(|script| (script.out_dir.clone(), script.made.clone())).collect(),
+        }
     }
 
     fn write(&self, path: &Path) -> bool {
@@ -483,7 +510,8 @@ fn without_details(told: &str) -> String {
 impl Report {
     fn json(&self) -> String {
         let list = |items: &[String]| format!("[{}]", items.iter().map(|item| quoted(item)).collect::<Vec<_>>().join(","));
-        let outputs = self.outputs.iter().map(|(package, output)| {
+        // In order, for a digest of this.
+        let outputs = self.outputs.iter().collect::<BTreeMap<_, _>>().into_iter().map(|(package, output)| {
             let env: Vec<String> = output.env.iter().map(|(name, value)| format!("[{},{}]", quoted(name), quoted(value))).collect();
             format!(
                 "{{\"package_id\":{},\"cfgs\":{},\"env\":[{}],\"out_dir\":{},\"linked_libs\":{},\"linked_paths\":{}}}",
@@ -495,7 +523,7 @@ impl Report {
                 list(&output.linked_paths)
             )
         });
-        let artifacts = self.artifacts.iter().map(|(package, features)| format!("{{\"package_id\":{},\"features\":{}}}", quoted(package), list(features)));
+        let artifacts = self.artifacts.iter().collect::<BTreeMap<_, _>>().into_iter().map(|(package, features)| format!("{{\"package_id\":{},\"features\":{}}}", quoted(package), list(features)));
         format!("{{\"outputs\":[{}],\"artifacts\":[{}]}}", outputs.collect::<Vec<_>>().join(","), artifacts.collect::<Vec<_>>().join(","))
     }
 

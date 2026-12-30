@@ -1,7 +1,8 @@
 //! A build script has to run again after a change of what it reads, and one that names no input after any
 //! change in its package. Many name all of `src`. Asking Cargo to run it also checks the whole package with
 //! rustc, which takes seconds. So Danger runs the script that Cargo
-//! compiled itself, in the environment that Cargo gave it, and asks Cargo only if it does something else.
+//! compiled itself, in the environment that Cargo gave it. If it does something else, Danger takes that
+//! over where it is plain what Cargo would make of it, and else asks Cargo.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -83,26 +84,43 @@ pub(super) struct Script {
 }
 
 impl Script {
-    /// Whether it would still do the same. It runs if an input has changed.
-    pub(super) fn holds(&mut self) -> bool {
-        let inputs = self.inputs.now();
-        if inputs == self.inputs {
-            return true;
-        }
-        let holds = self.does_the_same();
-        if holds {
-            self.inputs = inputs;
-        }
-        holds
-    }
-
-    fn does_the_same(&self) -> bool {
-        let Ok(printed) = std::fs::read(&self.printed) else { return false };
+    /// Runs it, for what it prints. None if it fails.
+    fn output(&self) -> Option<Vec<u8>> {
         let mut command = Command::new(&self.run.program);
         command.current_dir(&self.folder).stdin(Stdio::null()).stderr(Stdio::null());
         command.envs(toolchain_variables(&self.run)).envs(self.run.variables.iter().map(|(name, value)| (name, value)));
-        let Ok(output) = command.output() else { return false };
-        output.status.success() && output.stdout == printed && contents_of(&self.out_dir).as_ref() == Some(&self.made)
+        command.output().ok().filter(|output| output.status.success()).map(|output| output.stdout)
+    }
+
+    /// Runs it if an input has changed, and gives the variables that it now sets, which were `before`.
+    /// What it prints is kept in `folder`. None if only Cargo can tell what follows from that.
+    pub(super) fn renew(&mut self, before: &[(String, String)], folder: &Path) -> Option<Vec<(String, String)>> {
+        let started = std::time::SystemTime::now();
+        let states = self.inputs.now();
+        if states == self.inputs {
+            return Some(before.to_vec());
+        }
+        let printed = std::fs::read(&self.printed).ok()?;
+        let output = self.output()?;
+        if output == printed && contents_of(&self.out_dir).as_ref() == Some(&self.made) {
+            self.inputs = states;
+            return Some(before.to_vec());
+        }
+        let old = Printed::read(std::str::from_utf8(&printed).ok()?)?;
+        if old.variables != before {
+            return None;
+        }
+        let text = String::from_utf8(output).ok()?;
+        let new = Printed::read(&text)?;
+        if new.others != old.others || new.inputs.is_empty() != old.inputs.is_empty() {
+            return None;
+        }
+        self.inputs = if new.inputs.is_empty() { states } else { new.inputs_in(&self.folder, &states, started)? };
+        self.made = contents_of(&self.out_dir)?;
+        let printed = folder.join(format!("printed-{}", super::host::digest(&[&self.out_dir.to_string_lossy(), &text])));
+        std::fs::write(&printed, text).ok()?;
+        self.printed = printed;
+        Some(new.variables)
     }
 
     pub(super) fn json(&self) -> String {
@@ -134,6 +152,65 @@ impl Script {
             out_dir: text("out_dir")?.into(),
             made: text("made")?,
         })
+    }
+}
+
+/// What a script printed for Cargo.
+#[derive(Debug, Default, PartialEq)]
+struct Printed {
+    /// Each `rustc-env`.
+    variables: Vec<(String, String)>,
+    /// Each `rerun-if-changed` and `rerun-if-env-changed`.
+    inputs: Vec<(String, String)>,
+    /// The rest of what it asks for, line by line.
+    others: Vec<String>,
+}
+
+impl Printed {
+    /// None if a line may mean something for another package, or if Cargo has rules of its own for it.
+    fn read(text: &str) -> Option<Self> {
+        let mut found = Self::default();
+        for line in text.lines() {
+            let Some(told) = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:")) else { continue };
+            let (name, value) = told.split_once('=')?;
+            if value.trim_end() != value {
+                return None;
+            }
+            match name {
+                "rustc-env" => {
+                    let (name, value) = value.split_once('=')?;
+                    if name == "RUSTC_BOOTSTRAP" {
+                        return None;
+                    }
+                    found.variables.push((name.to_owned(), value.to_owned()));
+                }
+                "rerun-if-changed" | "rerun-if-env-changed" => found.inputs.push((name.to_owned(), value.to_owned())),
+                "warning" => {}
+                _ if name.starts_with("rustc-") => found.others.push(told.to_owned()),
+                _ => return None,
+            }
+        }
+        Some(found)
+    }
+
+    /// The state of each input when the script `started`, which `states` has for those named before.
+    fn inputs_in(&self, folder: &Path, states: &Inputs, started: std::time::SystemTime) -> Option<Inputs> {
+        let mut found = Inputs::default();
+        for (name, value) in &self.inputs {
+            if name == "rerun-if-env-changed" {
+                found.variable(value);
+                continue;
+            }
+            let path = folder.join(value);
+            // Cargo runs a script each time if what it named is not there.
+            let changed = std::fs::metadata(&path).and_then(|it| it.modified()).ok()?;
+            match states.state(&path) {
+                Some(state) => found.path_as(path, state.to_owned()),
+                None if changed >= started => return None,
+                None => found.path(path),
+            }
+        }
+        Some(found)
     }
 }
 
@@ -180,7 +257,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_script_holds_until_it_does_something_else() {
+    fn a_script_runs_again_after_a_change() {
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("danger-rerun-{}", std::process::id()));
         let (folder, out_dir) = (root.join("p"), root.join("out"));
@@ -189,10 +266,10 @@ mod tests {
         let program = root.join("build-script-build");
         std::fs::write(&program, "#!/bin/sh\necho \"$TOLD\"; cat a; cat b > \"$OUT_DIR/b\"; echo run >> ../runs; test ! -f fails\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for (name, text) in [("a", "1"), ("b", "2"), ("c", "3")] {
+        for (name, text) in [("a", "cargo:rustc-env=A=1"), ("b", "2"), ("c", "3")] {
             std::fs::write(folder.join(name), text).unwrap();
         }
-        std::fs::write(root.join("printed"), "it\n1").unwrap();
+        std::fs::write(root.join("printed"), "it\ncargo:rustc-env=A=1").unwrap();
         std::fs::write(out_dir.join("b"), "2").unwrap();
         let variables = vec![("TOLD".to_owned(), "it".to_owned()), ("OUT_DIR".to_owned(), out_dir.to_string_lossy().into_owned())];
         let mut inputs = Inputs::default();
@@ -207,23 +284,38 @@ mod tests {
         };
         let mut script = Script::read(&Json::parse(&script.json()).unwrap()).unwrap();
         let runs = || std::fs::read_to_string(root.join("runs")).unwrap_or_default().lines().count();
-        assert!(script.holds());
+        let write = |name: &str, text: &str| std::fs::write(folder.join(name), text).unwrap();
+        let set = |value: &str| vec![("A".to_owned(), value.to_owned())];
+        assert_eq!(script.renew(&set("1"), &root), Some(set("1")));
         assert_eq!(runs(), 0, "nothing changed");
-        std::fs::write(folder.join("c"), "other").unwrap();
-        assert!(script.holds(), "it reads no `c`");
-        assert_eq!(runs(), 1);
-        assert!(script.holds());
+        write("c", "other");
+        let before = script.clone();
+        assert_eq!(script.renew(&set("1"), &root), Some(set("1")), "it reads no `c`");
+        assert_eq!((runs(), &script.made, &script.printed), (1, &before.made, &before.printed));
+        assert_eq!(script.renew(&set("1"), &root), Some(set("1")));
         assert_eq!(runs(), 1, "it ran for this state");
-        std::fs::write(folder.join("fails"), "").unwrap();
-        assert!(!script.holds(), "it fails");
+        write("a", "cargo:rustc-env=A=longer");
+        assert_eq!(script.clone().renew(&set("0"), &root), None, "Cargo said something else of what it printed");
+        assert_eq!(script.renew(&set("1"), &root), Some(set("longer")));
+        write("b", "longer");
+        assert_eq!(script.renew(&set("longer"), &root), Some(set("longer")));
+        assert_eq!(Some(&script.made), contents_of(&script.out_dir).as_ref());
+        assert_ne!(script.made, before.made, "it makes another file");
+        for (line, why) in [
+            ("cargo:rustc-link-lib=z", "Cargo links it"),
+            ("cargo:include=/usr", "another package's script may read it"),
+            ("cargo::error=no", "it ends the build"),
+            ("cargo:rustc-env=RUSTC_BOOTSTRAP=1", "Cargo has a rule for it"),
+            ("cargo:rerun-if-changed=c", "it named nothing before"),
+        ] {
+            write("a", line);
+            assert_eq!(script.clone().renew(&set("longer"), &root), None, "{why}");
+        }
+        write("a", "cargo:rustc-env=A=2");
+        write("fails", "");
+        assert_eq!(script.clone().renew(&set("longer"), &root), None, "it fails");
         std::fs::remove_file(folder.join("fails")).unwrap();
-        std::fs::write(folder.join("a"), "longer").unwrap();
-        assert!(!script.holds(), "it prints something else");
-        assert!(!script.holds(), "it still does");
-        std::fs::write(folder.join("a"), "1").unwrap();
-        assert!(script.holds());
-        std::fs::write(folder.join("b"), "longer").unwrap();
-        assert!(!script.holds(), "it makes another file");
+        assert_eq!(script.renew(&set("longer"), &root), Some(set("2")));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

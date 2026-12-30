@@ -27,12 +27,14 @@ fn main() {
         println!("cargo:rerun-if-changed={}", manifest.join(extra).display());
     }
     let hash = runtime_hash(&dir).expect("the runtime crate's sources can be read");
-    println!("cargo:rustc-env=DANGER_RUNTIME_HASH={hash:016x}");
+    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    // A file, since `danger fast` compiles every crate again after a change of a variable.
+    fs::write(Path::new(&out_dir).join("runtime_hash"), format!("{hash:016x}")).expect("write the runtime's hash");
     commit(manifest);
 
     let dg_dir = manifest.join("src/formal/control/solver/z3_dg");
     println!("cargo:rerun-if-changed={}", dg_dir.display());
-    let out_dir = Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR")).join("z3_dg");
+    let out_dir = Path::new(&out_dir).join("z3_dg");
     fs::create_dir_all(&out_dir).expect("create OUT_DIR/z3_dg");
     if let Ok(entries) = fs::read_dir(&dg_dir) {
         let mut files: Vec<_> = entries

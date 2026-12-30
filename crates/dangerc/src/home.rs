@@ -17,7 +17,7 @@ mod hashing {
 }
 
 /// The hash of the runtime sources that this binary was built with.
-pub(crate) const RUNTIME_HASH: &str = env!("DANGER_RUNTIME_HASH");
+pub(crate) const RUNTIME_HASH: &str = include_str!(concat!(env!("OUT_DIR"), "/runtime_hash"));
 
 /// That the runtime under `root` is the one this binary was built with: a model compiled against
 /// another one may not build, or may mean something else.

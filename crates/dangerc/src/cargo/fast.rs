@@ -3,7 +3,7 @@
 //! `--backend rattle-o3` (direct local `rattle build -O3` with prebuilt stdlib).
 
 use super::{
-    dg_modules, host, is_immutable_package, metadata, prepare_units, scripts, units,
+    collect_dir_files, dg_modules, host, is_immutable_package, metadata, prepare_units, scripts, units,
     PrepareOptions, Request,
 };
 use crate::backend::{self, Backend};
@@ -12,19 +12,21 @@ use crate::daemon::{self, DirectRattleSpec, FileStamp};
 use super::files::{Alone, Inputs};
 use super::json::Json;
 use super::listing::Listing;
+use super::scripts::Said;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const PLAN_VERSION: &str = "fast-plan-v8";
+const PLAN_VERSION: &str = "fast-plan-v9";
 
 struct FastPlan {
     // Only plans with a closed set of inputs may bypass Cargo next time.
     reusable: bool,
     /// What the build scripts said, and from what.
     scripts: PathBuf,
+    said: Said,
     program: String,
     daemon_output: PathBuf,
     stage_dir: PathBuf,
@@ -420,7 +422,7 @@ fn build_plan(
     } else {
         units_initial.last().map(|u| u.target.name.clone())
     };
-    let (report, scripts_path) = scripts::remembered(
+    let (report, scripts_said) = scripts::remembered(
         &graph,
         work,
         &request.selection,
@@ -778,9 +780,7 @@ fn build_plan(
     }
 
     for alone in &prepared.alone {
-        // A script may write its files again, and what it made is known already.
-        let is_made = |path: &Path| alone.scope.out_dir.as_ref().is_some_and(|(made, _)| path.starts_with(made));
-        for path in alone.linked.read.iter().filter(|path| path.is_absolute() && !is_made(path)) {
+        for path in alone.linked.read.iter().filter(|path| path.is_absolute()) {
             add_watch(path.clone());
         }
     }
@@ -802,10 +802,12 @@ fn build_plan(
         ))
     };
 
-    let reusable = scripts_path.is_some();
+    let reusable = scripts_said.is_some();
+    let (scripts, said) = scripts_said.unwrap_or_default();
     Ok(PlanBuild::Ready(Box::new(FastPlan {
         reusable,
-        scripts: scripts_path.unwrap_or_default(),
+        scripts,
+        said,
         program: prepared.program,
         daemon_output,
         stage_dir,
@@ -898,9 +900,11 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
     if FileStamp::of(rattle_path) != Some(plan.rattle_stamp) {
         return false;
     }
-    if !scripts::still_hold(&plan.scripts) {
+    let Some(said) = scripts::said_now(&plan.scripts, work) else { return false };
+    if said.report != plan.said.report || !said.made.keys().eq(plan.said.made.keys()) {
         return false;
     }
+    let remade: Vec<&PathBuf> = said.made.iter().filter(|(dir, made)| plan.said.made.get(*dir) != Some(made)).map(|(dir, _)| dir).collect();
     if !plan.macro_sources.hold() || !plan.alone.iter().all(Alone::resources_hold) {
         return false;
     }
@@ -922,7 +926,7 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
         return false;
     }
     edited.extend(pairs().filter(|(new, old)| new != old).map(|(new, _)| new.0.clone()));
-    if edited.is_empty() {
+    if edited.is_empty() && remade.is_empty() {
         if current.folders != plan.local.folders {
             plan.local = current;
             let _ = save_plan(plan_path, plan);
@@ -935,7 +939,7 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
             return false;
         }
     }
-    if restage_again(plan, &edited, &mut staged).is_none() {
+    if restage_again(plan, &edited, &mut staged).is_none() || remade.iter().any(|dir| restage_made(plan, dir, &mut staged).is_none()) {
         return false;
     }
     for (path, stamp) in &mut plan.watched_files {
@@ -950,6 +954,7 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
         }
     }
     plan.local = current;
+    plan.said = said;
     // Without the new stamps, the next command looks at the same edits again.
     let _ = save_plan(plan_path, plan);
     true
@@ -1028,8 +1033,33 @@ fn restage_again(plan: &FastPlan, edited: &HashSet<PathBuf>, staged: &mut HashSe
     Some(())
 }
 
-fn write_staged(copy: PathBuf, text: String, staged: &mut HashSet<PathBuf>) -> Option<()> {
-    if fs::read_to_string(&copy).ok()? != text {
+/// Brings what is staged of a build script's `OUT_DIR` up to date, or None if the whole crate has to be
+/// prepared again.
+fn restage_made(plan: &FastPlan, out_dir: &Path, staged: &mut HashSet<PathBuf>) -> Option<()> {
+    let is_of = |alone: &&Alone| alone.scope.out_dir.as_ref().is_some_and(|(made, _)| made == out_dir);
+    let mut known = 0;
+    let mut package = None;
+    for alone in plan.alone.iter().filter(is_of) {
+        known += 1;
+        package = Some(&alone.scope.source_dir.as_ref()?.1);
+        let unit = plan.stage_dir.join("units").join(&alone.unit);
+        let copy = alone.scope.out_dir.as_ref()?.1.strip_prefix(&alone.scope.source_dir.as_ref()?.0).ok()?;
+        let files = alone.staged_made()?;
+        let mut before = Vec::new();
+        collect_dir_files(&unit.join(copy), &unit.join(copy), true, &mut before).ok()?;
+        if before.len() != files.iter().filter(|(place, _)| place.starts_with(copy)).count() {
+            return None;
+        }
+        for (place, bytes) in files {
+            write_staged(unit.join(place), bytes, staged)?;
+        }
+    }
+    // Every crate of the package has to be one that this can be done for.
+    (known > 0 && known == plan.origins.values().filter(|dir| Some(*dir) == package).count()).then_some(())
+}
+
+fn write_staged(copy: PathBuf, text: impl AsRef<[u8]>, staged: &mut HashSet<PathBuf>) -> Option<()> {
+    if fs::read(&copy).ok()? != text.as_ref() {
         fs::write(&copy, text).ok()?;
         staged.insert(copy);
     }
@@ -1107,6 +1137,10 @@ fn save_plan(path: &Path, plan: &FastPlan) -> Result<(), String> {
     let mut out = String::new();
     out.push_str(&format!("v={PLAN_VERSION}\n"));
     out.push_str(&format!("scripts={}\n", plan.scripts.display()));
+    out.push_str(&format!("said={}\n", plan.said.report));
+    for (dir, made) in &plan.said.made {
+        out.push_str(&format!("made={}|{made}\n", dir.display()));
+    }
     out.push_str(&format!("program={}\n", plan.program));
     out.push_str(&format!("daemon_output={}\n", plan.daemon_output.display()));
     out.push_str(&format!("stage_dir={}\n", plan.stage_dir.display()));
@@ -1167,6 +1201,7 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
     let mut version_ok = false;
     let mut program = None;
     let mut scripts = None;
+    let mut said = Said::default();
     let mut daemon_output = None;
     let mut stage_dir = None;
     let mut rattle = None;
@@ -1186,6 +1221,11 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
         match key {
             "v" => version_ok = val == PLAN_VERSION,
             "scripts" => scripts = Some(PathBuf::from(val)),
+            "said" => said.report = val.to_string(),
+            "made" => {
+                let (dir, made) = val.rsplit_once('|')?;
+                said.made.insert(PathBuf::from(dir), made.to_string());
+            }
             "program" => program = Some(val.to_string()),
             "daemon_output" => daemon_output = Some(PathBuf::from(val)),
             "stage_dir" => stage_dir = Some(PathBuf::from(val)),
@@ -1229,6 +1269,7 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
     Some(FastPlan {
         reusable: true,
         scripts: scripts?,
+        said,
         program: program?,
         daemon_output: daemon_output?,
         stage_dir: stage_dir?,
