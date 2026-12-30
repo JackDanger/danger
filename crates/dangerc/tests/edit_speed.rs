@@ -306,6 +306,34 @@ impl Package {
         times.sort();
         times[times.len() / 2]
     }
+
+    /// The median for giving a type of one file another name there and in a file that uses it.
+    fn rename_across(&self, own: &str, user: &str) -> Duration {
+        let paths = [own, user].map(|file| self.dir.join("src").join(file));
+        let texts = paths.clone().map(|path| fs::read_to_string(path).unwrap());
+        let module = own.trim_end_matches(".rs");
+        let (mut last, mut times) = (String::new(), Vec::new());
+        for n in 0..=EDITS {
+            let made = format!("\n#[derive(Clone, Debug)]\npub struct Moved{n} {{\n    pub a: u64,\n}}\n");
+            let used = format!("\nuse crate::{module}::Moved{n};\npub fn moved() -> Moved{n} {{\n    Moved{n} {{ a: {n} }}\n}}\n");
+            let run = "pub fn run(seed: u64) -> u64 {";
+            assert_eq!(texts[1].matches(run).count(), 1);
+            fs::write(&paths[0], format!("{}{made}", texts[0])).unwrap();
+            fs::write(&paths[1], texts[1].replace(run, &format!("{run}\n    let seed = seed ^ moved().a;")) + &used).unwrap();
+            let (taken, printed) = self.build();
+            assert_ne!(printed, last, "{own}: an edit was missed");
+            last = printed;
+            // The first adds the type.
+            if n > 0 {
+                times.push(taken);
+            }
+        }
+        for (path, text) in paths.iter().zip(&texts) {
+            fs::write(path, text).unwrap();
+        }
+        times.sort();
+        times[times.len() / 2]
+    }
 }
 
 impl Drop for Package {
@@ -417,6 +445,12 @@ fn an_edit_of_a_large_package_is_quick() {
             ["impl<T> Store<T> {\n    pub fn before(&self) -> u64 {\n        @\n    }\n}\n\nimpl<T: Measure + Clone> Store<T> {", "names: HashMap::new() }"],
         ),
         (
+            "another name for a type that derives `Debug`",
+            "m317.rs",
+            [store, made],
+            ["#[derive(Clone, Debug)]\npub struct Named@ {\n    pub a: u64,\n}\n\npub fn named() -> Named@ {\n    Named@ { a: @ }\n}\n\nimpl<T: Measure + Clone> Store<T> {", "names: HashMap::new() }"],
+        ),
+        (
             "a method of a trait that other files implement",
             "m316.rs",
             ["    fn larger(&self, other: &Self) -> bool {", made],
@@ -432,6 +466,11 @@ fn an_edit_of_a_large_package_is_quick() {
         if taken > PROMISED {
             slow.push(format!("{what}: {taken:.1?}"));
         }
+    }
+    let taken = rust.rename_across("m330.rs", "m331.rs");
+    println!("  another name for a type that two files use: {taken:.1?}");
+    if taken > PROMISED {
+        slow.push(format!("another name for a type that two files use: {taken:.1?}"));
     }
     assert!(slow.is_empty(), "slower than {PROMISED:?}: {slow:#?}");
 }

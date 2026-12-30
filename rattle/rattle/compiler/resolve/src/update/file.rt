@@ -12,17 +12,19 @@ use crate::names::Opened;
 use crate::resolver::resolve_file;
 use crate::terms::trait_of;
 use crate::update::difference::{Difference, Place, missing_bindings};
+use crate::update::gone::has_any_name;
 use crate::update::{Contents, Derived, Entry, Renewed, text_before};
 use crate::{Definitions, Expansion, Rounds};
 use base::{ItemId, Span};
 use pool::Pool;
 use std::collections::{HashMap, HashSet};
-use syntax::{ItemKind, Visibility};
+use syntax::{Fields, ItemKind, Visibility};
 use types::{Head, Item, Ty};
 
 impl Definitions {
     /// Like [`Self::update_functions`], but it also takes new items and imports, and changes to fields.
     /// `derived` has what the file's types derived before. What they derive now is expanded into `rounds`.
+    /// No text of the crate has the names in `gone` any more, which types of the file had.
     pub fn update_file<'s>(
         &mut self,
         old: Source<'_>,
@@ -30,6 +32,7 @@ impl Definitions {
         derived: &[Derived<'_>],
         new: Source<'s>,
         rounds: &'s [Rounds],
+        gone: &[String],
         pool: &Pool,
     ) -> Option<Renewed<'s>> {
         let mut whole = located.to_vec();
@@ -51,7 +54,7 @@ impl Definitions {
             || after.has_extern_block()
             || before.crate_wide() != after.crate_wide()
             || !is_subsequence(
-                &before.outlines(old.text(), is_leaf)?,
+                &without(before.outlines(old.text(), is_leaf)?, gone),
                 &after.outlines(new.text(), is_leaf)?,
             )
         {
@@ -97,7 +100,7 @@ impl Definitions {
         let restored = earlier.swap(self);
 
         let (locations, expansions) = found.filter(|_| has_same_globs && only_added && has_traits)?;
-        if !was_written.allows(&Wrote::by(self, new.module(), &expansions)?) {
+        if !was_written.allows(gone, &Wrote::by(self, new.module(), &expansions)?) {
             return None;
         }
         let place = if is_leaf {
@@ -105,7 +108,7 @@ impl Definitions {
         } else {
             Place::File
         };
-        let changes = compare(self, &restored, later)?.apply(self, place)?;
+        let changes = compare(self, &restored, later)?.apply_without(self, place, gone)?;
         Some(Renewed {
             changes,
             locations,
@@ -154,10 +157,25 @@ impl Wrote {
         Some(wrote)
     }
 
-    pub(super) fn allows(&self, after: &Wrote) -> bool {
+    pub(super) fn allows(&self, gone: &[String], after: &Wrote) -> bool {
         self.crate_wide == after.crate_wide
-            && is_subsequence(&borrowed(&self.outlines), &borrowed(&after.outlines))
+            && is_subsequence(
+                &without_any(borrowed(&self.outlines), gone),
+                &borrowed(&after.outlines),
+            )
     }
+}
+
+/// An edit may take out what has one of these names, if [`Gone`](crate::update::gone::Gone) then has it.
+pub(super) fn without<'s>(mut outlines: Vec<(ItemId, &'s str)>, gone: &[String]) -> Vec<(ItemId, &'s str)> {
+    outlines.retain(|it| !has_any_name(it.1, gone));
+    outlines
+}
+
+/// The same for what an expansion has, whose text has no space between its words.
+fn without_any<'s>(mut outlines: Vec<(ItemId, &'s str)>, gone: &[String]) -> Vec<(ItemId, &'s str)> {
+    outlines.retain(|it| !gone.iter().any(|name| it.1.contains(name.as_str())));
+    outlines
 }
 
 fn borrowed(all: &[(ItemId, String)]) -> Vec<(ItemId, &str)> {
@@ -321,10 +339,26 @@ fn without_fields<'s>(text: &'s str, entry: &Entry<'s>) -> Option<&'s str> {
             entry.item.span(),
             Some(it.variants().element(0).name().span()),
         )?,
+        ItemKind::Struct(it) if matches!(it.fields(), Fields::Tuple(_)) => {
+            return Some(before_tuple(entry.header, it).unwrap_or(entry.header));
+        }
         ItemKind::Struct(_) | ItemKind::Enum(_) => entry.header,
         _ => return Some(entry.header),
     };
     Some(start.rsplit_once("{").map_or(start, |(outline, _)| outline))
+}
+
+/// The text up to where the fields open. What comes after them has to stay too, and so has a parameter's
+/// bound with a parenthesis in it, so it is `None` with those.
+fn before_tuple<'s>(header: &'s str, it: syntax::Struct<'s>) -> Option<&'s str> {
+    let name = it.name().as_str();
+    let after_name = header.find(&format!("struct {name}"))? + "struct ".len() + name.len();
+    let generics = header.get(after_name..)?.split_once("(")?.0;
+    let is_whole = generics.matches("<").count() == generics.matches(">").count();
+    if !is_whole || it.predicates().len() > 0 {
+        return None;
+    }
+    header.get(..after_name + generics.len() + 1)
 }
 
 pub(super) fn is_subsequence(mut part: &[(ItemId, &str)], whole: &[(ItemId, &str)]) -> bool {

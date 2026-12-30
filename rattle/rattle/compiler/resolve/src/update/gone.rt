@@ -1,0 +1,124 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! The types that an edit takes out.
+//!
+//! Whatever still depended on one would have to name it, or to name an item of the same file that does.
+//! So where its name is in none of a crate's text any more, no header can have it.
+
+use crate::Definitions;
+use crate::definitions::crowded::impl_around;
+use crate::names::{Binding, Namespace, Target};
+use crate::update::changes::subject_of_impl;
+use base::ItemId;
+use std::collections::HashSet;
+use traits::Impls;
+use types::{Item, ItemKind, Sort};
+
+/// Whether a text has this name as a word. A comment's counts too.
+pub fn has_name(text: &str, name: &str) -> bool {
+    let (bytes, mut start) = (text.as_bytes(), 0usize);
+    while let Some(rest) = text.get(start..)
+        && let Some(found) = rest.find(name)
+    {
+        let at = start + found;
+        let end = at + name.len();
+        let is_apart = |byte: Option<&u8>| !matches!(byte, Some(it) if is_of_name(*it));
+        if is_apart(at.checked_sub(1).and_then(|it| bytes.get(it))) && is_apart(bytes.get(end)) {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+fn is_of_name(byte: u8) -> bool {
+    byte == b'_' || byte.is_ascii_alphanumeric() || !byte.is_ascii()
+}
+
+/// `text` is an outline of what an edit takes out.
+pub(super) fn has_any_name(text: &str, names: &[String]) -> bool {
+    names.iter().any(|it| has_name(text, it.as_str()))
+}
+
+/// The types and the impls for them that go, given the names that no text has any more.
+#[derive(Drop)]
+pub(super) struct Gone {
+    types: HashSet<ItemId>,
+    impls: HashSet<ItemId>,
+}
+
+impl Gone {
+    /// `removed` is what goes, and `kept` what comes back in another version.
+    pub(super) fn of(
+        definitions: &Definitions,
+        names: &[String],
+        removed: &[ItemId],
+        kept: &HashSet<ItemId>,
+    ) -> Gone {
+        let mut gone = Gone {
+            types: HashSet::new(),
+            impls: HashSet::new(),
+        };
+        if names.is_empty() {
+            return gone;
+        }
+        let items = definitions.items();
+        let going = || removed.iter().filter(|id| !kept.contains(*id)).filter_map(|id| items.find(*id));
+        for item in going() {
+            if items.has(item.id(), Sort::Data)
+                && item.lang().is_none()
+                && !item.is_linked_type()
+                && !definitions.forms.mention(item.id())
+                && items.twin_of(item.id()).is_none()
+                && names.iter().any(|it| it.as_str() == item.name())
+            {
+                gone.types.insert(item.id());
+            }
+        }
+        for item in going() {
+            if gone.is_impl_for_one(definitions, item) {
+                gone.impls.insert(item.id());
+            }
+        }
+        gone
+    }
+
+    fn is_impl_for_one(&self, definitions: &Definitions, item: &Item) -> bool {
+        // The solver's index keeps what an impl's bounds have added for its trait.
+        matches!(subject_of_impl(item), Some(id) if self.types.contains(&id))
+            && item.lang().is_none()
+            && !item.is_named_impl()
+            && !item.is_impl_for_dyn()
+            && definitions.unsized_twin(item.id()).is_none()
+            && definitions.items().twin_of(item.id()).is_none()
+            && Impls::entries_of(std::slice::from_ref(item))
+                .iter()
+                .all(|it| it.1 == item.id())
+    }
+
+    /// Whether it is one of them, or a member of one of the impls.
+    pub(super) fn has(&self, item: &Item) -> bool {
+        let is_member = || match impl_around(item) {
+            Some(id) => self.impls.contains(&id) && item.lang().is_none() && !item.is_linked(),
+            None => false,
+        };
+        match item.kind() {
+            ItemKind::Type(_) => self.types.contains(&item.id()),
+            ItemKind::Impl(_) => self.impls.contains(&item.id()),
+            _ => is_member(),
+        }
+    }
+
+    pub(super) fn has_binding(&self, binding: &Binding, names: &[String]) -> bool {
+        let is_named = |id: ItemId| {
+            self.types.contains(&id)
+                && (binding.parent == id || names.iter().any(|it| it.as_str() == binding.name.as_str()))
+        };
+        binding.namespace != Namespace::Macros
+            && match binding.target {
+                Target::Item(id) | Target::Variant(id, _) => is_named(id),
+                Target::Module(_) => false,
+            }
+    }
+}

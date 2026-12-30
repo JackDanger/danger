@@ -11,12 +11,12 @@ use crate::evaluate::{EVALUATED, evaluated_key, evaluation_key, unnoted_key};
 use crate::macros;
 use crate::query::Key;
 use crate::scope::source;
-use crate::scope::steps::first_step;
+use crate::scope::steps::{first_step, takes_out_types, type_names};
 use crate::session::Session;
 use base::{ItemId, Span};
 use pool::Pool;
-use resolve::{Changes, Derived, Expansion, Extension, Rounds};
-use std::collections::HashMap;
+use resolve::{Changes, Derived, Expansion, Extension, Rounds, has_name};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use syntax::ParsedFile;
 use traits::Impls;
@@ -66,13 +66,22 @@ fn update_each(
     // An update from below changes none of the crate's own items.
     let (mut keeps_items, mut keeps_values) = (true, true);
     let (mut files, mut steps) = (files_of(session, &edited), 0);
+    // Those that take out a type come last, since the others may name it until then.
+    let mut put_off = Vec::new();
     while let Some((module, mut file)) = files.pop() {
         let mut is_whole = true;
         if steps < MOST_STEPS
-            && let Some(first) = step_to(session, module, &file)
+            && let Some(first) = step_to(session, module, &file, !files.is_empty())
         {
             files.push((module, file));
             (file, is_whole, steps) = (first, false, steps + 1);
+        } else if !files.is_empty()
+            && !put_off.contains(&module)
+            && matches!(session.batches.files.get(&module), Some(old) if takes_out_types(&old.file, &file))
+        {
+            put_off.push(module);
+            files.insert(0, (module, file));
+            continue;
         }
         let Some(Updated {
             changes,
@@ -205,18 +214,30 @@ fn extension_of(session: &Session, module: ItemId) -> Option<Extension> {
     Some(session.modules.iter().find(|it| it.id() == module)?.extension())
 }
 
-fn step_to(session: &Session, module: ItemId, new: &ParsedFile) -> Option<Arc<ParsedFile>> {
+fn step_to(
+    session: &Session,
+    module: ItemId,
+    new: &ParsedFile,
+    has_others: bool,
+) -> Option<Arc<ParsedFile>> {
     let extension = extension_of(session, module)?;
-    first_step(&session.batches.files.get(&module)?.file, new, extension)
+    first_step(&session.batches.files.get(&module)?.file, new, extension, has_others)
 }
 
+/// They are taken from the end. The others may name the types that the last ones add.
 fn files_of(session: &Session, modules: &[ItemId]) -> Vec<(ItemId, Arc<ParsedFile>)> {
-    let mut files = Vec::new();
+    let (mut files, mut first) = (Vec::new(), Vec::new());
     for module in &session.modules {
         if modules.contains(&module.id()) {
-            files.push((module.id(), module.file().clone()));
+            let has_new_types = matches!(
+                session.batches.files.get(&module.id()),
+                Some(old) if takes_out_types(module.file(), &old.file)
+            );
+            let list = if has_new_types { &mut first } else { &mut files };
+            list.push((module.id(), module.file().clone()));
         }
     }
+    files.append(&mut first);
     files
 }
 
@@ -390,6 +411,45 @@ struct Updated {
     replaced: Vec<ItemId>,
 }
 
+/// The names of the types that the edit of this file takes out, as far as no text has them any more.
+fn names_gone(
+    session: &Session,
+    module: ItemId,
+    old: &ParsedFile,
+    new: &ParsedFile,
+) -> Vec<String> {
+    let mut names = type_names(old);
+    if names.is_empty() {
+        return names;
+    }
+    let kept = type_names(new);
+    names.retain(|it| !kept.contains(it) && !has_name(new.source().as_str(), it.as_str()));
+    if names.is_empty() {
+        return names;
+    }
+    // What the file's own types derive comes from its text.
+    let mut own = HashSet::new();
+    own.insert(module);
+    for (_, expansion) in family_of(&session.passes.scope.expansions, module) {
+        own.insert(expansion.id);
+    }
+    // An expansion's text has no space between its words.
+    let expansions = &session.passes.scope.expansions;
+    let expanded: HashSet<ItemId> = expansions.iter().map(|it| it.id).collect();
+    for (id, resolved) in session.batches.files.iter() {
+        if own.contains(id) {
+            continue;
+        }
+        let text = resolved.file.source().as_str();
+        if expanded.contains(id) {
+            names.retain(|it| !text.contains(it.as_str()));
+        } else {
+            names.retain(|it| !has_name(text, it.as_str()));
+        }
+    }
+    names
+}
+
 fn update_file(
     session: &mut Session,
     module: ItemId,
@@ -404,6 +464,7 @@ fn update_file(
         located.push((member.id, member.span));
     }
 
+    let gone = names_gone(session, module, &old, new);
     let family = family_of(&session.passes.scope.expansions, module);
     let mut derived = Vec::new();
     for (site, expansion) in &family {
@@ -451,10 +512,10 @@ fn update_file(
         None => {
             let definitions = &mut scope.definitions;
             let renewed = match definitions.replace_items(
-                before, &located, &derived, after, &again, pool,
+                before, &located, &derived, after, &again, &gone, pool,
             ) {
                 Some(renewed) => renewed,
-                None => definitions.update_file(before, &own, &derived, after, &last, pool)?,
+                None => definitions.update_file(before, &own, &derived, after, &last, &gone, pool)?,
             };
             made = renewed.expansions;
             replaced = renewed.replaced;
