@@ -2242,8 +2242,16 @@ impl<M: Model> Explorer<M> {
     /// Records the claim that the lines just printed show to be broken.
     fn broke(&mut self, kind: Kind, id: &str, line: Option<u32>, reason: String) {
         let found = self.found.get_mut();
-        if found.broken.is_empty() && self.until.is_none() && !self.every_failure {
-            self.limit = self.limit.min(self.history.len().saturating_mul(2).max(PAST_FAILURE));
+        // `--until` too: a claim it names that the search cannot reach, such as a liveness property
+        // of a state space without end, must not keep the search going for ever. The claims it
+        // names are what the caller came for, so it searches ten times as far for them.
+        if found.broken.is_empty() && !self.every_failure {
+            let past = if self.until.is_some() {
+                self.history.len().saturating_mul(4).max(PAST_FAILURE * 10)
+            } else {
+                self.history.len().saturating_mul(2).max(PAST_FAILURE)
+            };
+            self.limit = self.limit.min(past);
         }
         found.broke(kind, id, line, reason);
     }

@@ -3077,6 +3077,38 @@ fn linearization_matches_the_worker_identity_and_result_at_the_label() {
 }
 
 #[test]
+fn an_expect_that_names_an_unreachable_liveness_claim_ends() {
+    // `danger test` asks the checker for the claims an `expect` names (`--until`). The counter has
+    // no bound, so no run that the search makes shows `finishes` broken; the search must still stop
+    // past the failure it found, as `danger check` does, and not run for ever.
+    let p = Project::new("until_bound");
+    p.file("count.dg", r#"
+        variant bad;
+        shared n: u64 = 0;
+        shared fin: bool = false;
+        proc p { loop { if bad { let v = load n; store n = v + 1; } else { store fin = true; break; } } }
+        invariant zero: n == 0;
+        property finishes: eventually fin;
+        expect [] => pass;
+        expect [bad] => violates zero, finishes;
+    "#);
+    let log = p.0.join("test.log");
+    let mut child = p.cmd().args(["test", "count.dg"]).stdout(fs::File::create(&log).unwrap()).spawn().unwrap();
+    let started = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > std::time::Duration::from_secs(600) {
+            let _ = child.kill();
+            panic!("danger test did not end");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let status = child.wait().unwrap();
+    let text = fs::read_to_string(&log).unwrap();
+    assert_eq!(status.code(), Some(1), "{text}");
+    assert!(text.contains("expected violates zero, finishes, got violates zero"), "{text}");
+}
+
+#[test]
 fn linearization_at_completion_is_the_return_not_the_deferred_unlock() {
     // Under `--fine` (and when liveness splits locks) a lock is released by a later transition
     // of its own. A call whose effect is its last locked block returns in that block's step; the

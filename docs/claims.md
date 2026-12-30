@@ -33,7 +33,10 @@ wait until the step is over and are then steps of their own, for the proof as fo
 
 The local search does not stop at the first failure. It prints that trace at once and goes on, so that one
 run gives each broken claim its own shortest trace. It ends at twice the states it had at the first failure,
-or at 20,000 if that is more.
+or at 20,000 if that is more. When it looks for the claims of a `violates` (`danger test`, `--until`), it
+goes to four times as many, or 200,000: then a claim that it has not broken is `unchecked`, and the
+`expect` fails with `No run that this search made breaks ..`. It never searches on for ever, even where
+the states have no end (a counter that only grows) and no run can show a liveness claim broken.
 
 - A state that breaks an invariant, or a step that breaks a transition, is an ordinary part of the run. If
   the search sees every state, the claims that nothing broke are `checked`.
