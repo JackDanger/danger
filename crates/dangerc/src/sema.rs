@@ -470,26 +470,29 @@ fn is_int_prim(ty: &str) -> bool {
     matches!(ty.trim(), "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize")
 }
 
-/// Whether `tokens` is an unsuffixed integer literal expression (such as `255`, `!255`, or `-1`)
+/// Whether `tokens` is an unsuffixed bitwise-`!` integer literal expression (such as `!255`)
 /// whose concrete integer type is decided by its uses.
 fn is_untyped_int_expr(tokens: &[Token]) -> bool {
     if tokens.is_empty() {
         return false;
     }
     let mut has_num = false;
+    let mut has_bang = false;
     for t in tokens {
         if t.kind == Kind::Literal && t.text.starts_with(|c: char| c.is_ascii_digit()) {
             if PRIMS.iter().any(|p| t.text.ends_with(*p) && t.text.len() > p.len()) {
                 return false;
             }
             has_num = true;
-        } else if matches!(t.text.as_str(), "!" | "-" | "+" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | "(" | ")") {
+        } else if t.text == "!" {
+            has_bang = true;
+        } else if matches!(t.text.as_str(), "-" | "+" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | "(" | ")") {
             continue;
         } else {
             return false;
         }
     }
-    has_num
+    has_num && has_bang
 }
 
 /// Infers the integer type of an untyped integer binding `name` from its uses in `rest`.

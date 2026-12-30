@@ -51,11 +51,6 @@ Where one does not hold yet, the gap is a request below.
 
 ### Superset of Rust and Rattle
 
-- **Infer the type of a name bound to `!` of a literal.** `let m = !255; store x = v & m;` with `x: u64` is
-  rejected by `danger check` with "mismatched types (expected `bool`, found integer)", and `danger prove`
-  refuses it as a value "whose type is not known"; rustc infers `m: u64`. `x & !255` written in place works
-  in both. Done when both take the type from the use, as rustc does.
-
 - **Print the lanes of a vector.** `{:?}` of `core::arch` vectors such as `uint8x16_t` and `__m128i` prints
   only the type's name (`simd_debug` in `library/std/src/fmt/values.rt`), where Rust prints the lanes, as in
   `uint8x8_t(1, 2, ..)`. Done when both print the same text.
@@ -119,12 +114,6 @@ Where one does not hold yet, the gap is a request below.
 - **Finish RISC-V.** `--target riscv64` builds with the LLVM backend and has run only under `qemu`. It has no
   verdict, no unwinding, no foreign code and no stack probes, and nobody has checked its fences against the
   memory model. `docs/new-target.md` has the list. Done when its table has no gap for RISC-V.
-- **Wire PTX, SPIR-V, and Windows x86-64 target models into `danger check` and codegen.**
-  `proofs/src/PtxScopes.antt`, `proofs/src/SpirvMemory.antt`, and `proofs/src/Win64Model.antt` prove the
-  scoped GPU memory-ordering and Windows x64 ABI/TSO contracts in AnTT, but `.dg` models cannot yet declare
-  PTX/SPIR-V thread scopes (`CTA`/`Workgroup`/`GPU`/`Device`) and the Windows PE32+/x86-64 backend does not
-  yet emit a post-link ABI/stack-alignment validator. Done when `danger check` checks scoped GPU models and
-  Windows x64 `--verdict` builds validate shadow-space and non-volatile register preservation.
 - **Emit NEON instructions for the aarch64 intrinsics.** `library/core/src/arch/aarch64.rt` answers the
   NEON intrinsics that `httparse`, `simd-adler32` and `vsimd` reach for (lane-wise add/sub/compare,
   min/max both by lane and across the vector, saturating add/sub, widen, the pairwise `v*` family,
@@ -134,30 +123,11 @@ Where one does not hold yet, the gap is a request below.
   `--target aarch64-linux`, and the workspace reach got past `vsimd` once the pair types landed.
   Done when each body maps to its instruction (or a small family), checked by comparing
   `qemu-aarch64` runs of `bench/` and the same program through the LLVM backend.
-- **Run the backends A/B on one box.** `scripts/backends.sh` compares every backend's build of a
-  model against rustc's, but only through a remote `DANGER_BUILD_HOST`. The three intrinsics that
-  lockzippy and jumpzippy reach for (`vpaddq_u8`, `vaesdq_u8`, `vaesimcq_u8`) landed with a
-  differential proof over the ecosystem models built by the rustc and llvm backends, each checked
-  against the portable reference in the same run, plus FIPS-197 C.3. Done when the same script
-  runs on an aarch64 host without a build host: it stages its own binaries locally.
-
 ### Checker
 
-- **A tuple struct with an array over 32 gets a Default too.** gen.rs now writes `impl Default` with
-  `std::array::from_fn` for a named-field struct with an array field, so spec state over 32 words checks
-  through its effects (G7; test `a_spec_with_an_array_over_32_words_is_checked_through_its_effect`).
-  A tuple struct or a generic one still derives, and fails over 32. Done: the same impl for those.
-- **Aux code copies a real local only when it moves it.** Today every hoisted real local an aux block
-  names is bound by `.clone()` in the model, so `aux { names = ns; }` compiles and leaves `ns` (test
-  `aux_code_that_moves_a_real_local_into_aux_state_compiles_and_leaves_the_local`). A read such as
-  `ns.len()` pays the clone too; not measured. Done: clone only a local used by value, borrow the rest.
 - **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
   (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
   on Windows kills a `danger` and sees its checker end within a second.
-- **Audit `machine` blocks that catch panics.** `danger audit` now stages a copy of the Cargo
-  package for models that call code of their package (`crates/dangerc/src/audit/explored.rs`),
-  but still leaves a break in a `machine` that catches panics undecided because `written.rs` cannot
-  write a mutated `machine` block back out. Done when `written.rs` writes mutated `machine` blocks.
 - **Agree on `at(..)` behind a lock.** After `lock g = m { b = 2; } label here;` a process stands at `here`, as the
   local checker says and `docs/syntax.md` means. The MIR explorer also judges a moment before it, so it reports
   `p[0].b <= 1 || p[0].at(here)` as broken. Done when it agrees with the reference of
@@ -417,13 +387,6 @@ Where one does not hold yet, the gap is a request below.
   ablates top-level and `spec`-scoped `lemma`s, and `--protect-specs` accepts Z3-proved semantic
   strengthenings (`new => old`). Done when `danger audit` also ablates `requires` preconditions, and `--protect-specs` handles bitwise
   and array predicates in semantic strengthening.
-- **Honor `DANGER_Z3` in `prove --spec --cases`.** With z3 only at `DANGER_Z3`, not on PATH,
-  `danger prove examples/linear_counter.dg --spec Counter --cases` says `cannot run z3` (exit 4);
-  `formal::z3::command()` falls back to the plain `z3` on PATH when the run never resolved one.
-  Done when every prover path resolves z3 through `formal/z3.rs`. Related: one query's `:rlimit`
-  is capped at z3's `u32::MAX`, so a rung above 4.29G units runs at the cap (`solver::sent`); not
-  measured whether any query needs more.
-
 ### Prover reads more of the .rs/Cargo-like shapes ecosystems need (dz-port, 2026-12-29)
 
 `danger check` settles all seven dz-port .dg ports (dz-port STATUS.md records check PASS for
@@ -434,18 +397,9 @@ naming the shape it could not read. The four shapes below carry the refusal text
 every one of the seven files as `danger check` does, or reads past the named shape with a `stuck`
 step and a `next`.
 
-- **`Vec::with_capacity(..)`** and every growth shape after it (`vec!`, `push`, `extend_from_slice`,
-  `resize`, `truncate`): refusal `the call \`Vec::with_capacity(..)\`` (lockzippy.dg:40,
-  lazippy.dg:4863, ppmd7.dg:1784), `the macro \`vec!\`` (bzippy2.dg:762), and three `not proved`
-  claims at deltazippy.dg:165 that all ride it.
 - **A struct constructor call** that allocates a field (`BitWriter::new(cap)` at bzippy2.dg:760 makes
   `out: vec![0u8; cap.max(64)]`): the refusal lands on the constructor's `vec!`, so no encode-side
   proof of bzippy2 can start. A constructor of plain fields proves today.
-- **A string literal as pin-table data:** refusal `a string here` (jumpzippy.dg:783; deltazippy.dg's
-  fresh-oracle hex pins are written the same way).
-- **A const-name read of a `const` that is an array:** refusal `the name \`DIST_SPECIAL_END\``
-  (xzippy.dg:6279; the same tables live at lazippy.dg:1587 and are read at lazippy.dg:1978).
-
 ### Records and lints
 
 - **Give lint, coverage, digest and replay the brief envelope.** Their `--brief` prints the same as `--json`
@@ -469,9 +423,6 @@ step and a `next`.
   state reached (`UNTRIGGERED`), and a `leads_to` whose left side none did. A `transition`, a
   `forall` over processes (`forall p in w { !p.done() || .. }`) and the MIR explorer are not asked.
   Done when each is, and `danger prove` says when a proved claim's guard is unsatisfiable.
-- **Run variant gates side by side.** `check --gates` runs one gate after another; newengine has 55
-  variants, each a separate checker run of minutes. Done when gates share one checker build and run
-  on `DANGER_JOBS` lanes, with the memory of each capped.
 - **Lint what a status means.** `danger lint` finds a bound written at the model's size, but not an
   insert that reads every failed status as "the node is absent" (`!= RS_OK` where `== RS_NONODE` is
   meant), because no declaration says which values a status has. Done when a status is a typed enum
@@ -481,9 +432,6 @@ step and a `next`.
   model size, so with `NH = CMAX = AMAX = 2` each `< 2` names all three, and sizes of 64 and up are
   left out because they read as word widths. Done when a model can mark which shape bounds an
   array (`[u64; NX]` read with a literal index) and the lint follows types, not values.
-- **Run coverage jobs side by side.** `danger coverage --jobs` checks one model after another. Done
-  when jobs run on `DANGER_JOBS` lanes under a memory cap, as `ck.sh` lanes do, and a job can be
-  given its own `--max-states`.
 - **Cover goals of the prover and the MIR explorer.** `cover` goals are asked by the explorer of
   `danger check`; the MIR explorer and `danger audit` do not ask them, and `danger prove` cannot say
   that a goal is unreachable. Done when each answers for goals as it does for claims.
@@ -549,10 +497,6 @@ step and a `next`.
   late-multi record (words 147..171); a second lost multi overwrites the first, so FAULTS = 2 models cannot hold
   two pending late copies (review B4). Hand-rolled per model. Done when a fault library gives a bounded queue of
   pending effects with canonical order, so models stop re-implementing it.
-- **Stamp the input's and the binary's sha256 in every verdict (Track C, 2026-12-29).** newengine's ck.sh and
-  reprove.sh now compute sha256 of the input and check DANGER_SHA256 themselves (gate_env.sh, temporary). Done when
-  `check` and `prove` print `input sha256` and `danger sha256` in the verdict (and in --verdict JSON) and refuse a
-  `--expect-sha` mismatch.
 - **Fresh-handle types (Track C, 2026-12-29).** The handle-reuse class has been hit three times in newengine (S3
   keys, cover's result handle bound to a snapshot object, gc_collect's literal tombstone handle 7). Done when a
   step function can declare a parameter as a fresh handle and the prover checks that it is never compared equal
@@ -595,20 +539,6 @@ step and a `next`.
   that receive no sidecars. Done when `prove`
   exports its actual bitvector and array obligations, each dependency replays a complete
   proof against regenerated queries, and missing or unsupported steps prevent a pass.
-
-- **Verify proofs on `danger lock --verify`.** `danger lock` pins file and `.proof` SHA-256 digests, solver
-  version, AnTT cleanliness, and claim counts in `danger.lock.json` (`danger-proof-lock/v1`), and
-  `danger lock --check` verifies digests without re-running Z3. Done when `danger lock --verify` also re-checks
-  every pinned `.proof` file with `danger prove --check` in parallel.
-- **Multi-file `use` extraction in `danger bisect`.** `danger bisect <good-ref> <file.dg>` extracts the target
-  model and its companion `.proof` file via `git show <sha>:<rel-path>` without touching the working tree, but
-  does not yet extract sibling modules imported via `use`. Done when `bisect` transitively extracts `use`-imported
-  files from each commit into the temporary directory.
-- **Richer adversarial cheat synthesis templates.** `danger audit` (`crates/dangerc/src/audit/cheat.rs`) tests
-  constant (`0`, `1`, `-1`, `false`, `true`, `None`) and identity-parameter return cheats against
-  `#[requires] => #[ensures]` in Z3. Done when it also synthesizes boundary cheats (`u*::MAX`, `i*::MIN`,
-  `min`/`max` of two parameters, and `Some(0)`/`Ok(0)` for `Option`/`Result` return types) and struct-default
-  cheats.
 
 ### Spec parameter domains too wide to list
 

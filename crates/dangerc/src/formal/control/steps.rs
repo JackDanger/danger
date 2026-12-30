@@ -2107,8 +2107,22 @@ fn initial(
         }
     }
     world.mail.open(world, e.terms, &mut e.state);
+    let claimed_aux: BTreeSet<String> = program
+        .invariants
+        .iter()
+        .chain(&program.lemmas)
+        .chain(&program.transitions)
+        .flat_map(|c| c.expr.iter())
+        .chain(program.properties.iter().flat_map(|p| p.formula.goal().iter()))
+        .filter(|t| t.is_ident())
+        .map(|t| t.text.clone())
+        .collect();
     for a in program.auxes.iter().filter(|a| !world.sets.derived.contains_key(&a.name)) {
         let ty = parse_ty(&render(&a.ty));
+        if matches!(ty, Ty::Slice(_)) && !claimed_aux.contains(&a.name) {
+            e.state.globals.insert(a.name.clone(), Val::Opaque(format!("unclaimed aux Vec `{}`", a.name)));
+            continue;
+        }
         let init_res = match &ty {
             Ty::Struct(s) if world.monitors.contains_key(s) => e.init_monitor(s, &world.monitors[s], a.line),
             _ => e.typed_tokens(&a.init, &ty, a.line),
