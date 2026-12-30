@@ -1025,7 +1025,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
             None => ("error".into(), said.clone()),
         };
         let line = detail.strip_prefix("line ").and_then(|r| r.split(':').next()).and_then(|n| n.parse::<u64>().ok());
-        println!(
+        crate::cli::brief::emit(&format!(
             "{{\"version\":1,\"command\":\"replay\",\"input\":{},\"trace\":{},\"traces\":[{}],\"outcome\":{},\"exit_code\":{code},\"line\":{},\"detail\":{},\"verdict\":{},\"core\":{}}}",
             q(&file),
             q(&trace.display().to_string()),
@@ -1035,7 +1035,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
             q(&detail),
             verdict.as_deref().map_or("null".into(), q),
             core.as_deref().unwrap_or("null")
-        );
+        ));
     } else {
         println!("{said}");
     }

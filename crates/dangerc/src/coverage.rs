@@ -456,7 +456,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
     }
     let code = u8::from(!empty.is_empty() || !problems.is_empty());
     if json {
-        println!(
+        crate::cli::brief::emit(&format!(
             "{{\"version\":1,\"command\":\"coverage\",\"input\":{},\"coverage\":{},\"exit_code\":{code},\"checks\":{},\"empty\":[{}],\"problems\":[{}],\"rows\":[{}]}}",
             q(&file.display().to_string()),
             q(&matrix.name),
@@ -464,7 +464,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
             empty.iter().map(|e| q(e)).collect::<Vec<_>>().join(","),
             problems.iter().map(|e| q(e)).collect::<Vec<_>>().join(","),
             rows_json.join(",")
-        );
+        ));
     } else {
         print!("{table}");
         if !problems.is_empty() {

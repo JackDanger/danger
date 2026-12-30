@@ -35,12 +35,19 @@ fn reduced(report: &str, full: &str) -> String {
     let Ok(all) = Json::parse(report) else { return report.to_owned() };
     let mut left = Left::default();
     left.gather(&all, &Json::Null);
+    let exit_code = if !all.get("exit_code").is_null() {
+        whole(all.get("exit_code"))
+    } else if all.get("command").str() == Some("digest") {
+        if matches!(all.get("carry"), Json::Bool(false)) { "1".into() } else { "0".into() }
+    } else {
+        "null".into()
+    };
     let mut out = Fields::default();
     out.put("version", if all.get("version").is_null() { "1".into() } else { whole(all.get("version")) });
     out.copy(&all, &["command", "input", "file", "variants", "spec"]);
-    out.put("outcome", quoted(&outcome(&all)));
+    out.put("outcome", quoted(&outcome(&all, &exit_code)));
     out.copy(&all, &["verdict"]);
-    out.put("exit_code", whole(all.get("exit_code")));
+    out.put("exit_code", exit_code);
     out.copy(&all, &["passed", "failed"]);
     for name in ["skipped", "deferred"] {
         if !matches!(all.get(name), Json::Number(0.0)) {
@@ -53,7 +60,7 @@ fn reduced(report: &str, full: &str) -> String {
     if let Some(closed) = left.closed {
         out.put("closed", closed.to_string());
     }
-    out.copy(&all, &["error", "message", "wrote", "limits", "vacuous", "untriggered", "not_checked", "notes", "stale_acceptances", "protect_specs", "score", "totals", "suggested", "audit"]);
+    out.copy(&all, &["error", "message", "wrote", "limits", "vacuous", "untriggered", "not_checked", "notes", "stale_acceptances", "protect_specs", "score", "totals", "suggested", "audit", "coverage", "checks", "suppressed", "warnings", "files", "carry", "sidecar", "moved", "mode", "binary", "trace", "detail", "core"]);
     out.some("models", all.get("models").array().iter().map(|m| pick(m, &["input", "file", "outcome", "exit_code"])).collect());
     out.some("tries", all.get("tries").array().iter().map(whole).collect());
     out.some("accepted", left.accepted);
@@ -74,15 +81,15 @@ fn reduced(report: &str, full: &str) -> String {
 }
 
 /// The report's own outcome, else its status, else what its exit code means.
-fn outcome(all: &Json) -> String {
+fn outcome(all: &Json, exit_code: &str) -> String {
     if let Some(said) = all.get("outcome").str().or_else(|| all.get("status").str()) {
         return said.to_owned();
     }
-    match all.get("exit_code") {
-        Json::Number(n) if *n == 0.0 => "pass",
-        Json::Number(n) if *n == 1.0 => "fail",
-        Json::Number(n) if *n == 2.0 => "incomplete",
-        Json::Number(n) if *n == 3.0 => "refused",
+    match exit_code {
+        "0" => "pass",
+        "1" => "fail",
+        "2" => "incomplete",
+        "3" => "refused",
         _ => "error",
     }
     .into()
@@ -109,6 +116,46 @@ impl Left {
     }
 
     fn gather(&mut self, all: &Json, file: &Json) {
+        match all.get("command").str() {
+            Some("digest") => {
+                let claims = all.get("claims").array();
+                if matches!(all.get("carry"), Json::Bool(_)) {
+                    let kept = claims.iter().filter(|c| matches!(c.get("carry"), Json::Bool(true))).count();
+                    *self.settled.get_or_insert(0) += kept;
+                    let reason = Json::Str("claim slice changed since the recorded check".into());
+                    for c in claims.iter().filter(|c| matches!(c.get("carry"), Json::Bool(false))) {
+                        self.open.push(entry("claim", c.get("claim"), c, "rerun", &reason, &Json::Null, file, &[]).object());
+                    }
+                } else if !claims.is_empty() {
+                    *self.settled.get_or_insert(0) += claims.len();
+                }
+                return;
+            }
+            Some("lint") => {
+                for f in all.get("findings").array() {
+                    self.open.push(entry("lint", f.get("rule"), f, "finding", f.get("message"), &Json::Null, file, &["function"]).object());
+                }
+                return;
+            }
+            Some("coverage") => {
+                let empty_reason = Json::Str("required cell has no evidence".into());
+                for e in all.get("empty").array() {
+                    self.open.push(entry("cell", e, &Json::Null, "empty", &empty_reason, &Json::Null, file, &[]).object());
+                }
+                for p in all.get("problems").array() {
+                    self.open.push(entry("check", p, &Json::Null, "error", p, &Json::Null, file, &[]).object());
+                }
+                return;
+            }
+            Some("replay") => {
+                if !matches!(all.get("exit_code"), Json::Number(0.0)) {
+                    let code = whole(all.get("exit_code"));
+                    self.open.push(entry("replay", all.get("trace"), all, &outcome(all, &code), all.get("detail"), &Json::Null, file, &[]).object());
+                }
+                return;
+            }
+            _ => {}
+        }
         let claims = all.get("claims").array();
         if !claims.is_empty() {
             *self.settled.get_or_insert(0) += claims.iter().filter(|c| done(c)).count();
@@ -368,5 +415,48 @@ mod tests {
         let brief2 = Json::parse(&reduced(drift, "")).unwrap();
         assert_eq!(brief2.get("protect_specs").get("ref").text(), "HEAD");
         assert_eq!(brief2.get("protect_specs").get("violations").array().len(), 1);
+    }
+
+    #[test]
+    fn lint_coverage_digest_and_replay_share_the_brief_envelope() {
+        let lint_ok = Json::parse(&reduced(r#"{"version":1,"command":"lint","input":"m.dg","exit_code":0,"shapes":[],"findings":[],"suppressed":0,"warnings":[]}"#, "danger lint m.dg --json")).unwrap();
+        envelope(&lint_ok);
+        assert_eq!((lint_ok.get("outcome").text(), lint_ok.get("exit_code"), lint_ok.get("open").array().len()), ("pass", &Json::Number(0.0), 0));
+
+        let lint_bad = Json::parse(&reduced(r#"{"version":1,"command":"lint","input":"m.dg","exit_code":1,"shapes":[],"findings":[{"line":4,"function":"f","rule":"bound","message":"bound equals shape"}],"suppressed":0,"warnings":[]}"#, "danger lint m.dg --json")).unwrap();
+        envelope(&lint_bad);
+        assert_eq!((lint_bad.get("outcome").text(), lint_bad.get("exit_code")), ("fail", &Json::Number(1.0)));
+        assert_eq!(lint_bad.get("open").array()[0].get("claim").text(), "bound");
+        assert_eq!(lint_bad.get("open").array()[0].get("function").text(), "f");
+
+        let cov_ok = Json::parse(&reduced(r#"{"version":1,"command":"coverage","input":"m.dg","coverage":"c","exit_code":0,"checks":2,"empty":[],"problems":[],"rows":[]}"#, "danger coverage m.dg --json")).unwrap();
+        envelope(&cov_ok);
+        assert_eq!((cov_ok.get("outcome").text(), cov_ok.get("open").array().len()), ("pass", 0));
+
+        let cov_bad = Json::parse(&reduced(r#"{"version":1,"command":"coverage","input":"m.dg","coverage":"c","exit_code":1,"checks":1,"empty":["1 (0)"],"problems":["m: boom"],"rows":[]}"#, "danger coverage m.dg --json")).unwrap();
+        envelope(&cov_bad);
+        assert_eq!((cov_bad.get("outcome").text(), cov_bad.get("open").array().len()), ("fail", 2));
+
+        let dig_files = Json::parse(&reduced(r#"{"version":1,"command":"digest","files":[{"file":"m.dg","semantic":"abc","bytes":"def"}]}"#, "danger digest m.dg --json")).unwrap();
+        envelope(&dig_files);
+        assert_eq!((dig_files.get("outcome").text(), dig_files.get("exit_code"), dig_files.get("open").array().len()), ("pass", &Json::Number(0.0), 0));
+        assert_eq!(dig_files.get("files").array().len(), 1);
+
+        let dig_claims = Json::parse(&reduced(r#"{"version":1,"command":"digest","file":"m.dg","spec":null,"model":null,"variants":[],"mode":"check","binary":"b","claims":[{"claim":"safe","kind":"invariant","digest":"aaa","units":1}]}"#, "danger digest m.dg --claims --json")).unwrap();
+        envelope(&dig_claims);
+        assert_eq!((dig_claims.get("outcome").text(), dig_claims.get("settled"), dig_claims.get("open").array().len()), ("pass", &Json::Number(1.0), 0));
+
+        let dig_carry_fail = Json::parse(&reduced(r#"{"version":1,"command":"digest","carry":false,"file":"m.dg","sidecar":"s","called":1,"moved":["f"],"claims":[{"claim":"a","carry":true},{"claim":"b","carry":false}]}"#, "danger digest --carry s --json")).unwrap();
+        envelope(&dig_carry_fail);
+        assert_eq!((dig_carry_fail.get("outcome").text(), dig_carry_fail.get("exit_code"), dig_carry_fail.get("settled")), ("fail", &Json::Number(1.0), &Json::Number(1.0)));
+        assert_eq!(dig_carry_fail.get("open").array()[0].get("claim").text(), "b");
+
+        let replay_ok = Json::parse(&reduced(r#"{"version":1,"command":"replay","input":"m.dg","trace":"t.jsonl","traces":["t.jsonl"],"outcome":"replayed","exit_code":0,"line":null,"detail":"1 steps","verdict":"VERDICT PASS","core":null}"#, "danger replay m.dg --trace t.jsonl --json")).unwrap();
+        envelope(&replay_ok);
+        assert_eq!((replay_ok.get("outcome").text(), replay_ok.get("open").array().len()), ("replayed", 0));
+
+        let replay_bad = Json::parse(&reduced(r#"{"version":1,"command":"replay","input":"m.dg","trace":"t.jsonl","traces":["t.jsonl"],"outcome":"diverged","exit_code":1,"line":2,"detail":"mismatch","verdict":"VERDICT FAIL","core":null}"#, "danger replay m.dg --trace t.jsonl --json")).unwrap();
+        envelope(&replay_bad);
+        assert_eq!((replay_bad.get("outcome").text(), replay_bad.get("open").array()[0].get("outcome").text()), ("diverged", "diverged"));
     }
 }

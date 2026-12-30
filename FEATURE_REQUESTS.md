@@ -464,9 +464,6 @@ step and a `next`.
   proof of bzippy2 can start. A constructor of plain fields proves today.
 ### Records and lints
 
-- **Give lint, coverage, digest and replay the brief envelope.** Their `--brief` prints the same as `--json`
-  today; check, test, audit and prove share `outcome`, `open`, `next` and `full`
-  (`tests/claims.rs` `every_brief_answer_has_the_same_envelope`). Done when every `--brief` passes that test.
 - **`use` as a module system: `pub`, `use m::X as Y`, and one copy per program.** `use` now imports
   params, variants, specs, records, codes and shapes, finds modules in folders above, and renames
   a clashing constant to `m__NAME` (docs/syntax.md, tests/use_imports.rs). But it is still textual.

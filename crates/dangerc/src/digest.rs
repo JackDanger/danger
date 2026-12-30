@@ -312,14 +312,14 @@ fn carry(args: &[String]) -> Result<ExitCode, String> {
     };
     if json {
         let moved: Vec<String> = moved.iter().map(|m| q(m)).collect();
-        println!(
+        crate::cli::brief::emit(&format!(
             "{{\"version\":1,\"command\":\"digest\",\"carry\":{all},\"file\":{},\"sidecar\":{},\"called\":{},\"moved\":[{}],\"claims\":[{}]}}",
             q(&f),
             q(&sidecar),
             shas.len(),
             moved.join(","),
             rows.join(",")
-        );
+        ));
     } else if units {
         for name in moved {
             println!("    moved: fn {name}");
@@ -395,7 +395,7 @@ fn claims(args: &[String]) -> Result<ExitCode, String> {
     if json {
         let opt = |v: &Option<String>| v.as_deref().map_or("null".to_string(), q);
         let vs: Vec<String> = variants.iter().map(|v| q(v)).collect();
-        println!(
+        crate::cli::brief::emit(&format!(
             "{{\"version\":1,\"command\":\"digest\",\"file\":{},\"spec\":{},\"model\":{},\"variants\":[{}],\"mode\":\"{}\",\"binary\":{},\"claims\":[{}]}}",
             q(&f),
             opt(&spec),
@@ -404,7 +404,7 @@ fn claims(args: &[String]) -> Result<ExitCode, String> {
             if prove { "prove" } else { "check" },
             q(&binary),
             rows.join(",")
-        );
+        ));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -441,7 +441,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
         }
     }
     if json {
-        println!("{{\"version\":1,\"command\":\"digest\",\"files\":[{}]}}", rows.join(","));
+        crate::cli::brief::emit(&format!("{{\"version\":1,\"command\":\"digest\",\"files\":[{}]}}", rows.join(",")));
     }
     Ok(ExitCode::SUCCESS)
 }

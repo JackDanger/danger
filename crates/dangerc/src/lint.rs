@@ -751,7 +751,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
             .map(|f| format!("{{\"line\":{},\"function\":{},\"rule\":{},\"message\":{}}}", f.line, q(&f.function), q(f.rule), q(&f.message)))
             .collect();
         let warnings_json: Vec<String> = warnings.iter().map(|(l, m)| format!("{{\"at\":{l},\"warning\":{}}}", q(m))).collect();
-        println!(
+        crate::cli::brief::emit(&format!(
             "{{\"version\":1,\"command\":\"lint\",\"input\":{},\"exit_code\":{},\"shapes\":[{}],\"findings\":[{}],\"suppressed\":{},\"warnings\":[{}]}}",
             q(&file),
             u8::from(!found.is_empty()),
@@ -759,7 +759,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
             found_json.join(","),
             suppressed.len(),
             warnings_json.join(",")
-        );
+        ));
     } else {
         let declared: Vec<String> = shapes.iter().filter(|s| s.declared).map(|s| format!("{} {} (prod {})", s.name, s.model, s.prod)).collect();
         println!("shape: {}; {} constants follow from it", declared.join(", "), shapes.iter().filter(|s| !s.declared).count());

@@ -877,21 +877,25 @@ fn a_brief_round_is_a_few_lines_and_names_what_is_open() {
     assert!(refused.code == 4 && refused.text.starts_with('{'), "{}", refused.text);
 }
 
-/// `check`, `audit`, `prove` and `test` answer `--brief` in one envelope, broken or not.
+/// `check`, `audit`, `prove`, `test`, `lint`, `coverage`, `digest` and `replay` answer `--brief` in one envelope, broken or not.
 #[test]
 fn every_brief_answer_has_the_same_envelope() {
     let p = Project::new("envelope");
+    let check_envelope = |command: &str, run: &Run, expected_full: &str| {
+        let report = run.text.lines().next().unwrap_or_default();
+        assert!(report.starts_with(&format!(r#"{{"version":1,"command":"{command}""#)), "{command}: {}", run.text);
+        assert!(report.ends_with(&format!(r#","full":"{expected_full}"}}"#)), "{command}: {report}");
+        let at = |key: &str| report.find(key).unwrap_or_else(|| panic!("{command} has no `{key}`: {report}"));
+        assert!(at(r#","outcome":"#) < at(r#","exit_code":"#) && at(r#","exit_code":"#) < at(r#","open":["#) && at(r#","open":["#) < report.rfind(r#","next":["#).unwrap_or(0), "{command}: {report}");
+        assert!(report.contains(&format!(r#""exit_code":{}"#, run.code)), "{command}: {report}");
+        assert!(report.contains(r#""open":["#) && report.contains(r#""next":["#), "{command}: {report}");
+        report.to_owned()
+    };
     let source = |step: &str| format!("shared n: u32 = 0;\nproc p[i in 0..2] {{ {step} }}\ninvariant all: !(p[0].done() && p[1].done()) || n == 2;\nexpect [] => pass;\n");
     for (step, broken) in [("let t = load n; store n = t + 1;", true), ("fetch n += 1;", false)] {
         for command in ["check", "audit", "prove", "test"] {
             let run = p.run(&source(step), &[command, "--brief"]);
-            let report = run.text.lines().next().unwrap_or_default();
-            assert!(report.starts_with(&format!(r#"{{"version":1,"command":"{command}""#)), "{command}: {}", run.text);
-            assert!(report.ends_with(&format!(r#","full":"danger {command} m.dg --json"}}"#)), "{command}: {report}");
-            let at = |key: &str| report.find(key).unwrap_or_else(|| panic!("{command} has no `{key}`: {report}"));
-            assert!(at(r#","outcome":"#) < at(r#","exit_code":"#) && at(r#","exit_code":"#) < at(r#","open":["#) && at(r#","open":["#) < report.rfind(r#","next":["#).unwrap_or(0), "{command}: {report}");
-            assert!(report.contains(&format!(r#""exit_code":{}"#, run.code)), "{command}: {report}");
-            assert!(report.contains(r#""open":["#) && report.contains(r#""next":["#), "{command}: {report}");
+            let report = check_envelope(command, &run, &format!("danger {command} m.dg --json"));
             if broken && command != "audit" {
                 assert!(report.contains(r#""open":[{"claim":"all""#) && report.contains(r#""reason":"#), "{command}: {report}");
             }
@@ -900,6 +904,44 @@ fn every_brief_answer_has_the_same_envelope() {
             }
         }
     }
+    let lint_ok = p.run("shape N: u64 = 2 prod 8;\nfn f(x: u64) -> u64 { x + 1 }\n", &["lint", "--brief"]);
+    let r = check_envelope("lint", &lint_ok, "danger lint m.dg --json");
+    assert!(lint_ok.code == 0 && r.contains(r#""open":[]"#), "{r}");
+    let lint_bad = p.run("shape N: u64 = 2 prod 8;\nfn f(x: u64) -> bool { x < 2 }\n", &["lint", "--brief"]);
+    let r = check_envelope("lint", &lint_bad, "danger lint m.dg --json");
+    assert!(lint_bad.code == 1 && r.contains(r#""kind":"lint""#), "{r}");
+
+    let empty_dir = p.0.join("cov-empty");
+    let full_dir = p.0.join("cov-full");
+    fs::create_dir_all(&empty_dir).unwrap();
+    fs::create_dir_all(&full_dir).unwrap();
+    fs::write(full_dir.join("r.json"), r#"{"version":1,"command":"check","input":"m.dg","exit_code":0,"covered":["run[1]"]}"#).unwrap();
+    let cov_src = "spec S {\n  var x: u64 = 0;\n  action go() { x = 1; }\n  cover run[p in 1..2]: x == 1;\n}\ncoverage c for p in 1..2 {\n  column \"0\": run[p];\n}\n";
+    let cov_ok = p.run(cov_src, &["coverage", "--results", "cov-full", "--brief"]);
+    let r = check_envelope("coverage", &cov_ok, "danger coverage m.dg --results cov-full --json");
+    assert!(cov_ok.code == 0 && r.contains(r#""open":[]"#), "{r}");
+    let cov_bad = p.run(cov_src, &["coverage", "--results", "cov-empty", "--brief"]);
+    let r = check_envelope("coverage", &cov_bad, "danger coverage m.dg --results cov-empty --json");
+    assert!(cov_bad.code == 1 && r.contains(r#""kind":"cell""#), "{r}");
+
+    let dig = p.run("const A: u64 = 1;\nfn f() -> u64 { A }\n", &["digest", "--brief"]);
+    let r = check_envelope("digest", &dig, "danger digest m.dg --json");
+    assert!(dig.code == 0 && r.contains(r#""open":[]"#), "{r}");
+    let dig_claims = p.run("spec S {\n  var x: u64 = 0;\n  action go() { x = 1; }\n  invariant ok: x <= 1;\n}\n", &["digest", "--spec", "S", "--claims", "--brief"]);
+    let r = check_envelope("digest", &dig_claims, "danger digest m.dg --spec S --claims --json");
+    assert!(dig_claims.code == 0 && r.contains(r#""open":[]"#), "{r}");
+
+    let replay_src = "fn inc(x: u64) -> u64 { x + 1 }\n";
+    let ok_trace = p.0.join("ok.jsonl");
+    let bad_trace = p.0.join("bad.jsonl");
+    fs::write(&ok_trace, "{\"call\": \"inc\", \"args\": [1], \"result\": 2}\n").unwrap();
+    fs::write(&bad_trace, "{\"call\": \"inc\", \"args\": [1], \"result\": 9}\n").unwrap();
+    let rep_ok = p.run(replay_src, &["replay", "--trace", "ok.jsonl", "--brief"]);
+    let r = check_envelope("replay", &rep_ok, "danger replay m.dg --trace ok.jsonl --json");
+    assert!(rep_ok.code == 0 && r.contains(r#""open":[]"#), "{r}");
+    let rep_bad = p.run(replay_src, &["replay", "--trace", "bad.jsonl", "--brief"]);
+    let r = check_envelope("replay", &rep_bad, "danger replay m.dg --trace bad.jsonl --json");
+    assert!(rep_bad.code == 1 && r.contains(r#""kind":"replay""#), "{r}");
 }
 
 #[test]
