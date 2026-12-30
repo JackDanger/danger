@@ -308,3 +308,18 @@ fn status_fold_lint_catches_error_folding_comparisons() {
     assert!(!has("ok_match", "status-fold"), "{text}");
     assert!(!has("ok_suppressed", "status-fold"), "{text}");
 }
+
+#[test]
+fn const_family_warns_without_failing_lint() {
+    let file = written(
+        "const_fam.dg",
+        "shape NR: u64 = 3 prod 64;\n\
+         const K_READ: u64 = 0;\n\
+         const K_WRITE: u64 = 1;\n\
+         const K_DEL: u64 = 2;\n\
+         fn f(x: u64) -> bool { x < NR }\n",
+    );
+    let (code, text) = run(&["lint", file.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("const-family") && text.contains("--enum K"), "{text}");
+}

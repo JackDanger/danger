@@ -86,7 +86,7 @@ fn flags(cmd: &str) -> String {
         "new" | "init" => "--rattle --model --go --lib --bin --edition --name --vcs --offline".into(),
         "audit" => "--variant --model --max-states --memory-mb --json --brief --verbose".into(),
         "demo" => "--source --trace".into(),
-        "emit" => "--go --model --variant --output --functions --records --abi --namespace --prod --check".into(),
+        "emit" => "--go --model --variant --output --functions --records --abi --namespace --prod --enum --check".into(),
         "doctor" => "--backend --probe --json".into(),
         "toolchain" => "--version --url --archive --sha256 --target --prefix --force".into(),
         "example" => "--path --output".into(),

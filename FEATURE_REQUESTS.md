@@ -441,10 +441,6 @@ Where one does not hold yet, the gap is a request below.
   plain variables. The places are the author's to list: one left out (a snapshot) hides the bug. Done
   when a pool can be a type, `Handle<Key>`, that the checker finds in every variable and message of
   the state on its own, and a `shared` atomic can be a place, read without a `load`.
-- **ABI enums from constant families.** A program whose ids are plain constants (`PROC_INSERT`,
-  `K_READ`, ..) gets them as constants in the ABI header, not as an `enum class` with a `_name`:
-  only a `codes` family is one. Done when the author can say which prefixes are families without
-  rewriting each as `codes`, or a lint names the families that should be.
 - **Partial and failing storage flushes.** `examples/redo_log.dg` checks interrupted recovery
   between `step` blocks across bounded crash epochs. Each `fsync();` still succeeds and flushes
   all words. Done when the model can expose a failed flush and separately flush data and metadata.

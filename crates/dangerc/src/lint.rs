@@ -1037,12 +1037,88 @@ pub fn lint_with_scope(
                 warnings.push((line, "`// not_shape` suppresses nothing: the lint finds no bound on this line. Remove the comment".into()));
             }
         }
+        warnings.extend(const_family_warnings(program, tokens, &shape_names, &linter.not_shape));
     }
     warnings.sort();
     let Linter { mut found, mut suppressed, .. } = linter;
     found.sort_by_key(|f| f.line);
     suppressed.sort_by_key(|(f, _)| f.line);
     Ok(Report { shapes, found, suppressed, warnings })
+}
+
+fn const_family_warnings(
+    program: &Program,
+    tokens: &[Token],
+    shape_names: &BTreeSet<&String>,
+    not_shape: &BTreeSet<String>,
+) -> Vec<(u32, String)> {
+    let mut skip: BTreeSet<String> = program
+        .codes
+        .iter()
+        .flat_map(|c| {
+            let p = c.prefix().to_uppercase();
+            c.entries.iter().map(move |(n, _)| format!("{p}_{n}"))
+        })
+        .collect();
+    for n in &program.names {
+        for (_, suf) in &n.entries {
+            skip.insert(format!("{}_{suf}", n.prefix));
+        }
+        skip.insert(format!("{}_COUNT", n.prefix));
+    }
+    for r in &program.records {
+        let p = r.prefix().to_uppercase();
+        for f in &r.fields {
+            let fn_up = f.name.to_uppercase();
+            skip.insert(format!("{p}_{fn_up}_SHIFT"));
+            skip.insert(format!("{p}_{fn_up}_BITS"));
+            skip.insert(format!("{p}_{fn_up}_MAX"));
+            skip.insert(format!("{p}_{fn_up}_MASK"));
+        }
+    }
+    let items = consts(tokens);
+    let vals = values(&items, &BTreeMap::new());
+    let mut groups: BTreeMap<String, Vec<(u32, String, u64)>> = BTreeMap::new();
+    for (name, _, line) in &items {
+        if name.starts_with("__") || skip.contains(name) || shape_names.contains(name) || not_shape.contains(name) {
+            continue;
+        }
+        let Some(&val) = vals.get(name) else { continue };
+        if val > 255 {
+            continue;
+        }
+        let Some((prefix, suffix)) = name.split_once('_') else { continue };
+        if prefix.is_empty()
+            || suffix.is_empty()
+            || !prefix.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        {
+            continue;
+        }
+        groups.entry(prefix.to_owned()).or_default().push((*line, name.clone(), val));
+    }
+    let mut out = Vec::new();
+    for (prefix, entries) in groups {
+        if entries.len() < 3 {
+            continue;
+        }
+        let unique: BTreeSet<u64> = entries.iter().map(|(_, _, v)| *v).collect();
+        if unique.len() != entries.len() {
+            continue;
+        }
+        let line = entries[0].0;
+        let names: Vec<&str> = entries.iter().map(|(_, n, _)| n.as_str()).collect();
+        let lower = prefix.to_ascii_lowercase();
+        let mut chars = lower.chars();
+        let camel = chars.next().map(|c| c.to_ascii_uppercase().to_string() + chars.as_str()).unwrap_or_default();
+        out.push((
+            line,
+            format!(
+                "const-family: `{}` share prefix `{prefix}_` with distinct values; consider `codes {camel}: u64 {{ .. }}` or `danger emit --abi cpp --enum {prefix}`",
+                names.join("`, `")
+            ),
+        ));
+    }
+    out
 }
 
 fn scope_fn_names(main_path: &Path, only_files: &[String]) -> std::result::Result<BTreeSet<String>, String> {

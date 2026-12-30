@@ -1104,6 +1104,7 @@ fn make_model_invocation(
         namespace: None,
         abi: false,
         prod: None,
+        enum_prefixes: Vec::new(),
         check: None,
         protect_specs: None,
         receipt: None,

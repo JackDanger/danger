@@ -142,6 +142,8 @@ struct Invocation {
     abi: bool,
     /// `--prod FILE` of `emit --abi`: the production values of the shape's constants.
     prod: Option<PathBuf>,
+    /// `--enum PREFIX` of `emit --abi`: group `PREFIX_*` integer constants as a `codes` family.
+    enum_prefixes: Vec<String>,
     /// `--check FILE` of `emit --functions|--records|--abi`: compare FILE with a fresh emit, write nothing.
     check: Option<PathBuf>,
 }
@@ -260,6 +262,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         namespace: None,
         abi: false,
         prod: None,
+        enum_prefixes: Vec::new(),
         check: None,
     };
     let mut only: Vec<String> = Vec::new();
@@ -293,6 +296,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             }
             "--check" => invocation.check = Some(PathBuf::from(args.next().ok_or("--check takes the file to compare with a fresh emit")?)),
             "--prod" => invocation.prod = Some(PathBuf::from(args.next().ok_or("--prod takes a file of the production values of the shape's constants")?)),
+            "--enum" => invocation.enum_prefixes.push(args.next().ok_or("--enum takes a constant prefix, such as PROC or K")?),
             "--namespace" => invocation.namespace = Some(args.next().ok_or("--namespace takes a C++ namespace")?),
             "--trace" => {
                 invocation.trace = Some(PathBuf::from(args.next().ok_or("--trace takes the path of an observed trace file")?))
@@ -404,6 +408,9 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
     }
     if invocation.prod.is_some() && !invocation.abi {
         return Err("--prod goes with `danger emit FILE.dg --abi rust|cpp` (and with `danger lint`)".into());
+    }
+    if !invocation.enum_prefixes.is_empty() && !invocation.abi {
+        return Err("--enum goes with `danger emit FILE.dg --abi rust|cpp`".into());
     }
     if !only.is_empty() {
         if invocation.command == "test" {
@@ -3134,13 +3141,13 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
         };
         let at = |e: diag::Error| located(&source.display, &source.text, e);
         let text = match invocation.records.as_deref() {
-            Some("rust") if invocation.abi => abi::rust(&source.program, prod.as_deref(), &source.display).map_err(at)?,
+            Some("rust") if invocation.abi => abi::rust(&source.program, prod.as_deref(), &source.display, &invocation.enum_prefixes).map_err(at)?,
             Some("cpp") if invocation.abi => {
                 let namespace = invocation.namespace.clone().unwrap_or_else(|| {
                     let stem: String = source.stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
                     format!("{stem}_abi")
                 });
-                abi::cpp(&source.program, prod.as_deref(), &source.display, &namespace, &source.stem).map_err(at)?
+                abi::cpp(&source.program, prod.as_deref(), &source.display, &namespace, &source.stem, &invocation.enum_prefixes).map_err(at)?
             }
             Some("rust") => records::rust_file(records, &source.program.codes, &source.display),
             Some(_) => {

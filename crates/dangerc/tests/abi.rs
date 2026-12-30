@@ -184,3 +184,81 @@ fn the_cpp_header_declares_no_identifier_that_cpp_reserves() {
         assert!(built.status.success(), "{}\n{text}", String::from_utf8_lossy(&built.stderr));
     }
 }
+
+#[test]
+fn enum_groups_constant_families_in_cpp_and_rust_and_refuses_bad_prefixes() {
+    let dir = scratch("enum_flag");
+    let src = dir.join("fams.dg");
+    std::fs::write(
+        &src,
+        "const K_READ: u8 = 0;\n\
+         const K_WRITE: u8 = 1;\n\
+         const K_DEL: u8 = 2;\n\
+         const STAGE_INIT: u64 = 10;\n\
+         const STAGE_COMMIT: u64 = 20;\n\
+         const OTHER: u64 = 99;\n\
+         shared s: u64 = 0;\n\
+         proc p { store s = OTHER; }\n",
+    )
+    .unwrap();
+    let path = src.to_str().unwrap();
+
+    let (code, cpp, err) = run(&["emit", path, "--abi", "cpp", "--enum", "K", "--enum", "STAGE"]);
+    assert_eq!(code, 0, "{cpp}{err}");
+    assert!(cpp.contains("enum class K : std::uint8_t"), "{cpp}");
+    assert!(cpp.contains("enum class Stage : std::uint64_t"), "{cpp}");
+    assert_eq!(cpp.matches("K_READ =").count(), 1, "{cpp}");
+    assert_eq!(cpp.matches("STAGE_INIT =").count(), 1, "{cpp}");
+    if Command::new("c++").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let header = dir.join("fams_abi.h");
+        std::fs::write(&header, &cpp).unwrap();
+        let main = dir.join("main.cpp");
+        std::fs::write(
+            &main,
+            r#"#include "fams_abi.h"
+using namespace fams_abi;
+static_assert(static_cast<std::uint8_t>(K::WRITE) == K_WRITE && k_known(2) && !k_known(3), "k");
+static_assert(static_cast<std::uint64_t>(Stage::COMMIT) == STAGE_COMMIT && stage_known(10) && !stage_known(11), "stage");
+static_assert(OTHER == 99, "other");
+int main() {
+    return (std::string_view(k_name(K_DEL)) == "DEL" && std::string_view(stage_name(STAGE_INIT)) == "INIT") ? 0 : 1;
+}
+"#,
+        )
+        .unwrap();
+        let bin = dir.join("fams_cpp");
+        let built = Command::new("c++").args(["-std=c++17", "-Wall", "-Werror", "-o"]).arg(&bin).arg(&main).output().unwrap();
+        assert!(built.status.success(), "{}\n{cpp}", String::from_utf8_lossy(&built.stderr));
+        assert!(Command::new(&bin).status().unwrap().success());
+    }
+
+    let (code, rust, err) = run(&["emit", path, "--abi", "rust", "--enum", "K"]);
+    assert_eq!(code, 0, "{rust}{err}");
+    assert_eq!(rust.matches("pub const K_READ").count(), 1, "{rust}");
+    assert!(rust.contains("pub fn k_known") && rust.contains("pub fn k_name"), "{rust}");
+    let rs_main = dir.join("main.rs");
+    std::fs::write(
+        &rs_main,
+        format!(
+            "#![allow(dead_code)]\nmod abi {{\n{rust}\n}}\nfn main() {{\n    assert!(abi::k_known(abi::K_WRITE));\n    assert!(!abi::k_known(9));\n    assert_eq!(abi::k_name(abi::K_DEL), \"DEL\");\n    assert_eq!(abi::STAGE_INIT, 10);\n}}\n"
+        ),
+    )
+    .unwrap();
+    let rs_bin = dir.join("fams_rs");
+    let built = Command::new("rustc").args(["--edition", "2021", "-o"]).arg(&rs_bin).arg(&rs_main).output().unwrap();
+    assert!(built.status.success(), "{}\n{rust}", String::from_utf8_lossy(&built.stderr));
+    assert!(Command::new(&rs_bin).status().unwrap().success());
+
+    let (code, _, err) = run(&["emit", path, "--enum", "K"]);
+    assert_eq!(code, 4, "{err}");
+    assert!(err.contains("--enum goes with"), "{err}");
+    let (code, _, err) = run(&["emit", path, "--abi", "cpp", "--enum", "MISSING"]);
+    assert_eq!(code, 4, "{err}");
+    assert!(err.contains("no integer constants start with `MISSING_`"), "{err}");
+
+    let dup = dir.join("dup.dg");
+    std::fs::write(&dup, "const DUP_A: u8 = 1;\nconst DUP_B: u8 = 1;\nshared s: u64 = 0;\nproc p { store s = 0; }\n").unwrap();
+    let (code, _, err) = run(&["emit", dup.to_str().unwrap(), "--abi", "cpp", "--enum", "DUP"]);
+    assert_eq!(code, 4, "{err}");
+    assert!(err.contains("share value 1"), "{err}");
+}
