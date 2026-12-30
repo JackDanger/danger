@@ -36,6 +36,8 @@ pub(super) struct Checked<'c> {
     pub proving: &'c [bool],
     /// Whether the check ends at the first claim that fails, or fact too.
     pub first: Option<Say>,
+    /// The claims that are asked with all lemmas already, by the place of the step.
+    pub wide: &'c BTreeSet<(usize, usize)>,
 }
 
 /// The places where one step may overflow or panic, or the start.
@@ -73,8 +75,15 @@ impl Search<'_, '_> {
         order
     }
 
-    /// Asks about every case from `from` on.
-    pub(super) fn ask_ahead(&self, checked: &Checked<'_>, from: usize) -> Shown {
+    /// Whether a lemma that does not follow from the lemmas before it is asked about once more, with all of them.
+    pub(super) fn widens(&self, case: &Case, g: usize) -> bool {
+        let goal = &self.goals[g];
+        case.lens(g).is_some() && goal.lemma && goal.by.is_none() && self.goals[g + 1..].iter().any(|h| h.lemma)
+    }
+
+    /// Asks about every case from `from` on. Also returns where a claim has to be asked with all lemmas, which is the
+    /// same whatever the number of threads: the places that only some runs come to are left out.
+    pub(super) fn ask_ahead(&self, checked: &Checked<'_>, from: usize) -> (Shown, BTreeSet<(usize, usize)>) {
         let mut errands: Vec<Errand> = Vec::new();
         let mut before = vec![0; self.goals.len()];
         for (place, case) in checked.all.iter().enumerate().skip(from) {
@@ -89,10 +98,11 @@ impl Search<'_, '_> {
             }
         }
         let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MOST).min(errands.len());
-        if workers < 2 {
-            return Shown::new();
+        if workers < 2 && !checked.all.iter().any(|case| (0..self.goals.len()).any(|g| self.widens(case, g))) {
+            return Default::default();
         }
         let meter = self.meter.apart(self.meter.left());
+        let narrow = Mutex::new(BTreeSet::new());
         let shown = Mutex::new(Shown::new());
         // Where each claim first failed. The check does not ask about it again after that.
         let failed: Vec<AtomicUsize> = self.goals.iter().map(|_| AtomicUsize::new(usize::MAX)).collect();
@@ -124,7 +134,7 @@ impl Search<'_, '_> {
                         while let Some(errand) = errands.get(next.fetch_add(1, Relaxed)) {
                             if errand.place <= end.load(Relaxed) {
                                 let work = z3.work;
-                                let Some((verdict, used)) = own.run(&mut z3, checked, errand, (&failed, &end))? else { continue };
+                                let Some((verdict, used)) = own.run(&mut z3, checked, errand, (&failed, &end), &narrow)? else { continue };
                                 let name = (errand.place, errand.goals[0]);
                                 if verdict == Verdict::Unsat {
                                     shown.lock().unwrap().insert(name, (used.clone(), z3.work - work));
@@ -136,11 +146,13 @@ impl Search<'_, '_> {
                     });
                 }
             });
-            for ((_, g), used) in learned.into_inner().unwrap() {
+            let sure = |(place, g): &(usize, usize)| *place <= end.load(Relaxed) && *place <= failed[*g].load(Relaxed);
+            for ((_, g), used) in learned.into_inner().unwrap().into_iter().filter(|(at, _)| sure(at)) {
                 lessons.learn(g, &used);
             }
+            narrow.lock().unwrap().retain(sure);
         }
-        shown.into_inner().unwrap()
+        (shown.into_inner().unwrap(), narrow.into_inner().unwrap())
     }
 
     /// What a step is taken to know when the question is whether it overflows or panics.
@@ -320,8 +332,8 @@ impl Search<'_, '_> {
     }
 
     /// Returns whether a claim that is asked by itself holds, and on what, empty if nobody knows.
-    fn run(&mut self, z3: &mut Solver, checked: &Checked<'_>, errand: &Errand, (failed, end): (&[AtomicUsize], &AtomicUsize)) -> Result<Option<(Verdict, Vec<super::T>)>, Halt> {
-        let Checked { all, alive, proving, first } = *checked;
+    fn run(&mut self, z3: &mut Solver, checked: &Checked<'_>, errand: &Errand, (failed, end): (&[AtomicUsize], &AtomicUsize), narrow: &Mutex<BTreeSet<(usize, usize)>>) -> Result<Option<(Verdict, Vec<super::T>)>, Halt> {
+        let Checked { all, alive, proving, first, wide } = *checked;
         let case = all[errand.place];
         let mut declared = Set::default();
         let (mut ready, mut told, mut rested) = (false, false, None);
@@ -356,7 +368,9 @@ impl Search<'_, '_> {
                 z3.send("(pop)\n")?;
                 verdict
             };
-            if verdict != Verdict::Unsat {
+            if verdict != Verdict::Unsat && errand.place > 0 && self.widens(case, g) && !wide.contains(&(errand.place, g)) {
+                narrow.lock().unwrap().insert((errand.place, g));
+            } else if verdict != Verdict::Unsat {
                 failed[g].fetch_min(errand.place, Relaxed);
                 if first == Some(Say::Every) || first.is_some() && !self.goals[g].helper {
                     end.fetch_min(errand.place, Relaxed);

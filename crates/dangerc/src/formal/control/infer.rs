@@ -267,6 +267,9 @@ pub struct Outcome {
     pub builtins: Vec<Builtin>,
 }
 
+/// How often to look for claims that need all lemmas before the check itself, which finds any that are left.
+const WIDER: usize = 3;
+
 #[derive(Clone, Default)]
 pub struct Case {
     pub given: Vec<T>,
@@ -2099,6 +2102,8 @@ impl Search<'_, '_> {
         let ends: Vec<T> = self.system.start_sites.iter().filter(|s| s.kind.ends()).map(|s| s.when).collect();
         let mut z3 = self.solver()?;
         let mut asked_ahead = false;
+        // The claims that are asked with all lemmas from the start, by the place of the step.
+        let mut wide: BTreeSet<(usize, usize)> = BTreeSet::new();
         // What was shown ahead, which stands as long as every claim that it rests on does.
         let mut shown = BTreeMap::new();
         self.terms.settle();
@@ -2112,12 +2117,34 @@ impl Search<'_, '_> {
                 }
             }
         }
+        // An attempt that ends at the first claim that fails mostly does so soon.
+        if self.foretold == Foretold::Nothing && first != Some(Say::First) && cases.iter().any(|case| (0..self.goals.len()).any(|g| proving[g] && self.widens(case, g))) {
+            asked_ahead = true;
+            for _ in 0..WIDER {
+                self.terms.settle();
+                let all: Vec<&Case> = [start].into_iter().chain(cases.iter()).collect();
+                let (_, narrow) = self.ask_ahead(&ahead::Checked { all: &all, alive, proving, first, wide: &wide }, 0);
+                let built = self.terms.len();
+                let mut more = false;
+                for (n, g) in narrow {
+                    let case = &mut cases[n - 1];
+                    if let Some(all) = self.focus_one((&self.system.transitions[n - 1], case), g, (pool, alive), overflow, Among::All)? {
+                        case.focus[g] = Some(all);
+                        more |= wide.insert((n, g));
+                    }
+                }
+                self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
+                if !more {
+                    break;
+                }
+            }
+        }
         'all: for n in 0..=cases.len() {
             if !asked_ahead && z3.missed() {
                 self.terms.settle();
                 let all: Vec<&Case> = [start].into_iter().chain(cases.iter()).collect();
                 let (now, cases): (&Search<'_, '_>, &[Case]) = (self, cases);
-                let checked = ahead::Checked { all: &all, alive, proving, first };
+                let checked = ahead::Checked { all: &all, alive, proving, first, wide: &wide };
                 shown = std::thread::scope(|scope| {
                     match self.foretold {
                         Foretold::Nothing => {}
@@ -2130,7 +2157,7 @@ impl Search<'_, '_> {
                             drop(own.builtins(start, cases, pool, alive, proving, overflow, deadlock));
                         })),
                     }
-                    self.ask_ahead(&checked, n)
+                    self.ask_ahead(&checked, n).0
                 });
                 asked_ahead = true;
             }
@@ -2167,7 +2194,10 @@ impl Search<'_, '_> {
                     let others = self.against(case, g, alive, proving, &lost);
                     let (mut verdict, mut used) = self.focused(&mut z3, case, g, &others)?;
                     // A lemma focused only on earlier lemmas falls back to mutual induction if needed.
-                    if verdict != Verdict::Unsat && case.lens(g).is_some() && goal.lemma && goal.by.is_none() && self.goals[g + 1..].iter().any(|h| h.lemma) {
+                    if let Some(step) = step.filter(|_| wide.contains(&(n, g)) && verdict == Verdict::Unsat) {
+                        let name = self.wants_all(step, t);
+                        self.meter.note(trail::open(name));
+                    } else if verdict != Verdict::Unsat && !wide.contains(&(n, g)) && self.widens(case, g) {
                         if let Some(step) = step {
                             let built = self.terms.len();
                             if let Some(wide) = self.focus_one((step, &mut cases[n - 1]), g, (pool, alive), overflow, Among::All)? {

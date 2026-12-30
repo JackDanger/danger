@@ -847,7 +847,8 @@ fn a_check_of_termination_starts_from_all_lemmas_where_one_needs_them() {
         String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.contains("of `token_held`") && l.contains(": Sat, ")).count()
     };
     assert_eq!(refuted("lemmas-told", &proof), 0);
-    assert!(refuted("lemmas-untold", proof.split_once("// What the questions").unwrap().0) > 3);
+    // Without that, once at each step that needs them, however many are asked about at a time.
+    assert_eq!(refuted("lemmas-untold", proof.split_once("// What the questions").unwrap().0), 3);
 }
 
 /// Several claims at once are more than z3 takes, which cost it half a second in every check. The file says so, and a
