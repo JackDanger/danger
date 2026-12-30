@@ -69,8 +69,12 @@ Where one does not hold yet, the gap is a request below.
   and an overflow unwind with a `String` (`panic_from_core` in `std/src/rt.rt`). Rust gives a `&'static str`
   when the text is fixed, and its text for an index or a range names the numbers. Done when
   `unwind_payloads.rs` covers each, and prints what rustc's build does.
-- **Unwind out of a sort.** A `sort_by` whose comparator panics under `catch_unwind` aborts the LLVM build
-  (`tools/mir-llvm/tests/programs/unwind_std_sort_by.rs`). Rust catches it.
+- **Unwind out of every library callback.** With `panic = "unwind"`, a panic of a program's closure or impl aborts
+  the LLVM build where the library's `unsafe` code calls it: `sort_by`
+  (`tools/mir-llvm/tests/programs/unwind_std_sort_by.rs`), `Vec::clone`, `dedup_by_key`, `array::from_fn`, the
+  `Ord` of a key in a `BTreeMap` or `BinaryHeap`, the initializer of a `thread_local!`, the body of `thread::scope`
+  and a `Drop` that panics inside a `Vec`, `Box` or `Arc`. Rust catches each. `LocalKey::with` shows a way that
+  needs no proof (`docs/unwinding.md`). Done when each is a case of `scripts/test-hosted-panics.py`.
 
 ### Every architecture
 
