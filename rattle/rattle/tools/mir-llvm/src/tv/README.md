@@ -538,6 +538,30 @@ On Linux pass `--target x86_64` or `--target aarch64` to select the ABI.
 The test keeps the object files for linking into a separate SQLite
 `speedtest1 --verify` run. It does not modify the SQLite checkout.
 
+### Exercise the SQLite calling convention
+
+Link the object twice with a separate C caller. Use a new output directory.
+
+```sh
+python3 -B rattle/rattle/tools/mir-llvm/src/tv/check_sqlite_abi.py \
+    /tmp/sqlite-tv/direct.o /tmp/sqlite-abi
+```
+
+Repeat with `verdict.o` if available. The test uses Apple clang on macOS,
+and `$LLVM_BIN/clang` and LLD on Linux. Set `CLANG` to use a different compiler.
+For a Linux ARM64 cross build, pass `--qemu /path/to/qemu-aarch64`. The static
+ARM64 Linux caller needs no target libc.
+
+The test replays the TV proofs, requires identical executables and checks
+the relocated instructions, referenced data and direct calls to all 15
+kernels. On ARM64 it also runs `danger validate-arm64` with the optimized
+IR and second executable, checks the symbol ranges and verifies the receipt
+digest. The caller compares 6,231,519 results and bytes, including the
+untouched part of each output buffer. Any unexpected call into the Rattle
+runtime fails this test. These checks exercise a specific C interface and
+do not verify the runtime. The output directory keeps both executables,
+the replay log, the JSON report and any ARM64 receipt.
+
 ### Check a linked SQLite executable
 
 Keep both the stock and candidate `speedtest1` executables unstripped. Build

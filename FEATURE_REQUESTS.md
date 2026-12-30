@@ -93,6 +93,12 @@ Where one does not hold yet, the gap is a request below.
   `danger build --verify-codegen` proves both fields for these methods directly from
   Rust contracts and a false claim about either field produces a counterexample.
 
+- **Check the ARM64 runtime alongside verified kernels.** The SQLite C caller in
+  `tv/check_sqlite_abi.py` passes `validate-arm64` on Darwin and Linux. Linking the
+  freestanding Rattle runtime exposed eight FPCR accesses and two BRK instructions.
+  Done when the runtime meets the same checks or each use has a checked justification,
+  and a new unexplained system register access or trap still fails the build.
+
 - **Bound translation validation memory across concurrent builds.** Three workers
   per checker reduced replay time for 15 SQLite functions on Apple silicon from
   13.61 s to 9.57 s. Peak process memory rose from 545 to 672 MiB. Done when

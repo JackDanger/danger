@@ -176,6 +176,21 @@ def compare(before, after, records):
     return results
 
 
+def replay(obj, sha):
+    """Check the full set of kernel identities before invoking the backend."""
+    root = bundle(obj)
+    require({f.stem for f in root.glob("*.tvcert")} == KERNELS, "missing kernel receipts")
+    for name in KERNELS:
+        lines = (root / f"{name}.tvcert").read_text().splitlines()
+        require(f"symbol contracts::{name}" in lines and "object " + sha in lines,
+                f"wrong object or symbol binding for {name}")
+    require(digest(root / "code.o") == sha, "wrong object in TV bundle")
+    text = run(os.environ["MIR_LLVM"], "replay-codegen", obj)
+    require(any(line.startswith(f"TV: verified {len(KERNELS)} functions, ")
+                and line.endswith("object SHA-256 " + sha) for line in text.splitlines()),
+            "missing verification result for SQLite object")
+    return text
+
 
 def linked(tools, obj, exe):
     before, after = Image(obj, tools), Image(exe, tools)
@@ -241,14 +256,7 @@ def main():
     binaries = {"object": obj, "candidate": candidate, "stock": stock}
     hashes = {key: digest(path) for key, path in binaries.items()}
     require(hashes["candidate"] != hashes["stock"], "candidate is identical to stock SQLite")
-    root = bundle(obj)
-    require({f.stem for f in root.glob("*.tvcert")} == KERNELS, "missing kernel receipts")
-    for name in KERNELS:
-        lines = (root / f"{name}.tvcert").read_text().splitlines()
-        require(f"symbol contracts::{name}" in lines and "object " + hashes["object"] in lines,
-                f"wrong object or symbol binding for {name}")
-    require(digest(root / "code.o") == hashes["object"], "wrong object in TV bundle")
-    run(os.environ["MIR_LLVM"], "replay-codegen", obj)
+    replay(obj, hashes["object"])
     tools = Path(os.environ["LLVM_BIN"])
     kernels = linked(tools, obj, candidate)
     nbytes = sum(row["bytes"] for row in kernels.values())
