@@ -17,6 +17,9 @@ touch "$RATTLE_SOURCES/library/core/src/lib.rt" "$src"/src/lib.{rs,rt}
 touch "$src"/proofs/{Lib,Impls,Impls/Traits}.antt "$src"/specs/Lib.antt "$src"/lemmas/Math.antt
 echo logic > "$kit/logic.list"
 echo linux > "$kit/linux_logic.list"
+# A program's record names these by their hashes.
+mkdir -p "$kit/bazel" "$kit/library/core"
+touch "$kit/bazel/logic.hashes" "$kit/library/core/core.contracts"
 
 cat > "$MIR_LLVM/library.sh" <<'SH'
 #!/usr/bin/env bash
