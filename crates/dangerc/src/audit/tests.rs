@@ -584,3 +584,24 @@ expect [] => pass;
         crate::parser::parse(crate::lexer::lex(&written_src).unwrap()).unwrap_or_else(|e| panic!("written unwinding machine failed to parse: {e}\n{written_src}"));
     }
 }
+
+/// A workspace around a lone file was taken for its package, which nothing can build. A package that does not have the
+/// file as a module would be judged in the file's place.
+#[test]
+fn only_a_package_that_has_the_file_as_a_module_encloses_it() {
+    let dir = Dir::new("encloses");
+    let write = |name: &str, text: &str| {
+        let path = dir.0.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    write("Cargo.toml", "[workspace]\nmembers = [\"inner\"]\n");
+    write("inner/Cargo.toml", "[package]\nname = \"inner\"\nversion = \"0.1.0\"\n");
+    let module = write("inner/src/deep/m.dg", "shared x: u8 = 0;\n");
+    for alone in ["examples/alone.dg", "src/alone.dg", "inner/examples/alone.dg"] {
+        assert_eq!(explored::enclosing_package(&write(alone, "shared x: u8 = 0;\n"), None), None, "{alone}");
+    }
+    let (package, file) = explored::enclosing_package(&module, None).unwrap();
+    assert_eq!((package, file.as_path()), (dir.0.join("inner").canonicalize().unwrap(), Path::new("src/deep/m.dg")));
+}

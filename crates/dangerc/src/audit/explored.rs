@@ -40,12 +40,19 @@ fn read(text: &str) -> Checked {
     Checked { status, detail, states }
 }
 
-/// Finds the enclosing Cargo package directory and `file`'s path relative to it, if any.
+/// The directory of the Cargo package that `file` is checked in, and its path there. Unless one is named, that is the
+/// nearest, and only if it has the file as a module: a check of any other would judge something else.
 pub(crate) fn enclosing_package(file: &Path, explicit_package: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
     let pkg = if let Some(pkg) = explicit_package {
         if pkg.as_os_str().is_empty() { PathBuf::from(".") } else { pkg.to_path_buf() }
     } else {
-        file.ancestors().skip(1).find(|dir| dir.join("Cargo.toml").is_file())?.to_path_buf()
+        let nearest = file.ancestors().skip(1).find(|dir| dir.join("Cargo.toml").is_file())?;
+        let manifest = std::fs::read_to_string(nearest.join("Cargo.toml")).ok()?;
+        if !manifest.lines().any(|line| line.split('#').next().unwrap_or_default().trim() == "[package]") {
+            return None;
+        }
+        module_for(nearest, file)?;
+        nearest.to_path_buf()
     };
     if !pkg.join("Cargo.toml").is_file() {
         return None;
@@ -85,7 +92,8 @@ fn sync_dir(root: &Path, dir: &Path, dest_root: &Path, skip_rel: &Path) -> Resul
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
         let path = entry.path();
         let rel = path.strip_prefix(root).unwrap_or(&path);
-        if rel == skip_rel {
+        // The copy may stand in the package itself.
+        if rel == skip_rel || path == dest_root {
             continue;
         }
         if dir == root && matches!(entry.file_name().to_str(), Some("target" | ".git")) {
