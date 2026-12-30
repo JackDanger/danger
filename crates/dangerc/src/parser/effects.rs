@@ -611,12 +611,85 @@ fn state(out: &mut String, spec: &Spec) {
     writeln!(out, "shared {n}: Mutex<__dg_spec_{n}> level 0 = __dg_spec_{n}_init();").unwrap();
 }
 
-/// One part of the values a guard leaves a choice: one value, or a range of the choice's domain cut
-/// by bounds (each `(EXPR, strict)`).
+/// One part of the values a guard leaves a choice: one value, an optional inverted value, a range
+/// of the choice's domain cut by bounds and exclusions, or the domain minus excluded values.
 #[derive(Clone)]
 enum Piece {
     Value(Tokens),
-    Range { lower: Vec<(Tokens, bool)>, upper: Vec<(Tokens, bool)> },
+    OptionValue(Tokens),
+    Range { lower: Vec<(Tokens, bool)>, upper: Vec<(Tokens, bool)>, extras: Vec<RangeCut>, exclude: Vec<Tokens> },
+    Exclude(Vec<Tokens>),
+}
+
+#[derive(Clone)]
+enum RangeCut {
+    ShiftCmp { k: Tokens, e: Tokens, add_to_rhs: bool, below: bool, strict: bool },
+    SubFromCmp { k: Tokens, e: Tokens, below: bool, strict: bool },
+    DivEq { d: Tokens, h: Tokens },
+    DivCmp { d: Tokens, h: Tokens, below: bool, strict: bool },
+    MulEq { d: Tokens, e: Tokens },
+}
+
+#[derive(Clone, Copy)]
+struct ChoiceKind {
+    is_int: bool,
+    is_bool: bool,
+    is_char: bool,
+    has_range: bool,
+}
+
+impl ChoiceKind {
+    fn bounded(self) -> bool {
+        (self.is_int || self.is_char) && self.has_range
+    }
+}
+
+enum Affine {
+    Add(Tokens),
+    Sub(Tokens),
+    SubFrom(Tokens),
+    Div(Tokens),
+    Mul(Tokens),
+}
+
+fn match_affine(side: &[Token], c: &str, free: &dyn Fn(&[Token]) -> bool) -> Option<Affine> {
+    let side = unwrapped(side);
+    let one = |t: &[Token]| matches!(t, [x] if x.text == *c);
+    let no_add = split_top(side, "+").len() == 1 && split_top(side, "-").len() == 1;
+    let plus = split_top(side, "+");
+    if plus.len() == 2 && split_top(side, "-").len() == 1 {
+        if one(&plus[0]) && free(&plus[1]) {
+            return Some(Affine::Add(plus[1].clone()));
+        }
+        if one(&plus[1]) && free(&plus[0]) {
+            return Some(Affine::Add(plus[0].clone()));
+        }
+    }
+    let minus = split_top(side, "-");
+    if minus.len() == 2 && split_top(side, "+").len() == 1 {
+        if one(&minus[0]) && free(&minus[1]) {
+            return Some(Affine::Sub(minus[1].clone()));
+        }
+        if one(&minus[1]) && free(&minus[0]) {
+            return Some(Affine::SubFrom(minus[0].clone()));
+        }
+    }
+    if no_add {
+        let div = split_top(side, "/");
+        if div.len() == 2 && split_top(side, "*").len() == 1 && one(&div[0]) && free(&div[1]) {
+            return Some(Affine::Div(div[1].clone()));
+        }
+        let mul = split_top(side, "*");
+        if mul.len() == 2 && split_top(side, "/").len() == 1 {
+            if one(&mul[0]) && free(&mul[1]) {
+                return Some(Affine::Mul(mul[1].clone()));
+            }
+            if one(&mul[1]) && free(&mul[0]) {
+                return Some(Affine::Mul(mul[0].clone()));
+            }
+        }
+    }
+    None
 }
 
 /// The integer types, whose bounds can be moved by one.
@@ -640,19 +713,34 @@ fn unwrapped(tokens: &[Token]) -> &[Token] {
     t
 }
 
-/// What a conjunction of the guard leaves choice `c`, as pieces: a `c == EXPR` among its `&&`s is
-/// one value; a `||` of parts that each narrow `c` is the union of their pieces, with the bounds of
-/// the conjunction added to each range; bounds alone (`c >= EXPR`, `c < EXPR`, either way round)
-/// are one range. `bounded` says whether the choice's type and domain allow ranges at all.
-fn narrowed(tokens: &[Token], c: &str, free: &dyn Fn(&[Token]) -> bool, bounded: bool) -> Option<Vec<Piece>> {
-    let one = |side: &[Token]| matches!(side, [t] if t.text == *c);
-    let (mut lower, mut upper, mut union) = (Vec::new(), Vec::new(), None);
+/// What a conjunction of the guard leaves choice `c`, as pieces.
+fn narrowed(tokens: &[Token], c: &str, ty_name: &str, free: &dyn Fn(&[Token]) -> bool, kind: ChoiceKind) -> Option<Vec<Piece>> {
+    let one = |side: &[Token]| matches!(unwrapped(side), [t] if t.text == *c);
+    let bounded = kind.bounded();
+    let (mut lower, mut upper, mut extras, mut exclude, mut union) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None);
     for conjunct in split_top(unwrapped(tokens), "&&") {
         let conjunct = unwrapped(&conjunct).to_vec();
+        let line = conjunct.first().map_or(0, |t| t.line);
         let parts = split_top(&conjunct, "||");
         if parts.len() > 1 {
             if union.is_none() {
-                union = parts.iter().map(|part| narrowed(part, c, free, bounded)).collect::<Option<Vec<_>>>().map(|u| u.concat());
+                union = parts.iter().map(|part| narrowed(part, c, ty_name, free, kind)).collect::<Option<Vec<_>>>().map(|u| u.concat());
+            }
+            continue;
+        }
+        if let [left, right] = split_top(&conjunct, "!=").as_slice() {
+            let other = if one(left) && free(right) {
+                Some(right)
+            } else if one(right) && free(left) {
+                Some(left)
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                if kind.is_bool {
+                    return Some(vec![Piece::Value(toks(&format!("!({})", render(other)), line))]);
+                }
+                exclude.push(other.clone());
             }
             continue;
         }
@@ -662,6 +750,30 @@ fn narrowed(tokens: &[Token], c: &str, free: &dyn Fn(&[Token]) -> bool, bounded:
             }
             if one(right) && free(left) {
                 return Some(vec![Piece::Value(left.clone())]);
+            }
+            if kind.is_int {
+                for (expr, rhs) in [(left, right), (right, left)] {
+                    if !free(rhs) {
+                        continue;
+                    }
+                    match match_affine(expr, c, free) {
+                        Some(Affine::Add(k)) => {
+                            let inv = format!("<{ty_name}>::checked_sub({}, {})", render(rhs), render(&k));
+                            return Some(vec![Piece::OptionValue(toks(&inv, line))]);
+                        }
+                        Some(Affine::Sub(k)) => {
+                            let inv = format!("<{ty_name}>::checked_add({}, {})", render(rhs), render(&k));
+                            return Some(vec![Piece::OptionValue(toks(&inv, line))]);
+                        }
+                        Some(Affine::SubFrom(k)) => {
+                            let inv = format!("<{ty_name}>::checked_sub({}, {})", render(&k), render(rhs));
+                            return Some(vec![Piece::OptionValue(toks(&inv, line))]);
+                        }
+                        Some(Affine::Div(d)) if bounded => extras.push(RangeCut::DivEq { d, h: rhs.clone() }),
+                        Some(Affine::Mul(d)) if bounded => extras.push(RangeCut::MulEq { d, e: rhs.clone() }),
+                        _ => {}
+                    }
+                }
             }
             continue;
         }
@@ -673,31 +785,47 @@ fn narrowed(tokens: &[Token], c: &str, free: &dyn Fn(&[Token]) -> bool, bounded:
             if let [left, right] = split_top(&conjunct, op).as_slice() {
                 if one(left) && free(right) {
                     if below { lower.push((right.clone(), strict)) } else { upper.push((right.clone(), strict)) }
+                    break;
                 } else if one(right) && free(left) {
                     if below { upper.push((left.clone(), strict)) } else { lower.push((left.clone(), strict)) }
+                    break;
                 }
-                break;
+                if kind.is_int {
+                    for (expr, rhs, eff_below) in [(left, right, below), (right, left, !below)] {
+                        if !free(rhs) {
+                            continue;
+                        }
+                        match match_affine(expr, c, free) {
+                            Some(Affine::Add(k)) => extras.push(RangeCut::ShiftCmp { k, e: rhs.clone(), add_to_rhs: false, below: eff_below, strict }),
+                            Some(Affine::Sub(k)) => extras.push(RangeCut::ShiftCmp { k, e: rhs.clone(), add_to_rhs: true, below: eff_below, strict }),
+                            Some(Affine::SubFrom(k)) => extras.push(RangeCut::SubFromCmp { k, e: rhs.clone(), below: !eff_below, strict }),
+                            Some(Affine::Div(d)) => extras.push(RangeCut::DivCmp { d, h: rhs.clone(), below: eff_below, strict }),
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
             }
         }
     }
     if let Some(mut pieces) = union {
         for piece in &mut pieces {
-            if let Piece::Range { lower: l, upper: u } = piece {
+            if let Piece::Range { lower: l, upper: u, extras: ex, exclude: ne } = piece {
                 l.extend(lower.iter().cloned());
                 u.extend(upper.iter().cloned());
+                ex.extend(extras.iter().cloned());
+                ne.extend(exclude.iter().cloned());
             }
         }
         return Some(pieces);
     }
-    (!lower.is_empty() || !upper.is_empty()).then(|| vec![Piece::Range { lower, upper }])
+    if !lower.is_empty() || !upper.is_empty() || !extras.is_empty() {
+        return Some(vec![Piece::Range { lower, upper, extras, exclude }]);
+    }
+    (!exclude.is_empty()).then(|| vec![Piece::Exclude(exclude)])
 }
 
-/// What the guard leaves each choice, where it leaves less than the domain: a value it fixes by
-/// `c == EXPR`, a range it cuts by bounds, or the union of these under a `||`. EXPR names neither `c`
-/// nor a later choice. A narrowed choice is looped over only these values, each still checked
-/// against the domain and the guard, so a call costs what the guard allows, not what the domain
-/// holds. Only a choice with a type is narrowed, so that EXPR has it; a range needs an integer type
-/// and a domain that is a range.
+/// What the guard leaves each choice, where it leaves less than the domain.
 fn pinned(effect: &Effect, guard: Option<&Tokens>) -> Vec<Option<Vec<Piece>>> {
     let mut out = vec![None; effect.choices.len()];
     let Some(guard) = guard else { return out };
@@ -705,8 +833,17 @@ fn pinned(effect: &Effect, guard: Option<&Tokens>) -> Vec<Option<Vec<Piece>>> {
         let Some(ty) = ty else { continue };
         let later: Vec<&str> = effect.choices[k..].iter().map(|x| x.0.as_str()).collect();
         let free = |e: &[Token]| !e.is_empty() && !e.iter().any(|t| later.contains(&t.text.as_str()));
-        let bounded = matches!(ty.as_slice(), [t] if INTEGERS.contains(&t.text.as_str())) && range_of(domain).is_some();
-        out[k] = narrowed(guard, c, &free, bounded);
+        let ty_name = match ty.as_slice() {
+            [t] => t.text.as_str(),
+            _ => continue,
+        };
+        let kind = ChoiceKind {
+            is_int: INTEGERS.contains(&ty_name),
+            is_bool: ty_name == "bool",
+            is_char: ty_name == "char",
+            has_range: range_of(domain).is_some(),
+        };
+        out[k] = narrowed(guard, c, ty_name, &free, kind);
     }
     out
 }
@@ -732,11 +869,43 @@ fn within(domain: &[Token], value: &str) -> String {
     }
 }
 
-/// The values of choice `p`, of type `t`, that `pieces` leave: a statement that binds each piece's
-/// bounds, then an iterator that walks the pieces in turn and skips a value an earlier piece gave.
-/// A range is the domain cut by the bounds, one more or less where a bound is strict and there is
-/// room; a bound it keeps too wide is harmless, since the guard is still checked.
+fn step_up_expr(t: &str, expr: &str) -> String {
+    if t == "char" {
+        format!("{{ let __u = ({expr} as u32).saturating_add(1); let __u = if (0xD800..=0xDFFF).contains(&__u) {{ 0xE000 }} else {{ __u }}; char::from_u32(__u).unwrap_or(char::MAX) }}")
+    } else {
+        format!("<{t}>::saturating_add({expr}, 1)")
+    }
+}
+
+fn step_down_expr(t: &str, expr: &str) -> String {
+    if t == "char" {
+        format!("{{ let __u = ({expr} as u32).saturating_sub(1); let __u = if (0xD800..=0xDFFF).contains(&__u) {{ 0xD7FF }} else {{ __u }}; char::from_u32(__u).unwrap_or('\\0') }}")
+    } else {
+        format!("<{t}>::saturating_sub({expr}, 1)")
+    }
+}
+
+fn tighten_code(bind: &mut String, t: &str, lo: &str, hi: &str, empty: &str, inclusive: bool, below: bool, strict: bool, bound_expr: &str) {
+    let max_val = if t == "char" { "char::MAX".to_owned() } else { format!("<{t}>::MAX") };
+    let min_val = if t == "char" { "'\\0'".to_owned() } else { format!("<{t}>::MIN") };
+    if below {
+        if strict {
+            writeln!(bind, "{{ let __b: {t} = {bound_expr}; if __b == {max_val} {{ {empty} = true; }} else {{ let __e: {t} = {}; if __e > {lo} {{ {lo} = __e; }} }} }} ", step_up_expr(t, "__b")).unwrap();
+        } else {
+            writeln!(bind, "{{ let __e: {t} = {bound_expr}; if __e > {lo} {{ {lo} = __e; }} }} ").unwrap();
+        }
+    } else if !inclusive && !strict {
+        writeln!(bind, "{{ let __b: {t} = {bound_expr}; if __b == {max_val} {{ }} else {{ let __e: {t} = {}; if __e < {hi} {{ {hi} = __e; }} }} }} ", step_up_expr(t, "__b")).unwrap();
+    } else if inclusive && strict {
+        writeln!(bind, "{{ let __b: {t} = {bound_expr}; if __b == {min_val} {{ {empty} = true; }} else {{ let __e: {t} = {}; if __e < {hi} {{ {hi} = __e; }} }} }} ", step_down_expr(t, "__b")).unwrap();
+    } else {
+        writeln!(bind, "{{ let __e: {t} = {bound_expr}; if __e < {hi} {{ {hi} = __e; }} }} ").unwrap();
+    }
+}
+
+/// The values of choice `p`, of type `t`, that `pieces` leave.
 fn piece_values(p: &str, t: &str, domain: &[Token], pieces: &[Piece]) -> (String, String) {
+    let signed = INTEGERS.contains(&t) && t.starts_with('i');
     let mut bind = String::new();
     let mut walks = Vec::new();
     let mut seen: Vec<String> = Vec::new();
@@ -747,26 +916,141 @@ fn piece_values(p: &str, t: &str, domain: &[Token], pieces: &[Piece]) -> (String
                 write!(bind, "let {name}: {t} = {}; ", render(v)).unwrap();
                 (format!("std::iter::once({name}.clone())"), format!("*__x == {name}"))
             }
-            Piece::Range { lower, upper } => {
-                let (a, b, inclusive) = range_of(domain).expect("a bounded choice has a range domain");
-                let (lo, hi) = (format!("__dg_{p}_lo{i}"), format!("__dg_{p}_hi{i}"));
-                write!(bind, "let mut {lo}: {t} = {}; ", render(&a)).unwrap();
-                for (e, strict) in lower {
-                    let e = if *strict { format!("<{t}>::saturating_add({}, 1)", render(e)) } else { format!("({})", render(e)) };
-                    write!(bind, "{{ let __e: {t} = {e}; if __e > {lo} {{ {lo} = __e; }} }} ").unwrap();
+            Piece::OptionValue(v) => {
+                let name = format!("__dg_{p}_o{i}");
+                write!(bind, "let {name}: Option<{t}> = {}; ", render(v)).unwrap();
+                (format!("{name}.clone().into_iter()"), format!("match &{name} {{ Some(__v) => *__x == *__v, None => false }}"))
+            }
+            Piece::Exclude(exclude) => {
+                let mut checks = Vec::new();
+                for (j, ex) in exclude.iter().enumerate() {
+                    let ename = format!("__dg_{p}_ex{i}_{j}");
+                    write!(bind, "let {ename}: {t} = ({}); ", render(ex)).unwrap();
+                    checks.push(format!("*__x != {ename}"));
                 }
-                write!(bind, "let mut {hi}: {t} = {}; ", render(&b)).unwrap();
+                (format!("({}).into_iter().filter(|__x: &{t}| {})", render(domain), checks.join(" && ")), "true".to_owned())
+            }
+            Piece::Range { lower, upper, extras, exclude } => {
+                let (a, b, inclusive) = range_of(domain).expect("a bounded choice has a range domain");
+                let (lo, hi, empty) = (format!("__dg_{p}_lo{i}"), format!("__dg_{p}_hi{i}"), format!("__dg_{p}_empty{i}"));
+                write!(bind, "let mut {lo}: {t} = {}; let mut {hi}: {t} = {}; let mut {empty}: bool = false; ", render(&a), render(&b)).unwrap();
+                for (e, strict) in lower {
+                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, *strict, &format!("({})", render(e)));
+                }
                 for (e, strict) in upper {
-                    // The end of `A..B` is past its last value; that of `A..=B` is its last value.
-                    let e = match (inclusive, *strict) {
-                        (false, false) => format!("<{t}>::saturating_add({}, 1)", render(e)),
-                        (true, true) => format!("<{t}>::saturating_sub({}, 1)", render(e)),
-                        _ => format!("({})", render(e)),
-                    };
-                    write!(bind, "{{ let __e: {t} = {e}; if __e < {hi} {{ {hi} = __e; }} }} ").unwrap();
+                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, *strict, &format!("({})", render(e)));
+                }
+                for cut in extras {
+                    match cut {
+                        RangeCut::ShiftCmp { k, e, add_to_rhs, below, strict } => {
+                            let op = if *add_to_rhs { "checked_add" } else { "checked_sub" };
+                            let none_empty = !signed && ((*add_to_rhs && *below) || (!*add_to_rhs && !*below));
+                            write!(bind, "{{ let __e: {t} = ({}); let __k: {t} = ({}); match <{t}>::{op}(__e, __k) {{ Some(__v) => {{ ", render(e), render(k)).unwrap();
+                            tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, *below, *strict, "__v");
+                            if none_empty {
+                                write!(bind, "}} None => {{ {empty} = true; }} }} }} ").unwrap();
+                            } else {
+                                write!(bind, "}} None => {{}} }} }} ").unwrap();
+                            }
+                        }
+                        RangeCut::SubFromCmp { k, e, below, strict } => {
+                            let none_empty = !signed && !*below;
+                            write!(bind, "{{ let __k: {t} = ({}); let __e: {t} = ({}); match <{t}>::checked_sub(__k, __e) {{ Some(__v) => {{ ", render(k), render(e)).unwrap();
+                            tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, *below, *strict, "__v");
+                            if none_empty {
+                                write!(bind, "}} None => {{ {empty} = true; }} }} }} ").unwrap();
+                            } else {
+                                write!(bind, "}} None => {{}} }} }} ").unwrap();
+                            }
+                        }
+                        RangeCut::DivEq { d, h } => {
+                            write!(bind, "{{ let __d: {t} = ({}); let __h: {t} = ({}); if __d > 0 {{ ", render(d), render(h)).unwrap();
+                            if signed {
+                                write!(bind, "if __h == 0 {{ let __dm1 = __d - 1; ").unwrap();
+                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, "-__dm1");
+                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, "__dm1");
+                                write!(bind, "}} else if __h > 0 {{ if let Some(__base) = <{t}>::checked_mul(__h, __d) {{ ").unwrap();
+                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, "__base");
+                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, &format!("<{t}>::saturating_add(__base, __d - 1)"));
+                                write!(bind, "}} }} else {{ if let Some(__base) = <{t}>::checked_mul(__h, __d) {{ ").unwrap();
+                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, &format!("<{t}>::saturating_sub(__base, __d - 1)"));
+                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, "__base");
+                                write!(bind, "}} }} ").unwrap();
+                            } else {
+                                write!(bind, "match <{t}>::checked_mul(__h, __d) {{ Some(__base) => {{ ").unwrap();
+                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, "__base");
+                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, &format!("<{t}>::saturating_add(__base, __d - 1)"));
+                                write!(bind, "}} None => {{ {empty} = true; }} }} ").unwrap();
+                            }
+                            write!(bind, "}} }} ").unwrap();
+                        }
+                        RangeCut::DivCmp { d, h, below, strict } => {
+                            write!(bind, "{{ let __d: {t} = ({}); let __h: {t} = ({}); if __d > 0 {{ ", render(d), render(h)).unwrap();
+                            let eff_h = match (*below, *strict) {
+                                (true, true) => format!("<{t}>::checked_add(__h, 1)"),
+                                (false, true) => format!("<{t}>::checked_sub(__h, 1)"),
+                                _ => "Some(__h)".to_owned(),
+                            };
+                            write!(bind, "match {eff_h} {{ Some(__t) => {{ ").unwrap();
+                            if signed {
+                                if *below {
+                                    write!(bind, "if __t > 0 {{ if let Some(__b) = <{t}>::checked_mul(__t, __d) {{ ").unwrap();
+                                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, "__b");
+                                    write!(bind, "}} }} else if __t == 0 {{ ").unwrap();
+                                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, "-(__d - 1)");
+                                    write!(bind, "}} else if let Some(__b) = <{t}>::checked_mul(__t, __d) {{ ").unwrap();
+                                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, &format!("<{t}>::saturating_sub(__b, __d - 1)"));
+                                    write!(bind, "}} ").unwrap();
+                                } else {
+                                    write!(bind, "if __t > 0 {{ if let Some(__b) = <{t}>::checked_mul(__t, __d) {{ ").unwrap();
+                                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, &format!("<{t}>::saturating_add(__b, __d - 1)"));
+                                    write!(bind, "}} }} else if __t == 0 {{ ").unwrap();
+                                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, "__d - 1");
+                                    write!(bind, "}} else if let Some(__b) = <{t}>::checked_mul(__t, __d) {{ ").unwrap();
+                                    tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, "__b");
+                                    write!(bind, "}} ").unwrap();
+                                }
+                            } else if *below {
+                                write!(bind, "match <{t}>::checked_mul(__t, __d) {{ Some(__b) => {{ ").unwrap();
+                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, "__b");
+                                write!(bind, "}} None => {{ {empty} = true; }} }} ").unwrap();
+                            } else {
+                                write!(bind, "if let Some(__b) = <{t}>::checked_mul(__t, __d) {{ ").unwrap();
+                                tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, &format!("<{t}>::saturating_add(__b, __d - 1)"));
+                                write!(bind, "}} ").unwrap();
+                            }
+                            if !signed && *below {
+                                write!(bind, "}} None => {{ {empty} = true; }} }} }} }} ").unwrap();
+                            } else if !signed && !*below && *strict {
+                                write!(bind, "}} None => {{ {empty} = true; }} }} }} }} ").unwrap();
+                            } else {
+                                write!(bind, "}} None => {{}} }} }} }} ").unwrap();
+                            }
+                        }
+                        RangeCut::MulEq { d, e } => {
+                            write!(bind, "{{ let __d: {t} = ({}); let __e: {t} = ({}); if __d != 0 {{ if __e % __d == 0 {{ let __q = __e / __d; ", render(d), render(e)).unwrap();
+                            tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, true, false, "__q");
+                            tighten_code(&mut bind, t, &lo, &hi, &empty, inclusive, false, false, "__q");
+                            write!(bind, "}} else {{ {empty} = true; }} }} }} ").unwrap();
+                        }
+                    }
                 }
                 let dots = if inclusive { "..=" } else { ".." };
-                (format!("({lo}{dots}{hi})"), format!("({lo}{dots}{hi}).contains(__x)"))
+                let raw_range = format!("({lo}{dots}{hi})");
+                let iter_expr = format!("(if {empty} {{ None }} else {{ Some({raw_range}) }}).into_iter().flatten()");
+                let (iter_expr, has_extra) = if exclude.is_empty() {
+                    (iter_expr, format!("{raw_range}.contains(__x) && !{empty}"))
+                } else {
+                    let mut checks = Vec::new();
+                    for (j, ex) in exclude.iter().enumerate() {
+                        let ename = format!("__dg_{p}_ex{i}_{j}");
+                        write!(bind, "let {ename}: {t} = ({}); ", render(ex)).unwrap();
+                        checks.push(format!("*__x != {ename}"));
+                    }
+                    let cond = checks.join(" && ");
+                    (format!("{iter_expr}.filter(|__x: &{t}| {cond})"), format!("{raw_range}.contains(__x) && !{empty}"))
+                };
+                (iter_expr, has_extra)
             }
         };
         let walk = if seen.is_empty() { walk } else { format!("{walk}.filter(|__x: &{t}| !({}))", seen.join(" || ")) };

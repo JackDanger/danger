@@ -229,11 +229,6 @@ Where one does not hold yet, the gap is a request below.
   the standard library with a nightly `cargo -Zbuild-std` (`crates/dangerc/src/protect.rs`), once a
   compiler, about a minute. Done when it needs no nightly toolchain (a stable `-Zbranch-protection`, or a
   protected std that Danger ships), and when the llvm backend sets `branch-target-enforcement` too.
-- **Narrow a choice by a bound on another choice's expression.** A choice is fixed by `c == EXPR`,
-  cut by `c < EXPR`-style bounds, or a union of these under a `||` (`parser/effects.rs` `pinned`);
-  anything else is looped over its domain. Done when a bound on an expression of the choice
-  (`c + 1 < hi`, `c / 2 == h`) and a `!=` that leaves a small domain narrow it too, and when a range
-  domain of a non-integer type (`char`) is cut by bounds.
 - **A reply to the host of any type.** `STEM_call` gives a reply that is an integer or a `bool`, as a
   `uint64_t`. Done when a reply of any type with a wire form comes back as bytes (`danger_put`).
 - **Seal `--lib` archives on every platform, and see every export.** `danger build --lib` makes every
