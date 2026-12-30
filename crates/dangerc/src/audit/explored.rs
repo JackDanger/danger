@@ -1,9 +1,11 @@
-//! Audits a program that only the MIR explorer runs, because it catches panics.
+//! Audits a program that only the MIR explorer runs, because it catches panics or calls code of
+//! its Cargo package that the local checker cannot inline.
 //!
-//! Each broken program is written out and checked as any file is. That says whether a claim notices
-//! the break, and not whether an unnoticed one makes a difference, nor what claim would notice it.
+//! Each broken program is written out and checked as any file or Cargo package is. That says
+//! whether a claim notices the break, and not whether an unnoticed one makes a difference, nor
+//! what claim would notice it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
@@ -38,9 +40,87 @@ fn read(text: &str) -> Checked {
     Checked { status, detail, states }
 }
 
-fn check(file: &Path, request: &Request, audit: &Audit) -> Result<Checked, String> {
+/// Finds the enclosing Cargo package directory and `file`'s path relative to it, if any.
+pub(crate) fn enclosing_package(file: &Path, explicit_package: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+    let pkg = if let Some(pkg) = explicit_package {
+        if pkg.as_os_str().is_empty() { PathBuf::from(".") } else { pkg.to_path_buf() }
+    } else {
+        file.ancestors().skip(1).find(|dir| dir.join("Cargo.toml").is_file())?.to_path_buf()
+    };
+    if !pkg.join("Cargo.toml").is_file() {
+        return None;
+    }
+    let pkg_canon = pkg.canonicalize().ok().unwrap_or(pkg);
+    let file_canon = file.canonicalize().ok().unwrap_or_else(|| file.to_path_buf());
+    let rel = file_canon.strip_prefix(&pkg_canon).ok()?.to_path_buf();
+    Some((pkg_canon, rel))
+}
+
+/// Module path of `file` inside `pkg` (for `--module`), if it is a `.dg` module under `src/`.
+fn module_for(pkg: &Path, file: &Path) -> Option<String> {
+    let file_canon = file.canonicalize().ok().unwrap_or_else(|| file.to_path_buf());
+    crate::cargo::dg_modules(pkg)
+        .ok()?
+        .into_iter()
+        .find(|(_, p)| p.canonicalize().ok().as_deref() == Some(file_canon.as_path()))
+        .map(|(name, _)| name)
+}
+
+/// Copies a Cargo package's source tree into `dest` (skipping `target/` and `.git/`), replacing
+/// `rel_file` with `mutated_text`. Unchanged files are left untouched so incremental builds stay
+/// fast.
+pub(crate) fn stage_package(pkg: &Path, dest: &Path, rel_file: &Path, mutated_text: &str) -> Result<PathBuf, String> {
+    sync_dir(pkg, pkg, dest, rel_file)?;
+    let target = dest.join(rel_file);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    write_if_changed(&target, mutated_text)?;
+    Ok(dest.to_path_buf())
+}
+
+fn sync_dir(root: &Path, dir: &Path, dest_root: &Path, skip_rel: &Path) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        if rel == skip_rel {
+            continue;
+        }
+        if dir == root && matches!(entry.file_name().to_str(), Some("target" | ".git")) {
+            continue;
+        }
+        let kind = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+        let dest = dest_root.join(rel);
+        if kind.is_dir() {
+            std::fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+            sync_dir(root, &path, dest_root, skip_rel)?;
+        } else if kind.is_file() {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+            let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let same = std::fs::read(&dest).is_ok_and(|existing| existing == bytes);
+            if !same {
+                std::fs::write(&dest, &bytes).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check(target: &Path, module: Option<&str>, target_dir: Option<&Path>, request: &Request, audit: &Audit) -> Result<Checked, String> {
     let mut command = Command::new(std::env::current_exe().map_err(|e| format!("cannot find danger itself: {e}"))?);
-    command.arg("check").arg(file).args(["--explorer", "mir"]);
+    command.arg("check").arg(target).args(["--explorer", "mir"]);
+    if let Some(m) = module.filter(|m| !m.is_empty()) {
+        command.args(["--module", m]);
+    }
+    if let Some(td) = target_dir {
+        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+            command.env("CARGO_TARGET_DIR", td);
+        }
+    }
     command.args(audit.variants.iter().flat_map(|v| ["--variant", v]));
     command.args(audit.model.iter().flat_map(|m| ["--model", m]));
     command.args(request.states.iter().flat_map(|n| ["--max-states".to_owned(), n.to_string()]));
@@ -50,7 +130,8 @@ fn check(file: &Path, request: &Request, audit: &Audit) -> Result<Checked, Strin
 
 pub(super) fn audit(source: &Source, request: &Request, audit: &mut Audit, why: &str) -> Result<(), String> {
     let mut stop = |how: &str, claim: &str, why: String| audit.stopped = Some((how.into(), claim.into(), why));
-    if !source.program.unwinds || !source.program.not_inlined.is_empty() {
+    let staged = enclosing_package(&source.file, request.package.as_deref());
+    if !source.program.unwinds && staged.is_none() {
         stop("refused", "", format!("{why}, and a broken program is checked away from its package"));
         return Ok(());
     }
@@ -68,13 +149,27 @@ pub(super) fn audit(source: &Source, request: &Request, audit: &mut Audit, why: 
     let folder = source.crate_dir.join("audit-mir");
     std::fs::create_dir_all(&folder).map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
     let named = |number: usize| folder.join(format!("{}_{number}.dg", source.stem));
-    let one = |number: usize, audit: &Audit| -> Result<Checked, String> {
+    let staged_dir = folder.join("pkg");
+    let module = staged.as_ref().and_then(|(pkg, _)| module_for(pkg, &source.file));
+    let target_dir = source.home.work.join("danger-build");
+    let mut synced = false;
+    let mut one = |number: usize, audit: &Audit| -> Result<Checked, String> {
         let Some(text) = writer.file(number) else {
             return Ok(Checked { status: Status::Undecided, detail: "the audit cannot write this program out".into(), states: 0 });
         };
         let file = named(number);
         write_if_changed(&file, &text)?;
-        check(&file, request, audit)
+        if let Some((pkg, rel_file)) = &staged {
+            if !synced {
+                stage_package(pkg, &staged_dir, rel_file, &text)?;
+                synced = true;
+            } else {
+                write_if_changed(&staged_dir.join(rel_file), &text)?;
+            }
+            check(&staged_dir, module.as_deref(), Some(&target_dir), request, audit)
+        } else {
+            check(&file, None, None, request, audit)
+        }
     };
     let started = Instant::now();
     let original = one(0, audit)?;

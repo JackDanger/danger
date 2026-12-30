@@ -183,10 +183,10 @@ Where one does not hold yet, the gap is a request below.
 - **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
   (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
   on Windows kills a `danger` and sees its checker end within a second.
-- **Audit models that call their package.** `danger audit` refuses a model that calls code of its package, and
-  leaves a break in a `machine` that catches panics undecided. Each broken program is a file, which
-  `crates/dangerc/src/audit/written.rs` writes, so it would have to take the model's place in a copy of the
-  package. Done when `danger audit examples/mixed_cargo` answers as a check of each broken program does.
+- **Audit `machine` blocks that catch panics.** `danger audit` now stages a copy of the Cargo
+  package for models that call code of their package (`crates/dangerc/src/audit/explored.rs`),
+  but still leaves a break in a `machine` that catches panics undecided because `written.rs` cannot
+  write a mutated `machine` block back out. Done when `written.rs` writes mutated `machine` blocks.
 - **Agree on `at(..)` behind a lock.** After `lock g = m { b = 2; } label here;` a process stands at `here`, as the
   local checker says and `docs/syntax.md` means. The MIR explorer also judges a moment before it, so it reports
   `p[0].b <= 1 || p[0].at(here)` as broken. Done when it agrees with the reference of
@@ -200,11 +200,6 @@ Where one does not hold yet, the gap is a request below.
   the ends. If `proc p { set(3); .. }` stands before `proc q { let n = count(); .. }` over one file, the
   first sample has written the 3 already, every later read agrees, and the model passes. Done when
   both orders of the two processes are refused, and a program that only writes a log is not.
-- **Explore a choice without keeping it.** A process local that holds a `choose(..)` value is part of
-  the state until it is overwritten, so a model with several looping actors that each choose first ran
-  past 50M states (`retire_at_cover.dg`, first form). Folding every actor into one `world` process with a
-  single `choose(0..63)` per step brought the default to 428,659 states. Done when a value chosen and
-  read in the same step is not stored, and dead locals are dropped at each step.
 - **Reduce partial orders and symmetry in the checker.** Models do it by hand: Lipton movers, zxid
   ranks and dead-word zeroing in `canon` (tmp newengine `env.dg`, `model.dg`), and still newengine
   `model.dg --spec Engine --model merge` (one fault) has 20,182,085 states, 6 to 9 minutes on 4 threads of

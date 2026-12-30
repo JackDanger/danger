@@ -1931,3 +1931,108 @@ fn a_byte_literal_is_one_token_and_prints_back_whole() {
         assert!(!text.contains("b '"), "a byte literal split in two: {text}");
     }
 }
+
+fn run_local_check(name: &str, source: &str) -> (i32, usize, String) {
+    let dir = tempfile_dir(name);
+    let file = dir.join(format!("{name}.dg"));
+    std::fs::write(&file, source).unwrap();
+    let loaded = crate::Source::load(&file).unwrap();
+    let bin = loaded.checker(None, &[], crate::Tier::Quick).unwrap();
+    let output = std::process::Command::new(&bin).arg("--no-symmetry").output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let states = stdout
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("explored ")?.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0);
+    (output.status.code().unwrap_or(-1), states, stdout)
+}
+
+#[test]
+fn dead_local_and_same_step_choose_elimination_reduces_states_and_preserves_verdicts() {
+    // 1. Structural check on generated __workerLocals:
+    //    - `chosen` (same-step choose -> store) and `same_step` (read only in same block) are omitted.
+    //    - `across` (live across a yield boundary, dead at later boundaries) stays in the struct with
+    //      dead-boundary zeroing (`if matches!(__pc, ...)`).
+    //    - `claimed_v` (referenced by an invariant) stays in the struct without dead-boundary zeroing.
+    let structural = r#"
+shared a: u8 = 0;
+shared b: u8 = 0;
+shared c: u8 = 0;
+proc worker[i in 0..2] {
+    let chosen: u8 = choose(0..4);
+    store a = chosen;
+    let same_step: u8 = load b;
+    if same_step > 10 { store b = 1; }
+    let across: u8 = load a;
+    let claimed_v: u8 = load b;
+    store c = across;
+    load b;
+}
+invariant pin: forall w in worker { w.claimed_v < 99 };
+"#;
+    let (_, model_rs) = compiles(structural);
+    let struct_start = model_rs.find("pub struct __workerLocals").expect("worker locals struct");
+    let struct_end = struct_start + model_rs[struct_start..].find("\n}\n").expect("end of struct");
+    let struct_def = &model_rs[struct_start..struct_end];
+    assert!(!struct_def.contains("pub chosen:"), "same-step choose local should be omitted:\n{struct_def}");
+    assert!(!struct_def.contains("pub same_step:"), "same-step local should be omitted:\n{struct_def}");
+    assert!(struct_def.contains("pub across:"), "cross-step local must stay in struct:\n{struct_def}");
+    assert!(struct_def.contains("pub claimed_v:"), "invariant-referenced local must stay in struct:\n{struct_def}");
+    assert!(model_rs.contains("__L.across = if matches!(__pc,"), "dead-boundary zeroing expected for `across`");
+    assert!(model_rs.contains("__L.claimed_v = claimed_v;"), "claimed local must never be zeroed");
+
+    // 2. Measurable state-count reduction on a multi-actor looping `choose(..)` model.
+    let multi_actor = r#"
+shared a: u8 = 0;
+shared b: u8 = 0;
+proc worker[i in 0..3] {
+    loop {
+        let x: u8 = choose(0..4);
+        store a = x;
+        let y: u8 = load b;
+        if y > 10 { store b = 1; }
+    }
+}
+invariant bounded: a < 4;
+"#;
+    let pinned_baseline = format!("{multi_actor}invariant pin: forall w in worker {{ w.x < 99 && w.y < 99 }};\n");
+    let (code_red, states_red, out_red) = run_local_check("dead_local_reduced", multi_actor);
+    let (code_pin, states_pin, out_pin) = run_local_check("dead_local_pinned", &pinned_baseline);
+    assert_eq!(code_red, 0, "reduced model should pass:\n{out_red}");
+    assert_eq!(code_pin, 0, "pinned baseline should pass:\n{out_pin}");
+    assert!(
+        states_red * 10 < states_pin,
+        "expected >10x state reduction from same-step choose/dead-local elimination (reduced={states_red}, pinned={states_pin})"
+    );
+
+    // 3. Soundness: counterexample is still found when a same-step choose can break an invariant.
+    let buggy_choose = r#"
+shared a: u8 = 0;
+proc worker[i in 0..2] {
+    loop {
+        let x: u8 = choose(0..5);
+        store a = x;
+    }
+}
+invariant bounded: a < 4;
+"#;
+    let (code_bug, _, out_bug) = run_local_check("dead_local_buggy", buggy_choose);
+    assert_eq!(code_bug, 1, "buggy choose model must still fail:\n{out_bug}");
+    assert!(out_bug.contains("bounded"), "expected `bounded` failure:\n{out_bug}");
+
+    // 4. Soundness: a local read across a yield boundary retains its exact value.
+    let cross_step = r#"
+shared a: u8 = 0;
+shared b: u8 = 0;
+proc p {
+    let v: u8 = choose(1..4);
+    store a = v;
+    load b;
+    aux { assert!(v >= 1 && v < 4); }
+    store b = v;
+}
+invariant ok: b == 0 || b == a;
+"#;
+    let (code_cross, _, out_cross) = run_local_check("dead_local_cross", cross_step);
+    assert_eq!(code_cross, 0, "cross-step local model should pass:\n{out_cross}");
+}

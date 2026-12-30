@@ -422,3 +422,84 @@ fn an_audit_agrees_with_a_check_of_each_named_file() {
         println!("{name}: {} breaks agree", found.iter().filter(|f| f.status != Status::Undecided).count());
     }
 }
+
+#[test]
+fn cargo_package_audit_handles_mixed_cargo_and_stages_package_models() {
+    // 1. `examples/mixed_cargo` audits cleanly and reports `strong` (no open gaps).
+    let mixed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/mixed_cargo");
+    let req = Request { file: mixed.clone(), package: Some(mixed.clone()), ..Request::default() };
+    let results = of_package(&mixed, &req).unwrap();
+    assert_eq!(results.len(), 1, "expected 1 model in examples/mixed_cargo");
+    let (_, audited) = &results[0];
+    let audited = audited.as_ref().expect("mixed_cargo audit should succeed");
+    assert!(audited.stopped.is_none(), "mixed_cargo stopped: {:?}", audited.stopped);
+    assert!(!audited.findings.is_empty(), "expected real audit findings in mixed_cargo");
+    assert!(
+        audited.findings.iter().all(|f| !f.status.is_gap() || f.accepted.is_some()),
+        "expected strong verdict on mixed_cargo: {:?}",
+        audited.findings
+    );
+
+    // 2. A Cargo package with a weak model reports real unnoticed breaks.
+    let weak_dir = Dir::new("cargo_weak");
+    std::fs::create_dir_all(weak_dir.0.join("src")).unwrap();
+    std::fs::write(
+        weak_dir.0.join("Cargo.toml"),
+        "[package]\nname = \"weak_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(weak_dir.0.join("src/lib.rs"), "pub mod model;\n").unwrap();
+    std::fs::write(
+        weak_dir.0.join("src/model.dg"),
+        "shared x: u8 = 0;\nproc p { store x = 1; }\ninvariant trivial: x <= 2;\nexpect [] => pass;\n",
+    )
+    .unwrap();
+    let weak_req = Request { file: weak_dir.0.clone(), package: Some(weak_dir.0.clone()), ..Request::default() };
+    let weak_res = of_package(&weak_dir.0, &weak_req).unwrap();
+    let weak_audit = weak_res[0].1.as_ref().expect("weak cargo package should audit");
+    assert!(weak_audit.stopped.is_none(), "weak_pkg stopped: {:?}", weak_audit.stopped);
+    assert!(
+        weak_audit.findings.iter().any(|f| f.status.is_gap()),
+        "expected at least one unnoticed gap in weak_pkg: {:?}",
+        weak_audit.findings
+    );
+
+    // 3. A Cargo package whose model calls its own package stages the crate copy cleanly
+    //    (skipping `target/` and replacing only the mutated `.dg` file) instead of refusing
+    //    with "away from its package".
+    let pkg_dir = Dir::new("cargo_staged");
+    std::fs::create_dir_all(pkg_dir.0.join("src")).unwrap();
+    std::fs::create_dir_all(pkg_dir.0.join("target")).unwrap();
+    std::fs::write(pkg_dir.0.join("target/stale.txt"), "skip me").unwrap();
+    std::fs::write(
+        pkg_dir.0.join("Cargo.toml"),
+        "[package]\nname = \"calls_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(pkg_dir.0.join("src/lib.rs"), "pub mod m;\npub fn step_val() -> u8 { 1 }\n").unwrap();
+    let model_path = pkg_dir.0.join("src/m.dg");
+    std::fs::write(
+        &model_path,
+        "shared x: u8 = 0;\nproc p { let v: u8 = crate::step_val(); store x = v; }\ninvariant ok: x <= 1;\nexpect [] => pass;\n",
+    )
+    .unwrap();
+    let (found_pkg, rel) = explored::enclosing_package(&model_path, Some(&pkg_dir.0)).expect("enclosing package");
+    assert_eq!(rel, Path::new("src/m.dg"));
+    let staged_dest = pkg_dir.0.join("staged_out");
+    explored::stage_package(&found_pkg, &staged_dest, &rel, "// mutated model\n").unwrap();
+    assert_eq!(std::fs::read_to_string(staged_dest.join("src/m.dg")).unwrap(), "// mutated model\n");
+    assert!(staged_dest.join("src/lib.rs").is_file());
+    assert!(staged_dest.join("Cargo.toml").is_file());
+    assert!(!staged_dest.join("target").exists(), "target/ must not be copied into staged package");
+    let _ = std::fs::remove_dir_all(&staged_dest);
+
+    let staged_req = Request { file: pkg_dir.0.clone(), package: Some(pkg_dir.0.clone()), ..Request::default() };
+    let staged_res = of_package(&pkg_dir.0, &staged_req).unwrap();
+    let staged_audit = staged_res[0].1.as_ref().expect("calls_pkg should return an Audit");
+    if let Some((_, _, why)) = &staged_audit.stopped {
+        assert!(
+            !why.contains("away from its package"),
+            "package-calling model must not refuse as away from its package: {why}"
+        );
+    }
+}

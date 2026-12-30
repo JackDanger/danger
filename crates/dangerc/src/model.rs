@@ -96,6 +96,8 @@ struct Lowerer<'a> {
     remembers: (bool, bool),
     /// The locals to forget when the block that declares them ends.
     forgettable: BTreeSet<String>,
+    /// Names referenced in any claim, constraint, or cover (never eliminated or zeroed).
+    claimed: &'a BTreeSet<String>,
 }
 
 /// Each atomic location and each lock gets a number, for the happens-before tracker.
@@ -284,8 +286,20 @@ pub fn generated(
     }
 
     let claimed = crate::scopes::claimed(program, constraints);
-    let steps = program.procs.iter().zip(infos).map(|(proc, info)| process(audit.is_some(), proc, info, symbols, remembers, &points, &claimed)).collect::<Result<Vec<_>>>()?;
-    let (steps, stops): (Vec<String>, Vec<Vec<String>>) = steps.into_iter().unzip();
+    let lowered_procs = program
+        .procs
+        .iter()
+        .zip(infos)
+        .map(|(proc, info)| process(audit.is_some(), proc, info, symbols, remembers, &points, &claimed))
+        .collect::<Result<Vec<_>>>()?;
+    let mut steps = Vec::with_capacity(lowered_procs.len());
+    let mut stops = Vec::with_capacity(lowered_procs.len());
+    let mut eliminated = Vec::with_capacity(lowered_procs.len());
+    for (step, stop, elim) in lowered_procs {
+        steps.push(step);
+        stops.push(stop);
+        eliminated.push(elim);
+    }
     if audit.is_none() {
         points.check(&program.procs.iter().map(|p| p.name.as_str()).zip(stops).collect::<Vec<_>>())?;
     }
@@ -321,9 +335,9 @@ pub fn generated(
     // A bound operation argument observes the process identity. Renaming it can
     // turn the wrong argument into a matching one.
     let indexed_calls = program.refinements.iter().flat_map(|r| &r.linearizable).any(|p| p.argument.is_some());
-    let symmetry = if audit.is_some() || indexed_calls { String::new() } else { crate::symmetry::code(program, symbols, infos, constraints, &steps) };
+    let symmetry = if audit.is_some() || indexed_calls { String::new() } else { crate::symmetry::code(program, symbols, infos, &eliminated, constraints, &steps) };
     let rows = rows_code(&out, &symbols.message_types, &names);
-    let mut the_model = model_impl(program, symbols, infos, constraints, &symmetry, &remembered);
+    let mut the_model = model_impl(program, symbols, infos, &eliminated, constraints, &symmetry, &remembered);
     if let Some(rows) = rows {
         out.push_str(&rows);
         the_model = the_model.replacen("    type State = __State;\n\n", ROWS_IMPL, 1);
@@ -417,20 +431,68 @@ pub fn generated(
     Ok(out)
 }
 
-fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembers: (bool, bool), points: &Points, claimed: &BTreeSet<String>) -> Result<(String, Vec<String>)> {
+fn process(
+    audit: bool,
+    proc: &Proc,
+    info: &ProcInfo,
+    symbols: &Symbols,
+    remembers: (bool, bool),
+    points: &Points,
+    claimed: &BTreeSet<String>,
+) -> Result<(String, Vec<String>, BTreeSet<String>)> {
     let forgettable = crate::scopes::forgettable(&proc.body, claimed);
-    let mut lowerer =
-        Lowerer { forgettable, symbols, proc, hoisted: &info.hoisted, prologues: Vec::new(), blocks: Vec::new(), guards: Vec::new(), loops: Vec::new(), matches: Vec::new(), broken: 0, audit, retry: None, remembers };
+    let mut lowerer = Lowerer {
+        forgettable,
+        claimed,
+        symbols,
+        proc,
+        hoisted: &info.hoisted,
+        prologues: Vec::new(),
+        blocks: Vec::new(),
+        guards: Vec::new(),
+        loops: Vec::new(),
+        matches: Vec::new(),
+        broken: 0,
+        audit,
+        retry: None,
+        remembers,
+    };
     let entry = lowerer.new_block(proc.line, "start".into(), true);
     let end = lowerer.lower(&proc.body, entry)?;
     lowerer.blocks[end].term = Term::Done;
+
+    // Conservative backward liveness across the lowered CFG.
+    // Locals not live at any boundary (and not pinned by claims/index/audit) are omitted from
+    // `__{n}Locals` and emitted as plain `let mut` locals inside `step_{n}`.
+    // Locals live at only a subset of boundaries are reset to their default value when a step
+    // exits at any other boundary (or `__DONE`), preventing dead values from multiplying states.
+    let live_at = if audit {
+        Vec::new()
+    } else {
+        boundary_liveness(&lowerer.blocks, &info.hoisted)
+    };
+    let proc_index = proc.index.as_ref().map(|(v, _, _)| v.as_str());
+    let is_pinned = |h: &Hoisted| audit || proc_index == Some(h.name.as_str()) || claimed.contains(&h.name);
+    let mut eliminated = BTreeSet::new();
+    let mut live_pcs: Vec<Option<Vec<usize>>> = Vec::with_capacity(info.hoisted.len());
+    for (idx, h) in info.hoisted.iter().enumerate() {
+        if is_pinned(h) {
+            live_pcs.push(None);
+        } else if live_at[idx].is_empty() {
+            eliminated.insert(h.name.clone());
+            live_pcs.push(Some(Vec::new()));
+        } else {
+            live_pcs.push(Some(live_at[idx].clone()));
+        }
+    }
+    let kept: Vec<&Hoisted> = info.hoisted.iter().filter(|h| !eliminated.contains(&h.name)).collect();
 
     let n = &proc.name;
     let mut out = String::new();
     let has_mail = !symbols.message_types.is_empty();
     let has_locks = !symbols.mutexes.is_empty();
     let has_pending = has_mail || has_locks;
-    let plain = info.hoisted.iter().all(|h| blank(&h.ty) == "Default::default()");
+    let plain = kept.iter().all(|h| blank(&h.ty) == "Default::default()");
     let derived = if plain { ", Default" } else { "" };
     writeln!(out, "#[derive(Clone, PartialEq, Eq, Hash, Debug{derived})]\npub struct __{n}Locals {{\n    pub pc: u32,").unwrap();
     for label in &info.linearization_labels {
@@ -441,7 +503,7 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     } else if has_locks {
         out.push_str("    pub __pending: Vec<danger_rt::Pending<()>>,\n");
     }
-    for h in &info.hoisted {
+    for h in &kept {
         writeln!(out, "    {}pub {}: {},", line_mark(h.line), h.name, saved_type(&h.ty)).unwrap();
     }
     if symbols.weak_orderings() {
@@ -453,8 +515,7 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
         let pending = if has_pending { "__pending: Vec::new(), " } else { "" };
         let waited = if symbols.weak_orderings() { "__waited: false, " } else { "" };
         let markers: String = info.linearization_labels.iter().map(|label| format!("__point_{label}: 0, ")).collect();
-        let fields: String = info
-            .hoisted
+        let fields: String = kept
             .iter()
             .map(|h| format!("{}: {}, ", h.name, if saved_type(&h.ty) == h.ty { blank(&h.ty) } else { "Default::default()".into() }))
             .collect();
@@ -574,10 +635,14 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     }
     out.push_str("    if __L.pc == __DONE { return __Status::Done; }\n    let mut __pc = __L.pc;\n    let mut __step_acquired: u64 = 0;\n");
     for h in &info.hoisted {
-        let unwrap = if saved_type(&h.ty) == h.ty { "" } else { ".0" };
-        let empty = blank(&h.ty);
-        let taken = if empty == "Default::default()" { format!("std::mem::take(&mut __L.{})", h.name) } else { format!("std::mem::replace(&mut __L.{}, {empty})", h.name) };
-        writeln!(out, "    {2}let mut {0}: {1} = {taken}{unwrap};", h.name, h.ty, line_mark(h.line)).unwrap();
+        if eliminated.contains(&h.name) {
+            writeln!(out, "    {2}let mut {0}: {1} = {3};", h.name, h.ty, line_mark(h.line), empty_value(&h.ty)).unwrap();
+        } else {
+            let unwrap = if saved_type(&h.ty) == h.ty { "" } else { ".0" };
+            let empty = blank(&h.ty);
+            let taken = if empty == "Default::default()" { format!("std::mem::take(&mut __L.{})", h.name) } else { format!("std::mem::replace(&mut __L.{}, {empty})", h.name) };
+            writeln!(out, "    {2}let mut {0}: {1} = {taken}{unwrap};", h.name, h.ty, line_mark(h.line)).unwrap();
+        }
     }
     out.push_str("    let mut __first = true;\n    let __status = 'run: loop {\n        __o.tick();\n        match __pc {\n");
     for (id, b) in lowerer.blocks.iter().enumerate() {
@@ -624,15 +689,203 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
         writeln!(out, "                    {term}\n                }}\n            }}").unwrap();
     }
     out.push_str("            _ => unreachable!(),\n        }\n    };\n    __L.pc = __pc;\n");
-    for h in &info.hoisted {
-        if saved_type(&h.ty) == h.ty {
-            writeln!(out, "    __L.{0} = {0};", h.name).unwrap();
-        } else {
-            writeln!(out, "    __L.{0} = danger_rt::Outcome({0});", h.name).unwrap();
+    for (idx, h) in info.hoisted.iter().enumerate() {
+        if eliminated.contains(&h.name) {
+            continue;
+        }
+        match &live_pcs[idx] {
+            None => {
+                if saved_type(&h.ty) == h.ty {
+                    writeln!(out, "    __L.{0} = {0};", h.name).unwrap();
+                } else {
+                    writeln!(out, "    __L.{0} = danger_rt::Outcome({0});", h.name).unwrap();
+                }
+            }
+            Some(pcs) => {
+                let pat = pcs.iter().map(usize::to_string).collect::<Vec<_>>().join(" | ");
+                if saved_type(&h.ty) == h.ty {
+                    let empty = blank(&h.ty);
+                    writeln!(out, "    __L.{0} = if matches!(__pc, {pat}) {{ {0} }} else {{ {empty} }};", h.name).unwrap();
+                } else {
+                    writeln!(out, "    __L.{0} = if matches!(__pc, {pat}) {{ danger_rt::Outcome({0}) }} else {{ Default::default() }};", h.name).unwrap();
+                }
+            }
         }
     }
     out.push_str("    __status\n}\n\n");
-    Ok((out.replace("__dg_choose (", "__o.choose_range ("), stops))
+    Ok((out.replace("__dg_choose (", "__o.choose_range ("), stops, eliminated))
+}
+
+/// For each hoisted local (indexed into `hoisted`), returns the sorted list of boundary block IDs
+/// where that local may be live on entry. Sound and conservative: any identifier occurrence outside
+/// the LHS of a top-level unconditional assignment is treated as a read.
+fn boundary_liveness(blocks: &[Block], hoisted: &[Hoisted]) -> Vec<Vec<usize>> {
+    use std::collections::BTreeMap;
+    if hoisted.is_empty() || blocks.is_empty() {
+        return vec![Vec::new(); hoisted.len()];
+    }
+    let name_to_idx: BTreeMap<&str, usize> = hoisted.iter().enumerate().map(|(i, h)| (h.name.as_str(), i)).collect();
+    let mut use_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); blocks.len()];
+    let mut def_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); blocks.len()];
+
+    let mark_all_used = |use_set: &mut BTreeSet<usize>, def_set: &BTreeSet<usize>| {
+        for idx in 0..hoisted.len() {
+            if !def_set.contains(&idx) {
+                use_set.insert(idx);
+            }
+        }
+    };
+
+    let add_reads = |text: &str, use_set: &mut BTreeSet<usize>, def_set: &BTreeSet<usize>| {
+        if text.trim().is_empty() {
+            return;
+        }
+        let Ok(tokens) = crate::lexer::lex(text) else {
+            mark_all_used(use_set, def_set);
+            return;
+        };
+        for t in &tokens {
+            if t.is_ident() {
+                if let Some(&idx) = name_to_idx.get(t.text.as_str()) {
+                    if !def_set.contains(&idx) {
+                        use_set.insert(idx);
+                    }
+                }
+            }
+        }
+    };
+
+    let process_stmts = |text: &str, allow_def: bool, protected: &BTreeSet<String>, use_set: &mut BTreeSet<usize>, def_set: &mut BTreeSet<usize>| {
+        if text.trim().is_empty() {
+            return;
+        }
+        let Ok(tokens) = crate::lexer::lex(text) else {
+            mark_all_used(use_set, def_set);
+            return;
+        };
+        // Split at top-level `;` so sequential statements in one string are analyzed in order.
+        let mut start = 0usize;
+        let mut depth = 0i32;
+        for i in 0..=tokens.len() {
+            let at_end = i == tokens.len();
+            let is_semi = !at_end && depth == 0 && tokens[i].is(";");
+            if !at_end && !is_semi {
+                match tokens[i].text.as_str() {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    _ => {}
+                }
+                continue;
+            }
+            let st = &tokens[start..i];
+            start = i + 1;
+            if st.is_empty() {
+                continue;
+            }
+            let is_plain_assign = allow_def
+                && st.len() >= 3
+                && st[0].is_ident()
+                && st[1].is("=")
+                && !protected.contains(&st[0].text)
+                && !st[2..].iter().any(|t| t.is("break") || t.is("return"));
+            if is_plain_assign {
+                if let Some(&lhs_idx) = name_to_idx.get(st[0].text.as_str()) {
+                    for t in &st[2..] {
+                        if t.is_ident() {
+                            if let Some(&idx) = name_to_idx.get(t.text.as_str()) {
+                                if !def_set.contains(&idx) {
+                                    use_set.insert(idx);
+                                }
+                            }
+                        }
+                    }
+                    def_set.insert(lhs_idx);
+                    continue;
+                }
+            }
+            for t in st {
+                if t.is_ident() {
+                    if let Some(&idx) = name_to_idx.get(t.text.as_str()) {
+                        if !def_set.contains(&idx) {
+                            use_set.insert(idx);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    for (id, b) in blocks.iter().enumerate() {
+        let mut protected = BTreeSet::new();
+        for g in &b.guards {
+            protected.insert(g.name.clone());
+        }
+        if let Ok(ptoks) = crate::lexer::lex(&b.prologue) {
+            for t in ptoks {
+                if t.is_ident() {
+                    protected.insert(t.text);
+                }
+            }
+        }
+        let (use_set, def_set) = (&mut use_sets[id], &mut def_sets[id]);
+        add_reads(&b.prologue, use_set, def_set);
+        for g in &b.guards {
+            if let Some(at) = &g.index {
+                add_reads(at, use_set, def_set);
+            }
+            if let Hold::Torn(copy, before) = &g.hold {
+                add_reads(copy, use_set, def_set);
+                add_reads(before, use_set, def_set);
+            }
+        }
+        let head_can_break = b.head.contains("break 'run");
+        process_stmts(&b.head, !head_can_break, &protected, use_set, def_set);
+        for line in &b.code {
+            process_stmts(line, true, &protected, use_set, def_set);
+        }
+        if let Term::Branch(cond, _, _) = &b.term {
+            add_reads(cond, use_set, def_set);
+        }
+    }
+
+    let mut live_in: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); blocks.len()];
+    loop {
+        let mut changed = false;
+        for id in (0..blocks.len()).rev() {
+            let mut live_out = BTreeSet::new();
+            match &blocks[id].term {
+                Term::Goto(t) => live_out.extend(&live_in[*t]),
+                Term::Branch(_, t, e) => {
+                    live_out.extend(&live_in[*t]);
+                    live_out.extend(&live_in[*e]);
+                }
+                Term::Done | Term::Open => {}
+            }
+            let mut next_in = use_sets[id].clone();
+            for &v in &live_out {
+                if !def_sets[id].contains(&v) {
+                    next_in.insert(v);
+                }
+            }
+            if next_in != live_in[id] {
+                live_in[id] = next_in;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut result = vec![Vec::new(); hoisted.len()];
+    for (id, b) in blocks.iter().enumerate() {
+        if b.boundary {
+            for &idx in &live_in[id] {
+                result[idx].push(id);
+            }
+        }
+    }
+    result
 }
 
 fn empty_value(ty: &str) -> String {
@@ -1016,10 +1269,92 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Whether `s` is a pure local statement that can be deferred into an immediately following
+    /// non-blocking atomic operation's boundary block. Returns `Some(true)` if `s` contains a
+    /// `choose(..)`, `Some(false)` if it is a pure local binding/assignment without `choose(..)`.
+    fn deferrable_local(&self, s: &Stmt) -> Option<bool> {
+        if self.audit || s.is_interleaving_point() || s.needs_lowering() {
+            return None;
+        }
+        let proc_index = self.proc.index.as_ref().map(|(v, ..)| v.as_str());
+        let ok_name = |name: &str| proc_index != Some(name) && !self.claimed.contains(name);
+        let safe_expr = |tokens: &[Token]| !tokens.iter().any(|t| t.is("assert") || t.is("panic"));
+        match &s.kind {
+            StmtKind::Let { name, aux: false, rhs: Rhs::Op(Op::Choose(range)), .. } if ok_name(name) && safe_expr(range) => Some(true),
+            StmtKind::Assign { name, op: Op::Choose(range) } if ok_name(name) && safe_expr(range) => Some(true),
+            StmtKind::Let { name, aux: false, rhs: Rhs::Expr(tokens), .. } if ok_name(name) && safe_expr(tokens) => {
+                Some(tokens.iter().any(|t| t.is("__dg_choose")))
+            }
+            StmtKind::Rust(tokens)
+                if tokens.len() >= 3
+                    && tokens[0].is_ident()
+                    && tokens[1].is("=")
+                    && ok_name(&tokens[0].text)
+                    && safe_expr(&tokens[2..])
+                    && self.hoisted.iter().any(|h| !h.aux && h.name == tokens[0].text) =>
+            {
+                Some(tokens[2..].iter().any(|t| t.is("__dg_choose")))
+            }
+            _ => None,
+        }
+    }
+
+    fn is_nonblocking_op_boundary(s: &Stmt) -> bool {
+        match &s.kind {
+            StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => {
+                op.is_interleaving_point() && !matches!(op, Op::Load { until: Some(_), .. })
+            }
+            _ => false,
+        }
+    }
+
     /// Lowers `stmts` from block `cur` on, and returns the block that they end in.
     fn lower(&mut self, stmts: &[Stmt], mut cur: usize) -> Result<usize> {
-        let mut stmts = stmts.iter().peekable();
-        while let Some(s) = stmts.next() {
+        let mut i = 0;
+        while i < stmts.len() {
+            // Pull a contiguous run of pure local statements containing `choose(..)` into an
+            // immediately following non-blocking atomic operation's boundary block so the chosen
+            // value is consumed in the same step instead of multiplying state at the boundary.
+            if !self.audit && self.deferrable_local(&stmts[i]).is_some() {
+                let mut j = i;
+                let mut any_choose = false;
+                while j < stmts.len() {
+                    if let Some(has_choose) = self.deferrable_local(&stmts[j]) {
+                        any_choose |= has_choose;
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if any_choose && j < stmts.len() && Self::is_nonblocking_op_boundary(&stmts[j]) {
+                    let mut prefix = String::new();
+                    for d in &stmts[i..j] {
+                        let code = self.structured(d, true);
+                        let assigned = match &d.kind {
+                            StmtKind::Let { name, .. } => Some(name.as_str()),
+                            StmtKind::Assign { name, .. } => Some(name.as_str()),
+                            StmtKind::Rust(tokens) if tokens.get(1).is_some_and(|t| t.is("=")) => Some(tokens[0].text.as_str()),
+                            _ => None,
+                        };
+                        let resets = self.reset_temporaries(&code, assigned);
+                        write!(prefix, "{code} {resets}").unwrap();
+                    }
+                    let op_stmt = &stmts[j];
+                    let (target, op) = match &op_stmt.kind {
+                        StmtKind::Let { name, rhs: Rhs::Op(op), .. } | StmtKind::Assign { name, op } => (Some(name.as_str()), op),
+                        StmtKind::OpStmt(op) => (None, op),
+                        _ => unreachable!(),
+                    };
+                    let head = format!("{prefix}{}", self.head_for(op_stmt.line, op, target));
+                    cur = self.boundary(cur, op_stmt, head);
+                    let resets = self.reset_temporaries(&self.op_expr(op), target);
+                    self.blocks[cur].code.push(resets);
+                    i = j + 1;
+                    continue;
+                }
+            }
+            let s = &stmts[i];
+            i += 1;
             if !(s.is_interleaving_point() || s.needs_lowering()) {
                 let code = self.structured(s, true);
                 let assigned = match &s.kind {
@@ -1284,8 +1619,9 @@ impl Lowerer<'_> {
                     let forget = self.matches[target.matches_outside..].join(" ");
                     self.unlock_beyond(cur, keep);
                     self.blocks[cur].code.push(forget);
-                    if let Some(pause) = stmts.next_if(|s| matches!(s.kind, StmtKind::Pause)) {
+                    if let Some(pause) = stmts.get(i).filter(|s| matches!(s.kind, StmtKind::Pause)) {
                         cur = self.boundary(cur, pause, String::new());
+                        i += 1;
                     }
                     self.goto(cur, to);
                     cur = self.plain(s.line);
@@ -1469,7 +1805,15 @@ fn restart_step(program: &Program, restarts: &crate::ast::Restarts) -> String {
     )
 }
 
-fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraints: &[Tokens], symmetry: &str, remembered: &Remembered) -> String {
+fn model_impl(
+    program: &Program,
+    symbols: &Symbols,
+    infos: &[ProcInfo],
+    eliminated: &[BTreeSet<String>],
+    constraints: &[Tokens],
+    symmetry: &str,
+    remembered: &Remembered,
+) -> String {
     let has_mail = !symbols.message_types.is_empty();
     let has_pending = has_mail || !symbols.mutexes.is_empty();
     let mut out = String::from("pub struct __TheModel;\n\nimpl danger_rt::Model for __TheModel {\n    type State = __State;\n\n");
@@ -1567,7 +1911,7 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
     for a in &program.auxes {
         writeln!(out, "        d.push((\"aux {0}\".to_string(), format!(\"{{:?}}\", s.g.{0})));", a.name).unwrap();
     }
-    for (proc, info) in program.procs.iter().zip(infos) {
+    for ((proc, info), elim) in program.procs.iter().zip(infos).zip(eliminated) {
         let start = gen::index_start(proc);
         writeln!(out, "        for (k, l) in s.{}.iter().enumerate() {{", proc.name).unwrap();
         let prefix = match &proc.index {
@@ -1580,7 +1924,7 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
             out.push_str("            if danger_rt::fine() { d.push((format!(\"{who} pending\"), format!(\"{:?}\", l.__pending))); }\n");
         }
         for h in &info.hoisted {
-            if h.name.starts_with("__") || proc.index.as_ref().is_some_and(|(v, _, _)| *v == h.name) {
+            if elim.contains(&h.name) || h.name.starts_with("__") || proc.index.as_ref().is_some_and(|(v, _, _)| *v == h.name) {
                 continue;
             }
             let aux = if h.aux { "aux " } else { "" };

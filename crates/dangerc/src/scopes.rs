@@ -92,7 +92,13 @@ pub fn forgettable(body: &[Stmt], claimed: &BTreeSet<String>) -> BTreeSet<String
 
 /// Every name that a claim or a constraint contains.
 pub fn claimed(program: &Program, constraints: &[Tokens]) -> BTreeSet<String> {
-    let claims = program.invariants.iter().chain(&program.transitions).chain(&program.lemmas).map(|i| &i.expr);
+    let claims = program
+        .invariants
+        .iter()
+        .chain(&program.transitions)
+        .chain(&program.lemmas)
+        .map(|i| &i.expr)
+        .chain(program.covers.iter().map(|c| &c.expr));
     let mut all: Vec<&Tokens> = claims.chain(program.contracts.iter().map(|c| &c.expr)).chain(constraints).collect();
     for property in &program.properties {
         all.extend(property.formula.parts());

@@ -11,11 +11,13 @@
 use crate::ast::{Proc, Program, SharedKind, Tokens};
 use crate::lexer::{lex, Kind, Token};
 use crate::sema::{ProcInfo, Symbols};
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 struct Set<'a> {
     proc: &'a Proc,
     info: &'a ProcInfo,
+    eliminated: &'a BTreeSet<String>,
     index: &'a str,
     arrays: Vec<&'a str>,
 }
@@ -107,7 +109,7 @@ fn messages(tokens: &[Token]) -> Vec<usize> {
     found
 }
 
-fn set<'a>(program: &'a Program, infos: &'a [ProcInfo], steps: &[String], k: usize) -> Option<Set<'a>> {
+fn set<'a>(program: &'a Program, infos: &'a [ProcInfo], eliminated: &'a [BTreeSet<String>], steps: &[String], k: usize) -> Option<Set<'a>> {
     let proc = &program.procs[k];
     let (index, start, _) = proc.index.as_ref()?;
     if crate::lexer::render(start).trim() != "0" {
@@ -166,11 +168,11 @@ fn set<'a>(program: &'a Program, infos: &'a [ProcInfo], steps: &[String], k: usi
             }
         }
     }
-    Some(Set { proc, info: &infos[k], index, arrays })
+    Some(Set { proc, info: &infos[k], eliminated: &eliminated[k], index, arrays })
 }
 
 /// The `Model` methods that let the checker relabel processes, or nothing.
-pub fn code(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraints: &[Tokens], steps: &[String]) -> String {
+pub fn code(program: &Program, symbols: &Symbols, infos: &[ProcInfo], eliminated: &[BTreeSet<String>], constraints: &[Tokens], steps: &[String]) -> String {
     let mailboxes = !symbols.message_types.is_empty() || program.procs.iter().any(|p| p.mailbox.is_some());
     // Both macros' arguments are taken to have no effect on the state, so neither may be redefined.
     let redefined = program.rust_items.iter().any(|item| {
@@ -181,7 +183,7 @@ pub fn code(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraint
         return String::new();
     }
     let sets: Vec<Set> = (0..program.procs.len())
-        .filter_map(|k| set(program, infos, steps, k))
+        .filter_map(|k| set(program, infos, eliminated, steps, k))
         .filter(|set| !constraints.iter().any(|c| tells_apart(c, set)))
         .collect();
     if sets.is_empty() {
@@ -213,7 +215,7 @@ pub fn code(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraint
         let n = &set.proc.name;
         let pc_hash = if has_pending { "(l.pc, &l.__pending).hash(&mut h);" } else { "l.pc.hash(&mut h);" };
         writeln!(out, "        if pid >= pid::base_{n}() && pid < pid::base_{n}() + pid::count_{n}() {{\n            let k = pid - pid::base_{n}();\n            let l = &s.{n}[k];\n            {pc_hash}").unwrap();
-        for local in set.info.hoisted.iter().filter(|l| l.name != set.index) {
+        for local in set.info.hoisted.iter().filter(|l| l.name != set.index && !set.eliminated.contains(&l.name)) {
             writeln!(out, "            l.{}.hash(&mut h);", local.name).unwrap();
         }
         for a in &set.arrays {

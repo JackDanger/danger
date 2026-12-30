@@ -361,7 +361,11 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     source.validate_case(&variants, model.as_deref(), None)?;
     let mut audit = Audit { variants, model, remarks: remarks(&source.program), ..Audit::default() };
     let _lock = crate::home::lock(&source.crate_dir.join("audit"))?;
-    if let Some(why) = crate::cargo::models::reason(&source.program) {
+    let mir_reason = crate::cargo::models::reason(&source.program).or_else(|| {
+        (!crate::covered::stands_alone(&source.program, &source.file, &source.text))
+            .then(|| "it calls code outside its file".into())
+    });
+    if let Some(why) = mir_reason {
         explored::audit(source, request, &mut audit, &why)?;
         return Ok(audit);
     }
