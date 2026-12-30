@@ -405,6 +405,11 @@ PY
       cp "$out/$program.image" "$itmp" && mv -f "$itmp" "$img_cached"
     fi
   fi
+  if [ -n "${DANGER_SAVE_IMAGE:-}" ]; then
+    mkdir -p "$(dirname "$DANGER_SAVE_IMAGE")"
+    local stmp="${DANGER_SAVE_IMAGE}.tmp.$$"
+    cp "$out/$program.image" "$stmp" && mv -f "$stmp" "$DANGER_SAVE_IMAGE"
+  fi
   "$rattle" link --unproved --crate-name "$program" --image "$out/$program.image" --output "$output" "${objects[@]}" 2> >(quiet)
 }
 

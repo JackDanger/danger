@@ -44,22 +44,30 @@ struct FastPlan {
     extra_options: Vec<String>,
 }
 
-/// Attempts a fast local Rattle build for a Cargo package (both executables and `--lib`).
-/// Returns `Ok(Some(Product))` when handled, or `Ok(None)` to fall back
-/// to the standard remote/script pipeline.
+pub(super) enum Outcome {
+    Built(super::Product),
+    NeedHostedImage(PathBuf),
+    Fallback,
+}
+
+enum PlanBuild {
+    Ready(FastPlan),
+    NeedHostedImage(PathBuf),
+}
+
 pub(super) fn try_local_rattle(
     request: &Request,
     host_cfg: &backend::BuildHost,
     work: &Path,
     verbose: bool,
-) -> Result<Option<super::Product>, String> {
+) -> Result<Outcome, String> {
     if !matches!(request.backend, Backend::Rattle | Backend::RattleO3)
         || request.verdict
     {
-        return Ok(None);
+        return Ok(Outcome::Fallback);
     }
     let Some(tc) = host_cfg.local_toolchain() else {
-        return Ok(None);
+        return Ok(Outcome::Fallback);
     };
 
     let started = Instant::now();
@@ -111,21 +119,22 @@ pub(super) fn try_local_rattle(
             if plan_path.exists() {
                 fs::remove_file(&plan_path).map_err(|e| format!("cannot retire {}: {e}", plan_path.display()))?;
             }
-            let Some(built) = build_plan(
+            match build_plan(
                 request,
                 &tc.rattle,
                 &stdlib_key,
                 &plan_key,
                 work,
                 verbose,
-            )?
-            else {
-                return Ok(None);
-            };
-            if built.reusable {
-                save_plan(&plan_path, &built)?;
+            )? {
+                PlanBuild::Ready(built) => {
+                    if built.reusable {
+                        save_plan(&plan_path, &built)?;
+                    }
+                    built
+                }
+                PlanBuild::NeedHostedImage(path) => return Ok(Outcome::NeedHostedImage(path)),
             }
-            built
         }
     };
 
@@ -157,13 +166,28 @@ pub(super) fn try_local_rattle(
         proof_facts: daemon::resolve_proof_facts(None),
     };
 
+    let hosted_image = plan
+        .extra_options
+        .windows(2)
+        .find(|w| w[0] == "--image")
+        .map(|w| PathBuf::from(&w[1]));
     let build_started = Instant::now();
-    if request.backend == Backend::Rattle && daemon::enabled() {
+    let run_result = if request.backend == Backend::Rattle && daemon::enabled() {
         let kind = if is_lib { "cargo-lib" } else { "cargo" };
         let label = format!("{kind}:{} ({})", plan.program, canonical_manifest.display());
-        daemon::run_via_daemon(&daemon_key, &label, &stdlib_key, &spec, Some(&rewrite))?;
+        daemon::run_via_daemon(&daemon_key, &label, &stdlib_key, &spec, Some(&rewrite))
     } else {
-        daemon::run_direct_once(&spec, Some(&rewrite))?;
+        daemon::run_direct_once(&spec, Some(&rewrite))
+    };
+    if let Err(err) = run_result {
+        if let Some(image_path) = hosted_image {
+            if err.contains("image") || err.contains("undefined") || err.contains("stub") {
+                let _ = fs::remove_file(&image_path);
+                let _ = fs::remove_file(&plan_path);
+                return Ok(Outcome::NeedHostedImage(image_path));
+            }
+        }
+        return Err(err);
     }
 
     let elapsed = build_started.elapsed().as_secs_f64();
@@ -182,7 +206,7 @@ pub(super) fn try_local_rattle(
     }
 
     if is_lib {
-        return Ok(Some(super::Product::Library));
+        return Ok(Outcome::Built(super::Product::Library));
     }
 
     let final_output = match &request.output {
@@ -193,7 +217,7 @@ pub(super) fn try_local_rattle(
         None => plan.daemon_output.clone(),
     };
 
-    Ok(Some(super::Product::Executable(final_output)))
+    Ok(Outcome::Built(super::Product::Executable(final_output)))
 }
 
 /// Runs `rattle build --watch` in the foreground for a Cargo package using the
@@ -246,21 +270,24 @@ pub(super) fn watch_local_rattle(
                 fs::remove_file(&plan_path)
                     .map_err(|e| format!("cannot retire {}: {e}", plan_path.display()))?;
             }
-            let Some(built) = build_plan(
+            match build_plan(
                 request,
                 &tc.rattle,
                 &stdlib_key,
                 &plan_key,
                 work,
                 verbose,
-            )?
-            else {
-                return Err("`--watch` does not support packages that link native libraries yet; run `danger build --backend rattle` without `--watch`".into());
-            };
-            if built.reusable {
-                save_plan(&plan_path, &built)?;
+            )? {
+                PlanBuild::Ready(built) => {
+                    if built.reusable {
+                        save_plan(&plan_path, &built)?;
+                    }
+                    built
+                }
+                PlanBuild::NeedHostedImage(_) => {
+                    return Err("`--watch` needs a hosted image first; run `danger fast` once to create it".into());
+                }
             }
-            built
         }
     };
 
@@ -339,7 +366,7 @@ fn build_plan(
     plan_key: &str,
     work: &Path,
     verbose: bool,
-) -> Result<Option<FastPlan>, String> {
+) -> Result<PlanBuild, String> {
     let platform = metadata::TargetPlatform::for_build(request.target, true);
     let started = Instant::now();
     let mut graph = metadata::Graph::load(&request.manifest, work, &request.selection, platform)?;
@@ -383,22 +410,49 @@ fn build_plan(
             outputs.len()
         );
     }
-    if request.backend == Backend::Rattle
+    let has_native_links = request.backend == Backend::Rattle
         && request.target == backend::Target::X86_64
         && units_list.iter().any(|u| {
             outputs
                 .get(&u.package)
                 .is_some_and(|o| !o.linked_libs.is_empty())
-        })
-    {
-        return Ok(None);
-    }
+        });
+    let rattle_stamp = FileStamp::of(rattle_path)
+        .ok_or_else(|| format!("cannot stat Rattle compiler {}", rattle_path.display()))?;
+    let hosted_image = if has_native_links {
+        let mut key_buf = format!(
+            "{plan_key}\n{}\n{}\n{}\n",
+            rattle_stamp.size, rattle_stamp.mtime_sec, rattle_stamp.mtime_nsec
+        );
+        for u in &units_list {
+            if let Some(o) = outputs.get(&u.package) {
+                for lib in &o.linked_libs {
+                    key_buf.push_str(lib);
+                    key_buf.push('\n');
+                }
+                for dir in &o.linked_paths {
+                    key_buf.push_str(dir);
+                    key_buf.push('\n');
+                }
+            }
+        }
+        let native_key = sha256_bytes(key_buf.as_bytes())[..16].to_string();
+        let image_path = work
+            .join("hosted-images")
+            .join(format!("{plan_key}-{native_key}.image"));
+        if !image_path.is_file() {
+            return Ok(PlanBuild::NeedHostedImage(image_path));
+        }
+        Some(image_path)
+    } else {
+        None
+    };
     let started = Instant::now();
     let crates = host::build(&graph, &outputs, work, &macros)?;
     let prep = PrepareOptions {
         release: request.release,
         model_check: None,
-        allow_native_links: false,
+        allow_native_links: hosted_image.is_some(),
         is_local_host: true,
     };
     let (prepared, stats) = prepare_units(&graph, work, &units_list, &outputs, &crates, &prep)?;
@@ -556,8 +610,11 @@ fn build_plan(
         }
     }
 
-    let rattle_stamp = FileStamp::of(rattle_path)
-        .ok_or_else(|| format!("cannot stat Rattle compiler {}", rattle_path.display()))?;
+    if let Some(image_path) = &hosted_image {
+        extra_options.push("--image".to_string());
+        extra_options.push(image_path.to_string_lossy().into_owned());
+        add_watch(image_path.clone());
+    }
 
     let release = if request.release { "-release" } else { "" };
     let daemon_output = if request.lib {
@@ -570,9 +627,13 @@ fn build_plan(
         ))
     };
 
-    // Macro expansion also depends on host crates outside the target's source inventory.
-    let reusable = macros.is_empty() && scripts_path.is_some();
-    Ok(Some(FastPlan {
+    let all_macros_immutable = macros.iter().all(|m| {
+        graph
+            .package(m)
+            .is_ok_and(|p| is_immutable_package(&p.id))
+    });
+    let reusable = all_macros_immutable && scripts_path.is_some();
+    Ok(PlanBuild::Ready(FastPlan {
         reusable,
         scripts: scripts_path.unwrap_or_default(),
         program: prepared.program,

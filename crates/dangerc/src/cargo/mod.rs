@@ -769,7 +769,7 @@ fn archive(prepared: &Prepared) -> Result<String, String> {
 }
 
 /// Send a topologically sorted crate graph to the chosen build host.
-fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Request, panics: panic::Panics) -> Result<backend::RemoteBuild, String> {
+fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Request, panics: panic::Panics, save_image: Option<&Path>) -> Result<backend::RemoteBuild, String> {
     let mut flags = format!(" --backend {} --target {}{}", request.backend.name(), request.target.name(), panics.flag());
     if request.release {
         flags.push_str(" --release");
@@ -814,12 +814,16 @@ fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Reques
             archive(prepared)?
         )
     };
+    let save_image_env = match save_image {
+        Some(path) => format!("DANGER_SAVE_IMAGE={} ", backend::shell_quote(&path.to_string_lossy())),
+        None => String::new(),
+    };
     let script = format!(
         "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"$builds/cargo-{program}.XXXXXX\")\n\
          {stage_block}\
          cat > \"$dir/rattle-library.sh\" <<'{END_OF_TEXT}'\n{LIBRARY_SCRIPT}{END_OF_TEXT}\n\
          cat > \"$dir/{runner_name}\" <<'{END_OF_TEXT}'\n{runner_body}{END_OF_TEXT}\n\
-         bash \"$dir/{runner_name}\"{flags} \"$dir\" \"$dir/{program}.out\" >&2\n"
+         {save_image_env}bash \"$dir/{runner_name}\"{flags} \"$dir\" \"$dir/{program}.out\" >&2\n"
     );
     Ok(backend::RemoteBuild {
         host: host.with_packages(&format!("cargo-{program}"), prepared.transformed.then(|| prepared.dir.clone()), prepared.origins.clone()),
@@ -1008,9 +1012,12 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
     let platform = TargetPlatform::for_build(request.target, native_local);
     let started = Instant::now();
     let (work, _lock) = crate::home::project_cache(&request.manifest)?;
+    let mut save_image = None;
     if run_on_host.is_none() {
-        if let Some(product) = fast::try_local_rattle(request, &host, &work, verbose)? {
-            return Ok(product);
+        match fast::try_local_rattle(request, &host, &work, verbose)? {
+            fast::Outcome::Built(product) => return Ok(product),
+            fast::Outcome::NeedHostedImage(path) => save_image = Some(path),
+            fast::Outcome::Fallback => {}
         }
     }
     let mut graph = Graph::load(&request.manifest, &work, &request.selection, platform)?;
@@ -1053,7 +1060,7 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
         );
     }
     let started = Instant::now();
-    let remote = on_build_host(host, &prepared, request, panics)?;
+    let remote = on_build_host(host, &prepared, request, panics, save_image.as_deref())?;
     if let Some(args) = run_on_host {
         drop(_lock);
         return remote.execute(args).map(Product::Ran);
