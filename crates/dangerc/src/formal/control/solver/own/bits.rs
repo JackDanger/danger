@@ -165,20 +165,79 @@ impl<'d> Bits<'d> {
                     if self.sat.literals() > most {
                         return false;
                     }
-                    let (i, j, v, w) = (self.of(*i), self.of(*j), self.of(*v), self.of(*w));
-                    let same = self.same(&i, &j);
-                    if same == NO {
-                        continue;
-                    }
-                    for (&v, &w) in v.iter().zip(&w) {
-                        self.sat.add(&[same ^ 1, v ^ 1, w]);
-                        self.sat.add(&[same ^ 1, v, w ^ 1]);
-                    }
+                    self.alike((*i, *v), (*j, *w));
                 }
             }
         }
         self.reads = all.into_iter().collect();
         self.sat.literals() <= most
+    }
+
+    /// Says that two reads of one array have one value if they are at one index.
+    fn alike(&mut self, (i, v): (N, N), (j, w): (N, N)) {
+        let (i, j, v, w) = (self.of(i), self.of(j), self.of(v), self.of(w));
+        let same = self.same(&i, &j);
+        if same == NO {
+            return;
+        }
+        for (&v, &w) in v.iter().zip(&w) {
+            self.sat.add(&[same ^ 1, v ^ 1, w]);
+            self.sat.add(&[same ^ 1, v, w ^ 1]);
+        }
+    }
+
+    /// About how many literals [`Self::agree`] writes: it goes over all pairs of reads but those at two numbers.
+    pub fn pairs(&self) -> usize {
+        let two = |n: usize| n * n.saturating_sub(1) / 2;
+        let each = |reads: &Vec<(N, N)>| {
+            let numbers = reads.iter().filter(|(at, _)| self.dag.num(*at).is_some()).count();
+            let width = reads.first().map_or(0, |(_, v)| self.dag.width(*v).max(1) as usize);
+            (two(reads.len()) - two(numbers)) * 8 * width
+        };
+        self.reads.values().map(each).sum()
+    }
+
+    /// Looks for values with nothing said of arrays, and then says it of those reads alone that the values
+    /// found have at one index with two values, until there are none. What cannot hold with less said
+    /// cannot hold. None once that takes more than `most` work or `long` literals.
+    pub fn agreeing(&mut self, most: u64, long: usize) -> Option<Result<(), Vec<Lit>>> {
+        let mut all: Vec<(u128, Vec<(N, N)>)> = std::mem::take(&mut self.reads).into_iter().collect();
+        all.sort_unstable();
+        for (at, value) in all.iter().flat_map(|(_, reads)| reads) {
+            self.of(*at);
+            self.of(*value);
+        }
+        let end = self.sat.work.saturating_add(most);
+        let answer = loop {
+            if self.sat.literals() > long || self.sat.work > end {
+                break None;
+            }
+            let answer = self.sat.solve(&[], end - self.sat.work);
+            if !matches!(answer, Some(Ok(()))) {
+                break answer;
+            }
+            let mut apart = Vec::new();
+            for (_, reads) in &all {
+                let mut first: Map<u128, (N, N)> = Map::default();
+                for &read in reads {
+                    let before = *first.entry(self.number(read.0)).or_insert(read);
+                    if self.number(before.1) != self.number(read.1) {
+                        apart.push((before, read));
+                    }
+                }
+            }
+            if apart.is_empty() {
+                break answer;
+            }
+            apart.into_iter().for_each(|(a, b)| self.alike(a, b));
+        };
+        self.reads = all.into_iter().collect();
+        answer
+    }
+
+    /// What a term is in the values found.
+    fn number(&self, n: N) -> u128 {
+        self.found(n).unwrap_or_default().iter().enumerate().map(|(k, l)| u128::from(self.sat.is_true(*l)) << k).sum()
     }
 
     fn of(&mut self, n: N) -> Vec<Lit> {

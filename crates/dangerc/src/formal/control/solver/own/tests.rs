@@ -231,19 +231,88 @@ fn array_equality_and_distinct_are_exact() {
     assert_eq!(Own::new().check(fallback, u64::MAX), None);
 }
 
-/// Each read of an array is compared with every other. That comes before the search and its limit.
+/// Each read of an array may have to agree with every other. Few of them do have to.
 #[test]
-fn a_question_too_long_to_write_is_given_up_early() {
+fn a_question_with_many_reads_is_not_written_out() {
     let mut script = String::from("(declare-const m (Array (_ BitVec 64) (_ BitVec 64)))\n");
     for k in 0..300 {
         script += &format!("(declare-const i{k} (_ BitVec 64))\n(assert (bvult (select m i{k}) (_ bv{} 64)))\n", 1000 + k);
     }
     let mut own = Own::new();
     let long = format!("(push)\n{script}");
-    assert_eq!(own.check(&long, 10_000), None);
+    // All pairs at once are too long, and are given up before the search.
+    assert_eq!(own.core(&long, 10_000, 10_000), None);
     assert!(own.sat.literals() < literals(10_000) + 10_000, "{}", own.sat.literals());
     // Nothing of it is left for the next question.
     let next = format!("{long}(pop)\n(declare-const p Bool)\n(assert p)\n");
     assert_eq!(own.check(&next, 10_000), Some(true));
     assert_eq!(own.check(&format!("{next}(assert (not p))\n"), 10_000), Some(false));
+}
+
+/// All pairs of these reads take a million literals.
+#[test]
+fn many_reads_are_answered_without_all_their_pairs() {
+    let mut script = String::from("(declare-const m (Array (_ BitVec 64) (_ BitVec 64)))\n");
+    for k in 0..64 {
+        script += &format!("(declare-const i{k} (_ BitVec 64))\n(assert (bvult (_ bv{k} 64) (select m i{k})))\n(assert (bvult i{k} (_ bv{} 64)))\n", k + 1);
+    }
+    let mut own = Own::new();
+    assert_eq!(own.check(&script, 10_000_000), Some(true));
+    assert!(own.sat.literals() < 500_000, "{}", own.sat.literals());
+    let none = format!("{script}(assert (not (= (select m i0) (select m (bvand i0 i1)))))\n");
+    assert_eq!(own.check(&none, 10_000_000), Some(false));
+}
+
+/// Saying that reads agree only where the values found have them differ comes to the same as saying it of all.
+#[test]
+fn reads_agree_as_needed_or_all_at_once() {
+    let mut said = [0, 0];
+    for seed in 0..1500 {
+        let mut some = Draw(seed);
+        let mut script = String::from("(declare-const m (Array (_ BitVec 4) (_ BitVec 4)))\n(declare-const n (Array (_ BitVec 4) (_ BitVec 4)))\n");
+        for k in 0..5 {
+            script += &format!("(declare-const i{k} (_ BitVec 4))\n");
+        }
+        for _ in 0..6 + some.below(16) {
+            let mut read = |deep: bool| {
+                let at = if some.below(4) == 0 { format!("#x{}", some.below(4)) } else { format!("i{}", some.below(5)) };
+                let at = if deep && some.below(3) == 0 { format!("(select n {at})") } else { at };
+                format!("(select {} {at})", ["m", "n"][some.below(2)])
+            };
+            let (a, b) = (read(true), read(false));
+            let claim = match some.below(5) {
+                0 => format!("(= {a} {b})"),
+                1 => format!("(not (= {a} {b}))"),
+                2 => format!("(or (= i{} i{}) (bvult {a} {b}))", some.below(5), some.below(5)),
+                3 => format!("(= i{} i{})", some.below(5), some.below(5)),
+                _ => format!("(bvult {a} {b})"),
+            };
+            script += &format!("(assert {claim})\n");
+        }
+        let mut own = Own::new();
+        own.listen(&script);
+        let asked: Vec<N> = own.scopes.iter().flatten().map(|(n, _)| *n).collect();
+        let mut put = Vec::new();
+        let left = settled(&mut own.dag, asked.clone(), &mut [], &mut put);
+        let answers = [false, true].map(|needed| {
+            let mut bits = Bits::new(&own.dag, Sat::default());
+            left.iter().for_each(|n| bits.assert(*n));
+            let answer = if needed {
+                bits.agreeing(1 << 24, 1 << 24)
+            } else {
+                assert!(bits.agree(1 << 24));
+                bits.sat.solve(&[], 1 << 24)
+            };
+            let sat = answer.expect("a small question").is_ok();
+            if sat {
+                assert!(own.values(&own.read(&bits, &put), &asked).iter().all(|v| *v == 1), "{script}");
+            } else {
+                assert!(bits.sat.verify_unsat(), "{script}");
+            }
+            sat
+        });
+        assert_eq!(answers[0], answers[1], "{script}");
+        said[usize::from(answers[0])] += 1;
+    }
+    assert!(said.iter().all(|n| *n > 200), "{said:?}");
 }

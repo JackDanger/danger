@@ -19,6 +19,9 @@ use sat::{Lit, Sat};
 const EACH: u64 = 25;
 /// The most that they may have in any question.
 const LITERALS: u64 = 1 << 25;
+/// How many literals may be written to say that reads at one index agree. Past that, it is said of those
+/// that turn out to need it.
+const PAIRS: usize = 1 << 17;
 /// How often what a question states outright is put in place of what it equals.
 const ROUNDS: usize = 12;
 /// The longest words to divide by one that is not known. In bits, longer ones seldom come to an end.
@@ -206,7 +209,14 @@ impl Own {
         let mut bits = Bits::new(&self.dag, std::mem::take(&mut self.sat));
         bits.bound(&left);
         left.iter().for_each(|n| bits.assert(*n));
-        let answer = if bits.agree(literals(most)) { bits.sat.solve(&[], most) } else { None };
+        let long = literals(most);
+        let answer = if bits.pairs() > PAIRS {
+            bits.agreeing(most, long)
+        } else if bits.agree(long) {
+            bits.sat.solve(&[], most)
+        } else {
+            None
+        };
         self.work += bits.sat.work + bits.sat.vars() as u64;
         let found = match answer {
             None => None,
