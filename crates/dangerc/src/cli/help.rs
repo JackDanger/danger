@@ -45,6 +45,7 @@ Verify and CI
   lock            Pin workspace models and .proof files in danger.lock.json (--check in CI)
   certificate     Export or replay a Boolean Alethe proof
   verify-receipt  Check digests and replay embedded certificates
+  validate-arm64  Check a linked AArch64 binary's atomics, barriers and W^X after linking
   bisect          Binary-search git history to find the first commit that broke a proof or check
 
 More tools
@@ -555,6 +556,7 @@ Use the same --fine, --model, --spec and --variant options for replay.",
         "lock" => "Generate or verify a tamper-evident workspace proof lockfile (danger.lock.json).\n\nUsage: danger lock [FOLDER] [--check | --embed] [--output FILE] [--json]\n\nScans FOLDER (default: .) for every .dg model, contracted .rs file, and .proof\nfile, recording each file's SHA-256 digest, paired .proof SHA-256, pinned Z3\nsolver version, static AnTT audit cleanliness (0 axioms / 0 proof holes), claim\ncount, and overall lock_sha256 under schema `danger-proof-lock/v1`.\n\n  --embed          Include checked Alethe certificates for offline replay.\n  --check          Verify an existing lockfile against the workspace without\n                   writing. Exits 0 if every file and lock_sha256 matches,\n                   or 2 listing exact drifted, missing, or added files.\n  --output FILE    Path to danger.lock.json (default: FOLDER/danger.lock.json)\n  --json           Print the lockfile or check result as JSON\n\n  danger lock examples\n  danger lock examples --check",
         "certificate" => "Usage: danger certificate FILE.smt2|FILE.rs [--export CVC5] [--receipt FILE]\n\nCheck FILE.smt2.alethe without a solver, or generate it with cvc5 first.\nSupports up to six Boolean constants and propositional steps. See docs/cli.md.",
         "verify-receipt" => "Usage: danger verify-receipt FILE [INPUT]\n\nCheck the self-digest and input digest, then replay any embedded Boolean Alethe proof.\nOrdinary receipts have no embedded derivation. They do not authenticate the producer.",
+        "validate-arm64" => "Check a linked AArch64 executable (Mach-O or ELF64) after linking.\n\nUsage: danger validate-arm64 BINARY [OPTIONS]\n\nDecodes the executable text and fails on a relaxed read-modify-write, a trap\n(BRK, HLT), a system register other than TPIDR_EL0, an indirect BR without a\nlocal jump table, a writable executable segment, or an entry point outside the\ntext. AArch64 --verdict builds run the same checks.\n\n  --relink BINARY2          Require byte-identical text from a second link\n  --mir-expectations FILE   Compare each symbol with an LLVM IR (.ll) or JSON file\n  --strict-symbol SUBSTR    Forbid plain LDR/STR and erased barriers in these symbols\n  --expect-text-sha256 HEX  Require this digest of the executable text\n  --require-dmb-ish         Require at least one DMB ISH or DMB SY\n  --require-svc             Require at least one SVC\n  --weak                    Allow relaxed read-modify-writes\n  --allow-traps             Allow BRK and HLT\n  --allow-indirect-br       Allow indirect BR without a jump table\n  --receipt FILE            Write a proof receipt\n  --json                    Print the result as JSON (danger-arm64-validate/v1)\n\n  danger validate-arm64 target/release/app --json",
         "bisect" => "Binary-search git history to find the first commit where a check or proof broke.\n\nUsage: danger bisect <GOOD-REF> <FILE> [--prove | --check] [OPTIONS]\n\nSearches `git rev-list <GOOD-REF>..HEAD` by extracting each candidate commit's\nfile (and companion .proof file in --prove mode) into a temporary directory via\n`git show <sha>:<rel-path>` without modifying the working tree.\n\nDistinguishes actual check/proof failures (exit 1, 2, 3) from transient or\ntooling errors (exit 4, missing file), skipping transient commits instead of\nfalsely blaming them.\n\n  --check          Run `danger check` at each commit (default)\n  --prove          Run `danger prove` at each commit\n  --bad REF        Upper bound commit (default: HEAD)\n  --variant NAME   Pass --variant NAME to each run (repeatable)\n  --model NAME     Pass --model NAME to each run\n  --spec NAME      Pass --spec NAME to each run\n  --json           Print the bisect result and step history as JSON\n\n  danger bisect v0.1.0 examples/counter.dg --check\n  danger bisect HEAD~10 examples/peterson.dg --prove --json",
         "coverage" => "Fill a matrix of `cover` goals from checks of several models, and fail on an empty cell.\n\nUsage: danger coverage FILE.dg --jobs JOBS [--results DIR] [--fresh] [OPTIONS]\n       danger coverage FILE.dg --results DIR [OPTIONS]\n\nOptions: --coverage NAME, --spec S, --variant V, --json, and after `--` the\noptions of each check (--max-states N, --no-liveness, ..).\n\nA `cover NAME: EXPR;` is a state some run should reach; `danger check` prints\nCOVERED or UNCOVERED for each, and `covered` in its JSON. One state is enough,\nso a check that stopped early still shows what it reached.\n\n  cover run[p in 1..23]: bit(w[XL + 11], 32 + p);\n  cover flt[p in 1..23]: bit(w[XL + 29], 32 + p);\n  coverage faults for p in 1..23 {\n      column \"0 faults\": run[p] when FAULTS == 0;\n      column \"1 fault\": flt[p] when FAULTS >= 1;\n      names \"insert\", \"cover (merge)\", \"sync\";\n      optional p in [9, 10] because \"not in the first release\";\n      optional \"0 faults\" p in [7, 8] because \"only after a session loss\";\n  }\n\nEach line of JOBS is `MODEL` or `FILE MODEL` (FILE relative to JOBS; `default`\nis the model without a name). Each job is checked, and with --results DIR its\nJSON is kept there as STEM@MODEL.json and read again unless --fresh. With\n--results alone, every *.json of DIR is read. A cell (p, column) holds each\nmodel whose `model` values make the column's `when` true and whose check\nreached GOAL[p]. It prints the matrix as Markdown and exits 1 when a cell\nthat is not `optional` is empty, or a job gave no answer.\n\n  danger coverage model.dg --jobs jobs.local --results res --spec Engine",
         "lint" => "Find the bounds a model wrote at its own small size instead of naming its shape.\n\nUsage: danger lint FILE.dg [--prod SHAPE.dg] [--json]\n\nA model runs at a small shape and production at a large one. A literal that\nhappens to equal the model's size passes every check and is wrong in\nproduction. Declare the shape:\n\n  shape NR: u64 = 3 prod 64;   // a const NR = 3 that production makes 64\n\nor give a file of the same constants with production values (--prod), and\nthe lint reports, in every function a model does not run:\n\n  literal-bound  a range's end, a count or a comparison (<, <=, >, >=, the\n                 literal on either side) that is a literal (or a constant\n                 that is no shape) equal to a shape, or a shape - 1\n  literal-cap    a counter or index of a loop over a shape that production\n                 grows, capped (< N, >= N, == N) or wrapped (& N-1, % N) below production\n  sentinel       a bound that starts at MAX, is lowered only under a\n                 condition, then bounds a comparison: a failed read leaves it\n                 MAX, and the bound admits everything\n\nA value that only looks like a size (a retry cap, a code) is marked so:\n\n  #[not_shape] const MAXA: u64 = 8;   // no bound that reads MAXA is a finding\n  if status >= 7 { .. }  // not_shape   (no bound on this line is)\n\nThe lint counts the sites the marks suppress, and warns of a mark that\nsuppresses nothing.\n\nIt exits 1 on any finding. It cannot see what a value means: that an error\nstatus reads as absence, or that two shapes are equal only by chance.\n\n  danger lint protocol.dg --prod shape_prod.dg",
@@ -580,4 +582,31 @@ Homebrew installs Bash, Zsh and Fish completions with the formula."#,
         "version" => "Usage: danger --version\n\nPrint the installed release and platform.",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_listed_command_lines_up_and_has_a_page() {
+        let groups = ["Start here", "Work on a project", "Verify and CI", "More tools"];
+        let mut in_group = false;
+        for line in super::OVERVIEW.lines() {
+            if groups.contains(&line) {
+                in_group = true;
+                continue;
+            }
+            if line.is_empty() || !line.starts_with("  ") {
+                in_group = line.is_empty() && in_group;
+                continue;
+            }
+            if !in_group || line.starts_with("  fmt,") {
+                continue;
+            }
+            let names = &line[2..18];
+            assert!(line.as_bytes()[18] != b' ' && names.ends_with(' '), "the description is out of line: {line:?}");
+            for name in names.trim().split(", ").map(super::super::projects::alias).filter(|n| *n != "toolchain") {
+                assert!(super::page(name).is_some(), "`danger help {name}` has no page");
+            }
+        }
+    }
 }
