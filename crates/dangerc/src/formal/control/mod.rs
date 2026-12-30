@@ -31,6 +31,7 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -649,6 +650,7 @@ fn stated(program: &Program) -> Vec<Goal<'_>> {
 }
 
 /// The parts of a job that every attempt shares.
+#[derive(Clone)]
 struct Attempts<'t, 'j> {
     job: &'t Job<'j>,
     /// Those that take an induction.
@@ -683,6 +685,8 @@ struct Attempts<'t, 'j> {
     ordered: bool,
     /// Whether an attempt at every claim ran out of work.
     tired: bool,
+    /// Ends an attempt that was begun ahead of its turn.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl<'t, 'j> Attempts<'t, 'j> {
@@ -710,18 +714,18 @@ impl<'t, 'j> Attempts<'t, 'j> {
             place += 1;
             !decided.iter().any(|d| d.place + 1 == place)
         });
-        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, tired: false })
+        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, tired: false, stop: None })
     }
 
     /// The same for some of the goals of `all`.
     fn with(job: &'t Job<'j>, goals: Vec<Goal<'j>>, all: &Attempts<'_, '_>) -> Self {
-        Attempts { job, goals, decided: Arc::default(), offsets: all.offsets.clone(), guard: all.guard, left: job.budget, pins: all.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, tired: false }
+        Attempts { job, goals, decided: Arc::default(), offsets: all.offsets.clone(), guard: all.guard, left: job.budget, pins: all.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, tired: false, stop: None }
     }
 
     /// The same, with these goals and with the steps of `promise` counted.
     fn promised(&self, goals: Vec<Goal<'j>>, promise: &response::Promise) -> Attempts<'t, 'j> {
         let (counts, promise) = (self.counts.clone(), Some(promise.clone()));
-        Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: self.helpers.clone(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), counts, promise, ..*self }
+        Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: self.helpers.clone(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), counts, promise, stop: self.stop.clone(), ..*self }
     }
 
     /// What the claims and `seeds` say.
@@ -760,7 +764,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// All that the outcome of an attempt depends on, apart from the programs that make it.
     fn worded(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> String {
         // Every field by name, so that a new one has to be thought of here.
-        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered, tired: _, deeper: _, unproved: _, lost: _, refused: _, outright: _, sure } = self;
+        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered, tired: _, deeper: _, unproved: _, lost: _, refused: _, outright: _, sure, stop: _ } = self;
         let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, every: _, most: _, model: _, spec: _ } = job;
         let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
         format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{sure:?}\n{seeds:?}\n{}\n{}", saved::trail::known(), meter.left())
@@ -849,7 +853,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// One attempt, and a second one that covers wrapping arithmetic if the first leaves an
     /// overflow open.
     fn attempt(&mut self, pinned: &[String], plan: &Plan, seeds: Option<&Seeds>, share: u64) -> Result<Tried, Halt> {
-        let meter = Meter::new(share, self.guard);
+        let meter = Meter::new(share, self.guard).stopped_by(self.stop.clone());
         let tried = self.once(pinned, plan, Overflow::Excluded, seeds, &meter);
         self.left -= meter.spent();
         let tried = tried?;
@@ -864,7 +868,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 sources.push((Source::Search, UPGRADE));
             }
             for (source, share) in sources {
-                let meter = Meter::new(self.left.min(share), self.guard);
+                let meter = Meter::new(self.left.min(share), self.guard).stopped_by(self.stop.clone());
                 let say = if plan.say == Say::Every { Say::Every } else { Say::First };
                 let wrapping = self.once(pinned, &Plan { source, say, ..*plan }, Overflow::Wraps, seeds, &meter);
                 self.left -= meter.spent();
@@ -1111,23 +1115,71 @@ impl<'t, 'j> Attempts<'t, 'j> {
         Ok(first.map_or(Turn::Nothing, Turn::Suggests))
     }
 
+    /// What the attempt at place `n` may spend of what is left.
+    fn share(&self, attempts: &[(&[String], Plan)], n: usize) -> u64 {
+        let (pinned, plan) = &attempts[n];
+        let share = match plan.source {
+            Source::Plain if !self.job.program.procs.iter().any(|p| p.mailbox.is_some()) => GUESSING.min(self.left / 12),
+            Source::Given(_) => self.left / 4,
+            Source::Outline { helped: true } => self.left / 4 * 3,
+            Source::Outline { .. } if pinned.is_empty() && self.pins.needed => UNHELD.min(self.left / 4),
+            _ if n + 1 == attempts.len() => self.left,
+            _ => self.left / 2,
+        };
+        share.min(self.job.most)
+    }
+
+    /// The attempt `now`, and beside it the one that follows if this one runs out of work, which begins as it
+    /// would then. It ends unfinished if nobody will ask for it.
+    #[allow(clippy::type_complexity)]
+    fn both(&mut self, now: (&[String], &Plan, u64), next: (&[String], &Plan, &(dyn Fn(&Self) -> u64 + Sync)), seeds: Option<&Seeds>) -> (Result<Tried, Halt>, Option<(Self, Result<Tried, Halt>)>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (pinned, plan, share) = now;
+        let mut own = Attempts { left: self.left.saturating_sub(share), stop: Some(stop.clone()), ..self.clone() };
+        #[cfg(test)]
+        let is_blind = is_blind();
+        std::thread::scope(|scope| {
+            let later = scope.spawn(move || {
+                #[cfg(test)]
+                let _blind = blind(is_blind);
+                let share = next.2(&own);
+                let tried = own.attempt(next.0, next.1, seeds, share);
+                (own, tried)
+            });
+            let tried = self.attempt(pinned, plan, seeds, share);
+            let wanted = matches!(tried, Err(Halt::Work));
+            stop.store(!wanted, Relaxed);
+            let later = later.join().unwrap_or_else(|why| std::panic::resume_unwind(why));
+            (tried, wanted.then_some(later))
+        })
+    }
+
     /// The first attempt that settles every claim, or the one that comes closest, and why others
     /// gave nothing.
     fn first<'p>(&mut self, attempts: &[(&'p [String], Plan)], seeds: Option<&Seeds>) -> Result<(Best<'p>, Vec<String>), Halt> {
         let mut best: Best<'p> = None;
         let mut refusals: Vec<String> = Vec::new();
+        let mut ahead = None;
         for (n, (pinned, plan)) in attempts.iter().enumerate() {
-            let share = match plan.source {
-                Source::Plain if !self.job.program.procs.iter().any(|p| p.mailbox.is_some()) => GUESSING.min(self.left / 12),
-                Source::Given(_) => self.left / 4,
-                Source::Outline { helped: true } => self.left / 4 * 3,
-                Source::Outline { .. } if pinned.is_empty() && self.pins.needed => UNHELD.min(self.left / 4),
-                _ if n + 1 == attempts.len() => self.left,
-                _ => self.left / 2,
-            };
-            let share = share.min(self.job.most);
+            let share = self.share(attempts, n);
             let bare = matches!(&plan.source, Source::Given(facts) if facts.is_empty());
-            let tried = match if bare { self.plainly(pinned, plan, seeds, share) } else { self.attempt(pinned, plan, seeds, share) } {
+            let tried = if let Some((own, tried)) = ahead.take() {
+                *self = Attempts { tired: self.tired, stop: self.stop.clone(), ..own };
+                tried
+            } else if bare {
+                self.plainly(pinned, plan, seeds, share)
+            } else if let [(all, Plan { source: Source::Outline { helped: false }, .. }), (some, next @ Plan { source: Source::Outline { helped: false }, .. }), ..] = &attempts[n..] {
+                if all.is_empty() && !some.is_empty() {
+                    let (tried, next) = self.both((pinned, plan, share), (some, next, &|own| own.share(attempts, n + 1)), seeds);
+                    ahead = next;
+                    tried
+                } else {
+                    self.attempt(pinned, plan, seeds, share)
+                }
+            } else {
+                self.attempt(pinned, plan, seeds, share)
+            };
+            let tried = match tried {
                 Ok(tried) => tried,
                 Err(Halt::Clock) => return Err(Halt::Clock),
                 Err(halt) => {
@@ -1166,7 +1218,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     fn beside<'p>(&self, carried: &[Goal<'j>], next: &[Goal<'j>], attempts: &[(&'p [String], Plan)], seeds: Option<&Seeds>) -> VecDeque<Result<(Best<'p>, u64), Halt>> {
         let alone = |goal: Goal<'j>| {
             let goals = carried.iter().copied().chain([goal]).collect();
-            let mut own = Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), counts: self.counts.clone(), promise: None, ..*self };
+            let mut own = Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), counts: self.counts.clone(), promise: None, stop: self.stop.clone(), ..*self };
             own.first(attempts, seeds).map(|(best, _)| (best, own.left))
         };
         if let [goal] = next {
@@ -1261,7 +1313,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             let held = attempts.iter().map(|(pinned, _)| *pinned).find(|pinned| *holds != pinned.is_empty()).unwrap_or(&[]);
             let helpers = if few.values().all(Vec::is_empty) { tried.helpers.clone() } else { Vec::new() };
             let given = Plan { source: Source::Given(helpers), reduce: self.job.reduce, say: Say::Steps };
-            let mut own = Attempts { goals: beside, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), counts: self.counts.clone(), promise: None, ..*self };
+            let mut own = Attempts { goals: beside, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), counts: self.counts.clone(), promise: None, stop: self.stop.clone(), ..*self };
             own.left = self.left / (open.len() as u64 + 1);
             let before = own.left;
             let best = match own.attempt(held, &given, Some(&known), before.min(self.job.most)) {

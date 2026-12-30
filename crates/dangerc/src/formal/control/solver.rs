@@ -16,6 +16,7 @@ pub mod z3_dg;
 use before::Before;
 pub use tiring::Tiring;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Each way to answer a query and the work it may take, cheapest first. The incremental solver
@@ -292,6 +293,8 @@ pub struct Meter {
     limit: u64,
     spent: AtomicU64,
     guard: Instant,
+    /// Set once nobody waits for the attempt any more.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 /// Whether something ended early for a reason that another run need not have: time, or a lost z3.
@@ -303,7 +306,17 @@ pub fn was_cut() -> bool {
 
 impl Meter {
     pub fn new(limit: u64, guard: Instant) -> Self {
-        Meter { limit, spent: AtomicU64::new(0), guard }
+        Meter { limit, spent: AtomicU64::new(0), guard, stop: None }
+    }
+
+    /// Has nothing left once `stop` is set.
+    pub fn stopped_by(self, stop: Option<Arc<AtomicBool>>) -> Self {
+        Meter { stop, ..self }
+    }
+
+    /// One with a limit of its own that ends with this one's attempt.
+    pub fn apart(&self, limit: u64) -> Self {
+        Meter::new(limit, self.guard).stopped_by(self.stop.clone())
     }
 
     pub fn charge(&self, work: u64) -> Result<(), Halt> {
@@ -311,7 +324,8 @@ impl Meter {
             CUT.store(true, Relaxed);
             return Err(Halt::Clock);
         }
-        if self.spent.fetch_add(work, Relaxed) + work > self.limit { Err(Halt::Work) } else { Ok(()) }
+        let stopped = self.stop.as_ref().is_some_and(|stop| stop.load(Relaxed));
+        if self.spent.fetch_add(work, Relaxed) + work > self.limit || stopped { Err(Halt::Work) } else { Ok(()) }
     }
 
     /// Spends all that is left, and more.
@@ -1023,6 +1037,17 @@ mod tests {
         }
         assert_eq!(Meter::new(9, Instant::now() - Duration::from_secs(1)).charge(1), Err(Halt::Clock));
         assert!(Halt::Clock.to_string().starts_with("undecided: ") && Halt::Work.to_string().starts_with("cannot prove: "));
+    }
+
+    /// So an attempt begun ahead of its turn ends soon after the one before it proves the claims.
+    #[test]
+    fn a_stopped_meter_has_nothing_left_and_neither_has_one_of_its_attempt() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let meter = Meter::new(100, Instant::now() + Duration::from_secs(60)).stopped_by(Some(stop.clone()));
+        let apart = meter.apart(100);
+        assert!(meter.charge(1).is_ok() && apart.charge(1).is_ok());
+        stop.store(true, Relaxed);
+        assert!(matches!(meter.charge(1), Err(Halt::Work)) && matches!(apart.charge(1), Err(Halt::Work)));
     }
 
     /// Which factors a prime has takes any solver longer than the budget.

@@ -1004,7 +1004,7 @@ impl Search<'_, '_> {
         let facts = if let (Some(most), true) = (plan.reduce, complete) {
             let names = std::mem::take(&mut self.names);
             let leaned = self.leans.take().filter(|_| !builtins.is_empty()).map(|l| l.on);
-            let meter = Meter::new(most, self.meter.guard());
+            let meter = self.meter.apart(most);
             let kept = Kept { start: &start, cases: &cases, pool: &pool, alive: &alive, proving: &proving, open: &open, leaned: leaned.as_ref(), meter: &meter };
             let facts = reduce::facts(self, &names, &kept);
             self.names = names;
