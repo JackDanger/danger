@@ -47,12 +47,66 @@ fn fp_unary_op(words: &[u32], targets: &[bool], i: usize) -> Option<(bool, u32, 
         return None;
     };
     let op = *words.get(i.wrapping_add(1))?;
-    if op != fsqrt(is_double, 0, 0) && op != fneg(is_double, 0, 0) {
+    if op != fsqrt(is_double, 0, 0) && op != fneg(is_double, 0, 0) && op != fabs(is_double, 0, 0) {
         return None;
     }
     if *words.get(i.wrapping_add(2))? != fmov_to_gpr(is_double, X0, 0) { return None; }
     if *targets.get(i.wrapping_add(1))? || *targets.get(i.wrapping_add(2))? { return None; }
     Some((is_double, (a >> 5) & 31, op))
+}
+
+fn fp_ternary_op(words: &[u32], targets: &[bool], i: usize) -> Option<(bool, u32, u32, u32, u32)> {
+    let a = *words.get(i)?;
+    let is_double = if (a & !0x3e0) == fmov_from_gpr(true, 0, 0) {
+        true
+    } else if (a & !0x3e0) == fmov_from_gpr(false, 0, 0) {
+        false
+    } else {
+        return None;
+    };
+    let b = *words.get(i.wrapping_add(1))?;
+    if (b & !0x3e0) != fmov_from_gpr(is_double, 1, 0) { return None; }
+    let c = *words.get(i.wrapping_add(2))?;
+    if (c & !0x3e0) != fmov_from_gpr(is_double, 2, 0) { return None; }
+    let op = *words.get(i.wrapping_add(3))?;
+    if op != fmadd(is_double, 0, 0, 1, 2) { return None; }
+    if *words.get(i.wrapping_add(4))? != fmov_to_gpr(is_double, X0, 0) { return None; }
+    for d in 1usize..5 {
+        if *targets.get(i.wrapping_add(d))? { return None; }
+    }
+    Some((is_double, (a >> 5) & 31, (b >> 5) & 31, (c >> 5) & 31, op))
+}
+
+fn fmov_home_from_gpr(w: u32) -> Option<(bool, u32, u32)> {
+    let is_double = if (w & 0xffff_fc00) == 0x9e67_0000 {
+        true
+    } else if (w & 0xffff_fc00) == 0x1e27_0000 {
+        false
+    } else {
+        return None;
+    };
+    let fd = w & 31;
+    if fd >= 8 && fd <= 15 {
+        Some((is_double, fd, (w >> 5) & 31))
+    } else {
+        None
+    }
+}
+
+fn fmov_home_to_gpr(w: u32) -> Option<(bool, u32, u32)> {
+    let is_double = if (w & 0xffff_fc00) == 0x9e66_0000 {
+        true
+    } else if (w & 0xffff_fc00) == 0x1e26_0000 {
+        false
+    } else {
+        return None;
+    };
+    let fn_r = (w >> 5) & 31;
+    if fn_r >= 8 && fn_r <= 15 {
+        Some((is_double, w & 31, fn_r))
+    } else {
+        None
+    }
 }
 
 fn load_is_double(w: u32) -> Option<bool> {
@@ -253,6 +307,12 @@ impl CodeBuf {
         let mut regs = [0usize; 32];
         let mut loaded = [usize::MAX; 16];
         let mut slot_double = [true; 16];
+        let mut home_fp = [0u32; 32];
+        let mut home_ver = [0usize; 32];
+        let mut home_double = [true; 32];
+        let mut home_gen = [1usize; 8];
+        let mut home_seq = 1usize;
+        let mut home_first = 1usize;
         let mut transfers = vec![0u32; n];
         let mut transfer_double = vec![true; n];
         // A register remembers the last result or load it still represents.
@@ -265,14 +325,57 @@ impl CodeBuf {
         while let Some(&w) = self.words.get(i) {
             if targets.get(i).copied().unwrap_or(true) && i != skip_target {
                 first = sequence;
+                home_seq = home_seq.wrapping_add(1);
+                home_first = home_seq;
             }
             skip_target = usize::MAX;
             let skip_dest = trap_skip.get(i).copied().unwrap_or(0);
             if skip_dest != 0 {
                 // Jump over the cold trap block straight to its unique continuation `skip_dest`
-                // while preserving `regs` and `D16..D31` / `S16..S31` live across the check.
+                // while preserving `regs` and `D8..D31` / `S8..S31` live across the check.
                 skip_target = skip_dest;
                 i = skip_dest;
+                continue;
+            }
+            if let Some((is_double, a, b, c, mut op)) = fp_ternary_op(&self.words, &targets, i) {
+                for (source, shift, pc) in [(a, 5, i), (b, 16, i.wrapping_add(1)), (c, 10, i.wrapping_add(2))] {
+                    let stamp = regs.get(source as usize).copied().unwrap_or(0);
+                    let idx = stamp & 15;
+                    if stamp >= first
+                        && sequence.wrapping_sub(stamp) <= 16
+                        && slot_double.get(idx).copied().unwrap_or(!is_double) == is_double
+                    {
+                        let fp = 16 | (idx as u32);
+                        op = (op & !(31u32 << shift)) | (fp << shift);
+                        if let Some(&site) = loaded.get(idx) {
+                            if let Some(dest) = transfers.get_mut(site) { *dest = fp; }
+                            if let Some(td) = transfer_double.get_mut(site) { *td = is_double; }
+                        }
+                        if let Some(flag) = remove.get_mut(pc) { *flag = true; }
+                    } else {
+                        let hfp = home_fp.get(source as usize).copied().unwrap_or(0);
+                        let hver = home_ver.get(source as usize).copied().unwrap_or(0);
+                        let hdbl = home_double.get(source as usize).copied().unwrap_or(!is_double);
+                        if hfp >= 8 && hfp <= 15 && hdbl == is_double && hver >= home_first
+                            && home_gen.get((hfp.wrapping_sub(8)) as usize).copied().unwrap_or(0) == hver
+                        {
+                            op = (op & !(31u32 << shift)) | (hfp << shift);
+                            if let Some(flag) = remove.get_mut(pc) { *flag = true; }
+                        }
+                    }
+                }
+                let idx = sequence & 15;
+                let result = 16 | (idx as u32);
+                if let Some(word) = self.words.get_mut(i.wrapping_add(3)) { *word = op | result; }
+                if let Some(word) = self.words.get_mut(i.wrapping_add(4)) {
+                    *word = fmov_to_gpr(is_double, X0, result);
+                }
+                if let Some(loc) = loaded.get_mut(idx) { *loc = usize::MAX; }
+                if let Some(sd) = slot_double.get_mut(idx) { *sd = is_double; }
+                regs[0] = sequence;
+                home_fp[0] = 0;
+                sequence = sequence.wrapping_add(1);
+                i = i.wrapping_add(5);
                 continue;
             }
             if let Some((is_double, a, b, mut op)) = fp_binary_op(&self.words, &targets, i) {
@@ -291,6 +394,16 @@ impl CodeBuf {
                             if let Some(td) = transfer_double.get_mut(site) { *td = is_double; }
                         }
                         if let Some(flag) = remove.get_mut(pc) { *flag = true; }
+                    } else {
+                        let hfp = home_fp.get(source as usize).copied().unwrap_or(0);
+                        let hver = home_ver.get(source as usize).copied().unwrap_or(0);
+                        let hdbl = home_double.get(source as usize).copied().unwrap_or(!is_double);
+                        if hfp >= 8 && hfp <= 15 && hdbl == is_double && hver >= home_first
+                            && home_gen.get((hfp.wrapping_sub(8)) as usize).copied().unwrap_or(0) == hver
+                        {
+                            op = (op & !(31u32 << shift)) | (hfp << shift);
+                            if let Some(flag) = remove.get_mut(pc) { *flag = true; }
+                        }
                     }
                 }
                 if compare {
@@ -307,6 +420,7 @@ impl CodeBuf {
                 if let Some(loc) = loaded.get_mut(idx) { *loc = usize::MAX; }
                 if let Some(sd) = slot_double.get_mut(idx) { *sd = is_double; }
                 regs[0] = sequence;
+                home_fp[0] = 0;
                 sequence = sequence.wrapping_add(1);
                 i = i.wrapping_add(4);
                 continue;
@@ -325,6 +439,16 @@ impl CodeBuf {
                         if let Some(td) = transfer_double.get_mut(site) { *td = is_double; }
                     }
                     if let Some(flag) = remove.get_mut(i) { *flag = true; }
+                } else {
+                    let hfp = home_fp.get(a as usize).copied().unwrap_or(0);
+                    let hver = home_ver.get(a as usize).copied().unwrap_or(0);
+                    let hdbl = home_double.get(a as usize).copied().unwrap_or(!is_double);
+                    if hfp >= 8 && hfp <= 15 && hdbl == is_double && hver >= home_first
+                        && home_gen.get((hfp.wrapping_sub(8)) as usize).copied().unwrap_or(0) == hver
+                    {
+                        op = (op & !(31u32 << 5)) | (hfp << 5);
+                        if let Some(flag) = remove.get_mut(i) { *flag = true; }
+                    }
                 }
                 let out_idx = sequence & 15;
                 let result = 16 | (out_idx as u32);
@@ -335,12 +459,71 @@ impl CodeBuf {
                 if let Some(loc) = loaded.get_mut(out_idx) { *loc = usize::MAX; }
                 if let Some(sd) = slot_double.get_mut(out_idx) { *sd = is_double; }
                 regs[0] = sequence;
+                home_fp[0] = 0;
                 sequence = sequence.wrapping_add(1);
                 i = i.wrapping_add(3);
                 continue;
             }
+            // Write to promoted FP home D8..D15 / S8..S15: replace GPR->FP crossing with FP->FP fmov
+            // when the source GPR is already live in D8..D31 / S8..S31.
+            if let Some((is_double, fd, rn)) = fmov_home_from_gpr(w) {
+                let mut same_reg = false;
+                let stamp = regs.get(rn as usize).copied().unwrap_or(0);
+                let idx = stamp & 15;
+                if rn != XZR
+                    && stamp >= first
+                    && sequence.wrapping_sub(stamp) <= 16
+                    && slot_double.get(idx).copied().unwrap_or(!is_double) == is_double
+                {
+                    let src_fp = 16 | (idx as u32);
+                    if let Some(&site) = loaded.get(idx) {
+                        if let Some(dest) = transfers.get_mut(site) { *dest = src_fp; }
+                        if let Some(td) = transfer_double.get_mut(site) { *td = is_double; }
+                    }
+                    if let Some(word) = self.words.get_mut(i) {
+                        *word = fmov_reg(is_double, fd, src_fp);
+                    }
+                } else if rn != XZR {
+                    let hfp = home_fp.get(rn as usize).copied().unwrap_or(0);
+                    let hver = home_ver.get(rn as usize).copied().unwrap_or(0);
+                    let hdbl = home_double.get(rn as usize).copied().unwrap_or(!is_double);
+                    if hfp >= 8 && hfp <= 15 && hdbl == is_double && hver >= home_first
+                        && home_gen.get((hfp.wrapping_sub(8)) as usize).copied().unwrap_or(0) == hver
+                    {
+                        if hfp == fd {
+                            if let Some(flag) = remove.get_mut(i) { *flag = true; }
+                            same_reg = true;
+                        } else if let Some(word) = self.words.get_mut(i) {
+                            *word = fmov_reg(is_double, fd, hfp);
+                        }
+                    }
+                }
+                if !same_reg {
+                    home_seq = home_seq.wrapping_add(1);
+                    if let Some(g) = home_gen.get_mut((fd.wrapping_sub(8)) as usize) {
+                        *g = home_seq;
+                    }
+                }
+                i = i.wrapping_add(1);
+                continue;
+            }
+            // Read from promoted FP home D8..D15 / S8..S15 into GPR `rd`: record home alias.
+            if let Some((is_double, rd, fn_r)) = fmov_home_to_gpr(w) {
+                if rd != XZR {
+                    let slot_idx = (fn_r.wrapping_sub(8)) as usize;
+                    if let Some(g) = home_gen.get_mut(slot_idx) {
+                        if *g < home_first { *g = home_first; }
+                        if let Some(r) = regs.get_mut(rd as usize) { *r = 0; }
+                        if let Some(hf) = home_fp.get_mut(rd as usize) { *hf = fn_r; }
+                        if let Some(hv) = home_ver.get_mut(rd as usize) { *hv = *g; }
+                        if let Some(hd) = home_double.get_mut(rd as usize) { *hd = is_double; }
+                    }
+                }
+                i = i.wrapping_add(1);
+                continue;
+            }
             // Direct FP store fusion: if storing a GPR whose value is already in a live FP
-            // register (produced by an FP op, not merely a load), store the FP register directly.
+            // register (produced by an FP op or held in a promoted D8..D15), store directly.
             if let Some(is_double) = store_is_double(w) {
                 let rt = w & 31;
                 let stamp = regs.get(rt as usize).copied().unwrap_or(0);
@@ -357,13 +540,32 @@ impl CodeBuf {
                     }
                     i = i.wrapping_add(1);
                     continue;
+                } else if rt != XZR {
+                    let hfp = home_fp.get(rt as usize).copied().unwrap_or(0);
+                    let hver = home_ver.get(rt as usize).copied().unwrap_or(0);
+                    let hdbl = home_double.get(rt as usize).copied().unwrap_or(!is_double);
+                    if hfp >= 8 && hfp <= 15 && hdbl == is_double && hver >= home_first
+                        && home_gen.get((hfp.wrapping_sub(8)) as usize).copied().unwrap_or(0) == hver
+                    {
+                        if let Some(word) = self.words.get_mut(i) {
+                            *word = (w & !31u32) | 0x0400_0000 | hfp;
+                        }
+                        i = i.wrapping_add(1);
+                        continue;
+                    }
                 }
             }
             let usage = fields(w);
             if usage == 0 && !is_cond_branch.get(i).copied().unwrap_or(false) {
                 first = sequence;
+                home_seq = home_seq.wrapping_add(1);
+                home_first = home_seq;
             }
             if usage & DEST != 0 && (w & 31) != XZR {
+                let rd = (w & 31) as usize;
+                let mut new_hfp = 0u32;
+                let mut new_hver = 0usize;
+                let mut new_hdbl = true;
                 let stamp = if let Some(is_double) = load_is_double(w) {
                     let id = sequence;
                     let idx = sequence & 15;
@@ -372,16 +574,30 @@ impl CodeBuf {
                     sequence = sequence.wrapping_add(1);
                     id
                 } else if usage & COPY != 0 {
-                    *regs.get(((w >> 16) & 31) as usize).unwrap_or(&0)
+                    let src = ((w >> 16) & 31) as usize;
+                    new_hfp = home_fp.get(src).copied().unwrap_or(0);
+                    new_hver = home_ver.get(src).copied().unwrap_or(0);
+                    new_hdbl = home_double.get(src).copied().unwrap_or(true);
+                    *regs.get(src).unwrap_or(&0)
                 } else if (w & 0xffff_fc00) == 0xd340_7c00 {
-                    let src = *regs.get(((w >> 5) & 31) as usize).unwrap_or(&0);
+                    let src_idx = ((w >> 5) & 31) as usize;
+                    let src = *regs.get(src_idx).unwrap_or(&0);
+                    let src_hfp = home_fp.get(src_idx).copied().unwrap_or(0);
+                    if src_hfp >= 8 && !home_double.get(src_idx).copied().unwrap_or(true) {
+                        new_hfp = src_hfp;
+                        new_hver = home_ver.get(src_idx).copied().unwrap_or(0);
+                        new_hdbl = false;
+                    }
                     if src != 0 && !slot_double.get(src & 15).copied().unwrap_or(true) {
                         src
                     } else {
                         0
                     }
                 } else { 0 };
-                if let Some(reg) = regs.get_mut((w & 31) as usize) { *reg = stamp; }
+                if let Some(reg) = regs.get_mut(rd) { *reg = stamp; }
+                if let Some(hf) = home_fp.get_mut(rd) { *hf = new_hfp; }
+                if let Some(hv) = home_ver.get_mut(rd) { *hv = new_hver; }
+                if let Some(hd) = home_double.get_mut(rd) { *hd = new_hdbl; }
             }
             i = i.wrapping_add(1);
         }

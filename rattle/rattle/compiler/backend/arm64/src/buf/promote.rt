@@ -17,11 +17,13 @@ struct Slot {
     first: usize,
     last: usize,
     reads: usize,
+    fp_hits: usize,
     local: bool,
     contained: bool,
     in_loop: bool,
     touched: u32,
     reg: u32,
+    fp_reg: u32,
 }
 
 fn empty() -> Slot {
@@ -33,11 +35,13 @@ fn empty() -> Slot {
         first: usize::MAX,
         last: 0,
         reads: 0,
+        fp_hits: 0,
         local: true,
         contained: false,
         in_loop: false,
         touched: CALLER_SAVED_MASK,
         reg: 0,
+        fp_reg: 0,
     }
 }
 
@@ -120,6 +124,14 @@ fn word_touched(w: u32) -> u32 {
         | 0x1e20_2800 | 0x1e20_3800 | 0x1e20_0800 | 0x1e20_1800 | 0x1e20_2000 => return 0,
         _ => {}
     }
+    if (w & 0xffa0_0000) == 0x1f00_0000 {
+        return 0;
+    }
+    match w & 0xffff_fc00 {
+        0x1e61_c000 | 0x1e21_c000 | 0x1e61_4000 | 0x1e21_4000 | 0x1e60_c000 | 0x1e20_c000
+        | 0x1e60_4000 | 0x1e20_4000 => return 0,
+        _ => {}
+    }
     CALLER_SAVED_MASK
 }
 
@@ -186,7 +198,7 @@ fn assign(
     incoming: &[(usize, usize)],
     touched_by_pc: &[u32],
     wide: bool,
-) -> u32 {
+) -> (u32, u32) {
     let mut order: Vec<(usize, usize)> = Vec::new();
     for i in 0..slots.len() {
         let Some(mut s) = slots.get(i).copied() else { continue; };
@@ -277,12 +289,63 @@ fn assign(
         if let Some(slot) = slots.get_mut(i) { *slot = s; }
     }
     order.sort_unstable_by_key(|v| v.0);
+    // First allocate up to 8 hot FP slots into callee-saved D8..D15 / S8..S15.
+    let mut fp_live = [0usize; 8];
+    let mut fp_occupied = [0usize; 8];
+    let mut fp_quality = [0usize; 8];
+    let mut fp_used = 0u32;
+    for &(start, i) in &order {
+        let Some(slot) = slots.get(i).copied() else { continue; };
+        if (slot.width != 2 && slot.width != 3) || slot.fp_hits == 0 {
+            continue;
+        }
+        // Only spend a callee-saved D8..D15 on non-local (cross-block / loop-carried /
+        // loop-invariant) FP slots. Single-block temporaries are already cached in D16..D31
+        // by `keep_doubles` with zero `fmov` overhead when left in caller-saved GPRs.
+        if slot.local || (!slot.in_loop && slot.reads < 2 && slot.contained) {
+            continue;
+        }
+        let span = slot.last.wrapping_sub(start).max(6);
+        let weight = if slot.in_loop { 32768usize } else { 4096usize };
+        let value = slot.reads.wrapping_add(1).wrapping_mul(weight).checked_div(span).unwrap_or(0);
+        let mut low = value;
+        let mut best = None;
+        for n in 0usize..8 {
+            if let Some(&until) = fp_live.get(n) {
+                if until <= start {
+                    best = Some(n);
+                    break;
+                }
+                let benefit = *fp_quality.get(n).unwrap_or(&usize::MAX);
+                if benefit < low {
+                    low = benefit;
+                    best = Some(n);
+                }
+            }
+        }
+        if let Some(n) = best {
+            if let (Some(until), Some(owner), Some(score)) =
+                (fp_live.get_mut(n), fp_occupied.get_mut(n), fp_quality.get_mut(n)) {
+                if *until > start {
+                    if let Some(prior) = slots.get_mut(*owner) { prior.fp_reg = 0; }
+                }
+                *until = slot.last.wrapping_add(1);
+                *owner = i;
+                *score = value;
+                if let Some(here) = slots.get_mut(i) {
+                    here.fp_reg = 8u32.wrapping_add(n as u32);
+                }
+                fp_used = fp_used.max((n as u32).wrapping_add(1));
+            }
+        }
+    }
     let mut live = [0usize; 15];
     let mut occupied = [0usize; 15];
     let mut quality = [0usize; 15];
     let mut used = 0;
     for &(start, i) in &order {
         let Some(slot) = slots.get(i).copied() else { continue; };
+        if slot.fp_reg != 0 { continue; }
         let span = slot.last.wrapping_sub(start).max(6);
         let weight = if slot.in_loop { 32768usize } else { 4096usize };
         let value = slot.reads.wrapping_add(1).wrapping_mul(weight).checked_div(span).unwrap_or(0);
@@ -323,12 +386,12 @@ fn assign(
             }
         }
     }
-    used
+    (used, fp_used)
 }
 
-fn preserve(words: &mut Vec<u32>, count: u32, restore: bool) {
+fn preserve(words: &mut Vec<u32>, count: u32, fp_count: u32, restore: bool) {
     // The 56 bytes below the return buffer pointer are free after assigning
-    // arguments directly from X0..X5. The last single register lives at -64.
+    // arguments directly from X0..X5. The last single GPR lives at -64.
     for i in 0u32..3 {
         let delta = i.wrapping_mul(2);
         if delta < count {
@@ -343,6 +406,19 @@ fn preserve(words: &mut Vec<u32>, count: u32, restore: bool) {
     }
     if count == 7 {
         words.push(if restore { ldur(Width::B64, X25, FP, -64) } else { stur(Width::B64, X25, FP, -64) });
+    }
+    // Callee-saved FP pairs D8..D15 live at [fp, #-80] .. [fp, #-128] (inside FIXED = 128).
+    for i in 0u32..4 {
+        let delta = i.wrapping_mul(2);
+        if delta < fp_count {
+            let d = 8u32.wrapping_add(delta);
+            let off = (-10i64).wrapping_sub(delta as i64);
+            words.push(if restore {
+                ldp_d_off(d, d.wrapping_add(1), FP, off)
+            } else {
+                stp_d_off(d, d.wrapping_add(1), FP, off)
+            });
+        }
     }
 }
 
@@ -425,6 +501,40 @@ impl CodeBuf {
                         if let Some(home) = slots.get_mut(owner) { home.escapes = true; }
                     }
                 }
+                let mut is_fp_access = false;
+                if width == 2 || width == 3 {
+                    let is_double = width == 3;
+                    let rt = word & 31;
+                    if !load {
+                        if pc > 0 && !*split.get(pc).unwrap_or(&true) {
+                            let prev = self.words.get(pc.wrapping_sub(1)).copied().unwrap_or(0);
+                            let want = if is_double { 0x9e66_0000u32 } else { 0x1e26_0000u32 };
+                            if (prev & 0xffff_fc1f) == (want | rt) {
+                                is_fp_access = true;
+                            }
+                        }
+                    } else {
+                        let want = if is_double { 0x9e67_0000u32 } else { 0x1e27_0000u32 };
+                        let mut k = pc.wrapping_add(1);
+                        let end = pc.wrapping_add(8).min(self.words.len());
+                        while k < end {
+                            if *split.get(k).unwrap_or(&true) { break; }
+                            let nw = self.words.get(k).copied().unwrap_or(0);
+                            if (nw & 0xffff_ffe0) == (want | (rt << 5)) {
+                                is_fp_access = true;
+                                break;
+                            }
+                            let is_fmov_to_fp = (nw & 0xffff_fc00) == 0x9e67_0000
+                                || (nw & 0xffff_fc00) == 0x1e27_0000;
+                            let is_store = (nw & 0x3fc0_0000) == 0x3900_0000
+                                || (nw & 0x3fe0_0c00) == 0x3800_0000;
+                            if !is_fmov_to_fp && !is_store && (nw & 31) == rt {
+                                break;
+                            }
+                            k = k.wrapping_add(1);
+                        }
+                    }
+                }
                 if let Some(slot) = slots.get_mut(index(depth)) {
                     if slot.first == usize::MAX {
                         slot.first = pc;
@@ -435,6 +545,7 @@ impl CodeBuf {
                     if depth & 7 != 0 || width != slot.width { slot.ineligible = true; }
                     if slot.first < block { slot.local = false; }
                     if load { slot.reads = slot.reads.wrapping_add(1); }
+                    if is_fp_access { slot.fp_hits = slot.fp_hits.wrapping_add(1); }
                     slot.last = pc;
                 }
             }
@@ -452,17 +563,28 @@ impl CodeBuf {
             joined.push((left, b));
         }
         incoming.sort_unstable_by_key(|edge| edge.0);
-        let used = assign(&mut slots, &joined, &incoming, &touched_by_pc, wide);
+        let (used, fp_used) = assign(&mut slots, &joined, &incoming, &touched_by_pc, wide);
         let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
         let mut out = Vec::with_capacity(self.words.len());
         for (pc, &word) in self.words.iter().enumerate() {
-            if pc == entry { preserve(&mut out, used, false); }
+            if pc == entry { preserve(&mut out, used, fp_used, false); }
             now.push(out.len());
-            if word == mov_sp(SP, FP) { preserve(&mut out, used, true); }
+            if word == mov_sp(SP, FP) { preserve(&mut out, used, fp_used, true); }
             if let Some((depth, load, width)) = access(word, self.frame) {
-                let reg = slots.get(index(depth)).map(|s| s.reg).unwrap_or(0);
+                let slot = slots.get(index(depth)).copied();
+                let reg = slot.map(|s| s.reg).unwrap_or(0);
+                let fp_reg = slot.map(|s| s.fp_reg).unwrap_or(0);
                 if reg == XZR { continue; }
                 let rt = word & 31;
+                if fp_reg != 0 {
+                    let is_double = width == 3;
+                    if load {
+                        out.push(fmov_to_gpr(is_double, rt, fp_reg));
+                    } else {
+                        out.push(fmov_from_gpr(is_double, fp_reg, rt));
+                    }
+                    continue;
+                }
                 if reg != 0 {
                     if load {
                         out.push(mov_reg(rt, reg));
@@ -477,6 +599,6 @@ impl CodeBuf {
         now.push(out.len());
         self.reindex(&now);
         self.words = out;
-        used
+        used.wrapping_add(fp_used)
     }
 }

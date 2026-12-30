@@ -183,31 +183,46 @@ fn is_dead_trap(body: &Body<'_>, fn_facts: Option<&FnProofFacts>) -> bool {
     false
 }
 
-/// True when `body` is a small, call-free, label-free inner loop body safe to emit twice (2x unroll).
+/// Counts non-dead statements in a small, call-free, label-free inner loop body safe to unroll.
+/// Returns `true` if the body is eligible and has at most `max_stmts` non-dead statements.
 #[partial]
-fn can_unroll_2x(body: &Body<'_>, fn_facts: Option<&FnProofFacts>, budget: &mut usize) -> bool {
+fn unroll_stmts(
+    body: &Body<'_>,
+    fn_facts: Option<&FnProofFacts>,
+    count: &mut usize,
+    max_stmts: usize,
+) -> bool {
     for stmt in body.clone() {
-        if *budget == 0 {
-            return false;
-        }
-        *budget = budget.wrapping_sub(1);
         match stmt {
             Statement::Assign(_, _)
             | Statement::Store(_, _)
             | Statement::Exit(_)
             | Statement::Return(_)
             | Statement::Abort(_)
-            | Statement::Unreachable => {}
+            | Statement::Unreachable => {
+                *count = count.wrapping_add(1);
+                if *count > max_stmts {
+                    return false;
+                }
+            }
             Statement::Block(inner) => {
-                if !can_unroll_2x(&inner, fn_facts, budget) {
+                if !unroll_stmts(&inner, fn_facts, count, max_stmts) {
                     return false;
                 }
             }
             Statement::Cond(_, t, f) => {
-                if !is_dead_trap(&t, fn_facts) && !can_unroll_2x(&t, fn_facts, budget) {
+                let t_dead = is_dead_trap(&t, fn_facts);
+                let f_dead = is_dead_trap(&f, fn_facts);
+                if !t_dead && !f_dead {
+                    *count = count.wrapping_add(1);
+                    if *count > max_stmts {
+                        return false;
+                    }
+                }
+                if !t_dead && !unroll_stmts(&t, fn_facts, count, max_stmts) {
                     return false;
                 }
-                if !is_dead_trap(&f, fn_facts) && !can_unroll_2x(&f, fn_facts, budget) {
+                if !f_dead && !unroll_stmts(&f, fn_facts, count, max_stmts) {
                     return false;
                 }
             }
@@ -3085,19 +3100,28 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let l_top = self.b.new_label();
                     self.b.bind(l_top);
                     self.exits.push(l_top);
-                    let unroll = self
+                    let unroll_copies: usize = if self
                         .fn_facts
                         .map(|f| f.no_overflow || f.unreachable_trap)
                         .unwrap_or(false)
-                        && {
-                            let mut budget: usize = 48;
-                            can_unroll_2x(&inner, self.fn_facts, &mut budget)
-                        };
-                    self.emit_body(&inner, cur_depth)?;
-                    if unroll {
-                        self.local_ranges.clear();
-                        self.known_bools.clear();
+                    {
+                        let mut count: usize = 0;
+                        if unroll_stmts(&inner, self.fn_facts, &mut count, 48) {
+                            if count <= 16 { 4 } else { 2 }
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    };
+                    let mut copy: usize = 0;
+                    while copy < unroll_copies {
+                        if copy > 0 {
+                            self.local_ranges.clear();
+                            self.known_bools.clear();
+                        }
                         self.emit_body(&inner, cur_depth)?;
+                        copy = copy.wrapping_add(1);
                     }
                     let _ = self.exits.pop();
                     self.b.stmt_b(l_top);
@@ -3172,7 +3196,7 @@ pub fn compile_function(
     let result_is_word = is_word_type(types, result_ty);
 
     // Lay out local homes starting at depth 64 below FP (reserving 56 bytes for up to 7 callee-saved regs + return ptr)
-    let mut cursor: u64 = 64;
+    let mut cursor: u64 = FIXED;
     let mut homes: Vec<Home> = Vec::new();
     let param_count = func.parameters.len();
     for pty in func.parameters.clone() {
@@ -3366,7 +3390,7 @@ pub fn compile_function(
             small.retain(|_| kept.next().copied().unwrap_or(true));
             let mut kept = used.iter();
             slots.retain(|_| kept.next().copied().unwrap_or(true));
-            let (moved, deepest) = share(&func.body, &small, ctx.homes.len(), 64, given);
+            let (moved, deepest) = share(&func.body, &small, ctx.homes.len(), FIXED, given);
             for (slot, depth) in slots.iter_mut().zip(moved) {
                 slot.moved = depth;
             }
