@@ -21,10 +21,10 @@ pub use code::{RED_ZONE_BYTES, bound_floats};
 use foreign::{Crossing, Role};
 use layout::{ItemMap, Types};
 use limits::CompilationConfig;
-use mir::PackedDeclaration;
+use mir::{List, PackedDeclaration, Term};
 use object::{Contents, Declaration, Definition, Object, Symbol, foreign_id};
 use plan::Plan;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{FoldHasher, Hasher};
 use std::sync::Arc;
 
@@ -91,21 +91,8 @@ pub fn needs_image(objects: &[Object]) -> Option<Name> {
 /// Adds an object of adapters, and makes each `extern "C" fn` pointer point to code.
 #[partial]
 pub fn add(objects: Vec<Object>, limits: CompilationConfig) -> Result<Vec<Object>, Error> {
-    let (all, items) = (crossings(&objects), declared_items(&objects, limits));
-    let mut types = Types::new(&items);
-
-    let (mut adapters, mut imports) = (Vec::new(), vec![enter()]);
-    for crossing in &all {
-        if matches!(crossing.role(), Role::Entry)
-            && crossing.header().get().generics.parameter_count > 0
-        {
-            continue;
-        }
-        adapters.push(define(&mut types, crossing)?);
-        if let Some(name) = imported_name(crossing) {
-            imports.push(Declaration::foreign(name.as_str()));
-        }
-    }
+    let (all, items) = (crossings(&objects), declared_items(&objects, limits, None));
+    let (adapters, mut imports) = define_all(&all, &items)?;
 
     // An object has to declare all that it refers to, and any may now refer to these.
     let mut shared = imports.clone();
@@ -126,6 +113,8 @@ struct CrateFingerprint {
     foreign_imports: Vec<Name>,
     descriptor_constants: Vec<(ItemId, ItemId)>,
     tracked_declarations: Vec<(ItemId, Declaration)>,
+    /// Those of the basis, or else a hash of all.
+    declarations: HashMap<ItemId, Vec<u8>>,
     recipes_hash: u64,
 }
 
@@ -135,7 +124,9 @@ impl CrateFingerprint {
             && same_names(&self.foreign_imports, &other.foreign_imports)
             && same_pairs(&self.descriptor_constants, &other.descriptor_constants)
             && same_declarations(&self.tracked_declarations, &other.tracked_declarations)
-            && (!check_recipes || self.recipes_hash == other.recipes_hash)
+            && (!check_recipes
+                || self.recipes_hash == other.recipes_hash
+                    && same_interfaces(&self.declarations, &other.declarations))
     }
 }
 
@@ -144,6 +135,8 @@ pub struct Prepared {
     targets: pointers::Targets,
     shared: Vec<Declaration>,
     adapters: Arc<Object>,
+    /// The adapters were made from no declaration but these. Without it they may depend on any.
+    basis: Option<HashSet<ItemId>>,
     per_crate: Vec<CrateFingerprint>,
     redirected: Vec<Arc<Object>>,
     crossing_functions: HashSet<ItemId>,
@@ -167,21 +160,17 @@ impl Prepared {
             ));
         }
 
-        let (all, items) = (crossings(&unshared), declared_items(&unshared, limits));
-        let mut types = Types::new(&items);
-
-        let (mut adapters, mut imports) = (Vec::new(), vec![enter()]);
-        for crossing in &all {
-            if matches!(crossing.role(), Role::Entry)
-                && crossing.header().get().generics.parameter_count > 0
-            {
-                continue;
+        let all = crossings(&unshared);
+        let mut basis = Some(reached_ids(&unshared, &all));
+        let made = match define_all(&all, &declared_items(&unshared, limits, basis.as_ref())) {
+            // They may need another declaration.
+            Err(_) => {
+                basis = None;
+                define_all(&all, &declared_items(&unshared, limits, None))
             }
-            adapters.push(define(&mut types, crossing)?);
-            if let Some(name) = imported_name(crossing) {
-                imports.push(Declaration::foreign(name.as_str()));
-            }
-        }
+            made => made,
+        };
+        let (adapters, mut imports) = made?;
 
         let mut shared = imports.clone();
         for definition in &adapters {
@@ -207,6 +196,7 @@ impl Prepared {
         for object in objects {
             let (fp, _) = fingerprint(
                 object,
+                basis.as_ref(),
                 &crossing_functions,
                 &root_functions,
                 &crossing_targets,
@@ -221,6 +211,7 @@ impl Prepared {
             targets,
             shared,
             adapters,
+            basis,
             per_crate,
             redirected,
             crossing_functions,
@@ -245,6 +236,7 @@ impl Prepared {
             }
             let (fp, max_align) = fingerprint(
                 object,
+                self.basis.as_ref(),
                 &self.crossing_functions,
                 &self.root_functions,
                 &self.crossing_targets,
@@ -272,6 +264,7 @@ impl Prepared {
 
 fn fingerprint(
     object: &Arc<Object>,
+    basis: Option<&HashSet<ItemId>>,
     crossing_functions: &HashSet<ItemId>,
     root_functions: &HashSet<ItemId>,
     crossing_targets: &HashSet<ItemId>,
@@ -281,6 +274,7 @@ fn fingerprint(
     let mut descriptor_constants = Vec::new();
     let mut tracked_declarations = Vec::new();
     let mut max_align = 1u64;
+    let mut declarations = HashMap::new();
     let mut hasher = FoldHasher::default();
 
     for import in object.imports() {
@@ -311,6 +305,11 @@ fn fingerprint(
                         tracked_declarations.push((id, definition.declaration().clone()));
                     }
                 }
+                Symbol::Recipe(id) if let Some(basis) = basis => {
+                    if basis.contains(&id) {
+                        declarations.insert(id, definition.declaration().interface().to_vec());
+                    }
+                }
                 Symbol::Recipe(id) => {
                     hasher.write_u64(id.to_bits());
                     let interface = definition.declaration().interface();
@@ -328,6 +327,7 @@ fn fingerprint(
             foreign_imports,
             descriptor_constants,
             tracked_declarations,
+            declarations,
             recipes_hash: hasher.finish(),
         },
         max_align,
@@ -339,6 +339,12 @@ fn same_crossings(a: &[(ItemId, Vec<u8>)], b: &[(ItemId, Vec<u8>)]) -> bool {
         && a.iter()
             .zip(b.iter())
             .all(|(x, y)| x.0 == y.0 && x.1.as_slice() == y.1.as_slice())
+}
+
+fn same_interfaces(a: &HashMap<ItemId, Vec<u8>>, b: &HashMap<ItemId, Vec<u8>>) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(id, x)| matches!(b.get(id), Some(y) if x.as_slice() == y.as_slice()))
 }
 
 fn same_names(a: &[Name], b: &[Name]) -> bool {
@@ -419,12 +425,73 @@ fn crossings(objects: &[Object]) -> Vec<Crossing> {
     found
 }
 
-/// A type's or an impl's declaration is the interface of its recipe.
-fn declared_items(objects: &[Object], limits: CompilationConfig) -> ItemMap {
+/// An adapter for each crossing that needs one, with what those refer to.
+#[partial]
+fn define_all(all: &[Crossing], items: &ItemMap) -> Result<(Vec<Definition>, Vec<Declaration>), Error> {
+    let mut types = Types::new(items);
+    let (mut adapters, mut imports) = (Vec::new(), vec![enter()]);
+    for crossing in all {
+        if matches!(crossing.role(), Role::Entry)
+            && crossing.header().get().generics.parameter_count > 0
+        {
+            continue;
+        }
+        adapters.push(define(&mut types, crossing)?);
+        if let Some(name) = imported_name(crossing) {
+            imports.push(Declaration::foreign(name.as_str()));
+        }
+    }
+    Ok((adapters, imports))
+}
+
+/// The types and impls that the crossings' headers name, and all that the declarations of those name.
+#[partial]
+fn reached_ids(objects: &[Object], crossings: &[Crossing]) -> HashSet<ItemId> {
+    let mut interfaces = HashMap::new();
+    for definition in definitions(objects) {
+        if let Symbol::Recipe(id) = definition.symbol() {
+            interfaces.insert(id, definition.declaration().interface());
+        }
+    }
+
+    let (mut waiting, mut reached) = (Vec::new(), HashSet::new());
+    for crossing in crossings {
+        add_named(crossing.header().get().generics.terms.clone(), &mut waiting);
+    }
+    while let Some(id) = waiting.pop() {
+        if reached.insert(id)
+            && let Some(&interface) = interfaces.get(&id)
+            && let Ok(packed) = encoding::from_bytes::<PackedDeclaration>(interface)
+        {
+            match packed.get() {
+                mir::Declaration::Type(it) => add_named(it.generics.terms.clone(), &mut waiting),
+                mir::Declaration::Impl(it) => add_named(it.generics.terms.clone(), &mut waiting),
+                mir::Declaration::Static(_) | mir::Declaration::ThreadLocal(_) => {}
+            }
+        }
+    }
+    reached
+}
+
+fn add_named<'a>(terms: List<'a, Term<'a>>, out: &mut Vec<ItemId>) {
+    for term in terms {
+        if let Term::Named(id, _) | Term::Impl(id, _) = term {
+            out.push(id);
+        }
+    }
+}
+
+/// Those of `wanted`, or all. A type's or an impl's declaration is the interface of its recipe.
+fn declared_items(
+    objects: &[Object],
+    limits: CompilationConfig,
+    wanted: Option<&HashSet<ItemId>>,
+) -> ItemMap {
     let mut items = ItemMap::new(limits);
     for definition in definitions(objects) {
         let interface = definition.declaration().interface();
         if let Symbol::Recipe(id) = definition.symbol()
+            && wanted.is_none_or(|wanted| wanted.contains(&id))
             && let Ok(packed) = encoding::from_bytes::<PackedDeclaration>(interface)
         {
             items.insert(id, &packed.get());
