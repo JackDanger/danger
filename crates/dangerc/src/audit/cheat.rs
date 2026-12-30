@@ -298,10 +298,15 @@ fn bump(x: u64) -> u64 {
         let saved = std::fs::read_to_string(&refuse_file).expect("read refused.json");
         assert!(saved.contains("\"bump\"") && saved.contains("\"return x\""), "saved: {saved}");
 
-        // Second run on still-weak contract: flags `return x` as a refused regression.
+        // Second run on still-weak contract: flags previously refused cheats as regressions.
         let mut second = synthesize(&parse_prog(weak_src), &[]);
         apply_refuse(&mut second, &refuse_file).expect("second apply_refuse");
-        assert_eq!(second[0].refused_regressed, vec!["return x".to_string()]);
+        assert!(
+            second[0].refused_regressed.iter().any(|c| c == "return x")
+                && second[0].refused_regressed.iter().any(|c| c == "return u64::MAX"),
+            "expected return x and return u64::MAX regressions: {:?}",
+            second[0].refused_regressed
+        );
 
         // Third run after strengthening: zero regressions, all cheats rejected.
         let mut third = synthesize(&parse_prog(strong_src), &[]);
@@ -310,5 +315,46 @@ fn bump(x: u64) -> u64 {
         assert!(third[0].refused_regressed.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flags_richer_offset_and_option_some_cheats() {
+        let src = r#"
+#[requires(x < 100)]
+#[ensures(|ret| ret > x)]
+fn add_two(x: u64) -> u64 {
+    x + 2
+}
+
+#[requires(x < 100)]
+#[ensures(|ret| ret.is_some())]
+fn wrap_next(x: u64) -> Option<u64> {
+    Some(x + 1)
+}
+"#;
+        let prog = parse_prog(src);
+        let audits = synthesize(&prog, &[]);
+        assert_eq!(audits.len(), 2);
+
+        let add_two = audits.iter().find(|a| a.fn_name == "add_two").expect("add_two");
+        assert_eq!(add_two.status, CheatStatus::CheatAccepted);
+        assert!(
+            add_two.cheats.iter().any(|c| c == "return x + 1"),
+            "expected `return x + 1` cheat: {:?}",
+            add_two.cheats
+        );
+        assert!(
+            !add_two.suggestions.is_empty(),
+            "expected strengthening suggestions for add_two"
+        );
+
+        let wrap_next = audits.iter().find(|a| a.fn_name == "wrap_next").expect("wrap_next");
+        assert_eq!(wrap_next.status, CheatStatus::CheatAccepted);
+        assert!(
+            wrap_next.cheats.iter().any(|c| c == "return Some(0)")
+                && wrap_next.cheats.iter().any(|c| c == "return Some(x)"),
+            "expected Some(0) and Some(x) cheats: {:?}",
+            wrap_next.cheats
+        );
     }
 }

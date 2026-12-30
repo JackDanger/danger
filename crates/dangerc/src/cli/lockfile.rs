@@ -20,7 +20,7 @@ use crate::formal::antt::{audit_antt_text, StaticAudit};
 pub const SCHEMA: &str = "danger-proof-lock/v1";
 pub const DEFAULT_LOCKFILE: &str = "danger.lock.json";
 
-const USAGE: &str = "usage: danger lock [FOLDER] [--check | --embed] [--output FILE] [--json]";
+const USAGE: &str = "usage: danger lock [FOLDER] [--check | --verify | --embed] [--output FILE] [--json]";
 
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".danger", "rattle"];
 
@@ -99,6 +99,7 @@ pub struct LockCheckReport {
     pub lock_path: String,
     pub tampered: Option<String>,
     pub drifted: Vec<DriftItem>,
+    pub unverified: Vec<DriftItem>,
     pub missing: Vec<String>,
     pub added: Vec<String>,
     pub checked_entries: usize,
@@ -109,6 +110,7 @@ impl LockCheckReport {
     pub fn ok(&self) -> bool {
         self.tampered.is_none()
             && self.drifted.is_empty()
+            && self.unverified.is_empty()
             && self.missing.is_empty()
             && self.added.is_empty()
     }
@@ -547,10 +549,100 @@ pub fn check_lock(target: &Path, lock_path: &Path) -> Result<LockCheckReport, St
         lock_path: lock_path.to_string_lossy().into_owned(),
         tampered,
         drifted,
+        unverified: Vec::new(),
         missing,
         added,
         checked_entries: locked.entries.len(),
         lock_sha256: recorded_sha,
+    })
+}
+
+/// Extracts `<Spec>` from `<stem>.<Spec>.proof` when present.
+fn spec_from_proof_file(model_file: &str, proof_file: Option<&str>) -> Option<String> {
+    let proof_name = Path::new(proof_file?).file_name()?.to_str()?;
+    let stem = Path::new(model_file).file_stem()?.to_str()?;
+    let prefix = format!("{stem}.");
+    let rest = proof_name.strip_prefix(&prefix)?;
+    let spec = rest.strip_suffix(".proof")?;
+    (!spec.is_empty()).then(|| spec.to_owned())
+}
+
+/// Verifies `lock_path` digests AND re-runs proof verification on each locked `.dg`/`.rs` entry
+/// using `verifier(model_path, spec_opt) -> Result<(), String>`.
+pub fn verify_lock_with<F>(
+    target: &Path,
+    lock_path: &Path,
+    mut verifier: F,
+) -> Result<LockCheckReport, String>
+where
+    F: FnMut(&Path, Option<&str>) -> Result<(), String>,
+{
+    let mut report = check_lock(target, lock_path)?;
+    if !report.ok() {
+        return Ok(report);
+    }
+    let (locked, _) = parse_lockfile(lock_path)?;
+    let base_dir = if target.is_file() {
+        target.parent().unwrap_or(Path::new("."))
+    } else {
+        target
+    };
+    let mut seen: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    for entry in &locked.entries {
+        if entry.alethe.is_some() {
+            // Embedded `.alethe` proofs are already replayed by `check_lock`.
+            continue;
+        }
+        let ext = Path::new(&entry.file).extension().and_then(|e| e.to_str());
+        if !matches!(ext, Some("dg" | "rs")) {
+            continue;
+        }
+        let spec = spec_from_proof_file(&entry.file, entry.proof_file.as_deref());
+        if !seen.insert((entry.file.clone(), spec.clone())) {
+            continue;
+        }
+        let full_path = if target.is_file() {
+            target.to_path_buf()
+        } else {
+            base_dir.join(&entry.file)
+        };
+        if let Err(reason) = verifier(&full_path, spec.as_deref()) {
+            report.unverified.push(DriftItem {
+                file: entry.file.clone(),
+                proof_file: entry.proof_file.clone(),
+                reason,
+            });
+        }
+    }
+    Ok(report)
+}
+
+/// Verifies `lock_path` digests and re-runs `danger prove --check --brief` for each locked entry.
+pub fn verify_lock(target: &Path, lock_path: &Path) -> Result<LockCheckReport, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate current danger executable: {e}"))?;
+    verify_lock_with(target, lock_path, |file, spec| {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("prove").arg(file).arg("--check").arg("--brief");
+        if let Some(s) = spec {
+            cmd.arg("--spec").arg(s);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed to run `danger prove --check`: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let detail = stderr
+                .lines()
+                .chain(stdout.lines())
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("proof verification failed");
+            Err(format!("`danger prove --check` failed ({}): {detail}", out.status))
+        }
     })
 }
 
@@ -588,6 +680,7 @@ fn default_output(target: &Path) -> PathBuf {
 pub(crate) fn run(args: &[OsString]) -> Result<ExitCode, String> {
     let mut folder: Option<PathBuf> = None;
     let mut check = false;
+    let mut verify = false;
     let mut embed = false;
     let mut output: Option<PathBuf> = None;
     let mut json = false;
@@ -597,6 +690,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         let arg = raw.to_str().ok_or("`danger lock` arguments must be UTF-8")?;
         match arg {
             "--check" => check = true,
+            "--verify" => verify = true,
             "--embed" => embed = true,
             "--json" => json = true,
             "--output" | "-o" => {
@@ -618,33 +712,42 @@ pub(crate) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         }
     }
 
-    if check && embed {
-        return Err("--check already replays embedded certificates. Use --embed only when writing a lock".into());
+    if (check || verify) && embed {
+        return Err("--check/--verify already replay embedded certificates. Use --embed only when writing a lock".into());
     }
     let target = folder.unwrap_or_else(|| PathBuf::from("."));
     let lock_path = output.unwrap_or_else(|| default_output(&target));
 
-    if check {
-        let report = check_lock(&target, &lock_path)?;
+    if check || verify {
+        let report = if verify {
+            verify_lock(&target, &lock_path)?
+        } else {
+            check_lock(&target, &lock_path)?
+        };
+        let mode_str = if verify { "verify" } else { "check" };
         let code: u8 = if report.ok() { 0 } else { 2 };
         if json {
             let opt = |v: &Option<String>| v.as_deref().map_or_else(|| "null".to_owned(), quoted);
-            let drifted_json: Vec<String> = report
-                .drifted
-                .iter()
-                .map(|d| {
-                    format!(
-                        "{{\"file\":{},\"proof_file\":{},\"reason\":{}}}",
-                        quoted(&d.file),
-                        opt(&d.proof_file),
-                        quoted(&d.reason),
-                    )
-                })
-                .collect();
+            let item_json = |items: &[DriftItem]| -> Vec<String> {
+                items
+                    .iter()
+                    .map(|d| {
+                        format!(
+                            "{{\"file\":{},\"proof_file\":{},\"reason\":{}}}",
+                            quoted(&d.file),
+                            opt(&d.proof_file),
+                            quoted(&d.reason),
+                        )
+                    })
+                    .collect()
+            };
+            let drifted_json = item_json(&report.drifted);
+            let unverified_json = item_json(&report.unverified);
             let missing_json: Vec<String> = report.missing.iter().map(|m| quoted(m)).collect();
             let added_json: Vec<String> = report.added.iter().map(|a| quoted(a)).collect();
             println!(
-                "{{\"command\":\"lock\",\"mode\":\"check\",\"schema\":{},\"lock_file\":{},\"ok\":{},\"exit_code\":{code},\"checked_entries\":{},\"lock_sha256\":{},\"tampered\":{},\"drifted\":[{}],\"missing\":[{}],\"added\":[{}]}}",
+                "{{\"command\":\"lock\",\"mode\":{},\"schema\":{},\"lock_file\":{},\"ok\":{},\"exit_code\":{code},\"checked_entries\":{},\"lock_sha256\":{},\"tampered\":{},\"drifted\":[{}],\"unverified\":[{}],\"missing\":[{}],\"added\":[{}]}}",
+                quoted(mode_str),
                 quoted(SCHEMA),
                 quoted(&report.lock_path),
                 report.ok(),
@@ -652,6 +755,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<ExitCode, String> {
                 quoted(&report.lock_sha256),
                 opt(&report.tampered),
                 drifted_json.join(","),
+                unverified_json.join(","),
                 missing_json.join(","),
                 added_json.join(","),
             );
@@ -671,6 +775,12 @@ pub(crate) fn run(args: &[OsString]) -> Result<ExitCode, String> {
                 match &d.proof_file {
                     Some(p) => println!("  drifted:  {} ({p}) — {}", d.file, d.reason),
                     None => println!("  drifted:  {} — {}", d.file, d.reason),
+                }
+            }
+            for u in &report.unverified {
+                match &u.proof_file {
+                    Some(p) => println!("  unverified: {} ({p}) — {}", u.file, u.reason),
+                    None => println!("  unverified: {} — {}", u.file, u.reason),
                 }
             }
             for m in &report.missing {
@@ -843,6 +953,46 @@ mod tests {
         let dirty_lock = scan_workspace(&dir).expect("scan_workspace");
         assert!(!dirty_lock.antt_clean);
         assert!(dirty_lock.entries.iter().all(|e| !e.antt_clean));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_lock_catches_stale_proof_even_when_lockfile_rehashed() {
+        let dir = temp_dir("verify");
+        let dg = dir.join("counter.dg");
+        let proof = dir.join("counter.proof");
+        let spec_proof = dir.join("counter.Total.proof");
+        std::fs::write(&dg, "shared x: u64 = 0;\ninvariant ok: x == 0;\n").unwrap();
+        std::fs::write(&proof, "# valid proof\n").unwrap();
+        std::fs::write(&spec_proof, "# stale spec proof\n").unwrap();
+        let lock_path = dir.join(DEFAULT_LOCKFILE);
+        write_lock(&dir, &lock_path, false).expect("write_lock");
+
+        // All hashes match, and a passing verifier succeeds.
+        let mut seen = Vec::new();
+        let ok = verify_lock_with(&dir, &lock_path, |file, spec| {
+            seen.push((file.file_name().unwrap().to_string_lossy().into_owned(), spec.map(str::to_owned)));
+            Ok(())
+        })
+        .expect("verify_lock_with ok");
+        assert!(ok.ok(), "expected ok: {ok:?}");
+        assert!(seen.contains(&("counter.dg".into(), None)));
+        assert!(seen.contains(&("counter.dg".into(), Some("Total".into()))));
+
+        // Even with matching SHA-256 hashes, a failing proof re-verification marks `unverified`.
+        let failed = verify_lock_with(&dir, &lock_path, |_file, spec| {
+            if spec == Some("Total") {
+                Err("proof facts are stale".into())
+            } else {
+                Ok(())
+            }
+        })
+        .expect("verify_lock_with fail");
+        assert!(!failed.ok(), "expected verification failure");
+        assert_eq!(failed.unverified.len(), 1);
+        assert_eq!(failed.unverified[0].proof_file.as_deref(), Some("counter.Total.proof"));
+        assert!(failed.unverified[0].reason.contains("stale"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

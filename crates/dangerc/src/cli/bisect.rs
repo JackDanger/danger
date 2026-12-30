@@ -370,6 +370,96 @@ impl Drop for TempDir {
     }
 }
 
+/// Scans a `.dg` source file for `use <path>::...;` and `#[path = "...dg"] mod ...;`
+/// references and recursively extracts matching `.dg` files from `sha` into `tmp_root`.
+fn extract_dg_dependencies(
+    repo: &Path,
+    sha: &str,
+    rel_file: &str,
+    source_bytes: &[u8],
+    tmp_root: &Path,
+    visited: &mut std::collections::BTreeSet<String>,
+) {
+    let Ok(text) = std::str::from_utf8(source_bytes) else {
+        return;
+    };
+    let parent_rel = Path::new(rel_file).parent().unwrap_or(Path::new(""));
+    let mut candidate_stems: Vec<Vec<String>> = Vec::new();
+    let mut explicit_paths: Vec<String> = Vec::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("use ").or_else(|| trimmed.strip_prefix("pub use ")) {
+            let head = rest.split('{').next().unwrap_or(rest).trim_end_matches(';').trim();
+            let segs: Vec<String> = head
+                .split("::")
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "*" && *s != "super" && *s != "crate" && *s != "self")
+                .map(str::to_owned)
+                .collect();
+            if segs.is_empty() || matches!(segs[0].as_str(), "std" | "core" | "alloc") {
+                continue;
+            }
+            // Try full path (`use a::b::m;`) and prefix without item (`use a::b::m::item;`).
+            candidate_stems.push(segs.clone());
+            if segs.len() >= 2 {
+                candidate_stems.push(segs[..segs.len() - 1].to_vec());
+            }
+        } else if let Some(idx) = trimmed.find("path") {
+            let after = &trimmed[idx..];
+            if let Some(q1) = after.find('"') {
+                if let Some(q2) = after[q1 + 1..].find('"') {
+                    let p = &after[q1 + 1..q1 + 1 + q2];
+                    if p.ends_with(".dg") {
+                        explicit_paths.push(p.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut to_try: Vec<String> = Vec::new();
+    for p in explicit_paths {
+        let joined = parent_rel.join(&p);
+        to_try.push(
+            joined
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/"),
+        );
+    }
+    for segs in candidate_stems {
+        let file_rel = format!("{}.dg", segs.join("/"));
+        let mut dir = Some(parent_rel);
+        while let Some(d) = dir {
+            let joined = d.join(&file_rel);
+            let norm = joined
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            to_try.push(norm);
+            dir = d.parent();
+        }
+    }
+
+    for dep_rel in to_try {
+        if dep_rel.is_empty() || !visited.insert(dep_rel.clone()) {
+            continue;
+        }
+        if let Some(dep_bytes) = git_show_bytes(repo, sha, &dep_rel) {
+            let dep_dest = tmp_root.join(&dep_rel);
+            if let Some(p) = dep_dest.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            if std::fs::write(&dep_dest, &dep_bytes).is_ok() {
+                extract_dg_dependencies(repo, sha, &dep_rel, &dep_bytes, tmp_root, visited);
+            }
+        }
+    }
+}
+
 /// Evaluates a single commit by extracting `<rel_file>` (and companion `.proof` if in prove mode)
 /// into a clean temporary directory and invoking the current `danger` binary.
 fn eval_commit_with_danger(
@@ -405,6 +495,11 @@ fn eval_commit_with_danger(
             detail: format!("cannot write extracted file: {e}"),
         };
     }
+
+    // Recursively extract multi-file `use` / `#[path = "...dg"]` dependencies from the same commit.
+    let mut visited = std::collections::BTreeSet::new();
+    visited.insert(rel_file.to_owned());
+    extract_dg_dependencies(repo, sha, rel_file, &bytes, &tmp.0, &mut visited);
 
     // Also extract companion `.proof` file if present in that commit (useful for `--prove`).
     if req.mode == BisectMode::Prove {
@@ -816,5 +911,40 @@ mod tests {
             dirty_content,
             "working tree must remain completely untouched"
         );
+    }
+
+    #[test]
+    fn extract_dg_dependencies_pulls_multifile_use_tree_from_commit() {
+        let tmp = TempDir::new("multifile").expect("temp dir");
+        let repo = &tmp.0;
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("common.dg"), "fn base() -> u64 { 1 }\n").unwrap();
+        std::fs::write(repo.join("sub/helper.dg"), "use common::base;\nfn step() -> u64 { base() }\n").unwrap();
+        std::fs::write(repo.join("sub/main.dg"), "use helper::{step};\nshared x: u64 = 0;\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "initial multifile"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+
+        let out_dir = TempDir::new("multifile-out").expect("out dir");
+        let main_bytes = git_show_bytes(repo, &sha, "sub/main.dg").expect("main bytes");
+        let mut visited = std::collections::BTreeSet::new();
+        visited.insert("sub/main.dg".to_owned());
+        extract_dg_dependencies(repo, &sha, "sub/main.dg", &main_bytes, &out_dir.0, &mut visited);
+
+        assert!(out_dir.0.join("sub/helper.dg").is_file(), "expected sub/helper.dg to be extracted");
+        assert!(out_dir.0.join("common.dg").is_file(), "expected transitive ancestor common.dg to be extracted");
     }
 }

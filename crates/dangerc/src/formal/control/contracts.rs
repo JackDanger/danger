@@ -1263,6 +1263,13 @@ pub(crate) fn probe_cheats(program: &Program, selected: &[String]) -> Vec<CheatP
                 candidates.push(("return 1".into(), "1".into(), Val::Int { signed: *is_signed, t: eval.terms.bv(*width, 1) }));
                 if *is_signed {
                     candidates.push(("return -1".into(), "-1".into(), Val::Int { signed: true, t: eval.terms.bv(*width, u64::MAX) }));
+                    let min_bits = 1u64 << (*width - 1);
+                    let min_label = format!("i{}::MIN", width);
+                    candidates.push((format!("return {min_label}"), min_label, Val::Int { signed: true, t: eval.terms.bv(*width, min_bits) }));
+                } else {
+                    let max_bits = if *width >= 64 { u64::MAX } else { (1u64 << *width) - 1 };
+                    let max_label = format!("u{}::MAX", width);
+                    candidates.push((format!("return {max_label}"), max_label, Val::Int { signed: false, t: eval.terms.bv(*width, max_bits) }));
                 }
             }
             Ty::Bool => {
@@ -1279,13 +1286,52 @@ pub(crate) fn probe_cheats(program: &Program, selected: &[String]) -> Vec<CheatP
                         inner: Box::new(inner),
                     },
                 ));
+                if let Ty::Int(w, s) = inner_ty.as_ref() {
+                    candidates.push((
+                        "return Some(0)".into(),
+                        "Some(0)".into(),
+                        Val::Option {
+                            some: eval.terms.bool(true),
+                            inner: Box::new(Val::Int { signed: *s, t: eval.terms.bv(*w, 0) }),
+                        },
+                    ));
+                }
+                for (p_name, by_ref, p_ty) in &f.params {
+                    if !by_ref && p_ty == inner_ty.as_ref() {
+                        if let Some(p_val) = param_scope.get(p_name).cloned() {
+                            candidates.push((
+                                format!("return Some({p_name})"),
+                                format!("Some({p_name})"),
+                                Val::Option {
+                                    some: eval.terms.bool(true),
+                                    inner: Box::new(p_val),
+                                },
+                            ));
+                        }
+                    }
+                }
             }
             _ => {}
         }
         for (p_name, by_ref, p_ty) in &f.params {
             if !by_ref && p_ty == &f.result {
                 if let Some(p_val) = param_scope.get(p_name).cloned() {
-                    candidates.push((format!("return {p_name}"), p_name.clone(), p_val));
+                    candidates.push((format!("return {p_name}"), p_name.clone(), p_val.clone()));
+                    if let (Ty::Int(width, is_signed), Val::Int { t: pt, .. }) = (&f.result, &p_val) {
+                        let one = eval.terms.bv(*width, 1);
+                        let plus_one = eval.terms.bin("bvadd", *pt, one);
+                        let minus_one = eval.terms.bin("bvsub", *pt, one);
+                        candidates.push((
+                            format!("return {p_name} + 1"),
+                            format!("({p_name} + 1)"),
+                            Val::Int { signed: *is_signed, t: plus_one },
+                        ));
+                        candidates.push((
+                            format!("return {p_name} - 1"),
+                            format!("({p_name} - 1)"),
+                            Val::Int { signed: *is_signed, t: minus_one },
+                        ));
+                    }
                 }
             }
         }

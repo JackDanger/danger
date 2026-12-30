@@ -406,3 +406,35 @@ fn an_open_split_has_a_case_for_the_rest_and_needs_no_cover() {
     assert!(text.contains("invariant `le` is not proved: it is not inductive"), "the rest cell breaks it: {text}");
     assert!(text.contains("step: up with x not in 0..2"), "{text}");
 }
+
+#[test]
+fn prove_spec_cases_honors_danger_z3_without_z3_on_path() {
+    let model = "spec S {\n    var x: u64 = 0;\n    action up() when x < 3 split on x in 0..3 { x = x + 1; }\n    invariant small: x <= 3;\n}\n";
+    let dir = Dir::new("danger-z3-cases", model);
+
+    // 1. With PATH="" and DANGER_Z3=builtin, `prove --spec --cases` must honor DANGER_Z3 and prove `small`.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_danger"))
+        .args(["prove"])
+        .arg(dir.0.join("m.dg"))
+        .args(["--spec", "S", "--cases"])
+        .env("DANGER_Z3", "builtin")
+        .env("PATH", "")
+        .output()
+        .expect("run danger prove --spec --cases with DANGER_Z3=builtin and PATH=''");
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "expected prove --spec --cases to honor DANGER_Z3=builtin with PATH='':\n{text}");
+    assert!(text.contains("`small`: proved"), "{text}");
+
+    // 2. With PATH="" and an invalid explicit DANGER_Z3 path, `prove --spec --cases` must report DANGER_Z3 (not look up `z3` on PATH).
+    let bad = std::process::Command::new(env!("CARGO_BIN_EXE_danger"))
+        .args(["prove"])
+        .arg(dir.0.join("m.dg"))
+        .args(["--spec", "S", "--cases"])
+        .env("DANGER_Z3", "/nonexistent/danger-z3-test-bin")
+        .env("PATH", "")
+        .output()
+        .expect("run danger prove --spec --cases with bad DANGER_Z3");
+    let bad_text = format!("{}{}", String::from_utf8_lossy(&bad.stdout), String::from_utf8_lossy(&bad.stderr));
+    assert!(!bad.status.success(), "expected failure for nonexistent DANGER_Z3:\n{bad_text}");
+    assert!(bad_text.contains("DANGER_Z3 points at /nonexistent/danger-z3-test-bin"), "{bad_text}");
+}

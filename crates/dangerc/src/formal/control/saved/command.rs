@@ -1378,6 +1378,9 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
     if request.check || !request.tries.is_empty() {
         return Err("a proof by cases saves no facts, so it takes neither --check nor --try: state a fact as a `lemma` in the spec".into());
     }
+    if let Err(why) = crate::formal::z3::prepare() {
+        return Ok(Answer { code: REFUSED, headline: Halt::Failed(why).to_string(), ..Answer::default() });
+    }
     // Overflows are a claim of their own, which `--only` may leave out.
     let overflows = request.only.is_empty() || request.only.iter().any(|o| o == "overflow");
     let outcome = super::super::cases::prove_split(program, &request.variants, plan, spec, overflows, relower)?;
