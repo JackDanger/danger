@@ -598,11 +598,3 @@ step and a `next`.
   that receive no sidecars. Done when `prove`
   exports its actual bitvector and array obligations, each dependency replays a complete
   proof against regenerated queries, and missing or unsupported steps prevent a pass.
-
-### Spec parameter domains too wide to list
-
-- **Refuse before the search, and stop suggesting `check`.** `danger check` refuses a spec action whose
-  parameter ranges over more than `danger_rt::check::MOST_DOMAIN_VALUES` (2^20) values, but only when a step
-  first lists the domain, at run time. Done when `danger check` names such a domain (a constant one, after
-  `param`s and `const`s) before it builds the checker, and the `danger check` that `danger prove` suggests for
-  a CTI (`formal/control/saved/command.rs`, `check_line`) is left out for such a spec.

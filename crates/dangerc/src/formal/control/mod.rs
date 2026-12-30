@@ -348,11 +348,13 @@ struct Job<'j> {
     model: Option<&'j str>,
     /// Proving a lowered spec, where lemmas are also certified as claims.
     spec: bool,
+    /// The spec has a constant parameter domain wider than the explicit checker can list.
+    wide_spec: bool,
 }
 
 impl<'j> Job<'j> {
     fn new(module: &'j str, program: &'j Program, selected: &'j [String], budget: u64) -> Self {
-        Job { module, path: Path::new(""), program, selected, budget, seeds: None, reduce: None, search: Effort::Full, every: false, most: budget, model: None, spec: false }
+        Job { module, path: Path::new(""), program, selected, budget, seeds: None, reduce: None, search: Effort::Full, every: false, most: budget, model: None, spec: false, wide_spec: false }
     }
 
     /// What a file says that holds `facts` for the declared claims, and for the others what it says now.
@@ -813,7 +815,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     fn worded(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> String {
         // Every field by name, so that a new one has to be thought of here.
         let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered, waiting: _, tired: _, deeper: _, unproved: _, lost: _, refused: _, outright: _, sure } = self;
-        let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, every: _, most: _, model: _, spec: _ } = job;
+        let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, every: _, most: _, model: _, spec: _, wide_spec: _ } = job;
         let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
         format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{sure:?}\n{seeds:?}\n{}\n{}", saved::trail::known(), meter.left())
     }
@@ -1989,6 +1991,9 @@ fn caveat(job: &Job<'_>, f: &infer::Failure, broken: &[&str]) -> String {
         let listed = if rest.is_empty() { last.clone() } else { format!("{} and {last}", rest.join(", ")) };
         format!(" A run breaks {listed}, so the proof cannot assume {}: settle {} first.", if broken.len() == 1 { "it" } else { "them" }, if broken.len() == 1 { "it" } else { "them" })
     };
+    if job.wide_spec {
+        return format!("\n    not a run: the state before the step is one that the claims allow, and a run may never reach it.{rests}");
+    }
     format!("\n    not a run: the state before the step is one that the claims allow, and a run may never reach it.{rests} To search the runs for one that breaks the claim: {}", command::check_line(job.path, job.selected, job.model))
 }
 

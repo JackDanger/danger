@@ -3056,6 +3056,24 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
     if invocation.command == "test" {
         return suite::file(invocation, &source);
     }
+    if invocation.command == "check" && !invocation.prove && invocation.trace.is_none() {
+        let mut model_program = source.program.clone();
+        if model_program.apply_model(invocation.model.as_deref()).is_ok() {
+            if let Some(wide) = model::wide_spec_domain(&model_program, invocation.spec.as_deref()) {
+                let message = wide.message();
+                let case = cli::report::Case::selected(invocation);
+                let report = search::refused_report(&source, &case, &message);
+                let output = backend::ExploreOutput {
+                    exit_code: 3,
+                    stdout: format!("RESULT: REFUSED\nerror: {message}\n"),
+                    stderr: String::new(),
+                    report: Some(Box::new(report)),
+                };
+                let which = if explorer == Explorer::Mir { "mir" } else { "local" };
+                return Ok(cli::report::checked_model(invocation, which, output, analysis));
+            }
+        }
+    }
     if invocation.command == "check" && explorer == Explorer::Mir {
         let started = Instant::now();
         let output = backend::Explore {

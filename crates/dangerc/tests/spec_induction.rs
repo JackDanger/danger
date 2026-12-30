@@ -438,3 +438,27 @@ fn prove_spec_cases_honors_danger_z3_without_z3_on_path() {
     assert!(!bad.status.success(), "expected failure for nonexistent DANGER_Z3:\n{bad_text}");
     assert!(bad_text.contains("DANGER_Z3 points at /nonexistent/danger-z3-test-bin"), "{bad_text}");
 }
+
+#[test]
+fn wide_spec_domain_is_refused_before_building_and_omits_check_suggestion() {
+    let model = "spec Wide {\n    var x: u64 = 0;\n    action go(k in 0..u64::MAX) { x = k; }\n    invariant small: x < 5;\n}\n";
+    let dir = Dir::new("wide-spec-domain", model);
+    let target = dir.0.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let check = std::process::Command::new(env!("CARGO_BIN_EXE_danger"))
+        .args(["check"])
+        .arg(dir.0.join("m.dg"))
+        .args(["--spec", "Wide"])
+        .env("DANGER_TARGET_DIR", &target)
+        .output()
+        .expect("danger check runs");
+    let check_text = format!("{}{}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+    assert_eq!(check.status.code(), Some(3), "{check_text}");
+    assert!(check_text.contains("action `go` ranges parameter `k`"), "{check_text}");
+    assert!(!target.join("danger-build").exists(), "should refuse before compiling checker: {check_text}");
+
+    let prove_text = dir.prove(&["--spec", "Wide"], 2);
+    assert!(prove_text.contains("not a run:"), "{prove_text}");
+    assert!(!prove_text.contains("To search the runs for one that breaks the claim"), "{prove_text}");
+    assert!(!prove_text.contains("danger check"), "{prove_text}");
+}

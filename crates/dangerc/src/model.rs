@@ -16,6 +16,7 @@ mod types;
 use self::lower::{process, DONE};
 use self::rows::{row_type, rows_code, ROWS_IMPL};
 use self::spec::{model_impl, monitor_code, spec_code, spec_refinement_code};
+pub(crate) use self::spec::wide_spec_domain;
 
 fn location_module(program: &Program) -> String {
     let mut out = String::from("pub mod loc {\n    use super::*;\n");

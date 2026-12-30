@@ -458,6 +458,12 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         return answer_contracts_program(request, &source.stem, &source.program);
     }
     let spec = crate::spec_proof::chosen(&source.program, request.spec.as_deref()).map_err(|why| format!("{}: {why}", source.display))?.cloned();
+    let wide_spec = spec.as_ref().is_some_and(|s| {
+        let mut p = source.program.clone();
+        let _ = p.apply_model(request.model.as_deref());
+        crate::model::wide_spec_domain(&p, Some(&s.name)).is_some()
+    });
+    WIDE_SPEC.store(wide_spec, std::sync::atomic::Ordering::Relaxed);
     let unlowered = spec.as_ref().map(|_| source.program.clone());
     if let Some(name) = spec.as_ref().map(|s| s.name.clone()) {
         crate::spec_proof::enter(&mut source, &name)?;
@@ -589,7 +595,7 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         if let Some(about) = broken {
             out.code = BROKEN;
             out.headline = format!("`{}` is broken: {}", about.id, about.reason);
-            out.next = Some(again(&request.file, &request.variants).replacen("danger prove", "danger check", 1));
+            out.next = (!wide_spec).then(|| again(&request.file, &request.variants).replacen("danger prove", "danger check", 1));
         }
     }
     Ok(out)
@@ -760,6 +766,8 @@ fn by_search(request: &Request, source: &crate::Source, run: &crate::Invocation,
 
 /// Decides about the program as it stands, and then, if some claim has no proof, about its copy whose
 /// weak words are read in one order. A saved proof says which of the two it is of.
+static WIDE_SPEC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, String> {
     let known = Book::load(&request.file).and_then(|b| b.select(&request.variants));
     if let Some(copy) = races::saved(known.as_ref()).then(|| races::in_order(program, &request.variants)).flatten() {
@@ -867,7 +875,8 @@ fn decide_as(request: &Request, module: &str, program: &Program) -> Result<Answe
     if !request.tries.is_empty() {
         seeds.get_or_insert_with(Seeds::default).add(&request.tries);
     }
-    let mut job = Job { path: &request.file, seeds: seeds.as_ref(), reduce: (!request.check).then_some(REDUCING), search: Effort::None, model: request.model.as_deref(), ..Job::new(module, program, &request.variants, scale(BUDGET)) };
+    let wide_spec = WIDE_SPEC.load(std::sync::atomic::Ordering::Relaxed);
+    let mut job = Job { path: &request.file, seeds: seeds.as_ref(), reduce: (!request.check).then_some(REDUCING), search: Effort::None, model: request.model.as_deref(), wide_spec, ..Job::new(module, program, &request.variants, scale(BUDGET)) };
     if request.check {
         let mut out = checked(request, &job, book.as_ref());
         let others: Vec<&String> = seeds.iter().flat_map(|s| &s.solvers).filter(|s| **s != super::solver()).collect();
@@ -1267,7 +1276,11 @@ impl Answer {
         let file = "--prove";
         if let Some(next) = self.next.as_mut() {
             if next.starts_with("danger check ") && next.ends_with(file) {
-                *next = format!("{} --spec {spec}", next.trim_end_matches(file).trim_end());
+                if WIDE_SPEC.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.next = None;
+                } else {
+                    *next = format!("{} --spec {spec}", next.trim_end_matches(file).trim_end());
+                }
             }
         }
     }

@@ -115,6 +115,13 @@ pub(crate) fn open(source: &Source, case: &Case) -> Report {
     Report::of(&program, &source.display, case.spec.as_deref(), &case.variants, default)
 }
 
+pub(crate) fn refused_report(source: &Source, case: &Case, why: &str) -> Report {
+    let mut report = open(source, case);
+    let answers = Answers { refused: Some(why.to_owned()), ..unanswered(&report, why, "prove the spec with `danger prove`, or narrow the domain for `danger check`") };
+    report.searched(&answers);
+    report
+}
+
 /// The states that an unoptimized checker explores in about the time that an optimized one takes to
 /// build.
 const QUICK: usize = 250_000;

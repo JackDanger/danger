@@ -1,6 +1,6 @@
 //! `danger_rt::Model` impl, liveness properties, monitors, refinement specs, and vacuity antecedents.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use crate::ast::*;
@@ -32,6 +32,350 @@ fn restart_step(program: &Program, restarts: &crate::ast::Restarts) -> String {
         "        if pid == pid::base_restart() {{\n            if s.g.__dg_restarts >= ({}) as u64 {{ return __Status::Blocked; }}\n            let mut __fresh = <Self as danger_rt::Model>::init(); {keep}__fresh.g.__dg_restarts += 1; *s = __fresh;\n            return __Status::Ran;\n        }}\n",
         render(&restarts.count)
     )
+}
+
+pub(crate) struct WideDomain {
+    pub spec: String,
+    pub action: String,
+    pub param: String,
+    pub written: String,
+    pub line: u32,
+    pub count: u128,
+}
+
+impl WideDomain {
+    pub(crate) fn message(&self) -> String {
+        let _ = (&self.spec, self.line);
+        format!(
+            "action `{}` ranges parameter `{}` over `{}`, {} values; the explicit checker lists at most {} values per parameter, so it cannot enumerate this domain. Prove the spec with `danger prove`, or narrow the domain for `danger check`.",
+            self.action,
+            self.param,
+            self.written,
+            self.count,
+            danger_rt::check::MOST_DOMAIN_VALUES
+        )
+    }
+}
+
+pub(crate) fn wide_spec_domain(program: &Program, only_spec: Option<&str>) -> Option<WideDomain> {
+    let env = const_env(program);
+    let specs: Vec<&Spec> = match only_spec {
+        Some(name) => program.specs.iter().filter(|s| s.name == name).collect(),
+        None => {
+            let referenced: BTreeSet<&str> = program.refinements.iter().map(|r| r.spec.as_str()).collect();
+            let chosen: Vec<&Spec> = program.specs.iter().filter(|s| referenced.contains(s.name.as_str())).collect();
+            if !chosen.is_empty() {
+                chosen
+            } else if program.procs.is_empty() && program.specs.len() == 1 {
+                vec![&program.specs[0]]
+            } else {
+                Vec::new()
+            }
+        }
+    };
+    let limit = danger_rt::check::MOST_DOMAIN_VALUES as u128;
+    for spec in specs {
+        for action in &spec.actions {
+            for (param, domain) in &action.params {
+                if let Some(count) = eval_range_len(domain, &env) {
+                    if count > limit {
+                        return Some(WideDomain {
+                            spec: spec.name.clone(),
+                            action: action.name.clone(),
+                            param: param.clone(),
+                            written: render(domain),
+                            line: action.line,
+                            count,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn const_env(program: &Program) -> BTreeMap<String, i128> {
+    let mut env = BTreeMap::new();
+    for p in &program.params {
+        if let Some(v) = eval_const(&p.value, &env) {
+            env.insert(p.name.clone(), v);
+        }
+    }
+    for _ in 0..16 {
+        let mut changed = false;
+        for item in &program.rust_items {
+            if item.keyword != "const" {
+                continue;
+            }
+            let Some(name) = item.name.as_deref() else { continue };
+            if env.contains_key(name) {
+                continue;
+            }
+            let Some(eq) = item.body.iter().position(|t| t.text == "=") else { continue };
+            let end = item.body.iter().position(|t| t.text == ";").unwrap_or(item.body.len());
+            if eq + 1 >= end {
+                continue;
+            }
+            if let Some(v) = eval_const(&item.body[eq + 1..end], &env) {
+                env.insert(name.to_owned(), v);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    env
+}
+
+fn eval_range_len(tokens: &[Token], env: &BTreeMap<String, i128>) -> Option<u128> {
+    let mut depth = 0usize;
+    let mut split = None;
+    let mut inclusive = false;
+    for (i, t) in tokens.iter().enumerate() {
+        match t.text.as_str() {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            ".." | "..=" if depth == 0 => {
+                if split.is_some() {
+                    return None;
+                }
+                split = Some(i);
+                inclusive = t.text == "..=";
+            }
+            _ => {}
+        }
+    }
+    let at = split?;
+    let lo = eval_const(&tokens[..at], env)?;
+    let hi = eval_const(&tokens[at + 1..], env)?;
+    if hi < lo {
+        return Some(0);
+    }
+    let diff = hi.checked_sub(lo)? as u128;
+    if inclusive {
+        diff.checked_add(1)
+    } else {
+        Some(diff)
+    }
+}
+
+fn eval_const(tokens: &[Token], env: &BTreeMap<String, i128>) -> Option<i128> {
+    let mut p = ConstParser { tokens, pos: 0, env };
+    let val = p.parse_bitor()?;
+    (p.pos == tokens.len()).then_some(val)
+}
+
+struct ConstParser<'a> {
+    tokens: &'a [Token],
+    pos: usize,
+    env: &'a BTreeMap<String, i128>,
+}
+
+impl<'a> ConstParser<'a> {
+    fn peek(&self) -> Option<&str> {
+        self.tokens.get(self.pos).map(|t| t.text.as_str())
+    }
+
+    fn take(&mut self) -> Option<&'a str> {
+        let s = self.tokens.get(self.pos).map(|t| t.text.as_str())?;
+        self.pos += 1;
+        Some(s)
+    }
+
+    fn parse_bitor(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_bitxor()?;
+        while self.peek() == Some("|") {
+            self.pos += 1;
+            lhs |= self.parse_bitxor()?;
+        }
+        Some(lhs)
+    }
+
+    fn parse_bitxor(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_bitand()?;
+        while self.peek() == Some("^") {
+            self.pos += 1;
+            lhs ^= self.parse_bitand()?;
+        }
+        Some(lhs)
+    }
+
+    fn parse_bitand(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_shift()?;
+        while self.peek() == Some("&") {
+            self.pos += 1;
+            lhs &= self.parse_shift()?;
+        }
+        Some(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_add()?;
+        loop {
+            match self.peek() {
+                Some("<<") => {
+                    self.pos += 1;
+                    let rhs = self.parse_add()?;
+                    let shift = u32::try_from(rhs).ok()?;
+                    lhs = lhs.checked_shl(shift)?;
+                }
+                Some(">>") => {
+                    self.pos += 1;
+                    let rhs = self.parse_add()?;
+                    let shift = u32::try_from(rhs).ok()?;
+                    lhs = lhs.checked_shr(shift)?;
+                }
+                _ => return Some(lhs),
+            }
+        }
+    }
+
+    fn parse_add(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            match self.peek() {
+                Some("+") => {
+                    self.pos += 1;
+                    lhs = lhs.checked_add(self.parse_mul()?)?;
+                }
+                Some("-") => {
+                    self.pos += 1;
+                    lhs = lhs.checked_sub(self.parse_mul()?)?;
+                }
+                _ => return Some(lhs),
+            }
+        }
+    }
+
+    fn parse_mul(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_cast()?;
+        loop {
+            match self.peek() {
+                Some("*") => {
+                    self.pos += 1;
+                    lhs = lhs.checked_mul(self.parse_cast()?)?;
+                }
+                Some("/") => {
+                    self.pos += 1;
+                    let rhs = self.parse_cast()?;
+                    lhs = lhs.checked_div(rhs)?;
+                }
+                Some("%") => {
+                    self.pos += 1;
+                    let rhs = self.parse_cast()?;
+                    lhs = lhs.checked_rem(rhs)?;
+                }
+                _ => return Some(lhs),
+            }
+        }
+    }
+
+    fn parse_cast(&mut self) -> Option<i128> {
+        let mut val = self.parse_unary()?;
+        while self.peek() == Some("as") {
+            self.pos += 1;
+            let ty = self.take()?;
+            val = cast_int(val, ty)?;
+        }
+        Some(val)
+    }
+
+    fn parse_unary(&mut self) -> Option<i128> {
+        match self.peek() {
+            Some("-") => {
+                self.pos += 1;
+                self.parse_unary()?.checked_neg()
+            }
+            Some("+") => {
+                self.pos += 1;
+                self.parse_unary()
+            }
+            _ => self.parse_atom(),
+        }
+    }
+
+    fn parse_atom(&mut self) -> Option<i128> {
+        let tok = self.take()?;
+        if tok == "(" {
+            let inner = self.parse_bitor()?;
+            if self.take() != Some(")") {
+                return None;
+            }
+            return Some(inner);
+        }
+        if self.peek() == Some("::") {
+            self.pos += 1;
+            let member = self.take()?;
+            return assoc_const(tok, member);
+        }
+        if let Some(v) = parse_int_lit(tok) {
+            return Some(v);
+        }
+        self.env.get(tok).copied()
+    }
+}
+
+fn cast_int(val: i128, ty: &str) -> Option<i128> {
+    Some(match ty {
+        "u8" => (val as u8) as i128,
+        "u16" => (val as u16) as i128,
+        "u32" => (val as u32) as i128,
+        "u64" => (val as u64) as i128,
+        "usize" => (val as usize) as i128,
+        "i8" => (val as i8) as i128,
+        "i16" => (val as i16) as i128,
+        "i32" => (val as i32) as i128,
+        "i64" => (val as i64) as i128,
+        "isize" => (val as isize) as i128,
+        _ => return None,
+    })
+}
+
+fn assoc_const(ty: &str, member: &str) -> Option<i128> {
+    Some(match (ty, member) {
+        ("u8", "MIN") | ("u16", "MIN") | ("u32", "MIN") | ("u64", "MIN") | ("usize", "MIN") => 0,
+        ("u8", "MAX") => u8::MAX as i128,
+        ("u16", "MAX") => u16::MAX as i128,
+        ("u32", "MAX") => u32::MAX as i128,
+        ("u64", "MAX") => u64::MAX as i128,
+        ("usize", "MAX") => usize::MAX as i128,
+        ("i8", "MIN") => i8::MIN as i128,
+        ("i8", "MAX") => i8::MAX as i128,
+        ("i16", "MIN") => i16::MIN as i128,
+        ("i16", "MAX") => i16::MAX as i128,
+        ("i32", "MIN") => i32::MIN as i128,
+        ("i32", "MAX") => i32::MAX as i128,
+        ("i64", "MIN") => i64::MIN as i128,
+        ("i64", "MAX") => i64::MAX as i128,
+        ("isize", "MIN") => isize::MIN as i128,
+        ("isize", "MAX") => isize::MAX as i128,
+        _ => return None,
+    })
+}
+
+fn parse_int_lit(raw: &str) -> Option<i128> {
+    let mut s = raw.replace('_', "");
+    for suffix in ["u128", "i128", "usize", "isize", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8"] {
+        if let Some(stem) = s.strip_suffix(suffix) {
+            if !stem.is_empty() {
+                s = stem.to_owned();
+                break;
+            }
+        }
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        i128::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        i128::from_str_radix(bin, 2).ok()
+    } else if let Some(oct) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+        i128::from_str_radix(oct, 8).ok()
+    } else if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse::<i128>().ok()
+    } else {
+        None
+    }
 }
 
 pub(super) fn model_impl(
@@ -712,5 +1056,36 @@ invariant second_load: Proc[0].at(\"load cancelled\", 2) || !Proc[0].at(\"load c
         let _ = crate::positions::Points::take(&mut with_transition);
         let rendered = crate::lexer::render(&with_transition.transitions[0].expr);
         assert!(rendered.contains("__at_"), "transition `.at(...)` must be rewritten: {rendered}");
+    }
+
+    #[test]
+    fn wide_spec_domain_detects_constant_domains_and_ignores_small_or_dynamic() {
+        use super::wide_spec_domain;
+        let parse = |src: &str| crate::parser::parse(lex(src).unwrap()).unwrap();
+        let wide_u64 = parse("spec S { var x: u64 = 0; action go(k in 0..u64::MAX) { x = k; } }");
+        let w = wide_spec_domain(&wide_u64, Some("S")).expect("0..u64::MAX is wide");
+        assert_eq!((w.action.as_str(), w.param.as_str()), ("go", "k"));
+        assert!(w.message().contains("action `go` ranges parameter `k` over `0 .. u64 :: MAX`") || w.message().contains("0..u64::MAX"), "{}", w.message());
+
+        let wide_shift = parse("spec S { var x: u64 = 0; action go(k in 0..(1 << 21)) { x = k; } }");
+        assert_eq!(wide_spec_domain(&wide_shift, Some("S")).unwrap().count, 1 << 21);
+
+        let wide_inc = parse("spec S { var x: u64 = 0; action go(k in 0..=1_048_576) { x = k; } }");
+        assert_eq!(wide_spec_domain(&wide_inc, Some("S")).unwrap().count, 1_048_577);
+
+        let wide_param = parse("param N: u64 = 2_000_000;\nspec S { var x: u64 = 0; action go(k in 0..N) { x = k; } }");
+        assert_eq!(wide_spec_domain(&wide_param, None).unwrap().count, 2_000_000);
+
+        let wide_const = parse("const N: u64 = 1 << 20;\nconst M: u64 = N + 1;\nspec S { var x: u64 = 0; action go(k in 0..M) { x = k; } }");
+        assert_eq!(wide_spec_domain(&wide_const, Some("S")).unwrap().count, 1_048_577);
+
+        let exact = parse("spec S { var x: u64 = 0; action go(k in 0..1_048_576) { x = k; } }");
+        assert!(wide_spec_domain(&exact, Some("S")).is_none());
+
+        let dynamic = parse("spec S { var x: u64 = 0; action go(k in 0..x) { x = k; } }");
+        assert!(wide_spec_domain(&dynamic, Some("S")).is_none());
+
+        let unused = parse("shared a: u8 = 0;\nproc p { store a = 1; }\nspec S { var x: u64 = 0; action go(k in 0..u64::MAX) { x = k; } }");
+        assert!(wide_spec_domain(&unused, None).is_none());
     }
 }
