@@ -33,7 +33,8 @@ pub(super) fn runs_in(told: &str) -> Vec<Run> {
     for part in told.split("     Running `").skip(1) {
         let Some(mut words) = words(part) else { continue };
         let Some(program) = words.iter().position(|word| !is_assignment(word)) else { continue };
-        let is_script = Path::new(&words[program]).file_stem().is_some_and(|name| name.to_string_lossy().starts_with("build-script-"));
+        // Cargo 1.101 spells it as a crate's name.
+        let is_script = Path::new(&words[program]).file_stem().is_some_and(|name| name.to_string_lossy().replace('_', "-").starts_with("build-script-"));
         if !is_script || program + 1 != words.len() {
             continue;
         }
@@ -244,13 +245,13 @@ mod tests {
     fn reads_the_environment_of_a_script() {
         let told = "   Compiling vv v0.1.0 (/a)\n     Running `CARGO_CRATE_NAME=build_script_build /bin/rustc --crate-name build_script_build`\n\
             \x20    Running `A='' B='it'\\''s a \"x\" $y `z`\nsecond=line' C=/plain,1 '/a b/build-script-build'`\n[vv 0.1.0] D=4\n\
-            \x20    Running `A=1 /b/build-script-main`\n     Running `A=1 /b/build-script-cut";
+            \x20    Running `A=1 /b/build_script_main`\n     Running `A=1 /b/build-script-cut";
         let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
         assert_eq!(
             runs_in(told),
             [
                 Run { program: "/a b/build-script-build".into(), variables: vec![pair("A", ""), pair("B", "it's a \"x\" $y `z`\nsecond=line"), pair("C", "/plain,1")] },
-                Run { program: "/b/build-script-main".into(), variables: vec![pair("A", "1")] },
+                Run { program: "/b/build_script_main".into(), variables: vec![pair("A", "1")] },
             ]
         );
     }
