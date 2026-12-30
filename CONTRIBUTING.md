@@ -21,6 +21,14 @@ scripts/test.sh
 | A command's output | `cargo test -p dangerc --test <file in crates/dangerc/tests/>` |
 | The explorer (`crates/danger-rt/`) | `cargo test -p danger-rt` |
 
+To see whether an edit compiles and to run what it does, use an installed `danger` (`danger toolchain install` gets the compiler):
+
+```sh
+danger fast -p dangerc      # prints the path of a `danger` that runs
+```
+
+The first build takes a minute. After an edit it takes about 0.1 s, and `cargo build` 20 s. It is a check of the types and borrows by Rattle, so let `cargo test` have the last word.
+
 ## Layout
 
 | Path | What it is |

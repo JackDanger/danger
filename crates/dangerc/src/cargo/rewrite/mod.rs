@@ -460,7 +460,7 @@ impl Rewriter<'_> {
     fn direct_macro_crates<'a>(
         &'a self,
         crate_name: &str,
-    ) -> impl Iterator<Item = (&'a str, &'a super::host::MacroCrate)> {
+    ) -> Vec<(&'a str, &'a super::host::MacroCrate)> {
         self.scope
             .reach
             .get(crate_name)
@@ -468,6 +468,7 @@ impl Rewriter<'_> {
             .flatten()
             .filter(|(distance, _)| *distance == 0)
             .filter_map(|(_, package)| self.macros.get(package).map(|mc| (package.as_str(), mc)))
+            .collect()
     }
 
     fn direct_proc_macro(&self, crate_name: &str, macro_name: &str) -> Option<(&str, MacroKind)> {

@@ -301,13 +301,13 @@ pub(crate) fn within(cmd: Command, time: Duration) -> std::io::Result<Option<Exp
 fn unless(mut cmd: Command, over: &dyn Fn() -> bool) -> std::io::Result<Option<ExploreOutput>> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = started(|| cmd.spawn())?;
-    let all = |from: Option<Box<dyn Read + Send>>| {
+    fn all(from: Option<Box<dyn Read + Send>>) -> std::thread::JoinHandle<String> {
         std::thread::spawn(move || {
             let mut text = Vec::new();
             let _ = from.expect("the output is piped").read_to_end(&mut text);
             String::from_utf8_lossy(&text).into_owned()
         })
-    };
+    }
     let stdout = all(child.stdout.take().map(|s| Box::new(s) as _));
     let stderr = all(child.stderr.take().map(|s| Box::new(s) as _));
     let status = loop {

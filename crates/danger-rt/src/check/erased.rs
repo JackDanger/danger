@@ -401,7 +401,7 @@ impl Model for Named {
 
 /// [`super::check`] with the explorer that this crate already holds.
 pub fn check<M: Model<State: 'static> + 'static>(name: &str, options: Options) {
-    let _ = TABLE.set(&Of::<M>(PhantomData));
+    let _ = TABLE.set(Box::leak(Box::new(Of::<M>(PhantomData))));
     explore(name, options);
 }
 
@@ -588,8 +588,8 @@ impl Audited for Named {
 
 /// [`super::audit::run`] with the explorer that this crate already holds.
 pub fn audit<M: Audited<State: Send + Sync + 'static> + 'static>() {
-    let _ = TABLE.set(&Of::<M>(PhantomData));
-    let _ = AUDIT.set(&Of::<M>(PhantomData));
+    let _ = TABLE.set(Box::leak(Box::new(Of::<M>(PhantomData))));
+    let _ = AUDIT.set(Box::leak(Box::new(Of::<M>(PhantomData))));
     explore_breaks();
 }
 

@@ -282,7 +282,7 @@ pub(crate) fn load(manifest: &Path) -> Result<Linked, String> {
     }
     for ((_, alias), dir) in &mut sources.aliases {
         let (root, lib) = libs
-            .get(Path::new(dir))
+            .get(Path::new(dir.as_str()))
             .ok_or_else(|| format!("{alias} is outside this workspace"))?;
         if alias != lib {
             return Err(format!("renamed library {alias} is not supported"));

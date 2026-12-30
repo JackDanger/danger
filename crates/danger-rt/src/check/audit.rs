@@ -644,17 +644,15 @@ fn threes(n: usize) -> usize {
     n * n.saturating_sub(1) * n.saturating_sub(2) / 6
 }
 
-/// Each process that is at a label or finished, with a hash of what it sees and the shared state.
-fn beside<M: Audited>(s: &M::State, processes: usize, memory: u64) -> impl Iterator<Item = (usize, Option<u8>, u64)> + '_ {
-    (0..processes).filter_map(move |pid| {
-        let bits = M::labels(s, pid);
-        let label = (bits != 0).then(|| bits.trailing_zeros() as u8);
-        if label.is_none() && !M::is_done(s, pid) {
-            return None;
-        }
-        let view = view_hash::<M>(s, pid)?;
-        Some((pid, label, hash_with(6, |h| (view, memory).hash(h))))
-    })
+/// The process, if it is at a label or finished, with a hash of what it sees and the shared state.
+fn beside<M: Audited>(s: &M::State, pid: usize, memory: u64) -> Option<(usize, Option<u8>, u64)> {
+    let bits = M::labels(s, pid);
+    let label = (bits != 0).then(|| bits.trailing_zeros() as u8);
+    if label.is_none() && !M::is_done(s, pid) {
+        return None;
+    }
+    let view = view_hash::<M>(s, pid)?;
+    Some((pid, label, hash_with(6, |h| (view, memory).hash(h))))
 }
 
 /// What a state in which no process can move breaks, if anything.
@@ -819,7 +817,7 @@ impl<S: Clone + Eq + Hash> Original<S> {
             all.seen.stood(&standing::<M>(state, processes));
             let memory = memory_hash::<M>(state);
             all.seen.memories.insert(memory);
-            all.seen.beside.extend(beside::<M>(state, processes, memory).map(|(_, _, hash)| hash));
+            all.seen.beside.extend((0..processes).filter_map(|pid| beside::<M>(state, pid, memory)).map(|(_, _, hash)| hash));
         }
         if all.seen.ends.is_empty() && all.complete() {
             all.seen.endless = Some(Reach::of::<M>(all.kept.states(), processes));
@@ -1155,7 +1153,7 @@ impl<'a, M: Audited> Search<'a, M> {
         if (id as usize) < base { self.original.kept.state(id as usize) } else { self.fresh.state(id as usize - base) }
     }
 
-    fn states(&self) -> impl Iterator<Item = Held<'_, M::State>> {
+    fn states(&self) -> impl Iterator<Item = Held<'_, M::State>> + use<'_, 'a, M> {
         self.order.iter().map(|&(id, _, _)| self.state(id))
     }
 
@@ -1591,7 +1589,7 @@ impl<'a, M: Audited> Search<'a, M> {
         if !seen.memories.contains(&memory) {
             return Some(Shows::Memory);
         }
-        let mut new = beside::<M>(s, self.original.processes, memory).filter(|(_, _, hash)| !seen.beside.contains(hash));
+        let mut new = (0..self.original.processes).filter_map(|pid| beside::<M>(s, pid, memory)).filter(|(_, _, hash)| !seen.beside.contains(hash));
         new.next().map(|(pid, label, _)| Shows::Beside(pid, label))
     }
 

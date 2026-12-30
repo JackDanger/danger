@@ -51,7 +51,7 @@ pub fn hold() {
     // Both ends stay open until this process ends.
     let _ = reader.into_raw_fd();
     let _ = writer.into_raw_fd();
-    std::env::set_var(VAR, format!("{fd}:{}:{}", meta.dev(), meta.ino()));
+    unsafe { std::env::set_var(VAR, format!("{fd}:{}:{}", meta.dev(), meta.ino())) };
     let _ = guard::HELD.set(());
 }
 

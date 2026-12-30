@@ -141,9 +141,9 @@ pub(crate) fn recorded_check(raw: Vec<std::ffi::OsString>, run: impl FnOnce(Vec<
     }
     let calls = std::path::absolute(format!("{sidecar}.raw")).map_err(|e| format!("{sidecar}: {e}"))?;
     std::fs::write(&calls, "").map_err(|e| format!("cannot write {}: {e}", calls.display()))?;
-    std::env::set_var(crate::slice::CALLS_ENV, &calls);
+    unsafe { std::env::set_var(crate::slice::CALLS_ENV, &calls) };
     let code = run(rest.iter().map(std::ffi::OsString::from).collect());
-    std::env::remove_var(crate::slice::CALLS_ENV);
+    unsafe { std::env::remove_var(crate::slice::CALLS_ENV) };
     let code = code?;
     let text = std::fs::read_to_string(&calls).map_err(|e| format!("cannot read {}: {e}", calls.display()))?;
     let _ = std::fs::remove_file(&calls);
