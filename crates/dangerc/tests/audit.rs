@@ -591,3 +591,19 @@ fn a_model_that_uses_another_dg_file_is_audited_by_the_local_checker() {
     assert!(!text.contains("calls code outside its file"), "{text}");
     assert_eq!(code, 0, "{text}");
 }
+
+/// Danger's own `fresh!` is written in before the file is read, so a model that uses it stays in its
+/// file and the local checker audits it, as it does the same model without the pool.
+#[test]
+fn a_model_that_takes_from_a_fresh_pool_is_audited_like_one_that_does_not() {
+    let suite = Suite::new("fresh");
+    let with = "spec S {\n    var a: u64 = 0;\n    var b: u64 = 0;\n    fresh K: u64 in b;\n    action t() when a == 0 { a = fresh!(K, 1); }\n    invariant i: a < 2;\n}\nexpect [] spec S => pass;\n";
+    let (code, text) = suite.audit(with, &[]);
+    assert!(!text.contains("calls code outside its file"), "{text}");
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("RESULT: STRONG"), "{text}");
+    let without = "spec S {\n    var a: u64 = 0;\n    var b: u64 = 0;\n    action t() when a == 0 { a = 1; }\n    invariant i: a < 2;\n}\nexpect [] spec S => pass;\n";
+    let (code, text) = suite.audit(without, &[]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("RESULT: STRONG"), "{text}");
+}

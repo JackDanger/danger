@@ -59,9 +59,9 @@ pub(crate) fn stands_alone(program: &Program, file: &Path, text: &str) -> bool {
     crate::cargo::models::reason(program).is_none() && stays_here && crate::helpers::with_sources(program, file).is_ok_and(|p| p.rust_items.iter().all(part))
 }
 
-/// The macros that a file has without its crate.
+/// The macros that a file has without its crate: Rust's, and Danger's `fresh!`.
 const MACROS: &[&str] = &[
-    "assert", "assert_eq", "assert_ne", "cfg", "concat", "debug_assert", "debug_assert_eq", "debug_assert_ne", "eprint", "eprintln", "format", "line",
+    "assert", "assert_eq", "assert_ne", "cfg", "concat", "debug_assert", "debug_assert_eq", "debug_assert_ne", "eprint", "eprintln", "format", "fresh", "line",
     "log", "macro_rules", "matches", "panic", "print", "println", "stringify", "thread_local", "todo", "unimplemented", "unreachable", "vec", "write",
     "writeln",
 ];
