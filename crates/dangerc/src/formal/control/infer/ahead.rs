@@ -140,6 +140,22 @@ impl Search<'_, '_> {
         Ok(verdict)
     }
 
+    /// The same where the solver holds all hypotheses, as `declared` says.
+    pub(super) fn averted_by_all(&mut self, z3: &mut Solver, risk: &Risk<'_>, hypotheses: &[super::T], (safe, kind): (super::T, Kind), declared: &mut Set) -> Result<Verdict, Halt> {
+        let name = self.risk_named(risk, hypotheses, safe);
+        if trail::is_open(name, kind) {
+            return Ok(Verdict::Unknown);
+        }
+        let work = z3.work;
+        let verdict = self.refute(z3, &[safe], declared);
+        // Also after work ran out: the next line must not be asked about as if this one failed.
+        z3.send("(pop)\n")?;
+        if matches!(verdict, Ok(Verdict::Sat | Verdict::Unknown)) && trail::is_costly(z3.work - work) {
+            self.meter.note(trail::open(name));
+        }
+        verdict
+    }
+
     fn risk_named(&mut self, risk: &Risk<'_>, hypotheses: &[super::T], safe: super::T) -> trail::Name {
         let known: Vec<super::T> = risk.when.iter().chain(&self.system.shape).chain(hypotheses).copied().collect();
         self.named(hypotheses.len(), &known, safe)
@@ -151,7 +167,6 @@ impl Search<'_, '_> {
         let meter = self.meter.apart(self.meter.left());
         let mut own = self.apart(&meter);
         let mut open = open.clone();
-        let mut errands: Vec<(&Risk<'_>, Vec<super::T>)> = Vec::new();
         let mut spots: Vec<Spot<'_>> = Vec::new();
         for risk in all {
             open.extend(risk.case.presumed.iter().map(|s| (s.line, s.kind)));
@@ -159,34 +174,39 @@ impl Search<'_, '_> {
             // In the order in which the check makes these terms, which their names tell.
             let safe: Vec<super::T> = sites.clone().map(|s| own.terms.not(s.when)).collect();
             spots.extend(sites.zip(&safe).map(|(s, safe)| Spot { risk, at: (s.line, s.kind), safe: *safe }));
-            errands.extend((!safe.is_empty()).then_some((risk, safe)));
         }
-        if !self.system.world.mail.families.is_empty() {
-            // The file names one process that may fail at a line. Nobody needs to know of the others.
-            let mut told = BTreeSet::new();
-            for spot in spots.iter().filter(|_| trail::grants()) {
-                if !told.contains(&spot.at) && trail::is_open(own.risk_named(spot.risk, &self.risked(spot.risk, alive, proving), spot.safe), spot.at.1) {
-                    told.insert(spot.at);
-                }
+        // The file names one process that may fail at a line. Nobody needs to know of the others.
+        let mut told = BTreeSet::new();
+        for spot in spots.iter().filter(|_| trail::grants()) {
+            if !told.contains(&spot.at) && trail::is_open(own.risk_named(spot.risk, &self.risked(spot.risk, alive, proving), spot.safe), spot.at.1) {
+                told.insert(spot.at);
             }
-            spots.retain(|spot| !told.contains(&spot.at));
+        }
+        spots.retain(|spot| !told.contains(&spot.at));
+        if !self.system.world.mail.families.is_empty() {
             return own.spots_ahead(spots, alive, proving);
         }
+        let errands: Vec<&[Spot<'_>]> = spots.chunk_by(|a, b| std::ptr::eq(a.risk, b.risk)).collect();
         let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MOST).min(errands.len());
         if workers < 2 {
             return;
         }
-        let (own, next) = (&own, AtomicUsize::new(0));
+        let (own, next, open) = (&own, AtomicUsize::new(0), Mutex::new(BTreeSet::new()));
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| -> Result<(), Halt> {
                     let mut z3 = own.solver()?;
-                    while let Some((risk, safe)) = errands.get(next.fetch_add(1, Relaxed)) {
+                    while let Some(spots) = errands.get(next.fetch_add(1, Relaxed)) {
                         z3.reset()?;
                         let mut declared = Set::default();
-                        own.assume(&mut z3, &own.risked(risk, alive, proving), &mut declared)?;
-                        for t in safe {
-                            own.refute(&mut z3, &[*t], &mut declared)?;
+                        own.assume(&mut z3, &own.risked(spots[0].risk, alive, proving), &mut declared)?;
+                        for spot in *spots {
+                            if open.lock().unwrap().contains(&spot.at) {
+                                continue;
+                            }
+                            if own.refute(&mut z3, &[spot.safe], &mut declared)? != Verdict::Unsat {
+                                open.lock().unwrap().insert(spot.at);
+                            }
                             z3.send("(pop)\n")?;
                         }
                     }

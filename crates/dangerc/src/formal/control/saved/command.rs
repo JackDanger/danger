@@ -689,7 +689,7 @@ fn loop_proof(request: &Request, out: &mut Answer, facts: BTreeMap<String, Vec<F
     let mut book = Book::default();
     for (claim, facts) in facts {
         book.blocks.push(Block {
-            claim, facts, variants: Vec::new(), held: Vec::new(), given: Vec::new(),
+            claim, facts, variants: Vec::new(), held: Vec::new(), given: Vec::new(), bounded: false,
             open: None, solver: Some(super::solver()),
         });
     }
@@ -738,7 +738,7 @@ fn by_search(request: &Request, source: &crate::Source, run: &crate::Invocation,
     concluded(request, &mut out, program, findings);
     let blocks: Vec<Block> = goals
         .iter()
-        .map(|g| Block { variants: super::sorted(&request.variants), claim: (*g).clone(), held: held.clone(), given: Vec::new(), facts: Vec::new(), open: None, solver: Some(super::SEARCH.into()) })
+        .map(|g| Block { variants: super::sorted(&request.variants), claim: (*g).clone(), held: held.clone(), given: Vec::new(), bounded: false, facts: Vec::new(), open: None, solver: Some(super::SEARCH.into()) })
         .collect();
     let book = Book::load(&request.file).unwrap_or_default();
     if !request.check {
@@ -1115,6 +1115,8 @@ fn judged(fact: &Fact, fate: &Fate, report: &Report) -> (String, &'static str, S
 fn settle(request: &Request, job: &Job<'_>, mut out: Answer, report: Report, book: Option<Book>) -> Result<Answer, String> {
     let program = job.program;
     let on = rests(program, &request.variants, &report.findings).on;
+    let mut shown = report.findings.iter().filter_map(|f| f.certificate.as_ref()).peekable();
+    let bounded = shown.peek().is_some() && shown.all(|c| !(c.assumptions.is_empty() && c.bounds.is_empty()));
     concluded(request, &mut out, program, report.findings);
     let Some(facts) = report.facts else {
         out.saved = Some("missing");
@@ -1138,14 +1140,14 @@ fn settle(request: &Request, job: &Job<'_>, mut out: Answer, report: Report, boo
         let until = report.until.contains(goal.name);
         if !lemma || !mine.is_empty() || until {
             let given = on.get(goal.name).into_iter().flatten().cloned().chain(until.then(|| "overflow".to_owned())).collect();
-            blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.holds.get(goal.name).unwrap_or(&report.held).clone(), given, facts: mine, open: None, solver: Some(super::solver()) });
+            blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.holds.get(goal.name).unwrap_or(&report.held).clone(), given, bounded, facts: mine, open: None, solver: Some(super::solver()) });
         }
     }
     let none = Vec::new();
     for name in program.properties.iter().map(|p| p.name.as_str()).chain(BUILT_IN) {
         let open = report.open.get(name).cloned();
         if let Some(mine) = facts.get(name).or_else(|| open.as_ref().map(|_| &none)) {
-            blocks.push(Block { variants: request.variants.clone(), claim: name.into(), held: report.held.clone(), given: Vec::new(), facts: mine.clone(), open, solver: Some(super::solver()) });
+            blocks.push(Block { variants: request.variants.clone(), claim: name.into(), held: report.held.clone(), given: Vec::new(), bounded: bounded && open.is_none(), facts: mine.clone(), open, solver: Some(super::solver()) });
         }
     }
     let blocks = in_general(request, job, blocks, &report.refused);
@@ -1210,7 +1212,8 @@ fn keep(request: &Request, out: &mut Answer, mut book: Book, blocks: Vec<Block>)
         let of = |b: &Block| -> Vec<String> {
             let held = b.held.iter().map(|p| format!("{}: hold {p}", b.claim));
             let given = b.given.iter().map(|c| format!("{}: given {c}", b.claim));
-            held.chain(given).chain(b.facts.iter().map(|f| format!("{}: {}", b.claim, f.text))).collect()
+            let bounded = b.bounded.then(|| format!("{}: given {}", b.claim, super::CONSTRAINT));
+            held.chain(given).chain(bounded).chain(b.facts.iter().map(|f| format!("{}: {}", b.claim, f.text))).collect()
         };
         b.blocks.iter().flat_map(of).collect()
     };

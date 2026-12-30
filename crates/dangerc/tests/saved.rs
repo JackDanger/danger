@@ -758,12 +758,55 @@ fn a_check_does_not_ask_again_about_a_line_that_the_file_leaves_open() {
     let proof = dir.proof().unwrap();
     let check = |name: &str, proof: &str| checked(name, source, proof);
     let (code, said, few) = check("open-line-trail", &proof);
-    let (bare, _) = proof.split_once("// What the costly").unwrap();
+    let (bare, _) = proof.split_once("// What the questions").unwrap();
     let (_, same, more) = check("open-line-bare", bare);
     assert!(code == Some(0) && said == same && said.contains("line 6: `overflow` is not proved"), "{said}\n{same}");
     assert!(few < more, "{few} {more}");
     let (code, said, _) = check("open-line-ungiven", &proof.replace("    given overflow;\n", ""));
     assert!(code == Some(2) && said.contains("now it rests on `overflow`"), "{said}");
+}
+
+/// The same of a program without messages, where each line that may overflow was asked about once for every step.
+#[test]
+fn a_check_of_the_queue_does_not_ask_again_about_open_lines() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
+    let (source, proof) = (read("mpmc_queue.dg"), read("mpmc_queue.proof"));
+    let (bare, _) = proof.split_once("// What the questions").unwrap();
+    let (code, said, few) = checked("queue-trail", &source, &proof);
+    let (_, same, more) = checked("queue-bare", &source, bare);
+    assert!(code == Some(0) && said == same, "{said}\n{same}");
+    assert!(few + 4_000_000 < more, "{few} {more}");
+}
+
+/// A file says that nothing holds without the constraints, so a check does not try. One that says so of a claim
+/// that needs none makes the check say less, and never more.
+#[test]
+fn a_file_says_that_a_proof_needs_the_constraints() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
+    let (source, proof) = (read("mpmc_queue.dg"), read("mpmc_queue.proof"));
+    assert!(proof.contains("given constraint;"), "{proof}");
+    let check = |name: &str, proof: &str| {
+        let dir = Dir::new(name, &source);
+        dir.write("m.proof", proof);
+        // An attempt that ran out of work is not made twice with one cache.
+        let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.contains("attempt") && l.contains("ends early")).count())
+    };
+    let (said, few) = check("constrained", &proof);
+    let (same, more) = check("tried-without", &proof.replace("    given constraint;\n", ""));
+    assert!(said == same && said.contains("where CAP >= 2"), "{said}\n{same}");
+    assert!(few == 0 && more > 1, "{few} {more}");
+
+    let free = Dir::new("unconstrained", "param CAP: u32 = 4;\nmodel { constraint CAP >= 2; }\nshared x: u32 = 0;\nproc p { loop { store x = 1; store x = 0; } }\ninvariant low: x < 2;\n");
+    free.prove(&["--fresh"], 0);
+    let proof = free.proof().unwrap();
+    assert!(!proof.contains("constraint"), "{proof}");
+    assert!(!free.prove(&["--check"], 0).contains("where CAP"));
+    free.write("m.proof", &proof.replace("proof low {\n", "proof low {\n    given constraint;\n"));
+    assert!(free.prove(&["--check"], 0).contains("`low`: proved for runs of every length and every CAP where CAP >= 2"));
 }
 
 /// `few` holds of wrapping counters too, and `ahead` only until one wraps, so a check tries no more of it.

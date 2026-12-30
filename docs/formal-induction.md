@@ -934,6 +934,7 @@ check does not search again once all that it cannot prove from the file is marke
 `proof [torn] exclusion { .. }` is a proof of the variant `torn`. `hold CAP;`
 says that the proof keeps `CAP` at the model's value. `given overflow;` says
 that the proof stops at the first overflow, and `--check` tries no more of that claim or lemma.
+`given constraint;` says that no claim was proved without the model's constraints on its params, so `--check` tries none without them.
 Run `danger prove lock.dg --fresh` to write the file again after an upgrade of `danger`: a newer prover often
 finds facts that are quicker to check. `trail { .. }` at the end says, in letters that only `danger` reads, which
 hypotheses each question needed, but for the smallest. A check starts from those and asks the solver all the same, so a wrong

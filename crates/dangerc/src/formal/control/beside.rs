@@ -344,7 +344,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
                         lost.remove(&fact.text);
                     }
                     found.add(tried.answers);
-                    if tried.limited {
+                    if tried.limited && !all.bounded(seeds) {
                         found.add(unlimited(all, pinned, overflow, most, seeds, false)?);
                     }
                 }
@@ -418,7 +418,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
                     spelled(all, &mut quick, &news, (pinned, overflow, most), seeds, tried.facts.sites)?;
                 }
                 witnessed.insert((pinned.to_vec(), overflow == Overflow::Excluded), tried.helpers);
-                if tried.limited {
+                if tried.limited && !all.bounded(seeds) {
                     found.add(unlimited(all, pinned, overflow, most, seeds, true)?);
                 }
             }

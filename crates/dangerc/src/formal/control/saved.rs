@@ -131,6 +131,8 @@ pub struct Block {
     pub held: Vec<String>,
     /// The claims without which the proof says nothing. It is only compared with what a proof rests on.
     pub given: Vec<String>,
+    /// Nothing that the search proved holds without the constraints on the params, so a check tries none without them.
+    pub bounded: bool,
     pub facts: Vec<Fact>,
     /// The prover found no proof of this built-in claim or property, so a check looks for none.
     pub open: Option<Vec<String>>,
@@ -262,6 +264,7 @@ impl Book {
                 let end = statement(&tokens, at);
                 match &tokens[at..end] {
                     [word, name] if word.is("hold") && name.is_ident() => block.held.push(name.text.clone()),
+                    [word, name] if word.is("given") && name.is(CONSTRAINT) => block.bounded = true,
                     [word, name] if word.is("given") && name.is_ident() => block.given.push(name.text.clone()),
                     [word] if word.is("open") => block.open = Some(Vec::new()),
                     [word, unless, held @ ..] if word.is("open") && unless.is("unless") && held.iter().step_by(2).all(Token::is_ident) && held.iter().skip(1).step_by(2).all(|t| t.is(",")) => {
@@ -306,6 +309,9 @@ impl Book {
             for claim in &block.given {
                 out.push_str(&format!("    given {claim};\n"));
             }
+            if block.bounded {
+                out.push_str(&format!("    given {CONSTRAINT};\n"));
+            }
             if let Some(held) = &block.open {
                 out.push_str(&if held.is_empty() { "    open;\n".to_owned() } else { format!("    open unless {};\n", held.join(", ")) });
             }
@@ -315,7 +321,7 @@ impl Book {
             out.push_str("}\n");
         }
         if !self.trail.is_empty() {
-            out.push_str("\n// What the costly questions needed. A check starts from it, and the solver decides all the same.\ntrail {\n");
+            out.push_str("\n// What the questions needed. A check starts from it, and the solver decides all the same.\ntrail {\n");
             for line in trail::written(&self.trail) {
                 out.push_str(&format!("    \"{line}\";\n"));
             }
@@ -335,6 +341,9 @@ impl Book {
             all.solvers.extend(block.solver.iter().cloned());
             all.open.extend(block.open.iter().map(|held| (block.claim.clone(), held.clone())));
             all.claims.entry(block.claim.clone()).or_default().extend(block.given.iter().cloned());
+            if block.open.is_none() {
+                all.bounded = Some(block.bounded && all.bounded != Some(false));
+            }
             if BUILT_IN.contains(&block.claim.as_str()) {
                 all.beside.entry(block.claim.clone()).or_default().extend(block.facts.iter().cloned());
             } else {
@@ -358,6 +367,9 @@ pub fn sorted(variants: &[String]) -> Vec<String> {
     variants.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect()
 }
 
+/// What a file says that a proof is given where it needs the constraints on the params. No claim has this name.
+pub const CONSTRAINT: &str = "constraint";
+
 /// The claims that every program makes, by the names that a file gives them.
 pub const BUILT_IN: [&str; 4] = ["panic", "overflow", "deadlock", "leak"];
 
@@ -379,6 +391,8 @@ pub struct Seeds {
     pub apart: BTreeMap<String, BTreeSet<String>>,
     /// Each claim that the file has a proof of, and what it says the proof rests on.
     pub claims: BTreeMap<String, BTreeSet<String>>,
+    /// Whether each of them needs the constraints on the params, if there is one.
+    pub bounded: Option<bool>,
     /// The solvers that the file says checked them.
     pub solvers: BTreeSet<String>,
 }
@@ -495,7 +509,7 @@ fn header(tokens: &[Token], at: usize) -> Option<(Block, usize)> {
         at += 1;
     }
     let claim = tokens.get(at).filter(|t| t.is_ident())?.text.clone();
-    tokens.get(at + 1)?.is("{").then(|| (Block { variants: sorted(&variants), claim, held: Vec::new(), given: Vec::new(), facts: Vec::new(), open: None, solver: None }, at + 1))
+    tokens.get(at + 1)?.is("{").then(|| (Block { variants: sorted(&variants), claim, held: Vec::new(), given: Vec::new(), bounded: false, facts: Vec::new(), open: None, solver: None }, at + 1))
 }
 
 /// The end of the statement at `at`: its `;`, or the bracket that closes the block around it.

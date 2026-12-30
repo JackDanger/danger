@@ -913,9 +913,14 @@ impl<'t, 'j> Attempts<'t, 'j> {
         (claims, all.iter().flat_map(|o| o.facts.iter().cloned()).collect())
     }
 
+    /// Whether the search that wrote the file found nothing to hold without the constraints on the params.
+    fn bounded(&self, seeds: Option<&Seeds>) -> bool {
+        self.job.reduce.is_none() && seeds.is_some_and(|s| s.bounded == Some(true))
+    }
+
     /// `tried`, where each claim that needs no constraint on the params is proved without them.
     fn widened(&mut self, pinned: &[String], mut tried: Tried, overflow: Overflow, seeds: Option<&Seeds>) -> Result<Tried, Halt> {
-        if !tried.limited || tried.missed > 0 {
+        if !tried.limited || tried.missed > 0 || self.bounded(seeds) {
             return Ok(tried);
         }
         let meter = Meter::new(self.left.min(UPGRADE), self.guard);

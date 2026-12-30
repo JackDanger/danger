@@ -2323,15 +2323,12 @@ impl Search<'_, '_> {
                     continue;
                 }
                 let safe = self.terms.not(site.when);
-                let verdict = if few { self.averted(&mut z3, risk, &hypotheses, safe, site.kind) } else { self.refute(&mut z3, &[safe], &mut declared) };
+                let verdict = if few { self.averted(&mut z3, risk, &hypotheses, safe, site.kind) } else { self.averted_by_all(&mut z3, risk, &hypotheses, (safe, site.kind), &mut declared) };
                 match verdict {
                     Ok(Verdict::Unsat) => {}
                     Ok(_) | Err(Halt::Work) => drop(open.insert((site.line, site.kind))),
                     Err(Halt::Failed(why)) if super::solver::died(&why) => drop(open.insert((site.line, site.kind))),
                     Err(halt) => return Err(halt),
-                }
-                if !few {
-                    z3.send("(pop)\n")?;
                 }
             }
         }
