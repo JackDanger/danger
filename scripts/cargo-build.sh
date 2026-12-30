@@ -778,10 +778,20 @@ if [ -s "$dir/native-links.txt" ]; then
     [ -z "$word" ] || native_args+=("${word//@DIR@/$dir}")
   done < "$dir/native-links.txt"
   rm -f "$out/$program.hosted.rsp"
-  MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --hosted --crate "$program" --target "$target" \
+  lto_args=()
+  if [ "${DANGER_NO_LTO:-0}" = 1 ]; then
+    lto_args=(--no-lto)
+  fi
+  MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --hosted ${lto_args[@]+"${lto_args[@]}"} --crate "$program" --target "$target" \
     --response-file "$out/$program.hosted.rsp" --output "$out/$program.hosted.o" "${library_mir[@]}" "${mirs[@]}"
   if [ -s "$out/$program.hosted.rsp" ]; then
-    "$clang" --target="$triple" -fuse-ld=lld -O3 @"$out/$program.hosted.rsp" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group -lpthread -ldl -lm -o "$output"
+    link_lto_args=()
+    if [ "${DANGER_NO_LTO:-0}" != 1 ]; then
+      thinlto_cache=${DANGER_THINLTO_CACHE:-$HOME/.cache/danger/thinlto-cache}
+      mkdir -p "$thinlto_cache"
+      link_lto_args=(-Wl,--thinlto-cache-dir="$thinlto_cache" -Wl,--thinlto-cache-policy=cache_size_bytes=8g:prune_after=168h)
+    fi
+    "$clang" --target="$triple" -fuse-ld=lld ${link_lto_args[@]+"${link_lto_args[@]}"} -O3 @"$out/$program.hosted.rsp" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group -lpthread -ldl -lm -o "$output"
   else
     "$clang" --target="$triple" -fuse-ld=lld -O3 "$out/$program.hosted.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group -lpthread -ldl -lm -o "$output"
   fi
