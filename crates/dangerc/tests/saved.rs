@@ -634,6 +634,22 @@ fn a_trail_saves_a_check_a_quarter_of_its_work() {
     assert!(with * 4 < without * 3, "{with} {without}");
 }
 
+/// The file also says what settled each question, so a check seldom tries what gives up. Without that, 99 such
+/// queries of this program give up.
+#[test]
+fn a_check_seldom_tries_a_costly_way_that_gives_up() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
+    let dir = Dir::new("ways", &read("termination.dg"));
+    dir.write("m.proof", &read("termination.proof"));
+    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let trace = String::from_utf8_lossy(&out.stderr);
+    let limit = |line: &str| line.split_once(" rlimit ")?.1.split(':').next()?.parse::<u64>().ok();
+    let costly: Vec<&str> = trace.lines().filter(|line| limit(line).is_some_and(|most| most >= 1_000_000)).collect();
+    let gave_up = costly.iter().filter(|line| line.contains(": Unknown, ")).count();
+    assert!(costly.len() > 100 && gave_up < 50, "{gave_up} of {}", costly.len());
+}
+
 /// `few` holds of wrapping counters too, and `ahead` only until one wraps, so a check tries no more of it.
 #[test]
 fn a_file_says_which_lemmas_end_at_an_overflow() {

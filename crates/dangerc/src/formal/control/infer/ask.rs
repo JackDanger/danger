@@ -18,6 +18,8 @@ const GAINED: usize = 12;
 const LARGE: usize = 4;
 /// The most terms in a hypothesis that counts as small.
 const SMALL: usize = 24;
+/// Added to the way that settled a question by its cases.
+const BY_CASES: u32 = 32;
 
 /// What proved each claim at the steps before, which the question about the next step starts from.
 ///
@@ -99,21 +101,29 @@ impl Search<'_, '_> {
         let own: Set = used.iter().copied().collect();
         let (all, work) = (left.clone(), z3.work);
         let name = known.iter().chain([&claim]).fold(trail::Name::of(all.len()), |name, t| name.and(&self.terms.text(*t)));
-        let told = trail::ask(name).map(|places| places.iter().filter_map(|k| all.get(*k as usize)).copied().collect());
+        let told = trail::ask(name);
+        let mut hints = told.as_ref().map(|told| told.ways.clone()).unwrap_or_default().into_iter();
+        // Only a question that was asked part by part has an entry.
+        let apart = told.is_some();
+        let mut ways = Vec::new();
+        let told = told.map(|told| told.places.iter().filter_map(|k| all.get(*k as usize)).copied().collect());
         let lesson: Set = told.or_else(|| like.map(|g| self.lessons.of(g))).unwrap_or_default();
         used.extend(left.iter().filter(|t| lesson.contains(t) && !own.contains(t)));
         left.retain(|t| !own.contains(t) && !lesson.contains(t));
         let first = [parts(&self.terms, stated).into_iter().collect(), parts(&self.terms, lemmas).into_iter().collect()];
         let each = parts(&self.terms, &[claim]);
-        if each.len() > 1 {
-            match self.pursued(z3, &mut used, &mut left, &first, claim, None)? {
+        if each.len() > 1 && !apart {
+            match self.pursued(z3, &mut used, &mut left, &first, claim, None, &mut 0)? {
                 Verdict::Unsat => return Ok((Verdict::Unsat, Some(used))),
                 Verdict::Sat => return Ok((Verdict::Sat, None)),
                 Verdict::Unknown => {}
             }
         }
         for part in each {
-            match self.pursued(z3, &mut used, &mut left, &first, part, Some(skolems))? {
+            let mut way = hints.next().unwrap_or_default();
+            let verdict = self.pursued(z3, &mut used, &mut left, &first, part, Some(skolems), &mut way)?;
+            ways.push(way);
+            match verdict {
                 Verdict::Unsat => continue,
                 Verdict::Sat => return Ok((Verdict::Sat, None)),
                 Verdict::Unknown => {}
@@ -130,7 +140,8 @@ impl Search<'_, '_> {
         }
         if whole {
             let needed: Set = used.iter().copied().collect();
-            trail::note(name, (0..).zip(&all).filter(|(_, t)| needed.contains(*t)).map(|(k, _)| k).collect(), z3.work - work);
+            let places = (0..).zip(&all).filter(|(_, t)| needed.contains(*t)).map(|(k, _)| k).collect();
+            trail::note(name, trail::Needed { places, ways }, z3.work - work);
         }
         Ok((Verdict::Unsat, whole.then_some(used)))
     }
@@ -140,7 +151,7 @@ impl Search<'_, '_> {
     pub(super) fn by_few(&mut self, z3: &mut Solver, others: &[T], claim: T) -> Result<(Verdict, Vec<T>), Halt> {
         let (mut used, mut left) = (Vec::new(), parts(&self.terms, others));
         for part in parts(&self.terms, &[claim]) {
-            let verdict = self.pursued(z3, &mut used, &mut left, &Default::default(), part, Some(&[]))?;
+            let verdict = self.pursued(z3, &mut used, &mut left, &Default::default(), part, Some(&[]), &mut 0)?;
             if verdict != Verdict::Unsat {
                 return Ok((verdict, used));
             }
@@ -151,12 +162,18 @@ impl Search<'_, '_> {
     /// Whether a few hypotheses prove `claim`. They stay in `used`, since they may serve again. A
     /// question that is hard as a whole is split into cases. `Sat` says that some state agrees with
     /// every hypothesis and not with the claim, and `Unknown` that all have to be asked at once. Without
-    /// `skolems` it gives up as soon as a question is hard.
-    fn pursued(&mut self, z3: &mut Solver, used: &mut Vec<T>, left: &mut Vec<T>, first: &[Set; 2], claim: T, skolems: Option<&[T]>) -> Result<Verdict, Halt> {
+    /// `skolems` it gives up as soon as a question is hard. `way` is what to try first, and becomes what
+    /// settled the question.
+    #[allow(clippy::too_many_arguments)]
+    fn pursued(&mut self, z3: &mut Solver, used: &mut Vec<T>, left: &mut Vec<T>, first: &[Set; 2], claim: T, skolems: Option<&[T]>, way: &mut u32) -> Result<Verdict, Halt> {
         let mut cases = vec![Vec::new()];
-        let mut whole = true;
+        let told = std::mem::take(way);
+        let mut whole = told & BY_CASES == 0 || skolems.is_none();
+        if !whole {
+            cases = self.split(z3, &[&used[..], left].concat(), skolems.unwrap_or_default())?;
+        }
         let mut rounds = 0;
-        let mut from = 0;
+        let mut from = (told % BY_CASES).saturating_sub(1) as usize;
         let mut declared = Set::default();
         // What the solver has not heard yet of the question that it holds, if it holds one.
         let mut news: Option<usize> = None;
@@ -175,12 +192,14 @@ impl Search<'_, '_> {
             };
             match verdict {
                 Verdict::Unsat => {
+                    *way = (*way).max(z3.way());
                     cases.pop();
                     continue;
                 }
                 Verdict::Unknown if whole && skolems.is_some() => {
                     cases = self.split(z3, &[&used[..], left].concat(), skolems.unwrap_or_default())?;
                     whole = false;
+                    *way = 0;
                     continue;
                 }
                 Verdict::Unknown => return Ok(Verdict::Unknown),
@@ -202,6 +221,7 @@ impl Search<'_, '_> {
             used[from..].sort_unstable();
             news = Some(from);
         }
+        *way += if whole { 0 } else { BY_CASES };
         Ok(Verdict::Unsat)
     }
 

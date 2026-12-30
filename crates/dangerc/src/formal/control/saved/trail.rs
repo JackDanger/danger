@@ -1,6 +1,6 @@
-//! Which hypotheses the costly questions of a proof needed, kept in its file.
+//! What the costly questions of a proof needed, kept in its file: which hypotheses, and which way of asking.
 //!
-//! Most of the work of such a question goes to finding them. A check starts from those that the file names
+//! Most of the work of such a question goes to finding them. A check starts from what the file names
 //! and asks the solver all the same, so a wrong trail costs time and never proves a claim. An entry is found by the
 //! text of its question, so after an edit those of other questions still serve.
 
@@ -16,8 +16,16 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 /// How many letters go on a line, a multiple of four.
 const WIDTH: usize = 96;
 
-/// For each question, the places of the hypotheses that it needed among those that it may use.
-pub type Trail = BTreeMap<u32, Vec<u32>>;
+/// What one question needed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Needed {
+    /// The places of its hypotheses among those that it may use.
+    pub places: Vec<u32>,
+    /// What settled each part of the claim, or zero.
+    pub ways: Vec<u32>,
+}
+
+pub type Trail = BTreeMap<u32, Needed>;
 
 #[derive(Default)]
 struct Walked {
@@ -64,12 +72,12 @@ pub fn known() -> usize {
     WALKED.lock().unwrap().known.len()
 }
 
-pub fn ask(name: Name) -> Option<Vec<u32>> {
+pub fn ask(name: Name) -> Option<Needed> {
     WALKED.lock().unwrap().known.get(&name.short()).cloned()
 }
 
-/// Notes the places that a question with a proof needed, after `work`.
-pub fn note(name: Name, places: Vec<u32>, work: u64) {
+/// Notes what a question with a proof needed, after `work`.
+pub fn note(name: Name, needed: Needed, work: u64) {
     let mut walked = WALKED.lock().unwrap();
     let name = name.short();
     let to = if walked.known.contains_key(&name) {
@@ -80,9 +88,9 @@ pub fn note(name: Name, places: Vec<u32>, work: u64) {
         return;
     };
     // Several attempts may ask the same, in any order.
-    let kept = to.entry(name).or_insert_with(|| places.clone());
-    if (places.len(), &places) < (kept.len(), kept) {
-        *kept = places;
+    let kept = to.entry(name).or_insert_with(|| needed.clone());
+    if (needed.places.len(), &needed) < (kept.places.len(), kept) {
+        *kept = needed;
     }
 }
 
@@ -94,13 +102,13 @@ pub fn walked(old: &Trail, alone: bool) -> Trail {
         return old.clone();
     }
     let kept = if alone { &walked.used } else { old };
-    walked.new.iter().chain(kept).take(MOST).map(|(name, places)| (*name, places.clone())).collect()
+    walked.new.iter().chain(kept).take(MOST).map(|(name, needed)| (*name, needed.clone())).collect()
 }
 
 /// The lines of a file that say `trail`.
 pub fn written(trail: &Trail) -> Vec<String> {
     let mut bytes = Vec::new();
-    for (name, places) in trail {
+    for (name, Needed { places, ways }) in trail {
         bytes.extend(name.to_le_bytes());
         number(&mut bytes, places.len() as u32);
         let mut next = 0;
@@ -108,6 +116,8 @@ pub fn written(trail: &Trail) -> Vec<String> {
             number(&mut bytes, place - next);
             next = place + 1;
         }
+        number(&mut bytes, ways.len() as u32);
+        ways.iter().for_each(|way| number(&mut bytes, *way));
     }
     let letters: Vec<u8> = bytes
         .chunks(3)
@@ -139,7 +149,9 @@ pub fn read(text: &str) -> Option<Trail> {
             places.push(place);
             next = place.checked_add(1)?;
         }
-        trail.insert(u32::from_le_bytes(*name), places);
+        let count = taken(&mut left)?;
+        let ways = (0..count).map(|_| taken(&mut left)).collect::<Option<_>>()?;
+        trail.insert(u32::from_le_bytes(*name), Needed { places, ways });
     }
     Some(trail)
 }
@@ -173,7 +185,8 @@ mod tests {
     #[test]
     fn a_trail_reads_back_as_it_was_written() {
         for entries in 0..9u32 {
-            let trail: Trail = (0..entries).map(|k| (k.wrapping_mul(0x9e37_79b9), (0..k * 40).filter(|p| p % (k + 1) != 0).map(|p| p * p * 97).collect())).collect();
+            let needed = |k: u32| Needed { places: (0..k * 40).filter(|p| p % (k + 1) != 0).map(|p| p * p * 97).collect(), ways: (0..k % 4).map(|w| w * 45).collect() };
+            let trail: Trail = (0..entries).map(|k| (k.wrapping_mul(0x9e37_79b9), needed(k))).collect();
             let lines = written(&trail);
             assert!(lines.iter().all(|l| l.len() <= WIDTH), "{lines:?}");
             assert_eq!(read(&lines.concat()), Some(trail));

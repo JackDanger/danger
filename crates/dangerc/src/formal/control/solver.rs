@@ -354,6 +354,8 @@ pub struct Solver {
     counted: u64,
     /// The work of every question so far.
     pub work: u64,
+    /// The work of the last query alone.
+    took: u64,
     written: u64,
     /// The command that settled the last query.
     answered: &'static str,
@@ -415,7 +417,7 @@ pub enum Ask {
 
 impl Solver {
     pub fn start(guard: Instant) -> Result<Self, Halt> {
-        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, work: 0, written: 0, answered: "", rung: 0, script: String::new(), whole: None, integers: None, plain: None, flat: String::new(), fixed: false, divisors: Vec::new(), own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted() })
+        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, work: 0, took: 0, written: 0, answered: "", rung: 0, script: String::new(), whole: None, integers: None, plain: None, flat: String::new(), fixed: false, divisors: Vec::new(), own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted() })
     }
 
     /// Gives up at `guard` from here on.
@@ -619,6 +621,17 @@ impl Solver {
         self.climb(ladder, meter)
     }
 
+    /// The rung of [`Self::check_step`], counted from one, that would settle by itself what was settled last.
+    /// Zero where no z3 was needed.
+    pub fn way(&self) -> u32 {
+        if self.answered == OWN {
+            return 0;
+        }
+        let ladder: &[(&'static str, u64)] = if self.script.len() >= LARGE_SCRIPT && pure_bv(&self.script) { &STEP_BV } else { &STEP };
+        let found = ladder.iter().position(|(command, most)| *command == self.answered && self.took <= scale(*most));
+        found.map_or(0, |rung| rung as u32 + 1)
+    }
+
     fn climb(&mut self, ladder: &[(&'static str, u64)], meter: &Meter) -> Result<Verdict, Halt> {
         meter.charge(std::mem::take(&mut self.written))?;
         if let Some(verdict) = self.by_itself(meter)? {
@@ -746,8 +759,9 @@ impl Solver {
         self.counted = self.count()?;
         self.talk.understood()?;
         traced.done(verdict, self.counted);
-        self.work += self.counted.saturating_sub(before);
-        meter.charge(self.counted.saturating_sub(before))?;
+        self.took = self.counted.saturating_sub(before);
+        self.work += self.took;
+        meter.charge(self.took)?;
         Ok(verdict)
     }
 
@@ -991,6 +1005,27 @@ mod tests {
         assert_eq!(solver.by_itself(&meter).unwrap(), None);
         solver.send("(assert (= x #x03))\n").unwrap();
         assert_eq!(solver.by_itself(&meter).unwrap(), Some(Verdict::Unsat));
+    }
+
+    /// No two numbers from 2 to 4095 have a prime of 23 bits as their product, which takes z3 a while to see.
+    #[test]
+    fn what_settled_a_question_settles_it_at_once_the_next_time() {
+        let Ok(mut solver) = Solver::start(Instant::now() + GUARD) else { return };
+        solver.off = true;
+        let mut ask = |from: usize| {
+            let meter = Meter::new(100_000_000, Instant::now() + GUARD);
+            solver.reset().unwrap();
+            let factor = |x: &str| format!("(declare-const {x} (_ BitVec 24))\n(assert (bvult #x000001 {x}))\n(assert (bvult {x} #x001000))\n");
+            solver.send(&format!("{}{}(assert (= (bvmul x y) #x7ffff1))\n(assert (bvule x y))\n", factor("x"), factor("y"))).unwrap();
+            let verdict = solver.check_step(Ask::Full, &mut from.clone(), &meter).unwrap();
+            (verdict, solver.way() as usize, meter.spent())
+        };
+        let (verdict, way, work) = ask(0);
+        assert_eq!(verdict, Verdict::Unsat);
+        assert!(way > 1, "{way}");
+        let (again, same, less) = ask(way - 1);
+        assert_eq!((again, same), (verdict, way));
+        assert!(less < work, "{less} {work}");
     }
 
     #[test]
