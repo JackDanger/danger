@@ -35,6 +35,26 @@ const RUNTIME: &str = r##"
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json { Null, Bool(bool), Num(String), Str(String), Arr(Vec<Json>), Obj(Vec<(String, Json)>) }
 
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 impl Json {
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self { Json::Obj(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v), _ => None }
@@ -47,6 +67,16 @@ impl Json {
             Json::Str(s) => format!("{s:?}"),
             Json::Arr(items) => format!("[{}]", items.iter().map(Json::show).collect::<Vec<_>>().join(", ")),
             Json::Obj(fields) => format!("{{{}}}", fields.iter().map(|(k, v)| format!("{k:?}: {}", v.show())).collect::<Vec<_>>().join(", ")),
+        }
+    }
+    fn to_json(&self) -> String {
+        match self {
+            Json::Null => "null".into(),
+            Json::Bool(b) => b.to_string(),
+            Json::Num(n) => n.clone(),
+            Json::Str(s) => json_str(s),
+            Json::Arr(items) => format!("[{}]", items.iter().map(Json::to_json).collect::<Vec<_>>().join(", ")),
+            Json::Obj(fields) => format!("{{{}}}", fields.iter().map(|(k, v)| format!("{}: {}", json_str(k), v.to_json())).collect::<Vec<_>>().join(", ")),
         }
     }
 }
@@ -320,11 +350,12 @@ fn replay() {
     let mut files: Vec<String> = Vec::new();
     let mut order: Vec<String> = Vec::new();
     let mut it = args.iter();
-    let (mut history, mut spec, mut by, mut budget, mut tries, mut unbounded) = (None, String::new(), None, 2_000_000usize, 200usize, Vec::<String>::new());
+    let (mut history, mut spec, mut by, mut budget, mut tries, mut unbounded, mut write_to) = (None, String::new(), None, 2_000_000usize, 200usize, Vec::<String>::new(), None::<String>);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--order" => order = it.next().map(|o| o.split(',').map(str::to_string).collect()).unwrap_or_default(),
             "--history" => history = it.next().cloned(),
+            "--write" => write_to = it.next().cloned(),
             "--spec-name" => spec = it.next().cloned().unwrap_or_default(),
             "--by" => by = it.next().cloned(),
             "--budget" => budget = it.next().and_then(|n| n.parse().ok()).unwrap_or(budget),
@@ -341,6 +372,7 @@ fn replay() {
     let several = files.len() > 1;
     // Each record with where it is, and the keys it is ordered by: a line without a key keeps the key
     // of the line before it in its file, so that a file's own order stands.
+    let mut headers: Vec<String> = Vec::new();
     let mut records: Vec<(String, String, Json, Vec<i128>)> = Vec::new();
     let mut dropped = false;
     for file in &files {
@@ -359,6 +391,7 @@ fn replay() {
             };
             if j.get("trace").is_some() {
                 if j.get("dropped") == Some(&Json::Bool(true)) { dropped = true; }
+                headers.push(line.to_string());
                 continue;
             }
             for (key, value) in order.iter().zip(keys.iter_mut()) {
@@ -374,19 +407,20 @@ fn replay() {
     let mut state = initial();
     let mut effects = Effects::new(dropped);
     let mut steps = 0usize;
+    let mut out_lines: Vec<String> = Vec::new();
     for (at, place, j, _) in &records {
         let invalid = |why: String| -> ! { println!("INVALID: {at}: {why}"); std::process::exit(4) };
         let args = match j.get("args") { Some(Json::Arr(a)) => a.clone(), None => Vec::new(), Some(_) => invalid("`args` is an array".into()) };
-        let (what, done, expected) = if let Some(Json::Str(name)) = j.get("call") {
-            (format!("call {name}"), call(name, &args), j.get("result"))
+        let (kind, what, done, expected) = if let Some(Json::Str(name)) = j.get("call") {
+            ("call", format!("call {name}"), call(name, &args), j.get("result"))
         } else if let Some(Json::Str(name)) = j.get("action") {
             if let Some(before) = j.get("before") {
                 set(&mut state, before).unwrap_or_else(|e| invalid(format!("before: {e}")));
             }
             let done = step(&mut state, name, &args).map(|d| match d { Done::Value(_) => Done::Value(view(&state)), refused => refused });
-            (format!("action {name}"), done, j.get("after"))
+            ("action", format!("action {name}"), done, j.get("after"))
         } else if let Some(Json::Str(name)) = j.get("effect") {
-            (format!("effect {name}"), effects.step(name, &args, j.get("result"), j.get("before"), j.get("after")), None)
+            ("effect", format!("effect {name}"), effects.step(name, &args, j.get("result"), j.get("before"), j.get("after")), None)
         } else {
             invalid("each line has a string `call`, `action` or `effect`".into())
         };
@@ -396,11 +430,37 @@ fn replay() {
             Err(why) => invalid(why),
             Ok(Done::Refused(why)) => { println!("DIVERGED: {at}: {what}: {why}"); verdict_fail(place, steps) }
             Ok(Done::Value(got)) => {
-                if let Some(d) = expected.and_then(|e| differ(if j.get("call").is_some() { "result" } else { "after" }, e, &got)) {
+                if let Some(d) = expected.and_then(|e| differ(if kind == "call" { "result" } else { "after" }, e, &got)) {
                     println!("DIVERGED: {at}: {what}: {d}");
                     verdict_fail(place, steps)
                 }
+                if write_to.is_some() {
+                    let Json::Obj(mut fields) = j.clone() else { invalid("each line is a JSON object".into()) };
+                    match kind {
+                        "call" => if j.get("result").is_none() { fields.push(("result".into(), got)); },
+                        "action" => if j.get("after").is_none() { fields.push(("after".into(), got)); },
+                        _ => if let Json::Obj(extra) = got {
+                            for (k, v) in extra {
+                                if j.get(&k).is_none() { fields.push((k, v)); }
+                            }
+                        },
+                    }
+                    out_lines.push(Json::Obj(fields).to_json());
+                }
             }
+        }
+    }
+    if let Some(dest) = write_to {
+        let mut all = headers;
+        all.extend(out_lines);
+        let body = if all.is_empty() { String::new() } else { format!("{}\n", all.join("\n")) };
+        let dest_path = std::path::Path::new(&dest);
+        let parent = dest_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+        let tmp = parent.join(format!(".danger-replay-{}.tmp", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, body.as_bytes()).and_then(|()| std::fs::rename(&tmp, dest_path)) {
+            let _ = std::fs::remove_file(&tmp);
+            println!("INVALID: cannot write {dest}: {e}");
+            std::process::exit(4);
         }
     }
     println!("REPLAYED: {steps} steps, no divergence");
@@ -878,19 +938,22 @@ fn effects(program: &Program, known: &BTreeSet<String>) -> Result<String, String
                 "            \"{n}\" => {{\n\
                  \x20               if args.len() != {np} {{ return Err(format!(\"`{n}` takes {np} arguments, the trace gives {{}}\", args.len())); }}\n\
                  \x20               {got}\n\
-                 \x20               let mut known = match self.{s}.take() {{ Some(states) => states, None => match before {{ Some(_) => vec![super::__dg_spec_{s}_init()], None => {{ self.unchecked += 1; return Ok(Done::Value(Json::Null)); }} }} }};\n\
+                 \x20               let mut known = match self.{s}.take() {{ Some(states) => states, None => match before {{ Some(_) => vec![super::__dg_spec_{s}_init()], None => {{ self.unchecked += 1; return Ok(Done::Value(Json::Obj(Vec::new()))); }} }} }};\n\
                  \x20               if let Some(danger_j) = before {{ for danger_st in known.iter_mut() {{ {set} }} }}\n\
                  \x20               let mut next: Vec<super::__dg_spec_{s}> = Vec::new();\n\
                  \x20               let mut allowed: Vec<String> = Vec::new();\n\
+                 \x20               let mut results: Vec<Json> = Vec::new();\n\
+                 \x20               let mut afters: Vec<Json> = Vec::new();\n\
                  \x20               for st in &known {{\n\
                  \x20                   let count = caught(|| super::__dg_eff_{n}_count(st{pass})).map_err(|p| format!(\"PANIC {{p}}\"))?;\n\
                  \x20                   for k in 0..count {{\n\
                  \x20                       let mut danger_st = st.clone();\n\
                  \x20                       let r: {ret} = caught(|| super::__dg_eff_{n}_take(&mut danger_st{pass}, k)).map_err(|p| format!(\"PANIC {{p}}\"))?;\n\
                  \x20                       let rj = r.to_j();\n\
+                 \x20                       let aj = {view};\n\
                  \x20                       let same = result.map_or(true, |e| differ(\"result\", e, &rj).is_none());\n\
-                 \x20                       let after_ok = after.map_or(true, |e| differ(\"after\", e, &{view}).is_none());\n\
-                 \x20                       if same && after_ok {{ if !next.contains(&danger_st) {{ next.push(danger_st); }} }} else if allowed.len() < 6 {{ let shown = rj.show(); if !allowed.contains(&shown) {{ allowed.push(shown); }} }}\n\
+                 \x20                       let after_ok = after.map_or(true, |e| differ(\"after\", e, &aj).is_none());\n\
+                 \x20                       if same && after_ok {{ if !next.contains(&danger_st) {{ next.push(danger_st); }} if !results.contains(&rj) {{ results.push(rj); }} if {readable} && !afters.contains(&aj) {{ afters.push(aj); }} }} else if allowed.len() < 6 {{ let shown = rj.show(); if !allowed.contains(&shown) {{ allowed.push(shown); }} }}\n\
                  \x20                   }}\n\
                  \x20               }}\n\
                  \x20               if next.is_empty() {{\n\
@@ -899,7 +962,10 @@ fn effects(program: &Program, known: &BTreeSet<String>) -> Result<String, String
                  \x20                   return Ok(Done::Refused(if allowed.is_empty() {{ format!(\"`{s}.{a}` allows no answer to these arguments, and the trace says {{trace}}\") }} else {{ format!(\"the trace's result {{trace}} is no answer `{s}.{a}` allows (it allows {{}})\", allowed.join(\", \")) }}));\n\
                  \x20               }}\n\
                  \x20               self.{s} = Some(next);\n\
-                 \x20               Ok(Done::Value(Json::Null))\n\
+                 \x20               let mut filled = Vec::new();\n\
+                 \x20               if result.is_none() && results.len() == 1 {{ filled.push((\"result\".to_string(), results.pop().unwrap())); }}\n\
+                 \x20               if after.is_none() && afters.len() == 1 {{ filled.push((\"after\".to_string(), afters.pop().unwrap())); }}\n\
+                 \x20               Ok(Done::Value(Json::Obj(filled)))\n\
                  \x20           }}",
                 np = e.params.len(),
                 a = e.action,
@@ -914,13 +980,25 @@ fn effects(program: &Program, known: &BTreeSet<String>) -> Result<String, String
 
 pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
     let args: Vec<String> = options.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-    let (mut file, mut traces, mut spec, mut model, mut variants, mut json, mut order) = (None, Vec::<PathBuf>::new(), None, None, Vec::new(), false, None);
+    enum WriteMode { InPlace, To(PathBuf) }
+    let (mut file, mut traces, mut spec, mut model, mut variants, mut json, mut order, mut write) = (None, Vec::<PathBuf>::new(), None, None, Vec::new(), false, None, None::<WriteMode>);
     let (mut history, mut searched) = (None::<PathBuf>, Vec::<String>::new());
-    let mut it = args.iter();
+    let mut it = args.iter().peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--trace" => traces.push(PathBuf::from(it.next().ok_or("--trace takes the recorded trace, one JSON object a line")?)),
             "--order" => order = Some(it.next().ok_or("--order takes the keys that order the lines of several traces, as `zxid,t`")?.clone()),
+            "--write" => {
+                let next = it.peek().copied().filter(|n| !n.starts_with('-') && !(file.is_none() && n.ends_with(".dg")));
+                write = Some(match next {
+                    Some(path) => {
+                        let path = path.clone();
+                        it.next();
+                        WriteMode::To(PathBuf::from(path))
+                    }
+                    None => WriteMode::InPlace,
+                });
+            }
             "--history" => history = Some(PathBuf::from(it.next().ok_or("--history takes the recorded history, one op a line")?)),
             "--by" | "--budget" | "--core-tries" | "--unbounded" => {
                 let value = it.next().ok_or_else(|| format!("{arg} takes a value"))?;
@@ -941,7 +1019,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
             }
         }
     }
-    let usage = "usage: danger replay FILE.dg --trace TRACE.jsonl [--trace MORE.jsonl].. [--order KEY,..] [--spec S] [--model M] [--variant V].. [--json]\n       danger replay FILE.dg --spec S --history HISTORY.jsonl [--by KEY] [--unbounded NAME,..] [--budget N] [--core-tries N] [--model M] [--variant V].. [--json]";
+    let usage = "usage: danger replay FILE.dg --trace TRACE.jsonl [--trace MORE.jsonl].. [--order KEY,..] [--write [OUT.jsonl]] [--spec S] [--model M] [--variant V].. [--json]\n       danger replay FILE.dg --spec S --history HISTORY.jsonl [--by KEY] [--unbounded NAME,..] [--budget N] [--core-tries N] [--model M] [--variant V].. [--json]";
     let file = file.ok_or(usage)?;
     if traces.is_empty() == history.is_none() {
         return Err(usage.into());
@@ -952,6 +1030,17 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
     if history.is_none() && !searched.is_empty() {
         return Err(format!("{} goes with --history", searched[0]));
     }
+    if write.is_some() && history.is_some() {
+        return Err("--write goes with --trace, not --history".into());
+    }
+    if matches!(write, Some(WriteMode::InPlace)) && traces.len() > 1 {
+        return Err("--write without an output path takes one --trace file; pass --write OUT.jsonl to write merged traces".into());
+    }
+    let write_path = match write {
+        Some(WriteMode::To(path)) => Some(path),
+        Some(WriteMode::InPlace) => traces.first().cloned(),
+        None => None,
+    };
     let trace = traces.first().or(history.as_ref()).unwrap().clone();
     let source = crate::Source::load(Path::new(&file))?;
     // The params as `danger check` sets them: the `model` block --model names, or the unnamed one.
@@ -1003,6 +1092,9 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
     }
     if let Some(order) = &order {
         command.args(["--order", order]);
+    }
+    if let Some(dest) = &write_path {
+        command.arg("--write").arg(dest);
     }
     let ran = command.output().map_err(|e| format!("cannot run {}: {e}", bin.display()))?;
     let mut said = String::from_utf8_lossy(&ran.stdout).trim().to_string();

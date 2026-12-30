@@ -506,8 +506,6 @@ step and a `next`.
   tuples from a trace. Done when a spec variable or a parameter of a struct or enum type of the
   program can be read and compared too (a derived reader for each type), and the abstraction from
   concrete state to the model's words, now the adapter's own code, can be written in the .dg file.
-- **Record a replay.** Done when `danger replay --write` fills in each `result` and `after` that a
-  trace leaves out with what the model gives, so an adapter can start from a golden trace.
 - **Help when z3 gives up.** Done when a claim that z3 gave up on comes with the state that breaks
   induction, candidate lemmas, or an automatic split by case. A proof by cases (`--cases`, `split on`) now
   splits a case that z3 gives up on by itself; the general engine (`danger prove` of processes, or of a spec

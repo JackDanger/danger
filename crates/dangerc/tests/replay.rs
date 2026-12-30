@@ -297,3 +297,57 @@ fn a_function_that_takes_a_struct_or_a_vec_of_structs_is_called_from_a_trace() {
     let (code, text) = run("invalid.jsonl", "{\"call\":\"h\",\"args\":[{\"a\":\"x\"}],\"result\":1}\n");
     assert_eq!(code, 4, "{text}");
 }
+
+#[test]
+fn write_fills_missing_outputs_and_leaves_target_untouched_on_divergence() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("replay-write");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let env_dg = fixture("env.dg");
+    let env_s = env_dg.to_str().unwrap();
+    let input = dir.join("in.jsonl");
+    let out = dir.join("out.jsonl");
+    let raw = concat!(
+        "{\"trace\": 1}\n",
+        "{\"call\": \"ex_put\", \"args\": [[0, 0, 0], 1, 7]}\n",
+        "{\"call\": \"ex_put\", \"args\": [[0, 7, 0], 0, 3], \"result\": [3, 7, 0]}\n",
+        "{\"action\": \"put\", \"args\": [1]}\n",
+        "{\"action\": \"ack\"}\n",
+    );
+    std::fs::write(&input, raw).unwrap();
+    let run_cmd = |args: &[&str]| {
+        let Output { status, stdout, stderr } = start::danger().args(args).output().expect("danger runs");
+        (status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)))
+    };
+    let (code, text) = run_cmd(&["replay", env_s, "--trace", input.to_str().unwrap(), "--spec", "Store", "--write", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("REPLAYED: 4 steps, no divergence"), "{text}");
+    let written = std::fs::read_to_string(&out).unwrap();
+    assert!(written.starts_with("{\"trace\": 1}\n"), "{written}");
+    assert!(written.contains("\"result\": [0, 7, 0]"), "{written}");
+    assert!(written.contains("\"after\": {"), "{written}");
+    let (code, text) = run_cmd(&["replay", env_s, "--trace", out.to_str().unwrap(), "--spec", "Store"]);
+    assert_eq!(code, 0, "{text}");
+    let inplace = dir.join("inplace.jsonl");
+    std::fs::write(&inplace, "{\"action\": \"put\", \"args\": [1]}\n{\"action\": \"ack\"}\n").unwrap();
+    let (code, text) = run_cmd(&["replay", env_s, "--trace", inplace.to_str().unwrap(), "--spec", "Store", "--write"]);
+    assert_eq!(code, 0, "{text}");
+    let (code, text) = run_cmd(&["replay", env_s, "--trace", inplace.to_str().unwrap(), "--spec", "Store"]);
+    assert_eq!(code, 0, "{text}");
+    let (code, text) = run_cmd(&["replay", env_s, "--trace", inplace.to_str().unwrap(), "--spec", "Store", "--variant", "late_ack"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("after.ver: trace 1, model 2"), "{text}");
+    let bad = dir.join("bad.jsonl");
+    let untouched = dir.join("untouched.jsonl");
+    std::fs::write(&bad, "{\"call\": \"ex_put\", \"args\": [[0, 0, 0], 1, 7], \"result\": [0, 7, 9]}\n").unwrap();
+    let (code, text) = run_cmd(&["replay", env_s, "--trace", bad.to_str().unwrap(), "--write", untouched.to_str().unwrap()]);
+    assert_eq!(code, 1, "{text}");
+    assert!(!untouched.exists(), "diverging replay must not write output");
+    let (code, text) = run_cmd(&["replay", env_s, "--spec", "Store", "--history", input.to_str().unwrap(), "--write", untouched.to_str().unwrap()]);
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("--write goes with --trace"), "{text}");
+    let (code, text) = run_cmd(&["replay", env_s, "--trace", input.to_str().unwrap(), "--trace", inplace.to_str().unwrap(), "--write"]);
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("takes one --trace file"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
