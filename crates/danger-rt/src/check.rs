@@ -1448,6 +1448,8 @@ struct Explorer<M: Model> {
     keep: usize,
     packed: Option<packed::Cache<M::State>>,
     tried_packing: bool,
+    /// The age of a full tree that a fresh one was tried for, so that it is tried once a tree.
+    tried_replacing_full: Option<u32>,
     liveness: Option<Liveness>,
     /// States that break a constraint: kept, never expanded, and never a stopping point.
     outside: HashSet<usize>,
@@ -1519,6 +1521,7 @@ impl<M: Model> Explorer<M> {
             keep: 65_536,
             packed: None,
             tried_packing: false,
+            tried_replacing_full: None,
             liveness,
             outside: HashSet::new(),
             race: None,
@@ -1568,7 +1571,19 @@ impl<M: Model> Explorer<M> {
     }
 
     /// Keeps the packed row of the state just admitted, or else the state itself among the recent ones.
-    fn keep(&mut self, state: Option<Box<M::State>>, root: Option<u32>, step: (usize, usize, usize), prints: (u64, u64), cursor: usize) -> io::Result<()> {
+    fn keep(&mut self, mut state: Option<Box<M::State>>, mut root: Option<u32>, step: (usize, usize, usize), prints: (u64, u64), cursor: usize) -> io::Result<()> {
+        if root.is_none() && self.rows.as_ref().is_some_and(|kept| kept.tree.is_full() && self.tried_replacing_full != Some(kept.tree.age())) {
+            self.tried_replacing_full = self.rows.as_ref().map(|kept| kept.tree.age());
+            // The tree ran out of room: a fresh one of the same rows in the same order has room
+            // again, and every state keeps its number, so nothing else of the search changes.
+            if self.replace_full_tree(threads()) {
+                let kept = self.rows.as_ref().expect("the rows are still there");
+                let state = state.get_or_insert_with(|| self.stepped(step.0, step.1, step.2));
+                let mut words = Vec::new();
+                kept.rows.encode(state, &mut words);
+                root = kept.tree.add(&words);
+            }
+        }
         if let (Some(kept), Some(root)) = (&mut self.rows, root) {
             let id = kept.roots.len();
             if id + 1 == self.history.len() && kept.index.add(root, id, &kept.tree) && kept.roots.push(root) {
@@ -1622,6 +1637,23 @@ impl<M: Model> Explorer<M> {
         }
         let old = std::mem::replace(&mut kept.tree, Arc::new(tree));
         old.read().give_back();
+        (kept.roots, kept.index) = (list, index);
+        true
+    }
+
+    /// Replaces a tree that could not grow with a fresh one of the same rows, which has room where
+    /// it had none. Every state keeps its number. True if there is a new tree.
+    fn replace_full_tree(&mut self, threads: usize) -> bool {
+        let Some(kept) = self.rows.as_mut().filter(|kept| kept.roots.len() == self.history.len()) else { return false };
+        let roots = kept.roots.iter().collect::<Vec<_>>();
+        let Some((tree, roots)) = kept.tree.rebuilt(&roots, threads) else { return false };
+        let mut index = tree::Index::default();
+        let mut list = bits::List::default();
+        if !roots.into_iter().enumerate().all(|(id, root)| index.add(root, id, &tree) && list.push(root)) {
+            return false;
+        }
+        // The fresh tree already took the old one's budget: the old one goes without giving back.
+        kept.tree = Arc::new(tree);
         (kept.roots, kept.index) = (list, index);
         true
     }

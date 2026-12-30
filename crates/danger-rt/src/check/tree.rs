@@ -195,10 +195,48 @@ impl Table {
     }
 
     /// Makes room in each part that has none, and in those that soon have none, as all fill alike.
+    /// What may grow is asked of the budget on this thread, which alone grows the tree; the parts are
+    /// then made over on as many threads as there are, each with parts of its own.
     fn grow(&mut self, may_take: fn(u64) -> bool) -> bool {
-        self.shards.iter_mut().zip(&self.taken).all(|(shard, taken)| {
+        let sizes: Vec<Option<usize>> = self.shards.iter().zip(&self.taken).map(|(shard, taken)| {
             let taken = taken.0.load(Ordering::Relaxed);
-            !shard.is_nearly_full(taken) || shard.grow(may_take) || !shard.is_full(taken)
+            if !shard.is_nearly_full(taken) {
+                return None;
+            }
+            let had = shard.slots.len();
+            let size = if had < 4096 { had * 2 } else { had + had / 4 };
+            (size <= u32::MAX as usize && may_take((size - had) as u64 * 8)).then_some(size)
+        }).collect();
+        let work: Vec<usize> = sizes.iter().enumerate().filter_map(|(s, &size)| size.map(|_| s)).collect();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(SHARDS);
+        let mut grown: Vec<bool> = vec![false; SHARDS];
+        if work.len() < 2 || threads < 2 {
+            for &s in &work {
+                grown[s] = self.shards[s].regrow(sizes[s].expect("a part that may grow"));
+            }
+        } else {
+            let mut shards: Vec<Option<&mut Shard>> = self.shards.iter_mut().map(Some).collect();
+            let results: Vec<Vec<(usize, bool)>> = std::thread::scope(|scope| {
+                let per = work.len().div_ceil(threads);
+                let parts: Vec<_> = work
+                    .chunks(per.max(1))
+                    .map(|part| {
+                        let mine: Vec<(usize, &mut Shard, usize)> = part.iter().map(|&s| (s, shards[s].take().expect("each part goes to one thread"), sizes[s].expect("a part that may grow"))).collect();
+                        scope.spawn(move || mine.into_iter().map(|(s, shard, size)| (s, shard.regrow(size))).collect::<Vec<_>>())
+                    })
+                    .collect();
+                parts.into_iter().map(|part| part.join().expect("a thread that made its parts over")).collect()
+            });
+            for (s, ok) in results.into_iter().flatten() {
+                grown[s] = ok;
+            }
+        }
+        self.shards.iter().zip(&self.taken).zip(&sizes).enumerate().all(|(s, ((shard, taken), size))| {
+            let taken = taken.0.load(Ordering::Relaxed);
+            match size {
+                None => !shard.is_nearly_full(taken) || !shard.is_full(taken),
+                Some(_) => grown[s] || !shard.is_full(taken),
+            }
         })
     }
 
@@ -221,6 +259,23 @@ fn is_full(slots: usize, taken: usize) -> bool {
 
 fn is_nearly_full(slots: usize, taken: usize) -> bool {
     (taken + 1) * 64 > slots * 47
+}
+
+/// As [`Slim::start`], of a shard one thread has to itself.
+#[inline]
+fn start_in(bits: u32, hash: u64, slots: usize) -> (usize, u32) {
+    ((((hash >> 32) * slots as u64) >> 32) as usize, ((hash >> 6) as u32) << bits)
+}
+
+/// Puts a number in a free slot of a shard one thread has to itself. No other has the same node, so
+/// it need not wait for one slot before it goes on to the next, as an exchange would.
+#[inline]
+fn put_in(slots: &mut [AtomicU32], bits: u32, hash: u64, number: u32) {
+    let (mut at, tag) = start_in(bits, hash, slots.len());
+    while *slots[at].get_mut() != 0 {
+        at = if at + 1 == slots.len() { 0 } else { at + 1 };
+    }
+    *slots[at].get_mut() = tag | (number + 1);
 }
 
 fn empty(size: usize) -> Option<Vec<AtomicU64>> {
@@ -265,13 +320,8 @@ impl Shard {
         *self.slots[at].get_mut() = slot;
     }
 
-    /// Doubles a small part, and makes a large one a quarter larger.
-    fn grow(&mut self, may_take: fn(u64) -> bool) -> bool {
-        let had = self.slots.len();
-        let size = if had < 4096 { had * 2 } else { had + had / 4 };
-        if size > u32::MAX as usize || !may_take((size - had) as u64 * 8) {
-            return false;
-        }
+    /// Makes the part `size` slots, keeping its numbers. False if there is no room for the slots.
+    fn regrow(&mut self, size: usize) -> bool {
         let Some(slots) = empty(size) else { return false };
         let old = std::mem::replace(&mut self.slots, slots);
         old.into_iter().map(AtomicU64::into_inner).filter(|&slot| slot != 0).for_each(|slot| self.put(slot));
@@ -298,7 +348,7 @@ impl Slim {
     /// The slot at which a search starts, and what a slot of this hash has above the number.
     #[inline]
     fn start(&self, hash: u64, slots: usize) -> (usize, u32) {
-        ((((hash >> 32) * slots as u64) >> 32) as usize, ((hash >> 6) as u32) << self.bits)
+        start_in(self.bits, hash, slots)
     }
 
     /// As [`Table::find_or_add`].
@@ -339,7 +389,7 @@ impl Slim {
 
     /// Makes room where there is none, or soon none, for numbers less than `most`. `hash` gives the hash of each
     /// number less than `len` that is in use. The old slots go before the new ones come.
-    fn grow(&mut self, may_take: fn(u64) -> bool, most: usize, len: usize, hash: impl Fn(u32) -> Option<u64>) -> bool {
+    fn grow(&mut self, may_take: fn(u64) -> bool, most: usize, len: usize, hash: impl Fn(u32) -> Option<u64> + Sync) -> bool {
         let taken: Vec<usize> = self.taken.iter().map(|taken| taken.0.load(Ordering::Relaxed)).collect();
         let mut sizes: Vec<usize> = self.shards.iter().zip(&taken).map(|(slots, &taken)| match slots.len() {
             had if !is_nearly_full(had, taken) => had,
@@ -370,19 +420,68 @@ impl Slim {
             shards.push(slots);
         }
         self.shards = shards;
-        let mut batch = Vec::with_capacity(BATCH);
-        for first in (0..len as u32).step_by(BATCH) {
-            batch.clear();
-            batch.extend((first..(first + BATCH as u32).min(len as u32)).filter_map(|number| Some((hash(number)?, number))));
-            // Most slots are far from the processor. Read one after the other with nothing between them, they
-            // come at the same time.
-            std::hint::black_box(batch.iter().fold(0, |all, &(hash, _)| {
-                let slots = &self.shards[Table::shard(hash)];
-                all | slots[self.start(hash, slots.len()).0].load(Ordering::Relaxed)
-            }));
-            batch.iter().for_each(|&(hash, number)| self.put(hash, number));
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(SHARDS);
+        if len < 1 << 16 || threads < 2 {
+            let mut batch = Vec::with_capacity(BATCH);
+            for first in (0..len as u32).step_by(BATCH) {
+                batch.clear();
+                batch.extend((first..(first + BATCH as u32).min(len as u32)).filter_map(|number| Some((hash(number)?, number))));
+                // Most slots are far from the processor. Read one after the other with nothing between them, they
+                // come at the same time.
+                std::hint::black_box(batch.iter().fold(0, |all, &(hash, _)| {
+                    let slots = &self.shards[Table::shard(hash)];
+                    all | slots[self.start(hash, slots.len()).0].load(Ordering::Relaxed)
+                }));
+                batch.iter().for_each(|&(hash, number)| self.put(hash, number));
+            }
+        } else {
+            self.rehash(len, &hash, threads);
         }
         has_room
+    }
+
+    /// Puts every number less than `len` that is in use in its slot, `threads` at a time: each pass
+    /// hashes a window of numbers on all of them, then each has some shards to itself. A window's
+    /// buckets take a few pages a shard, so the passes need no room to speak of.
+    fn rehash(&mut self, len: usize, hash: &(impl Fn(u32) -> Option<u64> + Sync), threads: usize) {
+        const WINDOW: usize = 1 << 21;
+        let bits = self.bits;
+        for first in (0..len).step_by(WINDOW) {
+            let last = (first + WINDOW).min(len);
+            let buckets: Vec<Vec<Vec<(u64, u32)>>> = std::thread::scope(|scope| {
+                let parts: Vec<_> = (0..threads)
+                    .map(|t| {
+                        let (lo, hi) = (first + (last - first) * t / threads, first + (last - first) * (t + 1) / threads);
+                        scope.spawn(move || {
+                            let mut mine: Vec<Vec<(u64, u32)>> = (0..SHARDS).map(|_| Vec::new()).collect();
+                            for number in lo as u32..hi as u32 {
+                                if let Some(hash) = hash(number) {
+                                    mine[Table::shard(hash)].push((hash, number));
+                                }
+                            }
+                            mine
+                        })
+                    })
+                    .collect();
+                parts.into_iter().map(|part| part.join().unwrap()).collect()
+            });
+            let mut shards: Vec<Option<&mut Vec<AtomicU32>>> = self.shards.iter_mut().map(Some).collect();
+            std::thread::scope(|scope| {
+                for t in 0..threads {
+                    let mine: Vec<(usize, &mut Vec<AtomicU32>)> = (t..SHARDS).step_by(threads).map(|s| (s, shards[s].take().expect("each shard goes to one thread"))).collect();
+                    let buckets = &buckets;
+                    scope.spawn(move || {
+                        for (s, slots) in mine {
+                            for one in buckets.iter() {
+                                for &(hash, number) in &one[s] {
+                                    put_in(slots, bits, hash, number);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
     }
 
     /// Whether a slot has the bits for a number.
@@ -676,7 +775,45 @@ impl Shared {
     /// it. None if there is no room.
     pub fn reordered(&self, order: Order, roots: &[u32], threads: usize) -> Option<(Self, Vec<u32>)> {
         let old = self.read();
-        let new = Shared { age: self.age + 1, ..Shared::new(Tree::ordered(order, old.may_take)) };
+        self.copy_into(&old, Tree::ordered(order, old.may_take), roots, threads)
+    }
+
+    /// A tree with the same rows in the same order, grown fresh: what raced adds and growing tables
+    /// left spare is free again, so it has room where the old tree had none. The old tree's budget
+    /// goes to the new one before it is built, so that it fits where the old tree could not grow;
+    /// the caller drops the old tree without giving it back. None if there is no room even so: the
+    /// old tree keeps its budget then.
+    pub fn rebuilt(&self, roots: &[u32], threads: usize) -> Option<(Self, Vec<u32>)> {
+        let old = self.read();
+        let gave = memory::tree_budgeted().then(|| {
+            let bytes = (old.bytes() + old.name_bytes()) as u64;
+            memory::tree_gave_back(bytes);
+            bytes
+        });
+        let same = Tree { least: old.least, order: old.order.clone(), ..Tree::new(0, old.may_take) };
+        let built = self.copy_into(&old, same, roots, threads);
+        if built.is_none() {
+            if let Some(bytes) = gave {
+                memory::tree_took(bytes);
+            }
+        }
+        built
+    }
+
+    /// Whether the tree could not grow. It adds no more until it is replaced.
+    pub fn is_full(&self) -> bool {
+        self.full.load(Ordering::Relaxed)
+    }
+
+    /// How many trees the search had before this one, which marks the room a thread works with.
+    pub fn age(&self) -> u32 {
+        self.age
+    }
+
+    /// A tree `into`, with the same rows as `old`, and the root of each of `roots` in it. None if
+    /// there is no room.
+    fn copy_into(&self, old: &Tree, into: Tree, roots: &[u32], threads: usize) -> Option<(Self, Vec<u32>)> {
+        let new = Shared { age: self.age + 1, ..Shared::new(into) };
         let copied = |roots: &[u32]| {
             let mut room = Room::default();
             let mut all = Vec::with_capacity(roots.len());
@@ -865,7 +1002,7 @@ impl Tree {
             && self.name()
     }
 
-    fn grow_small<const N: usize>(chunks: &Chunks, table: &mut Slim, may_take: fn(u64) -> bool, hash: impl Fn([u64; N]) -> u64) -> bool {
+    fn grow_small<const N: usize>(chunks: &Chunks, table: &mut Slim, may_take: fn(u64) -> bool, hash: impl Fn([u64; N]) -> u64 + Sync) -> bool {
         let most = chunks.chunks.len() * CHUNK / N;
         table.grow(may_take, most, chunks.len() / N, |number| chunks.get(number as usize * N).filter(|words| words[0] != 0).map(&hash))
     }
@@ -1283,5 +1420,47 @@ mod tests {
         found.sort();
         found.dedup();
         assert_eq!(distinct.len(), found.len());
+    }
+
+    #[test]
+    fn a_tree_that_could_not_grow_is_rebuilt_with_room_and_the_same_rows() {
+        static SHUT: AtomicBool = AtomicBool::new(false);
+        fn may_take(_: u64) -> bool {
+            !SHUT.load(Ordering::Relaxed)
+        }
+        let tree = shared(3, may_take);
+        let row = |n: u64| vec![n % 1_000, n / 1_000, n % 7];
+        let mut roots: Vec<u32> = (0..100_000u64).map(|n| add(&tree, &row(n)).root).collect();
+        // With nothing more to take, the next growth fails, and the tree says it is full.
+        SHUT.store(true, Ordering::Relaxed);
+        let mut room = Room::default();
+        let mut more = 100_000u64;
+        let filled = loop {
+            if more >= 400_000 {
+                break false;
+            }
+            match tree.reading(&mut room).add(&row(more), None) {
+                Some(added) => roots.push(added.root),
+                None => break true,
+            }
+            more += 1;
+        };
+        assert!(filled, "a tree that may not take never runs out");
+        assert!(tree.is_full());
+        // A fresh tree of the same rows in the same order has room again, once taking is allowed.
+        SHUT.store(false, Ordering::Relaxed);
+        let (new, again) = tree.rebuilt(&roots, 3).expect("room for the same rows, grown fresh");
+        assert!(!new.is_full());
+        assert_eq!(new.age(), tree.age() + 1);
+        for (n, &root) in (0..more).zip(&again) {
+            assert_eq!(new.read().read(root).unwrap().words(), row(n));
+            assert_eq!(add(&new, &row(n)).root, root);
+        }
+        let extra: Vec<u32> = (0..50_000u64).map(|n| add(&new, &row(more + n)).root).collect();
+        for (n, &root) in (0..50_000u64).zip(&extra) {
+            assert_eq!(new.read().read(root).unwrap().words(), row(more + n));
+        }
+        let distinct: HashSet<u32> = again.iter().chain(&extra).copied().collect();
+        assert_eq!(distinct.len(), again.len() + extra.len());
     }
 }

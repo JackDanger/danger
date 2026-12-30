@@ -23,7 +23,7 @@ pub(super) const FEW: usize = 8;
 
 /// Where in the tree each part of a padded row lies: for as many words as the order has, which part each
 /// place has. Later words are where they were.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) enum Order {
     #[default]
     AsItIs,
