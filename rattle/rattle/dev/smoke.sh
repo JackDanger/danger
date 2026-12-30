@@ -12,7 +12,7 @@ usage: dev/smoke.sh COMPILER [PROGRAM]
 Checks that COMPILER does what agents use a dev compiler for, in build/smoke, with no Bazel:
 the library's interfaces and MIR, then `rattle mir` of PROGRAM, `rattle interpret` of it, which has to
 print its expected.txt, `rattle interpret --explore`, which has to pass, and `rattle build --unproved`,
-whose executable has to print expected.txt too.
+whose executable has to print expected.txt too. Then it builds tests/unproved/wraps at both levels.
 PROGRAM is a folder like tests/first_programs/grades, the default, with src/main.rt and expected.txt.
 EOF
 }
@@ -69,4 +69,11 @@ start=$SECONDS
 "$out/$crate_name" < /dev/null > "$out/$crate_name.out"
 echo "build and run: $((SECONDS - start)) seconds"
 diff "$program/expected.txt" "$out/$crate_name.out"
+
+# A program that breaks what its arithmetic promises gives the same at every level.
+for level in "" -O3; do
+  "$given" build --unproved $level --library-crates $library --crate-name wraps --output "$out/wraps" \
+    "${build_inputs[@]}" "wraps=tests/unproved/wraps/src/main.rt,core,std"
+  "$out/wraps" < /dev/null | diff tests/unproved/wraps/expected.txt -
+done
 echo "$given passes the smoke test."
