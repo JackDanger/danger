@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::super::eval::{Eval, Kind, Reading, Site, State, Val};
 use super::super::mail::{group, Seen};
-use super::super::saved::stuck::shrink;
+use super::super::saved::{stuck::shrink, trail};
 use super::super::solver::{died, Ask, Halt, Solver, Verdict};
 use super::super::steps::witness::{count_name, ghostly, inside, size, INDEX};
 use super::super::response::ME;
@@ -878,6 +878,9 @@ impl Search<'_, '_> {
             let mut ways = self.arrangements(&state);
             ways.iter_mut().for_each(|way| way.push(victim));
             asked.push((set, ways));
+        }
+        if trail::known() > 0 {
+            self.excluded_ahead(&given, &asked.iter().filter_map(|(_, ways)| Some(&ways.first()?[..])).collect::<Vec<_>>());
         }
         let mut known = vec![false; asked.len()];
         for ((_, ways), known) in asked.iter().zip(&mut known) {

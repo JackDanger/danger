@@ -796,10 +796,26 @@ fn a_check_of_the_queue_asks_nothing_about_lines_that_its_file_calls_open() {
     let prover = start::prover();
     let mut one = Command::new("taskset");
     one.args(["-c", core]).arg(prover.get_program()).envs(prover.get_envs().filter_map(|(k, v)| Some((k, v?))));
-    let out = one.current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let out = one.current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_TARGET_DIR", dir.0.join("target")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     let asked = String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.contains(": query ") && !l.ends_with(", known")).count();
     assert!((1..160).contains(&asked), "{asked} questions");
+}
+
+/// Several solvers show the claims at once, and the check then went through the same questions again, one after the
+/// other, only to look up each answer.
+#[test]
+fn a_check_of_paxos_does_not_look_up_what_it_was_just_told() {
+    if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+        return;
+    }
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
+    let dir = Dir::new("told-once", &read("paxos.dg"));
+    dir.write("m.proof", &read("paxos.proof"));
+    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_TARGET_DIR", dir.0.join("target")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let questions = String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.contains(": query ")).count();
+    assert!((1..700).contains(&questions), "{questions} questions");
 }
 
 /// The steps of Paxos for any number of acceptors and proposers take fifteen times the terms that they take for the sizes

@@ -26,6 +26,9 @@ struct Errand {
     wave: usize,
 }
 
+/// Of each claim that was shown by itself, by the place of the step and of the claim: what it rests on, and the work.
+pub(super) type Shown = BTreeMap<(usize, usize), (Vec<super::T>, u64)>;
+
 /// What the check works with, the initial states first.
 pub(super) struct Checked<'c> {
     pub all: &'c [&'c Case],
@@ -71,7 +74,7 @@ impl Search<'_, '_> {
     }
 
     /// Asks about every case from `from` on.
-    pub(super) fn ask_ahead(&self, checked: &Checked<'_>, from: usize) {
+    pub(super) fn ask_ahead(&self, checked: &Checked<'_>, from: usize) -> Shown {
         let mut errands: Vec<Errand> = Vec::new();
         let mut before = vec![0; self.goals.len()];
         for (place, case) in checked.all.iter().enumerate().skip(from) {
@@ -87,9 +90,10 @@ impl Search<'_, '_> {
         }
         let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MOST).min(errands.len());
         if workers < 2 {
-            return;
+            return Shown::new();
         }
         let meter = self.meter.apart(self.meter.left());
+        let shown = Mutex::new(Shown::new());
         // Where each claim first failed. The check does not ask about it again after that.
         let failed: Vec<AtomicUsize> = self.goals.iter().map(|_| AtomicUsize::new(usize::MAX)).collect();
         // The first place at which the check may end.
@@ -119,8 +123,13 @@ impl Search<'_, '_> {
                         let mut z3 = own.solver()?;
                         while let Some(errand) = errands.get(next.fetch_add(1, Relaxed)) {
                             if errand.place <= end.load(Relaxed) {
-                                let used = own.run(&mut z3, checked, errand, (&failed, &end))?;
-                                learned.lock().unwrap().extend(used.map(|used| ((errand.place, errand.goals[0]), used)));
+                                let work = z3.work;
+                                let Some((verdict, used)) = own.run(&mut z3, checked, errand, (&failed, &end))? else { continue };
+                                let name = (errand.place, errand.goals[0]);
+                                if verdict == Verdict::Unsat {
+                                    shown.lock().unwrap().insert(name, (used.clone(), z3.work - work));
+                                }
+                                learned.lock().unwrap().insert(name, used);
                             }
                         }
                         Ok(())
@@ -131,6 +140,7 @@ impl Search<'_, '_> {
                 lessons.learn(g, &used);
             }
         }
+        shown.into_inner().unwrap()
     }
 
     /// What a step is taken to know when the question is whether it overflows or panics.
@@ -282,7 +292,7 @@ impl Search<'_, '_> {
             integral: self.integral,
             only: self.only.clone(),
             prints: Default::default(),
-            foretold: false,
+            foretold: Default::default(),
         }
     }
 
@@ -309,8 +319,8 @@ impl Search<'_, '_> {
         Ok(())
     }
 
-    /// Returns what a claim that is asked by itself rests on, empty if nobody knows.
-    fn run(&mut self, z3: &mut Solver, checked: &Checked<'_>, errand: &Errand, (failed, end): (&[AtomicUsize], &AtomicUsize)) -> Result<Option<Vec<super::T>>, Halt> {
+    /// Returns whether a claim that is asked by itself holds, and on what, empty if nobody knows.
+    fn run(&mut self, z3: &mut Solver, checked: &Checked<'_>, errand: &Errand, (failed, end): (&[AtomicUsize], &AtomicUsize)) -> Result<Option<(Verdict, Vec<super::T>)>, Halt> {
         let Checked { all, alive, proving, first } = *checked;
         let case = all[errand.place];
         let mut declared = Set::default();
@@ -322,7 +332,7 @@ impl Search<'_, '_> {
             let verdict = if self.singly(case, g) {
                 let others = self.against(case, g, alive, proving, &BTreeSet::new());
                 let (verdict, used) = self.focused(z3, case, g, &others)?;
-                rested = Some(used.unwrap_or_default());
+                rested = Some((verdict, used.unwrap_or_default()));
                 verdict
             } else {
                 if !std::mem::replace(&mut ready, true) {

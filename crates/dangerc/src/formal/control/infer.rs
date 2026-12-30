@@ -568,8 +568,19 @@ pub struct Search<'s, 'a> {
     /// Ask about these claims alone. The others count as proved, so an attempt with this proves nothing.
     only: Option<BTreeSet<usize>>,
     prints: super::term::prints::Prints,
-    /// Whether the file that the proof follows says that all claims hold.
-    foretold: bool,
+    foretold: Foretold,
+}
+
+/// What the attempt goes on to ask once all claims hold, where the file that it follows says that they do.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Foretold {
+    /// The file says nothing.
+    #[default]
+    Nothing,
+    Lines,
+    Builtins {
+        deadlock: bool,
+    },
 }
 
 /// The facts on which the absence of each panic and overflow rests, in a program with messages.
@@ -811,7 +822,7 @@ impl<'s, 'a> Search<'s, 'a> {
             .iter()
             .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Stated::of(&mut terms, system, &now, &e)))
             .collect();
-        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false, integral: false, only: None, prints: Default::default(), foretold: false }
+        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false, integral: false, only: None, prints: Default::default(), foretold: Foretold::Nothing }
     }
 }
 
@@ -971,6 +982,12 @@ impl Search<'_, '_> {
         let mut proving: Vec<bool> = (0..self.goals.len()).map(|g| !failures.contains_key(&g)).collect();
         self.possible(&start)?;
         phase.ends("building the steps");
+        // Whether to ask about the built-in claims, and about a deadlock among them.
+        let builtins = match &plan.source {
+            Source::Witnessed(..) => Some(true),
+            Source::Checked(_, _, about) => Some(about.contains(&Id::Deadlock)),
+            _ => None,
+        };
         let mut round = 0;
         if !alone && !system.world.mail.families.is_empty() {
             self.asides(&mut cases, &pool, overflow)?;
@@ -992,8 +1009,12 @@ impl Search<'_, '_> {
                 self.focus(&mut cases, &pool, &alive, &asked, overflow)?;
             }
             phase.ends("focusing");
-            let apart = matches!(plan.source, Source::Witnessed(..) | Source::Checked(..));
-            self.foretold = plan.reduce.is_none() && !apart && trail::known() > 0 && proving.iter().zip(self.goals).any(|(p, g)| *p && !g.given);
+            self.foretold = match builtins {
+                _ if plan.reduce.is_some() || trail::known() == 0 => Foretold::Nothing,
+                Some(deadlock) => Foretold::Builtins { deadlock },
+                None if proving.iter().zip(self.goals).any(|(p, g)| *p && !g.given) => Foretold::Lines,
+                None => Foretold::Nothing,
+            };
             let names = std::mem::take(&mut self.names);
             let broken = self.broken(&start, &mut cases, (&pool, &alive, &proving), overflow, (plan.say != Say::Names).then_some((&names, plan.say)));
             self.names = names;
@@ -1031,7 +1052,10 @@ impl Search<'_, '_> {
             }
         }
         self.leans = plan.reduce.filter(|_| system.partial()).map(|_| Leans::default());
-        let builtins = if matches!(plan.source, Source::Witnessed(..) | Source::Checked(..)) { self.builtins(&start, &cases, &pool, &alive, &proving, overflow, !matches!(&plan.source, Source::Checked(_, _, about) if !about.contains(&Id::Deadlock)))? } else { Vec::new() };
+        let builtins = match builtins {
+            Some(deadlock) => self.builtins(&start, &cases, &pool, &alive, &proving, overflow, deadlock)?,
+            None => Vec::new(),
+        };
         let any_proved = proving.iter().zip(self.goals).any(|(p, g)| *p && !g.given);
         let open = if builtins.is_empty() {
             if any_proved { self.open(&start, &cases, &alive, &proving)? } else { BTreeSet::new() }
@@ -2075,10 +2099,12 @@ impl Search<'_, '_> {
         let ends: Vec<T> = self.system.start_sites.iter().filter(|s| s.kind.ends()).map(|s| s.when).collect();
         let mut z3 = self.solver()?;
         let mut asked_ahead = false;
+        // What was shown ahead, which stands as long as every claim that it rests on does.
+        let mut shown = BTreeMap::new();
         self.terms.settle();
         self.lessons = ask::Lessons::over(&self.terms, self.goals.len());
         let first = names.map(|(_, say)| say).filter(|say| *say != Say::Steps);
-        if self.foretold {
+        if self.foretold == Foretold::Lines {
             // The questions about them name these terms, whoever makes them.
             for risk in ahead::risks(self.system, start, cases) {
                 for site in risk.all() {
@@ -2090,13 +2116,21 @@ impl Search<'_, '_> {
             if !asked_ahead && z3.missed() {
                 self.terms.settle();
                 let all: Vec<&Case> = [start].into_iter().chain(cases.iter()).collect();
+                let (now, cases): (&Search<'_, '_>, &[Case]) = (self, cases);
                 let checked = ahead::Checked { all: &all, alive, proving, first };
-                std::thread::scope(|scope| {
-                    // The file says that all claims hold, so what is asked after them can be asked now.
-                    if self.foretold {
-                        scope.spawn(|| self.open_ahead(&ahead::risks(self.system, start, cases), &BTreeSet::new(), alive, proving));
+                shown = std::thread::scope(|scope| {
+                    match self.foretold {
+                        Foretold::Nothing => {}
+                        Foretold::Lines => drop(scope.spawn(|| self.open_ahead(&ahead::risks(self.system, start, cases), &BTreeSet::new(), alive, proving))),
+                        Foretold::Builtins { deadlock } => drop(scope.spawn(move || {
+                            let meter = now.meter.apart(now.meter.left());
+                            let mut own = now.apart(&meter);
+                            own.generic.clone_from(&now.generic);
+                            own.names = names.map(|(names, _)| names.clone()).unwrap_or_else(|| Names::new(now.system));
+                            drop(own.builtins(start, cases, pool, alive, proving, overflow, deadlock));
+                        })),
                     }
-                    self.ask_ahead(&checked, n);
+                    self.ask_ahead(&checked, n)
                 });
                 asked_ahead = true;
             }
@@ -2116,6 +2150,13 @@ impl Search<'_, '_> {
                 let Some(t) = case.claims[g] else { continue };
                 if !proving[g] || self.is_apart(g) || goal.given || out.contains_key(&g) || self.terms.as_bool(t) == Some(true) {
                     continue;
+                }
+                if self.foretold != Foretold::Nothing && out.is_empty() {
+                    if let Some((used, work)) = shown.remove(&(n, g)) {
+                        self.meter.charge(work)?;
+                        self.lessons.learn(g, &used);
+                        continue;
+                    }
                 }
                 let mut real = step.is_none() && !self.system.start_drawn;
                 // It fails only if nothing but what the proof looks at counts.

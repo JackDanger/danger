@@ -242,6 +242,26 @@ impl Search<'_, '_> {
         Ok(shown)
     }
 
+    /// Asks for each of `asked` what [`Self::excluded`] is about to ask, all at once.
+    pub(super) fn excluded_ahead(&mut self, given: &[T], asked: &[&[T]]) {
+        if asked.len() < 2 || std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+            return;
+        }
+        self.terms.settle();
+        let meter = self.meter.apart(self.meter.left());
+        let now: &Self = self;
+        std::thread::scope(|scope| {
+            for some in asked {
+                let meter = &meter;
+                scope.spawn(move || -> Result<bool, Halt> {
+                    let mut own = now.apart(meter);
+                    let mut z3 = own.solver()?;
+                    own.excluded(&mut z3, given, some)
+                });
+            }
+        });
+    }
+
     /// Notes from which few of `given` and `asked` z3 shows that not all are true, which it did with this `work`.
     pub(super) fn note_excluded(&mut self, z3: &mut Solver, given: &[T], asked: &[T], work: u64) -> Result<(), Halt> {
         if !trail::is_costly(work) || !trail::notes_whole() {

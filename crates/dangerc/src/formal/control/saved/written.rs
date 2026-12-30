@@ -17,7 +17,7 @@ const NAMES: usize = 40;
 const PARTS: usize = 3;
 
 /// Names for the processes and the array cell that a fact quantifies over.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Names {
     roles: Vec<String>,
     /// Write a fact about one process of a set as a fact about each of them.
