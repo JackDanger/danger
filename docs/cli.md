@@ -753,6 +753,82 @@ foreign Rust library built by another rustc release, plain, with `--whole-archiv
 LTO, gold and lld where the compiler has them; `nm` refuses any other export, and refuses rustc's
 unsealed archive of the same source, of which two do not link.
 
+### Host locks: order, blocking requests and a C++ trace
+
+A model of a server's own threads states its locking with the words the compiler checks
+(`docs/syntax-v3.md`, S6):
+
+```
+effect keeper_multi(op: u64) by Keeper.multi blocking;        // the host's call may take unbounded time
+shared merge_mutex: Mutex<u64> level 70 held across s3_put "a merge uploads under it" = 0;
+#[host("sync->mutex")]
+shared parts: [Mutex<u64>; NP] level 50 ascending = [0; NP];  // several held, by rising index
+shared lanes: Semaphore level 40 = 16;                        // acquire lanes { .. } holds a unit
+shared state_mutex: Mutex<u64> level 20 = 0;
+```
+
+A `blocking` effect called while a leveled lock or a semaphore's units are held is a compile error,
+unless that lock lists the effect in `held across E, .. "WHY"`. The reason is required. Each such
+exception is printed on stderr by every command that reads the file
+(`note: FILE:LINE: `merge_mutex` may be held across blocking `s3_put`: WHY`) and is in the JSON of
+`check`, `test`, `audit` and `prove` as `"held_across":[{"file", "line", "lock", "effects", "reason"}]`.
+A `waits` effect stays banned under a leveled lock, with or without the exception: it is a wait in
+the model, which the level order needs to exclude.
+
+`danger locks FILE.dg [--json]` lists every lock (kind, level, array order, capacity, `#[host]`
+name, exception), the blocking effects, each nesting the processes write (`outer`, `inner`, process,
+line), and each call of a blocking effect that an exception lets through. For a semaphore it sums,
+over every process that acquires it, its members times the most units one acquire takes: `demand`.
+`contended` is `demand > capacity`, where some user waits for a unit. Every user is in the model, so
+the checker accounts the units across all of them, not per plan.
+
+`danger locks FILE.dg --trace TRACE.jsonl [--json]` holds a host's lock events against the same
+rules. One JSON object per line:
+
+```
+{"thread": 7, "op": "acquire", "lock": "merge_mutex"}
+{"thread": 7, "op": "acquire", "lock": "parts", "index": 3}          an element of an array
+{"thread": 7, "op": "acquire", "lock": "lanes", "n": 1}              units of a semaphore (default 1)
+{"thread": 7, "op": "acquire", "lock": "parts", "index": 1, "try": true}   a try_lock that succeeded
+{"thread": 7, "op": "begin", "effect": "s3_put"}
+{"thread": 7, "op": "end", "effect": "s3_put"}
+{"thread": 7, "op": "release", "lock": "parts", "index": 3}
+```
+
+`thread` is a string or a number, `lock` the model's name or its `#[host]` name. An `acquire` is
+written when the thread asks for the lock (before it waits) or once it has it; the rules read only
+what the thread already holds. A `try` acquire never waits, so it is held but in no order. The rules,
+each a `rule` in the answer: `order` (a nested lock has a strictly lower level; an element of an
+array nests only in an `ascending` array, at a higher index), `self` (a lock taken again by its
+holder), `exclusive` (a lock another thread holds), `capacity` (more units out than the
+semaphore's capacity: the host has more than the model), `blocking` (a blocking effect begins under a
+leveled lock that does not say `held across` it), `wait` (a `waits` effect under a leveled lock),
+`inside-effect` (a lock taken inside an effect, which the model makes one step), `release` and `end`
+(of what the thread does not hold or did not begin). It exits 0 when every event keeps them
+(`KEPT: N events of T threads ..`), 1 at the first that breaks one, with its line, its thread, the rule
+and what the thread held (each with the line that took it), and 4 for a line that is not an event of
+the model's words. Release order is free: a C++ `unique_lock` may unlock out of nesting order.
+
+`danger locks FILE.dg --header OUT.h` (or `-` for stdout) writes a C++ header from the same table:
+
+| Macro | Put it on | Clang checks |
+|---|---|---|
+| `DANGER_LOCK_ORDER_<lock>` | the declaration of a mutex member | `acquired_after` every leveled scalar mutex of a higher level (`-Wthread-safety-beta`) |
+| `DANGER_EXCLUDES_<effect>` | the function that performs a blocking effect | `locks_excluded` every leveled scalar mutex without `held across` it (`-Wthread-safety`) |
+| `DANGER_BLOCKING_EFFECTS(X)`, `DANGER_HELD_ACROSS_<lock>(X)` | X-macros | |
+
+and, in `namespace danger::locks`, `enum class Lock`, `lock_names`, `lock_levels`, `enum class
+Effect`, `effect_names` and `effect_blocking`, the words a trace writer prints. The attributes name
+the `#[host]` name, or the model's: they name members of one class, as Clang requires. An array of
+locks and a semaphore have no attribute; `--trace` checks them. `tests/locks.rs` compiles the header
+with Clang, when one is installed, and shows both warnings fire on code that breaks the order or
+calls the blocking function under the lock.
+
+What is proved and what is checked: the order rules are checked at compile time, and with them no
+set of threads waits for one another on locks or semaphores, for any number of threads, elements or
+units (S6). That a semaphore's waiters are served fairly is not: write a `property` with fairness
+for that. A trace replay checks one run of the host; it says nothing of the runs it did not record.
+
 ### Model modules in a Rust package
 
 Start with `danger`. It inspects the current package without invoking Cargo or contacting a host. An otherwise ordinary Rust file saved as `.dg` does not count as a model. A virtual workspace has no root package. Run `danger` inside a member or select a package with `-p NAME`.

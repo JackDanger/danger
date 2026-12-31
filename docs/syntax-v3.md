@@ -79,10 +79,11 @@ struct literal is not allowed.
 item        := shared | aux_item | param | variant | proc | machine | invariant | transition
              | property | fair | spec | effect | refines | monitor | model | expect | accept | record | codes | names | fresh | shape | cover | coverage | rattle_item
 
-shared      := "shared" IDENT ":" type ["level" expr] "=" expr ";"
+shared      := "shared" IDENT ":" type ["level" expr {rule}] "=" expr ";"
+rule        := "ascending" | "held" "across" IDENT {"," IDENT} STRING          (S6)
 aux_item    := "aux" IDENT ":" type "=" expr ";"
 effect      := "effect" IDENT "(" [IDENT ":" type ("," IDENT ":" type)*] ")" ["->" type]
-               "by" IDENT "." IDENT ["returns" IDENT] ["waits"] ";"
+               "by" IDENT "." IDENT ["returns" IDENT] {"waits" | "blocking"} ";"
 param       := "param" IDENT ":" type "=" expr ";"
 restarts    := "restarts" expr ["keeps" IDENT {"," IDENT}] ";"   (one per program; see docs/cli.md)
 variant     := "variant" IDENT ";"
@@ -150,6 +151,9 @@ clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "tot
 | Item | Meaning |
 |---|---|
 | `shared NAME: T = INIT;` | State shared between threads. `T` is `Sync`. A scalar `T` that the target can make atomic stands for `Atomic<T>`, and an array of them for an array of atomics. `level N` gives a `Mutex` or `RwLock` its level. An array whose length is a `param` is initialized by a closure from index to element, `= \|k\| k as u64`. `#[align(N)]` on the item sets its alignment. |
+| `shared lanes: Semaphore level 3 = 16;` | A count of free units under a lock, `16` at the start: the capacity, a literal or a `param`. Only `acquire` takes and gives units; a claim reads the free ones as `*lanes`. A semaphore's level orders its wait as a lock's does (S6). |
+| `level N ascending`, `level N held across E, .. "WHY"` | On an array of locks, its elements may nest in ascending index order. On a lock or semaphore, it may be held across the `blocking` effects named, for the reason given (S6). `#[host("NAME")]` gives a lock the C++ name `danger locks --header` writes. |
+| `effect .. by S.a blocking;` | The host's call may take unbounded time: a Keeper or S3 request, a wait for a pool. No leveled lock is held across it unless the lock says `held across` it (S6). |
 | `aux NAME: T = INIT;` | State that only the model runs. Erased from every native build. |
 | `param NAME: T = V;` | A constant in native builds. In a model build it is a value fixed before the first step, which a `model` block may override. It may not appear in a type or a const generic, except as the length of a `shared`, `aux` or local array declared with it. |
 | `variant NAME;` | A `bool` that is `false` unless selected (`danger run --variant NAME`, or an `expect` list). A constant in native builds, a start-up value in model builds. |
@@ -298,6 +302,7 @@ ordering    := "relaxed" | "acquire" | "release" | "acqrel" | "seqcst"
 place       := (IDENT | "self") {"." IDENT | "[" expr "]"}
 
 lock        := "lock" IDENT "=" place ["until" cond] block
+acquire     := "acquire" IDENT ["(" expr ")"] block                          (a `Semaphore`, S6)
 receive     := "receive" "{" {arm} [timeout] "}"
 arm         := pattern ["from" IDENT] ["if" expr] "=>" block | defer
 send        := "send" "to" expr ":" expr ";"
@@ -324,6 +329,7 @@ message     := path [fields] ["from" IDENT ["[" expr "]"]] ["to" IDENT ["[" expr
 | `cas x: old => new` | `Result<T, T>` | yes | `Err` carries the value seen. `cas_weak` may also fail with the value equal to `old`. |
 | `fence` | `()` | yes | A `seqcst` fence; `fence@order[.scope];` sets ordering and optional GPU scope (`fence @scope;` is deprecated). |
 | `lock g = m { .. }` | the block's | at acquire | `g` is `&mut` to the data, for the block only. With `until`, waits until the lock is free and the condition over `g` holds. Every exit from the block unlocks. |
+| `acquire lanes { .. }`, `acquire lanes(k) { .. }` | | at acquire and at release | Waits until `k` (default 1) units of the `Semaphore` are free, takes them for the block, and gives them back at its end. The block may not `break`, `continue` or `return` out of it. |
 | `receive { .. }` | the arm's | yes | Selective receive, as v2. Legal only inside a `proc` or `machine`. |
 | `send to p: m;` | | no | Moves `m` into `p`'s mailbox. Legal only inside a `proc` or `machine`. |
 | `choose(lo..hi)` | `T` | no | A library function. Every value is explored. |
@@ -454,6 +460,43 @@ have no `aux` state. A proc body captures only globals and its index.
   no level, or call a function that is not total.
 - A program whose locks all have levels cannot deadlock on locks, at any size. `danger check` uses
   that fact to treat a nested acquisition as part of its step.
+
+**S6 for a host's locks.** A model of a server's own threads needs three more facts, each checked
+when it compiles, and a tie to the C++ (`danger locks`, [cli.md](cli.md#host-locks-order-blocking-requests-and-a-c-trace)).
+- **Arrays.** The elements of a leveled array share its level, so one element is held at a time.
+  `shared parts: [Mutex<T>; N] level 4 ascending = ..;` lets elements nest in ascending index
+  order: the inner index must be evidently above the one held, as two literals, as `OUTER + K` with a
+  literal `K > 0`, or inside an `if` whose condition has the conjunct `OUTER < INNER` (or
+  `INNER > OUTER`), and no statement between may assign, bind again or lend mutably a name either
+  index reads. Anything else is a compile error that says which forms count. A rule that decides
+  more (a proof goal per nesting) would cost a solver call per lock; these forms cover the
+  "lock two partitions in order" pattern of real servers.
+- **Semaphores.** `shared lanes: Semaphore level 3 = 16;` and `acquire lanes(k) { .. }`. The wait
+  for units is a leveled acquisition: legal under locks of higher levels, as a nested `lock` is,
+  and the held units count as a held leveled lock for everything in the block: what it takes is
+  lower, it may not `receive` or wait with `until`, and it may not take units of the same
+  semaphore again (it would wait for itself). `k` above a constant capacity is a compile error.
+- **Blocking effects.** `effect put(..) by S3.put blocking;` is a call that may take unbounded
+  time in the host, though it is one step in the model. It may not be called while a leveled lock
+  or a semaphore's units are held, unless that lock says `held across put "WHY"`: an exception,
+  with its reason, that `danger check` and `danger locks` list. This is the part of the ban above
+  that matters for a host (a Keeper or S3 request under a lock is the convoy and the stall); the
+  general ban on non-total calls stays unchecked by the prototype (see below), because totality of
+  a plain function is a proof obligation, not a property of the host. A `waits` effect is a wait in
+  the model and stays banned under a leveled lock, with or without an exception.
+
+Why no deadlock, for any size. Give each acquisition the key `(level, -index)`, with index 0 for
+a lock that is not an element and for a semaphore, ordered lexicographically. The rules above make
+the keys a thread holds strictly decreasing in the order it took them, and make it take only keys
+below all it holds; a held key is never waited for again by its holder. Suppose a set of threads is
+stuck, each waiting for a lock or for units. Take the waiter whose wanted key `w` is least. What
+it wants is held by threads of the set (for a semaphore: enough units are out, since `k` is at most
+the capacity), and each holds `w`, so each is waiting for a key below `w`: a contradiction. The
+argument uses no bound on threads, elements or units. A blocking effect is a step that always ends
+in the model, so it adds no wait to the argument; its exception says only that the host may stall
+behind it. Not covered: starvation (a waiter overtaken forever; state it as a `property` with
+fairness), an unleveled lock (outside the rules), and what the host does that the model does not
+say (the trace replay checks a run of it).
 
 **S7. `aux` code.**
 - It may read any state and write only `aux` state. No real assignment, branch, loop bound or
@@ -1185,6 +1228,8 @@ transition. Lipton reduction for the coarse steps is proved in `proofs/src/Reduc
   accepted and checked as an ordinary invariant; there is no `--inductive`.
 - **`#[total]`** checks that every lock has a level and every `receive` is exhaustive. It does not
   check panics or termination, and neither does S6's ban on non-total calls under a leveled lock.
+  S6's ban on `blocking` effects under a leveled lock or a semaphore is checked, through the
+  functions a process calls.
   A nested acquisition under leveled locks is still its own step.
 - **`race`** is rejected as a verdict: it needs `unsafe` cells, which the prototype lacks.
 - **Params and variants are constants per build.** The model is rebuilt for each `model` block
@@ -1336,7 +1381,8 @@ Ranked by what they would cost in three years.
    `thread::scope` are explored but cannot be named in a property. A server that spawns per
    connection has no good expression yet.
 9. **Levels for arrays of locks.** One constant level per `shared` item cannot order two locks of
-   one array. Rattle's levels are ghost values and could be functions of an index. No syntax here.
+   one array. `ascending` (S6) orders them by index, with evidence the compiler reads from the
+   source. An order that is not by index (by a key the elements hold) still has no syntax.
 10. **Linear messages and leaks are checked, not proved.** A `leak` verdict is bounded like any
     other. A static rule strong enough to prove a mailbox drains would reject the examples.
 11. **Positional anchoring across function calls.** An `aux` block at the top of a function
