@@ -20,6 +20,11 @@ pub enum Node {
 
 pub type Environment = Arc<Vec<Option<Concrete>>>;
 
+/// The impl that answers for each witness, and what its parameters stand for.
+type ImplEnvironments = FxHashMap<Concrete, (ItemId, Environment)>;
+/// What the parameters of an item stand for with each list of arguments.
+type TypeEnvironments = FxHashMap<(ItemId, Vec<Concrete>), Environment>;
+
 pub struct Terms<'b, 'p> {
     pub program: &'p Program,
     base: Option<&'b Terms<'b, 'p>>,
@@ -70,22 +75,15 @@ impl<'b, 'p> Terms<'b, 'p> {
         self.base_len
     }
 
-    pub fn into_local_parts(
-        self,
-    ) -> (
-        usize,
-        Vec<Node>,
-        FxHashMap<Concrete, (ItemId, Environment)>,
-        FxHashMap<(ItemId, Vec<Concrete>), Environment>,
-    ) {
+    pub fn into_local_parts(self) -> (usize, Vec<Node>, ImplEnvironments, TypeEnvironments) {
         (self.base_len, self.nodes, self.local_impl_environments, self.type_environments)
     }
 
     pub fn merge_cached_envs(
         &mut self,
         base_len: usize,
-        impl_envs: FxHashMap<Concrete, (ItemId, Environment)>,
-        type_envs: FxHashMap<(ItemId, Vec<Concrete>), Environment>,
+        impl_envs: ImplEnvironments,
+        type_envs: TypeEnvironments,
     ) {
         for (witness, (id, env)) in impl_envs {
             let idx = witness as usize;
