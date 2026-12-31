@@ -431,14 +431,27 @@ impl Claim {
 pub type At<'a> = (&'a Keys, &'a [T]);
 
 /// `on` is a state, and for a step the one before it.
-pub fn claim(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>), goal: &Goal<'_>, reading: Reading, overflow: Overflow, (keys, again): At<'_>) -> Parsed<Claim> {
-    let mut e = Eval::new(&system.world, terms, on.0.clone());
+pub fn claim(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>), goal: &Goal<'_>, reading: Reading, overflow: Overflow, at: At<'_>) -> Parsed<Claim> {
+    claim_in(&system.world, &system.state, terms, on, goal, reading, overflow, at)
+}
+
+pub(super) fn claim_in(
+    world: &super::eval::World,
+    state: &State,
+    terms: &mut Terms,
+    on: (&State, Option<&State>),
+    goal: &Goal<'_>,
+    reading: Reading,
+    overflow: Overflow,
+    (keys, again): At<'_>,
+) -> Parsed<Claim> {
+    let mut e = Eval::new(world, terms, on.0.clone());
     e.old = on.1.cloned();
     e.reading = reading;
     e.known = Offered::new(keys);
     e.again = again.iter().copied().collect();
     let assumed = matches!(e.reading, Reading::Assume(_));
-    e.lenient = !assumed && !goal.helper && overflow == Overflow::Excluded && quantifiers(system, goal) > 0;
+    e.lenient = !assumed && !goal.helper && overflow == Overflow::Excluded && quantifiers_in(world, state, goal) > 0;
     let v = e.predicate(goal.expr, goal.line)?;
     let mut holds = e.truth(v, goal.line)?;
     let mut unsettled = false;
@@ -459,7 +472,7 @@ pub fn claim(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>
         panics.extend(fails);
     }
     let mut all = vec![holds];
-    if !assumed || flat(system, goal) {
+    if !assumed || flat_in(world, state, goal) {
         for s in &panics {
             all.push(e.terms.not(s.when));
         }
@@ -470,10 +483,14 @@ pub fn claim(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>
 }
 
 fn quantifiers(system: &System<'_>, goal: &Goal<'_>) -> usize {
-    let sets = system.state.globals.values().any(|v| matches!(v, Val::Set { .. }));
+    quantifiers_in(&system.world, &system.state, goal)
+}
+
+fn quantifiers_in(world: &super::eval::World, state: &State, goal: &Goal<'_>) -> usize {
+    let sets = state.globals.values().any(|v| matches!(v, Val::Set { .. }));
     let approximate = |word: &str| matches!(word, "forall" | "exists" | "all" | "any") || sets && matches!(word, "len" | "count" | "is_empty");
     let count = |tokens: &[Token]| tokens.iter().filter(|t| approximate(&t.text)).count();
-    let functions = &system.world.functions;
+    let functions = &world.functions;
     let calls = goal.expr.iter().any(|t| functions.contains_key(&t.text)) && functions.values().any(|f| count(&f.body) > 0);
     count(goal.expr) + usize::from(calls)
 }
@@ -481,7 +498,7 @@ fn quantifiers(system: &System<'_>, goal: &Goal<'_>) -> usize {
 /// Whether every quantifier of `goal` is a `forall` that must be true for the goal to be. Then a true
 /// goal evaluates each member of each range. Any other may stop before a member whose evaluation
 /// fails, so that none does is no part of what the goal says.
-fn flat(system: &System<'_>, goal: &Goal<'_>) -> bool {
+fn flat_in(world: &super::eval::World, state: &State, goal: &Goal<'_>) -> bool {
     fn needed(e: &Expr) -> usize {
         match &*e.kind {
             ExprKind::Binary(op, a, b) if op == "&&" => needed(a) + needed(b),
@@ -497,7 +514,7 @@ fn flat(system: &System<'_>, goal: &Goal<'_>) -> bool {
             _ => 0,
         }
     }
-    let all = quantifiers(system, goal);
+    let all = quantifiers_in(world, state, goal);
     all == 0 || expression(goal.expr, goal.line).is_ok_and(|e| needed(&e) == all)
 }
 

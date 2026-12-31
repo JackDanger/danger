@@ -471,6 +471,7 @@ pub struct System<'a> {
     pub watched: Vec<(String, Tokens)>,
     /// Declarations that only the explorer evaluates.
     pub unread: Vec<String>,
+    pub(super) types: Vec<BTreeMap<String, Ty>>,
 }
 
 impl System<'_> {
@@ -884,8 +885,90 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         watched: watched(program),
         unread: unread(program),
         indexes,
+        types,
     };
     Ok((system, lates))
+}
+
+pub(super) fn refresh_functions(program: &Program, base: &World) -> World {
+    let mut fresh = World::default();
+    let _ = items(program, &mut fresh);
+    debug_assert!(base.mail.families.is_empty() && base.sets.derived.is_empty());
+    World {
+        structs: base.structs.clone(),
+        enums: base.enums.clone(),
+        mail: super::mail::Mail::default(),
+        sets: super::sets::Sets::default(),
+        functions: fresh.functions,
+        trait_methods: base.trait_methods.clone(),
+        impl_methods: base.impl_methods.clone(),
+        monitors: base.monitors.clone(),
+        aliases: base.aliases.clone(),
+        constants: base.constants.clone(),
+        me: base.me.clone(),
+        limits: base.limits.clone(),
+        auxes: base.auxes.clone(),
+        procs: base.procs.clone(),
+        weak: base.weak.clone(),
+        tallied: base.tallied.clone(),
+        counted: base.counted.clone(),
+        uncounted: base.uncounted.clone(),
+    }
+}
+
+pub(super) fn restep_proc(
+    program: &Program,
+    system: &System<'_>,
+    world: &World,
+    terms: &mut Terms,
+    proc_idx: usize,
+) -> Result<(Vec<Transition>, Vec<Stop>)> {
+    let late = Late::default();
+    let (mut transitions, mut stops) = (Vec::new(), Vec::new());
+    let symbolic = world.procs[proc_idx].symbolic;
+    let first_slot = system.state.slots.iter().position(|s| s.set == proc_idx);
+    let index_var = program.procs[proc_idx].index.as_ref().map(|(var, _, _)| var);
+    for (slot, mover) in system.state.slots.iter().enumerate() {
+        if mover.set != proc_idx {
+            continue;
+        }
+        if symbolic && first_slot != Some(slot) {
+            continue;
+        }
+        for (from, location) in system.locations[proc_idx].iter().enumerate() {
+            if !location.boundary {
+                continue;
+            }
+            let run = Run {
+                world,
+                locations: &system.locations[proc_idx],
+                late: &late,
+                types: &system.types[proc_idx],
+                tallied: &system.tallied,
+                witnesses: &system.witnesses,
+                index_var,
+                promise: None,
+                slot,
+            };
+            let (step, stop) = run.transition(terms, &system.state, from)?;
+            transitions.extend(step);
+            stops.push(stop);
+        }
+    }
+    Ok((transitions, stops))
+}
+
+pub(super) fn rebuild_init(
+    program: &Program,
+    world: &World,
+    system: &System<'_>,
+    terms: &mut Terms,
+) -> Result<Option<(State, Vec<Site>, bool)>> {
+    if world.procs.iter().any(|p| p.symbolic) {
+        return Ok(None);
+    }
+    let (init, sites, drawn) = initial(program, world, terms, &system.types, &system.tallied, &mut Vec::new(), false)?;
+    Ok(Some((init, sites, drawn)))
 }
 
 /// `program` without the statements that the chosen variants never reach.

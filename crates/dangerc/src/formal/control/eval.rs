@@ -231,6 +231,7 @@ pub(super) struct CallObligation {
     pub extra_leaves: Vec<(String, Val)>,
 }
 
+#[derive(Clone)]
 pub struct ProcShape {
     pub name: String,
     /// The bounds are not both literal, so the slots stand for arbitrary members.
@@ -245,6 +246,7 @@ pub struct ProcShape {
     pub done: u64,
 }
 
+#[derive(Clone)]
 pub struct Place {
     pub at: u64,
     /// The label, if only this position has it.

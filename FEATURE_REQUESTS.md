@@ -248,10 +248,12 @@ Where one does not hold yet, the gap is a request below.
   one call. Done when a client can reuse a checked sequential interface over many calls per
   process with separately recorded input arguments and responses.
 
-- **Kill mutants of a step function in seconds.** A downstream mutation run takes about 19 s per mutant
-  per job, and one step-function module has about 5,000 mutants: hours per module. Reuse one z3 context
-  across mutants (`push`/`pop` of the changed step only), and skip mutants of code outside every claim's
-  cone of influence. Not measured here. Done when such a module mutates in minutes.
+- **Kill mutants of a step function in seconds.** `audit --mutate` now keeps one persistent Z3 solver
+  per worker (`push`/`pop` with script truncation), shares the settled base `Terms` across mutants,
+  re-steps only processes whose call cone reaches the mutated function, checks 0- and 1-step kills
+  directly, handles coarse-lock deadlocks without falling back, and supports `--spec`. Remaining:
+  benchmark on the 5,000-mutant downstream step-function module (`not measured` here) and add
+  multi-step BMC before falling back to the explorer.
 - **Show overflows that need billions of steps beside weak orderings.** The engine follows one process
   that repeats a loop, or several that take turns (`infer/pump.rs`). A weak ordering or a mailbox leaves
   `overflow` unproved. So does a turn that depends on more than who can step, and a round of over 100 steps.
@@ -308,9 +310,6 @@ Where one does not hold yet, the gap is a request below.
   `DANGER_Z3=builtin` passed in 36.1 s under unoptimized `--profile fast` (not measured in release here).
   Done when EUF also persists and release-mode checking takes under 2 s with
   `the_built_in_solver_agrees_with_z3_on_random_questions` still passing.
-- **One solver for every mutant.** `audit --mutate` proves each mutant afresh: new z3 processes, the
-  whole script sent again, though only one function changed. Not measured. Done when mutants share one
-  session with `push`/`pop` and the terms of everything the change does not reach.
 - **Turn a credit equation into a spending bound.** The reached-state miner in
   `formal/control/infer/measured.rs` now recovers `ios + C * buffered == acked + C * acked`,
   emits no-wrap lower bounds for each side plus `var < param` / `var <= var` bounds, and

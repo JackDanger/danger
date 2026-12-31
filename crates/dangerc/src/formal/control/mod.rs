@@ -14,6 +14,7 @@ mod eval;
 mod facts;
 mod infer;
 mod mail;
+pub(crate) mod mutate;
 mod pure;
 mod races;
 mod response;

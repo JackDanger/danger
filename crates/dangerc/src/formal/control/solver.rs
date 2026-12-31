@@ -524,6 +524,8 @@ pub struct Solver {
     rung: usize,
     /// Every command since the last reset.
     script: String,
+    /// Byte offsets in `script` where open [`Self::push`] scopes began.
+    scopes: Vec<usize>,
     /// The script over integers, if it was read for this query already.
     whole: Option<Option<whole::Whole>>,
     /// The solver that reads the same queries over integers.
@@ -577,7 +579,7 @@ pub enum Ask {
 
 impl Solver {
     pub fn start(guard: Instant) -> Result<Self, Halt> {
-        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, work: 0, took: 0, written: 0, answered: "", rung: 0, script: String::new(), whole: None, integers: None, plain: None, flat: String::new(), fixed: false, divisors: Vec::new(), own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted(), expected: false })
+        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, work: 0, took: 0, written: 0, answered: "", rung: 0, script: String::new(), scopes: Vec::new(), whole: None, integers: None, plain: None, flat: String::new(), fixed: false, divisors: Vec::new(), own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted(), expected: false })
     }
 
     /// Gives up at `guard` from here on.
@@ -603,6 +605,7 @@ impl Solver {
         self.talk.reset();
         self.own.forget();
         self.script.clear();
+        self.scopes.clear();
         self.whole = None;
         self.flat.clear();
         self.counted = 0;
@@ -623,6 +626,32 @@ impl Solver {
     pub fn missed(&self) -> bool {
         answers::wanted() == answers::Use::On
             && (self.talk.missed || self.integers.iter().chain(&self.plain).any(|z3| z3.missed()))
+    }
+
+    /// Opens an incremental scope that [`Self::pop`] discards without growing `self.script`.
+    pub fn push(&mut self) -> Result<(), Halt> {
+        if std::mem::take(&mut self.fixed) {
+            self.write("(pop)\n")?;
+        }
+        self.scopes.push(self.script.len());
+        self.script.push_str("(push)\n");
+        self.whole = None;
+        self.flat.clear();
+        self.write("(push)\n")
+    }
+
+    /// Closes the scope opened by the matching [`Self::push`], restoring `self.script`.
+    pub fn pop(&mut self) -> Result<(), Halt> {
+        if std::mem::take(&mut self.fixed) {
+            self.write("(pop)\n")?;
+        }
+        let Some(mark) = self.scopes.pop() else {
+            return Ok(());
+        };
+        self.script.truncate(mark);
+        self.whole = None;
+        self.flat.clear();
+        self.write("(pop)\n")
     }
 
     pub fn send(&mut self, text: &str) -> Result<(), Halt> {
