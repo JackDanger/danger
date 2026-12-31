@@ -661,3 +661,67 @@ fn the_built_in_solver_agrees_with_z3_on_random_questions() {
     assert!(count > 40, "{count}");
     assert_eq!(verdicts(&z3(&rests).unwrap()), vec!["unsat"; count]);
 }
+
+#[test]
+fn lia_reuses_tableau_across_dpll_rounds() {
+    let z3 = |script: &str| {
+        let mut child = Command::new("z3").args(["-smt2", "-in"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
+        child.stdin.take()?.write_all(script.as_bytes()).ok()?;
+        Some(String::from_utf8(child.wait_with_output().ok()?.stdout).unwrap())
+    };
+    if z3("(check-sat)").is_none() {
+        return;
+    }
+    let script = r#"
+(reset)
+(set-option :produce-unsat-cores true)
+(declare-const a Int)
+(declare-const b Int)
+(declare-const c Int)
+(declare-const d Int)
+(assert (! (<= 0 a) :named h0))
+(assert (! (<= 0 b) :named h1))
+(assert (! (<= 0 c) :named h2))
+(assert (! (<= 0 d) :named h3))
+(assert (! (or (= (+ a b) 5) (= (+ a b) 7) (= (+ a b) 9)) :named h4))
+(assert (! (or (= (+ b c) 4) (= (+ b c) 6) (= (+ b c) 8)) :named h5))
+(assert (! (or (= (+ c d) 3) (= (+ c d) 5) (= (+ c d) 7)) :named h6))
+(assert (! (or (= (* 2 a) 3) (= (* 2 b) 5) (= (+ a b c d) 1)) :named h7))
+(check-sat)
+(get-unsat-core)
+(reset)
+(declare-const x Int)
+(declare-const y Int)
+(declare-const z Int)
+(assert (and (<= 0 x) (<= 0 y) (<= 0 z)))
+(assert (or (= (* 2 x) 3) (= (+ x y) 6)))
+(assert (or (= (* 2 y) 5) (= (+ y z) 5)))
+(assert (= (+ x z) 7))
+(check-sat)
+"#;
+    let verdicts = |out: &str| -> Vec<String> { out.lines().filter(|l| ["sat", "unsat", "unknown"].contains(l)).map(str::to_owned).collect() };
+    let ours = run_z3_dg(script);
+    let theirs = z3(script).unwrap();
+    let said = verdicts(&ours);
+    let expected = verdicts(&theirs);
+    assert_eq!(said, vec!["unsat", "sat"], "ours:\n{ours}");
+    assert_eq!(said, expected, "ours:\n{ours}\ntheirs:\n{theirs}");
+    let core_line = ours.lines().nth(1).unwrap_or("");
+    let hyps = [
+        "(<= 0 a)",
+        "(<= 0 b)",
+        "(<= 0 c)",
+        "(<= 0 d)",
+        "(or (= (+ a b) 5) (= (+ a b) 7) (= (+ a b) 9))",
+        "(or (= (+ b c) 4) (= (+ b c) 6) (= (+ b c) 8))",
+        "(or (= (+ c d) 3) (= (+ c d) 5) (= (+ c d) 7))",
+        "(or (= (* 2 a) 3) (= (* 2 b) 5) (= (+ a b c d) 1))",
+    ];
+    let core_asserts: String = core_line
+        .trim_matches(['(', ')'])
+        .split_whitespace()
+        .map(|h| format!("(assert {})\n", hyps[h[1..].parse::<usize>().unwrap()]))
+        .collect();
+    let check_core = format!("(reset)\n(declare-const a Int)\n(declare-const b Int)\n(declare-const c Int)\n(declare-const d Int)\n{core_asserts}(check-sat)\n");
+    assert_eq!(verdicts(&z3(&check_core).unwrap()), vec!["unsat"], "invalid core {core_line}");
+}

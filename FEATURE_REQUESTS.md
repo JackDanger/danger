@@ -312,10 +312,12 @@ Where one does not hold yet, the gap is a request below.
   `Sat::propagate`, 22% of it for `termination.dg` and 7% for `two_phase_commit.dg`, so a faster one saves at most
   about 7% and 4% of all CPU time. Done when finding takes under 10 s and
   checking under 1 s on an idle machine.
-- **Keep the built-in solver's arithmetic between rounds.** `solver.dg` fills a new `LiaSolver` and `EufSolver`
-  for each assignment that SAT finds and learns one lemma from it. With `DANGER_Z3=builtin` a check of
-  `two_phase_commit.dg` takes about 20 s, nearly all of it in five questions about integers. Done when it takes
-  under 2 s and `the_built_in_solver_agrees_with_z3_on_random_questions` still passes.
+- **Keep the built-in solver's arithmetic between rounds.** `solver.dg` now hoists `LiaSolver` across
+  DPLL(T) rounds, resets only bounds between rounds, and clones before Gomory cuts and branch-and-bound
+  so the Simplex basis and `val` warm-start persist cleanly. `examples/two_phase_commit.dg --check` with
+  `DANGER_Z3=builtin` passed in 36.1 s under unoptimized `--profile fast` (not measured in release here).
+  Done when EUF also persists and release-mode checking takes under 2 s with
+  `the_built_in_solver_agrees_with_z3_on_random_questions` still passing.
 - **One solver for every mutant.** `audit --mutate` proves each mutant afresh: new z3 processes, the
   whole script sent again, though only one function changed. Not measured. Done when mutants share one
   session with `push`/`pop` and the terms of everything the change does not reach.

@@ -140,6 +140,12 @@ impl LiaSolver {
         Self::default()
     }
 
+    pub fn reset_bounds(&mut self) {
+        self.lower.fill(None);
+        self.upper.fill(None);
+        self.bin_bounds.clear();
+    }
+
     pub fn var(&mut self, name: &str, is_int: bool) -> VarId {
         if let Some(&id) = self.name_to_var.get(name) {
             return id;
@@ -478,28 +484,46 @@ impl LiaSolver {
         }
     }
 
-    /// Solves QF_LRA / QF_LIA with fast 2-variable bound propagation + Gomory cuts + Branch-and-Bound.
+    /// Solves QF_LRA / QF_LIA with fast 2-variable bound propagation and warm-started Dual Simplex,
+    /// running Gomory fractional cutting planes and Branch-and-Bound on a clone so cut rows never
+    /// accumulate across rounds.
     /// Returns `Ok(Some(model))` on SAT, `Ok(None)` on Unknown, `Err(reasons)` on UNSAT.
     pub fn solve(&mut self, max_pivots: usize, max_branches: usize) -> Result<Option<HashMap<String, BigRat>>, Vec<usize>> {
-        // Phase 0: Fast read-only Bellman-Ford bound propagation on 2-variable constraints (QF_IDL fast path).
         self.propagate_bin_bounds()?;
-        // Phase 1: Try up to 4 rounds of Gomory fractional cutting planes before branching.
+        if !self.check_real(max_pivots)? {
+            return Ok(None);
+        }
+        let concrete = self.concrete_values();
+        let has_frac = concrete
+            .iter()
+            .enumerate()
+            .any(|(v, val)| self.is_int[v] && !self.names[v].starts_with("__s") && !val.is_int());
+        if !has_frac {
+            let mut model = HashMap::new();
+            for (idx, name) in self.names.iter().enumerate() {
+                if !name.starts_with("__s") {
+                    model.insert(name.clone(), concrete[idx].clone());
+                }
+            }
+            return Ok(Some(model));
+        }
+        let mut work = self.clone();
         let mut used_cuts = false;
         for _ in 0..4 {
-            match self.check_real(max_pivots) {
-                Ok(false) => return Ok(None),
-                Ok(true) => {}
-                Err(r) => return Err(if used_cuts { self.all_active_reasons() } else { r }),
-            }
-            match self.add_gomory_cut() {
+            match work.add_gomory_cut() {
                 Ok(true) => used_cuts = true,
                 Ok(false) => break,
-                Err(_) => return Err(self.all_active_reasons()),
+                Err(_) => return Err(work.all_active_reasons()),
+            }
+            match work.check_real(max_pivots) {
+                Ok(false) => return Ok(None),
+                Ok(true) => {}
+                Err(r) => return Err(if used_cuts { work.all_active_reasons() } else { r }),
             }
         }
         let mut branches = 0usize;
-        match self.solve_bnb(max_pivots, max_branches, &mut branches) {
-            Err(r) if used_cuts && r.contains(&usize::MAX) => Err(self.all_active_reasons()),
+        match work.solve_bnb(max_pivots, max_branches, &mut branches) {
+            Err(r) if used_cuts && r.contains(&usize::MAX) => Err(work.all_active_reasons()),
             other => other,
         }
     }
