@@ -2166,6 +2166,12 @@ pub(super) struct Helped {
     pub saved: Vec<String>,
 }
 
+/// What `facts` say, as `--try` reads them.
+#[cfg(test)]
+pub(super) fn read(facts: &[String]) -> Vec<crate::ast::Tokens> {
+    facts.iter().map(|f| Fact::parse(f).unwrap().expr).collect()
+}
+
 /// Proves the claims of `program` from `facts`, and searches for more if `search` is set.
 #[cfg(test)]
 pub(super) fn helped(program: &Program, budget: u64, facts: &[String], search: bool) -> Option<Helped> {

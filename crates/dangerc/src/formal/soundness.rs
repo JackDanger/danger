@@ -40,6 +40,12 @@ fn parse(source: &str) -> crate::ast::Program {
     parser::parse(lexer::lex(source).unwrap()).unwrap_or_else(|e| panic!("{e:?}\n{source}")).for_build(crate::ast::Only::Model)
 }
 
+/// The same, whose steps show what `facts` ask about, as `--try` has it.
+fn told(source: &str, facts: &[String]) -> crate::ast::Program {
+    let facts = control::read(facts);
+    parser::parse(lexer::lex(source).unwrap()).unwrap_or_else(|e| panic!("{e:?}\n{source}")).told(&facts).for_build(crate::ast::Only::Model)
+}
+
 /// The program whose steps `check --fine` takes.
 fn split(source: &str) -> crate::ast::Program {
     let mut program = parser::parse(lexer::lex(source).unwrap()).unwrap_or_else(|e| panic!("{e:?}\n{source}")).for_search();
@@ -251,7 +257,11 @@ fn facts_about_messages_prove_nothing_false() {
         let mut given: Vec<String> = others.iter().map(|(text, _)| text.clone()).collect();
         given.push("false".to_owned());
         given.append(&mut borrowed);
-        let Some(helped) = control::helped(&parse(&source), budget, &given, seed % 4 == 1) else { continue };
+        // The usual steps hide the moments between sends that no claim asks about, so what is proved of a fact
+        // there is no word on those.
+        let shown = seed % 4 != 3;
+        let model = if shown { told(&source, &given) } else { parse(&source) };
+        let Some(helped) = control::helped(&model, budget, &given, seed % 4 == 1) else { continue };
         borrowed = helped.saved;
         if helped.proved {
             claims += 1;
@@ -260,9 +270,9 @@ fn facts_about_messages_prove_nothing_false() {
         assert!(helped.facts[others.len()].is_none(), "seed {seed}: `false` is proved\n{source}");
         for ((text, other), proved) in others.iter().zip(&helped.facts) {
             let broken = !other.starts_true() || other.run(60_000) == messages::Outcome::Broken;
-            facts += u64::from(proved.is_some());
-            lies += u64::from(broken);
-            assert!(!(proved.is_some() && broken), "seed {seed}: `{text}` is proved, and a run breaks it\n{source}");
+            facts += u64::from(proved.is_some() && shown);
+            lies += u64::from(broken && shown);
+            assert!(!(proved.is_some() && broken && shown), "seed {seed}: `{text}` is proved, and a run breaks it\n{source}");
         }
     }
     println!("facts about messages: {count} programs, {claims} claims and {facts} facts proved, {lies} false facts turned down");

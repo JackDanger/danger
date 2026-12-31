@@ -81,7 +81,8 @@ pub fn place(program: &mut Program, lemmas: Lemmas) {
     let mut names = BTreeSet::new();
     let mut read = |tokens: &[Token]| names.extend(tokens.windows(2).filter(|w| w[0].is(".")).map(|w| w[1].text.clone()));
     let claims = program.invariants.iter().chain(&program.transitions).chain(&program.lemmas);
-    claims.for_each(|c| read(&c.expr));
+    claims.chain(&program.covers).for_each(|c| read(&c.expr));
+    program.told.iter().for_each(|t| read(t));
     program.models.iter().flat_map(|m| &m.constraints).for_each(|c| read(c));
     program.refinements.iter().flat_map(|r| &r.fields).for_each(|(_, e)| read(e));
     program.rust_items.iter().filter(|i| i.keyword == "fn").for_each(|i| read(&i.body));
@@ -107,7 +108,8 @@ pub fn place(program: &mut Program, lemmas: Lemmas) {
             }
         });
     }
-    let messages = crate::messages::claims(program).into_iter().any(|c| !crate::messages::asked(c).is_empty());
+    let said = crate::messages::claims(program).into_iter().chain(program.covers.iter().map(|c| &c.expr)).chain(&program.told);
+    let messages = said.into_iter().any(|c| !crate::messages::asked(c).is_empty());
     let mut placer = Placer { messages, started: names.contains("started"), names, once: Default::default() };
     let once: Vec<_> = program.procs.iter().map(|p| crate::once::loops(program, p)).collect();
     for (p, once) in program.procs.iter_mut().zip(once) {
@@ -162,6 +164,22 @@ pub fn part(program: &mut Program) {
         marked.expect("marking cannot fail");
     }
     program.fair = found;
+}
+
+/// Whether `place` made the same steps of both, which differ in what is told of them.
+pub fn alike(a: &Program, b: &Program) -> bool {
+    let steps = |program: &Program| {
+        let mut all = Vec::new();
+        program.procs.iter().for_each(|p| {
+            crate::ast::walk(&p.body, &mut |s| match &s.kind {
+                StmtKind::Pause => all.push((s.line, s.source.clone(), None)),
+                StmtKind::Send { when, .. } => all.push((s.line, s.source.clone(), Some(*when))),
+                _ => {}
+            })
+        });
+        all
+    };
+    steps(a) == steps(b)
 }
 
 /// Whether `place` made some step.

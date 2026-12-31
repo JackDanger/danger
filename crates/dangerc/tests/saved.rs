@@ -503,16 +503,45 @@ fn facts_about_messages_are_saved_and_checked_against_the_program() {
     assert!(!dir.prove(&["--check"], 2).contains("is current"));
 }
 
+/// No claim asks what `t` is or what is sent, and a `send` joins the step around it where nobody asks.
+const UNASKED: &str = "#[derive(Clone, Copy)]
+enum Msg { Ping { n: u64 }, Pong { n: u64 } }
+shared x: u64 = 0;
+proc a {
+    let mut t: u64 = 0;
+    t = 3;
+    send to b: Msg::Ping { n: 1 };
+    t = 0;
+    send to b: Msg::Pong { n: 1 };
+    store x = 1;
+}
+proc b mailbox<Msg> { receive { _ => {} } receive { _ => {} } }
+invariant small: x <= 1;
+";
+
 #[test]
-fn a_tried_fact_about_messages_needs_a_claim_about_messages() {
-    let silent = RELAY.replace("forall Msg::Answer { n } in sent { n == 3 }", "true");
-    let dir = Dir::new("tried", &silent);
-    let fact = "forall Msg::Ask { n } in sent { n == 3 }";
-    let text = dir.prove(&["--try", fact], 3);
-    assert!(text.contains(&format!("next: state it in the file: lemma NAME: {fact};")), "{text}");
-    dir.write("m.dg", RELAY);
-    let text = dir.prove(&["--try", fact], 0);
-    assert!(text.contains("completes"), "{text}");
+fn a_tried_fact_is_judged_in_the_moments_that_no_claim_asks_about() {
+    let dir = Dir::new("tried", UNASKED);
+    for fact in ["a.t != 3", "!sent(Msg::Ping { n: 1 } to b) || sent(Msg::Pong { n: 1 } to b)"] {
+        let (_, text) = dir.run("prove", &["--try", fact]);
+        assert!(["  false:", "  not_inductive:"].iter().any(|r| text.contains(r)) && !text.contains("holds in every run"), "{fact}: {text}");
+        dir.write("m.dg", &format!("{UNASKED}invariant never: {fact};\n"));
+        let (code, text) = dir.run("check", &[]);
+        assert!(code == 1 && text.contains("INVARIANT VIOLATED: `never`"), "{fact}: {text}");
+        dir.write("m.dg", UNASKED);
+    }
+    for fact in ["a.t <= 3", "forall Msg::Ping { n } in sent { n == 1 }"] {
+        let text = dir.prove(&["--try", fact], 0);
+        assert!(text.contains("  holds: it holds in every run"), "{fact}: {text}");
+        dir.prove(&["--check"], 0);
+    }
+}
+
+#[test]
+fn a_cover_is_reached_in_a_moment_that_no_claim_asks_about() {
+    let dir = Dir::new("covered", &format!("{UNASKED}cover three: a.t == 3;\ncover never: a.t == 4;\n"));
+    let (_, text) = dir.run("check", &[]);
+    assert!(text.contains("UNCOVERED: never") && !text.contains("UNCOVERED: three"), "{text}");
 }
 
 #[test]

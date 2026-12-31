@@ -52,6 +52,8 @@ pub struct Program {
     /// [`crate::moments::place`] has decided where each `send` stands. What is proved of a program
     /// before that says nothing of its runs.
     pub placed: bool,
+    /// What `--try` says of the program. The steps show it as they show what a claim asks about.
+    pub told: Vec<Tokens>,
     /// [`crate::moments::defer`] has made each release of a lock and each message a step of its own.
     pub fine: bool,
     /// [`crate::moments::part`] has made steps of what a promise to an answer must not miss.
@@ -94,6 +96,11 @@ impl Program {
             crate::moments::place(&mut program, crate::moments::Lemmas::Seen);
         }
         program
+    }
+
+    /// The program with `facts` that its steps must show too. It says so before the steps are decided.
+    pub fn told<'f>(&self, facts: impl IntoIterator<Item = &'f Tokens>) -> Program {
+        Program { told: facts.into_iter().cloned().collect(), ..self.clone() }
     }
 
     /// The model program with the steps that a search of it takes, which judges no lemma.

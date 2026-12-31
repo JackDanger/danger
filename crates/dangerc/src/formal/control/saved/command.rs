@@ -31,7 +31,7 @@ pub const UNDECIDED: u8 = 2;
 pub const REFUSED: u8 = 3;
 pub const INVALID: u8 = 4;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Request {
     file: PathBuf,
     tries: Vec<Fact>,
@@ -578,6 +578,15 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         return Ok(Answer { code: UNDECIDED, headline: f.message.clone(), ..Answer::default() });
     }
     let program = if request.only.is_empty() { program } else { std::borrow::Cow::Owned(only(request, program.into_owned())?) };
+    let shown = if request.tries.is_empty() {
+        None
+    } else {
+        let mut shown = with_sources.told(request.tries.iter().map(|f| &f.expr)).for_build(Only::Model);
+        shown.apply_model(request.model.as_deref()).map_err(locate)?;
+        let shown = translation_val::discharge(&source.stem, &shown, &mut Vec::new()).into_owned();
+        let shown = if request.only.is_empty() { shown } else { only(request, shown)? };
+        Some(shown).filter(|shown| !crate::moments::alike(shown, &program))
+    };
     let alone = request.only.is_empty() && request.assume.is_empty() && request.tries.is_empty() && request.solver.is_none() && !request.dual_kernel && !request.fresh && request.receipt.is_none() && request.timeout.is_none();
     if alone {
         *settled = Settled::of(&source, options, beside(&request.file), &program, searched(&request.file, &request.variants));
@@ -649,7 +658,10 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
     let mut found = if whole && saved { by_search(request, &source, &run, &program)? } else { None };
     if found.is_none() {
         let out = super::super::contracts::with_proved(&contract_report.proved, || {
-            decide(request, &source.stem, &program)
+            match &shown {
+                Some(shown) => decide_shown(request, &source.stem, shown, &program),
+                None => decide(request, &source.stem, &program),
+            }
         })?;
         if whole && !saved && !request.check && out.code == UNDECIDED {
             found = by_search(request, &source, &run, &program)?;
@@ -885,6 +897,21 @@ fn by_search(request: &Request, source: &crate::Source, run: &crate::Invocation,
 /// weak words are read in one order. A saved proof says which of the two it is of.
 static WIDE_SPEC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Decides about `shown`, whose steps show what the suggested facts ask about. What it saves then has to
+/// prove `program` too, whose steps the next command takes.
+fn decide_shown(request: &Request, module: &str, shown: &Program, program: &Program) -> Result<Answer, String> {
+    let out = decide(request, module, shown)?;
+    if out.saved != Some("current") {
+        return Ok(out);
+    }
+    let own = Request { tries: Vec::new(), fresh: false, ..request.clone() };
+    let after = decide(&own, module, program)?;
+    if after.code == SETTLED && after.wrote.is_none() {
+        return Ok(out);
+    }
+    Ok(Answer { tries: out.tries, runs: out.runs, ..after })
+}
+
 fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, String> {
     let known = Book::load(&request.file).and_then(|b| b.select(&request.variants));
     if let Some(copy) = races::saved(known.as_ref()).then(|| races::in_order(program, &request.variants)).flatten() {
@@ -938,15 +965,6 @@ fn decide_as(request: &Request, module: &str, program: &Program) -> Result<Answe
     let goals = stated(program);
     if goals.is_empty() && program.properties.is_empty() {
         return Err(format!("{} declares no invariant, lemma, transition or property to prove", request.file.display()));
-    }
-    let asks = |tokens: &crate::ast::Tokens| !crate::messages::asked(tokens).is_empty();
-    if let Some(fact) = request.tries.iter().find(|f| asks(&f.expr)).filter(|_| !crate::messages::claims(program).into_iter().any(asks)) {
-        return Ok(Answer {
-            code: REFUSED,
-            headline: format!("`{}` speaks of messages and no claim of {} does, so its steps hide the moments between sends", fact.text, request.file.display()),
-            next: Some(format!("state it in the file: lemma NAME: {};", fact.text)),
-            ..Answer::default()
-        });
     }
     let known = book.as_ref().and_then(|b| b.select(&request.variants));
     if request.tries.is_empty() && program.transitions.is_empty() {

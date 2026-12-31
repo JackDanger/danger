@@ -955,9 +955,8 @@ calls that choose. A claim in the file can name a position the same way. A fact 
 | `total(x)` | The sum of `added(x)` over all processes |
 
 Facts about messages use the [syntax of claims about them](syntax.md#claims-about-messages), as in
-`forall Msg::Vote { ballot, .. } in sent { ballot > 0 }`. `--try` takes one only
-where a claim of the file speaks of messages too, because only then is each `send`
-a step of its own. Where the proof needs something that no fact can say, such as
+`forall Msg::Vote { ballot, .. } in sent { ballot > 0 }`. The steps
+show whatever a tried fact asks about, also where no claim of the file does. Where the proof needs something that no fact can say, such as
 who sent a message that waits in an `unordered` mailbox, `danger prove` saves
 nothing and names the claim and what it needs to know.
 
