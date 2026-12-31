@@ -1467,6 +1467,66 @@ fn main() {
     }
 
     #[test]
+    fn real_slice_lengths_guard_only_the_matching_mut_write() {
+        let src = r#"
+#[ensures(a.len() == old(a.len()))]
+#[ensures(i >= a.len() || a[i] == v)]
+#[ensures(i == 0 || i >= a.len() || a[0] == old(a[0]))]
+pub fn set_byte(a: &mut [u8], i: usize, v: u8) {
+    if i < a.len() { a[i] = v; }
+}
+#[ensures(a.len() == old(a.len()))]
+#[ensures(i >= a.len() || a[i] == v)]
+pub fn set_byte_early(a: &mut [u8], i: usize, v: u8) {
+    if i >= a.len() { return; }
+    a[i] = v;
+}
+#[ensures(|ok| ok == (i < a.len()))]
+#[ensures(a.len() == old(a.len()))]
+#[ensures(i >= a.len() || a[i] == v)]
+pub fn try_set_byte(a: &mut [u8], i: usize, v: u8) -> bool {
+    if i < a.len() { a[i] = v; true } else { false }
+}
+"#;
+        let prog = parse_prog(src);
+        let report = contracts::verify("slice-mut", &prog, &[]);
+        let stripped = contracts::strip_contract_attrs(src).unwrap();
+        let result = elide_proved_checks(&stripped, &prog, &report, true);
+        assert_eq!(result.elided_fns, ["set_byte", "set_byte_early", "try_set_byte"], "{:?}", report.results);
+        assert_eq!(result.source.matches("get_unchecked_mut").count(), 3, "{}", result.source);
+        for bad in [
+            "fn f(a: &mut [u8], i: usize, v: u8) { if i > a.len() { return; } a[i] = v; }",
+            "fn f(a: &mut [u8], i: usize, v: u8) { if i < a.len() { let a: &mut [u8] = &mut []; a[i] = v; } }",
+            "fn f(a: &mut [u8], i: usize, v: u8) { if i < a.len() { let i = 9; a[i] = v; } }",
+            "fn f(a: &mut [u8], b: &mut [u8], i: usize, v: u8) { if i < b.len() { a[i] = v; } }",
+        ] {
+            let prog = parse_prog(&format!("#[ensures(a.len() == old(a.len()))] {bad}"));
+            assert!(projection(bad, "f", &prog, true).is_none(), "{bad}");
+        }
+        run_rewritten("slice_mut_writes", result.source, r#"
+fn main() {
+    for n in 0..=4 {
+        let base = vec![10u8, 20, 30, 40][..n].to_vec();
+        for i in [0, 1, 2, 3, 4, usize::MAX] {
+            let mut expected = base.clone();
+            if i < expected.len() { expected[i] = 99; }
+            let mut a = base.clone();
+            set_byte(&mut a, i, 99);
+            assert_eq!(a.len(), base.len());
+            assert_eq!(a, expected);
+            let mut b = base.clone();
+            set_byte_early(&mut b, i, 99);
+            assert_eq!(b, expected);
+            let mut c = base.clone();
+            assert_eq!(try_set_byte(&mut c, i, 99), i < base.len());
+            assert_eq!(c, expected);
+        }
+    }
+}
+"#);
+    }
+
+    #[test]
     fn a_function_verdict_does_not_license_unrelated_slice_reads() {
         let src = "#[ensures(|r| i >= a.len() || r == a[i])] fn f(a: &[u8], i: usize) -> u8 { if i >= a.len() { return 0; } a[i] }";
         let prog = parse_prog(src);

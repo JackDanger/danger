@@ -259,10 +259,6 @@ Where one does not hold yet, the gap is a request below.
   records. Done when a generic caller can rely on the summary of a default or
   implemented method across modules, including its receiver updates.
 
-- **Prove writes to borrowed slices.** The [release pass](docs/cli.md)
-  checks guarded reads against the actual length of a shared slice. Extend
-  verification to a single write through `&mut [u8]`, showing the length is
-  preserved and all other elements retain their entry values.
 - **Read a long output array at a symbolic index.** A claim that reads `out[J]` of a `[u64; 529]` step
   result for a param `J` ends in z3 "gave up" (SharedMergeTree step functions), so the claim is unrolled
   over literal `j` by hand. Every literal index proves since `BIT_BLAST` expands selects of stores. Done

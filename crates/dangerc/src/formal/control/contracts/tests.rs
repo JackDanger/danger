@@ -488,6 +488,52 @@ fn bad_caller(x: &mut u64) {
 }
 
 #[test]
+fn mutable_u8_slice_write_preserves_length_and_other_elements() {
+    let program = parse_prog(r#"
+#[ensures(a.len() == old(a.len()))]
+#[ensures(i >= a.len() || a[i] == v)]
+#[ensures(j >= a.len() || j == i || a[j] == old(a[j]))]
+#[ensures(i == 0 || i >= a.len() || a[0] == old(a[0]))]
+fn write_byte(a: &mut [u8], i: usize, v: u8, j: usize) {
+    if i < a.len() {
+        a[i] = v;
+    }
+}
+
+#[ensures(a.len() == old(a.len()))]
+#[ensures(i >= a.len() || a[i] == v)]
+fn write_byte_oob(a: &mut [u8], i: usize, v: u8) {
+    if i > a.len() {
+        return;
+    }
+    a[i] = v;
+}
+
+#[ensures(a.len() == old(a.len()))]
+#[ensures(i >= a.len() || a[i] == v)]
+#[ensures(j >= a.len() || j == i || a[j] == old(a[j]))]
+fn write_byte_clobbers(a: &mut [u8], i: usize, v: u8, j: usize) {
+    if i < a.len() {
+        a[i] = v;
+        a[0] = 0;
+    }
+}
+"#);
+    let report = verify("slice-write", &program, &[]);
+    assert!(report.proved.contains("write_byte"), "{:?}", report.results);
+    assert!(
+        report.results.iter().any(|r| r.name == "write_byte_oob" && matches!(r.verdict, ContractVerdict::Broken { kind: "panic", .. })),
+        "{:?}",
+        report.results
+    );
+    assert!(
+        report.results.iter().any(|r| r.name == "write_byte_clobbers" && matches!(r.verdict, ContractVerdict::Broken { .. })),
+        "{:?}",
+        report.results
+    );
+}
+
+#[test]
 fn mutable_slice_writes_require_the_destination_length() {
     let program = parse_prog(r#"
 #[requires(i < a.len())]

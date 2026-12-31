@@ -16,6 +16,9 @@ fn decimal(s: &str) -> Option<usize> {
 /// array can intercept it. See literal_index, guarded_index and remainder_index in
 /// proofs/src/ContractElision.antt.
 pub(super) fn expression(words: &[&str]) -> Option<String> {
+    if let Some(write) = mutable_write(words) {
+        return Some(write);
+    }
     let words = words.strip_prefix(&["pub"]).unwrap_or(words);
     let ["fn", _, "(", array, ":", "&", "[", ty, shape @ ..] = words else {
         return None;
@@ -68,4 +71,30 @@ pub(super) fn expression(words: &[&str]) -> Option<String> {
         _ => return None,
     };
     Some(format!(" {expr} "))
+}
+
+fn mutable_write(words: &[&str]) -> Option<String> {
+    let words = words.strip_prefix(&["pub"]).unwrap_or(words);
+    let ["fn", _, "(", array, ":", "&", "mut", "[", ty, "]", ",", i, ":", "usize", ",", val, ":", val_ty, ")", tail @ ..] = words else {
+        return None;
+    };
+    if !super::scalar(ty) || val_ty != ty || array == i || array == val || i == val {
+        return None;
+    }
+    let write = |rhs: &str| format!("unsafe {{ *<[_]>::get_unchecked_mut({array}, {i}) = {rhs}; }}");
+    match tail {
+        ["{", "if", tested, "<", measured, ".", "len", "(", ")", "{", receiver, "[", arg, "]", "=", rhs, ";", "}", "}"]
+        | ["{", "if", tested, ">=", measured, ".", "len", "(", ")", "{", "return", ";", "}", receiver, "[", arg, "]", "=", rhs, ";", "}"]
+            if measured == array && receiver == array && tested == i && arg == i && rhs == val =>
+        {
+            Some(format!(" if {i} < <[_]>::len({array}) {{ {} }} ", write(val)))
+        }
+        ["->", "bool", "{", "if", tested, "<", measured, ".", "len", "(", ")", "{", receiver, "[", arg, "]", "=", rhs, ";", "true", "}", "else", "{", "false", "}", "}"]
+        | ["->", "bool", "{", "if", tested, ">=", measured, ".", "len", "(", ")", "{", "return", "false", ";", "}", receiver, "[", arg, "]", "=", rhs, ";", "true", "}"]
+            if measured == array && receiver == array && tested == i && arg == i && rhs == val =>
+        {
+            Some(format!(" if {i} < <[_]>::len({array}) {{ {} true }} else {{ false }} ", write(val)))
+        }
+        _ => None,
+    }
 }
