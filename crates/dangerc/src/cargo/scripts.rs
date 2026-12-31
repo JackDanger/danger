@@ -728,4 +728,94 @@ mod tests {
         assert_eq!(split_cfg("fast").unwrap(), ("fast".to_string(), None));
         assert!(split_cfg("level=3").is_err());
     }
+
+    #[test]
+    fn remembered_caches_warm_builds_and_renews_env_changed_local_scripts() {
+        use super::super::metadata::{Graph, Selection, TargetPlatform};
+        use super::remembered;
+        use crate::backend::Target;
+
+        struct Cleanup {
+            root: std::path::PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                std::env::remove_var("DANGER_TEST_REMEMBERED_REV");
+                std::env::remove_var("DANGER_TEST_REMEMBERED_LOG");
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("danger-scripts-remembered-{}", std::process::id()));
+        let _cleanup = Cleanup { root: root.clone() };
+        let pkg = root.join("app");
+        let work = root.join("work");
+        let log = root.join("runs.log");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(
+            pkg.join("Cargo.toml"),
+            "[workspace]\n[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(pkg.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            pkg.join("build.rs"),
+            "use std::io::Write;\n\
+             fn main() {\n\
+                 println!(\"cargo:rerun-if-env-changed=DANGER_TEST_REMEMBERED_REV\");\n\
+                 let rev = std::env::var(\"DANGER_TEST_REMEMBERED_REV\").unwrap_or_else(|_| \"unset\".into());\n\
+                 println!(\"cargo:rustc-env=TEST_REV={rev}\");\n\
+                 if let Ok(path) = std::env::var(\"DANGER_TEST_REMEMBERED_LOG\") {\n\
+                     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();\n\
+                     writeln!(f, \"{rev}\").unwrap();\n\
+                 }\n\
+             }\n",
+        )
+        .unwrap();
+
+        let manifest = pkg.join("Cargo.toml").canonicalize().unwrap();
+        let selection = Selection { offline: true, ..Selection::default() };
+        let target = if cfg!(target_arch = "aarch64") { Target::Aarch64 } else { Target::X86_64 };
+        let platform = TargetPlatform::for_build(target, true);
+        let graph = Graph::load(&manifest, &work, &selection, platform).unwrap();
+        let read_log = || -> Vec<String> {
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+        let env_rev = |report: &super::Report| -> Option<String> {
+            report
+                .outputs
+                .get(&graph.root)?
+                .env
+                .iter()
+                .find(|(k, _)| k == "TEST_REV")
+                .map(|(_, v)| v.clone())
+        };
+
+        std::env::set_var("DANGER_TEST_REMEMBERED_LOG", &log);
+        std::env::set_var("DANGER_TEST_REMEMBERED_REV", "rev-one");
+        let (first, kept) = remembered(&graph, &work, &selection, Some("app"), false, false, None).unwrap();
+        assert_eq!(env_rev(&first).as_deref(), Some("rev-one"));
+        assert!(kept.as_ref().is_some_and(|(path, _)| path.is_file()));
+        assert_eq!(read_log(), vec!["rev-one"]);
+
+        std::fs::write(pkg.join("src/main.rs"), "compile_error!(\"cargo check must not run\");\n").unwrap();
+
+        let (warm, _) = remembered(&graph, &work, &selection, Some("app"), false, false, None).unwrap();
+        assert_eq!(env_rev(&warm).as_deref(), Some("rev-one"));
+        assert_eq!(read_log(), vec!["rev-one"]);
+
+        std::env::set_var("DANGER_TEST_REMEMBERED_REV", "rev-two");
+        let (renewed, _) = remembered(&graph, &work, &selection, Some("app"), false, false, None).unwrap();
+        assert_eq!(env_rev(&renewed).as_deref(), Some("rev-two"));
+        assert_eq!(read_log(), vec!["rev-one", "rev-two"]);
+
+        let (warm_after, _) = remembered(&graph, &work, &selection, Some("app"), false, false, None).unwrap();
+        assert_eq!(env_rev(&warm_after).as_deref(), Some("rev-two"));
+        assert_eq!(read_log(), vec!["rev-one", "rev-two"]);
+    }
 }
