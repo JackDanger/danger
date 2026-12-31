@@ -700,7 +700,7 @@ fn stated(program: &Program) -> Vec<Goal<'_>> {
     for (list, step) in [(&program.lemmas, false), (&program.invariants, false), (&program.transitions, true)] {
         for inv in list {
             let lemma = std::ptr::eq(list, &program.lemmas);
-            goals.push(Goal { name: &inv.name, line: inv.expr.first().map_or(1, |t| t.line), expr: &inv.expr, step, lemma, helper: false, given: false, by: inv.by.as_deref() });
+            goals.push(Goal { name: &inv.name, line: inv.expr.first().map_or(1, |t| t.line), expr: &inv.expr, step, lemma, helper: false, given: false, by: inv.by.as_deref(), pre_all: inv.pre == crate::ast::PreScope::All });
         }
     }
     goals
@@ -766,8 +766,11 @@ impl<'t, 'j> Attempts<'t, 'j> {
             .collect();
         let pins = structural(program, &tokens);
         let mut goals = stated(program);
-        // Lemmas that an earlier run of this very file proved, which this run assumes of every state.
-        let given = saved::ASSUMED.get().cloned().unwrap_or_default();
+        // Lemmas that an earlier run of this very file proved, which this run assumes of every
+        // state, and the claims that `--only` leaves out of the proof, which it assumes at both
+        // endpoints of every step (F6.10: it limits what is reported, not what is assumed).
+        let mut given = saved::ASSUMED.get().cloned().unwrap_or_default();
+        given.extend(saved::ONLY_GIVEN.get().cloned().unwrap_or_default());
         goals.iter_mut().for_each(|g| g.given = given.iter().any(|n| n == g.name));
         let decided = pure::decide(job, &goals, &offsets, guard)?;
         let mut place = 0;
@@ -1679,7 +1682,7 @@ fn posed<'g>(program: &Program, claims: &[Goal<'g>], system: &steps::System<'_>,
     let mut goals = claims.to_vec();
     let mut places = Vec::new();
     for fact in seeds.iter().flat_map(|s| &s.facts) {
-        let goal = Goal { name: &fact.text, line: fact.line, expr: &fact.expr, step: false, lemma: false, helper: true, given: false, by: None };
+        let goal = Goal { name: &fact.text, line: fact.line, expr: &fact.expr, step: false, lemma: false, helper: true, given: false, by: None, pre_all: false };
         let fits = crate::messages::fits(program, &fact.expr).map_err(|e| e.message);
         places.push(fits.and_then(|()| infer::meaning(system, terms, &goal)).map(|()| {
             goals.push(goal);
@@ -2533,7 +2536,14 @@ fn report(
         let (analysis, noun) = named(goal);
         let line = Some(goal.line);
         out.push(match outcome.failures.get(&g) {
-            None if goal.given => Finding::info(module, analysis, line, format!("{noun} `{}`: assumed, since an earlier run of this file proved it", goal.name)),
+            None if goal.given => {
+                let why = if saved::ONLY_GIVEN.get().is_some_and(|only| only.iter().any(|n| n == goal.name)) {
+                    "assumed at both ends of every step: --only limits what is reported, not what is assumed"
+                } else {
+                    "assumed, since an earlier run of this file proved it"
+                };
+                Finding::info(module, analysis, line, format!("{noun} `{}`: {why}", goal.name))
+            }
             None => {
                 let finding = Finding::pass(module, analysis, line, format!("{noun} `{}`: {scope} (z3)", goal.name));
                 if analysis != "lemma" || job.spec {
