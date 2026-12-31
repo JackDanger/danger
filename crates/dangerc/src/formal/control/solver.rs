@@ -427,6 +427,8 @@ pub struct Guard {
     unwanted: Option<&'static Unwanted>,
     /// What is asked is only asked ahead, so it leaves no notes: how far it came depends on time.
     mute: bool,
+    /// It is asked as a check of the file will ask it, so what it needs is noted at once.
+    filed: bool,
 }
 
 /// Raised once nobody wants an answer any more, or once nobody wants what it is for.
@@ -448,7 +450,7 @@ impl Unwanted {
 
 impl From<Instant> for Guard {
     fn from(until: Instant) -> Self {
-        Guard { until, unwanted: None, mute: false }
+        Guard { until, unwanted: None, mute: false, filed: false }
     }
 }
 
@@ -461,6 +463,11 @@ impl Guard {
 
     pub fn mute(self) -> Self {
         Guard { mute: true, ..self }
+    }
+
+    /// For what is asked of the facts that a file will hold.
+    pub fn filed(self) -> Self {
+        Guard { filed: true, ..self }
     }
 }
 
@@ -481,11 +488,9 @@ impl Meter {
 
     /// Whether to note now what a question needs that rests on all facts at once.
     pub fn notes_whole(&self) -> bool {
-        if self.guard.mute {
-            self.unnoted.store(true, Relaxed);
-            return false;
-        }
-        trail::notes_whole()
+        let noted = self.guard.filed || (!self.guard.mute && trail::notes_whole());
+        self.unnoted.fetch_or(!noted, Relaxed);
+        noted
     }
 
     /// What was noted so far, and whether a note is missing.

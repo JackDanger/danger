@@ -250,7 +250,7 @@ Where one does not hold yet, the gap is a request below.
   `termination.dg` is Danger's own and not z3's; another allocator (jemalloc), larger `MALLOC_*` thresholds and huge pages
   make neither faster. Those two take 75 and 115 CPU-seconds, so on eight cores only less work gets them
   under 10 s. On a busy machine with 24 threads, with one attempt at the declared and the built-in claims together,
-  `termination.dg` takes 26 s where it took 33, and `two_phase_commit.dg` 21, `gzippy_ring.dg` 13, `paxos.dg` 14
+  `termination.dg` takes 26 s where it took 33, and `two_phase_commit.dg` 17, `gzippy_ring.dg` 13, `paxos.dg` 12
   and `mpmc_queue.dg` 7. The first 13 s of the former two go to that one attempt, 5 of them to choosing the facts to
   save, and the rest to proving the claims again from the file. The attempt at the built-in claims of `termination.dg` with numbers that wrap spends its whole limit, 7 to 9 s,
   and proves nothing. Once its guesses are settled, 0.2 s of questions leave overflows open at 17 lines, but

@@ -28,6 +28,10 @@ pub(super) struct Pumped {
 #[derive(Default)]
 pub(super) struct Shared {
     pub attempts: Outcomes<Ended>,
+    /// Those of them that proved all that was asked, by what that was, however it was to be told.
+    pub proofs: Mutex<HashMap<String, Arc<Ended>>>,
+    /// Those that chose nothing to save and spent all that they had, by the same names, and how much that was.
+    pub vain: Mutex<HashMap<String, u64>>,
     pub pumps: Outcomes<Pumped>,
 }
 

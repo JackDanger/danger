@@ -836,6 +836,21 @@ impl<'t, 'j> Attempts<'t, 'j> {
             }
             _ => None,
         };
+        let proof = self.job.shared.filter(|_| solver::Tiring::is_kept_for_later() && matches!(plan.source, Source::Given(_))).map(|shared| (shared, self.proof(pinned, plan, overflow, seeds)));
+        if let Some(ended) = proof.as_ref().filter(|_| plan.reduce.is_none() && self.job.reduce.is_none()).and_then(|(shared, name)| shared.proofs.lock().unwrap().get(name).cloned()) {
+            meter.charge(ended.spent)?;
+            ended.notes.iter().cloned().for_each(|note| meter.note(note));
+            meter.settle(true);
+            if solver::tracing() {
+                eprintln!("danger prove: attempt {}, overflow {overflow:?}: proved before", plan.source.name());
+            }
+            return Ok(ended.tried.clone());
+        }
+        let most = meter.left();
+        let vain = proof.as_ref().filter(|_| plan.reduce.is_none()).map(|(shared, name)| (&shared.vain, format!("{:?}\n{name}", plan.say)));
+        if vain.as_ref().is_some_and(|(vain, name)| vain.lock().unwrap().get(name).is_some_and(|spent| *spent >= most)) {
+            meter.exhaust()?;
+        }
         let started = solver::tracing().then(Instant::now);
         let tried = self.anew(pinned, plan, overflow, seeds, meter);
         if let Some(started) = started {
@@ -847,12 +862,22 @@ impl<'t, 'j> Attempts<'t, 'j> {
             let held = if pinned.is_empty() { String::new() } else { format!(" with {} held", pinned.join(" and ")) };
             eprintln!("danger prove: attempt {}{held}, overflow {overflow:?}: {end}, {} of {} units, {} ms", plan.source.name(), meter.spent(), meter.spent() + meter.left(), started.elapsed().as_millis());
         }
+        if let Some((vain, name)) = vain.filter(|_| matches!(tried, Err(Halt::Work))) {
+            vain.lock().unwrap().insert(name, most);
+        }
         if let Some(key) = key {
             key.learn(matches!(tried, Err(Halt::Work)));
         }
-        if let (Some(duty), Ok(tried)) = (duty, &tried) {
+        if let Ok(tried) = &tried {
             let (notes, partly_noted) = meter.noted();
-            duty.done(shared::Ended { tried: tried.clone(), spent: meter.spent(), notes, partly_noted });
+            let ended = || shared::Ended { tried: tried.clone(), spent: meter.spent(), notes: notes.clone(), partly_noted };
+            let is_proved = !partly_noted && tried.missed == 0 && tried.fates.iter().all(|(_, fate)| matches!(fate, Fate::Proved { .. }));
+            if let Some((shared, name)) = proof.filter(|_| is_proved) {
+                shared.proofs.lock().unwrap().insert(name, Arc::new(ended()));
+            }
+            if let Some(duty) = duty {
+                duty.done(ended());
+            }
         }
         meter.settle(tried.is_ok());
         tried
@@ -865,6 +890,14 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, every: _, most: _, model: _, spec: _, wide_spec: _, shared: _, guard: _ } = job;
         let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
         format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{sure:?}\n{seeds:?}\n{}\n{}", saved::trail::known(), meter.left())
+    }
+
+    /// What an attempt with given facts proves if it proves all, whatever else it is to tell.
+    fn proof(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>) -> String {
+        let Attempts { job, goals, decided, offsets, refuted, unlimited, counts, promise, ordered, sure, .. } = self;
+        let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
+        let facts: BTreeSet<&str> = seeds.iter().flat_map(|s| &s.facts).map(|f| f.text.as_str()).collect();
+        format!("{:?}\n{:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{:?}\n{overflow:?}\n{sure:?}\n{facts:?}", job.program, job.selected, plan.source)
     }
 
     fn anew(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<Tried, Halt> {
@@ -1540,7 +1573,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let wide = wordings.len();
         wordings.push(few.clone());
         for (n, facts) in wordings.iter().enumerate() {
-            let (guard, unwanted) = self.guard.unless();
+            let (guard, unwanted) = self.guard.filed().unless();
             let seeds = self.job.saying(facts, held);
             let mut own = Attempts { guard, ..self.clone() };
             own.helpers.clear();
@@ -1548,7 +1581,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 proof.facts = texts(facts);
             }
             let again = || {
-                let holds = self.clone().is_kept(facts, held, n < wide);
+                let holds = Attempts { guard: self.guard.filed(), ..self.clone() }.is_kept(facts, held, n < wide);
                 if !matches!(holds, Ok(Some(_))) {
                     unwanted.raise();
                 }
@@ -1591,6 +1624,8 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// nothing can be saved.
     fn kept(&mut self, found: &Found, held: &[String]) -> Result<Result<(ByClaim, Vec<Finding>), String>, Halt> {
         self.counts.clear();
+        // From here on all that is asked is what a check of the file asks.
+        self.guard = self.guard.filed();
         let together = |facts: &ByClaim| -> Vec<Fact> { facts.values().flatten().cloned().collect() };
         if let Some(few) = &found.few {
             for wide in self.wordings(few) {

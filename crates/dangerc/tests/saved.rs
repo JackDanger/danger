@@ -725,6 +725,10 @@ fn a_search_for_a_proof_of_paxos_asks_over_integers() {
     let facts = |proof: &str| proof.lines().filter(|l| !l.starts_with("//")).collect::<Vec<_>>().join("\n").split("trail {").next().map(str::to_owned);
     assert_eq!(facts(&dir.proof().unwrap()), facts(&read("paxos.proof")));
     assert!(work < 500_000_000, "{work}");
+    // One search, one proof from the facts to save, and one of the built-in claims. What a check of the file will ask
+    // is known then, and an attempt that spent all of its work is not made again.
+    let ended = |how: &str| trace.lines().filter(|l| l.starts_with("danger prove: attempt") && l.contains(how)).count();
+    assert_eq!((ended(": 0 of 39 claims open"), ended("spent its work limit")), (3, 2), "{trace}");
 }
 
 /// A search beside one with every size held asks first whether a lemma that counts processes fails at every size. An
