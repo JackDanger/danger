@@ -992,7 +992,7 @@ fn decide_as(request: &Request, module: &str, program: &Program) -> Result<Answe
         seeds.get_or_insert_with(Seeds::default).add(&request.tries);
     }
     let wide_spec = WIDE_SPEC.load(std::sync::atomic::Ordering::Relaxed);
-    let mut job = Job { path: &request.file, seeds: seeds.as_ref(), reduce: (!request.check).then_some(REDUCING), search: Effort::None, model: request.model.as_deref(), wide_spec, ..Job::new(module, program, &request.variants, scale(BUDGET)) };
+    let mut job = Job { path: &request.file, seeds: seeds.as_ref(), reduce: (!request.check).then_some(REDUCING), search: Effort::None, model: request.model.as_deref(), wide_spec, shared: (!request.check).then(|| &*Box::leak(Box::default())), ..Job::new(module, program, &request.variants, scale(BUDGET)) };
     if request.check {
         let mut out = checked(request, &job, book.as_ref());
         let others: Vec<&String> = seeds.iter().flat_map(|s| &s.solvers).filter(|s| **s != super::solver()).collect();

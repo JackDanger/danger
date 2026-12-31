@@ -614,7 +614,7 @@ fn an_attempt_at_every_size_ends_at_the_first_claim_that_needs_one() {
     let dir = Dir::new("every-size", &program);
     let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--fresh"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
     let trace = String::from_utf8_lossy(&out.stderr);
-    let open: Vec<&str> = trace.lines().filter_map(|l| l.split_once("attempt with given facts, overflow Excluded: ")?.1.split(" claims").next()).collect();
+    let open: Vec<&str> = trace.lines().filter_map(|l| l.split_once("attempt with given facts, overflow Excluded: ")?.1.split_once(" claims").map(|(open, _)| open)).collect();
     assert_eq!(open, ["1 of 4"], "{trace}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("invariant `fewer`: proved for runs of every length, only with N = 3"));
 }

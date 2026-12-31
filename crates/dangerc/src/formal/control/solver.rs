@@ -409,6 +409,8 @@ pub struct Meter {
     guard: Guard,
     /// What the attempt's costly questions needed so far.
     notes: Mutex<Vec<trail::Note>>,
+    /// A question asked ahead may have needed a note that it did not leave.
+    unnoted: AtomicBool,
 }
 
 /// Whether something ended early for a reason that another run need not have: time, or a lost z3.
@@ -423,9 +425,26 @@ pub fn was_cut() -> bool {
 pub struct Guard {
     until: Instant,
     /// Set once nobody wants the answer any more.
-    unwanted: Option<&'static AtomicBool>,
+    unwanted: Option<&'static Unwanted>,
     /// What is asked is only asked ahead, so it leaves no notes: how far it came depends on time.
     mute: bool,
+}
+
+/// Raised once nobody wants an answer any more, or once nobody wants what it is for.
+#[derive(Default)]
+pub struct Unwanted {
+    raised: AtomicBool,
+    within: Option<&'static Unwanted>,
+}
+
+impl Unwanted {
+    pub fn raise(&self) {
+        self.raised.store(true, Relaxed);
+    }
+
+    pub fn is_raised(&self) -> bool {
+        self.raised.load(Relaxed) || self.within.is_some_and(Unwanted::is_raised)
+    }
 }
 
 impl From<Instant> for Guard {
@@ -436,8 +455,8 @@ impl From<Instant> for Guard {
 
 impl Guard {
     /// The same, but also once the flag is set.
-    pub fn unless(self) -> (Self, &'static AtomicBool) {
-        let unwanted: &AtomicBool = Box::leak(Box::default());
+    pub fn unless(self) -> (Self, &'static Unwanted) {
+        let unwanted: &Unwanted = Box::leak(Box::new(Unwanted { raised: AtomicBool::new(false), within: self.unwanted }));
         (Guard { unwanted: Some(unwanted), ..self }, unwanted)
     }
 
@@ -448,7 +467,7 @@ impl Guard {
 
 impl Meter {
     pub fn new(limit: u64, guard: impl Into<Guard>) -> Self {
-        Meter { limit, spent: AtomicU64::new(0), guard: guard.into(), notes: Mutex::default() }
+        Meter { limit, spent: AtomicU64::new(0), guard: guard.into(), notes: Mutex::default(), unnoted: AtomicBool::new(false) }
     }
 
     pub fn note(&self, note: trail::Note) {
@@ -458,11 +477,21 @@ impl Meter {
     /// Takes over what `part` noted, which came to its end.
     pub fn absorb(&self, part: &Meter) {
         self.notes.lock().unwrap().append(&mut part.notes.lock().unwrap());
+        self.unnoted.fetch_or(part.unnoted.load(Relaxed), Relaxed);
     }
 
     /// Whether to note now what a question needs that rests on all facts at once.
     pub fn notes_whole(&self) -> bool {
-        !self.guard.mute && trail::notes_whole()
+        if self.guard.mute {
+            self.unnoted.store(true, Relaxed);
+            return false;
+        }
+        trail::notes_whole()
+    }
+
+    /// What was noted so far, and whether a note is missing.
+    pub fn noted(&self) -> (Vec<trail::Note>, bool) {
+        (self.notes.lock().unwrap().clone(), self.unnoted.load(Relaxed))
     }
 
     /// What the attempt noted counts if it `ended` by itself. How far another one came depends on time.
@@ -479,7 +508,7 @@ impl Meter {
     }
 
     pub fn charge(&self, work: u64) -> Result<(), Halt> {
-        if self.guard.unwanted.is_some_and(|flag| flag.load(Relaxed)) {
+        if self.guard.unwanted.is_some_and(Unwanted::is_raised) {
             return Err(Halt::Clock);
         }
         if Instant::now() > self.guard.until {

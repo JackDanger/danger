@@ -20,6 +20,7 @@ mod races;
 mod response;
 pub(super) mod saved;
 mod sets;
+mod shared;
 mod sizes;
 pub(crate) mod solver;
 mod steps;
@@ -205,13 +206,21 @@ fn both<A, B: Send>(here: impl FnOnce() -> A, there: impl FnOnce() -> B + Send) 
 }
 
 /// What `now` does with `all`, while `ahead` asks what is likely to come next, until that is done. Only the answers of
-/// the solver stay of the latter, so whoever does ask has them at once, and nothing else depends on it.
+/// the solver and the outcomes of whole attempts stay of the latter, so whoever does ask has them at once, and nothing
+/// else depends on it.
 fn meanwhile<'t, 'j, O>(all: &mut Attempts<'t, 'j>, now: impl FnOnce(&mut Attempts<'t, 'j>) -> O, ahead: impl FnOnce(Attempts<'t, 'j>) + Send) -> O {
+    unless(all, now, |_| false, ahead)
+}
+
+/// The same, but `ahead` goes on to its end if what `now` found says that it `comes` next.
+fn unless<'t, 'j, O>(all: &mut Attempts<'t, 'j>, now: impl FnOnce(&mut Attempts<'t, 'j>) -> O, comes: impl FnOnce(&O) -> bool, ahead: impl FnOnce(Attempts<'t, 'j>) + Send) -> O {
     let (guard, unwanted) = all.guard.mute().unless();
     let own = Attempts { guard, ..all.clone() };
     let now = || {
         let out = now(all);
-        unwanted.store(true, std::sync::atomic::Ordering::Relaxed);
+        if !comes(&out) {
+            unwanted.raise();
+        }
         out
     };
     both(now, || ahead(own)).0
@@ -351,11 +360,15 @@ struct Job<'j> {
     spec: bool,
     /// The spec has a constant parameter domain wider than the explicit checker can list.
     wide_spec: bool,
+    /// What the attempts of a search came to, for whoever makes the same ones again.
+    shared: Option<&'static shared::Shared>,
+    /// When its attempts end, if somebody else says so.
+    guard: Option<solver::Guard>,
 }
 
 impl<'j> Job<'j> {
     fn new(module: &'j str, program: &'j Program, selected: &'j [String], budget: u64) -> Self {
-        Job { module, path: Path::new(""), program, selected, budget, seeds: None, reduce: None, search: Effort::Full, every: false, most: budget, model: None, spec: false, wide_spec: false }
+        Job { module, path: Path::new(""), program, selected, budget, seeds: None, reduce: None, search: Effort::Full, every: false, most: budget, model: None, spec: false, wide_spec: false, shared: None, guard: None }
     }
 
     /// What a file says that holds `facts` for the declared claims, and for the others what it says now.
@@ -457,6 +470,8 @@ struct Found {
 /// What an attempt gave, and the params that it held at the model's values.
 type Best<'p> = Option<(Tried, &'p [String])>;
 
+#[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
 struct Tried {
     missed: usize,
     /// A real run breaks a claim.
@@ -753,7 +768,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             place += 1;
             !decided.iter().any(|d| d.place + 1 == place)
         });
-        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard: guard.into(), left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, waiting: None, tired: false })
+        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard: job.guard.unwrap_or_else(|| guard.into()), left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, waiting: None, tired: false })
     }
 
     /// The same for some of the goals of `all`.
@@ -794,6 +809,26 @@ impl<'t, 'j> Attempts<'t, 'j> {
         if key.as_ref().is_some_and(solver::Tiring::is_known) {
             meter.exhaust()?;
         }
+        let shared = self.job.shared.zip(key.as_ref().and_then(solver::Tiring::name));
+        let duty = match shared.map(|(shared, name)| shared.take(name, meter)).transpose()? {
+            Some(shared::Turn::Known(ended)) if !(ended.partly_noted && meter.notes_whole()) => {
+                meter.charge(ended.spent)?;
+                ended.notes.iter().cloned().for_each(|note| meter.note(note));
+                meter.settle(true);
+                if solver::tracing() {
+                    eprintln!("danger prove: attempt {}, overflow {overflow:?}: as before", plan.source.name());
+                }
+                return Ok(ended.tried.clone());
+            }
+            Some(shared::Turn::Ours(duty)) => {
+                // Whoever was at it may have found out meanwhile.
+                if key.as_ref().is_some_and(solver::Tiring::is_known) {
+                    meter.exhaust()?;
+                }
+                Some(duty)
+            }
+            _ => None,
+        };
         let started = solver::tracing().then(Instant::now);
         let tried = self.anew(pinned, plan, overflow, seeds, meter);
         if let Some(started) = started {
@@ -808,6 +843,10 @@ impl<'t, 'j> Attempts<'t, 'j> {
         if let Some(key) = key {
             key.learn(matches!(tried, Err(Halt::Work)));
         }
+        if let (Some(duty), Ok(tried)) = (duty, &tried) {
+            let (notes, partly_noted) = meter.noted();
+            duty.done(shared::Ended { tried: tried.clone(), spent: meter.spent(), notes, partly_noted });
+        }
         meter.settle(tried.is_ok());
         tried
     }
@@ -816,7 +855,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     fn worded(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> String {
         // Every field by name, so that a new one has to be thought of here.
         let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered, waiting: _, tired: _, deeper: _, unproved: _, lost: _, refused: _, outright: _, sure } = self;
-        let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, every: _, most: _, model: _, spec: _, wide_spec: _ } = job;
+        let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, every: _, most: _, model: _, spec: _, wide_spec: _, shared: _, guard: _ } = job;
         let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
         format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{sure:?}\n{seeds:?}\n{}\n{}", saved::trail::known(), meter.left())
     }
@@ -1434,23 +1473,63 @@ impl<'t, 'j> Attempts<'t, 'j> {
         })
     }
 
-    /// Asks what comes next if the proof that `found` these facts is kept. Only the answers of the solver stay, so
-    /// whoever does ask has them at once, and nothing else depends on this.
-    fn go_ahead(self, found: &Found, held: &[String]) {
+    /// The wordings of `few` facts that a file may hold, in the order in which they are tried.
+    fn wordings(&self, few: &ByClaim) -> Vec<ByClaim> {
+        // The file says them of every process of a set where it can. What was suggested stays as it is.
+        let suggested = self.job.seeds.is_some_and(|s| s.facts.iter().any(|f| f.tried));
+        if suggested { Vec::new() } else { command::wider(self.job.program, few) }
+    }
+
+    /// Asks what comes next once the proof that `found` these facts is kept, and at the same time whether it can be.
+    /// Only the answers of the solver and the outcomes of attempts stay, so whoever does ask has them at once, and
+    /// nothing else depends on this.
+    fn go_ahead(self, found: &Found, findings: &[Finding], held: &[String]) {
         let Some(few) = found.few.as_ref().filter(|_| self.job.reduce.is_some()) else { return };
-        // The first of these mostly holds, so what rests on it need not wait until that is known.
-        let facts = command::wider(self.job.program, few).into_iter().next().unwrap_or_else(|| few.clone());
-        let seeds = self.job.saying(&facts, held);
-        let mut own = self.clone();
-        own.helpers.clear();
-        for proof in &mut own.outright {
-            proof.facts = texts(&facts);
+        let mut wordings = self.wordings(few);
+        let wide = wordings.len();
+        wordings.push(few.clone());
+        for (n, facts) in wordings.iter().enumerate() {
+            let (guard, unwanted) = self.guard.unless();
+            let seeds = self.job.saying(facts, held);
+            let mut own = Attempts { guard, ..self.clone() };
+            own.helpers.clear();
+            for proof in &mut own.outright {
+                proof.facts = texts(facts);
+            }
+            let again = || {
+                let holds = self.clone().is_kept(facts, held, n < wide);
+                if !matches!(holds, Ok(Some(_))) {
+                    unwanted.raise();
+                }
+                holds
+            };
+            // The attempts at the built-in claims mostly start with these guesses, if the facts do not suffice.
+            let (sifting, needless) = guard.unless();
+            let sift = || {
+                let meter = Meter::new(self.job.budget / 2, sifting);
+                self.once(held, &Plan { source: Source::Sifted, reduce: None, say: Say::Names }, Overflow::Wraps, Some(&seeds), &meter)
+            };
+            let mailboxes = self.job.program.procs.iter().any(|p| p.mailbox.is_some());
+            let told = || response::settle(&Job { seeds: Some(&seeds), guard: Some(guard), ..*self.job }, findings, &[]);
+            let mut settle = || {
+                drop(beside::settle(&mut own, Some(&seeds)));
+                needless.raise();
+            };
+            let mut next = || {
+                both(&mut settle, || both(|| drop(told()), || drop(mailboxes.then(sift))));
+            };
+            if !matches!(both(again, &mut next).0, Ok(None)) {
+                return;
+            }
         }
-        let sift = || {
-            let meter = Meter::new(self.job.budget / 2, self.guard);
-            self.once(held, &Plan { source: Source::Sifted, reduce: None, say: Say::Names }, Overflow::Wraps, Some(&seeds), &meter)
-        };
-        both(|| both(|| drop(self.clone().kept(found, held)), || drop(sift())), || drop(beside::settle(&mut own, Some(&seeds))));
+    }
+
+    /// The proof that `facts` give as a file states them, if they do. Those that say more than what was `found` must
+    /// all hold.
+    fn is_kept(&mut self, facts: &ByClaim, held: &[String], wide: bool) -> Result<Option<Tried>, Halt> {
+        let together: Vec<Fact> = facts.values().flatten().cloned().collect();
+        let tried = self.again(&together, held, None, if wide { Say::Every } else { Say::Steps })?.ok();
+        Ok(tried.filter(|tried| !wide || tried.fates.iter().all(|(_, fate)| matches!(fate, Fate::Proved { .. }))))
     }
 
     /// What to save of a proof: the few facts of `found`, or more if those do not suffice as they
@@ -1460,17 +1539,13 @@ impl<'t, 'j> Attempts<'t, 'j> {
         self.counts.clear();
         let together = |facts: &ByClaim| -> Vec<Fact> { facts.values().flatten().cloned().collect() };
         if let Some(few) = &found.few {
-            // The file says them of every process of a set where it can. What was suggested stays as it is.
-            let suggested = self.job.seeds.is_some_and(|s| s.facts.iter().any(|f| f.tried));
-            for wide in if suggested { Vec::new() } else { command::wider(self.job.program, few) } {
-                if let Ok(tried) = self.again(&together(&wide), held, None, Say::Every)? {
-                    if tried.fates.iter().all(|(_, fate)| matches!(fate, Fate::Proved { .. })) {
-                        return Ok(Ok((wide, tried.findings)));
-                    }
+            for wide in self.wordings(few) {
+                if let Some(tried) = self.is_kept(&wide, held, true)? {
+                    return Ok(Ok((wide, tried.findings)));
                 }
                 self.refused.push(texts(&wide));
             }
-            if let Ok(tried) = self.again(&together(few), held, None, Say::Steps)? {
+            if let Some(tried) = self.is_kept(few, held, false)? {
                 return Ok(Ok((few.clone(), tried.findings)));
             }
         }
@@ -1584,7 +1659,7 @@ fn at_once<'t, 'j>(mut all: Attempts<'t, 'j>, mut ahead: Attempts<'t, 'j>) -> Re
             let report = found.as_ref().ok().filter(|report| report.proved && !report.broken && all.helpers.is_empty() && !all.ordered);
             let same = report.is_some_and(|report| all.outright == expected && job.seeds.is_some_and(|s| report.held.iter().collect::<BTreeSet<_>>() == s.held.iter().collect()));
             let Some(report) = report.filter(|_| same) else {
-                unwanted.store(true, std::sync::atomic::Ordering::Relaxed);
+                unwanted.raise();
                 return (found, None);
             };
             let told = response::settle(job, &report.findings, &[]);
@@ -1851,7 +1926,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
             if let Some(share) = all.waiting.take() {
                 tries.push((Source::Outline { helped: false }, share));
                 // Mostly it is, and then the proof with sizes held is what counts.
-                if meanwhile(all, |all| all.is_hopeless(wide, seeds, share), |own| own.go_ahead(&tried.facts, pinned))? {
+                if unless(all, |all| all.is_hopeless(wide, seeds, share), |hopeless| matches!(hopeless, Ok(true)), |own| own.go_ahead(&tried.facts, &tried.findings, pinned))? {
                     tries.clear();
                 }
             }
@@ -1963,6 +2038,9 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
         fates: tried.fates,
     };
     if report.proved && job.reduce.is_some() {
+        if job.shared.is_some() {
+            Attempts { guard: all.guard.mute(), ..all.clone() }.go_ahead(&tried.facts, &report.findings, &pinned);
+        }
         match all.kept(&tried.facts, &pinned)? {
             Ok((facts, findings)) => (report.findings, report.facts) = (findings, Some(facts)),
             Err(why) => report.unsaved = Some(why),

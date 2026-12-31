@@ -35,6 +35,11 @@ impl Tiring {
         answers::wanted() == Use::On && self.kept()
     }
 
+    /// The name of the attempt, if this run may use again what it came to.
+    pub fn name(&self) -> Option<&str> {
+        (answers::wanted() == Use::On).then_some(&self.0)
+    }
+
     /// Takes note of how the attempt ended.
     pub fn learn(&self, spent: bool) {
         if answers::wanted() == Use::Verify {
