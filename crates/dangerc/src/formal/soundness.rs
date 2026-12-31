@@ -278,7 +278,7 @@ fn a_search_that_ends_early_says_for_how_many_processes_a_fact_holds() {
         invariant c0: ((0..N).filter(|i| p[*i].done() || p[*i].t == 0).count() as u64) <= (2);\n\
         invariant c1: x <= y + N as u64 + 1;\n";
     let texts = ["((0..N).filter(|i| p[*i].done() || p[*i].t == 0).count() as u64) <= (2)", "x <= y + N as u64 + 1"].map(String::from);
-    assert_eq!(control::covers(&parse(source), 20_000_000, &texts, true), Some(vec![Some(true), None]));
+    assert_eq!(control::covers(&parse(source), 5_000_000, &texts, true), Some(vec![Some(true), None]));
 }
 
 /// Protocols that hand out numbers, whose claims need facts that count. What is proved must hold

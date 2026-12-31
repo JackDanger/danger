@@ -603,6 +603,22 @@ fn a_search_does_not_ask_for_more_where_less_failed() {
     assert_eq!(further, None, "{trace}");
 }
 
+/// The search for a long run that contradicts a fact took four fifths of the work here, for facts that a later attempt
+/// proves.
+#[test]
+fn a_search_looks_for_no_long_run_against_its_own_facts() {
+    let source = "param N: usize = 8;\nmodel { N = 2; }\nshared next: u32 = 0;\nshared serving: u32 = 0;\n\
+        proc worker[i in 0..N] { loop { let mine: u32 = fetch next += 1; load serving until |now| now == mine; label critical; fetch serving += 1; } }\n\
+        invariant exclusion: forall a in 0..N { forall b in 0..N { a == b || !(worker[a].at(critical) && worker[b].at(critical)) } };\n";
+    let dir = Dir::new("no-long-run", source);
+    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--fresh"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let trace = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{trace}");
+    let units = |l: &str| l.split_once(": query ")?.1.split(", ").find_map(|p| p.strip_suffix(" units")?.parse::<u64>().ok());
+    let work: u64 = trace.lines().filter_map(units).sum();
+    assert!((1..100_000_000).contains(&work), "{work}");
+}
+
 /// Once the claims are proved at one size, the attempt at every size ends with the first that needs that size.
 #[test]
 fn an_attempt_at_every_size_ends_at_the_first_claim_that_needs_one() {

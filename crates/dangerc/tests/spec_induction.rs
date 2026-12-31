@@ -402,9 +402,9 @@ fn an_open_split_has_a_case_for_the_rest_and_needs_no_cover() {
     assert!(text.contains("invariant `le`: proved for runs of every length, by cases"), "{text}");
     assert!(!text.contains("does not cover"), "{text}");
     let split = Dir::new("open-split-false", &SPLIT.replace("action up() when x < 3 split on x in 0..4", "action up() when x < 4 split on x in 0..2 | _"));
-    let text = split.prove(&[], 2);
-    assert!(text.contains("invariant `le` is not proved: it is not inductive"), "the rest cell breaks it: {text}");
-    assert!(text.contains("step: up with x not in 0..2"), "{text}");
+    let text = split.prove(&[], 1);
+    assert!(text.contains("invariant `le` is broken: a run reaches a state that violates it"), "the rest cell breaks it: {text}");
+    assert!(text.contains("4. up with x not in 0..2"), "{text}");
 }
 
 #[test]

@@ -126,8 +126,8 @@ fn a_spec_proved_by_cases_meets_its_proved_and_unproved_gates_in_prove_and_in_te
     assert_eq!(code, 0, "{text}");
     assert!(text.contains(r#""matched":2,"failed":0"#), "{text}");
     let (code, text) = run(&["prove", &file, "--variant", "leak", "--json"]);
-    assert_eq!(code, 2, "{text}");
-    assert!(text.contains(r#""unproved":[{"claim":"small""#), "{text}");
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("invariant `small` is broken: a run reaches a state that violates it"), "{text}");
     // A plant that the prover does not prove is a match in `danger test`, not a fault.
     let (code, text) = run(&["test", &file, "--brief"]);
     assert_eq!(code, 0, "{text}");

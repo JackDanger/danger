@@ -390,7 +390,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
         if let Ok(system) = built(program, selected, &mut terms) {
             for (g, claim) in claims.iter_mut().enumerate() {
                 if let Fate::Broken(_, run @ None) = &mut claim.3 {
-                    *run = infer::contradicted(&system, &mut terms, &goals[g]);
+                    *run = infer::contradicted(&system, &mut terms, &goals[g], true);
                 }
             }
         }

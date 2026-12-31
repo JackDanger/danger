@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::super::eval::Val;
 use super::super::facts::{reads, unknown, view, Row, View};
@@ -22,7 +22,6 @@ const BMC_MILESTONES: [usize; 5] = [0, 6, 12, 20, 30];
 const BMC_MAX_STEPS: usize = 512;
 const BMC_TOTAL_WORK: u64 = 20_000_000;
 const BMC_STEP_WORK: u64 = 4_000_000;
-const BMC_GUARD_SECS: u64 = 12;
 
 /// The steps of a run and the state it ends in.
 #[derive(Clone, Debug)]
@@ -66,6 +65,12 @@ pub fn leaves(like: &View, v: &View, state: &super::super::eval::State) -> Vec<O
         out.extend(slot.arrays.keys().map(|n| v.slots[k].arrays.get(n).and_then(Row::whole)));
     }
     out
+}
+
+/// A run to a state in which `bad` holds, as [`reach`] finds it or a longer one that z3 does, which may take
+/// [`BMC_TOTAL_WORK`]. So it is for what is told, and not for each fact that an attempt fails to keep.
+pub fn reach_far(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Option<Run> {
+    reach(terms, system, names, bad).or_else(|| bmc(terms, system, names, bad))
 }
 
 /// A shortest run found to a state in which `bad` holds. `bad` reads the state of `system`.
@@ -196,7 +201,7 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
             }
         }
     }
-    bmc(terms, system, names, bad)
+    None
 }
 
 fn send_new(z3: &mut Solver, terms: &Terms, declared: &mut Set, asserts: &[T]) -> Result<(), Halt> {
@@ -280,7 +285,7 @@ fn bmc(orig_terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Option
     let changes: Vec<bool> = (0..vars.len())
         .map(|i| steps.iter().any(|(_, after)| after[i].is_some_and(|t| t != vars[i])))
         .collect();
-    let guard = Instant::now() + Duration::from_secs(BMC_GUARD_SECS).min(super::super::solver::hang_guard());
+    let guard = Instant::now() + super::super::solver::hang_guard();
     let meter = Meter::new(super::super::solver::scale(BMC_TOTAL_WORK), guard);
     let mut z3 = Solver::start(guard).ok()?;
     z3.off = true;
