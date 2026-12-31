@@ -1,5 +1,5 @@
 //! User-facing commands that do not need to compile an input project.
-mod alethe;
+pub(crate) mod alethe;
 pub(crate) mod bisect;
 pub(crate) mod brief;
 mod completions;

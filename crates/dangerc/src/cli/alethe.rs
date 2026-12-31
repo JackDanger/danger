@@ -1,5 +1,10 @@
-//! Boolean Alethe replay. Each bit represents one valuation of the declared
-//! constants. Prove each sequent by inclusion, without calling the producing solver.
+//! Boolean Alethe and RUP certificate replay.
+//!
+//! For Boolean Alethe, each bit represents one valuation of the declared
+//! constants and each sequent is proved by inclusion without calling the
+//! producing solver. For `(danger-rup-v1 ...)`, the SMT-LIB2 query is
+//! deterministically bit-blasted with zero SAT search and checked strictly by
+//! Reverse Unit Propagation (RUP).
 mod rust;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -8,6 +13,25 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
 use super::receipt::{self, AnttAudit, ClaimSummary, ReceiptInput};
+use crate::formal::control::contracts;
+use crate::formal::control::solver::own;
+
+const MAX_CERT_BYTES: usize = 8 * 1_048_576;
+pub(super) const ALETHE_CHECKER: &str = "danger Boolean Alethe checker";
+pub(super) const RUP_CHECKER: &str = "danger RUP certificate checker";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Format {
+    Alethe,
+    Rup,
+}
+
+pub(crate) struct Verified {
+    pub obligations: Vec<Obligation>,
+    pub format: Format,
+    pub scope: &'static str,
+    pub checker: &'static str,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Expr<'a> {
@@ -32,8 +56,8 @@ impl<'a> Expr<'a> {
 }
 
 fn parse(text: &str) -> Result<Vec<Expr<'_>>, String> {
-    if !text.is_ascii() || text.len() > 1_048_576 {
-        return Err("expected at most 1 MiB of ASCII".into());
+    if !text.is_ascii() || text.len() > MAX_CERT_BYTES {
+        return Err("expected at most 8 MiB of ASCII".into());
     }
     let mut stack = vec![Vec::new()];
     for line in text.lines() {
@@ -230,9 +254,109 @@ impl<'a> Query<'a> {
     }
 }
 
-pub(super) struct Obligation {
+pub(crate) struct Obligation {
     name: Option<String>,
     query: String,
+}
+
+fn is_rup_entry(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::List(items) if matches!(items.first(), Some(Expr::Atom("danger-rup-v1"))))
+}
+
+fn detect_format(parsed: &[Expr<'_>]) -> Result<Format, String> {
+    if parsed.is_empty() {
+        return Err("empty certificate".into());
+    }
+    let rup_count = parsed.iter().filter(|e| is_rup_entry(e)).count();
+    if rup_count == parsed.len() {
+        Ok(Format::Rup)
+    } else if rup_count == 0 {
+        Ok(Format::Alethe)
+    } else {
+        Err("certificate mixes Boolean Alethe and RUP entries".into())
+    }
+}
+
+pub(super) fn checker_name(proof: &str) -> &'static str {
+    match parse(proof).and_then(|p| detect_format(&p)) {
+        Ok(Format::Rup) => RUP_CHECKER,
+        _ => ALETHE_CHECKER,
+    }
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn replay_rup_entry(obligation: &Obligation, expr: &Expr<'_>) -> Result<(), String> {
+    use Expr::*;
+    let items = expr.list()?;
+    let [Atom("danger-rup-v1"), rest @ ..] = items else {
+        return Err("expected danger-rup-v1 certificate entry".into());
+    };
+    let (ob_label, rest) = match rest {
+        [Atom(":obligation"), Atom(label), tail @ ..] => (Some(*label), tail),
+        _ => (None, rest),
+    };
+    let [
+        Atom(":query-sha256"), Atom(qsha),
+        Atom(":vars"), Atom(vars_str),
+        Atom(":orig-sha256"), Atom(osha),
+        Atom(":proof"), List(clause_exprs),
+    ] = rest else {
+        return Err("malformed or unsupported danger-rup-v1 fields".into());
+    };
+    if !is_sha256_hex(qsha) || !is_sha256_hex(osha) {
+        return Err("RUP certificate digest must be lowercase SHA-256 hex".into());
+    }
+    let vars = vars_str
+        .parse::<usize>()
+        .map_err(|_| format!("invalid RUP variable count `{vars_str}`"))?;
+    let mut clauses = Vec::with_capacity(clause_exprs.len());
+    for clause in clause_exprs {
+        let mut lits = Vec::new();
+        for lit in clause.list()? {
+            let s = lit.atom()?;
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("invalid RUP literal `{s}`"));
+            }
+            let l = s
+                .parse::<u32>()
+                .map_err(|_| format!("RUP literal `{s}` out of u32 range"))?;
+            lits.push(l);
+        }
+        clauses.push(lits);
+    }
+    own::replay_rup_parts(
+        obligation.name.as_deref(),
+        &obligation.query,
+        ob_label,
+        qsha,
+        vars,
+        osha,
+        &clauses,
+    )
+    .map_err(|e| match &obligation.name {
+        Some(name) => format!("{name}: {e}"),
+        None => e,
+    })
+}
+
+fn rup_obligations(path: &Path, text: &str) -> Result<Vec<Obligation>, String> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("rs") => Ok(contracts::obligations(text)?
+            .into_iter()
+            .map(|o| Obligation {
+                name: Some(o.name),
+                query: o.smt2,
+            })
+            .collect()),
+        Some("smt2") => Ok(vec![Obligation {
+            name: None,
+            query: text.to_owned(),
+        }]),
+        _ => Err("expected a .rs or .smt2 certificate input".into()),
+    }
 }
 
 pub(super) fn obligations(path: &Path, text: &str) -> Result<Vec<Obligation>, String> {
@@ -246,37 +370,91 @@ pub(super) fn obligations(path: &Path, text: &str) -> Result<Vec<Obligation>, St
     }
 }
 
-// Each top-level list is an independent Alethe refutation. Never share
-// premises or valuations between functions, even for identical signatures.
-pub(super) fn replay(queries: &[Obligation], proof: &str) -> Result<(), String> {
-    let parsed = parse(proof)?;
+fn replay_parsed(queries: &[Obligation], parsed: &[Expr<'_>], format: Format) -> Result<(), String> {
     if queries.is_empty() || parsed.len() != queries.len() {
         return Err(format!(
-            "expected {} Alethe proofs, got {}",
+            "expected {} {} proofs, got {}",
             queries.len(),
+            if format == Format::Rup { "RUP" } else { "Alethe" },
             parsed.len()
         ));
     }
-    for (obligation, lines) in queries.iter().zip(parsed) {
-        let query = Query::read(&obligation.query)?;
-        if let Some(name) = &obligation.name {
-            // Match the regenerated assertion structurally as well as semantically.
-            // Otherwise every proved postcondition has the same truth table.
-            let commands = parse(&obligation.query)?;
-            let [.., Expr::List(assertion), _] = commands.as_slice() else {
-                return Err("missing generated assertion".into());
-            };
-            let [Expr::Atom("assert"), term] = assertion.as_slice() else {
-                return Err("expected generated assertion".into());
-            };
-            query
-                .check(lines.list()?, Some(term))
-                .map_err(|e| format!("{name}: {e}"))?;
-        } else {
-            query.check(lines.list()?, None)?;
+    match format {
+        Format::Rup => {
+            for (obligation, entry) in queries.iter().zip(parsed) {
+                replay_rup_entry(obligation, entry)?;
+            }
+        }
+        Format::Alethe => {
+            for (obligation, lines) in queries.iter().zip(parsed) {
+                let query = Query::read(&obligation.query)?;
+                if let Some(name) = &obligation.name {
+                    // Match the regenerated assertion structurally as well as semantically.
+                    // Otherwise every proved postcondition has the same truth table.
+                    let commands = parse(&obligation.query)?;
+                    let [.., Expr::List(assertion), _] = commands.as_slice() else {
+                        return Err("missing generated assertion".into());
+                    };
+                    let [Expr::Atom("assert"), term] = assertion.as_slice() else {
+                        return Err("expected generated assertion".into());
+                    };
+                    query
+                        .check(lines.list()?, Some(term))
+                        .map_err(|e| format!("{name}: {e}"))?;
+                } else {
+                    query.check(lines.list()?, None)?;
+                }
+            }
         }
     }
     Ok(())
+}
+
+// Each top-level list is an independent refutation. Never share
+// premises or valuations between functions or obligations, even for identical signatures.
+pub(super) fn replay(queries: &[Obligation], proof: &str) -> Result<(), String> {
+    let parsed = parse(proof)?;
+    let format = detect_format(&parsed)?;
+    replay_parsed(queries, &parsed, format)
+}
+
+pub(crate) fn verify_source(path: &Path, text: &str, proof: &str) -> Result<Verified, String> {
+    let parsed = parse(proof)?;
+    let format = detect_format(&parsed)?;
+    let is_rs = path.extension().and_then(|e| e.to_str()) == Some("rs");
+    let (obligations, scope, checker) = match (is_rs, format) {
+        (true, Format::Alethe) => (rust::queries(text)?, "Boolean Rust postcondition", ALETHE_CHECKER),
+        (false, Format::Alethe) => (obligations(path, text)?, "Boolean QF_UF", ALETHE_CHECKER),
+        (true, Format::Rup) => (rup_obligations(path, text)?, "QF_ABV Rust contract", RUP_CHECKER),
+        (false, Format::Rup) => (rup_obligations(path, text)?, "QF_ABV SMT", RUP_CHECKER),
+    };
+    replay_parsed(&obligations, &parsed, format)?;
+    Ok(Verified {
+        obligations,
+        format,
+        scope,
+        checker,
+    })
+}
+
+pub(crate) fn export_rup_bundle(path: &Path, text: &str) -> Result<(Vec<Obligation>, String), String> {
+    let queries = rup_obligations(path, text)?;
+    let mut bundle = String::new();
+    for obligation in &queries {
+        let part = own::export_rup(obligation.name.as_deref(), &obligation.query)
+            .map_err(|e| match &obligation.name {
+                Some(name) => format!("{name}: {e}"),
+                None => e,
+            })?;
+        replay(std::slice::from_ref(obligation), &part)?;
+        bundle.push_str(&part);
+        bundle.push('\n');
+        if bundle.len() > MAX_CERT_BYTES {
+            return Err("certificate exceeds 8 MiB".into());
+        }
+    }
+    replay(&queries, &bundle)?;
+    Ok((queries, bundle))
 }
 
 pub(super) fn claims(queries: &[Obligation], scope: &str) -> Vec<ClaimSummary> {
@@ -326,7 +504,7 @@ fn export(cvc5: &OsString, text: &str) -> Result<String, String> {
 
 pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
     const USAGE: &str =
-        "usage: danger certificate FILE.smt2|FILE.rs [--export CVC5] [--receipt FILE]";
+        "usage: danger certificate FILE.smt2|FILE.rs [--export own|CVC5] [--receipt FILE]";
     let (file, mut args) = args.split_first().ok_or(USAGE)?;
     let input = Path::new(file);
     let path = input.with_added_extension("alethe");
@@ -343,34 +521,38 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         return Err(USAGE.into());
     }
     let text = std::fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
-    let queries = obligations(input, &text)?;
-    let proof = match solver {
+    let (proof, checked) = match solver {
+        Some(exe) if exe == "own" => {
+            let (_obligations, bundle) = export_rup_bundle(input, &text)?;
+            let checked = verify_source(input, &text, &bundle)?;
+            (bundle, checked)
+        }
         Some(exe) => {
+            let queries = obligations(input, &text)?;
             let mut bundle = String::new();
             for obligation in &queries {
                 let part = export(exe, &obligation.query)?;
                 replay(std::slice::from_ref(obligation), &part)?;
                 bundle.push_str(&part);
                 bundle.push('\n');
-                if bundle.len() > 1_048_576 {
-                    return Err("certificate exceeds 1 MiB".into());
+                if bundle.len() > MAX_CERT_BYTES {
+                    return Err("certificate exceeds 8 MiB".into());
                 }
             }
-            bundle
+            let checked = verify_source(input, &text, &bundle)?;
+            (bundle, checked)
         }
-        None => std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?,
+        None => {
+            let proof = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let checked = verify_source(input, &text, &proof)?;
+            (proof, checked)
+        }
     };
-    replay(&queries, &proof)?;
     if solver.is_some() {
         std::fs::write(&path, &proof).map_err(|e| e.to_string())?;
     }
     if let Some(out) = receipt {
-        let scope = if input.extension().is_some_and(|e| e == "rs") {
-            "Boolean Rust postcondition"
-        } else {
-            "Boolean QF_UF"
-        }
-        .to_owned();
+        let scope = checked.scope.to_owned();
         receipt::write_certificate(
             out,
             &ReceiptInput {
@@ -378,8 +560,8 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
                 input_path: input.into(),
                 second_solver: None,
                 antt_audit: AnttAudit::default(),
-                claims: claims(&queries, &scope),
-                settled: queries.len(),
+                claims: claims(&checked.obligations, &scope),
+                settled: checked.obligations.len(),
                 open: 0,
                 broken: 0,
                 scope,
@@ -391,7 +573,14 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
             &proof,
         )?;
     }
-    println!("verified Boolean Alethe refutation of {}", input.display());
+    match checked.format {
+        Format::Alethe => println!("verified Boolean Alethe refutation of {}", input.display()),
+        Format::Rup => println!(
+            "verified RUP certificate ({} obligations) of {}",
+            checked.obligations.len(),
+            input.display()
+        ),
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -446,6 +635,57 @@ mod tests {
         receipt::verify_receipt(&out, None).unwrap();
         std::fs::write(&input, QUERY.replace("(assert (not p))", "")).unwrap();
         assert!(receipt::verify_receipt(&out, None).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rup_export_replay_receipt_and_lock_reject_tampering() {
+        let dir = std::env::temp_dir().join(format!("danger-alethe-rup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+
+        let smt = dir.join("bv.smt2");
+        let smt_src = "(set-logic QF_ABV)\n(declare-const a (_ BitVec 32))\n(declare-const b (_ BitVec 32))\n(declare-const m (Array (_ BitVec 64) (_ BitVec 8)))\n(declare-const i (_ BitVec 64))\n(assert (not (and (= (bvxor (bvxor a b) b) a) (= (select (store m i #x2a) i) #x2a))))\n(check-sat)\n";
+        std::fs::write(&smt, smt_src).unwrap();
+        let receipt_path = dir.join("bv.receipt.json");
+        run(&[
+            smt.clone().into(),
+            "--export".into(),
+            "own".into(),
+            "--receipt".into(),
+            receipt_path.clone().into(),
+        ])
+        .unwrap();
+        receipt::verify_receipt(&receipt_path, None).unwrap();
+        let smt_cert = std::fs::read_to_string(smt.with_added_extension("alethe")).unwrap();
+        let checked = verify_source(&smt, smt_src, &smt_cert).unwrap();
+        assert_eq!(checked.format, Format::Rup);
+        assert_eq!(checked.checker, RUP_CHECKER);
+        assert_eq!(checked.scope, "QF_ABV SMT");
+        assert!(verify_source(&smt, smt_src, &smt_cert.replace(":proof (", ":rule hole :proof (")).is_err());
+        assert!(verify_source(&smt, smt_src, &format!("{smt_cert}{PROOF}")).is_err());
+        assert!(verify_source(&smt, smt_src, &smt_cert.replace(":vars ", ":vars 999 ")).is_err());
+
+        let rs = dir.join("contract.rs");
+        let rs_src = "#[requires(x < 200)] #[ensures(|r| r == x + 1)] pub fn inc(x: u8) -> u8 { x + 1 }\n";
+        std::fs::write(&rs, rs_src).unwrap();
+        let rs_receipt = dir.join("contract.receipt.json");
+        run(&[
+            rs.clone().into(),
+            "--export".into(),
+            "own".into(),
+            "--receipt".into(),
+            rs_receipt.clone().into(),
+        ])
+        .unwrap();
+        receipt::verify_receipt(&rs_receipt, None).unwrap();
+        let lock = super::super::lockfile::scan_workspace(&dir).unwrap();
+        assert_eq!(lock.entries.len(), 2);
+        assert!(lock.entries.iter().all(|e| e.solver == RUP_CHECKER));
+
+        std::fs::write(&rs, rs_src.replace("x + 1", "x + 2")).unwrap();
+        assert!(receipt::verify_receipt(&rs_receipt, None).is_err());
+        assert!(super::super::lockfile::scan_workspace(&dir).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

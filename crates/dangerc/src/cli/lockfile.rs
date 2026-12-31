@@ -309,17 +309,17 @@ fn scan(target: &Path, mode: Certificates<'_>) -> Result<ProofLock, String> {
             };
             if let Some(certificate) = certificate {
                 let query = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                let obligations = super::alethe::obligations(path, &query)?;
-                super::alethe::replay(&obligations, &certificate).map_err(|e| format!("{}: {e}", proof.display()))?;
+                let checked = super::alethe::verify_source(path, &query, &certificate)
+                    .map_err(|e| format!("{}: {e}", proof.display()))?;
                 entries.push(LockEntry {
                     file: source,
                     input_sha256: sha256_bytes(query.as_bytes()),
                     proof_file: Some(posix_rel(&base_dir, &proof)),
                     proof_sha256: Some(sha256_bytes(certificate.as_bytes())),
                     alethe: (matches!(mode, Certificates::Embed) || inline.is_some()).then_some(certificate),
-                    solver: "danger Boolean Alethe checker".into(),
+                    solver: checked.checker.to_owned(),
                     antt_clean,
-                    claims_count: obligations.len(),
+                    claims_count: checked.obligations.len(),
                 });
                 certified = true;
             }

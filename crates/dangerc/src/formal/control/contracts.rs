@@ -1059,6 +1059,213 @@ pub fn none_in(file: &str) -> String {
     format!("{file} has no function with a contract, so there is nothing to prove. State one with #[requires(..)], #[ensures(..)] or #[decreases(..)]")
 }
 
+/// A deterministic SMT-LIB2 proof obligation exported for a contracted function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContractObligation {
+    pub name: String,
+    pub smt2: String,
+}
+
+/// Counts contracted free functions and inherent `impl` methods in `program`.
+pub(crate) fn contracted_fn_count(program: &Program) -> usize {
+    ordered_contracted_fns(program).len()
+}
+
+fn format_obligation_smt2(terms: &Terms, assumptions: &[T], goal: T) -> String {
+    if terms.as_bool(goal) == Some(false) {
+        return "(set-logic QF_ABV)\n(assert false)\n(check-sat)\n".to_owned();
+    }
+    let mut declared = Set::default();
+    let mut script = String::from("(set-logic QF_ABV)\n");
+    for &a in assumptions {
+        terms.declare(a, &mut declared, &mut script);
+    }
+    terms.declare(goal, &mut declared, &mut script);
+    for &a in assumptions {
+        script.push_str(&format!("(assert {})\n", terms.text(a)));
+    }
+    script.push_str(&format!("(assert {})\n(check-sat)\n", terms.text(goal)));
+    script
+}
+
+/// Exports deterministic SMT-LIB2 (`QF_ABV`) obligations for every contracted function in Rust source text.
+pub(crate) fn obligations(source: &str) -> Result<Vec<ContractObligation>, String> {
+    let tokens = crate::lexer::lex(source).map_err(|e| e.to_string())?;
+    let program = crate::parser::parse(tokens).map_err(|e| e.to_string())?;
+    obligations_of_program(&program)
+}
+
+/// Exports deterministic SMT-LIB2 (`QF_ABV`) obligations for every contracted function in `program`.
+pub(crate) fn obligations_of_program(program: &Program) -> Result<Vec<ContractObligation>, String> {
+    if !program.procs.is_empty()
+        || !program.invariants.is_empty()
+        || !program.transitions.is_empty()
+        || !program.properties.is_empty()
+        || !program.specs.is_empty()
+    {
+        return Err("RUP contract certificates support contract-only Rust files without model blocks".into());
+    }
+    if subtyping::present_traits(program) {
+        return Err("RUP contract certificates do not yet support trait contract summaries".into());
+    }
+    let contracted = ordered_contracted_fns(program);
+    if contracted.is_empty() {
+        return Err("expected at least one contracted function".into());
+    }
+    let mut proved = BTreeSet::new();
+    let mut out = Vec::new();
+    for (name, fn_line) in contracted {
+        if fn_antt_proof(program, &name).is_some() {
+            return Err(format!("contract `{name}` uses #[antt_proof], which cannot be exported as a RUP certificate"));
+        }
+        let mut terms = Terms::default();
+        let world = populate_world(program, &[], &proved, &mut terms);
+        let Some(f) = world.functions.get(&name).cloned() else {
+            return Err(format!("function `{name}` uses unsupported signature syntax (e.g. generics)"));
+        };
+        if !f.type_params.is_empty() {
+            return Err(format!("contract `{name}` uses generic trait bounds, which are unsupported for RUP certificates"));
+        }
+        let start_len = out.len();
+        collect_fn_obligations(&world, &f, &name, fn_line, &mut terms, &mut out)?;
+        if out.len() == start_len {
+            out.push(ContractObligation {
+                name: format!("{name}::safe@{fn_line}"),
+                smt2: "(set-logic QF_ABV)\n(assert false)\n(check-sat)\n".to_owned(),
+            });
+        }
+        proved.insert(name);
+    }
+    Ok(out)
+}
+
+fn collect_fn_obligations(
+    world: &super::eval::World,
+    f: &Function,
+    name: &str,
+    fn_line: u32,
+    terms: &mut Terms,
+    out: &mut Vec<ContractObligation>,
+) -> Result<(), String> {
+    let mut fresh_names = BTreeSet::new();
+    for (fname, fline) in &f.contract.fresh {
+        let Some((_, _, ty)) = f.params.iter().find(|(p, _, _)| p == fname) else {
+            return Err(format!("line {fline}: `#[opaque({fname})]` must name a parameter of `{name}`"));
+        };
+        let is_handle = matches!(ty, Ty::Int(..)) || matches!(ty, Ty::Option(inner) if matches!(**inner, Ty::Int(..)));
+        if !is_handle {
+            return Err(format!("line {fline}: `#[opaque({fname})]` must name an integer handle parameter"));
+        }
+        fresh_names.insert(fname.clone());
+    }
+    let mut eval = Eval::new(world, terms, State::default());
+    eval.type_params = f.type_params.clone();
+    let mut param_scope = Vals::new();
+    for (param_name, _by_ref, ty) in &f.params {
+        if matches!(ty, Ty::Unknown(_)) {
+            return Err(format!("parameter `{param_name}` in `{name}` has an unsupported type"));
+        }
+        let val = eval.fresh(ty, param_name);
+        if fresh_names.contains(param_name) {
+            match &val {
+                Val::Int { t, .. } => {
+                    eval.fresh_handles.insert(*t, param_name.clone());
+                }
+                Val::Option { inner, .. } => {
+                    if let Val::Int { t, .. } = **inner {
+                        eval.fresh_handles.insert(t, param_name.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        param_scope.insert(param_name.clone(), val);
+    }
+
+    let mut req_terms = Vec::new();
+    for req in &f.contract.requires {
+        let t = eval.eval_clause_bool(&req.expr, param_scope.clone(), req.line).map_err(|why| format!("line {}: {}", why.line, why.what))?;
+        req_terms.push(t);
+    }
+    let pre = if req_terms.is_empty() {
+        eval.terms.bool(true)
+    } else {
+        eval.terms.and(&req_terms)
+    };
+    let req_sites = std::mem::take(&mut eval.sites);
+
+    let mut entry_measures = Vec::new();
+    for dec in &f.contract.decreases {
+        let val = eval.eval_clause_val(&dec.expr, param_scope.clone(), dec.line).map_err(|why| format!("line {}: {}", why.line, why.what))?;
+        entry_measures.push((val, dec.line));
+    }
+    eval.active_contract = Some(ActiveContract {
+        name: name.to_owned(),
+        entry_measures,
+    });
+
+    eval.search = None;
+    eval.path.push(pre);
+    let (ret_val, exit_scope, final_assumed) = eval.eval_fn_body(f, param_scope.clone(), fn_line).map_err(|why| format!("line {}: {}", why.line, why.what))?;
+    eval.active_contract = None;
+
+    let body_sites = std::mem::take(&mut eval.sites);
+    let call_obligations = std::mem::take(&mut eval.call_obligations);
+    let body_facts = std::mem::take(&mut eval.facts);
+
+    eval.old_scope = Some(param_scope);
+    let mut ensures_terms = Vec::new();
+    for ens in &f.contract.ensures {
+        let mut ens_scope = exit_scope.clone();
+        ens_scope.insert(ens.ret.clone(), ret_val.clone());
+        let t = eval.eval_clause_bool(&ens.expr, ens_scope, ens.line).map_err(|why| {
+            eval.old_scope = None;
+            format!("line {}: {}", why.line, why.what)
+        })?;
+        ensures_terms.push((ens.line, t));
+    }
+    eval.old_scope = None;
+    let ens_sites = std::mem::take(&mut eval.sites);
+
+    let mut base_assumptions = vec![pre];
+    base_assumptions.extend(body_facts.iter().copied());
+
+    for (idx, ob) in call_obligations.iter().enumerate() {
+        out.push(ContractObligation {
+            name: format!("{name}::call[{idx}]@{}::{}", ob.line, ob.kind),
+            smt2: format_obligation_smt2(eval.terms, &base_assumptions, ob.when),
+        });
+    }
+
+    let obligation_whens: BTreeSet<T> = call_obligations.iter().map(|o| o.when).collect();
+    let mut site_idx = 0usize;
+    for site in req_sites.iter().chain(&body_sites).chain(&ens_sites) {
+        if !site.kind.ends() || obligation_whens.contains(&site.when) {
+            continue;
+        }
+        let check_when = eval.terms.and(&[pre, site.when]);
+        let kind = if site.kind == SiteKind::Overflow { "overflow" } else { "panic" };
+        out.push(ContractObligation {
+            name: format!("{name}::{kind}[{site_idx}]@{}", site.line),
+            smt2: format_obligation_smt2(eval.terms, &base_assumptions, check_when),
+        });
+        site_idx += 1;
+    }
+
+    let mut ens_assumptions = base_assumptions;
+    if eval.terms.as_bool(final_assumed) != Some(true) {
+        ens_assumptions.push(final_assumed);
+    }
+    for (idx, (ens_line, ens_t)) in ensures_terms.iter().enumerate() {
+        let violated = eval.terms.not(*ens_t);
+        out.push(ContractObligation {
+            name: format!("{name}::ensures[{idx}]@{ens_line}"),
+            smt2: format_obligation_smt2(eval.terms, &ens_assumptions, violated),
+        });
+    }
+    Ok(())
+}
+
 /// Checks if a program has any contracted functions (convenience helper for callers).
 pub fn has_contracts(program: &Program) -> bool {
     program.contracted_fns().next().is_some()

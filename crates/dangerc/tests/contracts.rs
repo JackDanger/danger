@@ -492,6 +492,235 @@ fn certified_dependency_release_replays_the_locked_source_without_smt() {
 }
 
 #[test]
+fn certified_dependency_release_replays_bitvector_and_array_obligations_without_smt() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("certified-rup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for member in ["gate", "arrays", "client"] {
+        std::fs::create_dir_all(root.join(member).join("src")).unwrap();
+    }
+    let write = |file: &str, text: &str| std::fs::write(root.join(file), text).unwrap();
+    write("Cargo.toml", "[workspace]\nmembers=['gate','arrays','client']\nresolver='2'\n");
+    write("gate/Cargo.toml", "[package]\nname='gate'\nversion='0.1.0'\nedition='2021'\n");
+    write("arrays/Cargo.toml", "[package]\nname='arrays'\nversion='0.1.0'\nedition='2021'\n");
+    write(
+        "client/Cargo.toml",
+        "[package]\nname='client'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ngate={path='../gate'}\narrays={path='../arrays'}\n",
+    );
+    let gate_src = r#"#[requires(a < 1000)]
+#[requires(b < 1000)]
+#[ensures(|r| r == a + b && r == b + a)]
+pub fn add_bounded(a: u32, b: u32) -> u32 { a + b }
+
+#[ensures(|r| (a < 1000 && b < 1000 && r == a + b) || ((a >= 1000 || b >= 1000) && r == 0))]
+pub fn api_sum(a: u32, b: u32) -> u32 {
+    if a < 1000 && b < 1000 { add_bounded(a, b) } else { 0 }
+}
+
+#[ensures(|r| r == a)]
+pub fn xor_roundtrip(a: u32, b: u32) -> u32 { (a ^ b) ^ b }
+
+#[requires(x >= -100 && x <= 100)]
+#[ensures(|r| r == x / 2)]
+pub fn half_signed(x: i8) -> i8 { x / 2 }
+
+#[ensures(|r| (x >= -100 && x <= 100 && r == x / 2) || ((x < -100 || x > 100) && r == 0))]
+pub fn api_half(x: i8) -> i8 {
+    if x >= -100 && x <= 100 { half_signed(x) } else { 0 }
+}
+
+#[requires(x < 100)]
+#[ensures(|r| r == x + x)]
+pub fn double_small(x: u8) -> u8 { x + x }
+
+#[requires(x < 50)]
+#[ensures(|r| r == x + x + x + x)]
+pub fn quad_small(x: u8) -> u8 { double_small(double_small(x)) }
+
+#[ensures(|r| (x < 50 && r == x + x + x + x) || (x >= 50 && r == 0))]
+pub fn api_quad(x: u8) -> u8 {
+    if x < 50 { quad_small(x) } else { 0 }
+}
+
+pub struct Gauge { pub value: u8 }
+impl Gauge {
+    #[requires(self.value < 200)]
+    #[ensures(|r| r == self.value + 1)]
+    pub fn next(&self) -> u8 { self.value + 1 }
+}
+
+#[ensures(|r| (v < 200 && r == v + 1) || (v >= 200 && r == v))]
+pub fn api_gauge_next(v: u8) -> u8 {
+    if v < 200 {
+        let g = Gauge { value: v };
+        g.next()
+    } else {
+        v
+    }
+}
+"#;
+    let arrays_src = r#"#[requires(i < 4)]
+#[ensures(|r| r == val)]
+pub fn put_fixed(mut buf: [u8; 4], i: usize, val: u8) -> u8 {
+    buf[i] = val;
+    buf[i]
+}
+
+#[ensures(|r| (i < 4 && r == val) || (i >= 4 && r == 0))]
+pub fn api_put_fixed(buf: [u8; 4], i: usize, val: u8) -> u8 {
+    if i < 4 { put_fixed(buf, i, val) } else { 0 }
+}
+
+#[requires(i < 32)]
+#[ensures(|r| r == val)]
+pub fn put_large(mut buf: [u8; 32], i: usize, val: u8) -> u8 {
+    buf[i] = val;
+    buf[i]
+}
+
+#[ensures(|r| (i < 32 && r == val) || (i >= 32 && r == 0))]
+pub fn api_put_large(buf: [u8; 32], i: usize, val: u8) -> u8 {
+    if i < 32 { put_large(buf, i, val) } else { 0 }
+}
+
+#[requires(xs.len() > 2)]
+#[ensures(|r| r == xs[2])]
+pub fn read_slice(xs: &[u8]) -> u8 { xs[2] }
+
+#[ensures(|r| (xs.len() > 2 && r == xs[2]) || (xs.len() <= 2 && r == 0))]
+pub fn api_read_slice(xs: &[u8]) -> u8 {
+    if xs.len() > 2 { read_slice(xs) } else { 0 }
+}
+"#;
+    let client_src = r#"fn main() {
+    let sum = gate::api_sum(10, 20);
+    let x = gate::xor_roundtrip(7, 19);
+    let h = gate::api_half(-9);
+    let q = gate::api_quad(5);
+    let g = gate::api_gauge_next(41);
+    let a = arrays::api_put_fixed([0; 4], 2, 9);
+    let b = arrays::api_put_large([0; 32], 17, 12);
+    let c = arrays::api_read_slice(&[1, 2, 3, 4]);
+    println!("{sum} {x} {h} {q} {g} {a} {b} {c}");
+}
+"#;
+    write("gate/src/lib.rs", gate_src);
+    write("arrays/src/lib.rs", arrays_src);
+    write("client/src/main.rs", client_src);
+
+    let invoke_no_z3 = |args: &[&str]| {
+        start::danger()
+            .current_dir(&root)
+            .env("DANGER_Z3", root.join("no-solver"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let invoke_with_z3 = |args: &[&str]| {
+        start::danger()
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Export gate via `danger prove --certificate` (and verify `--check --certificate`).
+    let out = invoke_with_z3(&["prove", "gate/src/lib.rs", "--certificate"]);
+    assert!(out.status.success(), "prove --certificate failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let out = invoke_with_z3(&["prove", "gate/src/lib.rs", "--check", "--certificate"]);
+    assert!(out.status.success(), "prove --check --certificate failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+
+    // Export arrays directly with `--export own` and zero external solver.
+    let out = invoke_no_z3(&["certificate", "arrays/src/lib.rs", "--export", "own", "--receipt", "arrays.receipt.json"]);
+    assert!(out.status.success(), "certificate --export own failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let out = invoke_no_z3(&["verify-receipt", "arrays.receipt.json"]);
+    assert!(out.status.success(), "verify-receipt failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+
+    let gate_cert = std::fs::read_to_string(root.join("gate/src/lib.rs.alethe")).unwrap();
+    let arrays_cert = std::fs::read_to_string(root.join("arrays/src/lib.rs.alethe")).unwrap();
+
+    // Embed certificates into danger.lock.json, delete sidecars, verify and build with zero SMT solver!
+    let out = invoke_no_z3(&["lock", ".", "--embed"]);
+    assert!(out.status.success(), "lock --embed failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let portable = std::fs::read_to_string(root.join("danger.lock.json")).unwrap();
+    assert!(portable.contains("danger RUP certificate checker"), "{portable}");
+    assert!(portable.contains(r#""alethe":"#), "{portable}");
+
+    std::fs::remove_file(root.join("gate/src/lib.rs.alethe")).unwrap();
+    std::fs::remove_file(root.join("arrays/src/lib.rs.alethe")).unwrap();
+
+    let out = invoke_no_z3(&["lock", ".", "--check"]);
+    assert!(out.status.success(), "lock --check failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let build = invoke_no_z3(&["build", "--release", "--contracts", "--certified"]);
+    assert!(build.status.success(), "certified build failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&build.stdout), String::from_utf8_lossy(&build.stderr));
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(stderr.contains("Proved 16 function contracts"), "{stderr}");
+    let built_dir = stderr.rsplit_once("Built in ").unwrap().1.trim();
+    let exe = Path::new(built_dir).join(format!("client{}", std::env::consts::EXE_SUFFIX));
+    let run_out = std::process::Command::new(&exe).output().unwrap();
+    assert!(run_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "30 7 -4 20 42 9 12 3");
+
+    // Negative 1: mutate gate source (wrong postcondition / overflow).
+    write("gate/src/lib.rs", &gate_src.replace("x + x", "x + x + 1"));
+    assert!(!invoke_no_z3(&["lock", ".", "--check"]).status.success());
+    assert!(!invoke_no_z3(&["build", "--release", "--contracts", "--certified"]).status.success());
+    write("gate/src/lib.rs", gate_src);
+
+    // Negative 2: mutate arrays source (wrong index/bounds).
+    write("arrays/src/lib.rs", &arrays_src.replace("buf[i] = val;\n    buf[i]", "buf[i] = val;\n    buf[0]"));
+    assert!(!invoke_no_z3(&["verify-receipt", "arrays.receipt.json"]).status.success());
+    assert!(!invoke_no_z3(&["lock", ".", "--check"]).status.success());
+    assert!(!invoke_no_z3(&["build", "--release", "--contracts", "--certified"]).status.success());
+    write("arrays/src/lib.rs", arrays_src);
+
+    // Negative 3: delete a RUP proof clause from an obligation that actually learned clauses.
+    let gate_lines: Vec<&str> = gate_cert.lines().collect();
+    assert!(gate_lines.len() >= 2);
+    let idx_with_proof = gate_lines
+        .iter()
+        .position(|l| !l.ends_with(":proof (())") && !l.ends_with(":proof ())"))
+        .expect("expected at least one obligation with a non-empty RUP proof");
+    let line = gate_lines[idx_with_proof];
+    let prefix_end = line.find(":proof ((").expect("expected clause list") + ":proof (".len();
+    let first_clause_end = line[prefix_end..].find(')').unwrap() + prefix_end + 1;
+    let mut dropped_step_lines = gate_lines.clone();
+    let modified = format!("{}{}", &line[..prefix_end], line[first_clause_end..].trim_start());
+    dropped_step_lines[idx_with_proof] = &modified;
+    write("gate/src/lib.rs.alethe", &format!("{}\n", dropped_step_lines.join("\n")));
+    assert!(!invoke_no_z3(&["certificate", "gate/src/lib.rs"]).status.success());
+
+    // Negative 4: insert an unsupported rule/field.
+    write("gate/src/lib.rs.alethe", &gate_cert.replace(":proof (", ":rule hole :proof ("));
+    assert!(!invoke_no_z3(&["certificate", "gate/src/lib.rs"]).status.success());
+
+    // Negative 5: drop an obligation.
+    write("gate/src/lib.rs.alethe", &format!("{}\n", gate_lines[..gate_lines.len() - 1].join("\n")));
+    assert!(!invoke_no_z3(&["certificate", "gate/src/lib.rs"]).status.success());
+
+    // Negative 6: swap two obligations.
+    let mut swapped = gate_lines.clone();
+    swapped.swap(0, 1);
+    write("gate/src/lib.rs.alethe", &format!("{}\n", swapped.join("\n")));
+    assert!(!invoke_no_z3(&["certificate", "gate/src/lib.rs"]).status.success());
+
+    // Negative 7: embedded lock tampered with unsupported rule fails lock --check and certified build.
+    std::fs::remove_file(root.join("gate/src/lib.rs.alethe")).unwrap();
+    write("danger.lock.json", &portable.replace(":proof (", ":rule hole :proof ("));
+    assert!(!invoke_no_z3(&["lock", ".", "--check"]).status.success());
+    assert!(!invoke_no_z3(&["build", "--release", "--contracts", "--certified"]).status.success());
+    let _ = arrays_cert;
+
+    // Negative 8: exporting a broken BV contract fails and writes no sidecar.
+    let broken = root.join("broken.rs");
+    std::fs::write(&broken, "#[ensures(|r| r == x + 1)] pub fn bad(x: u8) -> u8 { x + 2 }\n").unwrap();
+    let bad_out = invoke_no_z3(&["certificate", "broken.rs", "--export", "own"]);
+    assert!(!bad_out.status.success());
+    assert!(!root.join("broken.rs.alethe").exists());
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn release_cache_keeps_identical_inputs_and_isolates_changed_binaries() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("contract-binary");
     std::fs::create_dir_all(root.join("src")).unwrap();

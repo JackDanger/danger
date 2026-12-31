@@ -33,6 +33,13 @@ const DEEP: usize = 100;
 /// The longest word.
 const WIDE: u32 = 128;
 
+/// The most literals allowed in a deterministically encoded certificate query.
+const CERT_LITERALS: usize = 1 << 23;
+/// The maximum SMT-LIB2 script size accepted for strict certificate loading.
+const MAX_SCRIPT_BYTES: usize = 4 * 1_048_576;
+/// Work budget for exporting a single RUP certificate.
+const CERT_WORK: u64 = 50_000_000;
+
 /// An array expression tracked symbolically by read-over-write.
 #[derive(Clone, PartialEq, Eq)]
 enum ArrayExpr {
@@ -390,6 +397,16 @@ impl Own {
                 let eq = dag.eq(*a, *b);
                 dag.not(eq)
             }
+            ("distinct", args) if same && args.len() > 2 => {
+                let mut neqs = Vec::with_capacity(args.len() * (args.len() - 1) / 2);
+                for i in 0..args.len() {
+                    for j in i + 1..args.len() {
+                        let eq = dag.eq(args[i], args[j]);
+                        neqs.push(dag.not(eq));
+                    }
+                }
+                dag.and(&neqs)
+            }
             ("ite", [c, a, b]) if width == 0 && dag.width(*a) == dag.width(*b) => dag.ite(*c, *a, *b),
             _ if width == 0 => return Err(Lost),
             ("bvult", [a, b]) | ("bvugt", [b, a]) if same => dag.less(*a, *b),
@@ -416,6 +433,35 @@ impl Own {
             ("bvmul", [_, _]) if same => dag.other(Op::Mul, width, 0, args),
             ("bvudiv", [_, _]) if same => dag.other(Op::Div, width, 0, args),
             ("bvurem", [_, _]) if same => dag.other(Op::Rem, width, 0, args),
+            ("bvsdiv", [a, b]) if same => {
+                let one = dag.word(1, 1);
+                let sign_a = dag.other(Op::Extract, 1, u128::from(width - 1), &[*a]);
+                let sign_b = dag.other(Op::Extract, 1, u128::from(width - 1), &[*b]);
+                let a_neg = dag.eq(sign_a, one);
+                let b_neg = dag.eq(sign_b, one);
+                let neg_a = dag.neg(*a);
+                let neg_b = dag.neg(*b);
+                let abs_a = dag.ite(a_neg, neg_a, *a);
+                let abs_b = dag.ite(b_neg, neg_b, *b);
+                let q = dag.other(Op::Div, width, 0, &[abs_a, abs_b]);
+                let neg_q = dag.neg(q);
+                let same_sign = dag.eq(a_neg, b_neg);
+                dag.ite(same_sign, q, neg_q)
+            }
+            ("bvsrem", [a, b]) if same => {
+                let one = dag.word(1, 1);
+                let sign_a = dag.other(Op::Extract, 1, u128::from(width - 1), &[*a]);
+                let sign_b = dag.other(Op::Extract, 1, u128::from(width - 1), &[*b]);
+                let a_neg = dag.eq(sign_a, one);
+                let b_neg = dag.eq(sign_b, one);
+                let neg_a = dag.neg(*a);
+                let neg_b = dag.neg(*b);
+                let abs_a = dag.ite(a_neg, neg_a, *a);
+                let abs_b = dag.ite(b_neg, neg_b, *b);
+                let r = dag.other(Op::Rem, width, 0, &[abs_a, abs_b]);
+                let neg_r = dag.neg(r);
+                dag.ite(a_neg, neg_r, r)
+            }
             ("bvshl", [_, _]) if same => dag.other(Op::Shl, width, 0, args),
             ("bvlshr", [_, _]) if same => dag.other(Op::Lshr, width, 0, args),
             ("bvashr", [_, _]) if same => dag.other(Op::Ashr, width, 0, args),
@@ -513,6 +559,230 @@ impl Own {
         }
         Err(Lost)
     }
+
+    fn load_strict(&mut self, script: &str) -> Result<Vec<N>, String> {
+        if !script.is_ascii() || script.len() > MAX_SCRIPT_BYTES {
+            return Err("SMT-LIB2 script must be ASCII and at most 4 MiB".into());
+        }
+        let mut reader = Reader { text: script, at: 0 };
+        let mut asked = Vec::new();
+        let mut saw_logic = false;
+        let mut saw_other = false;
+        let mut saw_check_sat = false;
+        while let Some(token) = reader.next() {
+            if saw_check_sat {
+                return Err("unexpected tokens after (check-sat)".into());
+            }
+            if token != "(" {
+                return Err(format!("expected `(` in SMT-LIB2 script, got `{token}`"));
+            }
+            let cmd = reader.word().map_err(|_| "unexpected end of SMT-LIB2 command".to_owned())?;
+            match cmd {
+                "set-logic" => {
+                    if saw_logic || saw_other {
+                        return Err("set-logic must appear at most once before other commands".into());
+                    }
+                    let logic = reader.word().map_err(|_| "missing logic name".to_owned())?;
+                    if !matches!(logic, "QF_UF" | "QF_BV" | "QF_ABV" | "QF_AUFBV" | "ALL") {
+                        return Err(format!("unsupported SMT-LIB2 logic `{logic}` for RUP certificates"));
+                    }
+                    reader.expect(")").map_err(|_| "expected `)` after set-logic".to_owned())?;
+                    saw_logic = true;
+                }
+                "declare-const" => {
+                    saw_other = true;
+                    let name = reader.word().map_err(|_| "missing constant name".to_owned())?;
+                    if matches!(name, "(" | ")") {
+                        return Err("invalid constant name".into());
+                    }
+                    if self.names.contains_key(name) || self.arrays.contains_key(name) {
+                        return Err(format!("duplicate SMT-LIB2 declaration `{name}`"));
+                    }
+                    self.unknown += 1;
+                    let from = reader.at;
+                    if let Ok(width) = reader.width() {
+                        let var = self.dag.var(width, self.unknown);
+                        self.names.insert(name.to_owned(), var);
+                    } else {
+                        reader.at = from;
+                        let (index, elem) = reader.array_sort().map_err(|_| format!("unsupported sort for `{name}`"))?;
+                        self.arrays.insert(name.to_owned(), ArrayExpr::Var { id: self.unknown, index, elem });
+                    }
+                    reader.expect(")").map_err(|_| format!("expected `)` after declare-const `{name}`"))?;
+                }
+                "define-fun" => {
+                    saw_other = true;
+                    let name = reader.word().map_err(|_| "missing function name".to_owned())?;
+                    if matches!(name, "(" | ")") {
+                        return Err("invalid function name".into());
+                    }
+                    if self.names.contains_key(name) || self.arrays.contains_key(name) {
+                        return Err(format!("duplicate SMT-LIB2 definition `{name}`"));
+                    }
+                    reader.expect("(").map_err(|_| format!("expected `()` parameter list for `{name}`"))?;
+                    reader.expect(")").map_err(|_| format!("parameterized define-fun `{name}` is not supported"))?;
+                    let from = reader.at;
+                    if let Ok(expected_width) = reader.width() {
+                        let term = reader.term(self, 0).map_err(|_| format!("unsupported body in define-fun `{name}`"))?;
+                        if self.dag.width(term) != expected_width {
+                            return Err(format!("sort mismatch in define-fun `{name}`"));
+                        }
+                        self.names.insert(name.to_owned(), term);
+                    } else {
+                        reader.at = from;
+                        let expected = reader.array_sort().map_err(|_| format!("unsupported return sort in define-fun `{name}`"))?;
+                        let arr = reader.array(self, 0).map_err(|_| format!("unsupported array body in define-fun `{name}`"))?;
+                        if arr.dims() != expected {
+                            return Err(format!("array sort mismatch in define-fun `{name}`"));
+                        }
+                        self.arrays.insert(name.to_owned(), arr);
+                    }
+                    reader.expect(")").map_err(|_| format!("expected `)` after define-fun `{name}`"))?;
+                }
+                "assert" => {
+                    saw_other = true;
+                    let term = reader.term(self, 0).map_err(|_| "unsupported expression in assert".to_owned())?;
+                    if self.dag.width(term) != 0 {
+                        return Err("assert expects a Bool term".into());
+                    }
+                    reader.expect(")").map_err(|_| "expected `)` after assert".to_owned())?;
+                    asked.push(term);
+                }
+                "check-sat" => {
+                    reader.expect(")").map_err(|_| "expected `)` after check-sat".to_owned())?;
+                    saw_check_sat = true;
+                }
+                other => return Err(format!("unsupported SMT-LIB2 command `{other}` for RUP certificates")),
+            }
+        }
+        if !saw_check_sat {
+            return Err("SMT-LIB2 script must end with (check-sat)".into());
+        }
+        Ok(asked)
+    }
+}
+
+fn sha256_u32_slice(words: &[u32]) -> String {
+    let mut bytes = Vec::with_capacity(8 + words.len() * 4);
+    bytes.extend_from_slice(&(words.len() as u64).to_le_bytes());
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    crate::cli::toolchain::sha256_bytes(&bytes)
+}
+
+/// Deterministically encodes a strict SMT-LIB2 script into CNF with zero SAT search.
+fn encode_cnf(script: &str) -> Result<(usize, Vec<u32>, Sat), String> {
+    let mut own = Own::new();
+    let asked = own.load_strict(script)?;
+    let mut said = Vec::new();
+    let left = settled(&mut own.dag, asked, &mut said);
+    if left.contains(&FALSE) {
+        let mut sat = Sat::new();
+        let yes = sat.var();
+        sat.add(&[yes]);
+        sat.add(&[]);
+        return Ok((sat.vars(), sat.orig().to_vec(), sat));
+    }
+    if own.dag.below(&left, |_| false).into_iter().any(|n| divided(&own.dag, n)) {
+        return Err("symbolic bitvector division wider than 16 bits is not supported for RUP certificates".into());
+    }
+    let mut bits = Bits::new(&own.dag, Sat::new());
+    bits.bound(&left);
+    left.iter().for_each(|&n| bits.assert(n));
+    if !bits.agree(CERT_LITERALS) || bits.sat.literals() > CERT_LITERALS {
+        return Err("certificate CNF encoding exceeded literal limit".into());
+    }
+    Ok((bits.sat.vars(), bits.sat.orig().to_vec(), bits.sat))
+}
+
+fn check_obligation_label(label: Option<&str>) -> Result<(), String> {
+    if let Some(s) = label {
+        if s.is_empty()
+            || !s.is_ascii()
+            || s.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b';' | b'"'))
+        {
+            return Err(format!("invalid RUP obligation label `{s}`"));
+        }
+    }
+    Ok(())
+}
+
+/// Solves `script` deterministically, self-checks the RUP proof strictly, and formats
+/// a `(danger-rup-v1 ...)` certificate S-expression.
+pub(crate) fn export_rup(obligation: Option<&str>, script: &str) -> Result<String, String> {
+    check_obligation_label(obligation)?;
+    let (vars, orig, mut sat) = encode_cnf(script)?;
+    match sat.solve(&[], CERT_WORK) {
+        Some(Err(_)) => {}
+        Some(Ok(())) => return Err("obligation is satisfiable (does not hold)".into()),
+        None => return Err("work limit exceeded while exporting RUP certificate".into()),
+    }
+    let proof = sat.proof();
+    sat::verify_rup_strict(vars, &orig, proof)?;
+    let qsha = crate::cli::toolchain::sha256_bytes(script.as_bytes());
+    let osha = sha256_u32_slice(&orig);
+    let mut out = String::from("(danger-rup-v1");
+    if let Some(label) = obligation {
+        out.push_str(" :obligation ");
+        out.push_str(label);
+    }
+    out.push_str(&format!(" :query-sha256 {qsha} :vars {vars} :orig-sha256 {osha} :proof ("));
+    let mut i = 0;
+    let mut first = true;
+    while i < proof.len() {
+        let len = proof[i] as usize;
+        let lits = &proof[i + 1..i + 1 + len];
+        i += 1 + len;
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push('(');
+        for (k, &l) in lits.iter().enumerate() {
+            if k > 0 {
+                out.push(' ');
+            }
+            out.push_str(&l.to_string());
+        }
+        out.push(')');
+    }
+    out.push_str("))");
+    Ok(out)
+}
+
+/// Replays a parsed `(danger-rup-v1 ...)` certificate against `script` with zero SAT search.
+pub(crate) fn replay_rup_parts(
+    expected_obligation: Option<&str>,
+    script: &str,
+    obligation: Option<&str>,
+    query_sha: &str,
+    vars: usize,
+    orig_sha: &str,
+    proof_clauses: &[Vec<u32>],
+) -> Result<(), String> {
+    if obligation != expected_obligation {
+        return Err(format!("RUP obligation mismatch: expected {expected_obligation:?}, got {obligation:?}"));
+    }
+    let expected_qsha = crate::cli::toolchain::sha256_bytes(script.as_bytes());
+    if query_sha != expected_qsha {
+        return Err("RUP query SHA-256 mismatch".into());
+    }
+    let (actual_vars, orig, _sat) = encode_cnf(script)?;
+    if vars != actual_vars {
+        return Err(format!("RUP variable count mismatch: expected {actual_vars}, got {vars}"));
+    }
+    let expected_osha = sha256_u32_slice(&orig);
+    if orig_sha != expected_osha {
+        return Err("RUP CNF orig SHA-256 mismatch".into());
+    }
+    let mut proof_flat = Vec::new();
+    for clause in proof_clauses {
+        let len = u32::try_from(clause.len()).map_err(|_| "RUP clause too long".to_owned())?;
+        proof_flat.push(len);
+        proof_flat.extend_from_slice(clause);
+    }
+    sat::verify_rup_strict(actual_vars, &orig, &proof_flat)
 }
 
 fn literals(work: u64) -> usize {
@@ -811,8 +1081,17 @@ fn replaced(dag: &mut Dag, all: &[N], to: &mut Map<N, N>, make: impl Fn(&mut Dag
 impl<'a> Reader<'a> {
     fn next(&mut self) -> Option<&'a str> {
         let bytes = self.text.as_bytes();
-        while bytes.get(self.at).is_some_and(u8::is_ascii_whitespace) {
-            self.at += 1;
+        loop {
+            while bytes.get(self.at).is_some_and(u8::is_ascii_whitespace) {
+                self.at += 1;
+            }
+            if bytes.get(self.at) == Some(&b';') {
+                while bytes.get(self.at).is_some_and(|&b| b != b'\n') {
+                    self.at += 1;
+                }
+                continue;
+            }
+            break;
         }
         let from = self.at;
         let first = bytes.get(from)?;

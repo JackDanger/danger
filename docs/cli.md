@@ -818,23 +818,23 @@ establish that the query covers a particular Rust or Danger program.
 
 ### Replay a Rust dependency contract without an SMT solver
 
-A file can contain several plain functions. Each takes up to six Boolean
-arguments, returns a Boolean and has one postcondition. The entire file
-must fit within 512 tokens and 64 KiB of ASCII. Save this as the library root
-of a member in a [path-only workspace](formal-induction.md#rust-contracts-in-a-cargo-workspace).
+Danger supports two solver-free certificate formats in `FILE.alethe`:
 
-```rust
-#[ensures(|r| r == (b && a))]
-pub fn both(a: bool, b: bool) -> bool { a && b }
-
-#[ensures(|r| r == (b || a))]
-pub fn either(a: bool, b: bool) -> bool { a || b }
-```
+1. **RUP certificates (`danger-rup-v1`)** for full bitvector and array Rust contracts (`#[requires]`, `#[ensures]`, `#[decreases]`, overflow/panic safety sites, fixed-size arrays, slices, and modular callee summaries). Export them with `danger prove FILE.rs --certificate` or `danger certificate FILE.rs --export own`.
+2. **Boolean Alethe proofs** for small pure Boolean files (up to six Boolean arguments, 512 tokens, and 64 KiB of ASCII) exported via `danger certificate FILE.rs --export cvc5`.
 
 At the workspace root, replace `gate` with the member's directory.
 
 ```sh
+# Bitvector and array contracts (no external solver needed to export or replay)
+danger prove gate/src/lib.rs --certificate
+danger prove gate/src/lib.rs --check --certificate
+# Or directly, with an optional receipt:
+danger certificate gate/src/lib.rs --export own --receipt gate.json
+
+# Or for pure Boolean Alethe proofs via cvc5:
 danger certificate gate/src/lib.rs --export cvc5 --receipt gate.json
+
 danger verify-receipt gate.json gate/src/lib.rs
 danger lock .
 danger build --release --contracts --certified
@@ -850,27 +850,27 @@ Regenerating a portable lock requires the sidecars again.
 
 Both commands regenerate each obligation from source and check the embedded
 proof even when all digests match. Any sidecar still on disk must agree
-byte for byte. This applies to Alethe certificates only. Ordinary `.proof`
-files still need to travel with the source for digest checks.
-The sidecar holds one complete Alethe proof per function in source order.
-Each has its own inputs and premises. Rust replay matches each assumption
-against the exact generated assertion, so a proof for a different formula
-fails even if both postconditions are tautologies. The combined limit is
-1 MiB. A failed export leaves the previous sidecar in place.
-
-The Rust translator substitutes the expression body for the result variable
-in the postcondition and asks whether the negation can hold. It accepts
-parentheses, Boolean literals, variables, `!`, `&&`, `||`, `==` and `!=`.
-Export fails if cvc5 returns a hole or unsupported rule, even for a true claim.
+byte for byte. This applies to `.alethe` certificates (both RUP and Boolean
+Alethe). Ordinary `.proof` files still need to travel with the source for
+digest checks.
+The sidecar holds one complete proof per obligation (or per function for
+Boolean Alethe) in deterministic order. Each has its own inputs and premises.
+RUP certificates bind every obligation label, SMT-LIB2 query SHA-256,
+bit-blasted CNF variable count, original CNF SHA-256, and strict RUP derivation;
+replay regenerates the CNF deterministically with zero SAT search and rejects
+missing steps, extra trailing clauses, unsupported commands/fields, or
+tampered queries. Boolean Alethe replay matches each assumption against the
+exact generated assertion. The combined certificate limit is 8 MiB. A failed
+export leaves the previous sidecar in place.
 
 The build regenerates each obligation from the locked input, replays every
 step, and matches the source digests to the snapshot passed to Cargo.
 Every file with a contract needs its own certificate. This mode does no
 SMT search and enables no unchecked operations. It proves the specified
-postconditions only. Unannotated clients, the Rust compiler and the
-translation into Boolean formulas remain outside the proof. A digest
-detects drift relative to a trusted lock. It cannot authenticate a lock
-that an attacker can also replace.
+contracts only. Unannotated clients, the Rust compiler, and the deterministic
+lowering into SMT-LIB2/CNF remain outside the proof. A digest detects drift
+relative to a trusted lock. It cannot authenticate a lock that an attacker
+can also replace.
 
 ### Digests
 

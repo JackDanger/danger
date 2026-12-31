@@ -63,6 +63,15 @@ pub(super) fn present(program: &Program) -> bool {
     all.iter().any(|(_, item)| marked(item))
 }
 
+pub(super) fn present_traits(program: &Program) -> bool {
+    let mut all = Vec::new();
+    collect_items(&program.rust_items, None, &mut all);
+    all.iter().any(|(_, item)| {
+        marked(item)
+            && (item.keyword == "trait" || super::super::steps::inherent_impl_ty(item).is_none())
+    })
+}
+
 fn marked(item: &RustItem) -> bool {
     matches!(item.keyword.as_str(), "trait" | "impl")
         && item

@@ -20,7 +20,7 @@ use crate::ast::{Only, Program, Temporal};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
-const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--protect-specs REF] [--json | --brief | --sarif], danger prove --compare LEFT RIGHT [--json | --brief | --sarif], or danger prove FILE.dg|FILE.rs [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--solver PROGRAM] [--dual-kernel] [--fresh] [--cases [--no-split]] [--only CLAIM [--assume LEMMA]...] [--protect-specs REF] [--receipt FILE] [--timeout SECS] [--json | --brief | --sarif]";
+const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--protect-specs REF] [--json | --brief | --sarif], danger prove --compare LEFT RIGHT [--json | --brief | --sarif], or danger prove FILE.dg|FILE.rs [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--certificate] [--solver PROGRAM] [--dual-kernel] [--fresh] [--cases [--no-split]] [--only CLAIM [--assume LEMMA]...] [--protect-specs REF] [--receipt FILE] [--timeout SECS] [--json | --brief | --sarif]";
 
 /// How many characters of a reason the list of unproved claims keeps.
 const MOST_REASON: usize = 160;
@@ -39,6 +39,8 @@ struct Request {
     model: Option<String>,
     spec: Option<String>,
     check: bool,
+    /// Export or verify a self-contained RUP certificate (`FILE.rs.alethe`).
+    certificate: bool,
     /// Another solver that has to agree with every step of the proof.
     solver: Option<String>,
     /// Independently recheck AnTT proofs with `antt-core` (fail closed if missing or rejected).
@@ -125,6 +127,7 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
             "--model" => out.model = Some(value("a name")?),
             "--spec" => out.spec = Some(value("a name")?),
             "--check" => out.check = true,
+            "--certificate" => out.certificate = true,
             "--solver" => out.solver = Some(value("a program, such as cvc5")?),
             "--dual-kernel" => out.dual_kernel = true,
             "--fresh" => out.fresh = true,
@@ -156,6 +159,14 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
     }
     if out.check && (out.fresh || !out.tries.is_empty()) {
         return Err("--check only reads the saved proof, so it takes neither --try nor --fresh".into());
+    }
+    if out.certificate {
+        if !is_rs {
+            return Err("--certificate requires a .rs contract file".into());
+        }
+        if !out.only.is_empty() || !out.variants.is_empty() {
+            return Err("--certificate cannot be combined with --only or --variant".into());
+        }
     }
     if out.solver.is_some() && !out.check && !is_rs {
         // Allow `--solver` with `--check`, or directly on `.rs` contract files (and `.dg` contract-only files).
@@ -742,7 +753,50 @@ fn answer_contracts_file(request: &Request) -> Result<Answer, String> {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("module");
-    answer_contracts_program(request, stem, &program)
+    let mut out = answer_contracts_program(request, stem, &program)?;
+    if request.certificate && out.code == SETTLED {
+        let cert_path = request.file.with_added_extension("alethe");
+        if request.check {
+            match std::fs::read_to_string(&cert_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    out.code = UNDECIDED;
+                    out.saved = Some("missing");
+                    out.headline = format!("{} is missing", cert_path.display());
+                    out.next = Some(format!("danger prove {} --certificate", request.file.display()));
+                }
+                Err(e) => return Err(format!("cannot read {}: {e}", cert_path.display())),
+                Ok(proof) => match crate::cli::alethe::verify_source(&request.file, &text, &proof) {
+                    Ok(checked) => {
+                        out.saved = Some("current");
+                        out.notes.push(format!(
+                            "{} verified ({} obligations)",
+                            cert_path.display(),
+                            checked.obligations.len()
+                        ));
+                    }
+                    Err(why) => {
+                        out.code = UNDECIDED;
+                        out.saved = Some("stale");
+                        out.headline = format!("{} is stale: {why}", cert_path.display());
+                        out.next = Some(format!("danger prove {} --certificate", request.file.display()));
+                    }
+                },
+            }
+        } else {
+            let (obligations, bundle) = crate::cli::alethe::export_rup_bundle(&request.file, &text)?;
+            write(&cert_path, &bundle)?;
+            out.saved = Some("current");
+            out.notes.push(format!(
+                "wrote {} ({} obligations)",
+                cert_path.display(),
+                obligations.len()
+            ));
+            if out.wrote.is_none() {
+                out.wrote = Some(cert_path);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn answer_contracts_program(request: &Request, module: &str, program: &Program) -> Result<Answer, String> {

@@ -189,10 +189,9 @@ fn render(input: &ReceiptInput, alethe: Option<String>) -> Result<String, String
         semantic_sha256,
         danger_version: crate::version(),
         danger_binary_sha256,
-        solver_primary: if alethe.is_some() {
-            "danger Boolean Alethe checker".into()
-        } else {
-            format!("z3 {}", crate::formal::z3::Z3_REQUIRED_VERSION)
+        solver_primary: match &alethe {
+            Some(proof) => super::alethe::checker_name(proof).to_owned(),
+            None => format!("z3 {}", crate::formal::z3::Z3_REQUIRED_VERSION),
         },
         alethe,
         solver_secondary: input.second_solver.clone(),
@@ -351,16 +350,12 @@ pub fn verify_receipt(receipt_path: &Path, input_override: Option<&Path>) -> Res
     match (&canonical.alethe, canonical.command.as_str()) {
         (Some(proof), "certificate") => {
             let query = std::fs::read_to_string(target).map_err(|e| e.to_string())?;
-            let obligations = super::alethe::obligations(target, &query)?;
-            super::alethe::replay(&obligations, proof)?;
-            let scope = if target.extension().is_some_and(|e| e == "rs") {
-                "Boolean Rust postcondition"
-            } else {
-                "Boolean QF_UF"
-            };
-            if canonical.scope != scope || canonical.settled != obligations.len()
+            let checked = super::alethe::verify_source(target, &query, proof)?;
+            if canonical.solver_primary != checked.checker
+                || canonical.scope != checked.scope
+                || canonical.settled != checked.obligations.len()
                 || canonical.open != 0 || canonical.broken != 0 || canonical.exit_code != 0
-                || canonical.claims != super::alethe::claims(&obligations, scope)
+                || canonical.claims != super::alethe::claims(&checked.obligations, checked.scope)
             {
                 return Err("receipt claims disagree with the replayed obligations".into());
             }

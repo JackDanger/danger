@@ -97,6 +97,14 @@ impl Sat {
         self.level.len()
     }
 
+    pub fn orig(&self) -> &[u32] {
+        &self.orig
+    }
+
+    pub fn proof(&self) -> &[u32] {
+        &self.proof
+    }
+
     pub fn is_true(&self, l: Lit) -> bool {
         self.value[l as usize] == 1
     }
@@ -772,6 +780,101 @@ impl Rup {
     }
 }
 
+/// Validates a length-prefixed clause stream and ensures every literal is in `0..2*vars`.
+fn check_clause_stream(vars: usize, stream: &[u32], what: &str, strict_clause: bool) -> Result<(), String> {
+    let limit = u32::try_from(vars.checked_mul(2).ok_or_else(|| format!("{what}: variable count overflow"))?)
+        .map_err(|_| format!("{what}: literal bound overflow"))?;
+    let mut i = 0;
+    let mut step = 0usize;
+    while i < stream.len() {
+        let len = stream[i] as usize;
+        let end = i.checked_add(1).and_then(|s| s.checked_add(len)).ok_or_else(|| format!("{what}: truncated clause at step {step}"))?;
+        if end > stream.len() {
+            return Err(format!("{what}: truncated clause at step {step}"));
+        }
+        let lits = &stream[i + 1..end];
+        for (idx, &l) in lits.iter().enumerate() {
+            if l >= limit {
+                return Err(format!("{what}: literal {l} out of range for {vars} vars at step {step}"));
+            }
+            if strict_clause {
+                for &prev in &lits[..idx] {
+                    if prev == l {
+                        return Err(format!("{what}: duplicate literal {l} at step {step}"));
+                    }
+                    if prev == (l ^ 1) {
+                        return Err(format!("{what}: complementary literals at step {step}"));
+                    }
+                }
+            }
+        }
+        i = end;
+        step += 1;
+    }
+    Ok(())
+}
+
+/// Strictly checks that `proof` derives a contradiction from `orig` over `vars` variables
+/// using Reverse Unit Propagation (RUP) alone, rejecting malformed streams, out-of-range
+/// literals, invalid steps, duplicate/complementary proof literals, and trailing clauses.
+pub fn verify_rup_strict(vars: usize, orig: &[u32], proof: &[u32]) -> Result<(), String> {
+    if vars == 0 {
+        return Err("RUP proof has zero variables".into());
+    }
+    check_clause_stream(vars, orig, "orig", false)?;
+    check_clause_stream(vars, proof, "proof", true)?;
+    let mut rup = Rup::default();
+    let need = 2 * vars;
+    rup.val.resize(need, 0);
+    rup.watches.resize_with(need, Vec::new);
+    rup.bin_watches.resize_with(need, Vec::new);
+    rup.used = need;
+    let mut i = 0;
+    while i < orig.len() {
+        let len = orig[i] as usize;
+        let lits = &orig[i + 1..i + 1 + len];
+        i += 1 + len;
+        if !rup.add_verified(lits) {
+            return if proof.is_empty() {
+                Ok(())
+            } else {
+                Err("extra proof clauses after contradiction".into())
+            };
+        }
+    }
+    let mut j = 0;
+    let mut step = 0usize;
+    while j < proof.len() {
+        let len = proof[j] as usize;
+        let lits = &proof[j + 1..j + 1 + len];
+        j += 1 + len;
+        let mark = rup.trail.len();
+        let mut ok = true;
+        for &l in lits {
+            if !rup.set(l ^ 1) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            ok = rup.propagate();
+        }
+        rup.undo(mark);
+        if ok {
+            return Err(format!("RUP check failed at proof step {step}"));
+        }
+        if !rup.add_verified(lits) {
+            return if j == proof.len() {
+                Ok(())
+            } else {
+                Err("extra proof clauses after contradiction".into())
+            };
+        }
+        step += 1;
+    }
+    Err("RUP proof did not derive a contradiction".into())
+}
+
 /// Whether `orig` and `proof` give the empty clause by unit propagation alone.
 fn verify_rup(rup: &mut Rup, vars: usize, orig: &[u32], proof: &[u32]) -> bool {
     rup.clauses.clear();
@@ -918,6 +1021,46 @@ mod tests {
         sat.add(&[a, b]);
         sat.proof = vec![1, a ^ 1, 1, b ^ 1];
         assert!(!sat.verify_unsat());
+    }
+
+    #[test]
+    fn verify_rup_strict_validates_framing_bounds_and_completeness() {
+        let mut sat = Sat::new();
+        let a = sat.var();
+        let b = sat.var();
+        let c = sat.var();
+        sat.add(&[a, b]);
+        sat.add(&[a ^ 1, b]);
+        sat.add(&[a, c]);
+        sat.add(&[b ^ 1, c ^ 1]);
+        sat.add(&[a ^ 1, c]);
+        assert!(matches!(sat.solve(&[], u64::MAX), Some(Err(_))));
+        verify_rup_strict(sat.vars(), sat.orig(), sat.proof()).unwrap();
+        assert!(verify_rup_strict(0, sat.orig(), sat.proof()).is_err());
+        assert!(verify_rup_strict(sat.vars(), &[2, 0], &[]).is_err());
+        assert!(verify_rup_strict(sat.vars(), &[1, (sat.vars() * 2) as u32], &[]).is_err());
+        assert!(verify_rup_strict(sat.vars(), sat.orig(), &[2, a]).is_err());
+        assert!(verify_rup_strict(sat.vars(), sat.orig(), &[1, (sat.vars() * 2) as u32]).is_err());
+        assert!(verify_rup_strict(sat.vars(), sat.orig(), &[2, a, a]).is_err());
+        assert!(verify_rup_strict(sat.vars(), sat.orig(), &[2, a, a ^ 1]).is_err());
+        let mut extra = sat.proof().to_vec();
+        extra.extend([1, a]);
+        assert!(verify_rup_strict(sat.vars(), sat.orig(), &extra).is_err());
+        if !sat.proof().is_empty() {
+            assert!(verify_rup_strict(sat.vars(), sat.orig(), &[]).is_err());
+        }
+        // Contradiction directly in orig rejects trailing proof clauses.
+        let mut direct = Sat::new();
+        let x = direct.var();
+        direct.add(&[x]);
+        direct.add(&[x ^ 1]);
+        verify_rup_strict(direct.vars(), direct.orig(), &[]).unwrap();
+        assert!(verify_rup_strict(direct.vars(), direct.orig(), &[1, x]).is_err());
+        // SAT formula fails without contradiction.
+        let mut ok_sat = Sat::new();
+        let y = ok_sat.var();
+        ok_sat.add(&[y]);
+        assert!(verify_rup_strict(ok_sat.vars(), ok_sat.orig(), &[]).is_err());
     }
 
     #[test]

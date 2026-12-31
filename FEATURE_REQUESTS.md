@@ -287,11 +287,3 @@ Where one does not hold yet, the gap is a request below.
 - **Shape-parametric proofs.** Done when a loop claim is proved for every N (by symmetry or by
   induction over the shape), so that the production shape is no separate splice.
 ### Proof lockfile, bisect & adversarial contract audit
-
-- **Carry all SMT obligations through a dependency build.** `danger certificate` checks
-  multiple independent Boolean Rust postconditions per file. [Certified Cargo builds](docs/cli.md#replay-a-rust-dependency-contract-without-an-smt-solver)
-  replay them without a solver and keep distinct artifacts per source snapshot.
-  `danger lock --embed` includes the Alethe certificates for downstream builds
-  that receive no sidecars. Done when `prove`
-  exports its actual bitvector and array obligations, each dependency replays a complete
-  proof against regenerated queries, and missing or unsupported steps prevent a pass.

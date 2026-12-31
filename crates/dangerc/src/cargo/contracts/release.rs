@@ -220,7 +220,8 @@ fn replay(linked: &Linked) -> Result<usize, String> {
     }
     let mut proved = 0;
     for (source, program) in &linked.originals {
-        if program.contracted_fns().next().is_none() {
+        let count = contracts::contracted_fn_count(program);
+        if count == 0 && !contracts::has_contracts(program) {
             continue;
         }
         let rel = source
@@ -237,10 +238,10 @@ fn replay(linked: &Linked) -> Result<usize, String> {
                 && e.proof_sha256.is_some()
         }) {
             return Err(format!(
-                "missing locked Boolean contract certificate for {rel}"
+                "missing locked contract certificate for {rel}"
             ));
         }
-        proved += program.contracted_fns().count();
+        proved += count;
     }
     if proved == 0 {
         return Err("expected at least one certified contract".into());

@@ -330,3 +330,120 @@ fn reads_agree_as_needed_or_all_at_once() {
     }
     assert!(said.iter().all(|n| *n > 200), "{said:?}");
 }
+
+#[test]
+fn bvsdiv_and_bvsrem_match_z3_on_signed_edge_cases() {
+    let mut z3 = super::super::Solver::start(std::time::Instant::now() + super::super::GUARD).unwrap();
+    let meter = super::super::Meter::new(u64::MAX / 2, std::time::Instant::now() + super::super::GUARD);
+    let vals = [0u8, 1, 2, 3, 7, 127, 128, 129, 250, 253, 254, 255];
+    for &a in &vals {
+        for &b in &vals {
+            let script_div = format!(
+                "(set-logic QF_BV)\n(declare-const x (_ BitVec 8))\n(assert (= x (bvsdiv (_ bv{a} 8) (_ bv{b} 8))))\n"
+            );
+            let mut own = Own::new();
+            assert_eq!(own.check(&script_div, 1_000_000), Some(true));
+            let own_div = own.told(&["x".into()]).unwrap()[0].clone();
+            let script_check = format!(
+                "(set-logic QF_BV)\n(assert (not (= (bvsdiv (_ bv{a} 8) (_ bv{b} 8)) {own_div})))\n"
+            );
+            z3.reset().unwrap();
+            z3.send(&script_check).unwrap();
+            assert_eq!(z3.check(&meter).unwrap(), super::super::Verdict::Unsat, "bvsdiv({a}, {b}) -> {own_div}");
+
+            let script_rem = format!(
+                "(set-logic QF_BV)\n(declare-const x (_ BitVec 8))\n(assert (= x (bvsrem (_ bv{a} 8) (_ bv{b} 8))))\n"
+            );
+            let mut own = Own::new();
+            assert_eq!(own.check(&script_rem, 1_000_000), Some(true));
+            let own_rem = own.told(&["x".into()]).unwrap()[0].clone();
+            let script_check = format!(
+                "(set-logic QF_BV)\n(assert (not (= (bvsrem (_ bv{a} 8) (_ bv{b} 8)) {own_rem})))\n"
+            );
+            z3.reset().unwrap();
+            z3.send(&script_check).unwrap();
+            assert_eq!(z3.check(&meter).unwrap(), super::super::Verdict::Unsat, "bvsrem({a}, {b}) -> {own_rem}");
+        }
+    }
+}
+
+#[test]
+fn export_and_replay_rup_cover_bv_arrays_and_reject_tampering() {
+    let parse_cert = |s: &str| -> (Option<String>, String, usize, String, Vec<Vec<u32>>) {
+        let mut r = Reader { text: s, at: 0 };
+        r.expect("(").ok().unwrap();
+        r.expect("danger-rup-v1").ok().unwrap();
+        let mut ob = None;
+        let mut tok = r.next().unwrap();
+        if tok == ":obligation" {
+            ob = Some(r.next().unwrap().to_owned());
+            tok = r.next().unwrap();
+        }
+        assert_eq!(tok, ":query-sha256");
+        let qsha = r.next().unwrap().to_owned();
+        assert_eq!(r.next().unwrap(), ":vars");
+        let vars: usize = r.next().unwrap().parse().unwrap();
+        assert_eq!(r.next().unwrap(), ":orig-sha256");
+        let osha = r.next().unwrap().to_owned();
+        assert_eq!(r.next().unwrap(), ":proof");
+        r.expect("(").ok().unwrap();
+        let mut clauses = Vec::new();
+        loop {
+            let t = r.next().unwrap();
+            if t == ")" {
+                break;
+            }
+            assert_eq!(t, "(");
+            let mut cl = Vec::new();
+            loop {
+                let l = r.next().unwrap();
+                if l == ")" {
+                    break;
+                }
+                cl.push(l.parse().unwrap());
+            }
+            clauses.push(cl);
+        }
+        r.expect(")").ok().unwrap();
+        assert!(r.next().is_none());
+        (ob, qsha, vars, osha, clauses)
+    };
+
+    // Bitvector XOR cancellation (produces non-empty CDCL proof).
+    let bv = "(set-logic QF_BV)\n; comment allowed\n(declare-const a (_ BitVec 32))\n(declare-const b (_ BitVec 32))\n(assert (not (= (bvxor (bvxor a b) b) a)))\n(check-sat)\n";
+    let cert = export_rup(Some("xor::ok"), bv).unwrap();
+    let (ob, qsha, vars, osha, clauses) = parse_cert(&cert);
+    replay_rup_parts(Some("xor::ok"), bv, ob.as_deref(), &qsha, vars, &osha, &clauses).unwrap();
+    // Reject wrong obligation, tampered query, tampered vars/orig hash, extra clause.
+    assert!(replay_rup_parts(Some("xor::other"), bv, ob.as_deref(), &qsha, vars, &osha, &clauses).is_err());
+    assert!(replay_rup_parts(Some("xor::ok"), &format!("{bv} "), ob.as_deref(), &qsha, vars, &osha, &clauses).is_err());
+    assert!(replay_rup_parts(Some("xor::ok"), bv, ob.as_deref(), &qsha, vars + 1, &osha, &clauses).is_err());
+    assert!(replay_rup_parts(Some("xor::ok"), bv, ob.as_deref(), &qsha, vars, &"0".repeat(64), &clauses).is_err());
+    let mut extra = clauses.clone();
+    extra.push(vec![0]);
+    assert!(replay_rup_parts(Some("xor::ok"), bv, ob.as_deref(), &qsha, vars, &osha, &extra).is_err());
+    if !clauses.is_empty() {
+        let mut dropped = clauses.clone();
+        dropped.pop();
+        assert!(replay_rup_parts(Some("xor::ok"), bv, ob.as_deref(), &qsha, vars, &osha, &dropped).is_err());
+    }
+
+    // 64-bit array read-over-write.
+    let arr = "(set-logic QF_ABV)\n(declare-const m (Array (_ BitVec 64) (_ BitVec 8)))\n(declare-const i (_ BitVec 64))\n(declare-const j (_ BitVec 64))\n(declare-const v (_ BitVec 8))\n(assert (not (= (select (store m i v) i) v)))\n(check-sat)\n";
+    let cert_arr = export_rup(None, arr).unwrap();
+    let (ob, qsha, vars, osha, clauses) = parse_cert(&cert_arr);
+    replay_rup_parts(None, arr, ob.as_deref(), &qsha, vars, &osha, &clauses).unwrap();
+
+    // Trivial UNSAT.
+    let trivial = "(set-logic QF_ABV)\n(assert false)\n(check-sat)\n";
+    let cert_t = export_rup(Some("triv"), trivial).unwrap();
+    let (ob, qsha, vars, osha, clauses) = parse_cert(&cert_t);
+    replay_rup_parts(Some("triv"), trivial, ob.as_deref(), &qsha, vars, &osha, &clauses).unwrap();
+
+    // SAT, unsupported command, sort mismatch, trailing token, wide symbolic div all fail.
+    assert!(export_rup(None, "(set-logic QF_BV)\n(declare-const x (_ BitVec 8))\n(assert (= x #x01))\n(check-sat)\n").is_err());
+    assert!(export_rup(None, "(set-logic QF_BV)\n(reset)\n(check-sat)\n").is_err());
+    assert!(export_rup(None, "(set-logic QF_BV)\n(define-fun f () (_ BitVec 8) (_ bv1 16))\n(assert false)\n(check-sat)\n").is_err());
+    assert!(export_rup(None, "(set-logic QF_BV)\n(assert false)\n(check-sat)\n(assert true)\n").is_err());
+    assert!(export_rup(None, "(set-logic QF_BV)\n(declare-const x (_ BitVec 32))\n(declare-const y (_ BitVec 32))\n(assert (= (bvudiv x y) x))\n(check-sat)\n").is_err());
+}
