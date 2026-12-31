@@ -32,12 +32,19 @@ pub(super) struct Claim {
     pub width: Expr,
 }
 
+pub(super) enum Policy {
+    // Arity and disjunction of conjunctions of (argument index, negated).
+    Flags(usize, Vec<Vec<(usize, bool)>>),
+    Tags(BTreeSet<String>),
+}
+
 #[derive(Default)]
 pub(super) struct Module {
     pub files: BTreeSet<String>,
     pub plans: BTreeMap<String, Plan>,
     pub claims: BTreeMap<String, Claim>,
     pub executor: String,
+    pub policies: BTreeMap<String, Policy>,
     pub values: BTreeMap<String, (String, Vec<u64>)>,
     pub gates: BTreeMap<String, String>,
     pub serial: BTreeMap<String, String>,
@@ -345,11 +352,65 @@ impl<'a> Parser<'a> {
             width,
         })
     }
+    fn policy(&mut self) -> Result<Policy> {
+        if self.take("=") {
+            let mut tags = BTreeSet::new();
+            loop {
+                let token = &self.next()?.text;
+                let Some(tag) = token.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                    return self.fail("expected quoted policy tag");
+                };
+                if tag.contains('\\') || !tags.insert(tag.to_owned()) {
+                    return self.fail("expected distinct unescaped policy tags");
+                }
+                if !self.take("or") {
+                    return Ok(Policy::Tags(tags));
+                }
+            }
+        }
+        self.need("(")?;
+        let mut args = BTreeMap::new();
+        loop {
+            let index = args.len();
+            let arg = self.name()?;
+            self.insert(&mut args, arg, index)?;
+            if !self.take(",") {
+                break;
+            }
+        }
+        self.need(")")?;
+        self.need("=")?;
+        let mut clauses = Vec::new();
+        loop {
+            let mut terms = Vec::new();
+            loop {
+                let negated = self.take("!");
+                let Some(&index) = args.get(&self.name()?) else {
+                    return self.fail("unknown policy argument");
+                };
+                terms.push((index, negated));
+                if !self.take("and") {
+                    break;
+                }
+            }
+            clauses.push(terms);
+            if !self.take("or") {
+                return Ok(Policy::Flags(args.len(), clauses));
+            }
+        }
+    }
     fn executor(&mut self, m: &mut Module) -> Result<()> {
         m.executor = self.name()?;
         self.need("{")?;
         while !self.take("}") {
-            if self.take("include") {
+            if self.take("policy") {
+                let name = self.name()?;
+                if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    return self.fail("expected ASCII policy name");
+                }
+                let policy = self.policy()?;
+                self.insert(&mut m.policies, name, policy)?;
+            } else if self.take("include") {
                 let path = self.next()?.text.trim_matches('"');
                 if !path.ends_with(".dg") || !m.files.insert(path.to_string()) {
                     return self.fail("expected a unique .dg path");

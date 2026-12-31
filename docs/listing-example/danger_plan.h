@@ -16,11 +16,18 @@ const char * danger_plan_cancel(DangerPlan *);
 // Dispatch a request ("id resource partition inputs"), "install id", "wait", "end", or
 // nullptr on error. Copy this borrowed string before the next handle call.
 const char * danger_plan_next(DangerPlan *);
-// Alternative to next(): enter locked. submit may unlock but must relock before
-// returning 0 (accepted) or nonzero (fatal). event is borrowed until it returns.
+// Alternative to next(): serialize all handle access with one host lock. submit
+// enters locked and may unlock but must relock before returning 0 (accepted)
+// or nonzero (fatal). Until then, only dispatch, done, release, cancel, status,
+// run_inline and last_error may reenter this handle, inline or on another thread holding
+// the lock. event stays valid through nested calls until submit returns.
+// Never reenter from a trace sink. Close only after all calls and workers exit.
 // effects_only=1 defers held listings; installs are always sent with held=0.
 typedef int (*DangerPlanSubmit)(void * context, const char * event, int held);
 int danger_plan_dispatch(DangerPlan *, int effects_only, DangerPlanSubmit submit, void * context);
+// Query under the host lock before submission. Run on the caller after unlocking
+// (1) only for an active held listing from a one-partition root; otherwise 0.
+int danger_plan_run_inline(const DangerPlan *, size_t id);
 // Submit one completion after draining to "wait". Nonzero is fatal.
 int danger_plan_done(DangerPlan *, size_t id, const char * reply);
 // After finishing an issued install, release its partition and refill.

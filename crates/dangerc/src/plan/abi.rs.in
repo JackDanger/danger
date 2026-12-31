@@ -145,6 +145,14 @@ pub unsafe extern "C" fn danger_plan_next(h: *mut Handle) -> *const c_char {
     }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn danger_plan_run_inline(h: *const Handle, id: usize) -> i32 {
+    let Some(h) = h.as_ref() else { return 0 };
+    let m = &h.machine;
+    // Count the original partitions, not the remaining work or available lanes.
+    (h.status == 0 && m.tasks[0].reply.len() == 1 && m.held.contains_key(&id) && m.active.contains(&id)) as i32
+}
+
 type Submit = unsafe extern "C" fn(*mut c_void, *const c_char, i32) -> i32;
 
 #[no_mangle]
@@ -153,17 +161,20 @@ pub unsafe extern "C" fn danger_plan_dispatch(
 ) -> i32 {
     if h.is_null() { return -1; }
     let Some(submit) = submit else { return (*h).fail("null submit callback".into()) };
+    // Only owned data escapes this helper: submit may unlock or reenter.
+    fn step(h: &mut Handle, effects_only: bool) -> std::result::Result<(CString, bool), i32> {
+        if h.status == 1 { return Err(0); }
+        if h.status != 0 { return Err(-1); }
+        match h.take_submission(effects_only) {
+            Ok(Some(event)) => Ok(event),
+            Ok(None) => Err(0),
+            Err(e) => Err(h.fail(e)),
+        }
+    }
     loop {
-        // Own the event and end the handle borrow before the host can unlock.
-        let (event, held) = {
-            let handle = &mut *h;
-            if handle.status == 1 { return 0; }
-            if handle.status != 0 { return -1; }
-            match handle.take_submission(effects_only != 0) {
-                Ok(Some(event)) => event,
-                Ok(None) => return 0,
-                Err(e) => return handle.fail(e),
-            }
+        let (event, held) = match step(&mut *h, effects_only != 0) {
+            Ok(event) => event,
+            Err(status) => return status,
         };
         if submit(context, event.as_ptr(), held as i32) != 0 {
             return (*h).fail("submission rejected".into());

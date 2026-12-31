@@ -677,6 +677,13 @@ int main() {
 #[cfg(target_os = "linux")]
 fn cpp_runtime_to_checker() {
     let t = Test::new("abi");
+    let with_policy = |p| EXECUTOR.replace("executor Store {", &format!("executor Store {{ {p}"));
+    t.write("executor.dg", &with_policy("policy test(a) = b;"));
+    t.run(&["--emit-runtime"], 4, "unknown policy argument");
+    t.write(
+        "executor.dg",
+        &with_policy(r#"policy test(a,b,c) = !a or b and c; policy tag = "x" or "a b";"#),
+    );
     t.write(
         "runtime.rs",
         &t.run(&["--emit-runtime"], 0, "danger_plan_next"),
@@ -693,6 +700,8 @@ fn cpp_runtime_to_checker() {
 #include <deque>
 #include <string>
 #include <cassert>
+#include <mutex>
+#include <thread>
 void sink(void *ctx, const char *line) {
     assert(line && std::string(line).find_first_of("\r\n")==std::string::npos);
     auto &trace=*static_cast<std::string *>(ctx);
@@ -769,6 +778,8 @@ struct Pool {
     int mode;
     int listings=0, installs=0, effects=0;
     bool assisting=false;
+    std::mutex mutex;
+    std::unique_lock<std::mutex> lock{mutex};
 };
 
 int submit(void *ctx, const char *event, int held) {
@@ -787,8 +798,19 @@ int submit(void *ctx, const char *event, int held) {
             assert(danger_plan_dispatch(p.h,0,submit,ctx)==(p.mode ? -1 : 0));
         } else if (id<=2) {
             assert(held==1 && !p.assisting && id==++p.listings);
+            assert(!danger_plan_run_inline(p.h,id)); // Even after the first release.
             if (p.mode==1) return 7;
             if (p.mode==2) { danger_plan_cancel(p.h); return 0; }
+            if (p.mode==3) {
+                p.lock.unlock();
+                std::thread([&p] {
+                    std::lock_guard guard(*p.lock.mutex());
+                    assert(std::string(danger_plan_cancel(p.h))=="request:1 request:2 held:1 held:2");
+                }).join();
+                p.lock.lock();
+                assert(s==event && danger_plan_status(p.h)==2);
+                return 0;
+            }
             // The other listing must already be active, but stay buffered
             // while this worker runs its effects and install inline.
             assert(!danger_plan_done(p.h,id,id==1 ? "a" : "-"));
@@ -807,7 +829,25 @@ int submit(void *ctx, const char *event, int held) {
 }
 
 void dispatch_tests() {
-    for (int mode : {0,1,2}) {
+    std::string single_trace;
+    auto *single=open_plan(single_trace);
+    auto inline_submit=[](void *ctx, const char *event, int held) {
+        auto *h=static_cast<DangerPlan *>(ctx);
+        std::string s=event;
+        if (s.rfind("install ",0)==0) {
+            assert(!held && !danger_plan_run_inline(h,1));
+            return danger_plan_release(h,std::stoul(s.substr(8)));
+        }
+        auto id=std::stoul(s);
+        assert(held==(id==1));
+        assert(danger_plan_run_inline(h,id)==held);
+        return danger_plan_done(h,id,!id ? "p" : held ? "a" : "-");
+    };
+    assert(!danger_plan_dispatch(single,0,inline_submit,single));
+    assert(danger_plan_status(single)==1);
+    danger_plan_close(single);
+
+    for (int mode : {0,1,2,3}) {
         std::string trace;
         Pool p{open_plan(trace),mode};
         auto callback=submit;
@@ -826,7 +866,14 @@ void dispatch_tests() {
     }
 }
 
+extern "C" bool danger_policy_test(bool, bool, bool);
+extern "C" bool danger_policy_tag(const char *, std::size_t);
 int main() {
+    assert(danger_policy_test(false,false,false));
+    assert(!danger_policy_test(true,true,false));
+    assert(danger_policy_test(true,true,true));
+    assert(danger_policy_tag("a b",3) && danger_policy_tag("x",1));
+    assert(!danger_policy_tag("x\0",2) && !danger_policy_tag(nullptr,0));
     dispatch_tests();
     assert(!danger_plan_open("absent"));
     cancellation(false);
@@ -874,6 +921,7 @@ int main() {
             "c++",
             vec![
                 "-std=c++17",
+                "-pthread",
                 "driver.cpp",
                 "-L.",
                 "-lruntime",

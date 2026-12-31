@@ -284,6 +284,23 @@ chain; a packed path traverses at most one chain per level (at most 64 levels
 for u64 inputs). Distinct resources occur at most once along such a chain.
 Concrete gates, plants and replay still run with expansion limits.
 
+### Executor policies
+
+A root executor can also declare pure predicates between listing passes:
+
+```dg
+policy retry(done, pending) = !done or pending;
+policy blocked = "wrong generation" or "foreign owner";
+```
+
+`--emit-runtime` exports these as `extern "C" bool danger_policy_retry(bool, bool)`
+and `extern "C" bool danger_policy_blocked(const char *, size_t)`. Use ASCII
+policy names. Flag arguments follow declaration order; `!` binds before `and`,
+then `or` (no grouping). Tag lists match exact UTF-8 bytes of unescaped
+quoted strings. Supply a readable slice for the call (null only at zero length).
+Neither form needs a handle or allocates. The host supplies facts and clocks;
+the predicates neither advance a listing nor enter its trace or cost proof.
+
 ### Generated runtime for C++
 
 ```sh
@@ -311,11 +328,22 @@ listing; ordinary requests and `install ID` notifications get 0. Use mode 0
 normally. Inside a held worker, mode 1 lets you assist inline: it skips held
 listings, leaving them queued for a mode 0 caller. Make sure that caller runs.
 
-`submit` may drop the lock to enqueue work, but must reacquire it before
-returning. Other threads and inline workers may complete work and reenter
-`dispatch` under the same lock, even before `submit` returns. Each call uses
-its own callback and context for whichever pending events it takes. The event
-string stays valid through that callback only; copy it for asynchronous use.
+For caller-owned locks, query `danger_plan_run_inline(handle, id)` under the
+lock before submitting a request. A 1 directs the host to run it on the caller
+thread after unlocking; 0 uses normal transport. Only an active held listing
+for a single partition in the original root reply gets 1, never its effects
+or the last remaining partition of a larger reply. This does not change `held`.
+
+Serialize all handle access with one host lock. `submit` enters locked and
+may unlock but must reacquire the lock before returning. While it is active,
+only `dispatch`, `done`, `release`, `cancel`, `status`, `run_inline` and `last_error` may
+reenter the same handle, always under that lock. This includes completing the
+current event inline and another thread cancelling while `submit` is unlocked.
+The trace sink must never reenter, and may run on the cancelling thread.
+Dispatch holds no handle borrow or queue iterator across `submit`; it checks
+status again before taking another event. Each call uses its own callback and
+context. The event string survives nested calls until that callback returns;
+copy it for asynchronous use.
 Never throw across the ABI or close until all calls and workers have returned.
 Return 0 for acceptance, nonzero for rejection (do not complete rejected work).
 Dispatch returns 0 on success (check status for end), -1 on error, cancellation
