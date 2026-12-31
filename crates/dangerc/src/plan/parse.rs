@@ -232,11 +232,37 @@ impl<'a> Parser<'a> {
                     self.need(";")?;
                 }
             }
+            let hold = if self.take("hold") {
+                if !mode.supports_hold() {
+                    return self.fail("hold requires a plain items listing or a segmented listing");
+                }
+                let field = |p: &mut Self, key: &str| -> Result<u64> {
+                    p.need(key)?;
+                    p.need("(")?;
+                    let value = p.constant()?;
+                    p.need(")")?;
+                    Ok(value)
+                };
+                let limit = field(self, "lane")?;
+                self.need("until")?;
+                self.need("install")?;
+                let hold = super::runtime::Hold {
+                    limit,
+                    capacity: field(self, "capacity")?,
+                    blocked: field(self, "blocked")?,
+                    pool: field(self, "pool")?,
+                };
+                self.need(";")?;
+                Some(hold)
+            } else {
+                None
+            };
             Some(Listing {
                 root,
                 partition,
                 mode,
                 stages,
+                hold,
             })
         } else {
             None

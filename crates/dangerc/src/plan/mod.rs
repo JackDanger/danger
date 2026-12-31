@@ -158,6 +158,9 @@ impl Module {
         let mut dag = definition.bind(args)?;
         let mut extra = String::new();
         let mut witness = None;
+        if all_n || definition.listing.is_some() {
+            symbolic::prove(definition, claim).map_err(|e| format!("{gate}.all_n: {e}"))?;
+        }
         let node_json = if let Some(spec) = &definition.listing {
             (machine, extra, witness) = replay::expand(spec, &mut dag, trace, plant)?;
             replay::graph(&machine, &mut dag)
@@ -165,7 +168,6 @@ impl Module {
             nodes(&dag)
         };
         if all_n || definition.listing.is_some() {
-            symbolic::prove(definition, claim).map_err(|e| format!("{gate}.all_n: {e}"))?;
             extra.push_str("\"all_n\":true,");
         }
         if !dag.work.keys().eq(claim.work.keys()) {

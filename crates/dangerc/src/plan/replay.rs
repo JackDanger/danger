@@ -60,6 +60,7 @@ fn replay(m: &mut Machine, sid: &str, body: &str) -> Result<()> {
                 }
             }
             [_, "done", _, reply] => m.complete(id, reply)?,
+            [_, "release", _] => m.release(id)?,
             _ => return Err(format!("invalid event: {line}")),
         }
     }
@@ -92,6 +93,9 @@ fn sample(m: &mut Machine, serial: bool) -> Result<()> {
             _ => "-".into(),
         };
         m.complete(id, &reply)?;
+        while let Some(&partition) = m.installs.first() {
+            m.release(partition)?;
+        }
     }
     Ok(())
 }
@@ -175,8 +179,12 @@ pub(super) fn expand<'a>(
         Mode::ItemPages(_, n) | Mode::ItemSegments(n) => format!(r#","item_stages":{n}"#),
         _ => String::new(),
     };
+    let hold = spec.hold.map_or_else(String::new, |h| format!(
+        r#","hold":{{"resource":"lane","until":"install","limit":{},"capacity":{},"blocked":{},"pool":{}}}"#,
+        h.limit, h.capacity, h.blocked, h.pool
+    ));
     let extra = format!(
-        r#""statement":{},"contract":{{"schema":"danger.listing.v1","root":{},"partition":{},"mode":"{mode}","size":{size}{split},"stages":[{}]}},"survivors":{{{survivors}}},"#,
+        r#""statement":{},"contract":{{"schema":"danger.listing.v1","root":{},"partition":{},"mode":"{mode}","size":{size}{split},"stages":[{}]{hold}}},"survivors":{{{survivors}}},"#,
         trace.map_or("null".into(), |(s, _)| q(s)),
         q(&spec.root),
         q(&spec.partition),

@@ -841,9 +841,48 @@ fn check_static_zero_subsets(
     Ok(true)
 }
 
+// Width positivity is proved by check_widths. After the root, each held
+// partition has an active listing, an enabled install, or a finite local DAG.
+// A minimal unfinished node is active or ready: segment joins only depend
+// on earlier stages in this partition, never on another lane.
+fn prove_hold(l: &Listing, h: super::runtime::Hold) -> Result<()> {
+    if !l.mode.supports_hold() || l.stages.is_empty() {
+        return Err("hold requires item or segment chains".into());
+    }
+    if h.limit == 0 || h.limit > h.capacity {
+        return Err("hold requires 0 < lane limit <= capacity".into());
+    }
+    // Only admission increments held. The maximum product of two u64s
+    // fits exactly, even when the proposed bound is invalid.
+    let demand = u128::from(h.limit) * u128::from(h.blocked);
+    if demand > u128::from(h.pool) {
+        return Err(format!("hold: lane limit * blocked = {demand} exceeds pool {}", h.pool));
+    }
+    // Exhaust the selector's quotient, not a bounded listing: it observes
+    // only saturation and queue nonemptiness. With no active request or
+    // enabled install, unfinished work implies a child or an unheld queue
+    // with zero lanes occupied. Each event spends one of finitely many
+    // starts, completions or releases, so completion fairness suffices.
+    for held in [0, h.limit] {
+        for waiting in [None, Some(1)] {
+            if h.choose(held, Some(2), waiting) != Some(2) {
+                return Err("held item can be blocked or bypassed".into());
+            }
+            let admission = if held == 0 { waiting } else { None };
+            if h.choose(held, None, waiting) != admission {
+                return Err("unsafe or stalled partition admission".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn prove_listing(plan: &Plan, claim: &Claim, l: &Listing, param_vars: &BTreeMap<String, i128>, extra_vals: &BTreeSet<u64>) -> Result<()> {
     if plan.params.iter().any(|(_, w)| !*w) {
         return Err("listing cardinalities must come from replies".into());
+    }
+    if let Some(h) = l.hold {
+        prove_hold(l, h)?;
     }
     let mut resources: BTreeSet<&str> = BTreeSet::new();
     let mut expected_work: BTreeMap<&str, Affine> = BTreeMap::new();

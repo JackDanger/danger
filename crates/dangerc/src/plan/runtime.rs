@@ -18,6 +18,18 @@ impl Mode {
     pub fn is_segmented(self) -> bool {
         matches!(self, Mode::Segments | Mode::ItemSegments(_))
     }
+
+    pub fn supports_hold(self) -> bool {
+        matches!(self, Mode::Items) || self.is_segmented()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Hold {
+    pub limit: u64,
+    pub capacity: u64,
+    pub blocked: u64,
+    pub pool: u64,
 }
 
 #[derive(Clone)]
@@ -26,6 +38,7 @@ pub struct Listing {
     pub partition: String,
     pub stages: Vec<String>,
     pub mode: Mode,
+    pub hold: Option<Hold>,
 }
 
 #[derive(Clone)]
@@ -53,6 +66,9 @@ pub struct Machine {
     ready: BTreeSet<usize>,
     pub active: BTreeSet<usize>,
     completed: usize,
+    // Partition listing ID -> number of unfinished requests (including listing).
+    held: BTreeMap<usize, usize>,
+    pub installs: BTreeSet<usize>,
     seen: BTreeSet<(String, String)>,
     survivors: BTreeMap<String, Input>,
 }
@@ -84,6 +100,8 @@ impl Machine {
             ready: BTreeSet::new(),
             active: BTreeSet::new(),
             completed: 0,
+            held: BTreeMap::new(),
+            installs: BTreeSet::new(),
             seen: BTreeSet::new(),
             survivors: BTreeMap::new(),
         };
@@ -273,19 +291,56 @@ impl Machine {
             .map(|x| self.resolve(x))
             .collect()
     }
+    // The root allocates all partition IDs before any item stage.
+    fn child(&self) -> Option<usize> {
+        self.ready
+            .range(1 + self.tasks[0].reply.len()..)
+            .next()
+            .copied()
+    }
     pub fn next_ready(&self) -> Option<usize> {
         if self.active.len() as u64 >= self.width {
-            None
-        } else {
-            self.ready.first().copied()
+            return None;
+        }
+        let first = self.ready.first().copied();
+        match self.spec.hold {
+            Some(h) if first != Some(0) => h.choose(self.held.len() as u64, self.child(), first),
+            _ => first,
         }
     }
     pub fn finished(&self) -> bool {
-        self.completed == self.tasks.len()
+        self.completed == self.tasks.len() && self.held.is_empty()
+    }
+    pub fn release(&mut self, id: usize) -> Result<()> {
+        match self.held.get(&id) {
+            None => return Err(format!("unexpected release {id}")),
+            Some(0) => (),
+            Some(_) => return Err(format!("early release {id}: incomplete partition")),
+        }
+        self.held.remove(&id);
+        self.installs.remove(&id);
+        Ok(())
     }
     pub fn start(&mut self, id: usize) -> Result<String> {
+        if let Some(h) = self.spec.hold {
+            if id != 0 && id <= self.tasks[0].reply.len() && self.ready.contains(&id) {
+                let held = self.held.len() as u64;
+                if held >= h.limit {
+                    return Err(format!(
+                        "held: partition {id} exceeds lane limit {}",
+                        h.limit
+                    ));
+                }
+                if h.choose(held, self.child(), Some(id)) != Some(id) {
+                    return Err(format!("child priority: partition {id} before ready item"));
+                }
+            }
+        }
         if self.active.len() as u64 >= self.width || !self.ready.remove(&id) {
             return Err(format!("node {id} not ready, repeated or exceeds width"));
+        }
+        if self.spec.hold.is_some() && id != 0 && self.tasks[id].level == 0 {
+            self.held.insert(id, 1);
         }
         self.active.insert(id);
         let t = &self.tasks[id];
@@ -321,6 +376,7 @@ impl Machine {
         if t.level != 0 && names.len() != usize::from(t.produces) {
             return Err("wrong reply kind".into());
         }
+        let before = self.tasks.len();
         let segmented_listing = id != 0 && t.level == 0 && self.spec.mode.is_segmented();
         if segmented_listing {
             let mut pairs = Vec::with_capacity(names.len());
@@ -356,6 +412,16 @@ impl Machine {
                 self.expand(id, &p, &names)?;
             }
         }
+        if id != 0 && self.spec.hold.is_some() {
+            let owner = 1 + self.tasks[0].reply.binary_search(&p).unwrap();
+            let remaining = self.held.get_mut(&owner).ok_or("missing lane")?;
+            // Replace the listing with all its item and segment stages atomically.
+            *remaining += self.tasks.len() - before;
+            *remaining -= 1;
+            if *remaining == 0 {
+                self.installs.insert(owner);
+            }
+        }
         self.tasks[id].reply = names;
         for child in std::mem::take(&mut self.tasks[id].children) {
             self.tasks[child].pending -= 1;
@@ -365,5 +431,11 @@ impl Machine {
         }
         self.completed += 1;
         Ok(())
+    }
+}
+
+impl Hold {
+    pub fn choose(self, held: u64, child: Option<usize>, waiting: Option<usize>) -> Option<usize> {
+        child.or(if held < self.limit { waiting } else { None })
     }
 }

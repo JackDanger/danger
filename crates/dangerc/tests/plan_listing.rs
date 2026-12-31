@@ -88,6 +88,75 @@ fn asynchronous_refill_and_conformance() {
     assert_eq!(out.matches(r#""trace":true"#).count(), 2);
 }
 
+const HOLD: &str = "hold lane(8) until install capacity(16) blocked(1) pool(8);";
+
+#[test]
+fn partition_lifetime_and_admission() {
+    let t = Test::new("lanes");
+    t.trace("install", INSTALL, 0, r#""hold":{"resource":"lane","until":"install","limit":8,"capacity":16,"blocked":1,"pool":8}"#);
+    for (from, to, reason) in [
+        ("s done 1 b,a", "s release 1", "early release"),
+        ("s done 4 -", "s release 1", "early release"),
+        ("s release 1", "s release 2", "unexpected release"),
+        ("s release 1\n", "", "incomplete"),
+        ("s release 1", "s release 3", "unexpected release"),
+        ("s release 1", "s release 01", "noncanonical"),
+    ] {
+        t.trace("install", &INSTALL.replace(from, to), 4, reason);
+    }
+    let legacy = INSTALL.replace("s release 2\ns release 1\n", "");
+    t.write("executor.dg", &EXECUTOR.replace(HOLD, ""));
+    assert!(!t.trace("install", &legacy, 0, "pass").contains("\"hold\""));
+    t.trace("install", INSTALL, 4, "unexpected release");
+
+    let run = "begin install s\ns start 0 keeper.partitions - -\ns done 0 p,q\n\
+               s start 1 keeper.parts p -\ns done 1 a\ns start 3 s3.list p a\n\
+               s done 3 -\ns start 4 s3.load p a\ns done 4 -\ns release 1\n\
+               s start 2 keeper.parts q -\ns done 2 -\ns release 2\nend s\n";
+    t.write("executor.dg", &EXECUTOR.replace("lane(8)", "lane(1)"));
+    t.trace("install", run, 0, "pass");
+    for event in ["s done 1 a", "s done 4 -"] {
+        let bad = run.replace(event, &format!("{event}\ns start 2 keeper.parts q -"));
+        t.trace("install", &bad, 4, "statement s: held:");
+    }
+    t.trace(
+        "install",
+        &run.replace("s release 2\n", ""),
+        4,
+        "incomplete",
+    );
+    t.write("executor.dg", EXECUTOR);
+    t.trace("install", run, 4, "active:");
+    let bypass = INSTALL
+        .replace("q,p", "q,p,r")
+        .replace("3 s3.list p a", "3 keeper.parts r -");
+    t.trace("install", &bypass, 4, "child priority");
+}
+
+#[test]
+fn exact_hold_bounds() {
+    let t = Test::new("hold-proof");
+    for (from, to, reason) in [
+        ("lane(8)", "lane(0)", "lane limit"),
+        ("capacity(16)", "capacity(7)", "capacity"),
+        ("pool(8)", "pool(7)", "exceeds pool"),
+        (
+            "blocked(1)",
+            "blocked(2305843009213693952)",
+            "18446744073709551616 exceeds pool",
+        ),
+        ("items s3.list", "fold s3.list", "plain items"),
+    ] {
+        t.write("executor.dg", &EXECUTOR.replace(from, to));
+        t.run(&["--all-n"], 4, reason);
+    }
+    t.write(
+        "executor.dg",
+        &EXECUTOR.replace("blocked(1) pool(8)", "blocked(0) pool(0)"),
+    );
+    t.run(&["--all-n"], 0, "pass");
+}
+
 #[test]
 fn ragged_batches_and_actual_merge_outputs() {
     let t = Test::new("packing");
@@ -408,6 +477,15 @@ end g
     ] {
         t.trace("iseg", &iseg_trace.replace(from, to), 4, reason);
     }
+
+    let held = spec.replace("schedule work_conserving", &format!("{HOLD}\n    schedule work_conserving"));
+    t.write("executor.dg", &held);
+    let joined = iseg_trace.replace("end g", "g release 1\nend g");
+    t.trace("iseg", &joined, 0, r#""hold":{"resource":"lane""#);
+    t.trace("iseg", &iseg_trace.replace("g done 9 -", "g release 1"), 4, "early release");
+    let direct = "begin seg s\ns start 0 keeper.partitions - -\ns done 0 p\ns start 1 keeper.dead p -\ns done 1 a:x,a:y\ns start 2 s3.delete_seg p a:x,a:y\ns done 2 -\ns start 3 keeper.remove p a:x,a:y\ns done 3 -\ns release 1\nend s\n";
+    t.trace("seg", direct, 0, r#""mode":"segments""#);
+    t.trace("seg", &direct.replace("s done 3 -", "s release 1"), 4, "early release");
 }
 
 #[test]
@@ -585,6 +663,12 @@ int main() {
     for (;;) {
         std::string s=danger_plan_next(h);
         if (s=="end") break;
+        if (s.rfind("install ",0)==0) {
+            auto id=std::stoul(s.substr(8));
+            assert(!danger_plan_release(h,id));
+            std::cout << "test release " << id << '\n';
+            continue;
+        }
         if (s!="wait") {
             std::cout << "test start " << s << '\n';
             outstanding.push_back(std::stoul(s));

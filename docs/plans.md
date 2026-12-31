@@ -184,6 +184,42 @@ for a [fold](reclaim-example/drop.trace) and [page joins](reclaim-example/gc.tra
   input or carry. No group waits on any unrelated group. B and K are
   constant expressions up to 2^32-1. More stages use comma separation.
 
+### Held partition lanes
+
+Optionally put `hold lane(8) until install capacity(16) blocked(1) pool(8);`
+after `items`, `segments`, or `items` followed by `segments`, before `schedule`.
+The four constants are the lane
+limit L, available lanes, blocked threads per held partition and reserved
+pool size. The contract gains `"hold":{"resource":"lane","until":"install","limit":8,"capacity":16,"blocked":1,"pool":8}` only in this case.
+
+Partition start takes one lane. The listing reply frees a request slot, **not**
+the lane. After that partition's listing and all item and segment stages finish,
+complete its local install and record `SID release PARTITION_ID` exactly once
+before `end`, even for an empty partition. Use the decimal listing node ID, not
+its name. Install and release do not consume request slots or add DAG effects.
+Release can be delayed and does not require unrelated partitions to finish.
+
+Start ready item and segment stages before new partitions. At each completion,
+`ready` counts active requests, runnable children and at most `L - held`
+waiting listings (or the root initially). Thus `active == min(w, ready)`
+allows idle slots when lanes are full and no children are waiting. Refill
+on release as well as on replies.
+
+For all finite replies, admission alone increases held, only below L; release
+removes a held ID. The gate checks `0 < L <= capacity` and `L * blocked <= pool`
+using an exact double-width product. To see progress, fix the eventual replies.
+There are `1 + p + n * item_stages + segments * segment_stages` requests
+(count absent stages as zero), each started and completed once, plus `p` releases.
+Each event reduces the remaining event count, including events not yet revealed.
+The root can start at positive width. Thereafter each held partition has an
+active listing, an enabled install, or a minimal unfinished stage that is active
+or runnable without a lane: no join depends on another partition. If nothing
+is active, a runnable child has priority even at saturation. With no holds,
+any waiting partition can start. Thus no unfinished state is stuck. Assuming
+active requests and enabled installs eventually finish, all partitions release.
+This assumes children can progress independently of those blocked threads;
+it does not prove fairness of an external pool or bound other users' threads.
+
 ### Trace wire format (`danger.listing.v1`)
 
 One or more consecutive blocks for the selected VALUE. Whitespace separates
@@ -210,9 +246,9 @@ end SID
   partition IDs in sorted order. A partition completion allocates its entire
   subtree in level, group, stage order. Starts must match the exact resource,
   partition and ordered inputs. Every ID starts and completes exactly once.
-- A completion releases dependencies immediately. Before **each** completion
-  all lanes must be occupied or no undispatched ready request may remain.
-  Choose any ready requests. A wave barrier leaving a lane idle fails, even
+- A completion releases dependencies immediately. Before **each** `done`
+  all request slots must be occupied or no admissible request may remain.
+  Choose any ready requests subject to held-lane priority. Underfill fails, even
   if work and critical path match. Protocol errors including underfill exit 4.
 - In `danger.plan.v1`, select `runs` with `trace:true`; require `pass`, exit 0
   and the expected statement set. Listing runs add `statement`, `contract`
@@ -254,7 +290,9 @@ Open one handle per statement by value name (null means unknown). Serialize
 handle calls on the coordinator. Drain `danger_plan_next` to `wait`, issuing
 each returned request asynchronously; copy the returned string before the
 next call. On **one** completion call `danger_plan_done`, then immediately
-refill. Only `end` is success. Abort on null or nonzero completion status;
+refill. For held plans `install ID` asks you to run that partition's install;
+when finished call `danger_plan_release(handle, ID)` and refill, not `done`.
+Only `end` is success. Abort on null or nonzero completion or release status;
 close once. See `crates/dangerc/tests/plan_listing.rs` for a compiled driver.
 
 The generated runtime embeds the checker's machine, not a second scheduling

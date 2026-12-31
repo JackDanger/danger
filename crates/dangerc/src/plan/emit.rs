@@ -10,7 +10,8 @@ pub(super) fn runtime(m: &Module) -> Result<ExitCode, String> {
             .listing
             .as_ref()
             .ok_or("runtime requires only listing plans")?;
-        writeln!(source,"{value:?} => Some(Machine::new(Listing {{ root:{:?}.into(), partition:{:?}.into(), mode:Mode::{:?}, stages:vec!{:?}.into_iter().map(String::from).collect() }}, {})),",l.root,l.partition,l.mode,l.stages,args[0]).unwrap();
+        let width = m.plans[name].bind(args)?.width;
+        writeln!(source,"{value:?} => Some(Machine::new(Listing {{ root:{:?}.into(), partition:{:?}.into(), mode:Mode::{:?}, hold:{:?}, stages:vec!{:?}.into_iter().map(String::from).collect() }}, {width})),",l.root,l.partition,l.mode,l.hold,l.stages).unwrap();
     }
     source.push_str("_=>None } }\n");
     source.push_str(include_str!("abi.rs.in"));
