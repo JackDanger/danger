@@ -53,8 +53,8 @@ const LISTED: usize = 48;
 #[derive(Clone, Debug)]
 pub(crate) enum Fate {
     Proved,
-    /// A step from a state where every assumed claim holds breaks it.
-    Broken(Vec<Cti>),
+    /// A step from a state where every assumed claim holds breaks it, with a real run if BMC/BFS finds one.
+    Broken(Vec<Cti>, Option<super::saved::run::Run>),
     /// It does not hold at the start.
     Initial(String),
     /// z3 could not say, across these steps.
@@ -339,8 +339,8 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
             }
             for (g, cti) in answers.broken {
                 if alive[g] {
-                    match fates[g].get_or_insert_with(|| Fate::Broken(Vec::new())) {
-                        Fate::Broken(all) if all.len() < 64 => all.push(cti),
+                    match fates[g].get_or_insert_with(|| Fate::Broken(Vec::new(), None)) {
+                        Fate::Broken(all, _) if all.len() < 64 => all.push(cti),
                         _ => {}
                     }
                     broke = true;
@@ -372,7 +372,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
         }
     }
     let covered = covers.is_empty();
-    let claims = goals
+    let mut claims: Vec<(String, u32, bool, Fate)> = goals
         .iter()
         .enumerate()
         .map(|(g, goal)| {
@@ -385,6 +385,16 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
             (goal.name.to_owned(), goal.line, goal.lemma, fate)
         })
         .collect();
+    if program.procs.len() <= 256 && claims.iter().any(|c| matches!(c.3, Fate::Broken(_, None))) {
+        let mut terms = Terms::default();
+        if let Ok(system) = built(program, selected, &mut terms) {
+            for (g, claim) in claims.iter_mut().enumerate() {
+                if let Fate::Broken(_, run @ None) = &mut claim.3 {
+                    *run = infer::contradicted(&system, &mut terms, &goals[g]);
+                }
+            }
+        }
+    }
     Ok(Outcome { claims, covers, panics, overflows: overflowed_ctis, unknown_panics, unknown_overflows, settled, notes, gave_up, largest_giveup })
 }
 
@@ -972,12 +982,16 @@ fn merged(levels: Vec<(Plan, Outcome)>, cells: &Cells, split_on: &[String]) -> O
                 out.settled = false;
                 continue;
             };
-            if k > 0 && matches!(fate, Fate::Broken(_) | Fate::Initial(_) | Fate::Unsettled(_)) {
+            if k > 0 && matches!(fate, Fate::Broken(..) | Fate::Initial(_) | Fate::Unsettled(_)) {
                 split_broke_claim = true;
             }
             claim.3 = match (std::mem::replace(&mut claim.3, Fate::Proved), fate) {
-                (failed @ (Fate::Broken(_) | Fate::Initial(_) | Fate::Unsettled(_)), _) => failed,
-                (_, failed @ (Fate::Broken(_) | Fate::Initial(_) | Fate::Unsettled(_))) => failed,
+                (Fate::Broken(mut a, ra), Fate::Broken(b, rb)) => {
+                    a.extend(b.into_iter().take(64usize.saturating_sub(a.len())));
+                    Fate::Broken(a, ra.or(rb))
+                }
+                (failed @ (Fate::Broken(..) | Fate::Initial(_) | Fate::Unsettled(_)), _) => failed,
+                (_, failed @ (Fate::Broken(..) | Fate::Initial(_) | Fate::Unsettled(_))) => failed,
                 (before, Fate::Unknown(steps)) => {
                     let mut all = if let Fate::Unknown(s) = before { s } else { Vec::new() };
                     all.extend(steps.into_iter().filter(|s| left(&plan, s)));
@@ -1006,7 +1020,7 @@ fn merged(levels: Vec<(Plan, Outcome)>, cells: &Cells, split_on: &[String]) -> O
     if split_broke_claim {
         out.settled = false;
         for claim in &mut claims {
-            if !matches!(claim.3, Fate::Broken(_) | Fate::Initial(_) | Fate::Unsettled(_)) {
+            if !matches!(claim.3, Fate::Broken(..) | Fate::Initial(_) | Fate::Unsettled(_)) {
                 claim.3 = Fate::Unsettled("another claim failed in a split cell after earlier cases had assumed it".into());
             }
         }

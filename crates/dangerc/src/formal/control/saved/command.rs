@@ -1671,7 +1671,13 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
                 proved += 1;
                 Finding::pass(module, analysis, Some(*line), format!("{kind} `{name}`: proved for runs of every length, by cases, whatever its arithmetic overflows to (z3)"))
             }
-            Fate::Broken(ctis) => Finding::error(
+            Fate::Broken(_, Some(run)) => Finding::error(
+                module,
+                analysis,
+                Some(*line),
+                format!("{kind} `{name}` is broken: a run reaches a state that violates it:\n{}", run.text()),
+            ),
+            Fate::Broken(ctis, None) => Finding::error(
                 module,
                 analysis,
                 Some(*line),
@@ -1691,7 +1697,7 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
     }
     let all = outcome.claims.len();
     let settled = proved == all && covered && panic_proved && (overflow_proved || !overflows);
-    let broken = outcome.claims.iter().any(|c| matches!(c.3, Fate::Initial(_)));
+    let broken = outcome.claims.iter().any(|c| matches!(c.3, Fate::Initial(_) | Fate::Broken(_, Some(_))));
     // A spec's actions are processes that each take one lock and never wait inside it.
     findings.push(Finding::pass(module, analysis, None, "`deadlock`: no state is stuck, since each step of a spec is one action under one lock that waits for nothing".to_owned()));
     let open: Vec<&str> = [("`panic`", !panic_proved), ("`overflow`", overflows && !overflow_proved)].into_iter().filter(|o| o.1).map(|o| o.0).collect();
@@ -1705,7 +1711,7 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
     let has_cti = !outcome.panics.is_empty()
         || !outcome.overflows.is_empty()
         || !outcome.covers.is_empty()
-        || outcome.claims.iter().any(|c| matches!(c.3, Fate::Broken(_) | Fate::Initial(_)));
+        || outcome.claims.iter().any(|c| matches!(c.3, Fate::Broken(..) | Fate::Initial(_)));
     let next = (!settled).then(|| {
         if !has_cti && !outcome.gave_up.is_empty() {
             format!("too large, not refuted (no counterexample): split on a deciding word or action parameter (`split on ...`), or shrink the largest sub-term ({giveup_detail})")

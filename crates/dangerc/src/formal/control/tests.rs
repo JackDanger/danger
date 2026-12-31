@@ -3252,3 +3252,61 @@ fn big_aux_step_proves_by_splitting_branches() {
     assert!(good.proved && good.held.is_empty(), "big aux step failed: {:?}", good.findings);
     assert!(!proves(&big(true), &[]));
 }
+
+#[test]
+fn deep_counterexample_run_found_by_bmc_in_general_and_cases() {
+    if !live_z3() {
+        return;
+    }
+    let buggy_spec = r#"
+spec DeepBug {
+    var step: u64 = 0;
+    var unlocked: bool = false;
+    action unlock(key: u64 in 0..1000) when step == 3 && key == 42 {
+        unlocked = true;
+        step = 4;
+    }
+    action tick() when step < 12 && (step != 3 || unlocked) {
+        step += 1;
+    }
+    invariant safe: step < 12;
+}
+"#;
+    let raw = parser::parse(lexer::lex(buggy_spec).unwrap()).unwrap();
+    let spec = &raw.specs[0];
+    let lowered = crate::spec_proof::lower_with(&raw, spec, false).unwrap();
+    let plan = crate::spec_proof::PLAN.lock().unwrap().clone().unwrap_or_default();
+    let mut terms = super::term::Terms::default();
+    let setup = super::steps::Setup { program: &lowered, selected: &[], unlimited: false, pinned: &[], offsets: &[], witnesses: false, asked: &[], most: None, facts: Vec::new(), promise: None, ordered: false };
+    let system = super::steps::build(&setup, &mut terms).unwrap_or_else(|r| panic!("line {}: {}", r.line, r.what));
+    let goals = super::stated(&lowered);
+    let run = super::infer::contradicted(&system, &mut terms, &goals[0]).expect("bmc should find 12-step run");
+    assert!(run.steps.len() >= 12, "expected >= 12 steps, got {}: {}", run.steps.len(), run.text());
+    let outcome = super::cases::prove(&lowered, &[], &plan, "DeepBug", false).unwrap();
+    assert!(
+        matches!(&outcome.claims[0].3, super::cases::Fate::Broken(_, Some(r)) if r.steps.len() >= 12),
+        "cases::prove should attach BMC run: {:?}",
+        outcome.claims
+    );
+
+    let weak_spec = r#"
+spec WeakSafe {
+    var a: u64 = 0;
+    var b: u64 = 0;
+    action step() when a < 10 {
+        a = a + 1;
+        b = b + 1;
+    }
+    invariant safe: a <= 10 && b <= 10;
+}
+"#;
+    let raw_weak = parser::parse(lexer::lex(weak_spec).unwrap()).unwrap();
+    let lowered_weak = crate::spec_proof::lower_with(&raw_weak, &raw_weak.specs[0], false).unwrap();
+    let plan_weak = crate::spec_proof::PLAN.lock().unwrap().clone().unwrap_or_default();
+    let outcome_weak = super::cases::prove(&lowered_weak, &[], &plan_weak, "WeakSafe", false).unwrap();
+    assert!(
+        matches!(&outcome_weak.claims[0].3, super::cases::Fate::Broken(_, None)),
+        "unreachable CTI must not report a spurious run: {:?}",
+        outcome_weak.claims
+    );
+}

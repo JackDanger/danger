@@ -660,7 +660,21 @@ pub(crate) fn by_cases_of(finding: Finding, claim: &str, fate: &control::cases::
             given: Vec::new(),
         }),
         Fate::Proved => finding.about(subject("a split does not cover its steps".into(), None, false, false, None, "split the action so that its cases cover every step")),
-        Fate::Broken(ctis) => {
+        Fate::Broken(_, Some(run)) => finding.about(claims::Subject {
+            kind: danger_rt::claims::Kind::Invariant,
+            id: claim.to_owned(),
+            reason: "a run reaches a state that violates it".into(),
+            stuck: None,
+            elsewhere: false,
+            run: Some(run.values.clone()),
+            movers: run.movers.clone(),
+            taken: true,
+            declined: false,
+            cause: None,
+            trace: Some(run.text()),
+            next: "fix the spec or the claim".into(),
+        }),
+        Fate::Broken(ctis, None) => {
             let stuck = ctis.iter().map(|c| c.text("    ")).collect::<Vec<_>>().join("\n");
             finding.about(subject("it is not inductive".into(), Some(stuck), false, false, None, "state the missing helper fact as a `lemma` in the spec"))
         }
@@ -701,7 +715,8 @@ fn prove_split_spec(name: &str, path: &Path, program: &Program, variants: &[Stri
         let finding = match fate {
             Fate::Proved if covered => Finding::pass(name, analysis, Some(*line), format!("{noun} `{claim}`: proved for runs of every length, by cases, whatever its arithmetic overflows to (z3)")),
             Fate::Proved => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: a split does not cover its steps")),
-            Fate::Broken(_) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: it is not inductive")),
+            Fate::Broken(_, Some(_)) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is broken: a run reaches a state that violates it")),
+            Fate::Broken(_, None) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: it is not inductive")),
             Fate::Initial(why) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is broken: {why}")),
             Fate::Unknown(steps) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: z3 gave up on {} step(s)", steps.len())),
             Fate::Unsettled(why) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: {why}")),
