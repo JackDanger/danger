@@ -78,7 +78,7 @@ fn methods(item: &RustItem) -> Option<BTreeMap<String, RustItem>> {
     let i = item.body.iter().position(|t| t.is("{"))?;
     let inner = &item.body[i + 1..item.body.len() - 1];
     let mut out = BTreeMap::new();
-    for f in crate::parser::parse(inner.to_vec()).ok()?.rust_items {
+    for f in crate::parser::parse_linked(inner.to_vec()).ok()?.rust_items {
         if f.keyword != "fn" || out.insert(f.name.clone()?, f).is_some() {
             return None;
         }
@@ -190,6 +190,9 @@ pub(super) fn check(module: &str, program: &Program, selected: &[String], report
         let line = item.body[0].line;
         let unsupported = || undecided("expected a local impl Trait for Type with scalar inputs and results");
         let Some(for_pos) = header.iter().position(|t| *t == "for") else {
+            if super::super::steps::inherent_impl_ty(item).is_some() && methods(item).is_some() {
+                continue;
+            }
             if marked(item) {
                 record(format!("impl@{line}"), line, unsupported());
             }

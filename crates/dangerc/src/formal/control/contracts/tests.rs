@@ -1210,3 +1210,61 @@ fn sat_i64_mul_bad(a: i64, b: i64) -> i64 { a.saturating_mul(b) }
         assert!(matches!(&entry.verdict, ContractVerdict::Broken { kind: "ensures", .. }), "{bad}: {:?}", entry.verdict);
     }
 }
+
+#[test]
+fn inherent_impl_methods_verify_audit_and_invalidate_callers() {
+    let src = r#"
+pub struct Counter {
+    pub value: u8,
+}
+
+impl Counter {
+    #[ensures(|r| r.value == v)]
+    pub fn new(v: u8) -> Self {
+        Counter { value: v }
+    }
+
+    #[requires(self.value < 100)]
+    #[ensures(|r| self.value == old(self.value) + 1 && r == self.value)]
+    pub fn bump(&mut self) -> u8 {
+        self.value += 1;
+        self.value
+    }
+
+    #[requires(self.value < 99)]
+    #[ensures(|r| self.value == old(self.value) + 2 && r == self.value)]
+    pub fn bump_twice(&mut self) -> u8 {
+        self.bump();
+        self.bump()
+    }
+
+    #[requires(y < 10)]
+    #[ensures(|r| r == self.value)]
+    pub fn read(&self, y: u8) -> u8 {
+        self.value
+    }
+}
+
+#[requires(v < 99)]
+#[ensures(|r| r == v + 2)]
+pub fn run(v: u8) -> u8 {
+    let mut c = Counter::new(v);
+    c.bump_twice();
+    c.read(0)
+}
+"#;
+    let prog = parse_prog(src);
+    let report = verify("inherent", &prog, &[]);
+    for ok in ["Counter::new", "Counter::bump", "Counter::bump_twice", "Counter::read", "run"] {
+        assert!(report.proved.contains(ok), "{ok}: {:?}", report.results);
+    }
+    let audited = audit(&prog, &[]);
+    assert!(
+        audited.iter().any(|a| a.fn_name == "Counter::read" && a.status == ContractAuditStatus::Redundant && a.expr.contains("y < 10")),
+        "{audited:?}"
+    );
+    let broken = src.replace("#[requires(self.value < 100)]", "#[requires(self.value < 50)]");
+    let report = verify("inherent", &parse_prog(&broken), &[]);
+    let entry = report.results.iter().find(|r| r.name == "Counter::bump_twice").unwrap();
+    assert!(matches!(entry.verdict, ContractVerdict::Broken { kind: "precondition", .. }), "{entry:?}");
+}

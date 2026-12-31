@@ -1467,6 +1467,34 @@ fn split_impl_items(tokens: &[Token]) -> Vec<(Tokens, String, Option<String>, To
     out
 }
 
+pub(super) fn inherent_impl_ty(item: &RustItem) -> Option<(String, usize, usize)> {
+    if item.keyword != "impl" {
+        return None;
+    }
+    let open = item.body.iter().position(|t| t.is("{"))?;
+    let close = item.body.iter().rposition(|t| t.is("}"))?;
+    if close <= open {
+        return None;
+    }
+    let header = &item.body[..open];
+    let impl_pos = header.iter().position(|t| t.is("impl"))?;
+    if header[impl_pos..].iter().any(|t| t.is("<") || t.is("where") || t.is("for")) {
+        return None;
+    }
+    let ty_tokens = &header[impl_pos + 1..];
+    if ty_tokens.is_empty()
+        || ty_tokens.len().is_multiple_of(2)
+        || !ty_tokens.iter().enumerate().all(|(i, t)| if i % 2 == 0 { t.is_ident() } else { t.is("::") })
+    {
+        return None;
+    }
+    let mut raw_ty: String = ty_tokens.iter().map(|t| t.text.as_str()).collect();
+    while let Some(rest) = raw_ty.strip_prefix("self::").or_else(|| raw_ty.strip_prefix("crate::")) {
+        raw_ty = rest.to_owned();
+    }
+    Some((raw_ty, open, close))
+}
+
 fn register_impl(
     item: &RustItem,
     prefix: Option<&str>,
@@ -1491,7 +1519,7 @@ fn register_impl(
         &header[impl_pos + 1..]
     };
     if ty_tokens.is_empty()
-        || ty_tokens.len() % 2 == 0
+        || ty_tokens.len().is_multiple_of(2)
         || !ty_tokens.iter().enumerate().all(|(i, t)| if i % 2 == 0 { t.is_ident() } else { t.is("::") })
     {
         return;
@@ -1515,12 +1543,22 @@ fn register_impl(
         match kw.as_str() {
             "fn" => {
                 let Some(fn_name) = name else { continue };
+                let qname = format!("{full_ty}::{fn_name}");
+                let mut combined = substitute_self(&attrs, &self_replacement);
+                combined.extend(body.clone());
+                let contract = crate::parser::parse_linked(combined)
+                    .ok()
+                    .and_then(|p| p.rust_items.into_iter().next())
+                    .map(|m| m.contract)
+                    .unwrap_or_default();
                 if let Some(mut f) = method_fn(&body, Some(&full_ty), prefix.map(str::to_owned)) {
                     for (_, _, ty) in &mut f.params {
                         *ty = qualify_ty(ty.clone(), prefix, local_types);
                     }
                     f.result = qualify_ty(f.result, prefix, local_types);
-                    world.functions.insert(format!("{full_ty}::{fn_name}"), f);
+                    f.contract = contract;
+                    f.proved_summary = super::contracts::is_proved(&qname);
+                    world.functions.insert(qname, f);
                 }
             }
             "const" => {
@@ -1866,15 +1904,39 @@ pub(super) fn populate_world(program: &Program, selected: &[String], proved: &st
                 }
             }
             "struct" => {
-                let Some(open) = item.body.iter().position(|t| t.is("{")) else { continue };
-                let Some(close) = item.body.iter().rposition(|t| t.is("}")) else { continue };
-                world.structs.insert(name, typed(crate::messages::named_fields(&item.body[open + 1..close])));
+                if let (Some(open), Some(close)) = (
+                    item.body.iter().position(|t| t.is("{")),
+                    item.body.iter().rposition(|t| t.is("}")),
+                ) {
+                    world.structs.insert(name, typed(crate::messages::named_fields(&item.body[open + 1..close])));
+                } else if item.body.last().is_some_and(|t| t.is(";"))
+                    && !item.body.iter().any(|t| t.is("("))
+                {
+                    world.structs.insert(name, Vec::new());
+                }
             }
             "fn" => {
                 if let Some(mut f) = method_fn(&item.body, None, None) {
                     f.contract = item.contract.clone();
                     f.proved_summary = proved.contains(&name);
                     world.functions.insert(name, f);
+                }
+            }
+            "impl" => {
+                let Some((full_ty, open, close)) = inherent_impl_ty(item) else { continue };
+                let inner = substitute_self(&item.body[open + 1..close], &path_tokens(&full_ty));
+                let Ok(parsed) = crate::parser::parse_linked(inner) else { continue };
+                for m in parsed.rust_items {
+                    if is_cfg_test(&m.attrs) || m.only == Some(crate::ast::Only::Native) || m.keyword != "fn" {
+                        continue;
+                    }
+                    let Some(fn_name) = m.name else { continue };
+                    let qname = format!("{full_ty}::{fn_name}");
+                    if let Some(mut f) = method_fn(&m.body, Some(&full_ty), None) {
+                        f.contract = m.contract;
+                        f.proved_summary = proved.contains(&qname);
+                        world.functions.insert(qname, f);
+                    }
                 }
             }
             _ => {}

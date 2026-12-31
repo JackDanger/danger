@@ -147,7 +147,7 @@ pub fn verify_at(
             for (name, line) in contracted {
                 if let Some(proof_ref) = fn_antt_proof(program, &name) {
                     let contract = fn_contract(program, &name);
-                    let verdict = verify_antt_fallback(source_path, contract, proof_ref);
+                    let verdict = verify_antt_fallback(source_path, &contract, &proof_ref);
                     record_verdict(&mut report, module, program, selected, name, line, verdict);
                     continue;
                 }
@@ -312,21 +312,58 @@ fn record_verdict(
     report.results.push(FnContractResult { name, line, verdict });
 }
 
-fn fn_contract<'a>(program: &'a Program, name: &str) -> &'a FnContract {
-    program
+pub(super) fn inherent_impl_fns(program: &Program) -> Vec<(String, u32, crate::ast::RustItem)> {
+    let mut out = Vec::new();
+    for item in &program.rust_items {
+        if item.attrs.windows(4).any(|w| w[0].is("cfg") && w[1].is("(") && w[2].is("test") && w[3].is(")"))
+            || item.only == Some(crate::ast::Only::Native)
+        {
+            continue;
+        }
+        let Some((ty, open, close)) = super::steps::inherent_impl_ty(item) else {
+            continue;
+        };
+        let Ok(parsed) = crate::parser::parse_linked(item.body[open + 1..close].to_vec()) else {
+            continue;
+        };
+        for m in parsed.rust_items {
+            if m.attrs.windows(4).any(|w| w[0].is("cfg") && w[1].is("(") && w[2].is("test") && w[3].is(")"))
+                || m.only == Some(crate::ast::Only::Native)
+                || m.keyword != "fn"
+                || m.contract.is_empty()
+            {
+                continue;
+            }
+            let Some(method_name) = m.name.as_deref() else { continue };
+            let line = m.body.first().map_or(1, |t| t.line);
+            out.push((format!("{ty}::{method_name}"), line, m));
+        }
+    }
+    out
+}
+
+pub(super) fn find_contracted_item(program: &Program, name: &str) -> Option<crate::ast::RustItem> {
+    if let Some(item) = program
         .rust_items
         .iter()
         .find(|i| i.keyword == "fn" && i.name.as_deref() == Some(name))
-        .map(|i| &i.contract)
+    {
+        return Some(item.clone());
+    }
+    inherent_impl_fns(program)
+        .into_iter()
+        .find(|(qname, _, _)| qname == name)
+        .map(|(_, _, item)| item)
+}
+
+fn fn_contract(program: &Program, name: &str) -> FnContract {
+    find_contracted_item(program, name)
+        .map(|i| i.contract)
         .expect("contracted fn exists")
 }
 
-fn fn_antt_proof<'a>(program: &'a Program, name: &str) -> Option<&'a AnttProofRef> {
-    program
-        .rust_items
-        .iter()
-        .find(|i| i.keyword == "fn" && i.name.as_deref() == Some(name))
-        .and_then(|i| i.contract.antt_proof.as_ref())
+fn fn_antt_proof(program: &Program, name: &str) -> Option<AnttProofRef> {
+    find_contracted_item(program, name).and_then(|i| i.contract.antt_proof)
 }
 
 fn verify_antt_fallback(
@@ -363,21 +400,28 @@ pub fn claim_id(fn_name: &str) -> String {
 /// Orders contracted functions so callees appear before callers where acyclic, preserving
 /// declaration order otherwise.
 fn ordered_contracted_fns(program: &Program) -> Vec<(String, u32)> {
-    let mut fns: Vec<(String, u32, BTreeSet<String>)> = Vec::new();
-    let names: BTreeSet<String> = program
-        .contracted_fns()
-        .filter_map(|i| i.name.clone())
-        .collect();
+    let mut entries: Vec<(String, u32, String, Vec<crate::lexer::Token>)> = Vec::new();
     for item in program.contracted_fns() {
         let Some(name) = item.name.clone() else { continue };
         let line = item.body.first().map_or(1, |t| t.line);
+        entries.push((name.clone(), line, name, item.body.clone()));
+    }
+    for (qname, line, item) in inherent_impl_fns(program) {
+        let short = qname.rsplit("::").next().unwrap_or(&qname).to_owned();
+        entries.push((qname, line, short, item.body));
+    }
+    let names: Vec<(String, String)> = entries.iter().map(|(q, _, s, _)| (q.clone(), s.clone())).collect();
+    let mut fns: Vec<(String, u32, BTreeSet<String>)> = Vec::with_capacity(entries.len());
+    for (qname, line, _, body) in entries {
         let mut deps = BTreeSet::new();
-        for tok in &item.body {
-            if tok.text != name && names.contains(&tok.text) {
-                deps.insert(tok.text.clone());
+        for tok in &body {
+            for (other_q, other_short) in &names {
+                if *other_q != qname && tok.text == *other_short {
+                    deps.insert(other_q.clone());
+                }
             }
         }
-        fns.push((name, line, deps));
+        fns.push((qname, line, deps));
     }
     let mut out = Vec::with_capacity(fns.len());
     let mut placed = BTreeSet::new();
@@ -587,7 +631,7 @@ fn verify_one(
     if matches!(smt_verdict, ContractVerdict::Undecided { .. }) {
         if let Some(proof_ref) = fn_antt_proof(program, name) {
             let contract = fn_contract(program, name);
-            return verify_antt_fallback(source_path, contract, proof_ref);
+            return verify_antt_fallback(source_path, &contract, &proof_ref);
         }
     }
     smt_verdict
@@ -1017,7 +1061,9 @@ pub fn none_in(file: &str) -> String {
 
 /// Checks if a program has any contracted functions (convenience helper for callers).
 pub fn has_contracts(program: &Program) -> bool {
-    program.contracted_fns().next().is_some() || subtyping::present(program)
+    program.contracted_fns().next().is_some()
+        || !inherent_impl_fns(program).is_empty()
+        || subtyping::present(program)
 }
 
 /// Helper to render a `ContractClause` expression for diagnostics.

@@ -4149,6 +4149,16 @@ impl<'w> Eval<'w> {
                 }
                 return refuse(line, format!("trait `{trait_name}` has no verified contract summary for `{method}`"));
             }
+            let clean_ty = ty_param
+                .strip_prefix("crate::")
+                .or_else(|| ty_param.strip_prefix("self::"))
+                .unwrap_or(ty_param);
+            let world = self.world;
+            if let Some(f) = world.impl_methods.get(&(clean_ty.to_owned(), method.to_owned())) {
+                if f.params.first().is_none_or(|(p, ..)| p != "self") {
+                    return self.invoke(f, None, args, &format!("the call `{name}(..)`"), line);
+                }
+            }
         }
         if args.is_empty() {
             if let Some(ty_name) = name.strip_suffix("::default") {

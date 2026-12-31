@@ -46,6 +46,76 @@ pub struct ContractAudit {
     pub reason: String,
 }
 
+fn remove_nth_requires(inner: &[crate::lexer::Token], method_name: &str, req_idx: usize) -> Option<crate::ast::Tokens> {
+    let mut i = 0;
+    while i < inner.len() {
+        let attr_start = i;
+        let mut req_spans = Vec::new();
+        while inner.get(i).is_some_and(|t| t.is("#")) && inner.get(i + 1).is_some_and(|t| t.is("[")) {
+            let group_start = i;
+            let end = crate::sugar::matching_close(inner, i + 1)?;
+            if inner.get(i + 2).is_some_and(|t| t.is("requires")) {
+                req_spans.push((group_start, end + 1));
+            }
+            i = end + 1;
+        }
+        let mut k = i;
+        if inner.get(k).is_some_and(|t| t.is("pub")) {
+            k += 1;
+            if inner.get(k).is_some_and(|t| t.is("(")) {
+                k = crate::sugar::matching_close(inner, k)? + 1;
+            }
+        }
+        while let Some(t) = inner.get(k) {
+            if matches!(t.text.as_str(), "const" | "unsafe" | "async")
+                && inner.get(k + 1).is_some_and(|n| matches!(n.text.as_str(), "fn" | "unsafe" | "async" | "extern"))
+            {
+                k += 1;
+            } else if t.is("extern") {
+                k += 1;
+                if inner.get(k).is_some_and(|n| n.kind == crate::lexer::Kind::Literal) {
+                    k += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let is_target = inner.get(k).is_some_and(|t| t.is("fn"))
+            && inner.get(k + 1).is_some_and(|t| t.is(method_name));
+        let mut depth = 0i32;
+        let mut end = k;
+        while let Some(t) = inner.get(end) {
+            if t.kind != crate::lexer::Kind::Literal {
+                if matches!(t.text.as_str(), "(" | "[" | "{") {
+                    depth += 1;
+                } else if matches!(t.text.as_str(), ")" | "]" | "}") {
+                    depth -= 1;
+                    if depth == 0 && t.is("}") {
+                        end += 1;
+                        break;
+                    }
+                } else if depth == 0 && t.is(";") {
+                    end += 1;
+                    break;
+                }
+            }
+            end += 1;
+        }
+        if is_target {
+            let (drop_start, drop_end) = *req_spans.get(req_idx)?;
+            let mut out = inner[..drop_start].to_vec();
+            out.extend_from_slice(&inner[drop_end..]);
+            return Some(out);
+        }
+        if end <= attr_start {
+            i = attr_start + 1;
+        } else {
+            i = end;
+        }
+    }
+    None
+}
+
 /// Audits every contracted function in `program`:
 /// 1. **Precondition ablation**: drops each `#[requires]` clause one at a time from a baseline-proved
 ///    function and checks if the contract still proves without it (detecting redundant preconditions).
@@ -73,19 +143,43 @@ pub fn audit(program: &Program, selected: &[String]) -> Vec<ContractAudit> {
         if !baseline.proved.contains(&fn_name) {
             continue;
         }
-        let Some(item_idx) = program
+        let top_idx = program
             .rust_items
             .iter()
-            .position(|i| i.keyword == "fn" && i.name.as_deref() == Some(fn_name.as_str()))
-        else {
-            continue;
+            .position(|i| i.keyword == "fn" && i.name.as_deref() == Some(fn_name.as_str()));
+        let impl_loc = if top_idx.is_none() {
+            program.rust_items.iter().enumerate().find_map(|(idx, item)| {
+                let (ty, open, close) = super::super::steps::inherent_impl_ty(item)?;
+                let prefix = format!("{ty}::");
+                let method = fn_name.strip_prefix(&prefix)?;
+                let parsed = crate::parser::parse_linked(item.body[open + 1..close].to_vec()).ok()?;
+                let m = parsed.rust_items.into_iter().find(|m| m.keyword == "fn" && m.name.as_deref() == Some(method))?;
+                Some((idx, open, close, method.to_owned(), m.contract))
+            })
+        } else {
+            None
         };
-        let contract = &program.rust_items[item_idx].contract;
+        let contract = match (top_idx, &impl_loc) {
+            (Some(idx), _) => &program.rust_items[idx].contract,
+            (None, Some((_, _, _, _, c))) => c,
+            (None, None) => continue,
+        };
 
         // 1. Precondition ablation
         for (req_idx, req) in contract.requires.iter().enumerate() {
             let mut ablated = program.clone();
-            ablated.rust_items[item_idx].contract.requires.remove(req_idx);
+            if let Some(idx) = top_idx {
+                ablated.rust_items[idx].contract.requires.remove(req_idx);
+            } else if let Some((idx, open, close, method, _)) = &impl_loc {
+                let orig = &program.rust_items[*idx].body;
+                let Some(new_inner) = remove_nth_requires(&orig[open + 1..*close], method, req_idx) else {
+                    continue;
+                };
+                let mut new_body = orig[..=*open].to_vec();
+                new_body.extend(new_inner);
+                new_body.extend_from_slice(&orig[*close..]);
+                ablated.rust_items[*idx].body = new_body;
+            }
             let expr_text = render(&req.expr);
             let without = verify_one(Path::new(""), &ablated, selected, &fn_name, fn_line, &baseline.proved, &verified_traits, &mut z3, guard);
             match without {
@@ -221,10 +315,7 @@ fn val_eq(terms: &mut Terms, a: &Val, b: &Val) -> Option<T> {
 }
 
 fn single_expr_body(program: &Program, fn_name: &str) -> Option<String> {
-    let item = program
-        .rust_items
-        .iter()
-        .find(|i| i.keyword == "fn" && i.name.as_deref() == Some(fn_name))?;
+    let item = super::find_contracted_item(program, fn_name)?;
     let open = item.body.iter().position(|t| t.is("{"))?;
     let inner = &item.body[open + 1..item.body.len().saturating_sub(1)];
     let rendered = render(inner);
@@ -331,11 +422,7 @@ fn suggest_for_cheat(
 }
 
 fn body_is_trivial_literal(program: &Program, fn_name: &str, cheat_expr: &str) -> bool {
-    let Some(item) = program
-        .rust_items
-        .iter()
-        .find(|i| i.keyword == "fn" && i.name.as_deref() == Some(fn_name))
-    else {
+    let Some(item) = super::find_contracted_item(program, fn_name) else {
         return false;
     };
     let Some(open) = item.body.iter().position(|t| t.is("{")) else {
