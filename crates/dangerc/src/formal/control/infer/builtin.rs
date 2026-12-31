@@ -669,6 +669,9 @@ struct Shown {
 
 /// How many steps are asked about at once, whatever the machine.
 const ABREAST: usize = 8;
+/// How often the question whether a line needs no fact may gain hypotheses. Where it needs none, four times do, and
+/// where it does, the answer may take ten times as many. A fact too many only makes the file longer.
+const WITHOUT: usize = 8;
 /// How many go before them. A line that is open mostly is so at one of these, and then the others need not ask of it.
 const BEFORE: usize = 2;
 
@@ -785,7 +788,7 @@ impl Search<'_, '_> {
     /// Whether a few of `given` show `claim`. That they do not says nothing, nor does work that runs out.
     fn little(&mut self, z3: &mut Solver, base: &[T], given: &[T], claim: T) -> Result<bool, Halt> {
         let shown = if self.leans.is_some() {
-            self.by_few(z3, given, claim).and_then(|(verdict, used)| {
+            self.by_few(z3, given, claim, super::ask::ROUNDS).and_then(|(verdict, used)| {
                 if verdict == Verdict::Unsat {
                     self.lean(z3, given, used, claim)?;
                 }
@@ -806,7 +809,7 @@ impl Search<'_, '_> {
             Some(Vec::new())
         } else {
             let bare: Vec<T> = parts(&self.terms, given).into_iter().filter(|t| of(t).is_none()).collect();
-            if self.by_few(z3, &bare, claim)?.0 == Verdict::Unsat {
+            if self.by_few(z3, &bare, claim, WITHOUT)?.0 == Verdict::Unsat {
                 Some(Vec::new())
             } else {
                 let facts: BTreeSet<usize> = used.iter().filter_map(of).collect();

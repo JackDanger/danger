@@ -15,7 +15,7 @@ use super::Search;
 const FEW_VALUES: u64 = 8;
 const MOST_CASES: u64 = 64;
 /// How often a question may gain hypotheses, and how many it gains at a time.
-const ROUNDS: usize = 60;
+pub(super) const ROUNDS: usize = 60;
 const STATED: usize = 4;
 const GAINED: usize = 12;
 const LARGE: usize = 4;
@@ -197,7 +197,7 @@ impl Search<'_, '_> {
         if self.integral {
             let (mut used, mut left): (Vec<T>, Vec<T>) = all.iter().partition(|t| lesson.contains(t) || known.contains(t));
             let mut way = 0;
-            match self.pursued(z3, &mut used, &mut left, first, claim, None, &mut way)? {
+            match self.pursued(z3, &mut used, &mut left, first, claim, None, &mut way, ROUNDS)? {
                 Verdict::Unsat => {
                     self.keep(z3, (name, all), &[(claim, way, used.clone())], z3.work - work)?;
                     return Ok((Verdict::Unsat, Some(used)));
@@ -216,7 +216,7 @@ impl Search<'_, '_> {
         used.extend(left.iter().filter(|t| lesson.contains(t) && !own.contains(t)));
         left.retain(|t| !own.contains(t) && !lesson.contains(t));
         if each.len() > 1 && !self.integral {
-            match self.pursued(z3, &mut used, &mut left, first, claim, None, &mut 0)? {
+            match self.pursued(z3, &mut used, &mut left, first, claim, None, &mut 0, ROUNDS)? {
                 Verdict::Unsat => return Ok((Verdict::Unsat, Some(used))),
                 Verdict::Sat => return Ok((Verdict::Sat, None)),
                 Verdict::Unknown => {}
@@ -225,7 +225,7 @@ impl Search<'_, '_> {
         let mut needed = Vec::new();
         for &part in each {
             let mut way = 0;
-            let verdict = self.pursued(z3, &mut used, &mut left, first, part, Some(skolems), &mut way)?;
+            let verdict = self.pursued(z3, &mut used, &mut left, first, part, Some(skolems), &mut way, ROUNDS)?;
             needed.push((part, way, used.clone()));
             match verdict {
                 Verdict::Unsat => continue,
@@ -352,7 +352,7 @@ impl Search<'_, '_> {
             let mut used: Vec<T> = places.iter().filter_map(|k| all.get(*k as usize)).copied().collect();
             let few: Set = used.iter().copied().collect();
             let mut left: Vec<T> = all.iter().copied().filter(|t| !few.contains(t)).collect();
-            match self.pursued(z3, &mut used, &mut left, first, *claim, skolems, &mut way.clone())? {
+            match self.pursued(z3, &mut used, &mut left, first, *claim, skolems, &mut way.clone(), ROUNDS)? {
                 Verdict::Unsat => whole.extend(used),
                 Verdict::Sat => return Ok(Some((Verdict::Sat, None))),
                 Verdict::Unknown => return Ok(None),
@@ -502,11 +502,11 @@ impl Search<'_, '_> {
     }
 
     /// Whether `claim` follows from a few of `others`, and those that were tried. `Unknown` says that all
-    /// have to be asked at once.
-    pub(super) fn by_few(&mut self, z3: &mut Solver, others: &[T], claim: T) -> Result<(Verdict, Vec<T>), Halt> {
+    /// have to be asked at once, or that `rounds` did not tell.
+    pub(super) fn by_few(&mut self, z3: &mut Solver, others: &[T], claim: T, rounds: usize) -> Result<(Verdict, Vec<T>), Halt> {
         let (mut used, mut left) = (Vec::new(), parts(&self.terms, others));
         for part in parts(&self.terms, &[claim]) {
-            let verdict = self.pursued(z3, &mut used, &mut left, &Default::default(), part, Some(&[]), &mut 0)?;
+            let verdict = self.pursued(z3, &mut used, &mut left, &Default::default(), part, Some(&[]), &mut 0, rounds)?;
             if verdict != Verdict::Unsat {
                 return Ok((verdict, used));
             }
@@ -520,7 +520,7 @@ impl Search<'_, '_> {
     /// `skolems` it gives up as soon as a question is hard, or takes as much as asking over integers. `way`
     /// is what to try first, and becomes what settled the question.
     #[allow(clippy::too_many_arguments)]
-    fn pursued(&mut self, z3: &mut Solver, used: &mut Vec<T>, left: &mut Vec<T>, first: &[Set; 2], claim: T, skolems: Option<&[T]>, way: &mut u32) -> Result<Verdict, Halt> {
+    fn pursued(&mut self, z3: &mut Solver, used: &mut Vec<T>, left: &mut Vec<T>, first: &[Set; 2], claim: T, skolems: Option<&[T]>, way: &mut u32, most: usize) -> Result<Verdict, Halt> {
         let mut cases = vec![Vec::new()];
         let told = std::mem::take(way);
         let mut whole = told & BY_CASES == 0 || skolems.is_none();
@@ -568,7 +568,7 @@ impl Search<'_, '_> {
                 return Ok(if agrees { Verdict::Sat } else { Verdict::Unknown });
             }
             // What a file names for a question is all that it needs, or the entry is about another one.
-            let most = if z3.expected { 0 } else { ROUNDS };
+            let most = if z3.expected { 0 } else { most };
             if rounds > most || (self.integral && skolems.is_none() && z3.work - work >= AT_ONCE) {
                 return Ok(Verdict::Unknown);
             }
@@ -665,7 +665,7 @@ impl Search<'_, '_> {
                 let mut used = parts(&self.terms, &cur_known);
                 let mut left = parts(&self.terms, &cur_others);
                 let mut way = 0;
-                match self.pursued(z3, &mut used, &mut left, first, cur_claim, Some(skolems), &mut way)? {
+                match self.pursued(z3, &mut used, &mut left, first, cur_claim, Some(skolems), &mut way, ROUNDS)? {
                     Verdict::Unsat => {
                         leaves_solved += 1;
                         continue;
