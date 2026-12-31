@@ -27,6 +27,7 @@ use graph::{Flags, GoalCuts, Graph};
 pub mod erased;
 pub mod packed;
 pub mod rows;
+mod shard;
 mod tree;
 mod flow;
 #[cfg(test)]
@@ -70,7 +71,7 @@ mod options;
 mod replay;
 
 pub use options::{
-    count_steps, fine, key_hasher, spec_domain, splits_locks, Options, MOST_DOMAIN_VALUES,
+    count_steps, fine, key_hasher, spec_domain, splits_locks, Options, ShardConfig, MOST_DOMAIN_VALUES,
 };
 use liveness::{bits, fair_cycle, keeps, ALONE};
 use options::{fingerprint, fingerprint_pair, StateHash, SPLITS_LOCKS};
@@ -702,11 +703,30 @@ pub fn check<M: Model>(name: &str, options: Options) {
                 Ok(history) => {
                     let mut explorer = Explorer::<M>::new(name, &options, history);
                     let bound = options.within.filter(|_| options.max_states == usize::MAX);
-                    if bound.is_some() {
+                    if bound.is_some() && options.shard.is_none() {
                         explorer.limit = within::FREE;
                     }
-                    let mut verdict = explorer.run(&options).unwrap_or_else(unavailable);
-                    if let (Some(bound), Verdict::Incomplete) = (bound, &verdict) {
+                    let mut verdict = if options.shard.is_some() {
+                        if !explorer.properties.is_empty() || !explorer.persistence.is_empty() {
+                            let why = "sharded checking currently checks safety claims only; pass --no-liveness for models with liveness properties".to_owned();
+                            say!("\nerror: {why}");
+                            leave(&Answers { refused: Some(why.clone()), ..Answers::default() });
+                            conclude(&Verdict::Hidden, Some(why), started);
+                        }
+                        if explorer.rows.is_none() {
+                            let why = "sharded checking requires row-serializable model state".to_owned();
+                            say!("\nerror: {why}");
+                            leave(&Answers { refused: Some(why.clone()), ..Answers::default() });
+                            conclude(&Verdict::Hidden, Some(why), started);
+                        }
+                        shard::run(&mut explorer, &options).unwrap_or_else(|error| {
+                            say!("\nerror: sharded check failed: {error}");
+                            Verdict::Storage
+                        })
+                    } else {
+                        explorer.run(&options).unwrap_or_else(unavailable)
+                    };
+                    if let (Some(bound), Verdict::Incomplete) = (bound.filter(|_| options.shard.is_none()), &verdict) {
                         let (states, all) = bound();
                         within::say(name, states, all);
                         (verdict, explorer) = match History::new() {
@@ -717,6 +737,7 @@ pub fn check<M: Model>(name: &str, options: Options) {
                             }
                         };
                     }
+                    let total_states = explorer.total_states();
                     let mut found = explorer.found.take();
                     let (goals, guards): (Vec<_>, Vec<_>) = explorer
                         .witnessed
@@ -724,9 +745,9 @@ pub fn check<M: Model>(name: &str, options: Options) {
                         .chain(explorer.witnessed.all_transitions(explorer.antecedents.len(), &explorer.transition_antecedents))
                         .partition(|(name, _, _)| name.starts_with('\u{1e}'));
                     found.untriggered = guards.into_iter().filter(|(_, _, seen)| !seen).map(|(claim, guard, _)| (claim, guard)).collect();
-                    words::untriggered(&found.untriggered, explorer.history.len(), found.finished, options.strict_vacuity);
-                    words::goals(&goals, explorer.history.len(), found.finished);
-                    (verdict, found, explorer.history.len())
+                    words::untriggered(&found.untriggered, total_states, found.finished, options.strict_vacuity);
+                    words::goals(&goals, total_states, found.finished);
+                    (verdict, found, total_states)
                 }
             };
             leave(&answers::<M>(&verdict, found, states, &options));
@@ -1768,6 +1789,8 @@ struct Explorer<M: Model> {
     /// The packed row of each state, for a model that writes rows. Its fingerprints are then those
     /// of the packed row.
     rows: Option<Kept<M::State>>,
+    /// Global state count populated after a sharded run completes.
+    sharded_states: Option<usize>,
 }
 
 /// A last step to show after the path to a state: the process, the state it reached, and which of
@@ -1829,8 +1852,9 @@ impl<M: Model> Explorer<M> {
             outside: HashSet::new(),
             race: None,
             symmetry: if options.symmetry && !checks_liveness { Symmetry::of::<M>() } else { Symmetry::none() },
-            por: if options.por && !checks_liveness && M::refinements().is_empty() { M::stubborn_table() } else { None },
+            por: if options.por && options.shard.is_none() && !checks_liveness && M::refinements().is_empty() { M::stubborn_table() } else { None },
             found: RefCell::default(),
+            sharded_states: None,
             rows: Self::writes_rows().map(|(rows, width)| {
                 // A budget of its own bounds the tree too: half of it, so that the tree and the
                 // discovery log that takes over once the tree is full stay within one and a half
@@ -1849,6 +1873,10 @@ impl<M: Model> Explorer<M> {
                 Kept { rows, tree: Arc::new(tree::Shared::new(tree)) }
             }),
         }
+    }
+
+    fn total_states(&self) -> usize {
+        self.sharded_states.unwrap_or_else(|| self.history.len())
     }
 
     /// Whether the model writes its states as rows that read back the same, which the initial state
@@ -3010,19 +3038,30 @@ impl<M: Model> Explorer<M> {
         Ok(M::process_name(who))
     }
 
-    /// The path to a state as one real run: each step's process and choice, relabeled so that its
-    /// last two states show the failure, and what each process of the kept state is called in it.
-    /// Kept states are representatives, so a process changes its place in them from step to step.
-    fn relabeled(&self, at: usize, last: Option<LastStep>, shows: Shows<M::State>) -> io::Result<RealRun> {
-        let mut path = self.history.moves(at)?;
-        path.extend(last.map(|(pid, _, choice)| (pid, choice)));
+    pub(super) fn print_path(&self, path: &[(usize, usize)], shows: Shows<M::State>) -> io::Result<()> {
+        if self.symmetry.is_none() {
+            let mut moves = path.iter().copied();
+            return self.print_steps(path.len(), None, |state, _| {
+                let (pid, choice) = moves.next().unwrap_or_else(|| replay_diverged());
+                Ok((pid, self.canonical(replay_choice::<M>(state, pid, choice)).0))
+            });
+        }
+        let (moves, _) = self.relabeled_path(path, shows)?;
+        let mut moves = moves.into_iter();
+        let count = moves.len();
+        self.print_steps(count, None, |state, _| {
+            let (pid, choice) = moves.next().unwrap_or_else(|| replay_diverged());
+            Ok((pid, replay_choice::<M>(state, pid, choice)))
+        })
+    }
 
+    pub(super) fn relabeled_path(&self, path: &[(usize, usize)], shows: Shows<M::State>) -> io::Result<RealRun> {
         let mut labels: Vec<usize> = (0..self.processes).collect();
         let mut kept = self.canonical(M::init()).0;
         let mut real = M::init();
         let mut before = real.clone();
         let mut moves = Vec::new();
-        for (pid, choice) in path {
+        for &(pid, choice) in path {
             moves.push((labels[pid], choice));
             before = real.clone();
             real = replay_choice::<M>(&real, labels[pid], choice);
@@ -3048,6 +3087,15 @@ impl<M: Model> Explorer<M> {
             *label = to[*label];
         }
         Ok((moves, labels))
+    }
+
+    /// The path to a state as one real run: each step's process and choice, relabeled so that its
+    /// last two states show the failure, and what each process of the kept state is called in it.
+    /// Kept states are representatives, so a process changes its place in them from step to step.
+    fn relabeled(&self, at: usize, last: Option<LastStep>, shows: Shows<M::State>) -> io::Result<RealRun> {
+        let mut path = self.history.moves(at)?;
+        path.extend(last.map(|(pid, _, choice)| (pid, choice)));
+        self.relabeled_path(&path, shows)
     }
 
     fn print_behavior(&self, steps: &[(usize, usize)], loop_from: Option<usize>) -> io::Result<()> {

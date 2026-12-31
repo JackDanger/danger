@@ -7,6 +7,14 @@ use std::time::{Duration, Instant};
 use super::{audit, sim, tell};
 use crate::claims::ANSWERS;
 
+/// Partition parameters for hash-sharded distributed BFS (`--shard K/M --shard-dir DIR`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShardConfig {
+    pub index: usize,
+    pub total: usize,
+    pub dir: PathBuf,
+}
+
 pub struct Options {
     pub max_states: usize,
     pub check_liveness: bool,
@@ -36,6 +44,8 @@ pub struct Options {
     pub checkpoint: Option<PathBuf>,
     /// `--resume PATH`: resume exploration from a saved checkpoint file.
     pub resume: Option<PathBuf>,
+    /// `--shard K/M --shard-dir DIR`: run one shard of hash-partitioned distributed BFS.
+    pub shard: Option<ShardConfig>,
 }
 
 /// Whether reading older states back from disk has taken over a minute and most of the time since
@@ -61,6 +71,7 @@ impl Default for Options {
             strict_vacuity: false,
             checkpoint: None,
             resume: None,
+            shard: None,
         }
     }
 }
@@ -123,7 +134,7 @@ pub fn splits_locks() -> bool {
 }
 
 const CHECKER_OPTIONS: &str =
-    "the checker takes --max-states N, --no-liveness, --no-symmetry, --no-por, --fine, --first-failure, --until NAMES, --every-failure, --strict-vacuity, --trace PATH, --checkpoint PATH, --resume PATH and --allow-slow-storage";
+    "the checker takes --max-states N, --no-liveness, --no-symmetry, --no-por, --fine, --first-failure, --until NAMES, --every-failure, --strict-vacuity, --trace PATH, --checkpoint PATH, --resume PATH, --shard K/M, --shard-dir DIR and --allow-slow-storage";
 
 fn refuse_option(message: String) -> ! {
     eprintln!("error: {message}; {CHECKER_OPTIONS}");
@@ -140,6 +151,8 @@ impl Options {
         crate::answers::keep();
         crate::lifeline::follow();
         let mut options = Options::default();
+        let mut shard_spec: Option<(usize, usize)> = None;
+        let mut shard_dir: Option<PathBuf> = None;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--max-states" => {
@@ -188,8 +201,41 @@ impl Options {
                     }
                     options.resume = Some(path);
                 }
+                "--shard" => {
+                    let value = args.next().unwrap_or_default();
+                    let parsed = value.split_once('/').and_then(|(k, m)| {
+                        let k = k.parse::<usize>().ok()?;
+                        let m = m.parse::<usize>().ok()?;
+                        (m >= 2 && k < m).then_some((k, m))
+                    });
+                    let Some(pair) = parsed else {
+                        refuse_option(format!("--shard needs K/M with M >= 2 and K < M, got `{value}`"));
+                    };
+                    shard_spec = Some(pair);
+                }
+                "--shard-dir" => {
+                    let value = args.next().unwrap_or_default();
+                    if value.is_empty() {
+                        refuse_option("--shard-dir needs a directory path".to_owned());
+                    }
+                    shard_dir = Some(PathBuf::from(value));
+                }
                 other => refuse_option(format!("unknown checker option `{other}`")),
             }
+        }
+        match (shard_spec, shard_dir) {
+            (Some((index, total)), Some(dir)) => {
+                if options.trace.is_some()
+                    || options.simulation.is_some()
+                    || options.checkpoint.is_some()
+                    || options.resume.is_some()
+                {
+                    refuse_option("--shard cannot be combined with --trace, --simulate, --checkpoint, or --resume".to_owned());
+                }
+                options.shard = Some(ShardConfig { index, total, dir });
+            }
+            (None, None) => {}
+            _ => refuse_option("--shard and --shard-dir must be provided together".to_owned()),
         }
         options
     }

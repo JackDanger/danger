@@ -101,6 +101,9 @@ pub(crate) fn protect_program_args(args: &mut Vec<OsString>) -> Result<(), Strin
                             | "--max-states"
                             | "--checkpoint"
                             | "--resume"
+                            | "--shards"
+                            | "--shard"
+                            | "--shard-dir"
                     ))
             {
                 i += 1;
@@ -170,7 +173,7 @@ fn danger_options(
         match flag {
             "--manifest-path" | "--package" | "--backend" | "--bin" | "--target"
             | "--target-cpu" | "--machine" | "--libc" | "--output" | "--features" | "--variant" | "--model" | "--module"
-            | "--spec" | "--explorer" | "--trace" | "--max-states" | "--checkpoint" | "--resume" | "--edition" | "--arch"
+            | "--spec" | "--explorer" | "--trace" | "--max-states" | "--checkpoint" | "--resume" | "--shards" | "--shard" | "--shard-dir" | "--edition" | "--arch"
             | "--memory-model" | "--only" | "--records" | "--namespace" | "--abi" | "--prod" | "--enum" | "--check" | "--protect-specs" | "--receipt" | "--refuse" => {
                 let value = inline
                     .map(OsString::from)
@@ -195,7 +198,28 @@ fn danger_options(
                         extra.push(flag.into());
                         extra.push(value);
                     }
-                    "--checkpoint" | "--resume" => {
+                    "--checkpoint" | "--resume" | "--shard-dir" => {
+                        extra.push(flag.into());
+                        extra.push(value);
+                    }
+                    "--shards" => {
+                        if !value
+                            .to_str()
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .is_some_and(|n| n >= 2)
+                        {
+                            return Err("--shards needs an integer >= 2".into());
+                        }
+                        extra.push(flag.into());
+                        extra.push(value);
+                    }
+                    "--shard" => {
+                        let valid = value.to_str().and_then(|v| v.split_once('/')).is_some_and(|(k, m)| {
+                            matches!((k.parse::<usize>(), m.parse::<usize>()), (Ok(k), Ok(m)) if m >= 2 && k < m)
+                        });
+                        if !valid {
+                            return Err("--shard needs K/M with M >= 2 and K < M".into());
+                        }
                         extra.push(flag.into());
                         extra.push(value);
                     }
@@ -257,10 +281,10 @@ fn danger_options(
     if seen.contains("--unproved") && seen.contains("--verdict") {
         return Err("choose either --verdict or --unproved".into());
     }
-    if ["--max-states", "--no-liveness", "--allow-slow-storage", "--no-symmetry", "--every-failure", "--strict-vacuity", "--checkpoint", "--resume"].iter().any(|flag| seen.contains(*flag))
+    if ["--max-states", "--no-liveness", "--allow-slow-storage", "--no-symmetry", "--every-failure", "--strict-vacuity", "--checkpoint", "--resume", "--shards", "--shard", "--shard-dir"].iter().any(|flag| seen.contains(*flag))
         && !matches!(cmd.as_str(), "check" | "test")
     {
-        return Err("--max-states, --no-liveness, --no-symmetry, --allow-slow-storage, --every-failure, --strict-vacuity, --checkpoint and --resume apply to model checking only".into());
+        return Err("--max-states, --no-liveness, --no-symmetry, --allow-slow-storage, --every-failure, --strict-vacuity, --checkpoint, --resume, --shards, --shard and --shard-dir apply to model checking only".into());
     }
     let mut file = input.map(PathBuf::from).or(project).ok_or_else(|| format!(
         "no Cargo.toml, src/main.rt or src/lib.rt found. Pass a file or a project directory. See `danger {cmd} --help`."))?;
@@ -352,7 +376,7 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
                 && iter.peek().is_some_and(|s| {
                     !matches!(
                         s.to_str(),
-                        Some("--max-states" | "--no-liveness" | "--no-symmetry" | "--preemptions" | "--fine" | "--allow-slow-storage" | "--strict-vacuity" | "--checkpoint" | "--resume")
+                        Some("--max-states" | "--no-liveness" | "--no-symmetry" | "--preemptions" | "--fine" | "--allow-slow-storage" | "--strict-vacuity" | "--checkpoint" | "--resume" | "--shards" | "--shard" | "--shard-dir")
                     )
                 })
             {
@@ -394,7 +418,7 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
             }
             "--unproved" | "--verdict" | "--trust-deps" | "--target-cpu" | "--machine" | "--variant"
             | "--model" | "-o" | "--output" | "-w" | "--watch" | "--module" | "--explorer" | "--spec" | "--fine"
-            | "--quick" | "--list" | "--max-states" | "--no-liveness" | "--no-symmetry" | "--allow-slow-storage" | "--strict-vacuity" | "--checkpoint" | "--resume" | "--edition" | "--json" | "--brief"
+            | "--quick" | "--list" | "--max-states" | "--no-liveness" | "--no-symmetry" | "--allow-slow-storage" | "--strict-vacuity" | "--checkpoint" | "--resume" | "--shards" | "--shard" | "--shard-dir" | "--edition" | "--json" | "--brief"
             | "--on-host" | "--rattle-deps" | "--arch" | "--memory-model" | "--strict"
             | "--optimize" | "--synthesize-orderings" => {
                 danger = true;

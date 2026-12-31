@@ -345,6 +345,9 @@ Model options
   --checkpoint FILE Save a resumable checkpoint if exploration stops early
                     (--max-states, slow storage or disk limit)
   --resume FILE     Resume a saved local exploration checkpoint
+  --shards N        Run N hash-partitioned safety-checking shards locally
+  --shard K/M       Run shard K of M (requires --shard-dir DIR, M >= 2)
+  --shard-dir DIR   Shared directory coordinating sharded BFS rounds
   --protect-specs REF
                     Fail if claims, lemmas, expects or accepts were weakened
                     or removed relative to git REF

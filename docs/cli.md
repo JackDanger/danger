@@ -997,6 +997,8 @@ Several models or cases give the code of the worst: 1, then 4, then 3, then 2. I
 
 `check --prove` looks through a small part of the state space first, since that finds most bugs fastest, then asks for proofs, and searches on only if a claim is still open. That last search stops at a million states unless `--max-states` says otherwise. The MIR explorer runs in full after the proofs.
 
+For large safety-only local checks, add `--shards N` to run `N` hash-partitioned BFS worker processes on one machine, or launch each worker separately (including across machines sharing a filesystem) with `--shard K/M --shard-dir DIR` (`M >= 2`, `0 <= K < M`). Sharded checking supports symmetry reduction, `--max-states`, `--every-failure`, `--until`, and cross-shard shortest counterexample trace reconstruction; models with liveness claims require `--no-liveness`.
+
 Use `danger check counter.dg --explorer mir --json -- --replay 0` to run a script of picks.
 For a package with multiple models, select the model with `--module NAME`. The picks can
 also be comma-separated in a file, as in `--replay @picks.txt`. For a local toolchain,

@@ -407,6 +407,41 @@ fn asked_of(mut cmd: Command, inv: &Invocation, case: &Case, limit: Option<usize
 
 /// Explores one case with the checker built for it.
 fn local(binary: &Path, source: &Source, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>) -> Result<ExploreOutput, String> {
+    let mut shards_n: Option<usize> = None;
+    let mut shard_dir: Option<PathBuf> = None;
+    let mut saw_shard = false;
+    let mut stripped = Vec::new();
+    let mut iter = inv.passthrough.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--shards" => {
+                let raw = iter.next().ok_or("--shards needs an integer >= 2")?;
+                let n = raw.parse::<usize>().ok().filter(|&n| n >= 2).ok_or_else(|| format!("--shards needs an integer >= 2, got `{raw}`"))?;
+                shards_n = Some(n);
+            }
+            "--shard-dir" => {
+                let raw = iter.next().ok_or("--shard-dir needs a directory path")?;
+                if raw.is_empty() {
+                    return Err("--shard-dir needs a directory path".into());
+                }
+                shard_dir = Some(PathBuf::from(raw));
+            }
+            "--shard" => {
+                saw_shard = true;
+                stripped.push(arg.clone());
+                if let Some(val) = iter.next() {
+                    stripped.push(val.clone());
+                }
+            }
+            _ => stripped.push(arg.clone()),
+        }
+    }
+    if let Some(total) = shards_n {
+        if saw_shard {
+            return Err("choose either --shards N or --shard K/M".into());
+        }
+        return local_sharded(binary, source, inv, case, show, limit, total, shard_dir, stripped);
+    }
     let slip = Slip::new(source)?;
     let mut cmd = command(binary, inv, case, limit, &slip);
     let failed = |e| failed(source, &e);
@@ -424,6 +459,92 @@ fn local(binary: &Path, source: &Source, inv: &Invocation, case: &Case, show: Sh
             ExploreOutput { exit_code: code_of(status), stdout, stderr: String::new(), report: None }
         }
     };
+    Ok(reported(output, &slip, source, inv, case))
+}
+
+struct ShardDirGuard(Option<PathBuf>);
+impl Drop for ShardDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn local_sharded(
+    binary: &Path,
+    source: &Source,
+    inv: &Invocation,
+    case: &Case,
+    show: Show,
+    limit: Option<usize>,
+    total: usize,
+    explicit_dir: Option<PathBuf>,
+    stripped: Vec<String>,
+) -> Result<ExploreOutput, String> {
+    static SHARD_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let (dir, cleanup) = match explicit_dir {
+        Some(dir) => (dir, ShardDirGuard(None)),
+        None => {
+            let base = source.home.work.join("danger");
+            std::fs::create_dir_all(&base).map_err(|e| format!("cannot create {}: {e}", base.display()))?;
+            let dir = base.join(format!("shards-{}-{}", std::process::id(), SHARD_SEQ.fetch_add(1, Ordering::Relaxed)));
+            let _ = std::fs::remove_dir_all(&dir);
+            (dir.clone(), ShardDirGuard(Some(dir)))
+        }
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let slip = Slip::new(source)?;
+    let mut base_inv = inv.clone();
+    base_inv.passthrough = stripped;
+    let failed = |e| failed(source, &e);
+    let mut helpers = Vec::with_capacity(total - 1);
+    for k in 1..total {
+        let mut cmd = Command::new(binary);
+        cmd = asked_of(cmd, &base_inv, case, limit, &slip);
+        cmd.env_remove(ANSWERS)
+            .args(["--shard", &format!("{k}/{total}"), "--shard-dir"])
+            .arg(&dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        helpers.push((k, started(|| cmd.spawn()).map_err(failed)?));
+    }
+    let mut cmd0 = command(binary, &base_inv, case, limit, &slip);
+    cmd0.args(["--shard", &format!("0/{total}"), "--shard-dir"]).arg(&dir);
+    let output: ExploreOutput = match show {
+        Show::Nothing => started(|| cmd0.output()).map_err(failed)?.into(),
+        Show::Progress => {
+            cmd0.env("DANGER_CHECK_PROGRESS", "1").stderr(Stdio::inherit());
+            started(|| cmd0.output()).map_err(failed)?.into()
+        }
+        Show::Everything => {
+            cmd0.stdout(Stdio::piped()).stderr(Stdio::inherit());
+            let mut child = started(|| cmd0.spawn()).map_err(failed)?;
+            let stdout = relay(child.stdout.take().expect("the output is piped"));
+            let status = child.wait().map_err(failed)?;
+            ExploreOutput { exit_code: code_of(status), stdout, stderr: String::new(), report: None }
+        }
+    };
+    let mut helper_err = None;
+    for (k, mut child) in helpers {
+        match child.wait() {
+            Ok(status) => {
+                if !status.success() && output.exit_code == 0 && helper_err.is_none() {
+                    helper_err = Some(format!("shard {k}/{total} exited with code {}", code_of(status)));
+                }
+            }
+            Err(e) => {
+                if helper_err.is_none() {
+                    helper_err = Some(format!("failed waiting for shard {k}/{total}: {e}"));
+                }
+            }
+        }
+    }
+    drop(cleanup);
+    if let Some(err) = helper_err {
+        return Err(err);
+    }
     Ok(reported(output, &slip, source, inv, case))
 }
 

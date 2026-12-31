@@ -4137,3 +4137,127 @@ invariant ok: n >= 0;
     let choose_out = stdout(p.run(&["prove", "choose_alt_overflow.dg", "--fresh"]));
     assert!(choose_out.contains("overflows here"), "{choose_out}");
 }
+
+#[test]
+fn sharded_check_matches_unsharded_pass_and_cross_shard_failure() {
+    let p = Project::new("sharded-check");
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    p.file(
+        "counter.dg",
+        r#"variant racy;
+shared count: u8 = 0;
+proc worker[i in 0..2] {
+    if racy {
+        let old = load count;
+        store count = old + 1;
+    } else {
+        fetch count += 1;
+    }
+}
+invariant sum: count == 2 || !(worker[0].done() && worker[1].done());
+"#,
+    );
+    let counter = "counter.dg".to_owned();
+    let peterson = examples.join("peterson.dg").to_str().unwrap().to_owned();
+    let state_count = |raw: &str| -> u64 {
+        let needle = "\"states\":";
+        let start = raw.find(needle).unwrap_or_else(|| panic!("missing states in {raw}")) + needle.len();
+        let tail = raw[start..].trim_start();
+        let end = tail.find(|c: char| !c.is_ascii_digit()).unwrap_or(tail.len());
+        tail[..end].parse().unwrap()
+    };
+
+    // 1. Pass parity on examples/counter.dg (unsharded vs --shards 3).
+    let base_out = p.run(&["check", &counter, "--json"]);
+    assert_eq!(
+        base_out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&base_out.stdout),
+        String::from_utf8_lossy(&base_out.stderr)
+    );
+    let base_json = String::from_utf8_lossy(&base_out.stdout).into_owned();
+    let base_states = state_count(&base_json);
+    assert!(base_json.contains("\"overall\":\"settled\""), "{base_json}");
+
+    let shard_out = p.run(&["check", &counter, "--shards", "3", "--json"]);
+    assert_eq!(
+        shard_out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&shard_out.stdout),
+        String::from_utf8_lossy(&shard_out.stderr)
+    );
+    let shard_json = String::from_utf8_lossy(&shard_out.stdout).into_owned();
+    assert_eq!(state_count(&shard_json), base_states, "{shard_json}");
+    assert!(shard_json.contains("\"overall\":\"settled\""), "{shard_json}");
+
+    // 2. Cross-shard failure reconstruction on examples/counter.dg --variant racy.
+    let fail_out = p.run(&["check", &counter, "--variant", "racy", "--shards", "3", "--json"]);
+    assert_eq!(
+        fail_out.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let fail_json = String::from_utf8_lossy(&fail_out.stdout).into_owned();
+    assert!(fail_json.contains("\"overall\":\"broken\""), "{fail_json}");
+    assert!(fail_json.contains("INVARIANT VIOLATED") || fail_json.contains("sum"), "{fail_json}");
+
+    // 3. Manual 2-process sharding with explicit --shard K/M --shard-dir DIR on peterson.dg --no-liveness.
+    let peterson_base = p.run(&["check", &peterson, "--no-liveness", "--json"]);
+    assert_eq!(
+        peterson_base.status.code(),
+        Some(2),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&peterson_base.stdout),
+        String::from_utf8_lossy(&peterson_base.stderr)
+    );
+    let peterson_states = state_count(&String::from_utf8_lossy(&peterson_base.stdout));
+
+    let shard_dir = p.0.join("peterson-shards");
+    fs::create_dir_all(&shard_dir).unwrap();
+    let shard_dir_str = shard_dir.to_str().unwrap().to_owned();
+    let mut cmd0 = p.cmd();
+    let mut cmd1 = p.cmd();
+    cmd0.args(["check", &peterson, "--no-liveness", "--shard", "0/2", "--shard-dir", &shard_dir_str, "--json"]);
+    cmd1.args(["check", &peterson, "--no-liveness", "--shard", "1/2", "--shard-dir", &shard_dir_str]);
+    let h0 = std::thread::spawn(move || cmd0.output().unwrap());
+    let h1 = std::thread::spawn(move || cmd1.output().unwrap());
+    let o0 = h0.join().unwrap();
+    let o1 = h1.join().unwrap();
+    assert_eq!(
+        o0.status.code(),
+        Some(2),
+        "shard 0 stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&o0.stdout),
+        String::from_utf8_lossy(&o0.stderr)
+    );
+    assert_eq!(
+        o1.status.code(),
+        Some(2),
+        "shard 1 stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&o1.stdout),
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    let o0_json = String::from_utf8_lossy(&o0.stdout);
+    assert_eq!(state_count(&o0_json), peterson_states, "{o0_json}");
+    assert!(o0_json.contains("\"id\":\"mutual_exclusion\"") && o0_json.contains(&format!("it holds in all {peterson_states} states")), "{o0_json}");
+
+    // 4. Sharding refuses liveness unless --no-liveness is passed.
+    let refused = p.run(&["check", &peterson, "--shards", "2"]);
+    assert_eq!(
+        refused.status.code(),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(combined.contains("--no-liveness"), "{combined}");
+}

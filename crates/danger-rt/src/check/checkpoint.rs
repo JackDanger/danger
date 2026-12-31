@@ -229,7 +229,7 @@ fn hash_str(h: &mut StateHash, s: &str) {
     h.write(s.as_bytes());
 }
 
-fn fingerprint<M: Model>(ex: &Explorer<M>) -> u64 {
+pub(super) fn model_fingerprint<M: Model>(ex: &Explorer<M>) -> u64 {
     let mut h = StateHash::default();
     hash_str(&mut h, &ex.name);
     h.write_u64(ex.processes as u64);
@@ -313,7 +313,7 @@ pub(super) fn save<M: Model>(
         let mut w = HashWriter::new(BufWriter::with_capacity(64 * 1024, file));
         w.write_all(MAGIC)?;
         write_u32(&mut w, VERSION)?;
-        write_u64(&mut w, fingerprint(ex))?;
+        write_u64(&mut w, model_fingerprint(ex))?;
 
         let has_hashes = !ex.history.is_lean();
         let row_count = ex
@@ -466,7 +466,7 @@ pub(super) fn load<M: Model>(ex: &mut Explorer<M>, path: &Path) -> io::Result<(u
         return Err(invalid("unsupported checkpoint version"));
     }
     let saved_fp = read_u64(&mut r)?;
-    let expected_fp = fingerprint(ex);
+    let expected_fp = model_fingerprint(ex);
     if saved_fp != expected_fp {
         return Err(invalid("model or checking options differ from checkpoint"));
     }

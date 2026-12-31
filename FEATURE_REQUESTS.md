@@ -283,7 +283,7 @@ Where one does not hold yet, the gap is a request below.
 - **Cover goals of the MIR explorer.** `cover` goals are asked by `danger check`, `danger audit`, and
   `danger prove` (which reports unreachable goals); only `--explorer mir` does not yet ask them. Done
   when the MIR explorer answers for goals as it does for claims.
-- **Resumable and distributed checking.** Local resumable checkpointing (`--checkpoint` / `--resume`) now saves state, discovery log, packed rows, and liveness graphs across stops (`--max-states`, slow storage, and disk limits). Remaining work: S3 spill/checkpoint targets and sharding a search across machines.
+- **Resumable and distributed checking.** Local resumable checkpointing (`--checkpoint` / `--resume`) now saves state, discovery log, packed rows, and liveness graphs across stops (`--max-states`, slow storage, and disk limits), and hash-partitioned sharded safety checking (`--shards N` or `--shard K/M --shard-dir DIR`) distributes BFS across processes or machines over a shared directory with cross-shard counterexample reconstruction. Remaining work: S3 spill/checkpoint targets and sharded liveness checking.
 - **Shape-parametric proofs.** Done when a loop claim is proved for every N (by symmetry or by
   induction over the shape), so that the production shape is no separate splice.
 ### Proof lockfile, bisect & adversarial contract audit
