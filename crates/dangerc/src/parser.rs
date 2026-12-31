@@ -1647,6 +1647,12 @@ impl Parser {
                     storage.limit(&self.until(&[";"])?, at)?;
                     self.expect(";")?;
                 }
+                "fsync" => {
+                    self.bump();
+                    self.expect("failures")?;
+                    storage.failures(&self.until(&[";"])?, at)?;
+                    self.expect(";")?;
+                }
                 "recovery" => {
                     self.bump();
                     let mut stages = Vec::new();

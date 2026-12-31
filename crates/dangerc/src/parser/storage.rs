@@ -1,6 +1,9 @@
 //! Storage specifications lower once, before either simulation or exhaustive exploration.
 //! Each durable scalar has a live value and one persisted image. A background step can
-//! save that scalar independently between actions. Only a completed fsync saves them all.
+//! save that scalar independently between actions. A completed fsync saves all durable
+//! words, or only the words listed in `fsync(w1, w2);`. With `fsync failures N;`, any
+//! flush may fail and leave those persisted images unchanged while running an optional
+//! `else { .. }` handler.
 
 use crate::ast::{Action, Fairness, Spec, Tokens, Var};
 use crate::diag::{Error, Result};
@@ -12,6 +15,7 @@ pub(super) struct Storage {
     durable: Vec<Var>,
     volatile: Vec<Var>,
     epochs: Option<(u64, u32)>,
+    failures: Option<(u64, u32)>,
     recovery: Option<Vec<(Tokens, u32)>>,
     /// The rules broken so far: every one is reported, not only the first.
     broken: Vec<Error>,
@@ -32,11 +36,12 @@ fn all(mut broken: Vec<Error>) -> Result<()> {
     Err(Error::at(first.line, message))
 }
 
-fn reserved(name: &str, staged: bool) -> bool {
+fn reserved(name: &str, staged: bool, has_failures: bool) -> bool {
     matches!(name, "epoch" | "recovering" | "crash" | "recovery" | "fsync")
         || name.starts_with("disk_")
         || name.starts_with("persist_")
         || (staged && name.starts_with("recovery_"))
+        || (has_failures && (name == "fsync_failures" || name.ends_with("_fsync_fail")))
 }
 
 fn action(name: String, guard: &str, body: Tokens, line: u32) -> Action {
@@ -50,6 +55,12 @@ fn action(name: String, guard: &str, body: Tokens, line: u32) -> Action {
         body,
         line,
     }
+}
+
+struct FlushPlan {
+    pre_body: Tokens,
+    fail_body: Tokens,
+    line: u32,
 }
 
 impl Storage {
@@ -90,6 +101,19 @@ impl Storage {
         Ok(())
     }
 
+    pub(super) fn failures(&mut self, tokens: &[Token], line: u32) -> Result<()> {
+        if self.failures.is_some() {
+            return Err(Error::at(line, "duplicate fsync failure bound"));
+        }
+        let n = match tokens {
+            [t] => t.text.parse::<u64>().ok(),
+            _ => None,
+        };
+        let n = n.filter(|n| *n > 0).ok_or_else(|| Error::at(line, "fsync failures needs a positive decimal integer"))?;
+        self.failures = Some((n, line));
+        Ok(())
+    }
+
     pub(super) fn recover(&mut self, stages: Vec<(Tokens, u32)>, line: u32) -> Result<()> {
         if self.recovery.replace(stages).is_some() {
             return Err(Error::at(line, "duplicate recovery block"));
@@ -100,7 +124,7 @@ impl Storage {
     pub(super) fn lower(mut self, spec: &mut Spec) -> Result<()> {
         let mut broken = std::mem::take(&mut self.broken);
         if self.epochs.is_none() {
-            if self.durable.is_empty() && self.volatile.is_empty() && self.recovery.is_none() && broken.is_empty() {
+            if self.durable.is_empty() && self.volatile.is_empty() && self.failures.is_none() && self.recovery.is_none() && broken.is_empty() {
                 return Ok(());
             }
             broken.push(Error::at(spec.line, "a storage spec needs a crash bound, e.g. `crash epochs 2;`"));
@@ -120,8 +144,9 @@ impl Storage {
         let stages = self.recovery.unwrap_or_else(|| vec![(vec![], line)]);
         let count = stages.len();
         let staged = count > 1;
+        let has_failures = self.failures.is_some();
         let check_name = |name: &str, at, broken: &mut Vec<Error>| {
-            if reserved(name, staged) {
+            if reserved(name, staged, has_failures) {
                 broken.push(Error::at(at, format!("`{name}` is reserved in a storage spec")));
             }
         };
@@ -132,6 +157,7 @@ impl Storage {
                 broken.push(Error::at(spec.line, format!("duplicate storage field `{}`", v.name)));
             }
         }
+        let mut fail_actions = Vec::new();
         for a in &mut spec.actions {
             check_name(&a.name, a.line, &mut broken);
             for (name, _) in &a.params {
@@ -146,11 +172,34 @@ impl Storage {
                 guard.extend(old);
                 guard.extend(toks(")", a.line));
             }
-            a.guard = Some(guard);
-            broken.extend(lower_body(&mut a.body, &self.durable, staged));
+            a.guard = Some(guard.clone());
+            let (plan, errors) = lower_body(&mut a.body, &self.durable, staged, has_failures);
+            broken.extend(errors);
+            if let (Some((max_fail, _)), Some(plan)) = (self.failures, plan) {
+                let mut fail_guard = toks("(", plan.line);
+                fail_guard.extend(guard);
+                fail_guard.extend(toks(&format!(") && fsync_failures < {max_fail}"), plan.line));
+                let mut body = plan.pre_body;
+                body.extend(plan.fail_body);
+                body.extend(toks("fsync_failures += 1;", plan.line));
+                fail_actions.push(Action {
+                    name: format!("{}_fsync_fail", a.name),
+                    fair: None,
+                    params: a.params.clone(),
+                    types: a.types.clone(),
+                    guard: Some(fail_guard),
+                    split: vec![],
+                    body,
+                    line: plan.line,
+                });
+            }
         }
+        spec.actions.extend(fail_actions);
         for (name, ty, init) in [("epoch", "u64", "0"), ("recovering", "bool", "false")] {
             spec.vars.push(Var { name: name.into(), ty: toks(ty, line), init: toks(init, line) });
+        }
+        if let Some((_, fail_line)) = self.failures {
+            spec.vars.push(Var { name: "fsync_failures".into(), ty: toks("u64", fail_line), init: toks("0", fail_line) });
         }
         let mut crash = toks("epoch += 1; recovering = true;", line);
         // A second power loss discards volatile progress even when a repair
@@ -178,7 +227,8 @@ impl Storage {
         }
         spec.actions.push(action("crash".into(), &format!("epoch < {limit}"), crash, line));
         for (i, (mut body, at)) in stages.into_iter().enumerate() {
-            broken.extend(lower_body(&mut body, &self.durable, staged));
+            let (plan, errors) = lower_body(&mut body, &self.durable, staged, has_failures);
+            broken.extend(errors);
             let mut guard = "recovering".to_string();
             let next = i + 1;
             if staged {
@@ -190,9 +240,20 @@ impl Storage {
                 body.extend(toks("recovering = false;", at));
             }
             let name = if i == 0 { "recovery".into() } else { format!("recovery_{next}") };
-            let mut recovery = action(name, &guard, body, at);
+            let mut recovery = action(name.clone(), &guard, body, at);
             recovery.fair = Some(Fairness::Weak);
             spec.actions.push(recovery);
+            if let (Some((max_fail, _)), Some(plan)) = (self.failures, plan) {
+                let mut fail_body = plan.pre_body;
+                fail_body.extend(plan.fail_body);
+                fail_body.extend(toks("fsync_failures += 1;", plan.line));
+                spec.actions.push(action(
+                    format!("{name}_fsync_fail"),
+                    &format!("({guard}) && fsync_failures < {max_fail}"),
+                    fail_body,
+                    plan.line,
+                ));
+            }
         }
         if broken.is_empty() { Ok(()) } else { Err(Errors(broken)) }
     }
@@ -201,34 +262,126 @@ impl Storage {
 /// The rules that lowering found broken.
 struct Errors(Vec<Error>);
 
-// A sync can end an atomic transition. Split a transaction into actions to allow
-// a crash before the sync. Reject conditional/embedded markers instead of hoisting them.
-fn lower_body(body: &mut Tokens, words: &[Var], staged: bool) -> Vec<Error> {
-    let mut broken = Vec::new();
-    let mut depth = 0i32;
-    let mut sync = None;
-    for (i, t) in body.iter().enumerate() {
-        if t.is("fsync") && sync.is_none() {
-            // A statement of its own at the top of the body, after a `;` or a closed block, and the last.
-            let after_statement = i == 0 || body[i - 1].is(";") || (depth == 0 && body[i - 1].is("}"));
-            if depth != 0 || !after_statement || !matches!(&body[i + 1..], [l, r, end] if l.is("(") && r.is(")") && end.is(";")) {
-                broken.push(Error::at(t.line, "write `fsync();` as the final standalone statement of a storage action"));
-            } else {
-                sync = Some(i);
-            }
-            continue;
-        }
-        depth += i32::from(t.is("{")) - i32::from(t.is("}"));
-        if (reserved(&t.text, staged) && !t.is("fsync")) || t.is("let") || t.is("return") {
+fn validate_body_tokens(tokens: &[Token], staged: bool, has_failures: bool, broken: &mut Vec<Error>) {
+    for t in tokens {
+        if t.is("fsync") {
+            broken.push(Error::at(t.line, "write `fsync();` as the final standalone statement of a storage action"));
+        } else if reserved(&t.text, staged, has_failures) || t.is("let") || t.is("return") {
             broken.push(Error::at(t.line, format!("storage action bodies cannot use `{}`; read storage metadata in guards and claims", t.text)));
         }
     }
-    if let Some(i) = sync.filter(|_| broken.is_empty()) {
-        let line = body[i].line;
-        body.truncate(i);
-        for word in words {
-            body.extend(toks(&format!("disk_{0} = {0};", word.name), line));
+}
+
+fn parse_flush_targets(args: &[Token], words: &[Var], line: u32, broken: &mut Vec<Error>) -> Vec<String> {
+    if args.is_empty() {
+        return words.iter().map(|w| w.name.clone()).collect();
+    }
+    let mut targets = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let parts: Vec<&[Token]> = args.split(|t| t.is(",")).collect();
+    let count = parts.len();
+    for (idx, part) in parts.into_iter().enumerate() {
+        if part.is_empty() && idx + 1 == count {
+            break;
+        }
+        let [ident] = part else {
+            broken.push(Error::at(line, "write durable word names separated by commas inside `fsync(...)`"));
+            continue;
+        };
+        if !ident.is_ident() {
+            broken.push(Error::at(ident.line, format!("`{}` in `fsync(...)` is not a durable word", ident.text)));
+            continue;
+        }
+        if !words.iter().any(|w| w.name == ident.text) {
+            broken.push(Error::at(ident.line, format!("`{}` in `fsync(...)` is not a durable word", ident.text)));
+            continue;
+        }
+        if !seen.insert(ident.text.as_str()) {
+            broken.push(Error::at(ident.line, format!("duplicate word `{}` in `fsync(...)`", ident.text)));
+            continue;
+        }
+        targets.push(ident.text.clone());
+    }
+    targets
+}
+
+// A sync can end an atomic transition. Split a transaction into actions to allow
+// a crash before the sync. Reject conditional/embedded markers instead of hoisting them.
+fn lower_body(body: &mut Tokens, words: &[Var], staged: bool, has_failures: bool) -> (Option<FlushPlan>, Vec<Error>) {
+    let mut broken = Vec::new();
+    let mut depth = 0i32;
+    let mut sync: Option<(usize, Vec<String>, Tokens)> = None;
+    let mut i = 0;
+    while i < body.len() {
+        let t = &body[i];
+        if t.is("fsync") && sync.is_none() {
+            // A statement of its own at the top of the body, after a `;` or a closed block, and the last.
+            let after_statement = i == 0 || body[i - 1].is(";") || (depth == 0 && body[i - 1].is("}"));
+            if depth != 0 || !after_statement || !body.get(i + 1).is_some_and(|t| t.is("(")) {
+                broken.push(Error::at(t.line, "write `fsync();` as the final standalone statement of a storage action"));
+                i += 1;
+                continue;
+            }
+            let Some(rel_close) = body[i + 2..].iter().position(|tok| tok.is(")")) else {
+                broken.push(Error::at(t.line, "write `fsync();` as the final standalone statement of a storage action"));
+                break;
+            };
+            let close = i + 2 + rel_close;
+            let targets = parse_flush_targets(&body[i + 2..close], words, t.line, &mut broken);
+            let tail = &body[close + 1..];
+            let fail_body = match tail {
+                [end] if end.is(";") => Vec::new(),
+                [else_kw, open, ..] if else_kw.is("else") && open.is("{") => {
+                    let mut bdepth = 0i32;
+                    let mut end_brace = None;
+                    for (offset, tok) in body[close + 2..].iter().enumerate() {
+                        bdepth += i32::from(tok.is("{")) - i32::from(tok.is("}"));
+                        if bdepth == 0 {
+                            end_brace = Some(close + 2 + offset);
+                            break;
+                        }
+                    }
+                    let Some(block_end) = end_brace else {
+                        broken.push(Error::at(t.line, "write `fsync();` as the final standalone statement of a storage action"));
+                        break;
+                    };
+                    let after = &body[block_end + 1..];
+                    if !after.is_empty() && !matches!(after, [end] if end.is(";")) {
+                        broken.push(Error::at(t.line, "write `fsync();` as the final standalone statement of a storage action"));
+                        break;
+                    }
+                    if !has_failures {
+                        broken.push(Error::at(else_kw.line, "an `fsync(...) else { ... }` block requires `fsync failures N;`"));
+                    }
+                    let else_body = body[close + 3..block_end].to_vec();
+                    validate_body_tokens(&else_body, staged, has_failures, &mut broken);
+                    else_body
+                }
+                _ => {
+                    broken.push(Error::at(t.line, "write `fsync();` as the final standalone statement of a storage action"));
+                    break;
+                }
+            };
+            sync = Some((i, targets, fail_body));
+            break;
+        }
+        depth += i32::from(t.is("{")) - i32::from(t.is("}"));
+        if (reserved(&t.text, staged, has_failures) && !t.is("fsync")) || t.is("let") || t.is("return") {
+            broken.push(Error::at(t.line, format!("storage action bodies cannot use `{}`; read storage metadata in guards and claims", t.text)));
+        }
+        i += 1;
+    }
+    let mut plan = None;
+    if let Some((at, targets, fail_body)) = sync.filter(|_| broken.is_empty()) {
+        let line = body[at].line;
+        let pre_body = body[..at].to_vec();
+        body.truncate(at);
+        for word in targets {
+            body.extend(toks(&format!("disk_{word} = {word};"), line));
+        }
+        if has_failures {
+            plan = Some(FlushPlan { pre_body, fail_body, line });
         }
     }
-    broken
+    (plan, broken)
 }

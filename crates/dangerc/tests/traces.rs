@@ -495,3 +495,146 @@ spec Wide {
     assert_eq!(code, 1, "{out}\n{err}");
     assert!(out.contains("INVARIANT VIOLATED: `small`"), "{out}");
 }
+
+#[test]
+fn storage_selective_and_failing_flushes_check_sim_and_replay() {
+    let s = Suite::new("partial_fsync");
+    let file = s.0.join("split.dg");
+    fs::write(
+        &file,
+        r#"
+variant meta_only;
+spec Split {
+    durable data: u64 = 0;
+    durable meta: bool = false;
+    var acked: bool = false;
+    crash epochs 2;
+    action write_data() when data == 0 {
+        data = 1;
+        fsync(data);
+    }
+    action commit() when (meta_only || disk_data == 1) && !meta {
+        meta = true;
+        acked = true;
+        fsync(meta);
+    }
+    invariant meta_has_data: !meta || data == 1;
+    invariant acked_survives: !acked || disk_data == 1;
+}
+"#,
+    )
+    .unwrap();
+    let f = file.to_str().unwrap();
+    let (code, out, err) = s.run(&["check", f, "--spec", "Split"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (code, out, err) = s.run(&["check", f, "--spec", "Split", "--variant", "meta_only"]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("meta_has_data") || out.contains("acked_survives"), "{out}");
+    let trace = s.0.join("split.json");
+    let (code, out, err) = s.run(&[
+        "sim", f, "--spec", "Split", "--variant", "meta_only",
+        "--fault", "1:commit", "--fault", "2:crash", "--write-trace", trace.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    let (code, out, err) = s.run(&["check", f, "--spec", "Split", "--variant", "meta_only", "--trace", trace.to_str().unwrap()]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("INVARIANT VIOLATED:"), "{out}");
+
+    let fail_file = s.0.join("fail.dg");
+    fs::write(
+        &fail_file,
+        r#"
+variant ignore_fail;
+spec FlushFail {
+    durable data: u64 = 0;
+    durable meta: bool = false;
+    var acked: bool = false;
+    crash epochs 2;
+    fsync failures 1;
+    action write_data() when data == 0 {
+        data = 1;
+        fsync(data);
+    }
+    action commit() when disk_data == 1 && !meta {
+        meta = true;
+        acked = true;
+        fsync(meta) else {
+            if !ignore_fail {
+                acked = false;
+            }
+        }
+    }
+    invariant acked_durable: !acked || disk_meta;
+    invariant bounded_fails: fsync_failures <= 1;
+    cover failed_once: fsync_failures == 1;
+}
+"#,
+    )
+    .unwrap();
+    let ff = fail_file.to_str().unwrap();
+    let (code, out, err) = s.run(&["check", ff, "--spec", "FlushFail"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("COVERED: failed_once"), "{out}");
+    let (code, out, err) = s.run(&["check", ff, "--spec", "FlushFail", "--variant", "ignore_fail"]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("acked_durable"), "{out}");
+    let fail_trace = s.0.join("fail.json");
+    let (code, out, err) = s.run(&[
+        "sim", ff, "--spec", "FlushFail", "--variant", "ignore_fail",
+        "--fault", "1:write_data", "--fault", "2:commit_fsync_fail", "--write-trace", fail_trace.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    let (code, out, err) = s.run(&["check", ff, "--spec", "FlushFail", "--variant", "ignore_fail", "--trace", fail_trace.to_str().unwrap()]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("INVARIANT VIOLATED: `acked_durable`"), "{out}");
+
+    let rec_file = s.0.join("rec_fail.dg");
+    fs::write(
+        &rec_file,
+        r#"
+spec RecFail {
+    durable pending: bool = false;
+    durable balance: u64 = 0;
+    crash epochs 1;
+    fsync failures 1;
+    action req() when !pending && balance == 0 {
+        pending = true;
+        fsync(pending);
+    }
+    recovery {
+        step {
+            balance = if pending { 1 } else { balance };
+            fsync(balance);
+        }
+        step {
+            pending = false;
+            fsync(pending);
+        }
+    }
+    invariant at_most_once: balance <= 1;
+    property resumes: recovering leads_to !recovering;
+    cover retried: recovering && fsync_failures == 1;
+}
+"#,
+    )
+    .unwrap();
+    let (code, out, err) = s.run(&["check", rec_file.to_str().unwrap(), "--spec", "RecFail"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("liveness `resumes` holds"), "{out}");
+    assert!(out.contains("COVERED: retried"), "{out}");
+
+    for (decls, body, reason) in [
+        ("crash epochs 1;", "fsync(v);", "not a durable word"),
+        ("crash epochs 1;", "fsync(d, d);", "duplicate word"),
+        ("crash epochs 1;", "fsync(d) else {}", "requires `fsync failures N;`"),
+        ("crash epochs 1; fsync failures 0;", "fsync(d);", "positive decimal"),
+        ("crash epochs 1; fsync failures 1; fsync failures 2;", "fsync(d);", "duplicate fsync failure"),
+        ("crash epochs 1; fsync failures 1;", "fsync_failures = 0;", "cannot use"),
+    ] {
+        let bad = s.0.join("bad_fsync.dg");
+        fs::write(&bad, format!("spec S {{ durable d: bool = false; volatile v: bool = false; {decls} action w() {{ {body} }} }}")).unwrap();
+        let (code, out, err) = s.run(&["check", bad.to_str().unwrap(), "--spec", "S"]);
+        assert_ne!(code, 0, "{out}\n{err}");
+        assert!(err.contains(reason), "{decls} / {body}: {out}\n{err}");
+    }
+}

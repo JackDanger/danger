@@ -163,7 +163,7 @@ clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "tot
 | `proc`, `machine` | A set of threads. A machine is a proc that loops over one `receive` per state. |
 | `invariant`, `transition`, `property` | As v2. `leads_to` replaces `~>`, and `eventually always` is added. |
 | `fair weak A;`, `fair strong A;` | Fairness on a named action. |
-| `durable`, `volatile`, `crash epochs`, `recovery` in a spec | Declare words and a crash bound. End an action or recovery step with `fsync();` to save all durable words. A crash may interrupt recovery between `step` blocks. See [storage specifications](formal-analysis.md#storage-specifications). |
+| `durable`, `volatile`, `crash epochs`, `fsync failures`, `recovery` in a spec | Declare words, a crash bound, and an optional flush-failure bound. End an action or recovery step with `fsync();`, `fsync(w1, w2);`, or `fsync(...) else { .. }` to flush all or selected durable words and model failed flushes. A crash may interrupt recovery between `step` blocks. See [storage specifications](formal-analysis.md#storage-specifications). |
 | `spec`, `refines`, `monitor`, `model`, `expect` | As v2. `model` may hold `constraint EXPR;`, which reads what an invariant reads and never a mailbox or a lock's owner, so both atomicity modes prune alike (`proofs/src/Stuttering.antt`, `constraints_agree`). Verdicts gain `race` and `leak`. |
 
 `#[model]` and `#[native]` keep an item in one build. `#[inductive]` on an `invariant` asks for the

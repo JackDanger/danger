@@ -398,9 +398,6 @@ Where one does not hold yet, the gap is a request below.
 - **Cover goals of the MIR explorer.** `cover` goals are asked by `danger check`, `danger audit`, and
   `danger prove` (which reports unreachable goals); only `--explorer mir` does not yet ask them. Done
   when the MIR explorer answers for goals as it does for claims.
-- **Partial and failing storage flushes.** `examples/redo_log.dg` checks interrupted recovery
-  between `step` blocks across bounded crash epochs. Each `fsync();` still succeeds and flushes
-  all words. Done when the model can expose a failed flush and separately flush data and metadata.
 - **Network disciplines for mailboxes.** `examples/gst_link.dg` and `examples/byzantine_multicast.dg`
   share guards for partial synchrony and a bounded set of corrupt identities. Done when a mailbox
   declaration can generate the pending packets, deadlines and authenticated delivery actions across

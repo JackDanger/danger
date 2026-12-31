@@ -95,7 +95,7 @@ const ENDS_AT_SEMICOLON: &[&str] = &[
     "expect", "fair", "requires", "guarantees", "binds", "local", "assumed", "ghost",
 ];
 /// Members of a spec that end at the first `;`. An action ends at its body's `}`.
-const SPEC_ENDS_AT_SEMICOLON: &[&str] = &["var", "durable", "volatile", "crash", "invariant", "lemma", "property", "cover", "constraint"];
+const SPEC_ENDS_AT_SEMICOLON: &[&str] = &["var", "durable", "volatile", "crash", "fsync", "invariant", "lemma", "property", "cover", "constraint"];
 
 /// A top-level item, or a member of a spec: its tokens, attributes included.
 #[derive(Debug, Clone)]
@@ -617,6 +617,9 @@ fn consts_of(pieces: &[Piece], sel: &Selection) -> Consts {
             if m.kind == "crash" {
                 defined.insert("epoch".into(), 2);
                 defined.insert("recovering".into(), 2);
+            }
+            if m.kind == "fsync" {
+                defined.insert("fsync_failures".into(), 2);
             }
             if m.kind == "recovery" {
                 defined.insert("recovery_step".into(), 2);
