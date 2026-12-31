@@ -272,11 +272,16 @@ Where one does not hold yet, the gap is a request below.
   on 8 cores (2.06, 1.37, 1.18, 0.48, 3.40s on 16 cores). Key idle `--check` bottlenecks: `focus()` spends 434 ms
   (`paxos`) and 497 ms (`two_phase_commit`), `mpmc_queue` hits a serial 2.44 s `Unknown` pair (`1059+1380 ms`),
   `termination` spends 1.12 s retrying open `overflow Wraps`, and `z3`'s `ast_manager` setup takes 7.5% of
-  `two_phase_commit --check` CPU. Done when finding takes under 10 s and checking under 1 s on an idle machine.
-- **Have every attempt end alike each time.** An attempt that spent its work limit is skipped the next time, as it would
-  end the same way. Once, on `e30d0fa0a`, the online `soundness` run had one end that had spent its limit before (`evens` in
-  `following_the_suggestions_ends`). That can lose a proof and never make one. It passed on `4e1bcb204`, and twice here with
-  all prover tests at once: `not reproduced`. The message now names the attempt. Done when the cause is known and gone.
+  `two_phase_commit --check` CPU. On `16877dca5`, with
+  24 threads of which about half were taken, the best of four runs takes 17.4 s for `termination.dg`, 11.4 for
+  `two_phase_commit.dg`, 9.9 for `paxos.dg` and 8.7 for `gzippy_ring.dg`. The declared claims of `termination.dg` are proved
+  after 15 of 21 s in a traced run. The rest is three attempts at the built-in claims, each of which starts from what the
+  one before found, so they cannot overlap: the second asks with numbers that wrap and leaves 10 claims open after 4 s, and
+  the third spends its limit. Tried without gain: letting z3 answer what is needed before what is only asked ahead, though
+  35 to 39 threads share the 24 for three of those seconds; building terms from smaller nodes; adding every broken
+  fact to a question after 3, 6 or 10 rounds; and a lower limit for each try to drop a fact, a half to a tenth, which makes
+  the file of `termination.dg` up to 5% longer.
+  Done when finding takes under 10 s and checking under 1 s on an idle machine.
 - **Prove liveness of `termination.dg`, `gzippy_ring.dg`, and `mpmc_queue.dg`.** `eventual.rs` now
   propagates `!Q` and stable `P` into waiting states, instantiates non-empty symbolic process sets in
   `helped()`, prioritizes boolean/literal atoms within `PAIRED`, and `response::eventually` keeps normal
