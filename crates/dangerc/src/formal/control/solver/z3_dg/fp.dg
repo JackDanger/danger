@@ -252,12 +252,39 @@ pub fn fold_fp_op(op: &str, indices: &[Index], args: &[Term]) -> Option<Term> {
     }
 }
 
+/// Context for linear-size DAG lowering of symbolic IEEE-754 operations into BitVec terms.
+/// Binding shared subexpressions (`normalize_bv`, `sticky_rshift_bv`, `pack_and_round_bv`) to
+/// fresh BitVec helper variables avoids exponential AST tree duplication.
+pub struct FpCtx {
+    next: usize,
+    pub sorts: HashMap<String, Sort>,
+    pub defs: Vec<Term>,
+}
+
+impl FpCtx {
+    pub fn new(sorts: HashMap<String, Sort>) -> Self {
+        Self { next: 0, sorts, defs: Vec::new() }
+    }
+
+    fn bind_bv(&mut self, expr: Term, width: u32) -> Term {
+        if matches!(expr, Term::Var(_) | Term::BitVec { .. }) {
+            return expr;
+        }
+        let name = format!("__fpt_{}", self.next);
+        self.next += 1;
+        self.sorts.insert(name.clone(), Sort::BitVec(width));
+        let v = Term::Var(name);
+        self.defs.push(Term::eq(v.clone(), expr));
+        v
+    }
+}
+
 /// Lowers symbolic IEEE-754 FloatingPoint terms & sorts into exact BitVec terms so `bv.dg`
 /// can bit-blast and decide symbolic `QF_FP` formulas with 100% IEEE-754 bit-level accuracy.
-pub fn lower_fp_to_bv(term: &Term, fp_sorts: &HashMap<String, (u32, u32)>) -> Term {
+pub fn lower_fp_to_bv(term: &Term, fp_sorts: &HashMap<String, (u32, u32)>, ctx: &mut FpCtx) -> Term {
     match term {
         Term::Annot { inner, named, patterns } => Term::Annot {
-            inner: Box::new(lower_fp_to_bv(inner, fp_sorts)),
+            inner: Box::new(lower_fp_to_bv(inner, fp_sorts, ctx)),
             named: named.clone(),
             patterns: patterns.clone(),
         },
@@ -265,7 +292,7 @@ pub fn lower_fp_to_bv(term: &Term, fp_sorts: &HashMap<String, (u32, u32)>) -> Te
             if let Some((eb, sb, bits)) = decode_fp_const(term) {
                 return Term::BitVec { val: bits, width: eb + sb };
             }
-            let largs: Vec<Term> = args.iter().map(|a| lower_fp_to_bv(a, fp_sorts)).collect();
+            let largs: Vec<Term> = args.iter().map(|a| lower_fp_to_bv(a, fp_sorts, ctx)).collect();
             match op.as_str() {
                 "fp" if largs.len() == 3 => {
                     Term::app("concat", vec![largs[0].clone(), Term::app("concat", vec![largs[1].clone(), largs[2].clone()])])
@@ -273,6 +300,29 @@ pub fn lower_fp_to_bv(term: &Term, fp_sorts: &HashMap<String, (u32, u32)>) -> Te
                 "to_fp" if largs.len() == 1 && indices.len() == 2 => {
                     // 1-arg `((_ to_fp eb sb) bv)` reinterprets raw IEEE-754 bitvector bits directly.
                     largs[0].clone()
+                }
+                "fp.add" | "fp.sub" | "fp.mul" if largs.len() == 3 => {
+                    if let (Some(rm), Some((eb, sb))) = (
+                        parse_rm(&args[0]),
+                        infer_fp_dims(&args[1], fp_sorts).or_else(|| infer_fp_dims(&args[2], fp_sorts)),
+                    ) {
+                        if eb >= 2 && sb >= 4 && eb + sb <= 32 {
+                            let w = eb + sb;
+                            let a = ctx.bind_bv(largs[1].clone(), w);
+                            let b = ctx.bind_bv(largs[2].clone(), w);
+                            let res = match op.as_str() {
+                                "fp.add" => fp_add_bv(rm, &a, &b, eb, sb, ctx),
+                                "fp.sub" => {
+                                    let neg_b = ctx.bind_bv(fp_neg_bv(&b, eb, sb), w);
+                                    fp_add_bv(rm, &a, &neg_b, eb, sb, ctx)
+                                }
+                                "fp.mul" => fp_mul_bv(rm, &a, &b, eb, sb, ctx),
+                                _ => unreachable!(),
+                            };
+                            return ctx.bind_bv(res, w);
+                        }
+                    }
+                    Term::App { op: op.clone(), indices: indices.clone(), args: largs }
                 }
                 "fp.min" | "fp.max" if largs.len() == 2 => {
                     if let Some((eb, sb)) = infer_fp_dims(&args[0], fp_sorts).or_else(|| infer_fp_dims(&args[1], fp_sorts)) {
@@ -312,11 +362,7 @@ pub fn lower_fp_to_bv(term: &Term, fp_sorts: &HashMap<String, (u32, u32)>) -> Te
                 }
                 "fp.neg" if largs.len() == 1 => {
                     if let Some((eb, sb)) = infer_fp_dims(&args[0], fp_sorts) {
-                        let w = eb + sb;
-                        let is_nan = fp_is_nan_bv(&largs[0], eb, sb);
-                        let sign_mask = Term::BitVec { val: 1u128 << (w - 1), width: w };
-                        let flipped = Term::app("bvxor", vec![largs[0].clone(), sign_mask]);
-                        return Term::ite(is_nan, largs[0].clone(), flipped);
+                        return fp_neg_bv(&largs[0], eb, sb);
                     }
                     Term::App { op: op.clone(), indices: indices.clone(), args: largs }
                 }
@@ -492,6 +538,398 @@ fn fp_is_inf_bv(x: &Term, eb: u32, sb: u32) -> Term {
 fn fp_is_zero_bv(x: &Term, eb: u32, sb: u32) -> Term {
     let mag = Term::indexed("extract", vec![Index::Num(u64::from(eb + sb - 2)), Index::Num(0)], vec![x.clone()]);
     Term::eq(mag, Term::BitVec { val: 0, width: eb + sb - 1 })
+}
+
+fn fp_neg_bv(x: &Term, eb: u32, sb: u32) -> Term {
+    let w = eb + sb;
+    let is_nan = fp_is_nan_bv(x, eb, sb);
+    let sign_mask = Term::BitVec { val: 1u128 << (w - 1), width: w };
+    let flipped = Term::app("bvxor", vec![x.clone(), sign_mask]);
+    Term::ite(is_nan, x.clone(), flipped)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rm {
+    Rne,
+    Rna,
+    Rtp,
+    Rtn,
+    Rtz,
+}
+
+fn parse_rm(t: &Term) -> Option<Rm> {
+    let name = match t {
+        Term::Var(n) => n.as_str(),
+        Term::App { op, args, .. } if args.is_empty() => op.as_str(),
+        Term::Annot { inner, .. } => return parse_rm(inner),
+        _ => return None,
+    };
+    match name {
+        "RNE" | "roundNearestTiesToEven" => Some(Rm::Rne),
+        "RNA" | "roundNearestTiesToAway" => Some(Rm::Rna),
+        "RTP" | "roundTowardPositive" => Some(Rm::Rtp),
+        "RTN" | "roundTowardNegative" => Some(Rm::Rtn),
+        "RTZ" | "roundTowardZero" => Some(Rm::Rtz),
+        _ => None,
+    }
+}
+
+fn bv_const(val: u128, width: u32) -> Term {
+    let mask = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+    Term::BitVec { val: val & mask, width }
+}
+
+fn bv_extract(hi: u32, lo: u32, x: &Term) -> Term {
+    Term::indexed("extract", vec![Index::Num(u64::from(hi)), Index::Num(u64::from(lo))], vec![x.clone()])
+}
+
+fn bv_zext(extra: u32, x: &Term) -> Term {
+    if extra == 0 {
+        x.clone()
+    } else {
+        Term::indexed("zero_extend", vec![Index::Num(u64::from(extra))], vec![x.clone()])
+    }
+}
+
+fn bv_resize_u(x: &Term, from_w: u32, to_w: u32) -> Term {
+    if to_w == from_w {
+        x.clone()
+    } else if to_w > from_w {
+        bv_zext(to_w - from_w, x)
+    } else {
+        bv_extract(to_w - 1, 0, x)
+    }
+}
+
+/// O(log W) barrel left-normalizer: shifts non-zero `x` (width `w`) left until bit `w - 1` is `1`,
+/// returning `(normalized_x, leading_zero_count_in_ew)`.
+fn normalize_bv(x: &Term, w: u32, ew: u32, ctx: &mut FpCtx) -> (Term, Term) {
+    let mut cur = ctx.bind_bv(x.clone(), w);
+    let mut lz = bv_const(0, ew);
+    let mut step = 1u32;
+    while step * 2 < w {
+        step *= 2;
+    }
+    while step >= 1 {
+        let top_zero = Term::eq(bv_extract(w - 1, w - step, &cur), bv_const(0, step));
+        let shifted = Term::app("bvshl", vec![cur.clone(), bv_const(u128::from(step), w)]);
+        cur = ctx.bind_bv(Term::ite(top_zero.clone(), shifted, cur), w);
+        lz = ctx.bind_bv(
+            Term::ite(
+                top_zero,
+                Term::app("bvadd", vec![lz.clone(), bv_const(u128::from(step), ew)]),
+                lz,
+            ),
+            ew,
+        );
+        step /= 2;
+    }
+    (cur, lz)
+}
+
+/// Right-shifts `x` (width `w`) by unsigned `shift` (width `ew`), OR-ing any shifted-out 1-bits
+/// into bit 0 (IEEE-754 sticky bit).
+fn sticky_rshift_bv(x: &Term, w: u32, shift: &Term, ew: u32, ctx: &mut FpCtx) -> Term {
+    let x = ctx.bind_bv(x.clone(), w);
+    let shift = ctx.bind_bv(shift.clone(), ew);
+    let too_far = Term::app("bvuge", vec![shift.clone(), bv_const(u128::from(w), ew)]);
+    let shift_w = ctx.bind_bv(bv_resize_u(&shift, ew, w), w);
+    let shifted = Term::app("bvlshr", vec![x.clone(), shift_w.clone()]);
+    let mask = Term::app("bvsub", vec![Term::app("bvshl", vec![bv_const(1, w), shift_w]), bv_const(1, w)]);
+    let lost_any = Term::not(Term::eq(Term::app("bvand", vec![x.clone(), mask]), bv_const(0, w)));
+    let x_nonzero = Term::not(Term::eq(x, bv_const(0, w)));
+    let normal_shift = Term::app("bvor", vec![shifted, Term::ite(lost_any, bv_const(1, w), bv_const(0, w))]);
+    ctx.bind_bv(
+        Term::ite(too_far, Term::ite(x_nonzero, bv_const(1, w), bv_const(0, w)), normal_shift),
+        w,
+    )
+}
+
+/// Exact IEEE-754 subnormal denormalization, rounding (`RNE`/`RNA`/`RTP`/`RTN`/`RTZ`),
+/// post-round carry handling, and overflow packing.
+///
+/// Precondition: `sig_norm` has width `sb + 3` with implicit bit at `sb + 2`, fraction bits at
+/// `sb + 1 .. 3`, guard at `2`, round at `1`, sticky at `0`, and `exp_s` is signed width `ew = eb + 3`.
+fn pack_and_round_bv(sign_bit: &Term, exp_s: &Term, sig_norm: &Term, eb: u32, sb: u32, rm: Rm, ctx: &mut FpCtx) -> Term {
+    let ew = eb + 3;
+    let sw = sb + 3;
+    let sm = sb - 1;
+    let all_ones = (1u128 << eb) - 1;
+
+    let sign_bit = ctx.bind_bv(sign_bit.clone(), 1);
+    let exp_s = ctx.bind_bv(exp_s.clone(), ew);
+    let sig_norm = ctx.bind_bv(sig_norm.clone(), sw);
+
+    // 1. Subnormal denormalization when `exp_s <= 0`.
+    let is_sub = Term::app("bvslt", vec![exp_s.clone(), bv_const(1, ew)]);
+    let rshift = Term::app("bvsub", vec![bv_const(1, ew), exp_s.clone()]);
+    let denorm_sig = sticky_rshift_bv(&sig_norm, sw, &rshift, ew, ctx);
+    let sig_r = ctx.bind_bv(Term::ite(is_sub.clone(), denorm_sig, sig_norm), sw);
+    let exp_r = ctx.bind_bv(Term::ite(is_sub, bv_const(0, ew), exp_s), ew);
+
+    // 2. Rounding decision from `(lsb, guard, round, sticky, sign_bit)`.
+    let lsb = Term::eq(bv_extract(3, 3, &sig_r), bv_const(1, 1));
+    let g = Term::eq(bv_extract(2, 2, &sig_r), bv_const(1, 1));
+    let r = Term::eq(bv_extract(1, 1, &sig_r), bv_const(1, 1));
+    let s = Term::eq(bv_extract(0, 0, &sig_r), bv_const(1, 1));
+    let any_tail = Term::or(vec![g.clone(), r.clone(), s.clone()]);
+    let neg = Term::eq(sign_bit.clone(), bv_const(1, 1));
+    let round_up = match rm {
+        Rm::Rne => Term::and(vec![g, Term::or(vec![r, s, lsb])]),
+        Rm::Rna => g,
+        Rm::Rtp => Term::and(vec![Term::not(neg.clone()), any_tail]),
+        Rm::Rtn => Term::and(vec![neg.clone(), any_tail]),
+        Rm::Rtz => Term::Bool(false),
+    };
+
+    // 3. Increment significand (`sb` bits -> `sb + 1` bits) and handle normal / subnormal carry.
+    let mant_pre = bv_extract(sb + 2, 3, &sig_r);
+    let mant_inc = ctx.bind_bv(
+        Term::app(
+            "bvadd",
+            vec![bv_zext(1, &mant_pre), Term::ite(round_up, bv_const(1, sb + 1), bv_const(0, sb + 1))],
+        ),
+        sb + 1,
+    );
+    let carry_norm = Term::eq(bv_extract(sb, sb, &mant_inc), bv_const(1, 1));
+    let sub_promoted = Term::and(vec![
+        Term::eq(exp_r.clone(), bv_const(0, ew)),
+        Term::eq(bv_extract(sb - 1, sb - 1, &mant_inc), bv_const(1, 1)),
+    ]);
+    let exp_final = ctx.bind_bv(
+        Term::ite(
+            carry_norm,
+            Term::app("bvadd", vec![exp_r.clone(), bv_const(1, ew)]),
+            Term::ite(sub_promoted, bv_const(1, ew), exp_r),
+        ),
+        ew,
+    );
+    let frac_final = bv_extract(sm - 1, 0, &mant_inc);
+
+    // 4. Overflow to `±oo` or `±max_finite` per IEEE-754 rounding mode.
+    let is_ovf = Term::app("bvsge", vec![exp_final.clone(), bv_const(all_ones, ew)]);
+    let ovf_to_inf = match rm {
+        Rm::Rne | Rm::Rna => Term::Bool(true),
+        Rm::Rtz => Term::Bool(false),
+        Rm::Rtp => Term::not(neg),
+        Rm::Rtn => neg,
+    };
+    let inf_bits = Term::app(
+        "concat",
+        vec![sign_bit.clone(), Term::app("concat", vec![bv_const(all_ones, eb), bv_const(0, sm)])],
+    );
+    let max_bits = Term::app(
+        "concat",
+        vec![
+            sign_bit.clone(),
+            Term::app("concat", vec![bv_const(all_ones - 1, eb), bv_const((1u128 << sm) - 1, sm)]),
+        ],
+    );
+    let normal_bits = Term::app(
+        "concat",
+        vec![sign_bit, Term::app("concat", vec![bv_extract(eb - 1, 0, &exp_final), frac_final])],
+    );
+    Term::ite(is_ovf, Term::ite(ovf_to_inf, inf_bits, max_bits), normal_bits)
+}
+
+fn fp_canonical_nan_bv(eb: u32, sb: u32) -> Term {
+    let sm = sb - 1;
+    let all_ones = (1u128 << eb) - 1;
+    let bits = (all_ones << sm) | (1u128 << (sm - 1));
+    bv_const(bits, eb + sb)
+}
+
+fn fp_zero_bv(sign_bit: &Term, eb: u32, sb: u32) -> Term {
+    Term::app("concat", vec![sign_bit.clone(), bv_const(0, eb + sb - 1)])
+}
+
+/// Exact symbolic IEEE-754 floating-point addition lowered to BitVec terms.
+fn fp_add_bv(rm: Rm, a: &Term, b: &Term, eb: u32, sb: u32, ctx: &mut FpCtx) -> Term {
+    let ew = eb + 3;
+    let sm = sb - 1;
+    let sw_add = sb + 4;
+
+    let a_nan = fp_is_nan_bv(a, eb, sb);
+    let b_nan = fp_is_nan_bv(b, eb, sb);
+    let a_inf = fp_is_inf_bv(a, eb, sb);
+    let b_inf = fp_is_inf_bv(b, eb, sb);
+    let a_zero = fp_is_zero_bv(a, eb, sb);
+    let b_zero = fp_is_zero_bv(b, eb, sb);
+    let sa = fp_sign_bv(a, eb, sb);
+    let sb_bit = fp_sign_bv(b, eb, sb);
+    let same_sign = Term::eq(sa.clone(), sb_bit.clone());
+    let nan_val = fp_canonical_nan_bv(eb, sb);
+
+    // Unpack finite exponents & significands (implicit bit = 1 for normal, 0 for subnormal).
+    let ea_raw = fp_exp_bv(a, eb, sb);
+    let eb_raw = fp_exp_bv(b, eb, sb);
+    let fa_raw = fp_sig_bv(a, sb);
+    let fb_raw = fp_sig_bv(b, sb);
+    let a_sub = Term::eq(ea_raw.clone(), bv_const(0, eb));
+    let b_sub = Term::eq(eb_raw.clone(), bv_const(0, eb));
+    let ea = ctx.bind_bv(Term::ite(a_sub.clone(), bv_const(1, ew), bv_zext(ew - eb, &ea_raw)), ew);
+    let eb_v = ctx.bind_bv(Term::ite(b_sub.clone(), bv_const(1, ew), bv_zext(ew - eb, &eb_raw)), ew);
+    let ma = ctx.bind_bv(Term::app("concat", vec![Term::ite(a_sub, bv_const(0, 1), bv_const(1, 1)), fa_raw]), sb);
+    let mb = ctx.bind_bv(Term::app("concat", vec![Term::ite(b_sub, bv_const(0, 1), bv_const(1, 1)), fb_raw]), sb);
+
+    // Order operands so `mag(hi) >= mag(lo)`.
+    let mag_w = eb + sm;
+    let mag_a = bv_extract(mag_w - 1, 0, a);
+    let mag_b = bv_extract(mag_w - 1, 0, b);
+    let a_ge_b = Term::app("bvuge", vec![mag_a, mag_b]);
+    let s_hi = ctx.bind_bv(Term::ite(a_ge_b.clone(), sa.clone(), sb_bit.clone()), 1);
+    let e_hi = ctx.bind_bv(Term::ite(a_ge_b.clone(), ea.clone(), eb_v.clone()), ew);
+    let e_lo = ctx.bind_bv(Term::ite(a_ge_b.clone(), eb_v, ea), ew);
+    let m_hi = ctx.bind_bv(Term::ite(a_ge_b.clone(), ma.clone(), mb.clone()), sb);
+    let m_lo = ctx.bind_bv(Term::ite(a_ge_b, mb, ma), sb);
+
+    let diff = ctx.bind_bv(Term::app("bvsub", vec![e_hi.clone(), e_lo]), ew);
+    let m_hi_ext = ctx.bind_bv(
+        Term::app("concat", vec![bv_const(0, 1), Term::app("concat", vec![m_hi, bv_const(0, 3)])]),
+        sw_add,
+    );
+    let m_lo_ext = ctx.bind_bv(
+        Term::app("concat", vec![bv_const(0, 1), Term::app("concat", vec![m_lo, bv_const(0, 3)])]),
+        sw_add,
+    );
+    let m_lo_aligned = sticky_rshift_bv(&m_lo_ext, sw_add, &diff, ew, ctx);
+
+    let sum = ctx.bind_bv(
+        Term::ite(
+            same_sign.clone(),
+            Term::app("bvadd", vec![m_hi_ext.clone(), m_lo_aligned.clone()]),
+            Term::app("bvsub", vec![m_hi_ext, m_lo_aligned]),
+        ),
+        sw_add,
+    );
+    let exact_cancel = Term::eq(sum.clone(), bv_const(0, sw_add));
+    let cancel_zero = fp_zero_bv(&bv_const(u128::from(rm == Rm::Rtn), 1), eb, sb);
+
+    let (norm, lz) = normalize_bv(&sum, sw_add, ew, ctx);
+    let e_norm = ctx.bind_bv(
+        Term::app(
+            "bvsub",
+            vec![Term::app("bvadd", vec![e_hi, bv_const(1, ew)]), lz],
+        ),
+        ew,
+    );
+    let sig_top = bv_extract(sw_add - 1, 1, &norm);
+    let low_sticky = Term::eq(bv_extract(0, 0, &norm), bv_const(1, 1));
+    let sig_norm = ctx.bind_bv(
+        Term::app(
+            "bvor",
+            vec![sig_top, Term::ite(low_sticky, bv_const(1, sb + 3), bv_const(0, sb + 3))],
+        ),
+        sb + 3,
+    );
+    let packed = pack_and_round_bv(&s_hi, &e_norm, &sig_norm, eb, sb, rm, ctx);
+    let finite_res = ctx.bind_bv(Term::ite(exact_cancel, cancel_zero, packed), eb + sb);
+
+    // Special-value dispatch (NaN, ±Inf, ±0) matching IEEE-754 exactly.
+    let zero_sign = if rm == Rm::Rtn {
+        Term::app("bvor", vec![sa, sb_bit])
+    } else {
+        Term::app("bvand", vec![sa, sb_bit])
+    };
+    let both_zero_res = fp_zero_bv(&zero_sign, eb, sb);
+
+    Term::ite(
+        Term::or(vec![a_nan, b_nan]),
+        nan_val.clone(),
+        Term::ite(
+            Term::and(vec![a_inf.clone(), b_inf.clone()]),
+            Term::ite(same_sign, a.clone(), nan_val),
+            Term::ite(
+                a_inf,
+                a.clone(),
+                Term::ite(
+                    b_inf,
+                    b.clone(),
+                    Term::ite(
+                        Term::and(vec![a_zero.clone(), b_zero.clone()]),
+                        both_zero_res,
+                        Term::ite(a_zero, b.clone(), Term::ite(b_zero, a.clone(), finite_res)),
+                    ),
+                ),
+            ),
+        ),
+    )
+}
+
+/// Exact symbolic IEEE-754 floating-point multiplication lowered to BitVec terms.
+fn fp_mul_bv(rm: Rm, a: &Term, b: &Term, eb: u32, sb: u32, ctx: &mut FpCtx) -> Term {
+    let ew = eb + 3;
+    let bias = (1u128 << (eb - 1)) - 1;
+    let prod_w = 2 * sb;
+
+    let a_nan = fp_is_nan_bv(a, eb, sb);
+    let b_nan = fp_is_nan_bv(b, eb, sb);
+    let a_inf = fp_is_inf_bv(a, eb, sb);
+    let b_inf = fp_is_inf_bv(b, eb, sb);
+    let a_zero = fp_is_zero_bv(a, eb, sb);
+    let b_zero = fp_is_zero_bv(b, eb, sb);
+    let sa = fp_sign_bv(a, eb, sb);
+    let sb_bit = fp_sign_bv(b, eb, sb);
+    let res_sign = ctx.bind_bv(Term::app("bvxor", vec![sa, sb_bit]), 1);
+    let nan_val = fp_canonical_nan_bv(eb, sb);
+
+    let ea_raw = fp_exp_bv(a, eb, sb);
+    let eb_raw = fp_exp_bv(b, eb, sb);
+    let fa_raw = fp_sig_bv(a, sb);
+    let fb_raw = fp_sig_bv(b, sb);
+    let a_sub = Term::eq(ea_raw.clone(), bv_const(0, eb));
+    let b_sub = Term::eq(eb_raw.clone(), bv_const(0, eb));
+    let ea = ctx.bind_bv(Term::ite(a_sub.clone(), bv_const(1, ew), bv_zext(ew - eb, &ea_raw)), ew);
+    let eb_v = ctx.bind_bv(Term::ite(b_sub.clone(), bv_const(1, ew), bv_zext(ew - eb, &eb_raw)), ew);
+    let ma = ctx.bind_bv(Term::app("concat", vec![Term::ite(a_sub, bv_const(0, 1), bv_const(1, 1)), fa_raw]), sb);
+    let mb = ctx.bind_bv(Term::app("concat", vec![Term::ite(b_sub, bv_const(0, 1), bv_const(1, 1)), fb_raw]), sb);
+
+    let prod = ctx.bind_bv(Term::app("bvmul", vec![bv_zext(sb, &ma), bv_zext(sb, &mb)]), prod_w);
+    let (norm, lz) = normalize_bv(&prod, prod_w, ew, ctx);
+    let e_sum = Term::app("bvadd", vec![ea, eb_v]);
+    let e_norm = ctx.bind_bv(
+        Term::app(
+            "bvsub",
+            vec![
+                Term::app("bvsub", vec![Term::app("bvadd", vec![e_sum, bv_const(1, ew)]), bv_const(bias, ew)]),
+                lz,
+            ],
+        ),
+        ew,
+    );
+
+    // Compress `norm` (`2 * sb` bits, `sb >= 4`) to `sb + 3` bits with sticky bit in bit 0.
+    let top = bv_extract(prod_w - 1, sb - 2, &norm);
+    let tail_nonzero = Term::not(Term::eq(bv_extract(sb - 3, 0, &norm), bv_const(0, sb - 2)));
+    let sig_norm = ctx.bind_bv(
+        Term::app("concat", vec![top, Term::ite(tail_nonzero, bv_const(1, 1), bv_const(0, 1))]),
+        sb + 3,
+    );
+    let packed = pack_and_round_bv(&res_sign, &e_norm, &sig_norm, eb, sb, rm, ctx);
+    let finite_res = ctx.bind_bv(packed, eb + sb);
+
+    let all_ones = (1u128 << eb) - 1;
+    let inf_res = Term::app(
+        "concat",
+        vec![res_sign.clone(), Term::app("concat", vec![bv_const(all_ones, eb), bv_const(0, sb - 1)])],
+    );
+    let zero_res = fp_zero_bv(&res_sign, eb, sb);
+
+    let is_nan = Term::or(vec![
+        a_nan,
+        b_nan,
+        Term::and(vec![a_zero.clone(), b_inf.clone()]),
+        Term::and(vec![a_inf.clone(), b_zero.clone()]),
+    ]);
+    Term::ite(
+        is_nan,
+        nan_val,
+        Term::ite(
+            Term::or(vec![a_inf, b_inf]),
+            inf_res,
+            Term::ite(Term::or(vec![a_zero, b_zero]), zero_res, finite_res),
+        ),
+    )
 }
 
 /// Exact IEEE-754 `<` / `<=` comparison over raw sign-magnitude bitvectors.

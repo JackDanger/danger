@@ -133,6 +133,25 @@ fn partition_lifetime_and_admission() {
     t.write("executor.dg", &EXECUTOR.replace("lane(8)", "lane(1)"));
     t.trace("install", run, 0, "pass");
     t.trace("install", &run.replace("s installed 2\n", ""), 4, "early release");
+    // Multi-statement trace: missing `installed` points to the exact file and 1-based line
+    // of the premature `release` in the second statement.
+    let second = run
+        .replace("begin install s\n", "begin install s2\n")
+        .replace("\ns ", "\ns2 ")
+        .replace("\nend s\n", "\nend s2\n")
+        .replace("s2 installed 2\n", "");
+    let multi = format!("{run}{second}");
+    let premature_line = multi
+        .lines()
+        .position(|l| l == "s2 release 2")
+        .expect("s2 release 2 line")
+        + 1;
+    t.trace(
+        "install",
+        &multi,
+        4,
+        &format!("run:{premature_line}: statement s2: early release 2: missing installed 2"),
+    );
     t.trace("install", &run.replace("s done 2 -", "s installed 2"), 4, "unexpected installed");
     for event in ["s done 1 a", "s done 4 -", "s installed 1"] {
         let bad = run.replace(event, &format!("{event}\ns acquire 2\ns start 2 keeper.parts q -"));

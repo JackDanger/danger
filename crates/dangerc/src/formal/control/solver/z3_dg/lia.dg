@@ -178,7 +178,10 @@ pub struct LiaSolver {
     val: Vec<DeltaRat>,
     lower: Vec<Option<Bound>>,
     upper: Vec<Option<Bound>>,
+    bounded_lower: Vec<VarId>,
+    bounded_upper: Vec<VarId>,
     is_basic: Vec<bool>,
+    var_to_row: Vec<usize>,
     rows: Vec<Row>,
     /// Sparse column index: for each variable `v`, row indices where `v` may appear in `coeffs`.
     col_rows: Vec<Vec<usize>>,
@@ -194,8 +197,12 @@ impl LiaSolver {
     }
 
     pub fn reset_bounds(&mut self) {
-        self.lower.fill(None);
-        self.upper.fill(None);
+        for v in self.bounded_lower.drain(..) {
+            self.lower[v] = None;
+        }
+        for v in self.bounded_upper.drain(..) {
+            self.upper[v] = None;
+        }
         self.bin_bounds.clear();
     }
 
@@ -211,6 +218,7 @@ impl LiaSolver {
         self.lower.push(None);
         self.upper.push(None);
         self.is_basic.push(false);
+        self.var_to_row.push(usize::MAX);
         self.col_rows.push(Vec::new());
         id
     }
@@ -223,6 +231,7 @@ impl LiaSolver {
         self.lower.push(None);
         self.upper.push(None);
         self.is_basic.push(true);
+        self.var_to_row.push(usize::MAX);
         self.col_rows.push(Vec::new());
         id
     }
@@ -318,8 +327,9 @@ impl LiaSolver {
             let mut row_coeffs: BTreeMap<VarId, BigRat> = BTreeMap::new();
             for (v, c) in coeffs {
                 if self.is_basic[v] {
-                    if let Some(row) = self.rows.iter().find(|r| r.basic == v) {
-                        for &(nb, ref rc) in &row.coeffs {
+                    let ridx = self.var_to_row[v];
+                    if ridx != usize::MAX {
+                        for &(nb, ref rc) in &self.rows[ridx].coeffs {
                             let prod = &c * rc;
                             let entry = row_coeffs.entry(nb).or_insert_with(BigRat::zero);
                             *entry = &*entry + &prod;
@@ -347,6 +357,7 @@ impl LiaSolver {
             for &(nb, _) in &vec_coeffs {
                 self.col_rows[nb].push(new_ridx);
             }
+            self.var_to_row[s] = new_ridx;
             self.rows.push(Row { basic: s, coeffs: vec_coeffs });
             self.sums.insert(key, s);
             s
@@ -374,20 +385,31 @@ impl LiaSolver {
     }
 
     pub fn apply_bound(&mut self, cb: &CompiledBound, reason: usize) -> Result<(), Vec<usize>> {
+        self.apply_bound_inner(cb, reason, true)
+    }
+
+    /// Fast real-relaxation bound application for online BCP checks (skips `bin_bounds` allocation).
+    pub fn apply_bound_real(&mut self, cb: &CompiledBound, reason: usize) -> Result<(), Vec<usize>> {
+        self.apply_bound_inner(cb, reason, false)
+    }
+
+    fn apply_bound_inner(&mut self, cb: &CompiledBound, reason: usize, record_bin: bool) -> Result<(), Vec<usize>> {
         match cb {
             CompiledBound::Const(true) => Ok(()),
             CompiledBound::Const(false) => Err(vec![reason]),
             CompiledBound::Var { var, is_upper, bound, bin } => {
-                if let Some(boxed) = bin {
-                    let (v1, c1, v2, c2, rhs) = boxed.as_ref();
-                    self.bin_bounds.push(BinBound {
-                        v1: *v1,
-                        c1: c1.clone(),
-                        v2: *v2,
-                        c2: c2.clone(),
-                        rhs: rhs.clone(),
-                        reason,
-                    });
+                if record_bin {
+                    if let Some(boxed) = bin {
+                        let (v1, c1, v2, c2, rhs) = boxed.as_ref();
+                        self.bin_bounds.push(BinBound {
+                            v1: *v1,
+                            c1: c1.clone(),
+                            v2: *v2,
+                            c2: c2.clone(),
+                            rhs: rhs.clone(),
+                            reason,
+                        });
+                    }
                 }
                 if *is_upper {
                     self.assert_upper(*var, bound.clone(), reason)
@@ -426,6 +448,9 @@ impl LiaSolver {
                 return Err(dedup_reasons(vec![reason, hi.reason]));
             }
         }
+        if self.lower[v].is_none() {
+            self.bounded_lower.push(v);
+        }
         self.lower[v] = Some(Bound { val: bound.clone(), reason });
         if !self.is_basic[v] && self.val[v] < bound {
             self.update_nonbasic(v, bound);
@@ -444,6 +469,9 @@ impl LiaSolver {
                 return Err(dedup_reasons(vec![reason, lo.reason]));
             }
         }
+        if self.upper[v].is_none() {
+            self.bounded_upper.push(v);
+        }
         self.upper[v] = Some(Bound { val: bound.clone(), reason });
         if !self.is_basic[v] && self.val[v] > bound {
             self.update_nonbasic(v, bound);
@@ -456,9 +484,10 @@ impl LiaSolver {
         self.val[v] = new_val;
         let mut col = std::mem::take(&mut self.col_rows[v]);
         col.sort_unstable();
-        let mut live = Vec::with_capacity(col.len());
+        let mut write = 0usize;
         let mut last = usize::MAX;
-        for ridx in col {
+        for read in 0..col.len() {
+            let ridx = col[read];
             if ridx == last {
                 continue;
             }
@@ -466,23 +495,40 @@ impl LiaSolver {
             if let Some(c) = self.rows[ridx].get(v) {
                 let b = self.rows[ridx].basic;
                 self.val[b] = self.val[b].add_scaled(c, &delta);
-                live.push(ridx);
+                col[write] = ridx;
+                write += 1;
             }
         }
-        self.col_rows[v] = live;
+        col.truncate(write);
+        self.col_rows[v] = col;
     }
 
     /// Dual Simplex phase 1: restores feasibility of all basic variables using Bland's rule.
     pub fn check_real(&mut self, max_pivots: usize) -> Result<bool, Vec<usize>> {
         for _ in 0..max_pivots {
-            // Bland's rule: pick violated basic variable with smallest VarId.
+            // Bland's rule: pick violated basic variable with smallest VarId,
+            // scanning ONLY variables that currently carry a lower or upper bound!
             let mut chosen: Option<(usize, VarId, bool)> = None;
-            for (ridx, row) in self.rows.iter().enumerate() {
-                let b = row.basic;
-                let lo_viol = self.lower[b].as_ref().is_some_and(|lo| self.val[b] < lo.val);
-                let hi_viol = self.upper[b].as_ref().is_some_and(|hi| self.val[b] > hi.val);
-                if (lo_viol || hi_viol) && chosen.is_none_or(|(_, best_b, _)| b < best_b) {
-                    chosen = Some((ridx, b, lo_viol));
+            for &b in &self.bounded_lower {
+                if !self.is_basic[b] {
+                    continue;
+                }
+                if chosen.is_some_and(|(_, best_b, _)| b >= best_b) {
+                    continue;
+                }
+                if self.lower[b].as_ref().is_some_and(|lo| self.val[b] < lo.val) {
+                    chosen = Some((self.var_to_row[b], b, true));
+                }
+            }
+            for &b in &self.bounded_upper {
+                if !self.is_basic[b] {
+                    continue;
+                }
+                if chosen.is_some_and(|(_, best_b, _)| b >= best_b) {
+                    continue;
+                }
+                if self.upper[b].as_ref().is_some_and(|hi| self.val[b] > hi.val) {
+                    chosen = Some((self.var_to_row[b], b, false));
                 }
             }
             let Some((ridx, b, need_inc)) = chosen else {
@@ -587,24 +633,42 @@ impl LiaSolver {
         self.val[b] = target_b;
         self.val[nb] = self.val[nb].add_scaled(&BigRat::one(), &theta);
 
+        let a_is_one = a_ij.den.is_one() && a_ij.num.is_one();
+        let a_is_neg_one = a_ij.den.is_one() && a_ij.num == BigInt::from_i64(-1);
+
         // Rewrite row `ridx`: `nb = (1/a_ij) * b - sum_{k != nb} (a_ik / a_ij) * x_k`, keeping sorted order.
-        let old_len = self.rows[ridx].coeffs.len();
-        let mut new_coeffs: Vec<(VarId, BigRat)> = Vec::with_capacity(old_len + 1);
-        let inv_a = &BigRat::one() / &a_ij;
+        let old_ridx = std::mem::take(&mut self.rows[ridx].coeffs);
+        let mut new_coeffs: Vec<(VarId, BigRat)> = Vec::with_capacity(old_ridx.len() + 1);
+        let inv_a = if a_is_one {
+            BigRat::one()
+        } else if a_is_neg_one {
+            BigRat::from_i64(-1)
+        } else {
+            &BigRat::one() / &a_ij
+        };
         let mut inserted_b = false;
-        for &(k, ref c) in &self.rows[ridx].coeffs {
+        for (k, c) in old_ridx {
             if !inserted_b && b < k {
                 new_coeffs.push((b, inv_a.clone()));
                 inserted_b = true;
             }
-            new_coeffs.push((k, -(&(c / &a_ij))));
+            let scaled = if a_is_one {
+                -c
+            } else if a_is_neg_one {
+                c
+            } else {
+                -(&(&c / &a_ij))
+            };
+            new_coeffs.push((k, scaled));
         }
         if !inserted_b {
             new_coeffs.push((b, inv_a));
         }
         self.rows[ridx] = Row { basic: nb, coeffs: new_coeffs.clone() };
         self.is_basic[b] = false;
+        self.var_to_row[b] = usize::MAX;
         self.is_basic[nb] = true;
+        self.var_to_row[nb] = ridx;
         self.col_rows[b].push(ridx);
 
         // Substitute `nb` only into deduplicated rows listed in its sparse column index `col_rows[nb]`.
@@ -618,20 +682,38 @@ impl LiaSolver {
             if let Some(c_nb) = self.rows[i].remove(nb) {
                 let row_b = self.rows[i].basic;
                 self.val[row_b] = self.val[row_b].add_scaled(&c_nb, &theta);
-                // O(|row_i| + |new_coeffs|) cache-friendly two-pointer merge!
+                let c_is_one = c_nb.den.is_one() && c_nb.num.is_one();
+                let c_is_neg_one = c_nb.den.is_one() && c_nb.num == BigInt::from_i64(-1);
+                let mul_c = |nc: &BigRat| -> BigRat {
+                    if c_is_one {
+                        nc.clone()
+                    } else if c_is_neg_one {
+                        -nc
+                    } else if nc.den.is_one() && nc.num.is_one() {
+                        c_nb.clone()
+                    } else if nc.den.is_one() && nc.num == BigInt::from_i64(-1) {
+                        -&c_nb
+                    } else {
+                        &c_nb * nc
+                    }
+                };
+                // O(|row_i| + |new_coeffs|) cache-friendly two-pointer merge moving untouched elements!
                 let old = std::mem::take(&mut self.rows[i].coeffs);
                 let mut merged = Vec::with_capacity(old.len() + new_coeffs.len());
-                let (mut p, mut q) = (0usize, 0usize);
-                while p < old.len() && q < new_coeffs.len() {
-                    let (ok, ref oc) = old[p];
+                let mut old_it = old.into_iter().peekable();
+                let mut q = 0usize;
+                while let Some(&(ok, _)) = old_it.peek() {
+                    if q >= new_coeffs.len() {
+                        merged.extend(old_it);
+                        break;
+                    }
                     let (nk, ref nc) = new_coeffs[q];
                     match ok.cmp(&nk) {
                         Ordering::Less => {
-                            merged.push((ok, oc.clone()));
-                            p += 1;
+                            merged.push(old_it.next().unwrap());
                         }
                         Ordering::Greater => {
-                            let prod = &c_nb * nc;
+                            let prod = mul_c(nc);
                             if !prod.is_zero() {
                                 merged.push((nk, prod));
                                 self.col_rows[nk].push(i);
@@ -639,22 +721,24 @@ impl LiaSolver {
                             q += 1;
                         }
                         Ordering::Equal => {
-                            let sum = oc + &(&c_nb * nc);
+                            let (_, oc) = old_it.next().unwrap();
+                            let sum = if c_is_one {
+                                &oc + nc
+                            } else if c_is_neg_one {
+                                &oc - nc
+                            } else {
+                                &oc + &mul_c(nc)
+                            };
                             if !sum.is_zero() {
                                 merged.push((ok, sum));
                             }
-                            p += 1;
                             q += 1;
                         }
                     }
                 }
-                while p < old.len() {
-                    merged.push(old[p].clone());
-                    p += 1;
-                }
                 while q < new_coeffs.len() {
                     let (nk, ref nc) = new_coeffs[q];
-                    let prod = &c_nb * nc;
+                    let prod = mul_c(nc);
                     if !prod.is_zero() {
                         merged.push((nk, prod));
                         self.col_rows[nk].push(i);
@@ -663,6 +747,27 @@ impl LiaSolver {
                 }
                 self.rows[i].coeffs = merged;
             }
+        }
+    }
+
+    /// Lightweight clone for Branch-and-Bound: omits `name_to_var`, `bin_bounds`, and `sums`
+    /// which are never consulted during `solve_bnb`.
+    fn clone_for_bnb(&self) -> Self {
+        Self {
+            is_int: self.is_int.clone(),
+            names: self.names.clone(),
+            name_to_var: HashMap::new(),
+            val: self.val.clone(),
+            lower: self.lower.clone(),
+            upper: self.upper.clone(),
+            bounded_lower: self.bounded_lower.clone(),
+            bounded_upper: self.bounded_upper.clone(),
+            is_basic: self.is_basic.clone(),
+            var_to_row: self.var_to_row.clone(),
+            rows: self.rows.clone(),
+            col_rows: self.col_rows.clone(),
+            bin_bounds: Vec::new(),
+            sums: HashMap::new(),
         }
     }
 
@@ -697,15 +802,17 @@ impl LiaSolver {
 
         // Run tightest-span Branch-and-Bound first so integer conflicts get exact minimal reasons
         // (avoiding bloated `all_active_reasons()` clauses from Gomory cuts).
-        let mut work = self.clone();
-        let mut branches = 0usize;
-        let bnb_res = work.solve_bnb(max_pivots, max_branches, &mut branches);
+        let bnb_res = {
+            let mut work = self.clone_for_bnb();
+            let mut branches = 0usize;
+            work.solve_bnb(max_pivots, max_branches, &mut branches)
+        };
         if !matches!(bnb_res, Ok(None)) {
             return bnb_res;
         }
 
         // Fallback: Gomory fractional cutting planes if B&B hit its branch budget.
-        let mut cut_work = self.clone();
+        let mut cut_work = self.clone_for_bnb();
         let mut used_cuts = false;
         for _ in 0..4 {
             match cut_work.add_gomory_cut() {
@@ -1095,19 +1202,20 @@ impl LiaSolver {
         let fl = val.floor();
         let cl = val.ceil();
 
-        // Branch 1: v <= floor(val)
-        let mut left = self.clone();
-        let left_res = match left.assert_upper(v, DeltaRat::from_rat(BigRat::from_int(fl)), usize::MAX) {
-            Ok(()) => left.solve_bnb(max_pivots, max_branches, branches),
-            Err(r) => Err(r),
+        // Branch 1: v <= floor(val) — scoped so `left` is freed before Branch 2 recurses.
+        let left_res = {
+            let mut left = self.clone_for_bnb();
+            match left.assert_upper(v, DeltaRat::from_rat(BigRat::from_int(fl)), usize::MAX) {
+                Ok(()) => left.solve_bnb(max_pivots, max_branches, branches),
+                Err(r) => Err(r),
+            }
         };
         if let Ok(Some(m)) = left_res {
             return Ok(Some(m));
         }
-        // Branch 2: v >= ceil(val)
-        let mut right = self.clone();
-        let right_res = match right.assert_lower(v, DeltaRat::from_rat(BigRat::from_int(cl)), usize::MAX) {
-            Ok(()) => right.solve_bnb(max_pivots, max_branches, branches),
+        // Branch 2: v >= ceil(val) — mutate `self` in place (tail-branch: zero clone!).
+        let right_res = match self.assert_lower(v, DeltaRat::from_rat(BigRat::from_int(cl)), usize::MAX) {
+            Ok(()) => self.solve_bnb(max_pivots, max_branches, branches),
             Err(r) => Err(r),
         };
         if let Ok(Some(m)) = right_res {

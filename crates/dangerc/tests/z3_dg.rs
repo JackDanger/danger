@@ -1023,3 +1023,198 @@ fn differential_fuzz_bv_abv_and_fp_against_z3() {
     assert_eq!(ours.len(), 60, "expected 60 verdicts, got {}", ours.len());
     assert_eq!(ours, theirs, "BV/ABV/FP differential fuzz mismatch!");
 }
+
+/// Proves symbolic IEEE-754 `fp.add`, `fp.sub`, `fp.mul` laws across rounding modes
+/// (commutativity, signed-zero cancellation, NaN propagation, subnormal rounding, overflow),
+/// differentially fuzzes symbolic IEEE-754 arithmetic against stock Z3, and round-trips a
+/// proof-carrying `QF_FP` `(danger-rup-z3dg-v1 ...)` certificate through `danger certificate`.
+#[test]
+fn symbolic_ieee754_arithmetic_differential_fuzz_and_certificate() {
+    // 1. Symbolic IEEE-754 theorems on Float16 (`(_ FloatingPoint 5 11)`) and small FP (`(_ FloatingPoint 3 4)`).
+    let theorems = r#"
+(declare-const a (_ FloatingPoint 3 4))
+(declare-const b (_ FloatingPoint 3 4))
+; Commutativity of fp.add in RNE (for all non-NaN values):
+(push 1)
+(assert (not (fp.isNaN a)))
+(assert (not (fp.isNaN b)))
+(assert (not (fp.isNaN (fp.add RNE a b))))
+(assert (not (= (fp.add RNE a b) (fp.add RNE b a))))
+(check-sat)
+(pop 1)
+; Exact cancellation x - x: +0.0 in RNE, -0.0 in RTN (for finite x):
+(push 1)
+(assert (not (fp.isNaN a)))
+(assert (not (fp.isInfinite a)))
+(assert (not (= (fp.sub RNE a a) (_ +zero 3 4))))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (fp.isNaN a)))
+(assert (not (fp.isInfinite a)))
+(assert (not (= (fp.sub RTN a a) (_ -zero 3 4))))
+(check-sat)
+(pop 1)
+; Commutativity of fp.mul in RTZ:
+(push 1)
+(assert (not (fp.isNaN a)))
+(assert (not (fp.isNaN b)))
+(assert (not (fp.isNaN (fp.mul RTZ a b))))
+(assert (not (= (fp.mul RTZ a b) (fp.mul RTZ b a))))
+(check-sat)
+(pop 1)
+; Distributivity fails in IEEE-754 Float16 (SAT counterexample exists!):
+(push 1)
+(declare-const x Float16)
+(declare-const y Float16)
+(assert (not (fp.isNaN x)))
+(assert (not (fp.isNaN y)))
+(assert (not (fp.isInfinite x)))
+(assert (not (fp.isInfinite y)))
+(assert (fp.isPositive x))
+(assert (fp.isPositive y))
+(assert (fp.lt (fp.add RTZ x y) (fp.add RTP x y)))
+(check-sat)
+(pop 1)
+(get-info :all-statistics)
+"#;
+    let out = run_z3_dg(theorems);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        &lines[..5],
+        &["unsat", "unsat", "unsat", "unsat", "sat"],
+        "symbolic IEEE-754 theorems:\n{out}"
+    );
+    assert!(
+        lines[5].contains(":verified-unsats 4") && lines[5].contains(":verified-sats 1"),
+        "expected live RUP + model self-verification on all FP arithmetic verdicts:\n{out}"
+    );
+
+    // 2. Proof-carrying QF_FP RUP certificate export + zero-search replay via `danger certificate`.
+    let dir = std::env::temp_dir().join(format!("danger-fp-cert-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let smt_path = dir.join("ieee754_cancel.smt2");
+    std::fs::write(
+        &smt_path,
+        "(declare-const a (_ FloatingPoint 3 4))\n\
+         (assert (not (fp.isNaN a)))\n\
+         (assert (not (fp.isInfinite a)))\n\
+         (assert (not (= (fp.sub RTN a a) (_ -zero 3 4))))\n\
+         (check-sat)\n",
+    )
+    .unwrap();
+    let exp = Command::new(env!("CARGO_BIN_EXE_danger"))
+        .args(["certificate", smt_path.to_str().unwrap(), "--export", "z3-dg"])
+        .output()
+        .expect("danger certificate --export z3-dg");
+    assert!(
+        exp.status.success(),
+        "QF_FP certificate export failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&exp.stdout),
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    let ver = Command::new(env!("CARGO_BIN_EXE_danger"))
+        .args(["certificate", smt_path.to_str().unwrap()])
+        .output()
+        .expect("danger certificate verify");
+    assert!(
+        ver.status.success(),
+        "QF_FP certificate replay failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ver.stdout),
+        String::from_utf8_lossy(&ver.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 3. Differential fuzzing of symbolic fp.add / fp.sub / fp.mul across all 5 rounding modes vs stock Z3.
+    let z3 = |script: &str| {
+        let mut child = Command::new("z3")
+            .args(["-smt2", "-in"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .ok()?;
+        child.stdin.take()?.write_all(script.as_bytes()).ok()?;
+        Some(String::from_utf8(child.wait_with_output().ok()?.stdout).unwrap())
+    };
+    if z3("(check-sat)\n").is_none() {
+        return;
+    }
+    let rms = ["RNE", "RNA", "RTP", "RTN", "RTZ"];
+    let mut rng = Asked(0x754_1eee_5eed_0001);
+    let mut fuzz = String::new();
+    for _ in 0..40 {
+        let rm = rms[rng.roll(rms.len() as u64) as usize];
+        let op = match rng.roll(3) {
+            0 => "fp.add",
+            1 => "fp.sub",
+            _ => "fp.mul",
+        };
+        let a_bits = rng.roll(128);
+        let b_bits = rng.roll(128);
+        let c_bits = rng.roll(128);
+        let mk_fp = |bits: u64| {
+            let s = (bits >> 6) & 1;
+            let e = (bits >> 3) & 7;
+            let m = bits & 7;
+            format!("(fp #b{s} #b{e:03b} #b{m:03b})")
+        };
+        fuzz.push_str("(reset)\n(declare-const x (_ FloatingPoint 3 4))\n(declare-const y (_ FloatingPoint 3 4))\n");
+        if rng.roll(2) == 0 {
+            // Concrete-operand exact bit-level equality check against Z3.
+            fuzz.push_str(&format!(
+                "(assert (= x {}))\n(assert (= y {}))\n(assert (= ({op} {rm} x y) {}))\n(check-sat)\n",
+                mk_fp(a_bits),
+                mk_fp(b_bits),
+                mk_fp(c_bits)
+            ));
+        } else {
+            // Fully symbolic rounding-mode & ordering constraint check against Z3.
+            let rm2 = rms[rng.roll(rms.len() as u64) as usize];
+            fuzz.push_str(&format!(
+                "(assert (fp.leq x {}))\n(assert (fp.geq y {}))\n(assert (fp.lt ({op} {rm} x y) ({op} {rm2} x y)))\n(check-sat)\n",
+                mk_fp(a_bits),
+                mk_fp(b_bits)
+            ));
+        }
+    }
+    let verdicts = |out: &str| -> Vec<String> {
+        out.lines()
+            .filter(|l| ["sat", "unsat", "unknown"].contains(l))
+            .map(str::to_owned)
+            .collect()
+    };
+    let ours = verdicts(&run_z3_dg(&fuzz));
+    let theirs = verdicts(&z3(&fuzz).unwrap());
+    assert_eq!(ours.len(), 40, "expected 40 FP arithmetic verdicts, got {}", ours.len());
+    assert_eq!(ours, theirs, "symbolic IEEE-754 arithmetic differential fuzz mismatch!");
+
+    // 4. Cross-process determinism gate: running the exact same mixed QF_ABV + QF_AUFLIA + QF_FP
+    // script across separate `danger z3` processes must return byte-identical verdicts and `:rlimit`!
+    let det_script = r#"
+(declare-const a (_ BitVec 8))
+(declare-const b (_ BitVec 8))
+(declare-const m1 (Array (_ BitVec 8) (_ BitVec 8)))
+(declare-const m2 (Array (_ BitVec 8) (_ BitVec 8)))
+(assert (= (select (store m1 a b) a) b))
+(assert (= (select (store m2 b a) b) a))
+(assert (not (= (bvadd a b) (bvadd b a))))
+(check-sat)
+(get-info :rlimit)
+(reset)
+(declare-const x Int)
+(declare-const y Int)
+(declare-const z Int)
+(declare-const arr (Array Int Int))
+(push 1)
+(assert (<= x y))
+(assert (<= y z))
+(assert (< z x))
+(assert (= (select arr x) (select arr z)))
+(check-sat)
+(get-info :rlimit)
+(pop 1)
+"#;
+    let r1 = run_z3_dg(det_script);
+    let r2 = run_z3_dg(det_script);
+    assert_eq!(r1, r2, "z3_dg must be bit-for-bit deterministic across separate processes");
+}

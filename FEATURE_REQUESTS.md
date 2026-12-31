@@ -157,10 +157,6 @@ Where one does not hold yet, the gap is a request below.
   reentering the handle. Done when a failed write stops dispatch and the host can
   still retrieve the outstanding work through `danger_plan_cancel`.
 
-- **Locate listing trace failures.** `danger plan --trace` names the statement but not
-  the line in `crates/dangerc/src/plan/replay.rs`. Done when a missing `installed`
-  marker points to the premature release's file and line even in a multi-statement trace.
-
 - **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
   (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
   on Windows kills a `danger` and sees its checker end within a second.
@@ -280,12 +276,14 @@ Where one does not hold yet, the gap is a request below.
   triggers at `start` before `active = true`, where `mail.rs`'s bag abstraction lets `Msg::Token` starve
   `Msg::Work`; `gzippy_ring.dg` (`writer_finishes`) and `mpmc_queue.dg` (`consumer_finishes`) need
   FIFO/slot-ownership witness instantiation without `STATES` truncation. Done when all three prove.
-- **Make the built-in solver good enough to run by default.** `DANGER_Z3=builtin` needs no Z3, live-verifies every
-  `unsat` (RUP + Farkas + EUF replay) and every scalar `sat` model, and now finishes all 9 saved examples with the
-  exact same verdicts as Z3 5.5.0 (`--release` vs Z3 5.5.0: `crash_epochs` 0.07s vs 0.83s, `two_phase_commit` 0.79s
-  vs 1.17s, `peterson` 2.41s vs 3.42s including `no_starvation` for all `ROUNDS`, `postgres_fastpath` 1.75s vs 2.35s,
-  `paxos` 3.21s vs 3.45s, `termination` 2.90s vs 2.79s, `bank` 2.48s vs 1.63s). Remaining gap: speed up `mpmc_queue`
-  (20.30s vs 3.86s) and `gzippy_ring` (3.04s vs 0.30s) to match Z3 5.5.0. Done when no example takes longer.
+- **Make the built-in solver good enough to run by default.** `DANGER_Z3=builtin` needs no Z3, is bit-for-bit
+  deterministic across processes, live-verifies every `unsat` (incremental RUP + Farkas + EUF replay) and every
+  scalar `sat` model, supports symbolic IEEE-754 `fp.add`/`fp.sub`/`fp.mul`/`fp.min`/`fp.max` + proof-carrying
+  `QF_FP` certificates, and finishes all 9 saved examples with the exact same verdicts as Z3 5.5.0 (`--release` vs
+  Z3 5.5.0: `two_phase_commit` 0.43s vs 1.17s, `termination` 0.64s vs 2.79s, `paxos` 0.86s vs 3.45s, `crash_epochs`
+  0.69s vs 0.83s, `peterson` 2.15s vs 3.42s including `no_starvation` for all `ROUNDS`, `postgres_fastpath` 1.75s vs
+  2.35s, `bank` 1.84s vs 1.63s). Remaining gap: speed up `mpmc_queue` (9.97s vs 3.86s) and `gzippy_ring` (0.71s vs
+  0.30s) to match Z3 5.5.0. Done when no example takes longer.
 ### Records and lints
 
 - **Ask the guards of the MIR explorer.** `danger check` reports an invariant `!G || C`, a

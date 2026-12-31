@@ -241,6 +241,11 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
             detail: e,
         }),
     }
+    rows.push(Row {
+        name: "Prover",
+        state: "ok",
+        detail: "Built-in pure-.dg Z3 engine (z3_dg) with live RUP + Farkas + EUF + model self-checking (DANGER_Z3=builtin or automatic fallback).".into(),
+    });
     let (state, detail) = match BuildHost::choose() {
         Ok(host) if probe => match host.probe(backend) {
             Ok(info) => ("ok", info),

@@ -147,7 +147,7 @@ impl Module {
         key: &str,
         args: &[u64],
         plant: bool,
-        trace: Option<(&str, &str)>,
+        trace: Option<&replay::TraceBlock<'_>>,
         all_n: bool,
     ) -> Result<(String, bool), String> {
         let plan = &self.values[key].0;
@@ -228,7 +228,7 @@ impl Module {
         let mut rounds = vec![];
         if definition.listing.is_none() {
             let run = dag.dispatch(
-                trace.map_or(Dispatch::Greedy, |(_, s)| Dispatch::Trace(s)),
+                trace.map_or(Dispatch::Greedy, |b| Dispatch::Trace(b.body)),
                 required,
             )?;
             if let Some(reason) = run.violation {
@@ -325,10 +325,9 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
                 bind = Some((key, values));
             }
             "--trace" if trace.is_none() => {
-                trace = Some((
-                    args.next().ok_or(HELP)?,
-                    read(Path::new(args.next().ok_or(HELP)?))?,
-                ))
+                let value = args.next().ok_or(HELP)?;
+                let trace_path = args.next().ok_or(HELP)?;
+                trace = Some((value, trace_path, read(Path::new(trace_path))?));
             }
             _ => return Err(HELP.into()),
         }
@@ -345,7 +344,7 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     if statement.is_some() && trace.is_none() || emit && (trace.is_some() || bind.is_some()) {
         return Err(HELP.into());
     }
-    let mut check = |key: &str, args: &[u64], plant, trace: Option<(&str, &str)>| {
+    let mut check = |key: &str, args: &[u64], plant, trace: Option<&replay::TraceBlock<'_>>| {
         if !m.values.contains_key(key) {
             return Err(format!("unknown plan value `{key}`"));
         }
@@ -362,7 +361,7 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     for (key, (_, args)) in &m.values {
         check(key, args, m.serial.contains_key(key), None)?;
     }
-    if let Some((key, text)) = trace {
+    if let Some((key, trace_path, text)) = trace {
         let (plan, defaults) = m.values.get(key).ok_or("unknown trace value")?;
         let values = match &bind {
             Some((name, _)) if *name != key => {
@@ -372,14 +371,20 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
             None => defaults,
         };
         if m.plans[plan].listing.is_some() {
-            for block in replay::statements(key, &text, statement)? {
-                check(key, values, false, Some(block))?;
+            for block in replay::statements(key, trace_path, &text, statement)? {
+                check(key, values, false, Some(&block))?;
             }
         } else {
             if statement.is_some() {
                 return Err("expected listing plan".into());
             }
-            check(key, values, false, Some(("", &text)))?;
+            let block = replay::TraceBlock {
+                file: trace_path,
+                sid: "",
+                body: &text,
+                start_line: 1,
+            };
+            check(key, values, false, Some(&block))?;
         }
     } else if let Some((key, values)) = bind {
         check(key, &values, false, None)?;
