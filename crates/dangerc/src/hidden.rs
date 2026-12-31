@@ -4,7 +4,7 @@
 //! changes is in none of them, so its values would neither be told apart nor interleave.
 use std::collections::BTreeSet;
 
-use crate::ast::{walk, Program, RustItem};
+use crate::ast::{walk, Only, Program, RustItem};
 use crate::diag::{Error, Result};
 use crate::lexer::{lex, Token};
 
@@ -34,7 +34,229 @@ pub fn refuse(program: &Program) -> Result<()> {
             }
         });
     }
-    found
+    found?;
+    check_fs_channel(program)
+}
+
+const FS_WRITES: &[&str] = &[
+    "write",
+    "create_dir",
+    "create_dir_all",
+    "rename",
+    "copy",
+    "hard_link",
+    "remove_file",
+    "remove_dir",
+    "remove_dir_all",
+    "set_permissions",
+];
+
+const FS_READS: &[&str] = &[
+    "read",
+    "read_to_string",
+    "read_dir",
+    "metadata",
+    "symlink_metadata",
+    "exists",
+    "read_link",
+    "canonicalize",
+];
+
+#[derive(Default)]
+struct FsImports {
+    wildcard: bool,
+    writes: BTreeSet<String>,
+    reads: BTreeSet<String>,
+}
+
+fn collect_fs_imports(tokens: &[Token], imports: &mut FsImports) {
+    let mut k = 0;
+    while k < tokens.len() {
+        if !tokens[k].is("use") {
+            k += 1;
+            continue;
+        }
+        let end = (k + 1..tokens.len()).find(|&j| tokens[j].is(";")).unwrap_or(tokens.len());
+        let stmt = &tokens[k + 1..end];
+        if let Some(fs_at) = stmt.iter().position(|t| t.is("fs")) {
+            let after = &stmt[fs_at + 1..];
+            if after.first().is_some_and(|t| t.is("::")) {
+                let tail = &after[1..];
+                match tail {
+                    [star] if star.is("*") => imports.wildcard = true,
+                    [open, inner @ .., close] if open.is("{") && close.is("}") => {
+                        for part in inner.split(|t| t.is(",")) {
+                            if part.first().is_some_and(|t| t.is("*")) {
+                                imports.wildcard = true;
+                                continue;
+                            }
+                            let Some(orig) = part.first().filter(|t| t.is_ident()) else { continue };
+                            let local = match part {
+                                [_, as_kw, alias] if as_kw.is("as") && alias.is_ident() => &alias.text,
+                                _ => &orig.text,
+                            };
+                            if FS_WRITES.contains(&orig.text.as_str()) {
+                                imports.writes.insert(local.clone());
+                            }
+                            if FS_READS.contains(&orig.text.as_str()) {
+                                imports.reads.insert(local.clone());
+                            }
+                        }
+                    }
+                    [orig] if orig.is_ident() => {
+                        if FS_WRITES.contains(&orig.text.as_str()) {
+                            imports.writes.insert(orig.text.clone());
+                        }
+                        if FS_READS.contains(&orig.text.as_str()) {
+                            imports.reads.insert(orig.text.clone());
+                        }
+                    }
+                    [orig, as_kw, alias] if orig.is_ident() && as_kw.is("as") && alias.is_ident() => {
+                        if FS_WRITES.contains(&orig.text.as_str()) {
+                            imports.writes.insert(alias.text.clone());
+                        }
+                        if FS_READS.contains(&orig.text.as_str()) {
+                            imports.reads.insert(alias.text.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        k = end + 1;
+    }
+}
+
+fn is_non_false_call(tokens: &[Token], open: usize) -> bool {
+    !tokens.get(open + 1).is_some_and(|t| t.is("false"))
+}
+
+fn scan_fs_ops(
+    tokens: &[Token],
+    imports: &FsImports,
+    write_site: &mut Option<(u32, String)>,
+    read_site: &mut Option<(u32, String)>,
+) {
+    let mut local = FsImports {
+        wildcard: imports.wildcard,
+        writes: imports.writes.clone(),
+        reads: imports.reads.clone(),
+    };
+    collect_fs_imports(tokens, &mut local);
+
+    let mut has_open_options = false;
+    let mut has_path_new = false;
+    for k in 0..tokens.len() {
+        let t = &tokens[k];
+        if t.is("OpenOptions") && tokens.get(k + 1).is_some_and(|n| n.is("::")) && tokens.get(k + 2).is_some_and(|n| n.is("new")) && tokens.get(k + 3).is_some_and(|n| n.is("(")) {
+            has_open_options = true;
+        }
+        if t.is("Path") && tokens.get(k + 1).is_some_and(|n| n.is("::")) && tokens.get(k + 2).is_some_and(|n| n.is("new")) && tokens.get(k + 3).is_some_and(|n| n.is("(")) {
+            has_path_new = true;
+        }
+        let is_call = tokens.get(k + 1).is_some_and(|n| n.is("("));
+        let prev = k.checked_sub(1).and_then(|j| tokens.get(j));
+        if is_call && !prev.is_some_and(|p| p.is(".") || p.is("::")) {
+            let name = t.text.as_str();
+            let is_w = local.writes.contains(name) || (local.wildcard && FS_WRITES.contains(&name));
+            let is_r = local.reads.contains(name) || (local.wildcard && FS_READS.contains(&name));
+            if is_w && write_site.is_none() {
+                *write_site = Some((t.line, format!("fs::{name}")));
+            }
+            if is_r && read_site.is_none() {
+                *read_site = Some((t.line, format!("fs::{name}")));
+            }
+        }
+        if let (Some(colons), Some(op), Some(open)) = (tokens.get(k + 1), tokens.get(k + 2), tokens.get(k + 3)) {
+            if colons.is("::") && op.is_ident() && open.is("(") {
+                if t.is("fs") {
+                    if FS_WRITES.contains(&op.text.as_str()) && write_site.is_none() {
+                        *write_site = Some((op.line, format!("fs::{}", op.text)));
+                    }
+                    if FS_READS.contains(&op.text.as_str()) && read_site.is_none() {
+                        *read_site = Some((op.line, format!("fs::{}", op.text)));
+                    }
+                } else if t.is("File") {
+                    if matches!(op.text.as_str(), "create" | "create_new" | "options") && write_site.is_none() {
+                        *write_site = Some((op.line, format!("File::{}", op.text)));
+                    }
+                    if op.text == "open" && read_site.is_none() {
+                        *read_site = Some((op.line, "File::open".to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    if has_open_options {
+        for k in 0..tokens.len().saturating_sub(2) {
+            if tokens[k].is(".") && tokens[k + 2].is("(") && is_non_false_call(tokens, k + 2) {
+                let method = tokens[k + 1].text.as_str();
+                if matches!(method, "write" | "create" | "create_new" | "append" | "truncate") && write_site.is_none() {
+                    *write_site = Some((tokens[k + 1].line, format!("OpenOptions::{method}")));
+                }
+                if method == "read" && read_site.is_none() {
+                    *read_site = Some((tokens[k + 1].line, "OpenOptions::read".to_owned()));
+                }
+            }
+        }
+    }
+    if has_path_new {
+        for k in 0..tokens.len().saturating_sub(2) {
+            if tokens[k].is(".") && tokens[k + 2].is("(") {
+                let method = tokens[k + 1].text.as_str();
+                if matches!(method, "exists" | "is_file" | "is_dir" | "metadata") && read_site.is_none() {
+                    *read_site = Some((tokens[k + 1].line, format!("Path::{method}")));
+                }
+            }
+        }
+    }
+}
+
+fn check_fs_channel(program: &Program) -> Result<()> {
+    let mut imports = FsImports::default();
+    let mut mod_tokens: Vec<Vec<Token>> = Vec::new();
+    for item in &program.rust_items {
+        if item.only == Some(Only::Native) {
+            continue;
+        }
+        collect_fs_imports(&item.body, &mut imports);
+        if let Some(source) = &item.module_source {
+            let line = item.body.first().map_or(0, |t| t.line);
+            let here = |e: Error| Error::at(line, format!("in `mod {}`: {}", item.name.as_deref().unwrap_or("_"), e.message));
+            let toks = lex(source).map_err(here)?;
+            collect_fs_imports(&toks, &mut imports);
+            mod_tokens.push(toks);
+        }
+    }
+
+    let mut write_site: Option<(u32, String)> = None;
+    let mut read_site: Option<(u32, String)> = None;
+    for item in &program.rust_items {
+        if item.only == Some(Only::Native) {
+            continue;
+        }
+        scan_fs_ops(&item.body, &imports, &mut write_site, &mut read_site);
+    }
+    for toks in &mod_tokens {
+        scan_fs_ops(toks, &imports, &mut write_site, &mut read_site);
+    }
+    for p in &program.procs {
+        walk(&p.body, &mut |s| {
+            for tokens in s.tokens() {
+                scan_fs_ops(tokens, &imports, &mut write_site, &mut read_site);
+            }
+        });
+    }
+
+    if let (Some((w_line, w_op)), Some((r_line, r_op))) = (write_site, read_site) {
+        return Err(Error::at(
+            w_line,
+            format!(
+                "filesystem I/O ({w_op} at line {w_line} and {r_op} at line {r_line}) may pass hidden state between steps that this check cannot see: declare it `shared`"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn scan(program: &Program, tokens: &[Token]) -> Result<()> {
@@ -156,5 +378,31 @@ mod tests {
         ] {
             assert_eq!(refused(items, ""), None, "{items}");
         }
+    }
+
+    #[test]
+    fn a_file_written_and_read_is_refused_in_either_order() {
+        let w = "fn set(v: u8) { let _ = std::fs::write(\"f\", [v]); }";
+        let r = "fn count() -> u8 { std::fs::read(\"f\").map(|b| b.len() as u8).unwrap_or(0) }";
+        assert!(refused(&format!("{w}\n{r}"), "set(3); let n = count();").unwrap().contains("hidden state"));
+        assert!(refused(&format!("{r}\n{w}"), "let n = count(); set(3);").unwrap().contains("hidden state"));
+
+        let imported = "use std::fs::{write, read};\nfn set(v: u8) { let _ = write(\"f\", [v]); }\nfn count() -> u8 { read(\"f\").map(|b| b.len() as u8).unwrap_or(0) }";
+        assert!(refused(imported, "").unwrap().contains("hidden state"));
+
+        let opts = "use std::fs::OpenOptions;\nfn rw() { let _ = OpenOptions::new().create(true).write(true).read(true).open(\"f\"); }";
+        assert!(refused(opts, "").unwrap().contains("hidden state"));
+
+        let log_only = "use std::fs::OpenOptions;\nfn log_it() { let _ = OpenOptions::new().create(true).append(true).open(\"log\"); }";
+        assert_eq!(refused(log_only, ""), None);
+
+        let read_only = "fn cfg() -> u8 { std::fs::read_to_string(\"cfg\").map(|s| s.len() as u8).unwrap_or(0) }";
+        assert_eq!(refused(read_only, ""), None);
+
+        let fmt_macro = "use std::fmt::Write;\nfn fmt_it() -> String { let mut s = String::new(); let _ = write!(&mut s, \"ok\"); s }\nfn cfg() -> u8 { std::fs::read(\"cfg\").map(|b| b.len() as u8).unwrap_or(0) }";
+        assert_eq!(refused(fmt_macro, ""), None);
+
+        let native_io = "#[native]\nfn set(v: u8) { let _ = std::fs::write(\"f\", [v]); }\n#[native]\nfn count() -> u8 { std::fs::read(\"f\").map(|b| b.len() as u8).unwrap_or(0) }";
+        assert_eq!(refused(native_io, ""), None);
     }
 }

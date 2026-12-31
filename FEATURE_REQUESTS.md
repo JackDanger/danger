@@ -166,10 +166,6 @@ Where one does not hold yet, the gap is a request below.
   liveness property. One word with `seqcst` and weaker operations has runs in C++ that the explorer does
   not make. Done when `examples/two_phase_commit.dg` and `examples/termination.dg` pass with `--explorer mir`,
   and 2,000 random programs with all that they contain end without a wrong pass.
-- **Refuse a file that a step writes and another reads.** `check/again.rs` takes steps again and compares
-  the ends. If `proc p { set(3); .. }` stands before `proc q { let n = count(); .. }` over one file, the
-  first sample has written the 3 already, every later read agrees, and the model passes. Done when
-  both orders of the two processes are refused, and a program that only writes a log is not.
 - **Reduce partial orders and symmetry in the checker.** Models do it by hand: Lipton movers, zxid
   ranks and dead-word zeroing in `canon` (tmp newengine `env.dg`, `model.dg`), and still newengine
   `model.dg --spec Engine --model merge` (one fault) has 20,182,085 states, 6 to 9 minutes on 4 threads of

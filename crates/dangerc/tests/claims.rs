@@ -1528,3 +1528,40 @@ invariant blank: wide_k <= 1;
     let run = p.run(source, &["check", "--json"]);
     assert_eq!((run.code, run.claim("ok").as_str(), run.claim("blank").as_str()), (0, "settled checked", "settled checked"), "{}", run.text);
 }
+
+#[test]
+fn hidden_file_channel_is_refused_in_both_orders_and_log_only_passes() {
+    let p = Project::new("hidden-fs");
+    let writer_first = r#"
+fn set(v: u8) { let _ = std::fs::write("/tmp/dg-ch", [v]); }
+fn count() -> u8 { std::fs::read("/tmp/dg-ch").map(|b| b.len() as u8).unwrap_or(0) }
+shared x: u8 = 0;
+proc p { set(3); store x = 1; }
+proc q { let n: u8 = count(); store x = n; }
+invariant ok: x <= 3;
+"#;
+    let run = p.run(writer_first, &["check"]);
+    assert_eq!(run.code, 4, "{}", run.text);
+    assert!(run.text.contains("hidden state"), "{}", run.text);
+
+    let reader_first = r#"
+fn set(v: u8) { let _ = std::fs::write("/tmp/dg-ch", [v]); }
+fn count() -> u8 { std::fs::read("/tmp/dg-ch").map(|b| b.len() as u8).unwrap_or(0) }
+shared x: u8 = 0;
+proc q { let n: u8 = count(); store x = n; }
+proc p { set(3); store x = 1; }
+invariant ok: x <= 3;
+"#;
+    let run = p.run(reader_first, &["check"]);
+    assert_eq!(run.code, 4, "{}", run.text);
+    assert!(run.text.contains("hidden state"), "{}", run.text);
+
+    let log_only = r#"
+fn log_step(v: u8) { let _ = std::fs::write("/tmp/dg-log", [v]); }
+shared x: u8 = 0;
+proc p { log_step(1); store x = 1; }
+invariant ok: x <= 1;
+"#;
+    let run = p.run(log_only, &["check"]);
+    assert_eq!(run.code, 0, "{}", run.text);
+}
