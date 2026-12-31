@@ -116,6 +116,11 @@ Where one does not hold yet, the gap is a request below.
   the source nests, so a deep enough source ends the compiler for lack of stack. They are the last lines of
   `compiler/cli/tests/recursion/arm64.txt`, and `library.txt` lacks them. Done when each is a loop or has a
   limit that an error names, and `tools/stack-depth` passes for x86-64 again.
+- **Give `std::any::type_name` real names without refusing a type.** It says `<type>` for each, since a real name
+  comes from a `T: Any` witness and Rust lets generic code call it with no bound (as `danger-rt/src/check/audit.rs`
+  does) and in constants. So `type_names`, `dyn_ids`, and `raw_memory` of `rattle/rattle/tests` don't print what they
+  expect. Asking for `T: Any` made them pass at `6eb47ed97`, and `danger fast` then refused Danger itself. Done when
+  those three pass and Danger builds.
 - **Run every test program on the ARM64 backend.** `upcasts`, `dyn_ids`, `type_names`, `boxed_number`,
   `objects`, `unions`, and `first_programs/bank` (plus 19/19 standalone `first_programs/*`) now compile and
   match `expected.txt` on `arm64-macos` (`6eb47ed97`), but nothing runs the full `rattle/rattle/tests`
