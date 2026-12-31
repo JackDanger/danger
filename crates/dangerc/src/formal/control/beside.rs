@@ -292,8 +292,45 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
     if partial {
         all.left = budget / WIDE;
     }
-    let pumped = pumped(all, probe_pin, &system, terms, &meter);
-    match pumped {
+    let weak_count = system.world.weak.len();
+    let mut pumped_res = pumped(all, probe_pin, &system, terms, &meter, false);
+    if matches!(pumped_res, Ok(None)) && weak_count > 0 {
+        let mut sc_terms = Terms::default();
+        macro_rules! build_sc_for {
+            ($pinned:expr, $terms:expr) => {
+                steps::build_sc(
+                    &Setup {
+                        program,
+                        selected,
+                        unlimited: false,
+                        pinned: $pinned,
+                        offsets: &all.offsets,
+                        witnesses: false,
+                        promise: None,
+                        asked: &[],
+                        most: None,
+                        facts: Vec::new(),
+                        ordered: false,
+                    },
+                    $terms,
+                )
+            };
+        }
+        let (sc_pin, sc_system) = match build_sc_for!(probe_pin, &mut sc_terms) {
+            Ok(system) => (probe_pin, Ok(system)),
+            Err(_) if !pins.is_empty() && probe_pin != pins.as_slice() => {
+                sc_terms = Terms::default();
+                (pins.as_slice(), build_sc_for!(&pins, &mut sc_terms))
+            }
+            Err(refusal) => (probe_pin, Err(refusal)),
+        };
+        if let Ok(sc_system) = sc_system {
+            if sc_system.world.weak.len() < weak_count {
+                pumped_res = pumped(all, sc_pin, &sc_system, sc_terms, &meter, true);
+            }
+        }
+    }
+    match pumped_res {
         Ok(Some(gap)) => found.add(vec![Answer { about: About::Every(Id::Overflow), proof: Err(gap), elsewhere: false }]),
         Ok(None) | Err(Halt::Work) => {}
         Err(halt) => return Err(halt),
@@ -510,10 +547,10 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
 }
 
 /// A run too long to walk that ends in an overflow, which does not depend on what is known of the claims.
-fn pumped(all: &Attempts<'_, '_>, pinned: &[String], system: &steps::System<'_>, terms: Terms, meter: &Meter) -> Result<Option<Gap>, Halt> {
+fn pumped(all: &Attempts<'_, '_>, pinned: &[String], system: &steps::System<'_>, terms: Terms, meter: &Meter, sc: bool) -> Result<Option<Gap>, Halt> {
     let Job { program, selected, shared, .. } = all.job;
     let Some(shared) = shared.filter(|_| Tiring::is_kept_for_later()) else { return infer::pumped(system, terms, meter) };
-    let name = format!("{program:?}\n{selected:?}\n{:?}\n{}\n{pinned:?}\n{}", all.offsets, all.ordered, meter.left());
+    let name = format!("{program:?}\n{selected:?}\n{:?}\n{}\n{pinned:?}\n{}\n{sc}", all.offsets, all.ordered, meter.left());
     match shared.pumps.take(&name, meter)? {
         Turn::Known(known) => {
             meter.charge(known.spent)?;

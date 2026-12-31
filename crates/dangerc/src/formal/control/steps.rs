@@ -538,23 +538,31 @@ fn at<X>(line: u32) -> impl FnOnce(crate::diag::Error) -> Result<X> {
 }
 
 pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
+    build_mode(setup, terms, false)
+}
+
+pub fn build_sc<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
+    build_mode(setup, terms, true)
+}
+
+fn build_mode<'a>(setup: &Setup<'a>, terms: &mut Terms, sc: bool) -> Result<System<'a>> {
     crate::slice::record_ran();
     if !setup.program.fine && !setup.program.fair {
-        return Ok(assemble(setup, terms, None, true)?.0);
+        return Ok(assemble(setup, terms, None, true, sc)?.0);
     }
-    let (_, lates) = assemble(setup, &mut Terms::default(), None, true)?;
+    let (_, lates) = assemble(setup, &mut Terms::default(), None, true, sc)?;
     let lists: Vec<Lists> = lates.into_iter().map(|late| late.found.map(RefCell::into_inner).unwrap_or_default()).collect();
-    Ok(assemble(setup, terms, Some(&lists), true)?.0)
+    Ok(assemble(setup, terms, Some(&lists), true, sc)?.0)
 }
 
 /// What a claim may read, without the steps, which take nearly all the time of [`build`].
 pub fn still<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
-    Ok(assemble(setup, terms, None, false)?.0)
+    Ok(assemble(setup, terms, None, false, false)?.0)
 }
 
 /// Without `lists`, a program whose steps leave effects behind stands for no run yet: they only show which
 /// lists these are.
-fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, steps: bool) -> Result<(System<'a>, Vec<Late<'a>>)> {
+fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, steps: bool, sc: bool) -> Result<(System<'a>, Vec<Late<'a>>)> {
     let program = setup.program;
     if program.unwinds {
         return refuse(1, "`#![panic(unwind)]`: a caught panic");
@@ -573,7 +581,11 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
     }
     let (symbols, infos) = crate::sema::analyze(program).or_else(at(0))?;
     let live = selected(program, setup.selected);
-    let weak = crate::sema::analyze(&live).map_or(symbols.weak, |(symbols, _)| symbols.weak);
+    let weak = if sc {
+        std::collections::BTreeSet::new()
+    } else {
+        crate::sema::analyze(&live).map_or(symbols.weak, |(symbols, _)| symbols.weak)
+    };
     let mut world = World { weak: weak.iter().chain(&symbols.havoc).cloned().collect(), ..World::default() };
     world.auxes = program.auxes.iter().map(|a| a.name.clone()).collect();
     mark_weak(program, &mut world);

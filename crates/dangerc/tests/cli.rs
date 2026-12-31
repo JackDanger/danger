@@ -3829,3 +3829,206 @@ invariant ok: total >= 0;
     let long_out = stdout(p.run(&["prove", "long_round_overflow.dg", "--fresh"]));
     assert!(long_out.contains("overflows here"), "{long_out}");
 }
+
+#[test]
+fn pumped_overflow_handles_weak_reads_messages_and_interleaved_turns() {
+    let p = Project::new("pump-weak-msg-turns");
+
+    p.file(
+        "weak_read_overflow.dg",
+        r#"
+shared flag: u64 = 0;
+shared count: u64 = 0;
+proc a {
+    store@relaxed flag = 1;
+}
+proc b {
+    loop {
+        if load@relaxed flag == 1 {
+            fetch@relaxed count += 1;
+        }
+    }
+}
+invariant ok: count >= 0;
+"#,
+    );
+    let weak_read = stdout(p.run(&["prove", "weak_read_overflow.dg", "--fresh"]));
+    assert!(weak_read.contains("overflows here"), "{weak_read}");
+
+    p.file(
+        "weak_read_safe.dg",
+        r#"
+shared flag: u64 = 0;
+shared count: u64 = 0;
+proc a {
+    store@relaxed flag = 0;
+}
+proc b {
+    loop {
+        if load@relaxed flag == 1 {
+            fetch count += 1;
+        }
+    }
+}
+invariant ok: count >= 0;
+"#,
+    );
+    let weak_safe = stdout(p.run(&["prove", "weak_read_safe.dg", "--fresh"]));
+    assert!(!weak_safe.contains("overflows here"), "must not falsely pump safe weak read:\n{weak_safe}");
+
+    p.file(
+        "ping_pong_const.dg",
+        r#"
+enum Msg { Ping, Pong }
+shared count: u64 = 0;
+proc a mailbox<Msg> {
+    send to b: Msg::Ping;
+    loop {
+        receive {
+            Msg::Pong => {
+                fetch count += 1;
+                send to b: Msg::Ping;
+            }
+            Msg::Ping => {}
+        }
+    }
+}
+proc b mailbox<Msg> {
+    loop {
+        receive {
+            Msg::Ping => {
+                send to a: Msg::Pong;
+            }
+            Msg::Pong => {}
+        }
+    }
+}
+invariant ok: count >= 0;
+"#,
+    );
+    let ping_const = stdout(p.run(&["prove", "ping_pong_const.dg", "--fresh"]));
+    assert!(ping_const.contains("overflows here"), "{ping_const}");
+
+    p.file(
+        "ping_pong_seq.dg",
+        r#"
+#[derive(Copy, Clone)]
+enum Msg { Ping { seq: u64 }, Pong { seq: u64 } }
+proc a mailbox<Msg> {
+    send to b: Msg::Ping { seq: 0 };
+    loop {
+        receive {
+            Msg::Pong { seq } => {
+                send to b: Msg::Ping { seq };
+            }
+            Msg::Ping { .. } => {}
+        }
+    }
+}
+proc b mailbox<Msg> {
+    loop {
+        receive {
+            Msg::Ping { seq } => {
+                let next: u64 = seq + 1;
+                send to a: Msg::Pong { seq: next };
+            }
+            Msg::Pong { .. } => {}
+        }
+    }
+}
+invariant ok: true;
+"#,
+    );
+    let ping_seq = stdout(p.run(&["prove", "ping_pong_seq.dg", "--fresh"]));
+    assert!(ping_seq.contains("overflows here"), "{ping_seq}");
+
+    p.file(
+        "ping_pong_safe.dg",
+        r#"
+#[derive(Copy, Clone)]
+enum Msg { Ping { seq: u64 }, Pong { seq: u64 } }
+proc a mailbox<Msg> {
+    send to b: Msg::Ping { seq: 0 };
+    loop {
+        receive {
+            Msg::Pong { seq } => {
+                if seq < 5 {
+                    send to b: Msg::Ping { seq };
+                }
+            }
+            Msg::Ping { .. } => {}
+        }
+    }
+}
+proc b mailbox<Msg> {
+    loop {
+        receive {
+            Msg::Ping { seq } => {
+                if seq < 5 {
+                    let next: u64 = seq + 1;
+                    send to a: Msg::Pong { seq: next };
+                }
+            }
+            Msg::Pong { .. } => {}
+        }
+    }
+}
+invariant ok: true;
+"#,
+    );
+    let ping_safe = stdout(p.run(&["prove", "ping_pong_safe.dg", "--fresh"]));
+    assert!(!ping_safe.contains("overflows here"), "must not falsely pump bounded messages:\n{ping_safe}");
+
+    p.file(
+        "round_robin_turns.dg",
+        r#"
+shared turn: u8 = 0;
+shared n: u64 = 0;
+proc p {
+    let mut spins: u64 = 0;
+    loop {
+        if load turn == 0 {
+            fetch n += 1;
+            store turn = 1;
+        } else {
+            spins = spins.wrapping_add(1);
+        }
+    }
+}
+proc q {
+    let mut spins: u64 = 0;
+    loop {
+        if load turn == 1 {
+            store turn = 0;
+        } else {
+            spins = spins.wrapping_add(1);
+        }
+    }
+}
+invariant ok: n >= 0;
+"#,
+    );
+    let rr_out = stdout(p.run(&["prove", "round_robin_turns.dg", "--fresh"]));
+    assert!(rr_out.contains("overflows here"), "{rr_out}");
+
+    p.file(
+        "choose_alt_overflow.dg",
+        r#"
+shared x: u64 = 0;
+shared n: u64 = 0;
+proc p {
+    loop {
+        choose {
+            skip => { let _ = load x; }
+            inc => {
+                fetch n += 1;
+            }
+        }
+    }
+}
+invariant ok: n >= 0;
+"#,
+    );
+    let choose_out = stdout(p.run(&["prove", "choose_alt_overflow.dg", "--fresh"]));
+    assert!(choose_out.contains("overflows here"), "{choose_out}");
+}

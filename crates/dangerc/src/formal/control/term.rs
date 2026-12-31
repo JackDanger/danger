@@ -1296,6 +1296,55 @@ impl Terms {
         out
     }
 
+    pub fn map_key_sorts(&self, roots: &[T], target: T) -> Option<Vec<Scalar>> {
+        let refers_to = |m: T| -> bool {
+            let mut stack = vec![m];
+            let mut seen = Set::default();
+            while let Some(cur) = stack.pop() {
+                if cur == target {
+                    return true;
+                }
+                if !seen.insert(cur) {
+                    continue;
+                }
+                if let Node::App(op, args) = &self.nodes[cur as usize].0 {
+                    if op == "put" && !args.is_empty() {
+                        stack.push(args[0]);
+                    } else if op == "ite" && args.len() == 3 {
+                        stack.push(args[1]);
+                        stack.push(args[2]);
+                    }
+                }
+            }
+            false
+        };
+        let (seen, _) = self.below(roots);
+        for t in seen {
+            if let Node::App(op, args) = &self.nodes[t as usize].0 {
+                let key_slice = if op == "get" && args.len() >= 2 {
+                    &args[1..]
+                } else if op == "put" && args.len() >= 3 {
+                    &args[1..args.len() - 1]
+                } else {
+                    continue;
+                };
+                if refers_to(args[0]) {
+                    let sorts: Option<Vec<Scalar>> = key_slice
+                        .iter()
+                        .map(|&a| match self.sort(a) {
+                            Sort::Scalar(s) => Some(s),
+                            _ => None,
+                        })
+                        .collect();
+                    if sorts.is_some() {
+                        return sorts;
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// The keys at which some map below `roots` is written.
     pub fn written(&self, roots: &[T]) -> Vec<&[T]> {
         let (seen, _) = self.below(roots);
