@@ -841,7 +841,7 @@ pub enum Op {
     Swap { place: Place, order: Ordering, scope: Option<MemScope>, value: Tokens },
     Fetch { place: Place, order: Ordering, scope: Option<MemScope>, kind: FetchOp, value: Tokens },
     Cas { place: Place, success: Ordering, failure: Ordering, scope: Option<MemScope>, weak: bool, old: Tokens, new: Tokens },
-    Fence(Option<MemScope>),
+    Fence { order: Ordering, scope: Option<MemScope> },
     Choose(Tokens),
 }
 
@@ -857,7 +857,7 @@ impl Op {
             | Op::Swap { scope, .. }
             | Op::Fetch { scope, .. }
             | Op::Cas { scope, .. } => *scope,
-            Op::Fence(scope) => *scope,
+            Op::Fence { scope, .. } => *scope,
             Op::Choose(_) => None,
         }
     }
@@ -869,7 +869,7 @@ impl Op {
             | Op::Swap { place, .. }
             | Op::Fetch { place, .. }
             | Op::Cas { place, .. } => Some(place),
-            Op::Fence(_) | Op::Choose(_) => None,
+            Op::Fence { .. } | Op::Choose(_) => None,
         }
     }
 
@@ -879,7 +879,7 @@ impl Op {
             Op::Load { until, .. } => v.extend(until.iter().map(|(_, cond)| cond)),
             Op::Store { value, .. } | Op::Swap { value, .. } | Op::Fetch { value, .. } => v.push(value),
             Op::Cas { old, new, .. } => v.extend([old, new]),
-            Op::Fence(_) => {}
+            Op::Fence { .. } => {}
             Op::Choose(range) => v.push(range),
         }
         v
@@ -892,7 +892,7 @@ impl Op {
                 place.index.iter_mut().chain([value]).collect()
             }
             Op::Cas { place, old, new, .. } => place.index.iter_mut().chain([old, new]).collect(),
-            Op::Fence(_) => Vec::new(),
+            Op::Fence { .. } => Vec::new(),
             Op::Choose(range) => vec![range],
         }
     }
@@ -904,7 +904,8 @@ impl Op {
                 vec![*order]
             }
             Op::Cas { success, failure, .. } => vec![*success, *failure],
-            Op::Fence(_) | Op::Choose(_) => Vec::new(),
+            Op::Fence { order, .. } => vec![*order],
+            Op::Choose(_) => Vec::new(),
         }
     }
 

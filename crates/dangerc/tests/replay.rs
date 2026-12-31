@@ -437,7 +437,7 @@ spec Counter {
     invariant bounded: count <= 5;
 }
 
-abstract Counter(raw: ConcreteSnap) {
+project Counter(raw: ConcreteSnap) {
     count: raw.raw_count / 2,
     armed: raw.flag,
 }
@@ -472,7 +472,7 @@ abstract Counter(raw: ConcreteSnap) {
 
     let cli_trace = dir.join("cli.jsonl");
     std::fs::write(&cli_trace, r#"{"action": "arm", "before": {"raw_count": 2, "flag": false}, "after": {"raw_count": 2, "flag": true}}"#).unwrap();
-    let (code, text) = run(&["replay", dg.to_str().unwrap(), "--spec", "Counter", "--abstract", "snap_to_model", "--trace", cli_trace.to_str().unwrap()]);
+    let (code, text) = run(&["replay", dg.to_str().unwrap(), "--spec", "Counter", "--project", "snap_to_model", "--trace", cli_trace.to_str().unwrap()]);
     assert_eq!(code, 0, "{text}");
 
     let hist = dir.join("hist.jsonl");
@@ -492,9 +492,9 @@ fn invalid_abstract_declarations_are_rejected() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     for (decl, reason) in [
-        ("abstract Missing(s: Snap) { x: s.v }", "no spec of that name"),
-        ("abstract S(s: Snap) { nope: s.v }", "has no variable `nope`"),
-        ("abstract S(s: Snap) { x: s.v }\nabstract S(s: Snap) { x: s.v }", "two `abstract` mappings"),
+        ("project Missing(s: Snap) { x: s.v }", "no spec of that name"),
+        ("project S(s: Snap) { nope: s.v }", "has no variable `nope`"),
+        ("project S(s: Snap) { x: s.v }\nproject S(s: Snap) { x: s.v }", "two `project` mappings"),
     ] {
         let dg = dir.join("bad.dg");
         std::fs::write(&dg, format!(r#"

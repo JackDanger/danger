@@ -659,7 +659,7 @@ fn verify_attempt(
             return ContractVerdict::Broken {
                 kind: "fresh_handle",
                 line: *fline,
-                reason: format!("`#[fresh({fname})]` must name a parameter of `{name}`"),
+                reason: format!("`#[opaque({fname})]` must name a parameter of `{name}`"),
                 counterexample: fname.clone(),
             };
         };
@@ -668,7 +668,7 @@ fn verify_attempt(
             return ContractVerdict::Broken {
                 kind: "fresh_handle",
                 line: *fline,
-                reason: format!("`#[fresh({fname})]` must name an integer handle parameter"),
+                reason: format!("`#[opaque({fname})]` must name an integer handle parameter"),
                 counterexample: fname.clone(),
             };
         }

@@ -293,17 +293,18 @@ bounded generic callers (`fn f<T: api::Tick>(c: &mut T)` or `where T: Trait`)
 can use the trait's summary for both method and associated-function calls,
 including `&mut T` receiver updates. Unverified traits are refused.
 
-## Fresh handle parameters
+## Opaque handle parameters
 
-Mark an integer or `Option` integer handle parameter with `#[fresh(h)]` (or
-`#[fresh(h1, h2)]`). The attribute is stripped from emitted Rust and checked by
-the contract prover: on every reachable path under `#[requires]`, a fresh handle
+Mark an integer or `Option` integer handle parameter with `#[opaque(h)]` (or
+`#[opaque(h1, h2)]`; the older `#[fresh(..)]` spelling still works with a
+deprecation warning). The attribute is stripped from emitted Rust and checked by
+the contract prover: on every reachable path under `#[requires]`, an opaque handle
 cannot be compared for equality with a literal or another handle (`==`, `!=`, or
 a literal `match` arm), cannot be reassigned, and cannot overwrite a non-zero
 integer slot or an occupied `Option` slot.
 
 ```rust
-#[fresh(h)]
+#[opaque(h)]
 #[requires(slot < 4 && handles[slot] == 0)]
 #[ensures(|r| r[slot] == h)]
 fn bind(mut handles: [u64; 4], slot: usize, h: u64) -> [u64; 4] {

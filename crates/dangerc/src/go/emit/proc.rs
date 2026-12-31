@@ -173,7 +173,7 @@ impl GoProcEmitter<'_> {
                     format!("{p}.CompareAndSwap({storage}({old_e}), {storage}({new_e}))")
                 }
             }
-            Op::Fence(_) => "// memory fence (Go sync/atomic is sequentially consistent)".into(),
+            Op::Fence { .. } => "// memory fence (Go sync/atomic is sequentially consistent)".into(),
             Op::Choose(range) => {
                 self.imports.rand = true;
                 if let Some((lo, hi)) = split_range(range) {
@@ -233,7 +233,7 @@ impl GoProcEmitter<'_> {
             StmtKind::OpStmt(op) => {
                 let code = self.emit_op(op);
                 match op {
-                    Op::Store { .. } | Op::Fence(_) => self.line(&code),
+                    Op::Store { .. } | Op::Fence { .. } => self.line(&code),
                     _ => self.line(&format!("_ = {code}")),
                 }
             }

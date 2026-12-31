@@ -40,6 +40,7 @@ struct Parser {
     lock_indexes: BTreeSet<String>,
     inline: Option<Inline>,
     not_inlined: Vec<Error>,
+    deprecations: Vec<Deprecation>,
 }
 
 /// The function whose body is being parsed into the process that calls it.
@@ -290,8 +291,19 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
                 p.bump();
                 program.specs.push(p.spec(line)?);
             }
+            "project" if next_is_ident && p.peek_at_is(2, "(") => {
+                p.expect_attrs_empty(&attrs, "project")?;
+                p.bump();
+                program.abstractions.push(p.abstraction(line)?);
+            }
             "abstract" if next_is_ident => {
                 p.expect_attrs_empty(&attrs, "abstract")?;
+                p.deprecations.push(Deprecation {
+                    line,
+                    old: "abstract".into(),
+                    replacement: "project".into(),
+                    message: "`abstract SPEC(..)` is deprecated (`abstract` is a Rust reserved keyword); write `project SPEC(param: Type) { .. }`".into(),
+                });
                 p.bump();
                 program.abstractions.push(p.abstraction(line)?);
             }
@@ -421,6 +433,7 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
     check_expected_verdicts(&program)?;
     crate::claims::distinct(&program)?;
     crate::sugar::members(&mut program);
+    program.deprecations = std::mem::take(&mut p.deprecations);
     Ok(program)
 }
 
@@ -546,16 +559,17 @@ fn attribute_groups(attrs: &[Token]) -> Vec<Tokens> {
 }
 
 /// Parses a single `#[requires(EXPR)]`, `#[ensures(EXPR)]`, `#[ensures(|ret| EXPR)]`,
-/// `#[decreases(EXPR)]`, or `#[antt_proof("path/to/File.antt::theorem_name")]` attribute group.
+/// `#[decreases(EXPR)]`, `#[opaque(...)]` (or deprecated `#[fresh(...)]`), or
+/// `#[antt_proof("path/to/File.antt::theorem_name")]` attribute group.
 /// Returns `Ok(true)` if the group was consumed as a function contract attribute (and should
 /// therefore be stripped from emitted Rust).
-fn parse_fn_contract_attr(group: &[Token], contract: &mut FnContract) -> Result<bool> {
+fn parse_fn_contract_attr(group: &[Token], contract: &mut FnContract, deprecations: &mut Vec<Deprecation>) -> Result<bool> {
     // Expect `# [ name ( ... ) ]`.
     if group.len() < 4 || !group[0].is("#") || !group[1].is("[") || !group.last().is_some_and(|t| t.is("]")) {
         return Ok(false);
     }
     let name = group[2].text.as_str();
-    if !matches!(name, "requires" | "ensures" | "decreases" | "fresh" | "antt_proof") {
+    if !matches!(name, "requires" | "ensures" | "decreases" | "fresh" | "opaque" | "antt_proof") {
         return Ok(false);
     }
     let line = group[2].line;
@@ -573,13 +587,21 @@ fn parse_fn_contract_attr(group: &[Token], contract: &mut FnContract) -> Result<
         "decreases" => {
             contract.decreases.push(ContractClause { expr: inner.to_vec(), line });
         }
-        "fresh" => {
+        "opaque" | "fresh" => {
+            if name == "fresh" {
+                deprecations.push(Deprecation {
+                    line,
+                    old: "#[fresh(...)]".into(),
+                    replacement: "#[opaque(...)]".into(),
+                    message: "`#[fresh(..)]` on a function is deprecated (it collides with `fresh` handle pools); write `#[opaque(..)]`".into(),
+                });
+            }
             for part in crate::sugar::split_top(inner, ",") {
                 let [ident] = part.as_slice() else {
-                    return Err(Error::at(line, "`#[fresh(...)]` expects comma-separated parameter names"));
+                    return Err(Error::at(line, format!("`#[{name}(...)]` expects comma-separated parameter names")));
                 };
                 if !ident.is_ident() {
-                    return Err(Error::at(line, format!("`#[fresh(...)]` expects a parameter name, found `{}`", ident.text)));
+                    return Err(Error::at(line, format!("`#[{name}(...)]` expects a parameter name, found `{}`", ident.text)));
                 }
                 contract.fresh.push((ident.text.clone(), line));
             }
@@ -1101,15 +1123,18 @@ impl Parser {
         for group in attribute_groups(&attrs) {
             match render(&group).as_str() {
                 "# [ model ]" => only = Some(Only::Model),
-                // Read by `danger lint` from the tokens; no Rust is emitted for it.
-                "# [ not_shape ]" => not_shape = true,
+                // Kept for `imports::resolve` and `danger lint`; stripped in `gen.rs` before Rust emission.
+                "# [ not_shape ]" => {
+                    not_shape = true;
+                    kept_attrs.extend(group);
+                }
                 "# [ model_only ]" => {
                     model_only = true;
                     kept_attrs.extend(group);
                 }
                 "# [ native ]" => only = Some(Only::Native),
                 _ => {
-                    if !parse_fn_contract_attr(&group, &mut contract)? {
+                    if !parse_fn_contract_attr(&group, &mut contract, &mut self.deprecations)? {
                         kept_attrs.extend(group);
                     }
                 }
@@ -1163,11 +1188,19 @@ impl Parser {
             }
             body.push(self.bump());
         }
-        if not_shape && keyword != "const" {
-            return Err(Error::at(start_line, format!("`#[not_shape]` marks a `const` whose value is no size, not a `{keyword}`")));
+        if not_shape && !matches!(keyword.as_str(), "const" | "fn") {
+            return Err(Error::at(start_line, format!("`#[not_shape]` marks a `const` or `fn`, not a `{keyword}`")));
         }
         if model_only && keyword != "fn" {
             return Err(Error::at(start_line, format!("`#[model_only]` marks a `fn`, not a `{keyword}`")));
+        }
+        if model_only {
+            self.deprecations.push(Deprecation {
+                line: start_line,
+                old: "#[model_only]".into(),
+                replacement: "#[not_shape]".into(),
+                message: "`#[model_only]` is deprecated (it still compiles into native builds, unlike `#[model]`); write `#[not_shape]` to skip shape linting, or `#[model]` for model-only code".into(),
+            });
         }
         if !contract.is_empty() && keyword != "fn" {
             return Err(Error::at(
@@ -1749,12 +1782,26 @@ impl Parser {
                     self.bump();
                     network.parse(&self.tokens, &mut self.at, at)?;
                 }
-                "normal" => {
+                "canonicalize" => {
                     self.bump();
                     let fn_name = self.ident()?;
                     self.expect(";")?;
                     if spec.normal.replace(fn_name).is_some() {
-                        return Err(Error::at(at, format!("duplicate `normal` declaration in `spec {}`", spec.name)));
+                        return Err(Error::at(at, format!("duplicate `canonicalize` declaration in `spec {}`", spec.name)));
+                    }
+                }
+                "normal" => {
+                    self.bump();
+                    let fn_name = self.ident()?;
+                    self.expect(";")?;
+                    self.deprecations.push(Deprecation {
+                        line: at,
+                        old: "normal".into(),
+                        replacement: "canonicalize".into(),
+                        message: "`normal FN;` in a spec is deprecated; write `canonicalize FN;`".into(),
+                    });
+                    if spec.normal.replace(fn_name).is_some() {
+                        return Err(Error::at(at, format!("duplicate `canonicalize` declaration in `spec {}`", spec.name)));
                     }
                 }
                 "var" => {
@@ -1842,7 +1889,7 @@ impl Parser {
         self.expect(":")?;
         let input_ty = self.until(&[")"])?;
         if input_ty.is_empty() {
-            return Err(Error::at(line, "expected a type in `abstract SPEC(param: Type) { .. }`"));
+            return Err(Error::at(line, "expected a type in `project SPEC(param: Type) { .. }`"));
         }
         self.expect(")")?;
         self.expect("{")?;
@@ -2328,20 +2375,47 @@ impl Parser {
             "fence" if next == ";" => {
                 self.bump();
                 self.bump();
-                self.one(StmtKind::OpStmt(Op::Fence(None)))
+                self.one(StmtKind::OpStmt(Op::Fence { order: Ordering::SeqCst, scope: None }))
             }
             "fence" if next == "@" => {
                 self.bump();
                 self.bump();
                 let word = self.ident()?;
-                let scope = MemScope::parse(&word).ok_or_else(|| {
-                    Error::at(
+                let (order, scope) = if let Some(order) = Ordering::parse(&word) {
+                    if order == Ordering::Relaxed {
+                        return Err(Error::at(
+                            line,
+                            "a `fence` cannot be `@relaxed`: write `@acquire`, `@release`, `@acqrel`, or `@seqcst`",
+                        ));
+                    }
+                    let scope = if self.eat(".") {
+                        let sc = self.ident()?;
+                        Some(MemScope::parse(&sc).ok_or_else(|| {
+                            Error::at(
+                                line,
+                                format!("`.{sc}` is not a memory scope: write cta, workgroup, queue_family, gpu, device or sys"),
+                            )
+                        })?)
+                    } else {
+                        None
+                    };
+                    (order, scope)
+                } else if let Some(scope) = MemScope::parse(&word) {
+                    self.deprecations.push(Deprecation {
                         line,
-                        format!("`fence @{word}` is not a memory scope: write cta, workgroup, queue_family, gpu, device or sys"),
-                    )
-                })?;
+                        old: format!("fence @{word};"),
+                        replacement: format!("fence@seqcst.{word};"),
+                        message: format!("`fence @{word};` is deprecated (atomics put ordering after `@`); write `fence@seqcst.{word};`"),
+                    });
+                    (Ordering::SeqCst, Some(scope))
+                } else {
+                    return Err(Error::at(
+                        line,
+                        format!("`fence@{word}`: expected an ordering (`acquire`, `release`, `acqrel`, `seqcst`), optionally followed by `.scope` (`cta`, `workgroup`, `queue_family`, `gpu`, `device`, `sys`)"),
+                    ));
+                };
                 self.expect(";")?;
-                self.one(StmtKind::OpStmt(Op::Fence(Some(scope))))
+                self.one(StmtKind::OpStmt(Op::Fence { order, scope }))
             }
             "if" => {
                 self.bump();

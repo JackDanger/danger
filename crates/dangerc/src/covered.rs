@@ -204,7 +204,7 @@ fn uncovered(program: &Program) -> Option<String> {
 fn spec(spec: &Spec, constants: &Names) -> Option<String> {
     let Spec { name, vars, actions, invariants, properties, covers, lemmas: _, normal, line: _ } = spec;
     if let Some(f) = normal {
-        return Some(format!("`normal {f}` of `{name}`"));
+        return Some(format!("`canonicalize {f}` of `{name}`"));
     }
     let said = |what: &str| Some(format!("{what} `spec {name}`"));
     let mut names = constants.clone();
@@ -242,7 +242,7 @@ fn together(program: &Program) -> Option<String> {
                 Op::Store { order, .. } => (order, order.releases()),
                 Op::Swap { order, .. } | Op::Fetch { order, .. } => (order, order.acquires() && order.releases()),
                 Op::Cas { success, failure, .. } => (success, success.acquires() && success.releases() && failure.acquires()),
-                Op::Fence(_) | Op::Choose(_) => return,
+                Op::Fence { .. } | Op::Choose(_) => return,
             };
             if *order == Ordering::SeqCst {
                 strong.insert(place.name.clone());
@@ -509,7 +509,7 @@ fn statement(s: &Stmt, names: &mut Names) -> Option<String> {
                 let order = if *success == Ordering::SeqCst { String::new() } else { format!("@{}", success.word()) };
                 at(&format!("`cas{}{order} {}`", if *weak { "_weak" } else { "" }, place.name))
             }
-            Op::Fence(_) => at("a `fence`"),
+            Op::Fence { .. } => at("a `fence`"),
             Op::Choose(_) => at("a `choose` whose value nothing takes"),
         },
         StmtKind::Lock { guard, lock: _, index, until, body } => {

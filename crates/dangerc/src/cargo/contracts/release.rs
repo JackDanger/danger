@@ -22,7 +22,7 @@ pub(crate) fn strip(text: &str) -> Result<String, String> {
             && tokens.spelling(i + 1) == "["
             && matches!(
                 tokens.spelling(i + 2),
-                "requires" | "ensures" | "decreases" | "invariant" | "fresh"
+                "requires" | "ensures" | "decreases" | "invariant" | "fresh" | "opaque"
             )
             && tokens.spelling(i + 3) == "("
         {

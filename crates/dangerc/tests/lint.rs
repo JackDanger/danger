@@ -133,9 +133,9 @@ fn not_shape_is_refused_on_a_shape_and_on_anything_but_a_const() {
     let file = written("marked_shape.dg", "shape NX: u64 = 8 prod 64;\n#[not_shape] const W: u64 = NX * 2;\nfn f(n: u64) -> bool { n < W }\n");
     let (code, text) = run(&["lint", file.to_str().unwrap()]);
     assert!(code > 1 && text.contains("`W` is `#[not_shape]`, and production makes it 128"), "{text}");
-    let file = written("marked_fn.dg", "shape NX: u64 = 8 prod 64;\n#[not_shape] fn f(n: u64) -> bool { n < 3 }\n");
+    let file = written("marked_struct.dg", "shape NX: u64 = 8 prod 64;\n#[not_shape] struct S { n: u64 }\nfn f(n: u64) -> bool { n < 3 }\n");
     let (code, text) = run(&["lint", file.to_str().unwrap()]);
-    assert!(code > 1 && text.contains("`#[not_shape]` marks a `const`"), "{text}");
+    assert!(code > 1 && text.contains("`#[not_shape]` marks a `const` or `fn`"), "{text}");
 }
 
 /// `(line, rule)` of every finding in a text answer.
@@ -261,9 +261,9 @@ fn model_only_and_only_file_scope_lint_findings() {
     let proto = dir.join("protocol.dg");
     let env_f = dir.join("env.dg");
     let main_f = dir.join("main.dg");
-    std::fs::write(&proto, "pub fn proto_bad(x: u64) -> bool { x < 3 }\n#[model_only] pub fn proto_env(x: u64) -> bool { x < 3 }\n").unwrap();
+    std::fs::write(&proto, "pub fn proto_bad(x: u64) -> bool { x < 3 }\n#[not_shape] pub fn proto_env(x: u64) -> bool { x < 3 }\n").unwrap();
     std::fs::write(&env_f, "pub fn env_bad(x: u64) -> bool { x < 3 }\n").unwrap();
-    std::fs::write(&main_f, "shape NR: u64 = 3 prod 64;\nuse protocol::{proto_bad, proto_env};\nuse env::env_bad;\n#[model_only] fn local_env(x: u64) -> bool { x < 3 }\nshared s: u64 = 0;\nproc p { if proto_bad(0) && proto_env(0) && env_bad(0) && local_env(0) { store s = 1; } }\n").unwrap();
+    std::fs::write(&main_f, "shape NR: u64 = 3 prod 64;\nuse protocol::{proto_bad, proto_env};\nuse env::env_bad;\n#[not_shape] fn local_env(x: u64) -> bool { x < 3 }\nshared s: u64 = 0;\nproc p { if proto_bad(0) && proto_env(0) && env_bad(0) && local_env(0) { store s = 1; } }\n").unwrap();
 
     let (code_all, text_all) = run(&["lint", main_f.to_str().unwrap(), "--json"]);
     assert_eq!(code_all, 1, "{text_all}");

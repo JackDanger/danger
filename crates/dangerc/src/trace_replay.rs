@@ -1102,9 +1102,9 @@ fn replayer(program: &Program, spec: Option<&Spec>, abstract_fn: Option<&str>) -
     match spec {
         None => {
             if abstract_fn.is_some() {
-                return Err("--abstract requires --spec".into());
+                return Err("--project requires --spec".into());
             }
-            out.push_str("fn abstract_json(j: &Json, strict: bool) -> Result<Json, String> { if strict { return Err(\"concrete state requires `abstract SPEC(x: Type) { .. }` in the .dg file or `--abstract FN`\".into()); } Ok(j.clone()) }\n");
+            out.push_str("fn abstract_json(j: &Json, strict: bool) -> Result<Json, String> { if strict { return Err(\"concrete state requires `project SPEC(x: Type) { .. }` in the .dg file or `--project FN`\".into()); } Ok(j.clone()) }\n");
             out.push_str("fn history_main(_: &str, _: &str, _: Option<&str>, _: &[String], _: usize, _: usize) { println!(\"INVALID: a history needs --spec\"); std::process::exit(4) }\n#[derive(Clone)] struct NoSpec;\nfn initial() -> NoSpec { NoSpec }\nfn view(_: &NoSpec) -> Json { Json::Null }\nfn set(_: &mut NoSpec, _: &Json) -> Result<(), String> { Err(\"`before` needs --spec\".into()) }\nfn step(_: &mut NoSpec, name: &str, _: &[Json]) -> Result<Done, String> { Err(format!(\"`action {name}` needs --spec\")) }\nfn check_invariants(_: &NoSpec) -> Option<&'static str> { None }\n");
         }
         Some(spec) => {
@@ -1119,17 +1119,17 @@ fn replayer(program: &Program, spec: Option<&Spec>, abstract_fn: Option<&str>) -
                     .rust_items
                     .iter()
                     .find(|i| i.keyword == "fn" && i.name.as_deref() == Some(fname))
-                    .ok_or_else(|| format!("--abstract: the program has no function `{fname}`"))?;
+                    .ok_or_else(|| format!("--project: the program has no function `{fname}`"))?;
                 let (_, params, _) = signature(&item.body, &known)
-                    .ok_or_else(|| format!("--abstract `{fname}`: parameters and return type must be JSON-readable"))?;
+                    .ok_or_else(|| format!("--project `{fname}`: parameters and return type must be JSON-readable"))?;
                 let [(in_ty, borrowed)] = params.as_slice() else {
-                    return Err(format!("--abstract `{fname}` must take exactly one parameter, found {}", params.len()));
+                    return Err(format!("--project `{fname}` must take exactly one parameter, found {}", params.len()));
                 };
                 let pass = if *borrowed { "&danger_in" } else { "danger_in" };
                 let wrap = if spec.vars.len() == 1 {
                     format!("Ok(Json::Obj(vec![(\"{}\".to_string(), other)]))", spec.vars[0].name)
                 } else {
-                    format!("Err(\"--abstract `{fname}` must return an object/struct for `spec {}`\".into())", spec.name)
+                    format!("Err(\"--project `{fname}` must return an object/struct for `spec {}`\".into())", spec.name)
                 };
                 writeln!(
                     out,
@@ -1139,7 +1139,7 @@ fn replayer(program: &Program, spec: Option<&Spec>, abstract_fn: Option<&str>) -
             } else if let Some(abs) = program.abstractions.iter().find(|a| a.spec == spec.name) {
                 if !j_type(&abs.input_ty, &known) {
                     return Err(format!(
-                        "line {}: `abstract {}`: input type `{}` is not JSON-readable",
+                        "line {}: `project {}`: input type `{}` is not JSON-readable",
                         abs.line,
                         abs.spec,
                         render(&abs.input_ty)
@@ -1154,7 +1154,7 @@ fn replayer(program: &Program, spec: Option<&Spec>, abstract_fn: Option<&str>) -
                             .vars
                             .iter()
                             .find(|v| &v.name == f)
-                            .ok_or_else(|| format!("line {}: `abstract {}`: spec `{}` has no variable `{f}`", abs.line, abs.spec, spec.name))?;
+                            .ok_or_else(|| format!("line {}: `project {}`: spec `{}` has no variable `{f}`", abs.line, abs.spec, spec.name))?;
                         Ok(format!("pub {f}: {}", render(&v.ty)))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
@@ -1189,7 +1189,7 @@ fn replayer(program: &Program, spec: Option<&Spec>, abstract_fn: Option<&str>) -
                 )
                 .unwrap();
             } else {
-                out.push_str("fn abstract_json(j: &Json, strict: bool) -> Result<Json, String> { if strict { return Err(\"concrete state requires `abstract SPEC(x: Type) { .. }` in the .dg file or `--abstract FN`\".into()); } Ok(j.clone()) }\n");
+                out.push_str("fn abstract_json(j: &Json, strict: bool) -> Result<Json, String> { if strict { return Err(\"concrete state requires `project SPEC(x: Type) { .. }` in the .dg file or `--project FN`\".into()); } Ok(j.clone()) }\n");
             }
             writeln!(out, "use super::danger_spec::{ty};\nfn initial() -> {ty} {{ super::danger_spec::danger_initial() }}").unwrap();
             let fields: Vec<String> = spec.vars.iter().map(|v| format!("(\"{0}\".to_string(), s.{0}.to_j())", v.name)).collect();
@@ -1381,7 +1381,11 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
                 searched.extend([arg.clone(), value.clone()]);
             }
             "--spec" => spec = Some(it.next().ok_or("--spec takes the name of a spec")?.clone()),
-            "--abstract" => abstract_fn = Some(it.next().ok_or("--abstract takes the name of a function")?.clone()),
+            "--project" => abstract_fn = Some(it.next().ok_or("--project takes the name of a function")?.clone()),
+            "--abstract" => {
+                crate::deprecations::record_cli("--abstract", "--project", "`--abstract` is deprecated; use `--project FN`");
+                abstract_fn = Some(it.next().ok_or("--abstract takes the name of a function")?.clone());
+            }
             "--variant" => variants.push(it.next().ok_or("--variant takes a name")?.clone()),
             "--model" => model = Some(it.next().ok_or("--model takes the name of a `model` block")?.clone()),
             "--json" | "--brief" => json = true,
@@ -1393,7 +1397,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
             }
         }
     }
-    let usage = "usage: danger replay FILE.dg --trace TRACE.jsonl [--trace MORE.jsonl].. [--order KEY,..] [--write [OUT.jsonl]] [--spec S] [--abstract FN] [--model M] [--variant V].. [--json]\n       danger replay FILE.dg --spec S --history HISTORY.jsonl [--abstract FN] [--by KEY] [--unbounded NAME,..] [--budget N] [--core-tries N] [--model M] [--variant V].. [--json]";
+    let usage = "usage: danger replay FILE.dg --trace TRACE.jsonl [--trace MORE.jsonl].. [--order KEY,..] [--write [OUT.jsonl]] [--spec S] [--project FN] [--model M] [--variant V].. [--json]\n       danger replay FILE.dg --spec S --history HISTORY.jsonl [--project FN] [--by KEY] [--unbounded NAME,..] [--budget N] [--core-tries N] [--model M] [--variant V].. [--json]";
     let file = file.ok_or(usage)?;
     if traces.is_empty() == history.is_none() {
         return Err(usage.into());

@@ -785,7 +785,7 @@ pub(super) fn explore_and_prove(program: &Program) -> Result<Explored, String> {
                                     Val::CasErr(cur_v)
                                 }
                             }
-                            Op::Fence(_) => Val::Bool(true),
+                            Op::Fence { .. } => Val::Bool(true),
                             _ => return Err("unsupported op in loc_prove".into()),
                         };
                         if let Some(name) = target {

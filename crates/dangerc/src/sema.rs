@@ -387,24 +387,24 @@ fn check_predicates(program: &Program) -> Result<()> {
     for spec in &program.specs {
         if let Some(f) = &spec.normal {
             if !program.rust_items.iter().any(|i| i.keyword == "fn" && i.name.as_deref() == Some(f.as_str())) {
-                return Err(Error::at(spec.line, format!("`normal {f}` in `spec {}`: no function `{f}`", spec.name)));
+                return Err(Error::at(spec.line, format!("`canonicalize {f}` in `spec {}`: no function `{f}`", spec.name)));
             }
         }
     }
     let mut abs_specs = BTreeSet::new();
     for abs in &program.abstractions {
         let Some(spec) = program.specs.iter().find(|s| s.name == abs.spec) else {
-            return Err(Error::at(abs.line, format!("`abstract {}`: no spec of that name", abs.spec)));
+            return Err(Error::at(abs.line, format!("`project {}`: no spec of that name", abs.spec)));
         };
         if !abs_specs.insert(&abs.spec) {
-            return Err(Error::at(abs.line, format!("two `abstract` mappings for `{}`", abs.spec)));
+            return Err(Error::at(abs.line, format!("two `project` mappings for `{}`", abs.spec)));
         }
         if abs.fields.is_empty() {
-            return Err(Error::at(abs.line, format!("`abstract {}` must map at least one variable", abs.spec)));
+            return Err(Error::at(abs.line, format!("`project {}` must map at least one variable", abs.spec)));
         }
         let vars: Vec<&str> = spec.vars.iter().map(|v| v.name.as_str()).collect();
         if let Some((extra, _)) = abs.fields.iter().find(|(f, _)| !vars.contains(&f.as_str())) {
-            return Err(Error::at(abs.line, format!("`abstract {}`: spec `{}` has no variable `{extra}`", abs.spec, abs.spec)));
+            return Err(Error::at(abs.line, format!("`project {}`: spec `{}` has no variable `{extra}`", abs.spec, abs.spec)));
         }
     }
     for r in &program.spec_refinements {
@@ -610,7 +610,7 @@ pub fn op_type(op: &Op, symbols: &Symbols, types: &BTreeMap<String, String>) -> 
     match op {
         Op::Load { .. } | Op::Swap { .. } | Op::Fetch { .. } => prim,
         Op::Cas { .. } => prim.map(|p| format!("Result<{p}, {p}>")),
-        Op::Store { .. } | Op::Fence(_) => Some("()".into()),
+        Op::Store { .. } | Op::Fence { .. } => Some("()".into()),
         Op::Choose(range) => infer(range, symbols, types),
     }
 }
@@ -1724,7 +1724,7 @@ impl Checker<'_> {
                 self.real(old)?;
                 self.real(new)
             }
-            Op::Fence(_) => Ok(()),
+            Op::Fence { .. } => Ok(()),
             Op::Choose(range) => self.real(range),
         }
     }

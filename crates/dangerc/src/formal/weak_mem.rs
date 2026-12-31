@@ -177,13 +177,13 @@ fn litmus(program: &Program) -> Option<LitmusEvents> {
         let mut mem_ops = 0usize;
         for stmt in &proc.body {
             let op = operation(stmt)?;
-            if let Op::Fence(scope) = op {
+            if let Op::Fence { order, scope } = op {
                 events.push(RtEvent {
                     id: events.len(),
                     thread: index + 1,
                     loc: usize::MAX,
                     kind: RtKind::Fence,
-                    order: MemOrder::SeqCst,
+                    order: to_rt_order(*order),
                     val: 0,
                 });
                 lines.push(stmt.line);
@@ -272,11 +272,11 @@ fn collect_scoped_ops(stmts: &[Stmt], out: &mut Vec<ScopedOpRecord>) {
     for stmt in stmts {
         if let Some(op) = operation(stmt) {
             match op {
-                Op::Fence(scope) => out.push(ScopedOpRecord {
+                Op::Fence { order, scope } => out.push(ScopedOpRecord {
                     line: stmt.line,
                     var: None,
                     scope: *scope,
-                    is_sync: true,
+                    is_sync: *order != Ordering::Relaxed,
                 }),
                 _ => {
                     let is_sync = op.orderings().iter().any(|o| *o != Ordering::Relaxed);
@@ -794,20 +794,20 @@ proc consumer {
 
     #[test]
     fn ptx_same_cta_passes_and_cross_cta_under_scoped_is_flagged() {
-        // Same CTA: `fence @cta;` orders MP within CTA 0 (`PtxScopes.antt::cta_fence_orders_within_cta`).
+        // Same CTA: `fence@seqcst.cta;` orders MP within CTA 0 (`PtxScopes.antt::cta_fence_orders_within_cta`).
         let same_cta_fence = r#"
 shared data: u8 = 0;
 shared flag: u8 = 0;
 #[cta(0)]
 proc producer {
     store @relaxed data = 1;
-    fence @cta;
+    fence@seqcst.cta;
     store @relaxed flag = 1;
 }
 #[cta(0)]
 proc consumer {
     let f: u8 = load @relaxed flag;
-    fence @cta;
+    fence@seqcst.cta;
     let d: u8 = load @relaxed data;
 }
 "#;
@@ -815,7 +815,13 @@ proc consumer {
         let (findings, _) = analyze("ptx_same_cta", &prog, MemoryModel::Ptx, false);
         assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{findings:?}");
 
-        // Cross CTA with `fence @cta;` MUST fail (`PtxScopes.antt::cta_fence_does_not_order_across_ctas`).
+        let legacy_fence = same_cta_fence.replace("fence@seqcst.cta;", "fence @cta;");
+        let prog_legacy = parser::parse(lexer::lex(&legacy_fence).unwrap()).unwrap();
+        assert!(!prog_legacy.deprecations.is_empty(), "legacy fence @cta must record deprecation");
+        let (findings_legacy, _) = analyze("ptx_same_cta_legacy", &prog_legacy, MemoryModel::Ptx, false);
+        assert_eq!(findings_legacy[0].severity, crate::formal::Severity::Pass, "{findings_legacy:?}");
+
+        // Cross CTA with `fence@seqcst.cta;` MUST fail (`PtxScopes.antt::cta_fence_does_not_order_across_ctas`).
         let cross_cta_fence_bad = same_cta_fence.replace("#[cta(0)]\nproc consumer", "#[cta(1)]\nproc consumer");
         let prog_bad = parser::parse(lexer::lex(&cross_cta_fence_bad).unwrap()).unwrap();
         let (findings, _) = analyze("ptx_cross_cta_bad", &prog_bad, MemoryModel::Ptx, false);
@@ -824,8 +830,8 @@ proc consumer {
         assert!(findings[0].message.contains("@gpu"), "{findings:?}");
         assert!(findings[0].message.contains("PtxScopes.antt"), "{findings:?}");
 
-        // Upgrading to `fence @gpu;` orders across CTAs (`PtxScopes.antt::gpu_fence_orders_across_ctas`).
-        let cross_cta_fence_gpu = cross_cta_fence_bad.replace("fence @cta;", "fence @gpu;");
+        // Upgrading to `fence@seqcst.gpu;` orders across CTAs (`PtxScopes.antt::gpu_fence_orders_across_ctas`).
+        let cross_cta_fence_gpu = cross_cta_fence_bad.replace("fence@seqcst.cta;", "fence@seqcst.gpu;");
         let prog_gpu = parser::parse(lexer::lex(&cross_cta_fence_gpu).unwrap()).unwrap();
         let (findings, _) = analyze("ptx_cross_cta_gpu", &prog_gpu, MemoryModel::Ptx, false);
         assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{findings:?}");

@@ -580,7 +580,7 @@ impl Emitter<'_> {
                 success.rust(),
                 failure.rust()
             ),
-            Op::Fence(_) => "std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst)".into(),
+            Op::Fence { order, .. } => format!("std::sync::atomic::fence({})", order.rust()),
             Op::Choose(range) => format!("__dg_choose({})", render(range)),
         }
     }

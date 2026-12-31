@@ -742,7 +742,7 @@ impl Lowerer<'_> {
                     self.access(place, "cas", true, false, *failure),
                 )
             }
-            Op::Fence(_) => "()".to_string(),
+            Op::Fence { .. } => "()".to_string(),
             Op::Choose(range) => format!("__o.choose_range({})", render(range)),
         }
     }

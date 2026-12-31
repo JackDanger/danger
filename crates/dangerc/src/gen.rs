@@ -161,7 +161,7 @@ fn strip_lint_attrs(attrs: &mut Vec<Token>) {
     while i < attrs.len() {
         if attrs[i].is("#")
             && attrs.get(i + 1).is_some_and(|t| t.is("["))
-            && attrs.get(i + 2).is_some_and(|t| t.is("model_only"))
+            && attrs.get(i + 2).is_some_and(|t| t.is("model_only") || t.is("not_shape"))
             && attrs.get(i + 3).is_some_and(|t| t.is("]"))
         {
             i += 4;

@@ -199,7 +199,7 @@ fn weakened(op: &Op) -> Op {
     match &mut op {
         Op::Load { order, .. } | Op::Store { order, .. } | Op::Swap { order, .. } | Op::Fetch { order, .. } => *order = Ordering::Relaxed,
         Op::Cas { success, failure, .. } => (*success, *failure) = (Ordering::Relaxed, Ordering::Relaxed),
-        Op::Fence(_) | Op::Choose(_) => {}
+        Op::Fence { .. } | Op::Choose(_) => {}
     }
     op
 }
@@ -286,7 +286,18 @@ impl One<'_> {
                 let word = if *weak { "cas_weak" } else { "cas" };
                 format!("{word}@{}/{} {}: {} => {}", success.word(), failure.word(), self.place(place), self.code(old), self.code(new))
             }
-            Op::Fence(_) => "fence".into(),
+            Op::Fence { order, scope } => {
+                let mut out = if *order == Ordering::SeqCst && scope.is_none() {
+                    "fence".to_owned()
+                } else {
+                    format!("fence@{}", order.word())
+                };
+                if let Some(sc) = scope {
+                    out.push('.');
+                    out.push_str(sc.word());
+                }
+                out
+            }
             Op::Choose(range) => format!("choose({})", self.code(range)),
         }
     }

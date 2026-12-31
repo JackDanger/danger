@@ -3376,7 +3376,7 @@ fn spec_normal_form_and_stubborn_por_reduce_states_and_keep_violations() {
             b
         }
         spec Workers {
-            normal canon;
+            canonicalize canon;
             var w: [u64; 3] = [0, 0, 0];
             action inc0() when w[0] < 3 { w[0] += 1; }
             action inc1() when w[1] < 3 { w[1] += 1; }
@@ -3420,7 +3420,7 @@ fn spec_normal_form_and_stubborn_por_reduce_states_and_keep_violations() {
 
     p.file("bad_normal.dg", r#"
         spec S {
-            normal missing_fn;
+            canonicalize missing_fn;
             var x: u64 = 0;
             action inc() { x += 1; }
         }

@@ -411,7 +411,7 @@ impl Lowerer<'_, '_> {
     /// write: every op in the model is its own atomic step here, and the
     /// relational transition adds each recorded joint as a unit.
     fn leaf_op(&mut self, line: u32, op: &Op) -> Result<(), String> {
-        if matches!(op, Op::Fence(_)) {
+        if matches!(op, Op::Fence { .. }) {
             return Ok(());
         }
         let place = op

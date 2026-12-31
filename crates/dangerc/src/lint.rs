@@ -397,11 +397,11 @@ pub(crate) fn not_shape_consts(tokens: &[Token]) -> Vec<(String, u32)> {
     out
 }
 
-/// The `#[model_only] fn NAME` items of a token stream.
+/// The `#[not_shape] fn NAME` (or deprecated `#[model_only] fn NAME`) items of a token stream.
 pub(crate) fn model_only_fns(tokens: &[Token]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for (i, t) in tokens.iter().enumerate() {
-        if !(t.is("#") && tokens.get(i + 1).is_some_and(|n| n.is("[")) && tokens.get(i + 2).is_some_and(|n| n.is("model_only")) && tokens.get(i + 3).is_some_and(|n| n.is("]"))) {
+        if !(t.is("#") && tokens.get(i + 1).is_some_and(|n| n.is("[")) && tokens.get(i + 2).is_some_and(|n| n.is("not_shape") || n.is("model_only")) && tokens.get(i + 3).is_some_and(|n| n.is("]"))) {
             continue;
         }
         let mut k = i + 4;

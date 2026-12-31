@@ -226,9 +226,10 @@ A linearizable mapping checks a concrete implementation against a sequential
 specification. Each process instance represents one operation. Choose the
 edge where its effect first becomes visible.
 
-- `normal FN;` inside a `spec` names a pure canonicalizer applied when
+- `canonicalize FN;` inside a `spec` names a pure canonicalizer applied when
   comparing states (and kept apart from the actions so read/write analysis stays
-  clear). The checker enables stubborn-set partial order reduction on specs
+  clear; the older `normal FN;` spelling still works with a deprecation warning).
+  The checker enables stubborn-set partial order reduction on specs
   automatically when actions are independent; pass `-- --no-por` to disable it.
 - `fault` declarations inside a `spec` build reusable adversary queues:
   `fault late NAME(elem: Type, capacity N) [budget B] [droppable] { .. }`
@@ -420,7 +421,7 @@ native transports, unbounded queues, and multi-round consensus outside the model
 
 ### Trace replay
 
-`danger replay FILE.dg --trace TRACE.jsonl [--spec S] [--abstract FN] [--variant V].. [--json]`
+`danger replay FILE.dg --trace TRACE.jsonl [--spec S] [--project FN] [--variant V].. [--json]`
 checks a trace that an adapter recorded from the real system against the program. Each
 line is one JSON object. `{"call": "ex_multi", "args": [W, OUT, 3], "result": [..]}` runs a function
 of the program on the arguments and compares what it returns. `{"action": "put", "args": [2],
@@ -432,9 +433,10 @@ An action line may also carry `"schedule": {"depth": "rounds", "work": 16, "ops"
 to check an observed acyclic dependency DAG against numeric or spec-variable depth/work budgets
 and report the critical path and any violated invariant.
 The concrete-to-model mapping can live in the `.dg` file as
-`abstract S(raw: ConcreteSnap) { var: expr, .. }` (which handles both `"before"`/`"after"` and
+`project S(raw: ConcreteSnap) { var: expr, .. }` (which handles both `"before"`/`"after"` and
 explicit `"concrete_before"`/`"concrete_after"`, as well as `"concrete_after"` in `--history`), or
-be overridden on the command line with `--abstract FN`.
+be overridden on the command line with `--project FN` (the older `abstract` / `--abstract` spellings
+still work with a deprecation warning).
 A value is JSON by its type: an integer, a bool, a `String` or `char` as a string, a `Vec`, array or
 tuple as an array, an `Option` as the value or `null`, a `Result` as `{"Ok": ..}` or `{"Err": ..}`,
 and the program's own structs and enums without generics (including spec variables and action

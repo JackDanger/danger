@@ -11,10 +11,11 @@ fn parse_prog(src: &str) -> Program {
 #[test]
 fn fresh_handle_rejects_tombstone_and_input_comparisons() {
     let cases = [
-        ("#[fresh(h)] fn gc(h: u64) -> bool { h == 7 }", false),
-        ("#[fresh(h)] fn cover(snap: u64, h: u64) -> bool { h == snap }", false),
-        ("#[fresh(h)] fn match_tombstone(h: u64) -> u64 { match h { 7 => 0, _ => h } }", false),
-        ("#[fresh(h)] #[requires(mode != 0)] fn dead_cmp(mode: u64, h: u64) -> u64 { if mode == 0 { if h == 7 { return 0; } } h }", true),
+        ("#[opaque(h)] fn gc(h: u64) -> bool { h == 7 }", false),
+        ("#[opaque(h)] fn cover(snap: u64, h: u64) -> bool { h == snap }", false),
+        ("#[opaque(h)] fn match_tombstone(h: u64) -> u64 { match h { 7 => 0, _ => h } }", false),
+        ("#[opaque(h)] #[requires(mode != 0)] fn dead_cmp(mode: u64, h: u64) -> u64 { if mode == 0 { if h == 7 { return 0; } } h }", true),
+        ("#[fresh(h)] fn legacy_gc(h: u64) -> bool { h == 7 }", false),
     ];
     for (src, should_prove) in cases {
         let report = verify("test", &parse_prog(src), &[]);
@@ -34,7 +35,7 @@ fn fresh_handle_rejects_tombstone_and_input_comparisons() {
 #[test]
 fn fresh_handle_rejects_overwriting_bound_input_and_allows_empty_slots() {
     let bad_arr = r#"
-#[fresh(h)]
+#[opaque(h)]
 #[requires(slot < 4)]
 fn bad_alloc(mut handles: [u64; 4], slot: usize, h: u64) -> [u64; 4] {
     handles[slot] = h;
@@ -45,7 +46,7 @@ fn bad_alloc(mut handles: [u64; 4], slot: usize, h: u64) -> [u64; 4] {
     assert!(matches!(r.results[0].verdict, ContractVerdict::Broken { kind: "fresh_handle", .. }), "{:?}", r.results);
 
     let ok_req = r#"
-#[fresh(h)]
+#[opaque(h)]
 #[requires(slot < 4 && handles[slot] == 0)]
 #[ensures(|r| r[slot] == h)]
 fn ok_alloc(mut handles: [u64; 4], slot: usize, h: u64) -> [u64; 4] {
@@ -57,7 +58,7 @@ fn ok_alloc(mut handles: [u64; 4], slot: usize, h: u64) -> [u64; 4] {
     assert!(matches!(r.results[0].verdict, ContractVerdict::Proved { .. }), "{:?}", r.results);
 
     let ok_guard = r#"
-#[fresh(h)]
+#[opaque(h)]
 #[requires(slot < 4)]
 fn guarded_alloc(mut handles: [u64; 4], slot: usize, h: u64) -> [u64; 4] {
     if handles[slot] == 0 {
@@ -71,7 +72,7 @@ fn guarded_alloc(mut handles: [u64; 4], slot: usize, h: u64) -> [u64; 4] {
 
     let bad_field = r#"
 struct Slot { handle: u64 }
-#[fresh(h)]
+#[opaque(h)]
 fn bad_slot(mut s: Slot, h: u64) -> Slot {
     s.handle = h;
     s
@@ -82,7 +83,7 @@ fn bad_slot(mut s: Slot, h: u64) -> Slot {
 
     let ok_field = r#"
 struct Slot { handle: u64 }
-#[fresh(h)]
+#[opaque(h)]
 #[requires(s.handle == 0)]
 fn ok_slot(mut s: Slot, h: u64) -> Slot {
     s.handle = h;
@@ -93,7 +94,7 @@ fn ok_slot(mut s: Slot, h: u64) -> Slot {
     assert!(matches!(r.results[0].verdict, ContractVerdict::Proved { .. }), "{:?}", r.results);
 
     let ok_init = r#"
-#[fresh(h)]
+#[opaque(h)]
 #[requires(slot < 4)]
 fn fresh_init(slot: usize, h: u64) -> [u64; 4] {
     let mut out: [u64; 4] = [0; 4];
@@ -105,7 +106,7 @@ fn fresh_init(slot: usize, h: u64) -> [u64; 4] {
     assert!(matches!(r.results[0].verdict, ContractVerdict::Proved { .. }), "{:?}", r.results);
 
     let bad_overwrite_param = r#"
-#[fresh(h)]
+#[opaque(h)]
 fn overwrite_fresh(mut h: u64) -> u64 {
     h = 1;
     h

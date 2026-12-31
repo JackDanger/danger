@@ -302,7 +302,7 @@ pub fn site(proc: &str, line: u32, op: &Op) -> u64 {
         Op::Swap { .. } => "swap",
         Op::Fetch { .. } => "fetch",
         Op::Cas { .. } => "cas",
-        Op::Fence(_) | Op::Choose(_) => "",
+        Op::Fence { .. } | Op::Choose(_) => "",
     };
     let text = format!("{proc} {line} {kind} {} {:?}", op.place().map_or(String::new(), shown), op.orderings());
     text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
@@ -688,7 +688,7 @@ impl Cutter<'_> {
                     let write = statement(line, &format!("store {name} (without comparing)"), write);
                     cuts.push((number, std::iter::once(write).chain(answer(format!("Ok({old})"))).collect()));
                 }
-                Op::Load { .. } | Op::Fence(_) | Op::Choose(_) => {}
+                Op::Load { .. } | Op::Fence { .. } | Op::Choose(_) => {}
             }
             return cuts;
         }
