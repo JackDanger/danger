@@ -44,14 +44,22 @@ struct EufNode {
     parent: NodeId,
     rank: u32,
     use_list: Vec<NodeId>,
+    diseq_list: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
 enum Undo {
-    Merge { child: NodeId, old_parent: NodeId, parent: NodeId, old_rank: u32, old_use_len: usize },
+    Merge {
+        child: NodeId,
+        old_parent: NodeId,
+        parent: NodeId,
+        old_rank: u32,
+        old_use_len: usize,
+        old_diseq_len: usize,
+    },
     SigInsert { sig: AppKey, old: Option<NodeId> },
     EdgePush,
-    DiseqPush,
+    DiseqPush { ra: NodeId, rb: NodeId },
 }
 
 /// Reason edge in the proof forest explaining why two nodes became equal.
@@ -97,6 +105,7 @@ impl EufSolver {
             parent: id,
             rank: 0,
             use_list: Vec::new(),
+            diseq_list: Vec::new(),
         });
         self.intern.insert(key, id);
         if !args.is_empty() {
@@ -152,10 +161,11 @@ impl EufSolver {
         let Some(mark) = self.marks.pop() else { return };
         while self.undo.len() > mark {
             match self.undo.pop().unwrap() {
-                Undo::Merge { child, old_parent, parent, old_rank, old_use_len } => {
+                Undo::Merge { child, old_parent, parent, old_rank, old_use_len, old_diseq_len } => {
                     self.nodes[child].parent = old_parent;
                     self.nodes[parent].rank = old_rank;
                     self.nodes[parent].use_list.truncate(old_use_len);
+                    self.nodes[parent].diseq_list.truncate(old_diseq_len);
                 }
                 Undo::SigInsert { sig, old } => {
                     if let Some(prev) = old {
@@ -167,30 +177,40 @@ impl EufSolver {
                 Undo::EdgePush => {
                     self.proof_edges.pop();
                 }
-                Undo::DiseqPush => {
+                Undo::DiseqPush { ra, rb } => {
                     self.diseqs.pop();
+                    self.nodes[ra].diseq_list.pop();
+                    self.nodes[rb].diseq_list.pop();
                 }
             }
         }
     }
 
     /// Asserts `a = b` with reason ID `reason`. Returns `Err(conflict_reasons)` if a disequality is violated.
+    /// Uses per-class `diseq_list` watch lists for O(1) amortized disequality checking per merge.
     pub fn assert_eq(&mut self, a: NodeId, b: NodeId, reason: usize) -> Result<(), Vec<usize>> {
-        self.merge_internal(a, b, Some(reason), None)?;
-        self.check_diseqs()
+        if self.find(a) == self.find(b) {
+            return Ok(());
+        }
+        self.merge_internal(a, b, Some(reason), None)
     }
 
     /// Asserts `a != b` with reason ID `reason`. Returns `Err(conflict_reasons)` if already equal.
     pub fn assert_neq(&mut self, a: NodeId, b: NodeId, reason: usize) -> Result<(), Vec<usize>> {
-        self.diseqs.push((a, b, reason));
-        self.undo.push(Undo::DiseqPush);
-        if self.find(a) == self.find(b) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
             let mut reasons = self.explain(a, b);
             reasons.push(reason);
             reasons.sort_unstable();
             reasons.dedup();
             return Err(reasons);
         }
+        let didx = self.diseqs.len();
+        self.diseqs.push((a, b, reason));
+        self.nodes[ra].diseq_list.push(didx);
+        self.nodes[rb].diseq_list.push(didx);
+        self.undo.push(Undo::DiseqPush { ra, rb });
         Ok(())
     }
 
@@ -233,19 +253,35 @@ impl EufSolver {
             };
             let old_rank = self.nodes[parent].rank;
             let old_use_len = self.nodes[parent].use_list.len();
+            let old_diseq_len = self.nodes[parent].diseq_list.len();
             self.nodes[child].parent = parent;
             if self.nodes[parent].rank == self.nodes[child].rank {
                 self.nodes[parent].rank += 1;
             }
             let child_uses = self.nodes[child].use_list.clone();
+            let child_diseqs = self.nodes[child].diseq_list.clone();
             self.nodes[parent].use_list.extend_from_slice(&child_uses);
+            self.nodes[parent].diseq_list.extend_from_slice(&child_diseqs);
             self.undo.push(Undo::Merge {
                 child,
                 old_parent: child,
                 parent,
                 old_rank,
                 old_use_len,
+                old_diseq_len,
             });
+
+            // Check ONLY disequalities attached to `child` (O(1) amortized per merge!).
+            for &didx in &child_diseqs {
+                let (da, db, dr) = self.diseqs[didx];
+                if self.find(da) == self.find(db) {
+                    let mut reasons = self.explain(da, db);
+                    reasons.push(dr);
+                    reasons.sort_unstable();
+                    reasons.dedup();
+                    return Err(reasons);
+                }
+            }
 
             // Recompute signatures for every parent application in child's use list.
             for &u in &child_uses {
