@@ -4,6 +4,7 @@
 mod programs;
 mod counting;
 mod locking;
+mod looping;
 mod naming;
 mod placing;
 mod racing;
@@ -953,4 +954,68 @@ fn accesses_that_are_proved_not_to_race_never_do() {
     let [calm, open, racy] = found.map(AtomicU64::into_inner);
     println!("{count} programs: {calm} proved free of races, {open} open, {racy} with a race");
     assert!(calm > 0 && racy > 0, "the programs tell nothing apart");
+}
+
+#[test]
+fn loops_that_count_never_prove_a_false_claim() {
+    if !crate::formal::live_z3() {
+        return;
+    }
+    let count = setting("DANGER_SOUNDNESS_LOOPS", 48);
+    let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+    let budget = setting("DANGER_SOUNDNESS_BUDGET", 6_000_000);
+    let broken_tested = [const { AtomicU64::new(0) }; 4];
+    let holding_proved = AtomicU64::new(0);
+    for_each_seed(first, count, 4, |seed| {
+        let family = (seed % 4) as usize;
+        let made = looping::Looping::random_family(&mut Rng::new(seed), family);
+        let source = made.source();
+        let eval = made.evaluate();
+        if !eval.raw_claim_holds {
+            broken_tested[eval.family].fetch_add(1, Ordering::Relaxed);
+        }
+        let blind = control::blind(seed % 2 == 0);
+        let found = control::findings(&parse(&source), budget);
+        drop(blind);
+        for cert in found.into_iter().filter_map(|f| f.certificate) {
+            match cert.kind {
+                Kind::Invariant => {
+                    if cert.outlives_panics && (cert.arithmetic == Arithmetic::Wraps || !eval.overflows) {
+                        assert!(
+                            eval.raw_claim_holds,
+                            "seed {seed} family {}: proved `{}` ({cert:?}), eval={eval:?}\n{source}",
+                            eval.family, cert.invariant
+                        );
+                        if eval.raw_claim_holds {
+                            holding_proved.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Kind::Panic => {
+                    let excused = cert.given.iter().any(|g| g == "overflow") && eval.overflows;
+                    assert!(
+                        excused || !eval.inv_panics,
+                        "seed {seed} family {}: proved panic-free ({cert:?}), eval={eval:?}\n{source}",
+                        eval.family
+                    );
+                }
+                Kind::Overflow => {
+                    let excused = cert.given.iter().any(|g| g == "panic") && eval.inv_panics;
+                    assert!(
+                        excused || !eval.overflows,
+                        "seed {seed} family {}: proved overflow-free ({cert:?}), eval={eval:?}\n{source}",
+                        eval.family
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+    let broken = broken_tested.map(AtomicU64::into_inner);
+    let proved = holding_proved.into_inner();
+    println!("loops: {count} programs, broken tested per family={broken:?}, holding proved={proved}");
+    for (family, &n) in broken.iter().enumerate() {
+        assert!(n > 0, "family {family} tested no broken claims");
+    }
+    assert!(proved > 0, "loops: no holding claims proved");
 }
