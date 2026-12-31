@@ -3,6 +3,7 @@
 //! and reading each claim at each of them.
 
 use super::Tried;
+use super::infer::Gap;
 use super::saved::trail;
 use super::solver::{Halt, Meter};
 use std::collections::HashMap;
@@ -17,27 +18,45 @@ pub(super) struct Ended {
     pub partly_noted: bool,
 }
 
-/// Each attempt by its name. One without an outcome is on its way. It lives as long as the command that searches.
+/// What a look for a loop that overflows came to, and what it spent. It found nothing if its work ran out.
+pub(super) struct Pumped {
+    pub gap: Option<Gap>,
+    pub spent: u64,
+}
+
+/// It lives as long as the command that searches.
 #[derive(Default)]
 pub(super) struct Shared {
-    all: Mutex<HashMap<String, Option<Arc<Ended>>>>,
+    pub attempts: Outcomes<Ended>,
+    pub pumps: Outcomes<Pumped>,
+}
+
+/// Each attempt by its name. One without an outcome is on its way.
+pub(super) struct Outcomes<E> {
+    all: Mutex<HashMap<String, Option<Arc<E>>>>,
     changed: Condvar,
 }
 
+impl<E> Default for Outcomes<E> {
+    fn default() -> Self {
+        Outcomes { all: Mutex::default(), changed: Condvar::new() }
+    }
+}
+
 /// The duty to make an attempt that nobody else makes. Whoever waits for it goes on once this is gone.
-pub(super) struct Duty<'s> {
-    shared: &'s Shared,
+pub(super) struct Duty<'s, E> {
+    shared: &'s Outcomes<E>,
     name: String,
 }
 
-pub(super) enum Turn<'s> {
-    Known(Arc<Ended>),
-    Ours(Duty<'s>),
+pub(super) enum Turn<'s, E> {
+    Known(Arc<E>),
+    Ours(Duty<'s, E>),
 }
 
-impl Shared {
+impl<E> Outcomes<E> {
     /// What the attempt `name` came to, once whoever is at it is done. `meter` says how long to wait.
-    pub fn take(&self, name: &str, meter: &Meter) -> Result<Turn<'_>, Halt> {
+    pub fn take(&self, name: &str, meter: &Meter) -> Result<Turn<'_, E>, Halt> {
         let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             match all.get(name) {
@@ -55,13 +74,13 @@ impl Shared {
     }
 }
 
-impl Duty<'_> {
-    pub fn done(self, ended: Ended) {
+impl<E> Duty<'_, E> {
+    pub fn done(self, ended: E) {
         self.shared.all.lock().unwrap_or_else(PoisonError::into_inner).insert(self.name.clone(), Some(Arc::new(ended)));
     }
 }
 
-impl Drop for Duty<'_> {
+impl<E> Drop for Duty<'_, E> {
     fn drop(&mut self) {
         let mut all = self.shared.all.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(all.get(&self.name), Some(None)) {
@@ -85,14 +104,14 @@ mod tests {
         Ended { tried: Tried { missed, ..Tried::default() }, spent: 7, notes: Vec::new(), partly_noted: false }
     }
 
-    fn ours<'s>(shared: &'s Shared, name: &str) -> Duty<'s> {
+    fn ours<'s>(shared: &'s Outcomes<Ended>, name: &str) -> Duty<'s, Ended> {
         match shared.take(name, &meter()) {
             Ok(Turn::Ours(duty)) => duty,
             _ => panic!("nobody else is at `{name}`"),
         }
     }
 
-    fn missed(shared: &Shared, name: &str) -> Option<usize> {
+    fn missed(shared: &Outcomes<Ended>, name: &str) -> Option<usize> {
         match shared.take(name, &meter()) {
             Ok(Turn::Known(ended)) => Some(ended.tried.missed),
             _ => None,
@@ -101,7 +120,7 @@ mod tests {
 
     #[test]
     fn an_attempt_is_made_once_and_whoever_makes_the_same_one_waits_for_it() {
-        let shared = Shared::default();
+        let shared = Outcomes::default();
         let duty = ours(&shared, "a");
         std::thread::scope(|s| {
             let waits = s.spawn(|| missed(&shared, "a"));
@@ -114,7 +133,7 @@ mod tests {
 
     #[test]
     fn an_attempt_that_did_not_end_is_made_again() {
-        let shared = Shared::default();
+        let shared = Outcomes::default();
         drop(ours(&shared, "a"));
         ours(&shared, "a").done(ended(1));
         assert_eq!(missed(&shared, "a"), Some(1));
@@ -122,7 +141,7 @@ mod tests {
 
     #[test]
     fn who_waits_for_an_attempt_stops_once_nobody_wants_it() {
-        let shared = Shared::default();
+        let shared = Outcomes::default();
         let _duty = ours(&shared, "a");
         let (outer, unwanted) = Guard::from(Instant::now() + Duration::from_secs(60)).unless();
         let (inner, _) = outer.unless();

@@ -817,7 +817,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             meter.exhaust()?;
         }
         let shared = self.job.shared.zip(key.as_ref().and_then(solver::Tiring::name));
-        let duty = match shared.map(|(shared, name)| shared.take(name, meter)).transpose()? {
+        let duty = match shared.map(|(shared, name)| shared.attempts.take(name, meter)).transpose()? {
             Some(shared::Turn::Known(ended)) if !(ended.partly_noted && meter.notes_whole()) => {
                 meter.charge(ended.spent)?;
                 ended.notes.iter().cloned().for_each(|note| meter.note(note));

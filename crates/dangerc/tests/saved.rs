@@ -745,6 +745,17 @@ fn an_outline_at_every_size_waits_for_the_lemma_that_counts() {
     assert_eq!(facts(&dir.proof().unwrap()), facts(&read("two_phase_commit.proof")));
 }
 
+/// A search looks at the built-in claims once beside the declared ones and once for the file, and more often ahead.
+/// Whether some loop overflows stays the same.
+#[test]
+fn a_search_looks_once_for_a_loop_that_overflows() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let dir = Dir::new("loop-once", &fs::read_to_string(examples.join("redo_log.dg")).unwrap());
+    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--fresh"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let trace = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(trace.lines().filter(|l| l.starts_with("danger prove: a loop that overflows")).count(), 1, "{trace}");
+}
+
 /// The claims of this program fall into two groups, which are proved apart. What is asked of all claims together is not
 /// asked ahead beside each group: nobody could use the answers.
 #[test]

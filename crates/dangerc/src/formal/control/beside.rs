@@ -11,7 +11,8 @@ use super::super::{Arithmetic, Certificate, Engine, Finding, MemoryOrder, ParamS
 use super::eval::Kind;
 use super::infer::{self, Gap, Id, Overflow, Plan, Say, Source};
 use super::saved::{Fact, Seeds};
-use super::solver::{scale, Halt, Meter, SPENT};
+use super::shared::{Pumped, Turn};
+use super::solver::{scale, Halt, Meter, Tiring, SPENT};
 use super::steps::{self, Setup};
 use super::term::Terms;
 use super::pure::Decided;
@@ -294,7 +295,7 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
     if partial {
         all.left = budget / WIDE;
     }
-    let pumped = infer::pumped(&system, terms, &meter);
+    let pumped = pumped(all, probe_pin, &system, terms, &meter);
     match pumped {
         Ok(Some(gap)) => found.add(vec![Answer { about: About::Every(Id::Overflow), proof: Err(gap), elsewhere: false }]),
         Ok(None) | Err(Halt::Work) => {}
@@ -503,6 +504,26 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
         all.unproved = found.short(contexts[0]).into_iter().map(|(id, held)| (kind(id).slug().to_owned(), held)).collect();
     }
     if found.0.is_empty() { last } else { Ok((found, sifted)) }
+}
+
+/// A run too long to walk that ends in an overflow, which does not depend on what is known of the claims.
+fn pumped(all: &Attempts<'_, '_>, pinned: &[String], system: &steps::System<'_>, terms: Terms, meter: &Meter) -> Result<Option<Gap>, Halt> {
+    let Job { program, selected, shared, .. } = all.job;
+    let Some(shared) = shared.filter(|_| Tiring::is_kept_for_later()) else { return infer::pumped(system, terms, meter) };
+    let name = format!("{program:?}\n{selected:?}\n{:?}\n{}\n{pinned:?}\n{}", all.offsets, all.ordered, meter.left());
+    match shared.pumps.take(&name, meter)? {
+        Turn::Known(known) => {
+            meter.charge(known.spent)?;
+            Ok(known.gap.clone())
+        }
+        Turn::Ours(duty) => {
+            let found = infer::pumped(system, terms, meter);
+            if !matches!(found, Err(Halt::Clock | Halt::Failed(_))) {
+                duty.done(Pumped { gap: found.as_ref().ok().cloned().flatten(), spent: meter.spent() });
+            }
+            found
+        }
+    }
 }
 
 /// Keeps `facts` for a file if they give a proof of `news` without the guesses that found it.

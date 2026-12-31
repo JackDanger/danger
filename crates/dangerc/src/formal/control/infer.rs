@@ -833,7 +833,10 @@ pub fn offers(
 
 /// A run of one process, too long to walk, that ends in an overflow.
 pub fn pumped(system: &System<'_>, terms: Terms, meter: &Meter) -> Result<Option<Gap>, Halt> {
-    Search::new(system, terms, &[], meter).pumped()
+    let mut phase = Phase::new();
+    let found = Search::new(system, terms, &[], meter).pumped();
+    phase.ends("a loop that overflows");
+    found
 }
 
 /// One instance of a guess, by the positions at which it speaks.
