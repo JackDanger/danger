@@ -2,6 +2,125 @@
 
 use std::path::Path;
 
+use super::decode::SYSREG_FPCR;
+
+/// Specific AArch64 instruction kind permitted by a checked runtime justification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RuntimeAllowedInsn {
+    /// `MRS <Xt>, <sysreg>` for an exact encoded system register ID (e.g. `SYSREG_FPCR`).
+    MrsSysreg(u16),
+    /// `MSR <sysreg>, <Xt>` for an exact encoded system register ID (e.g. `SYSREG_FPCR`).
+    MsrSysreg(u16),
+    /// `BRK #<imm16>` for an exact immediate (e.g. `0`).
+    Brk(u16),
+}
+
+impl RuntimeAllowedInsn {
+    pub fn describe(self) -> String {
+        match self {
+            RuntimeAllowedInsn::MrsSysreg(SYSREG_FPCR) => "mrs fpcr".to_string(),
+            RuntimeAllowedInsn::MsrSysreg(SYSREG_FPCR) => "msr fpcr".to_string(),
+            RuntimeAllowedInsn::MrsSysreg(id) => format!("mrs sysreg={id:#06x}"),
+            RuntimeAllowedInsn::MsrSysreg(id) => format!("msr sysreg={id:#06x}"),
+            RuntimeAllowedInsn::Brk(imm) => format!("brk #{imm:#x}"),
+        }
+    }
+}
+
+/// Symbol-scoped, count-bounded justification for a single freestanding runtime
+/// instruction kind that would otherwise be rejected by `forbid_traps` or
+/// `forbid_privileged_sysregs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeInsnJustification {
+    /// Exact symbol name (matches ELF `name` or Mach-O `_name`).
+    pub symbol: String,
+    /// Exact instruction kind permitted inside `symbol`.
+    pub insn: RuntimeAllowedInsn,
+    /// Maximum number of occurrences permitted inside `symbol`.
+    pub max_count: usize,
+    /// Checked audit justification recorded in validation reports.
+    pub reason: String,
+}
+
+/// Checked justifications for the freestanding Rattle runtime (`runtime/runtime.c`):
+/// - Eight `FPCR` accesses (4 `mrs fpcr` + 4 `msr fpcr`, at most one read and one
+///   write per symbol) implementing flush-to-zero (`FZ`, bit 24) control in
+///   `rattle_set_flush_to_zero` and its three inlined wrappers/dispatchers
+///   (`rattle_enable_flush_to_zero`, `rattle_disable_flush_to_zero`, `rattle_system_call`).
+/// - Two `brk #0` fatal abort traps (at most one per symbol) in
+///   `rattle_resource_abort` (OOM / oversized type) and `end_out_of_stack`
+///   (stack-guard overflow).
+pub fn rattle_freestanding_runtime_justifications() -> Vec<RuntimeInsnJustification> {
+    vec![
+        RuntimeInsnJustification {
+            symbol: "rattle_set_flush_to_zero".into(),
+            insn: RuntimeAllowedInsn::MrsSysreg(SYSREG_FPCR),
+            max_count: 1,
+            reason: "freestanding Rattle runtime reads FPCR to toggle flush-to-zero (FZ, bit 24)"
+                .into(),
+        },
+        RuntimeInsnJustification {
+            symbol: "rattle_set_flush_to_zero".into(),
+            insn: RuntimeAllowedInsn::MsrSysreg(SYSREG_FPCR),
+            max_count: 1,
+            reason: "freestanding Rattle runtime writes FPCR to toggle flush-to-zero (FZ, bit 24)"
+                .into(),
+        },
+        RuntimeInsnJustification {
+            symbol: "rattle_enable_flush_to_zero".into(),
+            insn: RuntimeAllowedInsn::MrsSysreg(SYSREG_FPCR),
+            max_count: 1,
+            reason: "freestanding Rattle runtime reads FPCR (inlined rattle_set_flush_to_zero(1))"
+                .into(),
+        },
+        RuntimeInsnJustification {
+            symbol: "rattle_enable_flush_to_zero".into(),
+            insn: RuntimeAllowedInsn::MsrSysreg(SYSREG_FPCR),
+            max_count: 1,
+            reason: "freestanding Rattle runtime writes FPCR (inlined rattle_set_flush_to_zero(1))"
+                .into(),
+        },
+        RuntimeInsnJustification {
+            symbol: "rattle_disable_flush_to_zero".into(),
+            insn: RuntimeAllowedInsn::MrsSysreg(SYSREG_FPCR),
+            max_count: 1,
+            reason: "freestanding Rattle runtime reads FPCR (inlined rattle_set_flush_to_zero(0))"
+                .into(),
+        },
+        RuntimeInsnJustification {
+            symbol: "rattle_disable_flush_to_zero".into(),
+            insn: RuntimeAllowedInsn::MsrSysreg(SYSREG_FPCR),
+            max_count: 1,
+            reason: "freestanding Rattle runtime writes FPCR (inlined rattle_set_flush_to_zero(0))"
+                .into(),
+        },
+        RuntimeInsnJustification {
+            symbol: "rattle_system_call".into(),
+            insn: RuntimeAllowedInsn::MrsSysreg(SYSREG_FPCR),
+            max_count: 1,
+            reason: "freestanding Rattle runtime reads FPCR on SYS_RATTLE_SET_FTZ dispatch".into(),
+        },
+        RuntimeInsnJustification {
+            symbol: "rattle_system_call".into(),
+            insn: RuntimeAllowedInsn::MsrSysreg(SYSREG_FPCR),
+            max_count: 1,
+            reason: "freestanding Rattle runtime writes FPCR on SYS_RATTLE_SET_FTZ dispatch".into(),
+        },
+        RuntimeInsnJustification {
+            symbol: "rattle_resource_abort".into(),
+            insn: RuntimeAllowedInsn::Brk(0),
+            max_count: 1,
+            reason: "freestanding Rattle runtime OOM / oversized-type fatal abort trap".into(),
+        },
+        RuntimeInsnJustification {
+            symbol: "end_out_of_stack".into(),
+            insn: RuntimeAllowedInsn::Brk(0),
+            max_count: 1,
+            reason: "freestanding Rattle runtime stack-guard overflow fatal abort trap".into(),
+        },
+    ]
+}
+
 /// Expected stack-frame and return structure for a lowered MIR function symbol.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -81,6 +200,11 @@ pub struct OrderingContract {
     pub strict_atomic_symbols: Vec<String>,
     /// Optional expected SHA-256 hex digest of concatenated executable text bytes.
     pub expected_text_sha256: Option<String>,
+    /// Checked symbol-scoped, count-bounded justifications for freestanding runtime
+    /// instructions (e.g. Rattle runtime FPCR flush-to-zero accesses and fatal
+    /// `brk #0` aborts). Any unmatched symbol, unexpected sysreg/trap, or count
+    /// exceeding `max_count` still fails validation.
+    pub runtime_justifications: Vec<RuntimeInsnJustification>,
 }
 
 impl OrderingContract {
@@ -96,7 +220,16 @@ impl OrderingContract {
             require_svc: false,
             strict_atomic_symbols: Vec::new(),
             expected_text_sha256: None,
+            runtime_justifications: Vec::new(),
         }
+    }
+
+    /// Attaches the checked freestanding Rattle runtime justifications (the 8 FPCR
+    /// flush-to-zero accesses across 4 runtime symbols and 2 `brk #0` fatal abort
+    /// traps in `rattle_resource_abort` and `end_out_of_stack`).
+    pub fn with_rattle_runtime_justifications(mut self) -> Self {
+        self.runtime_justifications = rattle_freestanding_runtime_justifications();
+        self
     }
 
     /// Contract enforced on AArch64 `--verdict --machine weak` executables:

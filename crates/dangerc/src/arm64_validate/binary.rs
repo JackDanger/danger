@@ -308,7 +308,8 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
     }
 
     let mut sections = Vec::new();
-    let mut symbols = Vec::new();
+    let mut exec_shndxs: Vec<u16> = Vec::new();
+    let mut symtabs: Vec<(usize, usize, usize, usize)> = Vec::new();
     for i in 0..e_shnum {
         let sh = e_shoff + i * e_shentsize;
         let sh_type = read_u32_le(bytes, sh + 4)?;
@@ -330,34 +331,46 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
                 .checked_add(sh_size)
                 .filter(|&e| e <= bytes.len())
                 .ok_or("ELF64 executable section extends past end of file")?;
+            if let Ok(idx) = u16::try_from(i) {
+                exec_shndxs.push(idx);
+            }
             sections.push(TextSection {
                 vaddr: sh_addr,
                 bytes: bytes[sh_offset..end].to_vec(),
             });
         } else if sh_type == SHT_SYMTAB && sh_entsize >= 24 && sh_link < e_shnum {
-            let str_sh = e_shoff + sh_link * e_shentsize;
-            let str_off = read_u64_le(bytes, str_sh + 24)? as usize;
-            let str_size = read_u64_le(bytes, str_sh + 32)? as usize;
-            if let (Some(sym_end), Some(str_end)) = (
-                sh_offset.checked_add(sh_size),
-                str_off.checked_add(str_size),
-            ) {
-                if sym_end <= bytes.len() && str_end <= bytes.len() {
-                    let strtab = &bytes[str_off..str_end];
-                    let count = sh_size / sh_entsize;
-                    for s in 0..count {
-                        let off = sh_offset + s * sh_entsize;
-                        let st_name = read_u32_le(bytes, off)? as usize;
-                        let st_value = read_u64_le(bytes, off + 8)?;
-                        let st_size = read_u64_le(bytes, off + 16)?;
-                        let name = read_cstr(strtab, st_name);
-                        if !name.is_empty() && st_size > 0 {
-                            symbols.push(SymbolRange {
-                                name,
-                                start: st_value,
-                                end: st_value.saturating_add(st_size),
-                            });
-                        }
+            symtabs.push((sh_offset, sh_size, sh_link, sh_entsize));
+        }
+    }
+
+    let mut symbols = Vec::new();
+    for (sh_offset, sh_size, sh_link, sh_entsize) in symtabs {
+        let str_sh = e_shoff + sh_link * e_shentsize;
+        let str_off = read_u64_le(bytes, str_sh + 24)? as usize;
+        let str_size = read_u64_le(bytes, str_sh + 32)? as usize;
+        if let (Some(sym_end), Some(str_end)) = (
+            sh_offset.checked_add(sh_size),
+            str_off.checked_add(str_size),
+        ) {
+            if sym_end <= bytes.len() && str_end <= bytes.len() {
+                let strtab = &bytes[str_off..str_end];
+                let count = sh_size / sh_entsize;
+                for s in 0..count {
+                    let off = sh_offset + s * sh_entsize;
+                    let st_name = read_u32_le(bytes, off)? as usize;
+                    let st_shndx = read_u16_le(bytes, off + 6)?;
+                    let st_value = read_u64_le(bytes, off + 8)?;
+                    let st_size = read_u64_le(bytes, off + 16)?;
+                    if !exec_shndxs.contains(&st_shndx) {
+                        continue;
+                    }
+                    let name = read_cstr(strtab, st_name);
+                    if !name.is_empty() && st_size > 0 {
+                        symbols.push(SymbolRange {
+                            name,
+                            start: st_value,
+                            end: st_value.saturating_add(st_size),
+                        });
                     }
                 }
             }

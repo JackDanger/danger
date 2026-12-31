@@ -80,7 +80,7 @@ fn flags(cmd: &str) -> String {
         "lock" => "--check --embed --output --json".into(),
         "certificate" => "--export --receipt".into(),
         "bisect" => "--prove --check --bad --variant --model --spec --json".into(),
-        "validate-arm64" => "--relink --mir-expectations --strict-symbol --expect-text-sha256 --require-dmb-ish --require-svc --weak --allow-traps --allow-indirect-br --receipt --json".into(),
+        "validate-arm64" => "--relink --mir-expectations --strict-symbol --expect-text-sha256 --require-dmb-ish --require-svc --weak --allow-rattle-runtime --allow-traps --allow-indirect-br --receipt --json".into(),
         "validate-win64" => "--allow-traps --require-mfence-or-lock --expect-text-sha256 --json".into(),
         "sim" => "--seed --seeds --steps --fine --model --spec --variant --fault --write-trace".into(),
         "replay" => "--trace --spec --project --variant --json --brief".into(),

@@ -49,9 +49,12 @@ const INSN_BLR_X8: u32 = 0xD63F_0100; // blr x8
 const INSN_BR_X16: u32 = 0xD61F_0200; // br x16
 const INSN_BR_X0: u32 = 0xD61F_0000; // br x0
 const INSN_MRS_TPIDR_EL0: u32 = 0xD53B_D040; // mrs x0, tpidr_el0
+const INSN_MRS_FPCR: u32 = 0xD53B_4400; // mrs x0, fpcr
+const INSN_MSR_FPCR: u32 = 0xD51B_4400; // msr fpcr, x0
 const INSN_MRS_DAIF: u32 = 0xD53B_4220; // mrs x0, daif
 const INSN_MSR_DAIF: u32 = 0xD51B_4220; // msr daif, x0
 const INSN_BRK_0: u32 = 0xD420_0000; // brk #0
+const INSN_BRK_1: u32 = 0xD420_0020; // brk #1
 const INSN_HLT_0: u32 = 0xD440_0000; // hlt #0
 
 fn encode_bl(byte_offset: i32) -> u32 {
@@ -1129,6 +1132,273 @@ fn cli_validate_arm64_with_mir_expectations_relink_and_receipt() {
         .expect("validate_verdict_output should auto-load .ll and .relink");
     assert_eq!(auto.report.symbol_checks.len(), 1);
     assert_eq!(auto.relink_deterministic(), Some(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn decode_fpcr_and_brk_variants() {
+    assert_eq!(
+        decode_word(INSN_MRS_FPCR),
+        DecodedInsn::Mrs {
+            sysreg: SYSREG_FPCR,
+            rt: 0
+        }
+    );
+    assert_eq!(
+        decode_word(INSN_MSR_FPCR),
+        DecodedInsn::Msr {
+            sysreg: SYSREG_FPCR,
+            rt: 0
+        }
+    );
+    assert_eq!(decode_word(INSN_BRK_1), DecodedInsn::Brk(1));
+}
+
+#[test]
+fn freestanding_rattle_runtime_justifications_pass_and_reject_unexplained_sysregs_and_traps() {
+    // Models a verified user kernel linked alongside the freestanding Rattle
+    // runtime (`runtime/runtime.c`): 8 FPCR accesses across the 4 FTZ/syscall
+    // symbols and 2 `brk #0` fatal abort traps in `rattle_resource_abort` and
+    // `end_out_of_stack`, plus `tpidr_el0` and `svc #0`.
+    let words = [
+        // 0x1000: sqlite3_kernel (16 bytes)
+        INSN_LDAR,
+        INSN_STLR,
+        INSN_DMB_ISH,
+        INSN_RET,
+        // 0x1010: rattle_set_flush_to_zero (12 bytes)
+        INSN_MRS_FPCR,
+        INSN_MSR_FPCR,
+        INSN_RET,
+        // 0x101c: rattle_enable_flush_to_zero (12 bytes)
+        INSN_MRS_FPCR,
+        INSN_MSR_FPCR,
+        INSN_RET,
+        // 0x1028: rattle_disable_flush_to_zero (12 bytes)
+        INSN_MRS_FPCR,
+        INSN_MSR_FPCR,
+        INSN_RET,
+        // 0x1034: rattle_system_call (16 bytes)
+        INSN_MRS_FPCR,
+        INSN_MSR_FPCR,
+        INSN_SVC_0,
+        INSN_RET,
+        // 0x1044: rattle_resource_abort (8 bytes)
+        INSN_SVC_0,
+        INSN_BRK_0,
+        // 0x104c: end_out_of_stack (8 bytes)
+        INSN_SVC_0,
+        INSN_BRK_0,
+        // 0x1054: rattle_thread_locals (8 bytes)
+        INSN_MRS_TPIDR_EL0,
+        INSN_RET,
+    ];
+    let elf_syms = [
+        ("sqlite3_kernel", 0x1000, 16),
+        ("rattle_set_flush_to_zero", 0x1010, 12),
+        ("rattle_enable_flush_to_zero", 0x101c, 12),
+        ("rattle_disable_flush_to_zero", 0x1028, 12),
+        ("rattle_system_call", 0x1034, 16),
+        ("rattle_resource_abort", 0x1044, 8),
+        ("end_out_of_stack", 0x104c, 8),
+        ("rattle_thread_locals", 0x1054, 8),
+    ];
+    let macho_syms = [
+        ("_sqlite3_kernel", 0x1000),
+        ("_rattle_set_flush_to_zero", 0x1010),
+        ("_rattle_enable_flush_to_zero", 0x101c),
+        ("_rattle_disable_flush_to_zero", 0x1028),
+        ("_rattle_system_call", 0x1034),
+        ("_rattle_resource_abort", 0x1044),
+        ("_end_out_of_stack", 0x104c),
+        ("_rattle_thread_locals", 0x1054),
+    ];
+
+    let elf = build_synthetic_elf64(&words, &elf_syms);
+    let macho = build_synthetic_macho64(&words, &macho_syms, [0x42; 16], b"rt-sig");
+
+    // Without runtime justifications, the strict default contract rejects all 10 sites.
+    let strict = OrderingContract::verified_default();
+    let strict_eval = evaluate_binary(&elf, &strict, &[]).unwrap();
+    assert_eq!(strict_eval.violations.len(), 10);
+    assert!(validate_binary_bytes(&elf, &strict).is_err());
+    assert!(validate_binary_bytes(&macho, &strict).is_err());
+
+    // With checked Rattle runtime justifications, both ELF64 and Mach-O64 pass.
+    let mut rt_contract = OrderingContract::verified_default().with_rattle_runtime_justifications();
+    rt_contract.require_svc = true;
+    let elf_report = validate_binary_bytes(&elf, &rt_contract)
+        .expect("freestanding ELF64 with justified Rattle runtime must pass");
+    assert_eq!(elf_report.counts.sysreg_other, 8);
+    assert_eq!(elf_report.counts.brk, 2);
+    assert_eq!(elf_report.counts.sysreg_tpidr_el0, 1);
+    assert_eq!(elf_report.justified_runtime.len(), 10);
+    let json = elf_report.to_json(None);
+    assert!(json.contains("\"justified_runtime\":["));
+    assert!(json.contains("\"instruction\":\"mrs fpcr\""));
+    assert!(json.contains("\"instruction\":\"msr fpcr\""));
+    assert!(json.contains("\"instruction\":\"brk #0x0\""));
+
+    let macho_report = validate_binary_bytes(&macho, &rt_contract)
+        .expect("freestanding Mach-O64 with justified Rattle runtime must pass");
+    assert_eq!(macho_report.justified_runtime.len(), 10);
+
+    // Negative 1: unexplained `mrs fpcr` / `msr fpcr` inside a user kernel MUST fail.
+    for (label, insn, needle) in [
+        ("user kernel mrs fpcr", INSN_MRS_FPCR, "unexpected system register read `mrs`"),
+        ("user kernel msr fpcr", INSN_MSR_FPCR, "forbidden system register write `msr`"),
+        ("user kernel brk #0", INSN_BRK_0, "forbidden trap instruction `brk #0x0`"),
+        ("user kernel mrs daif", INSN_MRS_DAIF, "unexpected system register read `mrs`"),
+        ("user kernel msr daif", INSN_MSR_DAIF, "forbidden system register write `msr`"),
+    ] {
+        let mut bad = words;
+        bad[2] = insn; // inside sqlite3_kernel
+        let bin = build_synthetic_elf64(&bad, &elf_syms);
+        let err = validate_binary_bytes(&bin, &rt_contract)
+            .expect_err(&format!("{label} must fail even with runtime justifications"));
+        assert!(err.contains(needle), "{label}: unexpected error: {err}");
+        assert!(err.contains("sqlite3_kernel"), "{label}: missing symbol in error: {err}");
+    }
+
+    // Negative 2: unattributed `mrs fpcr` or `brk #0` (outside any symbol) MUST fail.
+    for (label, insn) in [
+        ("unattributed mrs fpcr", INSN_MRS_FPCR),
+        ("unattributed brk #0", INSN_BRK_0),
+    ] {
+        let mut bad_words = words.to_vec();
+        bad_words.push(insn);
+        let bin = build_synthetic_elf64(&bad_words, &elf_syms);
+        assert!(
+            validate_binary_bytes(&bin, &rt_contract).is_err(),
+            "{label} must fail validation"
+        );
+    }
+
+    // Negative 3: privileged sysreg (`daif`) even INSIDE an allowlisted FPCR symbol MUST fail.
+    let mut bad_sysreg = words;
+    bad_sysreg[4] = INSN_MRS_DAIF; // inside rattle_set_flush_to_zero
+    let bin = build_synthetic_elf64(&bad_sysreg, &elf_syms);
+    let err = validate_binary_bytes(&bin, &rt_contract)
+        .expect_err("privileged sysreg inside rattle_set_flush_to_zero must fail");
+    assert!(err.contains("unexpected system register read `mrs`"), "err: {err}");
+
+    let mut bad_msr = words;
+    bad_msr[14] = INSN_MSR_DAIF; // inside rattle_system_call
+    let bin = build_synthetic_elf64(&bad_msr, &elf_syms);
+    let err = validate_binary_bytes(&bin, &rt_contract)
+        .expect_err("privileged msr inside rattle_system_call must fail");
+    assert!(err.contains("forbidden system register write `msr`"), "err: {err}");
+
+    // Negative 4: non-zero `brk #1` or `hlt #0` even INSIDE `rattle_resource_abort` MUST fail.
+    let mut bad_brk_imm = words;
+    bad_brk_imm[18] = INSN_BRK_1; // inside rattle_resource_abort
+    let bin = build_synthetic_elf64(&bad_brk_imm, &elf_syms);
+    let err = validate_binary_bytes(&bin, &rt_contract)
+        .expect_err("brk #1 inside rattle_resource_abort must fail");
+    assert!(err.contains("forbidden trap instruction `brk #0x1`"), "err: {err}");
+
+    let mut bad_hlt = words;
+    bad_hlt[18] = INSN_HLT_0; // inside rattle_resource_abort
+    let bin = build_synthetic_elf64(&bad_hlt, &elf_syms);
+    let err = validate_binary_bytes(&bin, &rt_contract)
+        .expect_err("hlt #0 inside rattle_resource_abort must fail");
+    assert!(err.contains("forbidden halt trap `hlt #0x0`"), "err: {err}");
+
+    // Negative 5: `brk #0` inside a non-allowlisted runtime symbol (`rattle_user_abort`) MUST fail.
+    let mut extra_sym_words = words.to_vec();
+    extra_sym_words.push(INSN_BRK_0);
+    let mut extra_syms = elf_syms.to_vec();
+    extra_syms.push(("rattle_user_abort", 0x105c, 4));
+    let bin = build_synthetic_elf64(&extra_sym_words, &extra_syms);
+    let err = validate_binary_bytes(&bin, &rt_contract)
+        .expect_err("brk #0 inside rattle_user_abort must fail");
+    assert!(err.contains("rattle_user_abort"), "err: {err}");
+
+    // Negative 6: exceeding `max_count` inside an allowlisted symbol MUST fail.
+    let mut excess_fpcr = words;
+    excess_fpcr[6] = INSN_MRS_FPCR; // 2nd mrs fpcr in rattle_set_flush_to_zero
+    let bin = build_synthetic_elf64(&excess_fpcr, &elf_syms);
+    let err = validate_binary_bytes(&bin, &rt_contract)
+        .expect_err("second mrs fpcr in rattle_set_flush_to_zero must fail");
+    assert!(err.contains("runtime justification exceeded"), "err: {err}");
+
+    let mut excess_brk = words;
+    excess_brk[17] = INSN_BRK_0; // 2nd brk #0 in rattle_resource_abort
+    let bin = build_synthetic_elf64(&excess_brk, &elf_syms);
+    let err = validate_binary_bytes(&bin, &rt_contract)
+        .expect_err("second brk #0 in rattle_resource_abort must fail");
+    assert!(err.contains("runtime justification exceeded"), "err: {err}");
+
+    let mut excess_stack_brk = words;
+    excess_stack_brk[19] = INSN_BRK_0; // 2nd brk #0 in end_out_of_stack
+    let bin = build_synthetic_elf64(&excess_stack_brk, &elf_syms);
+    let err = validate_binary_bytes(&bin, &rt_contract)
+        .expect_err("second brk #0 in end_out_of_stack must fail");
+    assert!(err.contains("runtime justification exceeded"), "err: {err}");
+}
+
+#[test]
+fn cli_validate_arm64_allow_rattle_runtime_flag() {
+    let dir = std::env::temp_dir().join(format!(
+        "danger-arm64-rt-cli-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let words = [
+        INSN_LDAR,
+        INSN_RET,
+        INSN_MRS_FPCR,
+        INSN_MSR_FPCR,
+        INSN_RET,
+        INSN_SVC_0,
+        INSN_BRK_0,
+    ];
+    let syms = [
+        ("kernel", 0x1000, 8),
+        ("rattle_set_flush_to_zero", 0x1008, 12),
+        ("rattle_resource_abort", 0x1014, 8),
+    ];
+    let bin_path = dir.join("freestanding");
+    let receipt_path = dir.join("freestanding.receipt.json");
+    std::fs::write(&bin_path, build_synthetic_elf64(&words, &syms)).unwrap();
+
+    // Without --allow-rattle-runtime, CLI must reject the runtime FPCR and BRK sites.
+    let fail_code = run(&[
+        bin_path.as_os_str().to_os_string(),
+        OsString::from("--json"),
+    ])
+    .expect("CLI --json returns ExitCode(1) on validation failure");
+    assert_eq!(fail_code, ExitCode::from(1));
+
+    // With --allow-rattle-runtime, CLI must pass and emit a verifiable receipt.
+    let ok_code = run(&[
+        bin_path.as_os_str().to_os_string(),
+        OsString::from("--allow-rattle-runtime"),
+        OsString::from("--require-svc"),
+        OsString::from("--receipt"),
+        receipt_path.as_os_str().to_os_string(),
+        OsString::from("--json"),
+    ])
+    .expect("CLI with --allow-rattle-runtime should succeed");
+    assert_eq!(ok_code, ExitCode::SUCCESS);
+    crate::cli::receipt::verify_receipt(&receipt_path, None)
+        .expect("emitted freestanding runtime receipt must verify");
+
+    // Injecting an unexplained BRK in `kernel` must still fail even with --allow-rattle-runtime.
+    let mut bad_words = words;
+    bad_words[0] = INSN_BRK_0;
+    let bad_path = dir.join("freestanding_bad");
+    std::fs::write(&bad_path, build_synthetic_elf64(&bad_words, &syms)).unwrap();
+    let bad_code = run(&[
+        bad_path.as_os_str().to_os_string(),
+        OsString::from("--allow-rattle-runtime"),
+        OsString::from("--json"),
+    ])
+    .expect("CLI --json returns ExitCode(1) on unexplained kernel trap");
+    assert_eq!(bad_code, ExitCode::from(1));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

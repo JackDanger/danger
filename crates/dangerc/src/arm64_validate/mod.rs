@@ -47,10 +47,11 @@ mod tests;
 pub use self::binary::{normalize_binary_for_relink, BinaryFormat};
 pub use self::decode::{decode_word, BarrierDomain, DecodedInsn, SYSREG_TPIDR_EL0};
 #[cfg(test)]
-use self::decode::LseOp;
+use self::decode::{LseOp, SYSREG_FPCR};
 pub use self::expectations::{
     extract_mir_expectations_from_file, extract_mir_expectations_from_ir, FrameExpectation,
-    MirSymbolExpectation, OrderingContract, SymbolValidationSummary,
+    MirSymbolExpectation, OrderingContract, RuntimeAllowedInsn, RuntimeInsnJustification,
+    SymbolValidationSummary,
 };
 
 use self::binary::{parse_binary, symbol_at, symbol_matches_name, SymbolRange, TextSection};
@@ -106,6 +107,16 @@ pub struct Violation {
 }
 
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JustifiedRuntimeSite {
+    pub vaddr: u64,
+    pub word: u32,
+    pub symbol: String,
+    pub instruction: String,
+    pub reason: String,
+}
+
+
 #[derive(Clone, Debug)]
 pub struct ValidationReport {
     pub format: BinaryFormat,
@@ -116,6 +127,7 @@ pub struct ValidationReport {
     pub entry_point: Option<u64>,
     pub counts: OpcodeCounts,
     pub symbol_checks: Vec<SymbolValidationSummary>,
+    pub justified_runtime: Vec<JustifiedRuntimeSite>,
     pub violations: Vec<Violation>,
     pub verdict_digest: String,
 }
@@ -156,6 +168,20 @@ impl ValidationReport {
                 )
             })
             .collect();
+        let justified_json: Vec<String> = self
+            .justified_runtime
+            .iter()
+            .map(|j| {
+                format!(
+                    "{{\"vaddr\":{},\"word\":{},\"symbol\":{},\"instruction\":{},\"reason\":{}}}",
+                    quoted(&format!("{:#x}", j.vaddr)),
+                    quoted(&format!("{:#010x}", j.word)),
+                    quoted(&j.symbol),
+                    quoted(&j.instruction),
+                    quoted(&j.reason),
+                )
+            })
+            .collect();
         let violations_json: Vec<String> = self
             .violations
             .iter()
@@ -181,7 +207,7 @@ impl ValidationReport {
             None => String::new(),
         };
         format!(
-            "{{\"schema\":{},\"status\":{},\"verdict_digest\":{},\"format\":{},\"wx_ok\":{},\"entry_point\":{},\"text_bytes\":{},\"instructions\":{},\"text_sha256\":{},\"counts\":{{\"ldar\":{},\"ldapr\":{},\"stlr\":{},\"ldaxr\":{},\"stlxr\":{},\"rmw_acq_rel\":{},\"cas_acq_rel\":{},\"dmb_ish\":{},\"dmb_ishld\":{},\"dmb_sy\":{},\"svc\":{},\"branch\":{},\"call\":{},\"indirect_call\":{},\"indirect_branch\":{},\"ret\":{},\"cond_branch\":{},\"frame_stp\":{},\"frame_ldp\":{},\"adr\":{},\"add_sub\":{},\"brk\":{},\"hlt\":{},\"sysreg_tpidr_el0\":{},\"sysreg_other\":{}}},\"symbols\":[{}],\"violations\":[{}]{relink_json}}}",
+            "{{\"schema\":{},\"status\":{},\"verdict_digest\":{},\"format\":{},\"wx_ok\":{},\"entry_point\":{},\"text_bytes\":{},\"instructions\":{},\"text_sha256\":{},\"counts\":{{\"ldar\":{},\"ldapr\":{},\"stlr\":{},\"ldaxr\":{},\"stlxr\":{},\"rmw_acq_rel\":{},\"cas_acq_rel\":{},\"dmb_ish\":{},\"dmb_ishld\":{},\"dmb_sy\":{},\"svc\":{},\"branch\":{},\"call\":{},\"indirect_call\":{},\"indirect_branch\":{},\"ret\":{},\"cond_branch\":{},\"frame_stp\":{},\"frame_ldp\":{},\"adr\":{},\"add_sub\":{},\"brk\":{},\"hlt\":{},\"sysreg_tpidr_el0\":{},\"sysreg_other\":{}}},\"symbols\":[{}],\"justified_runtime\":[{}],\"violations\":[{}]{relink_json}}}",
             quoted(VALIDATION_SCHEMA),
             quoted(status),
             quoted(&self.verdict_digest),
@@ -217,6 +243,7 @@ impl ValidationReport {
             self.counts.sysreg_tpidr_el0,
             self.counts.sysreg_other,
             symbols_json.join(","),
+            justified_json.join(","),
             violations_json.join(","),
         )
     }
@@ -275,6 +302,7 @@ fn br_matches_switch_table(
     saw_adr && writes_rn
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_verdict_digest(
     format: BinaryFormat,
     text_sha256: &str,
@@ -282,6 +310,7 @@ fn compute_verdict_digest(
     entry_point: Option<u64>,
     counts: &OpcodeCounts,
     symbol_checks: &[SymbolValidationSummary],
+    justified_runtime: &[JustifiedRuntimeSite],
     violations: &[Violation],
 ) -> String {
     let mut payload = format!(
@@ -311,10 +340,67 @@ fn compute_verdict_digest(
             s.symbol, s.start, s.end, s.ok
         ));
     }
+    for j in justified_runtime {
+        payload.push_str(&format!(
+            "|rt:{:#x}:{:#x}:{}:{}",
+            j.vaddr, j.word, j.symbol, j.instruction
+        ));
+    }
     for v in violations {
         payload.push_str(&format!("|viol:{:#x}:{:#x}:{}", v.vaddr, v.word, v.reason));
     }
     sha256_bytes(payload.as_bytes())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_runtime_justification(
+    vaddr: u64,
+    word: u32,
+    sym: Option<&str>,
+    insn: RuntimeAllowedInsn,
+    justifications: &[RuntimeInsnJustification],
+    used_counts: &mut [usize],
+    justified_runtime: &mut Vec<JustifiedRuntimeSite>,
+    violations: &mut Vec<Violation>,
+    default_reason: String,
+) {
+    if let Some(sym_name) = sym {
+        if let Some((idx, entry)) = justifications
+            .iter()
+            .enumerate()
+            .find(|(_, j)| j.insn == insn && symbol_matches_name(sym_name, &j.symbol))
+        {
+            used_counts[idx] += 1;
+            if used_counts[idx] <= entry.max_count {
+                justified_runtime.push(JustifiedRuntimeSite {
+                    vaddr,
+                    word,
+                    symbol: sym_name.to_owned(),
+                    instruction: insn.describe(),
+                    reason: entry.reason.clone(),
+                });
+                return;
+            }
+            violations.push(Violation {
+                vaddr,
+                word,
+                symbol: Some(sym_name.to_owned()),
+                reason: format!(
+                    "runtime justification exceeded in `{sym_name}`: observed {} occurrences of `{}`, max allowed is {}",
+                    used_counts[idx],
+                    insn.describe(),
+                    entry.max_count,
+                ),
+            });
+            return;
+        }
+    }
+    violations.push(Violation {
+        vaddr,
+        word,
+        symbol: sym.map(str::to_owned),
+        reason: default_reason,
+    });
 }
 
 fn format_violations_error(report: &ValidationReport) -> String {
@@ -346,6 +432,8 @@ fn evaluate_binary(
     let parsed = parse_binary(bytes)?;
     let mut text_concat = Vec::new();
     let mut counts = OpcodeCounts::default();
+    let mut justified_runtime = Vec::new();
+    let mut runtime_used = vec![0usize; contract.runtime_justifications.len()];
     let mut violations = Vec::new();
 
     let wx_ok = parsed.wx_violations.is_empty();
@@ -509,14 +597,19 @@ fn evaluate_binary(
                 DecodedInsn::Brk(imm) => {
                     counts.brk += 1;
                     if contract.forbid_traps {
-                        violations.push(Violation {
+                        check_runtime_justification(
                             vaddr,
                             word,
-                            symbol: sym.map(str::to_owned),
-                            reason: format!(
+                            sym,
+                            RuntimeAllowedInsn::Brk(imm),
+                            &contract.runtime_justifications,
+                            &mut runtime_used,
+                            &mut justified_runtime,
+                            &mut violations,
+                            format!(
                                 "forbidden trap instruction `brk #{imm:#x}` in verified executable text"
                             ),
-                        });
+                        );
                     }
                 }
                 DecodedInsn::Hlt(imm) => {
@@ -538,14 +631,19 @@ fn evaluate_binary(
                     } else {
                         counts.sysreg_other += 1;
                         if contract.forbid_privileged_sysregs {
-                            violations.push(Violation {
+                            check_runtime_justification(
                                 vaddr,
                                 word,
-                                symbol: sym.map(str::to_owned),
-                                reason: format!(
+                                sym,
+                                RuntimeAllowedInsn::MrsSysreg(sysreg),
+                                &contract.runtime_justifications,
+                                &mut runtime_used,
+                                &mut justified_runtime,
+                                &mut violations,
+                                format!(
                                     "unexpected system register read `mrs` (sysreg={sysreg:#06x}, only TPIDR_EL0 is permitted)"
                                 ),
-                            });
+                            );
                         }
                     }
                 }
@@ -555,14 +653,19 @@ fn evaluate_binary(
                     } else {
                         counts.sysreg_other += 1;
                         if contract.forbid_privileged_sysregs {
-                            violations.push(Violation {
+                            check_runtime_justification(
                                 vaddr,
                                 word,
-                                symbol: sym.map(str::to_owned),
-                                reason: format!(
+                                sym,
+                                RuntimeAllowedInsn::MsrSysreg(sysreg),
+                                &contract.runtime_justifications,
+                                &mut runtime_used,
+                                &mut justified_runtime,
+                                &mut violations,
+                                format!(
                                     "forbidden system register write `msr` (sysreg={sysreg:#06x}, only TPIDR_EL0 is permitted)"
                                 ),
-                            });
+                            );
                         }
                     }
                 }
@@ -852,6 +955,7 @@ fn evaluate_binary(
         parsed.entry_point,
         &counts,
         &symbol_checks,
+        &justified_runtime,
         &violations,
     );
 
@@ -864,6 +968,7 @@ fn evaluate_binary(
         entry_point: parsed.entry_point,
         counts,
         symbol_checks,
+        justified_runtime,
         violations,
         verdict_digest,
     })
@@ -1031,7 +1136,8 @@ pub fn validate_verdict_output(
         OrderingContract::verified_weak()
     } else {
         OrderingContract::verified_default()
-    };
+    }
+    .with_rattle_runtime_justifications();
     let mut ir_path = output.as_os_str().to_os_string();
     ir_path.push(".ll");
     let ir_path = PathBuf::from(ir_path);
@@ -1056,7 +1162,7 @@ pub fn validate_verdict_output(
     validate_verdict_binary_with_relink(bytes, relink_bytes.as_deref(), &contract, &expectations)
 }
 
-const USAGE: &str = "usage: danger validate-arm64 BINARY [--relink|--relink-check BINARY2] [--mir-expectations FILE] [--weak] [--require-dmb-ish] [--require-svc] [--strict-symbol SUBSTR] [--expect-text-sha256 HEX] [--allow-traps] [--allow-indirect-br] [--receipt FILE] [--json]";
+const USAGE: &str = "usage: danger validate-arm64 BINARY [--relink|--relink-check BINARY2] [--mir-expectations FILE] [--weak] [--require-dmb-ish] [--require-svc] [--strict-symbol SUBSTR] [--expect-text-sha256 HEX] [--allow-rattle-runtime] [--allow-traps] [--allow-indirect-br] [--receipt FILE] [--json]";
 
 /// CLI entrypoint for `danger validate-arm64`.
 pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
@@ -1090,6 +1196,9 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
             "--weak" => contract.forbid_relaxed_rmw = false,
             "--require-dmb-ish" => contract.require_dmb_ish = true,
             "--require-svc" => contract.require_svc = true,
+            "--allow-rattle-runtime" => {
+                contract = contract.with_rattle_runtime_justifications();
+            }
             "--allow-traps" => contract.forbid_traps = false,
             "--allow-indirect-br" => contract.forbid_unverified_indirect_br = false,
             "--strict-symbol" => {

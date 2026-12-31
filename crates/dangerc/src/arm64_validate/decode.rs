@@ -2,6 +2,8 @@
 
 /// Encoded system register ID for `TPIDR_EL0` (`op0=3, op1=3, CRn=13, CRm=0, op2=2`).
 pub const SYSREG_TPIDR_EL0: u16 = 0xDE82;
+/// Encoded system register ID for `FPCR` (`op0=3, op1=3, CRn=4, CRm=4, op2=0`).
+pub const SYSREG_FPCR: u16 = 0xDA20;
 
 
 
