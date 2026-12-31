@@ -48,8 +48,8 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         let files = bundled()?;
         let names: Vec<String> = files.iter().map(|f| f.file_stem().unwrap_or_default().to_string_lossy().into_owned()).collect();
         let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
-        for name in &names {
-            println!("  {name:<width$}  {}", describe(name).unwrap_or(""));
+        for (name, file) in names.iter().zip(&files) {
+            println!("  {name:<width$}  {}", shows(name, &fs::read_to_string(file).unwrap_or_default()));
         }
         println!("\nSave and test a model\n  danger example counter -o counter.dg\n  danger test counter.dg\n\nThe language on one page\n  danger help language");
         return Ok(());
@@ -106,7 +106,18 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     Ok(())
 }
 
-/// What a bundled example shows, in a line.
+/// What a bundled example shows, in a line. One without a line in [`describe`] says it in its opening comment.
+fn shows(name: &str, source: &str) -> String {
+    if let Some(line) = describe(name) {
+        return line.to_owned();
+    }
+    let opening: Vec<&str> = source.lines().map_while(|l| l.strip_prefix("//")).map(str::trim).take_while(|l| !l.is_empty()).collect();
+    let opening = opening.join(" ");
+    let sentence = opening.split_once(". ").map_or(opening.as_str(), |(first, _)| first);
+    let clause = sentence.split_once(": ").map_or(sentence, |(first, _)| first);
+    clause.trim_end_matches('.').to_owned()
+}
+
 fn describe(name: &str) -> Option<&'static str> {
     Some(match name {
         "alternating_bit" => "Reliable delivery over a lossy channel",
@@ -153,10 +164,17 @@ mod tests {
         for entry in std::fs::read_dir(&folder).unwrap() {
             let path = entry.unwrap().path();
             let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-            if path.extension().is_some_and(|e| e == "dg") && super::describe(&name).is_none_or(str::is_empty) {
+            if path.extension().is_some_and(|e| e == "dg") && super::shows(&name, &std::fs::read_to_string(&path).unwrap()).is_empty() {
                 blank.push(name);
             }
         }
-        assert!(blank.is_empty(), "add a line for each to `describe` in examples.rs: {blank:?}");
+        assert!(blank.is_empty(), "start each with a comment that says what it shows: {blank:?}");
+    }
+
+    #[test]
+    fn an_example_without_a_line_says_what_its_opening_comment_does() {
+        let source = "// A queue that holds\n// two writes: one is late. Then more.\n//\n// Usage\nshared x: u8 = 0;\n";
+        assert_eq!(super::shows("not_listed", source), "A queue that holds two writes");
+        assert_eq!(super::shows("not_listed", "shared x: u8 = 0;\n"), "");
     }
 }
