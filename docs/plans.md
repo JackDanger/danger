@@ -228,6 +228,55 @@ active requests and enabled installs eventually finish, all partitions release.
 This assumes children can progress independently of those blocked threads;
 it does not prove fairness of an external pool or bound other users' threads.
 
+### Lanes shared by concurrent statements
+
+The `hold` bound is per statement. When several statements run at once, and code
+outside any plan (INSERT, ALTER, DROP) takes the same lanes, declare the set once
+in the executor:
+
+```rust
+executor Store {
+    share lane capacity(16) pool(16);
+    user insert lane(1) blocked(0);
+    user drop lane(1) blocked(1);
+    ...
+}
+```
+
+Every held value must then name the same `capacity` and `pool` in its `hold`, and
+each `user NAME lane(K) blocked(B);` holds at most `0 < K <= capacity` lanes at once,
+each blocking `B` pool threads. However many statements run, at most `capacity`
+lanes are held at once, so at most `capacity * max(blocked)` pool threads block, over
+every held value and user. The gate checks that this demand, as an exact double-width
+product, fits `pool`. Each statement's own `limit * blocked <= pool` does not: two
+statements of `lane(8)` hold sixteen lanes. A failure is reported in a top-level
+`share` object (`resource`, `capacity`, `pool`, `holders`, `demand`, `trace`,
+`failures`) and exits 1. Admission waits are bounded by the argument above: a held
+lane depends on no other partition and no other statement, so it is released once
+its own requests and install finish.
+
+`--shared FILE` replays the statements of a whole run together. The file has the
+`danger.listing.v1` blocks of any held values and users, with their lines
+interleaved in the order the host recorded them. `begin VALUE SID` opens a statement
+of a held value or a user, and `end SID` closes it. A plan statement's lines are
+checked against its own plan exactly as `--trace` checks them, with one change: a
+waiting partition is admissible only while fewer than `capacity` lanes are held in
+all, so a statement that waits for a lane another holds is not underfill. A user's
+lines are `SID acquire` and `SID release`. Taking a lane beyond `capacity` in all, or
+beyond a user's `K`, is a protocol error (exit 4), with the line. The `trace` object
+reports the statements, how many were open at once (`concurrent`), and the most lanes
+(`max_held`) and pool threads (`max_blocked`) held at one point. A trace of one
+statement alone is still checked by `--trace`, as if it had the lanes to itself.
+
+In the generated runtime each handle admits as if it had `capacity` lanes to itself,
+until the host says otherwise. Under the host lock, before each `next` or `dispatch`,
+call `danger_plan_share(handle, others)` with the lanes that other handles and users
+hold now (the sum of their `danger_plan_held`, plus the users' own count). A handle
+then issues `acquire` only for a lane that is free in all, and its trace replays under
+`--shared`. When any statement or user releases a lane, refill every handle that waits
+for one. Without these calls a handle can issue a partition whose lane the host's
+semaphore does not yet have, and `--shared` reports it.
+
 ### Trace wire format (`danger.listing.v1`)
 
 One or more consecutive blocks for the selected VALUE. Whitespace separates

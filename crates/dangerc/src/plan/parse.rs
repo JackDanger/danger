@@ -48,6 +48,22 @@ pub(super) struct Module {
     pub values: BTreeMap<String, (String, Vec<u64>)>,
     pub gates: BTreeMap<String, String>,
     pub serial: BTreeMap<String, String>,
+    /// `share lane capacity(C) pool(P);`: one set of lanes for every held value and user.
+    pub share: Option<Share>,
+    /// `user NAME lane(K) blocked(B);`: code outside a plan that holds up to K shared lanes.
+    pub users: BTreeMap<String, User>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Share {
+    pub capacity: u64,
+    pub pool: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct User {
+    pub lanes: u64,
+    pub blocked: u64,
 }
 
 pub(super) struct Parser<'a> {
@@ -110,6 +126,13 @@ impl<'a> Parser<'a> {
             r.push_str(&self.name()?);
         }
         Ok(r)
+    }
+    fn field(&mut self, key: &str) -> Result<u64> {
+        self.need(key)?;
+        self.need("(")?;
+        let value = self.constant()?;
+        self.need(")")?;
+        Ok(value)
     }
     fn constant(&mut self) -> Result<u64> {
         self.expr()?
@@ -431,6 +454,19 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.insert(&mut m.values, key, (plan, args))?;
+            } else if self.take("share") {
+                if m.share.is_some() {
+                    return self.fail("one `share lane` in an executor");
+                }
+                self.need("lane")?;
+                let capacity = self.field("capacity")?;
+                let pool = self.field("pool")?;
+                m.share = Some(Share { capacity, pool });
+            } else if self.take("user") {
+                let name = self.name()?;
+                let lanes = self.field("lane")?;
+                let blocked = self.field("blocked")?;
+                self.insert(&mut m.users, name, User { lanes, blocked })?;
             } else if self.take("gate") {
                 let value = self.name()?;
                 self.need("checks")?;

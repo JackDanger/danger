@@ -71,6 +71,8 @@ pub struct Machine {
     pub installs: BTreeSet<usize>,
     seen: BTreeSet<(String, String)>,
     survivors: BTreeMap<String, Input>,
+    /// Lanes that other statements and users hold, of the `capacity` they share.
+    pub others: u64,
 }
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -104,6 +106,7 @@ impl Machine {
             installs: BTreeSet::new(),
             seen: BTreeSet::new(),
             survivors: BTreeMap::new(),
+            others: 0,
         };
         m.add(m.spec.root.clone(), "-", vec![], vec![], 0, false)
             .unwrap();
@@ -304,9 +307,12 @@ impl Machine {
         }
         let first = self.ready.first().copied();
         match self.spec.hold {
-            Some(h) if first != Some(0) => h.choose(self.held.len() as u64, self.child(), first),
+            Some(h) if first != Some(0) => h.choose_shared(self.held.len() as u64, self.others, self.child(), first),
             _ => first,
         }
+    }
+    pub fn held(&self) -> u64 {
+        self.held.len() as u64
     }
     pub fn finished(&self) -> bool {
         self.completed == self.tasks.len() && self.held.is_empty()
@@ -331,7 +337,13 @@ impl Machine {
                         h.limit
                     ));
                 }
-                if h.choose(held, self.child(), Some(id)) != Some(id) {
+                if held + self.others >= h.capacity {
+                    return Err(format!(
+                        "shared: partition {id} exceeds the {} lanes that all statements share",
+                        h.capacity
+                    ));
+                }
+                if h.choose_shared(held, self.others, self.child(), Some(id)) != Some(id) {
                     return Err(format!("child priority: partition {id} before ready item"));
                 }
             }
@@ -437,6 +449,10 @@ impl Machine {
 
 impl Hold {
     pub fn choose(self, held: u64, child: Option<usize>, waiting: Option<usize>) -> Option<usize> {
-        child.or(if held < self.limit { waiting } else { None })
+        self.choose_shared(held, 0, child, waiting)
+    }
+    /// As `choose`, while `others` of the `capacity` lanes are held elsewhere.
+    pub fn choose_shared(self, held: u64, others: u64, child: Option<usize>, waiting: Option<usize>) -> Option<usize> {
+        child.or(if held < self.limit && held.saturating_add(others) < self.capacity { waiting } else { None })
     }
 }

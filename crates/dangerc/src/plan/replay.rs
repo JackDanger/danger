@@ -63,63 +63,190 @@ pub(super) fn statements<'a>(
     Ok(result)
 }
 
-fn replay(m: &mut Machine, block: &TraceBlock<'_>, held: bool) -> Result<()> {
-    let mut acquired = None;
-    let mut lines_seen = 0usize;
-    for (offset, line) in block.body.lines().enumerate() {
-        lines_seen = offset + 1;
-        let line_no = block.start_line + offset;
-        let loc = |e: String| format!("{}:{line_no}: statement {}: {e}", block.file, block.sid);
+/// One statement's progress through its own lines of a trace.
+#[derive(Default)]
+struct Cursor {
+    acquired: Option<usize>,
+}
+
+impl Cursor {
+    /// Check and apply one event line of statement `sid`.
+    fn event(&mut self, m: &mut Machine, sid: &str, held: bool, line: &str) -> Result<()> {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
-        if fields.first() != Some(&block.sid) {
-            return Err(loc(format!("wrong statement: {line}")));
+        if fields.first() != Some(&sid) {
+            return Err(format!("wrong statement: {line}"));
         }
-        let raw = fields.get(2).ok_or_else(|| loc("missing node id".into()))?;
-        let id = raw.parse::<usize>().map_err(|_| loc("invalid id".into()))?;
+        let raw = fields.get(2).ok_or("missing node id")?;
+        let id = raw.parse::<usize>().map_err(|_| "invalid id")?;
         if &id.to_string() != raw {
-            return Err(loc("noncanonical id".into()));
+            return Err("noncanonical id".into());
         }
-        if let Some(partition) = acquired {
+        if let Some(partition) = self.acquired {
             if id != partition || fields[1] != "start" {
-                return Err(loc(format!("acquire {partition} must immediately precede start {partition}")));
+                return Err(format!("acquire {partition} must immediately precede start {partition}"));
             }
         }
         let partition = held && id != 0 && id <= m.tasks[0].reply.len();
         match fields[..] {
             [_, "acquire", _] => {
                 if !partition {
-                    return Err(loc(format!("unexpected acquire {id}")));
+                    return Err(format!("unexpected acquire {id}"));
                 }
-                acquired = Some(id);
+                self.acquired = Some(id);
             }
             [_, "start", _, resource, partition_name, inputs] => {
-                if partition && acquired.take().is_none() {
-                    return Err(loc(format!("missing acquire {id}")));
+                if partition && self.acquired.take().is_none() {
+                    return Err(format!("missing acquire {id}"));
                 }
-                let request = m.start(id).map_err(loc)?;
+                let request = m.start(id)?;
                 if request != format!("{id} {resource} {partition_name} {inputs}") {
-                    return Err(loc(format!("wrong resource or identity: expected {request}")));
+                    return Err(format!("wrong resource or identity: expected {request}"));
                 }
             }
-            [_, "done", _, reply] => m.complete(id, reply).map_err(loc)?,
+            [_, "done", _, reply] => m.complete(id, reply)?,
             // Completion queues an install only after the last dependency.
             [_, "installed", _] => {
                 if !m.installs.remove(&id) {
-                    return Err(loc(format!("unexpected installed {id}")));
+                    return Err(format!("unexpected installed {id}"));
                 }
             }
             [_, "release", _] if m.installs.contains(&id) => {
-                return Err(loc(format!("early release {id}: missing installed {id}")));
+                return Err(format!("early release {id}: missing installed {id}"));
             }
-            [_, "release", _] => m.release(id).map_err(loc)?,
-            _ => return Err(loc(format!("invalid event: {line}"))),
+            [_, "release", _] => m.release(id)?,
+            _ => return Err(format!("invalid event: {line}")),
         }
+        Ok(())
     }
-    if acquired.is_some() || !m.finished() {
+    fn finished(&self, m: &Machine) -> bool {
+        self.acquired.is_none() && m.finished()
+    }
+}
+
+fn replay(m: &mut Machine, block: &TraceBlock<'_>, held: bool) -> Result<()> {
+    let mut cursor = Cursor::default();
+    let mut lines_seen = 0usize;
+    for (offset, line) in block.body.lines().enumerate() {
+        lines_seen = offset + 1;
+        let line_no = block.start_line + offset;
+        cursor
+            .event(m, block.sid, held, line)
+            .map_err(|e| format!("{}:{line_no}: statement {}: {e}", block.file, block.sid))?;
+    }
+    if !cursor.finished(m) {
         let end_line = block.start_line + lines_seen;
         return Err(format!("{}:{end_line}: statement {}: incomplete statement", block.file, block.sid));
     }
     Ok(())
+}
+
+/// Who may appear in a trace of statements that share one set of lanes.
+pub(super) enum Holder {
+    /// A held listing value: its plan and width.
+    Plan(Listing, u64, u64),
+    /// Code outside a plan: at most `lanes` held at once, `blocked` pool threads each.
+    User(u64, u64),
+}
+
+enum Open {
+    Plan(Box<Machine>, Cursor, bool, u64),
+    User(u64, u64, u64),
+}
+
+impl Open {
+    fn held(&self) -> u64 {
+        match self {
+            Open::Plan(m, ..) => m.held(),
+            Open::User(_, held, _) => *held,
+        }
+    }
+    fn blocked(&self) -> u64 {
+        match self {
+            Open::Plan(_, _, _, b) | Open::User(_, _, b) => *b,
+        }
+    }
+}
+
+/// Replay the interleaved statements of `text` together: each against its own plan, as
+/// `--trace` does, and all of them against the `capacity` lanes they share. Returns the
+/// `trace` object of the share report.
+pub(super) fn shared(
+    holders: &std::collections::BTreeMap<String, Holder>,
+    capacity: u64,
+    file: &str,
+    text: &str,
+) -> Result<String> {
+    let mut open: std::collections::BTreeMap<&str, Open> = std::collections::BTreeMap::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut statements = Vec::new();
+    let (mut max_held, mut max_blocked, mut max_open) = (0u64, 0u128, 0usize);
+    for (offset, line) in text.lines().enumerate() {
+        let line_no = offset + 1;
+        let at = |e: String| format!("{file}:{line_no}: {e}");
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        match fields[..] {
+            ["begin", value, sid] => {
+                let holder = holders.get(value).ok_or_else(|| at(format!("`{value}` is not a held plan value or a user of the shared lanes")))?;
+                if !valid(sid) || !seen.insert(sid) {
+                    return Err(at(format!("invalid or repeated statement {sid}")));
+                }
+                statements.push(format!(r#"{{"statement":{},"value":{}}}"#, q(sid), q(value)));
+                open.insert(
+                    sid,
+                    match holder {
+                        Holder::Plan(spec, width, blocked) => Open::Plan(Box::new(Machine::new(spec.clone(), *width)), Cursor::default(), spec.hold.is_some(), *blocked),
+                        Holder::User(lanes, blocked) => Open::User(*lanes, 0, *blocked),
+                    },
+                );
+                max_open = max_open.max(open.len());
+            }
+            ["end", sid] => {
+                let done = match open.remove(sid) {
+                    Some(Open::Plan(m, cursor, ..)) => cursor.finished(&m),
+                    Some(Open::User(_, held, _)) => held == 0,
+                    None => return Err(at(format!("end of statement {sid}, which is not open"))),
+                };
+                if !done {
+                    return Err(at(format!("statement {sid}: incomplete statement")));
+                }
+            }
+            [sid, ..] => {
+                let total: u64 = open.values().map(Open::held).sum();
+                let entry = open.get_mut(sid).ok_or_else(|| at(format!("event of statement {sid}, which is not open")))?;
+                let others = total - entry.held();
+                let loc = |e: String| at(format!("statement {sid}: {e}"));
+                match entry {
+                    Open::Plan(m, cursor, held, _) => {
+                        m.others = others;
+                        cursor.event(m, sid, *held, line).map_err(loc)?;
+                    }
+                    Open::User(lanes, held, _) => match fields[1..] {
+                        ["acquire"] if *held >= *lanes => return Err(loc(format!("holds more than its {lanes} lanes"))),
+                        ["acquire"] if *held + others >= capacity => {
+                            return Err(loc(format!("shared: exceeds the {capacity} lanes that all statements share")))
+                        }
+                        ["acquire"] => *held += 1,
+                        ["release"] if *held == 0 => return Err(loc("release without a lane".into())),
+                        ["release"] => *held -= 1,
+                        _ => return Err(loc(format!("invalid event: {line}"))),
+                    },
+                }
+                max_held = max_held.max(open.values().map(Open::held).sum());
+                max_blocked = max_blocked.max(open.values().map(|o| u128::from(o.held()) * u128::from(o.blocked())).sum());
+            }
+            [] => return Err(at("empty line".into())),
+        }
+    }
+    if let Some(sid) = open.keys().next() {
+        return Err(format!("{file}: statement {sid}: missing end statement"));
+    }
+    if statements.is_empty() {
+        return Err(format!("{file}:1: no statements"));
+    }
+    Ok(format!(
+        r#"{{"statements":[{}],"concurrent":{max_open},"max_held":{max_held},"max_blocked":{max_blocked}}}"#,
+        statements.join(",")
+    ))
 }
 
 // Exercise gates and the actual async underfill check, without weakening the
@@ -261,4 +388,32 @@ pub(super) fn graph<'a>(m: &'a Machine, dag: &mut Dag<'a>) -> String {
         write!(nodes,r#"{{"id":{id},"resource":{},"partition":{},"inputs":{:?},"level":{},"after":{:?},"reply":[{}]}}"#,q(&t.resource),q(&t.partition),m.inputs(id),t.level,t.after,strings(t.reply.iter())).unwrap();
     }
     nodes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::runtime::{Hold, Listing, Machine, Mode};
+
+    #[test]
+    fn a_partition_waits_for_a_lane_that_another_statement_holds() {
+        let spec = Listing {
+            root: "keeper.partitions".into(),
+            partition: "keeper.parts".into(),
+            stages: vec!["s3.list".into()],
+            mode: Mode::Items,
+            hold: Some(Hold { limit: 2, capacity: 3, blocked: 1, pool: 3 }),
+        };
+        let mut m = Machine::new(spec, 2);
+        assert_eq!(m.start(0).unwrap(), "0 keeper.partitions - -");
+        m.complete(0, "p,q").unwrap();
+        m.others = 3;
+        assert_eq!(m.next_ready(), None);
+        assert!(m.start(1).unwrap_err().starts_with("shared: partition 1 exceeds the 3 lanes"));
+        m.others = 2;
+        assert_eq!(m.next_ready(), Some(1));
+        m.start(1).unwrap();
+        assert_eq!((m.held(), m.next_ready()), (1, None));
+        m.others = 0;
+        assert_eq!(m.next_ready(), Some(2));
+    }
 }

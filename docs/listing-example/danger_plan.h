@@ -32,5 +32,9 @@ int danger_plan_run_inline(const DangerPlan *, size_t id);
 int danger_plan_done(DangerPlan *, size_t id, const char * reply);
 // After finishing an issued install, release its partition and refill.
 int danger_plan_release(DangerPlan *, size_t id);
+// With `share lane`: lanes now held by other handles and users, set before next() or
+// dispatch(), and the lanes this handle holds (-1 for null).
+int danger_plan_share(DangerPlan *, unsigned long long others);
+long long danger_plan_held(const DangerPlan *);
 void danger_plan_close(DangerPlan *);
 }

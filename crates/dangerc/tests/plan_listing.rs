@@ -1027,3 +1027,64 @@ int main(void) {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     t.trace("install", &String::from_utf8(out.stdout).unwrap(), 0, r#""parameters":{"n":4,"p":2,"w":2}"#);
 }
+
+#[test]
+fn statements_share_one_set_of_lanes() {
+    let t = Test::new("share");
+    let small = "hold lane(2) until install capacity(3) blocked(1) pool(3);";
+    let shared = "    share lane capacity(3) pool(3);\n    user insert lane(1) blocked(0);\n    gate install checks install_cost;";
+    let executor = EXECUTOR.replace(HOLD, small).replace("    gate install checks install_cost;", shared);
+    t.write("executor.dg", &executor);
+    let first = INSTALL.lines().collect::<Vec<_>>();
+    let second: Vec<String> = first
+        .iter()
+        .map(|l| match *l {
+            "begin install s" => "begin install t".into(),
+            "end s" => "end t".into(),
+            l => l.replacen("s ", "t ", 1),
+        })
+        .collect();
+    // `s` keeps one lane, the user `insert` takes one, and `t` holds one and waits with a free
+    // slot for the third until `insert` releases it.
+    let cut = first.iter().position(|l| *l == "s release 2").unwrap() + 1;
+    let wait = second.iter().position(|l| l == "t acquire 2").unwrap();
+    let mut lines: Vec<String> = first[..cut].iter().map(|l| l.to_string()).collect();
+    lines.extend(["begin insert i".into(), "i acquire".into()]);
+    lines.extend(second[..wait].iter().cloned());
+    lines.extend(["i release".into(), "end i".into()]);
+    lines.extend(second[wait..].iter().cloned());
+    lines.extend(first[cut..].iter().map(|l| l.to_string()));
+    let joint = lines.join("\n") + "\n";
+    t.write("joint", &joint);
+    let out = t.run(&["--shared", "joint"], 0, r#""concurrent":3,"max_held":3,"max_blocked":3"#);
+    assert!(out.contains(r#""demand":3"#), "{out}");
+    // Alone, `t` would have taken its second lane at once: its wait is underfill.
+    t.write("alone", &(second.join("\n") + "\n"));
+    t.run(&["--trace", "install", "alone"], 0, r#""statement":"t""#);
+    for (from, to, reason) in [
+        // The user still holds its lane when `t` takes a third.
+        ("i release\nend i\nt acquire 2\nt start 2 keeper.parts q -\n", "t acquire 2\nt start 2 keeper.parts q -\ni release\nend i\n", "joint:33: statement t: shared: partition 2 exceeds the 3 lanes"),
+        // A lane is free and `t` completes instead of taking it.
+        ("i release\nend i\nt acquire 2\nt start 2 keeper.parts q -\nt done 1 b,a\n", "i release\nend i\nt done 1 b,a\nt acquire 2\nt start 2 keeper.parts q -\n", "active: idle lane before completion 1"),
+        ("i release\nend i\n", "end i\n", "statement i: incomplete statement"),
+        ("i acquire\n", "i acquire\ni acquire\n", "holds more than its 1 lanes"),
+        ("begin insert i", "begin delete i", "not a held plan value or a user"),
+        ("t done 0 q,p", "s done 0 q,p", "unexpected completion"),
+    ] {
+        assert!(joint.contains(from), "{from}");
+        t.write("joint", &joint.replace(from, to));
+        t.run(&["--shared", "joint"], 4, reason);
+    }
+    // Each plan fits the pool alone, but three shared lanes block three threads of two.
+    t.write("executor.dg", &executor.replace("pool(3)", "pool(2)"));
+    t.run(&[], 1, "share.lane.pool: 3 shared lanes * 1 blocked = 3 exceeds pool 2");
+    t.write("executor.dg", &executor.replace("share lane capacity(3) pool(3)", "share lane capacity(3) pool(4)"));
+    t.run(&[], 4, "but the executor shares capacity(3) pool(4)");
+    t.write("executor.dg", &executor.replace("lane(1) blocked(0)", "lane(4) blocked(0)"));
+    t.run(&[], 4, "user `insert` needs 0 < lane <= capacity(3)");
+    t.write("executor.dg", &executor.replace("    share lane capacity(3) pool(3);\n", ""));
+    t.run(&[], 4, "no `share lane`");
+    t.write("executor.dg", EXECUTOR);
+    assert!(!t.run(&[], 0, "pass").contains(r#""share""#));
+    t.run(&["--shared", "joint"], 4, "needs a `share lane`");
+}

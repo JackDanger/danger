@@ -22,7 +22,7 @@ use std::process::ExitCode;
 
 pub(crate) const HELP: &str = "Check a closed executor and print its concrete effect DAGs as JSON.
 
-Usage: danger plan FILE.dg [--json] [--prove] [--all-n] [--bind VALUE ARGS] [--trace VALUE FILE [--statement ID]]
+Usage: danger plan FILE.dg [--json] [--prove] [--all-n] [--bind VALUE ARGS] [--trace VALUE FILE [--statement ID]] [--shared FILE]
        danger plan FILE.dg --emit-runtime
        danger plan FILE.dg --emit-runtime --emit obj|staticlib -o OUT [--target ARCH]
 
@@ -33,6 +33,8 @@ materializing any DAG.
 --bind adds a run of a gated value with comma-separated decimal arguments.
 --trace checks rounds for static plans or asynchronous listing statements.
 --statement ID requires exactly this listing statement with --trace.
+--shared replays the interleaved statements of FILE together against the
+executor's `share lane`: each against its plan, all within the shared lanes.
 --all-n requires structural proofs (automatic for listing plans).
 --emit-runtime prints standalone Rust with a C ABI for listing executors.
 --emit obj|staticlib with -o OUT compiles that runtime into a freestanding
@@ -143,7 +145,86 @@ impl Module {
                 return Err(format!("claim `{claim}` needs a gate and serial plant"));
             }
         }
+        let Some(share) = self.share else {
+            if let Some(user) = self.users.keys().next() {
+                return Err(format!("user `{user}` holds lanes, but the executor has no `share lane`"));
+            }
+            return Ok(());
+        };
+        for (key, (plan, _)) in &self.values {
+            if let Some(h) = self.plans[plan].listing.as_ref().and_then(|l| l.hold) {
+                if h.capacity != share.capacity || h.pool != share.pool {
+                    return Err(format!(
+                        "`{key}` holds lanes with capacity({}) pool({}), but the executor shares capacity({}) pool({})",
+                        h.capacity, h.pool, share.capacity, share.pool
+                    ));
+                }
+            }
+        }
+        for (name, user) in &self.users {
+            if self.values.contains_key(name) {
+                return Err(format!("user `{name}` has the name of a plan value"));
+            }
+            if user.lanes == 0 || user.lanes > share.capacity {
+                return Err(format!("user `{name}` needs 0 < lane <= capacity({})", share.capacity));
+            }
+        }
         Ok(())
+    }
+
+    /// Every statement and user takes its lanes from the one shared set, so at most `capacity`
+    /// are held at once however many statements run, and each blocks at most the largest
+    /// `blocked` of the pool's threads.
+    fn share(&self, trace: Option<String>) -> Option<(String, bool)> {
+        let share = self.share?;
+        let mut holders = Vec::new();
+        let mut blocked = 0u64;
+        for (key, (plan, _)) in &self.values {
+            if let Some(h) = self.plans[plan].listing.as_ref().and_then(|l| l.hold) {
+                holders.push(format!(r#"{{"name":{},"kind":"plan","lanes":{},"blocked":{}}}"#, q(key), h.limit, h.blocked));
+                blocked = blocked.max(h.blocked);
+            }
+        }
+        for (name, user) in &self.users {
+            holders.push(format!(r#"{{"name":{},"kind":"user","lanes":{},"blocked":{}}}"#, q(name), user.lanes, user.blocked));
+            blocked = blocked.max(user.blocked);
+        }
+        let demand = u128::from(share.capacity) * u128::from(blocked);
+        let mut failures = Vec::new();
+        if demand > u128::from(share.pool) {
+            failures.push(format!(
+                "share.lane.pool: {} shared lanes * {blocked} blocked = {demand} exceeds pool {}",
+                share.capacity, share.pool
+            ));
+        }
+        let ok = failures.is_empty();
+        Some((
+            format!(
+                r#","share":{{"resource":"lane","capacity":{},"pool":{},"holders":[{}],"demand":{demand},"trace":{},"failures":[{}]}}"#,
+                share.capacity,
+                share.pool,
+                holders.join(","),
+                trace.unwrap_or_else(|| "null".into()),
+                strings(failures.iter())
+            ),
+            ok,
+        ))
+    }
+
+    fn holders(&self) -> Result<std::collections::BTreeMap<String, replay::Holder>, String> {
+        let mut out = std::collections::BTreeMap::new();
+        for (key, (plan, args)) in &self.values {
+            let definition = &self.plans[plan];
+            if let Some(l) = definition.listing.as_ref().filter(|l| l.hold.is_some()) {
+                let width = definition.bind(args)?.width;
+                let blocked = l.hold.map_or(0, |h| h.blocked);
+                out.insert(key.clone(), replay::Holder::Plan(l.clone(), width, blocked));
+            }
+        }
+        for (name, user) in &self.users {
+            out.insert(name.clone(), replay::Holder::User(user.lanes, user.blocked));
+        }
+        Ok(out)
     }
 
     fn check(
@@ -342,6 +423,7 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     let mut verbose = false;
     let mut all_n = false;
     let mut prove = false;
+    let mut shared = None;
     while let Some(flag) = args.next() {
         match flag {
             "--json" => (),
@@ -353,6 +435,10 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
             "-o" | "--output" if output.is_none() => output = Some(args.next().ok_or(HELP)?.into()),
             "--target" if target.is_none() => target = Some(crate::backend::Target::parse(args.next().ok_or(HELP)?)?),
             "--verbose" | "-v" => verbose = true,
+            "--shared" if shared.is_none() => {
+                let path = args.next().ok_or(HELP)?;
+                shared = Some((path, read(Path::new(path))?));
+            }
             "--bind" if bind.is_none() => {
                 let key = args.next().ok_or(HELP)?;
                 let values = args
@@ -384,7 +470,7 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     let proof_broken = proof_state.as_ref().is_some_and(|(_, _, b)| *b);
     let mut reports = Vec::new();
     let mut pass = true;
-    if statement.is_some() && trace.is_none() || emit && (trace.is_some() || bind.is_some()) {
+    if statement.is_some() && trace.is_none() || emit && (trace.is_some() || bind.is_some() || shared.is_some()) {
         return Err(HELP.into());
     }
     let mut check = |key: &str, args: &[u64], plant, trace: Option<&replay::TraceBlock<'_>>| {
@@ -432,6 +518,16 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     } else if let Some((key, values)) = bind {
         check(key, &values, false, None)?;
     }
+    let shared_trace = match &shared {
+        Some((path, text)) => {
+            let share = m.share.ok_or("--shared needs a `share lane` in the executor")?;
+            Some(replay::shared(&m.holders()?, share.capacity, path, text)?)
+        }
+        None => None,
+    };
+    let (share_json, share_ok) = m.share(shared_trace).unwrap_or_default();
+    let share_ok = share_ok || share_json.is_empty();
+    pass &= share_ok;
     if emit {
         if !pass {
             return Err("cannot emit failing executor".into());
@@ -444,7 +540,7 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     let (proofs_json, exit_code) = if let Some((entries, all_proved, any_broken)) = proof_state {
         let field = format!(r#","proofs":[{}]"#, entries.join(","));
         pass &= all_proved;
-        let code = if !runs_ok(&reports, &pass) || any_broken {
+        let code = if !share_ok || !runs_ok(&reports, &pass) || any_broken {
             1
         } else if !all_proved {
             2
@@ -456,7 +552,7 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
         (String::new(), u8::from(!pass))
     };
     println!(
-        r#"{{"schema":"danger.plan.v1","executor":{},"root":{},"includes":[{}],"runs":[{}]{proofs_json},"pass":{pass}}}"#,
+        r#"{{"schema":"danger.plan.v1","executor":{},"root":{},"includes":[{}],"runs":[{}]{share_json}{proofs_json},"pass":{pass}}}"#,
         q(&m.executor),
         q(file),
         strings(m.files.iter()),
