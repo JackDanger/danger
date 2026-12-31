@@ -78,6 +78,13 @@ struct Model {
     arrays: Map<(u128, u128), u128>,
 }
 
+/// What a question without an answer rests on, by the numbers of its named assertions.
+pub(super) struct Rests {
+    pub few: Vec<usize>,
+    /// Those that were not to be chosen from, if it is known which of them count.
+    pub given: Option<Vec<usize>>,
+}
+
 /// Why nothing can be said. z3 is asked instead.
 struct Lost;
 
@@ -198,7 +205,7 @@ impl Own {
 
     fn search(&mut self, asked: &[N], most: u64) -> Option<Option<Model>> {
         let mut said = Vec::new();
-        let left = settled(&mut self.dag, asked.to_vec(), &mut [], &mut said);
+        let left = settled(&mut self.dag, asked.to_vec(), &mut said);
         self.work += self.dag.len() as u64;
         if left.contains(&FALSE) {
             return Some(None);
@@ -252,37 +259,90 @@ impl Own {
     }
 
     /// The numbers of a few named assertions of `script` that no assignment satisfies together with those that
-    /// have no name. None if that is not known after `most` work. Each try to do without one more takes
+    /// have no name. None if that is not known after `most` work. The tries to do without one more take about
     /// `each_most` at most.
     pub fn core(&mut self, script: &str, most: u64, each_most: u64) -> Option<Vec<usize>> {
+        self.rests(script, usize::MAX, (most, each_most)).ok().map(|rests| rests.few)
+    }
+
+    /// The same, where only the names below `choices` are chosen from. The others are given, and it says which of
+    /// them count. Without any work left, only what is seen at once counts. Otherwise whether something satisfies them
+    /// all, if that is known.
+    pub fn rests(&mut self, script: &str, choices: usize, (most, each_most): (u64, u64)) -> Result<Rests, Option<bool>> {
         // Nothing read the end of it if the answer was kept.
         self.listen(script);
+        if self.lost.is_some() {
+            return Err(None);
+        }
         let all = || self.scopes.iter().flatten();
         let plain: Vec<N> = all().filter(|(_, name)| name.is_none()).map(|(n, _)| *n).collect();
-        let (mut named, names): (Vec<N>, Vec<usize>) = all().filter_map(|(n, name)| Some((*n, (*name)?))).unzip();
-        let len = self.dag.len();
-        let left = settled(&mut self.dag, plain, &mut named, &mut Vec::new());
-        let mut bits = Bits::new(&self.dag, std::mem::take(&mut self.sat));
-        bits.bound(&left);
-        left.iter().for_each(|n| bits.assert(*n));
-        let each: Vec<Lit> = named.iter().map(|n| bits.truth(*n)).collect();
-        let small = bits.agree(literals(most));
-        let mut core = if small { bits.sat.solve(&each, most).and_then(Result::err) } else { None };
+        let (named, names): (Vec<N>, Vec<usize>) = all().filter_map(|(n, name)| Some((*n, (*name)?))).unzip();
+        let chosen: Vec<bool> = names.iter().map(|n| *n < choices).collect();
+        let mut found = self.blamed(&plain, &named, &chosen, &(0..named.len()).collect::<Vec<_>>(), (most, each_most))?;
+        let end = self.work.saturating_add(each_most);
         // The first ones stay, which are the simplest.
-        for without in each.iter().rev() {
-            let Some(all) = core.as_ref().filter(|c| c.contains(without)) else { continue };
-            let fewer: Vec<Lit> = each.iter().copied().filter(|l| l != without && all.contains(l)).collect();
-            if let Some(Err(blamed)) = bits.sat.solve(&fewer, each_most) {
-                core = Some(blamed);
+        for without in found.0.clone().into_iter().rev() {
+            if !found.0.contains(&without) || self.work >= end {
+                continue;
+            }
+            let fewer: Vec<usize> = (0..named.len()).filter(|k| !chosen[*k] || (*k != without && found.0.contains(k))).collect();
+            let left = end - self.work;
+            if let Ok(blamed) = self.blamed(&plain, &named, &chosen, &fewer, (left, left)) {
+                found = blamed;
             }
         }
-        self.work += bits.sat.work + bits.sat.vars() as u64;
-        self.sat = bits.sat.kept();
+        let numbers = |places: Vec<usize>| {
+            let mut out: Vec<usize> = places.into_iter().map(|k| names[k]).collect();
+            out.sort_unstable();
+            out
+        };
+        Ok(Rests { few: numbers(found.0), given: found.1.map(numbers) })
+    }
+
+    /// The places of a few of the `chosen` among `some` of `named` that nothing satisfies together with `plain` and the
+    /// others, in order, and those of the others that count if that is known. Otherwise whether something does, if that
+    /// is known.
+    fn blamed(&mut self, plain: &[N], named: &[N], chosen: &[bool], some: &[usize], (most, each_most): (u64, u64)) -> Result<Blamed, Option<bool>> {
+        let len = self.dag.len();
+        let mut traces = Traces::new(chosen);
+        let asked = plain.iter().map(|n| (*n, NOBODY)).chain(some.iter().map(|k| (named[*k], traces.one(*k)))).collect();
+        let left = traced(&mut self.dag, asked, &mut traces);
+        self.work += self.dag.len() as u64;
+        let split = |traces: &Traces, trace: Trace| -> (Vec<usize>, Vec<usize>) { traces.of(trace).into_iter().partition(|k| chosen[*k]) };
+        let found = match left {
+            Err(trace) => {
+                let (few, given) = split(&traces, trace);
+                Ok((few, Some(given)))
+            }
+            Ok(_) if most == 0 => Err(None),
+            Ok(left) => {
+                let sure: Vec<N> = left.iter().filter(|(_, trace)| !traces.chosen[*trace as usize]).map(|(n, _)| *n).collect();
+                let mut bits = Bits::new(&self.dag, std::mem::take(&mut self.sat));
+                bits.bound(&sure);
+                sure.iter().for_each(|n| bits.assert(*n));
+                let each: Vec<(Lit, Trace)> = left.iter().filter(|(_, trace)| traces.chosen[*trace as usize]).map(|(n, trace)| (bits.truth(*n), *trace)).collect();
+                let assumed: Vec<Lit> = each.iter().map(|(l, _)| *l).collect();
+                let said = if bits.agree(literals(most)) { bits.sat.solve(&assumed, most) } else { None };
+                let holds = said.as_ref().map(Result::is_ok);
+                let mut core = said.and_then(Result::err);
+                for without in assumed.iter().rev() {
+                    let Some(all) = core.as_ref().filter(|c| c.contains(without)) else { continue };
+                    let fewer: Vec<Lit> = assumed.iter().copied().filter(|l| l != without && all.contains(l)).collect();
+                    if let Some(Err(blamed)) = bits.sat.solve(&fewer, each_most) {
+                        core = Some(blamed);
+                    }
+                }
+                self.work += bits.sat.work + bits.sat.vars() as u64;
+                self.sat = bits.sat.kept();
+                core.map(|core| {
+                    let blamed = core.iter().filter_map(|l| Some(each.iter().find(|(e, _)| e == l)?.1));
+                    let trace = blamed.fold(NOBODY, |all, trace| traces.both(all, trace));
+                    (split(&traces, trace).0, None)
+                }).ok_or(holds)
+            }
+        };
         self.dag.cut(len);
-        let core = core?;
-        let mut out: Vec<usize> = core.iter().filter_map(|l| Some(names[each.iter().position(|e| e == l)?])).collect();
-        out.sort_unstable();
-        Some(out)
+        found
     }
 
     /// What each of `terms` is in the last model, as z3 writes it. None if one cannot be read.
@@ -466,9 +526,9 @@ fn written(width: u32, value: u128) -> String {
     }
 }
 
-/// What is left of `asked` once everything it states outright is put in place of what it equals, in
-/// `named` too. `said` gets each unknown that is gone, and what it equals.
-fn settled(dag: &mut Dag, mut asked: Vec<N>, named: &mut [N], said: &mut Vec<(N, N)>) -> Vec<N> {
+/// What is left of `asked` once everything it states outright is put in place of what it equals.
+/// `said` gets each unknown that is gone, and what it equals.
+fn settled(dag: &mut Dag, mut asked: Vec<N>, said: &mut Vec<(N, N)>) -> Vec<N> {
     for _ in 0..ROUNDS {
         let whole = dag.and(&asked);
         if whole == FALSE {
@@ -524,9 +584,6 @@ fn settled(dag: &mut Dag, mut asked: Vec<N>, named: &mut [N], said: &mut Vec<(N,
             let term = if args.is_empty() { to.get(&n).copied().filter(|is| dag.num(*is).is_some()).unwrap_or(n) } else { replaced(dag, &args, &mut to, |dag, args| dag.over(n, args)) };
             next.push(if not { dag.not(term) } else { term });
         }
-        for n in named.iter_mut() {
-            *n = replaced(dag, &[*n], &mut to, |_, args| args[0]);
-        }
         let same = gone == 0 && next == kept;
         asked = next;
         if same {
@@ -534,6 +591,177 @@ fn settled(dag: &mut Dag, mut asked: Vec<N>, named: &mut [N], said: &mut Vec<(N,
         }
     }
     asked
+}
+
+/// The places of a few choices, and those of the others that count if that is known.
+pub type Blamed = (Vec<usize>, Option<Vec<usize>>);
+
+/// Which named assertions something comes from, as a place in [`Traces`].
+type Trace = u32;
+const NOBODY: Trace = 0;
+
+/// Sets of named assertions, each kept once.
+struct Traces {
+    words: usize,
+    sets: Vec<Box<[u64]>>,
+    /// Those that may be chosen from, and for each set whether it has one of them.
+    choices: Box<[u64]>,
+    chosen: Vec<bool>,
+    known: Map<Box<[u64]>, Trace>,
+    joined: Map<(Trace, Trace), Trace>,
+}
+
+impl Traces {
+    fn new(chosen: &[bool]) -> Self {
+        let words = chosen.len().div_ceil(64);
+        let none = vec![0; words].into_boxed_slice();
+        let mut choices = none.clone();
+        (0..chosen.len()).filter(|k| chosen[*k]).for_each(|k| choices[k / 64] |= 1 << (k % 64));
+        Traces { words, sets: vec![none.clone()], choices, chosen: vec![false], known: [(none, NOBODY)].into_iter().collect(), joined: Map::default() }
+    }
+
+    fn kept(&mut self, set: Box<[u64]>) -> Trace {
+        if let Some(known) = self.known.get(&set) {
+            return *known;
+        }
+        let trace = self.sets.len() as Trace;
+        self.chosen.push(set.iter().zip(&self.choices).any(|(a, b)| a & b != 0));
+        self.sets.push(set.clone());
+        self.known.insert(set, trace);
+        trace
+    }
+
+    fn one(&mut self, k: usize) -> Trace {
+        let mut set = vec![0; self.words].into_boxed_slice();
+        set[k / 64] |= 1 << (k % 64);
+        self.kept(set)
+    }
+
+    fn both(&mut self, a: Trace, b: Trace) -> Trace {
+        if a == b || b == NOBODY {
+            return a;
+        }
+        if a == NOBODY {
+            return b;
+        }
+        let pair = (a.min(b), a.max(b));
+        if let Some(known) = self.joined.get(&pair) {
+            return *known;
+        }
+        let set = self.sets[a as usize].iter().zip(&self.sets[b as usize]).map(|(a, b)| a | b).collect();
+        let out = self.kept(set);
+        self.joined.insert(pair, out);
+        out
+    }
+
+    fn of(&self, trace: Trace) -> Vec<usize> {
+        let set = &self.sets[trace as usize];
+        (0..self.words * 64).filter(|k| set[k / 64] >> (k % 64) & 1 == 1).collect()
+    }
+}
+
+/// [`settled`], where each assertion says what it comes from: what is left, or what a contradiction comes from.
+fn traced(dag: &mut Dag, mut asked: Vec<(N, Trace)>, traces: &mut Traces) -> Result<Vec<(N, Trace)>, Trace> {
+    for _ in 0..ROUNDS {
+        // What is said by fewer comes first, so that what others say too is not blamed on them.
+        asked.sort_by_key(|(_, trace)| traces.chosen[*trace as usize]);
+        let mut said: Map<N, Trace> = Map::default();
+        let mut units: Vec<(N, Trace)> = Vec::with_capacity(asked.len());
+        let mut open: Vec<(N, Trace)> = asked.iter().rev().copied().collect();
+        while let Some((a, trace)) = open.pop() {
+            if a == TRUE || said.contains_key(&a) {
+                continue;
+            }
+            if a == FALSE {
+                return Err(trace);
+            }
+            if dag.at(a).op == Op::And {
+                open.extend(dag.at(a).args.iter().rev().map(|n| (*n, trace)));
+                continue;
+            }
+            let not = dag.not(a);
+            if let Some(other) = said.get(&not) {
+                return Err(traces.both(trace, *other));
+            }
+            said.insert(a, trace);
+            units.push((a, trace));
+        }
+        let mut to: Map<N, (N, Trace)> = Map::default();
+        let mut rest = Vec::with_capacity(units.len());
+        for (a, trace) in units {
+            match valued(dag, a).filter(|(var, _)| !to.contains_key(var)) {
+                Some((var, is)) => drop(to.insert(var, (is, trace))),
+                None => rest.push((a, trace)),
+            }
+        }
+        let mut within: Map<N, ()> = Map::default();
+        let mut kept = Vec::with_capacity(rest.len());
+        'next: for (a, trace) in rest {
+            for (var, is) in equated(dag, a) {
+                if to.contains_key(&var) || within.contains_key(&var) {
+                    continue;
+                }
+                let below = dag.below(&[is], |_| false);
+                let vars: Vec<N> = below.iter().copied().filter(|n| dag.at(*n).op == Op::Var).collect();
+                if below.len() <= LARGE && !vars.iter().any(|v| *v == var || to.contains_key(v)) {
+                    within.extend(vars.into_iter().map(|v| (v, ())));
+                    to.insert(var, (is, trace));
+                    continue 'next;
+                }
+            }
+            kept.push((a, trace));
+        }
+        let gone = to.len();
+        for &(a, trace) in &kept {
+            let node = dag.at(a);
+            let (n, is) = if node.op == Op::Not { (node.args[0], FALSE) } else { (a, TRUE) };
+            to.entry(n).or_insert((is, trace));
+        }
+        let mut next = Vec::with_capacity(kept.len());
+        for &(a, trace) in &kept {
+            let node = dag.at(a);
+            let (n, not) = if node.op == Op::Not { (node.args[0], true) } else { (a, false) };
+            let args = dag.at(n).args.clone();
+            let (term, from) = if args.is_empty() {
+                to.get(&n).copied().filter(|(is, _)| dag.num(*is).is_some()).unwrap_or((n, NOBODY))
+            } else {
+                for below in dag.below(&args, |n| to.contains_key(&n)) {
+                    let old = dag.at(below).args.clone();
+                    let (new, from) = placed(&old, &to, traces);
+                    let term = if new[..] == old[..] { below } else { dag.over(below, &new) };
+                    to.insert(below, (term, from));
+                }
+                let (new, from) = placed(&args, &to, traces);
+                (dag.over(n, &new), from)
+            };
+            next.push((if not { dag.not(term) } else { term }, traces.both(trace, from)));
+        }
+        let same = gone == 0 && next.iter().map(|(n, _)| n).eq(kept.iter().map(|(n, _)| n));
+        asked = next;
+        if same {
+            break;
+        }
+    }
+    if let Some((_, trace)) = asked.iter().find(|(n, _)| *n == FALSE) {
+        return Err(*trace);
+    }
+    Ok(asked)
+}
+
+/// What `to` puts in place of `args`, and what that comes from.
+fn placed(args: &[N], to: &Map<N, (N, Trace)>, traces: &mut Traces) -> (Vec<N>, Trace) {
+    let mut from = NOBODY;
+    let new = args
+        .iter()
+        .map(|a| match to.get(a) {
+            Some((is, trace)) => {
+                from = traces.both(from, *trace);
+                *is
+            }
+            None => *a,
+        })
+        .collect();
+    (new, from)
 }
 
 /// Whether `n` is what [`DIVIDED`] rules out.

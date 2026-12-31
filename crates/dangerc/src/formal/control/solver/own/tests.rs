@@ -293,7 +293,7 @@ fn reads_agree_as_needed_or_all_at_once() {
         own.listen(&script);
         let asked: Vec<N> = own.scopes.iter().flatten().map(|(n, _)| *n).collect();
         let mut put = Vec::new();
-        let left = settled(&mut own.dag, asked.clone(), &mut [], &mut put);
+        let left = settled(&mut own.dag, asked.clone(), &mut put);
         let answers = [false, true].map(|needed| {
             let mut bits = Bits::new(&own.dag, Sat::default());
             left.iter().for_each(|n| bits.assert(*n));

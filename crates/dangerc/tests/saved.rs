@@ -728,7 +728,8 @@ fn a_search_for_a_proof_of_paxos_asks_over_integers() {
 }
 
 /// A search beside one with every size held asks first whether a lemma that counts processes fails at every size. An
-/// outline at every size, with all claims, would take 100 million units here to find no proof.
+/// outline at every size, with all claims, would take 100 million units here to find no proof. The attempt with the
+/// size held asks for the built-in claims too, and that one is not made again.
 #[test]
 fn an_outline_at_every_size_waits_for_the_lemma_that_counts() {
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
@@ -737,7 +738,9 @@ fn an_outline_at_every_size_waits_for_the_lemma_that_counts() {
     let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--fresh"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
     let trace = String::from_utf8_lossy(&out.stderr);
     let asked: Vec<&str> = trace.lines().filter_map(|l| l.strip_prefix("danger prove: attempt with an outline")?.split(", overflow").next()).collect();
-    assert_eq!(asked, [" with PARTICIPANTS held", " at a few claims"], "{trace}");
+    assert_eq!(asked, [" at a few claims"], "{trace}");
+    let whole = trace.lines().filter(|l| l.starts_with("danger prove: attempt at the built-in claims with PARTICIPANTS held,")).count();
+    assert_eq!(whole, 1, "{trace}");
     let facts = |proof: &str| proof.lines().filter(|l| !l.starts_with("//")).collect::<Vec<_>>().join("\n").split("trail {").next().map(str::to_owned);
     assert_eq!(facts(&dir.proof().unwrap()), facts(&read("two_phase_commit.proof")));
 }

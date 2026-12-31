@@ -665,8 +665,8 @@ pub enum Source {
     /// prove these facts only if told to.
     Outline { helped: bool },
     /// The same without the lemmas' help, and these facts, to see whether one of these claims fails even so. Nothing
-    /// is proved here.
-    Doubted(Vec<usize>, Vec<Fact>),
+    /// is proved here. Either looks for facts itself as well, or takes these for granted without a look.
+    Doubted { few: Vec<usize>, facts: Vec<Fact>, looks: bool },
     /// From the states in which a step breaks a claim, one after the other.
     Search,
     /// The linear relations and remainders that the states of small runs meet, or those with bounds
@@ -700,7 +700,8 @@ impl Source {
             Source::Plain => "with plain guesses",
             Source::Demanded(..) => "worked back from a built-in claim",
             Source::Outline { .. } => "with an outline",
-            Source::Doubted(..) => "with an outline at a few claims",
+            Source::Doubted { looks: true, .. } => "with an outline at a few claims",
+            Source::Doubted { .. } => "at a few claims with facts taken for granted",
             Source::Given(_) => "with given facts",
             Source::Timed(_) => "with a deadline",
             Source::Sifted => "at the guesses alone",
@@ -755,7 +756,7 @@ pub fn run(
 ) -> Result<(Outcome, Terms), Halt> {
     let mut search = Search::new(system, terms, goals, meter);
     search.integral = plan.reduce.is_none() || matches!(plan.source, Source::Given(_) | Source::Checked(..));
-    search.only = if let Source::Doubted(few, _) = &plan.source { Some(few.iter().copied().collect()) } else { None };
+    search.only = if let Source::Doubted { few, .. } = &plan.source { Some(few.iter().copied().collect()) } else { None };
     search.trims = plan.reduce.is_some() && matches!(plan.source, Source::Given(_));
     let outcome = search.go(overflow, plan, refuted.clone())?;
     Ok((outcome, search.terms))
@@ -900,7 +901,7 @@ impl Search<'_, '_> {
                 self.unrefuted(&mut pool)?;
                 pool
             }
-            Source::Outline { .. } | Source::Doubted(..) => {
+            Source::Outline { .. } | Source::Doubted { looks: true, .. } => {
                 let mut pool = plain::guesses(&mut self.terms, system, true);
                 pool.retain(|f| messages::obvious(system, &self.terms, f));
                 self.walk(FEW, &mut failures)?;
@@ -909,11 +910,12 @@ impl Search<'_, '_> {
                     failures.clear();
                 }
                 self.unrefuted(&mut pool)?;
-                if let Source::Doubted(_, more) = &plan.source {
+                if let Source::Doubted { facts: more, .. } = &plan.source {
                     pool.extend(more.iter().filter(|f| builtin::fits(system, f)).cloned());
                 }
                 pool
             }
+            Source::Doubted { facts, looks: false, .. } => facts.iter().filter(|f| builtin::fits(system, f)).cloned().collect(),
             Source::Given(facts) | Source::Checked(facts, ..) => {
                 // A run that gets to code that the prover cannot read shows that no search helps.
                 let mut sites = system.stops.iter().flat_map(|s| &s.sites);
@@ -1014,7 +1016,7 @@ impl Search<'_, '_> {
                 if (0..self.goals.len()).any(|g| !self.goals[g].helper && !failures.contains_key(&g)) { self.directed(overflow, &failures, Vec::new(), &[])? } else { Vec::new() }
             }
         };
-        let alone = matches!(plan.source, Source::Outline { helped: false } | Source::Doubted(..));
+        let alone = matches!(plan.source, Source::Outline { helped: false } | Source::Doubted { .. });
         phase.ends("guesses");
         let mut cases = self.cases(&pool, overflow, alone)?;
         let start = self.start(&pool, overflow)?;
@@ -1033,7 +1035,7 @@ impl Search<'_, '_> {
         if !alone && !system.world.mail.families.is_empty() {
             self.asides(&mut cases, &pool, overflow)?;
         }
-        if alone {
+        if alone && !matches!(plan.source, Source::Doubted { looks: false, .. }) {
             self.settle(&start, &mut cases, &mut alive, &covers, &vec![false; self.goals.len()], firm)?;
         }
         loop {
@@ -1046,7 +1048,7 @@ impl Search<'_, '_> {
                 self.discharge(&mut cases, &alive, &proving)?;
             }
             if round == 0 && !system.world.mail.families.is_empty() {
-                let asked: Vec<bool> = proving.iter().zip(self.goals).map(|(p, goal)| *p && (!goal.given || plan.reduce.is_some())).collect();
+                let asked: Vec<bool> = self.goals.iter().enumerate().map(|(g, goal)| proving[g] && !self.is_apart(g) && (!goal.given || plan.reduce.is_some())).collect();
                 self.focus(&mut cases, &pool, &alive, &asked, overflow)?;
             }
             phase.ends("focusing");
@@ -1076,7 +1078,9 @@ impl Search<'_, '_> {
                 failures.insert(g, Failure { round, ..failure });
             }
             if plan.say == Say::First && failures.keys().any(|g| !self.goals[*g].helper) {
-                return Ok(Outcome { failures, helpers: Vec::new(), open: BTreeSet::new(), facts: None, builtins: Vec::new() });
+                // Whoever doubts a claim asks again beside these.
+                let helpers = if self.only.is_some() { pool.into_iter().zip(alive).filter(|(_, alive)| *alive).map(|(fact, _)| fact).collect() } else { Vec::new() };
+                return Ok(Outcome { failures, helpers, open: BTreeSet::new(), facts: None, builtins: Vec::new() });
             }
             round += 1;
         }

@@ -428,7 +428,9 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
         {
             continue;
         }
-        if shared && !sifted.contains_key(pinned) {
+        // A proof up to an overflow is one of every run where nothing overflows.
+        let whole = all.whole.as_ref().filter(|whole| before.is_none() && whole.0 == pinned && (overflow == Overflow::Excluded || !whole.1.overflows)).map(|whole| whole.1.clone());
+        if whole.is_none() && shared && !sifted.contains_key(pinned) {
             spent = false;
             let meter = Meter::new(all.left / 2, all.guard);
             let tried = all.once(pinned, &Plan { source: Source::Sifted, reduce: None, say: Say::Names }, Overflow::Wraps, seeds, &meter);
@@ -455,7 +457,10 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
         let plan = Plan { source, reduce, say: Say::Names };
         // If it takes its whole half, and so does one for each other size after it, facts are worked back next.
         let others = contexts.iter().skip_while(|c| **c != pinned).count();
-        let tried = if ahead.is_none() && all.job.reduce.is_some() && (!mailboxes || turn + 1 == turns) {
+        let costly = whole.is_some();
+        let tried = if let Some(whole) = whole {
+            Ok(whole)
+        } else if ahead.is_none() && all.job.reduce.is_some() && (!mailboxes || turn + 1 == turns) {
             let mut then = found.clone();
             super::meanwhile(all, |all| assuming(all, pinned, &plan, overflow, seeds, &meter), |mut own| {
                 own.left >>= others;
@@ -472,7 +477,7 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
                 }
                 found.add(tried.answers);
                 let news: BTreeSet<Id> = quick.wanting().difference(&found.wanting()).copied().collect();
-                if reduce.is_some() && !news.is_empty() && meter.spent() > scale(COSTLY) {
+                if reduce.is_some() && !news.is_empty() && (costly || meter.spent() > scale(COSTLY)) {
                     spelled(all, &mut quick, &news, (pinned, overflow, most), seeds, tried.facts.sites)?;
                 }
                 witnessed.insert((pinned.to_vec(), overflow == Overflow::Excluded), tried.helpers);

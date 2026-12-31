@@ -405,6 +405,13 @@ fn a_fact_names_the_variant_of_an_enum_with_fields() {
     assert_eq!(all[1], "(p.state != Mood::Idle && p.state != Mood::Gone)");
     assert_eq!(all[4], "(p.state == Mood::Idle || p.state == Mood::Gone)");
     assert_eq!(text(Order::Eq, 3), None);
+    let shown = super::super::facts::view(&terms, &system.state);
+    let held: Vec<&String> = shown.slots[0].locals.keys().filter(|name| name.starts_with("state.")).collect();
+    assert!(!held.is_empty());
+    for name in held {
+        let fact = Clause::new(vec![Who::Slot(0)], Vec::new(), vec![Atom::Compare(Order::Eq, Word::Local(0, name.clone()), Word::Number(3))]);
+        assert_eq!(written::fact(&terms, &system, &written::Names::new(&system), &fact), None, "{name}");
+    }
     if live_z3() {
         let later = all.map(|text| format!("!p.at(\"let v = load x\") || {text}"));
         let fates = fates(source, &later.each_ref().map(String::as_str));

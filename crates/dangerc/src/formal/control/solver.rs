@@ -1023,6 +1023,19 @@ impl Solver {
         found
     }
 
+    /// What the question rests on, if it is found without z3 that it has no answer: a few of the assertions named `h{n}`
+    /// with `n` below `choices`, and those of the other named ones that count, where that is known. Otherwise whether
+    /// it has one, if that is known. With `glance` only what is seen at once counts.
+    pub fn rests(&mut self, choices: usize, glance: bool, meter: &Meter) -> Result<Result<own::Blamed, Option<bool>>, Halt> {
+        if self.off {
+            return Ok(Err(None));
+        }
+        let most = if glance { 0 } else { scale(CORE) };
+        let found = self.own.rests(&self.script, choices, (most, most.min(scale(MOST))));
+        meter.charge(self.own.work() / SCALE)?;
+        Ok(found.map(|rests| (rests.few, rests.given)))
+    }
+
     /// Like [`Self::check`], but gives up as soon as z3 does not see the answer at once.
     pub fn check_once(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
         let ladder = if self.divides() { &[(FLAT, LADDER[0].1)] } else { &LADDER[..1] };

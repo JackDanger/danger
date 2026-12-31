@@ -121,6 +121,21 @@ pub fn local(who: &str, name: &str) -> String {
     }
 }
 
+/// Whether `rest`, which goes on from the name of `v`, reads what a variant of an enum holds. A source reads that
+/// only in a pattern.
+fn buried(v: &Val, rest: &str) -> bool {
+    let within = |v: &Val, step: &str| rest.strip_prefix(step).is_some_and(|rest| buried(v, rest));
+    match v {
+        Val::Enum { .. } => rest.starts_with('.'),
+        Val::Struct(_, fields) => fields.iter().any(|(f, v)| within(v, &format!(".{f}"))),
+        Val::Array(parts) => parts.iter().enumerate().any(|(k, v)| within(v, &format!("[{k}]"))),
+        Val::Tuple(parts) => parts.iter().enumerate().any(|(k, v)| within(v, &format!(".{k}"))),
+        Val::Option { inner, .. } => within(inner, ".unwrap()"),
+        Val::Result { good, bad, .. } => within(good, ".unwrap()") || within(bad, ".unwrap_err()"),
+        _ => false,
+    }
+}
+
 /// The value of a word as the source writes it.
 pub fn number(shape: Shape, value: u64) -> String {
     match shape {
@@ -322,11 +337,20 @@ impl Writer<'_, '_> {
         }
     }
 
+    /// Whether the source can read the word `name` of the process in `slot`, or of all.
+    fn is_readable(&self, slot: Option<usize>, name: &str) -> bool {
+        let state = &self.system.state;
+        let of = |known: Option<&Val>, first: &str| known.is_some_and(|v| buried(v, &name[first.len()..]));
+        let first = name.split(['.', '[', ' ']).next().unwrap_or(name);
+        !of(slot.map_or_else(|| state.globals.get(first), |slot| state.slots[slot].locals.get(first)), first)
+    }
+
     /// The text of `w`, whose neighbour in the fact has the shape `beside`.
     fn word(&mut self, w: &Word, beside: Option<Shape>) -> Option<String> {
         let system = self.system;
         Some(match w {
             Word::Global(name) if of_network(&format!("__{name}")) => self.total(name, None)?,
+            Word::Global(name) if !self.is_readable(None, name) => return None,
             Word::Global(name) => {
                 self.when.extend(guards(name, str::to_owned, |n| self.view.globals.contains_key(n)));
                 global(self.system, name)
@@ -335,6 +359,9 @@ impl Writer<'_, '_> {
                 let slot = self.picked[*role];
                 if of_network(name) {
                     return self.total(name, Some(&self.names.process(self.terms, system, slot, *role)));
+                }
+                if !self.is_readable(Some(slot), name) {
+                    return None;
                 }
                 let locals = &self.view.slots[slot].locals;
                 let (t, shape) = *locals.get(name)?;

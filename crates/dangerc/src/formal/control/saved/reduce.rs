@@ -212,7 +212,7 @@ fn without(
             shown => shown?,
         };
         match (shown, need.owner) {
-            (Some(used), _) => drop(changed.insert(n, used)),
+            (Some((used, _)), _) => drop(changed.insert(n, used)),
             (None, Some(fact)) if text.contains_key(&fact) || matches!(fact, Item::Count(..)) => {
                 gone.insert(fact);
                 left.remove(&fact);
@@ -254,7 +254,7 @@ fn grown<'k>(search: &Search<'_, '_>, kept: &'k Kept<'k>, from: &BTreeSet<Item>,
             for (mut need, used) in now.into_iter().zip(used) {
                 let Some((used, base)) = used.flatten() else {
                     let whole: BTreeSet<Item> = (0..kept.pool.len()).filter(|k| kept.alive[*k]).map(Item::Fact).chain(from.iter().copied()).collect();
-                    let used = support(search, &mut search.guide()?, kept.meter, &need, &whole, &Cost { needed, text })?.unwrap_or_default();
+                    let used = support(search, &mut search.guide()?, kept.meter, &need, &whole, &Cost { needed, text })?.unwrap_or_default().0;
                     let about = used.iter().find_map(|i| if let Item::Fact(k) = i { (!text.contains_key(i)).then_some(&kept.pool[*k]) } else { None });
                     let claim = wanted.iter().find(|w| need.owner.is_none_or(|o| reached(&needs, BTreeSet::from([**w])).contains(&o)));
                     if let Some(fact) = about {
@@ -392,20 +392,20 @@ type Rests = (BTreeSet<Item>, Option<Vec<T>>);
 
 /// What `need` rests on, or nothing if `from` does not prove it.
 fn rests(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, from: &BTreeSet<Item>, cost: &Cost<'_>) -> Result<Option<Rests>, Halt> {
+    let known = known(search, need, from, cost).map(|(used, base)| (used, Need { base, shown: need.shown.clone(), used: BTreeSet::new(), ..*need }));
     // Most steps keep a fact by the fact itself, which others need already.
     let itself: BTreeSet<Item> = need.owner.into_iter().filter(|o| from.contains(o)).collect();
-    if !itself.is_empty() && shown(search, z3, meter, need, &itself)? {
-        return Ok(Some((itself, None)));
+    if !itself.is_empty() {
+        let need = known.as_ref().map_or(need, |(_, bare)| bare);
+        if let Core::Of(core, base) = seen(search, z3, meter, need, &itself, cost, true)? {
+            return Ok(Some((core, base.or_else(|| Some(need.base.clone())))));
+        }
     }
-    let Some((used, base)) = known(search, need, from, cost) else {
-        return Ok(support(search, z3, meter, need, from, cost)?.map(|used| (used, None)));
-    };
-    let bare = Need { base, shown: need.shown.clone(), used: BTreeSet::new(), ..*need };
-    if let Core::Of(core) = core(search, z3, meter, &bare, &used, cost)? {
-        return Ok(Some((core, Some(bare.base))));
+    let Some((used, bare)) = known else { return support(search, z3, meter, need, from, cost) };
+    if let Core::Of(core, base) = core(search, z3, meter, &bare, &used, cost)? {
+        return Ok(Some((core, base.or(Some(bare.base)))));
     }
-    let few = if let Core::Of(core) = core(search, z3, meter, need, &used, cost)? { core } else { used };
-    Ok(Some((few, None)))
+    Ok(Some(if let Core::Of(core, base) = core(search, z3, meter, need, &used, cost)? { (core, base) } else { (used, None) }))
 }
 
 /// What `each` says of all of `jobs`, several at a time. Those after one whose answer is the `last`
@@ -448,28 +448,45 @@ const ABREAST: usize = 8;
 
 /// What the solver says that a step rests on.
 enum Core {
-    Of(BTreeSet<Item>),
+    /// These, and as much of the step as [`Rests`] says.
+    Of(BTreeSet<Item>, Option<Vec<T>>),
     /// All the items together do not prove it.
     Fails,
     Unsaid,
 }
 
-/// Whether it is seen without z3 that nothing breaks `need` where all of `among` holds.
-fn shown(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, among: &BTreeSet<Item>) -> Result<bool, Halt> {
+/// Those of `among` that prove `need`, and as much of the step as counts, if that is found without z3. With `glance`
+/// only if it is seen at once.
+fn seen(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, among: &BTreeSet<Item>, cost: &Cost<'_>, glance: bool) -> Result<Core, Halt> {
     let terms = &search.terms;
-    let from = assumed(search, need, among);
+    let mut from = assumed(search, need, among);
+    from.sort_by_key(|(i, _)| cost.of(*i));
+    let base = parts(terms, &need.base);
     let (mut declared, mut text) = (Set::default(), String::new());
-    let given = need.base.iter().chain(from.iter().map(|(_, t)| t));
-    given.clone().chain(&need.shown).for_each(|t| terms.declare(*t, &mut declared, &mut text));
-    given.for_each(|t| text.push_str(&format!("(assert {})\n", terms.text(*t))));
+    let given = || base.iter().chain(from.iter().map(|(_, t)| t));
+    given().chain(&need.shown).for_each(|t| terms.declare(*t, &mut declared, &mut text));
+    let choices = from.len();
+    for (n, t) in from.iter().map(|(_, t)| t).chain(&base).enumerate() {
+        text.push_str(&format!("(assert (! {} :named h{n}))\n", terms.text(*t)));
+    }
     text.push_str(&need.broken(terms));
     z3.reset()?;
     z3.send(&text)?;
-    Ok(z3.seems(meter)? == Some(Verdict::Unsat))
+    let (few, given) = match z3.rests(choices, glance, meter)? {
+        Ok(found) => found,
+        Err(Some(true)) => return Ok(Core::Fails),
+        Err(_) => return Ok(Core::Unsaid),
+    };
+    let few = few.into_iter().filter_map(|n| from.get(n)).map(|(i, _)| *i).collect();
+    Ok(Core::Of(few, given.map(|all| all.into_iter().filter_map(|n| base.get(n - choices)).copied().collect())))
 }
 
 /// Those of `among` that the solver says it used to prove `need`.
 fn core(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, among: &BTreeSet<Item>, cost: &Cost<'_>) -> Result<Core, Halt> {
+    let seen = seen(search, z3, meter, need, among, cost, false)?;
+    if !matches!(seen, Core::Unsaid) {
+        return Ok(seen);
+    }
     let terms = &search.terms;
     let mut from = assumed(search, need, among);
     // A core keeps the first ones where it can.
@@ -488,7 +505,7 @@ fn core(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>
     z3.reset()?;
     z3.send(&text)?;
     Ok(match z3.check(meter)? {
-        Verdict::Unsat => z3.core()?.map_or(Core::Unsaid, |names| Core::Of(names.into_iter().filter_map(|n| from.get(n)).map(|(i, _)| *i).collect())),
+        Verdict::Unsat => z3.core()?.map_or(Core::Unsaid, |names| Core::Of(names.into_iter().filter_map(|n| from.get(n)).map(|(i, _)| *i).collect(), None)),
         Verdict::Sat => Core::Fails,
         Verdict::Unknown => Core::Unsaid,
     })
@@ -498,10 +515,10 @@ fn core(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>
 ///
 /// Each state that still breaks the goal asks for one more item that rules it out. An item that
 /// other steps need already comes first, then the one that is shortest to read.
-fn support(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, among: &BTreeSet<Item>, cost: &Cost<'_>) -> Result<Option<BTreeSet<Item>>, Halt> {
+fn support(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, among: &BTreeSet<Item>, cost: &Cost<'_>) -> Result<Option<Rests>, Halt> {
     if !search.system.world.mail.families.is_empty() {
         match core(search, z3, meter, need, among, cost)? {
-            Core::Of(used) => return Ok(Some(used)),
+            Core::Of(used, base) => return Ok(Some((used, base))),
             Core::Fails => return Ok(None),
             Core::Unsaid => {}
         }
@@ -544,7 +561,7 @@ fn support(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<
         }
     }
     if used.len() < 2 {
-        return Ok(Some(used));
+        return Ok(Some((used, None)));
     }
     let mut order: Vec<Item> = used.into_iter().collect();
     order.sort_by_key(|i| std::cmp::Reverse(cost.of(*i)));
@@ -555,7 +572,7 @@ fn support(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<
         z3.send("(pop)\n")?;
         Ok(verdict == Verdict::Unsat)
     })?;
-    Ok(kept.map(|k| k.into_iter().collect()))
+    Ok(kept.map(|k| (k.into_iter().collect(), None)))
 }
 
 /// What an item costs a proof that has `needed` already.
