@@ -202,7 +202,10 @@ fn uncovered(program: &Program) -> Option<String> {
 
 /// A spec of one number, whose actions neither promise to happen nor claim anything.
 fn spec(spec: &Spec, constants: &Names) -> Option<String> {
-    let Spec { name, vars, actions, invariants, properties, covers, lemmas: _, line: _ } = spec;
+    let Spec { name, vars, actions, invariants, properties, covers, lemmas: _, normal, line: _ } = spec;
+    if let Some(f) = normal {
+        return Some(format!("`normal {f}` of `{name}`"));
+    }
     let said = |what: &str| Some(format!("{what} `spec {name}`"));
     let mut names = constants.clone();
     names.extend(vars.iter().map(|v| &v.name));

@@ -372,6 +372,13 @@ fn check_predicates(program: &Program) -> Result<()> {
             return Err(Error::at(r.line, format!("spec `{}` has no variable `{extra}`", r.spec)));
         }
     }
+    for spec in &program.specs {
+        if let Some(f) = &spec.normal {
+            if !program.rust_items.iter().any(|i| i.keyword == "fn" && i.name.as_deref() == Some(f.as_str())) {
+                return Err(Error::at(spec.line, format!("`normal {f}` in `spec {}`: no function `{f}`", spec.name)));
+            }
+        }
+    }
     let mut abs_specs = BTreeSet::new();
     for abs in &program.abstractions {
         let Some(spec) = program.specs.iter().find(|s| s.name == abs.spec) else {

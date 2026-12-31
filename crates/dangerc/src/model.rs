@@ -201,7 +201,7 @@ pub fn generated(
     for spec in &program.specs {
         // The specs that refine it: their states bound its search as the program's do.
         let sources: Vec<&str> = program.spec_refinements.iter().filter(|r| r.spec == spec.name).filter_map(|r| r.from.as_deref()).collect();
-        out.push_str(&spec_code(program, spec, &program.refinements, &sources, &crate::vacuity::fixed_names(program), &names)?);
+        out.push_str(&spec_code(program, spec, &program.refinements, &sources, &crate::vacuity::fixed_names(program), &names, constraints)?);
         out.push_str(&spec_refinement_code(spec, program));
     }
 

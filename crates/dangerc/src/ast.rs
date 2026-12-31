@@ -535,6 +535,8 @@ pub struct Spec {
     pub properties: Vec<Property>,
     /// `cover NAME: EXPR;` in the spec. See [`Program::covers`].
     pub covers: Vec<Invariant>,
+    /// `normal FN;`: canonical state normalizer applied when comparing states.
+    pub normal: Option<String>,
     pub line: u32,
 }
 

@@ -124,6 +124,9 @@ trait Table: Sync {
     fn mir_decides(&self) -> bool;
     fn stands_apart(&self, invariant: &str, pid: usize) -> bool;
     fn weak_orderings(&self) -> bool;
+    fn has_normal(&self) -> bool;
+    fn normalize(&self, s: State) -> State;
+    fn stubborn_table(&self) -> Option<super::PorTable>;
     fn rows(&self) -> Option<Rows<State>>;
     fn can_send_state(&self) -> bool;
     fn steps(&self, s: &State, pid: usize) -> Option<Vec<State>>;
@@ -277,6 +280,18 @@ impl<M: Model<State: 'static>> Table for Of<M> {
         M::weak_orderings()
     }
 
+    fn has_normal(&self) -> bool {
+        M::has_normal()
+    }
+
+    fn normalize(&self, s: State) -> State {
+        State::of(M::normalize(s.get::<M::State>().clone()))
+    }
+
+    fn stubborn_table(&self) -> Option<super::PorTable> {
+        M::stubborn_table()
+    }
+
     fn steps(&self, s: &State, pid: usize) -> Option<Vec<State>> {
         Some(M::steps(s.get(), pid)?.into_iter().map(State::of).collect())
     }
@@ -408,6 +423,18 @@ impl Model for Named {
 
     fn weak_orderings() -> bool {
         table().weak_orderings()
+    }
+
+    fn has_normal() -> bool {
+        table().has_normal()
+    }
+
+    fn normalize(s: State) -> State {
+        table().normalize(s)
+    }
+
+    fn stubborn_table() -> Option<super::PorTable> {
+        table().stubborn_table()
     }
 
     fn steps(s: &State, pid: usize) -> Option<Vec<State>> {

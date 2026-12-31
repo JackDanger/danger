@@ -3364,3 +3364,67 @@ fn linearization_rejects_invalid_repeated_declarations() {
         assert!(err.contains(reason), "{point}: {err}");
     }
 }
+
+#[test]
+fn spec_normal_form_and_stubborn_por_reduce_states_and_keep_violations() {
+    let p = Project::new("normal_por");
+    p.file("m.dg", r#"
+        variant bad;
+        fn canon(a: &[u64; 3]) -> [u64; 3] {
+            let mut b = *a;
+            b.sort();
+            b
+        }
+        spec Workers {
+            normal canon;
+            var w: [u64; 3] = [0, 0, 0];
+            action inc0() when w[0] < 3 { w[0] += 1; }
+            action inc1() when w[1] < 3 { w[1] += 1; }
+            action inc2() when w[2] < 3 { w[2] += 1; }
+            invariant ok: !bad || w[2] < 3;
+        }
+        expect [] spec Workers => pass;
+        expect [bad] spec Workers => violates ok;
+    "#);
+    stdout(p.run(&["test", "m.dg"]));
+
+    p.file("por.dg", r#"
+        variant bad;
+        spec Disjoint {
+            var w: [u64; 4] = [0, 0, 0, 0];
+            action a0() when w[0] < 4 { w[0] += 1; }
+            action a1() when w[1] < 4 { w[1] += 1; }
+            action a2() when w[2] < 4 { w[2] += 1; }
+            action a3() when w[3] < 4 { w[3] += 1; }
+            invariant ok: !bad || w[3] < 4;
+        }
+    "#);
+    let states_of = |out: &str| -> usize {
+        let line = out.lines().find(|l| l.starts_with("RESULT:")).unwrap_or(out);
+        line.split_whitespace()
+            .zip(line.split_whitespace().skip(1))
+            .find(|(_, next)| *next == "states,")
+            .and_then(|(n, _)| n.parse().ok())
+            .unwrap_or_else(|| panic!("no state count in:\n{out}"))
+    };
+    let por_out = stdout(p.run(&["check", "por.dg", "--spec", "Disjoint"]));
+    let full_out = stdout(p.run(&["check", "por.dg", "--spec", "Disjoint", "--", "--no-por"]));
+    let (por_n, full_n) = (states_of(&por_out), states_of(&full_out));
+    assert_eq!(full_n, 625, "{full_out}");
+    assert!(por_n * 5 <= full_n, "expected >5x POR reduction, got {por_n} vs {full_n}\n{por_out}");
+
+    let bug_por = p.run(&["check", "por.dg", "--spec", "Disjoint", "--variant", "bad"]);
+    let bug_full = p.run(&["check", "por.dg", "--spec", "Disjoint", "--variant", "bad", "--", "--no-por"]);
+    assert_eq!(bug_por.status.code(), Some(1));
+    assert_eq!(bug_full.status.code(), Some(1));
+
+    p.file("bad_normal.dg", r#"
+        spec S {
+            normal missing_fn;
+            var x: u64 = 0;
+            action inc() { x += 1; }
+        }
+    "#);
+    let err = error(p.run(&["check", "bad_normal.dg", "--spec", "S"]));
+    assert!(err.contains("no function `missing_fn`"), "{err}");
+}

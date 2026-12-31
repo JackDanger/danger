@@ -416,6 +416,109 @@ fn relabelings_are_distinct_and_unlike_starts_are_left_alone() {
     assert!(Symmetry::of::<Slots<true>>().is_none());
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct SymAsymModel;
+
+impl Model for SymAsymModel {
+    type State = [u8; 3];
+    fn init() -> Self::State { [0, 0, 0] }
+    fn processes(_: &Self::State) -> usize { 3 }
+    fn process_name(pid: usize) -> String { format!("p{pid}") }
+    fn is_daemon(_: usize) -> bool { false }
+    fn is_fair(_: usize) -> bool { false }
+    fn is_done(s: &Self::State, pid: usize) -> bool { s[pid] >= 2 }
+    fn step(s: &mut Self::State, pid: usize, _: &mut Oracle) -> Status {
+        if s[pid] >= 2 { return Status::Done; }
+        s[pid] += 1;
+        Status::Ran
+    }
+    fn location(_: &Self::State, _: usize) -> String { String::new() }
+    fn describe(s: &Self::State) -> Vec<(String, String)> { vec![("s".into(), format!("{s:?}"))] }
+    fn invariants() -> Vec<Invariant<Self::State>> {
+        vec![Invariant { name: "only_p2_under_2".into(), holds: Box::new(|s| s[2] < 2) }]
+    }
+    fn properties() -> Vec<LeadsTo<Self::State>> { Vec::new() }
+    fn refinements() -> Vec<Box<dyn Refinement<Self::State>>> { Vec::new() }
+    fn interchangeable(_: &Self::State) -> Vec<std::ops::Range<usize>> { vec![0..3] }
+    fn permute(s: &Self::State, to: &[usize]) -> Self::State {
+        let mut out = [0u8; 3];
+        for (old, &new) in to.iter().enumerate() { out[new] = s[old]; }
+        out
+    }
+    fn process_key(s: &Self::State, pid: usize) -> u64 { u64::from(s[pid]) }
+    fn tells_apart(predicate: &str) -> bool { predicate == "only_p2_under_2" }
+    fn rows() -> Option<rows::Rows<Self::State>> { Some(rows::Rows::of()) }
+}
+
+#[test]
+fn worker_judging_under_symmetry_catches_asymmetric_violation() {
+    let run = |name: &str, symmetry: bool| {
+        let options = Options { symmetry, ..Default::default() };
+        Explorer::<SymAsymModel>::new(name, &options, History::with_settings(16, std::path::PathBuf::new(), 0))
+            .run(&options)
+            .unwrap()
+    };
+    assert!(matches!(run("sym", true), Verdict::Fail));
+    assert!(matches!(run("nosym", false), Verdict::Fail));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct CyclicPorModel<const BUG: bool>;
+
+impl<const BUG: bool> Model for CyclicPorModel<BUG> {
+    type State = [u8; 3];
+    fn init() -> Self::State { [0, 0, 0] }
+    fn processes(_: &Self::State) -> usize { 3 }
+    fn process_name(pid: usize) -> String { format!("a{pid}") }
+    fn is_daemon(_: usize) -> bool { true }
+    fn is_fair(_: usize) -> bool { false }
+    fn is_done(_: &Self::State, _: usize) -> bool { false }
+    fn step(s: &mut Self::State, pid: usize, _: &mut Oracle) -> Status {
+        s[pid] = (s[pid] + 1) % 3;
+        Status::Ran
+    }
+    fn steps(s: &Self::State, pid: usize) -> Option<Vec<Self::State>> {
+        let mut next = *s;
+        next[pid] = (next[pid] + 1) % 3;
+        Some(vec![next])
+    }
+    fn location(_: &Self::State, _: usize) -> String { String::new() }
+    fn describe(s: &Self::State) -> Vec<(String, String)> { vec![("s".into(), format!("{s:?}"))] }
+    fn invariants() -> Vec<Invariant<Self::State>> {
+        vec![Invariant { name: "ok".into(), holds: Box::new(|s| !BUG || s[2] < 2) }]
+    }
+    fn properties() -> Vec<LeadsTo<Self::State>> { Vec::new() }
+    fn refinements() -> Vec<Box<dyn Refinement<Self::State>>> { Vec::new() }
+    fn stubborn_table() -> Option<PorTable> {
+        Some(PorTable {
+            conflicts: vec![0b001, 0b010, 0b100],
+            enablers: vec![0, 0, 0],
+            visible: if BUG { 0b100 } else { 0 },
+        })
+    }
+    fn rows() -> Option<rows::Rows<Self::State>> { Some(rows::Rows::of()) }
+}
+
+#[test]
+fn stubborn_set_por_with_cycle_proviso_matches_full_search() {
+    let run_ok = |name: &str, por: bool| {
+        let options = Options { por, ..Default::default() };
+        Explorer::<CyclicPorModel<false>>::new(name, &options, History::with_settings(16, std::path::PathBuf::new(), 0))
+            .run(&options)
+            .unwrap()
+    };
+    let run_bug = |name: &str, por: bool| {
+        let options = Options { por, ..Default::default() };
+        Explorer::<CyclicPorModel<true>>::new(name, &options, History::with_settings(16, std::path::PathBuf::new(), 0))
+            .run(&options)
+            .unwrap()
+    };
+    assert!(matches!(run_ok("por_ok", true), Verdict::Pass));
+    assert!(matches!(run_ok("full_ok", false), Verdict::Pass));
+    assert!(matches!(run_bug("por_bug", true), Verdict::Fail));
+    assert!(matches!(run_bug("full_bug", false), Verdict::Fail));
+}
+
 /// What a process may do at a node, for each choice it has there.
 #[derive(Clone, Copy, PartialEq)]
 enum Way {

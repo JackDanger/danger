@@ -168,14 +168,6 @@ Where one does not hold yet, the gap is a request below.
   liveness property. One word with `seqcst` and weaker operations has runs in C++ that the explorer does
   not make. Done when `examples/two_phase_commit.dg` and `examples/termination.dg` pass with `--explorer mir`,
   and 2,000 random programs with all that they contain end without a wrong pass.
-- **Reduce partial orders and symmetry in the checker.** Models do it by hand: Lipton movers, zxid
-  ranks and dead-word zeroing in `canon` (tmp newengine `env.dg`, `model.dg`), and still newengine
-  `model.dg --spec Engine --model merge` (one fault) has 20,182,085 states, 6 to 9 minutes on 4 threads of
-  a busy machine; statemin `sm.dg` passes 4M. A spec is one array, and each action ends in `canon`, which
-  reads and rewrites all of it, so no analysis of what an action reads and writes can find two that
-  commute. Done when a spec can name its normal form apart from its actions (say `normal canon;`), the
-  checker relabels with it only to compare states, and stubborn sets over the actions' reads and writes
-  bring those models to a minute. `--symmetry` also turns off the threads' invariant checks (`expand_from`).
 - **Keep fewer bytes for each state.** A state costs its share of the tree of hash-consed 4-word leaves
   (8 B for a pair node or root, 16 B for a 4-child node, 32 B for a leaf, and about 6 B of table for a
   node), 4 B to name each root's state, about 2 B to say its root, and 1 to 3 B of the discovery log.

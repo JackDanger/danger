@@ -1696,7 +1696,7 @@ impl Parser {
     fn spec(&mut self, line: u32) -> Result<Spec> {
         let name = self.ident()?;
         self.expect("{")?;
-        let mut spec = Spec { name, vars: Vec::new(), actions: Vec::new(), invariants: Vec::new(), lemmas: Vec::new(), properties: Vec::new(), covers: Vec::new(), line };
+        let mut spec = Spec { name, vars: Vec::new(), actions: Vec::new(), invariants: Vec::new(), lemmas: Vec::new(), properties: Vec::new(), covers: Vec::new(), normal: None, line };
         let mut storage = storage::Storage::default();
         while !self.eat("}") {
             let at = self.line();
@@ -1733,6 +1733,14 @@ impl Parser {
                         stages.push((self.braced()?, at));
                     }
                     storage.recover(stages, at)?;
+                }
+                "normal" => {
+                    self.bump();
+                    let fn_name = self.ident()?;
+                    self.expect(";")?;
+                    if spec.normal.replace(fn_name).is_some() {
+                        return Err(Error::at(at, format!("duplicate `normal` declaration in `spec {}`", spec.name)));
+                    }
                 }
                 "var" => {
                     self.bump();

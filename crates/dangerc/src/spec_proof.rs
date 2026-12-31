@@ -81,6 +81,9 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
         unsplit = plain;
         &unsplit
     };
+    if let Some(f) = &spec.normal {
+        return Err(format!("`spec {}` declares `normal {f}`, which is checked by `danger check --spec {}`", spec.name, spec.name));
+    }
     if spec.invariants.is_empty() && spec.lemmas.is_empty() {
         return Err(format!("`spec {}` has no invariant to prove", spec.name));
     }

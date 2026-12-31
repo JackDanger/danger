@@ -730,7 +730,7 @@ pub(super) fn monitor_code(m: &Monitor) -> String {
 /// A spec: its state struct, one successor function per action (each parameter ranges over its
 /// domain, evaluated in the state before the step), and a model with one process per action, so
 /// `danger check --spec NAME` explores it as TLC would and `fair` actions get their fairness.
-pub(super) fn spec_code(program: &Program, spec: &Spec, refinements: &[Refines], sources: &[&str], fixed: &std::collections::BTreeSet<String>, names: &types::Names) -> Result<String> {
+pub(super) fn spec_code(program: &Program, spec: &Spec, refinements: &[Refines], sources: &[&str], fixed: &std::collections::BTreeSet<String>, names: &types::Names, constraints: &[Tokens]) -> Result<String> {
     let n = &spec.name;
     let by_program = refinements.iter().any(|r| r.spec == spec.name);
     let refined = by_program || !sources.is_empty();
@@ -929,6 +929,19 @@ pub(super) fn spec_code(program: &Program, spec: &Spec, refinements: &[Refines],
     if spec.vars.iter().all(|v| row_type(&render(&v.ty), names)) {
         writeln!(out, "    fn rows() -> Option<danger_rt::check::rows::Rows<{n}>> {{ Some(danger_rt::check::rows::Rows::of()) }}").unwrap();
     }
+    if let Some(normal_code) = spec_normal_code(spec, program)? {
+        out.push_str(&normal_code);
+    }
+    if let Some((conflicts, enablers, visible)) = spec_por_table(spec, program, constraints) {
+        let fmt = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        writeln!(
+            out,
+            "    fn stubborn_table() -> Option<danger_rt::check::PorTable> {{ Some(danger_rt::check::PorTable {{ conflicts: vec![{}], enablers: vec![{}], visible: {visible} }}) }}",
+            fmt(&conflicts),
+            fmt(&enablers)
+        )
+        .unwrap();
+    }
     writeln!(out, "    fn location(_: &{n}, _: usize) -> String {{ String::new() }}").unwrap();
     let describe: String = spec.vars.iter().map(|v| format!("(\"{0}\".to_string(), format!(\"{{:?}}\", s.{0})), ", v.name)).collect();
     writeln!(out, "    fn describe(s: &{n}) -> Vec<(String, String)> {{ vec![{describe}] }}").unwrap();
@@ -1015,6 +1028,320 @@ fn transition_antecedents_code(transitions: &[Invariant], fixed: &std::collectio
         return String::new();
     }
     format!("    fn transition_antecedents() -> Vec<__Transition<{state}>> {{\n        vec![\n{}        ]\n    }}\n\n", guards.concat())
+}
+
+fn spec_normal_code(spec: &Spec, program: &Program) -> Result<Option<String>> {
+    let Some(fn_name) = spec.normal.as_deref() else { return Ok(None) };
+    let n = &spec.name;
+    let item = program
+        .rust_items
+        .iter()
+        .find(|i| i.keyword == "fn" && i.name.as_deref() == Some(fn_name))
+        .ok_or_else(|| crate::diag::Error::at(spec.line, format!("`normal {fn_name}` in `spec {n}`: no function `{fn_name}`")))?;
+    let from = item.body.iter().position(|t| t.is("(")).map(|p| p + 1).ok_or_else(|| {
+        crate::diag::Error::at(spec.line, format!("`normal {fn_name}` in `spec {n}`: malformed parameter list"))
+    })?;
+    let mut depth = 0i32;
+    let to = item.body[from..].iter().position(|t| {
+        depth += i32::from(t.is("(")) - i32::from(t.is(")"));
+        depth < 0
+    }).map(|p| from + p).ok_or_else(|| {
+        crate::diag::Error::at(spec.line, format!("`normal {fn_name}` in `spec {n}`: unclosed parameter list"))
+    })?;
+    let params = crate::sugar::split_top(&item.body[from..to], ",");
+    let param_ty = |p: &[Token]| -> String {
+        p.iter().position(|t| t.is(":")).map_or_else(String::new, |c| render(&p[c + 1..]).replace(' ', ""))
+    };
+    let body = if params.len() == 1 {
+        let ty = param_ty(&params[0]);
+        if ty == *n {
+            format!("{fn_name}(s)")
+        } else if ty == format!("&{n}") {
+            format!("{fn_name}(&s)")
+        } else if spec.vars.len() == 1 {
+            let v0 = &spec.vars[0].name;
+            let arg = if ty.starts_with('&') { format!("&s.{v0}") } else { format!("s.{v0}") };
+            format!("let mut s = s; s.{v0} = {fn_name}({arg}); s")
+        } else {
+            return Err(crate::diag::Error::at(
+                spec.line,
+                format!("`normal {fn_name}` in `spec {n}` expects `fn({n}) -> {n}`, `fn(&{n}) -> {n}`, or {} parameters", spec.vars.len()),
+            ));
+        }
+    } else if params.len() == spec.vars.len() {
+        let args: Vec<String> = params
+            .iter()
+            .zip(&spec.vars)
+            .map(|(p, v)| if param_ty(p).starts_with('&') { format!("&s.{}", v.name) } else { format!("s.{}", v.name) })
+            .collect();
+        let names: Vec<&str> = spec.vars.iter().map(|v| v.name.as_str()).collect();
+        format!("let ({0}) = {fn_name}({1}); {n} {{ {0} }}", names.join(", "), args.join(", "))
+    } else {
+        return Err(crate::diag::Error::at(
+            spec.line,
+            format!("`normal {fn_name}` in `spec {n}` takes {} parameters, expected 1 or {}", params.len(), spec.vars.len()),
+        ));
+    };
+    Ok(Some(format!(
+        "    fn has_normal() -> bool {{ true }}\n    fn normalize(s: {n}) -> {n} {{ {body} }}\n"
+    )))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PorLoc {
+    Var(usize),
+    Slot(usize, u64),
+}
+
+fn por_overlaps(a: PorLoc, b: PorLoc) -> bool {
+    a == b || matches!((a, b), (PorLoc::Var(x), PorLoc::Slot(y, _)) | (PorLoc::Slot(y, _), PorLoc::Var(x)) if x == y)
+}
+
+fn por_sets_overlap(xs: &std::collections::BTreeSet<PorLoc>, ys: &std::collections::BTreeSet<PorLoc>) -> bool {
+    xs.iter().any(|&x| ys.iter().any(|&y| por_overlaps(x, y)))
+}
+
+fn por_const_index(tokens: &[Token], program: &Program) -> Option<u64> {
+    let [t] = tokens else { return None };
+    let lit = |s: &str| parse_int_lit(s).and_then(|v| u64::try_from(v).ok());
+    if let Some(v) = lit(&t.text) {
+        return Some(v);
+    }
+    if t.is_ident() {
+        if let Some(p) = program.params.iter().find(|p| p.name == t.text) {
+            if let [v] = p.value.as_slice() {
+                return lit(&v.text);
+            }
+        }
+        if let Some(c) = program.rust_items.iter().find(|i| i.keyword == "const" && i.name.as_deref() == Some(t.text.as_str())) {
+            if let Some(eq) = c.body.iter().position(|tok| tok.is("=")) {
+                let tail = &c.body[eq + 1..];
+                let end = tail.iter().position(|tok| tok.is(";")).unwrap_or(tail.len());
+                if let [v] = &tail[..end] {
+                    return lit(&v.text);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_assign_op(text: &str) -> bool {
+    matches!(text, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=")
+}
+
+fn is_readonly_method(name: &str) -> bool {
+    matches!(
+        name,
+        "len"
+            | "is_empty"
+            | "contains"
+            | "get"
+            | "iter"
+            | "first"
+            | "last"
+            | "clone"
+            | "count_ones"
+            | "leading_zeros"
+            | "trailing_zeros"
+            | "min"
+            | "max"
+            | "saturating_add"
+            | "saturating_sub"
+            | "wrapping_add"
+            | "wrapping_sub"
+            | "checked_add"
+            | "checked_sub"
+            | "copied"
+            | "cloned"
+            | "eq"
+            | "ne"
+            | "cmp"
+            | "hash"
+            | "to_vec"
+            | "as_slice"
+    )
+}
+
+fn por_scan(
+    tokens: &[Token],
+    vars: &[&str],
+    program: &Program,
+    reads: &mut std::collections::BTreeSet<PorLoc>,
+    writes: &mut std::collections::BTreeSet<PorLoc>,
+) {
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        let after_access = i > 0 && matches!(tokens[i - 1].text.as_str(), "." | "::");
+        if !after_access && t.is_ident() {
+            if let Some(v) = vars.iter().position(|&name| name == t.text) {
+                let mut_ref = i >= 2 && tokens[i - 1].is("mut") && tokens[i - 2].is("&");
+                if mut_ref {
+                    reads.insert(PorLoc::Var(v));
+                    writes.insert(PorLoc::Var(v));
+                    i += 1;
+                    continue;
+                }
+                if tokens.get(i + 1).is_some_and(|n| n.is("[")) {
+                    let mut depth = 0i32;
+                    let mut close = i + 1;
+                    while close < tokens.len() {
+                        if tokens[close].is("[") {
+                            depth += 1;
+                        } else if tokens[close].is("]") {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        close += 1;
+                    }
+                    let idx_tokens = if close < tokens.len() { &tokens[i + 2..close] } else { &[] };
+                    let mut after = close + 1;
+                    while tokens.get(after).is_some_and(|n| n.is("[")) {
+                        let mut d = 0i32;
+                        while after < tokens.len() {
+                            if tokens[after].is("[") {
+                                d += 1;
+                            } else if tokens[after].is("]") {
+                                d -= 1;
+                                if d == 0 {
+                                    after += 1;
+                                    break;
+                                }
+                            }
+                            after += 1;
+                        }
+                    }
+                    let assign = tokens.get(after).filter(|n| is_assign_op(&n.text)).map(|n| n.text.as_str());
+                    let mut_method = tokens.get(after).is_some_and(|n| n.is("."))
+                        && tokens.get(after + 1).is_some_and(|m| m.is_ident() && !is_readonly_method(&m.text))
+                        && tokens.get(after + 2).is_some_and(|p| p.is("("));
+                    if let Some(idx) = por_const_index(idx_tokens, program) {
+                        let loc = PorLoc::Slot(v, idx);
+                        if let Some(op) = assign {
+                            writes.insert(loc);
+                            if op != "=" {
+                                reads.insert(loc);
+                            }
+                        } else if mut_method {
+                            reads.insert(loc);
+                            writes.insert(loc);
+                        } else {
+                            reads.insert(loc);
+                        }
+                    } else {
+                        reads.insert(PorLoc::Var(v));
+                        if assign.is_some() || mut_method {
+                            writes.insert(PorLoc::Var(v));
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                if tokens.get(i + 1).is_some_and(|n| n.is(".")) {
+                    let method_call = tokens.get(i + 2).is_some_and(|m| m.is_ident())
+                        && tokens.get(i + 3).is_some_and(|p| p.is("("));
+                    if method_call {
+                        let method = &tokens[i + 2].text;
+                        reads.insert(PorLoc::Var(v));
+                        if !is_readonly_method(method) {
+                            writes.insert(PorLoc::Var(v));
+                        }
+                    } else {
+                        let mut after = i + 1;
+                        while tokens.get(after).is_some_and(|n| n.is(".")) {
+                            after += 2;
+                        }
+                        let assign = tokens.get(after).is_some_and(|n| is_assign_op(&n.text));
+                        let tail_mut = tokens.get(after).is_some_and(|n| n.is("("))
+                            && after >= 2
+                            && !is_readonly_method(&tokens[after - 1].text);
+                        reads.insert(PorLoc::Var(v));
+                        if assign || tail_mut {
+                            writes.insert(PorLoc::Var(v));
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                if let Some(op) = tokens.get(i + 1).filter(|n| is_assign_op(&n.text)).map(|n| n.text.as_str()) {
+                    writes.insert(PorLoc::Var(v));
+                    if op != "=" {
+                        reads.insert(PorLoc::Var(v));
+                    }
+                } else {
+                    reads.insert(PorLoc::Var(v));
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn spec_por_table(spec: &Spec, program: &Program, constraints: &[Tokens]) -> Option<(Vec<u64>, Vec<u64>, u64)> {
+    let n = spec.actions.len();
+    if !(2..=64).contains(&n) {
+        return None;
+    }
+    let vars: Vec<&str> = spec.vars.iter().map(|v| v.name.as_str()).collect();
+    if spec.actions.iter().any(|a| a.params.iter().any(|(p, _)| vars.contains(&p.as_str()))) {
+        return None;
+    }
+    let mut dg_reads = Vec::with_capacity(n);
+    let mut all_reads = Vec::with_capacity(n);
+    let mut writes = Vec::with_capacity(n);
+    for a in &spec.actions {
+        let (mut dg, mut ar, mut wr) = (
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        );
+        for (_, dom) in &a.params {
+            por_scan(dom, &vars, program, &mut dg, &mut wr);
+            por_scan(dom, &vars, program, &mut ar, &mut wr);
+        }
+        if let Some(g) = &a.guard {
+            por_scan(g, &vars, program, &mut dg, &mut wr);
+            por_scan(g, &vars, program, &mut ar, &mut wr);
+        }
+        por_scan(&a.body, &vars, program, &mut ar, &mut wr);
+        dg_reads.push(dg);
+        all_reads.push(ar);
+        writes.push(wr);
+    }
+    let mut claim_reads = std::collections::BTreeSet::new();
+    let mut dummy_writes = std::collections::BTreeSet::new();
+    for inv in spec.invariants.iter().chain(&spec.covers) {
+        por_scan(&inv.expr, &vars, program, &mut claim_reads, &mut dummy_writes);
+    }
+    for c in constraints {
+        por_scan(c, &vars, program, &mut claim_reads, &mut dummy_writes);
+    }
+    let mut conflicts = vec![0u64; n];
+    let mut enablers = vec![0u64; n];
+    let mut visible = 0u64;
+    for i in 0..n {
+        if por_sets_overlap(&writes[i], &claim_reads) || por_sets_overlap(&writes[i], &dummy_writes) {
+            visible |= 1u64 << i;
+        }
+        for j in 0..n {
+            if i == j
+                || por_sets_overlap(&writes[i], &all_reads[j])
+                || por_sets_overlap(&writes[i], &writes[j])
+                || por_sets_overlap(&writes[j], &all_reads[i])
+            {
+                conflicts[i] |= 1u64 << j;
+            }
+            if por_sets_overlap(&writes[j], &dg_reads[i]) {
+                enablers[i] |= 1u64 << j;
+            }
+        }
+    }
+    let all_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    let useful = (0..n).any(|i| (visible >> i) & 1 == 0 && (conflicts[i] & all_mask) != all_mask);
+    useful.then_some((conflicts, enablers, visible))
 }
 
 #[cfg(test)]

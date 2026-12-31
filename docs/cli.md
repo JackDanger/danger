@@ -226,6 +226,10 @@ A linearizable mapping checks a concrete implementation against a sequential
 specification. Each process instance represents one operation. Choose the
 edge where its effect first becomes visible.
 
+- `normal FN;` inside a `spec` names a pure canonicalizer applied when
+  comparing states (and kept apart from the actions so read/write analysis stays
+  clear). The checker enables stubborn-set partial order reduction on specs
+  automatically when actions are independent; pass `-- --no-por` to disable it.
 - `#[linearizable(worker => increment)]` requires `worker` to perform the
   enabled `increment()` action at completion: the step in which its code
   returns. Under `--fine` a lock is released by a later step of its own, so

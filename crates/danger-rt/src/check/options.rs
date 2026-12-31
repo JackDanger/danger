@@ -12,6 +12,8 @@ pub struct Options {
     pub check_liveness: bool,
     /// `--no-symmetry`: explore every relabeling of interchangeable processes.
     pub symmetry: bool,
+    /// `--no-por`: disable stubborn-set partial order reduction on specs.
+    pub por: bool,
     /// `--trace PATH`: replay one observed schedule instead of exploring.
     pub trace: Option<PathBuf>,
     pub simulation: Option<sim::Config>,
@@ -44,6 +46,7 @@ impl Default for Options {
             max_states: usize::MAX,
             check_liveness: true,
             symmetry: true,
+            por: true,
             trace: None,
             simulation: None,
             allow_slow_storage: false,
@@ -114,7 +117,7 @@ pub fn splits_locks() -> bool {
 }
 
 const CHECKER_OPTIONS: &str =
-    "the checker takes --max-states N, --no-liveness, --no-symmetry, --fine, --first-failure, --until NAMES, --every-failure, --strict-vacuity, --trace PATH and --allow-slow-storage";
+    "the checker takes --max-states N, --no-liveness, --no-symmetry, --no-por, --fine, --first-failure, --until NAMES, --every-failure, --strict-vacuity, --trace PATH and --allow-slow-storage";
 
 fn refuse_option(message: String) -> ! {
     eprintln!("error: {message}; {CHECKER_OPTIONS}");
@@ -142,6 +145,7 @@ impl Options {
                 }
                 "--no-liveness" => options.check_liveness = false,
                 "--no-symmetry" => options.symmetry = false,
+                "--no-por" => options.por = false,
                 "--allow-slow-storage" => options.allow_slow_storage = true,
                 "--first-failure" => options.until = Some(Vec::new()),
                 "--every-failure" => options.every_failure = true,
