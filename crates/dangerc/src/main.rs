@@ -891,15 +891,26 @@ impl Source {
     }
 
     /// Leaves the static library at `output` exporting the Danger C ABI and nothing else
-    /// ([`staticlib`]): the `#[no_mangle]` and `#[export_name]` items of the native source.
+    /// ([`staticlib`]): source-declared and macro-expanded `#[no_mangle]`/`#[export_name]` items.
     fn seal_library(&self, output: &Path, rustc: &Path, verbose: bool) -> Result<(), String> {
         let source = self.native_source();
         let text = std::fs::read_to_string(&source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
-        let exports = staticlib::seal(output, &staticlib::exported_names(&text), rustc)?;
         let entry = format!("{}_danger_start", self.stem);
+        let candidates = staticlib::discover_exports(output, &entry, &staticlib::exported_names(&text))?;
+        let exports = staticlib::seal(output, &candidates, rustc)?;
         if !exports.contains(&entry) {
             return Err(format!("{}: the static library does not define its entry {entry}", self.display));
         }
+        let mut exports_path = output.as_os_str().to_owned();
+        exports_path.push(".exports");
+        let exports_path = PathBuf::from(exports_path);
+        std::fs::write(&exports_path, exports.iter().map(|e| format!("{e}\n")).collect::<String>())
+            .map_err(|e| format!("cannot write {}: {e}", exports_path.display()))?;
+        let mut header_path = output.as_os_str().to_owned();
+        header_path.push(".h");
+        let header_path = PathBuf::from(header_path);
+        std::fs::write(&header_path, hosted::c_header(&self.program, &self.stem, &exports))
+            .map_err(|e| format!("cannot write {}: {e}", header_path.display()))?;
         if verbose {
             eprintln!("danger: {} exports {}", output.display(), exports.join(" "));
         }

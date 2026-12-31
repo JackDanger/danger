@@ -699,6 +699,44 @@ fn cpp_put(shape: &Shape, value: &str, depth: usize) -> String {
     }
 }
 
+/// Standalone C99/C++ header declaring the `STEM_*` ABI entries written beside a `--lib` archive.
+pub fn c_header(program: &Program, stem: &str, exports: &[String]) -> String {
+    let upper: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+        .collect();
+    let guard = format!("DANGER_LIB_{upper}_H");
+    let mut standard = std::collections::BTreeSet::new();
+    let mut out = String::new();
+    writeln!(out, "#ifndef {guard}\n#define {guard}\n\n#include <stddef.h>\n#include <stdint.h>\n\n#ifdef __cplusplus\nextern \"C\" {{\n#endif\n").unwrap();
+    out.push_str("#ifndef DANGER_PUT_DEFINED\n#define DANGER_PUT_DEFINED\ntypedef void (*danger_put)(void *slot, const uint8_t *bytes, size_t len);\n#endif\n\n");
+    for (ret, f, args) in [
+        ("int32_t", "start", "void"),
+        ("int32_t", "join", "void"),
+        ("int32_t", "shutdown", "int32_t mode"),
+        ("int32_t", "cancelled", "void"),
+        ("int32_t", "danger_start", "void"),
+        ("int32_t", "post", "uint32_t pid, const uint8_t *msg, size_t len"),
+        ("int32_t", "call", "uint32_t pid, const uint8_t *msg, size_t len, uint64_t *reply"),
+        ("int32_t", "call_bytes", "uint32_t pid, const uint8_t *msg, size_t len, danger_put put, void *slot"),
+    ] {
+        let sym = format!("{stem}_{f}");
+        standard.insert(sym.clone());
+        writeln!(out, "{ret} {sym}({args});").unwrap();
+    }
+    for proc in &program.procs {
+        let sym = format!("{stem}_pid_{}", proc.name);
+        standard.insert(sym.clone());
+        writeln!(out, "uint32_t {sym}(uint32_t index);").unwrap();
+    }
+    let extra: Vec<&str> = exports.iter().map(String::as_str).filter(|s| !standard.contains(*s)).collect();
+    if !extra.is_empty() {
+        writeln!(out, "\n/* Additional exported symbols: {} */", extra.join(", ")).unwrap();
+    }
+    out.push_str("\n#ifdef __cplusplus\n}\n#endif\n\n#endif\n");
+    out
+}
+
 /// C++ for `danger emit --abi cpp`: the library's C entries (`decls`, outside any namespace), and, in
 /// the header's namespace, the tag of each message enum and a function per message that encodes and
 /// posts it, `STEM_post_PROC_VARIANT(index, fields..)` (`STEM_post_PROC` for a message that is no

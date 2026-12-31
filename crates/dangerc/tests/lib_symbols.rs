@@ -370,3 +370,93 @@ int main(int argc, char** argv) {
     assert!(ran.status.success(), "macho-three: {}", said(&ran));
     assert!(String::from_utf8_lossy(&ran.stdout).contains("hosted two Danger libraries and a foreign Rust library"), "macho-three: {}", said(&ran));
 }
+
+#[test]
+fn macro_expanded_exports_and_sidecars_match_sealed_archive() {
+    let dir = scratch().join("macro_exp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dg = dir.join("macro_exp.dg");
+    std::fs::write(
+        &dg,
+        r#"
+#[native]
+mod exports {
+    macro_rules! export_fn {
+        ($n:ident) => {
+            #[no_mangle]
+            pub extern "C" fn $n(x: u32) -> u32 { x + 1 }
+        };
+    }
+    export_fn!(macro_plus_one);
+}
+proc worker {
+    let _ = 1u32;
+}
+"#,
+    )
+    .unwrap();
+    let lib = dir.join("libmacro_exp.a");
+    let out = start::danger().args(["build"]).arg(&dg).args(["--lib", "-o"]).arg(&lib).output().unwrap();
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(leaked(&lib, "macro_exp", &["macro_plus_one"]).is_empty());
+
+    let mut exports_path = lib.as_os_str().to_owned();
+    exports_path.push(".exports");
+    let exports_text = std::fs::read_to_string(&exports_path).unwrap();
+    let sidecar_exports: Vec<String> = exports_text.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+    assert!(sidecar_exports.iter().any(|s| s == "macro_plus_one"), "{sidecar_exports:?}");
+    assert!(sidecar_exports.iter().any(|s| s == "macro_exp_danger_start"), "{sidecar_exports:?}");
+
+    let args = if cfg!(target_vendor = "apple") { ["-g", "-U", "-P"] } else { ["-g", "--defined-only", "-P"] };
+    let nm_out = nm_command().args(args).arg(&lib).output().unwrap();
+    assert!(nm_out.status.success(), "{}", said(&nm_out));
+    let mut nm_syms: Vec<String> = String::from_utf8_lossy(&nm_out.stdout)
+        .lines()
+        .filter(|l| !l.is_empty() && !l.ends_with(':'))
+        .filter_map(|l| l.split_whitespace().next())
+        .map(|s| c_symbol(s).to_owned())
+        .collect();
+    nm_syms.sort();
+    nm_syms.dedup();
+    assert_eq!(sidecar_exports, nm_syms, "sidecar exports must match sealed archive globals");
+
+    let mut header_path = lib.as_os_str().to_owned();
+    header_path.push(".h");
+    let header_text = std::fs::read_to_string(&header_path).unwrap();
+    for needle in ["macro_exp_start(", "macro_exp_call_bytes(", "macro_exp_pid_worker(", "macro_plus_one"] {
+        assert!(header_text.contains(needle), "missing {needle} in:\n{header_text}");
+    }
+    if have("cc") {
+        let c_file = dir.join("host.c");
+        std::fs::write(
+            &c_file,
+            r#"
+#include <stdint.h>
+#include <stdio.h>
+#include "libmacro_exp.a.h"
+uint32_t macro_plus_one(uint32_t x);
+int main(void) {
+    if (macro_exp_start() != 0) return 1;
+    if (macro_plus_one(41) != 42) return 2;
+    if (macro_exp_join() != 0) return 3;
+    printf("macro ok\n");
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let bin = dir.join("host");
+        let built = Command::new("cc")
+            .args(["-std=c11", "-I"])
+            .arg(&dir)
+            .arg(&c_file)
+            .arg(&lib)
+            .args(["-lpthread", "-ldl", "-lm", "-o"])
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{}", said(&built));
+        let ran = Command::new(&bin).output().unwrap();
+        assert!(ran.status.success() && String::from_utf8_lossy(&ran.stdout).contains("macro ok"), "{}", said(&ran));
+    }
+}

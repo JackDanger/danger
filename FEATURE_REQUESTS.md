@@ -208,14 +208,12 @@ Where one does not hold yet, the gap is a request below.
   the standard library with a nightly `cargo -Zbuild-std` (`crates/dangerc/src/protect.rs`), once a
   compiler, about a minute. Done when it needs no nightly toolchain (a stable `-Zbranch-protection`, or a
   protected std that Danger ships), and when the llvm backend sets `branch-target-enforcement` too.
-- **Seal `--lib` archives on every platform, and see every export.** `danger build --lib` makes every
-  symbol but the Danger C ABI local (`crates/dangerc/src/staticlib.rs`, `tests/lib_symbols.rs`), for
-  ELF and Mach-O (via `ld -r -exported_symbols_list` + `libtool -static`), tested by hosts linking
-  two libraries; Windows COFF still refuses. Done when COFF seals with an equivalent and is tested by
-  a host that links two libraries. Also: the exports are read from the native source, so a `#[no_mangle]`
-  item that a macro expands to is not exported (take them from rustc instead, as `cdylib` does), and
-  the export list could be
-  written beside the archive, with a C header of the `STEM_*` entries, for a host's build to check.
+- **Seal `--lib` archives on every platform.** `danger build --lib` makes every symbol but the
+  Danger C ABI and root-crate `#[no_mangle]`/`#[export_name]` exports (including macro-expanded ones)
+  local (`crates/dangerc/src/staticlib.rs`, `tests/lib_symbols.rs`), writes `LIB.exports` and `LIB.h`
+  beside the archive for ELF and Mach-O (via `ld -r -exported_symbols_list` + `libtool -static`),
+  tested by hosts linking two libraries; Windows COFF still refuses. Done when COFF seals with an
+  equivalent and is tested by a host that links two libraries.
 
 ### Prover
 

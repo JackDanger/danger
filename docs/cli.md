@@ -500,7 +500,9 @@ documents `register_doc_ok.json` and `register_doc_lost.json`.
 ### A runtime that a host links
 
 `danger build FILE.dg --lib [-o librt.a]` writes the native program as a static library, with the
-rustc backend. It prints nothing while it runs. Its C entries, for `rt.dg` with stem `rt`:
+rustc backend, sealing every non-exported symbol (including discovering `#[no_mangle]`/`#[export_name]`
+items expanded from macros) and writing `librt.a.exports` (sorted global symbols) and `librt.a.h`
+(a C99/C++ header declaring the `rt_*` entries) beside it. It prints nothing while it runs. Its C entries, for `rt.dg` with stem `rt`:
 
 | Entry | Does | Returns |
 |---|---|---|

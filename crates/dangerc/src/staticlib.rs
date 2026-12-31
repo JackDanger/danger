@@ -313,6 +313,74 @@ fn item_name(tokens: &[Token], mut i: usize) -> Option<String> {
     }
 }
 
+/// Discovers exported C symbols from the root crate objects inside `archive`, combining
+/// `source_exports` with non-mangled global definitions living alongside `entry_symbol`
+/// (so `#[no_mangle]` / `#[export_name]` items produced by macros are sealed as exports).
+pub fn discover_exports(archive: &Path, entry_symbol: &str, source_exports: &[String]) -> Result<Vec<String>, String> {
+    let raw = std::fs::read(archive).map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
+    let members = ar::named_members(&raw)?;
+    let mut per_member: Vec<(String, Vec<String>)> = Vec::with_capacity(members.len());
+    let mut root_prefixes: BTreeSet<String> = BTreeSet::new();
+    let mut root_indices: BTreeSet<usize> = BTreeSet::new();
+    for (name, bytes) in members {
+        let syms: Vec<String> = if bytes.get(..4) == Some(b"\x7fELF") {
+            elf::symbols(bytes)?
+                .symbols
+                .into_iter()
+                .filter(|s| s.defined && s.bind != elf::LOCAL && s.visibility == elf::DEFAULT)
+                .map(|s| s.name)
+                .collect()
+        } else if macho::is_macho64(bytes) {
+            macho::symbols(bytes)?
+                .symbols
+                .into_iter()
+                .filter(|s| s.defined && s.external && !s.private_ext)
+                .map(|s| macho::c_name(&s.name).to_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if syms.iter().any(|s| s == entry_symbol) {
+            let idx = per_member.len();
+            if let Some(pos) = name.find("-cgu.") {
+                root_prefixes.insert(name[..pos + "-cgu.".len()].to_owned());
+            } else {
+                root_indices.insert(idx);
+            }
+        }
+        per_member.push((name, syms));
+    }
+    let mut out: BTreeSet<String> = source_exports.iter().cloned().collect();
+    for (idx, (name, syms)) in per_member.into_iter().enumerate() {
+        let is_root = root_indices.contains(&idx) || root_prefixes.iter().any(|p| name.starts_with(p));
+        if !is_root {
+            continue;
+        }
+        for sym in syms {
+            if is_user_export(&sym) {
+                out.insert(sym);
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+fn is_user_export(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with("_ZN")
+        && !name.starts_with("_R")
+        && !name.starts_with("__rustc")
+        && !name.starts_with("__rust_")
+        && !name.starts_with("rust_")
+        && !name.starts_with("DW.ref.")
+        && !name.starts_with(".L")
+        && !name.starts_with("_GLOBAL_")
+        && !name.starts_with("__dg_")
+        && !name.starts_with("anon.")
+        && !name.contains(".llvm.")
+        && name != "main"
+}
+
 /// Seals the static library at `archive`, as the module says: afterwards its one object defines, as
 /// global symbols, exactly those of `exports` that the program defines, which this returns. `rustc` is
 /// the compiler whose toolchain's linker and objcopy are used.
@@ -525,10 +593,12 @@ fn run(mut command: Command, what: &str) -> Result<(), String> {
 /// What sealing needs of an ELF relocatable object: its symbols, and how many section groups it has.
 pub mod elf {
     pub const LOCAL: u8 = 0;
+    pub const DEFAULT: u8 = 0;
 
     pub struct Symbol {
         pub name: String,
         pub bind: u8,
+        pub visibility: u8,
         pub defined: bool,
     }
 
@@ -578,8 +648,14 @@ pub mod elf {
                 let name_at = u32_at(s)? as usize;
                 let name = names.get(name_at..).and_then(|n| n.split(|b| *b == 0).next()).ok_or_else(truncated)?;
                 let info = *bytes.get(s + 4).ok_or_else(truncated)?;
+                let other = *bytes.get(s + 5).ok_or_else(truncated)?;
                 let shndx = u16_at(s + 6)?;
-                symbols.push(Symbol { name: String::from_utf8_lossy(name).into_owned(), bind: info >> 4, defined: shndx != 0 });
+                symbols.push(Symbol {
+                    name: String::from_utf8_lossy(name).into_owned(),
+                    bind: info >> 4,
+                    visibility: other & 0x3,
+                    defined: shndx != 0,
+                });
             }
         }
         Ok(Object { symbols, groups })
@@ -623,12 +699,14 @@ pub mod macho {
     const LC_VERSION_MIN_MACOSX: u32 = 0x24;
     const LC_BUILD_VERSION: u32 = 0x32;
     const N_STAB: u8 = 0xE0;
+    const N_PEXT: u8 = 0x10;
     const N_TYPE: u8 = 0x0E;
     const N_EXT: u8 = 0x01;
 
     pub struct Symbol {
         pub name: String,
         pub external: bool,
+        pub private_ext: bool,
         pub defined: bool,
     }
 
@@ -718,6 +796,7 @@ pub mod macho {
                     symbols.push(Symbol {
                         name: String::from_utf8_lossy(name).into_owned(),
                         external: (n_type & N_EXT) != 0,
+                        private_ext: (n_type & N_PEXT) != 0,
                         defined: (n_type & N_TYPE) != 0,
                     });
                 }
@@ -738,29 +817,53 @@ mod ar {
         out.extend(format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n", 0, 0, 0, 644).as_bytes());
     }
 
-    /// The members of an archive, the index and the name table left out.
-    pub fn members(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
+    /// The named members of an archive, skipping symbol indices and the GNU long-name table.
+    pub fn named_members(bytes: &[u8]) -> Result<Vec<(String, &[u8])>, String> {
         let mut at = 8;
         if bytes.get(..at) != Some(b"!<arch>\n") {
             return Err("not an archive".into());
         }
+        let mut long_names: &[u8] = &[];
         let mut found = Vec::new();
         while at + 60 <= bytes.len() {
             let head = &bytes[at..at + 60];
             let size: usize = std::str::from_utf8(&head[48..58]).ok().and_then(|s| s.trim().parse().ok()).ok_or("an archive member without a size")?;
             let body = bytes.get(at + 60..at + 60 + size).ok_or("a truncated archive")?;
-            if head.starts_with(b"#1/") {
+            if &head[..2] == b"//" {
+                long_names = body;
+            } else if head.starts_with(b"#1/") {
                 let name_len: usize = std::str::from_utf8(&head[3..16]).ok().and_then(|s| s.trim().parse().ok()).ok_or("a BSD archive member without a name length")?;
-                let name = body.get(..name_len).ok_or("a truncated BSD archive member name")?;
-                if !name.starts_with(b"__.SYMDEF") {
-                    found.push(body.get(name_len..).ok_or("a truncated BSD archive member")?);
+                let name_raw = body.get(..name_len).ok_or("a truncated BSD archive member name")?;
+                let name_end = name_raw.iter().position(|&b| b == 0).unwrap_or(name_raw.len());
+                let name = String::from_utf8_lossy(&name_raw[..name_end]).into_owned();
+                if !name.starts_with("__.SYMDEF") {
+                    found.push((name, body.get(name_len..).ok_or("a truncated BSD archive member")?));
                 }
-            } else if !matches!(&head[..2], b"/ " | b"//") && !head.starts_with(b"__.SYMDEF") {
-                found.push(body);
+            } else if &head[..2] != b"/ " && !head.starts_with(b"__.SYMDEF") {
+                let raw_name = std::str::from_utf8(&head[..16]).unwrap_or("").trim();
+                let name = if let Some(off_s) = raw_name.strip_prefix('/') {
+                    if let Ok(off) = off_s.trim().parse::<usize>() {
+                        let tail = long_names.get(off..).unwrap_or(&[]);
+                        let end = tail.iter().position(|&b| b == b'/' || b == b'\n').unwrap_or(tail.len());
+                        String::from_utf8_lossy(&tail[..end]).into_owned()
+                    } else {
+                        raw_name.to_owned()
+                    }
+                } else {
+                    raw_name.trim_end_matches('/').to_owned()
+                };
+                if !name.starts_with("__.SYMDEF") {
+                    found.push((name, body));
+                }
             }
             at += 60 + size + size % 2;
         }
         Ok(found)
+    }
+
+    /// The members of an archive, the index and the name table left out.
+    pub fn members(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
+        Ok(named_members(bytes)?.into_iter().map(|(_, body)| body).collect())
     }
 
     pub fn archive(member: &str, object: &[u8], symbols: &[String]) -> Vec<u8> {
