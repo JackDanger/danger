@@ -839,4 +839,51 @@ spec Counter {
         assert!(spec_killed, "expected at least one killed spec mutant");
         assert!(spec_survived, "expected at least one survived spec mutant");
     }
+
+    #[test]
+    fn multi_step_bmc_kills_three_step_spec_mutant() {
+        if !crate::formal::live_z3() {
+            return;
+        }
+        let spec_src = "\
+fn next_s(x: u64) -> u64 {
+    if x < 2 { x + 1 } else { x }
+}
+fn ok_s(x: u64) -> bool {
+    x <= 2
+}
+spec Counter {
+    var x: u64 = 0;
+    action step() { x = next_s(x); }
+    invariant bounded: ok_s(x);
+}
+";
+        let spec_source = Source::of_text(Path::new("bmc_mut.dg"), spec_src.to_owned()).unwrap();
+        let spec_req = Request { file: spec_source.file.clone(), functions: vec!["next_s".into()], explore: false, spec: Some("Counter".into()), ..Request::default() };
+        let spec_tokens = lexer::lex(&spec_source.text).unwrap();
+        let mut spec_base = Base { request: &spec_req, source: &spec_source, cone: Cone::of(&spec_tokens), proved: BTreeSet::new(), equivalent: BTreeMap::new() };
+        let spec_prog = spec_base.program(&spec_source).unwrap();
+        let (_, spec_answers) = crate::formal::prove_claims(&spec_source.stem, &spec_source.file, &spec_prog, &[]);
+        spec_base.proved = statuses(&spec_answers).into_iter().filter(|(_, (s, _))| matches!(s, Status::Proved { .. })).map(|(id, _)| id).collect();
+        let fast = BaseContext::build(&spec_prog, &[], &spec_base.proved).expect("base spec is directly inductive");
+        let mut session = WorkerSession::open(&fast).expect("z3 session opens");
+        let chars: Vec<char> = spec_src.chars().collect();
+        let site = sites(&chars, "next_s").unwrap().into_iter().find(|s| s.text.contains("if x <= 2")).expect("found < to <= mutant");
+        let mutated_src = Source::of_text(Path::new("bmc_mut.dg"), site.text.clone()).unwrap();
+        let mutated_prog = spec_base.program(&mutated_src).unwrap();
+        match session.check_mutant(&fast, &mutated_prog, "next_s") {
+            Some(FastVerdict::Killed { claim, reason }) => {
+                assert_eq!(claim, "bounded");
+                assert!(
+                    reason.contains("in 3 steps") || reason.contains("in 4 steps"),
+                    "expected multi-step BMC kill reason, got: {reason}"
+                );
+            }
+            Some(FastVerdict::Survived) => panic!("expected mutant to be killed"),
+            None => panic!("expected multi-step BMC to kill mutant without falling back"),
+        }
+        assert_eq!(session.solver_starts(), 1);
+        assert_eq!(session.resets(), 0);
+        assert_eq!(session.fast_decisions(), 1);
+    }
 }

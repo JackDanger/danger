@@ -4,19 +4,23 @@
 //! lemmas, and keeps a single Z3 process alive per worker across mutants using `push`/`pop`. Only
 //! transitions of processes whose call cone reaches the mutated function are re-stepped.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 use super::eval::{Kind, Reading, Site, State, Val};
+use super::facts::{self, Keys};
 use super::infer::{self, Goal, Overflow};
-use super::facts::Keys;
+use super::saved::run::leaves;
 use super::solver::{self, Halt, Meter, Solver, Verdict};
 use super::steps::{self, Setup, System, Transition};
-use super::term::{self, Terms, T};
+use super::term::{self, Scalar, Sort, Terms, T};
 use crate::ast::{Invariant, Program, RustItem, SharedKind};
 use crate::lexer::{self, Token};
 
 const QUERY_WORK: u64 = 20_000_000;
+const MUTATE_BMC_MAX_DEPTH: usize = 4;
+const MUTATE_BMC_MAX_STEPS: usize = 32;
+const MUTATE_BMC_BUDGET_MS: u64 = 500;
 
 pub enum FastVerdict {
     Killed { claim: String, reason: String },
@@ -1026,6 +1030,280 @@ impl WorkerSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn bmc_kill_mutant(
+        &mut self,
+        base: &BaseContext<'_>,
+        world: &super::eval::World,
+        terms: &mut Terms,
+        init_state: &State,
+        init_sites: &[Site],
+        affected_procs: &[usize],
+        all_trs: &[Transition],
+        mutated: &Program,
+    ) -> Option<FastVerdict> {
+        if !base.system.mirrored.is_empty()
+            || !base.system.world.mail.families.is_empty()
+            || base.system.state.globals.values().any(|v| matches!(v, Val::Opaque(_)))
+        {
+            return None;
+        }
+        let mut mutant_trs: Vec<&Transition> = base
+            .system
+            .transitions
+            .iter()
+            .filter(|tr| !affected_procs.contains(&base.system.state.slots[tr.slot].set))
+            .collect();
+        mutant_trs.extend(all_trs.iter());
+        if mutant_trs.is_empty() || mutant_trs.len() > MUTATE_BMC_MAX_STEPS || mutant_trs.iter().any(|t| t.drawn) {
+            return None;
+        }
+
+        let now = facts::view(terms, &base.system.state);
+        let all_states: Vec<&State> = std::iter::once(init_state).chain(mutant_trs.iter().map(|t| &t.next)).collect();
+        let mut unknown = facts::unknown(terms, &base.system.state, &all_states);
+        unknown.extend(base.system.witnesses.global_count_vars(&base.system.state));
+        if mutant_trs.iter().any(|s| {
+            let ends = s.sites.iter().filter(|site| site.kind.ends()).map(|site| site.when);
+            s.when.iter().copied().chain(s.tallied.bounds.iter().copied()).chain(ends).any(|t| facts::reads(terms, t, &unknown))
+        }) {
+            return None;
+        }
+
+        let all_vars = leaves(&now, &now, &base.system.state);
+        let all_first = leaves(&now, &facts::view(terms, init_state), init_state);
+        let mut active_indices = Vec::new();
+        let mut vars = Vec::new();
+        let mut init_vals = Vec::new();
+        let mut seen_vars = term::Set::default();
+        for (idx, (v, init_v)) in all_vars.iter().zip(&all_first).enumerate() {
+            if let (Some(var_t), Some(init_t)) = (*v, *init_v) {
+                if !unknown.contains(&var_t) && seen_vars.insert(var_t) {
+                    active_indices.push(idx);
+                    vars.push(var_t);
+                    init_vals.push(init_t);
+                }
+            }
+        }
+        let steps: Vec<(&Transition, Vec<Option<T>>)> = mutant_trs
+            .iter()
+            .map(|&s| {
+                let after_all = leaves(&now, &facts::view(terms, &s.next), &s.next);
+                let after = active_indices.iter().map(|&idx| after_all[idx]).collect();
+                (s, after)
+            })
+            .collect();
+
+        let mut fixed_consts: term::Set = base.system.params.iter().map(|(_, t, _)| *t).collect();
+        for slot in &base.system.state.slots {
+            fixed_consts.insert(slot.index);
+            fixed_consts.insert(slot.exists);
+        }
+        let mut init_roots = init_vals.clone();
+        init_roots.extend(&base.system.starts);
+        if terms.constants(&init_roots).into_iter().any(|c| !fixed_consts.contains(&c)) {
+            return None;
+        }
+
+        let overflow_mode = if base.check_overflow { Overflow::Excluded } else { Overflow::Wraps };
+        let keys = Keys::new();
+        let mut inv_targets: Vec<(String, T)> = Vec::new();
+        for &idx in &base.proved_invs {
+            let inv = &mutated.invariants[idx];
+            let goal = goal_of(inv, false);
+            let Ok(cl) = infer::claim_in(
+                world,
+                &base.system.state,
+                terms,
+                (&base.system.state, None),
+                &goal,
+                Reading::Claim(Vec::new()),
+                overflow_mode,
+                (&keys, &[]),
+            ) else {
+                continue;
+            };
+            if cl.partial || cl.sought || facts::reads(terms, cl.holds, &unknown) {
+                continue;
+            }
+            let mut conds = vec![terms.not(cl.holds)];
+            for p in &cl.panics {
+                conds.push(terms.not(p.when));
+            }
+            if base.check_overflow {
+                for o in &cl.overflows {
+                    conds.push(terms.not(o.when));
+                }
+            }
+            if conds.iter().any(|&c| facts::reads(terms, c, &unknown)) {
+                continue;
+            }
+            inv_targets.push((inv.name.clone(), terms.and(&conds)));
+        }
+        if inv_targets.is_empty() && !base.check_panic && !base.check_overflow {
+            return None;
+        }
+
+        let state_var_set: term::Set = vars.iter().copied().collect();
+        let step_choices: Vec<Vec<T>> = steps
+            .iter()
+            .map(|(step, after)| {
+                let mut roots = step.when.clone();
+                roots.extend(&step.tallied.bounds);
+                roots.extend(step.sites.iter().filter(|s| s.kind.ends()).map(|s| s.when));
+                roots.extend(after.iter().flatten().copied());
+                terms
+                    .constants(&roots)
+                    .into_iter()
+                    .filter(|c| !state_var_set.contains(c) && !fixed_consts.contains(c))
+                    .collect()
+            })
+            .collect();
+        let changes: Vec<bool> = (0..vars.len())
+            .map(|i| steps.iter().any(|(_, after)| after[i].is_some_and(|t| t != vars[i])))
+            .collect();
+
+        self.pop_base_claims(base);
+        let bmc_guard = self.guard.min(Instant::now() + Duration::from_millis(MUTATE_BMC_BUDGET_MS));
+        if self.solver.push().is_err() {
+            self.recover(base);
+            return None;
+        }
+        let mut bmc_declared = self.base_declared.clone();
+        let mut init_into: HashMap<T, T> = vars.iter().copied().zip(init_vals.iter().copied()).collect();
+        let mut base_asserts = Vec::new();
+        for &t in &base.system.starts {
+            base_asserts.push(terms.moved(t, &mut init_into));
+        }
+        for site in init_sites.iter().filter(|s| s.kind.ends()) {
+            let bad_start = terms.moved(site.when, &mut init_into);
+            base_asserts.push(terms.not(bad_start));
+        }
+        let mut init_script = String::new();
+        declare_and_assert(terms, &base_asserts, &mut bmc_declared, &mut init_script);
+        if !init_script.is_empty() && self.solver.send(&init_script).is_err() {
+            self.recover(base);
+            return None;
+        }
+
+        let mut cur_state = init_vals;
+        let mut found: Option<FastVerdict> = None;
+        let mut solver_failed = false;
+        'outer: for depth in 1..=MUTATE_BMC_MAX_DEPTH {
+            if Instant::now() >= bmc_guard {
+                break;
+            }
+            if depth >= 2 && (base.check_panic || base.check_overflow) {
+                let base_into: HashMap<T, T> = vars.iter().copied().zip(cur_state.iter().copied()).collect();
+                for (m, (step, _)) in steps.iter().enumerate() {
+                    for site in &step.sites {
+                        let claim = match site.kind {
+                            Kind::Panic if base.check_panic => ("panic", "panics"),
+                            Kind::Overflow if base.check_overflow => ("overflow", "overflows"),
+                            _ => continue,
+                        };
+                        let mut into = base_into.clone();
+                        for &c in &step_choices[m] {
+                            let fresh_c = terms.fresh(&format!("__mbmc_p{depth}_{m}_{c}"), terms.sort(c));
+                            into.insert(c, fresh_c);
+                        }
+                        let mut check: Vec<T> = step.when.iter().chain(&step.tallied.bounds).map(|&w| terms.moved(w, &mut into)).collect();
+                        check.push(terms.moved(site.when, &mut into));
+                        match check_sat_fresh(terms, &check, &mut self.solver, &bmc_declared, bmc_guard) {
+                            Ok(Verdict::Sat) => {
+                                found = Some(FastVerdict::Killed {
+                                    claim: claim.0.to_owned(),
+                                    reason: format!("{} in {depth} steps from the initial state", claim.1),
+                                });
+                                break 'outer;
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                solver_failed = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let next_state: Vec<T> = (0..vars.len())
+                .map(|i| {
+                    if changes[i] {
+                        terms.fresh(&format!("__mbmc_s{depth}_{i}"), terms.sort(vars[i]))
+                    } else {
+                        cur_state[i]
+                    }
+                })
+                .collect();
+            let act_d = terms.fresh(&format!("__mbmc_act_{depth}"), Sort::Scalar(Scalar::Bv(32)));
+            let step_count = terms.bv(32, steps.len() as u64);
+            let mut step_asserts = vec![terms.cmp("bvult", act_d, step_count)];
+            let base_into: HashMap<T, T> = vars.iter().copied().zip(cur_state.iter().copied()).collect();
+            for (m, (step, after)) in steps.iter().enumerate() {
+                let mut into = base_into.clone();
+                for &c in &step_choices[m] {
+                    let fresh_c = terms.fresh(&format!("__mbmc_c{depth}_{m}_{c}"), terms.sort(c));
+                    into.insert(c, fresh_c);
+                }
+                let mut conds: Vec<T> = step.when.iter().chain(&step.tallied.bounds).map(|&w| terms.moved(w, &mut into)).collect();
+                for site in step.sites.iter().filter(|s| s.kind.ends()) {
+                    let bad_site = terms.moved(site.when, &mut into);
+                    conds.push(terms.not(bad_site));
+                }
+                for (i, next_t) in next_state.iter().enumerate() {
+                    if !changes[i] {
+                        continue;
+                    }
+                    if let Some(after_t) = after[i] {
+                        let moved = terms.moved(after_t, &mut into);
+                        conds.push(terms.eq(*next_t, moved));
+                    }
+                }
+                let body = terms.and(&conds);
+                let act_is = terms.bv(32, m as u64);
+                let chosen = terms.eq(act_d, act_is);
+                step_asserts.push(terms.implies(chosen, body));
+            }
+            let mut step_script = String::new();
+            declare_and_assert(terms, &step_asserts, &mut bmc_declared, &mut step_script);
+            if !step_script.is_empty() && self.solver.send(&step_script).is_err() {
+                solver_failed = true;
+                break;
+            }
+            cur_state = next_state;
+
+            if depth >= 2 {
+                let mut bad_into: HashMap<T, T> = vars.iter().copied().zip(cur_state.iter().copied()).collect();
+                for (inv_name, bad_inv) in &inv_targets {
+                    let bad_d = terms.moved(*bad_inv, &mut bad_into);
+                    if terms.as_bool(bad_d) == Some(false) {
+                        continue;
+                    }
+                    match check_sat_fresh(terms, &[bad_d], &mut self.solver, &bmc_declared, bmc_guard) {
+                        Ok(Verdict::Sat) => {
+                            found = Some(FastVerdict::Killed {
+                                claim: inv_name.clone(),
+                                reason: format!("broken in {depth} steps from the initial state"),
+                            });
+                            break 'outer;
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            solver_failed = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        if solver_failed || self.solver.pop().is_err() {
+            self.recover(base);
+            return None;
+        }
+        found
+    }
+
     pub fn check_mutant(&mut self, base: &BaseContext<'_>, mutated: &Program, mutated_fn: &str) -> Option<FastVerdict> {
         if base.const_cone.contains(mutated_fn) {
             return None;
@@ -1054,6 +1332,7 @@ impl WorkerSession {
         let world = steps::refresh_functions(mutated, &base.system.world);
 
         if affected_invs.is_empty() && !lemma_hit {
+            let mut init_override: Option<(State, Vec<Site>)> = None;
             if init_hit {
                 self.pop_base_claims(base);
                 let (init, sites, drawn) = steps::rebuild_init(mutated, &world, &base.system, &mut terms).ok()??;
@@ -1089,6 +1368,7 @@ impl WorkerSession {
                         return None;
                     }
                 }
+                init_override = Some((init, sites));
             }
             if !self.ensure_base_claims(base) {
                 return None;
@@ -1168,7 +1448,30 @@ impl WorkerSession {
                     }
                     Some(FastVerdict::Survived)
                 }
-                CheckOutcome::AllUnsat | CheckOutcome::Fallback => None,
+                CheckOutcome::AllUnsat | CheckOutcome::Fallback => {
+                    let (bmc_init, bmc_sites) = match init_override.as_ref() {
+                        Some((init, sites)) => (init, sites.as_slice()),
+                        None => (&base.system.init, base.system.start_sites.as_slice()),
+                    };
+                    if let Some(verdict) = self.bmc_kill_mutant(
+                        base,
+                        &world,
+                        &mut terms,
+                        bmc_init,
+                        bmc_sites,
+                        &affected_procs,
+                        &all_trs,
+                        mutated,
+                    ) {
+                        #[cfg(test)]
+                        {
+                            self.fast_decisions += 1;
+                        }
+                        Some(verdict)
+                    } else {
+                        None
+                    }
+                }
                 CheckOutcome::SolverErr => {
                     self.recover(base);
                     None

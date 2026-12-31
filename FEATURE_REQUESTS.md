@@ -231,9 +231,9 @@ Where one does not hold yet, the gap is a request below.
 - **Kill mutants of a step function in seconds.** `audit --mutate` now keeps one persistent Z3 solver
   per worker (`push`/`pop` with script truncation), shares the settled base `Terms` across mutants,
   re-steps only processes whose call cone reaches the mutated function, checks 0- and 1-step kills
-  directly, handles coarse-lock deadlocks without falling back, and supports `--spec`. Remaining:
-  benchmark on the 5,000-mutant downstream step-function module (`not measured` here) and add
-  multi-step BMC before falling back to the explorer.
+  directly, runs bounded multi-step BMC (`2..=4` steps) before falling back, handles coarse-lock
+  deadlocks without falling back, and supports `--spec`. Remaining: benchmark on the 5,000-mutant
+  downstream step-function module (`not measured` here).
 - **Show overflows that need billions of steps beside weak orderings.** The engine follows one process
   that repeats a loop, or several that take turns (`infer/pump.rs`). A weak ordering or a mailbox leaves
   `overflow` unproved. So does a turn that depends on more than who can step, and a round of over 100 steps.
