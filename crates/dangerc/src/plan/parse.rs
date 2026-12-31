@@ -1,0 +1,323 @@
+use super::arithmetic::{Env, Expr};
+use crate::diag::{Error, Result};
+use crate::lexer::Token;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) struct Plan {
+    pub params: Vec<(String, bool)>,
+    pub effects: Vec<Effect>,
+    pub width: Expr,
+}
+
+pub(super) struct Effect {
+    pub name: String,
+    pub count: Expr,
+    pub resource: String,
+    pub after: Vec<(String, Selection)>,
+}
+
+pub(super) enum Selection {
+    Same,
+    All,
+    One(u64),
+}
+
+pub(super) struct Claim {
+    pub plan: String,
+    pub paired: BTreeMap<String, String>,
+    pub work: BTreeMap<String, Expr>,
+    pub depth: Expr,
+    pub resource_depth: BTreeMap<String, Expr>,
+    pub width: Expr,
+}
+
+#[derive(Default)]
+pub(super) struct Module {
+    pub files: BTreeSet<String>,
+    pub plans: BTreeMap<String, Plan>,
+    pub claims: BTreeMap<String, Claim>,
+    pub executor: String,
+    pub values: BTreeMap<String, (String, Vec<u64>)>,
+    pub gates: BTreeMap<String, String>,
+    pub serial: BTreeMap<String, String>,
+}
+
+pub(super) struct Parser<'a> {
+    rest: &'a [Token],
+    line: u32,
+}
+
+impl<'a> Parser<'a> {
+    pub(super) fn new(rest: &'a [Token]) -> Self {
+        Self { rest, line: 1 }
+    }
+    pub(super) fn fail<T>(&self, msg: &str) -> Result<T> {
+        Err(Error::at(
+            self.rest.first().map_or(self.line, |t| t.line),
+            msg,
+        ))
+    }
+    pub(super) fn next(&mut self) -> Result<&'a Token> {
+        let Some((t, rest)) = self.rest.split_first() else {
+            return self.fail("unexpected end of file");
+        };
+        self.line = t.line;
+        self.rest = rest;
+        Ok(t)
+    }
+    pub(super) fn peek(&self) -> &str {
+        self.rest.first().map_or("", |t| &t.text)
+    }
+    pub(super) fn take(&mut self, s: &str) -> bool {
+        if self.peek() != s {
+            return false;
+        }
+        self.line = self.rest[0].line;
+        self.rest = &self.rest[1..];
+        true
+    }
+    pub(super) fn need(&mut self, s: &str) -> Result<()> {
+        if !self.take(s) {
+            return self.fail(&format!("expected `{s}`, found `{}`", self.peek()));
+        }
+        Ok(())
+    }
+    fn name(&mut self) -> Result<String> {
+        if !self.rest.first().is_some_and(Token::is_ident) {
+            return self.fail("expected a name");
+        }
+        Ok(self.next()?.text.clone())
+    }
+    fn insert<T>(&self, map: &mut BTreeMap<String, T>, key: String, value: T) -> Result<()> {
+        if map.contains_key(&key) {
+            return Err(Error::at(self.line, format!("duplicate `{key}`")));
+        }
+        map.insert(key, value);
+        Ok(())
+    }
+    fn resource(&mut self) -> Result<String> {
+        let mut r = self.name()?;
+        while self.take(".") {
+            r.push('.');
+            r.push_str(&self.name()?);
+        }
+        Ok(r)
+    }
+    fn constant(&mut self) -> Result<u64> {
+        self.expr()?
+            .eval(&Env::new())
+            .map_err(|e| Error::at(self.line, e))
+    }
+    fn plan(&mut self) -> Result<Plan> {
+        self.need("(")?;
+        let mut params = Vec::new();
+        if !self.take(")") {
+            loop {
+                let name = self.name()?;
+                if params.iter().any(|(n, _)| n == &name) {
+                    return self.fail("duplicate parameter");
+                }
+                self.need(":")?;
+                let positive = self.take("Width");
+                if !positive {
+                    self.need("u64")?;
+                }
+                params.push((name, positive));
+                if self.take(")") {
+                    break;
+                }
+                self.need(",")?;
+            }
+        }
+        self.need("{")?;
+        let mut effects = Vec::new();
+        let mut names = BTreeSet::new();
+        while self.take("let") {
+            let name = self.name()?;
+            self.need("[")?;
+            let count = self.expr()?;
+            self.need("]")?;
+            self.need("=")?;
+            self.need("effect")?;
+            let resource = self.resource()?;
+            let mut after = Vec::new();
+            if self.take("after") {
+                loop {
+                    let parent = self.name()?;
+                    if !names.contains(&parent) {
+                        return self.fail(&format!("expected earlier effect, found `{parent}`"));
+                    }
+                    self.need("[")?;
+                    let selection = if self.take("i") {
+                        Selection::Same
+                    } else if self.take("*") {
+                        Selection::All
+                    } else {
+                        Selection::One(self.constant()?)
+                    };
+                    self.need("]")?;
+                    after.push((parent, selection));
+                    if !self.take(",") {
+                        break;
+                    }
+                }
+            }
+            self.need(";")?;
+            if !names.insert(name.clone()) {
+                return self.fail("duplicate effect family");
+            }
+            effects.push(Effect {
+                name,
+                count,
+                resource,
+                after,
+            });
+        }
+        if effects.is_empty() {
+            return self.fail("plan needs effects");
+        }
+        self.need("schedule")?;
+        self.need("work_conserving")?;
+        self.need("(")?;
+        let width = self.expr()?;
+        self.need(")")?;
+        self.need(";")?;
+        self.need("}")?;
+        Ok(Plan {
+            params,
+            effects,
+            width,
+        })
+    }
+    fn claim(&mut self) -> Result<Claim> {
+        self.need("over")?;
+        let plan = self.name()?;
+        self.need("{")?;
+        let mut paired = BTreeMap::new();
+        while self.take("paired") {
+            let child = self.name()?;
+            self.need("after")?;
+            let parent = self.name()?;
+            self.insert(&mut paired, child, parent)?;
+            self.need(";")?;
+        }
+        let mut work = BTreeMap::new();
+        let mut resource_depth = BTreeMap::new();
+        let mut depth = None;
+        while matches!(self.peek(), "work" | "depth") {
+            let exact = self.next()?.is("work");
+            if !exact && self.take("<=") {
+                if depth.is_some() {
+                    return self.fail("duplicate depth bound");
+                }
+                depth = Some(self.expr()?);
+            } else {
+                self.need("[")?;
+                let key = self.resource()?;
+                self.need("]")?;
+                self.need(if exact { "==" } else { "<=" })?;
+                let value = self.expr()?;
+                self.insert(
+                    if exact {
+                        &mut work
+                    } else {
+                        &mut resource_depth
+                    },
+                    key,
+                    value,
+                )?;
+            }
+            self.need(";")?;
+        }
+        let Some(depth) = depth else {
+            return self.fail("missing depth <= bound");
+        };
+        for t in [
+            "whenever", "ready", ">", "0", "{", "active", "==", "min", "(",
+        ] {
+            self.need(t)?;
+        }
+        let width = self.expr()?;
+        for t in [",", "ready", ")"] {
+            self.need(t)?;
+        }
+        self.take(";");
+        self.need("}")?;
+        self.need("}")?;
+        Ok(Claim {
+            plan,
+            paired,
+            work,
+            depth,
+            resource_depth,
+            width,
+        })
+    }
+    fn executor(&mut self, m: &mut Module) -> Result<()> {
+        m.executor = self.name()?;
+        self.need("{")?;
+        while !self.take("}") {
+            if self.take("include") {
+                let path = self.next()?.text.trim_matches('"');
+                if !path.ends_with(".dg") || !m.files.insert(path.to_string()) {
+                    return self.fail("expected a unique .dg path");
+                }
+            } else if self.take("let") {
+                let key = self.name()?;
+                self.need("=")?;
+                let plan = self.name()?;
+                self.need("(")?;
+                let mut args = Vec::new();
+                if !self.take(")") {
+                    loop {
+                        args.push(self.constant()?);
+                        if self.take(")") {
+                            break;
+                        }
+                        self.need(",")?;
+                    }
+                }
+                self.insert(&mut m.values, key, (plan, args))?;
+            } else if self.take("gate") {
+                let value = self.name()?;
+                self.need("checks")?;
+                let claim = self.name()?;
+                self.insert(&mut m.gates, value, claim)?;
+            } else {
+                for t in ["expect", "[", "serial", "]"] {
+                    self.need(t)?;
+                }
+                let value = self.name()?;
+                self.need("=>")?;
+                self.need("violates")?;
+                let claim = self.name()?;
+                self.need(".")?;
+                self.need("active")?;
+                self.insert(&mut m.serial, value, claim)?;
+            }
+            self.need(";")?;
+        }
+        Ok(())
+    }
+    pub(super) fn module(&mut self, m: &mut Module, root: bool) -> Result<()> {
+        if self.rest.is_empty() {
+            return self.fail("empty plan file");
+        }
+        while !self.rest.is_empty() {
+            if self.take("plan") {
+                let key = self.name()?;
+                let plan = self.plan()?;
+                self.insert(&mut m.plans, key, plan)?;
+            } else if self.take("claim") {
+                let key = self.name()?;
+                let claim = self.claim()?;
+                self.insert(&mut m.claims, key, claim)?;
+            } else if root && m.executor.is_empty() && self.take("executor") {
+                self.executor(m)?;
+            } else {
+                return self.fail("expected plan, claim or a single root executor");
+            }
+        }
+        Ok(())
+    }
+}

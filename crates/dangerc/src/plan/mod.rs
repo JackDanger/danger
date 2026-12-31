@@ -1,0 +1,332 @@
+//! Closed-world plan modules. Check all gates and their negative controls
+//! before accepting additional concrete bindings or external schedules.
+pub(crate) mod arithmetic;
+mod dag;
+mod parse;
+
+use crate::cli::quoted as q;
+use arithmetic::Env;
+use dag::{Dag, Dispatch};
+use parse::{Module, Parser};
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::fmt::Write;
+use std::fs;
+use std::path::Path;
+use std::process::ExitCode;
+
+pub(crate) const HELP: &str = "Check a closed executor and print its concrete effect DAGs as JSON.
+
+Usage: danger plan FILE.dg [--json] [--bind VALUE ARGS] [--trace VALUE FILE]
+
+Each gate checks exact work by resource, critical depth and utilization.
+--bind adds a run of a gated value with comma-separated decimal arguments.
+--trace checks one schedule (one round per line of id:resource pairs),
+using the added binding if present. See docs/plans.md.";
+
+fn inventory(root: &Path) -> Result<BTreeSet<String>, String> {
+    let mut paths = BTreeSet::new();
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if !kind.is_file() {
+                return Err(format!("not a regular file: {}", path.display()));
+            } else if path.extension().is_some_and(|s| s == "dg") {
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_str()
+                    .ok_or("non UTF-8 path")?;
+                paths.insert(name.replace(std::path::MAIN_SEPARATOR, "/"));
+            }
+        }
+    }
+    Ok(paths)
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+impl Module {
+    fn load(file: &Path) -> Result<Self, String> {
+        let root = file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("expected executor.dg")?;
+        let mut files = inventory(root)?;
+        if !files.remove(name) {
+            return Err("expected a regular .dg executor file".into());
+        }
+        let mut m = Self::default();
+        let parse = |m: &mut Self, path: &Path, root| {
+            let source = read(path)?;
+            crate::lexer::lex(&source)
+                .and_then(|tokens| Parser::new(&tokens).module(m, root))
+                .map_err(|e| format!("{}: {e}", path.display()))
+        };
+        parse(&mut m, file, true)?;
+        if let Some(p) = files.difference(&m.files).next() {
+            return Err(format!("unreferenced .dg file `{p}`"));
+        }
+        if let Some(p) = m.files.difference(&files).next() {
+            return Err(format!("missing or non-local include `{p}`"));
+        }
+        for path in files {
+            parse(&mut m, &root.join(path), false)?;
+        }
+        m.validate()?;
+        Ok(m)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.executor.is_empty() || self.values.is_empty() {
+            return Err("expected executor with plan values".into());
+        }
+        if !self.values.keys().eq(self.gates.keys()) {
+            return Err("every plan value needs exactly one gate; no unknown gates".into());
+        }
+        let mut covered = BTreeSet::new();
+        let mut planted = BTreeSet::new();
+        for (key, (plan, _)) in &self.values {
+            if !self.plans.contains_key(plan) {
+                return Err(format!("unknown plan `{plan}`"));
+            }
+            let gate = &self.gates[key];
+            let claim = self
+                .claims
+                .get(gate)
+                .ok_or_else(|| format!("unknown claim `{gate}`"))?;
+            if &claim.plan != plan {
+                return Err(format!("{gate} is not over {plan}"));
+            }
+            covered.insert(plan);
+        }
+        for (key, claim) in &self.serial {
+            if self.gates.get(key) != Some(claim) {
+                return Err(format!("serial plant must target the gate for `{key}`"));
+            }
+            planted.insert(claim);
+        }
+        for plan in self.plans.keys() {
+            if !covered.contains(plan) {
+                return Err(format!("ungated plan `{plan}`"));
+            }
+        }
+        for claim in self.claims.keys() {
+            if !planted.contains(claim) {
+                return Err(format!("claim `{claim}` needs a gate and serial plant"));
+            }
+        }
+        Ok(())
+    }
+
+    fn check(
+        &self,
+        key: &str,
+        args: &[u64],
+        plant: bool,
+        trace: Option<&str>,
+    ) -> Result<(String, bool), String> {
+        let plan = &self.values[key].0;
+        let gate = &self.gates[key];
+        let claim = &self.claims[gate];
+        let dag = self.plans[plan].bind(args)?;
+        if !dag.work.keys().eq(claim.work.keys()) {
+            return Err(format!(
+                "{gate}: exact work required for precisely {:?}",
+                dag.work.keys()
+            ));
+        }
+        let mut failures = Vec::new();
+        for (child, parent) in &claim.paired {
+            let effects = &self.plans[plan].effects;
+            let Some(family) = effects.iter().find(|f| &f.name == child) else {
+                return Err(format!("unknown family `{child}`"));
+            };
+            if child == parent || !effects.iter().any(|f| &f.name == parent) {
+                return Err(format!("invalid parent `{parent}` for `{child}`"));
+            }
+            // Compare the dependency relation, not just this sample's edge count:
+            // a barrier and a zip look identical when there is only one item.
+            if !matches!(&family.after[..], [(name, parse::Selection::Same)] if name == parent) {
+                failures.push(format!("{gate}.paired: expected {child} after {parent}[i]"));
+            }
+        }
+        let mut expected = Env::new();
+        for (r, e) in &claim.work {
+            let n = e.eval(&dag.env)?;
+            expected.insert(r.clone(), n);
+            if dag.work[r] != n {
+                failures.push(format!("{gate}.work[{r}]: {} != {n}", dag.work[r]));
+            }
+        }
+        let depth = dag.depth(None);
+        let bound = claim.depth.eval(&dag.env)?;
+        if depth > bound {
+            failures.push(format!("{gate}.depth: {depth} > {bound}"));
+        }
+        let mut resource_depth = Env::new();
+        let mut bounds = Env::new();
+        for (r, e) in &claim.resource_depth {
+            if !dag.work.contains_key(r) {
+                return Err(format!("unknown depth resource `{r}`"));
+            }
+            let d = dag.depth(Some(r));
+            let max = e.eval(&dag.env)?;
+            if d > max {
+                failures.push(format!("{gate}.depth[{r}]: {d} > {max}"));
+            }
+            resource_depth.insert(r.clone(), d);
+            bounds.insert(r.clone(), max);
+        }
+        let required = claim.width.eval(&dag.env)?;
+        if required == 0 {
+            return Err("claim width must be positive".into());
+        }
+        if dag.width != required {
+            failures.push(format!("{gate}.width: {} != {required}", dag.width));
+        }
+        let run = dag.dispatch(trace.map_or(Dispatch::Greedy, Dispatch::Trace), required)?;
+        if let Some(reason) = run.violation {
+            failures.push(format!("{gate}.active: {reason}"));
+        }
+        let serial = if plant {
+            match dag.dispatch(Dispatch::Serial, required)?.violation {
+                Some(reason) => q(&format!("{gate}.active: {reason}")),
+                None => {
+                    failures.push(format!("serial plant survived {gate}.active"));
+                    "null".into()
+                }
+            }
+        } else {
+            "null".into()
+        };
+        let ok = failures.is_empty();
+        let report = format!(
+            r#"{{"value":{},"plan":{},"claim":{},"parameters":{},"width":{},"required_width":{required},"work":{},"expected_work":{},"depth":{depth},"depth_limit":{bound},"resource_depth":{},"resource_limits":{},"nodes":[{}],"trace":{},"rounds":{:?},"serial_violation":{serial},"failures":[{}]}}"#,
+            q(key),
+            q(plan),
+            q(gate),
+            object(&dag.env),
+            dag.width,
+            object(&dag.work),
+            object(&expected),
+            object(&resource_depth),
+            object(&bounds),
+            nodes(&dag),
+            trace.is_some(),
+            run.rounds,
+            strings(failures.iter())
+        );
+        Ok((report, ok))
+    }
+}
+
+fn strings<'a>(items: impl Iterator<Item = &'a String>) -> String {
+    items.map(|s| q(s)).collect::<Vec<_>>().join(",")
+}
+fn object(map: &Env) -> String {
+    format!(
+        "{{{}}}",
+        map.iter()
+            .map(|(k, v)| format!("{}:{v}", q(k)))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+fn nodes(dag: &Dag) -> String {
+    let mut out = String::new();
+    for (id, n) in dag.nodes.iter().enumerate() {
+        if id != 0 {
+            out.push(',');
+        }
+        write!(
+            out,
+            r#"{{"id":{id},"family":{},"index":{},"resource":{},"after":{:?}}}"#,
+            q(n.family),
+            n.index,
+            q(n.resource),
+            n.after
+        )
+        .unwrap();
+    }
+    out
+}
+
+pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
+    let mut args = options
+        .iter()
+        .map(|s| s.to_str().ok_or("expected UTF-8"))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter();
+    let file = args.next().ok_or(HELP)?;
+    let mut bind = None;
+    let mut trace = None;
+    while let Some(flag) = args.next() {
+        match flag {
+            "--json" => (),
+            "--bind" if bind.is_none() => {
+                let key = args.next().ok_or(HELP)?;
+                let values = args
+                    .next()
+                    .ok_or(HELP)?
+                    .split(',')
+                    .map(str::parse::<u64>)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| "expected comma-separated u64 arguments")?;
+                bind = Some((key, values));
+            }
+            "--trace" if trace.is_none() => {
+                trace = Some((
+                    args.next().ok_or(HELP)?,
+                    read(Path::new(args.next().ok_or(HELP)?))?,
+                ))
+            }
+            _ => return Err(HELP.into()),
+        }
+    }
+    let m = Module::load(Path::new(file))?;
+    let mut reports = Vec::new();
+    let mut pass = true;
+    let mut check = |key: &str, args: &[u64], plant, trace: Option<&str>| {
+        if !m.values.contains_key(key) {
+            return Err(format!("unknown plan value `{key}`"));
+        }
+        let (report, ok) = m
+            .check(key, args, plant, trace)
+            .map_err(|e| format!("{key}: {e}"))?;
+        reports.push(report);
+        pass &= ok;
+        Ok::<_, String>(())
+    };
+    for (key, (_, args)) in &m.values {
+        check(key, args, m.serial.contains_key(key), None)?;
+    }
+    if let Some((key, values)) = bind {
+        if trace.as_ref().is_some_and(|(name, _)| *name != key) {
+            return Err("bind and trace must name the same value".into());
+        }
+        check(key, &values, false, trace.as_ref().map(|(_, s)| s.as_str()))?;
+    } else if let Some((key, text)) = trace {
+        let (_, args) = m.values.get(key).ok_or("unknown trace value")?;
+        check(key, args, false, Some(&text))?;
+    }
+    println!(
+        r#"{{"schema":"danger.plan.v1","executor":{},"root":{},"includes":[{}],"runs":[{}],"pass":{pass}}}"#,
+        q(&m.executor),
+        q(file),
+        strings(m.files.iter()),
+        reports.join(",")
+    );
+    Ok(ExitCode::from(u8::from(!pass)))
+}

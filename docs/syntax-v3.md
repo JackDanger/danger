@@ -352,6 +352,7 @@ cost     := ("depth" | "work") "!" "(" schedule ")"
 schedule := scalar | ("series" | "parallel") "(" schedule "," schedule ")"
           | "fanout" "(" scalar "," scalar "," schedule ")"
 scalar   := u64 name | decimal u64 literal
+# In the first two positions of fanout also allow parentheses and + - * / %.
 ```
 
 A leaf costs its value in both measures. `series` adds both costs. `parallel` starts
@@ -361,13 +362,14 @@ before starting the next batch. Multiply child work by `n` and child depth by
 `ceil(n / w)`. Zero copies cost zero. For example, with five jobs and two lanes,
 `depth!(series(1, fanout(5, 2, parallel(1, 2))))` is 7 and `work!` is 16.
 
-Use a local for a computed input. The constructors are contextual, not new function
+For example `fanout((n + 1) * 2, w - 1, 3)` computes both inputs. The constructors are contextual, not new function
 names. Nest at most 64 levels. Both measures require positive width even for zero
 copies: literal zero is invalid, and a computed zero is a division error. Children are
 evaluated even for zero copies. Costs use ordinary `u64` overflow checks and proof
 conditions; ceiling division never needs `n + w - 1`. These expressions describe a
 plan, not a scheduler. Replay can compare action outputs, not infer actual overlap
-from timestamps. See [schedule.dg](../examples/schedule.dg).
+from timestamps. See [schedule.dg](../examples/schedule.dg). For actual dependencies,
+exact work and a lower bound on utilization use [plan and executor](plans.md).
 
 ### Contextual words
 

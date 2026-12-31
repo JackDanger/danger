@@ -1,0 +1,120 @@
+//! Pure inputs shared with fanout: no calls into the program, even when
+//! lowering duplicates the divisor. Plan-only functions are evaluated here.
+use super::parse::Parser;
+use crate::diag::{Error, Result};
+use crate::lexer::Token;
+use std::collections::BTreeMap;
+
+pub(super) type Env = BTreeMap<String, u64>;
+
+pub(super) enum Expr {
+    Num(u64),
+    Name(String),
+    Binary(String, Box<Expr>, Box<Expr>),
+}
+
+impl Parser<'_> {
+    pub(super) fn expr(&mut self) -> Result<Expr> {
+        self.binary(0, 0)
+    }
+
+    fn binary(&mut self, min: u8, depth: usize) -> Result<Expr> {
+        if depth > 64 {
+            return self.fail("expression nesting exceeds 64");
+        }
+        let mut lhs = if self.take("(") {
+            let e = self.binary(0, depth + 1)?;
+            self.need(")")?;
+            e
+        } else {
+            let t = self.next()?;
+            if t.is_ident() && !matches!(t.text.as_str(), "true" | "false") {
+                if matches!(t.text.as_str(), "ceil_div" | "min" | "max") && self.take("(") {
+                    let a = self.binary(0, depth + 1)?;
+                    self.need(",")?;
+                    let b = self.binary(0, depth + 1)?;
+                    self.need(")")?;
+                    Expr::Binary(t.text.clone(), Box::new(a), Box::new(b))
+                } else {
+                    Expr::Name(t.text.clone())
+                }
+            } else {
+                let raw = t.text.strip_suffix("u64").unwrap_or(&t.text);
+                Expr::Num(
+                    raw.replace('_', "")
+                        .parse()
+                        .map_err(|_| Error::at(t.line, "expected decimal u64 or name"))?,
+                )
+            }
+        };
+        let mut level = depth;
+        loop {
+            let prec = match self.peek() {
+                "+" | "-" => 1,
+                "*" | "/" | "%" => 2,
+                _ => break,
+            };
+            if prec < min {
+                break;
+            }
+            level += 1;
+            let op = self.next()?.text.clone();
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(self.binary(prec + 1, level)?));
+        }
+        Ok(lhs)
+    }
+}
+
+impl Expr {
+    pub(super) fn eval(&self, env: &Env) -> std::result::Result<u64, String> {
+        match self {
+            Self::Num(n) => Ok(*n),
+            Self::Name(name) => env
+                .get(name)
+                .copied()
+                .ok_or_else(|| format!("unknown parameter `{name}`")),
+            Self::Binary(op, a, b) => {
+                let (a, b) = (a.eval(env)?, b.eval(env)?);
+                match op.as_str() {
+                    "+" => a.checked_add(b),
+                    "-" => a.checked_sub(b),
+                    "*" => a.checked_mul(b),
+                    "/" => a.checked_div(b),
+                    "%" => a.checked_rem(b),
+                    "ceil_div" => a.checked_div(b).map(|q| q + u64::from(a % b != 0)),
+                    "min" => Some(a.min(b)),
+                    "max" => Some(a.max(b)),
+                    _ => unreachable!(),
+                }
+                .ok_or_else(|| {
+                    format!("invalid u64 arithmetic: {op} on {a}, {b} (overflow or zero divisor)")
+                })
+            }
+        }
+    }
+
+    fn rust(&self, line: u32) -> Result<String> {
+        Ok(match self {
+            Self::Num(n) => format!("{n}u64"),
+            Self::Name(n) => format!("(0u64 + {n})"),
+            Self::Binary(op, a, b) if op.len() == 1 => {
+                format!("({} {op} {})", a.rust(line)?, b.rust(line)?)
+            }
+            _ => {
+                return Err(Error::at(
+                    line,
+                    "only + - * / % are allowed in fanout inputs",
+                ))
+            }
+        })
+    }
+}
+
+pub(crate) fn lower(tokens: &[Token]) -> Result<String> {
+    let mut p = Parser::new(tokens);
+    let e = p.expr()?;
+    if !p.peek().is_empty() {
+        return p.fail("unexpected token in fanout input");
+    }
+    e.rust(tokens[0].line)
+}

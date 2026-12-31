@@ -98,6 +98,22 @@ fn schedule_costs_cover_symbolic_counts_and_the_last_partial_batch() {
 }
 
 #[test]
+fn schedule_computed_inputs() {
+    let dir = Dir::new("schedule-inputs", "spec Inputs {
+        var bad: bool = false;
+        action run(n in 0..6u64) {
+            bad = work!(fanout((n + 1) * 2, 1 + 1, 1)) != (n + 1) * 2
+               || depth!(fanout(n + 0, 3 - 1, 1)) != n / 2 + n % 2;
+        }
+        invariant exact: !bad;
+    }");
+    for cmd in ["check", "prove"] {
+        let (code, text) = dir.run(cmd, &["--spec", "Inputs"]);
+        assert_eq!(code, 0, "{cmd}: {text}");
+    }
+}
+
+#[test]
 fn schedule_costs_do_not_hide_bad_widths_or_overflow() {
     for (expr, reason) in [("work!(fanout(2, w, 1))", "panic"), ("depth!(fanout(w, 1, 18446744073709551615))", "overflow")] {
         let dir = Dir::new(reason, &format!("spec Bad {{ var x: u64 = 0;

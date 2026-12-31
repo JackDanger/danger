@@ -75,8 +75,15 @@ impl Measure {
                 }
             }
             ("fanout", [count, width, body]) => {
-                let n = scalar(count, line, false)?;
-                let w = scalar(width, line, true)?;
+                let input = |tokens: &[Token], width| {
+                    if tokens.len() <= 1 {
+                        scalar(tokens, line, width)
+                    } else {
+                        crate::plan::arithmetic::lower(tokens)
+                    }
+                };
+                let n = input(count, false)?;
+                let w = input(width, true)?;
                 // Avoid n + w - 1, even at u64::MAX. Work also requires a
                 // nonzero width: keep the ordinary division safety obligation.
                 let copies = match self {
