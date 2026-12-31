@@ -305,8 +305,8 @@ impl<'c, 's> Reader<'c, 's> {
                 if head.atom() == "define-fun" {
                     if let [op, a, b] = body.list() {
                         if op.atom() == "bvadd" {
-                            if let (Some(ka), Some(kb)) = (Self::key(a), Self::key(b)) {
-                                add_defs.insert(name.atom(), (ka, kb));
+                            if let Some(pair) = Self::summed(a, b) {
+                                add_defs.insert(name.atom(), pair);
                             }
                         }
                     }
@@ -359,10 +359,16 @@ impl<'c, 's> Reader<'c, 's> {
         }
     }
 
+    /// The two that a sum adds. Two numbers fit words of one width and perhaps not those of another, and a pair does not
+    /// say which it is about.
+    fn summed(a: &Node<'_>, b: &Node<'_>) -> Option<(String, String)> {
+        if value(a).is_some() && value(b).is_some() { None } else { Some((Self::key(a)?, Self::key(b)?)) }
+    }
+
     fn add_pair(n: &Node<'_>, add_defs: &HashMap<&str, (String, String)>) -> Option<(String, String)> {
         if let [op, a, b] = n.list() {
             if op.atom() == "bvadd" {
-                return Some((Self::key(a)?, Self::key(b)?));
+                return Self::summed(a, b);
             }
         }
         if let Node::Atom(name) = n {
@@ -777,6 +783,14 @@ mod tests {
             (assert (! (= (bvsub owe (_ bv9 64)) (_ bv0 64)) :named h1))\n";
         let kept = read(named).unwrap();
         assert!(kept.script.contains("(ite (< rest 0)") || kept.script.contains("(ite (<= 9 owe)"), "{}", kept.script);
+    }
+
+    #[test]
+    fn a_sum_of_numbers_that_fits_long_words_may_not_fit_short_ones() {
+        let script = "(declare-const x (_ BitVec 8))\n(assert (bvule (_ bv200 64) (bvadd (_ bv200 64) (_ bv100 64))))\n\
+            (assert (= x (bvadd (_ bv200 8) (_ bv100 8))))\n";
+        let whole = read(script).unwrap();
+        assert!(!whole.script.contains("(assert (< (+ 200 100) 256))"), "{}", whole.script);
     }
 
     #[test]
