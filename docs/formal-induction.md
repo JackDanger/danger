@@ -539,7 +539,8 @@ proof adds a word that counts the steps since the oldest request without an answ
 
 The bound needs facts about where all processes are together. The prover reads them off small runs: the
 combinations of places that none reaches, and at each other one the most steps that any took to come there, also by
-the value of a word that takes few. It declines a set of more than a few processes or of any size, a mailbox, a
+the value of a word that takes few, and linear paces against loop counters and unsigned `param`s so bounds such as
+`within 3 * N + 2` can be proved for every `N`. It declines a set of more than a few processes or of any size, a mailbox, a
 read weaker than `seqcst` that may race, a `recovery`, and predicates that can panic. `danger prove` then lists the
 property as open.
 

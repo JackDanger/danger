@@ -353,11 +353,6 @@ Where one does not hold yet, the gap is a request below.
 - **Count in `aux` without a limit.** A budget over `aux` counters of `usize` is proved up to the first
   overflow of a counter that no build keeps. Done when an `aux` counter can be a number of any size, so that
   such a claim has no limit.
-- **Prove more bounds on steps.** `danger prove` settles `P leads_to Q within K` for single processes and
-  small sets that share memory (`formal/control/response.rs`). Of random programs with a bound it proves about
-  a third (`tests/soundness.rs`): long loops beside locks run out of work, since each combination of
-  places gets its own guesses. Mailboxes, weak reads and sets of any size are declined. Done when `K` may grow
-  with a `param`, such as `within 3 * N`.
 - **Prove liveness of `termination.dg`, `gzippy_ring.dg`, and `mpmc_queue.dg`.** `eventual.rs` now
   propagates `!Q` and stable `P` into waiting states, instantiates non-empty symbolic process sets in
   `helped()`, prioritizes boolean/literal atoms within `PAIRED`, and `response::eventually` keeps normal

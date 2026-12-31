@@ -3090,3 +3090,69 @@ invariant disjoint: forall a in 0..N { forall b in 0..N {
         .replace("fetch next += K;", "fetch next += K / 2;");
     assert!(!proves(&short, &[]));
 }
+
+#[test]
+fn symbolic_step_bounds_prove_loops_for_every_n() {
+    if !live_z3() {
+        return;
+    }
+    let proved_prop = |source: &str, name: &str| {
+        let all = findings(&model(source), BUDGET);
+        all.into_iter().find_map(|f| f.certificate.filter(|c| c.invariant == name && c.kind == danger_rt::claims::Kind::LeadsTo))
+    };
+    let up = r#"param N: u64 = 3;
+model { constraint N <= 1000; }
+shared x: u64 = 0;
+proc p {
+    let mut i: u64 = 0;
+    while i < N {
+        fetch x += 1;
+        i += 1;
+    }
+}
+property done_soon: !p.done() leads_to p.done() within 3 * N + 2;
+"#;
+    let cert = proved_prop(up, "done_soon").unwrap_or_else(|| panic!("up did not prove: {:?}", findings(&model(up), BUDGET)));
+    assert!(cert.params.iter().all(|(_, s)| *s == ParamScope::Every), "up held N: {cert:?}");
+    let up_short = up.replace("within 3 * N + 2", "within N");
+    assert!(proved_prop(&up_short, "done_soon").is_none(), "up_short should not prove");
+
+    let down = r#"param N: u64 = 3;
+model { constraint N <= 1000; }
+shared x: u64 = 0;
+proc p {
+    let mut i: u64 = N;
+    while i > 0 {
+        fetch x += 1;
+        i -= 1;
+    }
+}
+property done_soon: !p.done() leads_to p.done() within 3 * N + 2;
+"#;
+    let cert = proved_prop(down, "done_soon").unwrap_or_else(|| panic!("down did not prove: {:?}", findings(&model(down), BUDGET)));
+    assert!(cert.params.iter().all(|(_, s)| *s == ParamScope::Every), "down held N: {cert:?}");
+    let down_short = down.replace("within 3 * N + 2", "within N");
+    assert!(proved_prop(&down_short, "done_soon").is_none(), "down_short should not prove");
+
+    let two = r#"param N: u64 = 3;
+model { constraint N <= 1000; }
+shared x: u64 = 0;
+proc a {
+    let mut i: u64 = 0;
+    while i < N {
+        fetch x += 1;
+        i += 1;
+    }
+}
+proc b {
+    let mut j: u64 = 0;
+    while j < N {
+        fetch x += 1;
+        j += 1;
+    }
+}
+property both_done: eventually (a.done() && b.done()) within 6 * N + 4;
+"#;
+    let cert = proved_prop(two, "both_done").unwrap_or_else(|| panic!("two did not prove: {:?}", findings(&model(two), BUDGET)));
+    assert!(cert.params.iter().all(|(_, s)| *s == ParamScope::Every), "two held N: {cert:?}");
+}
