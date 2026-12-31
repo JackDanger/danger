@@ -73,7 +73,11 @@ chmod +x "$rattle" "$mir_llvm/library.sh"
   source "$helper"
   [[ ${target_flags[*]} == '--target arm64-macos' ]]
   [[ $rattle_lib == "$MIR_CACHE"/*/debug-rattle-aarch64 ]]
+  # LLVM makes native programs there too.
   backend=llvm
+  source "$helper"
+  [[ ${target_flags[*]} == '--target arm64-macos' ]]
+  uname() { echo Linux; }
   source "$helper"
   [[ ${target_flags[*]} == '--target aarch64-linux' ]]
 )
