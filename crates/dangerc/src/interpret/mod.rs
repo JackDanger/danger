@@ -91,11 +91,12 @@ pub fn check(args: &[String]) -> Result<(), String> {
 /// How a checker's `main` says that it counts the steps of its processes.
 const COUNTS: &str = "\n        danger_rt::check::count_steps();\n";
 
-/// What [`Interpreted`] does as the checker says, and at the end what only changes how states are kept.
+/// What [`Interpreted`] does as the checker says, and at the end what only changes how states are kept and
+/// shared between threads.
 const KNOWN: &[&str] = &[
     "init", "processes", "process_name", "is_daemon", "is_fair", "is_strong", "is_done", "step", "location", "describe", "invariants", "properties",
     "refinements", "persistence", "constraints", "antecedents", "transition_antecedents", "leaked", "mir_decides", "stands_apart", "weak_orderings", "interchangeable", "permute",
-    "process_key", "tells_apart", "snapshots", "rows",
+    "process_key", "tells_apart", "snapshots", "rows", "send_state",
 ];
 
 /// What a thread of the interpreter may put on its stack: a program may nest its calls deep.
