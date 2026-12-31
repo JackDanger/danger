@@ -118,3 +118,123 @@ Each expansion is limited to one million nodes and four million edges. There
 are no replies, durations, external effects or native executor here. A passing
 reference run does not imply that a host ran it; a supplied trace only witnesses
 the listed unit rounds, not the completeness of instrumentation.
+
+## Listing plans: asynchronous statements
+
+See [executor.dg](listing-example/executor.dg) for install, sync, startup,
+GC and FINAL. From the Danger checkout:
+
+```sh
+cd docs/listing-example
+danger plan executor.dg --trace install install.trace --statement s
+danger plan executor.dg --trace gc gc.trace
+danger plan executor.dg --trace optimize final.trace
+```
+
+Instead of `let` families, a plan with just `(w: Width)` can say:
+
+```rust
+listing keeper.partitions, keeper.parts;
+items s3.list, s3.load;
+schedule work_conserving(w);
+```
+
+The first request lists partitions. Each returned partition gets one request
+for its own complete logical listing. Each of those replies independently
+releases chains, one request per stage in written order on the same inputs.
+No global partition, page or level barrier. The three chain constructors are:
+
+- `items R, S;` one chain per identity. `p` counts partitions (including
+  empty), `n` sums their listing sizes. Identity is `(partition, name)`.
+- `pages(B) R, S;` one chain per consecutive batch of up to B (positive)
+  names within a partition. `pages = sum ceil(n_partition / B)`. These are
+  productive batches, not codec pages. Supply already eligible records.
+- `packed(K) R;` K >= 2. Chunk each partition into groups of K with a
+  possibly short last group. Carry a singleton without issuing work. Each
+  other group gets one chain; its last reply must name one fresh output.
+  Replace each group by its result in group order, not completion order.
+  Repeat to one survivor per nonempty partition. `groups` counts actual
+  chains across all levels, `levels` is maximum reductions in any partition.
+  Each level maps m > 1 to ceil(m/K); every item appears exactly once as
+  input or carry. No group waits on any unrelated group. B and K are
+  constant expressions up to 2^32-1. More stages use comma separation.
+
+### Trace wire format (`danger.listing.v1`)
+
+One or more consecutive blocks for the selected VALUE. Whitespace separates
+fields; one event per line. `--statement SID` requires exactly that statement.
+Use the actual operation's gated value and expected SID from outside the trace.
+
+```text
+begin VALUE SID
+SID start ID RESOURCE PARTITION INPUTS
+SID done ID REPLY
+... more interleaved starts and completions ...
+end SID
+```
+
+- SID must be unique in the file. SID, partition and item names are 1–1024
+  ASCII letters, digits or `._-/`, excluding the token `-`. Encode arbitrary
+  keys injectively. `-` means absent partition, no inputs or empty reply.
+  INPUTS and REPLY otherwise contain comma-separated names without spaces.
+  Root and partition starts have no inputs; only root has absent partition.
+  Listing replies are complete sets, sorted bytewise by Danger. Other replies
+  must be empty except for packed results. No counts, groups, widths or
+  dependencies are accepted as instructions from the trace.
+- IDs are canonical decimals from 0 per statement. Root completion assigns
+  partition IDs in sorted order. A partition completion allocates its entire
+  subtree in level, group, stage order. Starts must match the exact resource,
+  partition and ordered inputs. Every ID starts and completes exactly once.
+- A completion releases dependencies immediately. Before **each** completion
+  all lanes must be occupied or no undispatched ready request may remain.
+  Choose any ready requests. A wave barrier leaving a lane idle fails, even
+  if work and critical path match. Protocol errors including underfill exit 4.
+- In `danger.plan.v1`, select `runs` with `trace:true`; require `pass`, exit 0
+  and the expected statement set. Listing runs add `statement`, `contract`
+  (`schema`, `root`, `partition`, `mode`, `size`, `stages`), `survivors`
+  (partition to name), `all_n:true` and derived `parameters`. Listing `nodes`
+  use `partition`, `inputs`, `reply`, `level` (0 for listings, otherwise
+  1-based) instead of family/index. `rounds` is empty. Non-trace gates use
+  a synthetic ragged fixture (`statement:null`); `--bind` changes only width.
+
+### All-size bounds
+
+Listing gates require structural proofs. `--all-n` also requires them for
+static plans with `n: u64`, `w: Width`, `[n]` families and `[i]` or `[*]`
+edges (at most once per parent). Both require distinct resources and policy
+and claim width `w`. Work claims must literally use the derived cardinality
+(`1`, `p`, `n`, `pages`, `groups` as applicable). Depth bounds are constants
+or for packed plans `2 + stages * levels` with literal coefficients and
+`levels` for repeated resource depth. Unsupported forms fail closed.
+
+The proof concerns abstract graph work and longest paths for all representable
+cardinalities, not sampled schedules, memory capacity or wall time. Static
+family depth is bounded by one plus maximum parent depth by induction; an
+empty family only shortens paths. Listings add at most two nodes before the
+chain; a packed path traverses at most one chain per level (at most 64 levels
+for u64 inputs). Distinct resources occur at most once along such a chain.
+Concrete gates, plants and replay still run with expansion limits.
+
+### Generated runtime for C++
+
+```sh
+danger plan executor.dg --emit-runtime > runtime.rs
+rustc --edition=2021 -O --crate-type=staticlib runtime.rs
+```
+
+This mode emits source instead of JSON; use an all-listing executor, without
+`--bind` or `--trace`. Pin the source and manifest alongside the `.dg` files.
+Link the Rust library and use [danger_plan.h](listing-example/danger_plan.h).
+Open one handle per statement by value name (null means unknown). Serialize
+handle calls on the coordinator. Drain `danger_plan_next` to `wait`, issuing
+each returned request asynchronously; copy the returned string before the
+next call. On **one** completion call `danger_plan_done`, then immediately
+refill. Only `end` is success. Abort on null or nonzero completion status;
+close once. See `crates/dangerc/tests/plan_listing.rs` for a compiled driver.
+
+The generated runtime embeds the checker's machine, not a second scheduling
+implementation. Instrument actual dispatches and replies, not merely calls to
+`next`. Replay cannot detect unlogged effects, invented listings, timing gaps
+between events or hidden serialization below dispatch. These plans model a
+successful listing pass, not retry, snapshot eligibility, floor publication,
+GC safety or the physical state of storage after a merge.

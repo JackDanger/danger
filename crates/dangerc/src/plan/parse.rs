@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Plan {
     pub params: Vec<(String, bool)>,
     pub effects: Vec<Effect>,
+    pub listing: Option<super::runtime::Listing>,
     pub width: Expr,
 }
 
@@ -173,9 +174,46 @@ impl<'a> Parser<'a> {
                 after,
             });
         }
-        if effects.is_empty() {
-            return self.fail("plan needs effects");
-        }
+        let listing = if effects.is_empty() {
+            use super::runtime::{Listing, Mode};
+            self.need("listing")?;
+            let root = self.resource()?;
+            self.need(",")?;
+            let partition = self.resource()?;
+            self.need(";")?;
+            let mode = if self.take("items") {
+                Mode::Items
+            } else {
+                let packed = self.take("packed");
+                if !packed {
+                    self.need("pages")?;
+                }
+                self.need("(")?;
+                let size = self.constant()?;
+                self.need(")")?;
+                if size <= u64::from(packed) || size > u32::MAX as u64 {
+                    return self.fail("invalid page size or fan-in");
+                }
+                if packed {
+                    Mode::Packed(size as usize)
+                } else {
+                    Mode::Pages(size as usize)
+                }
+            };
+            let mut stages = vec![self.resource()?];
+            while self.take(",") {
+                stages.push(self.resource()?);
+            }
+            self.need(";")?;
+            Some(Listing {
+                root,
+                partition,
+                mode,
+                stages,
+            })
+        } else {
+            None
+        };
         self.need("schedule")?;
         self.need("work_conserving")?;
         self.need("(")?;
@@ -186,6 +224,7 @@ impl<'a> Parser<'a> {
         Ok(Plan {
             params,
             effects,
+            listing,
             width,
         })
     }

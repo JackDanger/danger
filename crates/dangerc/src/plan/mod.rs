@@ -2,8 +2,12 @@
 //! before accepting additional concrete bindings or external schedules.
 pub(crate) mod arithmetic;
 mod dag;
+mod emit;
 mod parse;
 mod prove;
+mod replay;
+mod runtime;
+mod symbolic;
 
 use crate::cli::quoted as q;
 use arithmetic::Env;
@@ -18,15 +22,19 @@ use std::process::ExitCode;
 
 pub(crate) const HELP: &str = "Check a closed executor and print its concrete effect DAGs as JSON.
 
-Usage: danger plan FILE.dg [--json] [--prove] [--bind VALUE ARGS] [--trace VALUE FILE]
+Usage: danger plan FILE.dg [--json] [--prove] [--all-n] [--bind VALUE ARGS] [--trace VALUE FILE [--statement ID]]
+       danger plan FILE.dg --emit-runtime
 
 Each gate checks exact work by resource, critical depth and utilization.
 --prove proves work, critical depth, edge validity, paired dependencies, and
 width equality symbolically for all parameter values via Z3 without
 materializing any DAG.
 --bind adds a run of a gated value with comma-separated decimal arguments.
---trace checks one schedule (one round per line of id:resource pairs),
-using the added binding if present. See docs/plans.md.";
+--trace checks rounds for static plans or asynchronous listing statements.
+--statement ID requires exactly this listing statement with --trace.
+--all-n requires structural proofs (automatic for listing plans).
+--emit-runtime prints standalone Rust with a C ABI for listing executors.
+See docs/plans.md for event and runtime formats.";
 
 fn inventory(root: &Path) -> Result<BTreeSet<String>, String> {
     let mut paths = BTreeSet::new();
@@ -139,12 +147,27 @@ impl Module {
         key: &str,
         args: &[u64],
         plant: bool,
-        trace: Option<&str>,
+        trace: Option<(&str, &str)>,
+        all_n: bool,
     ) -> Result<(String, bool), String> {
         let plan = &self.values[key].0;
         let gate = &self.gates[key];
         let claim = &self.claims[gate];
-        let dag = self.plans[plan].bind(args)?;
+        let definition = &self.plans[plan];
+        let machine;
+        let mut dag = definition.bind(args)?;
+        let mut extra = String::new();
+        let mut witness = None;
+        let node_json = if let Some(spec) = &definition.listing {
+            (machine, extra, witness) = replay::expand(spec, &mut dag, trace, plant)?;
+            replay::graph(&machine, &mut dag)
+        } else {
+            nodes(&dag)
+        };
+        if all_n || definition.listing.is_some() {
+            symbolic::prove(definition, claim).map_err(|e| format!("{gate}.all_n: {e}"))?;
+            extra.push_str("\"all_n\":true,");
+        }
         if !dag.work.keys().eq(claim.work.keys()) {
             return Err(format!(
                 "{gate}: exact work required for precisely {:?}",
@@ -200,24 +223,27 @@ impl Module {
         if dag.width != required {
             failures.push(format!("{gate}.width: {} != {required}", dag.width));
         }
-        let run = dag.dispatch(trace.map_or(Dispatch::Greedy, Dispatch::Trace), required)?;
-        if let Some(reason) = run.violation {
-            failures.push(format!("{gate}.active: {reason}"));
-        }
-        let serial = if plant {
-            match dag.dispatch(Dispatch::Serial, required)?.violation {
-                Some(reason) => q(&format!("{gate}.active: {reason}")),
-                None => {
-                    failures.push(format!("serial plant survived {gate}.active"));
-                    "null".into()
-                }
+        let mut rounds = vec![];
+        if definition.listing.is_none() {
+            let run = dag.dispatch(
+                trace.map_or(Dispatch::Greedy, |(_, s)| Dispatch::Trace(s)),
+                required,
+            )?;
+            if let Some(reason) = run.violation {
+                failures.push(format!("{gate}.active: {reason}"));
             }
-        } else {
-            "null".into()
-        };
+            rounds = run.rounds;
+            if plant {
+                witness = dag.dispatch(Dispatch::Serial, required)?.violation;
+            }
+        }
+        if plant && witness.is_none() {
+            failures.push(format!("serial plant survived {gate}.active"));
+        }
+        let serial = witness.map_or("null".into(), |s| q(&format!("{gate}.active: {s}")));
         let ok = failures.is_empty();
         let report = format!(
-            r#"{{"value":{},"plan":{},"claim":{},"parameters":{},"width":{},"required_width":{required},"work":{},"expected_work":{},"depth":{depth},"depth_limit":{bound},"resource_depth":{},"resource_limits":{},"nodes":[{}],"trace":{},"rounds":{:?},"serial_violation":{serial},"failures":[{}]}}"#,
+            r#"{{{extra}"value":{},"plan":{},"claim":{},"parameters":{},"width":{},"required_width":{required},"work":{},"expected_work":{},"depth":{depth},"depth_limit":{bound},"resource_depth":{},"resource_limits":{},"nodes":[{node_json}],"trace":{},"rounds":{rounds:?},"serial_violation":{serial},"failures":[{}]}}"#,
             q(key),
             q(plan),
             q(gate),
@@ -227,9 +253,7 @@ impl Module {
             object(&expected),
             object(&resource_depth),
             object(&bounds),
-            nodes(&dag),
             trace.is_some(),
-            run.rounds,
             strings(failures.iter())
         );
         Ok((report, ok))
@@ -276,11 +300,17 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     let file = args.next().ok_or(HELP)?;
     let mut bind = None;
     let mut trace = None;
+    let mut statement = None;
+    let mut emit = false;
+    let mut all_n = false;
     let mut prove = false;
     while let Some(flag) = args.next() {
         match flag {
             "--json" => (),
-            "--prove" => prove = true,
+            "--prove" if !prove => prove = true,
+            "--all-n" if !all_n => all_n = true,
+            "--statement" if statement.is_none() => statement = Some(args.next().ok_or(HELP)?),
+            "--emit-runtime" if !emit => emit = true,
             "--bind" if bind.is_none() => {
                 let key = args.next().ok_or(HELP)?;
                 let values = args
@@ -310,11 +340,14 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     let proof_broken = proof_state.as_ref().is_some_and(|(_, _, b)| *b);
     let mut reports = Vec::new();
     let mut pass = true;
-    let mut check = |key: &str, args: &[u64], plant, trace: Option<&str>| {
+    if statement.is_some() && trace.is_none() || emit && (trace.is_some() || bind.is_some()) {
+        return Err(HELP.into());
+    }
+    let mut check = |key: &str, args: &[u64], plant, trace: Option<(&str, &str)>| {
         if !m.values.contains_key(key) {
             return Err(format!("unknown plan value `{key}`"));
         }
-        match m.check(key, args, plant, trace) {
+        match m.check(key, args, plant, trace, all_n) {
             Ok((report, ok)) => {
                 reports.push(report);
                 pass &= ok;
@@ -327,14 +360,33 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     for (key, (_, args)) in &m.values {
         check(key, args, m.serial.contains_key(key), None)?;
     }
-    if let Some((key, values)) = bind {
-        if trace.as_ref().is_some_and(|(name, _)| *name != key) {
-            return Err("bind and trace must name the same value".into());
+    if let Some((key, text)) = trace {
+        let (plan, defaults) = m.values.get(key).ok_or("unknown trace value")?;
+        let values = match &bind {
+            Some((name, _)) if *name != key => {
+                return Err("bind and trace must name the same value".into())
+            }
+            Some((_, v)) => v,
+            None => defaults,
+        };
+        if m.plans[plan].listing.is_some() {
+            for block in replay::statements(key, &text, statement)? {
+                check(key, values, false, Some(block))?;
+            }
+        } else {
+            if statement.is_some() {
+                return Err("expected listing plan".into());
+            }
+            check(key, values, false, Some(("", &text)))?;
         }
-        check(key, &values, false, trace.as_ref().map(|(_, s)| s.as_str()))?;
-    } else if let Some((key, text)) = trace {
-        let (_, args) = m.values.get(key).ok_or("unknown trace value")?;
-        check(key, args, false, Some(&text))?;
+    } else if let Some((key, values)) = bind {
+        check(key, &values, false, None)?;
+    }
+    if emit {
+        if !pass {
+            return Err("cannot emit failing executor".into());
+        }
+        return emit::runtime(&m);
     }
     let (proofs_json, exit_code) = if let Some((entries, all_proved, any_broken)) = proof_state {
         let field = format!(r#","proofs":[{}]"#, entries.join(","));
