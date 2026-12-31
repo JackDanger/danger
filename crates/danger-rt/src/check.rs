@@ -12,6 +12,7 @@ mod again;
 pub mod sim;
 mod bits;
 mod bounded;
+mod checkpoint;
 #[doc(hidden)]
 pub mod audit;
 mod graph;
@@ -133,7 +134,7 @@ enum Asked {
 const PAST_FAILURE: usize = 20_000;
 
 /// How wide the search's levels are: the sets of states equally far from the initial one.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Widths {
     level_end: usize,
     widest: usize,
@@ -1309,6 +1310,27 @@ impl Witnessed {
         })
     }
 
+    fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    fn snapshot(&self) -> Vec<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.seen.iter().map(|flag| flag.load(Relaxed)).collect()
+    }
+
+    fn restore(&self, bits: &[bool]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut left = 0;
+        for (flag, &seen) in self.seen.iter().zip(bits) {
+            flag.store(seen, Relaxed);
+            if !seen {
+                left += 1;
+            }
+        }
+        self.left.store(left, Relaxed);
+    }
+
     fn all_transitions<'a, S>(&'a self, offset: usize, transitions: &'a [Transition<S>]) -> impl Iterator<Item = (String, String, bool)> + 'a {
         transitions.iter().zip(&self.seen[offset..]).map(|(guard, seen)| {
             let (claim, text) = guard.name.split_once('\u{1f}').unwrap_or((&guard.name, ""));
@@ -2441,55 +2463,74 @@ impl<M: Model> Explorer<M> {
         let groups: Vec<_> =
             self.symmetry.groups.iter().map(|g| (M::process_name(g.start), M::process_name(g.end - 1), g.len())).collect();
         words::opening(&self.name, counts, fair, &groups);
-        let init = self.canonical(M::init()).0;
-        let (init_fp, init_fp2) = self.fingerprints(&init);
-        let init_root = self.rows.as_mut().and_then(|kept| {
-            let mut words = Vec::new();
-            kept.rows.encode(&init, &mut words);
-            kept.tree.add(&words)
-        });
-        if init_root.is_some() {
-            self.history.lean();
-        }
-        self.admit(init_fp, init_fp2, ROOT, 0, 0)?;
-        if let Err(why) = self.record_properties(&init) {
-            self.unanswered(&why, 0, None)?;
-            return Ok(Verdict::Fail);
-        }
-        self.ask_invariants(&init, 0, 0)?;
-        for k in 0..self.refinements.len() {
-            let refinement = &self.refinements[k];
-            let (name, claim) = (refinement.name().to_owned(), refinement.claim());
-            match ask(refinement.noun(), &name, || refinement.check_init(&init)) {
-                Ok(Ok(())) => {}
-                Ok(Err(why)) => {
-                    words::unmapped_at_first(refinement.kind(), &name, &why);
-                    self.asked_refinements[k] = Asked::Panics;
-                    self.print_trace(0, None)?;
-                    self.broke(claim, &name, None, why);
-                }
-                Err(why) => {
-                    self.asked_refinements[k] = Asked::Nothing;
-                    self.unanswered(&why, 0, None)?;
+        let (mut cursor, mut transitions, mut cut) = (0usize, 0u64, 0usize);
+        if let Some(resume_path) = &options.resume {
+            (cursor, transitions, cut) = checkpoint::load(self, resume_path)?;
+            eprintln!("danger: resumed checkpoint {} ({} states, {cursor} expanded)", resume_path.display(), self.history.len());
+        } else {
+            let init = self.canonical(M::init()).0;
+            let (init_fp, init_fp2) = self.fingerprints(&init);
+            let init_root = self.rows.as_mut().and_then(|kept| {
+                let mut words = Vec::new();
+                kept.rows.encode(&init, &mut words);
+                kept.tree.add(&words)
+            });
+            if init_root.is_some() {
+                self.history.lean();
+            }
+            self.admit(init_fp, init_fp2, ROOT, 0, 0)?;
+            if let Err(why) = self.record_properties(&init) {
+                self.unanswered(&why, 0, None)?;
+                return Ok(Verdict::Fail);
+            }
+            self.ask_invariants(&init, 0, 0)?;
+            for k in 0..self.refinements.len() {
+                let refinement = &self.refinements[k];
+                let (name, claim) = (refinement.name().to_owned(), refinement.claim());
+                match ask(refinement.noun(), &name, || refinement.check_init(&init)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(why)) => {
+                        words::unmapped_at_first(refinement.kind(), &name, &why);
+                        self.asked_refinements[k] = Asked::Panics;
+                        self.print_trace(0, None)?;
+                        self.broke(claim, &name, None, why);
+                    }
+                    Err(why) => {
+                        self.asked_refinements[k] = Asked::Nothing;
+                        self.unanswered(&why, 0, None)?;
+                    }
                 }
             }
-        }
-        if self.found_enough() {
-            return Ok(Verdict::Fail);
-        }
+            if self.found_enough() {
+                return Ok(Verdict::Fail);
+            }
 
-        self.keep(Some(Box::new(init)), init_root, (0, 0, 0), (init_fp, init_fp2), 0)?;
+            self.keep(Some(Box::new(init)), init_root, (0, 0, 0), (init_fp, init_fp2), 0)?;
+        }
+        struct Progress {
+            cursor: usize,
+            transitions: u64,
+            cut: usize,
+            widths: Widths,
+            cuts: Option<GoalCuts>,
+            in_row: bool,
+        }
+        let mut progress = Progress { cursor, transitions, cut, widths: self.widths, cuts: None, in_row: false };
+        let result = (|| -> io::Result<Verdict> {
         let begun = Instant::now();
-        let mut cursor = 0;
-        let mut transitions: u64 = 0;
-        let mut cut = 0;
         let show_progress = std::env::var_os("DANGER_CHECK_PROGRESS").is_some();
         // The share whose states are decided now, and those to hand out again.
-        let (mut ready, mut spare) = (Share::default(), Vec::new());
-        let (mut asked, mut started) = (0, threads == 1);
+        let (mut ready, mut spare) = (Share { first: cursor, ..Share::default() }, Vec::new());
+        let (mut asked, mut started) = (cursor, threads == 1);
         let mut learning = Learning::Waits;
         while cursor < self.history.len() {
             let current = cursor;
+            progress.cursor = current;
+            progress.transitions = transitions;
+            progress.cut = cut;
+            progress.widths = self.widths;
+            progress.cuts = self.liveness.as_ref().map(|l| l.cuts.clone());
+            progress.in_row = true;
             self.widths.expand(current, self.history.len());
             cursor += 1;
             if current == ready.first + ready.states.len() {
@@ -2785,6 +2826,12 @@ impl<M: Model> Explorer<M> {
                     return Ok(Verdict::Fail);
                 }
             }
+            progress.cursor = cursor;
+            progress.transitions = transitions;
+            progress.cut = cut;
+            progress.widths = self.widths;
+            progress.cuts = None;
+            progress.in_row = false;
         }
         let failed = self.failed();
         words::covered(self.history.len(), transitions, failed, cut as u64);
@@ -2851,6 +2898,38 @@ impl<M: Model> Explorer<M> {
             }
         }
         Ok(verdict)
+        })();
+        if let Some(path) = &options.checkpoint {
+            let should_save = matches!(result, Ok(Verdict::Incomplete | Verdict::SlowStorage) | Err(_));
+            if should_save {
+                if progress.in_row {
+                    self.widths = progress.widths;
+                    if let Some(live) = &mut self.liveness {
+                        live.edges.abort_row();
+                        if let Some(cuts) = progress.cuts.take() {
+                            live.cuts = cuts;
+                        }
+                    }
+                }
+                let state_count = if self.history.is_lean() {
+                    self.rows.as_ref().map_or(self.history.len(), |kept| self.history.len().min(kept.tree.read().root_count()))
+                } else {
+                    self.history.len()
+                };
+                match checkpoint::save(self, path, state_count, progress.cursor, progress.transitions, progress.cut) {
+                    Ok(()) => {
+                        eprintln!("danger: saved checkpoint to {} ({state_count} states, {} expanded); resume with --resume {}", path.display(), progress.cursor, path.display());
+                    }
+                    Err(save_err) => {
+                        if result.is_ok() {
+                            return Err(save_err);
+                        }
+                        eprintln!("danger: failed to save checkpoint {}: {save_err}", path.display());
+                    }
+                }
+            }
+        }
+        result
     }
 
     /// What a pass would say nothing about: a model without processes, and each `leads_to` whose

@@ -290,14 +290,9 @@ Where one does not hold yet, the gap is a request below.
 - **Cover goals of the MIR explorer.** `cover` goals are asked by `danger check`, `danger audit`, and
   `danger prove` (which reports unreachable goals); only `--explorer mir` does not yet ask them. Done
   when the MIR explorer answers for goals as it does for claims.
-- **Resumable and distributed checking.** Done when the state store can spill to more disk or to S3
-  and a search resumes after a stop, so that one-fault models are not capped by local disk, and,
-  later, when a search can be sharded across machines.
+- **Resumable and distributed checking.** Local resumable checkpointing (`--checkpoint` / `--resume`) now saves state, discovery log, packed rows, and liveness graphs across stops (`--max-states`, slow storage, and disk limits). Remaining work: S3 spill/checkpoint targets and sharding a search across machines.
 - **Shape-parametric proofs.** Done when a loop claim is proved for every N (by symmetry or by
   induction over the shape), so that the production shape is no separate splice.
-- **Spill-to-disk without a hard stop (Track C, 2026-12-29).** `check` with DANGER_STATE_DISK_MB stops at the cap
-  ("INCOMPLETE, 27,262,976 states", tdrop_data) and loses the run. Done when a run can be resumed from its spill
-  on a larger box, or the cap pauses rather than ends (see "resumable checking").
 ### Proof lockfile, bisect & adversarial contract audit
 
 - **Carry all SMT obligations through a dependency build.** `danger certificate` checks

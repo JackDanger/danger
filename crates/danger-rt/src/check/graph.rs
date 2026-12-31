@@ -77,11 +77,66 @@ impl Flags {
         debug_assert!(i < self.count);
         self.words[i / 64] & (1 << (i % 64)) != 0
     }
+
+    pub fn truncate(&mut self, len: usize) {
+        if len >= self.count {
+            return;
+        }
+        self.words.truncate(len.div_ceil(64));
+        if !len.is_multiple_of(64) {
+            if let Some(last) = self.words.last_mut() {
+                *last &= (1u64 << (len % 64)) - 1;
+            }
+        }
+        self.count = len;
+    }
+
+    pub fn write_checkpoint(&self, w: &mut impl io::Write) -> io::Result<()> {
+        w.write_all(&(self.count as u64).to_le_bytes())?;
+        w.write_all(&(self.words.len() as u64).to_le_bytes())?;
+        for word in &self.words {
+            w.write_all(&word.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub fn read_checkpoint(r: &mut impl io::Read) -> io::Result<Self> {
+        let count = read_u64(r)? as usize;
+        let word_count = read_u64(r)? as usize;
+        if word_count != count.div_ceil(64) {
+            return Err(io::Error::other("invalid flags length in checkpoint"));
+        }
+        let mut words = Vec::new();
+        words.try_reserve_exact(word_count).map_err(io::Error::other)?;
+        for _ in 0..word_count {
+            words.push(read_u64(r)?);
+        }
+        Ok(Self { words, count })
+    }
+}
+
+fn read_u64(r: &mut impl io::Read) -> io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn read_u16(r: &mut impl io::Read) -> io::Result<u16> {
+    let mut b = [0u8; 2];
+    r.read_exact(&mut b)?;
+    Ok(u16::from_le_bytes(b))
+}
+
+fn read_u8(r: &mut impl io::Read) -> io::Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
 }
 
 /// Progress certificates for all leads-to goals. Rows arrive in increasing
 /// state order, so the largest target of earlier non-spurious steps tells
 /// us whether any step can cross a state without visiting it.
+#[derive(Clone)]
 pub(super) struct GoalCuts {
     furthest: usize,
     goals: Vec<Cut>,
@@ -129,6 +184,34 @@ impl GoalCuts {
 
     pub fn covers_returns(&self, property: usize) -> bool {
         !self.goals[property].missed
+    }
+
+    pub fn write_checkpoint(&self, w: &mut impl io::Write) -> io::Result<()> {
+        w.write_all(&(self.furthest as u64).to_le_bytes())?;
+        w.write_all(&(self.goals.len() as u64).to_le_bytes())?;
+        for cut in &self.goals {
+            w.write_all(&(cut.latest as u64).to_le_bytes())?;
+            w.write_all(&[u8::from(cut.missed)])?;
+        }
+        Ok(())
+    }
+
+    pub fn read_checkpoint(r: &mut impl io::Read, expected_goals: usize) -> io::Result<Self> {
+        let furthest = read_u64(r)? as usize;
+        let len = read_u64(r)? as usize;
+        if len != expected_goals {
+            return Err(io::Error::other("invalid goal cut count in checkpoint"));
+        }
+        let mut goals = Vec::with_capacity(len);
+        for _ in 0..len {
+            let latest = read_u64(r)? as usize;
+            let missed = read_u8(r)?;
+            if missed > 1 {
+                return Err(io::Error::other("invalid goal cut flag in checkpoint"));
+            }
+            goals.push(Cut { latest, missed: missed != 0 });
+        }
+        Ok(Self { furthest, goals })
     }
 }
 
@@ -440,22 +523,145 @@ impl Graph {
     }
 
     pub fn push(&mut self, mut edge: Edge) -> io::Result<()> {
-        if !edge.spurious && edge.to <= self.count {
-            // Sources arrive in increasing order. The new interval can
-            // only overlap a suffix. No more than one start per page.
-            let mut start = edge.to;
-            while self.regions.last().is_some_and(|r| (r.end - 1) / PAGE >= start / PAGE) {
-                start = start.min(self.regions.pop().unwrap().start);
-            }
-            self.regions.try_reserve(1).map_err(io::Error::other)?;
-            self.regions.push(start..self.count + 1);
-        }
         if edge.to == self.count + 1 {
             edge.to = ROOT;
         }
         self.pending.try_reserve(1).map_err(io::Error::other)?;
         self.pending.push(edge);
         Ok(())
+    }
+
+    pub fn abort_row(&mut self) {
+        self.pending.clear();
+    }
+
+    fn record_regions(&mut self) -> io::Result<()> {
+        for edge in &self.pending {
+            if !edge.spurious && edge.to != ROOT && edge.to <= self.count {
+                let mut start = edge.to;
+                while self.regions.last().is_some_and(|r| (r.end - 1) / PAGE >= start / PAGE) {
+                    start = start.min(self.regions.pop().unwrap().start);
+                }
+                self.regions.try_reserve(1).map_err(io::Error::other)?;
+                self.regions.push(start..self.count + 1);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_checkpoint(&self, w: &mut impl io::Write) -> io::Result<()> {
+        w.write_all(&(self.count as u64).to_le_bytes())?;
+        w.write_all(&(self.regions.len() as u64).to_le_bytes())?;
+        for r in &self.regions {
+            w.write_all(&(r.start as u64).to_le_bytes())?;
+            w.write_all(&(r.end as u64).to_le_bytes())?;
+        }
+        let sealed_pages = self.index.len() + self.hot.len();
+        w.write_all(&(sealed_pages as u64).to_le_bytes())?;
+        let mut buf = Vec::new();
+        for &(off, size) in &self.index {
+            buf.clear();
+            buf.try_reserve_exact(size).map_err(io::Error::other)?;
+            buf.resize(size, 0);
+            history::read_at(self.disk.as_ref().ok_or_else(invalid)?, &mut buf, off)?;
+            w.write_all(&(buf.len() as u64).to_le_bytes())?;
+            w.write_all(&buf)?;
+        }
+        for page in &self.hot {
+            buf.clear();
+            page.encode(&mut buf)?;
+            w.write_all(&(buf.len() as u64).to_le_bytes())?;
+            w.write_all(&buf)?;
+        }
+        w.write_all(&(self.current.runs.len() as u64).to_le_bytes())?;
+        for &(row, first) in &self.current.runs {
+            w.write_all(&(row as u64).to_le_bytes())?;
+            w.write_all(&(first as u64).to_le_bytes())?;
+        }
+        w.write_all(&(self.current.edges.len() as u64).to_le_bytes())?;
+        for edge in &self.current.edges {
+            let to = if edge.to == ROOT { u64::MAX } else { edge.to as u64 };
+            w.write_all(&to.to_le_bytes())?;
+            w.write_all(&edge.pid.to_le_bytes())?;
+            w.write_all(&edge.sender.to_le_bytes())?;
+            w.write_all(&[u8::from(edge.spurious)])?;
+        }
+        Ok(())
+    }
+
+    pub fn read_checkpoint(r: &mut impl io::Read, state_count: usize, history: &mut History) -> io::Result<Self> {
+        let count = read_u64(r)? as usize;
+        if count > state_count {
+            return Err(invalid());
+        }
+        let region_count = read_u64(r)? as usize;
+        let mut regions = Vec::new();
+        regions.try_reserve_exact(region_count).map_err(io::Error::other)?;
+        for _ in 0..region_count {
+            let start = read_u64(r)? as usize;
+            let end = read_u64(r)? as usize;
+            if start >= end || end > count {
+                return Err(invalid());
+            }
+            regions.push(start..end);
+        }
+        let sealed_pages = read_u64(r)? as usize;
+        if sealed_pages != count / PAGE {
+            return Err(invalid());
+        }
+        let mut graph = Self { count, regions, ..Self::default() };
+        let mut buf = Vec::new();
+        for page_idx in 0..sealed_pages {
+            let size = read_u64(r)? as usize;
+            buf.clear();
+            buf.try_reserve_exact(size).map_err(io::Error::other)?;
+            buf.resize(size, 0);
+            r.read_exact(&mut buf)?;
+            let page = Arc::new(Page::decode(&buf, state_count)?);
+            if (page_idx + 1) * PAGE == state_count && page.row(PAGE - 1).any(|k| page.edge(k).to == ROOT) {
+                return Err(invalid());
+            }
+            graph.resident += page.bytes();
+            graph.hot.push(page);
+            if graph.resident >= history.snapshot_bytes() / 2 {
+                graph.spill(history)?;
+            }
+        }
+        let run_count = read_u64(r)? as usize;
+        graph.current.runs.try_reserve_exact(run_count).map_err(io::Error::other)?;
+        for _ in 0..run_count {
+            let row = read_u64(r)? as usize;
+            let first = read_u64(r)? as usize;
+            if row >= PAGE {
+                return Err(invalid());
+            }
+            graph.current.runs.push((row, first));
+        }
+        let edge_count = read_u64(r)? as usize;
+        graph.current.edges.try_reserve_exact(edge_count).map_err(io::Error::other)?;
+        for _ in 0..edge_count {
+            let raw_to = read_u64(r)?;
+            let to = if raw_to == u64::MAX {
+                ROOT
+            } else {
+                let to = usize::try_from(raw_to).map_err(|_| invalid())?;
+                if to >= state_count {
+                    return Err(invalid());
+                }
+                to
+            };
+            let pid = read_u16(r)?;
+            let sender = read_u16(r)?;
+            let spurious = read_u8(r)?;
+            if pid >= 64 || spurious > 1 {
+                return Err(invalid());
+            }
+            graph.current.edges.push(Edge { to, pid, sender, spurious: spurious != 0 });
+        }
+        if graph.current.runs.iter().any(|&(_, first)| first > edge_count) {
+            return Err(invalid());
+        }
+        Ok(graph)
     }
 
     pub fn no_strong_action(&self) -> bool {
@@ -465,6 +671,7 @@ impl Graph {
     /// `finish` for a graph small enough to keep in memory.
     pub fn finish_in_memory(&mut self, state: usize) -> io::Result<()> {
         debug_assert_eq!(self.count, state);
+        self.record_regions()?;
         self.current.push(state, &self.pending)?;
         self.pending.clear();
         self.count += 1;
@@ -476,6 +683,7 @@ impl Graph {
 
     pub fn finish(&mut self, state: usize, history: &mut History) -> io::Result<()> {
         debug_assert_eq!(self.count, state);
+        self.record_regions()?;
         self.current.push(state, &self.pending)?;
         self.pending.clear();
         self.count += 1;

@@ -1147,3 +1147,150 @@ fn a_tree_without_room_at_any_moment_loses_no_state_and_counts_none_twice() {
         }
     }
 }
+
+fn temp_checkpoint(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("danger-ckpt-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("state.ckpt")
+}
+
+#[test]
+fn checkpoint_and_resume_completes_safety_search_identically() {
+    let ckpt = temp_checkpoint("safety");
+    let full_opts = Options { max_states: 100_000, check_liveness: false, ..Default::default() };
+    let mut full = Explorer::<Counters>::new("counters", &full_opts, History::with_settings(1 << 16, PathBuf::new(), 0));
+    assert!(matches!(full.search_on(&full_opts, 1), Ok(Verdict::Pass)));
+
+    let leg1 = Options { max_states: 500, check_liveness: false, checkpoint: Some(ckpt.clone()), ..Default::default() };
+    let mut ex1 = Explorer::<Counters>::new("counters", &leg1, History::with_settings(1 << 16, PathBuf::new(), 0));
+    assert!(matches!(ex1.search_on(&leg1, 1), Ok(Verdict::Incomplete)));
+    assert!(ckpt.is_file());
+
+    let leg2 = Options { max_states: 5_000, check_liveness: false, checkpoint: Some(ckpt.clone()), resume: Some(ckpt.clone()), ..Default::default() };
+    let mut ex2 = Explorer::<Counters>::new("counters", &leg2, History::with_settings(1 << 16, PathBuf::new(), 0));
+    assert!(matches!(ex2.search_on(&leg2, 2), Ok(Verdict::Incomplete)));
+
+    let leg3 = Options { max_states: 100_000, check_liveness: false, resume: Some(ckpt.clone()), ..Default::default() };
+    let mut ex3 = Explorer::<Counters>::new("counters", &leg3, History::with_settings(1 << 16, PathBuf::new(), 0));
+    assert!(matches!(ex3.search_on(&leg3, 4), Ok(Verdict::Pass)));
+    assert_eq!(ex3.history.len(), full.history.len());
+    let _ = std::fs::remove_dir_all(ckpt.parent().unwrap());
+}
+
+#[test]
+fn checkpoint_and_resume_preserves_failure_and_trace() {
+    let ckpt = temp_checkpoint("failure");
+    let make_inv = || vec![Invariant { name: "under_four".into(), holds: Box::new(|s: &Collision| s.0 < 4) }];
+    let leg1 = Options { max_states: 3, check_liveness: false, checkpoint: Some(ckpt.clone()), ..Default::default() };
+    let mut ex1 = Explorer::<Cycle>::new("cycle", &leg1, History::with_settings(8, PathBuf::new(), 0));
+    ex1.invariants = make_inv();
+    assert!(matches!(ex1.search_on(&leg1, 1), Ok(Verdict::Incomplete)));
+
+    let leg2 = Options { max_states: 10, check_liveness: false, resume: Some(ckpt.clone()), ..Default::default() };
+    let mut ex2 = Explorer::<Cycle>::new("cycle", &leg2, History::with_settings(8, PathBuf::new(), 0));
+    ex2.invariants = make_inv();
+    assert!(matches!(ex2.run(&leg2), Ok(Verdict::Fail)));
+    let broken = &ex2.found.borrow().broken;
+    assert_eq!(broken.len(), 1);
+    assert_eq!(broken[0].id, "under_four");
+    assert!(matches!(&broken[0].status, Answer::Broken { trace: Some(t) } if !t.is_empty()));
+    let _ = std::fs::remove_dir_all(ckpt.parent().unwrap());
+}
+
+#[test]
+fn checkpoint_and_resume_preserves_liveness_pass_and_lasso() {
+    let ckpt_pass = temp_checkpoint("live-pass");
+    let leg1 = Options { max_states: 3, check_liveness: true, checkpoint: Some(ckpt_pass.clone()), ..Default::default() };
+    let mut ex1 = Explorer::<Ring<true, false>>::new("ring", &leg1, History::with_settings(8, PathBuf::new(), 0));
+    assert!(matches!(ex1.search_on(&leg1, 1), Ok(Verdict::Incomplete)));
+
+    let leg2 = Options { max_states: 10, check_liveness: true, resume: Some(ckpt_pass.clone()), ..Default::default() };
+    let mut ex2 = Explorer::<Ring<true, false>>::new("ring", &leg2, History::with_settings(8, PathBuf::new(), 0));
+    assert!(matches!(ex2.search_on(&leg2, 1), Ok(Verdict::Pass)));
+    assert_eq!(ex2.history.len(), 5);
+    let _ = std::fs::remove_dir_all(ckpt_pass.parent().unwrap());
+
+    let ckpt_fail = temp_checkpoint("live-fail");
+    let leg1 = Options { max_states: 3, check_liveness: true, checkpoint: Some(ckpt_fail.clone()), ..Default::default() };
+    let mut ex1 = Explorer::<Ring<true, true>>::new("ring", &leg1, History::with_settings(8, PathBuf::new(), 0));
+    assert!(matches!(ex1.search_on(&leg1, 1), Ok(Verdict::Incomplete)));
+
+    let leg2 = Options { max_states: 10, check_liveness: true, resume: Some(ckpt_fail.clone()), ..Default::default() };
+    let mut ex2 = Explorer::<Ring<true, true>>::new("ring", &leg2, History::with_settings(8, PathBuf::new(), 0));
+    assert!(matches!(ex2.search_on(&leg2, 1), Ok(Verdict::Fail)));
+    assert_eq!(ex2.found.borrow().broken[0].id, "midpoint");
+    let _ = std::fs::remove_dir_all(ckpt_fail.parent().unwrap());
+}
+
+#[test]
+fn checkpoint_saves_on_disk_limit_and_resumes_to_completion() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TAKEN: AtomicU64 = AtomicU64::new(0);
+    fn take(more: u64) -> bool {
+        let cur = TAKEN.load(Ordering::Relaxed);
+        if cur.saturating_add(more) > 128 * 1024 {
+            return false;
+        }
+        TAKEN.fetch_add(more, Ordering::Relaxed);
+        true
+    }
+    fn give_back(less: u64) {
+        let mut cur = TAKEN.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(less);
+            match TAKEN.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => cur = now,
+            }
+        }
+    }
+    TAKEN.store(0, Ordering::Relaxed);
+    let ckpt = temp_checkpoint("disk-limit");
+    let leg1 = Options { max_states: 30_000, check_liveness: false, allow_slow_storage: true, checkpoint: Some(ckpt.clone()), ..Default::default() };
+    let history1 = History::with_test_disk(1024, 64 * 1024);
+    let budget1 = history1.spill_budget().expect("test disk has budget");
+    let mut ex1 = Explorer::<WideCounter>::new("wide_counter", &leg1, history1);
+    ex1.rows = Some(Kept { rows: WideCounter::rows().expect("rows"), tree: Arc::new(tree::Shared::new(tree::Tree::with_spill(12, take, give_back, budget1))) });
+    assert!(ex1.search_on(&leg1, 1).is_err());
+    assert!(ckpt.is_file());
+
+    let leg2 = Options { max_states: 30_000, check_liveness: false, allow_slow_storage: true, resume: Some(ckpt.clone()), ..Default::default() };
+    let mut ex2 = Explorer::<WideCounter>::new("wide_counter", &leg2, History::with_test_disk(1024, 64 * 1024 * 1024));
+    assert!(matches!(ex2.search_on(&leg2, 2), Ok(Verdict::Pass)));
+    assert_eq!(ex2.history.len(), 25_001);
+    let _ = std::fs::remove_dir_all(ckpt.parent().unwrap());
+}
+
+#[test]
+fn resume_rejects_mismatched_model_options_and_corrupt_file() {
+    let ckpt = temp_checkpoint("mismatch");
+    let save_opts = Options { max_states: 2, check_liveness: true, checkpoint: Some(ckpt.clone()), ..Default::default() };
+    let mut ex = Explorer::<Ring<true, false>>::new("ring", &save_opts, History::with_settings(8, PathBuf::new(), 0));
+    assert!(matches!(ex.search_on(&save_opts, 1), Ok(Verdict::Incomplete)));
+
+    let wrong_name = Options { max_states: 10, check_liveness: true, resume: Some(ckpt.clone()), ..Default::default() };
+    let mut ex_name = Explorer::<Ring<true, false>>::new("other", &wrong_name, History::with_settings(8, PathBuf::new(), 0));
+    assert!(ex_name.search_on(&wrong_name, 1).is_err());
+
+    let wrong_live = Options { max_states: 10, check_liveness: false, resume: Some(ckpt.clone()), ..Default::default() };
+    let mut ex_live = Explorer::<Ring<true, false>>::new("ring", &wrong_live, History::with_settings(8, PathBuf::new(), 0));
+    assert!(ex_live.search_on(&wrong_live, 1).is_err());
+
+    let wrong_sym = Options { max_states: 10, check_liveness: true, symmetry: false, resume: Some(ckpt.clone()), ..Default::default() };
+    let mut ex_sym = Explorer::<Counters>::new("ring", &wrong_sym, History::with_settings(8, PathBuf::new(), 0));
+    assert!(ex_sym.search_on(&wrong_sym, 1).is_err());
+
+    let mut bytes = std::fs::read(&ckpt).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&ckpt, &bytes).unwrap();
+    let mut ex_bad = Explorer::<Ring<true, false>>::new("ring", &Options { max_states: 10, check_liveness: true, resume: Some(ckpt.clone()), ..Default::default() }, History::with_settings(8, PathBuf::new(), 0));
+    assert!(ex_bad.search_on(&Options { max_states: 10, check_liveness: true, resume: Some(ckpt.clone()), ..Default::default() }, 1).is_err());
+
+    bytes.truncate(4);
+    std::fs::write(&ckpt, &bytes).unwrap();
+    let mut ex_trunc = Explorer::<Ring<true, false>>::new("ring", &Options { max_states: 10, check_liveness: true, resume: Some(ckpt.clone()), ..Default::default() }, History::with_settings(8, PathBuf::new(), 0));
+    assert!(ex_trunc.search_on(&Options { max_states: 10, check_liveness: true, resume: Some(ckpt.clone()), ..Default::default() }, 1).is_err());
+    let _ = std::fs::remove_dir_all(ckpt.parent().unwrap());
+}

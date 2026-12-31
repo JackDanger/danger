@@ -339,6 +339,9 @@ Model options
                     Go on when reading older states back from disk has
                     taken over a minute and most of the time. The
                     checker stops there otherwise.
+  --checkpoint FILE Save a resumable checkpoint if exploration stops early
+                    (--max-states, slow storage or disk limit)
+  --resume FILE     Resume a saved local exploration checkpoint
   --protect-specs REF
                     Fail if claims, lemmas, expects or accepts were weakened
                     or removed relative to git REF

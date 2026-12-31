@@ -32,6 +32,10 @@ pub struct Options {
     pub within: Option<fn() -> (usize, bool)>,
     /// `--strict-vacuity`: a claim whose guard held in no explored state is undecided, not checked.
     pub strict_vacuity: bool,
+    /// `--checkpoint PATH`: save a resumable checkpoint if exploration stops early.
+    pub checkpoint: Option<PathBuf>,
+    /// `--resume PATH`: resume exploration from a saved checkpoint file.
+    pub resume: Option<PathBuf>,
 }
 
 /// Whether reading older states back from disk has taken over a minute and most of the time since
@@ -55,6 +59,8 @@ impl Default for Options {
             every_failure: false,
             within: None,
             strict_vacuity: false,
+            checkpoint: None,
+            resume: None,
         }
     }
 }
@@ -117,7 +123,7 @@ pub fn splits_locks() -> bool {
 }
 
 const CHECKER_OPTIONS: &str =
-    "the checker takes --max-states N, --no-liveness, --no-symmetry, --no-por, --fine, --first-failure, --until NAMES, --every-failure, --strict-vacuity, --trace PATH and --allow-slow-storage";
+    "the checker takes --max-states N, --no-liveness, --no-symmetry, --no-por, --fine, --first-failure, --until NAMES, --every-failure, --strict-vacuity, --trace PATH, --checkpoint PATH, --resume PATH and --allow-slow-storage";
 
 fn refuse_option(message: String) -> ! {
     eprintln!("error: {message}; {CHECKER_OPTIONS}");
@@ -166,6 +172,21 @@ impl Options {
                         refuse_option(format!("--trace needs the path of an observed trace file, got `{value}`"));
                     }
                     options.trace = Some(path);
+                }
+                "--checkpoint" => {
+                    let value = args.next().unwrap_or_default();
+                    if value.is_empty() {
+                        refuse_option("--checkpoint needs a file path".to_owned());
+                    }
+                    options.checkpoint = Some(PathBuf::from(value));
+                }
+                "--resume" => {
+                    let value = args.next().unwrap_or_default();
+                    let path = PathBuf::from(&value);
+                    if value.is_empty() || !path.is_file() {
+                        refuse_option(format!("--resume needs the path of an existing checkpoint file, got `{value}`"));
+                    }
+                    options.resume = Some(path);
                 }
                 other => refuse_option(format!("unknown checker option `{other}`")),
             }

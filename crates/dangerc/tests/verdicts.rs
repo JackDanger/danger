@@ -356,3 +356,27 @@ CLAIM
 fn branches_that_bind_the_same_names_by_tuple_lets_each_keep_their_own() {
     expectations_hold("tuple_lets_in_branches.dg");
 }
+
+#[test]
+fn checkpoint_and_resume_finishes_peterson_including_liveness() {
+    let dir = std::env::temp_dir().join(format!("danger-verdicts-ckpt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ckpt = dir.join("peterson.ckpt");
+    let model = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/peterson.dg");
+    let leg1 = start::prover()
+        .args(["check", model.to_str().unwrap(), "--max-states", "30", "--checkpoint", ckpt.to_str().unwrap()])
+        .output()
+        .expect("danger runs");
+    assert_eq!(leg1.status.code(), Some(2), "{}{}", String::from_utf8_lossy(&leg1.stdout), String::from_utf8_lossy(&leg1.stderr));
+    assert!(ckpt.is_file(), "checkpoint file should exist");
+    let leg2 = start::prover()
+        .args(["check", model.to_str().unwrap(), "--resume", ckpt.to_str().unwrap()])
+        .output()
+        .expect("danger runs");
+    let out = format!("{}{}", String::from_utf8_lossy(&leg2.stdout), String::from_utf8_lossy(&leg2.stderr));
+    assert_eq!(leg2.status.code(), Some(0), "{out}");
+    assert!(out.contains("resumed checkpoint"), "{out}");
+    assert!(out.contains("no_starvation"), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
