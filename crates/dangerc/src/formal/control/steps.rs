@@ -1835,7 +1835,7 @@ fn method_fn(body: &[Token], self_ty: Option<&str>, module: Option<String>) -> O
     let mut type_params = std::collections::BTreeMap::new();
     let generics = &body[fn_pos + 1..open];
     if let Some(lt) = generics.iter().position(|t| t.is("<")) {
-        let Some(gt) = generics.iter().rposition(|t| t.is(">")) else { return None };
+        let gt = generics.iter().rposition(|t| t.is(">"))?;
         let inner = &generics[lt + 1..gt];
         for part in crate::sugar::split_top(inner, ",").iter().filter(|p| !p.is_empty()) {
             let [tname, colon, bound @ ..] = part.as_slice() else { return None };
