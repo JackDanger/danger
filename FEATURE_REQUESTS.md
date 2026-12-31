@@ -267,6 +267,13 @@ Where one does not hold yet, the gap is a request below.
   triggers at `start` before `active = true`, where `mail.rs`'s bag abstraction lets `Msg::Token` starve
   `Msg::Work`; `gzippy_ring.dg` (`writer_finishes`) and `mpmc_queue.dg` (`consumer_finishes`) need
   FIFO/slot-ownership witness instantiation without `STATES` truncation. Done when all three prove.
+- **Make the built-in solver good enough to run by default.** `DANGER_Z3=builtin` needs no Z3 and is faster on small
+  models: a cold `prove` of `crash_epochs.dg` takes 0.6 CPU-seconds and not 1.5, `peterson.dg` 4.2 and not 7.4. Asked what
+  Z3 was asked for six examples, it contradicted none of the 2,523 answers that both gave. It was the default for a few hours
+  at `e59cc1b30`. What spoke against it: `paxos.dg` and `mpmc_queue.dg` did not finish in 60 s where they take 10 and 8 with
+  Z3; `no_starvation` of `peterson.dg` was proved for `ROUNDS = 0` only; and nothing checks its answers while it proves,
+  58 of which were `unsat` where Z3 gave up. Done when no example takes longer or proves less with it, and each
+  `unsat` that a proof rests on is checked by something else, such as its RUP certificate.
 ### Records and lints
 
 - **Ask the guards of the MIR explorer.** `danger check` reports an invariant `!G || C`, a
