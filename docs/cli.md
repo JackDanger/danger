@@ -428,6 +428,9 @@ of the program on the arguments and compares what it returns. `{"action": "put",
 others keep their values from the steps before, from the spec's first state), checks that each
 argument is in the action's domain and that its guard holds, runs it, and compares the variables
 `after` names. An object compares only the fields it names, and a number may be a `"0x.."` string.
+An action line may also carry `"schedule": {"depth": "rounds", "work": 16, "ops": [{"id": "a", "cost": 1, "after": []}]}`
+to check an observed acyclic dependency DAG against numeric or spec-variable depth/work budgets
+and report the critical path and any violated invariant.
 The concrete-to-model mapping can live in the `.dg` file as
 `abstract S(raw: ConcreteSnap) { var: expr, .. }` (which handles both `"before"`/`"after"` and
 explicit `"concrete_before"`/`"concrete_after"`, as well as `"concrete_after"` in `--history`), or

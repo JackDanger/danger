@@ -111,9 +111,45 @@ fn schedule_costs_do_not_hide_bad_widths_or_overflow() {
     }
     for expr in ["depth!(series(1))", "work!(fanout(0, 0, 3))", "depth!(true)", "depth!(unknown(1))", "work!(1i32)"] {
         let dir = Dir::new("schedule-invalid", &TWO.replace("x += 1", &format!("x += {expr}")));
-        let (code, text) = dir.run("check", &["--spec", "Two"]);
+            let (code, text) = dir.run("check", &["--spec", "Two"]);
         assert_eq!(code, 4, "{expr}: {text}");
     }
+}
+
+#[test]
+fn observed_schedule_dependencies_check_parallel_and_reject_serialized_trace() {
+    let dir = Dir::new("schedule-deps", include_str!("../../../examples/schedule.dg"));
+    let parallel = r#"{"action":"plan","args":[5],"after":{"rounds":7},"schedule":{"depth":"rounds","work":16,"ops":[{"id":"lookup","cost":1},{"id":"j0_a","cost":1,"after":["lookup"]},{"id":"j0_b","cost":2,"after":["lookup"]},{"id":"j1_a","cost":1,"after":["lookup"]},{"id":"j1_b","cost":2,"after":["lookup"]},{"id":"j2_a","cost":1,"after":["j0_b","j1_b"]},{"id":"j2_b","cost":2,"after":["j0_b","j1_b"]},{"id":"j3_a","cost":1,"after":["j0_b","j1_b"]},{"id":"j3_b","cost":2,"after":["j0_b","j1_b"]},{"id":"j4_a","cost":1,"after":["j2_b","j3_b"]},{"id":"j4_b","cost":2,"after":["j2_b","j3_b"]}]}}
+"#;
+    fs::write(dir.0.join("parallel.jsonl"), parallel).unwrap();
+    let (code, text) = dir.run("replay", &["--spec", "Install", "--trace", "parallel.jsonl"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("REPLAYED:"), "{text}");
+
+    let serial = r#"{"action":"plan","args":[5],"after":{"rounds":7},"schedule":{"depth":"rounds","ops":[{"id":"lookup","cost":1},{"id":"j0_b","cost":2,"after":["lookup"]},{"id":"j1_b","cost":2,"after":["j0_b"]},{"id":"j2_b","cost":2,"after":["j1_b"]},{"id":"j3_b","cost":2,"after":["j2_b"]},{"id":"j4_b","cost":2,"after":["j3_b"]}]}}
+"#;
+    fs::write(dir.0.join("serial.jsonl"), serial).unwrap();
+    let (code, text) = dir.run("replay", &["--spec", "Install", "--trace", "serial.jsonl"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("DIVERGED:"), "{text}");
+    assert!(text.contains("observed schedule depth 11"), "{text}");
+    assert!(text.contains("rounds"), "{text}");
+    assert!(text.contains("lookup -> j0_b"), "{text}");
+    assert!(text.contains("budget"), "{text}");
+
+    let cycle = r#"{"action":"plan","args":[5],"schedule":{"depth":10,"ops":[{"id":"a","after":["b"]},{"id":"b","after":["a"]}]}}
+"#;
+    fs::write(dir.0.join("cycle.jsonl"), cycle).unwrap();
+    let (code, text) = dir.run("replay", &["--spec", "Install", "--trace", "cycle.jsonl"]);
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("cycle"), "{text}");
+
+    let unknown = r#"{"action":"plan","args":[5],"schedule":{"depth":10,"ops":[{"id":"a","after":["missing"]}]}}
+"#;
+    fs::write(dir.0.join("unknown.jsonl"), unknown).unwrap();
+    let (code, text) = dir.run("replay", &["--spec", "Install", "--trace", "unknown.jsonl"]);
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("unknown id"), "{text}");
 }
 
 #[test]

@@ -442,6 +442,23 @@ fn replay() {
                     println!("DIVERGED: {at}: {what}: {d}");
                     verdict_fail(place, steps)
                 }
+                if kind == "action" {
+                    if let Some(sched) = j.get("schedule") {
+                        let mut apply_and_check = |var: &str, val: u64| {
+                            let mut obs = state.clone();
+                            set(&mut obs, &Json::Obj(vec![(var.to_string(), Json::Num(val.to_string()))]))?;
+                            Ok(check_invariants(&obs))
+                        };
+                        match check_schedule(sched, &got, &mut apply_and_check) {
+                            Err(why) => invalid(format!("schedule: {why}")),
+                            Ok(Some(why)) => {
+                                println!("DIVERGED: {at}: {what}: {why}");
+                                verdict_fail(place, steps)
+                            }
+                            Ok(None) => {}
+                        }
+                    }
+                }
                 if write_to.is_some() {
                     let Json::Obj(mut fields) = j.clone() else { invalid("each line is a JSON object".into()) };
                     match kind {
@@ -473,6 +490,160 @@ fn replay() {
     }
     println!("REPLAYED: {steps} steps, no divergence");
     println!("VERDICT PASS checked={} unchecked={}", steps - effects.unchecked, effects.unchecked);
+}
+
+fn parse_u64_json(j: &Json) -> Option<u64> {
+    match j {
+        Json::Num(s) => s.parse::<u64>().ok(),
+        Json::Str(s) => s.strip_prefix("0x").and_then(|h| u64::from_str_radix(h, 16).ok()),
+        _ => None,
+    }
+}
+
+fn check_schedule(
+    sched: &Json,
+    state_after: &Json,
+    apply_and_check: &mut dyn FnMut(&str, u64) -> Result<Option<&'static str>, String>,
+) -> Result<Option<String>, String> {
+    let Json::Obj(_) = sched else {
+        return Err("expected an object with `ops` and `depth` or `work`".into());
+    };
+    let Some(Json::Arr(ops)) = sched.get("ops") else {
+        return Err("schedule requires an `ops` array".into());
+    };
+    let depth_spec = sched.get("depth");
+    let work_spec = sched.get("work");
+    if depth_spec.is_none() && work_spec.is_none() {
+        return Err("schedule needs `depth` or `work`".into());
+    }
+    let mut ids = Vec::with_capacity(ops.len());
+    let mut costs = Vec::with_capacity(ops.len());
+    let mut after_raw = Vec::with_capacity(ops.len());
+    let mut id_to_idx = std::collections::BTreeMap::new();
+    for (k, op) in ops.iter().enumerate() {
+        let Json::Obj(_) = op else {
+            return Err(format!("ops[{k}] must be an object"));
+        };
+        let Some(Json::Str(id)) = op.get("id") else {
+            return Err(format!("ops[{k}] requires a string `id`"));
+        };
+        if id.is_empty() {
+            return Err(format!("ops[{k}] has an empty `id`"));
+        }
+        if id_to_idx.insert(id.clone(), k).is_some() {
+            return Err(format!("duplicate op id `{id}`"));
+        }
+        let cost = match op.get("cost") {
+            None => 1u64,
+            Some(c) => parse_u64_json(c).ok_or_else(|| format!("ops[{k}] (`{id}`): `cost` must be a non-negative u64"))?,
+        };
+        let deps = match op.get("after") {
+            None => Vec::new(),
+            Some(Json::Arr(items)) => items
+                .iter()
+                .map(|d| match d {
+                    Json::Str(s) => Ok(s.clone()),
+                    _ => Err(format!("ops[{k}] (`{id}`): `after` entries must be strings")),
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+            Some(_) => return Err(format!("ops[{k}] (`{id}`): `after` must be an array of strings")),
+        };
+        ids.push(id.clone());
+        costs.push(cost);
+        after_raw.push(deps);
+    }
+    let n = ops.len();
+    let mut deps_idx = vec![Vec::new(); n];
+    let mut adj = vec![Vec::new(); n];
+    let mut indeg = vec![0usize; n];
+    for u in 0..n {
+        for dep in &after_raw[u] {
+            let &v = id_to_idx.get(dep).ok_or_else(|| format!("op `{}` depends on unknown id `{dep}`", ids[u]))?;
+            deps_idx[u].push(v);
+            adj[v].push(u);
+            indeg[u] += 1;
+        }
+    }
+    let mut queue = std::collections::VecDeque::new();
+    for (u, &deg) in indeg.iter().enumerate() {
+        if deg == 0 {
+            queue.push_back(u);
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    while let Some(u) = queue.pop_front() {
+        order.push(u);
+        for &w in &adj[u] {
+            indeg[w] -= 1;
+            if indeg[w] == 0 {
+                queue.push_back(w);
+            }
+        }
+    }
+    if order.len() != n {
+        return Err("schedule has a dependency cycle".into());
+    }
+    let mut dp = vec![0u64; n];
+    let mut pred: Vec<Option<usize>> = vec![None; n];
+    let mut observed_depth = 0u64;
+    let mut end_node: Option<usize> = None;
+    let mut observed_work = 0u64;
+    for u in order {
+        let mut best_prev = 0u64;
+        let mut best_idx = None;
+        for &v in &deps_idx[u] {
+            if dp[v] > best_prev || (best_idx.is_none() && dp[v] == 0) {
+                best_prev = dp[v];
+                best_idx = Some(v);
+            }
+        }
+        dp[u] = costs[u].checked_add(best_prev).ok_or_else(|| "schedule depth overflows u64".to_string())?;
+        pred[u] = best_idx;
+        if dp[u] > observed_depth || (end_node.is_none() && dp[u] == 0) {
+            observed_depth = dp[u];
+            end_node = Some(u);
+        }
+        observed_work = observed_work.checked_add(costs[u]).ok_or_else(|| "schedule work overflows u64".to_string())?;
+    }
+    let mut chain = Vec::new();
+    let mut cur = end_node;
+    while let Some(u) = cur {
+        chain.push(ids[u].as_str());
+        cur = pred[u];
+    }
+    chain.reverse();
+    let path_str = chain.join(" -> ");
+    for (label, observed, spec_val) in [("depth", observed_depth, depth_spec), ("work", observed_work, work_spec)] {
+        let Some(spec_val) = spec_val else { continue };
+        let path_note = if label == "depth" && !path_str.is_empty() {
+            format!(" (critical path: {path_str})")
+        } else {
+            String::new()
+        };
+        if let Some(budget) = parse_u64_json(spec_val) {
+            if observed > budget {
+                return Ok(Some(format!("observed schedule {label} {observed} exceeds budget ({budget}){path_note}")));
+            }
+        } else if let Json::Str(var) = spec_val {
+            let model_budget = state_after
+                .get(var)
+                .and_then(parse_u64_json)
+                .ok_or_else(|| format!("spec variable `{var}` is not a u64 in state after action"))?;
+            let broken = apply_and_check(var, observed)?;
+            if observed > model_budget || broken.is_some() {
+                let inv_note = match broken {
+                    Some(inv) => format!(", violates `{inv}`"),
+                    None => String::new(),
+                };
+                return Ok(Some(format!(
+                    "observed schedule {label} {observed} exceeds {var} ({model_budget}){inv_note}{path_note}"
+                )));
+            }
+        } else {
+            return Err(format!("`{label}` must be a u64 or spec variable name"));
+        }
+    }
+    Ok(None)
 }
 "##;
 
@@ -934,7 +1105,7 @@ fn replayer(program: &Program, spec: Option<&Spec>, abstract_fn: Option<&str>) -
                 return Err("--abstract requires --spec".into());
             }
             out.push_str("fn abstract_json(j: &Json, strict: bool) -> Result<Json, String> { if strict { return Err(\"concrete state requires `abstract SPEC(x: Type) { .. }` in the .dg file or `--abstract FN`\".into()); } Ok(j.clone()) }\n");
-            out.push_str("fn history_main(_: &str, _: &str, _: Option<&str>, _: &[String], _: usize, _: usize) { println!(\"INVALID: a history needs --spec\"); std::process::exit(4) }\nstruct NoSpec;\nfn initial() -> NoSpec { NoSpec }\nfn view(_: &NoSpec) -> Json { Json::Null }\nfn set(_: &mut NoSpec, _: &Json) -> Result<(), String> { Err(\"`before` needs --spec\".into()) }\nfn step(_: &mut NoSpec, name: &str, _: &[Json]) -> Result<Done, String> { Err(format!(\"`action {name}` needs --spec\")) }\n");
+            out.push_str("fn history_main(_: &str, _: &str, _: Option<&str>, _: &[String], _: usize, _: usize) { println!(\"INVALID: a history needs --spec\"); std::process::exit(4) }\n#[derive(Clone)] struct NoSpec;\nfn initial() -> NoSpec { NoSpec }\nfn view(_: &NoSpec) -> Json { Json::Null }\nfn set(_: &mut NoSpec, _: &Json) -> Result<(), String> { Err(\"`before` needs --spec\".into()) }\nfn step(_: &mut NoSpec, name: &str, _: &[Json]) -> Result<Done, String> { Err(format!(\"`action {name}` needs --spec\")) }\nfn check_invariants(_: &NoSpec) -> Option<&'static str> { None }\n");
         }
         Some(spec) => {
             let ty = format!("{}State", spec.name);
@@ -1061,6 +1232,33 @@ fn replayer(program: &Program, spec: Option<&Spec>, abstract_fn: Option<&str>) -
             }
             let names: Vec<&str> = spec.actions.iter().map(|a| a.name.as_str()).collect();
             writeln!(out, "        other => Err(format!(\"`spec {}` has no action `{{other}}` (it has: {})\")),\n    }}\n}}", spec.name, names.join(", ")).unwrap();
+            let model_only: BTreeSet<String> = program
+                .rust_items
+                .iter()
+                .filter(|i| i.only == Some(Only::Model))
+                .filter_map(|i| i.name.clone())
+                .collect();
+            let mut inv_checks = String::new();
+            for inv in &spec.invariants {
+                if inv.expr.iter().any(|t| t.is_ident() && model_only.contains(&t.text)) {
+                    continue;
+                }
+                let lets: String = spec.vars.iter().map(|v| format!("let {0}: {1} = {state}.{0}.clone(); ", v.name, render(&v.ty))).collect();
+                writeln!(
+                    spec_mod,
+                    "#[allow(unused_variables, unused_parens, clippy::all)] pub(crate) fn inv_{lower}_{}({state}: &{ty}) -> bool {{ {lets}{} }}",
+                    inv.name,
+                    render(&inv.expr)
+                )
+                .unwrap();
+                writeln!(
+                    inv_checks,
+                    "    let danger_obs = danger_s.clone(); if !caught(move || super::danger_spec::inv_{lower}_{0}(&danger_obs)).unwrap_or(false) {{ return Some(\"{0}\"); }}",
+                    inv.name
+                )
+                .unwrap();
+            }
+            writeln!(out, "#[allow(unused_variables)]\nfn check_invariants(danger_s: &{ty}) -> Option<&'static str> {{\n{inv_checks}    None\n}}").unwrap();
             out.push_str(&crate::trace_history::effect_states(program, spec, &ty));
             out.push_str(&crate::trace_history::action_states(program, spec, &ty, &known)?);
             out.push_str(crate::trace_history::HISTORY);

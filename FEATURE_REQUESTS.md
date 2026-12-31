@@ -215,10 +215,6 @@ Where one does not hold yet, the gap is a request below.
 
 ### Prover
 
-- **Compare schedule costs with observed dependencies.** `examples/schedule.dg` proves the
-  depth of a declared fork/join plan. Replay evaluates that plan but does not measure the
-  host's wait chain. Done when a trace serializing independent jobs fails the same budget.
-
 - **Prove pointer attributes at each lowering site.** A verified Rust contract can now
   emit a fresh file with `danger check FILE.rs --prove --output NEW.rs`. LLVM still needs
   allocation and disjointness evidence before attaching `inbounds` to projections or
