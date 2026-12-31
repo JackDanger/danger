@@ -1210,9 +1210,9 @@ impl Solver {
             // z3 finds a counterexample too, if not the same.
             let meter = Meter::new(REST, self.guard);
             let _kind = KindGuard::enter(AskKind::Model);
-            let verdict = LADDER.iter().find_map(|&(command, most)| match self.ask(&meter, command, most) {
-                Ok(Verdict::Unknown) if command != INTEGERS => None,
-                _ if command == INTEGERS => None,
+            // The integers may have a model that the words have not.
+            let verdict = LADDER.iter().filter(|(command, _)| *command != INTEGERS).find_map(|&(command, most)| match self.ask(&meter, command, most) {
+                Ok(Verdict::Unknown) => None,
                 said => Some(said),
             });
             match verdict {
@@ -1355,6 +1355,21 @@ mod tests {
         assert_eq!(solver.by_itself(&meter).unwrap(), None);
         solver.alone = Alone::Any;
         assert_eq!(solver.by_itself(&meter).unwrap(), Some(Verdict::Unsat));
+    }
+
+    /// What is left of an answer would be read as that to the next question.
+    #[test]
+    fn an_answer_that_was_not_understood_is_never_part_of_the_next() {
+        let meter = Meter::new(1_000_000, Instant::now() + GUARD);
+        let Ok(mut solver) = Solver::start(meter.guard()) else { return };
+        solver.off = true;
+        solver.send("(declare-const x (_ BitVec 8))\n(assert (= x #x01))\n").unwrap();
+        // It answers this with an error, and then says how much work it did.
+        assert!(solver.ask(&meter, "integers", 1000).is_err());
+        assert!(matches!(solver.ask(&meter, "(check-sat)", 1000), Err(Halt::Failed(why)) if died(&why)));
+        assert_eq!(solver.check(&meter).unwrap(), Verdict::Sat);
+        solver.send("(assert (= x #x02))\n").unwrap();
+        assert_eq!(solver.check(&meter).unwrap(), Verdict::Unsat);
     }
 
     #[test]

@@ -315,6 +315,9 @@ impl Talk {
             Some(process) => process,
             none => none.insert(Process::take(&self.options, &self.text, guard)?),
         };
+        if !process.idle {
+            return Err(stopped(guard, "its last answer was not understood, and the rest of it would be read as the next"));
+        }
         self.turn = Some(Turn::take());
         self.since = Instant::now();
         let rest = &self.text[self.sent..];
