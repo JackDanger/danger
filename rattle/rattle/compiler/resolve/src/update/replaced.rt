@@ -5,6 +5,7 @@
 //! Resolving the items of a file that an edit changes, while its other items keep their text.
 
 use crate::collect::{MOST_RUNS, Runs, Source, impl_name};
+use crate::interface::push_mentions;
 use crate::names::Target;
 use crate::resolver::resolve_file;
 use crate::update::added::{moved, paths_before};
@@ -137,6 +138,98 @@ impl Definitions {
         })
     }
 
+    /// Resolves a single hoisted item from a function's body in its block module, while keeping its
+    /// source id as `source_id`.
+    pub(super) fn replace_hoisted<'s>(
+        &mut self,
+        old: Source<'_>,
+        source_id: ItemId,
+        located: &[(ItemId, Span)],
+        derived: &[Derived<'_>],
+        new: Source<'s>,
+        rounds: &'s [Rounds],
+        gone: &NamesGone,
+        pool: &Pool,
+    ) -> Option<Renewed<'s>> {
+        if self.is_core()
+            || self.changes_claim(new)
+            || self.depends_on_reach
+            || !self.places.is_empty()
+            || self.depends_on_macros(old)
+            || self.depends_on_macros(new)
+        {
+            return None;
+        }
+        let block = new.module();
+        let (before, after) = (Contents::of(self, old)?, Contents::of(self, new)?);
+        if !before.is_replaceable(old)
+            || !after.is_replaceable(new)
+            || imports_impls(self, &after.modules(block))
+            || before.others.iter().any(|it| matches!(it.item.kind(), ItemKind::Use(_)))
+            || after.others.iter().any(|it| matches!(it.item.kind(), ItemKind::Use(_)))
+        {
+            return None;
+        }
+
+        let mut own = HashSet::new();
+        for &(id, _) in located {
+            own.insert(id);
+        }
+        for it in derived {
+            for &(id, _) in &it.located {
+                own.insert(id);
+            }
+        }
+        let sources: Vec<Source<'_>> = derived.iter().map(|it| it.source).collect();
+        let was_written = Wrote::of(self, block, &sources)?;
+        let taken = paths_before(self, new, &[])?;
+
+        for source in &sources {
+            self.paths.release(source.module());
+        }
+        let earlier = self.removal_of(block, &own, &[]).swap(self);
+        let (item_count, binding_count) = (self.items().added().len(), self.names().added().len());
+        for (item, _) in &earlier.added {
+            if matches!(item.kind(), types::ItemKind::Trait(_))
+                && item.generics().inherited() == 0
+                && !gone.has_name(item.name())
+            {
+                self.keep_stale(item);
+            }
+        }
+        let glob_count = self.names().globs().len();
+        let new_part = new.with_only(0, new.items().len());
+        let found = resolve_file(self, new_part, &earlier.added, taken, Some(rounds), pool);
+        self.forget_stale();
+        let only_added = item_count <= self.items().added().len()
+            && binding_count <= self.names().added().len()
+            && glob_count == self.names().globs().len();
+        let later = removal_from(self, item_count, binding_count).swap(self);
+        let restored = earlier.swap(self);
+
+        let (mut locations, mut expansions) = found.filter(|_| only_added)?;
+        if !was_written.allows(&gone.items, &Wrote::by(self, block, &expansions)?) {
+            return None;
+        }
+        for location in &mut locations {
+            if location.source == block {
+                location.source = source_id;
+            }
+        }
+        for expansion in &mut expansions {
+            if expansion.parent == block {
+                expansion.parent = source_id;
+            }
+        }
+        let changes = compare(self, &restored, later)?.apply_without(self, Place::Hoisted, gone)?;
+        Some(Renewed {
+            changes,
+            locations,
+            expansions,
+            replaced: sources.iter().map(|it| it.module()).collect(),
+        })
+    }
+
     fn parts_of(
         &self,
         old: Source<'_>,
@@ -153,9 +246,36 @@ impl Definitions {
                 .iter()
                 .copied()
                 .partition(|id| self.items().has(*id, Sort::Trait));
+            let was = old.with_runs(wider.runs(|it| (it.start, it.end)));
+            let is = new.with_runs(wider.runs(|it| (it.new_start, it.new_end)));
+            let (mut method_traits, mut shape_traits) = (HashSet::new(), HashSet::new());
+            for &id in &traits {
+                let same_non_methods = self
+                    .items()
+                    .find(id)
+                    .map(|it| it.name())
+                    .is_some_and(|name| {
+                        matches!(
+                            (trait_non_methods(was, name), trait_non_methods(is, name)),
+                            (Some(a), Some(b)) if a == b
+                        )
+                    });
+                if same_non_methods {
+                    method_traits.insert(id);
+                } else {
+                    shape_traits.insert(id);
+                }
+            }
+            let mut mentions = Vec::new();
             for item in self.items().added() {
                 if !own.contains(&item.id())
-                    && (relies_on(item, &others) || reads_methods_of(self, item, &traits))
+                    && (relies_on(item, &others)
+                        || reads_methods_of(self, item, &method_traits)
+                        || (!shape_traits.is_empty() && {
+                            mentions.clear();
+                            push_mentions(item, &mut mentions);
+                            mentions.iter().any(|id| shape_traits.contains(id))
+                        }))
                 {
                     // One in another file can't resolve with these.
                     wider.add(index_of(item.id(), old, located, derived)?);
@@ -404,6 +524,25 @@ fn impl_names(source: Source<'_>) -> HashMap<String, usize> {
         }
     }
     names
+}
+
+fn trait_non_methods<'s>(source: Source<'s>, name: &str) -> Option<Vec<&'s str>> {
+    for origin in source.items() {
+        if let ItemKind::Trait(tr) = origin.item().kind()
+            && tr.name().as_str() == name
+        {
+            let mut non_methods = Vec::new();
+            let members = tr.members();
+            for index in 0..members.len() {
+                let member = members.element(index);
+                if !matches!(member.kind(), ItemKind::Function(_)) {
+                    non_methods.push(member.written().as_str());
+                }
+            }
+            return Some(non_methods);
+        }
+    }
+    None
 }
 
 fn spans_of(source: Source<'_>) -> Vec<Span> {

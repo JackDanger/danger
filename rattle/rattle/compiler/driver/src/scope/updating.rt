@@ -68,7 +68,7 @@ fn update_each(
     session.are_outputs_kept = is_unused && edited.is_empty() && included.is_empty();
 
     // An update from below changes none of the crate's own items.
-    let (mut keeps_items, mut keeps_values) = (true, true);
+    let (mut keeps_items, mut keeps_values, mut rewrites_headers) = (true, true, false);
     if edited.iter().any(|it| included.contains_key(it)) {
         return Ok(Update::Refused);
     }
@@ -111,6 +111,11 @@ fn update_each(
             return Ok(Update::Refused);
         };
         forget_affected(session, &changes);
+        session
+            .passes
+            .scope
+            .computing
+            .invalidate_resolved_if_touched(&changes);
         let groups = match session.batches.group(session.items(), &[members]) {
             Ok(groups) => groups,
             // The file as it is may have no error.
@@ -139,7 +144,7 @@ fn update_each(
             keeps_items = false;
             session.remove_file(id);
         }
-        match absorb(session, changes, removed_written, waiting) {
+        match absorb(session, changes, removed_written, waiting, &mut rewrites_headers) {
             Absorbed::Whole => {}
             Absorbed::ButValues => keeps_values = false,
             Absorbed::Refused => return Ok(Update::Refused),
@@ -153,8 +158,13 @@ fn update_each(
         session.passes.scope.definitions.index_members_again();
     }
     Ok(match session.passes.scope.definitions.close(pool) {
-        Ok(()) if !keeps_values && !update_values(session, for_constants, waiting) => Update::Refused,
-        Ok(()) if keeps_items => Update::Bodies,
+        Ok(())
+            if !keeps_values
+                && !update_values(session, for_constants, waiting, rewrites_headers) =>
+        {
+            Update::Refused
+        }
+        Ok(()) if keeps_items && !rewrites_headers => Update::Bodies,
         Ok(()) => Update::Items,
         Err(_) => Update::Refused,
     })
@@ -174,19 +184,27 @@ fn absorb(
     mut changes: Changes,
     removed_written: bool,
     waiting: &mut Vec<Changes>,
+    rewrites_headers: &mut bool,
 ) -> Absorbed {
     let (definitions, computing) = (
         &session.passes.scope.definitions,
         &session.passes.scope.computing,
     );
+    let touches_headers =
+        changes.constant_in_headers(definitions) || changes.touches(&computing.number_reads);
     let outcome = if takes_private_id(session, &changes) {
         Absorbed::Refused
     } else if !changes.has_new_values() && keeps_constants(session, &changes) {
         Absorbed::Whole
-    } else if (changes.has_new_values() || changes.is_of_functions() || removed_written)
-        && !changes.may_be_in_headers(definitions)
-        && !changes.touches(&computing.number_reads)
+    } else if (changes.has_new_values()
+        || changes.has_constants()
+        || changes.is_of_functions()
+        || removed_written)
+        && (!touches_headers || computing.can_rewrite_headers(definitions))
     {
+        if touches_headers {
+            *rewrites_headers = true;
+        }
         Absorbed::ButValues
     } else {
         Absorbed::Refused
@@ -208,10 +226,19 @@ fn absorb(
 }
 
 /// Computes the constants again, as a new round would. It gives `false` if one of them fails.
-fn update_values(session: &mut Session, pool: &Pool, waiting: &mut Vec<Changes>) -> bool {
+fn update_values(
+    session: &mut Session,
+    pool: &Pool,
+    waiting: &mut Vec<Changes>,
+    rewrite_headers: bool,
+) -> bool {
     let passes = &mut session.passes;
-    let (mut changes, has_all) = compute_again(&mut passes.scope, &passes.scratches, pool);
-    if session.claims.has_all(&session.passes.scope.computing.claims) {
+    let (mut changes, mut has_all, rewrote_headers) =
+        compute_again(&mut passes.scope, &passes.scratches, pool, rewrite_headers);
+    if has_all && rewrote_headers {
+        has_all = passes.scope.definitions.close(pool).is_ok();
+    }
+    if !rewrote_headers && session.claims.has_all(&session.passes.scope.computing.claims) {
         session.lasting.forget_exported();
     } else {
         session.forget_outputs();
@@ -520,6 +547,9 @@ fn names_gone(
         .collect();
     // An expansion's text has no space between its words.
     for it in expansions {
+        if it.id == module {
+            continue;
+        }
         let text = it.file.source().as_str();
         gone.public_imports.retain(|it| !text.contains(it.as_str()));
         if own.contains(&it.id) {
@@ -579,13 +609,37 @@ fn update_file(
         });
     }
 
+    let file_extension = match extension {
+        Some(ext) => Some(ext),
+        None => session
+            .passes
+            .scope
+            .expansions
+            .iter()
+            .find(|it| it.id == module)
+            .and_then(|exp| {
+                let mut cur = exp.parent;
+                loop {
+                    if let Some(ext) = extension_of(session, cur) {
+                        return Some(ext);
+                    }
+                    cur = session
+                        .passes
+                        .scope
+                        .expansions
+                        .iter()
+                        .find(|it| it.id == cur)?
+                        .parent;
+                }
+            }),
+    };
     let scope = &mut session.passes.scope;
     let sites = macros::locate_sites(&scope.expansions, module, &mut located);
-    let (mut before, mut after) = (source(module, &old), source(module, new));
-    if let Some(extension) = extension {
-        (before, after) = (before.with_extension(extension), after.with_extension(extension));
-    }
     let hoisted = scope.expansions.iter().position(|it| it.id == module);
+    let (mut before, mut after) = (source(module, &old), source(module, new));
+    if let Some(ext) = file_extension {
+        (before, after) = (before.with_extension(ext), after.with_extension(ext));
+    }
     let own: Vec<_> = located
         .iter()
         .filter(|it| !family.iter().any(|(_, expansion)| expansion.id == it.0))
@@ -594,7 +648,19 @@ fn update_file(
     let (rounds, again, last) = (Rounds::enough(), Rounds::enough(), Rounds::enough());
     let (mut made, mut replaced, mut removed_written) = (Vec::new(), Vec::new(), false);
     let mut updated = match hoisted {
-        Some(_) => Some(scope.definitions.update_hoisted(before, &located, after)?),
+        Some(index) => {
+            let block = scope.expansions[index].module;
+            let renewed = scope.definitions.update_hoisted(
+                before, block, &own, &derived, after, &rounds, &gone, pool,
+            )?;
+            scope
+                .computing
+                .add_constants(scope.definitions.items(), &renewed.locations);
+            removed_written = scope.computing.remove_missing(scope.definitions.items());
+            made = renewed.expansions;
+            replaced = renewed.replaced;
+            Some((renewed.changes, renewed.locations))
+        }
         None => scope.definitions.update_functions(before, &located, after),
     };
     if updated.is_none() {
@@ -636,8 +702,8 @@ fn update_file(
     );
     scope.computing.move_sites(&members);
     scope.expansions.retain(|it| !replaced.contains(&it.id));
-    if let Some(index) = hoisted
-        && let Some(expansion) = scope.expansions.get_mut(index)
+    if hoisted.is_some()
+        && let Some(expansion) = scope.expansions.iter_mut().find(|it| it.id == module)
     {
         expansion.file = new.clone();
     }

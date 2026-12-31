@@ -27,13 +27,15 @@ use expansion::Writers;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use traits::Impls;
-use types::{Head, Initializer, Item, ItemKind, Items, Origin, Owner, Ty, Visibility};
+use types::{GhostMembers, Head, Initializer, Item, ItemKind, Items, Origin, Owner, Ty, Visibility};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Place {
     File,
     /// No other file can see the private names among those that are unbound.
     LeafFile,
+    /// An item hoisted from a function's body.
+    Hoisted,
     /// In the dependencies.
     Below,
 }
@@ -43,6 +45,8 @@ pub(super) enum Place {
 pub(super) struct Difference {
     pub(super) removed: Vec<ItemId>,
     pub(super) added: Vec<(Item, Option<Home>)>,
+    /// Items that resolved alongside `added` and came out unchanged.
+    pub(super) unchanged: HashSet<ItemId>,
     pub(super) unbound: Vec<Binding>,
     pub(super) bound: Vec<Binding>,
     /// The dependencies' macros that have other rules.
@@ -54,6 +58,7 @@ impl Difference {
         Difference {
             removed: Vec::new(),
             added: Vec::new(),
+            unchanged: HashSet::new(),
             unbound: Vec::new(),
             bound: Vec::new(),
             macros: Vec::new(),
@@ -65,6 +70,7 @@ impl Difference {
         let Difference {
             removed,
             added,
+            unchanged: _,
             unbound,
             bound,
             macros,
@@ -117,7 +123,7 @@ impl Difference {
                 gone.has_binding(definitions, it, names)
                     || can_unbind(definitions, it, place == Place::LeafFile)
             })
-            && self.has_harmless_items(definitions, &gone)
+            && self.has_harmless_items(definitions, &gone, place)
             && self.macros.is_empty();
         if !is_harmless && !(place == Place::Below && self.may_be_unread(definitions)) {
             return None;
@@ -129,6 +135,7 @@ impl Difference {
                 .added
                 .iter()
                 .any(|(item, _)| matches!(item.constant(), Some((_, Initializer::Written))));
+            changes.has_constants = self.added.iter().any(|(item, _)| item.constant().is_some());
         }
         let mut pending = self.note_items(definitions.items(), &mut changes)?;
         if !is_harmless {
@@ -175,31 +182,52 @@ impl Difference {
         have_own_keys(names, &self.bound) && self.bound.iter().all(|it| can_bind(names, it))
     }
 
-    fn has_harmless_items(&self, definitions: &Definitions, gone: &Gone) -> bool {
-        let (items, mut kept) = (definitions.items(), HashSet::new());
+    fn has_harmless_items(&self, definitions: &Definitions, gone: &Gone, place: Place) -> bool {
+        let (items, mut kept, mut shape_traits) = (definitions.items(), HashSet::new(), HashSet::new());
         for (new, _) in &self.added {
             kept.insert(new.id());
+            if let Some(old) = items.find(new.id())
+                && !can_replace(old, new)
+                && can_replace_trait_shape(definitions, old, new)
+            {
+                shape_traits.insert(new.id());
+            }
+        }
+        for (new, _) in &self.added {
             let is_harmless = match items.find(new.id()) {
-                Some(old) => can_replace(old, new),
+                Some(old) => {
+                    can_replace(old, new)
+                        || shape_traits.contains(&new.id())
+                        || can_replace_for_shape_trait(definitions, old, new, &shape_traits)
+                        || (place == Place::Hoisted
+                            && can_replace_hoisted(definitions, old, new, &kept))
+                }
                 None => can_add(items, new) && !definitions.paths.collides(new),
             };
             if !is_harmless || new.lang().is_some() {
                 return false;
             }
         }
-        self.has_no_other_reader(definitions, &kept)
+        let mut put_in = kept.clone();
+        put_in.extend(self.unchanged.iter().copied());
+        self.has_no_other_reader(definitions, &put_in, &shape_traits)
             && self
                 .removed
                 .iter()
                 .all(|id| {
                     kept.contains(id)
                         || matches!(items.find(*id), Some(it) if gone.has(it))
-                        || can_remove(definitions, *id)
+                        || can_remove(definitions, *id, &shape_traits)
                 })
     }
 
-    /// Whether all that may depend on the methods of a trait that changes is among those put in.
-    fn has_no_other_reader(&self, definitions: &Definitions, put_in: &HashSet<ItemId>) -> bool {
+    /// Whether all that may depend on the methods or shape of a trait that changes is among those put in.
+    fn has_no_other_reader(
+        &self,
+        definitions: &Definitions,
+        put_in: &HashSet<ItemId>,
+        shape_traits: &HashSet<ItemId>,
+    ) -> bool {
         let (items, mut traits) = (definitions.items(), HashSet::new());
         for (new, _) in &self.added {
             if matches!(items.find(new.id()), Some(old) if is_same(old, new)) {
@@ -215,7 +243,20 @@ impl Difference {
             };
         }
         // Nothing reads one that wasn't there.
-        traits.retain(|id| items.find(*id).is_some());
+        traits.retain(|id| items.find(*id).is_some() && !shape_traits.contains(id));
+
+        if !shape_traits.is_empty() {
+            let mut mentions = Vec::new();
+            for item in items.added() {
+                if !put_in.contains(&item.id()) && !self.removed.contains(&item.id()) {
+                    mentions.clear();
+                    push_mentions(item, &mut mentions);
+                    if mentions.iter().any(|id| shape_traits.contains(id)) {
+                        return false;
+                    }
+                }
+            }
+        }
 
         for &id in &traits {
             let is_sized_only = |item: Option<&Item>, is_new: bool| match item.map(|it| it.kind()) {
@@ -404,13 +445,20 @@ fn can_add(items: &Items, new: &Item) -> bool {
 }
 
 /// If the function is imported, an import that takes its place could lead back to it.
-fn can_remove(definitions: &Definitions, id: ItemId) -> bool {
+fn can_remove(definitions: &Definitions, id: ItemId, shape_traits: &HashSet<ItemId>) -> bool {
     let Some(item) = definitions.items().find(id) else {
         return false;
     };
     let names = definitions.names();
     if !is_outside_trait(item) && is_plain_function(item) {
         // Its trait is there too, or another check refuses.
+        return true;
+    }
+    if matches!(item.kind(), ItemKind::Const(_))
+        && item.lang().is_none()
+        && !item.is_linked()
+        && is_const_of_shape_trait(definitions.items(), item, shape_traits)
+    {
         return true;
     }
     is_outside_trait(item)
@@ -502,6 +550,162 @@ fn has_other_members(old: &types::Impl, new: &types::Impl) -> bool {
     let mut same = new.clone();
     same.set_members(old.members().to_vec());
     same == *old
+}
+
+/// Whether a trait may change its associated types or constants when no item outside `put_in` mentions it.
+fn can_replace_trait_shape(definitions: &Definitions, old: &Item, new: &Item) -> bool {
+    let (ItemKind::Trait(a), ItemKind::Trait(b)) = (old.kind(), new.kind()) else {
+        return false;
+    };
+    let has_family = |tr: &types::Trait| {
+        tr.parts()
+            .iter()
+            .any(|part| matches!(part, types::Part::Family(_)))
+    };
+    old.path() == new.path()
+        && old.lang().is_none()
+        && new.lang().is_none()
+        && !old.is_linked()
+        && !new.is_linked()
+        && !definitions.forms.mention(old.id())
+        && definitions.unsized_twin(old.id()).is_none()
+        && definitions.items().twin_of(old.id()).is_none()
+        && !a.is_marker()
+        && !b.is_marker()
+        && !a.is_unsafe()
+        && !b.is_unsafe()
+        && a.ghosts() == GhostMembers::Absent
+        && b.ghosts() == GhostMembers::Absent
+        && !a.has_contracts()
+        && !b.has_contracts()
+        && !has_family(a)
+        && !has_family(b)
+        && a.final_methods() == b.final_methods()
+        && old.visibility() == new.visibility()
+        && old.stage() == new.stage()
+        && old.generics().inherited() == 0
+        && new.generics().inherited() == 0
+        && old.generics().maybe_sized().is_empty()
+        && new.generics().maybe_sized().is_empty()
+}
+
+/// Whether an impl or associated constant of a trait in `shape_traits` may be replaced in place.
+fn can_replace_for_shape_trait(
+    definitions: &Definitions,
+    old: &Item,
+    new: &Item,
+    shape_traits: &HashSet<ItemId>,
+) -> bool {
+    if shape_traits.is_empty()
+        || old.path() != new.path()
+        || old.lang().is_some()
+        || new.lang().is_some()
+        || old.is_linked()
+        || new.is_linked()
+    {
+        return false;
+    }
+    match (old.kind(), new.kind()) {
+        (ItemKind::Impl(a), ItemKind::Impl(b)) => {
+            let old_trait = a
+                .implements()
+                .and_then(|bound| trait_of(old.own_table().head_at(bound)));
+            let new_trait = b
+                .implements()
+                .and_then(|bound| trait_of(new.own_table().head_at(bound)));
+            matches!(old_trait, Some(id) if new_trait == Some(id) && shape_traits.contains(&id))
+                && old.visibility() == new.visibility()
+                && old.stage() == new.stage()
+                && old.generics() == new.generics()
+                && !old.is_impl_for_dyn()
+                && !new.is_impl_for_dyn()
+                && definitions.unsized_twin(old.id()).is_none()
+                && definitions.items().twin_of(old.id()).is_none()
+        }
+        (ItemKind::Const(_), ItemKind::Const(_)) => {
+            is_const_of_shape_trait(definitions.items(), old, shape_traits)
+                && is_const_of_shape_trait(definitions.items(), new, shape_traits)
+        }
+        _ => false,
+    }
+}
+
+fn is_const_of_shape_trait(
+    items: &Items,
+    item: &Item,
+    shape_traits: &HashSet<ItemId>,
+) -> bool {
+    if shape_traits.is_empty() {
+        return false;
+    }
+    match item.constant() {
+        Some((Owner::Trait(id, _), _)) => shape_traits.contains(&id),
+        Some((Owner::Impl(impl_id), _)) => {
+            if let Some(owner) = items.find(impl_id)
+                && let ItemKind::Impl(it) = owner.kind()
+                && let Some(bound) = it.implements()
+                && let Some(trait_id) = trait_of(owner.own_table().head_at(bound))
+            {
+                shape_traits.contains(&trait_id)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether a hoisted item in a function's body may change its header when no header reads or mentions it.
+fn can_replace_hoisted(
+    definitions: &Definitions,
+    old: &Item,
+    new: &Item,
+    kept: &HashSet<ItemId>,
+) -> bool {
+    if old.path() != new.path()
+        || old.lang().is_some()
+        || new.lang().is_some()
+        || old.is_linked()
+        || new.is_linked()
+        || definitions.header_reads.may_have(old.id())
+        || definitions.forms.mention(old.id())
+        || is_mentioned_outside(definitions.items(), old.id(), kept)
+    {
+        return false;
+    }
+    let items = definitions.items();
+    match (old.kind(), new.kind()) {
+        (ItemKind::Alias(_), ItemKind::Alias(_)) => {
+            old.defines().is_none()
+                && new.defines().is_none()
+                && items.twin_of(old.id()).is_none()
+        }
+        (ItemKind::Const(_), ItemKind::Const(_)) => {
+            matches!(old.constant(), Some((Owner::Module, _)))
+                && matches!(new.constant(), Some((Owner::Module, _)))
+        }
+        (ItemKind::Type(_), ItemKind::Type(_)) => {
+            !old.is_linked_type()
+                && !new.is_linked_type()
+                && items.twin_of(old.id()).is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Whether any item outside `kept` mentions `id` in its header.
+fn is_mentioned_outside(items: &Items, id: ItemId, kept: &HashSet<ItemId>) -> bool {
+    let mut mentions = Vec::new();
+    for other in items.added() {
+        if !kept.contains(&other.id()) {
+            mentions.clear();
+            push_mentions(other, &mut mentions);
+            if mentions.contains(&id) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether it is outside a trait, or a trait's method that has no hidden type and that no lang item is.

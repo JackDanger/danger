@@ -1349,3 +1349,191 @@ fn an_impl_in_a_rust_file_has_its_twins_after_an_edit() {
         assert!(shown(&mut session) == shown(&mut fresh), "the interface of {text}");
     }
 }
+
+#[test]
+fn an_item_header_in_a_function_body_updates_in_place() {
+    let pool = Pool::new(1);
+    let mut low = session_over(Mode::OneShot, "low", Vec::new(), &[]);
+    let mut files = Memory::new();
+    files.insert(ROOT, DERIVES.as_bytes().to_vec());
+    low.load(&files, ROOT, &pool).expect("it loads");
+    let interface = low.interface(&pool).expect("it resolves");
+    let unit = low.codegen_interface(&pool).expect("it compiles");
+    let open = |mode| session_over(mode, "app", vec![interface.clone()], &[unit.clone()]);
+
+    for versions in [
+        // Nested function signature and name changes, including sibling caller in same block.
+        &[
+            "pub fn outer(x: u8) -> u8 { fn step(a: u8) -> u8 { a ^ 1 } fn caller(b: u8) -> u8 { step(b) } caller(x) }",
+            "pub fn outer(x: u8) -> u8 { fn step(a: u8, c: u8) -> u8 { a ^ c } fn caller(b: u8) -> u8 { step(b, 2) } caller(x) }",
+            "pub fn outer(x: u8) -> u8 { fn step2(a: u8, c: u8) -> u8 { a ^ c } fn caller(b: u8) -> u8 { step2(b, 3) } caller(x) }",
+            "pub fn outer(x: u8) -> u8 { fn step2(a: u16) -> u8 { a as u8 } fn caller(b: u8) -> u8 { step2(b) } caller(x) }",
+            "pub fn outer(x: u8) -> u8 { fn step(a: u8) -> u8 { a ^ 4 } fn caller(b: u8) -> u8 { step(b) } caller(x) }",
+        ][..],
+        // Nested constant type, value (literal and computed), and name changes.
+        &[
+            "pub fn outer(x: u8) -> u8 { const K: u8 = 3; x ^ K }",
+            "pub fn outer(x: u8) -> u8 { const K: u16 = 5; x ^ (K as u8) }",
+            "pub fn outer(x: u8) -> u8 { const K2: u16 = 2 + 4; x ^ (K2 as u8) }",
+            "pub fn outer(x: u8) -> u8 { const K3: u8 = 1 + 2; x ^ K3 }",
+            "pub fn outer(x: u8) -> u8 { const K: u8 = 7; x ^ K }",
+        ][..],
+        // Nested struct fields, name, and derive changes.
+        &[
+            "pub fn outer(x: u8) -> u8 { #[derive(low::Counted)] struct Local { a: u8 } let it = Local { a: x }; it.a ^ low::Named::name(&it) }",
+            "pub fn outer(x: u8) -> u8 { #[derive(low::Counted)] struct Local { a: u8, b: u8 } let it = Local { a: x, b: 2 }; it.a ^ it.b ^ low::Named::name(&it) }",
+            "pub fn outer(x: u8) -> u8 { #[derive(low::Counted)] struct Local2 { a: u8, b: u8 } let it = Local2 { a: x, b: 3 }; it.a ^ it.b ^ low::Named::name(&it) }",
+            "pub fn outer(x: u8) -> u8 { struct Plain { a: u8 } let it = Plain { a: x }; it.a }",
+            "pub fn outer(x: u8) -> u8 { struct Plain<T> { a: T } let it = Plain { a: x }; it.a }",
+            "pub fn outer(x: u8) -> u8 { struct Plain2 { a: u8 } let it = Plain2 { a: x }; it.a }",
+        ][..],
+        // Nested type alias RHS and name changes.
+        &[
+            "pub fn outer(x: u8) -> u8 { type Num = u8; let y: Num = x; y }",
+            "pub fn outer(x: u8) -> u8 { type Num = u16; let y: Num = x as u16; y as u8 }",
+            "pub fn outer(x: u8) -> u8 { type Num2 = u16; let y: Num2 = x as u16; y as u8 }",
+            "pub fn outer(x: u8) -> u8 { type Num = u8; let y: Num = x; y }",
+        ][..],
+    ] {
+        let mut session = open(Mode::Incremental);
+        for (index, text) in versions.iter().enumerate() {
+            let mut files = Memory::new();
+            files.insert(ROOT, b"pub mod inner; pub mod user;".to_vec());
+            files.insert(INNER, format!("{KEPT} {text}").as_bytes().to_vec());
+            files.insert("src/user.rt", b"pub fn asks(x: u8) -> u8 { crate::inner::outer(x) }".to_vec());
+            let mut fresh = open(Mode::OneShot);
+            let clean = build(&mut fresh, &files);
+            assert_eq!(build(&mut session, &files), clean, "{text}");
+            if index > 0 {
+                assert!(session.did_update_in_place(), "expected in-place update for: {text}");
+            }
+            if clean.is_ok() {
+                let shown = |it: &mut Session| it.interface(&pool).expect("it resolves").to_bytes();
+                assert!(shown(&mut session) == shown(&mut fresh), "the interface of {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_constant_that_a_header_reads_updates_in_place() {
+    let pool = Pool::new(1);
+    for (user, versions) in [
+        // Literal constant read by same-file and cross-file struct fields and fn signatures.
+        (
+            "pub struct Far { pub bytes: [u8; crate::inner::N] } pub fn take(x: [u8; crate::inner::N]) -> u8 { x[0] }",
+            &[
+                (false, "pub const N: usize = 4; pub struct Buf { pub data: [u8; N] } pub fn get(b: &Buf) -> u8 { b.data[0] }"),
+                (true, "pub const N: usize = 8; pub struct Buf { pub data: [u8; N] } pub fn get(b: &Buf) -> u8 { b.data[0] }"),
+                (true, "pub const N: usize = 1; pub struct Buf { pub data: [u8; N] } pub fn get(b: &Buf) -> u8 { b.data[0] }"),
+                (true, "pub const N: usize = 0; pub struct Buf { pub data: [u8; N] } pub fn get(b: &Buf) -> u8 { 0 }"),
+                (false, "pub const N: usize = 4; pub struct Buf { pub data: [u8; N], pub extra: u8 } pub fn get(b: &Buf) -> u8 { b.data[0] ^ b.extra }"),
+                (false, "pub const N: usize = 6; pub struct Buf { pub data: [u8; N], pub extra: u8 } pub fn get(b: &Buf) -> u8 { b.data[0] ^ b.extra }"),
+                (true, "pub const N: usize = 10; pub struct Buf { pub data: [u8; N], pub extra: u8 } pub fn get(b: &Buf) -> u8 { b.data[0] ^ b.extra }"),
+            ][..],
+        ),
+        // Computed constant and const fn read by headers across files.
+        (
+            "pub const M: usize = crate::inner::N + 1; pub struct Far([u8; M]); pub fn len(f: &Far) -> usize { f.0.len() }",
+            &[
+                (false, "pub const fn base() -> usize { 2 } pub const N: usize = base() + 1; pub struct Buf([u8; N]);"),
+                (true, "pub const fn base() -> usize { 5 } pub const N: usize = base() + 1; pub struct Buf([u8; N]);"),
+                (true, "pub const fn base() -> usize { 5 } pub const N: usize = base() + 3; pub struct Buf([u8; N]);"),
+                (false, "pub const fn base() -> usize { 0 } pub const N: usize = base() - 1; pub struct Buf([u8; N]);"),
+                (false, "pub const fn base() -> usize { 3 } pub const N: usize = base() + 1; pub struct Buf([u8; N]);"),
+                (true, "pub const fn base() -> usize { 7 } pub const N: usize = base() + 1; pub struct Buf([u8; N]);"),
+            ][..],
+        ),
+        // Enum discriminant reading a constant, including duplicate discriminant error and recovery.
+        (
+            "pub enum Kind { A = crate::inner::N as isize, B = 8 } pub fn tag() -> u8 { match Kind::A { Kind::A => 1, Kind::B => 2 } }",
+            &[
+                (false, "pub const N: usize = 4;"),
+                (true, "pub const N: usize = 8;"),
+                (true, "pub const N: usize = 3;"),
+            ][..],
+        ),
+        // Non-inert header uses (impl self_ty and type alias): must safely fall back and agree with OneShot.
+        (
+            "pub trait Tag {} impl Tag for [u8; crate::inner::N] {} pub type Arr = [u8; crate::inner::N]; pub struct Holds(pub Arr);",
+            &[
+                (false, "pub const N: usize = 4;"),
+                (false, "pub const N: usize = 8;"),
+                (false, "pub const N: usize = 4;"),
+            ][..],
+        ),
+    ] {
+        let mut session = session_over(Mode::Incremental, "app", Vec::new(), &[]);
+        for &(expect_in_place, text) in versions {
+            let mut files = Memory::new();
+            files.insert(ROOT, b"pub mod inner; pub mod user;".to_vec());
+            files.insert(INNER, text.as_bytes().to_vec());
+            files.insert("src/user.rt", user.as_bytes().to_vec());
+            let mut fresh = session_over(Mode::OneShot, "app", Vec::new(), &[]);
+            let clean = build(&mut fresh, &files);
+            assert_eq!(build(&mut session, &files), clean, "{text}");
+            if expect_in_place {
+                assert!(session.did_update_in_place(), "expected in-place update for: {text}");
+            }
+            if clean.is_ok() {
+                let shown = |it: &mut Session| it.interface(&pool).expect("it resolves").to_bytes();
+                assert!(shown(&mut session) == shown(&mut fresh), "the interface of {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_traits_associated_types_and_constants_update_in_place() {
+    let pool = Pool::new(1);
+    let mut low = session_over(Mode::OneShot, "low", Vec::new(), &[]);
+    let mut files = Memory::new();
+    files.insert(ROOT, DERIVES.as_bytes().to_vec());
+    low.load(&files, ROOT, &pool).expect("it loads");
+    let interface = low.interface(&pool).expect("it resolves");
+    let unit = low.codegen_interface(&pool).expect("it compiles");
+    let open = |mode| session_over(mode, "app", vec![interface.clone()], &[unit.clone()]);
+
+    for (user, versions) in [
+        // Local trait + local impl + local generic caller: no other file mentions the trait.
+        (
+            "pub fn asks() -> u8 { crate::inner::use_it() }",
+            &[
+                (false, "pub trait Tag {} impl Tag for u8 {} pub trait Spec { type Out; const K: u8; const D: u8 = 1 + 2; fn val(&self) -> Self::Out; } pub struct Own(u8); impl Spec for Own { type Out = u8; const K: u8 = 4; fn val(&self) -> u8 { self.0 ^ Self::K ^ Self::D } } pub fn generic<T: Spec>(x: &T) -> T::Out { x.val() } pub fn use_it() -> u8 { generic(&Own(5)) }"),
+                (true, "pub trait Tag {} impl Tag for u8 {} pub trait Spec { type Out; type Extra; const K: u8; const D: u8 = 2 + 3; fn val(&self) -> Self::Out; } pub struct Own(u8); impl Spec for Own { type Out = u8; type Extra = u16; const K: u8 = 6; fn val(&self) -> u8 { self.0 ^ Self::K ^ Self::D } } pub fn generic<T: Spec>(x: &T) -> T::Out { x.val() } pub fn use_it() -> u8 { generic(&Own(5)) }"),
+                (true, "pub trait Tag {} impl Tag for u8 {} pub trait Spec { type Out: Tag; const K: u16; fn val(&self) -> Self::Out; } pub struct Own(u8); impl Spec for Own { type Out = u8; const K: u16 = 7; fn val(&self) -> u8 { self.0 ^ (Self::K as u8) } } pub fn generic<T: Spec>(x: &T) -> T::Out { x.val() } pub fn use_it() -> u8 { generic(&Own(5)) }"),
+                (false, "pub trait Tag {} impl Tag for u8 {} pub trait Spec { type Out; const K: u8; fn val(&self) -> Self::Out; } pub struct Own(u8); impl Spec for Own { type Out = u8; fn val(&self) -> u8 { self.0 } } pub fn use_it() -> u8 { Own(5).val() }"),
+                (false, "pub trait Tag {} impl Tag for u8 {} pub trait Spec {} pub struct Own(u8); impl Spec for Own {} pub fn use_it() -> u8 { 1 }"),
+                (true, "pub trait Tag {} impl Tag for u8 {} pub trait Spec { type Out; const K: u8 = 9; fn val(&self) -> Self::Out; } pub struct Own(u8); impl Spec for Own { type Out = u8; fn val(&self) -> u8 { self.0 ^ Self::K } } pub fn use_it() -> u8 { Own(5).val() }"),
+            ][..],
+        ),
+        // Another file implements the trait: must safely fall back and agree with OneShot.
+        (
+            "use crate::inner::Spec; pub struct Far(u8); impl Spec for Far { type Out = u8; const K: u8 = 2; fn val(&self) -> u8 { self.0 ^ Self::K } } pub fn asks() -> u8 { Far(3).val() }",
+            &[
+                (false, "pub trait Spec { type Out; const K: u8; fn val(&self) -> Self::Out; }"),
+                (false, "pub trait Spec { type Out; type Extra; const K: u8; fn val(&self) -> Self::Out; }"),
+                (false, "pub trait Spec { type Out; const K: u16; fn val(&self) -> Self::Out; }"),
+                (false, "pub trait Spec { type Out; const K: u8; fn val(&self) -> Self::Out; }"),
+            ][..],
+        ),
+    ] {
+        let mut session = open(Mode::Incremental);
+        for &(expect_in_place, text) in versions {
+            let mut files = Memory::new();
+            files.insert(ROOT, b"pub mod inner; pub mod user;".to_vec());
+            files.insert(INNER, format!("{KEPT} {text}").as_bytes().to_vec());
+            files.insert("src/user.rt", user.as_bytes().to_vec());
+            let mut fresh = open(Mode::OneShot);
+            let clean = build(&mut fresh, &files);
+            assert_eq!(build(&mut session, &files), clean, "{text}");
+            if expect_in_place {
+                assert!(session.did_update_in_place(), "expected in-place update for: {text}");
+            }
+            if clean.is_ok() {
+                let shown = |it: &mut Session| it.interface(&pool).expect("it resolves").to_bytes();
+                assert!(shown(&mut session) == shown(&mut fresh), "the interface of {text}");
+            }
+        }
+    }
+}

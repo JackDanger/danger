@@ -32,10 +32,11 @@ use crate::inferred::with_implied_lifetimes;
 use crate::names::{Binding, Namespace, Target};
 use crate::resolver::interfaces::is_in_doubt;
 use crate::constant::constant_bits;
-use crate::{Changes, Definitions, Error, Expansion, Location, attributes, headers};
+use crate::{Changes, Definitions, Error, Expansion, Location, Rounds, attributes, headers};
 use base::{ItemId, Name, Span};
 use changes::MovedInside;
 pub use gone::{NamesGone, has_name, imported_names, public_imported_names};
+use pool::Pool;
 use std::collections::{HashMap, HashSet};
 use syntax::ItemKind as Written;
 use types::proved::Inference;
@@ -76,29 +77,49 @@ impl Definitions {
         Some(self.make(edit))
     }
 
-    /// The same for an item in a function's body, whose names are in another module than its own. So
-    /// every header has to stay as it is.
+    /// The same for an item in a function's body, whose names live in `block` while its source id is
+    /// `old.module()`.
     pub fn update_hoisted<'s>(
         &mut self,
         old: Source<'_>,
+        block: ItemId,
         located: &[(ItemId, Span)],
+        derived: &[Derived<'_>],
         new: Source<'s>,
-    ) -> Option<(Changes, Vec<Location<'s>>)> {
-        let (before, after) = (Contents::of(self, old)?, Contents::of(self, new)?);
-        if before.functions.len() != after.functions.len()
-            || !before
-                .functions
-                .iter()
-                .zip(after.functions.iter())
-                .all(|(a, b)| a.key() == b.key())
+        rounds: &'s [Rounds],
+        gone: &NamesGone,
+        pool: &Pool,
+    ) -> Option<Renewed<'s>> {
+        let source_id = old.module();
+        let (block_old, block_new) = (old.with_module(block), new.with_module(block));
+        if derived.is_empty()
+            && let Some(edit) = Edit::plan(self, block_old, located, block_new)
         {
-            return None;
+            let headers_ok = (edit.removed.is_empty() && edit.defined.is_empty())
+                || (edit
+                    .removed
+                    .iter()
+                    .all(|id| !self.header_reads.may_have(*id))
+                    && edit
+                        .defined
+                        .iter()
+                        .all(|(it, _)| !self.header_reads.may_have(it.id())));
+            if headers_ok {
+                let (changes, mut locations) = self.make(edit);
+                for location in &mut locations {
+                    if location.source == block {
+                        location.source = source_id;
+                    }
+                }
+                return Some(Renewed {
+                    changes,
+                    locations,
+                    expansions: Vec::new(),
+                    replaced: Vec::new(),
+                });
+            }
         }
-        let edit = Edit::plan(self, old, located, new)?;
-        if !edit.removed.is_empty() || !edit.defined.is_empty() {
-            return None;
-        }
-        Some(self.make(edit))
+        self.replace_hoisted(block_old, source_id, located, derived, block_new, rounds, gone, pool)
     }
 
     fn make<'s>(&mut self, edit: Edit<'s>) -> (Changes, Vec<Location<'s>>) {

@@ -227,6 +227,16 @@ impl crate::m316::Measure for Far {
 }
 ";
 
+const HEADER_CONST: &str = "
+pub const BUF_LEN: usize = 4;
+pub struct SizedBuf {
+    pub data: [u8; BUF_LEN],
+}
+pub fn buf_len(buf: &SizedBuf) -> usize {
+    buf.data.len()
+}
+";
+
 struct Package {
     dir: PathBuf,
 }
@@ -243,8 +253,14 @@ impl Package {
         let mut names = Vec::new();
         for n in 0..rust {
             // A few files also implement a trait of another one.
-            let far = if (320..323).contains(&n) { FAR } else { "" };
-            write(format!("m{n}.rs"), RUST.replace("@N@", &n.to_string()) + far);
+            let extra = if (320..323).contains(&n) {
+                FAR
+            } else if n == 333 {
+                HEADER_CONST
+            } else {
+                ""
+            };
+            write(format!("m{n}.rs"), RUST.replace("@N@", &n.to_string()) + extra);
             names.push(format!("m{n}"));
         }
         for n in 0..danger {
@@ -491,6 +507,30 @@ fn an_edit_of_a_large_package_is_quick() {
             "m327.rs",
             [store, made],
             ["pub trait TraitWithConst@ {\n    const TAG: u64;\n    const DEFAULT: u64 = 1 + @;\n    fn tag(&self) -> u64;\n}\n\nimpl TraitWithConst@ for Shape {\n    const TAG: u64 = @;\n    fn tag(&self) -> u64 {\n        Self::TAG ^ Self::DEFAULT\n    }\n}\n\npub fn uses_trait_const() -> u64 {\n    Shape::Empty.tag()\n}\n\nimpl<T: Measure + Clone> Store<T> {", "names: HashMap::new() }"],
+        ),
+        (
+            "the header of a function in a function's body",
+            "m328.rs",
+            ["    fn step(sum: u64, byte: u8) -> u64 {\n        sum.rotate_left(5) ^ u64::from(byte)\n    }\n    let mut sum = 2000;\n    for &byte in bytes.iter().take(LIMIT) {\n        sum = step(sum, byte);", made],
+            ["    fn step@(sum: u64, byte: u8, extra: u64) -> u64 {\n        sum.rotate_left(5) ^ u64::from(byte) ^ extra\n    }\n    let mut sum = 2000;\n    for &byte in bytes.iter().take(LIMIT) {\n        sum = step@(sum, byte, @);", "names: HashMap::new() }"],
+        ),
+        (
+            "the header of a constant in a function's body",
+            "m329.rs",
+            ["    const LIMIT: usize = 16;\n    fn step(sum: u64, byte: u8) -> u64 {\n        sum.rotate_left(5) ^ u64::from(byte)\n    }\n    let mut sum = 2000;\n    for &byte in bytes.iter().take(LIMIT) {", made],
+            ["    const LIMIT@: usize = 8 + (@ % 7);\n    fn step(sum: u64, byte: u8) -> u64 {\n        sum.rotate_left(5) ^ u64::from(byte)\n    }\n    let mut sum = 2000;\n    for &byte in bytes.iter().take(LIMIT@) {", "names: HashMap::new() }"],
+        ),
+        (
+            "a trait's associated type and constant",
+            "m332.rs",
+            [store, made],
+            ["pub trait LocalSpec {\n    type Out@;\n    const TAG@: u64 = 1 + @;\n    fn spec(&self) -> Self::Out@;\n}\n\nimpl LocalSpec for Shape {\n    type Out@ = u64;\n    fn spec(&self) -> u64 {\n        Self::TAG@\n    }\n}\n\npub fn uses_spec() -> u64 {\n    Shape::Empty.spec()\n}\n\nimpl<T: Measure + Clone> Store<T> {", "names: HashMap::new() }"],
+        ),
+        (
+            "a constant that a header reads",
+            "m333.rs",
+            ["pub const BUF_LEN: usize = 4;", made],
+            ["pub const BUF_LEN: usize = 4 + @;", "names: HashMap::new() }"],
         ),
     ] {
         let text = [old[0], old[1], run];
