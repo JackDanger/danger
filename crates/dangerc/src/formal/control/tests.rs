@@ -3353,3 +3353,143 @@ fn symbolic_read_of_long_output_array_proves_as_fast_as_unrolled() {
         "expected read_j refuted at J = 417: {bad:?}"
     );
 }
+
+#[test]
+fn spec_builtins_prove_from_lemmas_and_name_open_sites() {
+    if !live_z3() {
+        return;
+    }
+    let clean_spec = r#"
+spec CleanLife {
+    var s: u64 = 0;
+    var c: u64 = 0;
+    action step() when s < 4 {
+        s = s + 1;
+        c = c + 1;
+    }
+    invariant i0: s <= 4;
+    invariant i1: c <= 4;
+    invariant i2: s == c;
+    invariant i3: s < 10;
+    invariant i4: c < 10;
+    invariant i5: s <= 5;
+    invariant i6: c <= 5;
+    invariant i7: s + c <= 8;
+}
+"#;
+    let raw = parser::parse(lexer::lex(clean_spec).unwrap()).unwrap();
+    let lowered = crate::spec_proof::lower_with(&raw, &raw.specs[0], false).unwrap();
+    let mut job = Job::new("CleanLife", &lowered, &[], BUDGET);
+    job.spec = true;
+    let mut all = super::Attempts::new(&job).unwrap();
+    let mut out = super::search(&mut all).unwrap().findings;
+    super::join(&lowered, &mut out, super::beside::settle(&mut all, None).0);
+    for id in ["panic", "overflow", "deadlock"] {
+        let got = claimed(&out, id);
+        assert_eq!(got, "whole", "expected `{id}` proved from spec lemmas, got `{got}`\n{out:?}");
+    }
+
+    let open_spec = r#"
+spec OpenOverflow {
+    var x: u64 = 0;
+    action bump() {
+        x = x + 1;
+    }
+    invariant ok: true;
+}
+"#;
+    let raw_open = parser::parse(lexer::lex(open_spec).unwrap()).unwrap();
+    let lowered_open = crate::spec_proof::lower_with(&raw_open, &raw_open.specs[0], false).unwrap();
+    let mut job_open = Job::new("OpenOverflow", &lowered_open, &[], BUDGET);
+    job_open.spec = true;
+    let mut all_open = super::Attempts::new(&job_open).unwrap();
+    let (builtin_findings, _) = super::beside::settle(&mut all_open, None);
+    for id in ["panic", "deadlock"] {
+        let got = claimed(&builtin_findings, id);
+        assert_eq!(got, "whole", "expected `{id}` proved in OpenOverflow, got `{got}`\n{builtin_findings:?}");
+    }
+    let overflow_finding = builtin_findings
+        .iter()
+        .find(|f| f.message.contains("`overflow`"))
+        .expect("expected overflow finding");
+    let overflow_msg = overflow_finding.message.as_str();
+    assert!(
+        !overflow_msg.contains("spent its work limit")
+            && (overflow_finding.line.is_some()
+                || overflow_msg.contains("line ")
+                || overflow_msg.contains("pumped")
+                || overflow_msg.contains("accept overflow")),
+        "expected concrete overflow site or pumped overflow, got: {builtin_findings:?}"
+    );
+}
+
+#[test]
+fn general_engine_splits_deciding_word_and_reports_giveup_hints() {
+    if !live_z3() {
+        return;
+    }
+    let src = r#"
+shared mode: u64 = 0;
+shared x: u64 = 0;
+proc p {
+    let cur = load mode;
+    lock g = m {
+        if cur == 0 {
+            store x = 0;
+        } else if cur == 1 {
+            store x = 1;
+        } else {
+            store x = 2;
+        }
+    }
+}
+shared m: Mutex<u64> = 0;
+invariant mode_bound: mode <= 2;
+invariant x_bound: x <= 2;
+"#;
+    let program = model(src);
+    let mut terms = super::term::Terms::default();
+    let setup = super::steps::Setup {
+        program: &program,
+        selected: &[],
+        unlimited: false,
+        pinned: &[],
+        offsets: &[],
+        witnesses: false,
+        promise: None,
+        asked: &[],
+        most: None,
+        facts: Vec::new(),
+        ordered: false,
+    };
+    let mut system = super::steps::build(&setup, &mut terms).unwrap_or_else(|r| panic!("{}", r.what));
+    if let Some(tr) = system.transitions.first_mut() {
+        tr.largest_subterm = Some(("branchy".to_owned(), 7, 42));
+    }
+    let mode_t = match system.state.globals.get("mode") {
+        Some(super::eval::Val::Int { t, .. }) => *t,
+        other => panic!("expected mode int, got {other:?}"),
+    };
+    let zero = terms.bv(64, 0);
+    let one = terms.bv(64, 1);
+    let two = terms.bv(64, 2);
+    let three = terms.bv(64, 3);
+    let m0 = terms.eq(mode_t, zero);
+    let m1 = terms.eq(mode_t, one);
+    let y = terms.fresh("y", super::term::Sort::Scalar(super::term::Scalar::Bv(64)));
+    let inner = terms.ite(m1, one, two);
+    let rhs = terms.ite(m0, zero, inner);
+    let known = [terms.cmp("bvule", mode_t, two), terms.eq(y, rhs)];
+    let claim = terms.cmp("bvult", y, three);
+    let guard = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let meter = Meter::new(2_000_000, guard);
+    let mut searcher = super::infer::Search::for_test(&system, terms, &meter);
+    let mut z3 = searcher.solver().unwrap();
+    let split = searcher.split_deciding_word(&mut z3, &known, &[], claim, &[]).unwrap();
+    assert_eq!(split, Some(super::solver::Verdict::Unsat));
+    if let Some(tr) = system.transitions.first() {
+        let hint = searcher.giveup_hint(Some(tr), known[0]);
+        assert!(hint.contains("deciding words:") && hint.contains("`mode`"), "unexpected hint: {hint}");
+        assert!(hint.contains("largest subterm: `branchy` at line 7 (42 terms)"), "unexpected hint: {hint}");
+    }
+}

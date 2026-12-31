@@ -363,10 +363,6 @@ Where one does not hold yet, the gap is a request below.
   tuples from a trace. Done when a spec variable or a parameter of a struct or enum type of the
   program can be read and compared too (a derived reader for each type), and the abstraction from
   concrete state to the model's words, now the adapter's own code, can be written in the .dg file.
-- **Help when z3 gives up.** Done when a claim that z3 gave up on comes with the state that breaks
-  induction, candidate lemmas, or an automatic split by case. A proof by cases (`--cases`, `split on`) now
-  splits a case that z3 gives up on by itself; the general engine (`danger prove` of processes, or of a spec
-  without `--cases`) does not yet.
 - **Resumable and distributed checking.** Done when the state store can spill to more disk or to S3
   and a search resumes after a stop, so that one-fault models are not capped by local disk, and,
   later, when a search can be sharded across machines.

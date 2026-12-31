@@ -831,6 +831,11 @@ impl<'s, 'a> Search<'s, 'a> {
             .collect();
         Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false, integral: false, only: None, prints: Default::default(), foretold: Foretold::Nothing }
     }
+
+    #[cfg(test)]
+    pub(super) fn for_test(system: &'s System<'a>, terms: Terms, meter: &'s Meter) -> Self {
+        Search::new(system, terms, &[], meter)
+    }
 }
 
 /// When the part of an attempt that runs now began, for [`super::solver::tracing`].
@@ -2291,7 +2296,8 @@ impl Search<'_, '_> {
                     Verdict::Unsat => None,
                     Verdict::Unknown => {
                         let cause = Some(if work_limited { danger_rt::claims::Cause::WorkLimit } else { danger_rt::claims::Cause::GaveUp });
-                        Some(Failure { round: 0, real: false, reached: false, reason: format!("z3 gave up on it{}", self.during(step)), example: None, stuck: None, cause, values: Vec::new(), movers: Vec::new(), contradicted_lemmas: Vec::new() })
+                        let reason = format!("z3 gave up on it{}{}", self.during(step), self.giveup_hint(step, t));
+                        Some(Failure { round: 0, real: false, reached: false, reason, example: None, stuck: None, cause, values: Vec::new(), movers: Vec::new(), contradicted_lemmas: Vec::new() })
                     }
                     Verdict::Sat => {
                         let reason = match step {
@@ -2405,6 +2411,54 @@ impl Search<'_, '_> {
         let set = self.system.state.slots[step.slot].set;
         let at = &self.system.locations[set][step.from];
         format!(" across the step of `{}` at line {} (`{}`)", self.system.world.procs[set].name, at.line, at.text)
+    }
+
+    pub(super) fn giveup_hint(&self, step: Option<&Transition>, claim: T) -> String {
+        let Some(step) = step else { return String::new() };
+        let view = super::facts::view(&self.terms, &self.system.state);
+        let mut named: Vec<(String, T)> = view.globals.iter().map(|(k, (t, _))| (k.clone(), *t)).collect();
+        for (idx, slot) in view.slots.iter().enumerate() {
+            let proc_name = &self.system.world.procs[self.system.state.slots[idx].set].name;
+            named.extend(slot.locals.iter().map(|(k, (t, _))| (format!("{proc_name}.{k}"), *t)));
+        }
+        named.extend(self.system.params.iter().map(|(name, t, _)| (name.clone(), *t)));
+        named.retain(|(_, w)| self.terms.is_word(*w) && self.terms.as_bv(*w).is_none());
+        let mut hints = String::new();
+        if !named.is_empty() {
+            let mut roots = step.when.clone();
+            roots.push(claim);
+            let words: Vec<T> = named.iter().map(|(_, t)| *t).collect();
+            let found = self.terms.compared(&roots, &words);
+            let mut ranked: Vec<(String, Vec<u64>, usize, usize)> = named
+                .into_iter()
+                .zip(found)
+                .filter(|(_, (eq, bounds, _))| !eq.is_empty() || !bounds.is_empty())
+                .filter_map(|((name, _), (eq, bounds, many))| {
+                    let vals: Vec<u64> = eq.iter().copied().chain(bounds).collect::<BTreeSet<_>>().into_iter().collect();
+                    (1..=16).contains(&vals.len()).then_some((name, vals, eq.len(), many))
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.2.cmp(&a.2).then(b.3.cmp(&a.3)));
+            ranked.truncate(4);
+            if !ranked.is_empty() {
+                let parts: Vec<String> = ranked
+                    .into_iter()
+                    .map(|(name, vals, _, _)| {
+                        let shown = if vals.len() <= 4 {
+                            vals.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
+                        } else {
+                            format!("{}..={}", vals[0], vals[vals.len() - 1])
+                        };
+                        format!("`{name}` ({shown})")
+                    })
+                    .collect();
+                hints.push_str(&format!("; deciding words: {}", parts.join(", ")));
+            }
+        }
+        if let Some((label, line, size)) = &step.largest_subterm {
+            hints.push_str(&format!("; largest subterm: `{label}` at line {line} ({size} terms)"));
+        }
+        hints
     }
 
     /// The messages of the state before the step, by the terms that stand for them.

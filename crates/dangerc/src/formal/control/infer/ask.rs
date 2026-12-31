@@ -31,6 +31,8 @@ const CORE: u64 = 20_000_000;
 const BIG_STEP_SIZE: usize = 300;
 const BRANCH_DEPTH: usize = 6;
 const BRANCH_LEAVES: usize = 64;
+const DECIDING_VALUES: usize = 16;
+const DECIDING_KNOWN: usize = 64;
 
 /// What proved each claim at the steps before, which the question about the next step starts from.
 ///
@@ -221,6 +223,26 @@ impl Search<'_, '_> {
                         Verdict::Unknown => {}
                     }
                 }
+                if let Some(v) = self.split_indexed_word(z3, known, others, part, skolems)? {
+                    match v {
+                        Verdict::Unsat => {
+                            whole = false;
+                            continue;
+                        }
+                        Verdict::Sat => return Ok((Verdict::Sat, None)),
+                        Verdict::Unknown => {}
+                    }
+                }
+                if let Some(v) = self.split_deciding_word(z3, known, others, part, skolems)? {
+                    match v {
+                        Verdict::Unsat => {
+                            whole = false;
+                            continue;
+                        }
+                        Verdict::Sat => return Ok((Verdict::Sat, None)),
+                        Verdict::Unknown => {}
+                    }
+                }
                 return Ok((Verdict::Unknown, None));
             }
             let verdict = self.follow(z3, &[known, others].concat(), &[part], Ask::Full)?;
@@ -236,6 +258,18 @@ impl Search<'_, '_> {
             }
             if verdict == Verdict::Unknown {
                 if let Some(v) = self.split_indexed_word(z3, known, others, part, skolems)? {
+                    match v {
+                        Verdict::Unsat => {
+                            whole = false;
+                            continue;
+                        }
+                        Verdict::Sat => return Ok((Verdict::Sat, None)),
+                        Verdict::Unknown => {}
+                    }
+                }
+            }
+            if verdict == Verdict::Unknown {
+                if let Some(v) = self.split_deciding_word(z3, known, others, part, skolems)? {
                     match v {
                         Verdict::Unsat => {
                             whole = false;
@@ -682,6 +716,82 @@ impl Search<'_, '_> {
             }
         }
         Ok(Some(Verdict::Unsat))
+    }
+
+    pub(in crate::formal::control) fn split_deciding_word(&mut self, z3: &mut Solver, known: &[T], others: &[T], claim: T, skolems: &[T]) -> Result<Option<Verdict>, Halt> {
+        let view = super::super::facts::view(&self.terms, &self.system.state);
+        let mut cands: Vec<T> = view.globals.values().map(|(t, _)| *t).collect();
+        for slot in &view.slots {
+            cands.extend(slot.locals.values().map(|(t, _)| *t));
+        }
+        cands.extend(self.system.params.iter().map(|(_, t, _)| *t));
+        cands.extend(skolems.iter().copied());
+        cands.retain(|w| self.terms.is_word(*w) && self.terms.as_bv(*w).is_none());
+        cands.sort_unstable();
+        cands.dedup();
+        if cands.is_empty() {
+            return Ok(None);
+        }
+        let mut roots = Vec::with_capacity(1 + known.len().min(DECIDING_KNOWN));
+        roots.push(claim);
+        roots.extend(known.iter().copied().take(DECIDING_KNOWN));
+        let found = self.terms.compared(&roots, &cands);
+        let Some((word, values)) = cands
+            .into_iter()
+            .zip(found)
+            .filter(|(_, (eq, bounds, _))| !eq.is_empty() || !bounds.is_empty())
+            .filter_map(|(w, (eq, bounds, many))| {
+                let vals: Vec<u64> = eq.iter().copied().chain(bounds).collect::<BTreeSet<_>>().into_iter().collect();
+                (1..=DECIDING_VALUES).contains(&vals.len()).then_some((w, vals, eq.len(), many))
+            })
+            .max_by_key(|(_, _, eq_len, many)| (*eq_len, *many))
+            .map(|(w, vals, _, _)| (w, vals))
+        else {
+            return Ok(None);
+        };
+        let width = self.terms.width(word);
+        for v in &values {
+            let kv = self.terms.bv(width, *v);
+            let spec_claim = self.terms.specialize(claim, word, kv);
+            if self.terms.as_bool(spec_claim) == Some(true) {
+                continue;
+            }
+            let mut hyps: Vec<T> = known
+                .iter()
+                .filter_map(|&t| {
+                    let s = self.terms.specialize(t, word, kv);
+                    (self.terms.as_bool(s) != Some(true)).then_some(s)
+                })
+                .collect();
+            if hyps.iter().any(|&t| self.terms.as_bool(t) == Some(false)) {
+                continue;
+            }
+            hyps.extend(others.iter().filter_map(|&t| {
+                let s = self.terms.specialize(t, word, kv);
+                (self.terms.as_bool(s) != Some(true)).then_some(s)
+            }));
+            if hyps.iter().any(|&t| self.terms.as_bool(t) == Some(false)) {
+                continue;
+            }
+            hyps.push(self.terms.eq(word, kv));
+            match self.follow(z3, &hyps, &[spec_claim], Ask::Short)? {
+                Verdict::Unsat => {}
+                Verdict::Sat => return Ok(Some(Verdict::Sat)),
+                Verdict::Unknown => return Ok(Some(Verdict::Unknown)),
+            }
+        }
+        let mut outside = known.to_vec();
+        outside.extend_from_slice(others);
+        for v in &values {
+            let kv = self.terms.bv(width, *v);
+            let eq = self.terms.eq(word, kv);
+            outside.push(self.terms.not(eq));
+        }
+        match self.follow(z3, &outside, &[claim], Ask::Short)? {
+            Verdict::Unsat => Ok(Some(Verdict::Unsat)),
+            Verdict::Sat => Ok(Some(Verdict::Sat)),
+            Verdict::Unknown => Ok(Some(Verdict::Unknown)),
+        }
     }
 }
 
