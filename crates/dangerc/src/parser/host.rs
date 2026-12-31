@@ -270,8 +270,8 @@ impl Host {
 
     fn events_word(&self, e: usize) -> String {
         let mut at = self.pool_word(self.pools.len());
-        for k in 0..e {
-            at = format!("{at} + 1 + ({})", text(&self.events[k].capacity));
+        for ev in self.events.iter().take(e) {
+            at = format!("{at} + 1 + ({})", text(&ev.capacity));
         }
         format!("({at})")
     }
