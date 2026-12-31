@@ -648,14 +648,17 @@ mod tests {
         let smt_src = "(set-logic QF_ABV)\n(declare-const a (_ BitVec 32))\n(declare-const b (_ BitVec 32))\n(declare-const m (Array (_ BitVec 64) (_ BitVec 8)))\n(declare-const i (_ BitVec 64))\n(assert (not (and (= (bvxor (bvxor a b) b) a) (= (select (store m i #x2a) i) #x2a))))\n(check-sat)\n";
         std::fs::write(&smt, smt_src).unwrap();
         let receipt_path = dir.join("bv.receipt.json");
-        run(&[
-            smt.clone().into(),
-            "--export".into(),
-            "own".into(),
-            "--receipt".into(),
-            receipt_path.clone().into(),
-        ])
-        .unwrap();
+        assert_eq!(
+            run(&[
+                smt.clone().into(),
+                "--export".into(),
+                "own".into(),
+                "--receipt".into(),
+                receipt_path.clone().into(),
+            ])
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
         receipt::verify_receipt(&receipt_path, None).unwrap();
         let smt_cert = std::fs::read_to_string(smt.with_added_extension("alethe")).unwrap();
         let checked = verify_source(&smt, smt_src, &smt_cert).unwrap();
@@ -670,14 +673,17 @@ mod tests {
         let rs_src = "#[requires(x < 200)] #[ensures(|r| r == x + 1)] pub fn inc(x: u8) -> u8 { x + 1 }\n";
         std::fs::write(&rs, rs_src).unwrap();
         let rs_receipt = dir.join("contract.receipt.json");
-        run(&[
-            rs.clone().into(),
-            "--export".into(),
-            "own".into(),
-            "--receipt".into(),
-            rs_receipt.clone().into(),
-        ])
-        .unwrap();
+        assert_eq!(
+            run(&[
+                rs.clone().into(),
+                "--export".into(),
+                "own".into(),
+                "--receipt".into(),
+                rs_receipt.clone().into(),
+            ])
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
         receipt::verify_receipt(&rs_receipt, None).unwrap();
         let lock = super::super::lockfile::scan_workspace(&dir).unwrap();
         assert_eq!(lock.entries.len(), 2);
