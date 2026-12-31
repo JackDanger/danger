@@ -523,6 +523,8 @@ pub struct Eval<'w> {
     pub(super) probing: bool,
     /// How many arbitrary processes the predicate read so far relates.
     pub(super) depth: usize,
+    /// Whether evaluation read the `known` cell list inside `Reading::Assume(known)`.
+    pub used_cells: bool,
 }
 
 const UNROLL: usize = 512;
@@ -702,6 +704,7 @@ impl<'w> Eval<'w> {
             loose: 0,
             leaning: 0,
             depth: 0,
+            used_cells: false,
         }
     }
 
@@ -3584,7 +3587,7 @@ impl<'w> Eval<'w> {
         }
     }
 
-    fn block(&mut self, b: &Block, ty: Option<&Ty>) -> Result<Val> {
+    pub(super) fn block(&mut self, b: &Block, ty: Option<&Ty>) -> Result<Val> {
         self.scopes.push(Vals::new());
         let out = self.block_here(b, ty);
         self.scopes.pop();
@@ -5248,7 +5251,10 @@ impl<'w> Eval<'w> {
             vec![self.skolem(var, Scalar::Bv(w))]
         } else {
             let known = match self.reading.clone() {
-                Reading::Assume(known) => known,
+                Reading::Assume(known) => {
+                    self.used_cells = true;
+                    known
+                }
                 Reading::Claim(known) => {
                     self.sought = true;
                     known
@@ -5345,6 +5351,9 @@ impl<'w> Eval<'w> {
         named.push(self.terms.bin("bvsub", hi, one));
         named.extend(self.named(body, signed, self.terms.width(lo)));
         if let (true, Reading::Claim(known) | Reading::Assume(known)) = (self.stated, self.reading.clone()) {
+            if matches!(self.reading, Reading::Assume(_)) {
+                self.used_cells = true;
+            }
             named.extend(known.into_iter().map(|t| self.terms.resize(t, self.terms.width(lo), false)));
         }
         let mut seen = BTreeSet::new();

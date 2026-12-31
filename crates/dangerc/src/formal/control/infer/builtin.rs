@@ -1037,7 +1037,7 @@ impl Search<'_, '_> {
         }
         let steps = system.transitions.iter().map(|s| s.when.as_slice());
         for (case, when) in std::iter::once(start).chain(cases).zip(std::iter::once(system.starts.as_slice()).chain(steps)) {
-            let risky: Vec<Site> = case
+            let mut risky: Vec<Site> = case
                 .risky
                 .iter()
                 .filter(|(g, _)| !known.proving[*g] || system.partial())
@@ -1045,6 +1045,7 @@ impl Search<'_, '_> {
                 .chain(&case.spilled)
                 .cloned()
                 .collect();
+            risky.retain(|site| !told(gaps, site));
             if !risky.is_empty() {
                 let base: Vec<T> = when.iter().chain(&system.shape).copied().collect();
                 let given = self.hypotheses(case, base.clone(), known.alive, known.proving);

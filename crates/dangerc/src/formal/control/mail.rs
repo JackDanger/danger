@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::eval::{Eval, Kind, Reading, State, Ty, Val, World};
 use super::facts::Keys;
-use super::syntax::{refuse, Expr, ExprKind, Parser, Pattern, Result};
+use super::syntax::{known_message_pattern, known_statements, refuse, Parsed, Parser, Pattern, Result};
 use super::term::{Scalar, Sort, Terms, BOOL, T};
 use crate::ast::{Program, ReceiveArm, StmtKind, Timeout, Tokens};
 use crate::lexer::{render, Token};
@@ -1781,13 +1781,14 @@ impl<'w> Eval<'w> {
     /// A predicate about messages in a claim.
     pub fn messages(&mut self, body: &[Token], line: u32) -> Result<Val> {
         let world = self.world;
-        let Some(asked) = Asked::read(body, line) else { return refuse(line, "a malformed predicate about messages") };
-        let families: Vec<usize> = (0..world.mail.families.len()).filter(|k| names(world, &asked, &world.mail.families[*k])).collect();
+        let parsed = known_asked(body, line);
+        let Some(asked) = parsed.as_ref().as_ref() else { return refuse(line, "a malformed predicate about messages") };
+        let families: Vec<usize> = (0..world.mail.families.len()).filter(|k| names(world, asked, &world.mail.families[*k])).collect();
         if asked.how == How::Is {
-            return self.whether(&asked, &families, line);
+            return self.whether(asked, &families, line);
         }
         if asked.how == How::Behind {
-            return self.any_behind(&asked, line);
+            return self.any_behind(asked, line);
         }
         let all = asked.how == How::Forall;
         if self.positive.is_none() {
@@ -1799,7 +1800,7 @@ impl<'w> Eval<'w> {
         }
         let mut found = Vec::new();
         for k in families {
-            self.read_at_each(&asked, k, &mut found, line)?;
+            self.read_at_each(asked, k, &mut found, line)?;
         }
         Ok(Val::Bool(if all { self.terms.and(&found) } else { self.terms.or(&found) }))
     }
@@ -1927,9 +1928,8 @@ impl<'w> Eval<'w> {
                 ends.push((at, end.index.as_ref().map(|i| render(i)), set_of(world, end, line)?));
             }
         }
-        let pattern = message_pattern(&asked.message, line)?;
-        let expr = super::syntax::statements(&asked.body, line)?;
-        let expr = Expr { line, kind: Box::new(ExprKind::Block(expr)) };
+        let pattern = known_message_pattern(&asked.message, line)?;
+        let block = known_statements(&asked.body, line)?;
         let before = self.depth;
         let symbolic = ends.iter().filter(|(_, name, set)| name.is_some() && world.procs[*set].symbolic).count();
         let mut deepest = before;
@@ -2007,7 +2007,7 @@ impl<'w> Eval<'w> {
                 let (sites, scopes, seeking) = (self.sites.len(), self.scopes.len(), self.seeking);
                 self.scopes.push(bound);
                 self.depth = before;
-                let mut v = self.through(all, false, |s| s.under(guard, true, |s| s.expr(&expr)));
+                let mut v = self.through(all, false, |s| s.under(guard, true, |s| s.block(&block, None)));
                 if anyone && v.is_err() {
                     self.sites.truncate(sites);
                     self.scopes.truncate(scopes + 1);
@@ -2044,7 +2044,7 @@ impl<'w> Eval<'w> {
         let zero = self.terms.bv(64, 0);
         let mut patterns = Vec::new();
         for defer in defers {
-            patterns.push(message_pattern(defer, line)?);
+            patterns.push(known_message_pattern(defer, line)?);
         }
         let mut out = Vec::new();
         for (family, f) in world.mail.families.iter().enumerate().filter(|(_, f)| f.to == set) {
@@ -2098,7 +2098,7 @@ impl<'w> Eval<'w> {
         let message = self.message(f, values);
         let mut deferred = Vec::new();
         for defer in defers {
-            let Ok(pattern) = message_pattern(defer, line) else { return false };
+            let Ok(pattern) = known_message_pattern(defer, line) else { return false };
             let Ok(fits) = self.fits(&pattern, &message, &mut Vals::new(), line) else { return false };
             deferred.push(fits);
         }
@@ -2151,6 +2151,13 @@ fn may_send(program: &Program, s: &crate::ast::Stmt, to: usize, path: Option<&st
 
 fn set_of(world: &World, end: &End, line: u32) -> Result<usize> {
     world.procs.iter().position(|p| p.name == end.name).map_or_else(|| refuse(line, format!("the process set `{}`", end.name)), Ok)
+}
+
+pub(super) fn known_asked(tokens: &[Token], line: u32) -> std::rc::Rc<Option<Asked>> {
+    thread_local! {
+        static ASKED: std::cell::RefCell<Parsed<Option<Asked>>> = std::cell::RefCell::new(Parsed::new());
+    }
+    ASKED.with(|all| all.borrow_mut().get(tokens, line, |t, l| Ok(Asked::read(t, l))).unwrap_or_else(|_| std::rc::Rc::new(None)))
 }
 
 pub fn message_pattern(tokens: &[Token], line: u32) -> Result<Pattern> {

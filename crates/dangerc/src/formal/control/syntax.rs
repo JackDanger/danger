@@ -123,7 +123,7 @@ const LEVELS: &[&[&str]] = &[
 
 /// What was parsed lately. A proof evaluates the same claims at every step, tens of thousands of
 /// times, and takes longer to parse one than to evaluate it.
-struct Parsed<X>(HashMap<u64, Vec<Known<X>>>);
+pub(super) struct Parsed<X>(HashMap<u64, Vec<Known<X>>>);
 
 /// Tokens, their line, and what they say.
 type Known<X> = (Vec<Token>, u32, Rc<X>);
@@ -131,7 +131,11 @@ type Known<X> = (Vec<Token>, u32, Rc<X>);
 const PARSED: usize = 4096;
 
 impl<X> Parsed<X> {
-    fn get(&mut self, tokens: &[Token], line: u32, parse: fn(&[Token], u32) -> Result<X>) -> Result<Rc<X>> {
+    pub(super) fn new() -> Self {
+        Parsed(HashMap::new())
+    }
+
+    pub(super) fn get(&mut self, tokens: &[Token], line: u32, parse: fn(&[Token], u32) -> Result<X>) -> Result<Rc<X>> {
         let mut hasher = DefaultHasher::new();
         (tokens.len(), line).hash(&mut hasher);
         tokens.iter().for_each(|t| t.text.hash(&mut hasher));
@@ -150,8 +154,9 @@ impl<X> Parsed<X> {
 }
 
 thread_local! {
-    static EXPRESSIONS: RefCell<Parsed<Expr>> = RefCell::new(Parsed(HashMap::new()));
-    static STATEMENTS: RefCell<Parsed<Block>> = RefCell::new(Parsed(HashMap::new()));
+    static EXPRESSIONS: RefCell<Parsed<Expr>> = RefCell::new(Parsed::new());
+    static STATEMENTS: RefCell<Parsed<Block>> = RefCell::new(Parsed::new());
+    static PATTERNS: RefCell<Parsed<Pattern>> = RefCell::new(Parsed::new());
 }
 
 /// [`expression`], parsed once.
@@ -162,6 +167,11 @@ pub fn known_expression(tokens: &[Token], line: u32) -> Result<Rc<Expr>> {
 /// [`statements`], parsed once.
 pub fn known_statements(tokens: &[Token], line: u32) -> Result<Rc<Block>> {
     STATEMENTS.with(|all| all.borrow_mut().get(tokens, line, statements))
+}
+
+/// Message pattern parsed once per thread.
+pub fn known_message_pattern(tokens: &[Token], line: u32) -> Result<Rc<Pattern>> {
+    PATTERNS.with(|all| all.borrow_mut().get(tokens, line, |tokens, line| Parser::new(tokens, line).message_pattern()))
 }
 
 pub fn expression(tokens: &[Token], line: u32) -> Result<Expr> {

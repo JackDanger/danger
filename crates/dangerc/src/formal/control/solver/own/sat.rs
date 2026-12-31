@@ -56,6 +56,16 @@ pub struct Sat {
     pub work: u64,
 }
 
+#[inline]
+fn set_lit(value: &mut [i8], level: &mut [u32], reason: &mut [u32], trail: &mut Vec<Lit>, depth: u32, l: Lit, cl: u32) {
+    let v = (l >> 1) as usize;
+    value[l as usize] = 1;
+    value[(l ^ 1) as usize] = -1;
+    level[v] = depth;
+    reason[v] = cl;
+    trail.push(l);
+}
+
 impl Sat {
     pub fn new() -> Self {
         Sat { bump: 1.0, ..Sat::default() }
@@ -251,12 +261,8 @@ impl Sat {
     }
 
     fn set(&mut self, l: Lit, reason: u32) {
-        let v = (l >> 1) as usize;
-        self.value[l as usize] = 1;
-        self.value[(l ^ 1) as usize] = -1;
-        self.level[v] = self.limits.len() as u32;
-        self.reason[v] = reason;
-        self.trail.push(l);
+        let depth = self.limits.len() as u32;
+        set_lit(&mut self.value, &mut self.level, &mut self.reason, &mut self.trail, depth, l, reason);
     }
 
     fn back(&mut self, level: usize) {
@@ -274,60 +280,71 @@ impl Sat {
     /// Sets what follows from what is set. Returns a clause that it makes false, if there is one.
     fn propagate(&mut self) -> u32 {
         let mut conflict = NONE;
+        let depth = self.limits.len() as u32;
         while conflict == NONE && self.head < self.trail.len() {
             let gone = self.trail[self.head] ^ 1;
             self.head += 1;
             self.work += 1;
-            let bins = self.bin_watches[gone as usize].len();
-            for i in 0..bins {
-                let watch = self.bin_watches[gone as usize][i];
-                match self.value[watch.other as usize] {
-                    1 => {}
-                    -1 => {
-                        conflict = watch.clause;
-                        break;
+            {
+                let bins = &self.bin_watches[gone as usize];
+                for watch in bins {
+                    match self.value[watch.other as usize] {
+                        1 => {}
+                        -1 => {
+                            conflict = watch.clause;
+                            break;
+                        }
+                        _ => set_lit(&mut self.value, &mut self.level, &mut self.reason, &mut self.trail, depth, watch.other, watch.clause),
                     }
-                    _ => self.set(watch.other, watch.clause),
                 }
             }
             if conflict != NONE || self.watches[gone as usize].is_empty() {
                 continue;
             }
             let mut all = std::mem::take(&mut self.watches[gone as usize]);
+            let len = all.len();
             let (mut from, mut to) = (0, 0);
-            'next: while let Some(&watch) = all.get(from) {
+            'next: while from < len {
+                let watch = all[from];
                 from += 1;
-                all[to] = watch;
-                to += 1;
-                if conflict != NONE || self.value[watch.other as usize] == 1 {
+                if self.value[watch.other as usize] == 1 {
+                    all[to] = watch;
+                    to += 1;
                     continue;
                 }
                 self.work += 1;
-                let lits = self.lits(watch.clause);
-                let at = lits.start;
-                if self.clauses[at] == gone {
-                    self.clauses.swap(at, at + 1);
+                let at = watch.clause as usize;
+                let cl_len = self.clauses[at] as usize;
+                let cl = &mut self.clauses[at + 2..at + 2 + cl_len];
+                if cl[0] == gone {
+                    cl.swap(0, 1);
                 }
-                let first = self.clauses[at];
+                let first = cl[0];
                 let kept = Watch { clause: watch.clause, other: first };
-                all[to - 1] = kept;
                 if self.value[first as usize] == 1 {
+                    all[to] = kept;
+                    to += 1;
                     continue;
                 }
-                for k in at + 2..lits.end {
-                    let l = self.clauses[k];
+                for k in 2..cl_len {
+                    let l = cl[k];
                     if self.value[l as usize] != -1 {
-                        self.clauses.swap(at + 1, k);
+                        cl.swap(1, k);
                         self.watches[l as usize].push(kept);
-                        to -= 1;
                         continue 'next;
                     }
                 }
+                all[to] = kept;
+                to += 1;
                 if self.value[first as usize] == -1 {
                     conflict = watch.clause;
-                } else {
-                    self.set(first, watch.clause);
+                    if from < len {
+                        all.copy_within(from..len, to);
+                        to += len - from;
+                    }
+                    break;
                 }
+                set_lit(&mut self.value, &mut self.level, &mut self.reason, &mut self.trail, depth, first, watch.clause);
             }
             all.truncate(to);
             self.watches[gone as usize] = all;
