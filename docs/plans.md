@@ -300,12 +300,37 @@ each returned request asynchronously; copy the returned string before the
 next call. On **one** completion call `danger_plan_done`, then immediately
 refill. For held plans `install ID` asks you to run that partition's install;
 when finished call `danger_plan_release(handle, ID)` and refill, not `done`.
-Only `end` is success. Abort on null or nonzero completion or release status;
-close once. See `crates/dangerc/tests/plan_listing.rs` for a compiled driver.
+Only `end` is success. See `crates/dangerc/tests/plan_listing.rs` for a compiled driver.
+
+Before the first `next`, optionally call `danger_plan_trace(handle, sid, sink, context)`
+once. The synchronous `sink(context, line)` receives one borrowed, NUL-terminated
+`danger.listing.v1` line without a newline. Copy it before returning. Registration
+emits `begin`; `next` emits `acquire` immediately before a held partition's
+`start`, or just `start` for ordinary work. `done` records the accepted reply.
+`release` confirms the host finished INSTALL and emits `installed` then `release`.
+The first `end` seals the trace. Do not reenter the handle or throw from the sink.
+Treat a request as dispatched on `next`: cancel if submission or the effect fails.
+
+`danger_plan_status` is 0 running, 1 ended, 2 cancelled or -1 failed. Null
+handles and invalid host calls return null or -1, even with `panic=abort`:
+validation returns errors rather than relying on unwinding. A running handle
+retains its first failure in `danger_plan_last_error`; copy borrowed strings
+before the next call. Terminal status is sticky. This does not protect against
+invalid pointers, unterminated strings, concurrent calls, allocator failure or
+internal compiler bugs. Supply live handles and NUL-terminated UTF-8 strings.
+
+`danger_plan_cancel` stops admission and returns a borrowed space-separated
+snapshot, e.g. `request:3 install:2 held:1 held:2`, sorted by ID within each
+kind. Requests include rejected completions; installs are issued but not released;
+held lanes overlap these sets. No outstanding work gives an empty string.
+Cancellation is repeatable, including after failure, and preserves the first
+error. Failure, cancellation or unfinished close sends `abort SID` exactly once
+instead of `end`; keep aborted blocks out of successful replay. Stop or join
+host work and release host resources yourself; do not submit late replies.
+Close each live handle once with `danger_plan_close` (null is harmless).
 
 The generated runtime embeds the checker's machine, not a second scheduling
-implementation. Instrument actual dispatches and replies, not merely calls to
-`next`. Replay cannot detect unlogged effects, invented listings, timing gaps
+implementation. Replay cannot detect unlogged effects, invented listings, timing gaps
 between events or hidden serialization below dispatch. These plans model a
 successful listing pass, not retry, snapshot eligibility, floor publication,
 GC safety or the physical state of storage after a merge.

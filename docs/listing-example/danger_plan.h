@@ -5,6 +5,14 @@
 extern "C" {
 struct DangerPlan;
 DangerPlan * danger_plan_open(const char * value);
+// Running 0, successful end 1, cancelled 2, failed or null -1.
+int danger_plan_status(const DangerPlan *);
+const char * danger_plan_last_error(const DangerPlan *);
+// Register once before next(). Copy each line during the non-reentrant callback.
+typedef void (*DangerPlanSink)(void * context, const char * line);
+int danger_plan_trace(DangerPlan *, const char * sid, DangerPlanSink sink, void * context);
+// Stop dispatch. Borrowed snapshot: space-separated request:N, install:N, held:N.
+const char * danger_plan_cancel(DangerPlan *);
 // Dispatch a request ("id resource partition inputs"), "install id", "wait", "end", or
 // nullptr on error. Copy this borrowed string before the next handle call.
 const char * danger_plan_next(DangerPlan *);

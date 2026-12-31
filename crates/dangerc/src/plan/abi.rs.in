@@ -1,53 +1,174 @@
 use std::ffi::{CStr, CString, c_char};
+use core::ffi::c_void;
+
+type Sink = unsafe extern "C" fn(*mut c_void, *const c_char);
+struct Trace {
+    sid: String,
+    sink: Sink,
+    context: *mut c_void,
+}
 
 pub struct Handle {
     machine: Machine,
+    value: String,
     output: CString,
-    failed: bool,
+    error: CString,
+    status: i32,
+    trace: Option<Trace>,
+    installing: BTreeSet<usize>,
+}
+
+// No unwinding assumed: generated libraries also run with panic=abort.
+unsafe fn text<'a>(s: *const c_char) -> Result<&'a str> {
+    if s.is_null() { return Err("null string".into()); }
+    CStr::from_ptr(s).to_str().map_err(|_| "invalid UTF-8".into())
+}
+
+impl Trace {
+    fn send(&self, line: String) {
+        // Only validated wire tokens and compiler identifiers enter trace lines.
+        if let Ok(line) = CString::new(line) {
+            unsafe { (self.sink)(self.context, line.as_ptr()) };
+        }
+    }
+}
+
+impl Handle {
+    fn abort_trace(&mut self) {
+        if let Some(t) = self.trace.take() {
+            t.send(format!("abort {}", t.sid));
+        }
+    }
+
+    fn fail(&mut self, message: String) -> i32 {
+        if self.status == 0 {
+            self.status = -1;
+            self.error = CString::new(message).unwrap_or_default();
+            self.abort_trace();
+        }
+        -1
+    }
+
+    fn poll(&mut self) -> Result<String> {
+        let m = &mut self.machine;
+        if let Some(id) = m.next_ready() {
+            let event = m.start(id)?;
+            if let Some(t) = &self.trace {
+                if m.held.contains_key(&id) {
+                    t.send(format!("{} acquire {id}", t.sid));
+                }
+                t.send(format!("{} start {event}", t.sid));
+            }
+            Ok(event)
+        } else if let Some(id) = m.installs.pop_first() {
+            self.installing.insert(id);
+            Ok(format!("install {id}"))
+        } else if m.finished() {
+            self.status = 1;
+            if let Some(t) = self.trace.take() {
+                t.send(format!("end {}", t.sid));
+            }
+            Ok("end".into())
+        } else {
+            Ok("wait".into())
+        }
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn danger_plan_open(value: *const c_char) -> *mut Handle {
-    if !value.is_null() {
-        if let Some(machine) = CStr::from_ptr(value).to_str().ok().and_then(open) {
-            return Box::into_raw(Box::new(Handle { machine, output: CString::default(), failed: false }));
-        }
-    }
-    std::ptr::null_mut()
+    let Ok(value) = text(value) else { return std::ptr::null_mut() };
+    let Some(machine) = open(value) else { return std::ptr::null_mut() };
+    Box::into_raw(Box::new(Handle {
+        machine, value: value.into(), output: CString::default(), error: CString::default(),
+        status: 0, trace: None, installing: BTreeSet::new(),
+    }))
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn danger_plan_next(h: &mut Handle) -> *const c_char {
-    if h.failed { return std::ptr::null(); }
-    let m = &mut h.machine;
-    let event = if let Some(id) = m.next_ready() {
-        m.start(id).unwrap()
-    } else if let Some(id) = m.installs.pop_first() {
-        format!("install {id}")
-    } else if m.finished() { "end".into() } else { "wait".into() };
-    h.output = CString::new(event).unwrap();
+pub unsafe extern "C" fn danger_plan_status(h: *const Handle) -> i32 {
+    h.as_ref().map_or(-1, |h| h.status)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn danger_plan_last_error(h: *const Handle) -> *const c_char {
+    match h.as_ref() {
+        None => b"invalid handle or unknown plan\0".as_ptr().cast(),
+        Some(h) if h.status == 2 => b"plan cancelled\0".as_ptr().cast(),
+        Some(h) => h.error.as_ptr(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn danger_plan_trace(h: *mut Handle, sid: *const c_char, sink: Option<Sink>, context: *mut c_void) -> i32 {
+    let Some(h) = h.as_mut() else { return -1 };
+    if h.status != 0 { return -1; }
+    if h.trace.is_some() || h.machine.next_ready() != Some(0) {
+        return h.fail("register trace once before first dispatch".into());
+    }
+    let Some(sink) = sink else { return h.fail("null trace callback".into()) };
+    let Ok(sid) = text(sid) else { return h.fail("invalid statement id".into()) };
+    if !valid(sid) { return h.fail("invalid statement id".into()); }
+    let t = Trace { sid: sid.into(), sink, context };
+    t.send(format!("begin {} {sid}", h.value));
+    h.trace = Some(t);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn danger_plan_next(h: *mut Handle) -> *const c_char {
+    let Some(h) = h.as_mut() else { return std::ptr::null() };
+    if h.status == 1 { return h.output.as_ptr(); }
+    if h.status != 0 { return std::ptr::null(); }
+    match h.poll().and_then(|s| CString::new(s).map_err(|_| "invalid dispatch token".into())) {
+        Ok(s) => { h.output = s; h.output.as_ptr() }
+        Err(e) => { h.fail(e); std::ptr::null() }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn danger_plan_done(h: *mut Handle, id: usize, reply: *const c_char) -> i32 {
+    let Some(h) = h.as_mut() else { return -1 };
+    if h.status != 0 { return -1; }
+    let reply = match text(reply) { Ok(s) => s, Err(e) => return h.fail(e) };
+    if let Err(e) = h.machine.complete(id, reply) { return h.fail(e); }
+    if let Some(t) = &h.trace { t.send(format!("{} done {id} {reply}", t.sid)); }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn danger_plan_release(h: *mut Handle, id: usize) -> i32 {
+    let Some(h) = h.as_mut() else { return -1 };
+    if h.status != 0 { return -1; }
+    if !h.installing.contains(&id) { return h.fail(format!("release {id} without issued install")); }
+    if let Err(e) = h.machine.release(id) { return h.fail(e); }
+    h.installing.remove(&id);
+    if let Some(t) = &h.trace {
+        t.send(format!("{} installed {id}", t.sid));
+        t.send(format!("{} release {id}", t.sid));
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn danger_plan_cancel(h: *mut Handle) -> *const c_char {
+    let Some(h) = h.as_mut() else { return std::ptr::null() };
+    if h.status == 1 { return b"\0".as_ptr().cast(); }
+    if h.status == 0 { h.status = 2; }
+    h.abort_trace();
+    let m = &h.machine;
+    let mut outstanding = Vec::new();
+    for id in &m.active { outstanding.push(format!("request:{id}")); }
+    for id in &h.installing { outstanding.push(format!("install:{id}")); }
+    for id in m.held.keys() { outstanding.push(format!("held:{id}")); }
+    h.output = CString::new(outstanding.join(" ")).unwrap_or_default();
     h.output.as_ptr()
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn danger_plan_done(h: &mut Handle, id: usize, reply: *const c_char) -> i32 {
-    if h.failed || reply.is_null() || !CStr::from_ptr(reply).to_str().is_ok_and(|s| h.machine.complete(id,s).is_ok()) {
-        h.failed = true;
-        return -1;
-    }
-    0
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn danger_plan_release(h: &mut Handle, id: usize) -> i32 {
-    if h.failed || h.machine.installs.contains(&id) || h.machine.release(id).is_err() {
-        h.failed = true;
-        return -1;
-    }
-    0
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn danger_plan_close(h: *mut Handle) {
-    drop(Box::from_raw(h));
+    if !h.is_null() {
+        let mut handle = Box::from_raw(h);
+        handle.abort_trace();
+    }
 }

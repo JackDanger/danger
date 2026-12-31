@@ -674,43 +674,119 @@ fn cpp_runtime_to_checker() {
 #include <deque>
 #include <string>
 #include <cassert>
+void sink(void *ctx, const char *line) {
+    assert(line && std::string(line).find_first_of("\r\n")==std::string::npos);
+    auto &trace=*static_cast<std::string *>(ctx);
+    trace+=line;
+    trace+='\n';
+}
+
+DangerPlan *open_plan(std::string &trace) {
+    auto *h=danger_plan_open("install");
+    assert(h && !danger_plan_trace(h,"test",sink,&trace));
+    assert(danger_plan_status(h)==0);
+    return h;
+}
+
+DangerPlan *held(std::string &trace) {
+    auto *h=open_plan(trace);
+    assert(std::stoul(danger_plan_next(h))==0);
+    assert(std::string(danger_plan_next(h))=="wait");
+    assert(!danger_plan_done(h,0,"q,p"));
+    assert(std::stoul(danger_plan_next(h))==1);
+    assert(std::stoul(danger_plan_next(h))==2);
+    assert(std::string(danger_plan_next(h))=="wait");
+    assert(danger_plan_status(h)==0);
+    return h;
+}
+
+void check_abort(const std::string &trace) {
+    auto pos=trace.find("abort test\n");
+    assert(pos!=std::string::npos && trace.substr(pos)=="abort test\n");
+    assert(trace.find("end test")==std::string::npos);
+}
+
+void cancellation(bool issued) {
+    std::string trace;
+    auto *h=held(trace);
+    if (issued) {
+        assert(!danger_plan_done(h,1,"-"));
+        assert(std::string(danger_plan_next(h))=="install 1");
+    }
+    std::string expected=issued ? "request:2 install:1 held:1 held:2"
+                                : "request:1 request:2 held:1 held:2";
+    assert(danger_plan_cancel(h)==expected);
+    assert(danger_plan_status(h)==2);
+    check_abort(trace);
+    assert(danger_plan_cancel(h)==expected);
+    assert(!danger_plan_next(h));
+    assert(danger_plan_done(h,2,"-"));
+    assert(danger_plan_release(h,1));
+    assert(danger_plan_status(h)==2);
+    danger_plan_close(h);
+    check_abort(trace);
+}
+
+void failure(size_t id, const char *reply, bool release=false) {
+    std::string trace;
+    auto *h=held(trace);
+    assert(release ? danger_plan_release(h,id) : danger_plan_done(h,id,reply));
+    assert(danger_plan_status(h)==-1);
+    auto *message=danger_plan_last_error(h);
+    assert(message && *message);
+    std::string error=message;
+    check_abort(trace);
+    assert(!danger_plan_next(h));
+    std::string snapshot=danger_plan_cancel(h);
+    assert(snapshot.find("request:2 held:1 held:2")!=std::string::npos);
+    assert(danger_plan_cancel(h)==snapshot);
+    assert(danger_plan_status(h)==-1 && danger_plan_last_error(h)==error);
+    danger_plan_close(h);
+    check_abort(trace);
+}
+
 int main() {
     assert(!danger_plan_open("absent"));
-    auto *h=danger_plan_open("install");
-    assert(h);
+    cancellation(false);
+    cancellation(true);
+    failure(1,nullptr);
+    failure(1,"\xff");
+    failure(99,"-");
+    failure(1,"a,a");
+    failure(1,nullptr,true);
+    std::string unfinished;
+    danger_plan_close(held(unfinished));
+    check_abort(unfinished);
+
+    std::string trace;
+    auto *h=open_plan(trace);
     std::deque<size_t> outstanding;
-    std::cout << "begin install test\n";
     for (;;) {
         std::string s=danger_plan_next(h);
         if (s=="end") break;
         if (s.rfind("install ",0)==0) {
-            auto id=std::stoul(s.substr(8));
-            std::cout << "test installed " << id << '\n';
-            assert(!danger_plan_release(h,id));
-            std::cout << "test release " << id << '\n';
+            assert(!danger_plan_release(h,std::stoul(s.substr(8))));
             continue;
         }
         if (s!="wait") {
-            auto id=std::stoul(s);
-            if (id==1 || id==2) std::cout << "test acquire " << id << '\n';
-            std::cout << "test start " << s << '\n';
-            outstanding.push_back(id);
+            outstanding.push_back(std::stoul(s));
             continue;
         }
+        assert(!outstanding.empty());
         auto id=outstanding.front(); outstanding.pop_front();
         auto reply=id==0 ? "q,p" : id==1 ? "a,b,c" : id==2 ? "d" : "-";
-        std::cout << "test done " << id << ' ' << reply << '\n';
         assert(!danger_plan_done(h,id,reply));
     }
-    std::cout << "end test\n";
+    assert(danger_plan_status(h)==1);
     danger_plan_close(h);
+    std::cout << trace;
 }
 "#,
     );
     for (bin, args) in [
         (
             "rustc",
-            vec!["--edition=2021", "--crate-type=cdylib", "runtime.rs"],
+            vec!["--edition=2021", "--crate-type=cdylib", "-Cpanic=abort", "runtime.rs"],
         ),
         (
             "c++",

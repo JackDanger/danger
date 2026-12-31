@@ -149,6 +149,10 @@ Where one does not hold yet, the gap is a request below.
   runs of `bench/` under the Rattle ARM64 backend against the LLVM backend.
 ### Checker
 
+- **Report trace sink failures.** Let a fallible sink reject a listing event without
+  reentering the handle. Done when a failed write stops dispatch and the host can
+  still retrieve the outstanding work through `danger_plan_cancel`.
+
 - **Locate listing trace failures.** `danger plan --trace` names the statement but not
   the line in `crates/dangerc/src/plan/replay.rs`. Done when a missing `installed`
   marker points to the premature release's file and line even in a multi-statement trace.

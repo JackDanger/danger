@@ -363,7 +363,8 @@ impl Machine {
         if self.next_ready().is_some() {
             return Err(format!("active: idle lane before completion {id}"));
         }
-        if !self.active.remove(&id) {
+        // A rejected completion still belongs in the cancellation snapshot.
+        if !self.active.contains(&id) {
             return Err(format!("unexpected completion {id}"));
         }
         let mut names: Vec<String> = if reply == "-" {
@@ -413,11 +414,10 @@ impl Machine {
             }
         }
         if id != 0 && self.spec.hold.is_some() {
-            let owner = 1 + self.tasks[0].reply.binary_search(&p).unwrap();
+            let owner = 1 + self.tasks[0].reply.binary_search(&p).map_err(|_| "unknown partition")?;
             let remaining = self.held.get_mut(&owner).ok_or("missing lane")?;
             // Replace the listing with all its item and segment stages atomically.
-            *remaining += self.tasks.len() - before;
-            *remaining -= 1;
+            *remaining = remaining.checked_sub(1).ok_or("lane already complete")? + self.tasks.len() - before;
             if *remaining == 0 {
                 self.installs.insert(owner);
             }
@@ -429,6 +429,7 @@ impl Machine {
                 self.ready.insert(child);
             }
         }
+        self.active.remove(&id);
         self.completed += 1;
         Ok(())
     }
