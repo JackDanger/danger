@@ -29,6 +29,8 @@ const EXPLICIT: u64 = 6;
 const PATHS: usize = 4096;
 /// How often a step may repeat a loop whose every turn its literals decide.
 const REPEATS: usize = 1024;
+/// How often it may come to a place in a loop once a branch there depends on the state.
+const PATIENCE: usize = 64;
 
 enum Code<'a> {
     Stmt(&'a Stmt),
@@ -75,6 +77,9 @@ pub struct Location<'a> {
     term: Term,
     /// At the head of a `for` over literals, the most times that one step can pass it.
     turns: Option<usize>,
+    /// How often a step may come here, whatever it has met, before that counts as a loop without an end. One that
+    /// starts inside a loop comes to a place there once more than to its head.
+    patience: usize,
     /// The `for` loops over literals that this location is inside: each variable and its range.
     within: Vec<(String, i128, i128)>,
     /// The head of the `for` over literals that this location starts, whose turns start again here.
@@ -146,6 +151,7 @@ impl<'a> Builder<'a> {
             code: Vec::new(),
             term: Term::Open,
             turns: None,
+            patience: PATIENCE,
             within: Vec::new(),
             restarts: None,
         });
@@ -267,13 +273,9 @@ impl<'a> Builder<'a> {
                         let most = usize::try_from(hi - lo).ok().map(|n| n + 1);
                         self.at[head].turns = most;
                         self.at[starts].restarts = Some(head);
-                        for k in (head..self.at.len()).filter(|k| *k != exit) {
-                            if self.at[k].turns.is_none() {
-                                self.at[k].turns = most;
-                            }
-                            if k != head {
-                                self.at[k].within.push((var.clone(), lo, hi));
-                            }
+                        for k in (head..self.at.len()).filter(|k| *k != exit && *k != head) {
+                            self.at[k].patience = self.at[k].patience.max(most.map_or(0, |n| n + 1));
+                            self.at[k].within.push((var.clone(), lo, hi));
                         }
                     }
                     cur = exit;
@@ -290,13 +292,9 @@ impl<'a> Builder<'a> {
                         let most = usize::try_from(hi - lo).ok().map(|n| n + 1);
                         self.at[head].turns = most;
                         self.at[starts].restarts = Some(head);
-                        for k in (head..self.at.len()).filter(|k| *k != exit) {
-                            if self.at[k].turns.is_none() {
-                                self.at[k].turns = most;
-                            }
-                            if k != head {
-                                self.at[k].within.push((var.clone(), lo, hi));
-                            }
+                        for k in (head..self.at.len()).filter(|k| *k != exit && *k != head) {
+                            self.at[k].patience = self.at[k].patience.max(most.map_or(0, |n| n + 1));
+                            self.at[k].within.push((var.clone(), lo, hi));
                         }
                     }
                     cur = exit;
@@ -393,6 +391,9 @@ pub struct Transition {
     pub from: usize,
     /// What the step assumes: where the process is, the branches it takes, the values it draws.
     pub when: Vec<T>,
+    /// The same without what follows only if the `#[invariant]` of each loop holds, where the step has such a loop.
+    /// Whether they hold is asked with this.
+    pub bare: Option<Vec<T>>,
     pub next: State,
     pub arrival: Option<Arrival>,
     pub sites: Vec<Site>,
@@ -796,13 +797,15 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
             for (var, lo, hi) in &location.within {
                 let Some(Val::Int { signed, t }) = slot.locals.get(var) else { continue };
                 let width = terms.width(*t);
-                let bits = |n: i128| if width >= 128 { n as u64 } else { (n as u64) & if width >= 64 { u64::MAX } else { (1u64 << width) - 1 } };
-                let (lo, hi) = (terms.bv(width, bits(*lo)), terms.bv(width, bits(*hi)));
-                let (le, lt) = if *signed { ("bvsle", "bvslt") } else { ("bvule", "bvult") };
+                if lo >= hi || ![*lo, *hi - 1].into_iter().all(|n| holds_literal(width, *signed, n)) {
+                    continue;
+                }
+                let (lo, last, hi) = (terms.bv(width, *lo as u64), terms.bv(width, (*hi - 1) as u64), holds_literal(width, *signed, *hi).then(|| terms.bv(width, *hi as u64)));
+                let le = if *signed { "bvsle" } else { "bvule" };
                 let above = terms.cmp(le, lo, *t);
-                let below = terms.cmp(lt, *t, hi);
+                let below = terms.cmp(le, *t, last);
                 let ends = match slot.locals.get(&format!("__end_{var}")) {
-                    Some(Val::Int { t: end, .. }) if terms.width(*end) == width => terms.eq(*end, hi),
+                    Some(Val::Int { t: end, .. }) if terms.width(*end) == width && hi.is_some() => terms.eq(*end, hi.unwrap_or(last)),
                     _ => terms.bool(true),
                 };
                 let inside = terms.and(&[above, below, ends]);
@@ -2557,7 +2560,10 @@ impl Run<'_, '_> {
         e.facts.extend(working);
         let arrival = self.head(&mut e, location, &mut when)?;
         let enabled = if self.waits_unseen(location) { e.terms.bool(false) } else { e.terms.and(&when) };
+        let mut relies = false;
+        let arrives = when.clone();
         if e.terms.as_bool(e.assumed) != Some(true) {
+            relies = true;
             when.push(e.assumed);
             e.assumed = e.terms.bool(true);
         }
@@ -2591,7 +2597,7 @@ impl Run<'_, '_> {
                 // and goes up by one each turn, would have left the range.
                 continue;
             }
-            if l.turns.is_none() && *visits > 64 && *first != open || *visits > REPEATS {
+            if l.turns.is_none() && *visits > l.patience && *first != open || *visits > REPEATS {
                 return refuse(l.line, "a loop that can repeat without an interleaving point");
             }
             e.state = path.state;
@@ -2604,6 +2610,7 @@ impl Run<'_, '_> {
                 self.code(&mut e, code, &mut path.late)?;
             }
             if e.terms.as_bool(e.assumed) != Some(true) {
+                relies = true;
                 path.when.push(e.assumed);
             }
             e.assumed = saved_assumed;
@@ -2683,10 +2690,11 @@ impl Run<'_, '_> {
         if let Some((name, ..)) = lost.find(|(_, before, after)| untyped(before, after)) {
             return refuse(location.line, format!("the value that this step gives to `{name}`, whose type is not known"));
         }
+        let bare = relies.then(|| base.iter().chain(&arrives).chain(&e.facts).copied().collect());
         let mut when = base;
         when.push(guard);
         when.append(&mut e.facts);
-        Ok((Some(Transition { slot: self.slot, from, when, next, sites: e.sites, drawn: e.drawn, arrival, tallied, choices: e.choices, largest_subterm: e.largest_subterm }), stop))
+        Ok((Some(Transition { slot: self.slot, from, when, bare, next, sites: e.sites, drawn: e.drawn, arrival, tallied, choices: e.choices, largest_subterm: e.largest_subterm }), stop))
     }
 
     /// A wait for a value that the engine does not track.
@@ -3043,6 +3051,11 @@ fn literal_int(tokens: &[Token]) -> Option<i128> {
     digits.parse().ok()
 }
 
+/// Whether an integer of `width` bits can be `n`, which is not negative.
+fn holds_literal(width: u32, signed: bool, n: i128) -> bool {
+    u64::try_from(n).is_ok_and(|n| n.checked_shr(width - u32::from(signed)).is_none_or(|rest| rest == 0))
+}
+
 fn trim_semi(tokens: &[Token]) -> &[Token] {
     if tokens.last().is_some_and(|t| t.is(";")) { &tokens[..tokens.len() - 1] } else { tokens }
 }
@@ -3120,8 +3133,7 @@ fn bounded_loop(last_init: Option<&(String, i128)>, cond: Option<&Tokens>, body:
         match &s.kind {
             StmtKind::Continue => bad = true,
             StmtKind::Assign { name, .. } | StmtKind::Let { name, .. } if name == &var => bad = true,
-            StmtKind::Rust(tokens) if touches_var_write(tokens, &var) => bad = true,
-            _ => {}
+            _ => bad |= s.tokens().into_iter().any(|tokens| touches_var_write(tokens, &var)),
         }
     });
     if bad {
@@ -3160,7 +3172,8 @@ fn bounded_loop(last_init: Option<&(String, i128)>, cond: Option<&Tokens>, body:
         }
         found?
     };
-    if lo <= hi_excl && hi_excl.checked_sub(lo)? <= 512 {
+    // A loop that looks for its last turn only once inside has one from any start, or none ever.
+    if (lo < hi_excl || lo == hi_excl && cond.is_some()) && hi_excl.checked_sub(lo)? <= 512 {
         Some((var, lo, hi_excl))
     } else {
         None

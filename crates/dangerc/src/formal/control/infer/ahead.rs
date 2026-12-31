@@ -55,7 +55,7 @@ impl<'r> Risk<'r> {
 
 /// Those of the start and of each step.
 pub(super) fn risks<'r>(system: &'r System<'_>, start: &'r Case, cases: &'r [Case]) -> Vec<Risk<'r>> {
-    let steps = system.transitions.iter().map(|s| (s.when.as_slice(), s.sites.as_slice()));
+    let steps = system.transitions.iter().map(|s| (s.bare.as_ref().unwrap_or(&s.when).as_slice(), s.sites.as_slice()));
     let starts = [(system.starts.as_slice(), system.start_sites.as_slice())];
     [start].into_iter().chain(cases).zip(starts.into_iter().chain(steps)).map(|(case, (when, sites))| Risk { case, when, sites }).collect()
 }

@@ -2525,7 +2525,7 @@ impl<'w> Eval<'w> {
             (ExprKind::Block(b), _) => self.block(b, Some(ty)),
             (ExprKind::Loop(body, spec), _) => {
                 if !spec.invariants.is_empty() || !spec.decreases.is_empty() {
-                    self.verify_loop(None, body, spec, e.line)?;
+                    self.verify_loop(None, body, None, spec, e.line)?;
                 } else {
                     self.repeat(e.line, &mut |s| s.block(body, None).map(|_| ()))?;
                 }
@@ -2872,7 +2872,7 @@ impl<'w> Eval<'w> {
                 let inferred = self.infer_while(cond, body, spec, line);
                 let spec = inferred.as_ref().unwrap_or(spec);
                 if !spec.invariants.is_empty() || !spec.decreases.is_empty() {
-                    self.verify_loop(Some(cond), body, spec, line)?;
+                    self.verify_loop(Some(cond), body, None, spec, line)?;
                 } else {
                     self.repeat(line, &mut |s| {
                         let cond = s.expr(cond)?;
@@ -2887,7 +2887,7 @@ impl<'w> Eval<'w> {
             ExprKind::Loop(body, spec) => {
                 let before = self.terms.len();
                 if !spec.invariants.is_empty() || !spec.decreases.is_empty() {
-                    self.verify_loop(None, body, spec, line)?;
+                    self.verify_loop(None, body, None, spec, line)?;
                 } else {
                     self.repeat(line, &mut |s| s.block(body, None).map(|_| ()))?;
                 }
@@ -4157,12 +4157,15 @@ impl<'w> Eval<'w> {
     ///    assert `!overflow && !panic && inv(state_after_body)` (and `0 <= dec_after < dec_before`)
     /// 3. Exit: havoc modified locals, assume `inv && !cond` (or break state for `loop`), and
     ///    continue checking the rest of the function.
-    fn verify_loop(&mut self, cond: Option<&Expr>, body: &Block, spec: &LoopSpec, line: u32) -> Result<()> {
+    fn verify_loop(&mut self, cond: Option<&Expr>, body: &Block, next: Option<&Expr>, spec: &LoopSpec, line: u32) -> Result<()> {
         let mut modified = BTreeSet::new();
         if let Some(c) = cond {
             modified_vars_expr(c, &mut modified);
         }
         modified_vars_block(body, &mut modified);
+        if let Some(next) = next {
+            modified_vars_expr(next, &mut modified);
+        }
 
         let left = self.terms.or(&[self.stop, self.skip, self.returned]);
         let not_left = self.terms.not(left);
@@ -4260,6 +4263,11 @@ impl<'w> Eval<'w> {
         self.assumed = yes;
 
         self.block(body, None)?;
+        // A `continue` ends the turn, and what follows a turn comes after it all the same.
+        self.skip = no;
+        if let Some(next) = next {
+            self.when_active(line, &mut |s| s.expr(next).map(|_| ()))?;
+        }
         // Return and break leave the loop. Only a back edge (including continue)
         // owes preservation and progress. Keep the value paired with this iteration's
         // scopes so a mutable output and its return value cannot come from different exits.
@@ -4370,18 +4378,9 @@ impl<'w> Eval<'w> {
             mk(ExprKind::Name(var.to_owned())),
             mk(ExprKind::Name(hi_name.clone())),
         ));
-        let mut stmts = body.stmts.clone();
-        if let Some(val) = &body.value {
-            stmts.push(Item::Expr(val.clone()));
-        }
-        stmts.push(Item::Expr(mk(ExprKind::Assign(
-            "+".to_owned(),
-            mk(ExprKind::Name(var.to_owned())),
-            mk(ExprKind::Int(1, None)),
-        ))));
-        let loop_body = Block { stmts, value: None };
+        let next = mk(ExprKind::Assign("+".to_owned(), mk(ExprKind::Name(var.to_owned())), mk(ExprKind::Int(1, None))));
         self.scopes.push(Vals::from([(var.to_owned(), lo_val), (hi_name, hi_val)]));
-        let res = self.verify_loop(Some(&cond_expr), &loop_body, spec, line);
+        let res = self.verify_loop(Some(&cond_expr), body, Some(&next), spec, line);
         self.scopes.pop();
         res
     }

@@ -565,7 +565,9 @@ fn case(program: &Program, selected: &[String], base: &Program, plan: &Plan, k: 
         }
         let all: Vec<T> = wanted.iter().map(|(_, w)| *w).collect();
         let every = terms.and(&all);
-        if solver::labelled(&label, || refuted(z3, &terms, &given, every))? == Verdict::Unsat {
+        // What the invariant of a loop gives may not show that it holds.
+        let bare: Option<Vec<T>> = t.bare.as_ref().map(|bare| given.iter().filter(|g| !t.when.contains(g)).chain(bare).copied().collect());
+        if bare.is_none() && solver::labelled(&label, || refuted(z3, &terms, &given, every))? == Verdict::Unsat {
             continue;
         }
         let before = shown(&system, &mut terms, &system.state, spec);
@@ -575,11 +577,12 @@ fn case(program: &Program, selected: &[String], base: &Program, plan: &Plan, k: 
         let words: Vec<(String, T)> = before.iter().chain(&after).cloned().collect();
         let mut others: Option<Vec<(String, Left, Vec<T>)>> = None;
         for (g, w) in wanted {
-            let answer = solver::labelled(&label, || witness(z3, &terms, &given, w, &words, before.len()))?;
+            let given = if matches!(g, Want::Claim(_)) { &given } else { bare.as_ref().unwrap_or(&given) };
+            let answer = solver::labelled(&label, || witness(z3, &terms, given, w, &words, before.len()))?;
             // Where z3 gives up on every site of a kind at once, it is asked of fewer at a time.
             let answer = match (answer, g) {
-                (Some(Err(())), Want::NoPanic) if panics.len() > 1 => solver::labelled(&label, || parted(z3, &mut terms, &given, &panics, &words, before.len()))?,
-                (Some(Err(())), Want::NoOverflow) if overflows.len() > 1 => solver::labelled(&label, || parted(z3, &mut terms, &given, &overflows, &words, before.len()))?,
+                (Some(Err(())), Want::NoPanic) if panics.len() > 1 => solver::labelled(&label, || parted(z3, &mut terms, given, &panics, &words, before.len()))?,
+                (Some(Err(())), Want::NoOverflow) if overflows.len() > 1 => solver::labelled(&label, || parted(z3, &mut terms, given, &overflows, &words, before.len()))?,
                 (answer, _) => answer,
             };
             if matches!(answer, Some(Err(()))) && out.words.is_none() {

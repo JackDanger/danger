@@ -259,6 +259,10 @@ Where one does not hold yet, the gap is a request below.
   `overflow` unproved. So does a turn that depends on more than who can step, and a round of over 100 steps.
 - **Prove the built-in claims of `paxos.dg`.** `votes.iter().filter(..).count()` in `chosen_by` is read only in
   part, so `panic`, `overflow` and `deadlock` stay open there. Done when they prove from the lemmas.
+- **Fuzz loops that count.** The soundness suites generate no loop that pauses and counts to a literal in a
+  `u8`, no loop inside such a loop, and no `#[invariant]` on a loop that `continue`s or does not hold. Four
+  ways to prove a false claim about those passed every suite and were found by one shipped example. Done when
+  `formal/soundness.rs` or `tests/soundness.rs` generates them and finds each of the four again.
 - **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 31 CPU-seconds for
   `paxos.dg`, 118 for `termination.dg`, 80 for `two_phase_commit.dg`, 49 for `gzippy_ring.dg` and 23 for
   `mpmc_queue.dg`, which on eight busy cores is 9, 31, 24, 11 and 9 seconds. `prove --check` takes 5.1, 7.2, 5.4, 0.9

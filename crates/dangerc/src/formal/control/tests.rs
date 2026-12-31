@@ -3644,3 +3644,82 @@ invariant ok: x <= N;
 "#;
     assert_ne!(settled(bad_inv, "panic"), "whole", "false loop invariant must fail panic");
 }
+
+/// Each of these breaks its claim. A proof may say so only if it also says that it ends at a panic it does not rule out.
+#[test]
+fn a_loop_does_not_hide_a_broken_claim() {
+    if !live_z3() {
+        return;
+    }
+    let broken = [
+        ("small", r#"
+shared a: u8 = 0;
+proc p { let mut n: u8 = 0; loop { if n == 255 { break; } store a = n; n += 1; } }
+invariant small: a < 200;
+"#),
+        ("small", r#"
+shared y: u64 = 0;
+shared z: u64 = 0;
+proc p { let mut i: u64 = 0; while i < 2 { let mut j: u64 = 0; loop { if j >= 20 { break; } if j == 90 { store z = 1; } j += 2; } store y = j; i += 1; } }
+invariant small: y == 0;
+"#),
+        ("small", r#"
+shared y: u64 = 0;
+shared z: u64 = 0;
+proc p { let mut i: u64 = 0; while i < 2 { let mut j: u64 = 0; while j < 30 { if j == 91 { store z = 1; } j += 3; } store y = j; i += 1; } }
+invariant small: y == 0;
+"#),
+        ("small", r#"
+shared y: u64 = 0;
+proc p { let mut n: u64 = 5; loop { store y = n; if n == 4 { break; } n += 1; } }
+invariant small: y < 5;
+"#),
+        ("small", r#"
+shared y: u64 = 0;
+proc p { let mut n: u64 = 5; loop { store y = n; if n >= 4 { break; } n += 1; } }
+invariant small: y < 5;
+"#),
+        ("ok", r#"
+param N: u64 = 5;
+fn count(n: u64) -> u64 {
+    let mut s: u64 = 0;
+    #[invariant(i <= n && s == i)]
+    for i in 0..n { if i == 2 { continue; } s += 1; }
+    s
+}
+shared a: u64 = 0;
+proc p { store a = count(N); }
+invariant ok: a == 0 || a == N;
+"#),
+        ("ok", r#"
+param N: u64 = 5;
+fn count(n: u64) -> u64 {
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    #[invariant(i <= n && s == i)]
+    while i < n { i += 1; if i == 2 { continue; } s += 1; }
+    s
+}
+shared a: u64 = 0;
+proc p { store a = count(N); }
+invariant ok: a == 0 || a == N;
+"#),
+        ("ok", r#"
+param N: u64 = 5;
+fn bogus(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    #[invariant(i < 2)]
+    while i < n { i += 1; }
+    i
+}
+shared a: u64 = 0;
+proc p { store a = bogus(N); }
+invariant ok: a < 2;
+"#),
+    ];
+    for (claim, src) in broken {
+        let Ok(report) = attempt(src, &[]) else { continue };
+        let whole = report.findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.invariant == claim && c.outlives_panics);
+        assert!(!whole, "{src}\n{:?}", report.findings);
+    }
+}
