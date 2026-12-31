@@ -2555,7 +2555,7 @@ impl Search<'_, '_> {
                     continue;
                 }
                 if self.foretold != Foretold::Nothing && out.is_empty() {
-                    if let Some((used, work)) = shown.remove(&(n, g)) {
+                    if let Some((used, work)) = shown.remove(&(n, g)).filter(|(_, work)| *work <= self.meter.left()) {
                         self.meter.charge(work)?;
                         self.lessons.learn(g, &used);
                         continue;
@@ -2904,7 +2904,8 @@ impl Search<'_, '_> {
     }
 
     pub fn open(&mut self, start: &Case, cases: &[Case], alive: &[bool], proving: &[bool]) -> Result<BTreeSet<(u32, Kind)>, Halt> {
-        if let Some((done, work, notes)) = self.foretold_open.take() {
+        // Where that is more work than is left, only asking one after another tells which places it leaves open.
+        if let Some((done, work, notes)) = self.foretold_open.take().filter(|(_, work, _)| *work <= self.meter.left()) {
             notes.into_iter().for_each(|note| self.meter.note(note));
             self.meter.charge(work)?;
             return Ok(done);

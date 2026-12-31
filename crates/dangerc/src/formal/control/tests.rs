@@ -1,5 +1,6 @@
 use super::super::{live_z3, Arithmetic, Certificate, Finding, MemoryOrder, ParamScope, Severity};
 use super::infer::{Overflow, Plan, Say, Source};
+use super::saved::trail;
 use super::solver::{Halt, Meter, Tiring};
 use super::{findings, prove, Job, Report, BUDGET};
 use crate::ast::{Only, Program, Verdict};
@@ -208,32 +209,57 @@ fn an_attempt_that_spends_its_work_is_known_the_next_time() {
     assert!(other(&[], &same, Overflow::Excluded));
 }
 
-/// The first time, its questions are asked several at once, and the second time one after another, as when all is asked
-/// again. An attempt that ran out of work once may not end the next time.
+/// How an attempt ends that has `work`, and what it spends of that: with questions that nobody asked before, which are asked
+/// several at once, and then with the same, which are asked one after another, as when all is asked again.
+fn ends_twice(work: u64) -> [(bool, u64); 2] {
+    static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let turn = TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A question says no names, so a number has to tell it from those of earlier runs.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+    let only = 1000 + (now + turn) % 1_000_000_000;
+    // Whether several of the processes overflow a line depends on the process.
+    let program = model(&format!(
+        "param C: usize = 3; model {{ constraint C <= {only}; }}
+        shared a: u32 = 0; shared b: u32 = 0; aux paid: usize = 0; aux acked: usize = 0;
+        proc p[i in 0..6] {{ loop {{ let v: u32 = load a; store b = v * 3 + {only}; aux {{ acked += 1; paid += C; }} let w: u32 = load b; store a = w * 5 + v; }} }}
+        invariant paid: paid <= C * acked;"
+    ));
+    let job = Job::new("test", &program, &[], work);
+    let all = super::Attempts::new(&job).unwrap();
+    let plan = Plan { source: Source::Given(Vec::new()), reduce: None, say: Say::Steps };
+    [(); 2].map(|()| {
+        let meter = Meter::new(work, all.guard);
+        let tried = super::Attempts::anew(&all, &[], &plan, Overflow::Excluded, None, &meter);
+        (tried.is_ok(), meter.spent())
+    })
+}
+
+/// An attempt that ran out of work once may not end the next time.
 #[test]
 fn an_attempt_takes_as_much_work_however_its_questions_are_asked() {
     if !live_z3() || std::env::var_os("DANGER_PROVE_ANSWERS").is_some() {
         return;
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    for turn in 0..6 {
-        // Whether several of them overflow a line depends on the process, and nobody asked about this model before.
-        let program = model(&format!(
-            "shared only_{now}_{turn}: u32 = 0; shared a: u32 = 0; shared b: u32 = 0;
-            proc p[i in 0..6] {{ loop {{ let v: u32 = load a; store b = v * 3 + 1; let w: u32 = load b; store a = w * 5 + v; }} }}
-            invariant same: only_{now}_{turn} == 0;"
-        ));
-        let job = Job::new("test", &program, &[], 50_000_000);
-        let all = super::Attempts::new(&job).unwrap();
-        let plan = Plan { source: Source::Given(Vec::new()), reduce: None, say: Say::Steps };
-        let spent = || {
-            let meter = Meter::new(50_000_000, all.guard);
-            drop(all.once(&[], &plan, Overflow::Excluded, None, &meter));
-            meter.spent()
-        };
-        let first = spent();
-        assert!(first > 0);
-        assert_eq!(first, spent());
+    for _ in 0..6 {
+        let [first, again] = ends_twice(50_000_000);
+        assert!(first.0 && first.1 > 0);
+        assert_eq!(first, again);
+    }
+}
+
+#[test]
+fn an_attempt_ends_alike_with_too_little_work_however_its_questions_are_asked() {
+    if !live_z3() || std::env::var_os("DANGER_PROVE_ANSWERS").is_some() {
+        return;
+    }
+    // A search asks about overflows beside the claims only once a file told it anything.
+    let name = trail::Name::of(7_100_003);
+    trail::follow(&trail::Trail::from([(name.short(), Default::default())]));
+    let [(_, all), _] = ends_twice(50_000_000);
+    // With less than that it does not come to the overflows.
+    for part in 19..24 {
+        let [first, again] = ends_twice(all * part / 24);
+        assert_eq!(first, again, "{part} of 24 parts of {all} units");
     }
 }
 
