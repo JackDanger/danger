@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 
 use super::files::{Inputs, state_of};
 use super::json::Json;
@@ -116,6 +117,79 @@ fn cross_cc_hint(errors: &str, host_triple: Option<&str>, platform_triple: &str)
     format!("The dependency crate compiled C for the cross target `{platform_triple}` and no cross C toolchain is in the PATH. Install the target's cross C toolchain{native}.\n")
 }
 
+/// A report, and the file with its inputs and what the scripts did, unless they cannot all be known.
+type Remembered = (Report, Option<(PathBuf, Said)>);
+
+/// `remembered` on a thread of its own, while Cargo has only the root package left to check.
+pub struct Checking {
+    expected: Report,
+    words: mpsc::Receiver<Word>,
+}
+
+enum Word {
+    Early(Report),
+    Done(Result<Remembered, String>),
+}
+
+impl Checking {
+    /// Waits for Cargo. The first value says whether the report is the one that `begin` gave.
+    pub fn finish(self) -> Result<(bool, Remembered), String> {
+        let done = finished(&self.words)?;
+        Ok((done.0.tells_the_same(&self.expected), done))
+    }
+}
+
+fn finished(words: &mpsc::Receiver<Word>) -> Result<Remembered, String> {
+    loop {
+        match words.recv() {
+            Ok(Word::Early(_)) => {}
+            Ok(Word::Done(result)) => return result,
+            Err(_) => return Err("the thread that runs cargo check has died".into()),
+        }
+    }
+}
+
+/// The same as `remembered`, but it gives the report as soon as every build script and dependency is
+/// done, together with the check of the root package that still runs. That check has to finish before
+/// anyone hears that the build succeeded.
+pub fn begin(
+    graph: &Graph,
+    work: &Path,
+    selection: &Selection,
+    bin: Option<&str>,
+    release: bool,
+    allow_root_error: bool,
+) -> Result<(Remembered, Option<Checking>), String> {
+    let (tell, words) = mpsc::channel();
+    let (graph, work, selection, bin) = (graph.clone(), work.to_owned(), selection.clone(), bin.map(str::to_owned));
+    std::thread::spawn(move || {
+        let early = |report| {
+            let _ = tell.send(Word::Early(report));
+        };
+        let done = remembered(&graph, &work, &selection, bin.as_deref(), release, allow_root_error, Some(&early));
+        let _ = tell.send(Word::Done(done));
+    });
+    match words.recv() {
+        Ok(Word::Early(report)) => Ok(((report.clone(), None), Some(Checking { expected: report, words }))),
+        Ok(Word::Done(result)) => Ok((result?, None)),
+        Err(_) => Err("the thread that runs cargo check has died".into()),
+    }
+}
+
+/// The report once only the root package is left, with the features that Cargo resolved for it.
+fn all_but_root(graph: &Graph, outputs: &HashMap<String, Output>, artifacts: &HashMap<String, Vec<String>>) -> Option<Report> {
+    let is_done = |package: &super::metadata::Package| {
+        artifacts.contains_key(&package.id) && (package.build_script.is_none() || outputs.contains_key(&package.id))
+    };
+    let root = graph.packages.get(&graph.root)?;
+    if root.build_script.is_some() && !outputs.contains_key(&root.id) || !graph.packages.values().all(|it| it.id == root.id || is_done(it)) {
+        return None;
+    }
+    let mut artifacts = artifacts.clone();
+    artifacts.entry(root.id.clone()).or_insert_with(|| graph.nodes.get(&root.id).map(|node| node.features.clone()).unwrap_or_default());
+    Some(Report { outputs: outputs.clone(), artifacts, runs: Vec::new() })
+}
+
 /// The same as `run`, without Cargo while nothing changed that a build script reads. It also gives
 /// the file that says what those inputs are, for `said_now`, unless they cannot all be known.
 pub fn remembered(
@@ -125,7 +199,8 @@ pub fn remembered(
     bin: Option<&str>,
     release: bool,
     allow_root_error: bool,
-) -> Result<(Report, Option<(PathBuf, Said)>), String> {
+    early: Option<&dyn Fn(Report)>,
+) -> Result<Remembered, String> {
     let mut parts = vec![
         crate::daemon::current_exe_stamp().to_string(),
         format!("{:?} {bin:?} {release} {allow_root_error} {}", graph.manifest, graph.platform.triple),
@@ -152,7 +227,7 @@ pub fn remembered(
     let _ = std::fs::remove_file(&path);
     let started = std::time::SystemTime::now();
     let states: HashMap<&str, String> = local_scripts(graph).map(|package| (package.id.as_str(), state_of(&package.dir))).collect();
-    let mut report = run(graph, work, selection, bin, release, allow_root_error)?;
+    let mut report = run(graph, work, selection, bin, release, allow_root_error, early)?;
     // Cargo tells of no run where it needed none.
     report.runs.extend(before.into_iter().flat_map(|kept| kept.scripts).map(|script| script.run));
     let Some((inputs, scripts)) = inputs(graph, &report, started, &states) else { return Ok((report, None)) };
@@ -369,7 +444,7 @@ fn inputs(graph: &Graph, report: &Report, started: std::time::SystemTime, states
 /// (avoiding workspace-wide feature unification leaks from `cargo metadata`). `bin` limits the
 /// check to one binary. When `allow_root_error` is set (for a root package containing `.dg`
 /// modules that rustc does not read), a compile error confined to the root crate is ignored once
-/// every build script and dependency succeeded.
+/// every build script and dependency succeeded. `early` hears the report once only the root is left.
 pub fn run(
     graph: &Graph,
     work: &Path,
@@ -377,6 +452,7 @@ pub fn run(
     bin: Option<&str>,
     release: bool,
     allow_root_error: bool,
+    mut early: Option<&dyn Fn(Report)>,
 ) -> Result<Report, String> {
     // Keep Cargo's dependency diagnostics, including for mixed .dg roots.
     // A standalone crate without a build script has no inputs to prepare.
@@ -479,6 +555,12 @@ pub fn run(
             }
             _ => {}
         }
+        if let Some(tell) = early.filter(|_| !root_error && !other_error) {
+            if let Some(report) = all_but_root(graph, &outputs, &artifacts) {
+                tell(report);
+                early = None;
+            }
+        }
     }
     let status = child.wait().map_err(|e| format!("cargo check failed: {e}"))?;
     let mut errors = errors.join().unwrap_or_default();
@@ -509,6 +591,15 @@ fn without_details(told: &str) -> String {
 }
 
 impl Report {
+    fn tells_the_same(&self, other: &Self) -> bool {
+        let sorted = |report: &Self| {
+            let mut report = report.clone();
+            report.artifacts.values_mut().for_each(|features| features.sort());
+            report.json()
+        };
+        sorted(self) == sorted(other)
+    }
+
     fn json(&self) -> String {
         let list = |items: &[String]| format!("[{}]", items.iter().map(|item| quoted(item)).collect::<Vec<_>>().join(","));
         // In order, for a digest of this.

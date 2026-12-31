@@ -111,6 +111,7 @@ pub struct Node {
     pub ported: Vec<String>,
 }
 
+#[derive(Clone)]
 pub struct Graph {
     /// Cargo filters dependencies by this target. Use it again for build
     /// scripts and source expansion, even when the host is different.

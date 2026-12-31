@@ -402,6 +402,74 @@ fn foreign_calls_come_and_go() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Rattle starts while Cargo still checks the root package. A program that rustc refuses still fails, in
+/// rustc's words, and so does the next build of it.
+#[test]
+fn a_first_build_waits_for_what_cargo_says_of_the_root() {
+    if !cfg!(target_os = "linux") || !has_local_rattle_toolchain() {
+        return;
+    }
+    let dir = temp_dir();
+    let (pkg, target) = (dir.join("app"), dir.join("t"));
+    for (name, manifest, file, source) in [
+        ("dep", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n", "lib.rs", "pub fn three() -> u32 { 3 }\n"),
+        (
+            "app",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+            "main.rs",
+            "#![deny(unused_variables)]\nfn main() { let forgotten = 1; println!(\"{}\", dep::three()); }\n",
+        ),
+    ] {
+        fs::create_dir_all(dir.join(name).join("src")).unwrap();
+        fs::write(dir.join(name).join("Cargo.toml"), manifest).unwrap();
+        fs::write(dir.join(name).join("src").join(file), source).unwrap();
+    }
+    for _ in 0..2 {
+        let out = run_danger(&["fast"], &pkg, &target, &[]);
+        let told = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && told.contains("unused variable: `forgotten`"), "{told}");
+    }
+    fs::write(pkg.join("src/main.rs"), "fn main() { println!(\"{}\", dep::three()); }\n").unwrap();
+    let out = run_danger(&["fast"], &pkg, &target, &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new(String::from_utf8_lossy(&out.stdout).lines().last().unwrap().trim()).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "3");
+    let _ = run_danger(&["daemon", "stop"], &pkg, &target, &[]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Only Cargo's last word tells which features the root package has. `cargo metadata` adds those that other
+/// members of the workspace ask for, and a compiler that starts early goes by them.
+#[test]
+fn a_first_build_has_the_features_that_cargo_gives_the_root() {
+    if !cfg!(target_os = "linux") || !has_local_rattle_toolchain() {
+        return;
+    }
+    let dir = temp_dir();
+    let (pkg, target) = (dir.join("app"), dir.join("t"));
+    fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = [\"app\", \"dep\", \"other\"]\nresolver = \"2\"\n").unwrap();
+    let head = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n");
+    let app = "pub fn kind() -> &'static str { if cfg!(feature = \"extra\") { \"extra\" } else { \"plain\" } }\n";
+    for (name, more, file, source) in [
+        ("dep", "", "lib.rs", "pub fn three() -> u32 { 3 }\n"),
+        ("app", "dep = { path = \"../dep\" }\n[features]\nextra = []\n", "lib.rs", app),
+        ("app", "dep = { path = \"../dep\" }\n[features]\nextra = []\n", "main.rs", "fn main() { println!(\"{} {}\", app::kind(), dep::three()); }\n"),
+        ("other", "app = { path = \"../app\", features = [\"extra\"] }\n", "lib.rs", ""),
+    ] {
+        fs::create_dir_all(dir.join(name).join("src")).unwrap();
+        fs::write(dir.join(name).join("Cargo.toml"), head(name) + more).unwrap();
+        fs::write(dir.join(name).join("src").join(file), source).unwrap();
+    }
+    for _ in 0..2 {
+        let out = run_danger(&["fast"], &pkg, &target, &[]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(String::from_utf8_lossy(&out.stdout).lines().last().unwrap().trim()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "plain 3");
+    }
+    let _ = run_danger(&["daemon", "stop"], &pkg, &target, &[]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The build goes on when its new daemon ends with the request unread, as one that is stopped to keep
 /// to the limit on daemons may.
 #[test]

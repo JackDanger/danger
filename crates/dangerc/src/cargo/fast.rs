@@ -13,7 +13,7 @@ use super::files::{Alone, Inputs};
 use super::json::Json;
 use super::listing::Listing;
 use super::scripts::Said;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -103,6 +103,13 @@ struct FastPlan {
     extra_options: Vec<String>,
 }
 
+impl FastPlan {
+    fn set_scripts(&mut self, said: Option<(PathBuf, Said)>) {
+        self.reusable = said.is_some();
+        (self.scripts, self.said) = said.unwrap_or_default();
+    }
+}
+
 pub(super) enum Outcome {
     Built(super::Product),
     NeedHostedImage(PathBuf),
@@ -119,6 +126,17 @@ pub(super) fn try_local_rattle(
     host_cfg: &backend::BuildHost,
     work: &Path,
     verbose: bool,
+) -> Result<Outcome, String> {
+    build_here(request, host_cfg, work, verbose, true)
+}
+
+/// `may_be_early` lets the compiler start while Cargo still checks the root package.
+fn build_here(
+    request: &Request,
+    host_cfg: &backend::BuildHost,
+    work: &Path,
+    verbose: bool,
+    may_be_early: bool,
 ) -> Result<Outcome, String> {
     if !matches!(request.backend, Backend::Rattle | Backend::RattleO3)
         || request.verdict
@@ -158,7 +176,8 @@ pub(super) fn try_local_rattle(
         daemon::ensure_stdlib_built(&tc, request.target, request.release)?;
 
     let plan_path = work.join(format!("fast-plan-{plan_key}.txt"));
-    let plan = match load_plan(&plan_path)
+    let mut checking = None;
+    let mut plan = match load_plan(&plan_path)
         .and_then(|mut plan| {
             refresh_plan(&mut plan, &plan_path, work, &tc.rattle, &stdlib_key).then_some(plan)
         })
@@ -186,6 +205,7 @@ pub(super) fn try_local_rattle(
                 &plan_key,
                 work,
                 verbose,
+                may_be_early.then_some(&mut checking),
             )? {
                 PlanBuild::Ready(built) => {
                     if built.reusable {
@@ -201,12 +221,17 @@ pub(super) fn try_local_rattle(
     let stage_units = plan.stage_dir.join("units");
     let origins = plan.origins.clone();
     let told = Cell::new(None);
+    let (is_checking, held) = (checking.is_some(), RefCell::new(Vec::new()));
     let rewrite = |buf: &mut Vec<u8>| {
         if let Some(it) = Foreign::told_in(buf) {
             told.set(Some(it));
             buf.clear();
         }
         rewrite_staged_paths(buf, &stage_units, &origins);
+        if is_checking {
+            // Cargo's own words on a bad program are the better ones, so they get to come first.
+            held.borrow_mut().append(buf);
+        }
     };
 
     let is_lib = request.lib
@@ -246,14 +271,25 @@ pub(super) fn try_local_rattle(
             // The daemon has compiled everything by now, so it only has to link.
             Some(image) if first.is_err() && told.get() == Some(Foreign::Wanted) => {
                 told.set(None);
-                image::link(&image)?;
-                run()
+                image::link(&image).and_then(|()| run())
             }
             _ => first,
         }
     } else {
         daemon::run_direct_once(&spec, Some(&rewrite))
     };
+    let elapsed = build_started.elapsed().as_secs_f64();
+    if let Some(checking) = checking {
+        let (is_same, (_, said)) = checking.finish()?;
+        if !is_same {
+            return build_here(request, host_cfg, work, verbose, false);
+        }
+        plan.set_scripts(said);
+        if plan.reusable {
+            save_plan(&plan_path, &plan)?;
+        }
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), &held.borrow());
+    }
     // The compiler links only once every crate has compiled, and a library is not linked.
     let is_only_unlinked = is_lib && told.get() == Some(Foreign::Missing);
     if let Err(err) = run_result.or_else(|err| if is_only_unlinked { Ok(()) } else { Err(err) }) {
@@ -279,10 +315,9 @@ pub(super) fn try_local_rattle(
             }
         }
         let _ = fs::remove_file(&plan_path);
-        return try_local_rattle(request, host_cfg, work, verbose);
+        return build_here(request, host_cfg, work, verbose, may_be_early);
     }
 
-    let elapsed = build_started.elapsed().as_secs_f64();
     if elapsed < 1.0 {
         eprintln!(
             "danger: {} (unproved) back end {:.1} ms",
@@ -370,6 +405,7 @@ pub(super) fn watch_local_rattle(
                 &plan_key,
                 work,
                 verbose,
+                None,
             )? {
                 PlanBuild::Ready(built) => {
                     if built.reusable {
@@ -455,6 +491,9 @@ fn compute_key(
     sha256_bytes(s.as_bytes())[..24].to_string()
 }
 
+/// Puts Cargo's check of the root package in `checking` if it still runs. After an error it has ended, and
+/// its own error comes first.
+#[allow(clippy::too_many_arguments)]
 fn build_plan(
     request: &Request,
     tc: &backend::LocalToolchain,
@@ -463,6 +502,36 @@ fn build_plan(
     plan_key: &str,
     work: &Path,
     verbose: bool,
+    checking: Option<&mut Option<scripts::Checking>>,
+) -> Result<PlanBuild, String> {
+    let is_early = checking.is_some();
+    let mut started = None;
+    let built = make_plan(request, tc, stdlib_key, stdlib_specs, plan_key, work, verbose, is_early, &mut started);
+    match (&built, checking) {
+        (Ok(PlanBuild::Ready(_)), Some(checking)) => *checking = started,
+        _ => {
+            if let Some(started) = started {
+                let (is_same, _) = started.finish()?;
+                if !is_same {
+                    return make_plan(request, tc, stdlib_key, stdlib_specs, plan_key, work, verbose, false, &mut None);
+                }
+            }
+        }
+    }
+    built
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_plan(
+    request: &Request,
+    tc: &backend::LocalToolchain,
+    stdlib_key: &str,
+    stdlib_specs: &[String],
+    plan_key: &str,
+    work: &Path,
+    verbose: bool,
+    is_early: bool,
+    checking: &mut Option<scripts::Checking>,
 ) -> Result<PlanBuild, String> {
     let rattle_path = &tc.rattle;
     let platform = metadata::TargetPlatform::for_build(request.target, true);
@@ -490,14 +559,14 @@ fn build_plan(
     } else {
         units_initial.last().map(|u| u.target.name.clone())
     };
-    let (report, scripts_said) = scripts::remembered(
-        &graph,
-        work,
-        &request.selection,
-        bin_name.as_deref(),
-        request.release,
-        has_dg,
-    )?;
+    let (work_bin, selection) = (bin_name.as_deref(), &request.selection);
+    let (report, scripts_said) = if is_early {
+        let (remembered, still_runs) = scripts::begin(&graph, work, selection, work_bin, request.release, has_dg)?;
+        *checking = still_runs;
+        remembered
+    } else {
+        scripts::remembered(&graph, work, selection, work_bin, request.release, has_dg, None)?
+    };
     graph.narrow_to_artifacts(&report.artifacts);
     let mut outputs = report.outputs;
     if foreign_marker(work, plan_key).is_file() {

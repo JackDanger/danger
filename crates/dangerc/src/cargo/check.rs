@@ -292,6 +292,7 @@ pub(crate) fn prepare_check(
         bin_name.as_deref(),
         false,
         !rust,
+        None,
     )?;
     graph.narrow_to_artifacts(&report.artifacts);
     let outputs = report.outputs;
