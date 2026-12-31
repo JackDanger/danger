@@ -88,16 +88,27 @@ def render_nav(ports: list[dict[str, Any]], active_slug: str | None, depth: int)
 
 
 def render_hub(ports: list[dict[str, Any]]) -> str:
+    live_ports = [p for p in ports if p.get("status") == "live"]
+    primary = live_ports[0] if live_ports else None
+    pstats = compute_stats(primary) if primary else None
+
     cards: list[str] = []
     for p in ports:
         name = html.escape(p["name"])
         summary = p.get("card_summary", "")
         if p.get("status") == "live":
             sha = p["branches"]["danger"]["sha"]
+            st = compute_stats(p)
+            rust_gain = abs(st["best_vs_rust"])
+            c_gain = abs(st["best_vs_c"])
             cards.append(
                 f"""        <article class="port-card featured">
           <span class="badge live">LIVE</span>
           <h2 style="margin:0;">{name}</h2>
+          <div class="card-metrics">
+            <span class="card-metric">Up to {rust_gain:.1f}% faster than Rust</span>
+            <span class="card-metric">Up to {c_gain:.1f}% faster than C</span>
+          </div>
           <p style="margin:0;color:var(--muted);">
             {summary}
           </p>
@@ -118,6 +129,28 @@ def render_hub(ports: list[dict[str, Any]]) -> str:
         </article>"""
             )
 
+    hero_kpis = ""
+    if primary and pstats:
+        pname = html.escape(primary["name"])
+        rust_gain = abs(pstats["best_vs_rust"])
+        c_gain = abs(pstats["best_vs_c"])
+        models = html.escape(str(primary.get("models_proved", "")))
+        hero_kpis = f"""      <div class="kpi-strip">
+        <div class="kpi win">
+          <span class="kpi-val">-{rust_gain:.1f}%</span>
+          <span class="kpi-lbl">faster than Rust on {pname}</span>
+        </div>
+        <div class="kpi win">
+          <span class="kpi-val">-{c_gain:.1f}%</span>
+          <span class="kpi-lbl">faster than Stock C on {pname}</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-val">{models}</span>
+          <span class="kpi-lbl">concurrency models proved</span>
+        </div>
+      </div>"""
+
+    prompt_text = "Use JackDanger/danger to fix the concurrency issues in any of the programs I work on"
     nav = render_nav(ports, active_slug=None, depth=0)
     cards_html = "\n\n".join(cards)
     return f"""<!doctype html>
@@ -125,7 +158,7 @@ def render_hub(ports: list[dict[str, Any]]) -> str:
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Danger Ports</title>
+  <title>Danger Ports — Faster than Rust. Faster than C.</title>
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
@@ -139,13 +172,23 @@ def render_hub(ports: list[dict[str, Any]]) -> str:
   </header>
 
   <main class="container">
+    <div class="prompt-banner">
+      <div class="prompt-label">Paste this into your coding agent</div>
+      <div class="prompt-row">
+        <div class="prompt-text" id="agent-prompt">{html.escape(prompt_text)}</div>
+        <button class="copy-btn" type="button" id="copy-prompt-btn">Copy prompt</button>
+      </div>
+    </div>
+
     <section class="hero">
-      <h1>Real C programs ported to Danger.</h1>
+      <span class="eyebrow">Formally proved · Compiled to native LLVM</span>
+      <h1>Faster than Rust. Faster than C.</h1>
       <p class="lead">
-        We're taking well-known C codebases, moving their tricky parts into
-        <a href="https://github.com/JackDanger/danger">Danger</a>, proving them,
-        and measuring how fast they actually run next to stock C, Rust, and Rattle.
+        Real C programs ported to <a href="https://github.com/JackDanger/danger">Danger</a>,
+        exhaustively checked for concurrency bugs, and benchmarked head-to-head against
+        stock C, cross-LTO Rust, and Rattle on ARM, Intel, and AMD.
       </p>
+{hero_kpis}
     </section>
 
     <section>
@@ -154,6 +197,36 @@ def render_hub(ports: list[dict[str, Any]]) -> str:
       </div>
     </section>
   </main>
+
+  <script>
+    (function () {{
+      var btn = document.getElementById('copy-prompt-btn');
+      var txt = document.getElementById('agent-prompt');
+      if (!btn || !txt) return;
+      btn.addEventListener('click', function () {{
+        var val = txt.textContent.trim();
+        function done() {{
+          btn.textContent = 'Copied ✓';
+          btn.classList.add('copied');
+          setTimeout(function () {{
+            btn.textContent = 'Copy prompt';
+            btn.classList.remove('copied');
+          }}, 1800);
+        }}
+        if (navigator.clipboard && navigator.clipboard.writeText) {{
+          navigator.clipboard.writeText(val).then(done);
+        }} else {{
+          var ta = document.createElement('textarea');
+          ta.value = val;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          done();
+        }}
+      }});
+    }})();
+  </script>
 </body>
 </html>
 """
