@@ -506,7 +506,7 @@ impl Slim {
         let mut sizes: Vec<usize> = self.shards.iter().zip(&taken).map(|(slots, &taken)| match slots.len() {
             had if !is_nearly_full(had, taken, self.dense) => had,
             had if had < 4096 => had * 2,
-            had => had + had / 4,
+            had => had + had / 2,
         }).collect();
         let more = sizes.iter().sum::<usize>() - self.shards.iter().map(Vec::len).sum::<usize>();
         let fits = most < 1 << self.bits;
@@ -1154,8 +1154,10 @@ impl Shared {
         let hash = hash_block(&[pair]);
         {
             let tree = self.read();
-            if id as usize == tree.roots.len()
-                && tree.roots.tail_has_room(id as usize)
+            if id as usize != tree.roots.len() {
+                return false;
+            }
+            if tree.roots.tail_has_room(id as usize)
                 && (!tree.exact || tree.root_table.can_put(hash, id))
             {
                 let at = id as usize - tree.roots.sealed();

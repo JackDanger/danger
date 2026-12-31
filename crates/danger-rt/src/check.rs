@@ -1880,8 +1880,7 @@ impl<M: Model> Explorer<M> {
     /// Keeps the packed row of the state just admitted, or else the state itself among the recent ones.
     fn keep(&mut self, state: Option<Box<M::State>>, root: Option<tree::Root>, step: (usize, usize, usize), prints: (u64, u64), cursor: usize) -> io::Result<()> {
         if let (Some(kept), Some(root)) = (&mut self.rows, root) {
-            let id = kept.tree.read().root_count();
-            if id + 1 == self.history.len() && u32::try_from(id).ok().is_some_and(|id| kept.tree.admit_root(id, root)) {
+            if u32::try_from(self.history.len() - 1).ok().is_some_and(|id| kept.tree.admit_root(id, root)) {
                 return Ok(());
             }
         }
@@ -2671,11 +2670,14 @@ impl<M: Model> Explorer<M> {
                         // While every state has a root in an exact tree, the roots alone say which state
                         // this is, and the discovery log, which may be on disk, is not read.
                         // One look at the tree both says that it is exact and finds the root, as another thread
-                        // that runs out of room empties the table of roots.
-                        let found = root.zip(self.rows.as_ref()).and_then(|(root, kept)| {
-                            let tree = kept.tree.read();
-                            (tree.is_exact() && tree.root_count() == self.history.len()).then(|| if known.is_some() { known } else { tree.find_root(root) })
-                        });
+                        // that runs out of room empties the table of roots. A state that is known asks for neither.
+                        let found = match known {
+                            Some(_) => Some(known),
+                            None => root.zip(self.rows.as_ref()).and_then(|(root, kept)| {
+                                let tree = kept.tree.read();
+                                (tree.is_exact() && tree.root_count() == self.history.len()).then(|| tree.find_root(root))
+                            }),
+                        };
                         if found.is_none() {
                             if let Some(err) = self.rows.as_ref().and_then(|kept| kept.tree.read().spill_error()) {
                                 return Err(io::Error::other(err));
@@ -2688,9 +2690,7 @@ impl<M: Model> Explorer<M> {
                             (None, Some(root)) if known.is_none() && !self.history.is_lean() => self.prints_of(root).unwrap_or_default(),
                             _ => (0, 0),
                         };
-                        let known = if let Some(known) = known {
-                            Some(known as usize)
-                        } else if let Some(found) = found {
+                        let known = if let Some(found) = found {
                             found.map(|id| id as usize)
                         } else { self.history.find(fp, fp2, |id| {
                             if let (Some(root), Some(kept)) = (root, self.rows.as_ref().filter(|kept| kept.tree.read().has_state(id))) {
