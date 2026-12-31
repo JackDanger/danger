@@ -83,7 +83,7 @@ shared      := "shared" IDENT ":" type ["level" expr {rule}] "=" expr ";"
 rule        := "ascending" | "held" "across" IDENT {"," IDENT} STRING          (S6)
 aux_item    := "aux" IDENT ":" type "=" expr ";"
 effect      := "effect" IDENT "(" [IDENT ":" type ("," IDENT ":" type)*] ")" ["->" type]
-               "by" IDENT "." IDENT ["returns" IDENT] {"waits" | "blocking"} ";"
+               "by" IDENT "." IDENT ["returns" IDENT] {"waits" | "blocking" ["for" expr]} ";"
 param       := "param" IDENT ":" type "=" expr ";"
 restarts    := "restarts" expr ["keeps" IDENT {"," IDENT}] ";"   (one per program; see docs/cli.md)
 variant     := "variant" IDENT ";"
@@ -152,8 +152,9 @@ clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "tot
 |---|---|
 | `shared NAME: T = INIT;` | State shared between threads. `T` is `Sync`. A scalar `T` that the target can make atomic stands for `Atomic<T>`, and an array of them for an array of atomics. `level N` gives a `Mutex` or `RwLock` its level. An array whose length is a `param` is initialized by a closure from index to element, `= \|k\| k as u64`. `#[align(N)]` on the item sets its alignment. |
 | `shared lanes: Semaphore level 3 = 16;` | A count of free units under a lock, `16` at the start: the capacity, a literal or a `param`. Only `acquire` takes and gives units; a claim reads the free ones as `*lanes`. A semaphore's level orders its wait as a lock's does (S6). |
-| `level N ascending`, `level N held across E, .. "WHY"` | On an array of locks, its elements may nest in ascending index order. On a lock or semaphore, it may be held across the `blocking` effects named, for the reason given (S6). `#[host("NAME")]` gives a lock the C++ name `danger locks --header` writes. |
+| `level N ascending`, `level N held across E, .. "WHY"` | On an array of locks, its elements may nest in ascending index order. On a lock or semaphore, it may be held across the `blocking` effects named, for the reason given (S6). `held across sleep` lets time pass under it: `sleep for D` and `wait .. for D` (S6). `#[host("NAME")]` gives a lock the C++ name `danger locks --header` writes, `#[host(class = "C", name = "M")]` makes it the member `M` of the class `C`. |
 | `effect .. by S.a blocking;` | The host's call may take unbounded time: a Keeper or S3 request, a wait for a pool. No leveled lock is held across it unless the lock says `held across` it (S6). |
+| `effect .. by S.a blocking for D;` | In a model with a `clock`, each call takes up to `D` ticks, chosen by the explorer, before its action: a convoy behind a lock held across it is measured with `within K ticks` ([host.md](host.md#time-under-a-lock)). |
 | `aux NAME: T = INIT;` | State that only the model runs. Erased from every native build. |
 | `param NAME: T = V;` | A constant in native builds. In a model build it is a value fixed before the first step, which a `model` block may override. It may not appear in a type or a const generic, except as the length of a `shared`, `aux` or local array declared with it. |
 | `variant NAME;` | A `bool` that is `false` unless selected (`danger run --variant NAME`, or an `expect` list). A constant in native builds, a start-up value in model builds. |
@@ -307,7 +308,7 @@ ordering    := "relaxed" | "acquire" | "release" | "acqrel" | "seqcst"
 place       := (IDENT | "self") {"." IDENT | "[" expr "]"}
 
 lock        := "lock" IDENT "=" place ["until" cond] block
-acquire     := "acquire" IDENT ["(" expr ")"] block                          (a `Semaphore`, S6)
+acquire     := "acquire" IDENT ["(" expr ")"] ["for" expr] block ["else" block]   (a `Semaphore`, S6; `for D`: gives up after D ticks)
 receive     := "receive" "{" {arm} [timeout] "}"
 arm         := pattern ["from" IDENT] ["if" expr] "=>" block | defer
 send        := "send" "to" expr ":" expr ";"
@@ -491,6 +492,21 @@ when it compiles, and a tie to the C++ (`danger locks`, [cli.md](cli.md#host-loc
   general ban on non-total calls stays unchecked by the prototype (see below), because totality of
   a plain function is a proof obligation, not a property of the host. A `waits` effect is a wait in
   the model and stays banned under a leveled lock, with or without an exception.
+- **Time under a lock.** In a model with a `clock`, `effect .. blocking for D` makes each call take
+  up to `D` ticks, and the exception for it is the same `held across E`. `sleep for D` and a timed
+  `wait CV .. for D` may wait under a leveled lock that says `held across sleep "WHY"`. A wait for
+  the clock always ends: a timer is armed, and the clock holds only the host's leaf lock, so it adds
+  no edge to the argument below, only time to the waits behind the lock.
+- **Timed acquires.** `acquire lanes(k) for D { .. } else { .. }` waits at most `D` ticks for the
+  units, then runs the `else` block. Its wait is the semaphore's leveled acquisition, ordered as
+  `acquire` is; a release wakes it at once.
+- **A join under a lock.** `join POOL` while leveled locks are held waits for POOL's jobs, so it is
+  legal only when every lock a job of POOL takes is leveled and strictly below every lock held, and
+  a job waits for nothing but such locks (a semaphore's units) and the clock (with `held across
+  sleep` or `held across E` on each held lock, as if the joiner held them across the job's waits).
+  The join's key then sits just below the held keys and above every key the jobs take. Anything
+  else is a compile error that names the job's statement. An untimed `wait`, `deactivate`, and a
+  `join` whose jobs break these rules stay banned under a leveled lock.
 
 Why no deadlock, for any size. Give each acquisition the key `(level, -index)`, with index 0 for
 a lock that is not an element and for a semaphore, ordered lexicographically. The rules above make
@@ -501,7 +517,9 @@ it wants is held by threads of the set (for a semaphore: enough units are out, s
 the capacity), and each holds `w`, so each is waiting for a key below `w`: a contradiction. The
 argument uses no bound on threads, elements or units. A blocking effect is a step that always ends
 in the model, so it adds no wait to the argument; its exception says only that the host may stall
-behind it. Not covered: starvation (a waiter overtaken forever; state it as a `property` with
+behind it. A join under a lock (above) is a wait for a key below the held ones whose holders, the
+jobs, wait only for lower keys or the clock, so the least waiter of a stuck set is still waiting for
+something held by threads that wait for less. Not covered: starvation (a waiter overtaken forever; state it as a `property` with
 fairness), an unleveled lock (outside the rules), and what the host does that the model does not
 say (the trace replay checks a run of it).
 

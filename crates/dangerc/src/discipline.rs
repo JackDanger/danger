@@ -48,7 +48,17 @@ pub struct Rules {
     ascending: bool,
     across: Option<Across>,
     semaphore: bool,
-    pub host: Option<String>,
+    pub host: Option<Host>,
+}
+
+/// `#[host("NAME")]`, or `#[host(class = "C", name = "M")]`: the C++ object a lock stands for. A
+/// lock with a class is the member `M` of `C` (by default the lock's own name), `C::M` in a trace,
+/// and the header orders it against the other members of `C` by their own names, and against
+/// those of other classes by qualified names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Host {
+    pub name: String,
+    pub class: Option<String>,
 }
 
 impl Rules {
@@ -98,14 +108,27 @@ impl Rules {
     }
 }
 
-/// `#[host("NAME")]`: the C++ name of a lock.
-pub fn host_attribute(group: &[Token]) -> Option<String> {
-    match group {
-        [hash, open, word, l, name, r, close] if hash.is("#") && open.is("[") && word.is("host") && l.is("(") && r.is(")") && close.is("]") && name.text.starts_with('"') => {
-            Some(name.text.trim_matches('"').to_string())
-        }
-        _ => None,
+/// `#[host("NAME")]` or `#[host(class = "C"[, name = "M"])]`: the C++ name of a lock. `Some(Err)` is
+/// a `#[host(..)]` written wrong.
+pub fn host_attribute(group: &[Token]) -> Option<std::result::Result<Host, String>> {
+    let [hash, open, word, l, inner @ .., r, close] = group else { return None };
+    if !(hash.is("#") && open.is("[") && word.is("host") && l.is("(") && r.is(")") && close.is("]")) {
+        return None;
     }
+    let string = |t: &Token| t.text.starts_with('"').then(|| t.text.trim_matches('"').to_string());
+    if let [name] = inner {
+        return Some(string(name).map(|name| Host { name, class: None }).ok_or_else(|| "`#[host(\"NAME\")]` names the C++ object in a string".to_string()));
+    }
+    let (mut class, mut member) = (None, None);
+    for part in crate::sugar::split_top(inner, ",") {
+        match part.as_slice() {
+            [key, eq, value] if eq.is("=") && key.is("class") && string(value).is_some() => class = string(value),
+            [key, eq, value] if eq.is("=") && key.is("name") && string(value).is_some() => member = string(value),
+            _ => return Some(Err("a lock's host is `#[host(\"NAME\")]` or `#[host(class = \"CLASS\", name = \"MEMBER\")]`".to_string())),
+        }
+    }
+    let Some(class) = class else { return Some(Err("`#[host(name = ..)]` needs its `class = \"CLASS\"`: or write `#[host(\"NAME\")]`".to_string())) };
+    Some(Ok(Host { name: member.unwrap_or_default(), class: Some(class) }))
 }
 
 /// The discipline of every lock of a program.
@@ -119,6 +142,8 @@ pub struct Discipline {
     pub semaphores: BTreeMap<String, Tokens>,
     /// The C++ name of a lock, where it is not the lock's own.
     pub host: BTreeMap<String, String>,
+    /// The C++ class and member of a lock that `#[host(class = ..)]` names.
+    pub class: BTreeMap<String, (String, String)>,
 }
 
 impl Discipline {
@@ -152,7 +177,16 @@ impl Discipline {
             self.semaphores.insert(name.clone(), shared.init.clone());
         }
         if let Some(host) = rules.host {
-            self.host.insert(name.clone(), host);
+            match host.class {
+                Some(class) => {
+                    let member = if host.name.is_empty() { name.clone() } else { host.name };
+                    self.host.insert(name.clone(), format!("{class}::{member}"));
+                    self.class.insert(name.clone(), (class, member));
+                }
+                None => {
+                    self.host.insert(name.clone(), host.name);
+                }
+            }
         }
         Ok(())
     }
@@ -182,7 +216,10 @@ fn plain(line: u32, source: &str, kind: StmtKind) -> Stmt {
 /// `acquire POOL(UNITS) { BODY }` as the statements the rest of the compiler knows: a lock that waits
 /// until the units are free and takes them, the body, and a lock that gives them back. `sema` knows
 /// the pair by its guards' names.
-pub fn acquire(pool: &str, units: Tokens, body: Vec<Stmt>, n: usize, line: u32) -> Result<Vec<Stmt>> {
+///
+/// `taken`: a timed acquire took the units already, so the first lock only marks where they are held.
+/// `hook`: the function that wakes the semaphore's timed acquirers, called at the release.
+pub fn acquire(pool: &str, units: Tokens, body: Vec<Stmt>, n: usize, line: u32, taken: bool, hook: Option<&str>) -> Result<Vec<Stmt>> {
     if units.is_empty() {
         return Err(Error::at(line, format!("`acquire {pool}()` takes no units: write `acquire {pool} {{ .. }}` for one")));
     }
@@ -193,13 +230,14 @@ pub fn acquire(pool: &str, units: Tokens, body: Vec<Stmt>, n: usize, line: u32) 
     let count_let = plain(line, "", StmtKind::Let { name: count.clone(), ty: Some(toks("u64", line)), mutable: false, aux: false, rhs: Rhs::Expr(cast) });
     let rust = |text: &str| plain(line, "", StmtKind::Rust(toks(text, line)));
     let positive = rust(&format!("assert!({count} > 0, \"`acquire {pool}` takes no units\");"));
-    let taken = plain(
-        line,
-        &format!("acquire {pool}"),
-        StmtKind::Lock { guard: take.clone(), lock: pool.into(), index: None, until: Some(toks(&format!("*{take} >= {count}"), line)), body: vec![rust(&format!("*{take} -= {count};"))] },
-    );
-    let given = plain(line, &format!("release {pool}"), StmtKind::Lock { guard: give.clone(), lock: pool.into(), index: None, until: None, body: vec![rust(&format!("*{give} += {count};"))] });
-    Ok(vec![count_let, positive, plain(line, "", StmtKind::Block(vec![taken, plain(line, "", StmtKind::Block(body)), given]))])
+    let (until, took) = if taken { ("true".to_string(), Vec::new()) } else { (format!("*{take} >= {count}"), vec![rust(&format!("*{take} -= {count};"))]) };
+    let taking = plain(line, &format!("acquire {pool}"), StmtKind::Lock { guard: take.clone(), lock: pool.into(), index: None, until: Some(toks(&until, line)), body: took });
+    let mut back = vec![rust(&format!("*{give} += {count};"))];
+    if let Some(hook) = hook {
+        back.push(plain(line, "", StmtKind::Lock { guard: "__h".into(), lock: "__host".into(), index: None, until: None, body: vec![rust(&format!("{hook}(&mut *__h);"))] }));
+    }
+    let given = plain(line, &format!("release {pool}"), StmtKind::Lock { guard: give.clone(), lock: pool.into(), index: None, until: None, body: back });
+    Ok(vec![count_let, positive, plain(line, "", StmtKind::Block(vec![taking, plain(line, "", StmtKind::Block(body)), given]))])
 }
 
 /// The pool and the units of a block that `acquire` wrote, with its body.
@@ -218,6 +256,10 @@ pub fn units_local(n: &str) -> String {
 pub fn check_declarations(program: &Program) -> Result<()> {
     for (lock, across) in &program.discipline.across {
         for name in &across.effects {
+            // `sleep`: time passing under the lock, in `sleep for D` and `wait .. for D`.
+            if name == "sleep" && !program.effects.iter().any(|e| e.name == "sleep") {
+                continue;
+            }
             match program.effects.iter().find(|e| &e.name == name) {
                 None => return Err(Error::at(across.line, format!("`{lock}` is `held across {name}`, and no effect of that name is declared"))),
                 Some(e) if !e.blocking => {
@@ -374,6 +416,8 @@ pub struct Lock {
     pub capacity: Option<String>,
     pub across: Option<Across>,
     pub host: String,
+    /// `#[host(class = ..)]`: the C++ class and member.
+    pub class: Option<(String, String)>,
     pub line: u32,
 }
 
@@ -405,11 +449,13 @@ pub fn locks(program: &Program) -> Vec<Lock> {
                 capacity: d.semaphores.get(&s.name).map(|c| render(c)),
                 across: d.across.get(&s.name).cloned(),
                 host: d.host.get(&s.name).cloned().unwrap_or_else(|| s.name.clone()),
+                class: d.class.get(&s.name).cloned(),
                 line: s.line,
             })
         })
-        // The lock of a spec's state is the checker's, not the host's.
-        .filter(|l| !program.effects.iter().any(|e| e.spec == l.name))
+        // The lock of a spec's state is the checker's, not the host's, and so are the compiler's
+        // own (`__host`, src/parser/host.rs).
+        .filter(|l| !program.effects.iter().any(|e| e.spec == l.name) && !l.name.starts_with("__"))
         .collect()
 }
 
@@ -447,6 +493,10 @@ fn visit(program: &Program, proc: &str, body: &[Stmt], held: &mut Vec<String>, u
                         uses.across.insert((h.clone(), effect.name.clone(), proc.to_owned(), s.line));
                     }
                 }
+                continue;
+            }
+            // The compiler's own locks (`__host`) are no lock of the host's.
+            if lock.starts_with("__") {
                 continue;
             }
             if let Some(outer) = held.last() {
@@ -598,10 +648,17 @@ pub fn header(file: &str, program: &Program) -> String {
     out.push_str(
         "//
 // DANGER_LOCK_ORDER_<lock> goes on the declaration of a mutex member, `std::mutex m DANGER_LOCK_ORDER_m;`:
-// it says the mutex is acquired after every lock of a higher level (Clang: -Wthread-safety-beta checks it).
-// DANGER_EXCLUDES_<effect> goes on the function that performs a blocking effect: no lock that may not be
-// held across it can be held at its call (Clang: -Wthread-safety). Both name members of one class; an
-// array of locks or a semaphore has no such name, and only `danger locks --trace` checks it.
+// it says the mutex is acquired after every lock of a higher level of its own class (Clang:
+// -Wthread-safety-beta checks it). A lock declared `#[host(class = \"C\", name = \"m\")]` is the member
+// `m` of `C`; one with `#[host(\"NAME\")]` or none is in no class, and is named as written.
+// DANGER_LOCK_AFTER_<lock>_<Class> and DANGER_LOCK_BEFORE_<lock>_<Class> order it against the locks of
+// another class (GLOBAL: those in no class), by qualified names: put the one that names the class
+// declared earlier on the member of the class declared later, since Clang needs the class it names
+// complete. DANGER_EXCLUDES_<effect> goes on the function that performs a blocking effect: no lock in
+// no class that may not be held across it can be held at its call (Clang: -Wthread-safety), and
+// DANGER_EXCLUDES_<effect>_IN_<Class> does the same for a method of that class and its own members.
+// Clang cannot say that no member of another object is held at a call, nor order an array of locks or
+// a semaphore: `danger locks --trace` checks those, and danger::locks::may_take is the order at run time.
 // DANGER_BLOCKING_EFFECTS(X) and DANGER_HELD_ACROSS_<lock>(X) list the effects, and lock_names,
 // lock_levels and effect_names are what a host lock trace writes.
 #pragma once
@@ -609,24 +666,45 @@ pub fn header(file: &str, program: &Program) -> String {
 
 #if defined(__clang__)
 #define DANGER_TSA_ACQUIRED_AFTER(...) __attribute__((acquired_after(__VA_ARGS__)))
+#define DANGER_TSA_ACQUIRED_BEFORE(...) __attribute__((acquired_before(__VA_ARGS__)))
 #define DANGER_TSA_EXCLUDES(...) __attribute__((locks_excluded(__VA_ARGS__)))
 #else
 #define DANGER_TSA_ACQUIRED_AFTER(...)
+#define DANGER_TSA_ACQUIRED_BEFORE(...)
 #define DANGER_TSA_EXCLUDES(...)
 #endif
 
 ",
     );
-    // A scalar mutex of the host: what an attribute can name.
+    // A scalar mutex of the host: what an attribute can name. Its class, and its name in it and
+    // outside it.
     let named: Vec<&Lock> = all.iter().filter(|l| l.kind == "mutex" && l.level.is_some()).collect();
+    let class_of = |l: &Lock| l.class.as_ref().map(|c| c.0.clone());
+    let inside = |l: &Lock| l.class.as_ref().map_or(l.host.clone(), |c| c.1.clone());
+    let classes: BTreeSet<Option<String>> = named.iter().map(|l| class_of(l)).collect();
+    let class_id = |c: &Option<String>| c.as_ref().map_or("GLOBAL".to_string(), |c| ident_of(c));
     for l in &all {
         let id = ident_of(&l.name);
-        let above: Vec<&str> = named.iter().filter(|h| h.level > l.level && l.level.is_some()).map(|h| h.host.as_str()).collect();
         let level = l.level.map_or("no level".to_string(), |v| format!("level {v}"));
+        let above: Vec<String> = named.iter().filter(|h| h.level > l.level && l.level.is_some() && class_of(h) == class_of(l)).map(|h| inside(h)).collect();
         if above.is_empty() || l.kind != "mutex" {
             writeln!(out, "#define DANGER_LOCK_ORDER_{id} /* {}, {level} */", l.kind).unwrap();
         } else {
             writeln!(out, "#define DANGER_LOCK_ORDER_{id} DANGER_TSA_ACQUIRED_AFTER({}) /* {level} */", above.join(", ")).unwrap();
+        }
+        if l.kind != "mutex" || l.level.is_none() {
+            continue;
+        }
+        for other in classes.iter().filter(|c| **c != class_of(l)) {
+            let theirs: Vec<&&Lock> = named.iter().filter(|h| class_of(h) == *other).collect();
+            let higher: Vec<&str> = theirs.iter().filter(|h| h.level > l.level).map(|h| h.host.as_str()).collect();
+            let lower: Vec<&str> = theirs.iter().filter(|h| h.level < l.level).map(|h| h.host.as_str()).collect();
+            if !higher.is_empty() {
+                writeln!(out, "#define DANGER_LOCK_AFTER_{id}_{} DANGER_TSA_ACQUIRED_AFTER({})", class_id(other), higher.join(", ")).unwrap();
+            }
+            if !lower.is_empty() {
+                writeln!(out, "#define DANGER_LOCK_BEFORE_{id}_{} DANGER_TSA_ACQUIRED_BEFORE({})", class_id(other), lower.join(", ")).unwrap();
+            }
         }
     }
     out.push('\n');
@@ -637,11 +715,20 @@ pub fn header(file: &str, program: &Program) -> String {
         writeln!(out, "#define DANGER_HELD_ACROSS_{}(X){}", ident_of(&l.name), list(effects)).unwrap();
     }
     for e in &blocking {
-        let excluded: Vec<&str> = named.iter().filter(|l| !program.discipline.held_across(&l.name, &e.name)).map(|l| l.host.as_str()).collect();
-        if excluded.is_empty() {
+        for class in &classes {
+            let excluded: Vec<String> = named.iter().filter(|l| class_of(l) == *class && !program.discipline.held_across(&l.name, &e.name)).map(|l| inside(l)).collect();
+            let name = match class {
+                None => format!("DANGER_EXCLUDES_{}", e.name),
+                Some(c) => format!("DANGER_EXCLUDES_{}_IN_{}", e.name, ident_of(c)),
+            };
+            if excluded.is_empty() {
+                writeln!(out, "#define {name}").unwrap();
+            } else {
+                writeln!(out, "#define {name} DANGER_TSA_EXCLUDES({})", excluded.join(", ")).unwrap();
+            }
+        }
+        if !classes.contains(&None) {
             writeln!(out, "#define DANGER_EXCLUDES_{}", e.name).unwrap();
-        } else {
-            writeln!(out, "#define DANGER_EXCLUDES_{} DANGER_TSA_EXCLUDES({})", e.name, excluded.join(", ")).unwrap();
         }
     }
     let q = crate::cli::quoted;
@@ -660,6 +747,17 @@ pub fn header(file: &str, program: &Program) -> String {
     writeln!(out, "enum class Effect : std::uint32_t {{ {} }};", effects.iter().enumerate().map(|(k, e)| format!("{} = {k}", e.name)).collect::<Vec<_>>().join(", ")).unwrap();
     table(&mut out, "const char * effect_names", effects.iter().map(|e| q(&e.name)).collect());
     table(&mut out, "bool effect_blocking", effects.iter().map(|e| e.blocking.to_string()).collect());
+    if !all.is_empty() {
+        out.push_str(
+            "/// Whether a thread that holds `held` may take `taken` and wait for it: a strictly lower level, as the\n\
+             /// model's rules say, for locks of any class. A lock with no level is in no order. Two elements of an\n\
+             /// array, and a `try` that never waits, are for `danger locks --trace` to judge.\n\
+             inline constexpr bool may_take(Lock held, Lock taken)\n{\n    \
+             auto outer = lock_levels[static_cast<std::uint32_t>(held)];\n    \
+             auto inner = lock_levels[static_cast<std::uint32_t>(taken)];\n    \
+             return outer == UINT32_MAX || (inner != UINT32_MAX && inner < outer);\n}\n",
+        );
+    }
     out.push_str("}\n");
     out
 }

@@ -157,3 +157,106 @@ fn the_header_orders_the_mutexes_for_clang_and_excludes_them_from_blocking_calls
     let (ok, text) = compile(true);
     assert!(!ok && text.contains("mutex 'merge_mutex' must be acquired before 'state_mutex'") && text.contains("cannot call function 's3_put' while mutex 'state_mutex' is held"), "{text}");
 }
+
+#[test]
+fn the_header_orders_mutexes_of_two_classes_and_hides_the_compilers_own_lock() {
+    let model = scratch(
+        "two_classes.dg",
+        "clock;\n\
+         spec K { var z: u64 = 0; action multi() { z = z + 1; } }\n\
+         effect keeper_multi() by K.multi blocking;\n\
+         #[host(class = \"Replica\", name = \"alloc_mutex\")]\n\
+         shared alloc: Mutex<u64> level 45 held across keeper_multi \"the allocation's requests run under it\" = 0;\n\
+         #[host(class = \"KeeperSessions\", name = \"mutex\")]\n\
+         shared sessions: Mutex<u64> level 36 = 0;\n\
+         #[host(class = \"Replica\")]\n\
+         shared session_mutex: Mutex<u64> level 12 = 0;\n\
+         proc a { lock g = alloc { keeper_multi(); lock k = sessions { lock s = session_mutex { } } } sleep for 1; }\n\
+         expect [] => pass;\n",
+    );
+    let (code, header, err) = run(&["locks", model.to_str().unwrap(), "--header", "-"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!header.contains("__host"), "{header}");
+    for said in [
+        "#define DANGER_LOCK_ORDER_session_mutex DANGER_TSA_ACQUIRED_AFTER(alloc_mutex) /* level 12 */",
+        "#define DANGER_LOCK_AFTER_sessions_Replica DANGER_TSA_ACQUIRED_AFTER(Replica::alloc_mutex)",
+        "#define DANGER_LOCK_BEFORE_sessions_Replica DANGER_TSA_ACQUIRED_BEFORE(Replica::session_mutex)",
+        "#define DANGER_EXCLUDES_keeper_multi_IN_Replica DANGER_TSA_EXCLUDES(session_mutex)",
+        "inline constexpr bool may_take(Lock held, Lock taken)",
+    ] {
+        assert!(header.contains(said), "{said} in {header}");
+    }
+    let (code, table, err) = run(&["locks", model.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!table.contains("__host"), "{table}");
+    // A trace names a member by its qualified name.
+    let trace = scratch("two_classes.jsonl", "{\"thread\": 1, \"op\": \"acquire\", \"lock\": \"KeeperSessions::mutex\"}\n{\"thread\": 1, \"op\": \"acquire\", \"lock\": \"Replica::alloc_mutex\"}\n");
+    let (code, out, _) = run(&[
+        "locks",
+        model.to_str().unwrap(),
+        "--trace",
+        trace.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "{out}");
+    let Some(clang) = ["clang++", "clang++-21", "clang++-19", "clang++-18"]
+        .into_iter()
+        .find(|c| {
+            std::process::Command::new(c)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+    else {
+        return;
+    };
+    let h = scratch("TwoClasses.h", &header);
+    let source = format!(
+        "#include \"{}\"\n\
+         struct __attribute__((capability(\"mutex\"))) Mutex {{ void lock() __attribute__((acquire_capability())); void unlock() __attribute__((release_capability())); }};\n\
+         void keeper_multi();\n\
+         struct Replica {{\n  Mutex alloc_mutex DANGER_LOCK_ORDER_alloc;\n  Mutex session_mutex DANGER_LOCK_ORDER_session_mutex;\n  void multi() DANGER_EXCLUDES_keeper_multi_IN_Replica;\n}};\n\
+         struct KeeperSessions {{\n  Mutex mutex DANGER_LOCK_ORDER_sessions DANGER_LOCK_AFTER_sessions_Replica DANGER_LOCK_BEFORE_sessions_Replica;\n}};\n\
+         void good(Replica & r, KeeperSessions & k) {{ r.alloc_mutex.lock(); r.multi(); k.mutex.lock(); r.session_mutex.lock(); r.session_mutex.unlock(); k.mutex.unlock(); r.alloc_mutex.unlock(); }}\n\
+         static_assert(danger::locks::may_take(danger::locks::Lock::alloc, danger::locks::Lock::sessions));\n\
+         static_assert(!danger::locks::may_take(danger::locks::Lock::session_mutex, danger::locks::Lock::sessions));\n\
+         #ifdef BAD\n\
+         void across(Replica & r, KeeperSessions & k) {{ k.mutex.lock(); r.alloc_mutex.lock(); r.alloc_mutex.unlock(); k.mutex.unlock(); }}\n\
+         void inner(Replica & r, KeeperSessions & k) {{ r.session_mutex.lock(); k.mutex.lock(); k.mutex.unlock(); r.session_mutex.unlock(); }}\n\
+         void same(Replica & r) {{ r.session_mutex.lock(); r.alloc_mutex.lock(); r.alloc_mutex.unlock(); r.session_mutex.unlock(); }}\n\
+         void put(Replica & r) {{ r.session_mutex.lock(); r.multi(); r.session_mutex.unlock(); }}\n\
+         #endif\n",
+        h.display()
+    );
+    let cpp = scratch("two_classes.cpp", &source);
+    let compile = |bad: bool| {
+        let mut c = std::process::Command::new(clang);
+        c.args([
+            "-std=c++20",
+            "-fsyntax-only",
+            "-Wthread-safety",
+            "-Wthread-safety-beta",
+            "-Werror",
+        ])
+        .arg(&cpp);
+        if bad {
+            c.arg("-DBAD");
+        }
+        let o = c.output().unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let (ok, text) = compile(false);
+    assert!(ok, "{text}");
+    let (ok, text) = compile(true);
+    assert!(!ok, "{text}");
+    for said in [
+        "mutex 'alloc_mutex' must be acquired before 'mutex'",
+        "mutex 'mutex' must be acquired before 'session_mutex'",
+        "mutex 'alloc_mutex' must be acquired before 'session_mutex'",
+        "cannot call function 'multi' while mutex 'r.session_mutex' is held",
+    ] {
+        assert!(text.contains(said), "{said} in {text}");
+    }
+}

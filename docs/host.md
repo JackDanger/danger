@@ -32,9 +32,13 @@ Every form here is sugar. The parser rewrites it into ordinary Danger (`shared`,
 | `callback NAME[(x: u64)] on EVENTS { .. }` | A watch or reply callback |
 | `fire CB(e);` | Queue `CB` on its events thread |
 | `fire CB(e) inline;` | Run `CB` now, on this thread, under whatever it holds: synchronous delivery |
+| `effect E(..) by S.a blocking for D;` | A request that takes up to `D` ticks: a Keeper multi, an S3 PUT |
+| `acquire S(K) for D { .. } else { .. }` | A semaphore's acquire with a deadline: `LaneLease` with a timeout |
 
 In claims: `T.scheduled()`, `T.running()`, `T.active()`, `T.delayed()`, `CV.waiters()`,
-`POOL.free()`, `POOL.queued()`, `POOL.busy()`, `EVENTS.queued()`.
+`POOL.free()`, `POOL.queued()`, `POOL.busy()`, `EVENTS.queued()`, and who holds a lock and who is
+inside a request: `m.held()`, `m.held_by(p)`, `m.held_by(p[k])`, `ms[i].held_by(p)`,
+`p.in_effect(E)`, `p[k].in_effect(E)` ([below](#who-holds-a-lock)).
 
 The examples are the fixtures in `crates/dangerc/tests/fixtures/host_exec/`. Each states its
 verdicts in `expect` lines, and `danger test` runs them.
@@ -78,6 +82,93 @@ exact for the model's values. The ticks the clock takes to reach its first state
 counted.
 
 `within K` without `ticks` keeps its old meaning: a bound on steps, not on time.
+
+## Time under a lock
+
+A lock held across a slow request is a convoy: every thread that wants the lock waits as long as
+the request. `effect E(..) by S.a blocking for D;` makes each call of `E` take up to `D` ticks in a
+model with a clock (the explorer tries every number from 0 to `D`), before its action, while the
+caller holds what it holds. A lock that says `held across E` may be held across it, as for any
+blocking effect, and then the wait behind the lock is a `within K ticks` claim:
+
+```
+effect keeper_multi() by Keeper.multi blocking for REQUEST;
+shared session_mutex: Mutex<u64> level 5 held across keeper_multi "the allocation's request runs under it" = 0;
+property convoy_bounded: reader.at(wants) leads_to reader.at(got) within REQUEST ticks;
+```
+
+`convoy.dg` checks it, and its variant with a request one tick longer breaks it.
+
+`sleep for D` and `wait CV until COND for D` under a leveled lock are refused unless the lock says
+`held across sleep "WHY"`: time passes while it is held, and the reason is listed with the other
+exceptions. A wait without a timeout (`wait CV until COND`, `deactivate T`) stays refused under a
+leveled lock: it may never end. A wait for the clock always ends, since the clock holds no lock but
+the host's leaf, so none of these adds a deadlock to the level argument (S6). In a native build a
+`blocking for D` call takes no model ticks: it is the host's call.
+
+## A semaphore's acquire with a deadline
+
+```
+acquire lanes for WAIT { /* holds a lane */ } else { /* TIMEOUT_EXCEEDED */ }
+acquire lanes(K) for WAIT { .. }            // no `else`: a timeout does nothing
+```
+
+waits at most `WAIT` ticks for the units under the semaphore's lock, and runs the `else` block when
+they did not come. It is a condition-variable wait on the semaphore that every release of it
+notifies, so a release wakes it at once. The wait is the semaphore's leveled acquisition: legal
+under higher locks, and the units it gets are held for the block as `acquire`'s are. A holder that
+lets go at the tick the deadline falls races the timeout, as in C++. `timed_acquire.dg` checks
+both outcomes. A semaphore at level 0 is refused, for its release takes the host's lock, which is at level 0.
+
+## A join under a lock
+
+`join POOL` under a leveled lock is legal when POOL's jobs take only leveled locks strictly below
+every lock the joiner holds, and wait for nothing else but the clock (a timed wait, `sleep` or a
+`blocking for D` call, which each held lock must then say `held across`) and the units of a lower
+semaphore. A job that calls a blocking effect needs `held across` it on the joiner's locks too.
+The join then extends the joiner's chain of acquisitions by the jobs', and the level argument still
+rules out a deadlock. Anything else is refused with the job's statement: a job that takes the held
+lock itself, a lock with no level, a wait with no timeout, a `waits` effect, a `receive`.
+`join_locked.dg` holds a partition's mutex while its fetch jobs take lanes.
+
+## Who holds a lock
+
+A claim reads the explorer's own state, with no holder bit kept by hand:
+
+| Form | True when |
+|---|---|
+| `m.held()` | some thread holds the mutex `m` |
+| `m.held_by(p)`, `m.held_by(p[k])` | the process `p` (any member of a set), or `p[k]`, holds it |
+| `ms[i].held()`, `ms[i].held_by(p)` | the same for an element of an array of locks |
+| `p.in_effect(E)`, `p[k].in_effect(E)` | the thread is inside a call of `E`, a `blocking for D` effect, while its ticks pass |
+
+A task, an events thread or a pool counts as a process (`POOL.in_effect(E)`: any of its workers).
+A semaphore's units have no holder: `*lanes` is how many are free. `in_effect` of an effect with no
+`for D` is refused, since such a call is one step and nothing is ever inside it. A lock held only
+within one step is never seen held: in the coarse atomicity mode a lock block with no interleaving
+point inside is one step. "No convoy" is then generic: `invariant no_convoy: !(b.at(wants) &&
+m.held_by(a) && a.in_effect(keeper_multi));`. `danger prove` refuses these forms.
+
+## Scenarios
+
+A model of several mechanisms is several scenarios, and a proc that does nothing in a scenario still
+takes steps in every interleaving. The pattern that keeps them apart:
+
+```
+param SCEN: u64 = 0;
+model lanes { SCEN = 1; }
+model merge { SCEN = 2; }
+proc insert dormant { .. }           // every scenario proc is `dormant`
+proc main {
+    if SCEN == 1 { start insert; start alter; }
+    if SCEN == 2 { start merge_starter; start part_fate; }
+}
+property lane_wait_bounded: SCEN != 1 || insert.at(wants) leads_to SCEN != 1 || insert.at(got) within 1 ticks;
+expect [] model lanes => pass;
+```
+
+A dormant proc that is never started takes no step, so it adds no interleavings. A claim of one
+scenario names it on both sides (`SCEN != 1 || ..`), or it would be judged, vacuously, in the others.
 
 ## Condition variables
 
@@ -196,6 +287,8 @@ interleavings of its own. A model without any host form is not changed at all.
 - **Explored.** Every host form is checked by `danger check` and `danger test`, over every schedule
   of the model's values. `danger audit` skips the code the host forms generate, and breaks only
   the program's own decisions.
+- **Holder claims.** `m.held_by(p)` and `p.in_effect(E)` read the checker's state: checked, not
+  proved.
 - **Not proved.** `danger prove` refuses a model with host forms, because the generated code uses
   `me` and array writes the prover does not translate. The prover treats an `idle` proc as unfair,
   which is sound, but in practice it does not get that far.

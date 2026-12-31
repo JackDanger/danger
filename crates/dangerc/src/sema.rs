@@ -1911,7 +1911,9 @@ impl Checker<'_> {
                 }
                 if let Some(cond) = until {
                     // A semaphore's wait is a leveled acquisition, ordered as a nested lock is.
-                    if !taking {
+                    if !taking && lock == "__host" {
+                        self.host_wait(guard, s.line)?;
+                    } else if !taking {
                         self.not_under_level("`lock .. until` waits", s.line)?;
                     }
                     self.scoped(std::slice::from_ref(guard), |s| s.real(cond))?;
@@ -2066,6 +2068,101 @@ impl Checker<'_> {
         found.filter(|e| e.blocking)
     }
 
+    /// A wait of the host forms (src/parser/host.rs), which its guard names, under the locks held here:
+    /// `__hs` a timed wait (`sleep for D`, `wait .. for D`), which ends when the clock reaches it, legal
+    /// under a lock that says `held across sleep`; `__hb_E` the ticks of a `blocking for D` effect, legal
+    /// under a lock that says `held across E`; `__hq` a semaphore's timed acquire, ordered by the
+    /// semaphore's lock; `__hj_POOL` a join, legal when POOL's jobs keep below every lock held. Any
+    /// other is a wait that may not end, refused under a leveled lock.
+    fn host_wait(&self, guard: &str, line: u32) -> Result<()> {
+        if self.leveled_lock().is_none() || guard.starts_with("__hq") {
+            return Ok(());
+        }
+        if guard.starts_with("__hs") {
+            return self.held_across_time("sleep", "a timed wait (`sleep for D`, `wait .. for D`)", line);
+        }
+        if let Some(name) = guard.strip_prefix("__hb_") {
+            if let Some(effect) = self.program.effects.iter().find(|e| e.name == name) {
+                return self.not_held_across(effect, line);
+            }
+        }
+        if let Some(pool) = guard.strip_prefix("__hj_") {
+            return self.join_under_level(pool, line);
+        }
+        self.not_under_level("this waits (`wait` without a timeout, `deactivate`)", line)
+    }
+
+    /// Every leveled lock held says `held across WHAT`: time passes in `doing` while they are held.
+    fn held_across_time(&self, what: &str, doing: &str, line: u32) -> Result<()> {
+        let Some(held) = self.locks.iter().rev().find(|h| h.level.is_some() && !self.program.discipline.held_across(&h.lock, what)) else { return Ok(()) };
+        Err(Error::at(
+            line,
+            format!(
+                "{doing} while holding `{}`, a leveled lock: time passes while it is held. To hold it across the wait on purpose, declare `{}` with `held across {what} \"WHY\"`",
+                held.lock, held.lock
+            ),
+        ))
+    }
+
+    /// `join POOL` while leveled locks are held. It waits for POOL's jobs to end, so it extends the
+    /// joiner's chain of acquisitions by theirs: legal when every lock a job takes is leveled and
+    /// strictly below every lock held here, no job waits but for such a lock (a semaphore's units),
+    /// the clock (a timed wait or a `blocking for D` effect, which each held lock must say `held
+    /// across`), and no job calls a blocking effect that a held lock does not say `held across`. Then
+    /// the key of the join sits just below the held keys and above every key a job takes, and the S6
+    /// argument goes through (docs/syntax-v3.md).
+    fn join_under_level(&self, pool: &str, line: u32) -> Result<()> {
+        let Some(worker) = self.program.procs.iter().find(|p| p.name == format!("{pool}_worker")) else { return Ok(()) };
+        let (floor, under) = self.locks.iter().filter_map(|h| h.level.map(|l| (l, h.lock.clone()))).min().expect("a leveled lock is held");
+        let refuse = |why: String, at: u32| Error::at(line, format!("`join {pool}` while holding `{under}` (level {floor}): {why} (line {at}). A join under a leveled lock waits only for jobs that take locks below every lock held and do not wait otherwise"));
+        let mut found: Option<Error> = None;
+        crate::ast::walk(&worker.body, &mut |s| {
+            if found.is_some() {
+                return;
+            }
+            match &s.kind {
+                StmtKind::Lock { guard, lock, until, body, .. } => {
+                    if lock == "__host" {
+                        if until.is_none() || guard.starts_with("__hw") || guard.starts_with("__hq") {
+                            return;
+                        }
+                        let ok = if guard.starts_with("__hs") {
+                            self.held_across_time("sleep", &format!("a job of `{pool}` sleeps or waits with a timeout, and `join {pool}` waits for it"), line).err()
+                        } else if let Some(e) = guard.strip_prefix("__hb_").and_then(|n| self.program.effects.iter().find(|e| e.name == n)) {
+                            self.not_held_across(e, line).err()
+                        } else {
+                            Some(refuse(format!("a job of `{pool}` waits without a timeout (`wait`, `join` or `deactivate`)"), s.line))
+                        };
+                        found = ok;
+                        return;
+                    }
+                    if let Some(effect) = self.program.effects.iter().find(|e| e.spec == *lock && mentions(body, &format!("__dg_eff_{}_take", e.name))) {
+                        if until.is_some() {
+                            found = Some(refuse(format!("a job of `{pool}` calls `{}`, which `waits`", effect.name), s.line));
+                        } else if effect.blocking {
+                            found = self.not_held_across(effect, line).err().map(|_| refuse(format!("a job of `{pool}` calls the blocking effect `{}`, and `{under}` does not say `held across {}`", effect.name, effect.name), s.line));
+                        }
+                        return;
+                    }
+                    match self.symbols.mutexes.get(lock).and_then(|(_, l)| *l) {
+                        None => found = Some(refuse(format!("a job of `{pool}` takes `{lock}`, which has no level"), s.line)),
+                        Some(l) if l >= floor => found = Some(refuse(format!("a job of `{pool}` takes `{lock}` (level {l}), not below `{under}`"), s.line)),
+                        Some(_) if until.is_some() && !guard.starts_with(crate::discipline::ACQUIRE) => {
+                            found = Some(refuse(format!("a job of `{pool}` waits on `{lock}` with `until`"), s.line))
+                        }
+                        Some(_) => {}
+                    }
+                }
+                StmtKind::Receive { .. } => found = Some(refuse(format!("a job of `{pool}` receives"), s.line)),
+                StmtKind::OpStmt(Op::Load { until: Some(_), .. }) | StmtKind::Assign { op: Op::Load { until: Some(_), .. }, .. } => {
+                    found = Some(refuse(format!("a job of `{pool}` waits with `load .. until`"), s.line))
+                }
+                _ => {}
+            }
+        });
+        found.map_or(Ok(()), Err)
+    }
+
     /// No leveled lock or semaphore that does not say `held across EFFECT` is held here.
     fn not_held_across(&self, effect: &Effect, line: u32) -> Result<()> {
         let Some(held) = self.locks.iter().rev().find(|h| h.level.is_some() && !self.program.discipline.held_across(&h.lock, &effect.name)) else { return Ok(()) };
@@ -2203,4 +2300,11 @@ proc q {
     assert!(err.message.contains("`let a`"), "missing `let a`: {}", err.message);
     assert!(err.message.contains("`let b`"), "missing `let b`: {}", err.message);
     assert!(err.message.contains("`let c`"), "missing `let c`: {}", err.message);
+}
+
+/// Whether a statement of `body` names `word`.
+fn mentions(body: &[Stmt], word: &str) -> bool {
+    let mut found = false;
+    walk(body, &mut |s| found |= s.tokens().iter().any(|t| t.iter().any(|t| t.is(word))));
+    found
 }

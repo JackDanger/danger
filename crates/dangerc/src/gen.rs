@@ -663,6 +663,8 @@ pub fn state_view(program: &Program, symbols: &Symbols, state: &str) -> String {
     }
     for name in symbols.mutexes.keys() {
         writeln!(out, "let {name} = &{state}.g.{name};").unwrap();
+        // Who holds it, for `m.held()` and `m.held_by(p)` (src/parser/holders.rs).
+        writeln!(out, "let {name}__owner = {state}.g.{name}__owner;").unwrap();
     }
     for (name, ty) in &symbols.auxes {
         if is_copy_prim(ty) {

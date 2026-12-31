@@ -555,6 +555,9 @@ pub struct Effect {
     /// `blocking`: the host's call may take unbounded time (a network request, a pool's wait). A
     /// leveled lock is not held across it unless the lock says `held across` it (src/discipline.rs).
     pub blocking: bool,
+    /// `blocking for D`: in the model a call takes up to `D` ticks of the clock, chosen by the
+    /// explorer, before its action: what a lock held across it costs the threads that wait for it.
+    pub ticks: Option<Tokens>,
     pub line: u32,
 }
 

@@ -85,6 +85,55 @@ fn a_keeper_leader_lock_hands_over_at_expiry_through_the_watch() {
 }
 
 #[test]
+fn a_convoy_behind_a_lock_held_across_a_slow_request_is_bounded_in_ticks() {
+    expectations_hold("convoy.dg");
+    let (code, text) = run(&["check", fixture("convoy.dg").to_str().unwrap()]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("COVERED: convoy"), "{text}");
+}
+
+#[test]
+fn a_timed_acquire_of_a_semaphore_gives_up_at_its_deadline() {
+    expectations_hold("timed_acquire.dg");
+}
+
+#[test]
+fn a_join_under_a_leveled_lock_waits_for_jobs_below_it() {
+    expectations_hold("join_locked.dg");
+}
+
+#[test]
+fn time_under_a_leveled_lock_and_the_holder_claims_say_where_they_go_wrong() {
+    let keeper = "spec K { var z: u64 = 0; action multi() { z = z + 1; } }";
+    let cases = [
+        ("sleep_under.dg", "clock; shared m: Mutex<u64> level 5 = 0; proc p { lock g = m { sleep for 2; } }".to_string(), "declare `m` with `held across sleep"),
+        ("timed_under.dg", "clock; shared a: Mutex<u64> level 5 = 0; shared m: Mutex<bool> level 2 = false; condvar c; proc p { lock x = a { lock g = m { wait c until *g for 1; } } }".to_string(), "declare `a` with `held across sleep"),
+        ("untimed_under.dg", "shared a: Mutex<u64> level 5 = 0; shared m: Mutex<bool> level 2 = false; condvar c; proc p { lock x = a { lock g = m { wait c until *g; } } }".to_string(), "this waits (`wait` without a timeout"),
+        ("busy_clock.dg", format!("{keeper} effect e() by K.multi blocking for 2; proc p {{ e(); }}"), "need the model clock"),
+        ("busy_under.dg", format!("clock; {keeper} effect e() by K.multi blocking for 2; shared m: Mutex<u64> level 5 = 0; proc p {{ lock g = m {{ e(); }} }}"), "declare `m` with `held across e"),
+        ("one_step.dg", format!("{keeper} effect e() by K.multi blocking; proc p {{ e(); }} invariant i: !p.in_effect(e);"), "is one step of the model"),
+        ("units.dg", "shared lanes: Semaphore level 3 = 1; proc p { acquire lanes { } } invariant i: !lanes.held();".to_string(), "its units have no holder"),
+        ("no_holder.dg", "shared m: Mutex<u64> = 0; proc p { lock g = m { } } invariant i: !m.held_by(q);".to_string(), "`q` is no process"),
+        (
+            "join_same.dg",
+            "pool q threads 1 queue 1; shared part: Mutex<u64> level 6 = 0; job j(x: u64) on q { lock g = part { } } proc p { lock g = part { submit j(0); join q; } }".to_string(),
+            "a job of `q` takes `part` (level 6), not below `part`",
+        ),
+        (
+            "join_waits.dg",
+            "pool q threads 1 queue 1; shared part: Mutex<u64> level 6 = 0; shared m: Mutex<bool> level 2 = false; condvar c; job j(x: u64) on q { lock g = m { wait c until *g; } } proc p { lock g = part { submit j(0); join q; } }".to_string(),
+            "waits without a timeout",
+        ),
+    ];
+    for (name, source, says) in cases {
+        let file = scratch(name, &source);
+        let (code, text) = run(&["check", file.to_str().unwrap(), "--brief"]);
+        assert_eq!(code, 4, "{name}: {text}");
+        assert!(text.contains(says), "{name}: {says} in {text}");
+    }
+}
+
+#[test]
 fn the_host_statements_say_where_they_go_wrong() {
     let cases = [
         ("nested.dg", "shared m: Mutex<bool> = false; condvar c; proc p { lock g = m { if *g { wait c until *g; } } }", "not nested in an `if`"),

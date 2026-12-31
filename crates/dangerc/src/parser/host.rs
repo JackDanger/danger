@@ -15,7 +15,11 @@
 //! Statements: `sleep for D;`, `wait CV [once] until COND [for D];` as a statement of a `lock`
 //! block (also `let ok = wait ..;`), `notify_one CV;`, `notify_all CV;`, `schedule T [after D];`,
 //! `deactivate T;`, `activate T;`, `activate_and_schedule T;`, `submit JOB(e);`,
-//! `let ok = submit JOB(e);`, `join POOL;`, `fire CB(e) [inline];`. In claims: `T.scheduled()`,
+//! `let ok = submit JOB(e);`, `join POOL;`, `fire CB(e) [inline];`, `acquire S(K) for D { .. } else
+//! { .. }`, and `__dg_busy E ID for T;`, the ticks of a `blocking for D` call (src/parser/effects.rs).
+//! The guard of a wait on `__host` says to `sema` what it waits for: `__hs` the clock, `__hb_E` an
+//! effect's ticks, `__hq` a timed acquire, `__hj_POOL` a join, `__hw` a worker's next job, `__h`
+//! anything else. In claims: `T.scheduled()`,
 //! `T.running()`, `T.active()`, `CV.waiters()`, `POOL.free()`, `POOL.queued()`, `POOL.busy()`,
 //! `EVENTS.queued()`.
 //!
@@ -38,6 +42,8 @@ struct Cv {
     name: String,
     spurious: Option<Tokens>,
     line: u32,
+    /// The condition variable of a semaphore's timed acquires (`__sem_S`): no claims of its own.
+    hidden: bool,
 }
 
 struct Task {
@@ -138,6 +144,16 @@ fn is_stmt_start(tokens: &[Token], i: usize) -> bool {
 
 fn text(tokens: &[Token]) -> String {
     render(tokens)
+}
+
+/// A thread's wait for `ticks` of the clock on its own word, under the guard `guard`, which says to
+/// `sema` what the wait is. `effect`, when not 0, marks the word as inside that effect (`p.in_effect(E)`)
+/// until the wait ends.
+fn timer(guard: &str, ticks: &str, effect: u64) -> String {
+    let mark = if effect == 0 { String::new() } else { format!(" {guard}[me.index()] |= {effect}u64 << 17;") };
+    format!(
+        "{{ lock {guard} = __host {{ __host_sleep(&mut *{guard}, me.index(), ({ticks}) as u64);{mark} }} lock {guard} = __host until ({guard}[me.index()] & 255) != 0 {{ {guard}[me.index()] = 0; }} }}"
+    )
 }
 
 /// `(x: T)` after a name: the parameter, if there is one, and where the tokens go on.
@@ -339,7 +355,7 @@ fn declarations(tokens: &[Token]) -> Result<(Host, Tokens)> {
                 [word, n @ ..] if word.is("spurious") && !n.is_empty() => Some(n.to_vec()),
                 _ => return Err(Error::at(line, "the item is `condvar NAME;` or `condvar NAME spurious N;`")),
             };
-            host.cvs.push(Cv { name, spurious, line });
+            host.cvs.push(Cv { name, spurious, line, hidden: false });
             i = end + 1;
             continue;
         }
@@ -396,6 +412,18 @@ fn declarations(tokens: &[Token]) -> Result<(Host, Tokens)> {
         rest.push(t.clone());
         i += 1;
     }
+    // `acquire S(K) for D { .. }`: each semaphore that a timed acquire waits on has a condition
+    // variable that every release of it notifies (src/discipline.rs).
+    for (k, t) in tokens.iter().enumerate() {
+        if t.is("acquire") && is_stmt_start(tokens, k) && tokens.get(k + 1).is_some_and(Token::is_ident) {
+            let open = next_at_depth(tokens, k + 1, &["{", ";"]);
+            let timed = open.is_some_and(|o| tokens[o].is("{") && tokens[k + 2..o].iter().any(|t| t.is("for")));
+            let name = format!("__sem_{}", tokens[k + 1].text);
+            if timed && !host.cvs.iter().any(|c| c.name == name) {
+                host.cvs.push(Cv { name, spurious: None, line: t.line, hidden: true });
+            }
+        }
+    }
     let mut names = std::collections::BTreeSet::new();
     let all = host
         .cvs
@@ -442,6 +470,9 @@ pub fn expand(tokens: Vec<Token>) -> Result<Vec<Token>> {
         if let Some(t) = rest.iter().enumerate().find(|&(i, t)| is_stmt_start(&rest, i) && t.is("sleep") && rest.get(i + 1).is_some_and(|n| n.is("for"))).map(|(_, t)| t) {
             return Err(Error::at(t.line, "`sleep for D;` needs the model clock: declare `clock;`"));
         }
+        if let Some((i, _)) = rest.iter().enumerate().find(|&(i, t)| is_stmt_start(&rest, i) && t.is("__dg_busy")) {
+            return Err(Error::at(rest[i].line, format!("effect `{}` is `blocking for D`, and its ticks need the model clock: declare `clock;`", rest.get(i + 1).map_or("", |t| t.text.as_str()))));
+        }
         return Ok(rest);
     }
     let mut out = host.rewrite(&rest, 0)?;
@@ -480,15 +511,31 @@ impl Host {
                 self.need_clock(line, "`sleep for D;`")?;
                 let end = semi()?;
                 let d = self.rewrite(&tokens[i + 2..end], nested)?;
-                out.extend(toks(
-                    &format!(
-                        "{{ lock __h = __host {{ __host_sleep(&mut *__h, me.index(), ({}) as u64); }} lock __h = __host until (__h[me.index()] & 255) != 0 {{ __h[me.index()] = 0; }} }}",
-                        text(&d)
-                    ),
-                    line,
-                ));
+                out.extend(toks(&timer("__hs", &text(&d), 0), line));
                 i = end + 1;
                 continue;
+            }
+            // `__dg_busy E ID for T;`: the ticks a call of a `blocking for D` effect takes (src/parser/effects.rs).
+            if start && t.is("__dg_busy") {
+                let end = semi()?;
+                let (Some(effect), Some(id)) = (name_at(i + 1), tokens.get(i + 2)) else { return Err(Error::at(line, "`__dg_busy` is the compiler's")) };
+                self.need_clock(line, &format!("effect `{effect}` is `blocking for D`, and its ticks"))?;
+                let d = text(&tokens[i + 4..end]);
+                let id: u64 = id.text.parse().map_err(|_| Error::at(line, "`__dg_busy` is the compiler's"))?;
+                out.extend(toks(&timer(&format!("__hb_{effect}"), &d, id), line));
+                i = end + 1;
+                continue;
+            }
+            // `acquire S(K) for D { HELD } [else { TIMEOUT }]`: a semaphore's acquire that gives up after D ticks.
+            if start && t.is("acquire") && name_at(i + 1).is_some_and(|n| self.cv(&format!("__sem_{n}")).is_some()) {
+                if let Some(open) = next_at_depth(tokens, i + 1, &["{", ";"]).filter(|&o| tokens[o].is("{")) {
+                    if let Some(at) = tokens[i + 2..open].iter().position(|t| t.is("for")).map(|k| i + 2 + k) {
+                        let (code, next) = self.timed_acquire(tokens, i, at, open, nested)?;
+                        out.extend(code);
+                        i = next;
+                        continue;
+                    }
+                }
             }
             if start && (t.is("notify_one") || t.is("notify_all")) {
                 if let Some(c) = name_at(i + 1).and_then(|n| self.cv(n)) {
@@ -533,7 +580,9 @@ impl Host {
             if start && t.is("join") {
                 if let Some(p) = name_at(i + 1).and_then(|n| self.pool(n)) {
                     let w = self.pool_word(p);
-                    out.extend(toks(&format!("lock __h = __host until (__h[{w} + 2] & 4294967295) == 0 && __h[{w} + 1] == 0 {{ }}"), line));
+                    // Its guard names the pool: under a leveled lock `sema` holds its jobs' locks against the held ones.
+                    let g = format!("__hj_{}", self.pools[p].name);
+                    out.extend(toks(&format!("lock {g} = __host until ({g}[{w} + 2] & 4294967295) == 0 && {g}[{w} + 1] == 0 {{ }}"), line));
                     i = semi()? + 1;
                     continue;
                 }
@@ -675,6 +724,44 @@ impl Host {
         None
     }
 
+    /// `acquire S(K) for D { HELD } [else { TIMEOUT }]` from `tokens[i]` (the word), with `for` at `at` and
+    /// the body's `{` at `open`: a wait on `__sem_S` under the semaphore's lock that gives up after D ticks
+    /// and, when it got the units, takes them, then `HELD` as an `acquire` whose units are taken
+    /// (src/discipline.rs). Gives the code and where the tokens go on.
+    fn timed_acquire(&self, tokens: &[Token], i: usize, at: usize, open: usize, nested: usize) -> Result<(Tokens, usize)> {
+        let line = tokens[i].line;
+        let sem = &tokens[i + 1].text;
+        self.need_clock(line, &format!("`acquire {sem} for D`"))?;
+        let units = match &tokens[i + 2..at] {
+            [] => toks("1", line),
+            [l, inner @ .., r] if l.is("(") && r.is(")") && !inner.is_empty() && close_of(tokens, i + 2) == Some(at - 1) => inner.to_vec(),
+            _ => return Err(Error::at(line, format!("the statement is `acquire {sem}(K) for D {{ .. }} else {{ .. }}`"))),
+        };
+        let d = &tokens[at + 1..open];
+        if d.is_empty() {
+            return Err(Error::at(line, format!("`acquire {sem} for D`: the most ticks it waits")));
+        }
+        let close = close_of(tokens, open).ok_or_else(|| Error::at(line, "an `acquire` block's `{` without its `}`"))?;
+        let held = &tokens[open + 1..close];
+        let (timeout, next) = match (tokens.get(close + 1), tokens.get(close + 2)) {
+            (Some(e), Some(b)) if e.is("else") && b.is("{") => {
+                let end = close_of(tokens, close + 2).ok_or_else(|| Error::at(line, "an `else` block's `{` without its `}`"))?;
+                (&tokens[close + 3..end], end + 1)
+            }
+            _ => (&tokens[0..0], close + 1),
+        };
+        let n = self.fresh();
+        let (k, g, ok, got) = (format!("(({}) as u64)", text(&units)), format!("__dg_acquire_t{n}"), format!("__tw{n}"), format!("__ta{n}"));
+        let mut code = toks(&format!("{{ let mut {got}: bool = false; lock {g} = {sem} {{ let {ok}: bool = wait __sem_{sem} until *{g} >= {k} for ("), line);
+        code.extend(d.iter().cloned());
+        code.extend(toks(&format!("); if {ok} {{ *{g} -= {k}; {got} = true; }} }} if {got} {{ acquire {sem}({}) __dg_taken {{", text(&units)), line));
+        code.extend(held.iter().cloned());
+        code.extend(toks("} } else {", line));
+        code.extend(timeout.iter().cloned());
+        code.extend(toks("} }", line));
+        Ok((self.rewrite(&code, nested)?, next))
+    }
+
     /// The `wait` statement at the top of a lock's body, from its first token to its `;`.
     fn top_wait(&self, body: &[Token]) -> Result<Option<(usize, usize)>> {
         let mut depth = 0i32;
@@ -776,13 +863,16 @@ impl Host {
             }
             None => String::new(),
         };
+        // A timed wait always ends, so its guard says so: `sema` lets a lock that says `held across
+        // sleep` be held across it; a semaphore's timed acquire is ordered by the semaphore's level.
+        let g = if self.cvs[cv].hidden { "__hq" } else if timed { "__hs" } else { "__h" };
         let mut s = String::new();
         use std::fmt::Write;
         if let Some(ok) = &result {
             write!(s, "let mut {ok}: bool = false; ").unwrap();
         }
         write!(s, "{{ let mut {w}: u64 = 0; let mut {r}: u64 = 0; loop {{ ").unwrap();
-        write!(s, "if {w} == 1 {{ lock __h = __host until (__h[me.index()] & 255) != 0 {{ {r} = __h[me.index()] & 255; __h[me.index()] &= !65535u64; }} }} ").unwrap();
+        write!(s, "if {w} == 1 {{ lock {g} = __host until ({g}[me.index()] & 255) != 0 {{ {r} = {g}[me.index()] & 255; {g}[me.index()] &= !65535u64; }} }} ").unwrap();
         let mut out = toks(&s, line);
         out.extend(guard_head.iter().cloned());
         if let Some(until) = until {
@@ -796,16 +886,17 @@ impl Host {
         out.extend(cond);
         let ok = result.as_ref().map(|ok| format!("{ok} = {c}; ")).unwrap_or_default();
         let s = format!(
-            "; if {w} == 1 && ({r} & 4) != 0 {{ aux {{ if {c} {{ __lw_{cv_name} = true; }} }} {w} = 3; }} \
+            "; if {w} == 1 && ({r} & 4) != 0 {{ {lost}{w} = 3; }} \
              else if {c} || ({w} == 1 && ({once} || ({r} & 2) != 0)) {{ \
                {backstop}{ok}if {w} == 1 || {timed} {{ lock __h = __host {{ __h[me.index()] = 0; }} }} {w} = 2; }} \
              else {{ lock __h = __host {{ __host_wait(&mut *__h, me.index(), {cv}, {w} == 0, {timed}, {ticks});{spurious} }} {w} = 1; }} \
              if {w} == 2 {{",
-            backstop = if timed { format!("if {w} == 1 && {c} && ({r} & 2) != 0 && ({r} & 1) == 0 {{ aux {{ __bs_{cv_name} = true; }} }} ") } else { String::new() },
+            lost = if self.cvs[cv].hidden { String::new() } else { format!("aux {{ if {c} {{ __lw_{cv_name} = true; }} }} ") },
+            backstop = if timed && !self.cvs[cv].hidden { format!("if {w} == 1 && {c} && ({r} & 2) != 0 && ({r} & 1) == 0 {{ aux {{ __bs_{cv_name} = true; }} }} ") } else { String::new() },
         );
         out.extend(toks(&s, line));
         out.extend(after);
-        out.extend(toks(&format!("}} }} if {w} == 2 {{ break; }} if {w} == 3 {{ lock __h = __host until false {{ }} }} }} }}"), line));
+        out.extend(toks(&format!("}} }} if {w} == 2 {{ break; }} if {w} == 3 {{ lock {g} = __host until false {{ }} }} }} }}"), line));
         Ok(out)
     }
 
@@ -834,7 +925,12 @@ impl Host {
             )
             .unwrap();
         }
-        for cv in &self.cvs {
+        for (c, cv) in self.cvs.iter().enumerate() {
+            if let Some(sem) = cv.name.strip_prefix("__sem_").filter(|_| cv.hidden) {
+                // Every release of the semaphore wakes its timed acquirers (src/discipline.rs).
+                writeln!(s, "fn __host_released_{sem}(h: &mut [u64]) {{ __host_notify(h, {nt}, {c}, true, 0); }}").unwrap();
+                continue;
+            }
             writeln!(s, "aux __lw_{0}: bool = false;\ninvariant {0}_lost_wakeup: !__lw_{0};", cv.name).unwrap();
             if self.timed.borrow().contains(&cv.name) {
                 writeln!(s, "aux __bs_{0}: bool = false;\ncover {0}_backstop: __bs_{0};", cv.name).unwrap();
@@ -867,7 +963,7 @@ impl Host {
             let (w, q) = (self.pool_word(p), self.queue_len(p));
             out.extend(toks(
                 &format!(
-                    "proc {0}_worker[__i in 0..({1})] daemon {{ loop {{ let mut __job: u64 = 0; lock __h = __host until __host_job_ready(&*__h, {w}, ({1}) as u64) {{ __job = __host_job_take(&mut *__h, {w}, {q}); }} let __arg: u64 = __job >> 8;",
+                    "proc {0}_worker[__i in 0..({1})] daemon {{ loop {{ let mut __job: u64 = 0; lock __hw = __host until __host_job_ready(&*__hw, {w}, ({1}) as u64) {{ __job = __host_job_take(&mut *__hw, {w}, {q}); }} let __arg: u64 = __job >> 8;",
                     pool.name,
                     text(&pool.threads)
                 ),
@@ -959,6 +1055,11 @@ fn __host_tick(h: &mut [u64], threads: usize, tasks: usize) {
 }
 fn __host_sleep(h: &mut [u64], k: usize, ticks: u64) {
     h[k] = if ticks == 0 { 2 } else { __HOST_TIMED | (ticks << 32) };
+}
+fn __host_in_effect(h: &[u64], base: usize, count: usize, effect: u64) -> bool {
+    let mut any = false;
+    for k in base..base + count { if ((h[k] >> 17) & 32767) == effect { any = true; } }
+    any
 }
 fn __host_wait(h: &mut [u64], k: usize, cv: usize, first: bool, timed: bool, ticks: u64) {
     let mut w = (h[k] & !(__HOST_WAKE | (255u64 << 8))) | (((cv as u64) + 1) << 8);

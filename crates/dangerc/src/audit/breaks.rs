@@ -348,7 +348,8 @@ fn tag_origin(source: &mut String, id: u32) {
 fn machinery(s: &Stmt) -> bool {
     let named = |tokens: &[Token]| tokens.iter().any(|t| t.is_ident() && t.text.starts_with("__") && !t.text.starts_with("__dg"));
     match &s.kind {
-        StmtKind::Lock { lock, .. } => lock.starts_with("__"),
+        // A timed acquire's wait under the semaphore's lock is the host's too.
+        StmtKind::Lock { lock, guard, .. } => lock.starts_with("__") || guard.starts_with("__dg_acquire_t"),
         StmtKind::If { cond, .. } | StmtKind::While { cond, .. } => named(cond),
         StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } => name.starts_with("__") && !name.starts_with("__dg"),
         _ => s.op().and_then(Op::place).is_some_and(|p| p.name.starts_with("__") && !p.name.starts_with("__dg")),

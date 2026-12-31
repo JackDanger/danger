@@ -813,16 +813,41 @@ the model's words. Release order is free: a C++ `unique_lock` may unlock out of 
 
 | Macro | Put it on | Clang checks |
 |---|---|---|
-| `DANGER_LOCK_ORDER_<lock>` | the declaration of a mutex member | `acquired_after` every leveled scalar mutex of a higher level (`-Wthread-safety-beta`) |
-| `DANGER_EXCLUDES_<effect>` | the function that performs a blocking effect | `locks_excluded` every leveled scalar mutex without `held across` it (`-Wthread-safety`) |
+| `DANGER_LOCK_ORDER_<lock>` | the declaration of a mutex member | `acquired_after` every leveled scalar mutex of a higher level in the same class (`-Wthread-safety-beta`) |
+| `DANGER_LOCK_AFTER_<lock>_<Class>`, `DANGER_LOCK_BEFORE_<lock>_<Class>` | the same declaration | `acquired_after` the higher, `acquired_before` the lower mutexes of another class, by qualified name (`GLOBAL`: the locks in no class) |
+| `DANGER_EXCLUDES_<effect>` | the function that performs a blocking effect | `locks_excluded` every leveled scalar mutex in no class without `held across` it (`-Wthread-safety`) |
+| `DANGER_EXCLUDES_<effect>_IN_<Class>` | a method of `Class` that performs it | the same, for the members of `Class` |
 | `DANGER_BLOCKING_EFFECTS(X)`, `DANGER_HELD_ACROSS_<lock>(X)` | X-macros | |
 
 and, in `namespace danger::locks`, `enum class Lock`, `lock_names`, `lock_levels`, `enum class
-Effect`, `effect_names` and `effect_blocking`, the words a trace writer prints. The attributes name
-the `#[host]` name, or the model's: they name members of one class, as Clang requires. An array of
-locks and a semaphore have no attribute; `--trace` checks them. `tests/locks.rs` compiles the header
-with Clang, when one is installed, and shows both warnings fire on code that breaks the order or
-calls the blocking function under the lock.
+Effect`, `effect_names`, `effect_blocking`, and `may_take(held, taken)`, the order as a `constexpr`
+function for a run-time check (a strictly lower level, across classes).
+
+A lock is the member of a C++ class when it says so:
+
+```
+#[host(class = "Replica", name = "alloc_mutex")]
+shared alloc: Mutex<u64> level 45 = 0;
+#[host(class = "KeeperSessions", name = "mutex")]
+shared sessions: Mutex<u64> level 36 = 0;
+#[host(class = "Replica")]                  // the member `session_mutex`: the model's name
+shared session_mutex: Mutex<u64> level 12 = 0;
+```
+
+Its trace name is `Replica::alloc_mutex`. `DANGER_LOCK_ORDER_session_mutex` is
+`acquired_after(alloc_mutex)`, the members of its own class, which always compiles.
+`DANGER_LOCK_AFTER_sessions_Replica` is `acquired_after(Replica::alloc_mutex)`: Clang accepts a
+qualified member of another class and orders it across objects, but only once that class is
+complete. So for each pair of classes put the macro on the class declared later:
+`Mutex mutex DANGER_LOCK_ORDER_sessions DANGER_LOCK_AFTER_sessions_Replica
+DANGER_LOCK_BEFORE_sessions_Replica;` in `KeeperSessions`, declared after `Replica`. A lock with
+`#[host("NAME")]` or no attribute is in no class and is named as written. Clang cannot say that no
+member of *another object* is held at a call (`locks_excluded(Replica::m)` on a free function
+matches no object), so the exclusions are per class, and a blocking call under another class's lock,
+an array element or a semaphore's units is for `--trace` to find. The compiler's own locks (the host
+forms' `__host`) are in no table, header or trace. `tests/locks.rs` compiles a header of one class and
+one of two with Clang, when one is installed, and shows the warnings fire on code that breaks the
+order or calls the blocking function under the lock.
 
 What is proved and what is checked: the order rules are checked at compile time, and with them no
 set of threads waits for one another on locks or semaphores, for any number of threads, elements or

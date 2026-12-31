@@ -21,6 +21,7 @@ mod network;
 mod storage;
 mod restarts;
 mod host;
+mod holders;
 
 const RUST_ITEMS: &[&str] = &["use", "const", "static", "type", "struct", "enum", "fn", "impl", "trait", "mod", "extern"];
 
@@ -156,6 +157,7 @@ fn written_with(tokens: Vec<Token>, allow_contract_mangled: bool) -> Result<Prog
     let (tokens, effects) = effects::expand(tokens)?;
     let (tokens, restarts) = restarts::expand(tokens)?;
     let tokens = host::expand(tokens)?;
+    let tokens = holders::expand(tokens, &effects)?;
     let tokens = flatten(tokens)?;
     let functions = Rc::new(Functions::of(&tokens));
     let names = tokens.iter().filter(|t| t.is_ident()).map(|t| t.text.clone()).collect();
@@ -1220,7 +1222,7 @@ impl Parser {
         for group in attribute_groups(attrs) {
             let text = render(&group);
             if let Some(host) = crate::discipline::host_attribute(&group) {
-                rules.host = Some(host);
+                rules.host = Some(host.map_err(|why| Error::at(line, why))?);
             } else if text == "# [ model ( havoc ) ]" {
                 shared.havoc = true;
             } else if text == "# [ durable ]" {
@@ -2469,9 +2471,14 @@ impl Parser {
                 } else {
                     toks("1", line)
                 };
+                // A timed acquire took the units already (src/parser/host.rs); a semaphore that one
+                // waits on wakes it at every release.
+                let taken = self.eat("__dg_taken");
+                let hook = format!("__host_released_{pool}");
+                let hook = self.names.contains(&hook).then_some(hook);
                 let body = self.block()?;
                 self.fresh += 1;
-                crate::discipline::acquire(&pool, units, body, self.fresh, line)
+                crate::discipline::acquire(&pool, units, body, self.fresh, line, taken, hook.as_deref())
             }
             "lock" if self.tokens.get(self.at + 1).is_some_and(Token::is_ident) => {
                 self.bump();

@@ -221,18 +221,31 @@ fn declaration(tokens: &[Token], at: usize) -> Result<(Effect, usize)> {
         None
     };
     // `waits` and `blocking`, in either order.
-    let (mut waits, mut blocking) = (false, false);
+    let (mut waits, mut blocking, mut ticks) = (false, false, None);
     while let Some(word) = tokens.get(k).filter(|t| t.is("waits") || t.is("blocking")) {
         let seen = if word.is("waits") { &mut waits } else { &mut blocking };
         if std::mem::replace(seen, true) {
             return Err(bad(&format!("`{}` twice", word.text)));
         }
         k += 1;
+        // `blocking for D`: the call takes up to D ticks of the model clock.
+        if word.is("blocking") && tokens.get(k).is_some_and(|t| t.is("for")) {
+            let start = k + 1;
+            let mut end = start;
+            while end < tokens.len() && !tokens[end].is(";") && !tokens[end].is("waits") {
+                end += 1;
+            }
+            if end == start {
+                return Err(bad("`blocking for D` gives the most ticks a call takes"));
+            }
+            ticks = Some(tokens[start..end].to_vec());
+            k = end;
+        }
     }
     if !tokens.get(k).is_some_and(|t| t.is(";")) {
         return Err(bad("`;` at the end"));
     }
-    let effect = Effect { name, params, ret, spec: spec.text.clone(), action: action.text.clone(), returns, action_params: Vec::new(), choices: Vec::new(), checked: Vec::new(), waits, blocking, line };
+    let effect = Effect { name, params, ret, spec: spec.text.clone(), action: action.text.clone(), returns, action_params: Vec::new(), choices: Vec::new(), checked: Vec::new(), waits, blocking, ticks, line };
     Ok((effect, k))
 }
 
@@ -575,6 +588,7 @@ fn environment(out: &mut String, spec: &Spec, bound: &BTreeSet<(String, String)>
             checked: Vec::new(),
             waits: false,
             blocking: false,
+            ticks: None,
             line: action.line,
         };
         if let Some(e) = effects.iter().find(|e| e.name == effect.name) {
@@ -1563,9 +1577,14 @@ fn calls(tokens: &[Token], effects: &[Effect]) -> Result<(Vec<Token>, BTreeSet<S
             Some(ret) => writeln!(code, "let mut __dg_r{fresh}: {} = {};", render(ret), blank(ret)).unwrap(),
             None => {}
         }
+        // `blocking for D`: in the model the call first takes up to D ticks (src/parser/host.rs).
+        let busy = match &effect.ticks {
+            Some(d) => format!("let __dg_t{fresh}: u64 = choose(0..(({}) as u64) + 1); __dg_busy {n} {} for __dg_t{fresh}; ", render(d), effects.iter().position(|e| e.name == *n).unwrap_or(0) + 1),
+            None => String::new(),
+        };
         writeln!(
             code,
-            "if __DG_HOSTED {{ {} }} else {{ lock __dg_s{fresh} = {s}{wait} {{ let __dg_n{fresh}: usize = __dg_eff_{n}_count(&*__dg_s{fresh}{with}); assert!(__dg_n{fresh} > 0, \"effect {n}: `{s}.{}` allows no answer here (with `waits` the call would wait for one)\"); let __dg_k{fresh}: usize = choose(0..__dg_n{fresh}); {} }} }}",
+            "if __DG_HOSTED {{ {} }} else {{ {busy}lock __dg_s{fresh} = {s}{wait} {{ let __dg_n{fresh}: usize = __dg_eff_{n}_count(&*__dg_s{fresh}{with}); assert!(__dg_n{fresh} > 0, \"effect {n}: `{s}.{}` allows no answer here (with `waits` the call would wait for one)\"); let __dg_k{fresh}: usize = choose(0..__dg_n{fresh}); {} }} }}",
             assign(&format!("__dg_eff_{n}({})", again.join(", "))),
             effect.action,
             assign(&format!("__dg_eff_{n}_take(&mut *__dg_s{fresh}{with}, __dg_k{fresh})"))
