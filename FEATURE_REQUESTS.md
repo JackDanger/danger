@@ -245,10 +245,6 @@ Where one does not hold yet, the gap is a request below.
   Done when renamed imports, selected features, receivers and mixed Rust/model packages
   preserve the same proof identities and a change to the callee invalidates every caller.
 
-- **Track the scope of every Rust pattern.** The tuple closure in
-  `examples/epoch_reclamation.dg` now binds `slot` through its argument only.
-  Done when nested closures and destructuring in every raw Rust expression agree with rustc.
-
 - **Linearize repeated calls.** `examples/linear_queue.dg` selects internal labels, binds
   a process index to a sequential action and checks result slots. Each instance represents
   one call. Done when a client can reuse a checked sequential interface over many calls per

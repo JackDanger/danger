@@ -1067,88 +1067,350 @@ struct Checker<'a> {
 }
 
 /// Identifiers bound inline inside a raw Rust/aux token slice (`let x`, `let (a, b)`, `for x in`, `|x|`, `|(a, _)|`).
-fn inline_bindings(tokens: &[Token]) -> HashSet<&str> {
-    let mut out = HashSet::new();
+fn opens_struct_fields(tokens: &[Token], open: usize) -> bool {
+    let Some(first) = tokens.get(open + 1).filter(|t| t.is_ident()) else { return false };
+    let Some(second) = tokens.get(open + 2) else { return false };
+    if second.is(":") || second.is(",") {
+        return true;
+    }
+    if !second.is("}") || first.is("_") {
+        return false;
+    }
+    let named = open > 0 && tokens[open - 1].is_ident() && tokens[open - 1].text.starts_with(|c: char| c.is_uppercase());
+    let head = tokens[..open]
+        .iter()
+        .rev()
+        .take_while(|t| !matches!(t.text.as_str(), ";" | "{" | "}" | "=>" | "="))
+        .any(|t| matches!(t.text.as_str(), "if" | "while" | "for" | "match" | "in"));
+    named && !head
+}
+
+fn pattern_binders_in(pattern: &[Token], typed_list: bool, in_struct: bool, out: &mut Vec<String>) {
     let mut i = 0;
-    while i < tokens.len() {
-        if tokens[i].is("let") || tokens[i].is("for") {
+    while i < pattern.len() {
+        let t = &pattern[i];
+        if t.is("{") {
+            let end = group_end(pattern, i);
+            pattern_binders_in(&pattern[i + 1..end.saturating_sub(1)], false, true, out);
+            i = end;
+            continue;
+        }
+        if t.is("(") || t.is("[") {
+            let end = group_end(pattern, i);
+            pattern_binders_in(&pattern[i + 1..end.saturating_sub(1)], false, false, out);
+            i = end;
+            continue;
+        }
+        if typed_list && !in_struct && t.is(":") {
+            let mut angle = 0i32;
             let mut j = i + 1;
-            let stop = if tokens[i].is("for") { "in" } else { "=" };
-            while j < tokens.len() && !tokens[j].is(stop) && !tokens[j].is(";") {
-                if tokens[j].is_ident()
-                    && !matches!(tokens[j].text.as_str(), "mut" | "ref")
-                    && !tokens.get(j - 1).is_some_and(|p| p.is(":"))
-                    && !tokens.get(j + 1).is_some_and(|n| n.is("::"))
-                {
-                    out.insert(tokens[j].text.as_str());
+            while j < pattern.len() {
+                let p = &pattern[j];
+                if p.is("(") || p.is("[") || p.is("{") {
+                    j = group_end(pattern, j);
+                    continue;
                 }
-                j += 1;
-            }
-        } else if tokens[i].is("|") {
-            let mut j = i + 1;
-            let mut valid = true;
-            let mut found = Vec::new();
-            while j < tokens.len() && !tokens[j].is("|") {
-                if tokens[j].is_ident()
-                    && !matches!(tokens[j].text.as_str(), "mut" | "ref")
-                    && !tokens.get(j - 1).is_some_and(|p| p.is(":"))
-                    && !tokens.get(j + 1).is_some_and(|n| n.is("::"))
-                {
-                    found.push(tokens[j].text.as_str());
-                } else if !matches!(
-                    tokens[j].text.as_str(),
-                    "," | ":" | "&" | "mut" | "ref" | "_" | "(" | ")" | "[" | "]" | "{" | "}" | ".." | "::"
-                ) && !tokens[j].is_ident()
-                {
-                    valid = false;
+                if p.is("<") {
+                    angle += 1;
+                } else if p.is(">") && angle > 0 {
+                    angle -= 1;
+                } else if angle == 0 && p.is(",") {
                     break;
                 }
                 j += 1;
             }
-            if valid && j < tokens.len() && tokens[j].is("|") {
-                out.extend(found);
-                i = j;
+            i = j + 1;
+            continue;
+        }
+        if t.is_ident() && !matches!(t.text.as_str(), "_" | "ref" | "mut" | "true" | "false" | "None" | "box") {
+            let before = i.checked_sub(1).map(|j| pattern[j].text.as_str());
+            let after = pattern.get(i + 1).map(|n| n.text.as_str());
+            let skipped = before == Some("::")
+                || matches!(after, Some("::" | "(" | "{" | "!"))
+                || (in_struct && after == Some(":"));
+            if !skipped {
+                let s = t.text.as_str();
+                if !out.iter().any(|x| x == s) {
+                    out.push(s.to_owned());
+                }
             }
         }
         i += 1;
     }
+}
+
+fn pattern_binders(pattern: &[Token], typed_list: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    pattern_binders_in(pattern, typed_list, false, &mut out);
     out
 }
 
-/// A tuple parameter in an iterator closure binds its names only through
-/// that argument. A same-named hoisted local after the call still needs a
-/// scope check, even when it occurs in the very same statement.
-fn tuple_closure_binds(tokens: &[Token], use_site: &Token) -> bool {
-    for (i, head) in tokens.windows(3).enumerate() {
-        if !head[0].is("(") || !head[1].is("|") || !head[2].is("(") {
-            continue;
+fn prev_ends_expr(tokens: &[Token], i: usize) -> bool {
+    let Some(prev) = i.checked_sub(1).and_then(|j| tokens.get(j)) else {
+        return false;
+    };
+    if prev.kind == Kind::Literal || matches!(prev.text.as_str(), ")" | "]" | "}") {
+        return true;
+    }
+    prev.is_ident()
+        && !matches!(
+            prev.text.as_str(),
+            "move" | "return" | "break" | "in" | "if" | "while" | "match" | "else" | "yield" | "async"
+        )
+}
+
+fn find_top(tokens: &[Token], start: usize, needles: &[&str]) -> Option<usize> {
+    let mut depth = 0i32;
+    for (k, t) in tokens.iter().enumerate().skip(start) {
+        if depth == 0 && needles.contains(&t.text.as_str()) {
+            return Some(k);
         }
-        let tail = &tokens[i + 3..];
-        let Some(end) = tail.iter().position(|t| t.is(")")) else { continue };
-        let params = &tail[..end];
-        if !tail.get(end + 1).is_some_and(|t| t.is("|"))
-            || !params.iter().all(|t| t.is_ident() || t.is(",") || t.is("&"))
-            || !params.iter().any(|t| t.is(&use_site.text))
-        {
-            continue;
-        }
-        if params.iter().any(|p| std::ptr::eq(p, use_site)) {
-            return true;
-        }
-        let mut depth = 0;
-        for t in &tail[end + 2..] {
-            if std::ptr::eq(t, use_site) {
-                return true;
-            }
+        if t.kind == Kind::Punct {
             match t.text.as_str() {
-                "(" | "{" | "[" => depth += 1,
-                ")" | "}" | "]" if depth > 0 => depth -= 1,
-                "," | ")" | "}" | "]" if depth == 0 => break,
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                }
                 _ => {}
             }
         }
     }
-    false
+    None
+}
+
+fn closure_close(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut angle = 0i32;
+    for (k, t) in tokens.iter().enumerate().skip(open + 1) {
+        if t.kind == Kind::Punct {
+            match t.text.as_str() {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                }
+                "<" if depth == 0 => angle += 1,
+                ">" if depth == 0 && angle > 0 => angle -= 1,
+                "|" if depth == 0 && angle == 0 => return Some(k),
+                ";" | "=>" | "=" | "&&" | "||" if depth == 0 => return None,
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn closure_body_end(tokens: &[Token], start: usize) -> usize {
+    let mut i = start;
+    let mut depth = 0i32;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if depth == 0 && matches!(t.text.as_str(), "," | ")" | "]" | "}" | ";") {
+            return i;
+        }
+        if t.is("move") && tokens.get(i + 1).is_some_and(|n| n.is("|")) {
+            i += 1;
+            continue;
+        }
+        if depth == 0 && t.is("|") && !prev_ends_expr(tokens, i) {
+            if let Some(end_bar) = closure_close(tokens, i) {
+                let mut body = end_bar + 1;
+                if tokens.get(body).is_some_and(|tok| tok.is("->")) {
+                    if let Some(open) = find_top(tokens, body + 1, &["{"]) {
+                        body = open;
+                    }
+                }
+                i = if tokens.get(body).is_some_and(|tok| tok.is("{")) {
+                    group_end(tokens, body)
+                } else {
+                    closure_body_end(tokens, body)
+                };
+                continue;
+            }
+        }
+        if t.kind == Kind::Punct {
+            match t.text.as_str() {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth -= 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    tokens.len()
+}
+
+fn is_bound<'a>(scopes: &[HashSet<&'a str>], name: &str) -> bool {
+    scopes.iter().any(|s| s.contains(name))
+}
+
+fn push_binders<'a>(scopes: &mut Vec<HashSet<&'a str>>, tokens: &'a [Token], pat_range: std::ops::Range<usize>, typed: bool) {
+    let mut frame = HashSet::new();
+    for name in pattern_binders(&tokens[pat_range.clone()], typed) {
+        if let Some(tok) = tokens[pat_range.clone()].iter().find(|t| t.is_ident() && t.text == name) {
+            frame.insert(tok.text.as_str());
+        }
+    }
+    scopes.push(frame);
+}
+
+fn insert_binders<'a>(scopes: &mut [HashSet<&'a str>], tokens: &'a [Token], pat_range: std::ops::Range<usize>, typed: bool) {
+    let Some(frame) = scopes.last_mut() else { return };
+    for name in pattern_binders(&tokens[pat_range.clone()], typed) {
+        if let Some(tok) = tokens[pat_range.clone()].iter().find(|t| t.is_ident() && t.text == name) {
+            frame.insert(tok.text.as_str());
+        }
+    }
+}
+
+fn walk_scope<'a>(tokens: &'a [Token], scopes: &mut Vec<HashSet<&'a str>>, out: &mut Vec<&'a Token>) {
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if t.is("let") {
+            let eq = find_top(tokens, i + 1, &["="]);
+            let semi = find_top(tokens, i + 1, &[";"]).unwrap_or(tokens.len());
+            if let Some(eq_at) = eq.filter(|&e| e < semi) {
+                let pat_end = find_top(&tokens[..eq_at], i + 1, &[":"]).unwrap_or(eq_at);
+                walk_scope(&tokens[eq_at + 1..semi], scopes, out);
+                insert_binders(scopes, tokens, i + 1..pat_end, false);
+                i = (semi + 1).min(tokens.len());
+                continue;
+            }
+            let pat_end = find_top(&tokens[..semi], i + 1, &[":"]).unwrap_or(semi);
+            insert_binders(scopes, tokens, i + 1..pat_end, false);
+            i = (semi + 1).min(tokens.len());
+            continue;
+        }
+        if (t.is("if") || t.is("while")) && tokens.get(i + 1).is_some_and(|n| n.is("let")) {
+            if let Some(eq_at) = find_top(tokens, i + 2, &["="]) {
+                if let Some(open) = find_top(tokens, eq_at + 1, &["{"]) {
+                    let close = group_end(tokens, open);
+                    walk_scope(&tokens[eq_at + 1..open], scopes, out);
+                    push_binders(scopes, tokens, i + 2..eq_at, false);
+                    walk_scope(&tokens[open + 1..close.saturating_sub(1)], scopes, out);
+                    scopes.pop();
+                    i = close;
+                    continue;
+                }
+            }
+        }
+        if t.is("for") {
+            if let Some(in_at) = find_top(tokens, i + 1, &["in"]) {
+                if let Some(open) = find_top(tokens, in_at + 1, &["{"]) {
+                    let close = group_end(tokens, open);
+                    walk_scope(&tokens[in_at + 1..open], scopes, out);
+                    push_binders(scopes, tokens, i + 1..in_at, false);
+                    walk_scope(&tokens[open + 1..close.saturating_sub(1)], scopes, out);
+                    scopes.pop();
+                    i = close;
+                    continue;
+                }
+            }
+        }
+        if t.is("match") {
+            if let Some(open) = find_top(tokens, i + 1, &["{"]) {
+                let close = group_end(tokens, open);
+                walk_scope(&tokens[i + 1..open], scopes, out);
+                let mut a = open + 1;
+                let body_end = close.saturating_sub(1);
+                while a < body_end {
+                    let Some(arrow) = find_top(&tokens[..body_end], a, &["=>"]) else {
+                        walk_scope(&tokens[a..body_end], scopes, out);
+                        break;
+                    };
+                    let head = &tokens[a..arrow];
+                    let guard_at = find_top(head, 0, &["if"]);
+                    let pat_end = guard_at.map_or(arrow, |g| a + g);
+                    push_binders(scopes, tokens, a..pat_end, false);
+                    if let Some(g) = guard_at {
+                        walk_scope(&tokens[a + g + 1..arrow], scopes, out);
+                    }
+                    let arm_body_start = arrow + 1;
+                    let arm_end = if tokens.get(arm_body_start).is_some_and(|tok| tok.is("{")) {
+                        let bclose = group_end(tokens, arm_body_start);
+                        walk_scope(&tokens[arm_body_start + 1..bclose.saturating_sub(1)], scopes, out);
+                        if tokens.get(bclose).is_some_and(|tok| tok.is(",")) { bclose + 1 } else { bclose }
+                    } else {
+                        let comma = find_top(&tokens[..body_end], arm_body_start, &[","]).unwrap_or(body_end);
+                        walk_scope(&tokens[arm_body_start..comma], scopes, out);
+                        (comma + 1).min(body_end)
+                    };
+                    scopes.pop();
+                    a = arm_end;
+                }
+                i = close;
+                continue;
+            }
+        }
+        if t.is("move") && tokens.get(i + 1).is_some_and(|n| n.is("|") || n.is("||")) {
+            i += 1;
+            continue;
+        }
+        if t.is("|") && !prev_ends_expr(tokens, i) {
+            if let Some(end_bar) = closure_close(tokens, i) {
+                let mut body_start = end_bar + 1;
+                if tokens.get(body_start).is_some_and(|tok| tok.is("->")) {
+                    if let Some(open) = find_top(tokens, body_start + 1, &["{"]) {
+                        body_start = open;
+                    }
+                }
+                push_binders(scopes, tokens, i + 1..end_bar, true);
+                let next_i = if tokens.get(body_start).is_some_and(|tok| tok.is("{")) {
+                    let bclose = group_end(tokens, body_start);
+                    walk_scope(&tokens[body_start + 1..bclose.saturating_sub(1)], scopes, out);
+                    bclose
+                } else {
+                    let expr_end = closure_body_end(tokens, body_start);
+                    walk_scope(&tokens[body_start..expr_end], scopes, out);
+                    expr_end
+                };
+                scopes.pop();
+                i = next_i;
+                continue;
+            }
+        }
+        if t.is("{") {
+            let close = group_end(tokens, i);
+            let inner = &tokens[i + 1..close.saturating_sub(1)];
+            if opens_struct_fields(tokens, i) {
+                walk_scope(inner, scopes, out);
+            } else {
+                scopes.push(HashSet::new());
+                walk_scope(inner, scopes, out);
+                scopes.pop();
+            }
+            i = close;
+            continue;
+        }
+        if t.is_ident()
+            && !matches!(
+                t.text.as_str(),
+                "if" | "else" | "while" | "loop" | "match" | "for" | "in" | "let" | "mut" | "ref" | "move" | "return" | "break" | "continue" | "as" | "true" | "false" | "self" | "Self" | "super" | "crate" | "where" | "type" | "fn" | "const" | "static" | "async" | "await" | "unsafe" | "pub" | "use" | "mod" | "struct" | "enum" | "impl" | "trait" | "dyn" | "box" | "yield" | "_"
+            )
+        {
+            let before = i.checked_sub(1).map(|j| tokens[j].text.as_str());
+            let after = tokens.get(i + 1).map(|n| n.text.as_str());
+            if !matches!(before, Some(".") | Some("::")) && !matches!(after, Some("::") | Some("!") | Some(":")) {
+                if !is_bound(scopes, &t.text) {
+                    out.push(t);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn scoped_free_identifiers(tokens: &[Token]) -> Vec<&Token> {
+    let mut scopes = vec![HashSet::new()];
+    let mut out = Vec::new();
+    walk_scope(tokens, &mut scopes, &mut out);
+    out
 }
 
 const ASSIGNMENT_OPS: &[&str] = &["=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>="];
@@ -1205,8 +1467,12 @@ impl Checker<'_> {
         if !tokens.first().is_some_and(|t| t.is("let")) {
             return;
         }
-        let end = tokens.iter().position(|t| t.is("=")).unwrap_or(tokens.len());
-        let names: Vec<String> = inline_bindings(&tokens[..end]).into_iter().filter(|n| *n != "_").map(str::to_string).collect();
+        let names = if let Some(pat) = let_pattern(tokens) {
+            pattern_binders(pat, false)
+        } else {
+            let end = tokens.iter().position(|t| t.is("=")).unwrap_or(tokens.len());
+            pattern_binders(&tokens[1..end], false)
+        };
         if let Some(frame) = self.scopes.last_mut() {
             frame.extend(names);
         }
@@ -1238,16 +1504,8 @@ impl Checker<'_> {
     }
 
     fn check_tokens_scope(&self, tokens: &[Token]) -> Result<()> {
-        let bound = inline_bindings(tokens);
-        for t in free_identifiers(tokens) {
-            let name = t.text.as_str();
-            if !bound.contains(name) {
-                if let Err(error) = self.check_hoisted_scope(name, t.line) {
-                    if !tuple_closure_binds(tokens, t) {
-                        return Err(error);
-                    }
-                }
-            }
+        for t in scoped_free_identifiers(tokens) {
+            self.check_hoisted_scope(t.text.as_str(), t.line)?;
         }
         Ok(())
     }
@@ -1634,8 +1892,30 @@ impl Checker<'_> {
 #[test]
 fn tuple_parameters_end_at_the_closure_boundary() {
     let tokens = crate::lexer::lex("items.map(|(slot, _)| f(*slot, 1)).chain(slot)").unwrap();
-    let uses: Vec<_> = tokens.iter().filter(|t| t.is("slot")).map(|t| tuple_closure_binds(&tokens, t)).collect();
-    assert_eq!(uses, [true, true, false]);
+    let free: Vec<&str> = scoped_free_identifiers(&tokens).into_iter().map(|t| t.text.as_str()).collect();
+    assert_eq!(free, ["items", "f", "slot"]);
+}
+
+#[test]
+fn scoped_free_identifiers_track_nested_closures_and_rust_patterns() {
+    let free_of = |src: &str| {
+        let tokens = crate::lexer::lex(src).unwrap();
+        scoped_free_identifiers(&tokens).into_iter().map(|t| t.text.as_str().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        free_of("(|a: MyTy| move |(b, S { c, d: (e, _) }), f @ [g, ..]| { a + b + c + e + f[0] + g }) + a + b + c + e + f + g"),
+        ["a", "b", "c", "e", "f", "g"]
+    );
+    assert_eq!(
+        free_of("|a: MyTy| move |(b, S { c, d: (e, _) }), f @ [g, ..]| { a + b + c + e + f[0] + g } + a + b"),
+        ["b"]
+    );
+    assert_eq!(free_of("let x = x + 1; x"), ["x"]);
+    assert_eq!(free_of("if let Some((p, q)) = opt { p + q } else { p }"), ["opt", "p"]);
+    assert_eq!(free_of("match m { Ok(v @ (a, b)) if a > 0 => v.0 + b, Err(e) => a + e }"), ["m", "a"]);
+    assert_eq!(free_of("match m { Ok(v) if guard_var > 0 => v, _ => 0 }"), ["m", "guard_var"]);
+    assert_eq!(free_of("for (k, v) in map { k + v } + k"), ["map", "k"]);
+    assert_eq!(free_of("a | b | c"), ["a", "b", "c"]);
 }
 
 #[test]
