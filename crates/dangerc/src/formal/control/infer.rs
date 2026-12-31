@@ -1358,8 +1358,8 @@ impl Search<'_, '_> {
             claims.push(Some(self.exact(c, overflow, goal, &mut given, &mut spilled)));
         }
         let mut presumed = Vec::new();
-        if mail && overflow == Overflow::Excluded {
-            given.extend(presumable.iter().filter(|(_, s)| s.reached == Reached::Always).map(|(_, s)| self.terms.not(s.when)));
+        if overflow == Overflow::Excluded {
+            given.extend(presumable.iter().filter(|(g, s)| s.reached == Reached::Always && (mail || quantifiers(system, &self.goals[*g]) == 0)).map(|(_, s)| self.terms.not(s.when)));
             presumed.extend(presumable.into_iter().filter(|(g, _)| chosen[*g].partial).map(|(_, s)| s));
         }
         let (counts, tallies) = self.counted(pool, (&after, &step.next), &implied);

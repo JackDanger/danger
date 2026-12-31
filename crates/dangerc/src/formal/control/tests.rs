@@ -3176,3 +3176,37 @@ fn credit_equation_derives_spending_bound_without_manual_lemma() {
     assert!(reduced.proved && reduced.held.is_empty(), "reduced: {:?}", reduced.findings);
     assert!(!proves(&flush_auto("ios <= C * acked"), &[]));
 }
+
+#[test]
+fn subtracting_ghost_proves_linearly_from_lemma_lower_bound() {
+    if !live_z3() {
+        return;
+    }
+    let spec = |retire_guard: &str, step_delta: u64, inv: &str| {
+        format!(
+            "shared lock_state: Mutex<u64> = 0;\n\
+             aux mops: u64 = 0;\naux owe: u64 = 0;\naux credit: u64 = 0;\n\
+             aux pend: u64 = 0;\naux pin: u64 = 0;\naux intents: u64 = 0;\n\
+             proc worker[i in 0..2] {{\n\
+                 loop {{\n\
+                     lock g = lock_state {{\n\
+                         let op: u64 = *g;\n\
+                         if op == 0 {{ *g = 1; aux {{ credit += 19; pend += 1; owe += 19; intents += 10; }} }}\n\
+                         else if op == 1 {{ *g = 2; aux {{ credit += 9; pin += 1; owe += 9; }} }}\n\
+                         else if op == 2 {{ *g = 3; aux {{ if {retire_guard} {{ pend -= 1; owe -= {step_delta}; mops += 1; }} }} }}\n\
+                         else if op == 3 {{ *g = 4; aux {{ if pin > 0 {{ pin -= 1; owe -= 9; mops += 9; }} }} }}\n\
+                         else {{ *g = 0; aux {{ if intents > 0 {{ intents -= 1; owe -= 1; mops += 1; }} }} }}\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             lemma owe_shape: owe == 9 * (pend + pin) + intents;\n\
+             invariant budget: {inv};"
+        )
+    };
+    let good = attempt(&spec("pend > 0", 9, "mops + owe <= credit"), &[]).unwrap();
+    assert!(good.proved && good.held.is_empty(), "good mops + owe <= credit failed: {:?}", good.findings);
+    let wrap_free = attempt(&spec("pend > 0", 9, "owe <= credit && mops <= credit - owe"), &[]).unwrap();
+    assert!(wrap_free.proved && wrap_free.held.is_empty(), "good wrap-free subtracting ghost failed: {:?}", wrap_free.findings);
+    assert!(!proves(&spec("pend > 0", 8, "mops + owe <= credit"), &[]));
+    assert!(!proves(&spec("pend > 0", 10, "mops + owe <= credit"), &[]));
+}

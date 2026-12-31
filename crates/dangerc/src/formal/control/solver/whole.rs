@@ -199,6 +199,10 @@ struct Reader<'c, 's> {
     beside: HashMap<String, BTreeSet<u128>>,
     /// For the text of a word that is a product: its factors, and what they come to over integers.
     exact: HashMap<String, [String; 3]>,
+    /// Pairs `(a, b)` proved not to underflow (`b <= a`) or overflow (`a + b < 2^w`) by unnamed top-level assertions.
+    no_underflow: BTreeSet<(String, String)>,
+    no_overflow: BTreeSet<(String, String)>,
+    in_named: bool,
 }
 
 /// Each multiple of one divisor is compared with every other, so there is a limit to them.
@@ -267,6 +271,7 @@ pub fn read(script: &str) -> Option<Whole> {
     }
     let read: Vec<Node<'_>> = live.iter().map(|(_, command)| parse(command)?.pop()).collect::<Option<_>>()?;
     let mut r = Reader::default();
+    r.scan_bounds(&read);
     for command in &read {
         r.command(command.list())?;
     }
@@ -282,6 +287,99 @@ pub fn read(script: &str) -> Option<Whole> {
 }
 
 impl<'c, 's> Reader<'c, 's> {
+    fn key(n: &Node<'_>) -> Option<String> {
+        if let Some((v, w)) = value(n) {
+            return ((1..=64).contains(&w) && v < range(w)).then(|| v.to_string());
+        }
+        match n {
+            Node::Atom(a) if !matches!(*a, "true" | "false") => Some((*a).to_owned()),
+            _ => None,
+        }
+    }
+
+    fn scan_bounds(&mut self, read: &[Node<'_>]) {
+        let mut add_defs: HashMap<&str, (String, String)> = HashMap::new();
+        for command in read {
+            let c = command.list();
+            if let [head, name, _, _, body] = c {
+                if head.atom() == "define-fun" {
+                    if let [op, a, b] = body.list() {
+                        if op.atom() == "bvadd" {
+                            if let (Some(ka), Some(kb)) = (Self::key(a), Self::key(b)) {
+                                add_defs.insert(name.atom(), (ka, kb));
+                            }
+                        }
+                    }
+                }
+            } else if let [head, what] = c {
+                if head.atom() == "assert" {
+                    if matches!(what.list(), [bang, _, key, _] if bang.atom() == "!" && key.atom() == ":named") {
+                        continue;
+                    }
+                    self.scan_expr(what, &add_defs);
+                }
+            }
+        }
+    }
+
+    fn scan_expr(&mut self, e: &Node<'_>, add_defs: &HashMap<&str, (String, String)>) {
+        let l = e.list();
+        if let [op, rest @ ..] = l {
+            match (op.atom(), rest) {
+                ("and", parts) => {
+                    for p in parts {
+                        self.scan_expr(p, add_defs);
+                    }
+                }
+                ("bvule", [b, a]) => {
+                    if let (Some(ka), Some(kb)) = (Self::key(a), Self::key(b)) {
+                        self.no_underflow.insert((ka, kb));
+                    }
+                    if let (Some(pair), Some(kx)) = (Self::add_pair(a, add_defs), Self::key(b)) {
+                        if pair.0 == kx || pair.1 == kx {
+                            self.no_overflow.insert(pair);
+                        }
+                    }
+                }
+                ("not", [inner]) => match inner.list() {
+                    [cmp, a, b] if cmp.atom() == "bvult" => {
+                        if let (Some(ka), Some(kb)) = (Self::key(a), Self::key(b)) {
+                            self.no_underflow.insert((ka, kb));
+                        }
+                        if let (Some(pair), Some(kx)) = (Self::add_pair(a, add_defs), Self::key(b)) {
+                            if pair.0 == kx || pair.1 == kx {
+                                self.no_overflow.insert(pair);
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn add_pair(n: &Node<'_>, add_defs: &HashMap<&str, (String, String)>) -> Option<(String, String)> {
+        if let [op, a, b] = n.list() {
+            if op.atom() == "bvadd" {
+                return Some((Self::key(a)?, Self::key(b)?));
+            }
+        }
+        if let Node::Atom(name) = n {
+            return add_defs.get(name).cloned();
+        }
+        None
+    }
+
+    fn known_pair(&self, set: &BTreeSet<(String, String)>, a: &str, b: &str) -> bool {
+        let ca = self.renamed.get(a).map_or(a, String::as_str);
+        let cb = self.renamed.get(b).map_or(b, String::as_str);
+        set.contains(&(a.to_owned(), b.to_owned()))
+            || set.contains(&(ca.to_owned(), cb.to_owned()))
+            || set.contains(&(a.to_owned(), cb.to_owned()))
+            || set.contains(&(ca.to_owned(), b.to_owned()))
+    }
+
     fn command(&mut self, c: &'c [Node<'s>]) -> Option<()> {
         match (c[0].atom(), c) {
             ("set-option", _) => {
@@ -309,7 +407,13 @@ impl<'c, 's> Reader<'c, 's> {
                 let parts = self.parts(body);
                 match self.expr(body) {
                     Some((text, is)) if is == s => {
-                        writeln!(self.out, "(define-fun {name} () {} {text})", written(s)).ok()?;
+                        if matches!(s, Sort::Bool | Sort::Word(_)) && (text.contains("(ite ") || text.contains("(let ")) {
+                            writeln!(self.out, "(declare-const {name} {})", written(s)).ok()?;
+                            self.bounded(name, s);
+                            writeln!(self.out, "(assert (= {name} {text}))").ok()?;
+                        } else {
+                            writeln!(self.out, "(define-fun {name} () {} {text})", written(s)).ok()?;
+                        }
                         if let Some(product) = self.exact.get(&text).cloned() {
                             self.exact.insert(name.to_owned(), product);
                         }
@@ -334,11 +438,17 @@ impl<'c, 's> Reader<'c, 's> {
                     [bang, what, key, name] if bang.atom() == "!" && key.atom() == ":named" => (what, Some(name.atom())),
                     _ => (what, None),
                 };
+                let prev_named = self.in_named;
+                self.in_named = named.is_some();
                 let text = match self.expr(what) {
                     Some((text, Sort::Bool)) => text,
-                    Some(_) => return None,
+                    Some(_) => {
+                        self.in_named = prev_named;
+                        return None;
+                    }
                     None => self.unknown(Sort::Bool),
                 };
+                self.in_named = prev_named;
                 match named {
                     Some(name) => writeln!(self.out, "(assert (! {text} :named {name}))").ok(),
                     None => writeln!(self.out, "(assert {text})").ok(),
@@ -452,7 +562,15 @@ impl<'c, 's> Reader<'c, 's> {
             ("bvule", ..) => return Some((format!("(<= {a} {b})"), Sort::Bool)),
             ("bvslt", ..) => return Some((format!("(< {} {})", signed(a), signed(b)), Sort::Bool)),
             ("bvsle", ..) => return Some((format!("(<= {} {})", signed(a), signed(b)), Sort::Bool)),
+            ("bvadd", Some(0), _) => return Some((b.to_owned(), Sort::Word(w))),
+            ("bvadd", _, Some(0)) | ("bvsub", _, Some(0)) => return Some((a.to_owned(), Sort::Word(w))),
+            ("bvadd", ..) if !self.in_named && (self.known_pair(&self.no_overflow, a, b) || self.known_pair(&self.no_overflow, b, a)) => {
+                writeln!(self.out, "(assert (< (+ {a} {b}) {all}))").unwrap();
+                format!("(+ {a} {b})")
+            }
+            ("bvsub", ..) if !self.in_named && self.known_pair(&self.no_underflow, a, b) => format!("(- {a} {b})"),
             ("bvadd", ..) => format!("(let ((sum (+ {a} {b}))) (ite (< sum {all}) sum (- sum {all})))"),
+            ("bvsub", ..) if !a.starts_with('(') && !b.starts_with('(') => format!("(ite (<= {b} {a}) (- {a} {b}) (+ (- {a} {b}) {all}))"),
             ("bvsub", ..) => format!("(let ((rest (- {a} {b}))) (ite (< rest 0) (+ rest {all}) rest))"),
             ("bvmul", ..) => self.product(a, b, w),
             ("bvudiv", _, None) => self.quotient(a, b, w),
@@ -497,6 +615,9 @@ impl<'c, 's> Reader<'c, 's> {
         let out = self.unknown(Sort::Word(w));
         let over = self.count();
         writeln!(self.out, "(assert (= {exact} (+ {out} (* {} {over}))))", range(w)).unwrap();
+        if let Some(k) = a.parse::<u128>().ok().or_else(|| b.parse::<u128>().ok()).filter(|&k| k > 0 && k < (1u128 << 32)) {
+            writeln!(self.out, "(assert (< {over} {k}))").unwrap();
+        }
         self.exact.insert(out.clone(), [a.to_owned(), b.to_owned(), exact]);
         out
     }
@@ -639,6 +760,23 @@ mod tests {
         assert!(spread.script.contains("(ite (= m (+ n 1)) (+ ") && spread.script.contains("(= unknown!6 c) (< unknown!6 c)"), "{}", spread.script);
         let ring = read("(declare-const a (_ BitVec 8))\n(declare-const n (_ BitVec 8))\n(assert (= (bvurem a n) (bvurem (bvadd a #x01) n)))\n").unwrap();
         assert!(ring.script.contains("(<= (+ unknown!1 n n) unknown!3)"), "{}", ring.script);
+    }
+
+    #[test]
+    fn guarded_sub_and_constant_mul_stay_linear_and_share_definitions() {
+        let script = "(declare-const owe (_ BitVec 64))\n(declare-const pend (_ BitVec 64))\n(declare-const other (_ BitVec 64))\n\
+            (define-fun next_owe () (_ BitVec 64) (bvsub owe (_ bv9 64)))\n\
+            (define-fun raw_owe () (_ BitVec 64) (bvsub other (_ bv9 64)))\n\
+            (define-fun nine_pend () (_ BitVec 64) (bvmul (_ bv9 64) pend))\n\
+            (assert (bvule (_ bv9 64) owe))\n(assert (= next_owe nine_pend))\n(assert (= raw_owe nine_pend))\n";
+        let whole = read(script).unwrap();
+        assert!(whole.script.contains("(define-fun next_owe () Int (- owe 9))"), "{}", whole.script);
+        assert!(whole.script.contains("(declare-const raw_owe Int)") && whole.script.contains("(assert (= raw_owe (ite"), "{}", whole.script);
+        assert!(whole.script.contains("(< unknown!1 9)"), "{}", whole.script);
+        let named = "(declare-const owe (_ BitVec 64))\n(assert (! (bvule (_ bv9 64) owe) :named h0))\n\
+            (assert (! (= (bvsub owe (_ bv9 64)) (_ bv0 64)) :named h1))\n";
+        let kept = read(named).unwrap();
+        assert!(kept.script.contains("(ite (< rest 0)") || kept.script.contains("(ite (<= 9 owe)"), "{}", kept.script);
     }
 
     #[test]

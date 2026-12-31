@@ -274,10 +274,6 @@ Where one does not hold yet, the gap is a request below.
 - **Prove a big step.** One `aux` block with all of the actions of a model made z3 give up; the same
   actions each behind its own `load` (one step each) prove. Done when a step's query is split by its
   branches before it goes to z3.
-- **Keep subtracting ghosts linear.** `mops + owe <= credit` with `owe -= 9` at a step where
-  `owe == 9 * (pend + pin) + intents` is a lemma made z3 give up; with increment-only ghosts
-  (`owed += 19`, `repaid += 9`) `mops + owed <= credit + repaid` proves alone. Done when an
-  unsigned subtraction guarded by a lemma's lower bound proves like the addition it replaces.
 - **Show overflows that need billions of steps beside weak orderings.** The engine follows one process
   that repeats a loop, or several that take turns (`infer/pump.rs`). A weak ordering or a mailbox leaves
   `overflow` unproved. So does a turn that depends on more than who can step, and a round of over 100 steps.

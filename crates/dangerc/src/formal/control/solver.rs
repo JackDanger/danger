@@ -35,7 +35,12 @@ const LADDER: [(&str, u64); 5] = [
 /// The rungs of [`Solver::check_aside`].
 const ASIDE: [(&str, u64); 2] = [("(check-sat)", 300_000), (FREED, 500_000)];
 /// The rungs of [`Solver::check_case`].
-const CASES: [(&str, u64); 2] = [("(check-sat)", 20_000_000), (BIT_BLAST, 20_000_000)];
+const CASES: [(&str, u64); 4] = [
+    ("(check-sat)", 1_000_000),
+    (INTEGERS, 2_000_000),
+    ("(check-sat)", 20_000_000),
+    (BIT_BLAST, 20_000_000),
+];
 /// The same for a division of long words by one that is not a number, which has too many bits to
 /// blast.
 ///
@@ -285,14 +290,14 @@ const BRIEF: usize = 7;
 const STEP_BV: [(&str, u64); 8] = [
     (FREED, 100_000),
     (BV_BLAST, 3_000_000),
+    (INTEGERS, 1_000_000),
     ("(check-sat)", 3_000_000),
     (BV_BLAST, 12_000_000),
     ("(check-sat)", 12_000_000),
-    (INTEGERS, 1_000_000),
     (BV_BLAST, 250_000_000),
     (BV_BLAST, REST),
 ];
-const BRIEF_BV: usize = 4;
+const BRIEF_BV: usize = 5;
 /// The same for a question that the process has just answered with fewer hypotheses. The plain command
 /// goes on from what it learned then, and any other starts over.
 const AGAIN: [(&str, u64); 5] = [("(check-sat)", 300_000), (FREED, 1_000_000), (SMT, 1_000_000), (EXPANDED, 1_000_000), (INTEGERS, 1_000_000)];

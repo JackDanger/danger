@@ -184,6 +184,16 @@ impl Search<'_, '_> {
                 Verdict::Sat => return Ok((Verdict::Sat, None)),
                 Verdict::Unknown => {}
             }
+            if !self.integral && self.terms.subtracts() {
+                match self.numbered(z3, known, &lesson, (name, all, first, &[part]))? {
+                    Some((Verdict::Unsat, _)) => {
+                        whole = false;
+                        continue;
+                    }
+                    Some((Verdict::Sat, _)) => return Ok((Verdict::Sat, None)),
+                    _ => {}
+                }
+            }
             if left.is_empty() {
                 return Ok((Verdict::Unknown, None));
             }
