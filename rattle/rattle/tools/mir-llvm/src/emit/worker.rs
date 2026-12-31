@@ -834,6 +834,7 @@ impl<'b, 'p> Worker<'b, 'p> {
             let mut emitter = FunctionEmitter::new(self, environment.clone(), &signature);
             emitter.reference_attributes = reference_attributes;
             emitter.feature_set = feature_set;
+            emitter.proof_facts = proof_facts.clone();
             let params = emitter.parameters_signature();
             let return_type = signature.defined_return_type();
             let ret_range_attr = proof_facts

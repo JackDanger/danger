@@ -34,6 +34,14 @@ pub struct FnProofFacts {
     pub param_facts: Vec<(usize, ParamFact)>,
     pub atomic_order: Option<ProvedAtomicOrder>,
     pub loop_bound: Option<u32>,
+    /// Proved by `proofs/src/PointerAttributes.antt::proj_inbounds_sound` and
+    /// `elem_inbounds_sound`: field/element projections stay inside one live allocation.
+    pub inbounds_proj: bool,
+    /// MIR parameter indices proved disjoint from other pointer parameters
+    /// (`proofs/src/PointerAttributes.antt::disjoint_args_noalias_sound`).
+    pub param_noalias: Vec<usize>,
+    /// Indirect `Pass::Pointer` return buffer (`%result`) is proved disjoint from inputs.
+    pub sret_noalias: bool,
 }
 
 #[derive(Debug, Default)]
@@ -86,6 +94,10 @@ impl ProofFacts {
     ///   param_pow2 <path_or_name> <param_idx>
     ///   param_nonzero <path_or_name> <param_idx>
     ///   atomic_order <path_or_name> <monotonic|acquire|release|acq_rel>
+    ///   loop_bound <path_or_name> <1..=1024>
+    ///   inbounds_proj <path_or_name>
+    ///   param_noalias <path_or_name> <param_idx>
+    ///   sret_noalias <path_or_name>
     pub fn add(&mut self, path: &str, text: &str) -> Result<(), String> {
         let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
         let version = match lines.next() {
@@ -173,6 +185,20 @@ impl ProofFacts {
                         return Err(format!("{path}: loop_bound out of range (1..=1024) in `{line}`"));
                     }
                     entry.loop_bound = Some(entry.loop_bound.map_or(bound, |b| b.min(bound)));
+                }
+                "inbounds_proj" if parts.len() == 2 => {
+                    entry.inbounds_proj = true;
+                }
+                "param_noalias" if parts.len() == 3 => {
+                    let idx: usize = parts[2]
+                        .parse()
+                        .map_err(|_| format!("{path}: invalid param index in `{line}`"))?;
+                    if !entry.param_noalias.contains(&idx) {
+                        entry.param_noalias.push(idx);
+                    }
+                }
+                "sret_noalias" if parts.len() == 2 => {
+                    entry.sret_noalias = true;
                 }
                 _ => return Err(format!("{path}: unknown proof fact `{line}`")),
             }
@@ -338,6 +364,13 @@ fn merge_fn_facts(dst: &mut FnProofFacts, src: FnProofFacts) {
     if let Some(b) = src.loop_bound {
         dst.loop_bound = Some(dst.loop_bound.map_or(b, |a| a.min(b)));
     }
+    dst.inbounds_proj |= src.inbounds_proj;
+    for idx in src.param_noalias {
+        if !dst.param_noalias.contains(&idx) {
+            dst.param_noalias.push(idx);
+        }
+    }
+    dst.sret_noalias |= src.sret_noalias;
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {
@@ -519,6 +552,41 @@ mod tests {
         .unwrap();
         let mut bad = ProofFacts::default();
         assert!(bad.read_file(path.to_str().unwrap()).is_err());
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pointer_attributes_require_format2_bind() {
+        let f = sample_fn();
+        let digest = ProofFacts::function_mir_sha256(&f);
+        let path = std::env::temp_dir().join(format!("danger-ptr-attr-{}.pfacts", std::process::id()));
+
+        std::fs::write(
+            &path,
+            format!(
+                "format 2\n\
+                 bind app::proj mir_sha256 {digest}\n\
+                 inbounds_proj app::proj\n\
+                 param_noalias app::proj 0\n\
+                 param_noalias app::proj 1\n\
+                 sret_noalias app::proj\n"
+            ),
+        )
+        .unwrap();
+        let mut facts = ProofFacts::default();
+        facts.read_file(path.to_str().unwrap()).unwrap();
+        let id = crate::program::item_id(&["app", "proj"]);
+        let verified = facts.lookup_for_function(id, "app::proj", &f).unwrap().unwrap();
+        assert!(verified.inbounds_proj);
+        assert_eq!(verified.param_noalias, vec![0, 1]);
+        assert!(verified.sret_noalias);
+
+        // Unbound format 1 must be refused.
+        std::fs::write(&path, "format 1\ninbounds_proj app::proj\nparam_noalias app::proj 0\n").unwrap();
+        let mut rejected = ProofFacts::default();
+        assert!(rejected.read_file(path.to_str().unwrap()).is_err());
+        assert!(rejected.by_id.is_empty() && rejected.by_name.is_empty());
 
         std::fs::remove_file(path).unwrap();
     }

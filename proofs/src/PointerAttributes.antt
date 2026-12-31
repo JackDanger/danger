@@ -1,0 +1,102 @@
+-- Soundness of proof-carrying LLVM `inbounds` projections and `noalias` parameter
+-- attributes (`mir-llvm` format-2 `.pfacts`: `inbounds_proj`, `param_noalias`, `sret_noalias`).
+--
+-- 1. `proj_inbounds_sound` & `elem_inbounds_sound`: when a base pointer `p` lies inside a
+--    live allocation `[alloc_base, alloc_end]` with `p + total_size ≤ alloc_end`, every
+--    field offset `off + field_size ≤ total_size` and every element index `idx < len` with
+--    `len * elem_size ≤ total_size` stays within `[alloc_base, alloc_end]` and is non-null,
+--    justifying LLVM `getelementptr inbounds`.
+-- 2. `before_alloc_counterexample`: exhibits a concrete raw pointer `p` preceding a live
+--    allocation `[alloc_base, alloc_end]` where `p + off` is live yet `p < alloc_base`,
+--    proving why unproved MIR projections must NOT carry `inbounds` (docs/proof-track.md).
+-- 3. `disjoint_args_noalias_sound`: when two pointer parameters cover disjoint live intervals
+--    `[b1, e1)` and `[b2, e2)` (either `e1 ≤ b2` or `e2 ≤ b1`), no byte address belongs to
+--    both intervals, justifying LLVM `noalias` on indirect/pointer parameters and sret buffers.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Nat use one-le_iff_ne-zero
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+-- A live allocation `[alloc_base, alloc_end]` with non-null base (`1 ≤ alloc_base`).
+pub record LiveAlloc : Type 0 where
+  pub alloc_base : ℕ
+  pub alloc_end : ℕ
+  pub alloc_nonnull : 1 ≤ alloc_base
+  pub valid_bounds : alloc_base ≤ alloc_end
+
+-- A base pointer `p` proved to point to an object of `total_size` bytes inside `alloc`.
+pub record InAllocPtr : Type 0 where
+  pub alloc : LiveAlloc
+  pub ptr : ℕ
+  pub total_size : ℕ
+  pub ptr_ge_base : alloc.alloc_base ≤ ptr
+  pub ptr_end_le_alloc : ptr + total_size ≤ alloc.alloc_end
+
+-- Field projection soundness: for any field at `[off, off + field_size]` within `total_size`,
+-- both `p` and `p + off` lie inside `[alloc_base, alloc_end]` and `p + off ≢ 0`.
+pub proj_inbounds_sound :
+    (b : InAllocPtr) (off field_size : ℕ) → off + field_size ≤ b.total_size →
+    (b.alloc.alloc_base ≤ b.ptr) ×
+    (b.alloc.alloc_base ≤ b.ptr + off) ×
+    (b.ptr + off + field_size ≤ b.alloc.alloc_end) ×
+    (b.ptr + off ≢ 0)
+proj_inbounds_sound b off field_size fits =
+  let lo0 : b.alloc.alloc_base ≤ b.ptr = b.ptr_ge_base in
+  let lo : b.alloc.alloc_base ≤ b.ptr + off = omega b.ptr_ge_base in
+  let hi : b.ptr + off + field_size ≤ b.alloc.alloc_end = omega (fits, b.ptr_end_le_alloc) in
+  let nz : b.ptr + off ≢ 0 =
+    (one-le_iff_ne-zero {n = b.ptr + off}).0 (omega (b.alloc.alloc_nonnull, b.ptr_ge_base)) in
+  (lo0, lo, hi, nz)
+
+-- Helper: `idx < len → (idx + 1) * elem_size ≤ len * elem_size`.
+mul_le_mul_right : (a b c : ℕ) → a ≤ b → a * c ≤ b * c
+mul_le_mul_right a b zero h = omega
+mul_le_mul_right a b (suc c) h = omega (mul_le_mul_right a b c h)
+
+-- Element projection soundness: for an array/slice of `len` elements of `elem_size` bytes
+-- inside `b`, indexing at `idx < len` stays strictly inside `[alloc_base, alloc_end]`.
+pub elem_inbounds_sound :
+    (b : InAllocPtr) (idx len elem_size : ℕ) →
+    idx < len →
+    len * elem_size ≤ b.total_size →
+    (b.alloc.alloc_base ≤ b.ptr + idx * elem_size) ×
+    (b.ptr + idx * elem_size + elem_size ≤ b.alloc.alloc_end) ×
+    (b.ptr + idx * elem_size ≢ 0)
+elem_inbounds_sound b idx len elem_size in_range fits =
+  let step_le : (idx + 1) * elem_size ≤ len * elem_size =
+    mul_le_mul_right (idx + 1) len elem_size (omega in_range) in
+  let expand : idx * elem_size + elem_size ≤ len * elem_size = omega step_le in
+  let lo : b.alloc.alloc_base ≤ b.ptr + idx * elem_size = omega b.ptr_ge_base in
+  let hi : b.ptr + idx * elem_size + elem_size ≤ b.alloc.alloc_end =
+    omega (expand, fits, b.ptr_end_le_alloc) in
+  let nz : b.ptr + idx * elem_size ≢ 0 =
+    (one-le_iff_ne-zero {n = b.ptr + idx * elem_size}).0
+      (omega (b.alloc.alloc_nonnull, b.ptr_ge_base)) in
+  (lo, hi, nz)
+
+-- Negative soundness witness (docs/proof-track.md, "Place projections and `inbounds`"):
+-- When base pointer `p = 8` precedes an 8-byte live allocation `[16, 24]`, projecting
+-- field offset `off = 8` lands inside the live allocation (`16 ≤ 8 + 8` and `8 + 8 + 8 ≤ 24`)
+-- so the MIR load is defined, yet `p < alloc_base` (`8 < 16`) so `gep inbounds` would be
+-- LLVM poison. Therefore unproved projections must omit `inbounds`.
+pub before_alloc_counterexample :
+    (8 < 16) × (16 ≤ 8 + 8) × (8 + 8 + 8 ≤ 24)
+before_alloc_counterexample = (omega, omega, omega)
+
+-- Two half-open byte intervals `[b1, e1)` and `[b2, e2)` are disjoint when one ends
+-- at or before the other begins.
+pub data Disjoint (b1 e1 b2 e2 : ℕ) : Type 0 where
+  left_before : e1 ≤ b2 → Disjoint b1 e1 b2 e2
+  right_before : e2 ≤ b1 → Disjoint b1 e1 b2 e2
+
+-- Disjointness implies no byte address `addr` lies in both `[b1, e1)` and `[b2, e2)`:
+-- justifying LLVM `noalias` on proved-disjoint pointer / indirect / sret parameters.
+pub disjoint_args_noalias_sound :
+    (b1 e1 b2 e2 addr : ℕ) →
+    Disjoint b1 e1 b2 e2 →
+    (b1 ≤ addr) → (addr < e1) →
+    (b2 ≤ addr) → (addr < e2) →
+    zero ≡ suc zero
+disjoint_args_noalias_sound b1 e1 b2 e2 addr (left_before h12) lo1 hi1 lo2 hi2 = absurd (omega (h12, hi1, lo2))
+disjoint_args_noalias_sound b1 e1 b2 e2 addr (right_before h21) lo1 hi1 lo2 hi2 = absurd (omega (h21, hi2, lo1))

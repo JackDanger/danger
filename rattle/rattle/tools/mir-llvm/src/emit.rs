@@ -1723,18 +1723,51 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
         Ok(())
     }
 
+    fn has_inbounds_proj(&self) -> bool {
+        self.proof_facts.as_ref().is_some_and(|f| f.inbounds_proj)
+    }
+
+    fn param_has_noalias(&self, local: usize) -> bool {
+        self.module.alias_attributes
+            && self
+                .proof_facts
+                .as_ref()
+                .is_some_and(|f| f.param_noalias.contains(&local))
+    }
+
+    fn sret_has_noalias(&self) -> bool {
+        self.module.alias_attributes
+            && self.proof_facts.as_ref().is_some_and(|f| f.sret_noalias)
+    }
+
+    fn scalar_param_attrs(&self, local: usize, scalar: Ty) -> String {
+        let base = self.reference_attributes.get(local).map_or("", String::as_str);
+        if matches!(scalar, Ty::RawPointer | Ty::NonNull)
+            && self.param_has_noalias(local)
+            && !base.contains("noalias")
+        {
+            format!(" noalias{base}")
+        } else {
+            base.to_string()
+        }
+    }
+
     fn parameters_signature(&self) -> String {
         let mut out = Vec::new();
         let mut argument = 0;
         if self.result_pass == Pass::Pointer {
-            out.push("ptr %result".to_string());
+            if self.sret_has_noalias() {
+                out.push("ptr noalias %result".to_string());
+            } else {
+                out.push("ptr %result".to_string());
+            }
         }
         for (local, &pass) in self.parameter_passes.iter().enumerate() {
             match pass {
                 Pass::Skip => {}
                 Pass::Scalar(scalar) => {
                     let name = format!("%arg{argument}");
-                    let attributes = self.reference_attributes.get(local).map_or("", String::as_str);
+                    let attributes = self.scalar_param_attrs(local, scalar);
                     out.push(format!("{}{attributes} {name}", value_type(scalar)));
                     argument += 1;
                 }
@@ -1746,7 +1779,8 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
                 }
                 Pass::Pointer => {
                     let name = format!("%arg{argument}");
-                    out.push(format!("ptr nocapture readonly {name}"));
+                    let noalias = if self.param_has_noalias(local) { "noalias " } else { "" };
+                    out.push(format!("ptr {noalias}nocapture readonly {name}"));
                     argument += 1;
                 }
             }
@@ -1757,7 +1791,11 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
     fn prologue(&mut self, function: &Function) -> Result<()> {
         let mut argument = 0;
         if self.result_pass == Pass::Pointer {
-            self.parameters.push("ptr %result".to_string());
+            if self.sret_has_noalias() {
+                self.parameters.push("ptr noalias %result".to_string());
+            } else {
+                self.parameters.push("ptr %result".to_string());
+            }
         }
         let all: Vec<Ty> = function.parameters.iter().chain(function.variables.iter()).copied().collect();
         for (local, &ty) in all.iter().enumerate() {
@@ -1771,7 +1809,7 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
                     }
                     Pass::Scalar(scalar) => {
                         let name = format!("%arg{argument}");
-                        let attributes = self.reference_attributes.get(local).map_or("", String::as_str);
+                        let attributes = self.scalar_param_attrs(local, scalar);
                         self.parameters.push(format!("{}{attributes} {name}", value_type(scalar)));
                         let stored = self.memory_form(scalar, &name);
                         writeln!(self.allocas, "  store {} {stored}, ptr {}", memory_type(scalar), slot.as_ref().unwrap()).unwrap();
@@ -1793,15 +1831,17 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
                     Pass::Pointer => {
                         let name = format!("%arg{argument}");
                         // `{name}` is only read by the prologue memcpy below and never written or captured.
-                        self.parameters.push(format!("ptr nocapture readonly {name}"));
+                        let noalias = if self.param_has_noalias(local) { "noalias " } else { "" };
+                        self.parameters.push(format!("ptr {noalias}nocapture readonly {name}"));
                         let slot = slot.as_ref().unwrap();
+                        let from_inbounds = if self.has_inbounds_proj() { "inbounds " } else { "" };
                         for (offset, size) in self.stretches(&layout) {
                             let (to, from) = if offset == 0 {
                                 (slot.clone(), name.clone())
                             } else {
                                 let (to, from) = (format!("{slot}.at{offset}"), format!("{name}.at{offset}"));
-                                writeln!(self.allocas, "  {to} = getelementptr i8, ptr {slot}, i64 {offset}").unwrap();
-                                writeln!(self.allocas, "  {from} = getelementptr i8, ptr {name}, i64 {offset}").unwrap();
+                                writeln!(self.allocas, "  {to} = getelementptr inbounds i8, ptr {slot}, i64 {offset}").unwrap();
+                                writeln!(self.allocas, "  {from} = getelementptr {from_inbounds}i8, ptr {name}, i64 {offset}").unwrap();
                                 (to, from)
                             };
                             let align = align_at(layout.align, offset);
@@ -2362,7 +2402,7 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
                         .ok_or_else(|| format!("no variant {variant} of {}", self.module.terms.describe(ty)))?;
                     let offset = *shape.offsets.get(*field as usize).ok_or("no such field")?;
                     let field_ty = shape.fields[*field as usize];
-                    pointer = self.offset_pointer(&pointer, offset);
+                    pointer = self.offset_pointer_checked(&pointer, offset, self.has_inbounds_proj());
                     ty = field_ty;
                 }
                 Projection::Element(index) => {
@@ -2373,7 +2413,7 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
                     };
                     let size = self.module.layout(element)?.size;
                     let index = self.integer_operand(index, 64)?;
-                    pointer = self.index_pointer(&pointer, &index, size);
+                    pointer = self.index_pointer_checked(&pointer, &index, size, self.has_inbounds_proj());
                     ty = element;
                 }
                 Projection::Further(count) => {
@@ -2387,19 +2427,30 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
     }
 
     fn offset_pointer(&mut self, pointer: &str, offset: u64) -> String {
+        self.offset_pointer_checked(pointer, offset, false)
+    }
+
+    fn offset_pointer_checked(&mut self, pointer: &str, offset: u64, inbounds: bool) -> String {
         if offset == 0 {
             return pointer.to_string();
         }
         let moved = self.fresh();
-        // A field may be live even if the base precedes the allocation.
-        // See docs/proof-track.md. A type layout alone cannot prove inbounds.
-        self.line(&format!("{moved} = getelementptr i8, ptr {pointer}, i64 {offset}"));
+        // A field may be live even if the base precedes the allocation (docs/proof-track.md).
+        // Attach `inbounds` only when backed by a format-2 `mir_sha256`-verified `inbounds_proj`
+        // witness (`proofs/src/PointerAttributes.antt::proj_inbounds_sound`).
+        let flag = if inbounds { "inbounds " } else { "" };
+        self.line(&format!("{moved} = getelementptr {flag}i8, ptr {pointer}, i64 {offset}"));
         moved
     }
 
     fn index_pointer(&mut self, pointer: &str, index: &str, size: u64) -> String {
+        self.index_pointer_checked(pointer, index, size, false)
+    }
+
+    fn index_pointer_checked(&mut self, pointer: &str, index: &str, size: u64, inbounds: bool) -> String {
         let moved = self.fresh();
-        self.line(&format!("{moved} = getelementptr [{size} x i8], ptr {pointer}, i64 {index}"));
+        let flag = if inbounds { "inbounds " } else { "" };
+        self.line(&format!("{moved} = getelementptr {flag}[{size} x i8], ptr {pointer}, i64 {index}"));
         moved
     }
 
@@ -5130,6 +5181,122 @@ mod tests {
         let bad_inst = bad_module.instance(add_id, vec![]);
         let emit_err = bad_module.instance_text(bad_inst, add_id, &[], "@uinc").unwrap_err();
         assert!(emit_err.contains("mir_sha256 mismatch"), "{emit_err}");
+    }
+
+    #[test]
+    fn proved_pointer_attributes_emit_inbounds_and_noalias_while_unproved_preserves_before_alloc_soundness() {
+        // Struct Pair { x: u64, y: u64 } (16 bytes, y at offset 8).
+        // Mirrors the docs/proof-track.md before-allocation counterexample:
+        //   load (*(p as *const Pair)).y
+        // Without a format-2 `inbounds_proj` proof witness, GEP MUST omit `inbounds` so a base
+        // pointer 8 bytes before an 8-byte live block remains defined. With a verified format-2
+        // witness (`inbounds_proj` + `param_noalias` + `sret_noalias`), GEP carries `inbounds`
+        // and indirect/pointer parameters + sret carry `noalias`.
+        let pair_id = 700;
+        let pair_def = TypeDefinition {
+            generics: Generics::default(),
+            variants: vec![vec![Ty::Int(IntTy::U64), Ty::Int(IntTy::U64)]],
+            repr: Repr {
+                orders: vec![vec![0, 1]],
+                discriminants: vec![0],
+                tag: None,
+                align: 8,
+                valid: None,
+                pack: None,
+                form: Form::Rust,
+            },
+            hides_niche: false,
+        };
+        let pair_generics = Generics {
+            parameter_count: 0,
+            terms: vec![Term::Named(pair_id, vec![])],
+        };
+        // fn read_second(p: *const Pair, by_val: Pair) -> Pair
+        // Loads (*p).y (field 1 at offset 8) and returns `by_val` (via sret %result).
+        let read_second = Function {
+            generics: pair_generics,
+            parameters: vec![Ty::RawPointer, Ty::Term(0)],
+            result: Ty::Term(0),
+            variables: vec![Ty::Int(IntTy::U64)],
+            entry: Entry::Start,
+            body: vec![
+                Statement::Assign(
+                    2,
+                    Rvalue::Load(Place {
+                        pointer: Operand::Copy(0),
+                        ty: Ty::Term(0),
+                        projections: vec![Projection::Field(0, 1)],
+                    }),
+                ),
+                Statement::Return(Operand::Copy(1)),
+            ],
+        };
+        let fn_id = crate::program::item_id(&["app", "read_second"]);
+        let digest = ProofFacts::function_mir_sha256(&read_second);
+        let mut program = Program::load(&[]).unwrap();
+        program.types.insert(pair_id, ("app::Pair".into(), pair_def));
+        program.functions.insert(fn_id, ("app::read_second".into(), read_second));
+
+        // 1. Negative control (before-allocation soundness): NO proof facts -> no `inbounds` on
+        //    the field projection and no `noalias` on raw pointer / indirect arg / sret.
+        let mut unproved = Module::new(&program, Target::Aarch64);
+        let inst = unproved.instance(fn_id, vec![]);
+        let ir = unproved.instance_text(inst, fn_id, &[], "@read_second").unwrap();
+        assert!(
+            ir.contains("getelementptr i8, ptr ") && !ir.contains("getelementptr inbounds i8, ptr "),
+            "unproved projection must omit `inbounds` (before-allocation soundness):\n{ir}"
+        );
+        assert!(
+            ir.contains("define internal void @read_second(ptr %result, ptr %arg0, ptr nocapture readonly %arg1)"),
+            "unproved parameters must omit `noalias`:\n{ir}"
+        );
+
+        // 2. Positive control: verified format-2 `inbounds_proj` + `param_noalias` + `sret_noalias`
+        //    attaches `inbounds` to the projection and `noalias` to %result, %arg0, and %arg1.
+        let mut proved = Module::new(&program, Target::Aarch64);
+        proved
+            .proof_facts
+            .add(
+                "ptr.pfacts",
+                &format!(
+                    "format 2\n\
+                     bind app::read_second mir_sha256 {digest}\n\
+                     inbounds_proj app::read_second\n\
+                     param_noalias app::read_second 0\n\
+                     param_noalias app::read_second 1\n\
+                     sret_noalias app::read_second\n"
+                ),
+            )
+            .unwrap();
+        let inst = proved.instance(fn_id, vec![]);
+        let ir = proved.instance_text(inst, fn_id, &[], "@read_second").unwrap();
+        assert!(
+            ir.contains("getelementptr inbounds i8, ptr "),
+            "proved `inbounds_proj` should emit `gep inbounds`:\n{ir}"
+        );
+        assert!(
+            ir.contains("define internal void @read_second(ptr noalias %result, ptr noalias %arg0, ptr noalias nocapture readonly %arg1)"),
+            "proved `param_noalias` + `sret_noalias` should emit `noalias`:\n{ir}"
+        );
+
+        // 3. Respects `--no-alias-attributes` even when proof facts are present.
+        let mut no_alias_flag = Module::new(&program, Target::Aarch64);
+        no_alias_flag.alias_attributes = false;
+        no_alias_flag
+            .proof_facts
+            .add(
+                "ptr.pfacts",
+                &format!(
+                    "format 2\n\
+                     bind app::read_second mir_sha256 {digest}\n\
+                     param_noalias app::read_second 0\n\
+                     sret_noalias app::read_second\n"
+                ),
+            )
+            .unwrap();
+        let inst = no_alias_flag.instance(fn_id, vec![]);
+        let ir = no_alias_flag.instance_text(inst, fn_id, &[], "@read_second").unwrap();
+        assert!(!ir.contains("noalias"), "--no-alias-attributes must suppress noalias:\n{ir}");
     }
 
     #[test]
