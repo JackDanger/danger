@@ -4,7 +4,7 @@
 //! adds the same amounts to the same words, so round `k` starts from a state that is linear in `k`. The
 //! solver confirms that every round leads to the next one unless it overflows, and that some round does.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::super::eval::{Kind, State};
@@ -28,6 +28,19 @@ enum Movers {
     One(usize),
     /// Each goes on until it cannot, or until it only comes back to what was before. Then the next one does.
     Turns,
+}
+
+type RoundSig = Vec<(usize, Vec<(T, u64)>)>;
+
+fn scaled(by: &Value, times: u64, mask: u64) -> Value {
+    match by {
+        Value::Word(w) => Value::Word(w.wrapping_mul(times) & mask),
+        Value::Int(i) => Value::Int(i.wrapping_mul(i128::from(times))),
+        _ => plain(Value::Words(
+            Arc::new(parts(by).0.into_iter().map(|(k, w)| (k, w.wrapping_mul(times) & mask)).collect()),
+            0,
+        )),
+    }
 }
 
 /// One step of the run: which transition, from which values, and what it drew.
@@ -175,7 +188,7 @@ impl Search<'_, '_> {
             Movers::Turns => (TOGETHER, 0),
         };
         let mut tries = TRIES;
-        let mut failed: HashSet<Vec<(usize, Vec<(T, u64)>)>> = HashSet::new();
+        let mut failed: HashMap<RoundSig, Vec<Vec<Value>>> = HashMap::new();
         while run.len() < most {
             let mut env = fixed.clone();
             env.extend(vars.iter().zip(&now).map(|(t, v)| (*t, v.clone())));
@@ -214,12 +227,24 @@ impl Search<'_, '_> {
                 let same = (0..length).all(|k| run[start + k].step == run[start - length + k].step && run[start + k].drew == run[start - length + k].drew);
                 // Part of a round can look like one, such as the turns of a loop inside it.
                 if tries > 0 && same && self.steady(&run[start - length..], length, &now, &vars) {
-                    let sig: Vec<(usize, Vec<(T, u64)>)> = run[start..].iter().map(|t| (t.step, t.drew.clone())).collect();
-                    let seen = failed.contains(&sig)
+                    let sig: RoundSig = run[start..].iter().map(|t| (t.step, t.drew.clone())).collect();
+                    let Some(delta) = (0..vars.len())
+                        .map(|v| grown(&run[start].from[v], &now[v], self.mask(vars[v])))
+                        .collect::<Option<Vec<Value>>>()
+                    else {
+                        continue;
+                    };
+                    let seen = failed.get(&sig).is_some_and(|ds| ds.contains(&delta))
                         || (1..=length / 2).any(|d| {
-                            length % d == 0
+                            length.is_multiple_of(d)
                                 && (d..length).all(|k| sig[k] == sig[k - d])
-                                && failed.contains(&sig[..d])
+                                && failed.get(&sig[..d]).is_some_and(|ds| {
+                                    let times = (length / d) as u64;
+                                    ds.iter().any(|base| {
+                                        base.len() == vars.len()
+                                            && (0..vars.len()).all(|v| scaled(&base[v], times, self.mask(vars[v])) == delta[v])
+                                    })
+                                })
                         });
                     if seen {
                         continue;
@@ -228,7 +253,7 @@ impl Search<'_, '_> {
                     if let Some(gap) = self.confirm(start, &run[start..], &run[start - length..start], &vars, &nexts, &fixed)? {
                         return Ok(Some(gap));
                     }
-                    failed.insert(sig);
+                    failed.entry(sig).or_default().push(delta);
                 }
             }
         }
