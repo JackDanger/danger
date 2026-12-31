@@ -24,7 +24,7 @@ In a Rust checkout, run `danger` to see the available checks. A bare `danger che
 - Run `danger help agents` and `danger help language` before writing a new model.
 - Always include at least one positive `expect [] => pass;` and one fault-injection
   `expect [bug_variant] => violates <invariant>;` so the model proves it can catch the bug.
-- `danger check src/<file>.dg --json` answers each claim in `claims[]`. Follow `next` until none is
+- `danger check src/<file>.dg --json` answers each claim in `claims[]` (and reports any deprecated syntax in `deprecations[]`). Follow `next` until none is
   `undecided` or `broken`. A `stuck` step of a failed proof is not a bug: the program may never take it.
 - Verify with `danger test src/<file>.dg --json` and require `.complete and .failed == 0`.
   (Note: the local explorer runs each `expect` in both `coarse` and `fine` atomicity modes, so 2 `expect` lines produce 4 checks.)

@@ -239,7 +239,9 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
                 if word == "invariant" {
                     program.invariants.push(invariant);
                 } else {
-                    program.transitions.push(invariant);
+                    let mut transition = invariant;
+                    transition.expr = rewrite_transition_old(transition.expr);
+                    program.transitions.push(transition);
                 }
             }
             "local" | "assumed" if p.peek_at_is(1, "invariant") => {
@@ -812,7 +814,103 @@ fn hot_property(proc: &Proc) -> Property {
     Property { name: format!("{}_leaves_hot_states", proc.name), forall: None, formula: Temporal::AlwaysEventually { p } }
 }
 
+fn atomic_prim_of(ty: &[Token]) -> Option<(&str, &'static str)> {
+    let last = ty.last()?;
+    if !last.is_ident() {
+        return None;
+    }
+    let prim = match last.text.as_str() {
+        "AtomicU8" => "u8",
+        "AtomicU16" => "u16",
+        "AtomicU32" => "u32",
+        "AtomicU64" => "u64",
+        "AtomicUsize" => "usize",
+        "AtomicI8" => "i8",
+        "AtomicI16" => "i16",
+        "AtomicI32" => "i32",
+        "AtomicI64" => "i64",
+        "AtomicIsize" => "isize",
+        "AtomicBool" => "bool",
+        _ => return None,
+    };
+    let valid_path = ty[..ty.len() - 1].iter().all(|t| t.is_ident() || t.is("::"));
+    valid_path.then_some((last.text.as_str(), prim))
+}
+
+fn rewrite_transition_old(tokens: Tokens) -> Tokens {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        let prev_qual = i > 0 && (tokens[i - 1].is(".") || tokens[i - 1].is("::") || tokens[i - 1].is("fn"));
+        if !prev_qual && t.is_ident() && t.text == "old" && tokens.get(i + 1).is_some_and(|n| n.is("(")) {
+            if let Some(close) = crate::sugar::matching_close(&tokens, i + 1) {
+                let inner = &tokens[i + 2..close];
+                let line = t.line;
+                match inner {
+                    [ident] if ident.is_ident() => {
+                        out.push(t.clone());
+                        out.push(Token { kind: Kind::Punct, text: ".".into(), line });
+                        out.push(ident.clone());
+                        i = close + 1;
+                        continue;
+                    }
+                    [ident, rest @ ..] if ident.is_ident() && rest.first().is_some_and(|x| x.is("[") || x.is(".")) => {
+                        out.push(t.clone());
+                        out.push(Token { kind: Kind::Punct, text: ".".into(), line });
+                        out.push(ident.clone());
+                        out.extend(rewrite_transition_old(rest.to_vec()));
+                        i = close + 1;
+                        continue;
+                    }
+                    [star, ident] if star.is("*") && ident.is_ident() => {
+                        out.push(Token { kind: Kind::Punct, text: "(".into(), line });
+                        out.push(star.clone());
+                        out.push(t.clone());
+                        out.push(Token { kind: Kind::Punct, text: ".".into(), line });
+                        out.push(ident.clone());
+                        out.push(Token { kind: Kind::Punct, text: ")".into(), line });
+                        i = close + 1;
+                        continue;
+                    }
+                    [star, ident, rest @ ..] if star.is("*") && ident.is_ident() && rest.first().is_some_and(|x| x.is("[") || x.is(".")) => {
+                        out.push(Token { kind: Kind::Punct, text: "(".into(), line });
+                        out.push(star.clone());
+                        out.push(t.clone());
+                        out.push(Token { kind: Kind::Punct, text: ".".into(), line });
+                        out.push(ident.clone());
+                        out.extend(rewrite_transition_old(rest.to_vec()));
+                        out.push(Token { kind: Kind::Punct, text: ")".into(), line });
+                        i = close + 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.push(t.clone());
+        i += 1;
+    }
+    out
+}
+
 fn shared_kind(ty: &[Token], line: u32) -> Result<SharedKind> {
+    if let Some((atomic, prim)) = atomic_prim_of(ty) {
+        return Err(Error::at(
+            line,
+            format!("Danger makes `shared` primitives atomic automatically: write `{prim}` instead of `{atomic}`"),
+        ));
+    }
+    if ty.len() >= 5 && ty[0].is("[") && ty.last().unwrap().is("]") {
+        if let [elem, _len] = split_top(&ty[1..ty.len() - 1], ";").as_slice() {
+            if let Some((atomic, prim)) = atomic_prim_of(elem) {
+                return Err(Error::at(
+                    line,
+                    format!("Danger makes `shared` primitives atomic automatically: write `[{prim}; N]` instead of `[{atomic}; N]`"),
+                ));
+            }
+        }
+    }
     if ty.len() == 1 && ATOMIC_PRIMS.contains(&ty[0].text.as_str()) {
         return Ok(SharedKind::Atomic { prim: ty[0].text.clone() });
     }
@@ -1598,6 +1696,12 @@ impl Parser {
 
     fn named_predicate(&mut self) -> Result<Invariant> {
         let name = self.ident()?;
+        if self.peek_is("[") {
+            return Err(Error::at(
+                self.line(),
+                format!("put variant guards before the name (`invariant [VARIANT] {name}: ...;`), or use `forall i in 0..N {{ ... }}` for indexed claims"),
+            ));
+        }
         let by = if self.eat("by") { Some(self.supports(&name)?) } else { None };
         self.expect(":")?;
         let expr = quantify(&self.until(&[";"])?)?;
@@ -1663,6 +1767,12 @@ impl Parser {
 
     fn property(&mut self) -> Result<Property> {
         let name = self.ident()?;
+        if self.peek_is("[") {
+            return Err(Error::at(
+                self.line(),
+                format!("`property` indexes with `for`, not brackets: write `property {name} for i in 0..N: ...;`"),
+            ));
+        }
         let mut forall = None;
         if self.eat("for") {
             let var = self.ident()?;
@@ -2125,6 +2235,12 @@ impl Parser {
                     }
                 }
                 Verdict::Proved { claim, given }
+            }
+            "panic" => {
+                return Err(Error::at(
+                    line,
+                    "in `expect` verdicts, panics and failed assertions are written `assertion`: write `=> assertion;`",
+                ))
             }
             "race" => {
                 return Err(Error::at(

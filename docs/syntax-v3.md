@@ -291,7 +291,7 @@ atomic      := "load" [order] place ["until" "|" IDENT "|" expr]
              | "swap" [order] place "=" expr
              | "fetch" [order] place fetch_op expr
              | ("cas" | "cas_weak") [order] place ":" expr "=>" expr
-             | "fence"
+             | "fence" [order]
 fetch_op    := "+=" | "-=" | "&=" | "|=" | "^="
 order       := "@" ordering ["/" ordering]
 ordering    := "relaxed" | "acquire" | "release" | "acqrel" | "seqcst"
@@ -322,7 +322,7 @@ message     := path [fields] ["from" IDENT ["[" expr "]"]] ["to" IDENT ["[" expr
 | `swap x = e` | `T`, the old value | yes | |
 | `fetch x += e` and the other four | `T`, the old value | yes | One read-modify-write. |
 | `cas x: old => new` | `Result<T, T>` | yes | `Err` carries the value seen. `cas_weak` may also fail with the value equal to `old`. |
-| `fence` | `()` | yes | A `seqcst` fence. |
+| `fence` | `()` | yes | A `seqcst` fence; `fence@order[.scope];` sets ordering and optional GPU scope (`fence @scope;` is deprecated). |
 | `lock g = m { .. }` | the block's | at acquire | `g` is `&mut` to the data, for the block only. With `until`, waits until the lock is free and the condition over `g` holds. Every exit from the block unlocks. |
 | `receive { .. }` | the arm's | yes | Selective receive, as v2. Legal only inside a `proc` or `machine`. |
 | `send to p: m;` | | no | Moves `m` into `p`'s mailbox. Legal only inside a `proc` or `machine`. |
@@ -1102,7 +1102,7 @@ proc consumer {
 
 invariant positions_ordered: dequeue_pos <= enqueue_pos && enqueue_pos <= dequeue_pos + CAP as u64;
 
-transition positions_only_advance: old.enqueue_pos <= enqueue_pos && old.dequeue_pos <= dequeue_pos;
+transition positions_only_advance: old(enqueue_pos) <= enqueue_pos && old(dequeue_pos) <= dequeue_pos;
 
 property consumer_finishes: always eventually consumer[0].done();
 

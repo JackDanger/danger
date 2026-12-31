@@ -376,6 +376,35 @@ impl Hoister<'_> {
                 return Err(Error::at(t.line, format!("v2's `{} S, V` is `fetch S {}= V` in v3", t.text, rmw_symbol(&t.text))));
             }
         }
+        for i in 0..tokens.len() {
+            let t = &tokens[i];
+            let qualified = i > 0 && (tokens[i - 1].is(".") || tokens[i - 1].is("::"));
+            if !qualified
+                && t.is_ident()
+                && OP_WORDS.contains(&t.text.as_str())
+                && tokens.get(i + 1).is_some_and(|n| n.is("("))
+                && tokens.get(i + 2).is_some_and(|n| n.is_ident() && Ordering::parse(&n.text).is_some())
+            {
+                if tokens.get(i + 3).is_some_and(|n| n.is(")")) {
+                    let ord = &tokens[i + 2].text;
+                    return Err(Error::at(
+                        t.line,
+                        format!("atomic orderings use `@`, not parentheses: write `{}@{ord}` instead of `{}({ord})`", t.text, t.text),
+                    ));
+                }
+                if tokens.get(i + 3).is_some_and(|n| n.is("/"))
+                    && tokens.get(i + 4).is_some_and(|n| n.is_ident() && Ordering::parse(&n.text).is_some())
+                    && tokens.get(i + 5).is_some_and(|n| n.is(")"))
+                {
+                    let ord1 = &tokens[i + 2].text;
+                    let ord2 = &tokens[i + 4].text;
+                    return Err(Error::at(
+                        t.line,
+                        format!("atomic orderings use `@`, not parentheses: write `{}@{ord1}/{ord2}` instead of `{}({ord1}/{ord2})`", t.text, t.text),
+                    ));
+                }
+            }
+        }
         if self.operation(tokens).is_none() {
             return Ok(pure(tokens));
         }
