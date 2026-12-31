@@ -609,6 +609,27 @@ fn verify_attempt(
     meter: &Meter,
     search: Option<&mut Search>,
 ) -> ContractVerdict {
+    let mut fresh_names = BTreeSet::new();
+    for (fname, fline) in &f.contract.fresh {
+        let Some((_, _, ty)) = f.params.iter().find(|(p, _, _)| p == fname) else {
+            return ContractVerdict::Broken {
+                kind: "fresh_handle",
+                line: *fline,
+                reason: format!("`#[fresh({fname})]` must name a parameter of `{name}`"),
+                counterexample: fname.clone(),
+            };
+        };
+        let is_handle = matches!(ty, Ty::Int(..)) || matches!(ty, Ty::Option(inner) if matches!(**inner, Ty::Int(..)));
+        if !is_handle {
+            return ContractVerdict::Broken {
+                kind: "fresh_handle",
+                line: *fline,
+                reason: format!("`#[fresh({fname})]` must name an integer handle parameter"),
+                counterexample: fname.clone(),
+            };
+        }
+        fresh_names.insert(fname.clone());
+    }
     let mut eval = Eval::new(world, terms, State::default());
     let mut param_scope = Vals::new();
     let mut param_leaves = Vec::new();
@@ -620,6 +641,19 @@ fn verify_attempt(
             };
         }
         let val = eval.fresh(ty, param_name);
+        if fresh_names.contains(param_name) {
+            match &val {
+                Val::Int { t, .. } => {
+                    eval.fresh_handles.insert(*t, param_name.clone());
+                }
+                Val::Option { inner, .. } => {
+                    if let Val::Int { t, .. } = **inner {
+                        eval.fresh_handles.insert(t, param_name.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
         collect_leaves(param_name, &val, eval.terms, &mut param_leaves);
         param_scope.insert(param_name.clone(), val);
     }

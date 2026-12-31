@@ -429,6 +429,8 @@ pub struct Eval<'w> {
     pub(super) call_obligations: Vec<CallObligation>,
     /// Active function contract being verified, if any.
     pub(super) active_contract: Option<ActiveContract>,
+    /// Fresh handle parameter terms mapped to their declared names.
+    pub(super) fresh_handles: BTreeMap<T, String>,
     /// Entry parameter scope for `old(...)` in `#[ensures]` and loop `#[invariant]`.
     pub(super) old_scope: Option<Vals>,
     /// Path-local assumptions introduced after inductive loops (`inv && !cond`).
@@ -642,6 +644,7 @@ impl<'w> Eval<'w> {
             sites: Vec::new(),
             call_obligations: Vec::new(),
             active_contract: None,
+            fresh_handles: BTreeMap::new(),
             old_scope: None,
             assumed: yes,
             drawn: false,
@@ -1451,7 +1454,7 @@ impl<'w> Eval<'w> {
                 let v = match self.place_of(&guard, line)? {
                     Some(at) => {
                         let all = self.state.globals[&guard.lock].clone();
-                        self.updated(all, &[Step::Index(Val::Int { signed: false, t: at })], v, line)?
+                        self.updated(all, &[Step::Index(Val::Int { signed: false, t: at })], v, "element", line)?
                     }
                     None => v,
                 };
@@ -1497,22 +1500,140 @@ impl<'w> Eval<'w> {
         }
     }
 
-    fn updated(&mut self, base: Val, steps: &[Step], v: Val, line: u32) -> Result<Val> {
+    fn path_condition(&mut self) -> T {
+        let mut all = self.path.clone();
+        if self.terms.as_bool(self.assumed) != Some(true) {
+            all.push(self.assumed);
+        }
+        self.terms.and(&all)
+    }
+
+    fn fresh_handle_of(&self, val: &Val) -> Option<(T, String)> {
+        match val {
+            Val::Int { t, .. } => self.fresh_handles.get(t).map(|n| (*t, n.clone())),
+            Val::Option { inner, .. } => self.fresh_handle_of(inner),
+            _ => None,
+        }
+    }
+
+    fn check_fresh_compare(&mut self, a: &Val, b: &Val, line: u32) {
+        if self.stated || self.fresh_handles.is_empty() {
+            return;
+        }
+        let hit = match (a, b) {
+            (Val::Int { t: ta, .. }, Val::Int { t: tb, .. }) if ta != tb => {
+                self.fresh_handles.get(ta).or_else(|| self.fresh_handles.get(tb)).cloned()
+            }
+            (Val::Int { t: ta, .. }, Val::Lit(..)) | (Val::Lit(..), Val::Int { t: ta, .. }) => {
+                self.fresh_handles.get(ta).cloned()
+            }
+            _ => None,
+        };
+        let Some(h_name) = hit else { return };
+        let when = self.path_condition();
+        if self.terms.as_bool(when) == Some(false) {
+            return;
+        }
+        self.call_obligations.push(CallObligation {
+            candidate: None,
+            kind: "fresh_handle",
+            when,
+            line,
+            detail: format!("fresh handle `{h_name}` is compared for equality at line {line}"),
+            extra_leaves: Vec::new(),
+        });
+    }
+
+    fn check_fresh_overwrite(&mut self, prev: &Val, rhs: &Val, target_desc: &str, line: u32) {
+        if self.stated || self.fresh_handles.is_empty() {
+            return;
+        }
+        let path = self.path_condition();
+        if self.terms.as_bool(path) == Some(false) {
+            return;
+        }
+        if let (Val::Int { t: pt, .. }, Val::Int { t: rt, .. }) = (prev, rhs) {
+            if let Some(h_name) = self.fresh_handles.get(pt).cloned() {
+                if pt != rt {
+                    self.call_obligations.push(CallObligation {
+                        candidate: None,
+                        kind: "fresh_handle",
+                        when: path,
+                        line,
+                        detail: format!("fresh handle `{h_name}` is overwritten at line {line}"),
+                        extra_leaves: Vec::new(),
+                    });
+                    return;
+                }
+            }
+            if let Some(h_name) = self.fresh_handles.get(rt).cloned() {
+                if !self.fresh_handles.contains_key(pt) {
+                    let zero = self.terms.bv(self.terms.width(*pt), 0);
+                    let is_zero = self.terms.eq(*pt, zero);
+                    let occupied = self.terms.not(is_zero);
+                    if self.terms.as_bool(occupied) != Some(false) {
+                        let when = self.terms.and(&[path, occupied]);
+                        self.call_obligations.push(CallObligation {
+                            candidate: None,
+                            kind: "fresh_handle",
+                            when,
+                            line,
+                            detail: format!("fresh handle `{h_name}` may overwrite an already-bound handle in `{target_desc}` at line {line}"),
+                            extra_leaves: Vec::new(),
+                        });
+                    }
+                }
+            }
+        } else if let (Val::Option { some: psome, .. }, Val::Option { some: rsome, inner }) = (prev, rhs) {
+            if let Some((_, h_name)) = self.fresh_handle_of(inner) {
+                let occupied = self.terms.and(&[*rsome, *psome]);
+                if self.terms.as_bool(occupied) != Some(false) {
+                    let when = self.terms.and(&[path, occupied]);
+                    self.call_obligations.push(CallObligation {
+                        candidate: None,
+                        kind: "fresh_handle",
+                        when,
+                        line,
+                        detail: format!("fresh handle `{h_name}` may overwrite an occupied Option handle in `{target_desc}` at line {line}"),
+                        extra_leaves: Vec::new(),
+                    });
+                }
+            }
+        } else if let Val::Int { t: pt, .. } = prev {
+            if let Some(h_name) = self.fresh_handles.get(pt).cloned() {
+                self.call_obligations.push(CallObligation {
+                    candidate: None,
+                    kind: "fresh_handle",
+                    when: path,
+                    line,
+                    detail: format!("fresh handle `{h_name}` is overwritten at line {line}"),
+                    extra_leaves: Vec::new(),
+                });
+            }
+        }
+    }
+
+    fn updated(&mut self, base: Val, steps: &[Step], v: Val, target_desc: &str, line: u32) -> Result<Val> {
         let Some(step) = steps.first() else {
-            return if self.mistyped(&base, &v) { refuse(line, MISTYPED) } else { Ok(self.shaped(&base, v)) };
+            if self.mistyped(&base, &v) {
+                return refuse(line, MISTYPED);
+            }
+            let new_v = self.shaped(&base, v);
+            self.check_fresh_overwrite(&base, &new_v, target_desc, line);
+            return Ok(new_v);
         };
         match (step, base) {
             (_, Val::Opaque(what)) => Ok(Val::Opaque(what)),
             (Step::Field(f), Val::Struct(name, mut fields)) => {
                 let Some(old) = fields.get(f).cloned() else { return refuse(line, format!("the field `{f}`")) };
-                let new = self.updated(old, &steps[1..], v, line)?;
+                let new = self.updated(old, &steps[1..], v, target_desc, line)?;
                 fields.insert(f.clone(), new);
                 Ok(Val::Struct(name, fields))
             }
             (Step::Field(f), Val::Tuple(mut parts)) => {
                 let k: usize = f.parse().map_err(|_| Refusal { line, what: format!("the field `{f}`") })?;
                 let old = parts[k].clone();
-                parts[k] = self.updated(old, &steps[1..], v, line)?;
+                parts[k] = self.updated(old, &steps[1..], v, target_desc, line)?;
                 Ok(Val::Tuple(parts))
             }
             (Step::Index(index), Val::Array(mut parts)) => {
@@ -1521,7 +1642,7 @@ impl<'w> Eval<'w> {
                 // otherwise compare each of its places with each of the others.
                 if let Some(k) = self.terms.as_bv(index).and_then(|k| usize::try_from(k).ok()).filter(|k| *k < parts.len()) {
                     let old = std::mem::replace(&mut parts[k], Val::Unit);
-                    parts[k] = self.updated(old, &steps[1..], v, line)?;
+                    parts[k] = self.updated(old, &steps[1..], v, target_desc, line)?;
                     return Ok(Val::Array(parts));
                 }
                 for (k, part) in parts.iter_mut().enumerate() {
@@ -1530,7 +1651,10 @@ impl<'w> Eval<'w> {
                     if self.terms.as_bool(here) == Some(false) {
                         continue;
                     }
-                    let new = self.updated(part.clone(), &steps[1..], v.clone(), line)?;
+                    self.path.push(here);
+                    let new = self.updated(part.clone(), &steps[1..], v.clone(), target_desc, line);
+                    self.path.pop();
+                    let new = new?;
                     *part = self.merge(here, new, part.clone(), line)?;
                 }
                 Ok(Val::Array(parts))
@@ -1538,12 +1662,24 @@ impl<'w> Eval<'w> {
             (Step::Index(index), Val::Words { elem, len, words }) if steps.len() == 1 => {
                 let index = self.int(index.clone(), 64, line)?;
                 let v = self.coerce(v, &elem, line)?;
+                let prev_t = self.terms.select(words, index);
+                let prev = match &elem {
+                    Ty::Int(_, signed) => Val::Int { signed: *signed, t: prev_t },
+                    _ => Val::Bool(prev_t),
+                };
+                self.check_fresh_overwrite(&prev, &v, target_desc, line);
                 let v = self.word(v, line)?;
                 Ok(Val::Words { elem, len, words: self.terms.store(words, index, v) })
             }
             (Step::Index(index), Val::Slice { elem, len, words }) if steps.len() == 1 => {
                 let index = self.int(index.clone(), 64, line)?;
                 let v = self.coerce(v, &elem, line)?;
+                let prev_t = self.terms.select(words, index);
+                let prev = match &elem {
+                    Ty::Int(_, signed) => Val::Int { signed: *signed, t: prev_t },
+                    _ => Val::Bool(prev_t),
+                };
+                self.check_fresh_overwrite(&prev, &v, target_desc, line);
                 let v = self.word(v, line)?;
                 Ok(Val::Slice { elem, len, words: self.terms.store(words, index, v) })
             }
@@ -1555,6 +1691,18 @@ impl<'w> Eval<'w> {
         let target = if let ExprKind::Unary(MUTABLY, place) = &*target.kind { place } else { target };
         let line = target.line;
         let (name, steps) = self.place(target)?;
+        let desc = if steps.is_empty() {
+            name.clone()
+        } else {
+            let mut d = name.clone();
+            for s in &steps {
+                match s {
+                    Step::Field(f) => d.push_str(&format!(".{f}")),
+                    Step::Index(_) => d.push_str("[..]"),
+                }
+            }
+            d
+        };
         if name == "_" {
             return Ok(());
         }
@@ -1568,7 +1716,7 @@ impl<'w> Eval<'w> {
             for (is, root) in to {
                 self.at_root(|s| {
                     let base = s.lookup(&root, line)?;
-                    let new = s.updated(base.clone(), &steps, v.clone(), line)?;
+                    let new = s.updated(base.clone(), &steps, v.clone(), &desc, line)?;
                     let new = s.merge(is, new, base, line)?;
                     s.write(&root, new, line)
                 })?;
@@ -1579,7 +1727,7 @@ impl<'w> Eval<'w> {
             return refuse(line, ESCAPES);
         }
         let base = self.lookup(&name, line)?;
-        let new = if steps.is_empty() && matches!(base, Val::Opaque(_)) { v } else { self.updated(base, &steps, v, line)? };
+        let new = if steps.is_empty() && matches!(base, Val::Opaque(_)) { v } else { self.updated(base, &steps, v, &desc, line)? };
         self.write(&name, new, line)
     }
 
@@ -1592,6 +1740,7 @@ impl<'w> Eval<'w> {
             return refuse(line, MISTYPED);
         }
         let v = self.shaped(&old, v);
+        self.check_fresh_overwrite(&old, &v, name, line);
         self.write(name, v, line)
     }
 
@@ -2071,6 +2220,7 @@ impl<'w> Eval<'w> {
     }
 
     pub fn equal(&mut self, a: Val, b: Val, line: u32) -> Result<T> {
+        self.check_fresh_compare(&a, &b, line);
         Ok(match (a, b) {
             (Val::Bool(a), Val::Bool(b)) => self.terms.eq(a, b),
             (Val::Lit(a, x), Val::Lit(b, y)) => {

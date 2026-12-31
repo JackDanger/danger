@@ -287,6 +287,25 @@ methods may first update receiver fields directly with `=`, `+=`, `-=` or
 Aliases in the receiver layout, generics, calls and default bodies remain
 outside this check. The proof supplies no dynamic dispatch summary.
 
+## Fresh handle parameters
+
+Mark an integer or `Option` integer handle parameter with `#[fresh(h)]` (or
+`#[fresh(h1, h2)]`). The attribute is stripped from emitted Rust and checked by
+the contract prover: on every reachable path under `#[requires]`, a fresh handle
+cannot be compared for equality with a literal or another handle (`==`, `!=`, or
+a literal `match` arm), cannot be reassigned, and cannot overwrite a non-zero
+integer slot or an occupied `Option` slot.
+
+```rust
+#[fresh(h)]
+#[requires(slot < 4 && handles[slot] == 0)]
+#[ensures(|r| r[slot] == h)]
+fn bind(mut handles: [u64; 4], slot: usize, h: u64) -> [u64; 4] {
+    handles[slot] = h;
+    handles
+}
+```
+
 ## Claims about params alone
 
 A claim that reads no shared word, no local and no `aux` state is as true in one state as in any

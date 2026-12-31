@@ -404,11 +404,6 @@ Where one does not hold yet, the gap is a request below.
   late-multi record (words 147..171); a second lost multi overwrites the first, so FAULTS = 2 models cannot hold
   two pending late copies (review B4). Hand-rolled per model. Done when a fault library gives a bounded queue of
   pending effects with canonical order, so models stop re-implementing it.
-- **Fresh-handle types (Track C, 2026-12-29).** The handle-reuse class has been hit three times in newengine (S3
-  keys, cover's result handle bound to a snapshot object, gc_collect's literal tombstone handle 7). Done when a
-  step function can declare a parameter as a fresh handle and the prover checks that it is never compared equal
-  to, or written over, a handle bound in the step's inputs.
-
 ## Per-claim slice digest: finer than a name (newengine Track C, 2026-12-29)
 - **Shipped.** `danger digest FILE --claim C | --claims [--spec S] [--model M] [--variant V..] [--prove] [-- OPTS]`
   (docs/cli.md, Digests). The slice is the closure by name of the claim, the spec's init and actions, the model's

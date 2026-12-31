@@ -200,6 +200,7 @@ pub struct FnContract {
     pub requires: Vec<ContractClause>,
     pub ensures: Vec<EnsuresClause>,
     pub decreases: Vec<ContractClause>,
+    pub fresh: Vec<(String, u32)>,
     pub antt_proof: Option<AnttProofRef>,
 }
 
@@ -208,6 +209,7 @@ impl FnContract {
         self.requires.is_empty()
             && self.ensures.is_empty()
             && self.decreases.is_empty()
+            && self.fresh.is_empty()
             && self.antt_proof.is_none()
     }
 }

@@ -9,6 +9,113 @@ fn parse_prog(src: &str) -> Program {
 }
 
 #[test]
+fn fresh_handle_rejects_tombstone_and_input_comparisons() {
+    let cases = [
+        ("#[fresh(h)] fn gc(h: u64) -> bool { h == 7 }", false),
+        ("#[fresh(h)] fn cover(snap: u64, h: u64) -> bool { h == snap }", false),
+        ("#[fresh(h)] fn match_tombstone(h: u64) -> u64 { match h { 7 => 0, _ => h } }", false),
+        ("#[fresh(h)] #[requires(mode != 0)] fn dead_cmp(mode: u64, h: u64) -> u64 { if mode == 0 { if h == 7 { return 0; } } h }", true),
+    ];
+    for (src, should_prove) in cases {
+        let report = verify("test", &parse_prog(src), &[]);
+        assert_eq!(report.results.len(), 1, "{src}: {:?}", report.results);
+        if should_prove {
+            assert!(matches!(report.results[0].verdict, ContractVerdict::Proved { .. }), "{src}: {:?}", report.results);
+        } else {
+            assert!(
+                matches!(report.results[0].verdict, ContractVerdict::Broken { kind: "fresh_handle", .. }),
+                "{src}: {:?}",
+                report.results
+            );
+        }
+    }
+}
+
+#[test]
+fn fresh_handle_rejects_overwriting_bound_input_and_allows_empty_slots() {
+    let bad_arr = r#"
+#[fresh(h)]
+#[requires(slot < 4)]
+fn bad_alloc(mut handles: [u64; 4], slot: usize, h: u64) -> [u64; 4] {
+    handles[slot] = h;
+    handles
+}
+"#;
+    let r = verify("test", &parse_prog(bad_arr), &[]);
+    assert!(matches!(r.results[0].verdict, ContractVerdict::Broken { kind: "fresh_handle", .. }), "{:?}", r.results);
+
+    let ok_req = r#"
+#[fresh(h)]
+#[requires(slot < 4 && handles[slot] == 0)]
+#[ensures(|r| r[slot] == h)]
+fn ok_alloc(mut handles: [u64; 4], slot: usize, h: u64) -> [u64; 4] {
+    handles[slot] = h;
+    handles
+}
+"#;
+    let r = verify("test", &parse_prog(ok_req), &[]);
+    assert!(matches!(r.results[0].verdict, ContractVerdict::Proved { .. }), "{:?}", r.results);
+
+    let ok_guard = r#"
+#[fresh(h)]
+#[requires(slot < 4)]
+fn guarded_alloc(mut handles: [u64; 4], slot: usize, h: u64) -> [u64; 4] {
+    if handles[slot] == 0 {
+        handles[slot] = h;
+    }
+    handles
+}
+"#;
+    let r = verify("test", &parse_prog(ok_guard), &[]);
+    assert!(matches!(r.results[0].verdict, ContractVerdict::Proved { .. }), "{:?}", r.results);
+
+    let bad_field = r#"
+struct Slot { handle: u64 }
+#[fresh(h)]
+fn bad_slot(mut s: Slot, h: u64) -> Slot {
+    s.handle = h;
+    s
+}
+"#;
+    let r = verify("test", &parse_prog(bad_field), &[]);
+    assert!(matches!(r.results[0].verdict, ContractVerdict::Broken { kind: "fresh_handle", .. }), "{:?}", r.results);
+
+    let ok_field = r#"
+struct Slot { handle: u64 }
+#[fresh(h)]
+#[requires(s.handle == 0)]
+fn ok_slot(mut s: Slot, h: u64) -> Slot {
+    s.handle = h;
+    s
+}
+"#;
+    let r = verify("test", &parse_prog(ok_field), &[]);
+    assert!(matches!(r.results[0].verdict, ContractVerdict::Proved { .. }), "{:?}", r.results);
+
+    let ok_init = r#"
+#[fresh(h)]
+#[requires(slot < 4)]
+fn fresh_init(slot: usize, h: u64) -> [u64; 4] {
+    let mut out: [u64; 4] = [0; 4];
+    out[slot] = h;
+    out
+}
+"#;
+    let r = verify("test", &parse_prog(ok_init), &[]);
+    assert!(matches!(r.results[0].verdict, ContractVerdict::Proved { .. }), "{:?}", r.results);
+
+    let bad_overwrite_param = r#"
+#[fresh(h)]
+fn overwrite_fresh(mut h: u64) -> u64 {
+    h = 1;
+    h
+}
+"#;
+    let r = verify("test", &parse_prog(bad_overwrite_param), &[]);
+    assert!(matches!(r.results[0].verdict, ContractVerdict::Broken { kind: "fresh_handle", .. }), "{:?}", r.results);
+}
+
+#[test]
 fn valid_pure_contract_proved_by_z3_and_cvc5() {
     let src = r#"
 #[requires(lo <= hi)]

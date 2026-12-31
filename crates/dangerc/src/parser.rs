@@ -498,7 +498,7 @@ fn parse_fn_contract_attr(group: &[Token], contract: &mut FnContract) -> Result<
         return Ok(false);
     }
     let name = group[2].text.as_str();
-    if !matches!(name, "requires" | "ensures" | "decreases" | "antt_proof") {
+    if !matches!(name, "requires" | "ensures" | "decreases" | "fresh" | "antt_proof") {
         return Ok(false);
     }
     let line = group[2].line;
@@ -515,6 +515,17 @@ fn parse_fn_contract_attr(group: &[Token], contract: &mut FnContract) -> Result<
         }
         "decreases" => {
             contract.decreases.push(ContractClause { expr: inner.to_vec(), line });
+        }
+        "fresh" => {
+            for part in crate::sugar::split_top(inner, ",") {
+                let [ident] = part.as_slice() else {
+                    return Err(Error::at(line, "`#[fresh(...)]` expects comma-separated parameter names"));
+                };
+                if !ident.is_ident() {
+                    return Err(Error::at(line, format!("`#[fresh(...)]` expects a parameter name, found `{}`", ident.text)));
+                }
+                contract.fresh.push((ident.text.clone(), line));
+            }
         }
         "ensures" => {
             if inner.len() >= 4 && inner[0].is("|") && inner[1].is_ident() && inner[2].is("|") {
