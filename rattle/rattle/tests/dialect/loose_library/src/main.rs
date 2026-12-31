@@ -1,11 +1,14 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! The library's generic types and methods, on a type whose comparisons break every law.
 
 use std::cell::{Cell, RefCell};
 use std::cmp::{self, Ordering, Reverse};
 use std::collections::VecDeque;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -71,6 +74,30 @@ fn methods(a: Odd, b: Odd, c: Odd) {
     assert!(cmp::max(a, b).0 == 2 && a.min(b).0 == 1 && a.0.max(b.0) == 2);
 }
 
+/// A path to a trait's method means what a call with a receiver does.
+fn paths(a: Odd, b: Odd) {
+    assert!(Iterator::max([a, b].into_iter()).unwrap().0 == 2 && Iterator::min([a, b].iter()).unwrap().0 == 1);
+    let (state, all) = (RandomState::new(), vec![Key(4), Key(5)]);
+    assert!(BuildHasher::hash_one(&state, &all) == state.hash_one(&all));
+}
+
+/// Its hash breaks the law that equal values have equal hashes.
+struct Key(u8);
+
+impl PartialEq for Key {
+    fn eq(&self, _: &Key) -> bool {
+        true
+    }
+}
+
+impl Eq for Key {}
+
+impl Hash for Key {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u8(self.0);
+    }
+}
+
 /// It is equal to any other of its size.
 struct Room<T>(T);
 
@@ -101,5 +128,6 @@ fn main() {
     elements_of_two_types();
     boxes_of_one_type();
     types(Odd(1, 0), Odd(2, 0));
+    paths(Odd(1, 0), Odd(2, 0));
     methods(Odd(1, 0), Odd(2, 0), Odd(3, 1));
 }
