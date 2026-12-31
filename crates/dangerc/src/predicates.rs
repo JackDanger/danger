@@ -323,10 +323,7 @@ fn is_path_or_member(tokens: &[Token], i: usize) -> bool {
         return true;
     }
     let next = tokens.get(i + 1);
-    if next.is_some_and(|t| t.is("::")) {
-        return true;
-    }
-    false
+    next.is_some_and(|t| t.is("::"))
 }
 
 fn is_binder_name(tokens: &[Token], i: usize) -> bool {
@@ -335,10 +332,7 @@ fn is_binder_name(tokens: &[Token], i: usize) -> bool {
         return true;
     }
     let next = tokens.get(i + 1);
-    if prev.is_some_and(|t| t.is("{") || t.is(",")) && next.is_some_and(|t| t.is(":")) {
-        return true;
-    }
-    false
+    prev.is_some_and(|t| t.is("{") || t.is(",")) && next.is_some_and(|t| t.is(":"))
 }
 
 fn split_args(tokens: &[Token]) -> Vec<&[Token]> {
