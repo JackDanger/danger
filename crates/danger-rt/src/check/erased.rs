@@ -19,8 +19,8 @@ use crate::Oracle;
 /// A state whose type only its model knows.
 pub struct State(Box<dyn Held>);
 
-/// SAFETY: a check moves states between threads only if the model has [`Rows`], which asks that its
-/// own state is `Send`. An [`audit`] asks for that and for `Sync`.
+/// SAFETY: a check moves states between threads only if the model has [`Rows`] or [`super::SendState`],
+/// both of which ask that its own state is `Send`. An [`audit`] asks for that and for `Sync`.
 unsafe impl Send for State {}
 /// SAFETY: only an [`audit`] shares a state between threads: see above.
 unsafe impl Sync for State {}
@@ -125,6 +125,7 @@ trait Table: Sync {
     fn stands_apart(&self, invariant: &str, pid: usize) -> bool;
     fn weak_orderings(&self) -> bool;
     fn rows(&self) -> Option<Rows<State>>;
+    fn can_send_state(&self) -> bool;
     fn steps(&self, s: &State, pid: usize) -> Option<Vec<State>>;
 }
 
@@ -287,6 +288,10 @@ impl<M: Model<State: 'static>> Table for Of<M> {
             |words| M::rows()?.take(words).map(State::of),
         ))
     }
+
+    fn can_send_state(&self) -> bool {
+        M::send_state().is_some() || M::rows().is_some()
+    }
 }
 
 static TABLE: OnceLock<&'static dyn Table> = OnceLock::new();
@@ -411,6 +416,10 @@ impl Model for Named {
 
     fn rows() -> Option<Rows<State>> {
         table().rows()
+    }
+
+    fn send_state() -> Option<super::SendState<State>> {
+        table().can_send_state().then(super::SendState::erased)
     }
 }
 

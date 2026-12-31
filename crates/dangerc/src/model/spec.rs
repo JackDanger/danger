@@ -391,6 +391,7 @@ pub(super) fn model_impl(
     let has_pending = has_mail || !symbols.mutexes.is_empty();
     let mut out = String::from("pub struct __TheModel;\n\nimpl danger_rt::Model for __TheModel {\n    type State = __State;\n\n");
     out.push_str("    fn snapshots() -> Option<Box<dyn danger_rt::check::packed::Codec<__State>>> {\n        Some(Box::new(__Snapshots::default()))\n    }\n\n");
+    out.push_str("    fn send_state() -> Option<danger_rt::check::SendState<__State>> {\n        use danger_rt::check::IsSend as _;\n        (&&danger_rt::check::MaybeSend::<__State>::new()).token()\n    }\n\n");
     out.push_str("    fn init() -> __State {\n        __State {\n            g: __Globals::new(),\n");
     for proc in &program.procs {
         let n = &proc.name;

@@ -431,6 +431,51 @@ fn first_broken<'a, S>(kind: &'static str, all: &'a [Invariant<S>], state: &S) -
     Ok(None)
 }
 
+/// Zero-cost witness that a model's state is `Send`, allowing worker threads to expand it without a row tree.
+pub struct SendState<S>(std::marker::PhantomData<fn() -> S>);
+
+impl<S: Send> SendState<S> {
+    pub fn of() -> Self {
+        SendState(std::marker::PhantomData)
+    }
+}
+
+impl<S> SendState<S> {
+    pub(crate) fn erased() -> Self {
+        SendState(std::marker::PhantomData)
+    }
+}
+
+pub struct MaybeSend<S>(std::marker::PhantomData<fn() -> S>);
+
+impl<S> Default for MaybeSend<S> {
+    fn default() -> Self {
+        MaybeSend(std::marker::PhantomData)
+    }
+}
+
+impl<S> MaybeSend<S> {
+    pub const fn new() -> Self {
+        MaybeSend(std::marker::PhantomData)
+    }
+}
+
+pub trait IsSend<S> {
+    fn token(self) -> Option<SendState<S>>;
+}
+
+impl<S: Send> IsSend<S> for &&MaybeSend<S> {
+    fn token(self) -> Option<SendState<S>> {
+        Some(SendState::of())
+    }
+}
+
+impl<S> IsSend<S> for &MaybeSend<S> {
+    fn token(self) -> Option<SendState<S>> {
+        None
+    }
+}
+
 pub trait Model {
     type State: Clone + Eq + Hash + Debug;
 
@@ -510,6 +555,10 @@ pub trait Model {
     }
     /// How to write the state as a row of words and read it back, if the model can: see [`rows`].
     fn rows() -> Option<rows::Rows<Self::State>> {
+        None
+    }
+    /// Returns `Some` when `Self::State: Send`, enabling multi-threaded expansion even without a row tree.
+    fn send_state() -> Option<SendState<Self::State>> {
         None
     }
     /// Every step of a process at once, in the order of its choices, for a model whose `step`
@@ -974,13 +1023,20 @@ struct Share<S> {
     /// The tree that these and the roots of the steps are of.
     tree: Option<Arc<tree::Shared>>,
     roots: Vec<u32>,
+    raw_states: Vec<Box<S>>,
     states: Vec<Expansion<S>>,
     steps: Steps<S>,
 }
 
+impl<S> Share<S> {
+    fn len(&self) -> usize {
+        self.roots.len().max(self.raw_states.len())
+    }
+}
+
 impl<S> Default for Share<S> {
     fn default() -> Self {
-        Share { first: 0, tree: None, roots: Vec::new(), states: Vec::new(), steps: Steps::default() }
+        Share { first: 0, tree: None, roots: Vec::new(), raw_states: Vec::new(), states: Vec::new(), steps: Steps::default() }
     }
 }
 
@@ -1051,8 +1107,6 @@ impl<S> Common<S> {
     }
 
     fn expand<M: Model<State = S>>(&self, claims: Option<&Claims<S>>, room: &mut tree::Room, Sent(mut share): Sent<Share<S>>) -> Sent<Share<S>> {
-        let rows = self.rows.as_ref().expect("a share is of states with rows");
-        let mut tree = share.tree.as_ref().expect("a share is of states with roots").reading(room);
         let ask = claims.map(|all| Ask {
             invariants: &all.invariants,
             refinements: &all.refinements,
@@ -1062,26 +1116,39 @@ impl<S> Common<S> {
             transition_antecedents: &all.transition_antecedents,
             witnessed: &self.witnessed,
         });
-        let hand = Hand { rows: Some(rows), symmetry: &self.symmetry, processes: self.processes, raw: self.raw, states: self.states };
         share.states.clear();
         share.steps.clear();
-        let mut read = tree::Read::default();
-        for (id, &root) in (share.first..).zip(&share.roots) {
-            tree.tree().read_over(root, &mut read).unwrap_or_else(|| replay_diverged());
-            let state = Box::new(rows.decode(read.words()).unwrap_or_else(|| replay_diverged()));
-            // One that panics is left to the search, which says so.
-            let within = claims.and_then(|all| first_broken("constraint", &all.constraints, &state).ok()).map(|broken| broken.is_none());
-            // The search goes on from the first state in any case, and from no other outside.
-            if within == Some(false) && id != 0 {
-                share.states.push(Expansion { state: None, within, rest: None, events: share.steps.events.len(), saw: share.steps.saw.len() });
-                continue;
+        if !share.roots.is_empty() {
+            let rows = self.rows.as_ref().expect("a share with roots is of states with rows");
+            let mut tree = share.tree.as_ref().expect("a share is of states with roots").reading(room);
+            let hand = Hand { rows: Some(rows), symmetry: &self.symmetry, processes: self.processes, raw: self.raw, states: self.states };
+            let mut read = tree::Read::default();
+            for (id, &root) in (share.first..).zip(&share.roots) {
+                tree.tree().read_over(root, &mut read).unwrap_or_else(|| replay_diverged());
+                let state = Box::new(rows.decode(read.words()).unwrap_or_else(|| replay_diverged()));
+                let within = claims.and_then(|all| first_broken("constraint", &all.constraints, &state).ok()).map(|broken| broken.is_none());
+                if within == Some(false) && id != 0 {
+                    share.states.push(Expansion { state: None, within, rest: None, events: share.steps.events.len(), saw: share.steps.saw.len() });
+                    continue;
+                }
+                let rest = expand::<M>(&state, Some(&read), &hand, (ask, Some(&mut tree)), None, &mut share.steps);
+                let state = (self.here || rest.is_some()).then_some(state);
+                share.states.push(Expansion { state, within, rest, events: share.steps.events.len(), saw: share.steps.saw.len() });
             }
-            let rest = expand::<M>(&state, Some(&read), &hand, (ask, Some(&mut tree)), None, &mut share.steps);
-            // A wide state goes on from where its thread stopped, so the search needs it.
-            let state = (self.here || rest.is_some()).then_some(state);
-            share.states.push(Expansion { state, within, rest, events: share.steps.events.len(), saw: share.steps.saw.len() });
+            drop(tree);
+        } else {
+            let hand = Hand { rows: None, symmetry: &self.symmetry, processes: self.processes, raw: self.raw, states: self.states };
+            for (id, state) in (share.first..).zip(share.raw_states.drain(..)) {
+                let within = claims.and_then(|all| first_broken("constraint", &all.constraints, &state).ok()).map(|broken| broken.is_none());
+                if within == Some(false) && id != 0 {
+                    share.states.push(Expansion { state: None, within, rest: None, events: share.steps.events.len(), saw: share.steps.saw.len() });
+                    continue;
+                }
+                let rest = expand::<M>(&state, None, &hand, (ask, None), None, &mut share.steps);
+                let state = (self.here || rest.is_some()).then_some(state);
+                share.states.push(Expansion { state, within, rest, events: share.steps.events.len(), saw: share.steps.saw.len() });
+            }
         }
-        drop(tree);
         Sent(share)
     }
 }
@@ -1767,30 +1834,54 @@ impl<M: Model> Explorer<M> {
         expand::<M>(state, None, &hand, (None, tree.as_mut()), from, steps)
     }
 
-    /// The next states to hand out, from `first` on: as many as one thread takes, of those that have
-    /// trees. False once the search is `ahead` enough, or for a few while others are out.
+    /// The next states to hand out, from `first` on: from the row tree while available, or else as cloned
+    /// `Send` states when `M::send_state()` is `Some` (or the row tree is full).
     fn share(&mut self, first: usize, current: usize, threads: usize, share: &mut Share<M::State>) -> io::Result<bool> {
-        let Some(kept) = &self.rows else { return Ok(false) };
-        let left = kept.roots.len().min(self.history.len()).min(current + AHEAD * threads).saturating_sub(first);
+        if let Some(kept) = &self.rows {
+            if kept.roots.len() > first {
+                let left = kept.roots.len().min(self.history.len()).min(current + AHEAD * threads).saturating_sub(first);
+                let count = left.min(if left >= threads * MOST { MOST } else { SHARE });
+                if count == 0 || count < SHARE && first > current {
+                    return Ok(false);
+                }
+                for id in first..first + count {
+                    if self.again.wants(id) {
+                        let state = self.state(id)?;
+                        if id == 0 || matches!(first_broken("constraint", &self.constraints, &state), Ok(None)) {
+                            self.again.note::<M>(&state, id, self.processes, &self.invariants);
+                        }
+                    }
+                }
+                let kept = self.rows.as_ref().expect("the rows are still there");
+                share.first = first;
+                share.tree = Some(Arc::clone(&kept.tree));
+                share.roots.clear();
+                share.raw_states.clear();
+                share.roots.extend((first..first + count).filter_map(|id| kept.roots.get(id)));
+                return Ok(true);
+            }
+        }
+        if M::send_state().is_none() && self.rows.is_none() {
+            return Ok(false);
+        }
+        let left = self.history.len().min(current + AHEAD * threads).saturating_sub(first);
         let count = left.min(if left >= threads * MOST { MOST } else { SHARE });
         if count == 0 || count < SHARE && first > current {
             return Ok(false);
         }
-        // The steps to take again are taken before the state's own, as the search always did, so a step
-        // that reads a file sees it as the search left it.
-        for id in first..first + count {
-            if self.again.wants(id) {
-                let state = self.state(id)?;
-                if id == 0 || matches!(first_broken("constraint", &self.constraints, &state), Ok(None)) {
-                    self.again.note::<M>(&state, id, self.processes, &self.invariants);
-                }
-            }
-        }
-        let kept = self.rows.as_ref().expect("the rows are still there");
         share.first = first;
-        share.tree = Some(Arc::clone(&kept.tree));
+        share.tree = None;
         share.roots.clear();
-        share.roots.extend((first..first + count).filter_map(|id| kept.roots.get(id)));
+        share.raw_states.clear();
+        for id in first..first + count {
+            let state = self.state(id)?;
+            if self.again.wants(id)
+                && (id == 0 || matches!(first_broken("constraint", &self.constraints, &state), Ok(None)))
+            {
+                self.again.note::<M>(&state, id, self.processes, &self.invariants);
+            }
+            share.raw_states.push(Box::new((*state).clone()));
+        }
         Ok(true)
     }
 
@@ -2140,6 +2231,10 @@ impl<M: Model> Explorer<M> {
 
     /// Runs the search, with threads that expand states ahead of it once there are enough to share.
     fn search(&mut self, options: &Options) -> io::Result<Verdict> {
+        self.search_on(options, threads())
+    }
+
+    fn search_on(&mut self, options: &Options, threads: usize) -> io::Result<Verdict> {
         let common = self.common();
         let flow = flow::Flow::new();
         let claims = common.claims::<M>();
@@ -2156,14 +2251,14 @@ impl<M: Model> Explorer<M> {
             };
             let mut room = tree::Room::default();
             memory::give_back_blocks_over(256 << 10);
-            self.decide(options, &flow, &start, &mut |share| common.expand::<M>(claims.as_ref(), &mut room, share))
+            self.decide(options, threads, &flow, &start, &mut |share| common.expand::<M>(claims.as_ref(), &mut room, share))
         })
     }
 
     /// Decides every step in breadth-first order. `start` starts that many threads for `flow`, and
     /// `expand` does what they do in this one.
     fn decide(
-        &mut self, options: &Options, flow: &Shares<M::State>, start: &dyn Fn(usize), expand: &mut Expand<'_, M::State>,
+        &mut self, options: &Options, threads: usize, flow: &Shares<M::State>, start: &dyn Fn(usize), expand: &mut Expand<'_, M::State>,
     ) -> io::Result<Verdict> {
         self.asked_invariants = vec![Asked::All; self.invariants.len()];
         self.asked_refinements = vec![Asked::All; self.refinements.len()];
@@ -2216,7 +2311,6 @@ impl<M: Model> Explorer<M> {
         let mut transitions: u64 = 0;
         let mut cut = 0;
         let show_progress = std::env::var_os("DANGER_CHECK_PROGRESS").is_some();
-        let threads = threads();
         // The share whose states are decided now, and those to hand out again.
         let (mut ready, mut spare) = (Share::default(), Vec::new());
         let (mut asked, mut started) = (0, threads == 1);
@@ -2241,7 +2335,7 @@ impl<M: Model> Explorer<M> {
                         spare.push(share);
                         break;
                     }
-                    asked += share.roots.len();
+                    asked += share.len();
                     batch.push(Sent(share));
                     if batch.len() >= threads {
                         flow.ask_all(batch.drain(..));
@@ -2965,6 +3059,112 @@ impl<M: Model> Explorer<M> {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod send_expand_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Eq, PartialEq, Hash, Debug)]
+    struct NonRowState {
+        tag: String,
+        counts: BTreeMap<u8, u8>,
+    }
+
+    struct NonRowModel;
+
+    impl Model for NonRowModel {
+        type State = NonRowState;
+
+        fn init() -> Self::State {
+            NonRowState { tag: "s".into(), counts: BTreeMap::new() }
+        }
+
+        fn processes(_: &Self::State) -> usize {
+            2
+        }
+
+        fn process_name(pid: usize) -> String {
+            format!("p[{pid}]")
+        }
+
+        fn is_daemon(_: usize) -> bool {
+            false
+        }
+
+        fn is_fair(_: usize) -> bool {
+            true
+        }
+
+        fn is_strong(_: usize) -> bool {
+            false
+        }
+
+        fn is_done(s: &Self::State, pid: usize) -> bool {
+            s.counts.get(&(pid as u8)).copied().unwrap_or(0) >= 12
+        }
+
+        fn location(s: &Self::State, pid: usize) -> String {
+            format!("{}", s.counts.get(&(pid as u8)).copied().unwrap_or(0))
+        }
+
+        fn describe(s: &Self::State) -> Vec<(String, String)> {
+            vec![("tag".into(), s.tag.clone())]
+        }
+
+        fn send_state() -> Option<SendState<Self::State>> {
+            (&&MaybeSend::<Self::State>::new()).token()
+        }
+
+        fn step(s: &mut Self::State, pid: usize, oracle: &mut Oracle) -> Status {
+            let k = pid as u8;
+            let v = s.counts.get(&k).copied().unwrap_or(0);
+            if v >= 12 {
+                return Status::Done;
+            }
+            let inc = oracle.choose(2) as u8 + 1;
+            s.counts.insert(k, (v + inc).min(12));
+            s.tag = format!("s{pid}_{}", s.counts[&k]);
+            Status::Ran
+        }
+
+        fn invariants() -> Vec<Invariant<Self::State>> {
+            vec![Invariant {
+                name: "bounded".into(),
+                holds: Box::new(|s| s.counts.values().all(|&v| v <= 12)),
+            }]
+        }
+
+        fn properties() -> Vec<LeadsTo<Self::State>> {
+            Vec::new()
+        }
+
+        fn refinements() -> Vec<Box<dyn Refinement<Self::State>>> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn tree_less_parallel_expansion_matches_single_threaded_state_numbers() {
+        assert!((&&MaybeSend::<std::rc::Rc<u64>>::new()).token().is_none());
+        assert!((&&MaybeSend::<String>::new()).token().is_some());
+        let opts = Options::default();
+        let mut single = Explorer::<NonRowModel>::new("nonrow", &opts, History::new().unwrap());
+        let v1 = single.search_on(&opts, 1).unwrap();
+        let mut parallel = Explorer::<NonRowModel>::new("nonrow", &opts, History::new().unwrap());
+        let v4 = parallel.search_on(&opts, 4).unwrap();
+        assert!(matches!(v1, Verdict::Pass));
+        assert!(matches!(v4, Verdict::Pass));
+        assert_eq!(single.history.len(), parallel.history.len());
+        assert!(single.rows.is_none());
+        assert!(single.history.len() > SHARE, "expected multiple shares, got {}", single.history.len());
+        for id in 0..single.history.len() {
+            let r1 = single.history.record(id).unwrap();
+            let r4 = parallel.history.record(id).unwrap();
+            assert_eq!((r1.hash, r1.hash2, r1.parent), (r4.hash, r4.hash2, r4.parent), "mismatch at state {id}");
+        }
     }
 }
 

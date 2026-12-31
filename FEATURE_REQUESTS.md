@@ -199,11 +199,6 @@ Where one does not hold yet, the gap is a request below.
   back to finding states by fingerprints and replaying them from the root, in one thread, which on
   newengine drop went from about 20,000 states a second to under 1,000. Done when the tree spills to disk
   as the log does, and the threads go on reading it.
-- **Expand states on every thread without the tree.** The threads only share states that the tree keeps
-  (`Explorer::share`), so a model whose state has no fixed word form (`M::rows()` is `None`: a
-  `String`, a `BTreeMap`, a generic type or one of a `mod`), `DANGER_STATE_ROWS=0`, or a tree that is
-  full, searches in one thread at 100% of a core. Done when a `Send` state read back by the search thread
-  is expanded by them too, with the same state numbers.
 - **Finish pl.dg's insert scenario.** `--model insert --no-liveness` is past 37M states, at about 90 B a
   state, unfinished. Done when it finishes in minutes on 8 cores, with reduction or a smaller model.
 - **Check liveness of shape-mod pl.dg.** `lc/pl.dg` (the default scenario) with its `settles` claims
