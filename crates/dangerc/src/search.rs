@@ -611,7 +611,7 @@ fn with_values(source: &Source, inv: &Invocation, values: &[(String, u64)], fact
         program.invariants = vec![claim.clone()];
         program.transitions.clear();
     }
-    program.invariants.extend(fact.map(|fact| Invariant { name: SUGGESTED.into(), expr: fact.clone(), when: Vec::new(), by: None }));
+    program.invariants.extend(fact.map(|fact| Invariant { name: SUGGESTED.into(), expr: fact.clone(), when: Vec::new(), by: None, pre: crate::ast::PreScope::Declared }));
     let chosen = program.models.iter().find(|m| m.name == inv.model).cloned();
     let mut chosen = chosen.unwrap_or(ModelConfig { name: None, values: Vec::new(), constraints: Vec::new(), line: 0 });
     for (name, v) in values {
