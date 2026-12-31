@@ -1245,7 +1245,7 @@ fn closure_body_end(tokens: &[Token], start: usize) -> usize {
     tokens.len()
 }
 
-fn is_bound<'a>(scopes: &[HashSet<&'a str>], name: &str) -> bool {
+fn is_bound(scopes: &[HashSet<&str>], name: &str) -> bool {
     scopes.iter().any(|s| s.contains(name))
 }
 
@@ -1396,10 +1396,11 @@ fn walk_scope<'a>(tokens: &'a [Token], scopes: &mut Vec<HashSet<&'a str>>, out: 
         {
             let before = i.checked_sub(1).map(|j| tokens[j].text.as_str());
             let after = tokens.get(i + 1).map(|n| n.text.as_str());
-            if !matches!(before, Some(".") | Some("::")) && !matches!(after, Some("::") | Some("!") | Some(":")) {
-                if !is_bound(scopes, &t.text) {
-                    out.push(t);
-                }
+            if !matches!(before, Some(".") | Some("::"))
+                && !matches!(after, Some("::") | Some("!") | Some(":"))
+                && !is_bound(scopes, &t.text)
+            {
+                out.push(t);
             }
         }
         i += 1;

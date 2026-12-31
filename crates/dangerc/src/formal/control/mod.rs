@@ -2619,12 +2619,19 @@ pub(crate) fn suggest_by(
         e.truth(val, line).ok()
     };
 
-    let mut items: Vec<(&'static str, &str, &[Token], bool, Option<term::T>)> = Vec::new();
+    struct ByItem<'a> {
+        kind: &'static str,
+        name: &'a str,
+        expr: &'a [Token],
+        missing_by: bool,
+        pre: Option<term::T>,
+    }
+    let mut items: Vec<ByItem<'_>> = Vec::new();
     for (kind, list) in [("lemma", &program.lemmas), ("invariant", &program.invariants)] {
         for claim in list {
             if proved.contains(claim.name.as_str()) {
                 let pre = eval_state_pred(&mut terms, &system.state, &claim.expr);
-                items.push((kind, claim.name.as_str(), &claim.expr, claim.by.is_none(), pre));
+                items.push(ByItem { kind, name: claim.name.as_str(), expr: &claim.expr, missing_by: claim.by.is_none(), pre });
             }
         }
     }
@@ -2636,14 +2643,14 @@ pub(crate) fn suggest_by(
         return Vec::new();
     };
     let mut suggestions = Vec::new();
-    for (idx, &(kind, name, expr, missing_by, pre_g)) in items.iter().enumerate() {
-        if !missing_by {
+    for (idx, item) in items.iter().enumerate() {
+        if !item.missing_by {
             continue;
         }
         let mut used: BTreeSet<String> = BTreeSet::new();
         let mut complete = true;
         for step in &system.transitions {
-            let Some(post_t) = eval_state_pred(&mut terms, &step.next, expr) else {
+            let Some(post_t) = eval_state_pred(&mut terms, &step.next, item.expr) else {
                 complete = false;
                 break;
             };
@@ -2652,7 +2659,7 @@ pub(crate) fn suggest_by(
             }
             let mut declared = Default::default();
             let mut base_smt = String::new();
-            for t in system.shape.iter().chain(&step.when).chain(pre_g.iter()) {
+            for t in system.shape.iter().chain(&step.when).chain(item.pre.iter()) {
                 terms.declare(*t, &mut declared, &mut base_smt);
                 base_smt.push_str(&format!("(assert {})\n", terms.text(*t)));
             }
@@ -2668,18 +2675,18 @@ pub(crate) fn suggest_by(
             }
             let mut declared = Default::default();
             let mut core_smt = String::from("(set-option :produce-unsat-cores true)\n");
-            for t in system.shape.iter().chain(&step.when).chain(pre_g.iter()) {
+            for t in system.shape.iter().chain(&step.when).chain(item.pre.iter()) {
                 terms.declare(*t, &mut declared, &mut core_smt);
                 core_smt.push_str(&format!("(assert {})\n", terms.text(*t)));
             }
             let mut named_items: Vec<&str> = Vec::new();
-            for (h, &(_, h_name, _, _, h_pre)) in items.iter().enumerate() {
+            for (h, other) in items.iter().enumerate() {
                 if h == idx {
                     continue;
                 }
-                let Some(h_t) = h_pre else { continue };
+                let Some(h_t) = other.pre else { continue };
                 let n = named_items.len();
-                named_items.push(h_name);
+                named_items.push(other.name);
                 terms.declare(h_t, &mut declared, &mut core_smt);
                 core_smt.push_str(&format!("(assert (! {} :named h{n}))\n", terms.text(h_t)));
             }
@@ -2709,7 +2716,7 @@ pub(crate) fn suggest_by(
             }
         }
         if complete {
-            suggestions.push((kind.to_owned(), name.to_owned(), used.into_iter().collect()));
+            suggestions.push((item.kind.to_owned(), item.name.to_owned(), used.into_iter().collect()));
         }
     }
     suggestions

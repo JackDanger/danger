@@ -333,10 +333,18 @@ fn push_or(busy: &mut Vec<Token>, line: u32) {
     }
 }
 
-fn parse_raw(
-    tokens: &[Token],
-    at: usize,
-) -> Result<(String, Vec<Token>, Vec<Token>, Option<Vec<Token>>, bool, u32, usize, BTreeSet<String>)> {
+struct ParsedPool {
+    name: String,
+    ty: Vec<Token>,
+    busy: Vec<Token>,
+    except: Option<Vec<Token>>,
+    uses_aux_state: bool,
+    line: u32,
+    next: usize,
+    listed: BTreeSet<String>,
+}
+
+fn parse_raw(tokens: &[Token], at: usize) -> Result<ParsedPool> {
     let line = tokens[at].line;
     let name = tokens[at + 1].text.clone();
     let usage = |what: &str| {
@@ -396,7 +404,7 @@ fn parse_raw(
             }
         }
     }
-    Ok((name, ty, busy, except, uses_aux_state, line, end + 1, listed))
+    Ok(ParsedPool { name, ty, busy, except, uses_aux_state, line, next: end + 1, listed })
 }
 
 fn replace_handle_types(tokens: Vec<Token>, pool_map: &[(String, Vec<Token>)]) -> Vec<Token> {
@@ -818,7 +826,7 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Vec<Pool>)> {
         let t = &tokens[i];
         let at_start = i == 0 || matches!(tokens[i - 1].text.as_str(), ";" | "{" | "}");
         if at_start && t.is("fresh") && tokens.get(i + 1).is_some_and(Token::is_ident) && tokens.get(i + 2).is_some_and(|n| n.is(":")) {
-            let (name, ty, mut busy, except, mut uses_aux_state, line, next, listed) = parse_raw(&tokens, i)?;
+            let ParsedPool { name, ty, mut busy, except, mut uses_aux_state, line, next, listed } = parse_raw(&tokens, i)?;
             if pools.iter().any(|p| p.name == name) {
                 return Err(Error::at(line, format!("a second `fresh {name}`")));
             }
