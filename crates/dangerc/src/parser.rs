@@ -1809,7 +1809,7 @@ impl Parser {
                             }
                         }
                     }
-                    let body = self.braced()?;
+                    let body = crate::sugar::schedule::lower(self.braced()?)?;
                     spec.actions.push(Action { name, fair, params, types, guard, split, body, line: at });
                 }
                 other => {

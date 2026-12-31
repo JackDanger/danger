@@ -343,6 +343,32 @@ ordering is the strongest load ordering it implies. An ordering is syntax, so it
 compile-time constant. `Atomic<T>`'s methods in `.rs` modules are the same operations, and an
 ordering there that is not a constant path is an error.
 
+### Schedule costs
+
+In predicates (including action guards) and spec action bodies:
+
+```text
+cost     := ("depth" | "work") "!" "(" schedule ")"
+schedule := scalar | ("series" | "parallel") "(" schedule "," schedule ")"
+          | "fanout" "(" scalar "," scalar "," schedule ")"
+scalar   := u64 name | decimal u64 literal
+```
+
+A leaf costs its value in both measures. `series` adds both costs. `parallel` starts
+both children together and joins them: add work but take the larger depth.
+`fanout(n, w, child)` runs `n` identical copies in batches of at most `w`, joining
+before starting the next batch. Multiply child work by `n` and child depth by
+`ceil(n / w)`. Zero copies cost zero. For example, with five jobs and two lanes,
+`depth!(series(1, fanout(5, 2, parallel(1, 2))))` is 7 and `work!` is 16.
+
+Use a local for a computed input. The constructors are contextual, not new function
+names. Nest at most 64 levels. Both measures require positive width even for zero
+copies: literal zero is invalid, and a computed zero is a division error. Children are
+evaluated even for zero copies. Costs use ordinary `u64` overflow checks and proof
+conditions; ceiling division never needs `n + w - 1`. These expressions describe a
+plan, not a scheduler. Replay can compare action outputs, not infer actual overlap
+from timestamps. See [schedule.dg](../examples/schedule.dg).
+
 ### Contextual words
 
 None of these is a keyword. Each is an identifier tested with `at_word`, as `shared` is in the

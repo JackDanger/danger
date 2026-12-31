@@ -1,3 +1,5 @@
+pub(crate) mod schedule;
+
 use crate::ast::{Program, Tokens};
 use crate::diag::{Error, Result};
 use crate::lexer::{lex, Kind, Token};
@@ -110,7 +112,7 @@ pub fn quantify(tokens: &[Token]) -> Result<Tokens> {
         out.extend(toks("})", t.line));
         i = k + 1;
     }
-    Ok(out)
+    schedule::lower(out)
 }
 
 /// Rewrites each `goto STATE;` in a monitor handler to `{ __goto = Some(ENUM::STATE); }`. A `goto`

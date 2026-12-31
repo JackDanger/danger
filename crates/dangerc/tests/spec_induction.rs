@@ -66,6 +66,57 @@ impl Drop for Dir {
 }
 
 #[test]
+fn schedule_costs_check_prove_and_replay_the_same_plan() {
+    let dir = Dir::new("schedule", include_str!("../../../examples/schedule.dg"));
+    fs::write(dir.0.join("steps.jsonl"), "{\"action\":\"plan\",\"args\":[5],\"after\":{\"rounds\":7}}\n").unwrap();
+    for cmd in ["check", "prove", "replay"] {
+        let mut args = vec!["--spec", "Install"];
+        if cmd == "replay" {
+            args.extend(["--trace", "steps.jsonl"]);
+        }
+        let (code, text) = dir.run(cmd, &args);
+        assert_eq!(code, 0, "{cmd}: {text}");
+        args.extend(["--variant", "serial"]);
+        let (code, text) = dir.run(cmd, &args);
+        assert_eq!(code, 1, "{cmd}: {text}");
+        assert!(text.contains(if cmd == "replay" { "model 11" } else { "budget" }), "{text}");
+    }
+}
+
+#[test]
+fn schedule_costs_cover_symbolic_counts_and_the_last_partial_batch() {
+    let dir = Dir::new("schedule-symbolic", "param N: u64 = 5;
+        spec Shape {
+            var bad: bool = false;
+            action run(n: u64 in 0..N) {
+                bad = depth!(fanout(n, 2, 1)) != n / 2 + n % 2;
+            }
+            invariant exact: !bad;
+        }");
+    let text = dir.prove(&[], 0);
+    assert!(text.contains("every N"), "{text}");
+}
+
+#[test]
+fn schedule_costs_do_not_hide_bad_widths_or_overflow() {
+    for (expr, reason) in [("work!(fanout(2, w, 1))", "panic"), ("depth!(fanout(w, 1, 18446744073709551615))", "overflow")] {
+        let dir = Dir::new(reason, &format!("spec Bad {{ var x: u64 = 0;
+            action plan(w in 0..3u64) {{ x = {expr}; }}
+            invariant bound: x >= 0; }}"));
+        for cmd in ["check", "prove"] {
+            let (code, text) = dir.run(cmd, &["--spec", "Bad"]);
+            assert_eq!(code, 1, "{cmd}: {text}");
+            assert!(text.contains(reason), "{text}");
+        }
+    }
+    for expr in ["depth!(series(1))", "work!(fanout(0, 0, 3))", "depth!(true)", "depth!(unknown(1))", "work!(1i32)"] {
+        let dir = Dir::new("schedule-invalid", &TWO.replace("x += 1", &format!("x += {expr}")));
+        let (code, text) = dir.run("check", &["--spec", "Two"]);
+        assert_eq!(code, 4, "{expr}: {text}");
+    }
+}
+
+#[test]
 fn a_spec_invariant_is_proved_for_every_size_with_a_helper_fact_that_is_saved() {
     let dir = Dir::new("helped", TWO);
     let text = dir.prove(&[], 0);
