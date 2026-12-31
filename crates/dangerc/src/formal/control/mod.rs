@@ -1239,7 +1239,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// suggests one only if neither that nor what small runs show ends in a proof.
     fn advise(&mut self, tried: &Tried, pinned: &[String], seeds: Option<&Seeds>, on: bool) -> Result<Turn, Halt> {
         let turn = self.follow(tried, pinned, seeds, on)?;
-        let priced = self.goals.iter().any(|g| g.expr.iter().any(|t| t.is("*") || t.is("wrapping_mul")));
+        let priced = self.goals.iter().any(|g| has_multiply(g.expr));
         if (!on && !priced) || matches!(turn, Turn::Proves(_) | Turn::Refutes(..)) {
             return Ok(turn);
         }
@@ -2090,7 +2090,8 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
         }
     }
     let mut offer = None;
-    if let Some((tried, pinned)) = best.as_mut().filter(|(tried, _)| tried.missed > 0 && !tried.over && job.search != Effort::Quick) {
+    let declared_only = job.search == Effort::None && job.seeds.is_none() && job.reduce.is_none();
+    if let Some((tried, pinned)) = best.as_mut().filter(|(tried, _)| !declared_only && tried.missed > 0 && !tried.over && job.search != Effort::Quick) {
         match all.advise(tried, pinned, seeds, job.reduce.is_some()) {
             Ok(Turn::Nothing) => {}
             Ok(Turn::Suggests(found)) => offer = Some(found),
@@ -2227,6 +2228,20 @@ fn named(goal: &Goal<'_>) -> (&'static str, &'static str) {
 /// Runs `danger prove`.
 pub(crate) fn prove_command(args: &[std::ffi::OsString]) -> Result<std::process::ExitCode, String> {
     command::run(args)
+}
+
+pub(super) fn has_multiply(expr: &[crate::lexer::Token]) -> bool {
+    expr.iter().enumerate().any(|(idx, t)| {
+        t.is("wrapping_mul")
+            || (t.is("*")
+                && idx > 0
+                && {
+                    let prev = expr[idx - 1].text.as_str();
+                    matches!(prev, ")" | "]")
+                        || (prev.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                            && !matches!(prev, "if" | "in" | "as" | "return" | "let" | "match" | "while" | "for" | "forall" | "exists" | "mut"))
+                })
+    })
 }
 
 /// Checks which declared claims prove using only the program's own declared lemmas

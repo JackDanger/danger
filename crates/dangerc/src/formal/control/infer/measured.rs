@@ -143,7 +143,7 @@ impl Search<'_, '_> {
             let mut found: Vec<Atom> = found.filter(|a| !always.contains(a)).collect();
             if table.context == Context::Always {
                 let prices: BTreeSet<&str> = self.goals.iter()
-                    .filter(|g| g.expr.iter().any(|t| t.is("*") || t.is("wrapping_mul")))
+                    .filter(|g| super::super::has_multiply(g.expr))
                     .flat_map(|g| g.expr.iter().map(|t| t.text.as_str()))
                     .collect();
                 let eqs = products(&table.columns, &table.rows, &prices);
