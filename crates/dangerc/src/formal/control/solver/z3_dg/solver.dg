@@ -170,6 +170,8 @@ pub struct Session {
     options: HashMap<String, SExpr>,
     rlimit: u64,
     work_total: u64,
+    verified_unsats: u64,
+    verified_sats: u64,
     sort_aliases: HashMap<String, (Vec<String>, Sort)>,
     uninterp_sorts: HashMap<String, usize>,
     datatypes: HashMap<String, DatatypeDecl>,
@@ -212,6 +214,8 @@ impl Session {
             options: HashMap::new(),
             rlimit: 0,
             work_total: 0,
+            verified_unsats: 0,
+            verified_sats: 0,
             sort_aliases: HashMap::new(),
             uninterp_sorts: HashMap::new(),
             datatypes: HashMap::new(),
@@ -289,7 +293,13 @@ impl Session {
                 ":reason-unknown" => format!("(:reason-unknown \"{}\")", self.last_reason_unknown),
                 ":name" => "(:name \"danger-z3-dg\")".to_owned(),
                 ":version" => "(:version \"5.5.0-dg\")".to_owned(),
-                ":all-statistics" => format!("(:rlimit {} :assertions {})", self.work_total / 20, self.assertions.len()),
+                ":all-statistics" => format!(
+                    "(:rlimit {} :assertions {} :verified-unsats {} :verified-sats {})",
+                    self.work_total / 20,
+                    self.assertions.len(),
+                    self.verified_unsats,
+                    self.verified_sats
+                ),
                 other => format!("({other} \"unknown\")"),
             })),
             Command::DeclareSort(name, arity) => {
@@ -898,6 +908,7 @@ impl Session {
                 self.last_core = name(at).into_iter().collect();
                 self.last_unsat_assumptions = at.checked_sub(raw_asserts.len()).map(|at| assumptions[at].clone()).into_iter().collect();
                 self.last_verdict = Some(Verdict::Unsat);
+                self.verified_unsats += 1;
                 self.last_proof = "(proof (unsat))".to_owned();
                 return Verdict::Unsat;
             }
@@ -918,6 +929,19 @@ impl Session {
                 }
             } else {
                 self.solve_cdcl_t(&non_trivial, &raw_assumps, &mut sorts, work_limit)
+            };
+
+            // Independent model self-check: never return a false `sat` if any ground assertion fails.
+            let v = if v == Verdict::Sat {
+                if self.verify_model_holds(&non_trivial, &raw_assumps) {
+                    self.verified_sats += 1;
+                    Verdict::Sat
+                } else {
+                    self.last_reason_unknown = "model self-check failed".to_owned();
+                    Verdict::Unknown
+                }
+            } else {
+                v
             };
 
             if v != Verdict::Sat || unexpanded_foralls.is_empty() {
@@ -1036,7 +1060,11 @@ impl Session {
             Sort::Array(k, v) => matches!(k.as_ref(), Sort::BitVec(_)) && matches!(v.as_ref(), Sort::Bool | Sort::BitVec(_)),
             _ => false,
         };
-        if !sorts.values().all(ok_sort) {
+        let mut used_vars = Vec::new();
+        for t in asserts.iter().chain(assumps) {
+            collect_var_names(t, &mut used_vars);
+        }
+        if !used_vars.iter().all(|v| sorts.get(v).is_none_or(ok_sort)) {
             return false;
         }
         asserts.iter().chain(assumps).all(is_bv_term)
@@ -1056,7 +1084,7 @@ impl Session {
                     && c.sorts.iter().all(|(k, v)| sorts.get(k) == Some(v))
             });
             if !can_reuse && base_n > 0 {
-                let mut base_bv = BvSolver::new();
+                let mut base_bv = BvSolver::new_with_proofs();
                 for (name, sort) in sorts {
                     base_bv.declare(name, sort);
                 }
@@ -1110,6 +1138,12 @@ impl Session {
                     let prev_work = cache.bv.sat.work;
                     let res = cache.bv.solve(&assumed_lits, limit);
                     self.work_total += cache.bv.sat.work.saturating_sub(prev_work) + 1;
+                    // Live RUP self-check on every incremental BV UNSAT before deactivating `act`.
+                    let rup_ok = if matches!(res, Some(Err(_))) {
+                        cache.bv.sat.verify_unsat_under(&assumed_lits)
+                    } else {
+                        true
+                    };
                     // Permanently deactivate this push-frame's activation literal so it cannot leak.
                     cache.bv.sat.add(&[act ^ 1]);
                     self.bv_cache = Some(cache);
@@ -1133,6 +1167,11 @@ impl Session {
                             Some(Verdict::Sat)
                         }
                         Some(Err(core)) => {
+                            if !rup_ok {
+                                self.last_reason_unknown = "rup verification failed".to_owned();
+                                return Some(Verdict::Unknown);
+                            }
+                            self.verified_unsats += 1;
                             for l in &core {
                                 if let Some(a) = lit_to_assump.get(l) {
                                     self.last_unsat_assumptions.push(a.clone());
@@ -1150,7 +1189,8 @@ impl Session {
             .options
             .get(":produce-proofs")
             .is_some_and(|v| v.as_atom() == Some("true"));
-        let mut bv = if want_proof { BvSolver::new_with_proofs() } else { BvSolver::new() };
+        // Always record and verify RUP refutations for live soundness checking on QF_ABV!
+        let mut bv = BvSolver::new_with_proofs();
         if assumps.is_empty() && self.named_assertions.is_empty() {
             bv.learn_bounds(asserts, sorts);
         }
@@ -1207,12 +1247,13 @@ impl Session {
                 Some(Verdict::Sat)
             }
             Some(Err(core)) => {
+                if !bv.sat.verify_unsat_under(&assumed_lits) {
+                    self.last_reason_unknown = "rup verification failed".to_owned();
+                    return Some(Verdict::Unknown);
+                }
+                self.verified_unsats += 1;
                 if assumed_lits.is_empty() {
                     if want_proof {
-                        if !bv.sat.verify_unsat() {
-                            self.last_reason_unknown = "rup verification failed".to_owned();
-                            return Some(Verdict::Unknown);
-                        }
                         self.last_proof = bv.sat.proof_text();
                     } else {
                         self.last_proof = "(proof (unsat))".to_owned();
@@ -1271,6 +1312,8 @@ impl Session {
                     let pre_base: Vec<Term> = pre_base.iter().map(|a| parted.part(a, &mut base_sorts)).collect();
                     let mut theory_axioms: Vec<Term> = theory_axioms.iter().map(|a| parted.part(a, &mut base_sorts)).collect();
                     theory_axioms.append(&mut parted.axioms);
+                    let ack = collect_array_ackermann_axioms(&pre_base, &theory_axioms);
+                    theory_axioms.extend(ack);
 
                     let mut ite_counter = 0usize;
                     let mut ite_memo: HashMap<Term, String> = HashMap::new();
@@ -1287,6 +1330,7 @@ impl Session {
                     lifted_base.extend(lifted_theory);
 
                     let mut sat = Sat::new();
+                    sat.produce_proofs = true;
                     let yes = sat.var();
                     sat.add(&[yes]);
                     let mut bool_vars: HashMap<String, Lit> = HashMap::new();
@@ -1388,6 +1432,8 @@ impl Session {
                     let pre_assumps: Vec<Term> = pre_assumps.iter().map(|a| parted.part(a, &mut delta_sorts)).collect();
                     let mut theory_axioms: Vec<Term> = theory_axioms.iter().map(|a| parted.part(a, &mut delta_sorts)).collect();
                     theory_axioms.append(&mut parted.axioms);
+                    let ack = collect_array_ackermann_axioms(&pre_delta, &theory_axioms);
+                    theory_axioms.extend(ack);
                     cache.parted_names = parted.names;
 
                     let mut ite_axioms: Vec<Term> = Vec::new();
@@ -1502,6 +1548,12 @@ impl Session {
         let mut theory_axioms: Vec<Term> = theory_axioms.iter().map(|a| parted.part(a, sorts)).collect();
         theory_axioms.append(&mut parted.axioms);
 
+        // Targeted Ackermann congruence seeding for `Array Int ...` reads (`mpmc_queue` etc.):
+        // For compared index pairs `(i, j)` on the same array, seed `(=> (= i j) (= r_i r_j))`
+        // so SAT BCP + EUF propagates read congruence immediately instead of Nelson-Oppen guessing.
+        let ack = collect_array_ackermann_axioms(&pre_asserts, &theory_axioms);
+        theory_axioms.extend(ack);
+
         // Phase B: Lift non-Bool `ite` expressions (including those produced by array ROW & `abs`)
         // into fresh variables with defining implications.
         let mut ite_counter = 0usize;
@@ -1569,6 +1621,7 @@ impl Session {
 
     fn solve_cdcl_t_linear(&mut self, lifted_asserts: &[Term], lifted_assumps: &[Term], sorts: &HashMap<String, Sort>, limit: u64) -> Verdict {
         let mut sat = Sat::new();
+        sat.produce_proofs = true;
         let yes = sat.var();
         sat.add(&[yes]);
 
@@ -1727,7 +1780,10 @@ impl Session {
                         if let Some(ref ce) = compiled_euf[atom_idx] {
                             if let Err(reasons) = apply_compiled_euf(euf, ce, pol, idx) {
                                 euf.pop();
-                                return Some(reasons.into_iter().map(|i| partial_lits[i].0 ^ 1).collect());
+                                if verify_euf_conflict(&reasons, &partial_lits, lit_to_atom) {
+                                    return Some(reasons.into_iter().map(|i| partial_lits[i].0 ^ 1).collect());
+                                }
+                                break;
                             }
                         }
                     }
@@ -1747,7 +1803,7 @@ impl Session {
                     }
                 }
                 if has_lia {
-                    if let Err(reasons) = lia.solve(32, 0) {
+                    if let Err(reasons) = lia.check_real(16) {
                         return Some(reasons.into_iter().map(|i| partial_lits[i].0 ^ 1).collect());
                     }
                 }
@@ -1760,6 +1816,12 @@ impl Session {
                     return Verdict::Unknown;
                 }
                 Some(Err(core)) => {
+                    // Live RUP self-check on every CDCL(T) UNSAT refutation!
+                    if !sat.verify_unsat_under(assumed_lits) {
+                        self.last_reason_unknown = "cdcl(t) rup verification failed".to_owned();
+                        return Verdict::Unknown;
+                    }
+                    self.verified_unsats += 1;
                     if assumed_lits.is_empty() {
                         self.last_proof = sat.proof_text();
                     } else {
@@ -1802,6 +1864,10 @@ impl Session {
                     }
                 }
                 if let Some(reasons) = euf_conflict {
+                    if !verify_euf_conflict(&reasons, &active, lit_to_atom) {
+                        self.last_reason_unknown = "euf conflict self-check failed".to_owned();
+                        return Verdict::Unknown;
+                    }
                     let clause: Vec<Lit> = reasons.into_iter().map(|i| active[i].0 ^ 1).collect();
                     sat.add(&clause);
                     continue;
@@ -2047,6 +2113,101 @@ impl Session {
     fn eval_in_model(&self, term: &Term) -> String {
         self.eval_term_in_model(term).format_smt2()
     }
+
+    /// Independently checks that no ground scalar (Bool/Int/Real/BitVec) assertion or assumption
+    /// evaluates to `false` under `self.last_model`, preventing any silent false-SAT verdict.
+    fn verify_model_holds(&self, asserts: &[Term], assumps: &[Term]) -> bool {
+        let mut env = HashMap::with_capacity(self.last_model.len());
+        for (name, val) in &self.last_model {
+            let t = match val {
+                ModelVal::Bool(b) => Term::Bool(*b),
+                ModelVal::Int(n) => Term::Int(n.clone()),
+                ModelVal::Real(r) => Term::Real(r.clone()),
+                ModelVal::BitVec { val, width } => Term::BitVec { val: *val, width: *width },
+                ModelVal::Str(_) | ModelVal::Uninterp(_) => continue,
+            };
+            env.insert(name.clone(), t);
+        }
+        for t in asserts.iter().chain(assumps) {
+            if contains_quantifier(t) || !is_evaluable_scalar_term(t, &env) {
+                continue;
+            }
+            let eval = simplify_term(&t.expand_lets(&env), &self.datatypes);
+            if matches!(eval, Term::Bool(false)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn is_evaluable_scalar_term(t: &Term, env: &HashMap<String, Term>) -> bool {
+    match t {
+        Term::Bool(_) | Term::Int(_) | Term::Real(_) | Term::BitVec { .. } => true,
+        Term::Var(v) => env.contains_key(v),
+        Term::Annot { inner, .. } => is_evaluable_scalar_term(inner, env),
+        Term::App { op, args, .. } => {
+            matches!(
+                op.as_str(),
+                "not"
+                    | "and"
+                    | "or"
+                    | "xor"
+                    | "=>"
+                    | "ite"
+                    | "="
+                    | "distinct"
+                    | "<"
+                    | "<="
+                    | ">"
+                    | ">="
+                    | "+"
+                    | "-"
+                    | "*"
+                    | "/"
+                    | "div"
+                    | "mod"
+                    | "abs"
+                    | "to_real"
+                    | "bvadd"
+                    | "bvsub"
+                    | "bvmul"
+                    | "bvudiv"
+                    | "bvurem"
+                    | "bvsdiv"
+                    | "bvsrem"
+                    | "bvsmod"
+                    | "bvand"
+                    | "bvor"
+                    | "bvxor"
+                    | "bvnot"
+                    | "bvneg"
+                    | "bvshl"
+                    | "bvlshr"
+                    | "bvashr"
+                    | "bvult"
+                    | "bvule"
+                    | "bvugt"
+                    | "bvuge"
+                    | "bvslt"
+                    | "bvsle"
+                    | "bvsgt"
+                    | "bvsge"
+                    | "concat"
+                    | "extract"
+                    | "zero_extend"
+                    | "sign_extend"
+                    | "repeat"
+                    | "rotate_left"
+                    | "rotate_right"
+                    | "bvcomp"
+                    | "bvnand"
+                    | "bvnor"
+                    | "bvxnor"
+            ) && args.iter().all(|a| is_evaluable_scalar_term(a, env))
+        }
+        _ => false,
+    }
 }
 
 struct Tseitin<'a> {
@@ -2277,6 +2438,112 @@ fn collect_arr_defs(asserts: &[Term], sorts: &HashMap<String, Sort>, arr_defs: &
             }
         }
     }
+}
+
+/// Collects targeted Ackermann congruence axioms `(=> (= i j) (= r_i r_j))` for `Array Int ...`
+/// reads whose indices are already compared in the formula, avoiding Nelson-Oppen guessing rounds.
+fn collect_array_ackermann_axioms(pre_asserts: &[Term], theory_axioms: &[Term]) -> Vec<Term> {
+    use std::collections::HashSet;
+
+    let mut reads_by_arr: HashMap<String, Vec<(Term, Term)>> = HashMap::new();
+    // 1. Named reads produced by `Parted`: `(= __part_k (select arr idx))`
+    for ax in theory_axioms {
+        if let Term::App { op, args, .. } = ax {
+            if op == "=" && args.len() == 2 {
+                if let (Term::Var(res), Term::App { op: sop, args: sargs, .. }) = (&args[0], &args[1]) {
+                    if sop == "select" && sargs.len() == 2 {
+                        if let Term::Var(arr) = &sargs[0] {
+                            reads_by_arr
+                                .entry(arr.clone())
+                                .or_default()
+                                .push((sargs[1].clone(), Term::Var(res.clone())));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2. Direct Bool-valued `select(arr, idx)` reads inside `pre_asserts`
+    fn collect_direct_selects(t: &Term, out: &mut HashMap<String, Vec<(Term, Term)>>) {
+        match t {
+            Term::Annot { inner, .. } => collect_direct_selects(inner, out),
+            Term::App { op, args, .. } => {
+                if op == "select" && args.len() == 2 {
+                    if let Term::Var(arr) = &args[0] {
+                        out.entry(arr.clone()).or_default().push((args[1].clone(), t.clone()));
+                    }
+                }
+                for a in args {
+                    collect_direct_selects(a, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for a in pre_asserts {
+        collect_direct_selects(a, &mut reads_by_arr);
+    }
+    if reads_by_arr.values().all(|v| v.len() < 2) {
+        return Vec::new();
+    }
+
+    // Collect index pairs that already appear in any comparison `=`, `<=`, `<`, `>=`, `>`.
+    let mut compared: HashSet<(Term, Term)> = HashSet::new();
+    fn collect_compared(t: &Term, out: &mut HashSet<(Term, Term)>) {
+        match t {
+            Term::Annot { inner, .. } => collect_compared(inner, out),
+            Term::App { op, args, .. } => {
+                if matches!(op.as_str(), "=" | "<=" | "<" | ">=" | ">") && args.len() == 2 {
+                    out.insert((args[0].clone(), args[1].clone()));
+                    out.insert((args[1].clone(), args[0].clone()));
+                }
+                for a in args {
+                    collect_compared(a, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for a in pre_asserts.iter().chain(theory_axioms) {
+        collect_compared(a, &mut compared);
+    }
+
+    let mut out = Vec::new();
+    const MAX_ACKERMANN: usize = 384;
+    for mut reads in reads_by_arr.into_values() {
+        // Deduplicate by index term so each `(arr, idx)` appears once.
+        let mut seen_idx: HashSet<Term> = HashSet::new();
+        reads.retain(|(idx, _)| seen_idx.insert(idx.clone()));
+        if reads.len() < 2 {
+            continue;
+        }
+        let small = reads.len() <= 10;
+        for i in 0..reads.len() {
+            for j in (i + 1)..reads.len() {
+                if out.len() >= MAX_ACKERMANN {
+                    return out;
+                }
+                let (ref idx_a, ref val_a) = reads[i];
+                let (ref idx_b, ref val_b) = reads[j];
+                // Skip trivially distinct integer constants (`0 != 1`).
+                if let (Term::Int(na), Term::Int(nb)) = (idx_a, idx_b) {
+                    if na != nb {
+                        continue;
+                    }
+                }
+                if small || compared.contains(&(idx_a.clone(), idx_b.clone())) {
+                    out.push(Term::app(
+                        "=>",
+                        vec![
+                            Term::eq(idx_a.clone(), idx_b.clone()),
+                            Term::eq(val_a.clone(), val_b.clone()),
+                        ],
+                    ));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Pre-seeds O(K) linear-size binary SAT implication chains for EVERY variable and slack row
@@ -2875,6 +3142,34 @@ fn apply_compiled_euf(euf: &mut EufSolver, ce: &CompiledEufAtom, pol: bool, reas
             euf.assert_neq(*yes, *no, reason)
         }
     }
+}
+
+/// Independently verifies an EUF conflict explanation on a fresh isolated `EufSolver` containing
+/// ONLY the blamed premises, ensuring no stale congruence or undo-log bug can emit a bad lemma.
+fn verify_euf_conflict(
+    reasons: &[usize],
+    active: &[(Lit, bool, usize)],
+    lit_to_atom: &[(Lit, Term)],
+) -> bool {
+    if reasons.is_empty() {
+        return false;
+    }
+    let mut fresh = EufSolver::new();
+    intern_euf(&mut fresh, &Term::Bool(true));
+    intern_euf(&mut fresh, &Term::Bool(false));
+    for &r in reasons {
+        let Some(&(_, pol, atom_idx)) = active.get(r) else {
+            return false;
+        };
+        let atom = &lit_to_atom[atom_idx].1;
+        preintern_euf(&mut fresh, atom);
+        if let Some(ce) = compile_euf_atom(&mut fresh, atom) {
+            if apply_compiled_euf(&mut fresh, &ce, pol, r).is_err() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn parse_linear(

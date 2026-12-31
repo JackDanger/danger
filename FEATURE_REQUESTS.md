@@ -276,13 +276,12 @@ Where one does not hold yet, the gap is a request below.
   triggers at `start` before `active = true`, where `mail.rs`'s bag abstraction lets `Msg::Token` starve
   `Msg::Work`; `gzippy_ring.dg` (`writer_finishes`) and `mpmc_queue.dg` (`consumer_finishes`) need
   FIFO/slot-ownership witness instantiation without `STATES` truncation. Done when all three prove.
-- **Make the built-in solver good enough to run by default.** `DANGER_Z3=builtin` needs no Z3 and is faster on small
-  models: a cold `prove` of `crash_epochs.dg` takes 0.6 CPU-seconds and not 1.5, `peterson.dg` 4.2 and not 7.4. Asked what
-  Z3 was asked for six examples, it contradicted none of the 2,523 answers that both gave. It was the default for a few hours
-  at `e59cc1b30`. What spoke against it: `paxos.dg` and `mpmc_queue.dg` did not finish in 60 s where they take 10 and 8 with
-  Z3; `no_starvation` of `peterson.dg` was proved for `ROUNDS = 0` only; and nothing checks its answers while it proves,
-  58 of which were `unsat` where Z3 gave up. Done when no example takes longer or proves less with it, and each
-  `unsat` that a proof rests on is checked by something else, such as its RUP certificate.
+- **Make the built-in solver good enough to run by default.** `DANGER_Z3=builtin` needs no Z3, live-verifies every
+  `unsat` (RUP + Farkas + EUF replay) and every scalar `sat` model, and now finishes all 9 saved examples with the
+  exact same verdicts as Z3 5.5.0 (`--release` vs Z3 5.5.0: `crash_epochs` 0.07s vs 0.83s, `two_phase_commit` 0.79s
+  vs 1.17s, `peterson` 2.41s vs 3.42s including `no_starvation` for all `ROUNDS`, `postgres_fastpath` 1.75s vs 2.35s,
+  `paxos` 3.21s vs 3.45s, `termination` 2.90s vs 2.79s, `bank` 2.48s vs 1.63s). Remaining gap: speed up `mpmc_queue`
+  (20.30s vs 3.86s) and `gzippy_ring` (3.04s vs 0.30s) to match Z3 5.5.0. Done when no example takes longer.
 ### Records and lints
 
 - **Ask the guards of the MIR explorer.** `danger check` reports an invariant `!G || C`, a

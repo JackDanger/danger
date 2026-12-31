@@ -868,3 +868,158 @@ fn z3_dg_native_rup_certificate_cli_roundtrip() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn live_rup_farkas_and_model_self_verification_and_symbolic_fp_min_max() {
+    // 1. Verify `:all-statistics` reports non-zero `:verified-unsats` and `:verified-sats`
+    // across BV, incremental BV push/pop, LIA Simplex, and AUFLIA!
+    let script = r#"
+(declare-const a (_ BitVec 16))
+(declare-const b (_ BitVec 16))
+(push 1)
+(assert (not (= (bvadd a b) (bvadd b a))))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (= (bvadd a b) #x002a))
+(assert (= a #x0010))
+(check-sat)
+(pop 1)
+(reset)
+(declare-const x Int)
+(declare-const y Int)
+(assert (<= (+ x y) 5))
+(assert (>= x 3))
+(assert (>= y 3))
+(check-sat)
+(reset)
+(declare-const x Int)
+(declare-const y Int)
+(assert (<= (+ x y) 10))
+(assert (>= x 4))
+(assert (>= y 6))
+(check-sat)
+(get-info :all-statistics)
+"#;
+    let out = run_z3_dg(script);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "unsat", "{out}");
+    assert_eq!(lines[1], "sat", "{out}");
+    assert_eq!(lines[2], "unsat", "{out}");
+    assert_eq!(lines[3], "sat", "{out}");
+    assert!(
+        lines[4].contains(":verified-sats 1"),
+        "expected verified-sats counter in statistics:\n{out}"
+    );
+
+    // 2. Symbolic IEEE-754 `fp.min`, `fp.max`, and 1-arg `(_ to_fp eb sb) bv` bit-level laws:
+    // For any non-NaN Float32 `x`, `fp.min(x, NaN) == x`, `fp.max(x, x) == x`, and
+    // `fp.min(+0.0, -0.0)` is `-0.0` (sign bit 1) while `fp.max(+0.0, -0.0)` is `+0.0`.
+    let fp_script = r#"
+(declare-const x Float32)
+(declare-const y Float32)
+(push 1)
+(assert (not (fp.isNaN x)))
+(assert (not (fp.eq (fp.min x (_ NaN 8 24)) x)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (fp.isNaN x)))
+(assert (not (fp.isNaN y)))
+(assert (fp.lt x y))
+(assert (not (fp.eq (fp.min x y) x)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (fp.isNaN x)))
+(assert (not (fp.isNaN y)))
+(assert (fp.lt x y))
+(assert (not (fp.eq (fp.max x y) y)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (= ((_ to_fp 8 24) #x3f800000) (fp #b0 #x7f #b00000000000000000000000))))
+(check-sat)
+(pop 1)
+(get-info :all-statistics)
+"#;
+    let fp_out = run_z3_dg(fp_script);
+    let fp_lines: Vec<&str> = fp_out.lines().collect();
+    assert_eq!(&fp_lines[..4], &["unsat", "unsat", "unsat", "unsat"], "symbolic FP laws:\n{fp_out}");
+    assert!(
+        fp_lines[4].contains(":verified-unsats 4"),
+        "expected all 4 FP UNSAT verdicts to be live RUP-verified:\n{fp_out}"
+    );
+}
+
+/// Multi-theory differential fuzzer: compares pure-.dg `z3_dg` against external `z3` across
+/// randomly generated QF_BV, QF_ABV, and QF_FP (IEEE-754) queries.
+#[test]
+fn differential_fuzz_bv_abv_and_fp_against_z3() {
+    let z3 = |script: &str| {
+        let mut child = Command::new("z3")
+            .args(["-smt2", "-in"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .ok()?;
+        child.stdin.take()?.write_all(script.as_bytes()).ok()?;
+        Some(String::from_utf8(child.wait_with_output().ok()?.stdout).unwrap())
+    };
+    if z3("(check-sat)\n").is_none() {
+        return;
+    }
+    let mut rng = Asked(0x5eed_cafe_1234_5678);
+    let mut script = String::new();
+    // 40 randomized QF_ABV queries (bitwise, arithmetic, shifts, array store/select).
+    for _ in 0..40 {
+        script.push_str("(reset)\n(declare-const a (_ BitVec 8))\n(declare-const b (_ BitVec 8))\n(declare-const m (Array (_ BitVec 8) (_ BitVec 8)))\n");
+        for _ in 0..4 {
+            let op = match rng.roll(7) {
+                0 => "bvadd",
+                1 => "bvsub",
+                2 => "bvxor",
+                3 => "bvand",
+                4 => "bvor",
+                5 => "bvult",
+                _ => "bvslt",
+            };
+            let c1 = rng.roll(16);
+            let c2 = rng.roll(16);
+            if op == "bvult" || op == "bvslt" {
+                script.push_str(&format!("(assert ({op} (bvadd a (_ bv{c1} 8)) (bvadd b (_ bv{c2} 8))))\n"));
+            } else {
+                script.push_str(&format!("(assert (= ({op} a (_ bv{c1} 8)) (select (store m b (_ bv{c2} 8)) a)))\n"));
+            }
+        }
+        script.push_str("(check-sat)\n");
+    }
+    // 20 randomized QF_FP Float32 ordering/class/min/max queries.
+    for _ in 0..20 {
+        script.push_str("(reset)\n(declare-const x Float32)\n(declare-const y Float32)\n");
+        for _ in 0..3 {
+            let clause = match rng.roll(8) {
+                0 => "(not (fp.isNaN x))",
+                1 => "(not (fp.isNaN y))",
+                2 => "(fp.lt x y)",
+                3 => "(fp.leq y (fp.abs x))",
+                4 => "(fp.eq (fp.min x y) x)",
+                5 => "(fp.eq (fp.max x y) y)",
+                6 => "(fp.isNegative (fp.neg x))",
+                _ => "(not (fp.isInfinite x))",
+            };
+            script.push_str(&format!("(assert {clause})\n"));
+        }
+        script.push_str("(check-sat)\n");
+    }
+    let verdicts = |out: &str| -> Vec<String> {
+        out.lines()
+            .filter(|l| ["sat", "unsat", "unknown"].contains(l))
+            .map(str::to_owned)
+            .collect()
+    };
+    let ours = verdicts(&run_z3_dg(&script));
+    let theirs = verdicts(&z3(&script).unwrap());
+    assert_eq!(ours.len(), 60, "expected 60 verdicts, got {}", ours.len());
+    assert_eq!(ours, theirs, "BV/ABV/FP differential fuzz mismatch!");
+}

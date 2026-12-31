@@ -59,23 +59,44 @@ impl DeltaRat {
     }
 
     pub fn add_scaled(&self, coeff: &BigRat, delta: &DeltaRat) -> Self {
-        Self {
-            r: &self.r + &(coeff * &delta.r),
-            d: &self.d + &(coeff * &delta.d),
-        }
+        let r = if delta.r.is_zero() || coeff.is_zero() {
+            self.r.clone()
+        } else if coeff.num.is_one() && coeff.den.is_one() {
+            &self.r + &delta.r
+        } else if coeff.den.is_one() && coeff.num == BigInt::from_i64(-1) {
+            &self.r - &delta.r
+        } else {
+            &self.r + &(coeff * &delta.r)
+        };
+        let d = if delta.d.is_zero() || coeff.is_zero() {
+            self.d.clone()
+        } else if coeff.num.is_one() && coeff.den.is_one() {
+            &self.d + &delta.d
+        } else if coeff.den.is_one() && coeff.num == BigInt::from_i64(-1) {
+            &self.d - &delta.d
+        } else {
+            &self.d + &(coeff * &delta.d)
+        };
+        Self { r, d }
     }
 
     pub fn sub(&self, other: &DeltaRat) -> Self {
         Self {
-            r: &self.r - &other.r,
-            d: &self.d - &other.d,
+            r: if other.r.is_zero() { self.r.clone() } else { &self.r - &other.r },
+            d: if other.d.is_zero() { self.d.clone() } else { &self.d - &other.d },
         }
     }
 
     pub fn div_rat(&self, c: &BigRat) -> Self {
+        if c.num.is_one() && c.den.is_one() {
+            return self.clone();
+        }
+        if c.den.is_one() && c.num == BigInt::from_i64(-1) {
+            return Self { r: -&self.r, d: -&self.d };
+        }
         Self {
-            r: &self.r / c,
-            d: &self.d / c,
+            r: if self.r.is_zero() { BigRat::zero() } else { &self.r / c },
+            d: if self.d.is_zero() { BigRat::zero() } else { &self.d / c },
         }
     }
 }
@@ -103,7 +124,24 @@ struct Bound {
 #[derive(Clone, Debug)]
 struct Row {
     basic: VarId,
-    coeffs: BTreeMap<VarId, BigRat>,
+    /// Strictly sorted by `VarId`, all coefficients non-zero (cache-friendly flat vector).
+    coeffs: Vec<(VarId, BigRat)>,
+}
+
+impl Row {
+    fn get(&self, v: VarId) -> Option<&BigRat> {
+        self.coeffs
+            .binary_search_by_key(&v, |&(id, _)| id)
+            .ok()
+            .map(|idx| &self.coeffs[idx].1)
+    }
+
+    fn remove(&mut self, v: VarId) -> Option<BigRat> {
+        self.coeffs
+            .binary_search_by_key(&v, |&(id, _)| id)
+            .ok()
+            .map(|idx| self.coeffs.remove(idx).1)
+    }
 }
 
 #[derive(Clone)]
@@ -281,7 +319,7 @@ impl LiaSolver {
             for (v, c) in coeffs {
                 if self.is_basic[v] {
                     if let Some(row) = self.rows.iter().find(|r| r.basic == v) {
-                        for (&nb, rc) in &row.coeffs {
+                        for &(nb, ref rc) in &row.coeffs {
                             let prod = &c * rc;
                             let entry = row_coeffs.entry(nb).or_insert_with(BigRat::zero);
                             *entry = &*entry + &prod;
@@ -299,16 +337,17 @@ impl LiaSolver {
                 }
             }
             let s = self.fresh_slack(all_int);
+            let vec_coeffs: Vec<(VarId, BigRat)> = row_coeffs.into_iter().collect();
             let mut sval = DeltaRat::zero();
-            for (&nb, c) in &row_coeffs {
+            for &(nb, ref c) in &vec_coeffs {
                 sval = sval.add_scaled(c, &self.val[nb]);
             }
             self.val[s] = sval;
             let new_ridx = self.rows.len();
-            for &nb in row_coeffs.keys() {
+            for &(nb, _) in &vec_coeffs {
                 self.col_rows[nb].push(new_ridx);
             }
-            self.rows.push(Row { basic: s, coeffs: row_coeffs });
+            self.rows.push(Row { basic: s, coeffs: vec_coeffs });
             self.sums.insert(key, s);
             s
         };
@@ -415,11 +454,22 @@ impl LiaSolver {
     fn update_nonbasic(&mut self, v: VarId, new_val: DeltaRat) {
         let delta = new_val.sub(&self.val[v]);
         self.val[v] = new_val;
-        for row in &self.rows {
-            if let Some(c) = row.coeffs.get(&v) {
-                self.val[row.basic] = self.val[row.basic].add_scaled(c, &delta);
+        let mut col = std::mem::take(&mut self.col_rows[v]);
+        col.sort_unstable();
+        let mut live = Vec::with_capacity(col.len());
+        let mut last = usize::MAX;
+        for ridx in col {
+            if ridx == last {
+                continue;
+            }
+            last = ridx;
+            if let Some(c) = self.rows[ridx].get(v) {
+                let b = self.rows[ridx].basic;
+                self.val[b] = self.val[b].add_scaled(c, &delta);
+                live.push(ridx);
             }
         }
+        self.col_rows[v] = live;
     }
 
     /// Dual Simplex phase 1: restores feasibility of all basic variables using Bland's rule.
@@ -440,7 +490,7 @@ impl LiaSolver {
             };
             // Find smallest non-basic variable `nb` that can move `b` in the needed direction.
             let mut pivot_nb: Option<VarId> = None;
-            for (&nb, c) in &self.rows[ridx].coeffs {
+            for &(nb, ref c) in &self.rows[ridx].coeffs {
                 let can_move = if need_inc {
                     (c.is_pos() && self.upper[nb].as_ref().is_none_or(|hi| self.val[nb] < hi.val))
                         || (c.is_neg() && self.lower[nb].as_ref().is_none_or(|lo| self.val[nb] > lo.val))
@@ -450,17 +500,21 @@ impl LiaSolver {
                 };
                 if can_move {
                     pivot_nb = Some(nb);
-                    break; // BTreeMap is already sorted by VarId -> Bland's rule!
+                    break; // coeffs is strictly sorted by VarId -> Bland's rule!
                 }
             }
             let Some(nb) = pivot_nb else {
+                // Independent Farkas certificate check on the infeasible row before returning UNSAT!
+                if !self.verify_row_farkas(ridx, b, need_inc) {
+                    return Ok(false);
+                }
                 // Infeasible! Collect minimal conflict explanation from the row.
                 let mut reasons = Vec::new();
                 if need_inc {
                     if let Some(ref lo) = self.lower[b] {
                         reasons.push(lo.reason);
                     }
-                    for (&v, c) in &self.rows[ridx].coeffs {
+                    for &(v, ref c) in &self.rows[ridx].coeffs {
                         if c.is_pos() {
                             if let Some(ref hi) = self.upper[v] {
                                 reasons.push(hi.reason);
@@ -473,7 +527,7 @@ impl LiaSolver {
                     if let Some(ref hi) = self.upper[b] {
                         reasons.push(hi.reason);
                     }
-                    for (&v, c) in &self.rows[ridx].coeffs {
+                    for &(v, ref c) in &self.rows[ridx].coeffs {
                         if c.is_pos() {
                             if let Some(ref lo) = self.lower[v] {
                                 reasons.push(lo.reason);
@@ -495,50 +549,119 @@ impl LiaSolver {
         Ok(false) // pivot budget exhausted -> unknown
     }
 
+    /// Independently checks the exact Farkas inequality on row `b = sum c_j * x_j`
+    /// in exact `DeltaRat` arithmetic before emitting an UNSAT conflict lemma.
+    fn verify_row_farkas(&self, ridx: usize, b: VarId, need_inc: bool) -> bool {
+        if need_inc {
+            let Some(ref lo_b) = self.lower[b] else { return false };
+            let mut max_rhs = DeltaRat::zero();
+            for &(v, ref c) in &self.rows[ridx].coeffs {
+                let bound = if c.is_pos() {
+                    self.upper[v].as_ref()
+                } else {
+                    self.lower[v].as_ref()
+                };
+                let Some(bnd) = bound else { return false };
+                max_rhs = max_rhs.add_scaled(c, &bnd.val);
+            }
+            lo_b.val > max_rhs
+        } else {
+            let Some(ref hi_b) = self.upper[b] else { return false };
+            let mut min_rhs = DeltaRat::zero();
+            for &(v, ref c) in &self.rows[ridx].coeffs {
+                let bound = if c.is_pos() {
+                    self.lower[v].as_ref()
+                } else {
+                    self.upper[v].as_ref()
+                };
+                let Some(bnd) = bound else { return false };
+                min_rhs = min_rhs.add_scaled(c, &bnd.val);
+            }
+            hi_b.val < min_rhs
+        }
+    }
+
     fn pivot_and_update(&mut self, ridx: usize, b: VarId, nb: VarId, target_b: DeltaRat) {
-        let a_ij = self.rows[ridx].coeffs.remove(&nb).unwrap();
+        let a_ij = self.rows[ridx].remove(nb).unwrap();
         let theta = target_b.sub(&self.val[b]).div_rat(&a_ij);
         self.val[b] = target_b;
         self.val[nb] = self.val[nb].add_scaled(&BigRat::one(), &theta);
 
-        // Rewrite row `ridx`: `nb = (1/a_ij) * b - sum_{k != nb} (a_ik / a_ij) * x_k`.
-        let mut new_coeffs: BTreeMap<VarId, BigRat> = BTreeMap::new();
+        // Rewrite row `ridx`: `nb = (1/a_ij) * b - sum_{k != nb} (a_ik / a_ij) * x_k`, keeping sorted order.
+        let old_len = self.rows[ridx].coeffs.len();
+        let mut new_coeffs: Vec<(VarId, BigRat)> = Vec::with_capacity(old_len + 1);
         let inv_a = &BigRat::one() / &a_ij;
-        new_coeffs.insert(b, inv_a.clone());
-        for (&k, c) in &self.rows[ridx].coeffs {
-            new_coeffs.insert(k, -(&(c / &a_ij)));
+        let mut inserted_b = false;
+        for &(k, ref c) in &self.rows[ridx].coeffs {
+            if !inserted_b && b < k {
+                new_coeffs.push((b, inv_a.clone()));
+                inserted_b = true;
+            }
+            new_coeffs.push((k, -(&(c / &a_ij))));
+        }
+        if !inserted_b {
+            new_coeffs.push((b, inv_a));
         }
         self.rows[ridx] = Row { basic: nb, coeffs: new_coeffs.clone() };
         self.is_basic[b] = false;
         self.is_basic[nb] = true;
         self.col_rows[b].push(ridx);
 
-        // Substitute `nb` only into rows listed in its sparse column index `col_rows[nb]`.
-        let affected = std::mem::take(&mut self.col_rows[nb]);
+        // Substitute `nb` only into deduplicated rows listed in its sparse column index `col_rows[nb]`.
+        let mut affected = std::mem::take(&mut self.col_rows[nb]);
+        affected.sort_unstable();
+        affected.dedup();
         for i in affected {
             if i == ridx {
                 continue;
             }
-            if let Some(c_nb) = self.rows[i].coeffs.remove(&nb) {
+            if let Some(c_nb) = self.rows[i].remove(nb) {
                 let row_b = self.rows[i].basic;
                 self.val[row_b] = self.val[row_b].add_scaled(&c_nb, &theta);
-                for (&k, nc) in &new_coeffs {
-                    let prod = &c_nb * nc;
-                    match self.rows[i].coeffs.entry(k) {
-                        std::collections::btree_map::Entry::Occupied(mut occ) => {
-                            let next = occ.get() + &prod;
-                            if next.is_zero() {
-                                occ.remove();
-                            } else {
-                                *occ.get_mut() = next;
-                            }
+                // O(|row_i| + |new_coeffs|) cache-friendly two-pointer merge!
+                let old = std::mem::take(&mut self.rows[i].coeffs);
+                let mut merged = Vec::with_capacity(old.len() + new_coeffs.len());
+                let (mut p, mut q) = (0usize, 0usize);
+                while p < old.len() && q < new_coeffs.len() {
+                    let (ok, ref oc) = old[p];
+                    let (nk, ref nc) = new_coeffs[q];
+                    match ok.cmp(&nk) {
+                        Ordering::Less => {
+                            merged.push((ok, oc.clone()));
+                            p += 1;
                         }
-                        std::collections::btree_map::Entry::Vacant(vac) => {
-                            vac.insert(prod);
-                            self.col_rows[k].push(i);
+                        Ordering::Greater => {
+                            let prod = &c_nb * nc;
+                            if !prod.is_zero() {
+                                merged.push((nk, prod));
+                                self.col_rows[nk].push(i);
+                            }
+                            q += 1;
+                        }
+                        Ordering::Equal => {
+                            let sum = oc + &(&c_nb * nc);
+                            if !sum.is_zero() {
+                                merged.push((ok, sum));
+                            }
+                            p += 1;
+                            q += 1;
                         }
                     }
                 }
+                while p < old.len() {
+                    merged.push(old[p].clone());
+                    p += 1;
+                }
+                while q < new_coeffs.len() {
+                    let (nk, ref nc) = new_coeffs[q];
+                    let prod = &c_nb * nc;
+                    if !prod.is_zero() {
+                        merged.push((nk, prod));
+                        self.col_rows[nk].push(i);
+                    }
+                    q += 1;
+                }
+                self.rows[i].coeffs = merged;
             }
         }
     }
@@ -629,7 +752,7 @@ impl LiaSolver {
                 if lo_b.is_none() && hi_b.is_none() {
                     continue;
                 }
-                for (&target_v, target_c) in &row.coeffs {
+                for &(target_v, ref target_c) in &row.coeffs {
                     if !self.is_int[target_v] || target_c.is_zero() {
                         continue;
                     }
@@ -637,7 +760,7 @@ impl LiaSolver {
                         let mut min_rest = BigRat::zero();
                         let mut reasons = hb_r.clone();
                         let mut ok = true;
-                        for (&kv, kc) in &row.coeffs {
+                        for &(kv, ref kc) in &row.coeffs {
                             if kv == target_v {
                                 continue;
                             }
@@ -685,7 +808,7 @@ impl LiaSolver {
                         let mut max_rest = BigRat::zero();
                         let mut reasons = lb_r.clone();
                         let mut ok = true;
-                        for (&kv, kc) in &row.coeffs {
+                        for &(kv, ref kc) in &row.coeffs {
                             if kv == target_v {
                                 continue;
                             }
@@ -869,7 +992,7 @@ impl LiaSolver {
             let mut cut_coeffs: BTreeMap<VarId, BigRat> = BTreeMap::new();
             let mut rhs = BigRat::one();
             let mut all_at_bound = true;
-            for (&nb, a_j) in &self.rows[ridx].coeffs {
+            for &(nb, ref a_j) in &self.rows[ridx].coeffs {
                 let at_lo = self.lower[nb].as_ref().is_some_and(|lo| lo.val == self.val[nb] && lo.val.d.is_zero());
                 let at_hi = self.upper[nb].as_ref().is_some_and(|hi| hi.val == self.val[nb] && hi.val.d.is_zero());
                 if !at_lo && !at_hi {
