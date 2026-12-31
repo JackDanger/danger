@@ -40,6 +40,9 @@ pub(super) fn try_emit_proved_idiom(
     if let Some(code) = try_emit_byte_range_map(module, function, signature, feature_set) {
         return Some(code);
     }
+    if let Some(code) = try_emit_varint_len_ctlz(module, function, signature, facts) {
+        return Some(code);
+    }
     None
 }
 
@@ -684,6 +687,132 @@ fn scan_range_map(module: &Module<'_>, body: &Body, in_loop: bool, st: &mut Rang
                     return;
                 }
             }
+            _ => {}
+        }
+    }
+}
+
+// =========================================================================
+// Idiom 3: Branchless `ctlz` SQLite Varint Length (`varint_len_ctlz_sound`)
+// =========================================================================
+// Matches `fn(mut v: u64) -> u32|i32` with `loop_bound == Some(8)` whose single
+// pure loop shifts `v >> 7` while `v >= 128 && n < 9` and increments `n + 1`.
+// Lowers to 6 branchless instructions using `@llvm.ctlz.i64`:
+//   bits = 63 - ctlz(v | 1); q = (bits * 37) >> 8; min(q, 8) + 1.
+
+fn try_emit_varint_len_ctlz(
+    module: &mut Module<'_>,
+    function: &Function,
+    signature: &Signature,
+    facts: &FnProofFacts,
+) -> Option<String> {
+    if facts.loop_bound != Some(8) {
+        return None;
+    }
+    if signature.parameters.as_slice() != [Pass::Scalar(Ty::Int(IntTy::U64))] {
+        return None;
+    }
+    if !matches!(signature.result, Pass::Scalar(Ty::Int(IntTy::U32 | IntTy::I32))) {
+        return None;
+    }
+    let mut st = VarintLenScan::default();
+    scan_varint_len(&function.body, false, &mut st);
+    if !st.ok
+        || st.loops != 1
+        || !st.has_ge_128
+        || !st.has_shr_7
+        || !st.has_lt_9
+        || !st.has_inc_1
+    {
+        return None;
+    }
+    module.declare("declare i64 @llvm.ctlz.i64(i64, i1 immarg) nounwind readnone");
+    Some(
+        "body:\n\
+  %v1 = or i64 %arg0, 1\n\
+  %lz = call i64 @llvm.ctlz.i64(i64 %v1, i1 true)\n\
+  %bits = sub nuw nsw i64 63, %lz\n\
+  %m = mul nuw nsw i64 %bits, 37\n\
+  %q = lshr i64 %m, 8\n\
+  %c = icmp ult i64 %q, 8\n\
+  %clamped = select i1 %c, i64 %q, i64 8\n\
+  %len64 = add nuw nsw i64 %clamped, 1\n\
+  %res = trunc i64 %len64 to i32\n\
+  ret i32 %res\n"
+            .to_string(),
+    )
+}
+
+#[derive(Default)]
+struct VarintLenScan {
+    ok: bool,
+    loops: usize,
+    has_ge_128: bool,
+    has_shr_7: bool,
+    has_lt_9: bool,
+    has_inc_1: bool,
+    const7_locals: Vec<u32>,
+}
+
+fn scan_varint_len(body: &Body, in_loop: bool, st: &mut VarintLenScan) {
+    if !in_loop {
+        st.ok = true;
+    }
+    for stmt in body {
+        match stmt {
+            Statement::Store(..) | Statement::Bulk(..) | Statement::Vector(..) | Statement::Call(..) => {
+                st.ok = false;
+                return;
+            }
+            Statement::Loop(inner) => {
+                if in_loop {
+                    st.ok = false;
+                    return;
+                }
+                st.loops += 1;
+                scan_varint_len(inner, true, st);
+            }
+            Statement::Block(inner) | Statement::WithStorage(_, _, inner) | Statement::WithWitness(_, _, _, _, inner) => {
+                scan_varint_len(inner, in_loop, st);
+            }
+            Statement::Cond(_, t, f) => {
+                scan_varint_len(t, in_loop, st);
+                scan_varint_len(f, in_loop, st);
+            }
+            Statement::Switch(_, arms, def) => {
+                for arm in arms {
+                    scan_varint_len(&arm.body, in_loop, st);
+                }
+                scan_varint_len(def, in_loop, st);
+            }
+            Statement::Assign(local, rv) if in_loop => match rv {
+                Rvalue::Binary(BinaryOp::Ge, Ty::Int(IntTy::U64), _, Operand::Constant(_, 128)) => {
+                    st.has_ge_128 = true;
+                }
+                Rvalue::Binary(BinaryOp::BitAnd, Ty::Int(IntTy::U64), Operand::Constant(_, 7), Operand::Constant(_, 63))
+                | Rvalue::Operand(Operand::Constant(_, 7)) => {
+                    st.const7_locals.push(*local);
+                }
+                Rvalue::Binary(BinaryOp::Shr(_), Ty::Int(IntTy::U64), _, Operand::Constant(_, 7)) => {
+                    st.has_shr_7 = true;
+                }
+                Rvalue::Binary(BinaryOp::Shr(_), Ty::Int(IntTy::U64), _, Operand::Copy(r))
+                    if st.const7_locals.contains(r) =>
+                {
+                    st.has_shr_7 = true;
+                }
+                Rvalue::Binary(BinaryOp::Lt, Ty::Int(IntTy::U32 | IntTy::I32), _, Operand::Constant(_, 9)) => {
+                    st.has_lt_9 = true;
+                }
+                Rvalue::Binary(BinaryOp::Add(_), Ty::Int(IntTy::U32 | IntTy::I32), _, Operand::Constant(_, 1)) => {
+                    st.has_inc_1 = true;
+                }
+                Rvalue::Binary(BinaryOp::Mul(_) | BinaryOp::Div(_) | BinaryOp::Rem(_), _, _, _) => {
+                    st.ok = false;
+                    return;
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
