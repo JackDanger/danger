@@ -693,8 +693,35 @@ pub(super) struct Room {
     pairs: Range<u32>,
     numbers: Vec<u32>,
     ordered: Vec<u64>,
+    recent: Recent,
     /// The tree that the numbers are of.
     age: u32,
+}
+
+/// The pairs that a thread looked up last, with their numbers. The steps of a few states have most of their
+/// pairs in common, and the table is a search through memory that no cache of the processor holds.
+#[derive(Default)]
+struct Recent(Vec<(u64, u32)>);
+
+/// How many pairs a thread keeps: a power of two.
+const RECENT: usize = 1 << 12;
+
+impl Recent {
+    /// The number of a pair, which `add` gives if it is not one of the last. A number stays that of its pair for as
+    /// long as there is the tree, and a thread's room is of one tree.
+    #[inline]
+    fn or_add(&mut self, pair: u64, add: impl FnOnce() -> Result<u32, Short>) -> Result<u32, Short> {
+        if self.0.is_empty() {
+            // No pair is all ones, as each child is less than `NUMBERS`.
+            self.0.resize(RECENT, (u64::MAX, NONE));
+        }
+        let at = (pair.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - RECENT.ilog2())) as usize;
+        let kept = &mut self.0[at];
+        if kept.0 != pair {
+            *kept = (pair, add()?);
+        }
+        Ok(kept.1)
+    }
 }
 
 /// The tree that threads read and add to.
@@ -1051,7 +1078,7 @@ impl Tree {
 
     /// See [`Reading::add`]. The row fits.
     fn add(&self, row: &[u64], old: Option<&Read>, room: &mut Room) -> Result<u32, Short> {
-        let Room { blocks, nodes, pairs, numbers, ordered, .. } = room;
+        let Room { blocks, nodes, pairs, numbers, ordered, recent, .. } = room;
         numbers.clear();
         // The padded row is the length, the row and zeros: a leaf past the first lies in the row
         // itself, up to the one that ends it.
@@ -1094,11 +1121,12 @@ impl Tree {
                     Some(old) => old.numbers[below + width + j],
                     None if width == wide => {
                         let [first, _] = node_of(children);
-                        self.add_pair([first | height(leaves)], pairs)? | TALL | PAIR
+                        let pair = first | height(leaves);
+                        recent.or_add(pair, || self.add_pair([pair], pairs))? | TALL | PAIR
                     }
                     None if wide == 2 => {
                         let [first, _] = node_of(children);
-                        self.add_pair([first], pairs)?
+                        recent.or_add(first, || self.add_pair([first], pairs))?
                     }
                     None => self.add_node(node_of(children), nodes)?,
                 };
