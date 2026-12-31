@@ -17,6 +17,7 @@ pub mod effects_abi {
     pub use super::effects::{abi, parts, words, Abi};
 }
 mod faults;
+mod network;
 mod storage;
 mod restarts;
 
@@ -1703,6 +1704,7 @@ impl Parser {
         let mut spec = Spec { name, vars: Vec::new(), actions: Vec::new(), invariants: Vec::new(), lemmas: Vec::new(), properties: Vec::new(), covers: Vec::new(), normal: None, line };
         let mut storage = storage::Storage::default();
         let mut faults = faults::Faults::default();
+        let mut network = network::Network::default();
         while !self.eat("}") {
             let at = self.line();
             match self.peek_text().as_str() {
@@ -1742,6 +1744,10 @@ impl Parser {
                 "fault" => {
                     self.bump();
                     faults.parse(&self.tokens, &mut self.at, at)?;
+                }
+                "mailbox" => {
+                    self.bump();
+                    network.parse(&self.tokens, &mut self.at, at)?;
                 }
                 "normal" => {
                     self.bump();
@@ -1822,6 +1828,7 @@ impl Parser {
         }
         storage.lower(&mut spec)?;
         faults.lower(&mut spec)?;
+        network.lower(&mut spec)?;
         if spec.actions.is_empty() {
             return Err(Error::at(line, format!("spec `{}` has no actions", spec.name)));
         }

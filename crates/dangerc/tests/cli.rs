@@ -3577,3 +3577,84 @@ invariant huge: big > 0;
     let built = p.run(&["build", "budget_check.dg", "--output", "budget_bin"]);
     assert!(built.status.success(), "danger build should erase aux Int:\n{}", String::from_utf8_lossy(&built.stderr));
 }
+
+#[test]
+fn declarative_mailbox_disciplines_check_sim_and_replay() {
+    let p = Project::new("mailbox-disciplines");
+    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/network_rounds.dg");
+    let example_str = example.to_str().unwrap();
+
+    let out = stdout(p.run(&["test", example_str]));
+    assert!(out.contains("pass") && out.contains("violates"), "{out}");
+
+    let late_trace = p.0.join("late.json");
+    let late_trace_str = late_trace.to_str().unwrap();
+    let sim_late = p.run(&[
+        "sim", example_str, "--spec", "Rounds", "--variant", "late", "--seed", "2",
+        "--fault", "1:send_r0", "--fault", "2:net_gst", "--fault", "3:net_tick", "--fault", "4:net_tick",
+        "--write-trace", late_trace_str,
+    ]);
+    assert_eq!(sim_late.status.code(), Some(1), "{}", String::from_utf8_lossy(&sim_late.stdout));
+    let sim_late_out = String::from_utf8_lossy(&sim_late.stdout);
+    assert!(sim_late_out.contains("INVARIANT VIOLATED: `deadline`"), "{sim_late_out}");
+
+    let replay_late = p.run(&["check", example_str, "--spec", "Rounds", "--variant", "late", "--trace", late_trace_str]);
+    assert_eq!(replay_late.status.code(), Some(1), "{}", String::from_utf8_lossy(&replay_late.stdout));
+    let replay_late_out = String::from_utf8_lossy(&replay_late.stdout);
+    assert!(replay_late_out.contains("INVARIANT VIOLATED: `deadline`"), "{replay_late_out}");
+
+    let trust_trace = p.0.join("trust.json");
+    let trust_trace_str = trust_trace.to_str().unwrap();
+    let sim_trust = p.run(&[
+        "sim", example_str, "--spec", "Rounds", "--variant", "trust_one", "--seed", "1", "--seeds", "20",
+        "--write-trace", trust_trace_str,
+    ]);
+    assert_eq!(sim_trust.status.code(), Some(1), "{}", String::from_utf8_lossy(&sim_trust.stdout));
+    let sim_trust_out = String::from_utf8_lossy(&sim_trust.stdout);
+    assert!(sim_trust_out.contains("INVARIANT VIOLATED: `valid`"), "{sim_trust_out}");
+
+    let replay_trust = p.run(&["check", example_str, "--spec", "Rounds", "--variant", "trust_one", "--trace", trust_trace_str]);
+    assert_eq!(replay_trust.status.code(), Some(1), "{}", String::from_utf8_lossy(&replay_trust.stdout));
+    let replay_trust_out = String::from_utf8_lossy(&replay_trust.stdout);
+    assert!(replay_trust_out.contains("INVARIANT VIOLATED: `valid`"), "{replay_trust_out}");
+
+    let auth_spec = |flag: &str| {
+        format!(
+            r#"
+spec AuthCheck {{
+    var bad_from: u64 = 0;
+    mailbox ch(v: bool, peers 2, capacity 1) {flag} byzantine 1 forge in [false, true] {{
+        if !v {{
+            bad_from |= 1u64 << from;
+        }}
+    }}
+    action noop() {{}}
+    invariant authenticated: bad_from & !ch_faulty == 0;
+}}
+"#
+        )
+    };
+    p.file("unauth.dg", &auth_spec(""));
+    let unauth = p.run(&["check", "unauth.dg", "--spec", "AuthCheck"]);
+    assert_eq!(unauth.status.code(), Some(1), "{}", String::from_utf8_lossy(&unauth.stdout));
+    assert!(String::from_utf8_lossy(&unauth.stdout).contains("INVARIANT VIOLATED: `authenticated`"));
+
+    p.file("auth.dg", &auth_spec("authenticated"));
+    let auth_out = stdout(p.run(&["check", "auth.dg", "--spec", "AuthCheck"]));
+    assert!(auth_out.contains("pass") || auth_out.contains("ok"), "{auth_out}");
+
+    for (decl, reason) in [
+        ("mailbox m(v: bool, peers 0, capacity 1) {}", "positive integer"),
+        ("mailbox m(v: bool, peers 65, capacity 1) {}", "1..=64"),
+        ("mailbox m(v: bool, peers 2, capacity 0) {}", "positive integer"),
+        ("mailbox m(v: bool, peers 2, capacity 1) lossy_before_gst {}", "`lossy_before_gst` requires `partial_sync`"),
+        ("mailbox m(v: bool, peers 2, capacity 1) forge in [false, true] {}", "`forge` requires `byzantine`"),
+        ("mailbox m(v: bool, peers 2, capacity 1) {}\nmailbox m(v: bool, peers 2, capacity 1) {}", "duplicate mailbox"),
+        ("mailbox m(from: bool, peers 2, capacity 1) {}", "reserved"),
+        ("mailbox m(v: bool, peers 2, capacity 1) {}\ninvariant bad: is_faulty_m(0);", "requires `byzantine`"),
+    ] {
+        p.file("bad_mb.dg", &format!("spec S {{ {decl}\naction tick() {{}} }}"));
+        let err = error(p.run(&["check", "bad_mb.dg", "--spec", "S"]));
+        assert!(err.contains(reason), "{decl}: {err}");
+    }
+}

@@ -136,6 +136,7 @@ fn describe(name: &str) -> Option<&'static str> {
         "linear_queue" => "A two-slot queue whose calls take effect one at a time",
         "linear_repeated" => "Repeated calls that act as if they came one at a time",
         "mpmc_queue" => "A queue with multiple producers and consumers",
+        "network_rounds" => "Two-round authenticated Byzantine voting with a spec mailbox",
         "paxos" => "Agreement in single-decree Paxos",
         "peterson" => "Mutual exclusion and starvation",
         "postgres_deadlock" => "PostgreSQL's deadlock detector",

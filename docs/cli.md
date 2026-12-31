@@ -238,6 +238,15 @@ edge where its effect first becomes visible.
   `fault partial_delete NAME(elem: Type, capacity N) [budget B] { .. }`
   (per-element `partial_NAME` from sorted batches). See
   [fault_queue.dg](../examples/fault_queue.dg).
+- `mailbox` declarations inside a `spec` generate canonical sorted packet queues
+  and network discipline actions:
+  `mailbox NAME(msg: Type, peers N, capacity C) [rounds R] [partial_sync DELTA] [lossy_before_gst] [authenticated] [byzantine F [forge in DOMAIN]] { .. }`.
+  Use `send_NAME(..)`, `can_send_NAME()`, `has_pending_NAME()`, `max_age_NAME()`,
+  `is_faulty_NAME(id)`, and `faulty_count_NAME()` across actions and claims;
+  generated actions (`NAME_gst`, `NAME_tick`, `NAME_drop`, `NAME_corrupt`,
+  `NAME_forge`, `NAME_deliver`) share the same traces in `danger sim --spec` and
+  `danger check --spec --trace`. See
+  [network_rounds.dg](../examples/network_rounds.dg).
 - `#[linearizable(worker => increment)]` requires `worker` to perform the
   enabled `increment()` action at completion: the step in which its code
   returns. Under `--fine` a lock is released by a later step of its own, so

@@ -317,10 +317,6 @@ Where one does not hold yet, the gap is a request below.
 - **Cover goals of the MIR explorer.** `cover` goals are asked by `danger check`, `danger audit`, and
   `danger prove` (which reports unreachable goals); only `--explorer mir` does not yet ask them. Done
   when the MIR explorer answers for goals as it does for claims.
-- **Network disciplines for mailboxes.** `examples/gst_link.dg` and `examples/byzantine_multicast.dg`
-  share guards for partial synchrony and a bounded set of corrupt identities. Done when a mailbox
-  declaration can generate the pending packets, deadlines and authenticated delivery actions across
-  multiple rounds, with the same traces in simulation and exhaustive checking.
 - **Resumable and distributed checking.** Done when the state store can spill to more disk or to S3
   and a search resumes after a stop, so that one-fault models are not capped by local disk, and,
   later, when a search can be sharded across machines.
