@@ -1905,3 +1905,98 @@ fn a_static_comes_and_goes() {
         assert!(compiled.contains(&false), "{user}");
     }
 }
+
+/// Each version is a clean build's, and most files that come do so in place.
+#[test]
+fn a_file_comes_and_goes() {
+    let versions: [&[(&str, &str)]; 13] = [
+        &[("lib", "pub mod a; pub mod z;")],
+        &[("lib", "pub mod a; pub mod b; pub mod z;"), ("b", "pub fn b() -> u32 { 2 }")],
+        &[("lib", "pub mod a; pub mod b; pub mod z; pub fn asks() -> u32 { b::b() }"), ("b", "pub fn b() -> u32 { crate::a::a() }")],
+        &[("lib", "pub mod a; pub mod b; pub mod z;"), ("b", "use super::*; pub mod c; pub struct B(pub u32); impl B { pub fn get(&self) -> u32 { let _it = a::a(); c::c() } }"), ("b/c", "pub fn c() -> u32 { N } const N: u32 = 2; pub static S: u32 = N;")],
+        &[("lib", "pub mod a; pub mod b; pub mod z;"), ("b", "")],
+        &[("lib", "pub mod a; pub mod b; pub mod z;"), ("b", "macro_rules! m { () => { 1 } } pub fn b() -> u32 { m!() }")],
+        &[("lib", "pub mod a; pub mod b; pub mod z;"), ("b", "impl crate::a::Named for crate::a::A {} pub fn b(a: &crate::a::A) -> u32 { crate::a::Named::name(a) }")],
+        &[("lib", "pub mod a; pub mod b; pub mod z;"), ("b", "pub fn b() -> u32 { true }")],
+        &[("lib", "pub mod a; pub mod b; pub mod z;"), ("b", "pub fn b( {")],
+        &[("lib", "pub mod a; mod within { pub mod d; } pub mod z; pub fn asks() -> u32 { within::d::d() }"), ("within/d", "pub fn d() -> u32 { 4 }")],
+        &[("lib", "pub mod a; pub mod b; pub mod d; pub mod z;"), ("b", "pub fn b() -> u32 { crate::d::d() }"), ("d", "pub fn d() -> u32 { 4 }")],
+        &[("lib", "pub mod a; pub mod b; pub use b::*; pub mod z;"), ("b", "pub trait Ext { fn ext(&self) -> u32 { 3 } } impl<T> Ext for T {}")],
+        &[("lib", "pub mod a; pub mod b; pub mod z;"), ("b", "pub const N: u32 = two(); const fn two() -> u32 { 2 }")],
+    ];
+    let files_of = |version: &[(&str, &str)]| {
+        let mut files = Memory::new();
+        for &(name, text) in version {
+            let text = if name == "lib" { format!("#![dialect(Rust)] {text}") } else { String::from(text) };
+            let name = if name == "lib" { String::from(ROOT) } else { format!("src/{name}.rs") };
+            files.insert(name.as_str(), text.into_bytes());
+        }
+        let a = "pub struct A; pub trait Named { fn name(&self) -> u32 { 4 } } pub fn a() -> u32 { crate::z::z() }";
+        files.insert("src/a.rs", a.as_bytes().to_vec());
+        files.insert("src/z.rs", b"pub fn z() -> u32 { 9 }".to_vec());
+        files
+    };
+    let expected: Vec<_> = versions
+        .iter()
+        .map(|it| build(&mut open(Mode::OneShot), &files_of(it)))
+        .collect();
+    let mut in_place = Vec::new();
+    for (from, first) in versions.iter().enumerate() {
+        for (to, second) in versions.iter().enumerate() {
+            let mut session = open(Mode::Incremental);
+            // The last step shows whether what an update leaves behind serves the next one.
+            for (step, (index, version)) in [(from, first), (to, second), (from, first), (to, second)].iter().enumerate() {
+                let found = build(&mut session, &files_of(version));
+                assert_eq!(found, expected[*index], "{first:?}\nto\n{second:?}\nstep {step}");
+                if step == 1 && from == 0 && session.did_update_in_place() {
+                    in_place.push(to);
+                }
+            }
+        }
+    }
+    assert_eq!(expected.iter().filter(|it| it.is_ok()).count(), 11);
+    assert_eq!(in_place, [1, 2, 3, 4, 6, 7, 9, 10]);
+}
+
+/// Where a macro is defined matters to the calls below it, also once a file has come between.
+#[test]
+fn a_file_comes_beside_macros() {
+    let rules = "#![dialect(Rust)] macro_rules! m { () => { 1u32 } }";
+    let late = "macro_rules! late { () => { 2u32 } } pub mod z;";
+    let user = "pub fn b() -> u32 { m!() }";
+    let versions: [(String, &str); 8] = [
+        (format!("{rules} pub mod a; {late}"), ""),
+        (format!("{rules} pub mod a; pub mod b; {late}"), "pub fn b() -> u32 { 3 }"),
+        (format!("{rules} pub mod a; pub mod b; {late}"), user),
+        (format!("{rules} pub mod b; pub mod a; {late}"), user),
+        (format!("{rules} pub mod a; pub mod b; {late}"), "pub fn b() -> u32 { late!() }"),
+        (format!("{rules} pub mod a; pub mod b; {late}"), "use crate::a::offered::*; pub fn b() -> u32 { m!() }"),
+        (format!("{rules} pub mod a; mod b {{ use crate::a::offered::*; pub fn b() -> u32 {{ m!() }} }} {late}"), ""),
+        (format!("{rules} pub mod a; pub mod b; {late}"), "use crate::a::offered::*; pub fn b() -> u32 { 3 }"),
+    ];
+    let files_of = |version: &(String, &str)| {
+        let mut files = Memory::new();
+        files.insert(ROOT, version.0.as_bytes().to_vec());
+        files.insert("src/b.rs", version.1.as_bytes().to_vec());
+        files.insert("src/a.rs", b"pub fn a() -> u32 { m!() } pub mod offered { macro_rules! inner { () => { 7u32 } } pub(crate) use inner as m; }".to_vec());
+        files.insert("src/z.rs", b"pub fn z() -> u32 { late!() }".to_vec());
+        files
+    };
+    let expected: Vec<_> = versions
+        .iter()
+        .map(|it| build(&mut open(Mode::OneShot), &files_of(it)))
+        .collect();
+    for from in 0..versions.len() {
+        for to in 0..versions.len() {
+            for last in 0..versions.len() {
+                let mut session = open(Mode::Incremental);
+                for index in [from, to, last] {
+                    let found = build(&mut session, &files_of(&versions[index]));
+                    assert_eq!(found, expected[index], "{from} {to} {last} at {index}");
+                }
+            }
+        }
+    }
+    let compiled: Vec<bool> = expected.iter().map(|it| it.is_ok()).collect();
+    assert_eq!(compiled, [true, true, true, true, true, false, false, true]);
+}

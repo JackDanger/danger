@@ -14,22 +14,24 @@ use crate::update::file::{are_plain, imports_impls, removal_from};
 use crate::{Changes, Definitions, Error, Expansion, Location, Rounds};
 use base::{ItemId, Span};
 use pool::Pool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use syntax::{ItemIn, ItemKind};
 use types::{FullName, Initializer, Item};
 
 impl Definitions {
     /// Like [`Self::update_file`], for an edit that only adds items next to each other. The others may
     /// have macros and computed constants, since they stay as they are. What the added types derive is
-    /// expanded into `rounds`, as sources of their own.
+    /// expanded into `rounds`, as sources of their own. `files` are the crate's new files, and those that the
+    /// items lead to are resolved too.
     pub fn add_items<'s>(
         &mut self,
         old: Source<'_>,
         located: &[(ItemId, Span)],
         new: Source<'s>,
+        files: &[Source<'s>],
         rounds: &'s [Rounds],
         pool: &Pool,
-    ) -> Option<(Changes, Vec<Location<'s>>, Vec<Expansion>)> {
+    ) -> Option<Added<'s>> {
         let (start, end) = added_between(old, new)?;
         let added = new.with_only(start, end);
         let contents = Contents::of(self, added)?;
@@ -45,6 +47,8 @@ impl Definitions {
         {
             return None;
         }
+        let mut inside = contents.modules(new.module());
+        let below = self.files_below(&contents, files, &mut inside)?;
         let mut others = [(0, 0); MOST_RUNS];
         (others[0], others[1]) = ((0, start), (end, usize::MAX));
         let nothing = old.with_only(0, 0);
@@ -53,13 +57,16 @@ impl Definitions {
 
         let (item_count, binding_count) = (self.items().added().len(), self.names().added().len());
         let globs = self.names().globs().to_vec();
-        let mut inside = contents.modules(new.module());
         inside.remove(&new.module());
-        let found = resolve_file(self, added, &[], taken, Some(rounds), pool);
+        let found = resolve_file(self, added, &below, &[], taken, Some(rounds), pool);
+        // A new glob may offer a macro that rivals another by where each is, and nothing has noted that.
+        let needs_order =
+            self.names().globs().len() != globs.len() && self.names().needs_order();
         let later = removal_from(self, item_count, binding_count).swap(self);
         // Only names in the new modules come through theirs.
         let found = found.filter(|(_, expansions)| {
             are_plain(self, expansions)
+                && !needs_order
                 && self.names().globs().starts_with(&globs)
                 && self.names().globs()[globs.len()..].iter().all(|it| inside.contains(&it.0))
         });
@@ -72,20 +79,55 @@ impl Definitions {
         };
         let ids: Vec<ItemId> = found.iter().map(|it| it.id).collect();
         locations.append(&mut found);
-        let Some(mut changes) = later.apply(self, Place::File) else {
-            if has_new_globs {
-                self.names_mut().set_globs(globs);
-            }
-            return None;
-        };
+        // The new modules saw the new names already, so only who had a glob before can mistake one.
+        let all_globs = self.names().globs().to_vec();
         if has_new_globs {
+            self.names_mut().set_globs(globs);
+        }
+        let mut changes = later.apply(self, Place::File)?;
+        if has_new_globs {
+            self.names_mut().set_globs(all_globs);
             self.reindex_named_traits();
         }
         changes.only_adds = true;
         changes.has_new_values = ids
             .iter()
             .any(|id| matches!(self.items().find(*id), Some(item) if is_new_constant(item)));
-        Some((changes, locations, expansions))
+        Some(Added {
+            changes,
+            locations,
+            expansions,
+            files: below.iter().map(|it| it.module()).collect(),
+        })
+    }
+
+    /// The files of the submodules that these items declare, and of those that these do. It is `None` if one
+    /// is missing, or if it has what no update adds. `inside` gets all of their modules.
+    fn files_below<'s>(
+        &self,
+        contents: &Contents<'s>,
+        files: &[Source<'s>],
+        inside: &mut HashSet<ItemId>,
+    ) -> Option<Vec<Source<'s>>> {
+        let (mut below, mut position) = (Vec::new(), 0usize);
+        push_declared(contents, files, &mut below)?;
+        while let Some(&source) = below.get(position) {
+            position += 1;
+            let contents = Contents::of(self, source)?;
+            let modules = contents.modules(source.module());
+            if self.changes_claim(source)
+                || self.depends_on_macros(source)
+                || contents.has_macros_but_derives(source)
+                || contents.has_extern_block()
+                || !contents.crate_wide_but_constants().is_empty()
+                || imports_impls(self, &modules)
+            {
+                return None;
+            }
+            inside.extend(modules);
+            push_declared(&contents, files, &mut below)?;
+        }
+        Some(below)
     }
 
     fn are_plain_and_new(&self, added: Source<'_>) -> bool {
@@ -109,7 +151,7 @@ impl Definitions {
             ItemKind::Trait(it) => it.name(),
             ItemKind::TypeAlias { name, .. } => name,
             // What is inside it can only name itself, as nothing leads into the module yet.
-            ItemKind::Module { name, items: Some(_) } => name,
+            ItemKind::Module { name, .. } => name,
             ItemKind::Const { name, .. } if name.as_str() != "_" => name,
             ItemKind::Static { name, .. } => name,
             _ => return false,
@@ -121,6 +163,30 @@ impl Definitions {
                 .iter()
                 .all(|it| names.first(module, name, *it) == Err(Error::UnknownName))
     }
+}
+
+/// What [`Definitions::add_items`] gives.
+#[derive(Drop)]
+pub struct Added<'s> {
+    pub changes: Changes,
+    pub locations: Vec<Location<'s>>,
+    pub expansions: Vec<Expansion>,
+    /// The modules of the new files among them.
+    pub files: Vec<ItemId>,
+}
+
+fn push_declared<'s>(
+    contents: &Contents<'_>,
+    files: &[Source<'s>],
+    below: &mut Vec<Source<'s>>,
+) -> Option<()> {
+    for entry in &contents.others {
+        if let ItemKind::Module { name, items: None } = entry.item.kind() {
+            let module = entry.module.child(name.as_str());
+            below.push(*files.iter().find(|it| it.module() == module)?);
+        }
+    }
+    Some(())
 }
 
 /// An impl whose header is like an earlier one's is numbered after it. It gives `None` if a like one

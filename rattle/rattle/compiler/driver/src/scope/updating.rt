@@ -59,6 +59,7 @@ fn update_each(
     waiting: &mut Vec<Changes>,
 ) -> Result<Update, Failure> {
     let included = std::mem::replace(&mut session.included, HashMap::new());
+    let added = std::mem::replace(&mut session.added_files, Vec::new());
     let Some(edited) = session.edited.take() else {
         return Ok(Update::Refused);
     };
@@ -76,7 +77,7 @@ fn update_each(
         return Ok(Update::Refused);
     };
     files.append(&mut files_of(session, &edited));
-    let mut steps = 0;
+    let (mut steps, mut waiting_files) = (0, added.clone());
     // Those that take out a type come last, since the others may name it until then.
     let mut put_off = Vec::new();
     while let Some((module, mut file)) = files.pop() {
@@ -101,7 +102,8 @@ fn update_each(
             expanded,
             replaced,
             removed_written,
-        }) = update_file(session, module, &file, pool)
+            files: new_files,
+        }) = update_file(session, module, &file, &waiting_files, pool)
         else {
             // The text of a step may have an error that the file has not.
             if !is_whole {
@@ -130,6 +132,15 @@ fn update_each(
         };
         keeps_items &= changes.is_empty() && session.has_groups(module, &groups);
         session.set_batches(module, file, groups);
+        for (module, file, members) in new_files {
+            keeps_items = false;
+            waiting_files.retain(|it| *it != module);
+            let Ok(groups) = session.batches.group(session.items(), &[members]) else {
+                mark_affected(session, &changes);
+                return Ok(Update::Refused);
+            };
+            session.set_batches(module, file, groups);
+        }
         for (expansion, members) in expanded {
             let Ok(groups) = session.batches.group(session.items(), &[members]) else {
                 mark_affected(session, &changes);
@@ -153,6 +164,13 @@ fn update_each(
             Some(mut inner) => files.append(&mut inner),
             None => return Ok(Update::Refused),
         }
+    }
+    if !waiting_files.is_empty() {
+        return Ok(Update::Refused);
+    }
+    if !added.is_empty() {
+        let modules: Vec<ItemId> = session.modules.iter().map(|it| it.id()).collect();
+        session.passes.scope.definitions.number_added(&modules, &added);
     }
     if !session.are_outputs_kept {
         session.passes.scope.definitions.index_members_again();
@@ -504,6 +522,8 @@ struct Updated {
     replaced: Vec<ItemId>,
     /// Whether a written constant was removed and `computing.reads` may still mention it.
     removed_written: bool,
+    /// The new files that it leads to, each with its items.
+    files: Vec<(ItemId, Arc<ParsedFile>, Vec<Member>)>,
 }
 
 fn has_external_module(file: &syntax::File<'_>) -> bool {
@@ -584,10 +604,11 @@ fn update_file(
     session: &mut Session,
     module: ItemId,
     new: &Arc<ParsedFile>,
+    added: &[ItemId],
     pool: &Pool,
 ) -> Option<Updated> {
     let count = session.passes.scope.definitions.count_modules();
-    let updated = try_update_file(session, module, new, pool);
+    let updated = try_update_file(session, module, new, added, pool);
     if updated.is_none() {
         session.passes.scope.definitions.forget_modules_from(count);
     }
@@ -598,6 +619,7 @@ fn try_update_file(
     session: &mut Session,
     module: ItemId,
     new: &Arc<ParsedFile>,
+    added: &[ItemId],
     pool: &Pool,
 ) -> Option<Updated> {
     let old = session.batches.files.get(&module)?.file.clone();
@@ -659,6 +681,13 @@ fn try_update_file(
         .filter(|it| !family.iter().any(|(_, expansion)| expansion.id == it.0))
         .copied()
         .collect();
+    let mut added_files = Vec::new();
+    for it in &session.modules {
+        if added.contains(&it.id()) {
+            added_files.push(source(it.id(), it.file()).with_extension(it.extension()));
+        }
+    }
+    let mut led_to = Vec::new();
     let (rounds, again, last) = (Rounds::enough(), Rounds::enough(), Rounds::enough());
     let (mut made, mut replaced, mut removed_written) = (Vec::new(), Vec::new(), false);
     let mut updated = match hoisted {
@@ -678,13 +707,17 @@ fn try_update_file(
         None => scope.definitions.update_functions(before, &located, after),
     };
     if updated.is_none() {
-        let added = scope
+        let found = scope
             .definitions
-            .add_items(before, &located, after, &rounds, pool);
-        if let Some((changes, locations, expansions)) = added {
-            scope.computing.add_constants(scope.definitions.items(), &locations);
-            updated = Some((changes, locations));
-            made = expansions;
+            .add_items(before, &located, after, &added_files, &rounds, pool);
+        if let Some(found) = found {
+            scope.computing.add_constants(scope.definitions.items(), &found.locations);
+            updated = Some((found.changes, found.locations));
+            made = found.expansions;
+            led_to = found.files;
+        } else if declares_any(new, module, added) {
+            // No other kind of update brings a file in.
+            return None;
         }
     }
     let (changes, locations) = match updated {
@@ -722,6 +755,13 @@ fn try_update_file(
         expansion.file = new.clone();
     }
 
+    let mut files = Vec::new();
+    for it in &session.modules {
+        if led_to.contains(&it.id()) {
+            let items = derived.iter().filter(|item| item.source == it.id());
+            files.push((it.id(), it.file().clone(), items.map(|it| Member::at(it)).collect()));
+        }
+    }
     let has_other_expansions = !made.is_empty() || !replaced.is_empty();
     let mut expanded = Vec::new();
     for mut expansion in made {
@@ -749,7 +789,31 @@ fn try_update_file(
         expanded,
         replaced,
         removed_written,
+        files,
     })
+}
+
+/// Whether the file, or a module that is written out in it, says `mod name;` for one of these modules.
+fn declares_any(file: &ParsedFile, module: ItemId, modules: &[ItemId]) -> bool {
+    if modules.is_empty() {
+        return false;
+    }
+    let mut pending = vec![(module, file.file().items())];
+    while let Some((outer, items)) = pending.pop() {
+        for index in 0..items.len() {
+            if let Some(item) = items.get(index)
+                && let syntax::ItemKind::Module { name, items } = item.kind()
+            {
+                let id = outer.child(name.as_str());
+                match items {
+                    Some(items) => pending.push((id, items)),
+                    None if modules.contains(&id) => return true,
+                    None => {}
+                }
+            }
+        }
+    }
+    false
 }
 
 /// What the file's calls and derives wrote, and what those led to, each with where the file's item is.
