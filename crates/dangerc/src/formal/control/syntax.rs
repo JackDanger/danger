@@ -83,7 +83,7 @@ pub enum ExprKind {
     Closure(String, Expr),
     /// A closure whose parameter is a pattern.
     Lambda(Pattern, Expr),
-    For(String, Expr, Block),
+    For(String, Expr, Block, LoopSpec),
     While(Expr, Block, LoopSpec),
     Loop(Block, LoopSpec),
     Break,
@@ -609,7 +609,14 @@ impl<'a> Parser<'a> {
                 let body = self.block()?;
                 return Ok(self.make(loop_line, ExprKind::Loop(body, spec)));
             }
-            return refuse(loop_line, "`#[invariant(..)]` and `#[decreases(..)]` may only be placed on `while` or `loop`");
+            if self.eat("for") {
+                let var = self.ident()?;
+                self.expect("in")?;
+                let range = self.expr(false)?;
+                let body = self.block()?;
+                return Ok(self.make(loop_line, ExprKind::For(var, range, body, spec)));
+            }
+            return refuse(loop_line, "`#[invariant(..)]` and `#[decreases(..)]` may only be placed on `while`, `loop`, or `for`");
         }
         if !t.is_ident() {
             return refuse(line, format!("unsupported syntax at `{}`", t.text));
@@ -673,7 +680,7 @@ impl<'a> Parser<'a> {
                 self.expect("in")?;
                 let range = self.expr(false)?;
                 let body = self.block()?;
-                return Ok(self.make(line, ExprKind::For(var, range, body)));
+                return Ok(self.make(line, ExprKind::For(var, range, body, LoopSpec::default())));
             }
             "move" | "unsafe" | "async" | "let" => return refuse(line, format!("`{name}`")),
             _ => {}

@@ -3553,3 +3553,94 @@ invariant ok: true;
 "#;
     assert_eq!(settled(rising_loop, "panic"), "whole");
 }
+
+#[test]
+fn bounded_loop_with_pause_and_param_loop_with_invariant_prove() {
+    if !live_z3() {
+        return;
+    }
+    let loop_src = r#"
+shared y: u64 = 0;
+proc p {
+    let mut i: u64 = 0;
+    loop {
+        if i == 9 { store y = 1; }
+        if i == 127 { break; }
+        i += 1;
+    }
+}
+invariant y_small: y <= 1;
+"#;
+    assert!(proves(loop_src, &[]), "bounded loop with pause should prove");
+    assert_eq!(settled(loop_src, "panic"), "whole");
+    assert_eq!(settled(loop_src, "overflow"), "whole");
+
+    let while_src = r#"
+shared y: u64 = 0;
+proc p {
+    let mut i: u64 = 0;
+    while i < 128 {
+        if i == 9 { store y = 1; }
+        i += 1;
+    }
+}
+invariant y_small: y <= 1;
+"#;
+    assert!(proves(while_src, &[]), "bounded while with pause should prove");
+    assert_eq!(settled(while_src, "panic"), "whole");
+    assert_eq!(settled(while_src, "overflow"), "whole");
+
+    let param_src = r#"
+param N: u64 = 5;
+fn count_while(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut s: u64 = 0;
+    #[invariant(i <= n && s == i)]
+    while i < n {
+        s += 1;
+        i += 1;
+    }
+    s
+}
+fn count_for(n: u64) -> u64 {
+    let mut s: u64 = 0;
+    #[invariant(i <= n && s == i)]
+    for i in 0..n {
+        s += 1;
+    }
+    s
+}
+shared a: u64 = 0;
+shared b: u64 = 0;
+proc p {
+    store a = count_while(N);
+    store b = count_for(N);
+}
+invariant ok: (a == 0 || a == N) && (b == 0 || b == N);
+"#;
+    let report = attempt(param_src, &[]).expect("param loops with invariant should run");
+    assert!(report.proved, "{:?}", report.findings);
+    let cert = report
+        .findings
+        .iter()
+        .find(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "ok"))
+        .and_then(|f| f.certificate.as_ref())
+        .expect("expected certificate for ok");
+    assert!(cert.params.iter().any(|(n, s)| n == "N" && *s == ParamScope::Every), "{cert:?}");
+
+    let bad_inv = r#"
+param N: u64 = 5;
+fn bogus(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    #[invariant(false)]
+    while i < n {
+        i += 1;
+    }
+    i
+}
+shared x: u64 = 0;
+proc p { store x = bogus(N); }
+invariant ok: x <= N;
+"#;
+    assert_ne!(settled(bad_inv, "panic"), "whole", "false loop invariant must fail panic");
+}

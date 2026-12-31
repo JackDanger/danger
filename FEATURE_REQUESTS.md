@@ -255,12 +255,6 @@ Where one does not hold yet, the gap is a request below.
 - **Show overflows that need billions of steps beside weak orderings.** The engine follows one process
   that repeats a loop, or several that take turns (`infer/pump.rs`). A weak ordering or a mailbox leaves
   `overflow` unproved. So does a turn that depends on more than who can step, and a round of over 100 steps.
-- **Unroll a loop from a stop inside it.** A `for` over literals whose body pauses in one branch now
-  proves, since the variable stays in its range wherever the loop pauses. The same loop written
-  `loop { if i == 9 { store y = 1; } if i == 127 { break; } i += 1; }` is still refused as "a loop
-  that can repeat without an interleaving point": after the `store` the proof no longer knows that
-  `i` is 9. A function that loops up to a param without a limit is refused too.
-  Done when both prove, or a fact about the loop does.
 - **Prove the built-in claims of `paxos.dg`.** `votes.iter().filter(..).count()` in `chosen_by` is read only in
   part, so `panic`, `overflow` and `deadlock` stay open there. Done when they prove from the lemmas.
 - **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 31 CPU-seconds for

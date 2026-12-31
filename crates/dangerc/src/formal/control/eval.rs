@@ -2854,10 +2854,14 @@ impl<'w> Eval<'w> {
                 Ok(Val::Range(Box::new(self.expr(lo)?), Box::new(self.expr(hi)?), *inclusive))
             }
             ExprKind::Closure(..) | ExprKind::Lambda(..) => refuse(line, "a closure here"),
-            ExprKind::For(var, range, body) => {
+            ExprKind::For(var, range, body, spec) => {
                 let range = self.expr(range)?;
                 let before = self.terms.len();
-                self.for_loop(var, range, line, &mut |s| s.block(body, None).map(|_| ()))?;
+                if !spec.invariants.is_empty() || !spec.decreases.is_empty() {
+                    self.verify_for_loop(var, range, body, spec, line)?;
+                } else {
+                    self.for_loop(var, range, line, &mut |s| s.block(body, None).map(|_| ()))?;
+                }
                 self.note_subterm(|| format!("`for {var}` loop"), line, before);
                 Ok(Val::Unit)
             }
@@ -4348,6 +4352,38 @@ impl<'w> Eval<'w> {
         Ok(())
     }
 
+    fn verify_for_loop(&mut self, var: &str, range: Val, body: &Block, spec: &LoopSpec, line: u32) -> Result<()> {
+        let Val::Range(lo, hi, inclusive) = range else {
+            return refuse(line, "a `for` over something other than a range");
+        };
+        let (ty, lo_t, hi_t) = self.range(*lo, *hi, line)?;
+        let Ty::Int(_, signed) = ty else { unreachable!() };
+        let hi_name = "__for_hi".to_owned();
+        let lo_val = Val::Int { signed, t: lo_t };
+        let hi_val = Val::Int { signed, t: hi_t };
+        let mk = |k: ExprKind| Expr { line, kind: Box::new(k) };
+        let cond_op = if inclusive { "<=" } else { "<" };
+        let cond_expr = mk(ExprKind::Binary(
+            cond_op.to_owned(),
+            mk(ExprKind::Name(var.to_owned())),
+            mk(ExprKind::Name(hi_name.clone())),
+        ));
+        let mut stmts = body.stmts.clone();
+        if let Some(val) = &body.value {
+            stmts.push(Item::Expr(val.clone()));
+        }
+        stmts.push(Item::Expr(mk(ExprKind::Assign(
+            "+".to_owned(),
+            mk(ExprKind::Name(var.to_owned())),
+            mk(ExprKind::Int(1, None)),
+        ))));
+        let loop_body = Block { stmts, value: None };
+        self.scopes.push(Vals::from([(var.to_owned(), lo_val), (hi_name, hi_val)]));
+        let res = self.verify_loop(Some(&cond_expr), &loop_body, spec, line);
+        self.scopes.pop();
+        res
+    }
+
     fn eval_vec_macro(&mut self, body: &[Token], expected_elem: Option<&Ty>, line: u32) -> Result<Val> {
         if body.is_empty() {
             return self.empty_slice(expected_elem.unwrap_or(&Ty::Unknown(String::new())), line);
@@ -5714,7 +5750,7 @@ fn modified_vars_expr(e: &Expr, out: &mut BTreeSet<String>) {
             modified_vars_expr(c, out);
             modified_vars_block(b, out);
         }
-        ExprKind::For(_, range, b) => {
+        ExprKind::For(_, range, b, _) => {
             modified_vars_expr(range, out);
             modified_vars_block(b, out);
         }

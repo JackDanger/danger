@@ -212,11 +212,15 @@ impl<'a> Builder<'a> {
 
     fn lower(&mut self, stmts: &'a [Stmt], mut cur: usize) -> Result<usize> {
         let mut stmts = stmts.iter().peekable();
+        let mut last_init: Option<(String, i128)> = None;
         while let Some(s) = stmts.next() {
+            let init_now = parse_init_stmt(s);
             if !(s.is_interleaving_point() || s.needs_lowering()) {
                 self.at[cur].code.push(Code::Stmt(s));
+                last_init = init_now;
                 continue;
             }
+            let prev_init = std::mem::take(&mut last_init);
             match &s.kind {
                 StmtKind::Let { name, rhs: Rhs::Op(op), .. } | StmtKind::Assign { name, op } => {
                     cur = self.step(cur, s, Head::Op(op, Some(name.clone())));
@@ -251,6 +255,7 @@ impl<'a> Builder<'a> {
                     cur = join;
                 }
                 StmtKind::While { cond, body } => {
+                    let starts = cur;
                     let (head, inside, exit) = (self.plain(s.line), self.plain(s.line), self.plain(s.line));
                     self.goto(cur, head);
                     self.at[head].term = Term::Branch(cond.clone(), inside, exit);
@@ -258,15 +263,42 @@ impl<'a> Builder<'a> {
                     let end = self.lower(body, inside)?;
                     self.loops.pop();
                     self.goto(end, head);
+                    if let Some((var, lo, hi)) = bounded_loop(prev_init.as_ref(), Some(cond), body) {
+                        let most = usize::try_from(hi - lo).ok().map(|n| n + 1);
+                        self.at[head].turns = most;
+                        self.at[starts].restarts = Some(head);
+                        for k in (head..self.at.len()).filter(|k| *k != exit) {
+                            if self.at[k].turns.is_none() {
+                                self.at[k].turns = most;
+                            }
+                            if k != head {
+                                self.at[k].within.push((var.clone(), lo, hi));
+                            }
+                        }
+                    }
                     cur = exit;
                 }
                 StmtKind::Loop { body } => {
+                    let starts = cur;
                     let (head, exit) = (self.plain(s.line), self.plain(s.line));
                     self.goto(cur, head);
                     self.loops.push(Loop { exit, again: head, guards: self.guards.len() });
                     let end = self.lower(body, head)?;
                     self.loops.pop();
                     self.goto(end, head);
+                    if let Some((var, lo, hi)) = bounded_loop(prev_init.as_ref(), None, body) {
+                        let most = usize::try_from(hi - lo).ok().map(|n| n + 1);
+                        self.at[head].turns = most;
+                        self.at[starts].restarts = Some(head);
+                        for k in (head..self.at.len()).filter(|k| *k != exit) {
+                            if self.at[k].turns.is_none() {
+                                self.at[k].turns = most;
+                            }
+                            if k != head {
+                                self.at[k].within.push((var.clone(), lo, hi));
+                            }
+                        }
+                    }
                     cur = exit;
                 }
                 StmtKind::For { var, iter, body } => {
@@ -761,14 +793,17 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
             let at = terms.bv(16, at as u64);
             let here = terms.eq(slot.pc, at);
             for (var, lo, hi) in &location.within {
-                let (Some(Val::Int { signed, t }), Some(Val::Int { t: end, .. })) = (slot.locals.get(var), slot.locals.get(&format!("__end_{var}"))) else { continue };
+                let Some(Val::Int { signed, t }) = slot.locals.get(var) else { continue };
                 let width = terms.width(*t);
                 let bits = |n: i128| if width >= 128 { n as u64 } else { (n as u64) & if width >= 64 { u64::MAX } else { (1u64 << width) - 1 } };
                 let (lo, hi) = (terms.bv(width, bits(*lo)), terms.bv(width, bits(*hi)));
                 let (le, lt) = if *signed { ("bvsle", "bvslt") } else { ("bvule", "bvult") };
                 let above = terms.cmp(le, lo, *t);
                 let below = terms.cmp(lt, *t, hi);
-                let ends = if terms.width(*end) == width { terms.eq(*end, hi) } else { terms.bool(true) };
+                let ends = match slot.locals.get(&format!("__end_{var}")) {
+                    Some(Val::Int { t: end, .. }) if terms.width(*end) == width => terms.eq(*end, hi),
+                    _ => terms.bool(true),
+                };
                 let inside = terms.and(&[above, below, ends]);
                 let fact = terms.implies(here, inside);
                 shape.push(fact);
@@ -2439,6 +2474,10 @@ impl Run<'_, '_> {
         e.facts.extend(working);
         let arrival = self.head(&mut e, location, &mut when)?;
         let enabled = if self.waits_unseen(location) { e.terms.bool(false) } else { e.terms.and(&when) };
+        if e.terms.as_bool(e.assumed) != Some(true) {
+            when.push(e.assumed);
+            e.assumed = e.terms.bool(true);
+        }
         let locked = match &location.head {
             Head::Lock { .. } => {
                 let guard = location.guards.last().expect("a lock step names its lock");
@@ -2469,16 +2508,22 @@ impl Run<'_, '_> {
                 // and goes up by one each turn, would have left the range.
                 continue;
             }
-            if *visits > 64 && *first != open || *visits > REPEATS {
+            if l.turns.is_none() && *visits > 64 && *first != open || *visits > REPEATS {
                 return refuse(l.line, "a loop that can repeat without an interleaving point");
             }
             e.state = path.state;
             e.guards.clone_from(&l.guards);
             e.path.clone_from(&path.when);
+            let saved_assumed = e.assumed;
+            e.assumed = e.terms.bool(true);
             self.enter(&mut e, l)?;
             for code in &l.code {
                 self.code(&mut e, code, &mut path.late)?;
             }
+            if e.terms.as_bool(e.assumed) != Some(true) {
+                path.when.push(e.assumed);
+            }
+            e.assumed = saved_assumed;
             let left = path.late;
             let mut arrive = |e: &mut Eval<'_>, to: usize, when: Vec<T>, state: State, visits: BTreeMap<usize, (usize, usize)>| -> Result<()> {
                 if to == self.locations.len() || self.locations[to].boundary || self.locations[to].cut {
@@ -2913,4 +2958,128 @@ fn literal_int(tokens: &[Token]) -> Option<i128> {
         return None;
     }
     digits.parse().ok()
+}
+
+fn trim_semi(tokens: &[Token]) -> &[Token] {
+    if tokens.last().is_some_and(|t| t.is(";")) { &tokens[..tokens.len() - 1] } else { tokens }
+}
+
+fn parse_init_stmt(s: &Stmt) -> Option<(String, i128)> {
+    match &s.kind {
+        StmtKind::Let { name, rhs: Rhs::Expr(e), .. } => Some((name.clone(), literal_int(trim_semi(e))?)),
+        StmtKind::Rust(tokens) => {
+            let t = trim_semi(tokens);
+            let (name, eq_at) = if t.first().is_some_and(|tok| tok.is("let")) {
+                let mut i = 1;
+                if t.get(i).is_some_and(|tok| tok.is("mut")) {
+                    i += 1;
+                }
+                let name = t.get(i)?.text.clone();
+                if !t[i].is_ident() {
+                    return None;
+                }
+                let eq_at = t.iter().position(|tok| tok.is("="))?;
+                (name, eq_at)
+            } else if t.len() >= 3 && t[0].is_ident() && t[1].is("=") {
+                (t[0].text.clone(), 1)
+            } else {
+                return None;
+            };
+            let val = literal_int(&t[eq_at + 1..])?;
+            Some((name, val))
+        }
+        _ => None,
+    }
+}
+
+fn is_inc_by_one(s: &Stmt, var: &str) -> bool {
+    let StmtKind::Rust(tokens) = &s.kind else { return false };
+    let t = trim_semi(tokens);
+    let plus_eq = t.len() == 3 && t[0].is_ident() && t[0].text == var && t[1].is("+=") && literal_int(&t[2..3]) == Some(1);
+    let assign_plus = t.len() == 5
+        && t[0].is_ident()
+        && t[0].text == var
+        && t[1].is("=")
+        && t[2].is_ident()
+        && t[2].text == var
+        && t[3].is("+")
+        && literal_int(&t[4..5]) == Some(1);
+    plus_eq || assign_plus
+}
+
+fn touches_var_write(tokens: &[Token], var: &str) -> bool {
+    const ASSIGN_OPS: &[&str] = &["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
+    for w in tokens.windows(2) {
+        if w[0].is_ident() && w[0].text == var && w[1].kind == crate::lexer::Kind::Punct && ASSIGN_OPS.contains(&w[1].text.as_str()) {
+            return true;
+        }
+    }
+    for w in tokens.windows(3) {
+        if w[0].is("&") && w[1].is("mut") && w[2].is_ident() && w[2].text == var {
+            return true;
+        }
+    }
+    false
+}
+
+fn bounded_loop(last_init: Option<&(String, i128)>, cond: Option<&Tokens>, body: &[Stmt]) -> Option<(String, i128, i128)> {
+    let (var, lo) = last_init?.clone();
+    let last = body.last()?;
+    if !is_inc_by_one(last, &var) {
+        return None;
+    }
+    let last_ptr = last as *const Stmt;
+    let mut bad = false;
+    crate::ast::walk(body, &mut |s| {
+        if std::ptr::eq(s, last_ptr) {
+            return;
+        }
+        match &s.kind {
+            StmtKind::Continue => bad = true,
+            StmtKind::Assign { name, .. } | StmtKind::Let { name, .. } if name == &var => bad = true,
+            StmtKind::Rust(tokens) if touches_var_write(tokens, &var) => bad = true,
+            _ => {}
+        }
+    });
+    if bad {
+        return None;
+    }
+    let hi_excl = if let Some(cond) = cond {
+        let [a, op, b] = cond.as_slice() else { return None };
+        if !a.is_ident() || a.text != var {
+            return None;
+        }
+        let hi = literal_int(std::slice::from_ref(b))?;
+        match op.text.as_str() {
+            "<" => hi,
+            "<=" => hi.checked_add(1)?,
+            _ => return None,
+        }
+    } else {
+        let mut found = None;
+        for s in &body[..body.len() - 1] {
+            if let StmtKind::If { cond, then, otherwise: None } = &s.kind {
+                if matches!(then.as_slice(), [Stmt { kind: StmtKind::Break, .. }]) {
+                    let [a, op, b] = cond.as_slice() else { continue };
+                    let hi = if a.is_ident() && a.text == var && matches!(op.text.as_str(), "==" | ">=") {
+                        literal_int(std::slice::from_ref(b))
+                    } else if b.is_ident() && b.text == var && matches!(op.text.as_str(), "==" | "<=") {
+                        literal_int(std::slice::from_ref(a))
+                    } else {
+                        None
+                    };
+                    if let Some(hi) = hi {
+                        found = Some(hi.checked_add(1)?);
+                        break;
+                    }
+                }
+            }
+        }
+        found?
+    };
+    if lo <= hi_excl && hi_excl.checked_sub(lo)? <= 512 {
+        Some((var, lo, hi_excl))
+    } else {
+        None
+    }
 }
