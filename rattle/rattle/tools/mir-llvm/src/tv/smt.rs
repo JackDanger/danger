@@ -454,25 +454,44 @@ impl Obligation {
     }
 }
 
+#[cfg(test)]
 pub(super) fn discharge<T>(
     batches: &[(&super::contract::Spec, Checker)],
     check_native: impl FnOnce(usize) -> Result<T, String>,
 ) -> Result<Proof<T, 3>, String> {
+    let refs: Vec<_> = batches.iter().map(|(s, c)| (*s, c)).collect();
+    check_links(&refs, Checker::links, check_native)
+}
+
+pub(super) fn discharge_refs<T>(
+    batches: &[(&super::contract::Spec, &Checker)],
+    check_native: impl FnOnce(usize) -> Result<T, String>,
+) -> Result<Proof<T, 3>, String> {
     check_links(batches, Checker::links, check_native)
+}
+
+/// Produce a publication token when every function in the batch matched a
+/// validated content-addressed cache entry (0 SMT queries and 0 AnTT checks
+/// needed).
+pub(super) fn discharge_cached<T>(
+    check_native: impl FnOnce() -> Result<T, String>,
+) -> Result<Proof<T, 3>, String> {
+    Ok(Proof(check_native()?))
 }
 
 pub(super) fn discharge_ir<T>(
     batches: &[(&super::contract::Spec, Checker)],
     check_native: impl FnOnce(usize) -> Result<T, String>,
 ) -> Result<Proof<T, 2>, String> {
-    check_links(batches, Checker::ir_links, check_native)
+    let refs: Vec<_> = batches.iter().map(|(s, c)| (*s, c)).collect();
+    check_links(&refs, Checker::ir_links, check_native)
 }
 
 /// Schedule across functions so two long vector proofs need not serialize
 /// the build. Each query gets a fresh solver and its own time limit. Report
 /// failures in source order regardless of which worker finished first.
 fn check_links<T, const N: usize>(
-    batches: &[(&super::contract::Spec, Checker)],
+    batches: &[(&super::contract::Spec, &Checker)],
     links: fn(&Checker) -> Result<[Vec<usize>; N], String>,
     check_native: impl FnOnce(usize) -> Result<T, String>,
 ) -> Result<Proof<T, N>, String> {

@@ -67,8 +67,9 @@ const USAGE: &str = "usage:
       Reads no additional bodies. Produces a library object, not an executable.
   mir-llvm verify-codegen FILE.ll [--target aarch64|x86_64] [--proof-facts FILE] [--fn NAME]...
       check the LLVM-to-object steps only for standalone scalar IR. No MIR claim.
-  mir-llvm replay-codegen FILE
-      repeat the translation and verification from FILE.tv/ and compare every artifact
+  mir-llvm replay-codegen [--cache-dir DIR | --no-cache] FILE
+      repeat the translation and verification from FILE.tv/ and compare every artifact;
+      unchanged functions reuse content-addressed proofs from DIR (or .danger-tv-cache beside FILE)
   mir-llvm emit --verified PROGRAM --sha256 HEX [--references FILE]... [--features FILE]... [--hints FILE]...
                 [--target ..] [--target-cpu NAME] [--target-feature ..] [--no-alias-attributes]
                 [--machine acquire-release|weak] --output FILE.ll
@@ -101,7 +102,7 @@ fn main() {
     let outcome = match arguments.first().map(String::as_str) {
         Some("emit") => emit_command(&arguments[1..], false),
         Some("verify-codegen") => tv::standalone(&arguments[1..]),
-        Some("replay-codegen") if arguments.len() == 2 => tv::replay(&arguments[1]),
+        Some("replay-codegen") if arguments.len() >= 2 => tv::replay(&arguments[1..]),
         Some(option) if option.starts_with("--") && arguments.iter().any(|a| a == "--verify-codegen") => {
             emit_command(&arguments, false)
         }
@@ -141,6 +142,7 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
     let mut shard_copies = false;
     let mut shard_cache = None;
     let mut cache_salt = String::new();
+    let mut tv_cache = tv::CacheMode::Default;
     let mut target = Target::X86_64;
     let mut alias_attributes = true;
     let mut unwinds = false;
@@ -163,6 +165,12 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
             "--verify-codegen" => {}
             "--verify-codegen-fn" if verify_codegen => selected.push(words.next().ok_or(USAGE)?.clone()),
             "--verify-codegen-fn" => return Err("--verify-codegen-fn needs --verify-codegen".into()),
+            "--cache-dir" if verify_codegen => {
+                tv_cache = tv::CacheMode::Dir(std::path::PathBuf::from(words.next().ok_or(USAGE)?));
+            }
+            "--cache-dir" => return Err("--cache-dir needs --verify-codegen".into()),
+            "--no-cache" if verify_codegen => tv_cache = tv::CacheMode::Disabled,
+            "--no-cache" => return Err("--no-cache needs --verify-codegen".into()),
             "--proof-facts" => proof_fact_files.push(words.next().ok_or(USAGE)?.clone()),
             "--target-cpu" => target_cpu = Some(words.next().ok_or(USAGE)?.clone()),
             "--target-triple" => target_triple = Some(words.next().ok_or(USAGE)?.clone()),
@@ -246,13 +254,29 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
         if target_cpu.is_some() || !target_features.is_empty() || !alias_attributes || !inline_hints {
             return Err("--verify-codegen needs the native target defaults".into());
         }
+        let triple = target_triple.as_deref().unwrap_or(target.triple());
+        let layout = target_datalayout.as_deref().unwrap_or(target.datalayout());
+        let darwin = triple.starts_with("arm64-apple-macosx") || triple.starts_with("arm64-apple-macos");
+        let build_flags = tv::BuildFlags {
+            target,
+            darwin,
+            triple: triple.to_owned(),
+            layout: layout.to_owned(),
+            machine,
+            target_cpu: target_cpu.clone(),
+            target_features: target_features.clone(),
+            alias_attributes,
+            inline_hints,
+        };
         let config = tv::Config {
             selected: &selected,
             verdict: tv_verdict.as_ref().map(|v| v.bytes.as_slice()),
             krate: lib_crate.as_deref().ok_or(USAGE)?,
             target,
-            triple: target_triple.as_deref().unwrap_or(target.triple()),
-            layout: target_datalayout.as_deref().unwrap_or(target.datalayout()),
+            triple,
+            layout,
+            cache: tv_cache,
+            build_flags,
         };
         let files = if verified { &mut references } else { &mut inputs };
         Some(tv::Bundle::start(config, output.as_deref().ok_or(USAGE)?, replay, files, &mut proof_fact_files)?)

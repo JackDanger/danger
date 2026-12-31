@@ -82,6 +82,7 @@ pub(super) struct Listing {
     pub raw: Vec<u8>,
     pub labels: BTreeMap<String, u64>,
     pub relocations: BTreeMap<u64, String>,
+    pub reloc_details: BTreeMap<u64, String>,
     insns: BTreeMap<u64, Insn>,
 }
 
@@ -103,6 +104,7 @@ pub(super) fn listing(text: &str, target: Target, darwin: bool) -> Result<Listin
     let mut labels = BTreeMap::new();
     let mut insns = BTreeMap::<u64, Insn>::new();
     let mut relocations = BTreeMap::new();
+    let mut reloc_details = BTreeMap::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some((_, f)) = line.rsplit_once("file format ") {
             if saw_format || f != format {
@@ -145,6 +147,7 @@ pub(super) fn listing(text: &str, target: Target, darwin: bool) -> Result<Listin
             if relocations.insert(pc, kind.into()).is_some() {
                 return Err("duplicate relocation".into());
             }
+            reloc_details.insert(pc, raw.to_owned());
             continue;
         }
         let (bytes, asm) = raw
@@ -203,8 +206,127 @@ pub(super) fn listing(text: &str, target: Target, darwin: bool) -> Result<Listin
         raw: raw_bytes,
         labels,
         relocations,
+        reloc_details,
         insns,
     })
+}
+
+fn canonicalize_arg(arg: &str, start: u64, end: u64) -> String {
+    let first = arg.split_whitespace().next().unwrap_or("");
+    if let Some(hex_digits) = first.strip_prefix("0x")
+        && let Ok(addr) = hex(hex_digits)
+        && addr >= start
+        && addr <= end
+    {
+        return format!("rel:{:#x}", addr - start);
+    }
+    arg.to_owned()
+}
+
+/// Extract a canonical, position-independent byte fingerprint of one exported
+/// function's emitted machine instructions, exact raw `.text` bytes, export
+/// bounds, internal alias labels, and all relocations (with target details and
+/// resolved constant-pool values) inside the function.
+pub(in super::super) fn function_fingerprint(
+    text: &str,
+    name: &str,
+    target: Target,
+    darwin: bool,
+) -> Result<Vec<u8>> {
+    let symbol = if darwin {
+        format!("_{name}")
+    } else {
+        name.to_owned()
+    };
+    let (body, frame) = super::object::split(text)?;
+    let Listing {
+        raw,
+        labels,
+        relocations,
+        reloc_details,
+        insns,
+    } = listing(body, target, darwin)?;
+    let start = *labels
+        .get(&symbol)
+        .ok_or_else(|| format!("missing text symbol {symbol}"))?;
+    if !insns.contains_key(&start) {
+        return Err(format!("missing instruction at {symbol}"));
+    }
+    let &(pc, size) = frame
+        .exports
+        .get(&symbol)
+        .ok_or_else(|| format!("not an exported function: {symbol}"))?;
+    if pc != start {
+        return Err("symbol binding changed".into());
+    }
+    let mut end = labels
+        .values()
+        .filter(|pc| **pc > start)
+        .copied()
+        .min()
+        .unwrap_or(raw.len() as u64);
+    if let Some(size) = size {
+        let limit = start.checked_add(size).ok_or("symbol overflow")?;
+        if limit > end {
+            return Err("function overlaps another symbol".into());
+        }
+        end = limit;
+    }
+    let start_idx = usize::try_from(start).map_err(|_| "symbol offset overflow")?;
+    let end_idx = usize::try_from(end).map_err(|_| "symbol end overflow")?;
+    let func_bytes = raw
+        .get(start_idx..end_idx)
+        .ok_or("function bytes out of .text range")?;
+
+    let mut out = Vec::new();
+    let push_bytes = |buf: &mut Vec<u8>, tag: &[u8], data: &[u8]| {
+        buf.extend_from_slice(&(tag.len() as u64).to_le_bytes());
+        buf.extend_from_slice(tag);
+        buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        buf.extend_from_slice(data);
+    };
+    push_bytes(&mut out, b"sym", symbol.as_bytes());
+    push_bytes(&mut out, b"len", &(end - start).to_le_bytes());
+    match size {
+        Some(s) => push_bytes(&mut out, b"export_size", &s.to_le_bytes()),
+        None => push_bytes(&mut out, b"export_size", b""),
+    }
+    push_bytes(&mut out, b"raw_text", func_bytes);
+
+    for (label_name, &label_pc) in &labels {
+        if label_pc >= start && label_pc < end {
+            push_bytes(&mut out, b"alias_pc", &(label_pc - start).to_le_bytes());
+            push_bytes(&mut out, b"alias_name", label_name.as_bytes());
+        }
+    }
+
+    for (&insn_pc, insn) in insns.range(start..end) {
+        if insn.next > end {
+            continue;
+        }
+        let rel_pc = insn_pc - start;
+        let ib = &raw[insn_pc as usize..insn.next as usize];
+        push_bytes(&mut out, b"insn_pc", &rel_pc.to_le_bytes());
+        push_bytes(&mut out, b"insn_bytes", ib);
+        push_bytes(&mut out, b"insn_op", insn.op.as_bytes());
+        for arg in &insn.args {
+            let canon = canonicalize_arg(arg, start, end);
+            push_bytes(&mut out, b"insn_arg", canon.as_bytes());
+        }
+    }
+
+    for (&reloc_pc, kind) in relocations.range(start..end) {
+        let rel_pc = reloc_pc - start;
+        push_bytes(&mut out, b"reloc_pc", &rel_pc.to_le_bytes());
+        push_bytes(&mut out, b"reloc_kind", kind.as_bytes());
+        if let Some(detail) = reloc_details.get(&reloc_pc) {
+            push_bytes(&mut out, b"reloc_detail", detail.as_bytes());
+        }
+        if let Some(&constant) = frame.constants.get(&reloc_pc) {
+            push_bytes(&mut out, b"reloc_const", &constant.to_le_bytes());
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn parse(text: &str, name: &str, target: Target, darwin: bool) -> Result<Code> {
@@ -219,6 +341,7 @@ pub(super) fn parse(text: &str, name: &str, target: Target, darwin: bool) -> Res
         relocations,
         mut insns,
         raw,
+        ..
     } = listing(text, target, darwin)?;
     let start = *labels
         .get(&symbol)

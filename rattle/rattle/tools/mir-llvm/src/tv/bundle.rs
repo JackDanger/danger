@@ -3,6 +3,7 @@
 //! rechecks the actual bytes installed at the output path. A receipt is not
 //! executable, and is never used to choose an external command.
 use super::abi::Abi;
+use super::cache::{BuildFlags, CacheMode};
 use super::contract::identifier;
 use crate::target::Target;
 use crate::{decode, encode, sha256};
@@ -248,18 +249,22 @@ pub(crate) struct Config<'a> {
     pub target: Target,
     pub triple: &'a str,
     pub layout: &'a str,
+    pub cache: CacheMode,
+    pub build_flags: BuildFlags,
 }
 
 pub(crate) struct Bundle {
     temp: PathBuf,
     pub(super) root: PathBuf,
-    output: PathBuf,
+    pub(super) output: PathBuf,
     pub(super) inputs: String,
     pub(super) inventory: Inventory,
     pub(super) abi: Abi,
     triple: String,
     layout: String,
     replay: bool,
+    pub(super) cache: CacheMode,
+    pub(super) build_flags: Option<BuildFlags>,
 }
 
 impl Drop for Bundle {
@@ -297,6 +302,14 @@ fn parse_sample(receipt: &str, sig: &super::sym::Sig) -> Result<Vec<u128>, Strin
 }
 
 impl Bundle {
+    pub(super) fn fresh_antt_dir(&self) -> PathBuf {
+        self.temp.join("antt-fresh")
+    }
+
+    pub(super) fn cache_dir(&self) -> Option<PathBuf> {
+        self.cache.resolve(&self.output)
+    }
+
     pub(super) fn replay_sample(
         &self,
         spec: &super::contract::Spec,
@@ -326,6 +339,8 @@ impl Bundle {
             target,
             triple,
             layout,
+            cache,
+            build_flags,
         } = config;
         let abi = Abi::new(target, triple, layout)?;
         if !identifier(krate)
@@ -337,6 +352,8 @@ impl Bundle {
             return Err("invalid TV crate or input count".into());
         }
         let mut bundle = Self::stage(PathBuf::from(output), replay, abi, triple, layout)?;
+        bundle.cache = cache;
+        bundle.build_flags = Some(build_flags);
         let dir = bundle.root.join("inputs");
         let version = match (verdict.is_some(), selected.is_empty()) {
             (false, true) => "tv1",
@@ -460,6 +477,8 @@ impl Bundle {
             layout: layout.into(),
             inputs: String::new(),
             inventory: Inventory::default(),
+            cache: CacheMode::Disabled,
+            build_flags: None,
         };
         let dir = bundle.root.join("inputs");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -604,7 +623,43 @@ impl Bundle {
     }
 }
 
-pub(crate) fn replay(path: &str) -> Result<(), String> {
+fn parse_replay_args(arguments: &[String]) -> Result<(String, CacheMode), String> {
+    let mut file = None;
+    let mut cache = None;
+    let mut words = arguments.iter();
+    while let Some(arg) = words.next() {
+        match arg.as_str() {
+            "--cache-dir" => {
+                let dir = words
+                    .next()
+                    .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                    .ok_or("--cache-dir requires a directory path")?;
+                if cache.replace(CacheMode::Dir(PathBuf::from(dir))).is_some() {
+                    return Err("pass at most one of --cache-dir or --no-cache".into());
+                }
+            }
+            "--no-cache" => {
+                if cache.replace(CacheMode::Disabled).is_some() {
+                    return Err("pass at most one of --cache-dir or --no-cache".into());
+                }
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown replay-codegen option {other}"));
+            }
+            other => {
+                if file.replace(other.to_owned()).is_some() {
+                    return Err("replay-codegen accepts a single FILE".into());
+                }
+            }
+        }
+    }
+    let path = file.ok_or("usage: mir-llvm replay-codegen [--cache-dir DIR | --no-cache] FILE")?;
+    Ok((path, cache.unwrap_or(CacheMode::Default)))
+}
+
+pub(crate) fn replay(arguments: &[String]) -> Result<(), String> {
+    let (path, cache) = parse_replay_args(arguments)?;
+    let path = path.as_str();
     let root = Path::new(path).with_added_extension("tv");
     // Do not follow symlinks from a bundle into other directories.
     let artifacts = entries(&root)?;
@@ -689,6 +744,18 @@ pub(crate) fn replay(path: &str) -> Result<(), String> {
             args.push(input(format!("{i}.rtm"))?);
         }
     }
+    match cache {
+        CacheMode::Default => {}
+        CacheMode::Disabled => args.push("--no-cache".into()),
+        CacheMode::Dir(dir) => {
+            args.push("--cache-dir".into());
+            args.push(
+                dir.into_os_string()
+                    .into_string()
+                    .map_err(|_| "invalid TV cache directory path")?,
+            );
+        }
+    }
     crate::emit_command(&args, true)
 }
 
@@ -726,5 +793,43 @@ fn replay_samples_require_exact_order_arity_and_width() {
         "sample 0 0\nsample 0 0",
     ] {
         assert!(parse_sample(row, &sig).is_err(), "{row}");
+    }
+}
+
+#[test]
+fn replay_cli_accepts_cache_dir_and_no_cache_and_rejects_conflicts() {
+    let parse = |s: &str| {
+        let args: Vec<String> = s.split_whitespace().map(String::from).collect();
+        parse_replay_args(&args)
+    };
+    assert_eq!(parse("a.o").unwrap(), ("a.o".into(), CacheMode::Default));
+    assert_eq!(
+        parse("--no-cache a.o").unwrap(),
+        ("a.o".into(), CacheMode::Disabled)
+    );
+    assert_eq!(
+        parse("a.o --no-cache").unwrap(),
+        ("a.o".into(), CacheMode::Disabled)
+    );
+    assert_eq!(
+        parse("--cache-dir /tmp/c a.o").unwrap(),
+        ("a.o".into(), CacheMode::Dir(PathBuf::from("/tmp/c")))
+    );
+    assert_eq!(
+        parse("a.o --cache-dir /tmp/c").unwrap(),
+        ("a.o".into(), CacheMode::Dir(PathBuf::from("/tmp/c")))
+    );
+    for bad in [
+        "",
+        "--no-cache",
+        "--cache-dir",
+        "--cache-dir --no-cache a.o",
+        "--cache-dir /tmp/c --no-cache a.o",
+        "--cache-dir /tmp/a --cache-dir /tmp/b a.o",
+        "--no-cache --no-cache a.o",
+        "--unknown a.o",
+        "a.o b.o",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
     }
 }

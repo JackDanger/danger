@@ -12,6 +12,7 @@ mod arithmetic;
 mod arm;
 pub(super) use arithmetic::normalize;
 mod decode;
+pub(super) use decode::function_fingerprint;
 mod encoding;
 mod object;
 pub(super) use object::bind_object;
