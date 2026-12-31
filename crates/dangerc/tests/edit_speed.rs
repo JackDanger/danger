@@ -533,6 +533,12 @@ fn an_edit_of_a_large_package_is_quick() {
             ["impl<T: Measure + Clone> Store<T>\nwhere\n    [u8; @]: Copy,\n{", made],
         ),
         (
+            "another name for a trait that every type has",
+            "m337.rs",
+            [store, made],
+            ["pub trait Every@ {\n    fn every(&self) -> u64;\n}\n\nimpl<T> Every@ for T {\n    fn every(&self) -> u64 {\n        @\n    }\n}\n\npub fn uses_every() -> u64 {\n    Shape::Empty.every()\n}\n\nimpl<T: Measure + Clone> Store<T> {", made],
+        ),
+        (
             "a comment on a type, and a lint",
             "m335.rs",
             [store, "pub enum Shape {"],
