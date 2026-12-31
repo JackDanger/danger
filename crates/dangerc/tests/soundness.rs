@@ -315,7 +315,7 @@ fn the_checker_agrees_with_a_plain_run_wherever_an_expression_stands() {
             continue;
         }
         tried += 1;
-        let seen = placed.reached(true, true);
+        let seen = placed.reached(true, true, false);
         for (k, broken) in placed.broken(true).iter().enumerate() {
             assert!(!seen.broken[k] || broken.somehow(), "seed {seed}: `c{k}`\n{source}");
             assert!(!broken.despite([true, true]) || seen.broken[k], "seed {seed}: `c{k}`\n{source}");
