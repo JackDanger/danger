@@ -1134,10 +1134,16 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
         "build" | "run" => {}
         other => return Err(format!("danger {other} reads a .dg file; a Cargo package takes build, run, check or test")),
     }
+    let danger_port = invocation.command == "build"
+        && std::fs::read_to_string(&manifest)
+            .is_ok_and(|s| s.contains("[package.metadata.danger.rattle]"))
+        && backend::BuildHost::choose().is_ok();
     let backend = invocation.backend.unwrap_or(if invocation.fast || invocation.watch {
         Backend::Rattle
     } else if invocation.native {
         if invocation.release { Backend::RattleO3 } else { Backend::Rattle }
+    } else if danger_port {
+        if invocation.release { Backend::Llvm } else { Backend::Rattle }
     } else {
         Backend::Rustc
     });

@@ -519,6 +519,15 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
                             danger = !super::discover_models(package_dir, true)?.is_empty();
                         }
                     }
+                } else if cmd == "build"
+                    && !backend
+                    && !cargo_only
+                    && packages.is_empty()
+                    && std::fs::read_to_string(path)
+                        .is_ok_and(|s| s.contains("[package.metadata.danger.rattle]"))
+                    && crate::backend::BuildHost::choose().is_ok()
+                {
+                    danger = true;
                 } else if positional.is_some() && !super::dg_modules(dir)?.is_empty() {
                     // An explicit mixed package must not silently drop its .dg modules.
                     super::metadata::ensure_shared_roots(path)?;

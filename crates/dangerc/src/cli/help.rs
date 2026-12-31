@@ -194,17 +194,17 @@ directory uses src/main.rt first, then src/lib.rt. Use --lib to select
 the library. Rattle library builds check the crate without linking.
 
 Compilation modes
-  --fast                 Fast incremental native dev build (~2 s; alias: `danger fast`)
-  --release --codegen llvm
-                         Super-optimized Danger MIR -> LLVM -O3 shipping build
+  (default)              Fast incremental native dev build (~2 s) on Danger projects;
+                         explicitly request with `--fast` (alias: `danger fast`)
+  -r, --release          Super-optimized Danger MIR -> LLVM -O3 + ThinLTO shipping build
                          (native on Apple Silicon macOS and Linux x86-64/ARM64)
   --release --native     Self-contained native Danger -O3 build (no LLVM required)
 
 Codegen backends  --codegen NAME  (alias: --backend NAME)
   native      Fast incremental Danger dev compiler (legacy alias: `rattle`)
   native-o3   Optimized Danger native compiler (legacy alias: `rattle-o3`)
-  llvm        Danger MIR through LLVM -O3 + LTO (shipping speed)
-  rustc       Local Rust compiler (default Cargo fallback)
+  llvm        Danger MIR through LLVM -O3 + ThinLTO (default for `--release`)
+  rustc       Local Rust compiler (default for plain Cargo projects without a Danger port)
   go          Local Go compiler (default for go.mod and .go; compiles .dg via -overlay)
 
 A bare danger build of one Cargo package uses llvm. A virtual workspace,

@@ -777,10 +777,14 @@ if [ -s "$dir/native-links.txt" ]; then
     case "$mac_cpu" in
       ""|armv*|arm64*|native) mac_cpu=apple-m1 ;;
     esac
+    mac_link_lto=()
+    if [ "${DANGER_NO_LTO:-0}" != 1 ]; then
+      mac_link_lto=(-flto=thin)
+    fi
     if [ -s "$out/$program.hosted.rsp" ]; then
-      "$clang" -O3 -mcpu="$mac_cpu" @"$out/$program.hosted.rsp" ${native_args[@]+"${native_args[@]}"} -lpthread -lm -o "$output"
+      "$clang" -O3 -mcpu="$mac_cpu" ${mac_link_lto[@]+"${mac_link_lto[@]}"} @"$out/$program.hosted.rsp" ${native_args[@]+"${native_args[@]}"} -lpthread -lm -o "$output"
     else
-      "$clang" -O3 -mcpu="$mac_cpu" "$out/$program.hosted.o" ${native_args[@]+"${native_args[@]}"} -lpthread -lm -o "$output"
+      "$clang" -O3 -mcpu="$mac_cpu" ${mac_link_lto[@]+"${mac_link_lto[@]}"} "$out/$program.hosted.o" ${native_args[@]+"${native_args[@]}"} -lpthread -lm -o "$output"
     fi
   elif [ -s "$out/$program.hosted.rsp" ]; then
     link_lto_args=()

@@ -110,13 +110,12 @@ if [ "$(uname -s)" = Darwin ] && [ "$target" = aarch64 ] && [ -z "$verdict" ] &&
     mac_emit_opts+=(--hosted)
   fi
   "$tool" emit "${program[@]}" "${mac_emit_opts[@]}" ${emit_options[@]+"${emit_options[@]}"} --output "$output.ll"
+  mac_lto_flags=()
   if [ "$lto" = true ] && [ "$opt" != 0 ] && [ "$opt" != 1 ]; then
-    "$clang" -O"$opt" -mcpu="$mac_cpu" -fPIC -Wno-override-module -emit-llvm -c "$output.ll" -o "$output.opt.bc"
-    "$clang" -O"$opt" -mcpu="$mac_cpu" -fPIC -Wno-override-module -c "$output.opt.bc" -o "$output.program.o"
-  else
-    "$clang" -O"$opt" -mcpu="$mac_cpu" -fPIC -Wno-override-module -c "$output.ll" -o "$output.program.o"
+    mac_lto_flags=(-flto=thin)
   fi
-  hosted_flags=(-mcpu="$mac_cpu" -O2 -fPIC -fno-stack-protector)
+  "$clang" -O"$opt" -mcpu="$mac_cpu" ${mac_lto_flags[@]+"${mac_lto_flags[@]}"} -fPIC -Wno-override-module -c "$output.ll" -o "$output.program.o"
+  hosted_flags=(-mcpu="$mac_cpu" -O2 ${mac_lto_flags[@]+"${mac_lto_flags[@]}"} -fPIC -fno-stack-protector)
   [ "$unwind" = false ] || hosted_flags+=(-DRATTLE_UNWINDS -funwind-tables)
   [ "$library" = false ] || hosted_flags+=(-DRATTLE_LIBRARY)
   "$clang" "${hosted_flags[@]}" -c "$here/runtime/hosted.c" -o "$output.hosted.o"
@@ -129,7 +128,11 @@ if [ "$(uname -s)" = Darwin ] && [ "$target" = aarch64 ] && [ -z "$verdict" ] &&
       ld -r "$output.program.o" "$output.hosted.o" -o "$output"
     fi
   else
-    "$clang" -O"$opt" -mcpu="$mac_cpu" "$output.program.o" "$output.hosted.o" -lpthread -o "$output"
+    mac_link_lto=()
+    if [ "${#mac_lto_flags[@]}" -gt 0 ]; then
+      mac_link_lto=(-flto=thin)
+    fi
+    "$clang" -O"$opt" -mcpu="$mac_cpu" ${mac_link_lto[@]+"${mac_link_lto[@]}"} "$output.program.o" "$output.hosted.o" -lpthread -o "$output"
   fi
   exit 0
 fi
