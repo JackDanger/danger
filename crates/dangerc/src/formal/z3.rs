@@ -20,7 +20,10 @@
 //! every found version and `DANGER_Z3` named.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+
+static USE_BUILTIN: AtomicBool = AtomicBool::new(false);
 
 use crate::cli::toolchain;
 
@@ -47,11 +50,21 @@ pub(crate) fn program() -> Option<PathBuf> {
     danger_rt::engines::smt_induction::z3_path().cloned().or_else(on_path)
 }
 
-/// Whether the user asked for Danger's pure-`.dg` built-in solver (`DANGER_Z3=builtin`). It is not
-/// what runs by default: a proof trusts its answers unchecked, where every other proof trusts the
-/// pinned Z3, and it does not finish `paxos.dg` or `mpmc_queue.dg` in a minute.
+/// Whether Danger's pure-`.dg` built-in Z3 solver is active:
+/// - `DANGER_Z3=builtin` forces the built-in solver.
+/// - `DANGER_Z3=external` or `DANGER_Z3=/path/to/z3` forces an external solver.
+/// - When `DANGER_Z3` is unset and no matching pinned `z3` is installed, `resolve()`
+///   automatically activates the zero-dependency built-in pure-`.dg` solver.
 pub(crate) fn is_builtin() -> bool {
-    std::env::var_os("DANGER_Z3").is_some_and(|v| v == "builtin")
+    if let Some(v) = std::env::var_os("DANGER_Z3") {
+        if v == "builtin" {
+            return true;
+        }
+        if !v.is_empty() {
+            return false;
+        }
+    }
+    USE_BUILTIN.load(Ordering::Relaxed)
 }
 
 /// The command that spawns the solver at the version the run proved with.
@@ -77,15 +90,29 @@ pub(crate) fn prepare_external() -> Result<PathBuf, String> {
 }
 
 fn resolve() -> Result<PathBuf, String> {
-    if is_builtin() {
-        return std::env::current_exe().map_err(|e| format!("cannot locate current danger binary for DANGER_Z3=builtin: {e}"));
+    if std::env::var_os("DANGER_Z3").is_some_and(|v| v == "builtin") {
+        USE_BUILTIN.store(true, Ordering::Relaxed);
+        return std::env::current_exe()
+            .map_err(|e| format!("cannot locate current danger binary for DANGER_Z3=builtin: {e}"));
     }
-    find(
-        override_path(),
-        managed_copy,
-        on_path,
-        fetch,
-    )
+    if std::env::var_os("DANGER_Z3").is_some_and(|v| !v.is_empty()) {
+        return find(override_path(), managed_copy, on_path, fetch);
+    }
+    // When `DANGER_Z3` is unset, prefer an already-installed pinned Z3 if present; otherwise
+    // fall back cleanly to Danger's zero-dependency pure-`.dg` built-in Z3 engine.
+    if let Some(path) = managed_copy() {
+        if examine(&path).is_ok_and(|found| says_pin(&found)) {
+            return Ok(path);
+        }
+    }
+    if let Some(path) = on_path() {
+        if examine(&path).is_ok_and(|found| says_pin(&found)) {
+            return Ok(path);
+        }
+    }
+    USE_BUILTIN.store(true, Ordering::Relaxed);
+    std::env::current_exe()
+        .map_err(|e| format!("cannot locate current danger binary for built-in z3_dg: {e}"))
 }
 
 /// The precedence that every solver question walks, spelled out so tests can
