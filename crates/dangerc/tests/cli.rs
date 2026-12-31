@@ -3658,3 +3658,47 @@ spec AuthCheck {{
         assert!(err.contains(reason), "{decl}: {err}");
     }
 }
+
+#[test]
+fn array_slot_dispatch_words_keep_slice_digest_stable_on_dead_edits() {
+    let p = Project::new("slice-array-slot");
+    let prog = |dead_body: &str| {
+        format!(
+            r#"
+fn f0() -> u64 {{ 0 }}
+fn f1() -> u64 {{ 1 }}
+fn dead() -> u64 {{ {dead_body} }}
+fn dispatch(m: u64) -> u64 {{
+    match m {{
+        0 => f0(),
+        1 => f1(),
+        2 => dead(),
+        _ => 0,
+    }}
+}}
+spec S {{
+    var mode: [u64; 2] = [0, 0];
+    var out: u64 = 0;
+    action set(slot: usize in 0..2) {{
+        mode[slot] = 1;
+        out = dispatch(mode[slot]);
+    }}
+    action run(slot: usize in 0..2) {{
+        match mode[slot] {{
+            0 => {{ out = f0(); }}
+            1 => {{ out = f1(); }}
+            2 => {{ out = dead(); }}
+            _ => {{}}
+        }}
+    }}
+    invariant ok: out < 5;
+}}
+"#
+        )
+    };
+    p.file("a.dg", &prog("9"));
+    p.file("b.dg", &prog("42"));
+    let da = stdout(p.run(&["digest", "a.dg", "--claim", "ok", "--spec", "S"]));
+    let db = stdout(p.run(&["digest", "b.dg", "--claim", "ok", "--spec", "S"]));
+    assert_eq!(da, db, "editing unreachable dead() branch should not change slice digest");
+}

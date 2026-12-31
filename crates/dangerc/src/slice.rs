@@ -636,6 +636,14 @@ impl Dom {
 /// The names a fold may replace by their value.
 type Consts = HashMap<String, Val>;
 type Doms = HashMap<String, BTreeSet<Val>>;
+type ArrayDoms = HashMap<String, Vec<Dom>>;
+
+const MAX_ARRAY_SLOTS: usize = 64;
+const ARRAY_MUT_METHODS: &[&str] = &[
+    "swap", "fill", "fill_with", "sort", "sort_unstable", "sort_by", "sort_by_key",
+    "reverse", "rotate_left", "rotate_right", "copy_from_slice", "clone_from_slice",
+    "swap_with_slice", "copy_within",
+];
 
 fn int_literal(text: &str) -> Option<u128> {
     let t: String = text.chars().filter(|c| *c != '_').collect();
@@ -853,11 +861,133 @@ fn strip_parens(mut tokens: &[Token]) -> &[Token] {
     tokens
 }
 
-fn eval_over_doms(tokens: &[Token], consts: &Consts, doms: &Doms) -> Option<BTreeSet<Val>> {
+fn strip_as_usize(tokens: &[Token]) -> &[Token] {
+    if tokens.len() >= 3 && tokens[tokens.len() - 2].is("as") && tokens[tokens.len() - 1].is("usize") {
+        strip_parens(&tokens[..tokens.len() - 2])
+    } else {
+        tokens
+    }
+}
+
+fn is_pure_index_expr(tokens: &[Token]) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    for (i, t) in tokens.iter().enumerate() {
+        if t.kind == Kind::Punct && matches!(t.text.as_str(), ";" | "{" | "}" | "=" | "!" | "&" | "|" | "->" | "=>") {
+            return false;
+        }
+        if t.is_ident() && tokens.get(i + 1).is_some_and(|n| n.is("(") || n.is("!")) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_pure_array_read(tokens: &[Token], arrays: &ArrayDoms) -> bool {
+    let s = strip_parens(tokens);
+    s.len() >= 4
+        && s[0].is_ident()
+        && arrays.contains_key(&s[0].text)
+        && s[1].is("[")
+        && past_group(s, 1) == s.len()
+        && is_pure_index_expr(&s[2..s.len() - 1])
+}
+
+fn array_slot_dom(slots: &[Dom], idx_tokens: &[Token], consts: &Consts, doms: &Doms, arrays: &ArrayDoms) -> Dom {
+    let idx_dom = eval_dom(strip_as_usize(idx_tokens), consts, doms, arrays);
+    let mut out = Dom::Empty;
+    if let Some(indices) = idx_dom.as_finite() {
+        if indices.iter().all(|v| matches!(v, Val::Int(k) if (*k as usize) < slots.len())) {
+            for v in indices {
+                if let Val::Int(k) = v {
+                    out.join(&slots[*k as usize]);
+                }
+            }
+            return out;
+        }
+    }
+    for slot in slots {
+        out.join(slot);
+    }
+    out
+}
+
+fn parse_array_len(ty: &[Token], consts: &Consts) -> Option<usize> {
+    if ty.len() < 4 || !ty[0].is("[") || !ty[ty.len() - 1].is("]") || past_group(ty, 0) != ty.len() {
+        return None;
+    }
+    let parts = split_top(&ty[1..ty.len() - 1], ";")?;
+    let [elem, len_toks] = parts.as_slice() else { return None };
+    if !matches!(elem, [t] if t.is_ident() && PRIMITIVES.contains(&t.text.as_str())) {
+        return None;
+    }
+    match evaluate(len_toks, consts)? {
+        Val::Int(n) if n >= 1 && n as usize <= MAX_ARRAY_SLOTS => Some(n as usize),
+        _ => None,
+    }
+}
+
+fn parse_array_rhs(rhs: &[Token], len: usize, consts: &Consts, doms: &Doms, arrays: &ArrayDoms) -> Option<Vec<Dom>> {
+    let s = strip_parens(rhs);
+    if s.len() < 2 || !s[0].is("[") || !s[s.len() - 1].is("]") || past_group(s, 0) != s.len() {
+        return None;
+    }
+    let inner = &s[1..s.len() - 1];
+    if let Some(parts) = split_top(inner, ";") {
+        if let [elem, count] = parts.as_slice() {
+            if evaluate(count, consts) == Some(Val::Int(len as u128)) {
+                let d = eval_dom(elem, consts, doms, arrays);
+                return Some(vec![d; len]);
+            }
+            return None;
+        }
+    }
+    let mut parts = split_top(inner, ",")?;
+    if parts.last().is_some_and(|p| p.is_empty()) {
+        parts.pop();
+    }
+    if parts.len() != len {
+        return None;
+    }
+    Some(parts.into_iter().map(|p| eval_dom(p, consts, doms, arrays)).collect())
+}
+
+fn parse_array_spec_var_init(ty: &[Token], init: &[Token], consts: &Consts, empty_doms: &Doms) -> Option<Vec<Dom>> {
+    let len = parse_array_len(ty, consts)?;
+    let empty_arrays = HashMap::new();
+    Some(parse_array_rhs(init, len, consts, empty_doms, &empty_arrays).unwrap_or_else(|| vec![Dom::Top; len]))
+}
+
+fn array_doms_in(tokens: &[Token], arrays: &ArrayDoms) -> ArrayDoms {
+    if arrays.is_empty() {
+        return HashMap::new();
+    }
+    const BEFORE: &[&str] = &[".", "::", "let", "mut", "ref", "const", "static", "fn", "for", "|", "var", "struct", "enum", "union", "type", "trait", "mod", "macro_rules", "action", "@", "$"];
+    const AFTER: &[&str] = &[":", "@", "in", "|", "(", "!", "::"];
+    let mut out = HashMap::new();
+    let mut blocked = BTreeSet::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if !t.is_ident() || !arrays.contains_key(&t.text) {
+            continue;
+        }
+        let before = i.checked_sub(1).map(|j| &tokens[j]);
+        let after = tokens.get(i + 1);
+        if before.is_some_and(|b| b.kind != Kind::Literal && BEFORE.contains(&b.text.as_str())) || after.is_some_and(|a| a.kind != Kind::Literal && AFTER.contains(&a.text.as_str())) {
+            blocked.insert(t.text.clone());
+        } else {
+            out.insert(t.text.clone(), arrays[&t.text].clone());
+        }
+    }
+    out.retain(|k, _| !blocked.contains(k));
+    out
+}
+
+fn eval_over_doms(tokens: &[Token], consts: &Consts, doms: &Doms, arrays: &ArrayDoms) -> Option<BTreeSet<Val>> {
     if let Some(v) = evaluate(tokens, consts) {
         return Some(BTreeSet::from([v]));
     }
-    if doms.is_empty() {
+    if doms.is_empty() && arrays.is_empty() {
         return None;
     }
     let stripped = strip_parens(tokens);
@@ -866,10 +996,55 @@ fn eval_over_doms(tokens: &[Token], consts: &Consts, doms: &Doms) -> Option<BTre
             return doms.get(&t.text).filter(|s| !s.is_empty()).cloned();
         }
     }
+    let mut rewritten: Vec<Token> = Vec::new();
+    let mut local_doms: Doms = doms.clone();
     let mut vars: Vec<String> = Vec::new();
-    for (i, t) in tokens.iter().enumerate() {
-        if t.is_ident() && !matches!(t.text.as_str(), "true" | "false") && doms.contains_key(&t.text) && !consts.contains_key(&t.text) {
-            let before = i.checked_sub(1).map(|j| &tokens[j]);
+    let mut arr_keys: Vec<(Vec<Token>, String)> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        let before = i.checked_sub(1).map(|j| &tokens[j]);
+        if !arrays.is_empty()
+            && t.is_ident()
+            && arrays.contains_key(&t.text)
+            && !before.is_some_and(|b| b.is(".") || b.is("::"))
+            && tokens.get(i + 1).is_some_and(|n| n.is("["))
+        {
+            let close = past_group(tokens, i + 1);
+            let idx_tokens = &tokens[i + 2..close - 1];
+            if !is_pure_index_expr(idx_tokens) {
+                return None;
+            }
+            let slice = &tokens[i..close];
+            let placeholder = if let Some((_, name)) = arr_keys.iter().find(|(prev, _)| prev.len() == slice.len() && prev.iter().zip(slice).all(|(a, b)| a.text == b.text && a.kind == b.kind)) {
+                name.clone()
+            } else {
+                let d = array_slot_dom(&arrays[&t.text], idx_tokens, consts, doms, arrays);
+                let vals = d.as_finite()?.clone();
+                let name = format!("__arr_{}", arr_keys.len());
+                local_doms.insert(name.clone(), vals);
+                arr_keys.push((slice.to_vec(), name.clone()));
+                vars.push(name.clone());
+                name
+            };
+            rewritten.push(ident(&placeholder));
+            i = close;
+            continue;
+        }
+        rewritten.push(t.clone());
+        i += 1;
+    }
+    let eval_slice = if arr_keys.is_empty() { tokens } else { &rewritten };
+    if arr_keys.len() == 1 && strip_parens(eval_slice).len() == 1 {
+        return local_doms.get(&arr_keys[0].1).cloned();
+    }
+    for (i, t) in eval_slice.iter().enumerate() {
+        if t.is_ident()
+            && !matches!(t.text.as_str(), "true" | "false")
+            && local_doms.contains_key(&t.text)
+            && !consts.contains_key(&t.text)
+        {
+            let before = i.checked_sub(1).map(|j| &eval_slice[j]);
             if before.is_some_and(|b| b.is(".") || b.is("::")) {
                 return None;
             }
@@ -881,7 +1056,7 @@ fn eval_over_doms(tokens: &[Token], consts: &Consts, doms: &Doms) -> Option<BTre
     if vars.is_empty() || vars.len() > 2 {
         return None;
     }
-    let product: usize = vars.iter().try_fold(1usize, |acc, v| acc.checked_mul(doms[v].len()))?;
+    let product: usize = vars.iter().try_fold(1usize, |acc, v| acc.checked_mul(local_doms[v].len()))?;
     if product == 0 || product > MAX_DOM {
         return None;
     }
@@ -889,17 +1064,17 @@ fn eval_over_doms(tokens: &[Token], consts: &Consts, doms: &Doms) -> Option<BTre
     let mut env = consts.clone();
     match vars.as_slice() {
         [v0] => {
-            for &val0 in &doms[v0] {
+            for &val0 in &local_doms[v0] {
                 env.insert(v0.clone(), val0);
-                out.insert(evaluate(tokens, &env)?);
+                out.insert(evaluate(eval_slice, &env)?);
             }
         }
         [v0, v1] => {
-            for &val0 in &doms[v0] {
+            for &val0 in &local_doms[v0] {
                 env.insert(v0.clone(), val0);
-                for &val1 in &doms[v1] {
+                for &val1 in &local_doms[v1] {
                     env.insert(v1.clone(), val1);
-                    out.insert(evaluate(tokens, &env)?);
+                    out.insert(evaluate(eval_slice, &env)?);
                 }
             }
         }
@@ -908,8 +1083,8 @@ fn eval_over_doms(tokens: &[Token], consts: &Consts, doms: &Doms) -> Option<BTre
     (out.len() <= MAX_DOM).then_some(out)
 }
 
-fn eval_dom(tokens: &[Token], consts: &Consts, doms: &Doms) -> Dom {
-    match eval_over_doms(tokens, consts, doms) {
+fn eval_dom(tokens: &[Token], consts: &Consts, doms: &Doms, arrays: &ArrayDoms) -> Dom {
+    match eval_over_doms(tokens, consts, doms, arrays) {
         Some(s) if !s.is_empty() && s.len() <= MAX_DOM => Dom::Finite(s),
         _ => Dom::Top,
     }
@@ -937,7 +1112,7 @@ fn doms_in(tokens: &[Token], doms: &Doms) -> Doms {
 }
 
 /// A condition (or a bracketed part of one) folded: see above.
-fn fold_condition(tokens: &[Token], consts: &Consts, doms: &Doms) -> Folded {
+fn fold_condition(tokens: &[Token], consts: &Consts, doms: &Doms, arrays: &ArrayDoms) -> Folded {
     let untouched = || Folded::Expr(tokens.to_vec());
     let Some(disjuncts) = split_top(tokens, "||") else { return untouched() };
     let mut kept: Vec<Vec<Token>> = Vec::new();
@@ -946,11 +1121,11 @@ fn fold_condition(tokens: &[Token], consts: &Consts, doms: &Doms) -> Folded {
         let mut all: Vec<Vec<Token>> = Vec::new();
         let mut value = None;
         for c in conjuncts {
-            let folded = match eval_over_doms(c, consts, doms) {
+            let folded = match eval_over_doms(c, consts, doms, arrays) {
                 Some(vals) if vals.iter().all(|v| matches!(v, Val::Bool(true))) => Folded::Const(true),
                 Some(vals) if vals.iter().all(|v| matches!(v, Val::Bool(false))) => Folded::Const(false),
                 Some(vals) if vals.iter().all(|v| matches!(v, Val::Int(_))) => return untouched(),
-                _ if c.len() >= 2 && c[0].is("(") && past_group(c, 0) == c.len() => match fold_condition(&c[1..c.len() - 1], consts, doms) {
+                _ if c.len() >= 2 && c[0].is("(") && past_group(c, 0) == c.len() => match fold_condition(&c[1..c.len() - 1], consts, doms, arrays) {
                     Folded::Const(b) => Folded::Const(b),
                     Folded::Expr(inner) => Folded::Expr([vec![punct("(")], inner, vec![punct(")")]].concat()),
                 },
@@ -1177,7 +1352,7 @@ fn parse_match_arms(body: &[Token]) -> Option<Vec<MatchArm<'_>>> {
     (!arms.is_empty()).then_some(arms)
 }
 
-fn fold_match(tokens: &[Token], at: usize, consts: &Consts, doms: &Doms) -> Option<(Vec<Token>, usize)> {
+fn fold_match(tokens: &[Token], at: usize, consts: &Consts, doms: &Doms, arrays: &ArrayDoms) -> Option<(Vec<Token>, usize)> {
     if at > 0 && (tokens[at - 1].is(".") || tokens[at - 1].is("::")) {
         return None;
     }
@@ -1207,10 +1382,10 @@ fn fold_match(tokens: &[Token], at: usize, consts: &Consts, doms: &Doms) -> Opti
         return None;
     }
     let pure_ident = matches!(strip_parens(scrutinee), [t] if t.is_ident() && doms.contains_key(&t.text));
-    if evaluate(scrutinee, consts).is_none() && !pure_ident {
+    if evaluate(scrutinee, consts).is_none() && !pure_ident && !is_pure_array_read(scrutinee, arrays) {
         return None;
     }
-    let scrut_dom = eval_dom(scrutinee, consts, doms).as_finite()?.clone();
+    let scrut_dom = eval_dom(scrutinee, consts, doms, arrays).as_finite()?.clone();
     let arms = parse_match_arms(&tokens[b + 1..body_end - 1])?;
     let mut remaining = scrut_dom;
     let mut kept: Vec<(MatchArm<'_>, Vec<Token>)> = Vec::new();
@@ -1224,7 +1399,7 @@ fn fold_match(tokens: &[Token], at: usize, consts: &Consts, doms: &Doms) -> Opti
         if arm.guard.is_none() {
             remaining.retain(|&v| matches!(pat_match(arm.pat, v), PatMatch::NoMatch | PatMatch::Unknown));
         }
-        let folded_body = fold_tokens(arm.body, consts, doms);
+        let folded_body = fold_tokens(arm.body, consts, doms, arrays);
         kept.push((arm, folded_body));
     }
     if kept.is_empty() {
@@ -1256,9 +1431,9 @@ fn fold_match(tokens: &[Token], at: usize, consts: &Consts, doms: &Doms) -> Opti
     Some((out, body_end))
 }
 
-/// `tokens` with each `if` and `match` that `consts` and `doms` decide folded: see above.
-fn fold_tokens(tokens: &[Token], consts: &Consts, doms: &Doms) -> Vec<Token> {
-    if consts.is_empty() && doms.is_empty() {
+/// `tokens` with each `if` and `match` that `consts`, `doms` and `arrays` decide folded: see above.
+fn fold_tokens(tokens: &[Token], consts: &Consts, doms: &Doms, arrays: &ArrayDoms) -> Vec<Token> {
+    if consts.is_empty() && doms.is_empty() && arrays.is_empty() {
         return tokens.to_vec();
     }
     let mut out = Vec::with_capacity(tokens.len());
@@ -1272,14 +1447,14 @@ fn fold_tokens(tokens: &[Token], consts: &Consts, doms: &Doms) -> Vec<Token> {
             continue;
         }
         if tokens[i].is("if") {
-            if let Some((folded, end)) = fold_if(tokens, i, consts, doms) {
+            if let Some((folded, end)) = fold_if(tokens, i, consts, doms, arrays) {
                 out.extend(folded);
                 i = end;
                 continue;
             }
         }
         if tokens[i].is("match") {
-            if let Some((folded, end)) = fold_match(tokens, i, consts, doms) {
+            if let Some((folded, end)) = fold_match(tokens, i, consts, doms, arrays) {
                 out.extend(folded);
                 i = end;
                 continue;
@@ -1292,7 +1467,7 @@ fn fold_tokens(tokens: &[Token], consts: &Consts, doms: &Doms) -> Vec<Token> {
 }
 
 /// The `if` (and its `else` chain) at `at`, folded, and the index past it; `None` to leave it.
-fn fold_if(tokens: &[Token], at: usize, consts: &Consts, doms: &Doms) -> Option<(Vec<Token>, usize)> {
+fn fold_if(tokens: &[Token], at: usize, consts: &Consts, doms: &Doms, arrays: &ArrayDoms) -> Option<(Vec<Token>, usize)> {
     const NOT_IN_CONDITION: &[&str] = &["let", "if", "match", "loop", "while", "for", "move", "return", "break", "continue", "async", "unsafe", "|", "=", "=>", "..", "..=", "...", ";"];
     let mut b = at + 1;
     loop {
@@ -1318,24 +1493,24 @@ fn fold_if(tokens: &[Token], at: usize, consts: &Consts, doms: &Doms) -> Option<
     if !tokens.get(block_end - 1).is_some_and(|t| t.is("}")) {
         return None;
     }
-    let then = [vec![punct("{")], fold_tokens(&tokens[b + 1..block_end - 1], consts, doms), vec![punct("}")]].concat();
+    let then = [vec![punct("{")], fold_tokens(&tokens[b + 1..block_end - 1], consts, doms, arrays), vec![punct("}")]].concat();
     let (otherwise, end) = if tokens.get(block_end).is_some_and(|t| t.is("else")) {
         let e = block_end + 1;
         if tokens.get(e).is_some_and(|t| t.is("if")) {
-            fold_if(tokens, e, consts, doms)?
+            fold_if(tokens, e, consts, doms, arrays)?
         } else if tokens.get(e).is_some_and(|t| t.is("{")) {
             let g = past_group(tokens, e);
             if !tokens.get(g - 1).is_some_and(|t| t.is("}")) {
                 return None;
             }
-            ([vec![punct("{")], fold_tokens(&tokens[e + 1..g - 1], consts, doms), vec![punct("}")]].concat(), g)
+            ([vec![punct("{")], fold_tokens(&tokens[e + 1..g - 1], consts, doms, arrays), vec![punct("}")]].concat(), g)
         } else {
             return None;
         }
     } else {
         (Vec::new(), block_end)
     };
-    let folded = match fold_condition(&tokens[at + 1..b], consts, doms) {
+    let folded = match fold_condition(&tokens[at + 1..b], consts, doms, arrays) {
         Folded::Const(true) => then,
         // A statement that does nothing: gone, as if it had never been written.
         Folded::Const(false) if otherwise.is_empty() && (at == 0 || [";", "{", "}"].iter().any(|t| tokens[at - 1].is(t))) => Vec::new(),
@@ -1484,6 +1659,7 @@ fn scan_rhs_end(tokens: &[Token], from: usize) -> usize {
 fn widen_all_in_tokens(
     tokens: &[Token],
     spec_vars: &mut HashMap<String, Dom>,
+    spec_arrays: &mut ArrayDoms,
     fn_sigs: &HashMap<String, FnSig>,
     fn_params: &mut HashMap<String, Vec<Dom>>,
     reachable_fns: &mut BTreeSet<String>,
@@ -1494,6 +1670,9 @@ fn widen_all_in_tokens(
         }
         if let Some(d) = spec_vars.get_mut(&t.text) {
             *d = Dom::Top;
+        }
+        if let Some(slots) = spec_arrays.get_mut(&t.text) {
+            slots.fill(Dom::Top);
         }
         if fn_sigs.contains_key(&t.text) {
             reachable_fns.insert(t.text.clone());
@@ -1509,8 +1688,10 @@ fn scan_code_effects(
     tokens: &[Token],
     consts: &Consts,
     env: &Doms,
+    array_env: &ArrayDoms,
     scan_writes: bool,
     spec_vars: &mut HashMap<String, Dom>,
+    spec_arrays: &mut ArrayDoms,
     fn_sigs: &HashMap<String, FnSig>,
     fn_params: &mut HashMap<String, Vec<Dom>>,
     reachable_fns: &mut BTreeSet<String>,
@@ -1520,7 +1701,7 @@ fn scan_code_effects(
         let t = &tokens[i];
         if t.is_ident() && tokens.get(i + 1).is_some_and(|n| n.is("!")) && tokens.get(i + 2).is_some_and(is_open) {
             let end = past_group(tokens, i + 2);
-            widen_all_in_tokens(&tokens[i + 2..end], spec_vars, fn_sigs, fn_params, reachable_fns);
+            widen_all_in_tokens(&tokens[i + 2..end], spec_vars, spec_arrays, fn_sigs, fn_params, reachable_fns);
             i = end;
             continue;
         }
@@ -1537,8 +1718,73 @@ fn scan_code_effects(
                     spec_vars.insert(t.text.clone(), Dom::Top);
                 } else if tokens.get(i + 1).is_some_and(|n| n.is("=")) {
                     let rhs_end = scan_rhs_end(tokens, i + 2);
-                    let d = eval_dom(&tokens[i + 2..rhs_end], consts, env);
+                    let d = eval_dom(&tokens[i + 2..rhs_end], consts, env, array_env);
                     spec_vars.get_mut(&t.text).unwrap().join(&d);
+                }
+            }
+        }
+        if scan_writes && spec_arrays.contains_key(&t.text) {
+            let blocked_prev = prev.is_some_and(|p| p.kind != Kind::Literal && NOT_VAR_BEFORE.contains(&p.text.as_str()));
+            if !blocked_prev {
+                let ref_taken = prev.is_some_and(|p| p.is("&")) || (i >= 2 && tokens[i - 2].is("&") && tokens[i - 1].is("mut"));
+                if tokens.get(i + 1).is_some_and(|n| n.is("[")) {
+                    let close = past_group(tokens, i + 1);
+                    let idx_tokens = &tokens[i + 2..close - 1];
+                    let op = tokens.get(close);
+                    let is_compound = op.is_some_and(|n| n.kind != Kind::Literal && COMPOUND_ASSIGN.contains(&n.text.as_str()));
+                    let is_assign = op.is_some_and(|n| n.is("="));
+                    if ref_taken || is_compound || is_assign {
+                        let rhs_dom = if is_assign {
+                            let rhs_end = scan_rhs_end(tokens, close + 1);
+                            eval_dom(&tokens[close + 1..rhs_end], consts, env, array_env)
+                        } else {
+                            Dom::Top
+                        };
+                        let idx_dom = if is_pure_index_expr(idx_tokens) {
+                            eval_dom(strip_as_usize(idx_tokens), consts, env, array_env)
+                        } else {
+                            Dom::Top
+                        };
+                        let slots = spec_arrays.get_mut(&t.text).unwrap();
+                        if let Some(indices) = idx_dom.as_finite() {
+                            if indices.iter().all(|v| matches!(v, Val::Int(k) if (*k as usize) < slots.len())) {
+                                for v in indices {
+                                    if let Val::Int(k) = v {
+                                        slots[*k as usize].join(&rhs_dom);
+                                    }
+                                }
+                            } else {
+                                for s in slots.iter_mut() {
+                                    s.join(&rhs_dom);
+                                }
+                            }
+                        } else {
+                            for s in slots.iter_mut() {
+                                s.join(&rhs_dom);
+                            }
+                        }
+                    }
+                } else if ref_taken {
+                    spec_arrays.get_mut(&t.text).unwrap().fill(Dom::Top);
+                } else if tokens.get(i + 1).is_some_and(|n| n.is("=")) {
+                    let rhs_end = scan_rhs_end(tokens, i + 2);
+                    let len = spec_arrays[&t.text].len();
+                    let parsed = parse_array_rhs(&tokens[i + 2..rhs_end], len, consts, env, array_env);
+                    let slots = spec_arrays.get_mut(&t.text).unwrap();
+                    match parsed {
+                        Some(new_slots) => {
+                            for (dst, src) in slots.iter_mut().zip(&new_slots) {
+                                dst.join(src);
+                            }
+                        }
+                        None => slots.fill(Dom::Top),
+                    }
+                } else if tokens.get(i + 1).is_some_and(|n| n.is(".")) {
+                    if let Some(m) = tokens.get(i + 2).filter(|m| m.is_ident()) {
+                        if ARRAY_MUT_METHODS.contains(&m.text.as_str()) || m.text.contains("mut") {
+                            spec_arrays.get_mut(&t.text).unwrap().fill(Dom::Top);
+                        }
+                    }
                 }
             }
         }
@@ -1566,7 +1812,7 @@ fn scan_code_effects(
                         let target = fn_params.get_mut(&t.text).unwrap();
                         for (j, arg) in args.iter().enumerate() {
                             if !sig.pinned_top[j] {
-                                let d = eval_dom(arg, consts, env);
+                                let d = eval_dom(arg, consts, env, array_env);
                                 target[j].join(&d);
                             }
                         }
@@ -1585,7 +1831,7 @@ fn scan_code_effects(
 
 fn fold_spec_pieces(pieces: &[Piece], sel: &Selection) -> Vec<Piece> {
     let consts = consts_of(pieces, sel);
-    let base = fold_pieces(pieces, &consts, &HashMap::new(), &HashMap::new());
+    let base = fold_pieces(pieces, &consts, &HashMap::new(), &HashMap::new(), &HashMap::new());
     let Some(spec_name) = sel.spec else { return base };
     let Some(spec_piece) = base.iter().find(|p| p.kind == "spec" && p.name.as_deref() == Some(spec_name)) else {
         return base;
@@ -1619,7 +1865,9 @@ fn fold_spec_pieces(pieces: &[Piece], sel: &Selection) -> Vec<Piece> {
         }
     }
     let empty_doms = Doms::new();
+    let empty_arrays = HashMap::new();
     let mut spec_vars: HashMap<String, Dom> = HashMap::new();
+    let mut spec_arrays: ArrayDoms = HashMap::new();
     for m in &spec_piece.members {
         if m.kind != "var" {
             continue;
@@ -1631,11 +1879,12 @@ fn fold_spec_pieces(pieces: &[Piece], sel: &Selection) -> Vec<Piece> {
         let Some(eq) = m.tokens.iter().position(|t| t.is("=")) else { continue };
         let Some(colon) = m.tokens[..eq].iter().position(|t| t.is(":")) else { continue };
         let ty = &m.tokens[colon + 1..eq];
-        if !matches!(ty, [t] if t.is_ident() && PRIMITIVES.contains(&t.text.as_str())) {
-            continue;
-        }
         let end = m.tokens[eq + 1..].iter().position(|t| t.is(";")).map_or(m.tokens.len(), |p| eq + 1 + p);
-        spec_vars.insert(name.to_owned(), eval_dom(&m.tokens[eq + 1..end], &consts, &empty_doms));
+        if matches!(ty, [t] if t.is_ident() && PRIMITIVES.contains(&t.text.as_str())) {
+            spec_vars.insert(name.to_owned(), eval_dom(&m.tokens[eq + 1..end], &consts, &empty_doms, &empty_arrays));
+        } else if let Some(slots) = parse_array_spec_var_init(ty, &m.tokens[eq + 1..end], &consts, &empty_doms) {
+            spec_arrays.insert(name.to_owned(), slots);
+        }
     }
     let mut fn_counts: HashMap<String, usize> = HashMap::new();
     for p in &base {
@@ -1686,12 +1935,13 @@ fn fold_spec_pieces(pieces: &[Piece], sel: &Selection) -> Vec<Piece> {
             }
         }
         let mut next_spec = spec_vars.clone();
+        let mut next_arrays = spec_arrays.clone();
         let mut next_fn = fn_params.clone();
         let mut next_reach = reachable_fns.clone();
         let mut seen_non_fn: BTreeSet<usize> = BTreeSet::new();
         let mut non_fn_queue: Vec<String> = Vec::new();
         for constraint in &sel.constraints {
-            scan_code_effects(constraint, &consts, &empty_doms, false, &mut next_spec, &fn_sigs, &mut next_fn, &mut next_reach);
+            scan_code_effects(constraint, &consts, &empty_doms, &empty_arrays, false, &mut next_spec, &mut next_arrays, &fn_sigs, &mut next_fn, &mut next_reach);
             non_fn_queue.extend(referenced(constraint));
         }
         for m in &spec_piece.members {
@@ -1700,19 +1950,20 @@ fn fold_spec_pieces(pieces: &[Piece], sel: &Selection) -> Vec<Piece> {
             }
             let c_in = consts_in(&m.tokens, &consts);
             let mut d_in = doms_in(&m.tokens, &cur_spec_doms);
+            let a_in = array_doms_in(&m.tokens, &spec_arrays);
             let body_tokens;
             let scan_slice = if m.kind == "action" {
                 let (p_doms, start) = parse_action_param_doms(&m.tokens, &consts);
                 for (pk, pv) in p_doms {
                     d_in.insert(pk, pv);
                 }
-                body_tokens = fold_tokens(&m.tokens[start..], &c_in, &d_in);
+                body_tokens = fold_tokens(&m.tokens[start..], &c_in, &d_in, &a_in);
                 &body_tokens[..]
             } else {
-                body_tokens = fold_tokens(&m.tokens, &c_in, &d_in);
+                body_tokens = fold_tokens(&m.tokens, &c_in, &d_in, &a_in);
                 &body_tokens[..]
             };
-            scan_code_effects(scan_slice, &consts, &d_in, m.kind == "action", &mut next_spec, &fn_sigs, &mut next_fn, &mut next_reach);
+            scan_code_effects(scan_slice, &consts, &d_in, &a_in, m.kind == "action", &mut next_spec, &mut next_arrays, &fn_sigs, &mut next_fn, &mut next_reach);
             non_fn_queue.extend(referenced(scan_slice));
         }
         for fname in &reachable_fns {
@@ -1720,8 +1971,8 @@ fn fold_spec_pieces(pieces: &[Piece], sel: &Selection) -> Vec<Piece> {
             let p = &base[sig.idx];
             let c_in = consts_in(&p.tokens[sig.body_start..], &consts);
             let d_in = cur_fn_doms.get(fname).map(|env| doms_in(&p.tokens[sig.body_start..], env)).unwrap_or_default();
-            let folded_body = fold_tokens(&p.tokens[sig.body_start..], &c_in, &d_in);
-            scan_code_effects(&folded_body, &consts, &d_in, false, &mut next_spec, &fn_sigs, &mut next_fn, &mut next_reach);
+            let folded_body = fold_tokens(&p.tokens[sig.body_start..], &c_in, &d_in, &empty_arrays);
+            scan_code_effects(&folded_body, &consts, &d_in, &empty_arrays, false, &mut next_spec, &mut next_arrays, &fn_sigs, &mut next_fn, &mut next_reach);
             non_fn_queue.extend(referenced(&folded_body));
         }
         while let Some(name) = non_fn_queue.pop() {
@@ -1741,11 +1992,12 @@ fn fold_spec_pieces(pieces: &[Piece], sel: &Selection) -> Vec<Piece> {
                 non_fn_queue.extend(referenced(&p.tokens));
             }
         }
-        if next_spec == spec_vars && next_fn == fn_params && next_reach == reachable_fns {
+        if next_spec == spec_vars && next_arrays == spec_arrays && next_fn == fn_params && next_reach == reachable_fns {
             converged = true;
             break;
         }
         spec_vars = next_spec;
+        spec_arrays = next_arrays;
         fn_params = next_fn;
         reachable_fns = next_reach;
     }
@@ -1767,18 +2019,19 @@ fn fold_spec_pieces(pieces: &[Piece], sel: &Selection) -> Vec<Piece> {
             final_fn_doms.insert(fname.clone(), env);
         }
     }
-    fold_pieces(&base, &consts, &final_spec_doms, &final_fn_doms)
+    fold_pieces(&base, &consts, &final_spec_doms, &spec_arrays, &final_fn_doms)
 }
 
-/// `pieces` with what `consts` and `doms` decide folded in each that runs as code.
-fn fold_pieces(pieces: &[Piece], consts: &Consts, spec_doms: &Doms, fn_doms: &HashMap<String, Doms>) -> Vec<Piece> {
+/// `pieces` with what `consts`, `doms` and `arrays` decide folded in each that runs as code.
+fn fold_pieces(pieces: &[Piece], consts: &Consts, spec_doms: &Doms, spec_arrays: &ArrayDoms, fn_doms: &HashMap<String, Doms>) -> Vec<Piece> {
+    let empty_arrays = HashMap::new();
     pieces
         .iter()
         .map(|p| {
             if matches!(p.kind.as_str(), "macro_rules" | "param" | "variant" | "model" | "use" | "#!" | "?" | "mod") {
                 return p.clone();
             }
-            let members = fold_pieces(&p.members, consts, spec_doms, fn_doms);
+            let members = fold_pieces(&p.members, consts, spec_doms, spec_arrays, fn_doms);
             let tokens = if p.kind == "spec" {
                 p.tokens.clone()
             } else if p.kind == "fn" {
@@ -1787,20 +2040,21 @@ fn fold_pieces(pieces: &[Piece], consts: &Consts, spec_doms: &Doms, fn_doms: &Ha
                         let c_in = consts_in(&p.tokens[sig.body_start..], consts);
                         let d_in = doms_in(&p.tokens[sig.body_start..], d_src);
                         let mut out = p.tokens[..sig.body_start].to_vec();
-                        out.extend(fold_tokens(&p.tokens[sig.body_start..], &c_in, &d_in));
+                        out.extend(fold_tokens(&p.tokens[sig.body_start..], &c_in, &d_in, &empty_arrays));
                         out
                     } else {
                         let c_in = consts_in(&p.tokens, consts);
-                        fold_tokens(&p.tokens, &c_in, &HashMap::new())
+                        fold_tokens(&p.tokens, &c_in, &HashMap::new(), &empty_arrays)
                     }
                 } else {
                     let c_in = consts_in(&p.tokens, consts);
-                    fold_tokens(&p.tokens, &c_in, &HashMap::new())
+                    fold_tokens(&p.tokens, &c_in, &HashMap::new(), &empty_arrays)
                 }
             } else {
                 let c_in = consts_in(&p.tokens, consts);
                 let d_in = doms_in(&p.tokens, spec_doms);
-                fold_tokens(&p.tokens, &c_in, &d_in)
+                let a_in = array_doms_in(&p.tokens, spec_arrays);
+                fold_tokens(&p.tokens, &c_in, &d_in, &a_in)
             };
             Piece { kind: p.kind.clone(), name: p.name.clone(), tokens, members }
         })
@@ -1830,5 +2084,84 @@ mod tests {
         assert!(!imp.contains(&"for".to_string()));
         let names = referenced(&crate::lexer::lex("f(\"{LIMIT} and {{x}} {0}\")").unwrap());
         assert_eq!(names, ["f", "LIMIT", "x"]);
+    }
+
+    #[test]
+    fn array_slot_dispatch_folds_and_widens_soundly() {
+        let src = r#"
+            fn f0() -> u64 { 0 }
+            fn f1() -> u64 { 1 }
+            fn dead() -> u64 { 9 }
+            fn dispatch(m: u64) -> u64 {
+                match m {
+                    0 => f0(),
+                    1 => f1(),
+                    2 => dead(),
+                    _ => 0,
+                }
+            }
+            spec S {
+                var mode: [u64; 2] = [0, 0];
+                var out: u64 = 0;
+                action set(slot: usize in 0..2) {
+                    mode[slot] = 1;
+                    out = dispatch(mode[slot]);
+                }
+                action run(slot: usize in 0..2) {
+                    match mode[slot] {
+                        0 => { out = f0(); }
+                        1 => { out = f1(); }
+                        2 => { out = dead(); }
+                        _ => {}
+                    }
+                }
+                invariant ok: out < 5;
+            }
+        "#;
+        let sel = Selection {
+            spec: Some("S"),
+            mode: Mode::Check,
+            variants: &[],
+            params: HashMap::new(),
+            constraints: Vec::new(),
+            fixed: String::new(),
+            called: None,
+            pinned: BTreeSet::new(),
+            fold: true,
+        };
+        let has_unit = |s: &Slice, name: &str| s.units.iter().any(|(l, _)| l == name);
+        let s = slice(&pieces(src), "ok", &sel).unwrap();
+        assert!(!has_unit(&s, "fn dead"), "expected dead() to be pruned: {:?}", s.units.iter().map(|(l, _)| l).collect::<Vec<_>>());
+        assert!(has_unit(&s, "fn f0") && has_unit(&s, "fn f1"));
+
+        let slot_src = r#"
+            fn dead() -> u64 { 9 }
+            fn live() -> u64 { 2 }
+            spec S {
+                var mode: [u64; 2] = [0, 2];
+                var out: u64 = 0;
+                action run() {
+                    if mode[0] == 2 { out = dead(); }
+                    if mode[1] == 2 { out = live(); }
+                }
+                invariant ok: out < 10;
+            }
+        "#;
+        let s2 = slice(&pieces(slot_src), "ok", &sel).unwrap();
+        assert!(!has_unit(&s2, "fn dead"), "slot 0 cannot be 2: {:?}", s2.units.iter().map(|(l, _)| l).collect::<Vec<_>>());
+        assert!(has_unit(&s2, "fn live"), "slot 1 can be 2: {:?}", s2.units.iter().map(|(l, _)| l).collect::<Vec<_>>());
+
+        for widen in [
+            "let _ = &mut mode;",
+            "mode[0] += 1;",
+            "mode.swap(0, 1);",
+            "let mode = [2u64, 2]; if mode[0] == 2 { out = live(); }",
+        ] {
+            let widened = format!(
+                "fn live() -> u64 {{ 2 }} spec S {{ var mode: [u64; 2] = [0, 2]; var out: u64 = 0; action run() {{ {widen} if mode[0] == 2 {{ out = live(); }} }} invariant ok: out < 10; }}"
+            );
+            let sw = slice(&pieces(&widened), "ok", &sel).unwrap();
+            assert!(has_unit(&sw, "fn live"), "must widen soundly for `{widen}`");
+        }
     }
 }
