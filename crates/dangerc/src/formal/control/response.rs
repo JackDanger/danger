@@ -227,7 +227,6 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
     if every.len() > pins.len() {
         turns.push((every, false));
     }
-    let meter = Meter::new(super::solver::scale(MOST), all.guard);
     let overflows = if unwrapped { [Overflow::Excluded, Overflow::Wraps] } else { [Overflow::Wraps, Overflow::Excluded] };
     let mut tired = false;
     let mut turns: Vec<_> = turns.into_iter().filter_map(|(pinned, arbitrary)| Some((each(program, property, promise, &pinned, arbitrary)?, pinned))).collect();
@@ -246,9 +245,8 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
             }
             let modes: &[bool] = if !all.helpers.is_empty() || seeds.is_some() || goals.len() > 1 { &[true, false] } else { &[false] };
             for &lean in modes {
-                let turn_meter = (!lean && modes.len() > 1).then(|| Meter::new(super::solver::scale(MOST), all.guard));
-                let active_meter = turn_meter.as_ref().unwrap_or(&meter);
-                let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (overflow, lean), seeds, active_meter)).collect();
+                let turn_meter = Meter::new(super::solver::scale(MOST), all.guard);
+                let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (overflow, lean), seeds, &turn_meter)).collect();
                 match found {
                     Ok(found) if n == 1 && more => {
                         kept = Some(found);
@@ -256,8 +254,8 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
                     }
                     Ok(found) => return Ok(together(found, property, program)),
                     Err(Halt::Failed(_)) => {}
-                    Err(Halt::Work) if turn_meter.is_some() => tired = true,
                     Err(Halt::Work) if kept.is_some() => break 'turns,
+                    Err(Halt::Work) => tired = true,
                     Err(halt) => return Err(halt),
                 }
             }
