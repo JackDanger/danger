@@ -1976,6 +1976,10 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
                 // Mostly it is, and then the proof with sizes held is what counts.
                 let is_hopeless = |all: &mut Attempts<'_, '_>| -> Result<bool, Halt> {
                     if let Some(beside) = beside {
+                        // It failed beside all of these already.
+                        if wide.iter().all(|fact| beside.contains(fact)) {
+                            return Ok(true);
+                        }
                         let taken = beside.into_iter().chain(wide.iter().cloned()).collect();
                         if all.doubt(taken, false, seeds, share)?.is_some() {
                             return Ok(true);

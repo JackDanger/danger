@@ -739,6 +739,8 @@ fn an_outline_at_every_size_waits_for_the_lemma_that_counts() {
     let trace = String::from_utf8_lossy(&out.stderr);
     let asked: Vec<&str> = trace.lines().filter_map(|l| l.strip_prefix("danger prove: attempt with an outline")?.split(", overflow").next()).collect();
     assert_eq!(asked, [" at a few claims"], "{trace}");
+    // No fact found with the size held says anything new at every size, so the lemma is not asked about again.
+    assert!(!trace.contains("attempt at a few claims with facts taken for granted"), "{trace}");
     let whole = trace.lines().filter(|l| l.starts_with("danger prove: attempt at the built-in claims with PARTICIPANTS held,")).count();
     assert_eq!(whole, 1, "{trace}");
     let facts = |proof: &str| proof.lines().filter(|l| !l.starts_with("//")).collect::<Vec<_>>().join("\n").split("trail {").next().map(str::to_owned);
