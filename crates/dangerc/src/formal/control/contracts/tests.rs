@@ -696,6 +696,52 @@ fn equal_strides(n: u8) -> u8 {
 }
 
 #[test]
+fn inferred_loop_handles_symbolic_offsets_and_rejects_overflow() {
+    let prog = parse_prog(r#"
+#[requires(n <= (u64::MAX - bias) / 2)]
+#[ensures(|result| result == 2 * n + bias)]
+fn double_with_bias(n: u64, bias: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut j: u64 = bias;
+    while i < n { i += 1; j += 2; }
+    j
+}
+
+#[requires(start <= n && n - start <= (u64::MAX - bias) / 2)]
+#[ensures(|result| result == (n - start) * 2 + bias)]
+fn shifted_with_symbolic_start_and_bias(start: u64, n: u64, bias: u64) -> u64 {
+    let mut i: u64 = start;
+    let mut j: u64 = bias;
+    while i < n { i += 1; j += 2; }
+    j
+}
+
+#[ensures(|result| result == 2 * n + bias)]
+fn double_with_bias_unchecked(n: u64, bias: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut j: u64 = bias;
+    while i < n { i += 1; j += 2; }
+    j
+}
+
+#[requires(bias >= 254)]
+#[ensures(|result| result == 2 + bias)]
+fn double_with_bias_overflows(bias: u8) -> u8 {
+    let mut i: u8 = 0;
+    let mut j: u8 = bias;
+    while i < 1 { i += 1; j += 2; }
+    j
+}
+"#);
+    let report = verify("symbolic-offsets", &prog, &[]);
+    assert!(report.proved.contains("double_with_bias"), "{:?}", report.results);
+    assert!(report.proved.contains("shifted_with_symbolic_start_and_bias"), "{:?}", report.results);
+    assert!(!report.proved.contains("double_with_bias_unchecked"), "{:?}", report.results);
+    let overflows = report.results.iter().find(|r| r.name == "double_with_bias_overflows").unwrap();
+    assert!(matches!(overflows.verdict, ContractVerdict::Broken { kind: "overflow", .. }), "{overflows:?}");
+}
+
+#[test]
 fn inferred_loop_checks_the_stride_origin_and_overflow() {
     let prog = parse_prog(r#"
 #[ensures(|ret| ret == 8)]

@@ -51,6 +51,11 @@ fn stride(name: &str, op: &str, rhs: &Expr) -> Option<i128> {
     }
 }
 
+enum Origin {
+    Lit(u64),
+    Sym(String),
+}
+
 // Canonicalize the observed origin (x0, y0) by moving backwards in
 // steps of (1, factor) while both components stay nonnegative. This also
 // represents a negative intercept without an overflowing intermediate:
@@ -106,6 +111,68 @@ fn affine(
     Some(LoopClause { line, text, expr })
 }
 
+fn symbolic_affine(
+    line: u32,
+    x: &Expr,
+    y: &Expr,
+    bits: u32,
+    factor: i128,
+    x0: Option<Origin>,
+    y0: Option<Origin>,
+) -> Option<LoopClause> {
+    match (&x0, &y0) {
+        (Some(Origin::Lit(a)), Some(Origin::Lit(b))) => return affine(line, x, y, bits, factor, Some((*a, *b))),
+        (None, None) => return affine(line, x, y, bits, factor, None),
+        _ => {}
+    }
+    let (ExprKind::Name(i), ExprKind::Name(j)) = (&*x.kind, &*y.kind) else { return None };
+    let max = (1_i128 << bits) - 1;
+    if !(1..=max).contains(&factor) {
+        return None;
+    }
+    let x_origin = x0.unwrap_or(Origin::Lit(0));
+    let y_origin = y0.unwrap_or(Origin::Lit(0));
+    let mut text = String::new();
+    let dx_expr = match &x_origin {
+        Origin::Lit(0) => i.clone(),
+        Origin::Lit(b) => {
+            text.push_str(&format!("{i} >= {b} && "));
+            format!("({i} - {b})")
+        }
+        Origin::Sym(start) => {
+            text.push_str(&format!("{i} >= {start} && "));
+            format!("({i} - {start})")
+        }
+    };
+    if factor == 1 {
+        match &y_origin {
+            Origin::Lit(0) => {}
+            Origin::Lit(o) => text.push_str(&format!("{dx_expr} <= {} && ", max - i128::from(*o))),
+            Origin::Sym(bias) => text.push_str(&format!("{dx_expr} <= {max} - {bias} && ")),
+        }
+    } else {
+        match &y_origin {
+            Origin::Lit(o) => text.push_str(&format!("{dx_expr} <= {} && ", (max - i128::from(*o)) / factor)),
+            Origin::Sym(bias) => text.push_str(&format!("{dx_expr} <= ({max} - {bias}) / {factor} && ")),
+        }
+    }
+    text.push_str(&format!("{j} == {dx_expr}"));
+    if factor != 1 {
+        text.push_str(&format!(" * {factor}"));
+    }
+    match &y_origin {
+        Origin::Lit(0) => {}
+        Origin::Lit(o) => text.push_str(&format!(" + {o}")),
+        Origin::Sym(bias) => text.push_str(&format!(" + {bias}")),
+    }
+    let mut tokens = crate::lexer::lex(&text).ok()?;
+    for token in &mut tokens {
+        token.line = line;
+    }
+    let expr = super::super::syntax::expression(&tokens, line).ok()?;
+    Some(LoopClause { line, text, expr })
+}
+
 // Only accept assignments whose writes are evident from their left sides.
 // In particular, never carry a borrow or an effectful guard through havoc.
 fn arithmetic(e: &Expr) -> bool {
@@ -128,6 +195,27 @@ impl Eval<'_> {
     fn initial_word(&self, name: &str) -> Option<u64> {
         let Val::Int { t, .. } = self.scopes.iter().rev().find_map(|s| s.get(name))? else { return None };
         self.terms.as_bv(*t)
+    }
+
+    fn initial_origin(&self, name: &str, written: &[&str]) -> Option<Origin> {
+        if let Some(v) = self.initial_word(name) {
+            return Some(Origin::Lit(v));
+        }
+        let Val::Int { signed, t } = self.scopes.iter().rev().find_map(|s| s.get(name))? else {
+            return None;
+        };
+        let (signed, t) = (*signed, *t);
+        for scope in self.scopes.iter().rev() {
+            for (p, val) in scope {
+                if p == name || written.contains(&p.as_str()) {
+                    continue;
+                }
+                if matches!(val, Val::Int { signed: ps, t: pt } if *ps == signed && *pt == t) {
+                    return Some(Origin::Sym(p.clone()));
+                }
+            }
+        }
+        None
     }
 
     pub(super) fn infer_while(&mut self, guard: &Expr, body: &Block, spec: &LoopSpec, line: u32) -> Option<LoopSpec> {
@@ -177,12 +265,20 @@ impl Eval<'_> {
             [a, b].iter().any(|e| matches!(&*e.kind, ExprKind::Name(n) if n == *name))
         })?;
         let (bits, signed) = self.integer(counter)?;
-        for (other, value) in writes {
+        let written: Vec<&str> = writes.iter().map(|(n, _)| n.as_str()).collect();
+        for &(other, value) in &writes {
             if other != counter && self.integer(other) == Some((bits, signed)) {
                 let relation = match (strides[counter], strides[other]) {
                     (Some(dx), Some(dy)) if !signed && dy.checked_rem(dx) == Some(0) => {
-                        let origin = self.initial_word(counter).zip(self.initial_word(other));
-                        affine(line, var, value, bits, dy / dx, origin)
+                        symbolic_affine(
+                            line,
+                            var,
+                            value,
+                            bits,
+                            dy / dx,
+                            self.initial_origin(counter, &written),
+                            self.initial_origin(other, &written),
+                        )
                     }
                     _ => None,
                 };

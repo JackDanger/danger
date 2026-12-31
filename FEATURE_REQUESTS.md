@@ -240,11 +240,6 @@ Where one does not hold yet, the gap is a request below.
   [the proof track](docs/proof-track.md) keeps defined behavior and positive controls
   produce the justified attributes.
 
-- **Infer symbolic offsets between counters.** [The induction guide](docs/formal-induction.md#inferring-loop-invariants-in-function-contracts)
-  shows how `danger prove double.rs` handles `j` starting at one. Done when
-  `j` can start at a parameter `bias` and prove `result == 2 * n + bias` under
-  `n <= (u64::MAX - bias) / 2` without a manual invariant.
-
 - **Extend [Cargo contracts](docs/formal-induction.md#rust-contracts-in-a-cargo-workspace) to imports.**
   Path-only workspaces now support proof, audit and a checked `build --release --contracts`.
   Done when renamed imports, selected features, receivers and mixed Rust/model packages
