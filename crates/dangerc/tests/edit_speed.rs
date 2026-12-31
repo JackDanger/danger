@@ -545,6 +545,12 @@ fn an_edit_of_a_large_package_is_quick() {
             ["pub static COUNT_@: u64 = 5 + @;\n\npub fn uses_static() -> u64 {\n    COUNT_@\n}\n\nimpl<T: Measure + Clone> Store<T> {", made],
         ),
         (
+            "another name for an async function",
+            "m339.rs",
+            [store, made],
+            ["async fn later_@(x: u64) -> u64 {\n    x + @\n}\n\npub fn size_later() -> usize {\n    std::mem::size_of_val(&later_@(3)).min(1)\n}\n\nimpl<T: Measure + Clone> Store<T> {", made],
+        ),
+        (
             "a comment on a type, and a lint",
             "m335.rs",
             [store, "pub enum Shape {"],
