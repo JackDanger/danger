@@ -689,6 +689,9 @@ struct Heard {
     overflow: Overflow,
     /// Per goal index, cached `(cells, claim)` readings.
     goals: Vec<Vec<(Vec<T>, Claim)>>,
+    consistent: HashMap<Keys, Vec<T>>,
+    balanced: HashMap<Vec<usize>, Vec<T>>,
+    genuine: HashMap<(usize, Vec<T>), Vec<T>>,
 }
 
 /// Which claims are read as hypotheses.
@@ -1588,7 +1591,14 @@ impl Search<'_, '_> {
         if self.heard.len() == HEARD {
             self.heard.remove(0);
         }
-        self.heard.push(Heard { state: state.clone(), overflow, goals: vec![Vec::new(); self.goals.len()] });
+        self.heard.push(Heard {
+            state: state.clone(),
+            overflow,
+            goals: vec![Vec::new(); self.goals.len()],
+            consistent: HashMap::new(),
+            balanced: HashMap::new(),
+            genuine: HashMap::new(),
+        });
         self.heard.len() - 1
     }
 
@@ -1689,7 +1699,7 @@ impl Search<'_, '_> {
         }
         let mut net_roots: Vec<T> = roots.to_vec();
         net_roots.extend(known.iter().flatten().copied());
-        let mut network = self.network(pre, keys, &net_roots)?;
+        let mut network = self.network_in(place, pre, keys, &net_roots)?;
         network.extend(witnessed);
         Ok(Assumed { known, members, network, spilled })
     }
@@ -1918,21 +1928,64 @@ impl Search<'_, '_> {
 
     /// What holds of the network of `state` by construction, at the messages in `keys`.
     fn network(&mut self, state: &State, keys: &Keys, roots: &[T]) -> Result<Vec<T>, Halt> {
+        if self.system.world.mail.families.is_empty() {
+            return Ok(Vec::new());
+        }
+        let place = self.heard_slot(state, Overflow::Wraps);
+        self.network_in(place, state, keys, roots)
+    }
+
+    fn network_in(&mut self, place: usize, state: &State, keys: &Keys, roots: &[T]) -> Result<Vec<T>, Halt> {
         let world = &self.system.world;
         let mail = &world.mail;
         if mail.families.is_empty() {
             return Ok(Vec::new());
         }
         let families = mail.touched(world, &self.terms, state, roots, keys);
-        let mut out = mail.consistent(world, &mut self.terms, state, keys);
-        out.extend(mail.balanced(world, &mut self.terms, state, &families));
-        let mut e = Eval::new(world, &mut self.terms, state.clone());
+        let mut out = if let Some(cached) = self.heard[place].consistent.get(keys) {
+            cached.clone()
+        } else {
+            let mut computed = mail.consistent(world, &mut self.terms, state, keys);
+            computed.retain(|t| self.terms.as_bool(*t) != Some(true));
+            self.heard[place].consistent.insert(keys.clone(), computed.clone());
+            computed
+        };
+        let fam_key: Vec<usize> = families.iter().copied().collect();
+        if let Some(cached) = self.heard[place].balanced.get(&fam_key) {
+            out.extend(cached.iter().copied());
+        } else {
+            let mut computed = mail.balanced(world, &mut self.terms, state, &families);
+            computed.retain(|t| self.terms.as_bool(*t) != Some(true));
+            out.extend(computed.iter().copied());
+            self.heard[place].balanced.insert(fam_key, computed);
+        }
+        let mut misses = Vec::new();
         for k in 0..mail.families.len() {
             for key in keys.get(&group(k)).into_iter().flatten() {
-                out.extend(e.genuine(k, key, 0)?);
+                if !self.heard[place].genuine.contains_key(&(k, key.clone())) {
+                    misses.push((k, key.clone()));
+                }
             }
         }
-        out.retain(|t| self.terms.as_bool(*t) != Some(true));
+        if !misses.is_empty() {
+            let mut e = Eval::new(world, &mut self.terms, state.clone());
+            let mut fresh = Vec::with_capacity(misses.len());
+            for (k, key) in misses {
+                let mut computed = e.genuine(k, &key, 0)?;
+                computed.retain(|t| e.terms.as_bool(*t) != Some(true));
+                fresh.push(((k, key), computed));
+            }
+            for (k, v) in fresh {
+                self.heard[place].genuine.insert(k, v);
+            }
+        }
+        for k in 0..mail.families.len() {
+            for key in keys.get(&group(k)).into_iter().flatten() {
+                if let Some(cached) = self.heard[place].genuine.get(&(k, key.clone())) {
+                    out.extend(cached.iter().copied());
+                }
+            }
+        }
         Ok(out)
     }
 

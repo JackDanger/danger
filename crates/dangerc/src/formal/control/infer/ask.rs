@@ -2,6 +2,8 @@
 //! last in parts and by cases.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
 
 use super::super::solver::{labelled, number, Ask, Halt, Meter, Solver, Verdict};
 use super::super::saved::trail;
@@ -376,24 +378,42 @@ impl Search<'_, '_> {
         Ok(shown)
     }
 
-    /// Asks for each of `asked` what [`Self::excluded`] is about to ask, all at once.
-    pub(super) fn excluded_ahead(&mut self, given: &[T], asked: &[&[T]]) {
-        if asked.len() < 2 || std::thread::available_parallelism().map_or(1, usize::from) < 2 {
-            return;
+    /// Asks for each present entry in `asked` what [`Self::excluded`] is about to ask, all at once.
+    pub(super) fn excluded_ahead(&mut self, given: &[T], asked: &[Option<&[T]>]) -> Vec<Option<(bool, Meter)>> {
+        let non_empty = asked.iter().filter(|a| a.is_some()).count();
+        let avail = std::thread::available_parallelism().map_or(1, usize::from);
+        if non_empty < 2 || avail < 2 {
+            return (0..asked.len()).map(|_| None).collect();
         }
         self.terms.settle();
-        let meter = self.meter.apart(self.meter.left());
+        let out: Vec<Mutex<Option<(bool, Meter)>>> = (0..asked.len()).map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let workers = avail.min(8).min(non_empty);
         let now: &Self = self;
         std::thread::scope(|scope| {
-            for some in asked {
-                let meter = &meter;
-                scope.spawn(move || -> Result<bool, Halt> {
-                    let mut own = now.apart(meter);
-                    let mut z3 = own.solver()?;
-                    own.excluded(&mut z3, given, some)
+            for _ in 0..workers {
+                let out = &out;
+                let next = &next;
+                scope.spawn(move || {
+                    let mut z3 = match now.solver() {
+                        Ok(z3) => z3,
+                        Err(_) => return,
+                    };
+                    loop {
+                        let idx = next.fetch_add(1, Relaxed);
+                        let Some(slot) = asked.get(idx) else { break };
+                        let Some(some) = slot else { continue };
+                        let meter = now.meter.apart(now.meter.left());
+                        let mut own = now.apart(&meter);
+                        if let Ok(shown) = own.excluded(&mut z3, given, some) {
+                            *out[idx].lock().unwrap() = Some((shown, meter));
+                        }
+                    }
+                    now.solvers.lock().unwrap().push(z3);
                 });
             }
         });
+        out.into_iter().map(|m| m.into_inner().unwrap()).collect()
     }
 
     /// Notes for each of `shown` from which few of `given` and it z3 shows that not all are true, which it did with that work.

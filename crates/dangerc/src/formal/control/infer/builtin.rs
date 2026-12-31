@@ -4,7 +4,8 @@
 //! if every fact holds at a state, no step from it goes wrong, and so every fact holds after it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 use super::super::eval::{Eval, Kind, Reading, Site, State, Val};
 use super::super::mail::{group, Seen};
@@ -1006,6 +1007,11 @@ impl Search<'_, '_> {
         overflow: Overflow,
         deadlock: bool,
     ) -> Result<Vec<Builtin>, Halt> {
+        enum StopBuilt {
+            Ready { given: Vec<T>, lean_of: Vec<(T, usize)>, label: String },
+            WorkLimit(String),
+        }
+        type RunBuilt = Result<(Vec<StopBuilt>, Terms, bool), Halt>;
         let system = self.system;
         let (reached, unread) = self.walked();
         let known = Known { pool, alive, proving };
@@ -1018,6 +1024,7 @@ impl Search<'_, '_> {
         opening.extend(&system.starts);
         let base = opening.clone();
         self.passes(opening, &base, &asked(&system.start_sites), false, overflow, &mut gaps, " at program start")?;
+        let mut work_stops: Vec<(&Stop, Vec<Site>)> = Vec::new();
         for stop in &system.stops {
             let set = system.state.slots[stop.slot].set;
             let first = system.state.slots.iter().position(|s| s.set == set) == Some(stop.slot);
@@ -1028,27 +1035,126 @@ impl Search<'_, '_> {
             if stop_sites.is_empty() || stop_sites.iter().all(|s| self.terms.as_bool(s.when) == Some(false) || told(&mut gaps, s)) {
                 continue;
             }
-            let mut here = system.state.clone();
-            here.slots[stop.slot].pc = self.terms.bv(16, stop.from as u64);
-            let mut roots: Vec<T> = stop_sites.iter().map(|s| s.when).collect();
-            roots.extend(&stop.facts);
-            let label = self.step_label(stop);
-            let mut given = match self.around_with(&here, Some(stop), &groups, &known, &roots, overflow, &mut Keys::new()) {
-                Ok(given) => given,
-                Err(Halt::Work) => {
-                    for site in &stop_sites {
-                        if !told(&mut gaps, site) {
-                            gaps.push(work_gap(site, &label));
+            work_stops.push((stop, stop_sites));
+        }
+        let runs: Vec<&[(&Stop, Vec<Site>)]> = work_stops.chunk_by(|a, b| (a.0.slot, a.0.from) == (b.0.slot, b.0.from)).collect();
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(8).min(runs.len());
+        if workers >= 2 {
+            self.terms.settle();
+            let from = self.terms.len();
+            let has_leans = self.leans.is_some();
+            let (next, done) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+            let now: &Self = self;
+            let groups_ref = &groups;
+            let known_ref = &known;
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let next = &next;
+                    let done = &done;
+                    let runs = &runs;
+                    scope.spawn(move || {
+                        while let Some((k, run)) = {
+                            let k = next.fetch_add(1, Relaxed);
+                            runs.get(k).map(|run| (k, *run))
+                        } {
+                            let mut own = now.apart(now.meter);
+                            own.generic.clone_from(&now.generic);
+                            own.leans = has_leans.then(Leans::default);
+                            let built: Result<Vec<StopBuilt>, Halt> = run
+                                .iter()
+                                .map(|(stop, stop_sites)| {
+                                    let mut here = system.state.clone();
+                                    here.slots[stop.slot].pc = own.terms.bv(16, stop.from as u64);
+                                    let mut roots: Vec<T> = stop_sites.iter().map(|s| s.when).collect();
+                                    roots.extend(&stop.facts);
+                                    let label = own.step_label(stop);
+                                    match own.around_with(&here, Some(stop), groups_ref, known_ref, &roots, overflow, &mut Keys::new()) {
+                                        Ok(given) => {
+                                            let lean_of = own
+                                                .leans
+                                                .as_mut()
+                                                .map(|l| std::mem::take(&mut l.of).into_iter().collect())
+                                                .unwrap_or_default();
+                                            Ok(StopBuilt::Ready { given, lean_of, label })
+                                        }
+                                        Err(Halt::Work) => Ok(StopBuilt::WorkLimit(label)),
+                                        Err(halt) => Err(halt),
+                                    }
+                                })
+                                .collect();
+                            let made: RunBuilt = built.map(|entries| (entries, own.terms, own.seeks));
+                            done.lock().unwrap().push((k, made));
                         }
-                    }
+                    });
+                }
+            });
+            let mut done: Vec<(usize, RunBuilt)> = done.into_inner().unwrap();
+            done.sort_by_key(|(k, _)| *k);
+            let mut rest = Vec::with_capacity(done.len());
+            for (k, made) in done {
+                let (entries, terms, seeks) = made?;
+                let run = runs[k];
+                if run.iter().all(|(_, stop_sites)| {
+                    stop_sites.iter().all(|s| self.terms.as_bool(s.when) == Some(false) || told(&mut gaps, s))
+                }) {
+                    rest.push(terms);
                     continue;
                 }
-                Err(halt) => return Err(halt),
-            };
-            let mut base = system.shape.clone();
-            base.extend(stop.here.iter().chain(&stop.facts));
-            given.extend(stop.here.iter().chain(&stop.facts));
-            self.passes(given, &base, &stop_sites, true, overflow, &mut gaps, &label)?;
+                let renamed = self.terms.absorb(&terms, from);
+                self.seeks |= seeks;
+                for ((stop, stop_sites), entry) in run.iter().zip(entries) {
+                    if stop_sites.iter().all(|s| self.terms.as_bool(s.when) == Some(false) || told(&mut gaps, s)) {
+                        continue;
+                    }
+                    match entry {
+                        StopBuilt::WorkLimit(label) => {
+                            for site in stop_sites {
+                                if !told(&mut gaps, site) {
+                                    gaps.push(work_gap(site, &label));
+                                }
+                            }
+                        }
+                        StopBuilt::Ready { mut given, lean_of, label } => {
+                            for t in &mut given {
+                                *t = renamed.of(*t);
+                            }
+                            if let Some(leans) = self.leans.as_mut() {
+                                leans.of = lean_of.into_iter().map(|(t, k)| (renamed.of(t), k)).collect();
+                            }
+                            let mut base = system.shape.clone();
+                            base.extend(stop.here.iter().chain(&stop.facts));
+                            given.extend(stop.here.iter().chain(&stop.facts));
+                            self.passes(given, &base, stop_sites, true, overflow, &mut gaps, &label)?;
+                        }
+                    }
+                }
+                rest.push(terms);
+            }
+            Terms::discard(rest);
+        } else {
+            for (stop, stop_sites) in &work_stops {
+                let mut here = system.state.clone();
+                here.slots[stop.slot].pc = self.terms.bv(16, stop.from as u64);
+                let mut roots: Vec<T> = stop_sites.iter().map(|s| s.when).collect();
+                roots.extend(&stop.facts);
+                let label = self.step_label(stop);
+                let mut given = match self.around_with(&here, Some(stop), &groups, &known, &roots, overflow, &mut Keys::new()) {
+                    Ok(given) => given,
+                    Err(Halt::Work) => {
+                        for site in stop_sites {
+                            if !told(&mut gaps, site) {
+                                gaps.push(work_gap(site, &label));
+                            }
+                        }
+                        continue;
+                    }
+                    Err(halt) => return Err(halt),
+                };
+                let mut base = system.shape.clone();
+                base.extend(stop.here.iter().chain(&stop.facts));
+                given.extend(stop.here.iter().chain(&stop.facts));
+                self.passes(given, &base, stop_sites, true, overflow, &mut gaps, &label)?;
+            }
         }
         let evaluated = match self.predicates(start, cases, &groups, &known, overflow, &mut gaps) {
             Ok(eval) => eval,
@@ -1204,13 +1310,25 @@ impl Search<'_, '_> {
             ways.iter_mut().for_each(|way| way.push(victim));
             asked.push((set, ways));
         }
-        if trail::known() > 0 {
-            self.excluded_ahead(&given, &asked.iter().filter_map(|(_, ways)| Some(&ways.first()?[..])).collect::<Vec<_>>());
-        }
+        let mut prefetched = if trail::known() > 0 {
+            let firsts: Vec<Option<&[T]>> = asked.iter().map(|(_, ways)| ways.first().map(Vec::as_slice)).collect();
+            self.excluded_ahead(&given, &firsts).into_iter()
+        } else {
+            Vec::new().into_iter()
+        };
         let mut known = vec![false; asked.len()];
         for ((_, ways), known) in asked.iter().zip(&mut known) {
-            for way in ways {
-                *known = *known || self.excluded(&mut z3, &given, way)?;
+            let mut skip_first = false;
+            if let Some(Some((shown, meter))) = prefetched.next() {
+                self.meter.charge(meter.spent())?;
+                self.meter.absorb(&meter);
+                *known = shown;
+                skip_first = true;
+            }
+            if !*known {
+                for way in ways.iter().skip(usize::from(skip_first)) {
+                    *known = *known || self.excluded(&mut z3, &given, way)?;
+                }
             }
         }
         let mut turn = known.iter();
