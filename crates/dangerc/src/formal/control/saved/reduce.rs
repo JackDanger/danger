@@ -197,9 +197,15 @@ fn without(
     let mut changed: BTreeMap<usize, BTreeSet<Item>> = BTreeMap::new();
     let own = meter.apart(DROPPING.min(meter.left()));
     loop {
-        let shaken = needs.iter().enumerate().find(|(n, need)| {
-            need.owner.is_none_or(|o| !gone.contains(&o)) && !changed.get(n).unwrap_or(&need.used).is_disjoint(&gone)
-        });
+        let droppable = |owner: Option<Item>| matches!(owner, Some(fact) if text.contains_key(&fact) || matches!(fact, Item::Count(..)));
+        let is_shaken = |need: &Need<'_>, n: usize| {
+            need.owner.is_none_or(|o| !gone.contains(&o)) && !changed.get(&n).unwrap_or(&need.used).is_disjoint(&gone)
+        };
+        let shaken = needs
+            .iter()
+            .enumerate()
+            .find(|(n, need)| !droppable(need.owner) && is_shaken(need, *n))
+            .or_else(|| needs.iter().enumerate().find(|(n, need)| is_shaken(need, *n)));
         let Some((n, need)) = shaken else { return Ok(Some(changed)) };
         let before = own.spent();
         let shown = support(search, z3, &own, need, &left, &Cost { needed: &left, text });
@@ -463,9 +469,13 @@ enum Core {
 /// Those of `among` that prove `need`, and as much of the step as counts, if that is found without z3. With `glance`
 /// only if it is seen at once.
 fn seen(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, among: &BTreeSet<Item>, cost: &Cost<'_>, glance: bool) -> Result<Core, Halt> {
-    let terms = &search.terms;
     let mut from = assumed(search, need, among);
     from.sort_by_key(|(i, _)| cost.of(*i));
+    seen_from(search, z3, meter, need, &from, glance)
+}
+
+fn seen_from(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, from: &[(Item, T)], glance: bool) -> Result<Core, Halt> {
+    let terms = &search.terms;
     let base = parts(terms, &need.base);
     let (mut declared, mut text) = (Set::default(), String::new());
     let given = || base.iter().chain(from.iter().map(|(_, t)| t));
@@ -488,14 +498,14 @@ fn seen(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>
 
 /// Those of `among` that the solver says it used to prove `need`.
 fn core(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, among: &BTreeSet<Item>, cost: &Cost<'_>) -> Result<Core, Halt> {
-    let seen = seen(search, z3, meter, need, among, cost, false)?;
+    let mut from = assumed(search, need, among);
+    // A core keeps the first ones where it can.
+    from.sort_by_key(|(i, _)| cost.of(*i));
+    let seen = seen_from(search, z3, meter, need, &from, false)?;
     if !matches!(seen, Core::Unsaid) {
         return Ok(seen);
     }
     let terms = &search.terms;
-    let mut from = assumed(search, need, among);
-    // A core keeps the first ones where it can.
-    from.sort_by_key(|(i, _)| cost.of(*i));
     let (mut declared, mut text) = (Set::default(), String::from("(set-option :produce-unsat-cores true)\n(set-option :smt.core.minimize true)\n"));
     for t in need.base.iter().chain(from.iter().map(|(_, t)| t)).chain(&need.shown) {
         terms.declare(*t, &mut declared, &mut text);

@@ -126,11 +126,68 @@ impl Sat {
     }
 
     pub fn add(&mut self, lits: &[Lit]) {
-        self.back(0);
+        if !self.limits.is_empty() {
+            self.back(0);
+        }
         let mut adding = std::mem::take(&mut self.adding);
         adding.clear();
         self.added(lits, &mut adding);
         self.adding = adding;
+    }
+
+    #[inline]
+    pub fn add_bin(&mut self, a: Lit, b: Lit) {
+        self.add_small(&[a, b]);
+    }
+
+    #[inline]
+    pub fn add_3(&mut self, a: Lit, b: Lit, c: Lit) {
+        self.add_small(&[a, b, c]);
+    }
+
+    fn add_small(&mut self, lits: &[Lit]) {
+        if !self.limits.is_empty() {
+            self.back(0);
+        }
+        let mut uniq = [0u32; 3];
+        let mut n = 0;
+        for &l in lits {
+            let mut seen = false;
+            for &u in &uniq[..n] {
+                if u == (l ^ 1) {
+                    return;
+                }
+                if u == l {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                uniq[n] = l;
+                n += 1;
+            }
+        }
+        self.orig.push(n as u32);
+        self.orig.extend_from_slice(&uniq[..n]);
+        let mut open = [0u32; 3];
+        let mut m = 0;
+        for &l in &uniq[..n] {
+            match self.value[l as usize] {
+                1 => return,
+                0 => {
+                    open[m] = l;
+                    m += 1;
+                }
+                _ => {}
+            }
+        }
+        match m {
+            0 => self.broken = true,
+            1 => self.set(open[0], NONE),
+            _ => {
+                self.store(&open[..m], 0);
+            }
+        }
     }
 
     fn added(&mut self, lits: &[Lit], raw: &mut Vec<Lit>) {
@@ -280,63 +337,73 @@ impl Sat {
     /// Sets what follows from what is set. Returns a clause that it makes false, if there is one.
     fn propagate(&mut self) -> u32 {
         let mut conflict = NONE;
-        let depth = self.limits.len() as u32;
-        while conflict == NONE && self.head < self.trail.len() {
-            let gone = self.trail[self.head] ^ 1;
-            self.head += 1;
-            self.work += 1;
-            {
-                let bins = &self.bin_watches[gone as usize];
-                for watch in bins {
-                    match self.value[watch.other as usize] {
-                        1 => {}
-                        -1 => {
-                            conflict = watch.clause;
-                            break;
-                        }
-                        _ => set_lit(&mut self.value, &mut self.level, &mut self.reason, &mut self.trail, depth, watch.other, watch.clause),
+        let Sat { clauses, watches, bin_watches, value, level, reason, trail, limits, head, work, .. } = self;
+        let depth = limits.len() as u32;
+        while conflict == NONE && *head < trail.len() {
+            let gone = trail[*head] ^ 1;
+            *head += 1;
+            *work += 1;
+            for watch in &bin_watches[gone as usize] {
+                match value[watch.other as usize] {
+                    1 => {}
+                    -1 => {
+                        conflict = watch.clause;
+                        break;
                     }
+                    _ => set_lit(value, level, reason, trail, depth, watch.other, watch.clause),
                 }
             }
-            if conflict != NONE || self.watches[gone as usize].is_empty() {
+            if conflict != NONE || watches[gone as usize].is_empty() {
                 continue;
             }
-            let mut all = std::mem::take(&mut self.watches[gone as usize]);
+            let mut all = std::mem::take(&mut watches[gone as usize]);
             let len = all.len();
             let (mut from, mut to) = (0, 0);
             'next: while from < len {
                 let watch = all[from];
                 from += 1;
-                if self.value[watch.other as usize] == 1 {
+                if value[watch.other as usize] == 1 {
                     all[to] = watch;
                     to += 1;
                     continue;
                 }
-                self.work += 1;
+                *work += 1;
                 let at = watch.clause as usize;
-                let cl_len = self.clauses[at] as usize;
-                let cl = &mut self.clauses[at + 2..at + 2 + cl_len];
+                let cl_len = clauses[at] as usize;
+                let cl = &mut clauses[at + 2..at + 2 + cl_len];
                 if cl[0] == gone {
-                    cl.swap(0, 1);
+                    cl[0] = cl[1];
+                    cl[1] = gone;
                 }
                 let first = cl[0];
                 let kept = Watch { clause: watch.clause, other: first };
-                if self.value[first as usize] == 1 {
+                if value[first as usize] == 1 {
                     all[to] = kept;
                     to += 1;
                     continue;
                 }
-                for k in 2..cl_len {
-                    let l = cl[k];
-                    if self.value[l as usize] != -1 {
-                        cl.swap(1, k);
-                        self.watches[l as usize].push(kept);
+                if cl_len == 3 {
+                    let third = cl[2];
+                    if value[third as usize] != -1 {
+                        cl[1] = third;
+                        cl[2] = gone;
+                        watches[third as usize].push(kept);
                         continue 'next;
+                    }
+                } else {
+                    for k in 2..cl_len {
+                        let l = cl[k];
+                        if value[l as usize] != -1 {
+                            cl[1] = l;
+                            cl[k] = gone;
+                            watches[l as usize].push(kept);
+                            continue 'next;
+                        }
                     }
                 }
                 all[to] = kept;
                 to += 1;
-                if self.value[first as usize] == -1 {
+                if value[first as usize] == -1 {
                     conflict = watch.clause;
                     if from < len {
                         all.copy_within(from..len, to);
@@ -344,10 +411,10 @@ impl Sat {
                     }
                     break;
                 }
-                set_lit(&mut self.value, &mut self.level, &mut self.reason, &mut self.trail, depth, first, watch.clause);
+                set_lit(value, level, reason, trail, depth, first, watch.clause);
             }
             all.truncate(to);
-            self.watches[gone as usize] = all;
+            watches[gone as usize] = all;
         }
         conflict
     }
@@ -461,9 +528,12 @@ impl Sat {
         let mut gone: Vec<u32> = self.learned.iter().copied().filter(|c| self.clauses[*c as usize + 1] > 2).collect();
         gone.sort_by_key(|c| std::cmp::Reverse((self.clauses[*c as usize + 1], self.clauses[*c as usize], *c)));
         gone.truncate(gone.len() / 2);
-        gone.sort_unstable();
-        self.watches.iter_mut().for_each(|all| all.retain(|w| gone.binary_search(&w.clause).is_err()));
-        self.learned.retain(|c| gone.binary_search(c).is_err());
+        for c in gone {
+            self.clauses[c as usize] = 0;
+        }
+        let clauses = &self.clauses;
+        self.watches.iter_mut().for_each(|all| all.retain(|w| clauses[w.clause as usize] != 0));
+        self.learned.retain(|c| clauses[*c as usize] != 0);
     }
 
     fn touch(&mut self, v: u32) {
@@ -538,11 +608,19 @@ impl Sat {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RupWatch {
+    clause: u32,
+    other: Lit,
+}
+
 /// A checker that shares nothing with the search but the clauses.
 #[derive(Default)]
 struct Rup {
     clauses: Vec<u32>,
-    watches: Vec<Vec<u32>>,
+    watches: Vec<Vec<RupWatch>>,
+    bin_watches: Vec<Vec<RupWatch>>,
+    used: usize,
     val: Vec<i8>,
     trail: Vec<Lit>,
     head: usize,
@@ -569,44 +647,84 @@ impl Rup {
         self.head = mark;
     }
     fn propagate(&mut self) -> bool {
-        while self.head < self.trail.len() {
-            let gone = self.trail[self.head] ^ 1;
-            self.head += 1;
-            let mut all = std::mem::take(&mut self.watches[gone as usize]);
-            let (mut from, mut to, mut conflict) = (0, 0, false);
-            'next: while from < all.len() {
-                let c = all[from];
-                from += 1;
-                all[to] = c;
-                to += 1;
-                if conflict {
-                    continue;
-                }
-                let at = c as usize;
-                let len = self.clauses[at] as usize;
-                let start = at + 1;
-                if self.clauses[start] == gone {
-                    self.clauses.swap(start, start + 1);
-                }
-                let first = self.clauses[start];
-                if self.val[first as usize] == 1 {
-                    continue;
-                }
-                for k in start + 2..start + len {
-                    let l = self.clauses[k];
-                    if self.val[l as usize] != -1 {
-                        self.clauses.swap(start + 1, k);
-                        self.watches[l as usize].push(c);
-                        to -= 1;
-                        continue 'next;
+        let Rup { clauses, watches, bin_watches, val, trail, head, .. } = self;
+        while *head < trail.len() {
+            let gone = trail[*head] ^ 1;
+            *head += 1;
+            for watch in &bin_watches[gone as usize] {
+                match val[watch.other as usize] {
+                    1 => {}
+                    -1 => return false,
+                    _ => {
+                        val[watch.other as usize] = 1;
+                        val[(watch.other ^ 1) as usize] = -1;
+                        trail.push(watch.other);
                     }
                 }
-                if !self.set(first) {
-                    conflict = true;
+            }
+            if watches[gone as usize].is_empty() {
+                continue;
+            }
+            let mut all = std::mem::take(&mut watches[gone as usize]);
+            let len = all.len();
+            let (mut from, mut to, mut conflict) = (0, 0, false);
+            'next: while from < len {
+                let watch = all[from];
+                from += 1;
+                if val[watch.other as usize] == 1 {
+                    all[to] = watch;
+                    to += 1;
+                    continue;
                 }
+                let at = watch.clause as usize;
+                let cl_len = clauses[at] as usize;
+                let cl = &mut clauses[at + 1..at + 1 + cl_len];
+                if cl[0] == gone {
+                    cl[0] = cl[1];
+                    cl[1] = gone;
+                }
+                let first = cl[0];
+                let kept = RupWatch { clause: watch.clause, other: first };
+                if val[first as usize] == 1 {
+                    all[to] = kept;
+                    to += 1;
+                    continue;
+                }
+                if cl_len == 3 {
+                    let third = cl[2];
+                    if val[third as usize] != -1 {
+                        cl[1] = third;
+                        cl[2] = gone;
+                        watches[third as usize].push(kept);
+                        continue 'next;
+                    }
+                } else {
+                    for k in 2..cl_len {
+                        let l = cl[k];
+                        if val[l as usize] != -1 {
+                            cl[1] = l;
+                            cl[k] = gone;
+                            watches[l as usize].push(kept);
+                            continue 'next;
+                        }
+                    }
+                }
+                all[to] = kept;
+                to += 1;
+                if val[first as usize] == -1 {
+                    conflict = true;
+                    if from < len {
+                        all.copy_within(from..len, to);
+                        to += len - from;
+                    }
+                    break;
+                }
+                val[first as usize] = 1;
+                val[(first ^ 1) as usize] = -1;
+                trail.push(first);
             }
             all.truncate(to);
-            self.watches[gone as usize] = all;
+            watches[gone as usize] = all;
             if conflict {
                 return false;
             }
@@ -634,12 +752,20 @@ impl Rup {
         match open[..] {
             [] => false,
             [l] => self.set(l) && self.propagate(),
+            [a, b] => {
+                let at = self.clauses.len() as u32;
+                self.clauses.push(2);
+                self.clauses.extend_from_slice(&[a, b]);
+                self.bin_watches[a as usize].push(RupWatch { clause: at, other: b });
+                self.bin_watches[b as usize].push(RupWatch { clause: at, other: a });
+                true
+            }
             _ => {
                 let at = self.clauses.len() as u32;
                 self.clauses.push(open.len() as u32);
                 self.clauses.extend_from_slice(open);
-                self.watches[open[0] as usize].push(at);
-                self.watches[open[1] as usize].push(at);
+                self.watches[open[0] as usize].push(RupWatch { clause: at, other: open[1] });
+                self.watches[open[1] as usize].push(RupWatch { clause: at, other: open[0] });
                 true
             }
         }
@@ -652,9 +778,13 @@ fn verify_rup(rup: &mut Rup, vars: usize, orig: &[u32], proof: &[u32]) -> bool {
     rup.trail.clear();
     rup.head = 0;
     rup.val.clear();
-    rup.val.resize(2 * vars, 0);
-    rup.watches.iter_mut().for_each(Vec::clear);
-    rup.watches.resize_with(rup.watches.len().max(2 * vars), Vec::new);
+    let need = 2 * vars;
+    rup.val.resize(need, 0);
+    let old = rup.used.min(rup.watches.len());
+    rup.watches[..old].iter_mut().chain(&mut rup.bin_watches[..old]).for_each(Vec::clear);
+    rup.watches.resize_with(rup.watches.len().max(need), Vec::new);
+    rup.bin_watches.resize_with(rup.bin_watches.len().max(need), Vec::new);
+    rup.used = need;
     let mut i = 0;
     while i < orig.len() {
         let len = orig[i] as usize;
@@ -788,5 +918,51 @@ mod tests {
         sat.add(&[a, b]);
         sat.proof = vec![1, a ^ 1, 1, b ^ 1];
         assert!(!sat.verify_unsat());
+    }
+
+    #[test]
+    fn add_bin_and_add_3_match_add_exactly() {
+        let mut ref_sat = Sat::new();
+        let mut fast_sat = Sat::new();
+        let (mut rv, mut fv) = (Vec::new(), Vec::new());
+        for _ in 0..5 {
+            rv.push(ref_sat.var());
+            fv.push(fast_sat.var());
+        }
+        let lits = [rv[0], rv[0] ^ 1, rv[1], rv[1] ^ 1, rv[2], rv[3]];
+        let flits = [fv[0], fv[0] ^ 1, fv[1], fv[1] ^ 1, fv[2], fv[3]];
+        ref_sat.add(&[rv[0]]);
+        fast_sat.add(&[fv[0]]);
+        for i in 0..lits.len() {
+            for j in 0..lits.len() {
+                ref_sat.add(&[lits[i], lits[j]]);
+                fast_sat.add_bin(flits[i], flits[j]);
+                assert_eq!(ref_sat.orig, fast_sat.orig);
+                assert_eq!(ref_sat.clauses, fast_sat.clauses);
+                assert_eq!(ref_sat.value, fast_sat.value);
+                assert_eq!(ref_sat.broken, fast_sat.broken);
+            }
+        }
+        for i in 0..lits.len() {
+            for j in 0..lits.len() {
+                for k in 0..lits.len() {
+                    let mut r = Sat::new();
+                    let mut f = Sat::new();
+                    for _ in 0..4 {
+                        r.var();
+                        f.var();
+                    }
+                    r.add(&[0]);
+                    f.add(&[0]);
+                    r.add(&[lits[i], lits[j], lits[k]]);
+                    f.add_3(flits[i], flits[j], flits[k]);
+                    assert_eq!(r.orig, f.orig);
+                    assert_eq!(r.clauses, f.clauses);
+                    assert_eq!(r.value, f.value);
+                    assert_eq!(r.broken, f.broken);
+                    assert_eq!(r.solve(&[], u64::MAX), f.solve(&[], u64::MAX));
+                }
+            }
+        }
     }
 }
