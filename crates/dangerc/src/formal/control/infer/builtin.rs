@@ -16,6 +16,7 @@ use super::super::steps::{element, held, Locks, Stop, System, LATE};
 use super::super::term::{Env, Scalar, Set, Sort, Terms, Value, T};
 use super::super::facts::{view, watched, Atom, Fact, Keys, Order, Shape, Who, Word};
 use super::{all_instances, claim, instances, parts, Assumed, Case, Goal, Leans, Overflow, Search};
+use super::ask::Question;
 
 /// The numbers that a word is compared with while an answer is due.
 const LITERALS: usize = 6;
@@ -141,6 +142,120 @@ pub(super) fn exclusion(system: &System<'_>) -> Vec<Fact> {
                         for theirs in regions(system, *other, by).filter(|(l, _)| l == lock).map(|(_, w)| w) {
                             let Word::Local(_, theirs) = theirs else { continue };
                             put(&[*who, *beside], &[at, by], &[Atom::Compare(Order::Ne, index.clone(), Word::Local(1, theirs))]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `pc` can evaluate to any location in `needed` (handling `ite` branches).
+fn can_reach_any(terms: &Terms, pc: T, needed: &BTreeSet<u64>) -> bool {
+    if let Some(v) = terms.as_bv(pc) {
+        return needed.contains(&v);
+    }
+    if let Some(("ite", [_, a, b])) = terms.applied(pc) {
+        return can_reach_any(terms, *a, needed) || can_reach_any(terms, *b, needed);
+    }
+    false
+}
+
+/// Whether two scalar local values refer to the same underlying term.
+fn same_local(a: Option<&Val>, b: Option<&Val>) -> bool {
+    match (a, b) {
+        (Some(Val::Int { t: x, .. }), Some(Val::Int { t: y, .. })) => x == y,
+        (Some(Val::Bool(x)), Some(Val::Bool(y))) => x == y,
+        _ => false,
+    }
+}
+
+/// Candidate orderings between `ensures`-generated `__old_<var>` locals and their current `<var>`.
+pub(super) fn old_clauses(terms: &Terms, system: &System<'_>) -> Vec<Fact> {
+    let shown = view(terms, &system.state);
+    let mut out = Vec::new();
+    for (set, who) in whos(system) {
+        let slot = match who {
+            Who::Slot(k) => k,
+            Who::Any(s) => match system.state.slots.iter().position(|sl| sl.set == s) {
+                Some(k) => k,
+                None => continue,
+            },
+        };
+        let done = system.world.procs[set].done;
+        let locals = &shown.slots[slot].locals;
+        for (old_name, (old_leaf, old_shape)) in locals {
+            let Some(var_name) = old_name.strip_prefix("__old_") else { continue };
+            let Some((_, var_shape)) = locals.get(var_name) else { continue };
+            if old_shape != var_shape {
+                continue;
+            }
+            let mut needed: BTreeSet<u64> = system
+                .stops
+                .iter()
+                .filter(|stop| {
+                    stop.slot == slot
+                        && stop.from != 0
+                        && stop.from as u64 != done
+                        && stop.sites.iter().any(|s| s.kind == Kind::Ghost && terms.free(s.when).contains(old_leaf))
+                })
+                .map(|stop| stop.from as u64)
+                .collect();
+            loop {
+                let mut grew = false;
+                for tr in system.transitions.iter().filter(|tr| tr.slot == slot && tr.from != 0 && tr.from as u64 != done) {
+                    let from = tr.from as u64;
+                    if needed.contains(&from) {
+                        continue;
+                    }
+                    let unchanged = same_local(
+                        tr.next.slots[slot].locals.get(old_name),
+                        system.state.slots[slot].locals.get(old_name),
+                    );
+                    if unchanged && can_reach_any(terms, tr.next.slots[slot].pc, &needed) {
+                        needed.insert(from);
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+            for at in needed {
+                match old_shape {
+                    Shape::Int(..) => {
+                        let ops = system
+                            .ensured_olds
+                            .get(set)
+                            .and_then(|m| m.get(&(old_name.clone(), var_name.to_owned())))
+                            .filter(|ops| !ops.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| vec![Order::Eq, Order::Le, Order::Ge]);
+                        for op in ops {
+                            out.push(Fact::new(
+                                vec![who],
+                                Vec::new(),
+                                vec![
+                                    Atom::Here(0, at, false),
+                                    Atom::Compare(op, Word::Local(0, old_name.clone()), Word::Local(0, var_name.to_owned())),
+                                ],
+                            ));
+                        }
+                    }
+                    Shape::Bool => {
+                        for b1 in [false, true] {
+                            for b2 in [false, true] {
+                                out.push(Fact::new(
+                                    vec![who],
+                                    Vec::new(),
+                                    vec![
+                                        Atom::Here(0, at, false),
+                                        Atom::Is(Word::Local(0, old_name.clone()), b1),
+                                        Atom::Is(Word::Local(0, var_name.to_owned()), b2),
+                                    ],
+                                ));
+                            }
                         }
                     }
                 }
@@ -635,13 +750,18 @@ impl Search<'_, '_> {
     }
 
     /// Whether a few of `given` show `claim`. That they do not says nothing, nor does work that runs out.
-    fn little(&mut self, z3: &mut Solver, given: &[T], claim: T) -> Result<bool, Halt> {
-        let shown = self.by_few(z3, given, claim).and_then(|(verdict, used)| {
-            if verdict == Verdict::Unsat {
-                self.lean(z3, given, used, claim)?;
-            }
-            Ok(verdict == Verdict::Unsat)
-        });
+    fn little(&mut self, z3: &mut Solver, base: &[T], given: &[T], claim: T) -> Result<bool, Halt> {
+        let shown = if self.leans.is_some() {
+            self.by_few(z3, given, claim).and_then(|(verdict, used)| {
+                if verdict == Verdict::Unsat {
+                    self.lean(z3, given, used, claim)?;
+                }
+                Ok(verdict == Verdict::Unsat)
+            })
+        } else {
+            self.judged(z3, &Question { known: base, others: given, stated: &[], lemmas: &[], claim, skolems: &[] }, None)
+                .map(|(verdict, _)| verdict == Verdict::Unsat)
+        };
         if matches!(shown, Err(Halt::Work)) { Ok(false) } else { shown }
     }
 
@@ -670,7 +790,8 @@ impl Search<'_, '_> {
 
     /// The sites that some state satisfying `given` can reach, each assuming that the earlier
     /// ones, which would have ended the run, were passed.
-    fn passes(&mut self, given: Vec<T>, sites: &[Site], shown: bool, overflow: Overflow, gaps: &mut Vec<Gap>, where_at: &str) -> Result<(), Halt> {
+    #[allow(clippy::too_many_arguments)]
+    fn passes(&mut self, given: Vec<T>, base: &[T], sites: &[Site], shown: bool, overflow: Overflow, gaps: &mut Vec<Gap>, where_at: &str) -> Result<(), Halt> {
         if sites.is_empty() {
             return Ok(());
         }
@@ -681,7 +802,7 @@ impl Search<'_, '_> {
             // Few of the hypotheses usually tell. What is left is asked with all of them.
             while let Some((site, rest)) = sites.split_first() {
                 let safe = self.terms.not(site.when);
-                if !told(gaps, site) && !self.little(&mut z3, &given, safe)? {
+                if !told(gaps, site) && !self.little(&mut z3, base, &given, safe)? {
                     break;
                 }
                 if site.kind == Kind::Panic || (site.kind == Kind::Overflow && overflow == Overflow::Excluded) {
@@ -793,7 +914,8 @@ impl Search<'_, '_> {
         let asked = |sites: &[Site]| -> Vec<Site> { sites.iter().filter(|s| unread.is_empty() || s.kind != Kind::Ghost).cloned().collect() };
         let mut opening = system.shape.clone();
         opening.extend(&system.starts);
-        self.passes(opening, &asked(&system.start_sites), false, overflow, &mut gaps, " at program start")?;
+        let base = opening.clone();
+        self.passes(opening, &base, &asked(&system.start_sites), false, overflow, &mut gaps, " at program start")?;
         for stop in &system.stops {
             let set = system.state.slots[stop.slot].set;
             let first = system.state.slots.iter().position(|s| s.set == set) == Some(stop.slot);
@@ -818,8 +940,10 @@ impl Search<'_, '_> {
                 }
                 Err(halt) => return Err(halt),
             };
+            let mut base = system.shape.clone();
+            base.extend(stop.here.iter().chain(&stop.facts));
             given.extend(stop.here.iter().chain(&stop.facts));
-            self.passes(given, &stop_sites, true, overflow, &mut gaps, &label)?;
+            self.passes(given, &base, &stop_sites, true, overflow, &mut gaps, &label)?;
         }
         let evaluated = match self.predicates(start, cases, &known, overflow, &mut gaps) {
             Ok(eval) => eval,
@@ -894,7 +1018,7 @@ impl Search<'_, '_> {
             match self.around(&state, None, known, &roots, overflow, &mut Keys::new()) {
                 Ok(given) => {
                     for site in sites {
-                        self.passes(given.clone(), &[site], true, overflow, gaps, " in a predicate")?;
+                        self.passes(given.clone(), &system.shape, &[site], true, overflow, gaps, " in a predicate")?;
                     }
                 }
                 Err(Halt::Work) => {
@@ -922,9 +1046,10 @@ impl Search<'_, '_> {
                 .cloned()
                 .collect();
             if !risky.is_empty() {
-                let given = self.hypotheses(case, when.iter().chain(&system.shape).copied().collect(), known.alive, known.proving);
+                let base: Vec<T> = when.iter().chain(&system.shape).copied().collect();
+                let given = self.hypotheses(case, base.clone(), known.alive, known.proving);
                 for site in risky {
-                    self.passes(given.clone(), &[site], true, overflow, gaps, " in a predicate")?;
+                    self.passes(given.clone(), &base, &[site], true, overflow, gaps, " in a predicate")?;
                 }
             }
         }

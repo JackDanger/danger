@@ -598,6 +598,7 @@ pub struct Search<'s, 'a> {
     only: Option<BTreeSet<usize>>,
     prints: super::term::prints::Prints,
     foretold: Foretold,
+    foretold_open: Option<ahead::OpenAhead>,
 }
 
 /// What the attempt goes on to ask once all claims hold, where the file that it follows says that they do.
@@ -855,7 +856,7 @@ impl<'s, 'a> Search<'s, 'a> {
             .iter()
             .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Stated::of(&mut terms, system, &now, &e)))
             .collect();
-        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false, integral: false, only: None, prints: Default::default(), foretold: Foretold::Nothing }
+        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false, integral: false, only: None, prints: Default::default(), foretold: Foretold::Nothing, foretold_open: None }
     }
 
     #[cfg(test)]
@@ -885,6 +886,7 @@ impl Search<'_, '_> {
         let mut phase = Phase::new();
         // How many guesses at the front of the pool are proved by themselves.
         let mut firm = 0;
+        let mut saved_pool: Option<usize> = None;
         let pool = match &plan.source {
             Source::Plain | Source::Measured { .. } => {
                 let few = matches!(plan.source, Source::Measured { all: false });
@@ -925,7 +927,14 @@ impl Search<'_, '_> {
                 if matches!(plan.source, Source::Checked(..)) && sites.any(|s| s.kind == super::eval::Kind::Unread) {
                     self.walk(FEW, &mut BTreeMap::new())?;
                 }
-                facts.iter().filter(|f| builtin::fits(system, f)).cloned().collect()
+                let mut pool: Vec<Fact> = facts.iter().filter(|f| builtin::fits(system, f)).cloned().collect();
+                saved_pool = Some(pool.len());
+                let want_olds = matches!(&plan.source, Source::Checked(_, _, asked) if asked.contains(&builtin::Id::Panic))
+                    || (matches!(&plan.source, Source::Given(_)) && system.ensured_olds.iter().any(|m| !m.is_empty()));
+                if want_olds {
+                    pool.extend(builtin::old_clauses(&self.terms, system));
+                }
+                pool
             }
             Source::Timed(facts) => {
                 let mut pool = plain::guesses(&mut self.terms, system, true);
@@ -1020,9 +1029,10 @@ impl Search<'_, '_> {
             }
         };
         let alone = matches!(plan.source, Source::Outline { helped: false } | Source::Doubted { .. });
+        let saved_pool = saved_pool.unwrap_or(pool.len());
         phase.ends("guesses");
         let mut cases = self.cases(&pool, overflow, alone)?;
-        let start = self.start(&pool, overflow)?;
+        let mut start = self.start(&pool, overflow)?;
         let mut alive: Vec<bool> = vec![true; pool.len()];
         let covers = if system.world.mail.families.is_empty() { Vec::new() } else { messages::covers(&pool) };
         let mut proving: Vec<bool> = (0..self.goals.len()).map(|g| !failures.contains_key(&g)).collect();
@@ -1055,11 +1065,11 @@ impl Search<'_, '_> {
                 self.focus(&mut cases, &pool, &alive, &asked, overflow)?;
             }
             phase.ends("focusing");
+            let has_open = proving.iter().zip(self.goals).any(|(p, g)| *p && !g.given);
             self.foretold = match builtins {
-                _ if plan.reduce.is_some() || trail::known() == 0 => Foretold::Nothing,
+                _ if plan.reduce.is_some() || trail::known() == 0 || !has_open => Foretold::Nothing,
                 Some(deadlock) => Foretold::Builtins { deadlock },
-                None if proving.iter().zip(self.goals).any(|(p, g)| *p && !g.given) => Foretold::Lines,
-                None => Foretold::Nothing,
+                None => Foretold::Lines,
             };
             let names = std::mem::take(&mut self.names);
             let broken = self.broken(&start, &mut cases, (&pool, &alive, &proving), overflow, (plan.say != Say::Names).then_some((&names, plan.say)));
@@ -1113,10 +1123,19 @@ impl Search<'_, '_> {
         phase.ends("overflow and panic");
         let complete = failures.keys().all(|g| self.goals[*g].helper);
         let facts = if let (Some(most), true) = (plan.reduce, complete) {
+            if saved_pool > 0 && saved_pool < pool.len() {
+                for case in std::iter::once(&mut start).chain(cases.iter_mut()) {
+                    for (k, before) in case.before.iter().enumerate().skip(saved_pool) {
+                        if alive[k] {
+                            case.given.extend(before.iter().flatten().copied());
+                        }
+                    }
+                }
+            }
             let names = std::mem::take(&mut self.names);
             let leaned = self.leans.take().filter(|_| !builtins.is_empty()).map(|l| l.on);
             let meter = self.meter.apart(most);
-            let kept = Kept { start: &start, cases: &cases, pool: &pool, alive: &alive, proving: &proving, open: &open, leaned: leaned.as_ref(), meter: &meter };
+            let kept = Kept { start: &start, cases: &cases, pool: &pool[..saved_pool], alive: &alive[..saved_pool], proving: &proving, open: &open, leaned: leaned.as_ref(), meter: &meter };
             let facts = reduce::facts(self, &names, &kept);
             self.names = names;
             self.meter.absorb(&meter);
@@ -1125,7 +1144,7 @@ impl Search<'_, '_> {
             None
         };
         phase.ends("what to save");
-        let helpers = pool.into_iter().zip(alive).filter(|(_, alive)| *alive).map(|(fact, _)| fact).collect();
+        let helpers = pool.into_iter().take(saved_pool).zip(alive).filter(|(_, alive)| *alive).map(|(fact, _)| fact).collect();
         Ok(Outcome { failures, helpers, open, facts, builtins })
     }
 
@@ -1235,25 +1254,33 @@ impl Search<'_, '_> {
         // of them preserves the goal identically.
         let generic = self.generic.clone();
         let mut goal_reads: Vec<GoalReads> = Vec::with_capacity(self.goals.len());
+        let mut skip_given: Vec<bool> = vec![false; self.goals.len()];
         for (g, goal) in self.goals.iter().enumerate() {
             if !mail || goal.step || self.covers[g].is_some() {
                 goal_reads.push(None);
                 continue;
             }
             match claim(system, &mut self.terms, (&system.state, None), goal, Reading::Claim(Vec::new()), overflow, (&generic, &[])) {
-                Ok(c) if !c.partial && !c.sought && self.terms.as_bool(c.holds).is_none() => {
-                    let mut reads: Set = self.terms.free(c.holds).into_iter().collect();
-                    for s in c.overflows.iter().chain(&c.panics).chain(&c.spared) {
-                        reads.extend(self.terms.free(s.when));
+                Ok(c) => {
+                    if goal.given && overflow == Overflow::Wraps && c.spared.is_empty() {
+                        skip_given[g] = true;
                     }
-                    goal_reads.push(Some((reads, c.overflows)));
+                    if !c.partial && !c.sought && self.terms.as_bool(c.holds).is_none() {
+                        let mut reads: Set = self.terms.free(c.holds).into_iter().collect();
+                        for s in c.overflows.iter().chain(&c.panics).chain(&c.spared) {
+                            reads.extend(self.terms.free(s.when));
+                        }
+                        goal_reads.push(Some((reads, c.overflows)));
+                    } else {
+                        goal_reads.push(None);
+                    }
                 }
-                _ => goal_reads.push(None),
+                Err(_) => goal_reads.push(None),
             }
         }
         let pool_families: BTreeSet<usize> = pool.iter().filter_map(|p| Some(p.said.as_ref()?.family)).collect();
-        let (goal_reads, pool_families) = (&goal_reads, &pool_families);
-        let one = |own: &mut Search<'_, '_>, step: &Transition| own.case(step, (pool, pool_families, goal_reads), overflow, alone);
+        let (goal_reads, skip_given, pool_families) = (&goal_reads, &skip_given, &pool_families);
+        let one = |own: &mut Search<'_, '_>, step: &Transition| own.case(step, (pool, pool_families, goal_reads, skip_given), overflow, alone);
         if mail {
             return self.each_step(|own, place| one(own, &system.transitions[place]));
         }
@@ -1267,7 +1294,7 @@ impl Search<'_, '_> {
     }
 
     /// One step, with what is known before it.
-    fn case(&mut self, step: &Transition, (pool, pool_families, goal_reads): (&[Fact], &BTreeSet<usize>, &[GoalReads]), overflow: Overflow, alone: bool) -> Result<Case, Halt> {
+    fn case(&mut self, step: &Transition, (pool, pool_families, goal_reads, skip_given): (&[Fact], &BTreeSet<usize>, &[GoalReads], &[bool]), overflow: Overflow, alone: bool) -> Result<Case, Halt> {
         let system = self.system;
         let mail = !system.world.mail.families.is_empty();
         let mut pre = system.state.clone();
@@ -1304,6 +1331,22 @@ impl Search<'_, '_> {
         let writes = step_writes(&self.terms, &system.state, &step.next);
         let mut stated = Vec::with_capacity(self.goals.len());
         for (g, goal) in self.goals.iter().enumerate() {
+            if skip_given[g] {
+                stated.push(Claim {
+                    holds: self.terms.bool(true),
+                    overflows: Vec::new(),
+                    spared: Vec::new(),
+                    panics: Vec::new(),
+                    skolems: Vec::new(),
+                    sought: false,
+                    tried: Vec::new(),
+                    unshown: false,
+                    unsettled: false,
+                    partial: false,
+                    read: Vec::new(),
+                });
+                continue;
+            }
             if let (Some(w), Some((r, base_over))) = (&writes, &goal_reads[g]) {
                 if r.is_disjoint(w) {
                     if overflow == Overflow::Excluded && !goal.helper && !base_over.is_empty() && quantifiers(system, goal) == 0 {
@@ -1359,7 +1402,21 @@ impl Search<'_, '_> {
         }
         let mut at = self.places(&roots, &held);
         at.extend(&fresh);
-        let Assumed { known, members, mut network, spilled: presumable } = if alone {
+        let all_skip = (0..self.goals.len()).all(|g| skip_given[g]) && sides.is_empty() && !pool.iter().any(|f| f.said.is_some());
+        let pool_unchanged = if all_skip {
+            let terms = &mut self.terms;
+            let generic = &self.generic;
+            pool.iter().all(|f| {
+                let pre_t = instances(terms, system, (&before, &pre), f, &at, &keys);
+                let post_t = shown(terms, system, Some(&before), (&after, &step.next), f, &fresh, generic);
+                post_t.is_some_and(|post| {
+                    post.iter().all(|t| terms.as_bool(*t) == Some(true) || pre_t.as_ref().is_some_and(|b| b.contains(t)))
+                })
+            })
+        } else {
+            false
+        };
+        let Assumed { known, members, mut network, spilled: presumable } = if alone || pool_unchanged {
             let mut net_roots = roots.clone();
             net_roots.extend(&given);
             let asked: Vec<T> = sides.iter().flatten().map(|s| s.unless).collect();
@@ -2086,6 +2143,23 @@ impl Search<'_, '_> {
                                 let mut wanted = this.wanted(case, shared);
                                 wanted.retain(|(k, _)| *k >= firm);
                                 if !wanted.is_empty() {
+                                    if slot.is_some() && proving.contains(&true) && !this.system.world.mail.families.is_empty() {
+                                        let mut bare = case.given[..case.own].to_vec();
+                                        for (k, before) in case.before.iter().enumerate() {
+                                            if let (true, Some(before)) = (shared[k], before) {
+                                                bare.extend(before);
+                                            }
+                                        }
+                                        bare.sort_unstable();
+                                        bare.dedup();
+                                        bare.retain(|t| this.terms.as_bool(*t) != Some(true));
+                                        let terms: Vec<T> = wanted.iter().map(|(_, t)| *t).collect();
+                                        if matches!(this.refuted_by_numbers(&mut z3, &bare, &terms)?, Some(ref broken) if broken.is_empty())
+                                            || this.follow(&mut z3, &bare, &terms, Ask::Glance)? == Verdict::Unsat
+                                        {
+                                            continue;
+                                        }
+                                    }
                                     let own = if proving.contains(&true) { case.given.len() } else { case.own };
                                     let hypotheses = this.hypotheses(case, case.given[..own].to_vec(), shared, proving);
                                     lost.extend(this.unproved(&mut z3, &hypotheses, &wanted)?);
@@ -2184,26 +2258,33 @@ impl Search<'_, '_> {
                 }
             }
         }
+        self.foretold_open = None;
+        let mut foretold_open = None;
         'all: for n in 0..=cases.len() {
             if !asked_ahead && z3.missed() {
                 self.terms.settle();
                 let all: Vec<&Case> = [start].into_iter().chain(cases.iter()).collect();
                 let (now, cases): (&Search<'_, '_>, &[Case]) = (self, cases);
                 let checked = ahead::Checked { all: &all, alive, proving, first, wide: &wide };
-                shown = std::thread::scope(|scope| {
-                    match self.foretold {
-                        Foretold::Nothing => {}
-                        Foretold::Lines => drop(scope.spawn(|| self.open_ahead(&ahead::risks(self.system, start, cases), &BTreeSet::new(), alive, proving))),
-                        Foretold::Builtins { deadlock } => drop(scope.spawn(move || {
-                            let meter = now.meter.apart(now.meter.left());
-                            let mut own = now.apart(&meter);
-                            own.generic.clone_from(&now.generic);
-                            own.names = names.map(|(names, _)| names.clone()).unwrap_or_else(|| Names::new(now.system));
-                            drop(own.builtins(start, cases, pool, alive, proving, overflow, deadlock));
-                        })),
-                    }
-                    self.ask_ahead(&checked, n).0
+                let (ahead_shown, ahead_open) = std::thread::scope(|scope| {
+                    let open_handle = match self.foretold {
+                        Foretold::Nothing => None,
+                        Foretold::Lines => Some(scope.spawn(|| self.open_ahead(&ahead::risks(self.system, start, cases), &BTreeSet::new(), alive, proving))),
+                        Foretold::Builtins { deadlock } => {
+                            scope.spawn(move || {
+                                let meter = now.meter.apart(now.meter.left());
+                                let mut own = now.apart(&meter);
+                                own.generic.clone_from(&now.generic);
+                                own.names = names.map(|(names, _)| names.clone()).unwrap_or_else(|| Names::new(now.system));
+                                drop(own.builtins(start, cases, pool, alive, proving, overflow, deadlock));
+                            });
+                            None
+                        }
+                    };
+                    (self.ask_ahead(&checked, n).0, open_handle.and_then(|h| h.join().ok().flatten()))
                 });
+                shown = ahead_shown;
+                foretold_open = ahead_open;
                 asked_ahead = true;
             }
             let step = n.checked_sub(1).map(|k| &self.system.transitions[k]);
@@ -2354,6 +2435,11 @@ impl Search<'_, '_> {
             }
         }
         let lost: BTreeSet<usize> = out.keys().copied().collect();
+        if out.is_empty() {
+            self.foretold_open = foretold_open;
+        } else {
+            self.foretold_open = None;
+        }
         let abandoned = |say: Say| say == Say::Every || say == Say::First && out.keys().any(|g| !self.goals[*g].helper);
         if let Some((names, _)) = names.filter(|(_, say)| !abandoned(*say)) {
             for (g, failure) in &mut out {
@@ -2561,6 +2647,11 @@ impl Search<'_, '_> {
     }
 
     pub fn open(&mut self, start: &Case, cases: &[Case], alive: &[bool], proving: &[bool]) -> Result<BTreeSet<(u32, Kind)>, Halt> {
+        if let Some((done, work, notes)) = self.foretold_open.take() {
+            notes.into_iter().for_each(|note| self.meter.note(note));
+            self.meter.charge(work)?;
+            return Ok(done);
+        }
         let mut z3 = self.solver()?;
         let all = ahead::risks(self.system, start, cases);
         let mut open = self.told(&all, alive, proving);
@@ -2573,7 +2664,12 @@ impl Search<'_, '_> {
             if !asked_ahead && z3.missed() {
                 asked_ahead = true;
                 self.terms.settle();
-                self.open_ahead(&all[n..], &open, alive, proving);
+                if let Some((done, work, notes)) = self.open_ahead(&all[n..], &open, alive, proving) {
+                    notes.into_iter().for_each(|note| self.meter.note(note));
+                    self.meter.charge(work)?;
+                    self.solvers.lock().unwrap().push(z3);
+                    return Ok(done);
+                }
             }
             let hypotheses = self.risked(risk, alive, proving);
             for site in risk.all() {

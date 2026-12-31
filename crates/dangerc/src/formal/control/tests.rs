@@ -2108,6 +2108,127 @@ fn builtin_claims_are_settled_beside_messages_and_sets() {
 }
 
 #[test]
+fn builtin_claims_check_derived_sets_soundly() {
+    if !live_z3() {
+        return;
+    }
+    let derived = |helper: &str, insert: &str, check: &str, lemma: &str| {
+        format!(
+            "use std::collections::BTreeSet;\n{helper}\nshared x: u64 = 0;\n\
+             aux raw: BTreeSet<(u64, u64)> = BTreeSet::new();\n\
+             aux view: BTreeSet<u64> = BTreeSet::new();\n\
+             proc p {{ let v: u64 = load x; store x = 1; aux {{ raw.insert({insert}); view = proj(&raw); }} }}\n\
+             proc q {{ let v: u64 = load x; aux {{ {check} }} }}\n{lemma}\ninvariant ok: true;"
+        )
+    };
+    let eager_panic = derived(
+        "fn proj(s: &BTreeSet<(u64, u64)>) -> BTreeSet<u64> { assert!(false); s.iter().map(|&(_, v)| v).collect() }",
+        "(0, 1)",
+        "",
+        "",
+    );
+    assert_ne!(settled(&eager_panic, "panic"), "whole", "eager panic in derived set");
+
+    let lazy_filter_panic = derived(
+        "fn proj(s: &BTreeSet<(u64, u64)>) -> BTreeSet<u64> { s.iter().filter(|(a, _)| 1 / *a > 0).map(|&(_, v)| v).collect() }",
+        "(0, 1)",
+        "",
+        "",
+    );
+    assert_ne!(settled(&lazy_filter_panic, "panic"), "whole", "lazy filter panic in derived set");
+
+    let lazy_map_overflow = derived(
+        "fn proj(s: &BTreeSet<(u64, u64)>) -> BTreeSet<u64> { s.iter().map(|&(_, v)| v + 1).collect() }",
+        "(0, u64::MAX)",
+        "",
+        "",
+    );
+    assert_ne!(settled(&lazy_map_overflow, "overflow"), "whole", "lazy map overflow in derived set");
+
+    let safe_derived = derived(
+        "fn proj(s: &BTreeSet<(u64, u64)>) -> BTreeSet<u64> { s.iter().filter(|(a, _)| *a == 0).map(|&(_, v)| v).collect() }",
+        "(0, 1)",
+        "if v == 1 { assert!(view.contains(&v)); }",
+        "lemma wrote: x == 0 || raw.contains(&(0, 1));",
+    );
+    for id in ["panic", "overflow", "deadlock"] {
+        assert_eq!(settled(&safe_derived, id), "whole", "`{id}`\n{safe_derived}");
+    }
+
+    let bad_assert = derived(
+        "fn proj(s: &BTreeSet<(u64, u64)>) -> BTreeSet<u64> { s.iter().filter(|(a, _)| *a == 0).map(|&(_, v)| v).collect() }",
+        "(0, 1)",
+        "if v == 1 { assert!(view.contains(&2)); }",
+        "lemma wrote: x == 0 || raw.contains(&(0, 1));",
+    );
+    assert_ne!(settled(&bad_assert, "panic"), "whole", "failing contains assertion on derived set");
+
+    let any_panic = "use std::collections::BTreeSet;\nshared x: u64 = 0;\n\
+        aux seen: BTreeSet<u64> = BTreeSet::new();\n\
+        proc p { store x = 1; aux { seen.insert(0); } }\n\
+        proc q { let _v = load x; aux { assert!(seen.iter().any(|k| 1 / *k == 1)); } }\n\
+        invariant ok: true;";
+    assert_ne!(settled(any_panic, "panic"), "whole", "panic inside seen.iter().any()");
+
+    let machine_old = "enum M { Raise { v: u64 } }\n\
+        machine s daemon mailbox<M> {\n\
+            var x: u64 = 0;\n\
+            start state Up {\n\
+                on M::Raise { v } from c ensures monotone { x.old ≤ x.new } => {\n\
+                    if v > x { x = v; }\n\
+                }\n\
+            }\n\
+        }\n\
+        proc c { send to s: M::Raise { v: 1 }; }\n\
+        invariant ok: true;";
+    for id in ["panic", "overflow", "deadlock"] {
+        assert_eq!(settled(machine_old, id), "whole", "`{id}`\n{machine_old}");
+    }
+
+    let machine_old_send = |body: &str| {
+        format!(
+            "enum M {{ Raise {{ v: u64 }}, Ok }}\n\
+             machine s daemon mailbox<M> {{\n\
+                 var x: u64 = 0;\n\
+                 start state Up {{\n\
+                     on M::Raise {{ v }} from c ensures monotone {{ x.old ≤ x.new }} => {{\n\
+                         {body}\n\
+                         send to c: M::Ok;\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             proc c mailbox<M> {{ send to s: M::Raise {{ v: 1 }}; receive {{ M::Ok => {{}} }} }}\n\
+             invariant ok: true;"
+        )
+    };
+    let good_send = machine_old_send("if v > x { x = v; }");
+    for id in ["panic", "overflow", "deadlock"] {
+        assert_eq!(settled(&good_send, id), "whole", "`{id}`\n{good_send}");
+    }
+    let bad_send = machine_old_send("x = 0;");
+    let bad_send_with_init = bad_send.replace("var x: u64 = 0;", "var x: u64 = 5;");
+    assert_ne!(settled(&bad_send_with_init, "panic"), "whole", "machine ensures violated across send");
+
+    let spec_derived = "use std::collections::BTreeSet;\n\
+        fn proj(s: &BTreeSet<(u64, u64)>) -> BTreeSet<u64> { s.iter().map(|&(_, v)| v).collect() }\n\
+        fn val(k: usize) -> u64 { k as u64 }\n\
+        shared x: u64 = 0;\n\
+        aux raw: BTreeSet<(u64, u64)> = BTreeSet::new();\n\
+        aux view: BTreeSet<u64> = BTreeSet::new();\n\
+        proc p { store x = 1; aux { raw.insert((0, 1)); view = proj(&raw); } }\n\
+        spec S {\n\
+            var view: BTreeSet<u64> = BTreeSet::new();\n\
+            fair action add(v: u64 in (0..2).map(val)) when view.is_empty() { view.insert(v); }\n\
+            invariant one: view.len() <= 1;\n\
+        }\n\
+        refines S { view: view.clone(), }\n\
+        invariant ok: true;";
+    for id in ["panic", "overflow", "deadlock"] {
+        assert_eq!(settled(spec_derived, id), "whole", "`{id}`\n{spec_derived}");
+    }
+}
+
+#[test]
 fn a_write_through_a_second_name_for_a_reference_is_never_lost() {
     if !live_z3() {
         return;

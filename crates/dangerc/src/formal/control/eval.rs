@@ -413,6 +413,7 @@ pub enum Reading {
 pub(super) struct Reach {
     pub numbers: BTreeSet<u64>,
     pub words: BTreeSet<T>,
+    pub fixed: BTreeMap<usize, T>,
 }
 
 /// A name for the data of a lock while a process has it.
@@ -490,11 +491,11 @@ pub struct Eval<'w> {
     /// Whether the expression read next stands where a mutable reference is used and not renamed.
     direct: bool,
     results: Vec<Ty>,
-    ghost: bool,
-    stop: T,
-    skip: T,
-    returned: T,
-    value: Val,
+    pub(super) ghost: bool,
+    pub(super) stop: T,
+    pub(super) skip: T,
+    pub(super) returned: T,
+    pub(super) value: Val,
     /// Whether what it reads now makes a predicate more true, or less. Nothing says so outside a
     /// predicate: there a value must be exact.
     pub(super) positive: Option<bool>,
@@ -1305,6 +1306,8 @@ impl<'w> Eval<'w> {
                 good: Box::new(self.merge(c, *good, *good2, line)?),
                 bad: Box::new(self.merge(c, *bad, *bad2, line)?),
             },
+            (Val::Seq(a), Val::Seq(b)) if std::sync::Arc::ptr_eq(&a, &b) => Val::Seq(a),
+            (Val::Seq(a), Val::Seq(b)) => Val::Seq(std::sync::Arc::new(super::sets::Seq::Choice(c, Val::Seq(a), Val::Seq(b)))),
             _ => return refuse(line, "a merge of two differently shaped values"),
         })
     }
@@ -2839,11 +2842,31 @@ impl<'w> Eval<'w> {
                         return refuse(line, format!("a write to the reference `{name}` and not to what it refers to"));
                     }
                 }
-                let slid = slides(value).then(|| self.expr(target)).transpose()?;
-                let v = match &slid {
-                    Some(old) if !matches!(op.as_str(), "<<" | ">>") => self.beside(value, Some(old), false)?,
-                    None => self.expr(value)?,
-                    _ => self.beside(value, None, true)?,
+                let is_default = op.is_empty()
+                    && matches!(
+                        &*value.kind,
+                        ExprKind::Call(name, args)
+                            if args.is_empty()
+                                && matches!(
+                                    name.as_str(),
+                                    "Default::default"
+                                        | "std::default::Default::default"
+                                        | "core::default::Default::default"
+                                )
+                    );
+                let slid = (!is_default && slides(value)).then(|| self.expr(target)).transpose()?;
+                let v = if is_default {
+                    let cur = self.expr(target)?;
+                    match self.val_ty(&cur) {
+                        Some(ty) => self.typed(value, &ty)?,
+                        None => self.expr(value)?,
+                    }
+                } else {
+                    match &slid {
+                        Some(old) if !matches!(op.as_str(), "<<" | ">>") => self.beside(value, Some(old), false)?,
+                        None => self.expr(value)?,
+                        _ => self.beside(value, None, true)?,
+                    }
                 };
                 if let ExprKind::Name(name) = &*target.kind {
                     if self.alias(name).is_some() && !(op.is_empty() && matches!(v, Val::Ref(_))) {
@@ -3738,6 +3761,24 @@ impl<'w> Eval<'w> {
             fields.insert(name.clone(), v);
         }
         Ok(Val::Struct(struct_name.to_owned(), fields))
+    }
+
+    fn val_ty(&self, val: &Val) -> Option<Ty> {
+        match val {
+            Val::Unit => Some(Ty::Unit),
+            Val::Bool(_) => Some(Ty::Bool),
+            Val::MathInt(_) => Some(Ty::MathInt),
+            Val::Int { signed, t } => Some(Ty::Int(self.terms.width(*t), *signed)),
+            Val::Struct(name, _) | Val::Enum { name, .. } => Some(Ty::Struct(name.clone())),
+            Val::Pid { .. } => Some(Ty::Pid),
+            Val::Option { inner, .. } => Some(Ty::Option(Box::new(self.val_ty(inner)?))),
+            Val::Tuple(parts) => Some(Ty::Tuple(parts.iter().map(|v| self.val_ty(v)).collect::<Option<Vec<_>>>()?)),
+            Val::Array(parts) => Some(Ty::Array(Box::new(self.val_ty(parts.first()?)?), parts.len().to_string())),
+            Val::Slice { elem, .. } => Some(Ty::Slice(Box::new(elem.clone()))),
+            Val::Words { elem, len, .. } => Some(Ty::Array(Box::new(elem.clone()), self.terms.as_bv(*len)?.to_string())),
+            Val::Set { key, .. } => Some(Ty::Set(Box::new(key.clone()))),
+            _ => None,
+        }
     }
 
     fn val_matches_ty(&self, val: &Val, ty: &Ty) -> bool {
@@ -4778,7 +4819,7 @@ impl<'w> Eval<'w> {
             }
         }
         let mut on = self.unsigned(|s| s.used(base))?;
-        if matches!((&on, name, args), (Val::Option { .. }, "take", []) | (Val::Set { .. }, "insert", [_])) {
+        if matches!((&on, name, args), (Val::Option { .. }, "take", []) | (Val::Set { .. } | Val::Seq(_), "insert", [_])) {
             return self.mutate(base, name, args, line);
         }
         if matches!((&on, name, args), (Val::Slice { .. }, "push", [_]) | (Val::Slice { .. }, "pop" | "clear", [])) {
@@ -5578,7 +5619,14 @@ impl<'w> Eval<'w> {
                 let v = self.choose(range, ty.as_ref(), line)?;
                 self.set_local(name, v, line)
             }
-            StmtKind::Aux(tokens) => self.ghost(self.world.sets.strip(tokens), None, line),
+            StmtKind::Aux(tokens) => {
+                let (before, recomputed) = self.world.sets.stripped(tokens);
+                self.ghost(before, None, line)?;
+                for expr in recomputed {
+                    self.check_derived(&expr, line);
+                }
+                Ok(())
+            }
             StmtKind::If { cond, then, otherwise } => {
                 let cond = self.tokens(cond, line)?;
                 let cond = self.truth(cond, line)?;

@@ -5,7 +5,7 @@
 //! on what was asked here or on whether it was asked in time.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use super::super::saved::trail;
@@ -39,6 +39,9 @@ pub(super) struct Checked<'c> {
     /// The claims that are asked with all lemmas already, by the place of the step.
     pub wide: &'c BTreeSet<(usize, usize)>,
 }
+
+/// Completed `open_ahead` outcome: open sites, work spent, and recorded trail notes.
+pub(super) type OpenAhead = (BTreeSet<(u32, Kind)>, u64, Vec<trail::Note>);
 
 /// The places where one step may overflow or panic, or the start.
 pub(super) struct Risk<'r> {
@@ -191,8 +194,8 @@ impl Search<'_, '_> {
     }
 
     /// Asks whether each step in `all` can overflow or panic, as if none did. `open` are the places
-    /// known to.
-    pub(super) fn open_ahead(&self, all: &[Risk<'_>], open: &BTreeSet<(u32, Kind)>, alive: &[bool], proving: &[bool]) {
+    /// known to. Returns the complete set of open sites, work spent, and notes when all sites finish.
+    pub(super) fn open_ahead(&self, all: &[Risk<'_>], open: &BTreeSet<(u32, Kind)>, alive: &[bool], proving: &[bool]) -> Option<OpenAhead> {
         let meter = self.meter.apart(self.meter.left());
         let mut own = self.apart(&meter);
         let mut open = open.clone();
@@ -205,8 +208,10 @@ impl Search<'_, '_> {
             spots.extend(sites.zip(&safe).map(|(s, safe)| Spot { risk, at: (s.line, s.kind), safe: *safe }));
         }
         let told = own.told(all, alive, proving);
+        open.extend(&told);
         spots.retain(|spot| !told.contains(&spot.at));
-        own.spots_ahead(spots, alive, proving);
+        let complete = own.spots_ahead(spots, alive, proving, &mut open);
+        complete.then(|| (open, meter.spent(), meter.noted().0))
     }
 
     /// The lines that the file says are open. It names one process that may fail at each, and nobody needs to know of
@@ -230,30 +235,47 @@ impl Search<'_, '_> {
     }
 
     /// One process that may fail at a line leaves the line open, so each line is asked about once before any twice.
-    fn spots_ahead(&self, spots: Vec<Spot<'_>>, alive: &[bool], proving: &[bool]) {
+    fn spots_ahead(&self, spots: Vec<Spot<'_>>, alive: &[bool], proving: &[bool], found: &mut BTreeSet<(u32, Kind)>) -> bool {
         let mut seen: BTreeMap<(u32, Kind), usize> = BTreeMap::new();
         let mut turns: Vec<(usize, Spot<'_>)> = spots.into_iter().map(|s| (*seen.entry(s.at).and_modify(|n| *n += 1).or_default(), s)).collect();
         turns.sort_by_key(|(turn, _)| *turn);
         let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MOST).min(turns.len());
-        let (next, open) = (AtomicUsize::new(0), Mutex::new(BTreeSet::new()));
+        let (next, open, complete) = (AtomicUsize::new(0), Mutex::new(BTreeSet::new()), AtomicBool::new(true));
         std::thread::scope(|scope| {
             for _ in 0..workers {
-                scope.spawn(|| -> Result<(), Halt> {
+                scope.spawn(|| {
                     let mut own = self.apart(self.meter);
-                    let mut z3 = own.solver()?;
+                    let Ok(mut z3) = own.solver() else {
+                        complete.store(false, Relaxed);
+                        return;
+                    };
                     while let Some((_, spot)) = turns.get(next.fetch_add(1, Relaxed)) {
                         if open.lock().unwrap().contains(&spot.at) {
                             continue;
                         }
                         let hypotheses = own.risked(spot.risk, alive, proving);
-                        if own.averted(&mut z3, spot.risk, &hypotheses, spot.safe, spot.at.1)? != Verdict::Unsat {
-                            open.lock().unwrap().insert(spot.at);
+                        match own.averted(&mut z3, spot.risk, &hypotheses, spot.safe, spot.at.1) {
+                            Ok(Verdict::Unsat) => {}
+                            Ok(_) => {
+                                open.lock().unwrap().insert(spot.at);
+                            }
+                            Err(Halt::Work) if self.meter.left() > 0 => {
+                                open.lock().unwrap().insert(spot.at);
+                            }
+                            Err(Halt::Failed(why)) if super::super::solver::died(&why) => {
+                                open.lock().unwrap().insert(spot.at);
+                            }
+                            Err(_) => {
+                                complete.store(false, Relaxed);
+                                return;
+                            }
                         }
                     }
-                    Ok(())
                 });
             }
         });
+        found.extend(open.into_inner().unwrap());
+        complete.load(Relaxed)
     }
 
     /// Asks for each pair whether its claim follows from `given` and its own hypotheses.
@@ -305,6 +327,7 @@ impl Search<'_, '_> {
             only: self.only.clone(),
             prints: Default::default(),
             foretold: Default::default(),
+            foretold_open: None,
         }
     }
 

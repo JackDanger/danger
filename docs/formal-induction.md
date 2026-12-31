@@ -509,8 +509,9 @@ in which nothing was shown to step.
 Beside mailboxes and sets as `aux` state the engine reads each step at any message that it can take. A
 process that waits at a `receive` can go on when a message to it waits that the `receive` does not
 defer, or when it has an `else` arm. So `deadlock` needs to know who has a message: a lemma such as
-`!sent(Msg::Ask to server) || waiting(Msg::Ask to server) > 0 || server[0].busy` tells it. The three
-stay open beside a set that a claim or a step computes from the rest of the state.
+`!sent(Msg::Ask to server) || waiting(Msg::Ask to server) > 0 || server[0].busy` tells it. Sets
+computed from the rest of the state (such as `chosen = chosen_by(&votes);` in `examples/paxos.dg`)
+are checked alongside the rest of the step, including any lazy iterator stages they build.
 
 An array of locks has one claim to hold per lock. `lock g = bank[i]` reads `i` once, when it takes the
 lock. The engine names the holder of each lock in an array of up to 8 locks whose length is a literal.

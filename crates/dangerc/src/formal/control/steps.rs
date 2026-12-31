@@ -82,6 +82,9 @@ pub struct Location<'a> {
     patience: usize,
     /// The `for` loops over literals that this location is inside: each variable and its range.
     within: Vec<(String, i128, i128)>,
+    /// The `for` loops with symbolic bounds that this location is inside (when the loop variable is
+    /// not mutated or shadowed in the body): each variable, lower-bound tokens, and upper-bound tokens.
+    within_for: Vec<(String, Tokens, Tokens)>,
     /// The head of the `for` over literals that this location starts, whose turns start again here.
     restarts: Option<usize>,
 }
@@ -153,6 +156,7 @@ impl<'a> Builder<'a> {
             turns: None,
             patience: PATIENCE,
             within: Vec::new(),
+            within_for: Vec::new(),
             restarts: None,
         });
         self.at.len() - 1
@@ -327,6 +331,10 @@ impl<'a> Builder<'a> {
                                 self.at[k].within.push((var.clone(), lo, hi));
                             }
                         }
+                    } else if !mutates_or_shadows(body, &var) {
+                        for k in (head..self.at.len()).filter(|k| *k != exit && *k != head) {
+                            self.at[k].within_for.push((var.clone(), from.clone(), to.clone()));
+                        }
                     }
                     cur = exit;
                 }
@@ -456,6 +464,8 @@ pub struct System<'a> {
     pub linked: Vec<BTreeSet<String>>,
     /// The locals of each set that count up.
     pub stepped: Vec<BTreeSet<String>>,
+    /// Orderings checked by `ensures` clauses between `__old_<var>` and `<var>` per process set.
+    pub ensured_olds: Vec<BTreeMap<(String, String), Vec<super::facts::Order>>>,
     pub assumed: Vec<String>,
     /// The names that processes give their own index.
     pub indexes: Vec<String>,
@@ -815,6 +825,49 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
             }
         }
     }
+    for (slot_idx, slot) in state.slots.iter().enumerate() {
+        for (at, location) in locations[slot.set].iter().enumerate().filter(|(_, l)| l.boundary && !l.within_for.is_empty()) {
+            let at = terms.bv(16, at as u64);
+            let here = terms.eq(slot.pc, at);
+            let mut pure_slots: Vec<super::eval::Slot> = state
+                .slots
+                .iter()
+                .map(|s| super::eval::Slot { locals: super::vals::Vals::new(), ..s.clone() })
+                .collect();
+            if let Some((idx_var, _, _)) = &program.procs[slot.set].index {
+                pure_slots[slot_idx].locals.insert(idx_var.clone(), Val::Int { signed: false, t: slot.index });
+            }
+            let init_slot = State { globals: super::vals::Vals::new(), slots: pure_slots };
+            for (var, from_toks, to_toks) in &location.within_for {
+                let Some(Val::Int { signed, t }) = slot.locals.get(var) else { continue };
+                let Some(Val::Int { signed: end_signed, t: end }) = slot.locals.get(&format!("__end_{var}")) else { continue };
+                let width = terms.width(*t);
+                if *signed != *end_signed || terms.width(*end) != width {
+                    continue;
+                }
+                let (lt, le) = if *signed { ("bvslt", "bvsle") } else { ("bvult", "bvule") };
+                let mut parts = vec![terms.cmp(lt, *t, *end)];
+                let ty = Ty::Int(width, *signed);
+                let line = location.line;
+                let eval_pure = |terms: &mut Terms, toks: &[Token]| {
+                    let mut e = Eval::new(&world, terms, init_slot.clone());
+                    e.me = Some(slot_idx);
+                    match e.typed_tokens(toks, &ty, line) {
+                        Ok(Val::Int { t: v, .. }) if e.sites.is_empty() && !e.drawn => Some(v),
+                        _ => None,
+                    }
+                };
+                if let Some(lo) = eval_pure(terms, from_toks) {
+                    parts.push(terms.cmp(le, lo, *t));
+                }
+                if let Some(hi) = eval_pure(terms, to_toks) {
+                    parts.push(terms.eq(*end, hi));
+                }
+                let inside = terms.and(&parts);
+                shape.push(terms.implies(here, inside));
+            }
+        }
+    }
     shape.extend(genuine(&world, terms, &state));
     let (mut transitions, mut mirrored, mut stops) = (Vec::new(), Vec::new(), Vec::new());
     for (slot, mover) in state.slots.iter().enumerate().filter(|_| steps) {
@@ -880,6 +933,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         tallied,
         linked,
         stepped: stepped(program),
+        ensured_olds: ensured_olds(program),
         assumed,
         stated,
         bounds,
@@ -1058,6 +1112,55 @@ fn watched(program: &Program) -> Vec<(String, Tokens)> {
         }
     }
     out
+}
+
+fn ensured_olds(program: &Program) -> Vec<BTreeMap<(String, String), Vec<super::facts::Order>>> {
+    use super::facts::Order;
+    program
+        .procs
+        .iter()
+        .map(|proc| {
+            let mut found: BTreeMap<(String, String), Vec<Order>> = BTreeMap::new();
+            crate::ast::walk(&proc.body, &mut |s| {
+                let StmtKind::Aux(tokens) = &s.kind else { return };
+                for w in tokens.windows(3) {
+                    let (a, op, b) = (&w[0].text, w[1].text.as_str(), &w[2].text);
+                    let entry = if a.strip_prefix("__old_") == Some(b.as_str()) {
+                        let ord = match op {
+                            "==" => Some(Order::Eq),
+                            "!=" => Some(Order::Ne),
+                            "<" => Some(Order::Lt),
+                            "<=" => Some(Order::Le),
+                            ">" => Some(Order::Gt),
+                            ">=" => Some(Order::Ge),
+                            _ => None,
+                        };
+                        ord.map(|o| (a, b, o))
+                    } else if b.strip_prefix("__old_") == Some(a.as_str()) {
+                        let ord = match op {
+                            "==" => Some(Order::Eq),
+                            "!=" => Some(Order::Ne),
+                            "<" => Some(Order::Gt),
+                            "<=" => Some(Order::Ge),
+                            ">" => Some(Order::Lt),
+                            ">=" => Some(Order::Le),
+                            _ => None,
+                        };
+                        ord.map(|o| (b, a, o))
+                    } else {
+                        None
+                    };
+                    if let Some((old, var, ord)) = entry {
+                        let list = found.entry((old.clone(), var.clone())).or_default();
+                        if !list.contains(&ord) {
+                            list.push(ord);
+                        }
+                    }
+                }
+            });
+            found
+        })
+        .collect()
 }
 
 fn stepped(program: &Program) -> Vec<BTreeSet<String>> {
@@ -3106,6 +3209,34 @@ impl From<Refusal> for String {
 }
 
 /// An integer literal, with or without a suffix, as one token.
+fn mutates_or_shadows(body: &[Stmt], var: &str) -> bool {
+    let mut touched = false;
+    crate::ast::walk(body, &mut |s| match &s.kind {
+        StmtKind::Assign { name, .. } if name == var => touched = true,
+        StmtKind::For { var: v, .. } if crate::sema::for_var(v, s.line) == var => touched = true,
+        StmtKind::Let { name, .. } if name == var => touched = true,
+        StmtKind::Rust(tokens) => {
+            for (i, t) in tokens.iter().enumerate() {
+                if !t.is_ident() || t.text != var {
+                    continue;
+                }
+                let prev_mut = i > 0 && tokens[i - 1].is("mut");
+                let next_assign = tokens.get(i + 1).is_some_and(|n| {
+                    matches!(
+                        n.text.as_str(),
+                        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+                    )
+                });
+                if prev_mut || next_assign {
+                    touched = true;
+                }
+            }
+        }
+        _ => {}
+    });
+    touched
+}
+
 fn literal_int(tokens: &[Token]) -> Option<i128> {
     let [t] = tokens else { return None };
     let digits: String = t.text.chars().take_while(|c| c.is_ascii_digit() || *c == '_').filter(|c| *c != '_').collect();

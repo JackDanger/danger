@@ -24,6 +24,10 @@ pub enum Seq {
     MapBy(Val, String),
     /// A set of what the chain yields.
     Collected(Val),
+    /// A sequence with one additional element inserted.
+    Insert(Val, Val),
+    /// A conditional merge of two sequences.
+    Choice(T, Val, Val),
     /// How many elements there are.
     Count(Val),
 }
@@ -140,9 +144,23 @@ impl Sets {
         out
     }
 
+    /// `aux` code without trailing statements that recompute derived sets, plus their expressions
+    /// in execution order.
+    pub fn stripped<'t>(&self, tokens: &'t [Token]) -> (&'t [Token], Vec<Tokens>) {
+        let mut exprs = Vec::new();
+        let mut rest = tokens;
+        while let Some((before, expr)) = self.derived.keys().find_map(|name| recomputed(rest, name)) {
+            exprs.push(expr);
+            rest = before;
+        }
+        exprs.reverse();
+        (rest, exprs)
+    }
+
     /// `aux` code without the statement that recomputes a derived set.
+    #[allow(dead_code)]
     pub fn strip<'t>(&self, tokens: &'t [Token]) -> &'t [Token] {
-        self.derived.keys().find_map(|name| recomputed(tokens, name)).map_or(tokens, |(before, _)| self.strip(before))
+        self.stripped(tokens).0
     }
 }
 
@@ -235,8 +253,6 @@ struct Elements {
 }
 
 const MANY: u64 = 64;
-/// How many words of each kind [`Eval::either`] puts in a member.
-const REACHED: usize = 6;
 /// What a quantifier says of one member.
 type Holds<'h, 'w> = dyn FnMut(&mut Eval<'w>, Val) -> Result<T> + 'h;
 
@@ -472,6 +488,40 @@ impl<'w> Eval<'w> {
         out
     }
 
+    /// Checks a stripped derived-set recomputation for panics, overflows, or unreadable code,
+    /// forcing any lazy iterator chain over an arbitrary element of each source set.
+    pub fn check_derived(&mut self, expr: &[Token], line: u32) {
+        let (state, scopes, sites) = (self.state.clone(), std::mem::take(&mut self.scopes), self.sites.len());
+        let flags = (self.stop, self.skip, self.returned, self.value.clone(), self.positive, self.depth, self.ghost);
+        self.ghost = true;
+        self.positive = None;
+        let ran = self.tokens(expr, line).and_then(|v| self.force_seq_sites(&v, line));
+        self.scopes = scopes;
+        self.positive = flags.4;
+        self.ghost = flags.6;
+        if ran.is_err() {
+            self.state = state;
+            (self.stop, self.skip, self.returned, self.value, self.depth) = (flags.0, flags.1, flags.2, flags.3, flags.5);
+            self.sites.truncate(sites);
+            let yes = self.terms.bool(true);
+            self.ghost = true;
+            self.site(yes, line, Kind::Panic);
+            self.unread(yes, line);
+            self.ghost = flags.6;
+        }
+    }
+
+    fn force_seq_sites(&mut self, v: &Val, line: u32) -> Result<()> {
+        if !matches!(v, Val::Seq(_)) {
+            return Ok(());
+        }
+        let found = self.elements(v, true, line)?;
+        for e in found.all {
+            self.sites.extend(e.fails);
+        }
+        Ok(())
+    }
+
     /// Whether the set `name` is empty both as declared and as its definition computes it.
     pub fn starts_empty(&mut self, name: &str, init: &[Token], line: u32) -> Result<bool> {
         let declared = init.len() == 5 && init[1].is("::") && (init[2].is("new") || init[2].is("default"));
@@ -505,6 +555,12 @@ impl<'w> Eval<'w> {
                 self.assign(base, Val::Set { name: set, key, map })?;
                 Ok(Val::Bool(self.terms.not(had)))
             }
+            (seq @ Val::Seq(_), [item]) if name == "insert" => {
+                let v = self.unsigned(|s| s.expr(item))?;
+                self.assign(base, Val::Seq(Arc::new(Seq::Insert(seq, v))))?;
+                self.drawn = true;
+                Ok(Val::Bool(self.terms.fresh("inserted", Sort::Scalar(Scalar::Bool))))
+            }
             (Val::Opaque(what), _) => refuse(line, what),
             _ => refuse(line, format!("the method `{name}`")),
         }
@@ -512,19 +568,17 @@ impl<'w> Eval<'w> {
 
     pub fn chained(&mut self, on: Val, name: &str, args: &[Expr], line: u32) -> Result<Val> {
         let seq = |s: Seq| Ok(Val::Seq(Arc::new(s)));
-        let mapped = |v: &Val| {
-            let mut v = v;
-            loop {
-                match v {
-                    Val::Seq(s) => match &**s {
-                        Seq::Map(..) | Seq::MapBy(..) => return true,
-                        Seq::Filter(inner, ..) => v = inner,
-                        _ => return false,
-                    },
-                    _ => return false,
-                }
+        fn mapped(v: &Val) -> bool {
+            match v {
+                Val::Seq(s) => match &**s {
+                    Seq::Map(..) | Seq::MapBy(..) => true,
+                    Seq::Filter(inner, ..) | Seq::Insert(inner, _) => mapped(inner),
+                    Seq::Choice(_, a, b) => mapped(a) || mapped(b),
+                    _ => false,
+                },
+                _ => false,
             }
-        };
+        }
         let closure = |e: &Expr| match &*e.kind {
             ExprKind::Closure(var, body) => Some((Pattern::Bind(var.clone()), body.clone())),
             ExprKind::Lambda(pattern, body) => Some((pattern.clone(), body.clone())),
@@ -566,10 +620,50 @@ impl<'w> Eval<'w> {
                     let (above, below) = (self.truth(above, line)?, self.truth(below, line)?);
                     return Ok(Val::Bool(self.terms.and(&[above, below])));
                 }
-                self.quantify(&on, false, line, &mut |s, e| s.equal(e, v.clone(), line))
+                let hint = self.projected_column(&on, &v, line);
+                let prev = hint.map(|h| self.reached.replace(h));
+                let out = self.quantify(&on, false, line, &mut |s, e| s.equal(e, v.clone(), line));
+                if let Some(prev) = prev {
+                    self.reached = prev;
+                }
+                out
             }
             _ => refuse(line, format!("the method `{name}`")),
         }
+    }
+
+    /// When checking `derived.contains(&v)` where `derived` projects one tuple column of a `BTreeSet`,
+    /// pins that scalar offset in `Reach` for existential witness search.
+    fn projected_column(&mut self, domain: &Val, value: &Val, line: u32) -> Option<Reach> {
+        let mut at = domain;
+        let (mut field_name, mut pattern_parts) = (None, None);
+        while let Val::Seq(seq) = at {
+            match &**seq {
+                Seq::Collected(inner) | Seq::Filter(inner, ..) => at = inner,
+                Seq::Map(inner, Pattern::Tuple(parts), body, _) if field_name.is_none() => {
+                    field_name = bare(body).map(str::to_owned);
+                    pattern_parts = Some(parts);
+                    at = inner;
+                }
+                _ => return None,
+            }
+        }
+        let (name, parts) = (field_name?, pattern_parts?);
+        let k = parts.iter().position(|p| matches!(p, Pattern::Bind(b) if b == &name))?;
+        let Val::Set { key: Ty::Tuple(types), .. } = at else { return None };
+        let ty = types.get(k)?;
+        let offset = if k == 0 { 0 } else { scalars(self.world, &Ty::Tuple(types[..k].to_vec()))?.len() };
+        let t = match (value, ty) {
+            (Val::Int { t, .. }, Ty::Int(w, _)) if self.terms.width(*t) == *w => *t,
+            (Val::Bool(t), Ty::Bool) => *t,
+            (Val::Lit(n, _), Ty::Int(w, _)) => self.terms.bv(*w, *n as u64),
+            _ => return None,
+        };
+        let _ = line;
+        let mut reach = self.reached.clone().unwrap_or_else(|| self.reach(domain, None));
+        reach.words.insert(t);
+        reach.fixed.insert(offset, t);
+        Some(reach)
     }
 
     /// `forall` or `exists` over a set, an array or a chain.
@@ -603,11 +697,18 @@ impl<'w> Eval<'w> {
     /// [`Eval::quantify`], where `body` may name members to look at.
     fn quantify_near(&mut self, domain: &Val, body: Option<&Expr>, all: bool, line: u32, holds: &mut Holds<'_, 'w>) -> Result<Val> {
         let generic = self.arbitrary(all);
+        let reach_prev = (generic == Some(false) && matches!(self.reading, Reading::Seen) && self.reached.is_none()).then(|| {
+            let reach = self.reach(domain, body);
+            self.reached.replace(reach)
+        });
         let hazy = self.hazy;
         let needed = self.needed;
         self.needed = false;
         let found = self.kept(domain, all, generic.unwrap_or(false), line);
         self.needed = needed;
+        if let Some(prev) = reach_prev {
+            self.reached = prev;
+        }
         let found = found?;
         if generic.is_none() && !found.exact {
             let reach = self.reach(domain, body);
@@ -645,6 +746,10 @@ impl<'w> Eval<'w> {
                 self.part(e, (all, false), path, holds)?;
             }
             self.probing = around;
+        } else if looked && matches!(self.reading, Reading::Seen) {
+            for e in self.kept(domain, all, true, line)?.all {
+                self.part(e, (all, false), path, holds)?;
+            }
         }
         self.seeking -= usize::from(looked);
         Ok(Val::Bool(if all { self.terms.and(&parts) } else { self.terms.or(&parts) }))
@@ -655,15 +760,19 @@ impl<'w> Eval<'w> {
     fn reach(&self, domain: &Val, body: Option<&Expr>) -> Reach {
         let mut out = Reach::default();
         let mut bodies: Vec<&Expr> = body.into_iter().collect();
-        let mut at = domain;
-        while let Val::Seq(seq) = at {
-            at = match &**seq {
+        let mut work = vec![domain];
+        while let Some(Val::Seq(seq)) = work.pop() {
+            match &**seq {
                 Seq::Filter(inner, _, body, _) | Seq::Map(inner, _, body, _) => {
                     bodies.push(body);
-                    inner
+                    work.push(inner);
                 }
-                Seq::MapBy(inner, _) | Seq::Collected(inner) | Seq::Count(inner) => inner,
-            };
+                Seq::MapBy(inner, _) | Seq::Collected(inner) | Seq::Insert(inner, _) | Seq::Count(inner) => work.push(inner),
+                Seq::Choice(_, a, b) => {
+                    work.push(a);
+                    work.push(b);
+                }
+            }
         }
         for body in bodies {
             visit(body, &mut |e| {
@@ -672,8 +781,14 @@ impl<'w> Eval<'w> {
                 }
             });
         }
-        let locals = self.me.map(|me| self.state.slots[me].locals.values());
-        for v in self.scopes.iter().rev().flat_map(|scope| scope.values()).chain(locals.into_iter().flatten()) {
+        let locals = self.me.into_iter().flat_map(|me| {
+            self.state.slots[me]
+                .locals
+                .iter()
+                .filter(|(n, _)| !n.starts_with("__") && !super::steps::witness::ghostly(n))
+                .map(|(_, v)| v)
+        });
+        for v in self.scopes.iter().rev().flat_map(|scope| scope.values()).chain(locals) {
             match v {
                 Val::Int { t, .. } => drop(out.words.insert(*t)),
                 Val::Pid { set, index } => out.words.extend([*set, *index]),
@@ -684,19 +799,25 @@ impl<'w> Eval<'w> {
     }
 
     /// The elements that `reach` can write for the scalars of a key, a few of them.
-    fn within_reach(&mut self, reach: &Reach, key: &[Scalar]) -> Vec<Vec<T>> {
+    fn within_reach(&mut self, reach: &Reach, key: &[Scalar], domains: Option<&[Option<(u64, u64)>]>) -> Vec<Vec<T>> {
         let mut out = vec![Vec::new()];
-        for scalar in key {
+        for (part, scalar) in key.iter().enumerate() {
             let options: Vec<T> = match scalar {
                 Scalar::Bool => vec![self.terms.bool(false), self.terms.bool(true)],
                 Scalar::Bv(w) => {
-                    let words: Vec<T> = reach.words.iter().copied().filter(|t| self.terms.width(*t) == *w).take(REACHED).collect();
-                    let numbers: BTreeSet<T> = reach.numbers.iter().take(REACHED).map(|n| self.terms.bv(*w, *n)).collect();
-                    numbers.into_iter().chain(words).collect()
+                    if let Some((lo, _)) = domains.and_then(|d| d.get(part)).copied().flatten().filter(|(lo, hi)| hi - lo <= MANY) {
+                        vec![self.terms.bv(*w, lo)]
+                    } else if let Some(&t) = reach.fixed.get(&part).filter(|&&t| self.terms.width(t) == *w) {
+                        vec![t]
+                    } else {
+                        let words: Vec<T> = reach.words.iter().copied().filter(|t| self.terms.width(*t) == *w).take(8).collect();
+                        let numbers: BTreeSet<T> = reach.numbers.iter().take(4).map(|n| self.terms.bv(*w, *n)).collect();
+                        words.into_iter().chain(numbers).collect()
+                    }
                 }
                 Scalar::Int => Vec::new(),
             };
-            out = out.iter().flat_map(|key: &Vec<T>| options.iter().map(move |o| [key.as_slice(), &[*o]].concat())).take(REACHED * REACHED).collect();
+            out = out.iter().flat_map(|key: &Vec<T>| options.iter().map(move |o| [key.as_slice(), &[*o]].concat())).take(64).collect();
         }
         out
     }
@@ -813,6 +934,25 @@ impl<'w> Eval<'w> {
             Val::Opaque(what) => refuse(line, what.clone()),
             Val::Seq(seq) => match &**seq {
                 Seq::Collected(inner) => self.elements(inner, generic, line),
+                Seq::Insert(inner, item) => {
+                    let mut found = self.elements(inner, generic, line)?;
+                    found.all.push(Element { there: yes, value: item.clone(), fails: Vec::new(), exact: true });
+                    Ok(found)
+                }
+                Seq::Choice(c, a, b) => {
+                    let c = *c;
+                    let nc = self.terms.not(c);
+                    let mut fa = self.under(c, true, |s| s.elements(a, generic, line))?;
+                    let mut fb = self.under(nc, true, |s| s.elements(b, generic, line))?;
+                    for e in &mut fa.all {
+                        e.there = self.terms.and(&[c, e.there]);
+                    }
+                    for e in &mut fb.all {
+                        e.there = self.terms.and(&[nc, e.there]);
+                    }
+                    fa.all.append(&mut fb.all);
+                    Ok(Elements { all: fa.all, exact: fa.exact && fb.exact })
+                }
                 Seq::Filter(inner, pattern, body, captured) => {
                     let mut found = self.elements(inner, generic, line)?;
                     for e in &mut found.all {
@@ -863,7 +1003,7 @@ impl<'w> Eval<'w> {
         } else {
             let mut keys = self.known.at(name);
             if let (Some(reach), Some(key)) = (self.reached.clone(), scalars(world, key)) {
-                keys.extend(self.within_reach(&reach, &key));
+                keys.extend(self.within_reach(&reach, &key, domains.map(Vec::as_slice)));
                 let mut seen = BTreeSet::new();
                 keys.retain(|k| seen.insert(k.clone()));
             }
@@ -1030,12 +1170,14 @@ impl<'w> Eval<'w> {
                         let mut bound = Vals::new();
                         self.fits(pattern, &v, &mut bound, line)?;
                         let positive = self.positive.take();
-                        let kept = self.inside(captured, bound, |s| {
-                            let v = s.expr(body)?;
-                            s.truth(v, line)
+                        let there = self.terms.get(*map, &at);
+                        let kept = self.under(there, true, |s| {
+                            s.inside(captured, bound, |s| {
+                                let v = s.expr(body)?;
+                                s.truth(v, line)
+                            })
                         });
                         self.positive = positive;
-                        let there = self.terms.get(*map, &at);
                         out.push(self.terms.and(&[there, kept?]));
                     }
                     return Ok(Some(out));

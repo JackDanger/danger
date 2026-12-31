@@ -288,9 +288,6 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
         }
         Err(refusal) => return Err(refusal.into()),
     };
-    if !system.world.sets.derived.is_empty() {
-        return Err(Halt::Failed("the prover reads a set that is computed from the state only in part, which can hide a panic, an overflow or a deadlock".into()));
-    }
     let partial = system.partial();
     if partial {
         all.left = budget / WIDE;
@@ -344,10 +341,12 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
     let only_builtins = !all.goals.is_empty()
         && all.goals.iter().any(|g| g.given)
         && all.goals.iter().all(|g| g.given || g.name == "__dg_only");
+    let mut tried_unlimited: BTreeSet<&[String]> = BTreeSet::new();
     let has_known = !all.goals.is_empty() || !all.helpers.is_empty() || seeds.is_some_and(|s| !s.facts.is_empty());
     if has_known && ahead.is_none() {
         for (turn, &(pinned, overflow)) in plan.iter().enumerate() {
-            if found.covered(pinned, narrow.is_some() && turn > 1)
+            let ok_limited = (narrow.is_some() && turn > 1) || (narrow.is_none() && (all.bounded(seeds) || tried_unlimited.contains(pinned)));
+            if found.covered(pinned, ok_limited)
                 || (overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned))))
             {
                 continue;
@@ -379,6 +378,7 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
                     }
                     if tried.limited && !all.bounded(seeds) {
                         found.add(unlimited(all, pinned, overflow, most, seeds, false)?);
+                        tried_unlimited.insert(pinned);
                     }
                 }
                 Err(Halt::Clock) => return Err(Halt::Clock),
@@ -417,12 +417,15 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
     let mailboxes = program.procs.iter().any(|p| p.mailbox.is_some());
     for (turn, (pinned, overflow)) in plan.into_iter().enumerate().filter(|(_, (pinned, _))| ahead.is_none_or(|only| only == *pinned)) {
         // One that goes on past an overflow rules out no more of them than one that ends there.
+        let settled_limited = narrow.is_some() || all.bounded(seeds) || tried_unlimited.contains(pinned);
+        let ok_limited = (narrow.is_some() && turn > 1) || (narrow.is_none() && (all.bounded(seeds) || tried_unlimited.contains(pinned)));
+        let done_limited = (narrow.is_some() && turn > 1) || (narrow.is_none() && (all.bounded(seeds) || tried_unlimited.contains(none)));
         let settled = overflow == Overflow::Wraps
             && witnessed.contains_key(&(pinned.to_vec(), true))
-            && [Id::Panic, Id::Deadlock].into_iter().all(|id| found.covers(id, pinned, narrow.is_some()));
+            && [Id::Panic, Id::Deadlock].into_iter().all(|id| found.covers(id, pinned, settled_limited));
         let skip_excluded = overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned) && !found.wanting().contains(&Id::Panic)));
-        if found.covered(pinned, narrow.is_some() && turn > 1)
-            || found.finished(narrow.is_some() && turn > 1)
+        if found.covered(pinned, ok_limited)
+            || found.finished(done_limited)
             || skip_excluded
             || settled
             || (overflow == Overflow::Wraps && tired.contains(&pinned))

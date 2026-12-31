@@ -230,8 +230,6 @@ Where one does not hold yet, the gap is a request below.
   that repeats a loop, or several that take turns (`infer/pump.rs`), now including SC-independent rounds
   beside weak orderings, untouched mailboxes, and rounds up to 300 steps. Remaining: rounds that depend
   on weak reads or message exchanges, or turns that depend on more than who can step.
-- **Prove the built-in claims of `paxos.dg`.** `votes.iter().filter(..).count()` in `chosen_by` is read only in
-  part, so `panic`, `overflow` and `deadlock` stay open there. Done when they prove from the lemmas.
 - **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 31 CPU-seconds for
   `paxos.dg`, 118 for `termination.dg`, 80 for `two_phase_commit.dg`, 49 for `gzippy_ring.dg` and 23 for
   `mpmc_queue.dg`, which on eight busy cores is 9, 31, 24, 11 and 9 seconds. `prove --check` takes 5.1, 7.2, 5.4, 0.9
