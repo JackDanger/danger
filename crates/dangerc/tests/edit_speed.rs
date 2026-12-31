@@ -551,6 +551,12 @@ fn an_edit_of_a_large_package_is_quick() {
             ["async fn later_@(x: u64) -> u64 {\n    x + @\n}\n\npub fn size_later() -> usize {\n    std::mem::size_of_val(&later_@(3)).min(1)\n}\n\nimpl<T: Measure + Clone> Store<T> {", made],
         ),
         (
+            "another bound of a trait's impl",
+            "m340.rs",
+            [store, made],
+            ["pub trait Bound@ {}\n\nimpl Bound@ for u8 {}\n\npub trait Extra {\n    fn extra(&self) -> u64;\n}\n\nimpl<T: Bound@> Extra for T {\n    fn extra(&self) -> u64 {\n        @\n    }\n}\n\npub fn uses_extra() -> u64 {\n    5u8.extra()\n}\n\nimpl<T: Measure + Clone> Store<T> {", made],
+        ),
+        (
             "a comment on a type, and a lint",
             "m335.rs",
             [store, "pub enum Shape {"],
