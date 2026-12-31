@@ -177,6 +177,19 @@ pub(super) fn workspace(manifest: &Path) -> Result<Json, String> {
     Json::parse(&text)
 }
 
+/// Read the resolved workspace dependency and feature graph offline.
+pub(super) fn workspace_resolved(manifest: &Path, selection: &Selection) -> Result<Json, String> {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--format-version=1"]);
+    if !selection.offline {
+        cmd.arg("--offline");
+    }
+    cmd.args(selection.arguments());
+    cmd.arg("--manifest-path").arg(manifest);
+    let text = run(&mut cmd, "cargo metadata")?;
+    Json::parse(&text)
+}
+
 /// The workspace default when neither target environment override was selected by
 /// `project_cache`. Keep Cargo's own config files, even for workspace members.
 pub(crate) fn target_directory(manifest: &Path) -> Result<PathBuf, String> {

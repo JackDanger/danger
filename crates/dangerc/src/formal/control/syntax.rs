@@ -741,7 +741,12 @@ impl<'a> Parser<'a> {
             return Ok(self.make(line, ExprKind::Call(name, args)));
         }
         let last = name.rsplit("::").next().unwrap_or(&name);
-        if structs && self.peek() == "{" && last.chars().next().is_some_and(char::is_uppercase) {
+        let is_type = last.chars().next().is_some_and(char::is_uppercase)
+            || last
+                .strip_prefix("__dg_contract_")
+                .and_then(|s| s.rsplit("__").next())
+                .is_some_and(|s| s.chars().next().is_some_and(char::is_uppercase));
+        if structs && self.peek() == "{" && is_type {
             self.at += 1;
             let mut fields = Vec::new();
             while !self.eat("}") {

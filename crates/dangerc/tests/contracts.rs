@@ -572,3 +572,217 @@ fn odd(n: u64) -> u64 {
     assert_ne!(run(&check).0, 0, "a valid old proof cannot certify a changed loop");
     assert_eq!(std::fs::read_to_string(&proof).unwrap(), saved);
 }
+
+#[test]
+fn cargo_contracts_selected_features_preserve_identities_and_gate_code() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("contracts-features");
+    let _ = std::fs::remove_dir_all(&root);
+    let write = |name: &str, text: &str| {
+        let file = root.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("Cargo.toml", "[workspace]\nmembers=['base','extra','app']\nresolver='2'\n");
+    write(
+        "base/Cargo.toml",
+        "[package]\nname='base'\nversion='0.1.0'\nedition='2021'\n[features]\ndefault=[]\nwide=[]\n",
+    );
+    write(
+        "base/src/lib.rs",
+        "#[cfg(feature = \"wide\")]\n#[requires(x < 254)]\n#[ensures(|r| r == x + 2)]\npub fn step(x: u8) -> u8 { x + 2 }\n\
+         #[cfg(not(feature = \"wide\"))]\n#[requires(x < 255)]\n#[ensures(|r| r == x + 1)]\npub fn step(x: u8) -> u8 { x + 1 }\n",
+    );
+    write(
+        "extra/Cargo.toml",
+        "[package]\nname='extra'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        "extra/src/lib.rs",
+        "#[requires(x < 100)]\n#[ensures(|r| r == x * 2)]\npub fn double(x: u8) -> u8 { x * 2 }\n",
+    );
+    write(
+        "app/Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n\
+         [features]\ndefault=[]\nwith_extra=['dep:extra','base/wide']\n\
+         [dependencies]\nbase={path='../base'}\nextra={path='../extra',optional=true}\n",
+    );
+    write(
+        "app/src/lib.rs",
+        "#[cfg(feature = \"with_extra\")]\nuse extra::double;\n\
+         #[cfg(not(feature = \"with_extra\"))]\n#[requires(x < 255)]\n#[ensures(|r| r == x + 1)]\npub fn base_step(x: u8) -> u8 { base::step(x) }\n\
+         #[cfg(feature = \"with_extra\")]\n#[requires(x < 254)]\n#[ensures(|r| r == x + 2)]\npub fn base_step(x: u8) -> u8 { base::step(x) }\n\
+         #[cfg(feature = \"with_extra\")]\n#[requires(x < 100)]\n#[ensures(|r| r == x * 2)]\npub fn gated(x: u8) -> u8 { double(x) }\n",
+    );
+    let path = root.to_str().unwrap();
+
+    let (code, out_off, err) = run(&["check", path, "--prove", "--json"]);
+    assert_eq!(code, 0, "{out_off}\n{err}");
+    assert!(out_off.contains("\"id\":\"contract::base::step\""), "{out_off}");
+    assert!(out_off.contains("\"id\":\"contract::app::base_step\""), "{out_off}");
+    assert!(!out_off.contains("contract::app::gated"), "{out_off}");
+    assert!(!out_off.contains("__dg_contract_"), "{out_off}");
+
+    let (code, out_on, err) = run(&["check", path, "--prove", "--features", "with_extra", "--json"]);
+    assert_eq!(code, 0, "{out_on}\n{err}");
+    assert!(out_on.contains("\"id\":\"contract::base::step\""), "{out_on}");
+    assert!(out_on.contains("\"id\":\"contract::app::base_step\""), "{out_on}");
+    assert!(out_on.contains("\"id\":\"contract::extra::double\""), "{out_on}");
+    assert!(out_on.contains("\"id\":\"contract::app::gated\""), "{out_on}");
+    assert!(!out_on.contains("__dg_contract_"), "{out_on}");
+
+    let (code, out_b1, err_b1) = run(&["build", path, "--release", "--contracts", "--no-default-features"]);
+    assert_eq!(code, 0, "{out_b1}\n{err_b1}");
+    let (code, out_b2, err_b2) = run(&["build", path, "--release", "--contracts", "--features", "with_extra"]);
+    assert_eq!(code, 0, "{out_b2}\n{err_b2}");
+    let dir1 = err_b1.rsplit_once("Built in ").unwrap().1.trim();
+    let dir2 = err_b2.rsplit_once("Built in ").unwrap().1.trim();
+    assert_ne!(dir1, dir2, "distinct feature sets must produce isolated release cache dirs");
+
+    write(
+        "extra/src/lib.rs",
+        "#[requires(x < 50)]\n#[ensures(|r| r == x * 2)]\npub fn double(x: u8) -> u8 { x * 2 }\n",
+    );
+    let (code, out_bad, err) = run(&["check", path, "--prove", "--features", "with_extra", "--json"]);
+    assert_eq!(code, 1, "{out_bad}\n{err}");
+    assert!(out_bad.contains("contract::app::gated"), "{out_bad}");
+    let (code, out_still_ok, err) = run(&["check", path, "--prove", "--no-default-features", "--json"]);
+    assert_eq!(code, 0, "{out_still_ok}\n{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cargo_contracts_support_receivers_and_traits_across_crates() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("contracts-traits");
+    let _ = std::fs::remove_dir_all(&root);
+    let write = |name: &str, text: &str| {
+        let file = root.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("Cargo.toml", "[workspace]\nmembers=['api','impls','app']\nresolver='2'\n");
+    write("api/Cargo.toml", "[package]\nname='api'\nversion='0.1.0'\nedition='2021'\n");
+    write("impls/Cargo.toml", "[package]\nname='impls'\nversion='0.1.0'\nedition='2021'\n[dependencies]\napi={path='../api'}\n");
+    write("app/Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\napi={path='../api'}\nimpls={path='../impls'}\n");
+    write(
+        "api/src/lib.rs",
+        "pub trait Tick {\n\
+             #[requires(self.count < 100)]\n\
+             #[ensures(|r| self.count == old(self.count) + 1 && r == self.count)]\n\
+             fn tick(&mut self) -> u8;\n\
+             #[requires(self.count < 99)]\n\
+             #[ensures(|r| self.count == old(self.count) + 2 && r == self.count)]\n\
+             fn tick_twice(&mut self) -> u8 {\n\
+                 self.tick();\n\
+                 self.tick()\n\
+             }\n\
+         }\n\
+         pub trait Limit {\n\
+             #[requires(x <= 100)]\n\
+             #[ensures(|r| r >= x)]\n\
+             fn apply(x: u8) -> u8;\n\
+         }\n",
+    );
+    write(
+        "impls/src/lib.rs",
+        "use api::{Limit, Tick};\n\
+         pub struct Clock { pub count: u8 }\n\
+         impl Clock {\n\
+             #[ensures(|r| r.count == v)]\n\
+             pub fn new(v: u8) -> Self { Clock { count: v } }\n\
+             #[ensures(|r| r == self.count)]\n\
+             pub fn read(&self) -> u8 { self.count }\n\
+         }\n\
+         impl Tick for Clock {\n\
+             #[requires(self.count < 255)]\n\
+             #[ensures(|r| r == old(self.count) + 1 && self.count == r)]\n\
+             fn tick(&mut self) -> u8 { self.count += 1; self.count }\n\
+         }\n\
+         pub struct Fast;\n\
+         impl Limit for Fast {\n\
+             #[ensures(|r| r == x)]\n\
+             fn apply(x: u8) -> u8 { x }\n\
+         }\n",
+    );
+    write(
+        "app/src/lib.rs",
+        "use api::{Limit, Tick};\n\
+         use impls::{Clock, Fast};\n\
+         #[requires(c.count < 99)]\n\
+         #[ensures(|r| c.count == old(c.count) + 2 && r == c.count)]\n\
+         pub fn advance<T: Tick>(c: &mut T) -> u8 { c.tick_twice() }\n\
+         #[requires(x <= 100)]\n\
+         #[ensures(|r| r >= x)]\n\
+         pub fn call_fast(x: u8) -> u8 { Fast::apply(x) }\n\
+         #[ensures(|r| r == x)]\n\
+         pub fn make_and_read(x: u8) -> u8 { let c = Clock::new(x); c.read() }\n",
+    );
+    let path = root.to_str().unwrap();
+    let (code, out, err) = run(&["check", path, "--prove", "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("\"id\":\"contract::<impls::Clock as api::Tick>::tick\""), "{out}");
+    assert!(out.contains("\"id\":\"contract::<impls::Clock as api::Tick>::tick_twice\""), "{out}");
+    assert!(out.contains("\"id\":\"contract::impls::Clock::new\""), "{out}");
+    assert!(out.contains("\"id\":\"contract::impls::Clock::read\""), "{out}");
+    assert!(out.contains("\"id\":\"contract::app::advance\""), "{out}");
+    assert!(out.contains("\"id\":\"contract::app::call_fast\""), "{out}");
+    assert!(out.contains("\"id\":\"contract::app::make_and_read\""), "{out}");
+    assert!(!out.contains("__dg_contract_"), "{out}");
+
+    let (code, audit_out, err) = run(&["audit", path, "--json"]);
+    assert!(matches!(code, 0..=2), "{code}\n{audit_out}\n{err}");
+    assert!(audit_out.contains("app::advance") && !audit_out.contains("__dg_contract_"), "{audit_out}");
+
+    let (code, build_out, build_err) = run(&["build", path, "--release", "--contracts"]);
+    assert_eq!(code, 0, "{build_out}\n{build_err}");
+
+    let orig_impl = std::fs::read_to_string(root.join("impls/src/lib.rs")).unwrap();
+    write("impls/src/lib.rs", &orig_impl.replace(" && self.count == r", ""));
+    let (code, bad_out, err) = run(&["check", path, "--prove", "--json"]);
+    assert_eq!(code, 1, "{bad_out}\n{err}");
+    assert!(bad_out.contains("contract::<impls::Clock as api::Tick>::tick"), "{bad_out}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cargo_contracts_work_in_mixed_rust_and_model_packages() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("contracts-mixed");
+    let _ = std::fs::remove_dir_all(&root);
+    let write = |name: &str, text: &str| {
+        let file = root.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("Cargo.toml", "[package]\nname='mixed_pkg'\nversion='0.1.0'\nedition='2021'\n[workspace]\n");
+    write(
+        "src/handoff.dg",
+        "shared flag: u64 = 0;\nproc p { store flag = 1; }\ninvariant bounded: flag <= 1;\n",
+    );
+    write(
+        "src/lib.rs",
+        "#[requires(x < 255)]\n#[ensures(|r| r == x + 1)]\npub fn inc(x: u8) -> u8 { x + 1 }\n",
+    );
+    let path = root.to_str().unwrap();
+    let (code, out, err) = run(&["check", path, "--prove", "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("contract::mixed_pkg::inc"), "{out}");
+    assert!(out.contains("bounded"), "{out}");
+    assert!(!out.contains("__dg_contract_"), "{out}");
+
+    let (code, audit_out, err) = run(&["audit", path, "--json"]);
+    assert!(matches!(code, 0..=2), "{code}\n{audit_out}\n{err}");
+    assert!(audit_out.contains("mixed_pkg::inc") && !audit_out.contains("__dg_contract_"), "{audit_out}");
+
+    write(
+        "src/lib.rs",
+        "#[requires(x <= 255)]\n#[ensures(|r| r == x + 1)]\npub fn inc(x: u8) -> u8 { x + 1 }\n",
+    );
+    let (code, bad_out, err) = run(&["check", path, "--prove", "--json"]);
+    assert_eq!(code, 1, "{bad_out}\n{err}");
+    assert!(bad_out.contains("contract::mixed_pkg::inc"), "{bad_out}");
+
+    write("src/lib.rs", "pub fn greet() { println!(\"hi\"); }\n");
+    let (code, plain_out, err) = run(&["check", path, "--prove", "--json"]);
+    assert_eq!(code, 0, "{plain_out}\n{err}");
+    assert!(!plain_out.contains("contract::"), "{plain_out}");
+    let _ = std::fs::remove_dir_all(&root);
+}

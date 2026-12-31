@@ -1542,12 +1542,15 @@ fn prove_direct_contracts(invocation: &Invocation, file: &Path, text: &str) -> R
     let tokens = lexer::lex(text).map_err(locate)?;
     let program = parser::parse(tokens).map_err(locate)?;
     deprecations::record(&display, &program.deprecations);
-    prove_program_contracts(invocation, file, &program, None, Some(text))
+    prove_program_contracts(invocation, file, &program, None, None, Some(text))
 }
 
 fn contract_report(
-    invocation: &Invocation, file: &Path, program: &ast::Program,
+    invocation: &Invocation,
+    file: &Path,
+    program: &ast::Program,
     files: Option<&std::collections::BTreeMap<String, PathBuf>>,
+    display_names: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<(ExitCode, formal::control::contracts::ContractReport), String> {
     use formal::control::contracts::{self, ContractProofMethod, ContractVerdict};
     let display = file.display().to_string();
@@ -1558,11 +1561,15 @@ fn contract_report(
     if report.results.is_empty() {
         return Err(contracts::none_in(&display));
     }
+    let show = |s: &str| -> String {
+        display_names.map_or_else(|| s.to_owned(), |m| cargo::contracts::demangle(m, s))
+    };
     let mut claims_out = Vec::new();
     let mut any_broken = false;
     let mut any_undecided = false;
     for r in &report.results {
-        let id = contracts::claim_id(&r.name);
+        let shown_name = show(&r.name);
+        let id = contracts::claim_id(&shown_name);
         match &r.verdict {
             ContractVerdict::Proved { requires, ensures, decreases, inferred, method, .. } => {
                 let mut parts = Vec::new();
@@ -1590,10 +1597,10 @@ fn contract_report(
                     id,
                     *line,
                     "broken",
-                    format!("{kind}: {reason}"),
+                    format!("{kind}: {}", show(reason)),
                     None,
-                    Some(counterexample.clone()),
-                    format!("fix `{}` or strengthen its `#[requires]` preconditions", r.name),
+                    Some(show(counterexample)),
+                    format!("fix `{shown_name}` or strengthen its `#[requires]` preconditions"),
                 ));
             }
             ContractVerdict::Undecided { reason, cause } => {
@@ -1602,10 +1609,10 @@ fn contract_report(
                     id,
                     r.line,
                     "undecided",
-                    reason.clone(),
+                    show(reason),
                     *cause,
                     None,
-                    format!("simplify `{}` or add helper contracts", r.name),
+                    format!("simplify `{shown_name}` or add helper contracts"),
                 ));
             }
         }
@@ -1645,7 +1652,7 @@ fn contract_report(
     } else {
         for f in &report.findings {
             let line = f.line.map_or_else(String::new, |l| format!("line {l}: "));
-            println!("{}: {line}{}", f.severity.label(), f.message);
+            println!("{}: {line}{}", f.severity.label(), show(&f.message));
         }
         println!(
             "{}: {} ({} of {} function contracts proved)",
@@ -1659,11 +1666,14 @@ fn contract_report(
 }
 
 fn prove_program_contracts(
-    invocation: &Invocation, file: &Path, program: &ast::Program,
+    invocation: &Invocation,
+    file: &Path,
+    program: &ast::Program,
     files: Option<&std::collections::BTreeMap<String, PathBuf>>,
+    display_names: Option<&std::collections::BTreeMap<String, String>>,
     source: Option<&str>,
 ) -> Result<ExitCode, String> {
-    let (code, report) = contract_report(invocation, file, program, files)?;
+    let (code, report) = contract_report(invocation, file, program, files, display_names)?;
     if code == ExitCode::SUCCESS {
         if let Some(out_path) = &invocation.output {
             let text = source.ok_or("--output requires one Rust source file")?;
@@ -2667,7 +2677,7 @@ mod verified_codegen {
             file: source.clone(),
             ..Default::default()
         };
-        let (code, report) = contract_report(&invocation, source, &program, None)?;
+        let (code, report) = contract_report(&invocation, source, &program, None, None)?;
         if code != ExitCode::SUCCESS {
             return Ok(code);
         }
@@ -3084,7 +3094,17 @@ fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String>
     drive_loaded_model(invocation, file, source, analysis.as_ref())
 }
 
-fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, analysis: Option<&formal::Analysis>) -> Result<ExitCode, String> {
+fn drive_loaded_model(invocation: &Invocation, file: &Path, source: Source, analysis: Option<&formal::Analysis>) -> Result<ExitCode, String> {
+    drive_loaded_model_with_claims(invocation, file, source, analysis, &[])
+}
+
+fn drive_loaded_model_with_claims(
+    invocation: &Invocation,
+    file: &Path,
+    mut source: Source,
+    analysis: Option<&formal::Analysis>,
+    extra_claims: &[danger_rt::claims::Claim],
+) -> Result<ExitCode, String> {
     source.show_timings = invocation.verbose;
     source.validate_case(&invocation.variants, invocation.model.as_deref(), invocation.spec.as_deref())?;
     let explorer = invocation.explorer.unwrap_or(Explorer::Prototype);
@@ -3236,16 +3256,25 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
         return Ok(cli::report::checked_model(invocation, "local", output, analysis));
     }
     let mut proof = None;
-    let output = search::with_proof(&checker, invocation, &case, show, true, || {
-        if let Some(done) = analysis {
-            return Ok(done.answers(None));
-        }
-        let name = invocation.module.as_deref().unwrap_or(&source.stem);
-        let found = formal::Analysis::check(invocation, [(name, &source)])?;
-        let answers = found.as_ref().map(|a| a.answers(None)).unwrap_or_default();
-        proof = found;
+    let mut output = search::with_proof(&checker, invocation, &case, show, true, || {
+        let mut answers = if let Some(done) = analysis {
+            done.answers(None)
+        } else {
+            let name = invocation.module.as_deref().unwrap_or(&source.stem);
+            let found = formal::Analysis::check(invocation, [(name, &source)])?;
+            let out = found.as_ref().map(|a| a.answers(None)).unwrap_or_default();
+            proof = found;
+            out
+        };
+        answers.extend(extra_claims.iter().cloned());
         Ok(answers)
     })?;
+    if !extra_claims.is_empty() {
+        let report = output.report.get_or_insert_with(Box::default);
+        if !extra_claims.iter().all(|c| report.ids().any(|(_, id)| id == c.id)) {
+            report.proved(extra_claims);
+        }
+    }
     let proof = proof.as_ref().or(analysis);
     if let Some(code) = cli::report::start_analysis(invocation, proof, false) {
         return Ok(code);

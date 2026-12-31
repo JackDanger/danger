@@ -1,7 +1,9 @@
 //! Compile exactly the source bytes whose contracts were checked. A synthetic
 //! workspace avoids running build scripts or importing extra targets.
-use super::{load, Linked};
+use super::{try_load, Linked};
+use crate::cargo::json::Json;
 use crate::cargo::tokens::Tokens;
+use crate::cargo::Selection;
 use crate::formal::control::contracts;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -54,6 +56,13 @@ fn name(s: &str) -> Result<&str, String> {
     Ok(s)
 }
 
+fn toml_quote(s: &str) -> Result<String, String> {
+    if s.contains(['\'', '\n', '\r']) {
+        return Err(format!("unsupported TOML string `{s}`"));
+    }
+    Ok(format!("'{s}'"))
+}
+
 fn snapshot(linked: &Linked) -> Result<BTreeMap<PathBuf, String>, String> {
     let mut files = BTreeMap::new();
     let packages = linked.metadata.get("packages").array();
@@ -90,6 +99,16 @@ fn snapshot(linked: &Linked) -> Result<BTreeMap<PathBuf, String>, String> {
                 name(target.get("name").text())?
             );
         }
+        if let Json::Object(features) = pkg.get("features") {
+            if !features.is_empty() {
+                manifest += "[features]\n";
+                for (feat, entries) in features {
+                    let vals: Result<Vec<String>, String> =
+                        entries.strings().iter().map(|s| toml_quote(s)).collect();
+                    manifest += &format!("{} = [{}]\n", toml_quote(feat)?, vals?.join(", "));
+                }
+            }
+        }
         manifest += "[dependencies]\n";
         for dep in pkg.get("dependencies").array() {
             let dependency = Path::new(dep.get("path").text()).join("Cargo.toml");
@@ -97,11 +116,26 @@ fn snapshot(linked: &Linked) -> Result<BTreeMap<PathBuf, String>, String> {
                 .iter()
                 .position(|p| Path::new(p.get("manifest_path").text()) == dependency)
                 .ok_or("missing workspace dependency")?;
+            let mut fields = Vec::new();
             if let Some(rename) = dep.get("rename").str() {
-                manifest += &format!("{}={{package='{}',path='../p{other}'}}\n", name(rename)?, name(dep.get("name").text())?);
-            } else {
-                manifest += &format!("{}={{path='../p{other}'}}\n", name(dep.get("name").text())?);
+                fields.push(format!("package='{}'", name(dep.get("name").text())?));
+                let _ = name(rename)?;
             }
+            fields.push(format!("path='../p{other}'"));
+            if dep.get("optional") == &Json::Bool(true) {
+                fields.push("optional=true".into());
+            }
+            if dep.get("uses_default_features") == &Json::Bool(false) {
+                fields.push("default-features=false".into());
+            }
+            let dep_feats = dep.get("features").strings();
+            if !dep_feats.is_empty() {
+                let vals: Result<Vec<String>, String> =
+                    dep_feats.iter().map(|s| toml_quote(s)).collect();
+                fields.push(format!("features=[{}]", vals?.join(", ")));
+            }
+            let key = dep.get("rename").str().unwrap_or(dep.get("name").text());
+            manifest += &format!("{}={{{}}}\n", name(key)?, fields.join(","));
         }
         for (path, text) in &linked.sources {
             let Ok(rel) = path.strip_prefix(root) else {
@@ -130,9 +164,13 @@ fn snapshot(linked: &Linked) -> Result<BTreeMap<PathBuf, String>, String> {
 /// Cargo may reuse a path dependency across workspace roots when its name
 /// and version match. Never share its target directory across snapshots.
 /// Identical inputs keep their mtimes but are always rechecked byte for byte.
-fn stage(linked: &Linked) -> Result<(PathBuf, std::fs::File), String> {
+fn stage(linked: &Linked, selection: &Selection) -> Result<(PathBuf, std::fs::File), String> {
     let files = snapshot(linked)?;
     let mut key = Vec::new();
+    for arg in selection.arguments() {
+        key.extend_from_slice(&(arg.len() as u64).to_le_bytes());
+        key.extend_from_slice(arg.as_bytes());
+    }
     for (path, content) in &files {
         for field in [path.as_os_str().as_encoded_bytes(), content.as_bytes()] {
             key.extend_from_slice(&(field.len() as u64).to_le_bytes());
@@ -211,19 +249,38 @@ fn replay(linked: &Linked) -> Result<usize, String> {
 }
 
 pub(in crate::cargo) fn build(args: &[OsString]) -> Result<ExitCode, String> {
-    let usage = "usage: danger build [PATH] --release --contracts [--certified]";
+    let usage = "usage: danger build [PATH] --release --contracts [--certified] [--features FEATS] [--no-default-features] [--all-features]";
     let mut certified = false;
     let mut input = None;
     let mut release = false;
     let mut proofs = false;
-    for arg in args {
-        match arg.to_str() {
-            Some("--release" | "-r") if !release => release = true,
-            Some("--contracts") if !proofs => proofs = true,
-            Some("--certified") if !certified => certified = true,
-            Some(path) if !path.starts_with('-') && input.is_none() => {
-                input = Some(PathBuf::from(path))
+    let mut selection = Selection::default();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let Some(s) = arg.to_str() else {
+            return Err(usage.into());
+        };
+        if let Some(feats) = s.strip_prefix("--features=") {
+            selection
+                .features
+                .extend(feats.split(',').filter(|f| !f.is_empty()).map(str::to_owned));
+            continue;
+        }
+        match s {
+            "--release" | "-r" if !release => release = true,
+            "--contracts" if !proofs => proofs = true,
+            "--certified" if !certified => certified = true,
+            "--no-default-features" => selection.no_default_features = true,
+            "--all-features" => selection.all_features = true,
+            "--features" | "-F" => {
+                let Some(val) = iter.next().and_then(|v| v.to_str()) else {
+                    return Err(usage.into());
+                };
+                selection
+                    .features
+                    .extend(val.split(',').filter(|f| !f.is_empty()).map(str::to_owned));
             }
+            path if !path.starts_with('-') && input.is_none() => input = Some(PathBuf::from(path)),
             _ => return Err(usage.into()),
         }
     }
@@ -235,7 +292,8 @@ pub(in crate::cargo) fn build(args: &[OsString]) -> Result<ExitCode, String> {
         None => crate::cli::project()?.ok_or(usage)?,
     };
     let manifest = crate::cargo::manifest_of(&path).ok_or(usage)?;
-    let mut linked = load(&manifest)?;
+    let mut linked = try_load(&manifest, &selection)?
+        .ok_or_else(|| format!("{} contains no .dg models or contracted Rust functions", manifest.display()))?;
     let proved = if certified {
         replay(&linked)?
     } else {
@@ -254,7 +312,7 @@ pub(in crate::cargo) fn build(args: &[OsString]) -> Result<ExitCode, String> {
             let local = eligible
                 .iter()
                 .filter(|id| linked.files.get(*id) == Some(path))
-                .map(|id| linked.local_names[id].clone())
+                .filter_map(|id| linked.local_names.get(id).cloned())
                 .collect();
             let lowered = crate::formal::control::elide::project_workspace(
                 source,
@@ -267,21 +325,17 @@ pub(in crate::cargo) fn build(args: &[OsString]) -> Result<ExitCode, String> {
         eprintln!("Elided {count} verified projections");
         report.results.len()
     };
-    let (target, _lock) = stage(&linked)?;
-    let status = Command::new("cargo")
-        // Resolve Cargo settings from the invocation, never the generated cache.
-        .arg("build")
+    let (target, _lock) = stage(&linked, &selection)?;
+    let mut cmd = Command::new("cargo");
+    // Resolve Cargo settings from the invocation, never the generated cache.
+    cmd.arg("build")
         .arg("--manifest-path")
         .arg(target.join("workspace/Cargo.toml"))
-        .args([
-            "--release",
-            "--workspace",
-            "--offline",
-            "--target-dir",
-        ])
-        .arg(&target)
-        .status()
-        .map_err(message)?;
+        .args(["--release", "--workspace", "--offline"])
+        .args(selection.arguments())
+        .arg("--target-dir")
+        .arg(&target);
+    let status = cmd.status().map_err(message)?;
     if status.success() {
         eprintln!(
             "Proved {} function contracts. Built in {}",

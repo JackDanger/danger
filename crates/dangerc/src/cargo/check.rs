@@ -14,6 +14,34 @@ fn shell_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\"'\"'"))
 }
 
+fn workspace_contract_claims(
+    manifest: &Path,
+    selection: &super::Selection,
+) -> Result<Option<Vec<danger_rt::claims::Claim>>, String> {
+    let Some(linked) = super::contracts::try_load(manifest, selection)? else {
+        return Ok(None);
+    };
+    crate::formal::z3::prepare()?;
+    let mut report =
+        crate::formal::control::contracts::verify_at("workspace", manifest, &linked.program, &[]);
+    for f in &mut report.findings {
+        f.message = super::contracts::demangle(&linked.display_names, &f.message);
+        if let Some(cert) = &mut f.certificate {
+            cert.invariant = super::contracts::demangle(&linked.display_names, &cert.invariant);
+        }
+        if let Some(subj) = &mut f.subject {
+            subj.id = super::contracts::demangle(&linked.display_names, &subj.id);
+            subj.reason = super::contracts::demangle(&linked.display_names, &subj.reason);
+            subj.next = super::contracts::demangle(&linked.display_names, &subj.next);
+        }
+    }
+    Ok(Some(crate::formal::claims::answers(
+        &report.findings,
+        &linked.program,
+        &[],
+    )))
+}
+
 /// Default check asks whether the unmodified program passes, even when
 /// the author expects a counterexample. Only `test` compares expectations.
 pub(crate) fn check(
@@ -26,13 +54,20 @@ pub(crate) fn check(
             && request.module.is_none() && request.model.is_none() && request.spec.is_none()
             && request.variants.is_empty() && request.protect_specs.is_none()
             && request.bin.is_none() && !request.lib && request.explorer.is_none()
-            && request.selection.arguments().is_empty() && request.passthrough.is_empty()
+            && request.passthrough.is_empty()
             && request.receipt.is_none()
             && crate::ONLY.get().is_none_or(Vec::is_empty)
         {
-            let linked = super::contracts::load(manifest)?;
+            let linked = super::contracts::load(manifest, &request.selection)?;
             crate::formal::z3::prepare()?;
-            return crate::prove_program_contracts(request, manifest, &linked.program, Some(&linked.files), None);
+            return crate::prove_program_contracts(
+                request,
+                manifest,
+                &linked.program,
+                Some(&linked.files),
+                Some(&linked.display_names),
+                None,
+            );
         }
         if request.prove || request.arch.is_some() || request.optimize || request.strict
             || request.module.is_some()
@@ -84,6 +119,24 @@ pub(crate) fn check(
     if let Some(code) = crate::cli::report::start_analysis(request, analysis.as_ref(), modules.len() > 1) {
         return Ok(code);
     }
+    let contract_claims = if request.prove
+        && request.module.is_none()
+        && request.model.is_none()
+        && request.spec.is_none()
+        && request.variants.is_empty()
+        && request.bin.is_none()
+        && !request.lib
+        && request.explorer.is_none()
+        && request.arch.is_none()
+        && !request.optimize
+        && !request.strict
+        && request.passthrough.is_empty()
+        && crate::ONLY.get().is_none_or(Vec::is_empty)
+    {
+        workspace_contract_claims(manifest, &request.selection)?
+    } else {
+        None
+    };
     let mut load = |name: &str, path: &Path| match loaded.remove(models::label(name)) {
         Some(source) => Ok(source),
         None => crate::Source::load(path),
@@ -101,7 +154,13 @@ pub(crate) fn check(
             if let Some(reason) = models::reason(&source.program) {
                 return Err(models::need_mir(name, &reason));
             }
-            return crate::drive_loaded_model(&selected, path, source, analysis.as_ref());
+            return crate::drive_loaded_model_with_claims(
+                &selected,
+                path,
+                source,
+                analysis.as_ref(),
+                contract_claims.as_deref().unwrap_or(&[]),
+            );
         }
         if !request.variants.is_empty() || request.model.is_some() || request.spec.is_some() {
             load(name, path)?.validate_case(
@@ -121,6 +180,12 @@ pub(crate) fn check(
         crate::relaxed::judge_package(&mut output, &selected, &source, &package_sources(manifest));
         crate::search::mir(&mut output, &selected, Some((&source, &case)));
         crate::prove_into(&mut output, analysis.as_ref());
+        if let Some(extra) = &contract_claims {
+            output
+                .report
+                .get_or_insert_with(Box::default)
+                .proved(extra);
+        }
         return Ok(crate::cli::report::checked_model(&selected, "mir", output, analysis.as_ref()));
     }
 
@@ -159,8 +224,17 @@ pub(crate) fn check(
     if !plans.is_empty() {
         batch.build(request)?;
     }
+    let mut attached_contracts = false;
     Ok(report.defaults(&modules, analysis.as_ref(), |name, path| {
-        let Some(plan) = plans.get(name) else {
+        let mut output = if let Some(plan) = plans.get(name) {
+            let (source, id) = plan.as_ref().map_err(Clone::clone)?;
+            let (checker, _) = batch.checker(id, source)?;
+            let (case, show) = (Case::selected(request), crate::search::Show::Nothing);
+            match analysis.as_ref().filter(|a| a.proves()) {
+                Some(proof) => crate::search::with_proof(&checker, request, &case, show, true, || Ok(proof.answers(Some(models::label(name))))),
+                None => checker.explore(request, &case, show, None),
+            }?
+        } else {
             let mut output = prepare_check(request, manifest, Some(name), false)?.run(&[], None, None)?;
             let (source, case) = (load(name, path)?, Case::selected(request));
             crate::relaxed::judge(&mut output, request, &source, &case);
@@ -169,15 +243,18 @@ pub(crate) fn check(
             if let (Some(report), Some(proof)) = (&mut output.report, analysis.as_ref().filter(|a| a.proves())) {
                 report.proved(&proof.answers(Some(models::label(name))));
             }
-            return Ok(output);
+            output
         };
-        let (source, id) = plan.as_ref().map_err(Clone::clone)?;
-        let (checker, _) = batch.checker(id, source)?;
-        let (case, show) = (Case::selected(request), crate::search::Show::Nothing);
-        match analysis.as_ref().filter(|a| a.proves()) {
-            Some(proof) => crate::search::with_proof(&checker, request, &case, show, true, || Ok(proof.answers(Some(models::label(name))))),
-            None => checker.explore(request, &case, show, None),
+        if !attached_contracts {
+            if let Some(extra) = &contract_claims {
+                attached_contracts = true;
+                output
+                    .report
+                    .get_or_insert_with(Box::default)
+                    .proved(extra);
+            }
         }
+        Ok(output)
     }))
 }
 

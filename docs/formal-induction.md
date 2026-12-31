@@ -195,27 +195,37 @@ The two functions have separate proof identities. Change the caller's bound
 to `x <= 255` to see the failing call. The JSON report gives each function's
 source file. The audit first requires every function contract to have a proof.
 
-The linker uses offline Cargo metadata and visits all member library and
-binary roots. It understands external modules (`mod m;`), `use` and `pub use`
-imports (plain, aliased with `as`, grouped, nested, and `self`), local calls,
-`self`, `super`, `crate`, and workspace path dependencies including renamed
-dependencies (`alias = { package = "base", path = "../base" }`). Keep
-contracts on plain functions, including callers of functions with
-preconditions. Only contracted bodies are verified. Private visibility,
-Rust typing and borrow checking remain the compiler's job. The linker
-refuses glob imports (`*`), conflicting duplicate imports, conditional
-declarations, build scripts, macro items, other target kinds and
-dependencies outside this subset. For a package with models under `src/`,
-check the models separately.
+The linker uses offline Cargo metadata (`resolve.nodes`) and visits all active
+member library and binary roots under the selected features (`--features`, `-F`,
+`--no-default-features`, `--all-features`, including optional workspace path
+dependencies and `#[cfg(...)]` gating on items and trait/impl members). It
+understands external modules (`mod m;`), `use` and `pub use` imports (plain,
+aliased with `as`, grouped, nested, and `self`), local calls, `self`, `super`,
+`crate`, workspace path dependencies including renamed dependencies
+(`alias = { package = "base", path = "../base" }`), structs, inherent `impl`
+blocks (including `&self`, `&mut self`, `old(self.field)`, and associated
+functions), traits (explicit and default methods, generic callers, and
+cross-crate implementations), and mixed Rust/model packages containing `.dg`
+models alongside contracted `.rs` files. Each item receives a deterministic
+canonical proof identity (e.g., `contract::base::math::inc`,
+`contract::<app::Clock as base::Tick>::tick`, `contract::app::Counter::bump`)
+that does not depend on feature flags, traversal order, or `.dg` models. Keep
+contracts on plain functions and methods, including callers of functions with
+preconditions. Only contracted bodies are verified. Private visibility, Rust
+typing and borrow checking remain the compiler's job. The linker refuses glob
+imports (`*`), conflicting duplicate imports, non-`#[cfg]` attributes, build
+scripts, macro items, other target kinds and dependencies outside this subset.
 
 The explicit `--contracts` release build takes the same checked snapshot,
 removes contract attributes, and builds an isolated workspace with Cargo's
-default release profile and the original package names, editions and target
-paths under `src/`. It omits custom profile and feature settings. The output
+default release profile, original package names, editions, target paths under
+`src/`, `[features]`, dependency feature/optional flags, and the selected
+feature arguments. It omits custom profile settings. The output
 is under `danger-contracts/<digest>/release` in Cargo's target directory.
-Danger hashes staged manifests, relative paths and source bytes to isolate
-the artifacts of distinct builds. It rechecks proofs on every invocation
-and reuses the files of an identical snapshot after comparing their contents.
+Danger hashes the feature flags, staged manifests, relative paths and source
+bytes to isolate the artifacts of distinct builds. It rechecks proofs on every
+invocation and reuses the files of an identical snapshot after comparing their
+contents.
 For Boolean postconditions, [certified builds](cli.md#replay-a-rust-dependency-contract-without-an-smt-solver)
 can replay all dependency certificates without SMT search. The only
 cross-module elisions are complete fixed-array readers and guarded scalar

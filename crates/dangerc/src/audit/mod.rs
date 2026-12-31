@@ -198,6 +198,8 @@ pub struct Request {
     pub suggest: bool,
     /// `--refuse <file.json>`: persist rejected cheat counterexamples and fail if any previously refused cheat is still accepted.
     pub refuse: Option<PathBuf>,
+    /// Feature selection flags forwarded to Cargo contract linking.
+    pub selection: crate::cargo::Selection,
     /// For `danger test`: a quick audit or none, and no claims to add.
     pub quick: bool,
 }
@@ -217,11 +219,27 @@ fn request(args: &[OsString]) -> Result<Request, String> {
     while let Some(arg) = args.next() {
         let arg = arg?;
         let mut value = |what: &str| args.next().transpose()?.map(str::to_string).ok_or(format!("{arg} takes {what}"));
+        if let Some(feats) = arg.strip_prefix("--features=") {
+            request
+                .selection
+                .features
+                .extend(feats.split(',').filter(|f| !f.is_empty()).map(str::to_owned));
+            continue;
+        }
         match arg {
             "--json" | "--brief" | "--sarif" => request.json = true,
             "--verbose" | "-v" => request.verbose = true,
             "--variant" => request.variants.push(value("a name")?),
             "--model" => request.model = Some(value("a name")?),
+            "--features" | "-F" => {
+                let feats = value("a feature list")?;
+                request
+                    .selection
+                    .features
+                    .extend(feats.split(',').filter(|f| !f.is_empty()).map(str::to_owned));
+            }
+            "--no-default-features" => request.selection.no_default_features = true,
+            "--all-features" => request.selection.all_features = true,
             "--protect-specs" => request.protect_specs = Some(value("a git ref")?),
             "--receipt" => request.receipt = Some(PathBuf::from(value("a file path")?)),
             "--suggest" => request.suggest = true,
@@ -293,23 +311,42 @@ fn of_file(request: &Request) -> Result<Audit, String> {
         let tokens = crate::lexer::lex(&text).map_err(locate)?;
         let program = crate::parser::parse(tokens).map_err(locate)?;
         crate::deprecations::record(&display, &program.deprecations);
-        return contract_audit(request, &program, &display);
+        return contract_audit(request, &program, &display, None);
     }
     let mut source = Source::load(&request.file)?;
     source.quiet_stderr = request.json;
     audit(&source, request)
 }
 
-fn contract_audit(request: &Request, program: &Program, display: &str) -> Result<Audit, String> {
+fn contract_audit(
+    request: &Request,
+    program: &Program,
+    display: &str,
+    display_names: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<Audit, String> {
     if !crate::formal::control::contracts::has_contracts(program) {
         return Err(crate::formal::control::contracts::none_in(display));
     }
     crate::formal::z3::prepare()?;
-    let contracts = crate::formal::control::contracts::audit(program, &request.variants);
+    let show = |s: &str| {
+        display_names.map_or_else(|| s.to_owned(), |m| crate::cargo::contracts::demangle(m, s))
+    };
+    let mut contracts = crate::formal::control::contracts::audit(program, &request.variants);
     if contracts.is_empty() {
         return Err(format!("no contract of {display} is proved, so there is none to audit. Run `danger prove {display}` first"));
     }
+    for c in &mut contracts {
+        c.fn_name = show(&c.fn_name);
+        c.reason = show(&c.reason);
+    }
     let mut cheats = cheat::synthesize(program, &request.variants);
+    for ch in &mut cheats {
+        ch.fn_name = show(&ch.fn_name);
+        ch.reason = show(&ch.reason);
+        ch.cheats = ch.cheats.iter().map(|s| show(s)).collect();
+        ch.suggestions = ch.suggestions.iter().map(|s| show(s)).collect();
+        ch.ensures = ch.ensures.iter().map(|s| show(s)).collect();
+    }
     if let Some(refuse_path) = &request.refuse {
         cheat::apply_refuse(&mut cheats, refuse_path)?;
     }
@@ -334,13 +371,18 @@ fn of_package(package: &Path, request: &Request) -> Result<Vec<Audited>, String>
             return Err(format!("{} has no .dg models under src/", package.display()));
         }
         let file = package.join("Cargo.toml");
-        let linked = crate::cargo::contracts::load(&file)?;
+        let linked = crate::cargo::contracts::load(&file, &request.selection)?;
         crate::formal::z3::prepare()?;
         let report = crate::formal::control::contracts::verify_at("workspace", &file, &linked.program, &[]);
         if report.results.is_empty() || report.proved.len() != report.results.len() {
             return Err("prove every workspace contract with danger check --prove before auditing".into());
         }
-        let audit = contract_audit(request, &linked.program, &file.display().to_string())?;
+        let audit = contract_audit(
+            request,
+            &linked.program,
+            &file.display().to_string(),
+            Some(&linked.display_names),
+        )?;
         return Ok(vec![(Request { file, ..request.clone() }, Ok(audit))]);
     }
     if !request.variants.is_empty() || request.model.is_some() {
@@ -352,7 +394,29 @@ fn of_package(package: &Path, request: &Request) -> Result<Vec<Audited>, String>
         let audit = of_file(&request);
         (request, audit)
     };
-    Ok(models.into_iter().map(one).collect())
+    let mut out: Vec<Audited> = models.into_iter().map(one).collect();
+    if request.variants.is_empty() && request.model.is_none() && request.protect_specs.is_none() {
+        let manifest = package.join("Cargo.toml");
+        if let Some(linked) = crate::cargo::contracts::try_load(&manifest, &request.selection)? {
+            crate::formal::z3::prepare()?;
+            let report = crate::formal::control::contracts::verify_at("workspace", &manifest, &linked.program, &[]);
+            if report.results.is_empty() || report.proved.len() != report.results.len() {
+                out.push((
+                    Request { file: manifest, ..request.clone() },
+                    Err("prove every workspace contract with danger check --prove before auditing".into()),
+                ));
+            } else {
+                let audit = contract_audit(
+                    request,
+                    &linked.program,
+                    &manifest.display().to_string(),
+                    Some(&linked.display_names),
+                );
+                out.push((Request { file: manifest, ..request.clone() }, audit));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The model block that a file writes for audits, when its default one is too large for them.

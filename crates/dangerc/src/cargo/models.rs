@@ -30,7 +30,9 @@ pub(crate) const LOCAL_FIRST: &str = "Checking with the local checker, as this m
 /// Whether an option speaks of a Cargo target, or is one that only the MIR explorer has.
 fn needs_target(inv: &Invocation) -> bool {
     let of_mir = |s: &String| s == "--preemptions" || s.starts_with("--preemptions=");
-    inv.lib || inv.bin.is_some() || inv.selection != Default::default() || inv.passthrough.iter().any(of_mir)
+    let feature_target = inv.selection != Default::default()
+        && !(inv.prove && inv.explorer.is_none() && default_explorer() != Explorer::Mir);
+    inv.lib || inv.bin.is_some() || feature_target || inv.passthrough.iter().any(of_mir)
 }
 
 pub(crate) fn explorer(inv: &Invocation) -> Explorer {

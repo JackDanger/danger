@@ -115,7 +115,7 @@ pub fn recorder(count: usize) -> String {
 pub const RUN: &str = "@run";
 
 /// Keywords of definitions that a slice reaches only by name.
-const DEFINITIONS: &[&str] = &["fn", "const", "type", "struct", "enum", "union", "trait", "impl", "macro_rules", "param", "variant"];
+const DEFINITIONS: &[&str] = &["fn", "const", "type", "struct", "enum", "union", "trait", "impl", "macro_rules", "param", "variant", "predicate"];
 /// Definitions that are state of the process model: in every slice of a process claim.
 const STATE: &[&str] = &["static", "shared", "aux"];
 /// Claims, at the top level or in a spec.
@@ -126,7 +126,7 @@ const ENDS_AT_SEMICOLON: &[&str] = &[
     "expect", "fair", "requires", "guarantees", "binds", "local", "assumed", "ghost",
 ];
 /// Members of a spec that end at the first `;`. An action ends at its body's `}`.
-const SPEC_ENDS_AT_SEMICOLON: &[&str] = &["var", "durable", "volatile", "crash", "fsync", "invariant", "lemma", "property", "cover", "constraint"];
+const SPEC_ENDS_AT_SEMICOLON: &[&str] = &["var", "durable", "volatile", "crash", "fsync", "invariant", "lemma", "property", "cover", "constraint", "canonicalize", "normal"];
 
 /// A top-level item, or a member of a spec: its tokens, attributes included.
 #[derive(Debug, Clone)]

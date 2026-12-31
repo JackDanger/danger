@@ -139,8 +139,16 @@ fn see_from_modules(program: &mut Program) {
     }
 }
 
+pub(crate) fn parse_linked(tokens: Vec<Token>) -> Result<Program> {
+    written_with(tokens, true)
+}
+
 fn written(tokens: Vec<Token>) -> Result<Program> {
-    reject_reserved_and_v2(&tokens)?;
+    written_with(tokens, false)
+}
+
+fn written_with(tokens: Vec<Token>, allow_contract_mangled: bool) -> Result<Program> {
+    reject_reserved_and_v2(&tokens, allow_contract_mangled)?;
     // After the test for reserved names, which the items that effects need take.
     let (tokens, effects) = effects::expand(tokens)?;
     let (tokens, restarts) = restarts::expand(tokens)?;
@@ -517,7 +525,7 @@ fn check_expected_verdicts(program: &Program) -> Result<()> {
 /// `box` would reach rustc as a field `box` and fail there, far from the line that says it.
 const RUST_RESERVED: [&str; 13] = ["abstract", "become", "box", "do", "final", "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield"];
 
-fn reject_reserved_and_v2(tokens: &[Token]) -> Result<()> {
+fn reject_reserved_and_v2(tokens: &[Token], allow_contract_mangled: bool) -> Result<()> {
     let mut depth = 0i32;
     for (i, t) in tokens.iter().enumerate() {
         if t.is("{") {
@@ -525,7 +533,10 @@ fn reject_reserved_and_v2(tokens: &[Token]) -> Result<()> {
         } else if t.is("}") {
             depth -= 1;
         }
-        if t.is_ident() && t.text.starts_with("__") {
+        if t.is_ident()
+            && t.text.starts_with("__")
+            && !(allow_contract_mangled && t.text.starts_with("__dg_contract_"))
+        {
             return Err(Error::at(t.line, format!("`{}`: names starting with `__` are reserved for the compiler", t.text)));
         }
         let is_abstract_decl = t.is("abstract")
@@ -540,7 +551,11 @@ fn reject_reserved_and_v2(tokens: &[Token]) -> Result<()> {
             ));
         }
         let at = |k: usize, text: &str| tokens.get(i + k).is_some_and(|n| n.is(text));
-        if t.is("cfg") && ((at(1, "!") && at(2, "(") && at(3, "feature")) || (at(1, "(") && at(2, "feature"))) {
+        let is_cfg_attr = i >= 2 && tokens[i - 2].is("#") && tokens[i - 1].is("[");
+        if t.is("cfg")
+            && ((at(1, "!") && at(2, "(") && at(3, "feature"))
+                || (!is_cfg_attr && at(1, "(") && at(2, "feature")))
+        {
             return Err(Error::at(t.line, "v2's `cfg!(feature = ..)` is a variant in v3: declare `variant NAME;` and read `NAME` as a bool"));
         }
     }
