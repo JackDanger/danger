@@ -536,15 +536,25 @@ pub struct Spec {
     pub line: u32,
 }
 
-/// One call per process instance. A named point is the edge entering a label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinearResponse {
+    pub local: String,
+    pub spec_var: Option<String>,
+}
+
+/// One or repeated calls per process instance. A named point is the edge entering a label.
 /// Without a label the operation must take effect at process completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinearizationPoint {
     pub proc: String,
     pub label: Option<String>,
     pub action: String,
-    /// The immutable identity of an indexed call, bound to a usize action parameter.
-    pub argument: Option<String>,
+    /// Immutable process index and/or hoisted local names bound to leading action parameters.
+    pub arguments: Vec<String>,
+    /// Optional local variable checked against the trailing action parameter or `spec_var`.
+    pub response: Option<LinearResponse>,
+    /// `each`: the process may visit `label` any number of times across a loop.
+    pub repeated: bool,
 }
 
 /// `refines SPEC { var: EXPR, .. }`: maps the program's state to each of the spec's variables.

@@ -104,7 +104,14 @@ pub fn claimed(program: &Program, constraints: &[Tokens]) -> BTreeSet<String> {
         all.extend(property.formula.parts());
     }
     all.extend(program.refinements.iter().flat_map(|r| r.fields.iter().map(|(_, e)| e)));
-    all.into_iter().flatten().flat_map(|t| t.names()).map(str::to_owned).collect()
+    let mut names: BTreeSet<String> = all.into_iter().flatten().flat_map(|t| t.names()).map(str::to_owned).collect();
+    for point in program.refinements.iter().flat_map(|r| &r.linearizable) {
+        names.extend(point.arguments.iter().cloned());
+        if let Some(resp) = &point.response {
+            names.insert(resp.local.clone());
+        }
+    }
+    names
 }
 
 #[cfg(test)]

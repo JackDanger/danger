@@ -730,7 +730,7 @@ pub(super) fn monitor_code(m: &Monitor) -> String {
 /// A spec: its state struct, one successor function per action (each parameter ranges over its
 /// domain, evaluated in the state before the step), and a model with one process per action, so
 /// `danger check --spec NAME` explores it as TLC would and `fair` actions get their fairness.
-pub(super) fn spec_code(spec: &Spec, refinements: &[Refines], sources: &[&str], fixed: &std::collections::BTreeSet<String>, names: &types::Names) -> Result<String> {
+pub(super) fn spec_code(program: &Program, spec: &Spec, refinements: &[Refines], sources: &[&str], fixed: &std::collections::BTreeSet<String>, names: &types::Names) -> Result<String> {
     let n = &spec.name;
     let by_program = refinements.iter().any(|r| r.spec == spec.name);
     let refined = by_program || !sources.is_empty();
@@ -762,11 +762,48 @@ pub(super) fn spec_code(spec: &Spec, refinements: &[Refines], sources: &[&str], 
     };
     for a in &spec.actions {
         let by_ref = by_ref_of(a);
-        let bound = refinements.iter().filter(|r| r.spec == spec.name).flat_map(|r| &r.linearizable)
-            .any(|p| p.action == a.name && p.argument.is_some());
+        let bound = refinements
+            .iter()
+            .filter(|r| r.spec == spec.name)
+            .flat_map(|r| &r.linearizable)
+            .any(|p| p.action == a.name && (!p.arguments.is_empty() || p.response.as_ref().is_some_and(|resp| resp.spec_var.is_none())));
+        let param_tys: Vec<String> = if bound {
+            (0..a.params.len())
+                .map(|k| {
+                    a.types
+                        .get(k)
+                        .and_then(|t| t.as_ref())
+                        .map(|t| render(t))
+                        .or_else(|| crate::spec_proof::param_type(program, spec, a, k, &a.params[k].1))
+                        .ok_or_else(|| {
+                            crate::diag::Error::at(
+                                a.line,
+                                format!(
+                                    "linearization action `{}` parameter `{}` needs an explicit type (`{}: T in ...`)",
+                                    a.name, a.params[k].0, a.params[k].0
+                                ),
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         writeln!(out, "    pub fn action_{}(&self) -> Vec<Self> {{", a.name).unwrap();
         if bound {
-            writeln!(out, "        self.__bound_{0}(None)\n    }}\n    fn __bound_{0}(&self, __id: Option<usize>) -> Vec<Self> {{", a.name).unwrap();
+            let nones = vec!["None"; param_tys.len()].join(", ");
+            let sig = param_tys
+                .iter()
+                .enumerate()
+                .map(|(k, ty)| format!("__arg_{k}: Option<&{ty}>"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(
+                out,
+                "        self.__bound_{0}({nones})\n    }}\n    fn __bound_{0}(&self, {sig}) -> Vec<Self> {{",
+                a.name
+            )
+            .unwrap();
         }
         out.push_str("        let mut __out = Vec::new();\n");
         for (k, (param, domain)) in a.params.iter().enumerate() {
@@ -781,7 +818,7 @@ pub(super) fn spec_code(spec: &Spec, refinements: &[Refines], sources: &[&str], 
             )
             .unwrap();
             if bound {
-                writeln!(out, "        if __id.is_some_and(|__i| __i != {param}) {{ continue; }}").unwrap();
+                writeln!(out, "        if __arg_{k}.is_some_and(|__want| *__want != {param}) {{ continue; }}").unwrap();
             }
         }
         if let Some(guard) = &a.guard {

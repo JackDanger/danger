@@ -243,11 +243,6 @@ Where one does not hold yet, the gap is a request below.
   dependencies, and `#[fresh(...)]` stripping. Done when selected features, receivers/traits,
   and mixed Rust/model packages preserve the same proof identities and invalidate callers on callee edits.
 
-- **Linearize repeated calls.** `examples/linear_queue.dg` selects internal labels, binds
-  a process index to a sequential action and checks result slots. Each instance represents
-  one call. Done when a client can reuse a checked sequential interface over many calls per
-  process with separately recorded input arguments and responses.
-
 - **Kill mutants of a step function in seconds.** `audit --mutate` now keeps one persistent Z3 solver
   per worker (`push`/`pop` with script truncation), shares the settled base `Terms` across mutants,
   re-steps only processes whose call cone reaches the mutated function, checks 0- and 1-step kills

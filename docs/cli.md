@@ -270,10 +270,15 @@ The last command checks the sequential model by itself.
 [Linearization.antt](../proofs/src/Linearization.antt) shows that erasing
 internal stutters preserves the order of marked operations and the endpoints.
 Its `visit_counter` theorem proves that saturating the visit count at two
-preserves the test for exactly one entry. The local checker checks safety
-at the model's sizes. Pending calls can remain pending. Results must be
-part of the mapping. Repeated calls by a single process and arbitrary
-argument expressions are outside this check.
+preserves the test for exactly one entry. For a process that runs a loop of
+calls, prefix each point with `each` and list multiple points per process
+separated by commas. Pass any combination of process indices and local
+variables as action arguments, and bind the operation's return value with
+`-> resp` (matching the action's trailing parameter) or `-> resp from var`
+(matching the spec variable `var` after the action). See
+[repeated calls](../examples/linear_repeated.dg). The local checker checks
+safety at the model's sizes; pending calls can remain pending. Arbitrary
+argument expressions remain outside this check.
 
 ### Deterministic simulation
 

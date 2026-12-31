@@ -3261,3 +3261,106 @@ fn linearization_rejects_ambiguous_labels_and_unbound_arguments() {
         assert!(err.contains(reason), "{err}");
     }
 }
+
+#[test]
+fn linearization_checks_repeated_calls_with_inputs_and_responses() {
+    let p = Project::new("linear_repeated");
+    p.file("rep.dg", r#"
+        use std::sync::Mutex;
+        variant bad_arg;
+        variant bad_resp;
+        variant bad_order;
+        shared regs: Mutex<[usize; 2]> = [0; 2];
+        proc client[i in 0..2] {
+            let mut r: usize = 0;
+            while r < 2 {
+                let mut key: usize = (i + r) % 2;
+                let mut val: usize = i + 1;
+                let mut prev: usize = 0;
+                lock g = regs {
+                    prev = if bad_resp { 2 } else { g[key] };
+                    g[key] = if bad_arg { 3 - val } else { val };
+                }
+                label swapped;
+                let mut got: usize = 0;
+                lock g = regs {
+                    if bad_order { g[key] = 0; }
+                    got = if bad_resp { 2 } else { g[key] };
+                }
+                label read_done;
+                r += 1;
+            }
+        }
+        spec Regs {
+            var slot: [usize; 2] = [0; 2];
+            action swap(k: usize in 0..2usize, v: usize in 1..3usize, out: usize in 0..3usize) when out == slot[k] {
+                slot[k] = v;
+            }
+            action get(k: usize in 0..2usize, out: usize in 0..3usize) when out == slot[k] {}
+        }
+        #[linearizable(each client @ swapped => swap(key, val) -> prev, each client @ read_done => get(key) -> got)]
+        refines Regs { slot: *regs }
+        expect [] => pass;
+        expect [bad_arg] => violates Regs;
+        expect [bad_resp] => violates Regs;
+        expect [bad_order] => violates Regs;
+    "#);
+    let out = stdout(p.run(&["test", "rep.dg"]));
+    assert!(out.contains("pass") && out.contains("violates Regs"), "{out}");
+
+    p.file("from_var.dg", r#"
+        use std::sync::Mutex;
+        variant wrong_out;
+        shared val: Mutex<usize> = 0;
+        proc client {
+            let mut step: usize = 0;
+            while step < 2 {
+                let mut v: usize = step + 1;
+                let mut out: usize = 0;
+                lock g = val {
+                    *g = v;
+                    out = if wrong_out { 9 } else { *g };
+                }
+                label written;
+                step += 1;
+            }
+        }
+        spec Cell {
+            var x: usize = 0;
+            action put(v: usize in 1..3usize) { x = v; }
+        }
+        #[linearizable(each client @ written => put(v) -> out from x)]
+        refines Cell { x: *val }
+        expect [] => pass;
+        expect [wrong_out] => violates Cell;
+    "#);
+    stdout(p.run(&["test", "from_var.dg"]));
+    let bad = p.run(&["check", "from_var.dg", "--variant", "wrong_out"]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stdout).contains("expected x =="));
+}
+
+#[test]
+fn linearization_rejects_invalid_repeated_declarations() {
+    let p = Project::new("linear_repeated_bad");
+    for (body, point, reason) in [
+        ("let mut v: usize = 0; label a;", "each call => put(v)", "needs a label"),
+        ("let mut v: usize = 0; label a;", "each call @ a => put(v), each call @ a => put(v)", "two linearization points"),
+        ("let mut v: usize = 0; label a;", "call @ a => put(v), each call @ a => put(v)", "two linearization points"),
+        ("let mut v: usize = 0; label a;", "each call @ a => put(missing)", "must be the index or a local variable"),
+        ("let mut v: usize = 0; label a;", "each call @ a => put(v) -> v from nope", "has no variable `nope`"),
+        ("let mut v: usize = 0; label a;", "each call @ a => put(v, v)", "takes 1 parameter, but the linearization point binds 2"),
+    ] {
+        p.file("bad.dg", &format!(r#"
+            proc call[i in 0..2] {{ {body} }}
+            spec Cell {{
+                var x: usize = 0;
+                action put(v: usize in 0..2usize) {{ x = v; }}
+            }}
+            #[linearizable({point})]
+            refines Cell {{ x: 0 }}
+        "#));
+        let err = error(p.run(&["check", "bad.dg"]));
+        assert!(err.contains(reason), "{point}: {err}");
+    }
+}

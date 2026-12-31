@@ -299,23 +299,62 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
                         return Err(Error::at(line, "expected `#[linearizable(process => action)]` on a refinement"));
                     }
                     for pair in split_top(pairs, ",") {
-                        let invalid = || Error::at(line, "expected `process => action` or `process @ label => action(index)`");
-                        let [proc, rest @ ..] = pair.as_slice() else { return Err(invalid()) };
+                        let invalid = || {
+                            Error::at(
+                                line,
+                                "expected `process => action`, `process @ label => action(args)`, or `each process @ label => action(args) [-> resp [from var]]`",
+                            )
+                        };
+                        let (repeated, rest) = match pair.as_slice() {
+                            [kw, rest @ ..] if kw.is("each") => (true, rest),
+                            rest => (false, rest),
+                        };
+                        let [proc, rest @ ..] = rest else { return Err(invalid()) };
                         let (label, rest) = match rest {
                             [at, label, rest @ ..] if at.is("@") && label.is_ident() => (Some(label.text.clone()), rest),
                             _ => (None, rest),
                         };
-                        let [arrow, action, args @ ..] = rest else { return Err(invalid()) };
+                        let [arrow, action, rest @ ..] = rest else { return Err(invalid()) };
                         if !proc.is_ident() || !arrow.is("=>") || !action.is_ident() {
                             return Err(invalid());
                         }
-                        let argument = match args {
+                        let (arguments, rest) = match rest {
+                            [l, inner @ ..] if l.is("(") => {
+                                let Some(r_pos) = inner.iter().position(|t| t.is(")")) else {
+                                    return Err(invalid());
+                                };
+                                let arg_tokens = &inner[..r_pos];
+                                let mut arguments = Vec::new();
+                                if !arg_tokens.is_empty() {
+                                    for arg in split_top(arg_tokens, ",") {
+                                        let [id] = arg.as_slice() else { return Err(invalid()) };
+                                        if !id.is_ident() {
+                                            return Err(invalid());
+                                        }
+                                        arguments.push(id.text.clone());
+                                    }
+                                }
+                                (arguments, &inner[r_pos + 1..])
+                            }
+                            _ => (Vec::new(), rest),
+                        };
+                        let response = match rest {
                             [] => None,
-                            [l, id, r] if l.is("(") && id.is_ident() && r.is(")") => Some(id.text.clone()),
+                            [arrow, local] if arrow.is("->") && local.is_ident() => {
+                                Some(LinearResponse { local: local.text.clone(), spec_var: None })
+                            }
+                            [arrow, local, kw, spec_var] if arrow.is("->") && local.is_ident() && kw.is("from") && spec_var.is_ident() => {
+                                Some(LinearResponse { local: local.text.clone(), spec_var: Some(spec_var.text.clone()) })
+                            }
                             _ => return Err(invalid()),
                         };
                         mapping.linearizable.push(LinearizationPoint {
-                            proc: proc.text.clone(), label, action: action.text.clone(), argument,
+                            proc: proc.text.clone(),
+                            label,
+                            action: action.text.clone(),
+                            arguments,
+                            response,
+                            repeated,
                         });
                     }
                 }

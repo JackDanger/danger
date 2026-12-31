@@ -164,8 +164,9 @@ pub(super) fn process(
     let plain = kept.iter().all(|h| blank(&h.ty) == "Default::default()");
     let derived = if plain { ", Default" } else { "" };
     writeln!(out, "#[derive(Clone, PartialEq, Eq, Hash, Debug{derived})]\npub struct __{n}Locals {{\n    pub pc: u32,").unwrap();
-    for label in &info.linearization_labels {
-        writeln!(out, "    pub __point_{label}: u8,").unwrap();
+    for (label, &repeated) in &info.linearization_labels {
+        let ty = if repeated { "bool" } else { "u8" };
+        writeln!(out, "    pub __point_{label}: {ty},").unwrap();
     }
     if has_mail {
         out.push_str("    pub __pending: Vec<danger_rt::Pending<__Message>>,\n");
@@ -183,7 +184,11 @@ pub(super) fn process(
     if !plain {
         let pending = if has_pending { "__pending: Vec::new(), " } else { "" };
         let waited = if symbols.weak_orderings() { "__waited: false, " } else { "" };
-        let markers: String = info.linearization_labels.iter().map(|label| format!("__point_{label}: 0, ")).collect();
+        let markers: String = info
+            .linearization_labels
+            .iter()
+            .map(|(label, &repeated)| if repeated { format!("__point_{label}: false, ") } else { format!("__point_{label}: 0, ") })
+            .collect();
         let fields: String = kept
             .iter()
             .map(|h| format!("{}: {}, ", h.name, if saved_type(&h.ty) == h.ty { blank(&h.ty) } else { "Default::default()".into() }))
@@ -319,8 +324,14 @@ pub(super) fn process(
         if b.boundary {
             // Record entry, not departure. The next scheduled step starts at the
             // same label, and deferred sends/unlocks must not count it again.
-            if let Some(label) = b.label.as_ref().filter(|l| info.linearization_labels.contains(*l)) {
-                writeln!(out, "                if !__first {{ __L.__point_{label} = (__L.__point_{label} + 1).min(2); }}").unwrap();
+            if let Some(label) = b.label.as_ref() {
+                if let Some(&repeated) = info.linearization_labels.get(label) {
+                    if repeated {
+                        writeln!(out, "                if !__first {{ __L.__point_{label} = !__L.__point_{label}; }}").unwrap();
+                    } else {
+                        writeln!(out, "                if !__first {{ __L.__point_{label} = (__L.__point_{label} + 1).min(2); }}").unwrap();
+                    }
+                }
             }
             out.push_str("                if !__first { break 'run __Status::Ran; }\n                __first = false;\n");
         }
@@ -580,7 +591,7 @@ fn top_level(list: &str) -> Vec<&str> {
 
 /// How a hoisted local is kept between steps: a `Result` has no default, so it is kept in an
 /// `Outcome`.
-fn saved_type(ty: &str) -> String {
+pub(super) fn saved_type(ty: &str) -> String {
     match ty.strip_prefix("Result").and_then(|rest| rest.trim_start().strip_prefix('<')) {
         Some(rest) => format!("danger_rt::Outcome<{rest}"),
         None => ty.to_string(),

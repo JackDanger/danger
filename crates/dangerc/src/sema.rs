@@ -49,7 +49,7 @@ pub struct ProcInfo {
     pub hoisted: Vec<Hoisted>,
     pub aux_locals: BTreeSet<String>,
     pub real_locals: BTreeSet<String>,
-    pub linearization_labels: BTreeSet<String>,
+    pub linearization_labels: BTreeMap<String, bool>,
 }
 
 pub const RESERVED: &[&str] = &["me", "pc"];
@@ -100,8 +100,13 @@ fn analyzed(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
     let mut infos = Vec::new();
     let mut missing_types: Vec<Error> = Vec::new();
     for proc in &program.procs {
-        let linearization_labels = program.refinements.iter().flat_map(|r| &r.linearizable)
-            .filter(|point| point.proc == proc.name).filter_map(|point| point.label.clone()).collect();
+        let linearization_labels = program
+            .refinements
+            .iter()
+            .flat_map(|r| &r.linearizable)
+            .filter(|point| point.proc == proc.name)
+            .filter_map(|point| point.label.clone().map(|label| (label, point.repeated)))
+            .collect();
         let mut info = ProcInfo { hoisted: Vec::new(), aux_locals: BTreeSet::new(), real_locals: BTreeSet::new(), linearization_labels };
         let mut types = BTreeMap::new();
         if let Some((var, _, _)) = &proc.index {
@@ -127,6 +132,7 @@ fn analyzed(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
         let mut checker = Checker { program, symbols: &symbols, info, proc, locks: Vec::new(), loops: 0, scopes: vec![initial] };
         checker.stmts(&proc.body)?;
     }
+    check_linearizable(program, &infos)?;
     Ok((symbols, infos))
 }
 
@@ -357,45 +363,6 @@ fn check_predicates(program: &Program) -> Result<()> {
         let Some(spec) = program.specs.iter().find(|s| s.name == r.spec) else {
             return Err(Error::at(r.line, format!("`refines {}`: no spec of that name", r.spec)));
         };
-        let mut calls = BTreeSet::new();
-        for LinearizationPoint { proc, label, action, argument } in &r.linearizable {
-            if !calls.insert(proc) {
-                return Err(Error::at(r.line, format!("two linearization points for `{proc}`")));
-            }
-            let Some(process) = program.procs.iter().find(|p| &p.name == proc) else {
-                return Err(Error::at(r.line, format!("no process named `{proc}` to linearize")));
-            };
-            if process.may_panic || process.dormant {
-                return Err(Error::at(r.line, "a linearized process must start active and may not declare `#[may_panic]`"));
-            }
-            let Some(operation) = spec.actions.iter().find(|a| &a.name == action) else {
-                return Err(Error::at(r.line, format!("spec `{}` has no action `{action}`", r.spec)));
-            };
-            if let Some(label) = label {
-                let mut found = 0;
-                walk(&process.body, &mut |stmt| {
-                    if matches!(&stmt.kind, StmtKind::Label(name) if name == label) {
-                        found += 1;
-                    }
-                });
-                if found != 1 {
-                    return Err(Error::at(r.line, format!("expected exactly one `label {label};` in `{proc}`, found {found}")));
-                }
-            }
-            if let Some(argument) = argument {
-                if !matches!(&process.index, Some((index, _, _)) if index == argument) {
-                    return Err(Error::at(r.line, format!("linearization argument `{argument}` must be the index of `{proc}`")));
-                }
-                if !matches!(operation.types.as_slice(), [Some(ty)] if render(ty) == "usize") {
-                    return Err(Error::at(r.line, "an indexed linearization needs exactly one usize action parameter"));
-                }
-                if spec.vars.iter().any(|v| v.name == operation.params[0].0) {
-                    return Err(Error::at(r.line, "the linearization argument must not shadow a spec variable"));
-                }
-            } else if !operation.params.is_empty() {
-                return Err(Error::at(r.line, "a parameterized action needs the process index at its linearization point"));
-            }
-        }
         let mapped: Vec<&str> = r.fields.iter().map(|(f, _)| f.as_str()).collect();
         let vars: Vec<&str> = spec.vars.iter().map(|v| v.name.as_str()).collect();
         if let Some(missing) = vars.iter().find(|v| !mapped.contains(v)) {
@@ -423,6 +390,109 @@ fn check_predicates(program: &Program) -> Result<()> {
         }
         if let Some(extra) = mapped.iter().find(|f| !vars.contains(f)) {
             return Err(Error::at(r.line, format!("spec `{}` has no variable `{extra}`", r.spec)));
+        }
+    }
+    Ok(())
+}
+
+fn check_linearizable(program: &Program, infos: &[ProcInfo]) -> Result<()> {
+    for r in &program.refinements {
+        let Some(spec) = program.specs.iter().find(|s| s.name == r.spec) else {
+            continue;
+        };
+        let mut proc_modes: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut proc_labels: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for LinearizationPoint { proc, label, action, arguments, response, repeated } in &r.linearizable {
+            match proc_modes.insert(proc.as_str(), *repeated) {
+                Some(prev) if !prev || !*repeated => {
+                    return Err(Error::at(r.line, format!("two linearization points for `{proc}`")));
+                }
+                _ => {}
+            }
+            if *repeated {
+                let Some(label) = label else {
+                    return Err(Error::at(
+                        r.line,
+                        format!("repeated linearization point `each {proc}` needs a label (`each {proc} @ label => {action}`)"),
+                    ));
+                };
+                if !proc_labels.insert((proc.as_str(), label.as_str())) {
+                    return Err(Error::at(r.line, format!("two linearization points for `{proc} @ {label}`")));
+                }
+            }
+            let Some((proc_idx, process)) = program.procs.iter().enumerate().find(|(_, p)| &p.name == proc) else {
+                return Err(Error::at(r.line, format!("no process named `{proc}` to linearize")));
+            };
+            let info = &infos[proc_idx];
+            if process.may_panic || process.dormant {
+                return Err(Error::at(r.line, "a linearized process must start active and may not declare `#[may_panic]`"));
+            }
+            let Some(operation) = spec.actions.iter().find(|a| &a.name == action) else {
+                return Err(Error::at(r.line, format!("spec `{}` has no action `{action}`", r.spec)));
+            };
+            if let Some(label) = label {
+                let mut found = 0;
+                walk(&process.body, &mut |stmt| {
+                    if matches!(&stmt.kind, StmtKind::Label(name) if name == label) {
+                        found += 1;
+                    }
+                });
+                if found != 1 {
+                    return Err(Error::at(r.line, format!("expected exactly one `label {label};` in `{proc}`, found {found}")));
+                }
+            }
+            let is_index = |name: &str| matches!(&process.index, Some((index, _, _)) if index == name);
+            let is_hoisted = |name: &str| info.hoisted.iter().any(|h| h.name == name);
+            for arg in arguments {
+                if !is_index(arg) && !is_hoisted(arg) {
+                    return Err(Error::at(r.line, format!("linearization argument `{arg}` must be the index or a local variable of `{proc}`")));
+                }
+            }
+            let mut resp_binds_param = false;
+            if let Some(resp) = response {
+                if !is_hoisted(&resp.local) {
+                    return Err(Error::at(r.line, format!("linearization response `{}` must be a local variable of `{proc}`", resp.local)));
+                }
+                match &resp.spec_var {
+                    Some(spec_var) => {
+                        if !spec.vars.iter().any(|v| &v.name == spec_var) {
+                            return Err(Error::at(r.line, format!("spec `{}` has no variable `{spec_var}`", r.spec)));
+                        }
+                    }
+                    None => resp_binds_param = true,
+                }
+            }
+            let bound_params = arguments.len() + usize::from(resp_binds_param);
+            if bound_params != operation.params.len() {
+                if bound_params == 0 && !operation.params.is_empty() {
+                    return Err(Error::at(r.line, "a parameterized action needs the process index or local arguments at its linearization point"));
+                }
+                return Err(Error::at(
+                    r.line,
+                    format!(
+                        "action `{action}` takes {} parameter{}, but the linearization point binds {bound_params}",
+                        operation.params.len(),
+                        if operation.params.len() == 1 { "" } else { "s" }
+                    ),
+                ));
+            }
+            for (k, (param_name, domain)) in operation.params.iter().enumerate() {
+                if spec.vars.iter().any(|v| &v.name == param_name) {
+                    return Err(Error::at(r.line, "the linearization argument must not shadow a spec variable"));
+                }
+                let explicit = operation.types.get(k).and_then(|t| t.as_ref()).map(|t| render(t));
+                if let Some(arg) = arguments.get(k) {
+                    if is_index(arg) && explicit.as_deref().is_some_and(|t| t != "usize") {
+                        return Err(Error::at(r.line, "an indexed linearization needs a usize action parameter"));
+                    }
+                }
+                if explicit.is_none() && crate::spec_proof::param_type(program, spec, operation, k, domain).is_none() {
+                    return Err(Error::at(
+                        r.line,
+                        format!("linearization action `{action}` parameter `{param_name}` needs an explicit type (`{param_name}: T in ...`)"),
+                    ));
+                }
+            }
         }
     }
     Ok(())

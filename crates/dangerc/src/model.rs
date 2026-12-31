@@ -201,7 +201,7 @@ pub fn generated(
     for spec in &program.specs {
         // The specs that refine it: their states bound its search as the program's do.
         let sources: Vec<&str> = program.spec_refinements.iter().filter(|r| r.spec == spec.name).filter_map(|r| r.from.as_deref()).collect();
-        out.push_str(&spec_code(spec, &program.refinements, &sources, &crate::vacuity::fixed_names(program), &names)?);
+        out.push_str(&spec_code(program, spec, &program.refinements, &sources, &crate::vacuity::fixed_names(program), &names)?);
         out.push_str(&spec_refinement_code(spec, program));
     }
 
@@ -252,10 +252,10 @@ pub fn generated(
         out.push_str(&gen::view_struct(program, symbols));
     }
     out.push_str(&helpers);
-    // A bound operation argument observes the process identity. Renaming it can
+    // Bound operation arguments or responses observe per-instance values. Renaming them can
     // turn the wrong argument into a matching one.
-    let indexed_calls = program.refinements.iter().flat_map(|r| &r.linearizable).any(|p| p.argument.is_some());
-    let symmetry = if audit.is_some() || indexed_calls { String::new() } else { crate::symmetry::code(program, symbols, infos, &eliminated, constraints, &steps) };
+    let bound_calls = program.refinements.iter().flat_map(|r| &r.linearizable).any(|p| !p.arguments.is_empty() || p.response.is_some());
+    let symmetry = if audit.is_some() || bound_calls { String::new() } else { crate::symmetry::code(program, symbols, infos, &eliminated, constraints, &steps) };
     let rows = rows_code(&out, &symbols.message_types, &names);
     let mut the_model = model_impl(program, symbols, infos, &eliminated, constraints, &symmetry, &remembered);
     if let Some(rows) = rows {
@@ -274,31 +274,78 @@ pub fn generated(
         } else {
             writeln!(out, "fn refnext_{0}(old: &__State, new: &__State, a: &{0}, b: &{0}) -> Result<(), String> {{", r.spec).unwrap();
             out.push_str("    let mut performed = false;\n");
-            for LinearizationPoint { proc, label, action, argument } in &r.linearizable {
-                let successors = if argument.is_some() {
-                    let process = program.procs.iter().find(|p| p.name == *proc).expect("checked process");
-                    let start = gen::index_start(process);
-                    format!("a.__bound_{action}(Some({start} + __instance))")
-                } else {
+            for LinearizationPoint { proc, label, action, arguments, response, repeated } in &r.linearizable {
+                let (proc_idx, process) = program.procs.iter().enumerate().find(|(_, p)| p.name == *proc).expect("checked process");
+                let info = &infos[proc_idx];
+                let local_expr = |name: &str| -> (String, String) {
+                    if matches!(&process.index, Some((idx, _, _)) if idx == name) {
+                        let start = gen::index_start(process);
+                        (format!("({start} + __instance)"), format!("&({start} + __instance)"))
+                    } else {
+                        let h = info.hoisted.iter().find(|h| h.name == name).expect("checked local");
+                        let unwrap = if crate::model::lower::saved_type(&h.ty) == h.ty { "" } else { ".0" };
+                        (format!("after.{name}{unwrap}"), format!("&after.{name}{unwrap}"))
+                    }
+                };
+                let mut bound_refs: Vec<String> = Vec::new();
+                let mut fmt_parts: Vec<String> = Vec::new();
+                let mut val_exprs: Vec<String> = Vec::new();
+                for arg in arguments {
+                    let (val, r_val) = local_expr(arg);
+                    bound_refs.push(format!("Some({r_val})"));
+                    fmt_parts.push(format!("{arg}={{:?}}"));
+                    val_exprs.push(val);
+                }
+                let mut spec_var_check = String::new();
+                let lbl = label.as_deref().unwrap_or("completion");
+                if let Some(resp) = response {
+                    let (val, r_val) = local_expr(&resp.local);
+                    match &resp.spec_var {
+                        Some(sv) => {
+                            spec_var_check = format!(
+                                "if b.{sv} != {val} {{ return Err(format!(\"{proc}[{{__instance}}] at {lbl} expected {sv} == {{:?}}, got {{:?}} (mapped {{a:?}} -> {{b:?}})\", {val}, b.{sv})); }}"
+                            );
+                        }
+                        None => {
+                            bound_refs.push(format!("Some({r_val})"));
+                        }
+                    }
+                    fmt_parts.push(format!("{}={{:?}}", resp.local));
+                    val_exprs.push(val);
+                }
+                let successors = if bound_refs.is_empty() {
                     format!("a.action_{action}()")
+                } else {
+                    format!("a.__bound_{action}({})", bound_refs.join(", "))
                 };
                 writeln!(out, r#"    for (__instance, (before, after)) in old.{proc}.iter().zip(&new.{proc}).enumerate() {{
         if before.done() && !after.done() {{ return Err("completed call {proc} restarted".into()); }}"#).unwrap();
                 let at = if let Some(label) = label {
-                    writeln!(out, r#"        if after.__point_{label} > 1 {{ return Err("call {proc} reached {label} twice".into()); }}
+                    if *repeated {
+                        writeln!(out, "        let point = before.__point_{label} != after.__point_{label};").unwrap();
+                    } else {
+                        writeln!(out, r#"        if after.__point_{label} > 1 {{ return Err("call {proc} reached {label} twice".into()); }}
         if after.done() && after.__point_{label} == 0 {{ return Err("call {proc} completed without reaching {label}".into()); }}
         let point = before.__point_{label} == 0 && after.__point_{label} == 1;"#).unwrap();
-                    format!("{proc} at {label}")
+                    }
+                    if *repeated {
+                        format!("{proc}[{{__instance}}] at {label}")
+                    } else {
+                        format!("{proc} at {label}")
+                    }
                 } else {
                     out.push_str("        let point = !before.returned() && after.returned();\n");
-                    format!("completion of {proc}")
+                    format!("completion of {proc}[{{__instance}}]")
                 };
+                let args_fmt = if fmt_parts.is_empty() { String::new() } else { format!(" with ({})", fmt_parts.join(", ")) };
+                let args_vals = if val_exprs.is_empty() { String::new() } else { format!(", {}", val_exprs.join(", ")) };
                 writeln!(out, r#"        if point {{
             if performed {{ return Err("multiple calls linearized in one step".into()); }}
             performed = true;
             if !{successors}.contains(b) {{
-                return Err(format!("{at} must take {action}, but mapped {{a:?}} -> {{b:?}}"));
+                return Err(format!("{at} must take {action}{args_fmt}, but mapped {{a:?}} -> {{b:?}}"{args_vals}));
             }}
+            {spec_var_check}
         }}
     }}"#).unwrap();
             }
