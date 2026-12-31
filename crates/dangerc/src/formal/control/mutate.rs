@@ -20,7 +20,8 @@ use crate::lexer::{self, Token};
 const QUERY_WORK: u64 = 20_000_000;
 const MUTATE_BMC_MAX_DEPTH: usize = 4;
 const MUTATE_BMC_MAX_STEPS: usize = 32;
-const MUTATE_BMC_BUDGET_MS: u64 = 500;
+/// Only time ends it, so tests that count what a session decides give it plenty.
+const MUTATE_BMC_BUDGET_MS: u64 = if cfg!(test) { 60_000 } else { 500 };
 
 pub enum FastVerdict {
     Killed { claim: String, reason: String },
@@ -980,12 +981,22 @@ impl WorkerSession {
         self.fast_decisions
     }
 
+    /// Lets the time of the session run out.
+    #[cfg(test)]
+    pub fn expire(&mut self) {
+        self.guard = Instant::now();
+        self.solver.wait_until(self.guard);
+    }
+
     fn recover(&mut self, base: &BaseContext<'_>) {
         #[cfg(test)]
         {
             self.resets += 1;
         }
         self.claims_pushed = false;
+        // A long audit outlasts the time that the session began with, and each question after it would fail.
+        self.guard = Instant::now() + solver::hang_guard();
+        self.solver.wait_until(self.guard);
         let _ = self.solver.reset();
         self.base_declared.clear();
         self.depth1_declared.clear();

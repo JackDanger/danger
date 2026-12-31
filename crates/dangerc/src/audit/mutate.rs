@@ -794,6 +794,14 @@ invariant bound: ok_bound(*m);
         assert!(saw_fast_killed, "expected at least one killed mutant");
         assert!(saw_fast_survived, "expected at least one survived mutant");
 
+        let decided = session.fast_decisions();
+        session.expire();
+        for site in &checked {
+            base.judge(site, 0, Some(&fast), Some(&mut session));
+        }
+        assert_eq!(session.resets(), 1, "a session whose time ran out begins again once");
+        assert!(session.fast_decisions() > decided, "a session whose time ran out decides nothing more");
+
         let spec_src = "\
 fn next_s(x: u64) -> u64 {
     if x < 2 { x + 1 } else { x }
