@@ -64,6 +64,9 @@ const TAKE: usize = 64;
 /// How many admitted root pairs a sealed chunk of [`Roots`] holds.
 const ROOT_CHUNK: usize = 1 << 13;
 
+/// How many chunks of roots are sealed at once at most. Each time, all threads wait for the last to end its share.
+const MOST_AT_ONCE: usize = 32;
+
 /// How many parts a table is cut into, by the low bits of the hash. Each part grows on its own, so
 /// a table never asks for twice its size at once.
 const SHARDS: usize = 64;
@@ -249,9 +252,10 @@ impl Chunks {
 
     /// Makes room if there is none.
     fn grow(&mut self, may_take: fn(u64) -> bool) -> bool {
-        if !self.is_full() {
-            return true;
-        }
+        !self.is_full() || self.add_chunk(may_take)
+    }
+
+    fn add_chunk(&mut self, may_take: fn(u64) -> bool) -> bool {
         let mut chunk = Vec::new();
         if !may_take(CHUNK as u64 * 8) || chunk.try_reserve_exact(CHUNK).is_err() || self.chunks.try_reserve(1).is_err() {
             return false;
@@ -754,8 +758,8 @@ enum RootChunk {
 }
 
 /// Admitted root pairs indexed directly by sequential state ID. Sealed chunks are immutable and
-/// bit-packed (or spilled to [`TreeSpill`]); the active tail `last` is pre-allocated to `ROOT_CHUNK`
-/// on first admission so its buffer never moves while workers read it after an `Acquire` load from
+/// bit-packed (or spilled to [`TreeSpill`]); the active tail `last` is pre-allocated to one or
+/// more times `ROOT_CHUNK` while it is empty so its buffer never moves while workers read it after an `Acquire` load from
 /// `root_table`.
 struct Roots {
     base_height: u8,
@@ -805,52 +809,61 @@ impl Roots {
 
     #[inline]
     fn tail_has_room(&self, id: usize) -> bool {
-        !self.last.is_empty() && id >= self.sealed() && id - self.sealed() < ROOT_CHUNK
+        !self.last.is_empty() && id >= self.sealed() && id - self.sealed() < self.last.len()
     }
 
-    fn ensure_last(&mut self, may_take: fn(u64) -> bool) -> bool {
-        if !self.last.is_empty() {
+    /// Makes room for more roots after the sealed ones. With `ample` memory a tail that is empty gets longer
+    /// as there are more roots, up to an eighth of them.
+    fn ensure_last(&mut self, may_take: fn(u64) -> bool, ample: bool) -> bool {
+        let had = self.last.len();
+        let at_once = if ample && self.len() == self.sealed() { (self.chunks.len() / 8).clamp(1, MOST_AT_ONCE) } else { 1 };
+        let want = at_once * ROOT_CHUNK;
+        if had >= want {
             return true;
         }
         let mut last = Vec::new();
-        if !may_take(ROOT_CHUNK as u64 * 8) || last.try_reserve_exact(ROOT_CHUNK).is_err() {
-            return false;
+        if !may_take((want - had) as u64 * 8) || last.try_reserve_exact(want).is_err() {
+            return had > 0;
         }
-        last.resize_with(ROOT_CHUNK, || AtomicU64::new(0));
+        last.resize_with(want, || AtomicU64::new(0));
         self.last = last;
         true
     }
 
+    /// Whether the tail is not full yet, so that there is nothing to seal.
+    fn is_open(&self) -> bool {
+        self.len() - self.sealed() < self.last.len().max(ROOT_CHUNK)
+    }
+
+    /// Seals a full tail. False if there is no room, and nothing has changed then.
     fn seal(&mut self, may_take: fn(u64) -> bool) -> bool {
-        let len = self.len.load(Ordering::Relaxed);
-        let sealed = self.sealed();
-        if len - sealed < ROOT_CHUNK {
+        if self.is_open() {
             return true;
         }
-        let Some(packed) = PackedPairs::of_atomics(&self.last[..ROOT_CHUNK], self.base_height) else { return false };
-        let bytes = packed.bytes();
-        if !may_take(bytes as u64) || self.chunks.try_reserve(1).is_err() {
+        let Some(packed) = self.last.chunks(ROOT_CHUNK).map(|pairs| PackedPairs::of_atomics(pairs, self.base_height)).collect::<Option<Vec<_>>>() else {
+            return false;
+        };
+        let bytes = packed.iter().map(PackedPairs::bytes).sum::<usize>();
+        if !may_take(bytes as u64) || self.chunks.try_reserve(packed.len()).is_err() {
             return false;
         }
         self.chunk_bytes += bytes;
-        self.chunks.push(RootChunk::Packed(packed));
+        self.chunks.extend(packed.into_iter().map(RootChunk::Packed));
         true
     }
 
     fn seal_to_disk(&mut self, spill: &mut TreeSpill) -> bool {
-        let len = self.len.load(Ordering::Relaxed);
-        let sealed = self.sealed();
-        if len - sealed < ROOT_CHUNK {
+        if self.is_open() {
             return true;
         }
-        if self.chunks.try_reserve(1).is_err() {
+        if self.chunks.try_reserve(self.last.len() / ROOT_CHUNK).is_err() {
             return false;
         }
-        let pairs: Vec<u64> = self.last[..ROOT_CHUNK].iter().map(|p| p.load(Ordering::Relaxed)).collect();
-        let Some(off) = spill.write_words(&pairs) else {
+        let write = |pairs: &[AtomicU64]| spill.write_words(&pairs.iter().map(|p| p.load(Ordering::Relaxed)).collect::<Vec<_>>());
+        let Some(written) = self.last.chunks(ROOT_CHUNK).map(write).collect::<Option<Vec<_>>>() else {
             return false;
         };
-        self.chunks.push(RootChunk::Disk(off));
+        self.chunks.extend(written.into_iter().map(RootChunk::Disk));
         true
     }
 
@@ -890,7 +903,7 @@ impl Roots {
         }
         let total = self.chunks.len() * ROOT_CHUNK + tail.len();
         if !tail.is_empty() {
-            if !self.ensure_last(may_take) {
+            if !self.ensure_last(may_take, false) {
                 return false;
             }
             for (slot, &pair) in self.last.iter().zip(&tail) {
@@ -1190,21 +1203,22 @@ impl Shared {
             self.full.store(true, Ordering::Relaxed);
             return false;
         }
-        let tail_ready = if tree.roots.ensure_last(may_take) {
+        let ample = tree.has_ample_memory();
+        let tail_ready = if tree.roots.ensure_last(may_take, ample) {
             true
         } else if tree.spill.is_some() {
             tree.reclaim(ROOT_CHUNK as u64 * 8);
-            if tree.roots.ensure_last(may_take) {
+            if tree.roots.ensure_last(may_take, false) {
                 true
             } else {
                 if tree.exact {
                     tree.freeze_dedup();
                 }
-                if tree.roots.ensure_last(may_take) {
+                if tree.roots.ensure_last(may_take, false) {
                     true
                 } else {
                     tree.drop_aux_tables();
-                    tree.roots.ensure_last(may_take)
+                    tree.roots.ensure_last(may_take, false)
                 }
             }
         } else {
@@ -1223,7 +1237,7 @@ impl Shared {
                 let grow_root = |tree: &mut Tree| {
                     let roots = &tree.roots;
                     let spill = tree.spill.as_ref();
-                    let most = (len + 1).max((roots.chunks.len() + 1) * ROOT_CHUNK);
+                    let most = (len + 1).max(roots.sealed() + roots.last.len());
                     tree.root_table.grow(tree.may_take, most, len, |state| roots.get_unchecked(state, spill).map(|p| hash_block(&[p])))
                 };
                 if !grow_root(&mut tree) {
@@ -1558,6 +1572,11 @@ impl Tree {
         (self.give_back_fn)((self.bytes() + self.root_bytes()) as u64);
     }
 
+    /// Whether the tree may take a little more than it needs now: it has no budget and nothing of it is on disk.
+    fn has_ample_memory(&self) -> bool {
+        !memory::tree_budgeted() && !self.has_spilled()
+    }
+
     fn reclaim(&mut self, target: u64) -> u64 {
         let Some(spill) = self.spill.as_mut() else { return 0 };
         let mut freed = 0u64;
@@ -1748,12 +1767,23 @@ impl Tree {
         if !fits {
             return false;
         }
-        let grew = match need {
-            Need::Block => self.blocks.grow(may_take),
-            Need::Node => self.nodes.grow(may_take),
-            Need::Pair => self.pairs.grow(may_take),
+        let ample = self.has_ample_memory();
+        let chunks = match need {
+            Need::Block => &mut self.blocks,
+            Need::Node => &mut self.nodes,
+            Need::Pair => &mut self.pairs,
         };
-        if grew {
+        if !chunks.is_full() {
+            return true;
+        }
+        if chunks.add_chunk(may_take) {
+            // All threads wait for each other when there are more chunks, so a large tree gets some at once.
+            let more = if ample { chunks.chunks.len() / 8 } else { 0 };
+            for _ in 0..more {
+                if (chunks.chunks.len() + 1) * CHUNK / each > limit || !chunks.add_chunk(may_take) {
+                    break;
+                }
+            }
             return true;
         }
         if self.spill.is_none() {
