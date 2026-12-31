@@ -193,10 +193,15 @@ impl DirectRattleSpec {
                 args.push(threads.to_string());
             }
         }
-        // Only a build that runs again takes it.
+        // Only a build that runs again takes these, or for the image an optimized one.
         let mut options = self.extra_options.iter();
         while let Some(option) = options.next() {
-            if mode.is_some() || (option != NO_LINK && option != IMAGE_ON_DEMAND) {
+            let is_taken = match option.as_str() {
+                NO_LINK => mode.is_some(),
+                IMAGE_ON_DEMAND => mode.is_some() || self.backend == Backend::RattleO3,
+                _ => true,
+            };
+            if is_taken {
                 args.push(option.clone());
             } else if option == IMAGE_ON_DEMAND {
                 options.next();
@@ -255,6 +260,28 @@ pub(crate) fn filter_rattle_stderr(bytes: &[u8]) -> Vec<u8> {
 
 pub(crate) type StderrRewriter<'a> = &'a dyn Fn(&mut Vec<u8>);
 pub(crate) type OwnedStderrRewriter = Box<dyn Fn(&mut Vec<u8>) + Send>;
+
+/// Links the object that an optimized build left beside the image that it asked for.
+pub(crate) fn link_asked(spec: &DirectRattleSpec, image: &Path) -> Result<(), String> {
+    let mut object = image.as_os_str().to_owned();
+    object.push(".rto");
+    let previous = FileStamp::of(&spec.output);
+    let output = Command::new(&spec.rattle)
+        .args(["link", "--unproved", "--crate-name", &spec.crate_name, "--image"])
+        .arg(image)
+        .arg("--output")
+        .arg(&spec.output)
+        .arg(&object)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run Rattle compiler {}: {e}", spec.rattle.display()))?;
+    let _ = fs::remove_file(&object);
+    let _ = io::stderr().write_all(&filter_rattle_stderr(&output.stderr));
+    if !output.status.success() {
+        return Err(format!("{} link of {} failed ({}). See the diagnostic above.", spec.backend.name(), spec.crate_name, output.status));
+    }
+    require_output(&spec.output, previous)
+}
 
 /// Execute `rattle build --unproved` directly without the persistent daemon
 /// (used for `--backend rattle-o3` or `DANGER_NO_DAEMON=1`). Still reuses the

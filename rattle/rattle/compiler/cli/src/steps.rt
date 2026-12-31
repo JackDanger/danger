@@ -394,6 +394,70 @@ pub fn link_inputs(
     outcome
 }
 
+/// Whether this image was linked for a program with this boundary.
+#[unconfined]
+fn fits(path: &str, boundary: &Boundary) -> bool {
+    let Ok(bytes) = disk::read(path) else {
+        return false;
+    };
+    match Image::new(bytes) {
+        Ok(mut image) => image.stubs(boundary, &[]).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Writes what the image has to be linked with, and says so.
+#[unconfined]
+pub fn ask_for_image(path: &str, boundary: &Boundary) -> String {
+    match disk::write(&format!("{path}.imports.o"), &hosted::imports(boundary)) {
+        Ok(()) => format!("error: {}", messages::wants_image(path)),
+        Err(message) => message,
+    }
+}
+
+/// The same for objects that are here already.
+#[unconfined]
+pub fn link_objects(
+    arguments: &Arguments<'_>,
+    objects: Vec<Object>,
+    pool: &Pool,
+) -> Result<(), String> {
+    if let Some(path) = arguments.single_image() {
+        return link_hosted(arguments, path, objects, pool);
+    }
+    let needs_no_image = check_needs_no_image(&objects);
+    if needs_no_image.is_err()
+        && let Some(path) = arguments.image_on_demand
+    {
+        let boundary = boundary_of(arguments, &objects)?;
+        if fits(path, &boundary) {
+            return link_hosted(arguments, path, objects, pool);
+        }
+        let [object] = objects.as_slice() else {
+            return needs_no_image;
+        };
+        disk::write_object(
+            &format!("{path}.rto"),
+            Versions::none(),
+            arguments.limits,
+            object,
+            pool,
+        )?;
+        return Err(ask_for_image(path, &boundary));
+    }
+    needs_no_image?;
+
+    let main = ItemId::root(arguments.crate_name).child("main");
+    let needed = pruned(objects, vec![main], pool);
+    let (limits, config) = (arguments.limits, arguments.runtime());
+    let program = codegen::link_program(needed, arguments.crate_name, limits, config, pool).map_err(
+        |error| link_error(arguments, &error),
+    )?;
+    let outcome = disk::write_executable(arguments.output, &program);
+    parallel::leave(pool, program.into_runs());
+    outcome
+}
+
 pub fn check_needs_no_image(objects: &[Object]) -> Result<(), String> {
     match adapters::needs_image(objects) {
         Some(it) => Err(format!("error: {}", messages::needs_image(it.as_str()))),

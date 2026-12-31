@@ -21,6 +21,8 @@ pub(super) struct Named {
     /// Whether the path starts at the package's folder and not at the file's.
     from_package: bool,
     is_code: bool,
+    /// Whether an attribute names it, for a module.
+    is_module: bool,
 }
 
 impl Named {
@@ -31,6 +33,10 @@ impl Named {
 
     pub(super) fn is_code(&self) -> bool {
         self.is_code
+    }
+
+    pub(super) fn is_module(&self) -> bool {
+        self.is_module
     }
 }
 
@@ -43,7 +49,7 @@ pub(super) fn names(text: &str) -> Vec<Named> {
     for i in 0..tokens.len() {
         let kind = tokens.spelling(i);
         if kind == "path" && tokens.is_punct(i + 1, b'=') {
-            found.extend(literal_path(&tokens, i + 2, i + 3).map(|path| Named { path, from_package: false, is_code: true }));
+            found.extend(literal_path(&tokens, i + 2, i + 3).map(|path| Named { path, from_package: false, is_code: true, is_module: true }));
         }
         if !matches!(kind, "include" | "include_str" | "include_bytes")
             || !tokens.is_punct(i + 1, b'!')
@@ -55,9 +61,9 @@ pub(super) fn names(text: &str) -> Vec<Named> {
         let stop = if tokens.is_punct(close - 1, b',') { close - 1 } else { close };
         let is_code = kind == "include";
         if let Some(path) = literal_path(&tokens, i + 3, stop) {
-            found.push(Named { path, from_package: false, is_code });
+            found.push(Named { path, from_package: false, is_code, is_module: false });
         } else if let Some(path) = env_suffix(&tokens, i + 3, stop, "CARGO_MANIFEST_DIR") {
-            found.push(Named { path, from_package: true, is_code });
+            found.push(Named { path, from_package: true, is_code, is_module: false });
         }
     }
     found

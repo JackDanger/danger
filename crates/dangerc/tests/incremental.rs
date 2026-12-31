@@ -402,6 +402,51 @@ fn foreign_calls_come_and_go() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// An optimized build starts programs and calls C, compiles only after a change, and notices each: of the
+/// source, of a file that it includes, and of the executable. A file outside the package may be one of them.
+#[test]
+fn an_optimized_build_runs_again_only_after_a_change() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || !has_local_rattle_toolchain() {
+        return;
+    }
+    let dir = temp_dir();
+    let (pkg, target) = (dir.join("app"), dir.join("t"));
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(pkg.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    let source = |text: &str| fs::write(pkg.join("src/main.rs"), text).unwrap();
+    let run = |expected: &str| {
+        let out = run_danger(&["build", "--backend", "rattle-o3"], &pkg, &target, &[]);
+        assert!(out.status.success(), "{expected}: {}", String::from_utf8_lossy(&out.stderr));
+        let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).lines().last().unwrap().trim());
+        let ran = Command::new(&path).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), expected);
+        let made = fs::metadata(&path).unwrap().modified().unwrap();
+        (path, made)
+    };
+
+    source("fn main() { println!(\"{}\", std::process::Command::new(\"true\").status().unwrap().success()); }");
+    run("true");
+    source("extern \"C\" { fn abs(x: i32) -> i32; } fn main() { println!(\"{}\", unsafe { abs(-3) }); }");
+    let (path, made) = run("3");
+    assert_eq!(run("3"), (path.clone(), made), "nothing changed");
+    fs::write(&path, "not a program").unwrap();
+    run("3");
+    fs::remove_file(&path).unwrap();
+    run("3");
+
+    fs::write(pkg.join("src/text"), "within").unwrap();
+    source("fn main() { println!(\"{}\", include_str!(\"text\")); }");
+    run("within");
+    fs::write(pkg.join("src/text"), "changed").unwrap();
+    run("changed");
+    fs::write(dir.join("text"), "outside").unwrap();
+    source("fn main() { println!(\"{}\", include_str!(\"../../text\")); }");
+    run("outside");
+    fs::write(dir.join("text"), "outside, changed").unwrap();
+    run("outside, changed");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Rattle starts while Cargo still checks the root package. A program that rustc refuses still fails, in
 /// rustc's words, and so does the next build of it.
 #[test]

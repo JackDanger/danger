@@ -12,6 +12,7 @@ use crate::daemon::{self, DirectRattleSpec, FileStamp};
 use super::files::{Alone, Inputs};
 use super::json::Json;
 use super::listing::Listing;
+use super::reuse::Made;
 use super::scripts::Said;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -276,7 +277,24 @@ fn build_here(
             _ => first,
         }
     } else {
-        daemon::run_direct_once(&spec, Some(&rewrite))
+        let made = Made::of(&spec, &stdlib_key, &plan.stage_dir);
+        if made.is_current() {
+            Ok(())
+        } else {
+            made.forget();
+            let run = daemon::run_direct_once(&spec, Some(&rewrite));
+            let run = match on_demand(&plan.extra_options) {
+                Some(image) if run.is_err() && told.get() == Some(Foreign::Wanted) => {
+                    told.set(None);
+                    image::link(&image).and_then(|()| daemon::link_asked(&spec, &image))
+                }
+                _ => run,
+            };
+            if run.is_ok() {
+                made.keep();
+            }
+            run
+        }
     };
     let elapsed = build_started.elapsed().as_secs_f64();
     if let Some(checking) = checking {
@@ -302,7 +320,7 @@ fn build_here(
             Some(Foreign::None) if is_marked => {
                 fs::remove_file(&marker).map_err(|e| format!("cannot remove {}: {e}", marker.display()))?;
             }
-            Some(Foreign::Missing) => return Err("the program calls foreign code, which only `--backend rattle` on x86_64 and `--backend llvm` link".into()),
+            Some(Foreign::Missing) => return Err("the program calls foreign code, which with this compiler only `--backend rattle` on x86_64 and `--backend llvm` link".into()),
             Some(Foreign::None) => return Err("a build script links a library that the program calls nothing of, and `--backend rattle` cannot leave it out".into()),
             Some(Foreign::Wanted) => return Err(format!("the compiler asks again for the image of foreign code that it got. {err}")),
             Some(Foreign::Other) | None => {
@@ -587,23 +605,22 @@ fn make_plan(
             outputs.len()
         );
     }
-    let has_native_links = request.backend == Backend::Rattle
+    let rattle_stamp = FileStamp::of(rattle_path)
+        .ok_or_else(|| format!("cannot stat Rattle compiler {}", rattle_path.display()))?;
+    let compiler_says = compiler_help(rattle_path);
+    // Without a daemon, nothing would be left of a dev build that asks for an image.
+    let asks_for_image = (request.backend == Backend::RattleO3 || request.backend == Backend::Rattle && daemon::enabled())
+        && request.target == backend::Target::X86_64
+        && !request.lib
+        && !foreign_marker(work, plan_key).is_file()
+        && compiler_says.contains(daemon::IMAGE_ON_DEMAND);
+    let has_native_links = (request.backend == Backend::Rattle || asks_for_image)
         && request.target == backend::Target::X86_64
         && units_list.iter().any(|u| {
             outputs
                 .get(&u.package)
                 .is_some_and(|o| !o.linked_libs.is_empty())
         });
-    let rattle_stamp = FileStamp::of(rattle_path)
-        .ok_or_else(|| format!("cannot stat Rattle compiler {}", rattle_path.display()))?;
-    let compiler_says = compiler_help(rattle_path);
-    // Without a daemon, nothing would be left of a build that asks for an image.
-    let asks_for_image = request.backend == Backend::Rattle
-        && request.target == backend::Target::X86_64
-        && !request.lib
-        && daemon::enabled()
-        && !foreign_marker(work, plan_key).is_file()
-        && compiler_says.contains(daemon::IMAGE_ON_DEMAND);
     // A library is checked beside an empty `main`, which calls nothing of what is linked.
     let hosted_image = if has_native_links && !request.lib && !asks_for_image {
         let mut key_buf = format!(

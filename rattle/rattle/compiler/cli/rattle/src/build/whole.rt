@@ -13,9 +13,6 @@ use codegen::{Named, Unit};
 use mir_library::{Bodies, Declared, Defined};
 use pool::Pool;
 
-const FOR_FOREIGN_CODE: &str =
-    "note: to call foreign code, link what `object -O3 --whole-program` writes";
-
 #[never_panics]
 #[unconfined]
 pub fn write_executable(
@@ -80,25 +77,47 @@ pub fn write_executable(
         return disk::write_executable_bytes(arguments.output, &image);
     }
 
-    let message = match proved::build(arguments, program, config::of(arguments), pool) {
-        Ok(built) => {
-            let bytes = built
-                .unlinked
-                .link_unproved(arguments.limits, arguments.runtime(), pool)
-                .map_err(|error| steps::link_error(arguments, &error))?;
-            return disk::write_executable(arguments.output, &bytes);
+    let unlinked = match proved::build_unproved(arguments, program, config::of(arguments), pool) {
+        Ok(unlinked) => unlinked,
+        Err(message) => {
+            // The link knows such a function only by its id.
+            return Err(match Bodies::undefined(bodies, main) {
+                Some(name) => format!("error: {}", messages::undefined(name.as_str())),
+                None => message,
+            });
         }
-        Err(message) => message,
     };
+    let bytes = unlinked
+        .link_unproved(arguments.limits, arguments.runtime(), pool)
+        .map_err(|error| steps::link_error(arguments, &error))?;
+    disk::write_executable(arguments.output, &bytes)
+}
 
-    // The link knows such a function only by its id.
-    if let Some(name) = Bodies::undefined(bodies, main) {
+/// The same for x86-64, where only one object with every crate can be linked with foreign code. Without
+/// such code the program is optimized as a whole.
+#[never_panics]
+#[unconfined]
+pub fn write_native(
+    arguments: &Arguments<'_>,
+    bodies: Vec<Bodies>,
+    pool: &Pool,
+) -> Result<(), String> {
+    let main = ItemId::root(arguments.crate_name).child("main");
+    let Some(name) = objects::foreign_call(&bodies, main) else {
+        return write_executable(arguments, &bodies, pool);
+    };
+    if arguments.single_image().is_none() && arguments.image_on_demand.is_none() {
+        return Err(format!("error: {}", messages::needs_image(name.as_str())));
+    }
+
+    if let Some(name) = Bodies::undefined(&bodies, main) {
         return Err(format!("error: {}", messages::undefined(name.as_str())));
     }
-    if foreign.is_empty() {
-        return Err(message);
-    }
-    Err(format!("{message}\n{FOR_FOREIGN_CODE}"))
+    let summarized = pool.map(&bodies, |it| it.summarized());
+    parallel::leave(pool, bodies);
+    let program = crate::bodies::joined_as_one(arguments, summarized)?;
+    let object = crate::bodies::compile(arguments, vec![program], pool)?;
+    steps::link_objects(arguments, vec![object], pool)
 }
 
 /// The same items. No proof shows that their operations on integers keep their promises, so each wraps.
