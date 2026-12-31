@@ -42,6 +42,9 @@ pub const ALLOWED: [&str; 5] = ["memcpy", "memmove", "memset", "memcmp", "bcmp"]
 /// The section whose `u64`s the header's numbers are read from.
 const SECTION: &str = ".danger.cabi";
 
+/// A struct's fields, each with the tokens of its type.
+type Fields = Vec<(String, Vec<Token>)>;
+
 /// What `danger build --functions` writes: an object, or an archive of that one object.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Emit {
@@ -249,7 +252,7 @@ fn without_attrs(tokens: &[Token]) -> Vec<Token> {
 impl Types {
     fn of(items: &[&RustItem]) -> Types {
         let mut types = Types::default();
-        let mut pending: Vec<(String, Vec<(String, Vec<Token>)>)> = Vec::new();
+        let mut pending: Vec<(String, Fields)> = Vec::new();
         for item in items {
             let rest = after_visibility(&item.body);
             let Some(name) = rest.get(1).filter(|t| t.is_ident()).map(|t| t.text.clone()) else { continue };
@@ -385,7 +388,7 @@ fn enum_decl(rest: &[Token]) -> Result<EnumDecl, String> {
     Ok(EnumDecl { variants })
 }
 
-fn struct_fields(rest: &[Token]) -> Result<Vec<(String, Vec<Token>)>, String> {
+fn struct_fields(rest: &[Token]) -> Result<Fields, String> {
     match rest.first() {
         Some(t) if t.is("<") => return Err("a generic struct".into()),
         Some(t) if t.is("(") => return Err("a tuple struct, which has no C form; name its fields".into()),
@@ -814,7 +817,7 @@ fn declarator(ty: &Ty, name: &str, prefix: &str, plan: &Plan, values: &[u64]) ->
 
 fn literal(ty: &str, bits: u64) -> String {
     match ty {
-        "bool" => (bits != 0).then_some("1").unwrap_or("0").to_string(),
+        "bool" => if bits != 0 { "1" } else { "0" }.to_string(),
         "u8" | "u16" | "u32" => format!("{bits}u"),
         "u64" | "usize" => format!("{bits}ull"),
         "i8" | "i16" | "i32" => format!("{}", bits as i64),
@@ -1068,7 +1071,7 @@ pub fn build(req: &Request<'_>) -> Result<Built, String> {
         return Err(format!("{}: the object does not define {missing}", req.display));
     }
     let raw = crate::staticlib::elf::section(&compiled.object, SECTION)?.ok_or_else(|| format!("{}: the object has no {SECTION} section", req.display))?;
-    let values: Vec<u64> = raw.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let values: Vec<u64> = raw.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
     if values.len() != plan.numbers.exprs.len() {
         return Err(format!("{}: {SECTION} holds {} numbers, not {}", req.display, values.len(), plan.numbers.exprs.len()));
     }
