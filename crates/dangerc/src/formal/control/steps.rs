@@ -3124,21 +3124,15 @@ fn touches_var_write(tokens: &[Token], var: &str) -> bool {
 
 fn bounded_loop(last_init: Option<&(String, i128)>, cond: Option<&Tokens>, body: &[Stmt]) -> Option<(String, i128, i128)> {
     let (var, lo) = last_init?.clone();
-    let last = body.last()?;
+    let (last, others) = body.split_last()?;
     if !is_inc_by_one(last, &var) {
         return None;
     }
-    let last_ptr = last as *const Stmt;
     let mut bad = false;
-    crate::ast::walk(body, &mut |s| {
-        if std::ptr::eq(s, last_ptr) {
-            return;
-        }
-        match &s.kind {
-            StmtKind::Continue => bad = true,
-            StmtKind::Assign { name, .. } | StmtKind::Let { name, .. } if name == &var => bad = true,
-            _ => bad |= s.tokens().into_iter().any(|tokens| touches_var_write(tokens, &var)),
-        }
+    crate::ast::walk(others, &mut |s| match &s.kind {
+        StmtKind::Continue => bad = true,
+        StmtKind::Assign { name, .. } | StmtKind::Let { name, .. } if name == &var => bad = true,
+        _ => bad |= s.tokens().into_iter().any(|tokens| touches_var_write(tokens, &var)),
     });
     if bad {
         return None;
@@ -3156,7 +3150,7 @@ fn bounded_loop(last_init: Option<&(String, i128)>, cond: Option<&Tokens>, body:
         }
     } else {
         let mut found = None;
-        for s in &body[..body.len() - 1] {
+        for s in others {
             if let StmtKind::If { cond, then, otherwise: None } = &s.kind {
                 if matches!(then.as_slice(), [Stmt { kind: StmtKind::Break, .. }]) {
                     let [a, op, b] = cond.as_slice() else { continue };
