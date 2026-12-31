@@ -129,13 +129,18 @@ impl Search<'_, '_> {
         for table in &tables {
             let found = relations(&table.columns, &table.rows).into_iter().chain(bounds(&table.columns, &table.rows, all.then_some(&numbers)));
             let mut found: Vec<Atom> = found.filter(|a| !always.contains(a)).collect();
-            if table.context == Context::Always && found.len() < EACH && !self.system.params.is_empty() {
+            if table.context == Context::Always && !self.system.params.is_empty() {
                 // Only try prices that a claim involving multiplication names.
                 let prices: BTreeSet<&str> = self.goals.iter()
                     .filter(|g| g.expr.iter().any(|t| t.is("*") || t.is("wrapping_mul")))
                     .flat_map(|g| g.expr.iter().map(|t| t.text.as_str()))
                     .collect();
-                found.extend(products(&table.columns, &table.rows, &prices));
+                let eqs = products(&table.columns, &table.rows, &prices);
+                let guards = credit_bounds(&table.columns, &table.rows, &eqs);
+                let mut priority = eqs;
+                priority.extend(guards);
+                priority.extend(found);
+                found = priority;
             }
             if let Context::Cell(_, _, array, _) = &table.context {
                 let element = element(array);
@@ -514,6 +519,61 @@ fn products(columns: &[Column], rows: &[Vec<u64>], prices: &BTreeSet<&str>) -> V
     found
 }
 
+fn eval_credit_word(w: &Word, columns: &[Column], row: &[u64]) -> Option<u128> {
+    match w {
+        Word::Number(n) => Some(u128::from(*n)),
+        Word::Global(_) | Word::Param(_) => {
+            let idx = columns.iter().position(|c| c.word == *w)?;
+            Some(u128::from(row[idx]))
+        }
+        Word::Op(Arith::Times, a, b) => {
+            let x = eval_credit_word(a, columns, row)?;
+            let y = eval_credit_word(b, columns, row)?;
+            let p = x.checked_mul(y)?;
+            (p <= u128::from(u64::MAX)).then_some(p)
+        }
+        _ => None,
+    }
+}
+
+/// Emit no-wrap lower bounds for each side of an exact, non-wrapping credit equation.
+fn credit_bounds(columns: &[Column], rows: &[Vec<u64>], equations: &[Atom]) -> Vec<Atom> {
+    let mut out = Vec::new();
+    if rows.is_empty() {
+        return out;
+    }
+    for eq in equations {
+        let Atom::Compare(Order::Eq, Word::Sum(more, less), Word::Number(0)) = eq else { continue };
+        let ok = rows.iter().all(|row| {
+            let sum_side = |side: &[Word]| -> Option<u128> {
+                let mut acc = 0u128;
+                for w in side {
+                    acc = acc.checked_add(eval_credit_word(w, columns, row)?)?;
+                }
+                (acc <= u128::from(u64::MAX)).then_some(acc)
+            };
+            matches!((sum_side(more), sum_side(less)), (Some(l), Some(r)) if l == r)
+        });
+        if !ok {
+            continue;
+        }
+        for side in [more, less] {
+            if side.len() < 2 {
+                continue;
+            }
+            let total = Word::Sum(side.clone(), Vec::new());
+            let mut seen = BTreeSet::new();
+            for w in side {
+                if seen.insert(w) {
+                    out.push(Atom::Compare(Order::Le, w.clone(), total.clone()));
+                }
+            }
+        }
+    }
+    out.truncate(12);
+    out
+}
+
 fn wide(c: &Column) -> Word {
     if c.width == 64 { c.word.clone() } else { Word::Wide(Box::new(c.word.clone()), 64) }
 }
@@ -661,6 +721,24 @@ fn bounds(columns: &[Column], rows: &[Vec<u64>], numbers: Option<&BTreeSet<u64>>
             }
         }
     }
+    if !rows.is_empty() {
+        for (k, c) in columns.iter().enumerate().filter(|(_, c)| c.width > 1 && !c.signed && !c.param) {
+            for (p, param) in columns.iter().enumerate().filter(|(_, p)| p.param && p.width == c.width && !p.signed) {
+                if all(k).zip(all(p)).all(|(v, pv)| v < pv) && all(k).zip(all(p)).any(|(v, pv)| v.checked_add(1) == Some(pv)) {
+                    out.push(Atom::Compare(Order::Lt, c.word.clone(), param.word.clone()));
+                } else if all(k).zip(all(p)).all(|(v, pv)| v <= pv) && all(k).zip(all(p)).any(|(v, pv)| v == pv) {
+                    out.push(Atom::Compare(Order::Le, c.word.clone(), param.word.clone()));
+                }
+            }
+        }
+        for (a, x) in columns.iter().enumerate().filter(|(_, c)| c.width > 1 && !c.signed && !c.param) {
+            for (b, y) in columns.iter().enumerate().filter(|(b, c)| *b != a && c.width == x.width && !c.signed && !c.param) {
+                if all(b).zip(all(a)).all(|(bv, av)| bv <= av) && all(b).zip(all(a)).any(|(bv, av)| bv < av) {
+                    out.push(Atom::Compare(Order::Le, y.word.clone(), x.word.clone()));
+                }
+            }
+        }
+    }
     out
 }
 
@@ -729,6 +807,30 @@ mod tests {
         assert!(side(more, 3, 2) && side(less, 1, 1) || side(less, 3, 2) && side(more, 1, 1), "{found:?}");
         rows[21][3] += 1;
         assert!(products(&all, &rows, &prices).is_empty());
+    }
+
+    #[test]
+    fn credit_bounds_emits_no_wrap_guards_and_rejects_wrapping_samples() {
+        let mut all = columns(&[("C", 64), ("acked", 64), ("buf", 64), ("ios", 64)]);
+        all[0].word = Word::Param("C".into());
+        all[0].param = true;
+        let prices = BTreeSet::from(["C"]);
+        let mut rows = Vec::new();
+        for c in [2, 3, 5] {
+            for acked in 0..16 {
+                let buf = acked % 4;
+                rows.push(vec![c, acked, buf, acked + c * (acked - buf)]);
+            }
+        }
+        let eqs = products(&all, &rows, &prices);
+        assert_eq!(eqs.len(), 1, "{eqs:?}");
+        let guards = credit_bounds(&all, &rows, &eqs);
+        assert_eq!(guards.len(), 4, "{guards:?}");
+        assert!(guards.iter().all(|a| matches!(a, Atom::Compare(Order::Le, _, Word::Sum(side, less)) if side.len() == 2 && less.is_empty())), "{guards:?}");
+        let mut wrapped = rows.clone();
+        let big = u64::MAX - 2;
+        wrapped.push(vec![2, big, 1, big.wrapping_add(2u64.wrapping_mul(big - 1))]);
+        assert!(credit_bounds(&all, &wrapped, &eqs).is_empty());
     }
 
     fn from_runs(source: &str) -> Vec<String> {

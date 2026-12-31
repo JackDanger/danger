@@ -346,10 +346,10 @@ Where one does not hold yet, the gap is a request below.
   whole script sent again, though only one function changed. Not measured. Done when mutants share one
   session with `push`/`pop` and the terms of everything the change does not reach.
 - **Turn a credit equation into a spending bound.** The reached-state miner in
-  `formal/control/infer/measured.rs` now tries `C * counter` at several prices and recovers
-  `ios + C * buffered == acked + C * acked` on sampled rows. Done when the prover derives
-  `ios <= (C + 1) * acked` without a manual lemma and proves that the credit calculation
-  cannot wrap. Full explorer-state import and unbounded costs remain open.
+  `formal/control/infer/measured.rs` now recovers `ios + C * buffered == acked + C * acked`,
+  emits no-wrap lower bounds for each side plus `var < param` / `var <= var` bounds, and
+  derives `ios <= (C + 1) * acked` without manual lemmas. Remaining: full explorer-state
+  import and unbounded costs.
 - **Count in `aux` without a limit.** A budget over `aux` counters of `usize` is proved up to the first
   overflow of a counter that no build keeps. Done when an `aux` counter can be a number of any size, so that
   such a claim has no limit.

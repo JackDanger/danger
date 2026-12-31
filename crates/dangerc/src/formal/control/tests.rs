@@ -3156,3 +3156,23 @@ property both_done: eventually (a.done() && b.done()) within 6 * N + 4;
     let cert = proved_prop(two, "both_done").unwrap_or_else(|| panic!("two did not prove: {:?}", findings(&model(two), BUDGET)));
     assert!(cert.params.iter().all(|(_, s)| *s == ParamScope::Every), "two held N: {cert:?}");
 }
+
+#[test]
+fn credit_equation_derives_spending_bound_without_manual_lemma() {
+    if !live_z3() {
+        return;
+    }
+    let flush_auto = |claim: &str| {
+        format!(
+            "param C: usize = 5;\nparam B: usize = 4;\nmodel {{ constraint C <= 100 && B >= 1 && B <= 100; }}\nshared buf: Mutex<usize> = 0;\naux ios: usize = 0;\naux acked: usize = 0;\n\
+             proc writer[i in 0..2] {{\n    loop {{\n        lock g = buf {{\n            let n: usize = *g + 1;\n            if n == B {{ *g = 0; aux {{ ios += 1 + C * B; acked += 1; }} }}\n            \
+             else {{ *g = n; aux {{ ios += 1; acked += 1; }} }}\n        }}\n    }}\n}}\n\
+             invariant budget: {claim};"
+        )
+    };
+    let found = attempt(&flush_auto("ios <= (C + 1) * acked"), &[]).unwrap();
+    assert!(found.proved && found.held.is_empty(), "{:?}", found.findings);
+    let reduced = prove(&Job { reduce: Some(super::REDUCING), ..Job::new("test", &model(&flush_auto("ios <= (C + 1) * acked")), &[], BUDGET) }).unwrap();
+    assert!(reduced.proved && reduced.held.is_empty(), "reduced: {:?}", reduced.findings);
+    assert!(!proves(&flush_auto("ios <= C * acked"), &[]));
+}
