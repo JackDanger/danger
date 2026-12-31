@@ -42,7 +42,7 @@ struct Watch {
     other: Lit,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Sat {
     clauses: Vec<u32>,
     orig: Vec<u32>,
@@ -62,6 +62,8 @@ pub struct Sat {
     heap: Vec<u32>,
     place: Vec<u32>,
     seen: Vec<bool>,
+    elim_stack: Vec<(u32, Vec<Vec<Lit>>)>,
+    bve_done: bool,
     broken: bool,
     pub produce_proofs: bool,
     pub work: u64,
@@ -198,14 +200,72 @@ impl Sat {
     }
 
     pub fn solve(&mut self, assumed: &[Lit], most: u64) -> Option<Result<(), Vec<Lit>>> {
+        self.solve_with_theory(assumed, most, 0, |_| None)
+    }
+
+    pub fn decision_level(&self) -> usize {
+        self.limits.len()
+    }
+
+    pub fn trail_len(&self) -> usize {
+        self.trail.len()
+    }
+
+    /// CDCL search with optional online theory propagation/consistency callback.
+    /// When `theory_interval > 0`, `on_check` is called after BCP every `theory_interval` decisions
+    /// (when above assumption level). If it returns `Some(lemma)`, the lemma is learned with
+    /// non-chronological backjumping directly inside the SAT search.
+    pub fn solve_with_theory<F>(
+        &mut self,
+        assumed: &[Lit],
+        most: u64,
+        theory_interval: usize,
+        mut on_check: F,
+    ) -> Option<Result<(), Vec<Lit>>>
+    where
+        F: FnMut(&Self) -> Option<Vec<Lit>>,
+    {
         self.back(0);
         if self.broken {
             return Some(Err(Vec::new()));
         }
+        // Level-0 Bounded Variable Elimination (BVE) for standalone proof-free SAT queries.
+        if assumed.is_empty()
+            && !self.produce_proofs
+            && theory_interval == 0
+            && !self.bve_done
+            && self.level.len() >= 64
+            && self.clauses.len() >= 512
+        {
+            self.bve_done = true;
+            self.eliminate_vars(128);
+            if self.broken {
+                return Some(Err(Vec::new()));
+            }
+        }
+        let start_work = self.work;
         let end = self.work.saturating_add(most);
         let (mut turn, mut since, mut room) = (0, 0, ROOM + self.learned.len());
         let (mut lbd_fast, mut lbd_slow, mut conflicts) = (0.0f64, 0.0f64, 0u64);
+        let mut decisions_since_theory = 0usize;
+        let mut cur_theory_interval = theory_interval;
         loop {
+            // Multi-core portfolio escalation on hard standalone SAT queries.
+            if assumed.is_empty()
+                && !self.produce_proofs
+                && theory_interval == 0
+                && self.work.saturating_sub(start_work) >= 2_500_000
+                && end.saturating_sub(self.work) >= 2_000_000
+            {
+                let rem = end.saturating_sub(self.work);
+                if let Some(res) = self.solve_portfolio(rem) {
+                    if res.is_ok() && !self.elim_stack.is_empty() {
+                        self.reconstruct_model();
+                    }
+                    return Some(res);
+                }
+                return None;
+            }
             let conflict = self.propagate();
             if conflict != NONE {
                 if self.limits.is_empty() {
@@ -238,10 +298,98 @@ impl Sat {
             if self.work > end {
                 return None;
             }
+            // Online theory consistency check during BCP search with adaptive backoff.
+            if cur_theory_interval > 0
+                && decisions_since_theory >= cur_theory_interval
+                && self.limits.len() > assumed.len()
+            {
+                decisions_since_theory = 0;
+                if let Some(raw_lemma) = on_check(self) {
+                    cur_theory_interval = theory_interval;
+                    let mut lemma: Vec<Lit> = Vec::with_capacity(raw_lemma.len());
+                    let mut taut = false;
+                    for l in raw_lemma {
+                        if lemma.contains(&(l ^ 1)) {
+                            taut = true;
+                            break;
+                        }
+                        if !lemma.contains(&l) {
+                            // Drop level-0 falsified literals when not emitting RUP proofs.
+                            if !self.produce_proofs
+                                && self.value[l as usize] == -1
+                                && self.level[(l >> 1) as usize] == 0
+                            {
+                                continue;
+                            }
+                            lemma.push(l);
+                        }
+                    }
+                    if !taut {
+                        if lemma.is_empty() {
+                            self.broken = true;
+                            return Some(Err(Vec::new()));
+                        }
+                        let all_false = lemma.iter().all(|&l| self.value[l as usize] == -1);
+                        if all_false {
+                            let mut max_lvl = 0u32;
+                            let mut max_idx = 0usize;
+                            let mut max_cnt = 0usize;
+                            for (i, &l) in lemma.iter().enumerate() {
+                                let lv = self.level[(l >> 1) as usize];
+                                if lv > max_lvl {
+                                    max_lvl = lv;
+                                    max_idx = i;
+                                    max_cnt = 1;
+                                } else if lv == max_lvl {
+                                    max_cnt += 1;
+                                }
+                            }
+                            if max_lvl == 0 {
+                                self.broken = true;
+                                return Some(Err(Vec::new()));
+                            }
+                            if max_cnt == 1 && (max_lvl as usize) > assumed.len() {
+                                lemma.swap(0, max_idx);
+                                let mut back_lvl = 0usize;
+                                if let Some(k) = (1..lemma.len()).max_by_key(|&k| self.level[(lemma[k] >> 1) as usize]) {
+                                    back_lvl = self.level[(lemma[k] >> 1) as usize] as usize;
+                                    lemma.swap(1, k);
+                                }
+                                for &l in &lemma {
+                                    self.touch(l >> 1);
+                                }
+                                self.back(back_lvl);
+                                if lemma.len() == 1 {
+                                    self.set(lemma[0], NONE);
+                                } else {
+                                    let at = self.store(&lemma, (back_lvl as u32 + 1).min(lemma.len() as u32));
+                                    if lemma.len() > 2 {
+                                        self.learned.push(at);
+                                    }
+                                    self.set(lemma[0], at);
+                                }
+                                since += 1;
+                                conflicts += 1;
+                                self.bump /= 0.95;
+                                continue;
+                            }
+                        }
+                        self.back(0);
+                        self.add(&lemma);
+                        if self.broken {
+                            return Some(Err(Vec::new()));
+                        }
+                        continue;
+                    }
+                } else {
+                    cur_theory_interval = (cur_theory_interval.saturating_mul(2)).min(512);
+                }
+            }
             let ema_restart = since >= 50 && conflicts >= 100 && lbd_fast * 0.8 > lbd_slow;
             if ema_restart || since >= PAUSE * luby(turn) {
                 (turn, since) = (turn + 1, 0);
                 lbd_fast = lbd_slow;
+                decisions_since_theory = 0;
                 self.back(0);
                 if assumed.is_empty() && !self.produce_proofs && turn == 2 {
                     self.probe_failed_literals(24);
@@ -270,7 +418,12 @@ impl Sat {
                 }
             }
             while next.is_none() {
-                let Some(v) = self.pop() else { return Some(Ok(())) };
+                let Some(v) = self.pop() else {
+                    if !self.elim_stack.is_empty() {
+                        self.reconstruct_model();
+                    }
+                    return Some(Ok(()));
+                };
                 if self.value[2 * v as usize] == 0 {
                     next = Some(2 * v + u32::from(!self.phase[v as usize]));
                 }
@@ -278,6 +431,7 @@ impl Sat {
             self.limits.push(self.trail.len());
             if let Some(l) = next {
                 self.set(l, NONE);
+                decisions_since_theory += 1;
             }
         }
     }
@@ -659,9 +813,353 @@ impl Sat {
         self.put(at, v);
     }
 
+    /// Level-0 Bounded Variable Elimination (BVE) with pure-literal elimination and
+    /// model-reconstruction stack. Eliminates variables whose resolvents do not grow clause count.
+    fn eliminate_vars(&mut self, max_elims: usize) {
+        self.back(0);
+        if self.propagate() != NONE {
+            self.broken = true;
+            return;
+        }
+        let nvars = self.level.len();
+        let mut clause_offsets: Vec<usize> = Vec::new();
+        let mut at = 0usize;
+        while at < self.clauses.len() {
+            let len = self.clauses[at] as usize;
+            clause_offsets.push(at);
+            at += 2 + len;
+        }
+        let nclauses = clause_offsets.len();
+        let mut dead = vec![false; nclauses];
+        let mut pos_occ: Vec<Vec<usize>> = vec![Vec::new(); nvars];
+        let mut neg_occ: Vec<Vec<usize>> = vec![Vec::new(); nvars];
+        for (cid, &off) in clause_offsets.iter().enumerate() {
+            let len = self.clauses[off] as usize;
+            let lits = &self.clauses[off + 2..off + 2 + len];
+            if lits.iter().any(|&l| self.value[l as usize] == 1) {
+                dead[cid] = true;
+                continue;
+            }
+            for &l in lits {
+                if self.value[l as usize] == 0 {
+                    let v = (l >> 1) as usize;
+                    if l & 1 == 0 {
+                        pos_occ[v].push(cid);
+                    } else {
+                        neg_occ[v].push(cid);
+                    }
+                }
+            }
+        }
+
+        let mut added_resolvents: Vec<Vec<Lit>> = Vec::new();
+        let mut touched = vec![false; nvars];
+        let mut eliminated_any = false;
+        let mut elims = 0usize;
+        for v in 0..nvars {
+            if elims >= max_elims || touched[v] || self.value[2 * v] != 0 {
+                continue;
+            }
+            let pos: Vec<usize> = pos_occ[v].iter().copied().filter(|&cid| !dead[cid]).collect();
+            let neg: Vec<usize> = neg_occ[v].iter().copied().filter(|&cid| !dead[cid]).collect();
+            if pos.is_empty() && neg.is_empty() {
+                continue;
+            }
+            if pos.is_empty() || neg.is_empty() {
+                // Pure literal: satisfy all occurrences immediately at level 0.
+                let pure_lit = if pos.is_empty() { (2 * v + 1) as Lit } else { (2 * v) as Lit };
+                for &cid in pos.iter().chain(neg.iter()) {
+                    dead[cid] = true;
+                    let off = clause_offsets[cid];
+                    let len = self.clauses[off] as usize;
+                    for &l in &self.clauses[off + 2..off + 2 + len] {
+                        touched[(l >> 1) as usize] = true;
+                    }
+                }
+                self.set(pure_lit, NONE);
+                eliminated_any = true;
+                elims += 1;
+                continue;
+            }
+            if pos.len() > 3 || neg.len() > 3 {
+                continue;
+            }
+            let mut resolvents: Vec<Vec<Lit>> = Vec::new();
+            let mut ok = true;
+            for &pcid in &pos {
+                let poff = clause_offsets[pcid];
+                let plen = self.clauses[poff] as usize;
+                let plits = &self.clauses[poff + 2..poff + 2 + plen];
+                for &ncid in &neg {
+                    let noff = clause_offsets[ncid];
+                    let nlen = self.clauses[noff] as usize;
+                    let nlits = &self.clauses[noff + 2..noff + 2 + nlen];
+                    let mut res: Vec<Lit> = Vec::with_capacity(plen + nlen);
+                    let mut taut = false;
+                    for &l in plits.iter().chain(nlits.iter()) {
+                        if (l >> 1) as usize == v || self.value[l as usize] == -1 {
+                            continue;
+                        }
+                        if self.value[l as usize] == 1 || res.contains(&(l ^ 1)) {
+                            taut = true;
+                            break;
+                        }
+                        if !res.contains(&l) {
+                            res.push(l);
+                        }
+                    }
+                    if !taut {
+                        if res.len() > 8 {
+                            ok = false;
+                            break;
+                        }
+                        resolvents.push(res);
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok || resolvents.len() > pos.len() + neg.len() {
+                continue;
+            }
+            let mut saved: Vec<Vec<Lit>> = Vec::with_capacity(pos.len() + neg.len());
+            for &cid in pos.iter().chain(neg.iter()) {
+                dead[cid] = true;
+                let off = clause_offsets[cid];
+                let len = self.clauses[off] as usize;
+                let lits = &self.clauses[off + 2..off + 2 + len];
+                for &l in lits {
+                    touched[(l >> 1) as usize] = true;
+                }
+                saved.push(lits.to_vec());
+            }
+            for r in &resolvents {
+                for &l in r {
+                    touched[(l >> 1) as usize] = true;
+                }
+            }
+            self.elim_stack.push((v as u32, saved));
+            added_resolvents.extend(resolvents);
+            eliminated_any = true;
+            elims += 1;
+        }
+
+        if !eliminated_any {
+            return;
+        }
+
+        // Rebuild compact clause database & watch lists from surviving clauses + resolvents.
+        let mut surviving: Vec<Vec<Lit>> = Vec::with_capacity(nclauses + added_resolvents.len());
+        for (cid, &off) in clause_offsets.iter().enumerate() {
+            if !dead[cid] {
+                let len = self.clauses[off] as usize;
+                surviving.push(self.clauses[off + 2..off + 2 + len].to_vec());
+            }
+        }
+        surviving.extend(added_resolvents);
+
+        self.clauses.clear();
+        self.learned.clear();
+        for w in &mut self.bin_watches {
+            w.clear();
+        }
+        for w in &mut self.watches {
+            w.clear();
+        }
+        self.reason.fill(NONE);
+        for c in surviving {
+            self.add(&c);
+            if self.broken {
+                return;
+            }
+        }
+        if self.propagate() != NONE {
+            self.broken = true;
+        }
+    }
+
+    /// Reconstructs assignments for BVE-eliminated variables so every original clause is satisfied.
+    fn reconstruct_model(&mut self) {
+        for &(v, ref saved) in self.elim_stack.iter().rev() {
+            let pos = 2 * v;
+            let neg = pos + 1;
+            // Try assigning `v = false` (`neg` true); if any saved clause is falsified, set `v = true`.
+            let false_ok = saved.iter().all(|c| {
+                c.iter().any(|&l| {
+                    if l == neg {
+                        true
+                    } else if l == pos {
+                        false
+                    } else {
+                        self.value[l as usize] == 1
+                    }
+                })
+            });
+            if false_ok {
+                self.value[pos as usize] = -1;
+                self.value[neg as usize] = 1;
+            } else {
+                self.value[pos as usize] = 1;
+                self.value[neg as usize] = -1;
+            }
+        }
+    }
+
+    /// Multi-core portfolio solver: races 3 diverse VSIDS/restart/polarity worker threads
+    /// sharing an atomic stop flag and returns the first winning SAT/UNSAT verdict.
+    fn solve_portfolio(&mut self, most: u64) -> Option<Result<(), Vec<Lit>>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        self.back(0);
+        let stop = Arc::new(AtomicBool::new(false));
+        let configs: [(f64, f64, u64, bool); 3] = [
+            (0.98, 0.75, 80, false),
+            (0.90, 0.85, 200, true),
+            (0.95, 0.80, 150, false),
+        ];
+        type WorkerOutcome = (Option<Result<(), Vec<Lit>>>, Vec<i8>, u64);
+        type Winner = (Result<(), Vec<Lit>>, Vec<i8>);
+        let mut results: Vec<WorkerOutcome> = Vec::new();
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(configs.len());
+            for (idx, &(decay, ema_ratio, pause, flip_phase)) in configs.iter().enumerate() {
+                let mut worker = self.clone();
+                if flip_phase {
+                    for p in &mut worker.phase {
+                        *p = !*p;
+                    }
+                }
+                if idx == 2 {
+                    for (i, a) in worker.activity.iter_mut().enumerate() {
+                        *a *= 1.0 + ((i % 7) as f64) * 0.01;
+                    }
+                }
+                let stop_ref = Arc::clone(&stop);
+                handles.push(s.spawn(move || {
+                    let res = worker.solve_worker(most, decay, ema_ratio, pause, &stop_ref);
+                    if res.is_some() {
+                        stop_ref.store(true, Ordering::Relaxed);
+                    }
+                    (res, worker.value, worker.work)
+                }));
+            }
+            for h in handles {
+                if let Ok(r) = h.join() {
+                    results.push(r);
+                }
+            }
+        });
+        let mut total_w = 0u64;
+        let mut winner: Option<Winner> = None;
+        for (res, vals, w) in results {
+            total_w = total_w.max(w);
+            if winner.is_none() {
+                if let Some(r) = res {
+                    winner = Some((r, vals));
+                }
+            }
+        }
+        self.work = total_w;
+        if let Some((r, vals)) = winner {
+            if r.is_ok() {
+                self.value = vals;
+            } else {
+                self.broken = true;
+            }
+            Some(r)
+        } else {
+            None
+        }
+    }
+
+    fn solve_worker(
+        &mut self,
+        most: u64,
+        decay: f64,
+        ema_ratio: f64,
+        pause: u64,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Option<Result<(), Vec<Lit>>> {
+        use std::sync::atomic::Ordering;
+        let end = self.work.saturating_add(most);
+        let (mut turn, mut since, mut room) = (0u64, 0u64, ROOM + self.learned.len());
+        let (mut lbd_fast, mut lbd_slow, mut conflicts) = (0.0f64, 0.0f64, 0u64);
+        let mut ticks = 0u32;
+        loop {
+            ticks = ticks.wrapping_add(1);
+            if (ticks & 1023) == 0 && stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let conflict = self.propagate();
+            if conflict != NONE {
+                if self.limits.is_empty() {
+                    self.broken = true;
+                    return Some(Err(Vec::new()));
+                }
+                since += 1;
+                conflicts += 1;
+                let (clause, back, levels) = self.learn(conflict);
+                let lbd = f64::from(levels);
+                lbd_fast = if conflicts == 1 { lbd } else { lbd_fast + (lbd - lbd_fast) / 32.0 };
+                lbd_slow = if conflicts == 1 { lbd } else { lbd_slow + (lbd - lbd_slow) / 1024.0 };
+                self.back(back);
+                if clause.len() == 1 {
+                    self.set(clause[0], NONE);
+                } else {
+                    let at = self.store(&clause, levels);
+                    if clause.len() > 2 {
+                        self.learned.push(at);
+                    }
+                    self.set(clause[0], at);
+                }
+                self.bump /= decay;
+                continue;
+            }
+            if self.work > end {
+                return None;
+            }
+            let ema_restart = since >= 50 && conflicts >= 100 && lbd_fast * ema_ratio > lbd_slow;
+            if ema_restart || since >= pause * luby(turn) {
+                (turn, since) = (turn + 1, 0);
+                lbd_fast = lbd_slow;
+                self.back(0);
+                if self.learned.len() > room {
+                    self.vivify_learned(24);
+                    if self.broken {
+                        return Some(Err(Vec::new()));
+                    }
+                    self.forget();
+                    room += MORE;
+                }
+                continue;
+            }
+            let mut next = None;
+            while next.is_none() {
+                let Some(v) = self.pop() else { return Some(Ok(())) };
+                if self.value[2 * v as usize] == 0 {
+                    next = Some(2 * v + u32::from(!self.phase[v as usize]));
+                }
+            }
+            self.limits.push(self.trail.len());
+            if let Some(l) = next {
+                self.set(l, NONE);
+            }
+        }
+    }
+
     /// Independently checks that the original clauses imply a contradiction via RUP.
     pub fn verify_unsat(&self) -> bool {
         verify_rup(self.vars(), &self.orig, &self.proof)
+    }
+
+    pub fn orig_clauses(&self) -> &[u32] {
+        &self.orig
+    }
+
+    pub fn proof_clauses(&self) -> &[u32] {
+        &self.proof
     }
 
     /// Formats the recorded RUP proof certificate as SMT-LIB2 / DRAT-style proof text.
@@ -688,6 +1186,10 @@ impl Sat {
         out.push_str("  (unsat)\n)");
         out
     }
+}
+
+pub fn verify_rup_clauses(vars: usize, orig: &[u32], proof: &[u32]) -> bool {
+    verify_rup(vars, orig, proof)
 }
 
 fn verify_rup(vars: usize, orig: &[u32], proof: &[u32]) -> bool {

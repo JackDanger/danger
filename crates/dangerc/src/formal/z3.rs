@@ -47,9 +47,14 @@ pub(crate) fn program() -> Option<PathBuf> {
     danger_rt::engines::smt_induction::z3_path().cloned().or_else(on_path)
 }
 
-/// Whether the user explicitly requested Danger's pure-`.dg` built-in Z3 solver (`DANGER_Z3=builtin`).
+/// Whether to use Danger's pure-`.dg` built-in Z3 solver (default when `DANGER_Z3` is unset,
+/// empty, or `"builtin"`). Set `DANGER_Z3=/path/to/z3` or `DANGER_Z3=external` to use an
+/// external Z3 binary instead.
 pub(crate) fn is_builtin() -> bool {
-    std::env::var_os("DANGER_Z3").is_some_and(|v| v == "builtin")
+    match std::env::var_os("DANGER_Z3") {
+        None => true,
+        Some(v) => v.is_empty() || v == "builtin",
+    }
 }
 
 /// The command that spawns the solver at the version the run proved with.
@@ -66,6 +71,12 @@ pub(crate) fn command() -> Command {
         Some(path) => Command::new(path),
         None => Command::new("z3"),
     }
+}
+
+/// Resolves the pinned external Z3 binary (for downstream tools like `mir-llvm --verify-codegen`
+/// that spawn an external `z3` executable directly).
+pub(crate) fn prepare_external() -> Result<PathBuf, String> {
+    find(override_path(), managed_copy, on_path, fetch)
 }
 
 fn resolve() -> Result<PathBuf, String> {
@@ -144,7 +155,7 @@ fn find(
 /// environment, which must itself report the pinned version.
 fn override_path() -> Option<PathBuf> {
     std::env::var_os("DANGER_Z3")
-        .filter(|v| !v.is_empty())
+        .filter(|v| !v.is_empty() && v != "external" && v != "builtin")
         .map(PathBuf::from)
 }
 

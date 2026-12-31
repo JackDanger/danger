@@ -24,7 +24,7 @@ spec BvArraySoundness {
 expect [] spec BvArraySoundness => pass;
 
 use super::sat::{Lit, Sat};
-use super::smt2::{Index, Sort, Term};
+use super::smt2::{Index, Sort, Term, TermArena, TermId};
 use std::collections::HashMap;
 
 const YES: Lit = 0;
@@ -103,7 +103,8 @@ pub struct BvSolver {
     ands: FastMap<(Lit, Lit), Lit>,
     xors: FastMap<(Lit, Lit), Lit>,
     ites: FastMap<(Lit, Lit, Lit), Lit>,
-    term_cache: FastMap<Term, Vec<Lit>>,
+    arena: TermArena,
+    term_cache: FastMap<TermId, Vec<Lit>>,
     fixed_bits: HashMap<String, (u128, u128)>,
     next_arr_id: u64,
 }
@@ -116,7 +117,16 @@ impl Default for BvSolver {
 
 impl BvSolver {
     pub fn new() -> Self {
+        Self::new_inner(false)
+    }
+
+    pub fn new_with_proofs() -> Self {
+        Self::new_inner(true)
+    }
+
+    fn new_inner(produce_proofs: bool) -> Self {
         let mut sat = Sat::new();
+        sat.produce_proofs = produce_proofs;
         let yes = sat.var();
         debug_assert_eq!(yes, YES);
         sat.add(&[YES]);
@@ -128,6 +138,7 @@ impl BvSolver {
             ands: FastMap::default(),
             xors: FastMap::default(),
             ites: FastMap::default(),
+            arena: TermArena::new(),
             term_cache: FastMap::default(),
             fixed_bits: HashMap::new(),
             next_arr_id: 1,
@@ -256,24 +267,69 @@ impl BvSolver {
     }
 
     pub fn assert_term(&mut self, term: &Term, sorts: &HashMap<String, Sort>) -> Result<(), String> {
+        self.assert_guarded(term, None, sorts)
+    }
+
+    /// Directly asserts a top-level formula (optionally guarded by activation literal `act`),
+    /// avoiding extra gate variables for `(and ...)`, `(or ...)`, `(=> ...)`, and Boolean `(= ...)`.
+    pub fn assert_guarded(&mut self, term: &Term, act: Option<Lit>, sorts: &HashMap<String, Sort>) -> Result<(), String> {
         match term {
             Term::App { op, args, .. } if op == "and" => {
                 for a in args {
-                    self.assert_term(a, sorts)?;
+                    self.assert_guarded(a, act, sorts)?;
                 }
                 Ok(())
             }
             Term::App { op, args, .. } if op == "or" => {
-                let mut lits = Vec::with_capacity(args.len());
+                let mut lits = Vec::with_capacity(args.len() + usize::from(act.is_some()));
+                if let Some(g) = act {
+                    lits.push(g ^ 1);
+                }
                 for a in args {
                     lits.push(self.encode_bool(a, sorts)?);
                 }
                 self.sat.add(&lits);
                 Ok(())
             }
+            Term::App { op, args, .. } if op == "=>" && args.len() == 2 => {
+                let a = self.encode_bool(&args[0], sorts)?;
+                let b = self.encode_bool(&args[1], sorts)?;
+                if let Some(g) = act {
+                    self.sat.add(&[g ^ 1, a ^ 1, b]);
+                } else {
+                    self.sat.add(&[a ^ 1, b]);
+                }
+                Ok(())
+            }
+            Term::App { op, args, .. } if op == "=" && args.len() == 2 => {
+                let a_bits = self.encode_bits(&args[0], sorts)?;
+                let b_bits = self.encode_bits(&args[1], sorts)?;
+                if a_bits.len() == 1 && b_bits.len() == 1 {
+                    let (a, b) = (a_bits[0], b_bits[0]);
+                    if let Some(g) = act {
+                        self.sat.add(&[g ^ 1, a ^ 1, b]);
+                        self.sat.add(&[g ^ 1, a, b ^ 1]);
+                    } else {
+                        self.sat.add(&[a ^ 1, b]);
+                        self.sat.add(&[a, b ^ 1]);
+                    }
+                    return Ok(());
+                }
+                let l = self.same(&a_bits, &b_bits);
+                if let Some(g) = act {
+                    self.sat.add(&[g ^ 1, l]);
+                } else {
+                    self.sat.add(&[l]);
+                }
+                Ok(())
+            }
             _ => {
                 let l = self.encode_bool(term, sorts)?;
-                self.sat.add(&[l]);
+                if let Some(g) = act {
+                    self.sat.add(&[g ^ 1, l]);
+                } else {
+                    self.sat.add(&[l]);
+                }
                 Ok(())
             }
         }
@@ -462,11 +518,12 @@ impl BvSolver {
 
     pub fn encode_bits(&mut self, term: &Term, sorts: &HashMap<String, Sort>) -> Result<Vec<Lit>, String> {
         if matches!(term, Term::App { .. }) {
-            if let Some(cached) = self.term_cache.get(term) {
+            let tid = self.arena.intern(term);
+            if let Some(cached) = self.term_cache.get(&tid) {
                 return Ok(cached.clone());
             }
             let res = self.encode_bits_inner(term, sorts)?;
-            self.term_cache.insert(term.clone(), res.clone());
+            self.term_cache.insert(tid, res.clone());
             return Ok(res);
         }
         self.encode_bits_inner(term, sorts)

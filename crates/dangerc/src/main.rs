@@ -2517,7 +2517,7 @@ mod verified_codegen {
             .arg(&input)
             // A managed, version-pinned solver may be absent from PATH.
             // Keep the contract and the translation checks on the same Z3.
-            .env("DANGER_Z3", formal::z3::prepare()?)
+            .env("DANGER_Z3", formal::z3::prepare_external()?)
             .env("DANGER_TV_DRIVER", "1")
             .stdin(Stdio::null())
             .stderr(Stdio::inherit())

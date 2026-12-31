@@ -78,6 +78,7 @@ impl Project {
             .env("CARGO_NET_OFFLINE", "true")
             // Keep the resolver inside this project: the stub, never a
             // managed copy from an earlier run that downloaded one.
+            .env("DANGER_Z3", "external")
             .env("XDG_CACHE_HOME", self.0.join("cache"))
             .env("DANGER_BUILD_HOST", MIR_PASS);
         c

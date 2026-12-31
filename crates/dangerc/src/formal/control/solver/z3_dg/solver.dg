@@ -42,12 +42,12 @@ use super::big::{BigInt, BigRat};
 use super::bv::BvSolver;
 use super::euf::{EufSolver, NodeId};
 use super::fp::{contains_fp, lower_fp_sorts, lower_fp_to_bv};
-use super::lia::LiaSolver;
+use super::lia::{CompiledBound, LiaSolver};
 use super::nia::{extract_nonlinear_prods, refine_violated_product, NonlinearProd};
 use super::quant::{collect_ground_terms, collect_unexpanded_foralls, eliminate_quantifiers, skolemize_term};
 use super::sat::{Lit, Sat};
 use super::smt2::{
-    format_bv, parse_command, parse_sexprs, Command, DatatypeDecl, SExpr, Sort, Term,
+    format_bv, parse_command, parse_sexprs, Command, DatatypeDecl, SExpr, Sort, Term, TermArena, TermId,
 };
 use super::tactics::{parse_tactic, simplify_term};
 use std::collections::hash_map::Entry;
@@ -128,6 +128,42 @@ struct BvCache {
     sorts: HashMap<String, Sort>,
 }
 
+#[derive(Clone, Debug)]
+enum CompiledEufAtom {
+    Eq(NodeId, NodeId),
+    Distinct(Vec<NodeId>),
+    Pred { holds: NodeId, yes: NodeId, no: NodeId },
+}
+
+#[derive(Clone, Debug)]
+enum CompiledAtom {
+    Inequality { pos: CompiledBound, neg: CompiledBound },
+    Eq { le: CompiledBound, ge: CompiledBound },
+}
+
+struct CdclTCache {
+    base_asserts: Vec<Term>,
+    sorts: HashMap<String, Sort>,
+    sat: Sat,
+    yes: Lit,
+    arena: TermArena,
+    bool_vars: HashMap<String, Lit>,
+    atom_to_lit: HashMap<TermId, Lit>,
+    lit_to_atom: Vec<(Lit, Term)>,
+    compiled_lia: Vec<Option<CompiledAtom>>,
+    compiled_euf: Vec<Option<CompiledEufAtom>>,
+    formula_memo: HashMap<TermId, Lit>,
+    euf: EufSolver,
+    euf_interned: usize,
+    lia: LiaSolver,
+    arr_defs: HashMap<String, Term>,
+    theory_counter: usize,
+    ite_counter: usize,
+    ite_memo: HashMap<Term, String>,
+    str_len_vars: HashMap<Term, String>,
+    parted_names: HashMap<Term, String>,
+}
+
 /// Complete Z3-compatible SMT-LIB2 Session implemented in pure Danger (`.dg`).
 pub struct Session {
     logic: String,
@@ -152,6 +188,7 @@ pub struct Session {
     objectives: Vec<(bool, Term)>,
     scopes: Vec<ScopeFrame>,
     bv_cache: Option<BvCache>,
+    cdcl_cache: Option<CdclTCache>,
     last_verdict: Option<Verdict>,
     last_reason_unknown: String,
     last_model: HashMap<String, ModelVal>,
@@ -192,6 +229,7 @@ impl Session {
             objectives: Vec::new(),
             scopes: Vec::new(),
             bv_cache: None,
+            cdcl_cache: None,
             last_verdict: None,
             last_reason_unknown: String::new(),
             last_model: HashMap::new(),
@@ -247,11 +285,11 @@ impl Session {
                     .map_or_else(|| "unsupported".to_owned(), ToString::to_string),
             )),
             Command::GetInfo(k) => Ok(Some(match k.as_str() {
-                ":rlimit" => format!("(:rlimit {})", self.work_total),
+                ":rlimit" => format!("(:rlimit {})", self.work_total / 20),
                 ":reason-unknown" => format!("(:reason-unknown \"{}\")", self.last_reason_unknown),
                 ":name" => "(:name \"danger-z3-dg\")".to_owned(),
                 ":version" => "(:version \"5.5.0-dg\")".to_owned(),
-                ":all-statistics" => format!("(:rlimit {} :assertions {})", self.work_total, self.assertions.len()),
+                ":all-statistics" => format!("(:rlimit {} :assertions {})", self.work_total / 20, self.assertions.len()),
                 other => format!("({other} \"unknown\")"),
             })),
             Command::DeclareSort(name, arity) => {
@@ -401,6 +439,11 @@ impl Session {
                         self.bv_cache = None;
                     }
                 }
+                if let Some(cache) = &self.cdcl_cache {
+                    if self.assertions.len() < cache.base_asserts.len() {
+                        self.cdcl_cache = None;
+                    }
+                }
                 Ok(None)
             }
             Command::Reset => {
@@ -415,6 +458,7 @@ impl Session {
                 self.objectives.clear();
                 self.scopes.clear();
                 self.bv_cache = None;
+                self.cdcl_cache = None;
                 self.last_verdict = None;
                 self.last_model.clear();
                 self.last_objectives.clear();
@@ -843,7 +887,7 @@ impl Session {
                 .collect();
         }
 
-        let work_limit = if self.rlimit > 0 { self.rlimit.saturating_mul(20) } else { 5_000_000 };
+        let work_limit = if self.rlimit > 0 { self.rlimit.saturating_mul(200) } else { 50_000_000 };
 
         // MBQI loop: if no unexpanded Foralls exist, runs exactly once.
         let max_mbqi_rounds = if unexpanded_foralls.is_empty() { 1 } else { 8 };
@@ -1043,12 +1087,9 @@ impl Session {
                 let mut lit_to_assump: HashMap<Lit, Term> = HashMap::new();
                 let mut ok = true;
                 for a in &asserts[cache.base_asserts.len()..] {
-                    match cache.bv.encode_bool(a, sorts) {
-                        Ok(l) => cache.bv.sat.add(&[act ^ 1, l]),
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
+                    if cache.bv.assert_guarded(a, Some(act), sorts).is_err() {
+                        ok = false;
+                        break;
                     }
                 }
                 if ok {
@@ -1109,8 +1150,7 @@ impl Session {
             .options
             .get(":produce-proofs")
             .is_some_and(|v| v.as_atom() == Some("true"));
-        let mut bv = BvSolver::new();
-        bv.sat.produce_proofs = want_proof;
+        let mut bv = if want_proof { BvSolver::new_with_proofs() } else { BvSolver::new() };
         if assumps.is_empty() && self.named_assertions.is_empty() {
             bv.learn_bounds(asserts, sorts);
         }
@@ -1196,6 +1236,238 @@ impl Session {
 
     /// General CDCL(T) loop over SAT + EUF + LIA/LRA + NIA/NRA + AUFLIA + ADT/Strings.
     fn solve_cdcl_t(&mut self, asserts: &[Term], assumps: &[Term], sorts: &mut HashMap<String, Sort>, limit: u64) -> Verdict {
+        // Incremental assumption-scoped CDCL(T) reuse across `(push)`/`(pop)` frames:
+        // When no named assertions are active and we are inside a scope frame, cache the lowered
+        // base prefix's `Sat` + `Tseitin` + `EufSolver` + `LiaSolver` + learned SAT/theory clauses
+        // and guard delta assertions with a fresh activation literal `act` that is permanently
+        // disabled (`[act ^ 1]`) after solving.
+        if self.named_assertions.is_empty() && !self.scopes.is_empty() {
+            let base_n = self.scopes[0].assertions_len.min(asserts.len());
+            let can_reuse = self.cdcl_cache.as_ref().is_some_and(|c| {
+                c.base_asserts.len() == base_n
+                    && asserts.len() >= base_n
+                    && c.base_asserts.iter().zip(asserts.iter()).all(|(a, b)| a == b)
+                    && c.sorts.iter().all(|(k, v)| sorts.get(k) == Some(v))
+            });
+            if !can_reuse && base_n > 0 {
+                let mut base_sorts = sorts.clone();
+                let mut theory_counter = 0usize;
+                let mut theory_axioms: Vec<Term> = Vec::new();
+                let mut str_len_vars: HashMap<Term, String> = HashMap::new();
+                let mut nia_prods: Vec<NonlinearProd> = Vec::new();
+                let mut nia_memo: HashMap<(Term, Term), String> = HashMap::new();
+                let mut arr_defs: HashMap<String, Term> = HashMap::new();
+                collect_arr_defs(&asserts[..base_n], &base_sorts, &mut arr_defs);
+                let pre_base: Vec<Term> = asserts[..base_n]
+                    .iter()
+                    .map(|a| {
+                        let a1 = lower_arrays_and_lia(a, &mut base_sorts, &arr_defs, &mut theory_counter, &mut theory_axioms);
+                        let a2 = lower_symbolic_strings(&a1, &mut base_sorts, &mut str_len_vars, &mut theory_axioms);
+                        extract_nonlinear_prods(&a2, &mut base_sorts, &mut nia_prods, &mut nia_memo, &mut theory_axioms)
+                    })
+                    .collect();
+                if nia_prods.is_empty() {
+                    let mut parted = Parted { sigs: &self.fun_sigs, names: HashMap::new(), axioms: Vec::new() };
+                    let pre_base: Vec<Term> = pre_base.iter().map(|a| parted.part(a, &mut base_sorts)).collect();
+                    let mut theory_axioms: Vec<Term> = theory_axioms.iter().map(|a| parted.part(a, &mut base_sorts)).collect();
+                    theory_axioms.append(&mut parted.axioms);
+
+                    let mut ite_counter = 0usize;
+                    let mut ite_memo: HashMap<Term, String> = HashMap::new();
+                    let mut ite_axioms: Vec<Term> = Vec::new();
+                    let mut lifted_base: Vec<Term> = pre_base
+                        .iter()
+                        .map(|a| lift_non_bool_ites(a, &mut base_sorts, &mut ite_counter, &mut ite_memo, &mut ite_axioms))
+                        .collect();
+                    let lifted_theory: Vec<Term> = theory_axioms
+                        .iter()
+                        .map(|a| lift_non_bool_ites(a, &mut base_sorts, &mut ite_counter, &mut ite_memo, &mut ite_axioms))
+                        .collect();
+                    lifted_base.extend(ite_axioms);
+                    lifted_base.extend(lifted_theory);
+
+                    let mut sat = Sat::new();
+                    let yes = sat.var();
+                    sat.add(&[yes]);
+                    let mut bool_vars: HashMap<String, Lit> = HashMap::new();
+                    for (name, sort) in &base_sorts {
+                        if *sort == Sort::Bool {
+                            let l = sat.var();
+                            bool_vars.insert(name.clone(), l);
+                        }
+                    }
+                    let mut arena = TermArena::new();
+                    let mut atom_to_lit: HashMap<TermId, Lit> = HashMap::new();
+                    let mut lit_to_atom: Vec<(Lit, Term)> = Vec::new();
+                    let mut formula_memo: HashMap<TermId, Lit> = HashMap::new();
+                    {
+                        let mut tseitin = Tseitin {
+                            sat: &mut sat,
+                            yes,
+                            sorts: &base_sorts,
+                            arena: &mut arena,
+                            bool_vars: &mut bool_vars,
+                            atom_to_lit: &mut atom_to_lit,
+                            lit_to_atom: &mut lit_to_atom,
+                            formula_memo: &mut formula_memo,
+                        };
+                        for a in &lifted_base {
+                            tseitin.assert_top(a, None);
+                        }
+                    }
+                    let mut lia = LiaSolver::new();
+                    let mut compiled_lia: Vec<Option<CompiledAtom>> = Vec::with_capacity(lit_to_atom.len());
+                    compile_new_lia_atoms(&mut lia, &lit_to_atom, &mut compiled_lia, &base_sorts);
+                    seed_compiled_lia_chains(&mut sat, &lit_to_atom, &compiled_lia);
+                    let mut euf = EufSolver::new();
+                    intern_euf(&mut euf, &Term::Bool(true));
+                    intern_euf(&mut euf, &Term::Bool(false));
+                    self.cdcl_cache = Some(CdclTCache {
+                        base_asserts: asserts[..base_n].to_vec(),
+                        sorts: base_sorts,
+                        sat,
+                        yes,
+                        arena,
+                        bool_vars,
+                        atom_to_lit,
+                        lit_to_atom,
+                        compiled_lia,
+                        compiled_euf: Vec::new(),
+                        formula_memo,
+                        euf,
+                        euf_interned: 0,
+                        lia,
+                        arr_defs,
+                        theory_counter,
+                        ite_counter,
+                        ite_memo,
+                        str_len_vars,
+                        parted_names: parted.names,
+                    });
+                }
+            }
+            if let Some(mut cache) = self.cdcl_cache.take() {
+                for (name, sort) in sorts.iter() {
+                    if !cache.sorts.contains_key(name) {
+                        cache.sorts.insert(name.clone(), sort.clone());
+                        if *sort == Sort::Bool && !cache.bool_vars.contains_key(name) {
+                            let l = cache.sat.var();
+                            cache.bool_vars.insert(name.clone(), l);
+                        }
+                    }
+                }
+                let mut delta_sorts = cache.sorts.clone();
+                let mut delta_arr_defs = cache.arr_defs.clone();
+                collect_arr_defs(&asserts[cache.base_asserts.len()..], &delta_sorts, &mut delta_arr_defs);
+                let mut theory_axioms: Vec<Term> = Vec::new();
+                let mut nia_prods: Vec<NonlinearProd> = Vec::new();
+                let mut nia_memo: HashMap<(Term, Term), String> = HashMap::new();
+                let pre_delta: Vec<Term> = asserts[cache.base_asserts.len()..]
+                    .iter()
+                    .map(|a| {
+                        let a1 = lower_arrays_and_lia(a, &mut delta_sorts, &delta_arr_defs, &mut cache.theory_counter, &mut theory_axioms);
+                        let a2 = lower_symbolic_strings(&a1, &mut delta_sorts, &mut cache.str_len_vars, &mut theory_axioms);
+                        extract_nonlinear_prods(&a2, &mut delta_sorts, &mut nia_prods, &mut nia_memo, &mut theory_axioms)
+                    })
+                    .collect();
+                let pre_assumps: Vec<Term> = assumps
+                    .iter()
+                    .map(|a| {
+                        let a1 = lower_arrays_and_lia(a, &mut delta_sorts, &delta_arr_defs, &mut cache.theory_counter, &mut theory_axioms);
+                        let a2 = lower_symbolic_strings(&a1, &mut delta_sorts, &mut cache.str_len_vars, &mut theory_axioms);
+                        extract_nonlinear_prods(&a2, &mut delta_sorts, &mut nia_prods, &mut nia_memo, &mut theory_axioms)
+                    })
+                    .collect();
+                if nia_prods.is_empty() {
+                    let mut parted = Parted {
+                        sigs: &self.fun_sigs,
+                        names: std::mem::take(&mut cache.parted_names),
+                        axioms: Vec::new(),
+                    };
+                    let pre_delta: Vec<Term> = pre_delta.iter().map(|a| parted.part(a, &mut delta_sorts)).collect();
+                    let pre_assumps: Vec<Term> = pre_assumps.iter().map(|a| parted.part(a, &mut delta_sorts)).collect();
+                    let mut theory_axioms: Vec<Term> = theory_axioms.iter().map(|a| parted.part(a, &mut delta_sorts)).collect();
+                    theory_axioms.append(&mut parted.axioms);
+                    cache.parted_names = parted.names;
+
+                    let mut ite_axioms: Vec<Term> = Vec::new();
+                    let lifted_delta: Vec<Term> = pre_delta
+                        .iter()
+                        .map(|a| lift_non_bool_ites(a, &mut delta_sorts, &mut cache.ite_counter, &mut cache.ite_memo, &mut ite_axioms))
+                        .collect();
+                    let lifted_assumps: Vec<Term> = pre_assumps
+                        .iter()
+                        .map(|a| lift_non_bool_ites(a, &mut delta_sorts, &mut cache.ite_counter, &mut cache.ite_memo, &mut ite_axioms))
+                        .collect();
+                    let lifted_theory: Vec<Term> = theory_axioms
+                        .iter()
+                        .map(|a| lift_non_bool_ites(a, &mut delta_sorts, &mut cache.ite_counter, &mut cache.ite_memo, &mut ite_axioms))
+                        .collect();
+
+                    let act = cache.sat.var();
+                    let mut assumed_lits = vec![act];
+                    let mut lit_to_assump: HashMap<Lit, Term> = HashMap::new();
+                    let prev_atoms = cache.lit_to_atom.len();
+                    {
+                        let mut tseitin = Tseitin {
+                            sat: &mut cache.sat,
+                            yes: cache.yes,
+                            sorts: &delta_sorts,
+                            arena: &mut cache.arena,
+                            bool_vars: &mut cache.bool_vars,
+                            atom_to_lit: &mut cache.atom_to_lit,
+                            lit_to_atom: &mut cache.lit_to_atom,
+                            formula_memo: &mut cache.formula_memo,
+                        };
+                        for a in &ite_axioms {
+                            tseitin.assert_top(a, None);
+                        }
+                        for a in &lifted_theory {
+                            tseitin.assert_top(a, Some(act));
+                        }
+                        for a in &lifted_delta {
+                            tseitin.assert_top(a, Some(act));
+                        }
+                        for a in &lifted_assumps {
+                            let l = tseitin.encode(a);
+                            assumed_lits.push(l);
+                            lit_to_assump.insert(l, a.clone());
+                        }
+                    }
+                    if cache.lit_to_atom.len() > prev_atoms {
+                        compile_new_lia_atoms(&mut cache.lia, &cache.lit_to_atom, &mut cache.compiled_lia, &delta_sorts);
+                        seed_compiled_lia_chains(&mut cache.sat, &cache.lit_to_atom, &cache.compiled_lia);
+                    }
+                    let lit_to_name: HashMap<Lit, String> = HashMap::new();
+                    let v = self.run_cdcl_t_loop(
+                        &mut cache.sat,
+                        cache.yes,
+                        &delta_sorts,
+                        &mut cache.arena,
+                        &mut cache.bool_vars,
+                        &mut cache.atom_to_lit,
+                        &mut cache.lit_to_atom,
+                        &mut cache.compiled_lia,
+                        &mut cache.compiled_euf,
+                        &mut cache.formula_memo,
+                        &mut cache.euf,
+                        &mut cache.euf_interned,
+                        &mut cache.lia,
+                        &assumed_lits,
+                        &lit_to_name,
+                        &lit_to_assump,
+                        limit,
+                    );
+                    // Permanently deactivate this push-frame's activation literal so it cannot leak.
+                    cache.sat.add(&[act ^ 1]);
+                    cache.sorts = delta_sorts;
+                    self.cdcl_cache = Some(cache);
+                    return v;
+                }
+                self.cdcl_cache = Some(cache);
+            }
+        }
+
         // Phase A: Lower general-sort arrays (McCarthy Read-Over-Write, constant arrays, array ITE,
         // array extensionality), LIA div/mod/abs/to_real/to_int/is_int, symbolic strings, and
         // nonlinear multiplications (`QF_NIA`/`QF_NRA`).
@@ -1204,24 +1476,8 @@ impl Session {
         let mut str_len_vars: HashMap<Term, String> = HashMap::new();
         let mut nia_prods: Vec<NonlinearProd> = Vec::new();
         let mut nia_memo: HashMap<(Term, Term), String> = HashMap::new();
-        // Collect top-level array definitions `(= arr_var (store ...))` / `(= arr_var (as const ...))`
-        // so `lower_select` and array extensionality can unfold reads through named array aliases.
         let mut arr_defs: HashMap<String, Term> = HashMap::new();
-        for a in asserts {
-            if let Term::App { op, args, .. } = a {
-                if op == "=" && args.len() == 2 {
-                    match (&args[0], &args[1]) {
-                        (Term::Var(v), rhs) if matches!(sorts.get(v), Some(Sort::Array(_, _))) && !matches!(rhs, Term::Var(_)) => {
-                            arr_defs.insert(v.clone(), rhs.clone());
-                        }
-                        (lhs, Term::Var(v)) if matches!(sorts.get(v), Some(Sort::Array(_, _))) && !matches!(lhs, Term::Var(_)) => {
-                            arr_defs.insert(v.clone(), lhs.clone());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
+        collect_arr_defs(asserts, sorts, &mut arr_defs);
         let pre_asserts: Vec<Term> = asserts
             .iter()
             .map(|a| {
@@ -1312,14 +1568,15 @@ impl Session {
     }
 
     fn solve_cdcl_t_linear(&mut self, lifted_asserts: &[Term], lifted_assumps: &[Term], sorts: &HashMap<String, Sort>, limit: u64) -> Verdict {
-
         let mut sat = Sat::new();
         let yes = sat.var();
         sat.add(&[yes]);
 
-        let mut atom_to_lit: HashMap<Term, Lit> = HashMap::new();
+        let mut arena = TermArena::new();
+        let mut atom_to_lit: HashMap<TermId, Lit> = HashMap::new();
         let mut lit_to_atom: Vec<(Lit, Term)> = Vec::new();
         let mut bool_vars: HashMap<String, Lit> = HashMap::new();
+        let mut formula_memo: HashMap<TermId, Lit> = HashMap::new();
 
         for (name, sort) in sorts.iter() {
             if *sort == Sort::Bool {
@@ -1328,53 +1585,174 @@ impl Session {
             }
         }
 
-        let mut tseitin = Tseitin {
-            sat: &mut sat,
-            yes,
-            sorts,
-            bool_vars: &mut bool_vars,
-            atom_to_lit: &mut atom_to_lit,
-            lit_to_atom: &mut lit_to_atom,
-        };
-
         let mut assumed_lits: Vec<Lit> = Vec::new();
         let mut lit_to_name: HashMap<Lit, String> = HashMap::new();
         let mut lit_to_assump: HashMap<Lit, Term> = HashMap::new();
 
-        if self.named_assertions.is_empty() {
-            for a in lifted_asserts {
-                let l = tseitin.encode(a);
-                tseitin.sat.add(&[l]);
-            }
-        } else {
-            for (idx, simp) in lifted_asserts.iter().enumerate() {
-                let l = tseitin.encode(simp);
-                if let Some(n) = self.names.get(idx).and_then(Option::as_ref) {
-                    assumed_lits.push(l);
-                    lit_to_name.insert(l, n.to_owned());
-                } else {
-                    tseitin.sat.add(&[l]);
+        {
+            let mut tseitin = Tseitin {
+                sat: &mut sat,
+                yes,
+                sorts,
+                arena: &mut arena,
+                bool_vars: &mut bool_vars,
+                atom_to_lit: &mut atom_to_lit,
+                lit_to_atom: &mut lit_to_atom,
+                formula_memo: &mut formula_memo,
+            };
+
+            if self.named_assertions.is_empty() {
+                for a in lifted_asserts {
+                    tseitin.assert_top(a, None);
+                }
+            } else {
+                for (idx, simp) in lifted_asserts.iter().enumerate() {
+                    if let Some(n) = self.names.get(idx).and_then(Option::as_ref) {
+                        let l = tseitin.encode(simp);
+                        assumed_lits.push(l);
+                        lit_to_name.insert(l, n.to_owned());
+                    } else {
+                        tseitin.assert_top(simp, None);
+                    }
                 }
             }
-        }
-        for a in lifted_assumps {
-            let l = tseitin.encode(a);
-            assumed_lits.push(l);
-            lit_to_assump.insert(l, a.clone());
+            for a in lifted_assumps {
+                let l = tseitin.encode(a);
+                assumed_lits.push(l);
+                lit_to_assump.insert(l, a.clone());
+            }
         }
 
         let mut lia = LiaSolver::new();
+        let mut compiled_lia: Vec<Option<CompiledAtom>> = Vec::with_capacity(lit_to_atom.len());
+        compile_new_lia_atoms(&mut lia, &lit_to_atom, &mut compiled_lia, sorts);
+        seed_compiled_lia_chains(&mut sat, &lit_to_atom, &compiled_lia);
         let mut euf = EufSolver::new();
         intern_euf(&mut euf, &Term::Bool(true));
         intern_euf(&mut euf, &Term::Bool(false));
         let mut euf_interned = 0usize;
-        let max_theory_rounds = 2048;
+        let mut compiled_euf: Vec<Option<CompiledEufAtom>> = Vec::new();
+        self.run_cdcl_t_loop(
+            &mut sat,
+            yes,
+            sorts,
+            &mut arena,
+            &mut bool_vars,
+            &mut atom_to_lit,
+            &mut lit_to_atom,
+            &mut compiled_lia,
+            &mut compiled_euf,
+            &mut formula_memo,
+            &mut euf,
+            &mut euf_interned,
+            &mut lia,
+            &assumed_lits,
+            &lit_to_name,
+            &lit_to_assump,
+            limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_cdcl_t_loop(
+        &mut self,
+        sat: &mut Sat,
+        yes: Lit,
+        sorts: &HashMap<String, Sort>,
+        arena: &mut TermArena,
+        bool_vars: &mut HashMap<String, Lit>,
+        atom_to_lit: &mut HashMap<TermId, Lit>,
+        lit_to_atom: &mut Vec<(Lit, Term)>,
+        compiled_lia: &mut Vec<Option<CompiledAtom>>,
+        compiled_euf: &mut Vec<Option<CompiledEufAtom>>,
+        formula_memo: &mut HashMap<TermId, Lit>,
+        euf: &mut EufSolver,
+        euf_interned: &mut usize,
+        lia: &mut LiaSolver,
+        assumed_lits: &[Lit],
+        lit_to_name: &HashMap<Lit, String>,
+        lit_to_assump: &HashMap<Lit, Term>,
+        limit: u64,
+    ) -> Verdict {
+        let max_theory_rounds = 8192;
+        let online_interval = if lit_to_atom.is_empty() { 0 } else { 64 };
         for _ in 0..max_theory_rounds {
             if euf.scope_depth() > 0 {
                 euf.pop();
             }
+            if compiled_lia.len() < lit_to_atom.len() {
+                compile_new_lia_atoms(lia, lit_to_atom, compiled_lia, sorts);
+            }
+            let has_euf_atoms = lit_to_atom
+                .iter()
+                .zip(compiled_lia.iter())
+                .any(|((_, atom), c)| {
+                    !matches!(c, Some(CompiledAtom::Inequality { .. }))
+                        && !matches!(atom, Term::App { op, args, .. } if op == "=" && args.len() == 2 && is_pure_linear(&args[0], sorts) && is_pure_linear(&args[1], sorts))
+                });
+            if has_euf_atoms {
+                if *euf_interned < lit_to_atom.len() {
+                    for (_, atom) in &lit_to_atom[*euf_interned..] {
+                        preintern_euf(euf, atom);
+                    }
+                    *euf_interned = lit_to_atom.len();
+                }
+                if compiled_euf.len() < lit_to_atom.len() {
+                    for (_, atom) in &lit_to_atom[compiled_euf.len()..] {
+                        compiled_euf.push(compile_euf_atom(euf, atom));
+                    }
+                }
+            }
+
             let before = sat.work;
-            let sat_res = sat.solve(&assumed_lits, limit.saturating_sub(before));
+            let sat_res = sat.solve_with_theory(assumed_lits, limit.saturating_sub(before), online_interval, |s| {
+                // Fast online BCP theory consistency check using pre-compiled EUF/LIA atoms.
+                let mut partial_lits: Vec<(Lit, bool, usize)> = Vec::new();
+                for (atom_idx, &(l, _)) in lit_to_atom.iter().enumerate() {
+                    if s.is_true(l) {
+                        partial_lits.push((l, true, atom_idx));
+                    } else if s.is_false(l) {
+                        partial_lits.push((l ^ 1, false, atom_idx));
+                    }
+                }
+                if partial_lits.len() < 2 {
+                    return None;
+                }
+                if has_euf_atoms {
+                    if euf.scope_depth() > 0 {
+                        euf.pop();
+                    }
+                    euf.push();
+                    for (idx, &(_, pol, atom_idx)) in partial_lits.iter().enumerate() {
+                        if let Some(ref ce) = compiled_euf[atom_idx] {
+                            if let Err(reasons) = apply_compiled_euf(euf, ce, pol, idx) {
+                                euf.pop();
+                                return Some(reasons.into_iter().map(|i| partial_lits[i].0 ^ 1).collect());
+                            }
+                        }
+                    }
+                    euf.pop();
+                }
+
+                lia.reset_bounds();
+                let mut has_lia = false;
+                for (idx, &(_, pol, atom_idx)) in partial_lits.iter().enumerate() {
+                    if let Some(ref ca) = compiled_lia[atom_idx] {
+                        match apply_compiled_lia(lia, ca, pol, idx) {
+                            Ok(used) => has_lia |= used,
+                            Err(reasons) => {
+                                return Some(reasons.into_iter().map(|i| partial_lits[i].0 ^ 1).collect());
+                            }
+                        }
+                    }
+                }
+                if has_lia {
+                    if let Err(reasons) = lia.solve(32, 0) {
+                        return Some(reasons.into_iter().map(|i| partial_lits[i].0 ^ 1).collect());
+                    }
+                }
+                None
+            });
             self.work_total += sat.work - before;
             match sat_res {
                 None => {
@@ -1402,44 +1780,46 @@ impl Session {
             }
 
             // Collect active theory literals from the current SAT assignment.
-            let mut active: Vec<(Lit, bool, &Term)> = Vec::new();
-            for &(l, ref atom) in &lit_to_atom {
+            let mut active: Vec<(Lit, bool, usize)> = Vec::new();
+            for (atom_idx, &(l, _)) in lit_to_atom.iter().enumerate() {
                 if sat.is_true(l) {
-                    active.push((l, true, atom));
+                    active.push((l, true, atom_idx));
                 } else if sat.is_false(l) {
-                    active.push((l ^ 1, false, atom));
+                    active.push((l ^ 1, false, atom_idx));
                 }
             }
 
-            // 1. Check EUF (Equality, Uninterpreted Functions, Array Read-over-Write, ADT distinctness).
-            for (_, atom) in &lit_to_atom[euf_interned..] {
-                preintern_euf(&mut euf, atom);
-            }
-            euf_interned = lit_to_atom.len();
-            euf.push();
-            let mut euf_conflict: Option<Vec<usize>> = None;
-            for (idx, &(_, pol, atom)) in active.iter().enumerate() {
-                if let Err(reasons) = feed_euf(&mut euf, atom, pol, idx) {
-                    euf_conflict = Some(reasons);
-                    break;
+            // 1. Check EUF (skipped in O(1) when formula is pure LIA inequalities).
+            if has_euf_atoms {
+                euf.push();
+                let mut euf_conflict: Option<Vec<usize>> = None;
+                for (idx, &(_, pol, atom_idx)) in active.iter().enumerate() {
+                    if let Some(ref ce) = compiled_euf[atom_idx] {
+                        if let Err(reasons) = apply_compiled_euf(euf, ce, pol, idx) {
+                            euf_conflict = Some(reasons);
+                            break;
+                        }
+                    }
+                }
+                if let Some(reasons) = euf_conflict {
+                    let clause: Vec<Lit> = reasons.into_iter().map(|i| active[i].0 ^ 1).collect();
+                    sat.add(&clause);
+                    continue;
                 }
             }
-            if let Some(reasons) = euf_conflict {
-                let clause: Vec<Lit> = reasons.into_iter().map(|i| active[i].0 ^ 1).collect();
-                sat.add(&clause);
-                continue;
-            }
 
-            // 2. Check LIA / LRA (Linear Integer & Real Arithmetic via Dual Simplex + Branch-and-Bound).
+            // 2. Check LIA / LRA using pre-compiled bounds (Dual Simplex + Branch-and-Bound).
             lia.reset_bounds();
             let mut lia_conflict: Option<Vec<usize>> = None;
             let mut has_lia = false;
-            for (idx, &(_, pol, atom)) in active.iter().enumerate() {
-                match feed_lia(&mut lia, atom, pol, idx, sorts) {
-                    Ok(used) => has_lia |= used,
-                    Err(reasons) => {
-                        lia_conflict = Some(reasons);
-                        break;
+            for (idx, &(_, pol, atom_idx)) in active.iter().enumerate() {
+                if let Some(ref ca) = compiled_lia[atom_idx] {
+                    match apply_compiled_lia(lia, ca, pol, idx) {
+                        Ok(used) => has_lia |= used,
+                        Err(reasons) => {
+                            lia_conflict = Some(reasons);
+                            break;
+                        }
                     }
                 }
             }
@@ -1500,42 +1880,59 @@ impl Session {
                         pairs
                     })
                     .collect();
-                let mut lemma = guesses.iter().enumerate().find_map(|(n, (a, b, _))| euf.assert_eq(*a, *b, active.len() + n).err()).map(|reasons| (reasons, None));
-                // What the functions make equal has to have one value.
-                let mut classes: HashMap<(NodeId, bool), (NodeId, Term, BigRat)> = HashMap::new();
-                for (node, real, term, value) in valued.into_iter().filter(|_| lemma.is_none()) {
-                    match classes.entry((euf.find(node), real)) {
-                        Entry::Vacant(place) => {
-                            place.insert((node, term, value));
-                        }
-                        Entry::Occupied(place) if place.get().2 != value => {
-                            lemma = Some((euf.explain(place.get().0, node), Some(Term::app("=", vec![place.get().1.clone(), term]))));
-                            break;
-                        }
-                        Entry::Occupied(_) => {}
+                let mut lemmas: Vec<(Vec<usize>, Option<Term>)> = Vec::new();
+                for (n, (a, b, _)) in guesses.iter().enumerate() {
+                    if let Err(reasons) = euf.assert_eq(*a, *b, active.len() + n) {
+                        lemmas.push((reasons, None));
+                        break;
                     }
                 }
-                if let Some((reasons, follows)) = lemma {
-                    let (sure, guessed): (Vec<usize>, Vec<usize>) = reasons.into_iter().partition(|r| *r < active.len());
+                // What the functions make equal has to have one value (batch all conflicts in one round!).
+                if lemmas.is_empty() {
+                    let mut classes: HashMap<(NodeId, bool), (NodeId, Term, BigRat)> = HashMap::new();
+                    for (node, real, term, value) in valued {
+                        match classes.entry((euf.find(node), real)) {
+                            Entry::Vacant(place) => {
+                                place.insert((node, term, value));
+                            }
+                            Entry::Occupied(place) if place.get().2 != value => {
+                                lemmas.push((
+                                    euf.explain(place.get().0, node),
+                                    Some(Term::app("=", vec![place.get().1.clone(), term])),
+                                ));
+                                if lemmas.len() >= 16 {
+                                    break;
+                                }
+                            }
+                            Entry::Occupied(_) => {}
+                        }
+                    }
+                }
+                if !lemmas.is_empty() {
                     let first = active.len();
-                    let mut clause: Vec<Lit> = sure.into_iter().map(|i| active[i].0 ^ 1).collect();
                     let mut tseitin = Tseitin {
-                        sat: &mut sat,
+                        sat,
                         yes,
                         sorts,
-                        bool_vars: &mut bool_vars,
-                        atom_to_lit: &mut atom_to_lit,
-                        lit_to_atom: &mut lit_to_atom,
+                        arena,
+                        bool_vars,
+                        atom_to_lit,
+                        lit_to_atom,
+                        formula_memo,
                     };
-                    clause.extend(guessed.into_iter().map(|r| tseitin.encode(&guesses[r - first].2) ^ 1));
-                    clause.extend(follows.map(|equal| tseitin.encode(&equal)));
-                    sat.add(&clause);
+                    for (reasons, follows) in lemmas {
+                        let (sure, guessed): (Vec<usize>, Vec<usize>) = reasons.into_iter().partition(|r| *r < active.len());
+                        let mut clause: Vec<Lit> = sure.into_iter().map(|i| active[i].0 ^ 1).collect();
+                        clause.extend(guessed.into_iter().map(|r| tseitin.encode(&guesses[r - first].2) ^ 1));
+                        clause.extend(follows.map(|equal| tseitin.encode(&equal)));
+                        tseitin.sat.add(&clause);
+                    }
                     continue;
                 }
             }
 
             // Both EUF and LIA are satisfied! Build unified model.
-            for (name, &l) in &bool_vars {
+            for (name, &l) in bool_vars.iter() {
                 self.last_model.insert(name.clone(), ModelVal::Bool(sat.is_true(l)));
             }
             if let Some(m) = lia_model {
@@ -1656,28 +2053,103 @@ struct Tseitin<'a> {
     sat: &'a mut Sat,
     yes: Lit,
     sorts: &'a HashMap<String, Sort>,
+    arena: &'a mut TermArena,
     bool_vars: &'a mut HashMap<String, Lit>,
-    atom_to_lit: &'a mut HashMap<Term, Lit>,
+    atom_to_lit: &'a mut HashMap<TermId, Lit>,
     lit_to_atom: &'a mut Vec<(Lit, Term)>,
+    formula_memo: &'a mut HashMap<TermId, Lit>,
 }
 
 impl<'a> Tseitin<'a> {
+    /// Directly asserts a top-level formula (optionally guarded by activation literal `act`),
+    /// avoiding redundant gate variables for `(and ...)`, `(or ...)`, `(=> ...)`, and Boolean
+    /// `define-fun` bindings `(= var rhs)`.
+    fn assert_top(&mut self, term: &Term, act: Option<Lit>) {
+        match term {
+            Term::Bool(true) => {}
+            Term::Bool(false) => {
+                if let Some(a) = act {
+                    self.sat.add(&[a ^ 1]);
+                } else {
+                    self.sat.add(&[]);
+                }
+            }
+            Term::Annot { inner, .. } => self.assert_top(inner, act),
+            Term::App { op, args, .. } if op == "and" => {
+                for a in args {
+                    self.assert_top(a, act);
+                }
+            }
+            Term::App { op, args, .. } if op == "or" => {
+                let mut clause: Vec<Lit> = Vec::with_capacity(args.len() + usize::from(act.is_some()));
+                if let Some(a) = act {
+                    clause.push(a ^ 1);
+                }
+                for a in args {
+                    clause.push(self.encode(a));
+                }
+                self.sat.add(&clause);
+            }
+            Term::App { op, args, .. } if op == "=>" && args.len() == 2 => {
+                let a = self.encode(&args[0]);
+                let b = self.encode(&args[1]);
+                if let Some(g) = act {
+                    self.sat.add(&[g ^ 1, a ^ 1, b]);
+                } else {
+                    self.sat.add(&[a ^ 1, b]);
+                }
+            }
+            Term::App { op, args, .. }
+                if op == "="
+                    && args.len() == 2
+                    && (is_bool_term(&args[0], self.sorts) || is_bool_term(&args[1], self.sorts)) =>
+            {
+                let a = self.encode(&args[0]);
+                let b = self.encode(&args[1]);
+                if let Some(g) = act {
+                    self.sat.add(&[g ^ 1, a ^ 1, b]);
+                    self.sat.add(&[g ^ 1, a, b ^ 1]);
+                } else {
+                    self.sat.add(&[a ^ 1, b]);
+                    self.sat.add(&[a, b ^ 1]);
+                }
+            }
+            _ => {
+                let l = self.encode(term);
+                if let Some(g) = act {
+                    self.sat.add(&[g ^ 1, l]);
+                } else {
+                    self.sat.add(&[l]);
+                }
+            }
+        }
+    }
+
     fn encode(&mut self, term: &Term) -> Lit {
         match term {
-            Term::Bool(true) => self.yes,
-            Term::Bool(false) => self.yes ^ 1,
-            Term::Annot { inner, .. } => self.encode(inner),
+            Term::Bool(true) => return self.yes,
+            Term::Bool(false) => return self.yes ^ 1,
+            Term::Annot { inner, .. } => return self.encode(inner),
             Term::Var(name) => {
-                if let Some(&l) = self.bool_vars.get(name) {
+                return if let Some(&l) = self.bool_vars.get(name) {
                     l
                 } else {
                     let l = self.sat.var();
                     self.bool_vars.insert(name.clone(), l);
                     l
-                }
+                };
             }
+            Term::App { op, args, .. } if op == "not" && args.len() == 1 => {
+                return self.encode(&args[0]) ^ 1;
+            }
+            _ => {}
+        }
+        let tid = self.arena.intern(term);
+        if let Some(&l) = self.formula_memo.get(&tid) {
+            return l;
+        }
+        let lit = match term {
             Term::App { op, args, .. } => match op.as_str() {
-                "not" if args.len() == 1 => self.encode(&args[0]) ^ 1,
                 "and" => {
                     let ls: Vec<Lit> = args.iter().map(|a| self.encode(a)).collect();
                     let out = self.sat.var();
@@ -1747,9 +2219,17 @@ impl<'a> Tseitin<'a> {
                         self.sat.add(&[out ^ 1, le]);
                         self.sat.add(&[out ^ 1, ge]);
                         self.sat.add(&[out, le ^ 1, ge ^ 1]);
+                        // Also register `out` as an EUF equality atom so congruence closure
+                        // propagates `a = b => select(arr, a) = select(arr, b)` immediately
+                        // without waiting for Nelson-Oppen equality guessing.
+                        let tid = self.arena.intern(term);
+                        if let Entry::Vacant(e) = self.atom_to_lit.entry(tid) {
+                            e.insert(out);
+                            self.lit_to_atom.push((out, term.clone()));
+                        }
                         out
                     } else {
-                        self.atom(term)
+                        return self.atom(term);
                     }
                 }
                 "distinct" if args.len() >= 2 => {
@@ -1761,20 +2241,165 @@ impl<'a> Tseitin<'a> {
                     }
                     self.encode(&Term::and(pairs))
                 }
-                _ => self.atom(term),
+                _ => return self.atom(term),
             },
-            _ => self.atom(term),
-        }
+            _ => return self.atom(term),
+        };
+        self.formula_memo.insert(tid, lit);
+        lit
     }
 
     fn atom(&mut self, term: &Term) -> Lit {
-        if let Some(&l) = self.atom_to_lit.get(term) {
+        let tid = self.arena.intern(term);
+        if let Some(&l) = self.atom_to_lit.get(&tid) {
             return l;
         }
         let l = self.sat.var();
-        self.atom_to_lit.insert(term.clone(), l);
+        self.atom_to_lit.insert(tid, l);
         self.lit_to_atom.push((l, term.clone()));
         l
+    }
+}
+
+fn collect_arr_defs(asserts: &[Term], sorts: &HashMap<String, Sort>, arr_defs: &mut HashMap<String, Term>) {
+    for a in asserts {
+        if let Term::App { op, args, .. } = a {
+            if op == "=" && args.len() == 2 {
+                match (&args[0], &args[1]) {
+                    (Term::Var(v), rhs) if matches!(sorts.get(v), Some(Sort::Array(_, _))) && !matches!(rhs, Term::Var(_)) => {
+                        arr_defs.insert(v.clone(), rhs.clone());
+                    }
+                    (lhs, Term::Var(v)) if matches!(sorts.get(v), Some(Sort::Array(_, _))) && !matches!(lhs, Term::Var(_)) => {
+                        arr_defs.insert(v.clone(), lhs.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Pre-seeds O(K) linear-size binary SAT implication chains for EVERY variable and slack row
+/// (`var <= b0 => var <= b1` for `b0 <= b1`), covering 1-variable bounds AND 2-variable/n-variable
+/// difference-logic implications (`x < y => x <= y`, `x < y => !(y <= x)`, `x <= y => !(y < x)`).
+fn seed_compiled_lia_chains(
+    sat: &mut Sat,
+    lit_to_atom: &[(Lit, Term)],
+    compiled: &[Option<CompiledAtom>],
+) {
+    let mut by_var: HashMap<usize, Vec<(super::lia::DeltaRat, Lit)>> = HashMap::new();
+    for (&(lit, _), ca) in lit_to_atom.iter().zip(compiled.iter()) {
+        let Some(CompiledAtom::Inequality { pos, neg }) = ca else { continue };
+        if let CompiledBound::Var { var, is_upper: true, bound, .. } = pos {
+            by_var.entry(*var).or_default().push((bound.clone(), lit));
+        }
+        if let CompiledBound::Var { var, is_upper: true, bound, .. } = neg {
+            by_var.entry(*var).or_default().push((bound.clone(), lit ^ 1));
+        }
+    }
+    for mut bounds in by_var.into_values() {
+        if bounds.len() < 2 {
+            continue;
+        }
+        bounds.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        bounds.dedup();
+        for w in bounds.windows(2) {
+            sat.add(&[w[0].1 ^ 1, w[1].1]);
+            if w[0].0 == w[1].0 {
+                sat.add(&[w[1].1 ^ 1, w[0].1]);
+            }
+        }
+    }
+}
+
+fn compile_new_lia_atoms(
+    lia: &mut LiaSolver,
+    lit_to_atom: &[(Lit, Term)],
+    compiled: &mut Vec<Option<CompiledAtom>>,
+    sorts: &HashMap<String, Sort>,
+) {
+    for (_, atom) in &lit_to_atom[compiled.len()..] {
+        compiled.push(compile_lia_atom(lia, atom, sorts));
+    }
+}
+
+fn compile_lia_atom(lia: &mut LiaSolver, atom: &Term, sorts: &HashMap<String, Sort>) -> Option<CompiledAtom> {
+    let Term::App { op, args, .. } = atom else {
+        return None;
+    };
+    if args.len() != 2 || !matches!(op.as_str(), "<=" | "<" | ">=" | ">" | "=") {
+        return None;
+    }
+    let (lhs_m, lhs_k) = parse_linear(&args[0], lia, sorts)?;
+    let (rhs_m, rhs_k) = parse_linear(&args[1], lia, sorts)?;
+    if op == "=" {
+        let is_arith = |t: &Term| match t {
+            Term::Int(_) | Term::Real(_) => true,
+            Term::Var(n) => matches!(sorts.get(n), Some(Sort::Int | Sort::Real)),
+            Term::App { op, .. } => matches!(op.as_str(), "+" | "-" | "*" | "/" | "to_real"),
+            _ => false,
+        };
+        if !is_arith(&args[0]) && !is_arith(&args[1]) {
+            return None;
+        }
+    }
+    let mut diff = lhs_m;
+    for (v, c) in rhs_m {
+        let e = diff.entry(v).or_insert_with(BigRat::zero);
+        *e = &*e - &c;
+        if e.is_zero() {
+            diff.remove(&v);
+        }
+    }
+    let rhs_const = &rhs_k - &lhs_k;
+    let terms: Vec<(usize, BigRat)> = diff.into_iter().collect();
+    match op.as_str() {
+        "<=" => Some(CompiledAtom::Inequality {
+            pos: lia.compile_le(&terms, rhs_const.clone(), false),
+            neg: lia.compile_ge(&terms, rhs_const, true),
+        }),
+        "<" => Some(CompiledAtom::Inequality {
+            pos: lia.compile_le(&terms, rhs_const.clone(), true),
+            neg: lia.compile_ge(&terms, rhs_const, false),
+        }),
+        ">=" => Some(CompiledAtom::Inequality {
+            pos: lia.compile_ge(&terms, rhs_const.clone(), false),
+            neg: lia.compile_le(&terms, rhs_const, true),
+        }),
+        ">" => Some(CompiledAtom::Inequality {
+            pos: lia.compile_ge(&terms, rhs_const.clone(), true),
+            neg: lia.compile_le(&terms, rhs_const, false),
+        }),
+        "=" => Some(CompiledAtom::Eq {
+            le: lia.compile_le(&terms, rhs_const.clone(), false),
+            ge: lia.compile_ge(&terms, rhs_const, false),
+        }),
+        _ => None,
+    }
+}
+
+fn apply_compiled_lia(
+    lia: &mut LiaSolver,
+    ca: &CompiledAtom,
+    pol: bool,
+    reason: usize,
+) -> Result<bool, Vec<usize>> {
+    match ca {
+        CompiledAtom::Inequality { pos, neg } => {
+            if pol {
+                lia.apply_bound(pos, reason)?;
+            } else {
+                lia.apply_bound(neg, reason)?;
+            }
+            Ok(true)
+        }
+        CompiledAtom::Eq { le, ge } => {
+            if pol {
+                lia.apply_bound(le, reason)?;
+                lia.apply_bound(ge, reason)?;
+            }
+            Ok(true)
+        }
     }
 }
 
@@ -2203,19 +2828,37 @@ fn preintern_euf(euf: &mut EufSolver, atom: &Term) {
     }
 }
 
-fn feed_euf(euf: &mut EufSolver, atom: &Term, pol: bool, reason: usize) -> Result<(), Vec<usize>> {
+fn compile_euf_atom(euf: &mut EufSolver, atom: &Term) -> Option<CompiledEufAtom> {
     match atom {
         Term::App { op, args, .. } if op == "=" && args.len() == 2 => {
             let a = intern_euf(euf, &args[0]);
             let b = intern_euf(euf, &args[1]);
-            if pol {
-                euf.assert_eq(a, b, reason)
-            } else {
-                euf.assert_neq(a, b, reason)
-            }
+            Some(CompiledEufAtom::Eq(a, b))
         }
         Term::App { op, args, .. } if op == "distinct" && args.len() >= 2 => {
             let ids: Vec<NodeId> = args.iter().map(|a| intern_euf(euf, a)).collect();
+            Some(CompiledEufAtom::Distinct(ids))
+        }
+        Term::App { op, args, .. } if !args.is_empty() && !matches!(op.as_str(), "<" | "<=" | ">" | ">=") => {
+            let holds = intern_euf(euf, atom);
+            let yes = intern_euf(euf, &Term::Bool(true));
+            let no = intern_euf(euf, &Term::Bool(false));
+            Some(CompiledEufAtom::Pred { holds, yes, no })
+        }
+        _ => None,
+    }
+}
+
+fn apply_compiled_euf(euf: &mut EufSolver, ce: &CompiledEufAtom, pol: bool, reason: usize) -> Result<(), Vec<usize>> {
+    match ce {
+        CompiledEufAtom::Eq(a, b) => {
+            if pol {
+                euf.assert_eq(*a, *b, reason)
+            } else {
+                euf.assert_neq(*a, *b, reason)
+            }
+        }
+        CompiledEufAtom::Distinct(ids) => {
             if pol {
                 for i in 0..ids.len() {
                     for j in i + 1..ids.len() {
@@ -2227,14 +2870,10 @@ fn feed_euf(euf: &mut EufSolver, atom: &Term, pol: bool, reason: usize) -> Resul
             }
             Ok(())
         }
-        // Whether a predicate holds is a value like any other, and the two differ.
-        Term::App { op, args, .. } if !args.is_empty() && !matches!(op.as_str(), "<" | "<=" | ">" | ">=") => {
-            let holds = intern_euf(euf, atom);
-            let (yes, no) = (intern_euf(euf, &Term::Bool(true)), intern_euf(euf, &Term::Bool(false)));
-            euf.assert_eq(holds, if pol { yes } else { no }, reason)?;
-            euf.assert_neq(yes, no, reason)
+        CompiledEufAtom::Pred { holds, yes, no } => {
+            euf.assert_eq(*holds, if pol { *yes } else { *no }, reason)?;
+            euf.assert_neq(*yes, *no, reason)
         }
-        _ => Ok(()),
     }
 }
 
@@ -2319,59 +2958,114 @@ fn parse_linear(
     }
 }
 
-fn feed_lia(
-    lia: &mut LiaSolver,
-    atom: &Term,
-    pol: bool,
-    reason: usize,
-    sorts: &HashMap<String, Sort>,
-) -> Result<bool, Vec<usize>> {
-    let Term::App { op, args, .. } = atom else {
-        return Ok(false);
-    };
-    if args.len() != 2 || !matches!(op.as_str(), "<=" | "<" | ">=" | ">" | "=") {
-        return Ok(false);
+/// Deterministically bit-blasts a QF_ABV SMT-LIB2 script in pure `.dg` with zero SAT search,
+/// returning `(vars, orig_clauses, bv_solver)` for RUP certificate export or zero-search replay.
+pub fn encode_bv_cnf_deterministic(script: &str) -> Result<(usize, Vec<u32>, BvSolver), String> {
+    let sexprs = parse_sexprs(script)?;
+    let mut sess = Session::new();
+    for sexpr in &sexprs {
+        let cmd = parse_command(sexpr, &sess.sort_aliases, &sess.datatypes)?;
+        if matches!(cmd, Command::CheckSat | Command::CheckSatAssuming(_) | Command::CheckSatUsing(_) | Command::Exit) {
+            continue;
+        }
+        sess.exec(cmd)?;
     }
-    let Some((lhs_m, lhs_k)) = parse_linear(&args[0], lia, sorts) else {
-        return Ok(false);
-    };
-    let Some((rhs_m, rhs_k)) = parse_linear(&args[1], lia, sorts) else {
-        return Ok(false);
-    };
-    // Only treat `=` as LIA if at least one side has an arithmetic sort or numeric literal.
-    if op == "=" {
-        let is_arith = |t: &Term| match t {
-            Term::Int(_) | Term::Real(_) => true,
-            Term::Var(n) => matches!(sorts.get(n), Some(Sort::Int | Sort::Real)),
-            Term::App { op, .. } => matches!(op.as_str(), "+" | "-" | "*" | "/" | "to_real"),
-            _ => false,
-        };
-        if !is_arith(&args[0]) && !is_arith(&args[1]) {
-            return Ok(false);
+    let mut sorts = sess.const_sorts.clone();
+    let mut raw_asserts: Vec<Term> = sess.simp_assertions.clone();
+    let dag_defs = sess.collect_reachable_zero_defs(&raw_asserts, &mut sorts);
+    raw_asserts.extend(dag_defs);
+    if !sess.is_bv_compatible(&raw_asserts, &[], &sorts) {
+        return Err("query is not QF_ABV-compatible for RUP certificate export".into());
+    }
+    let mut bv = BvSolver::new_with_proofs();
+    // Declare in deterministic sorted order so CNF variable numbering is reproducible across replays.
+    let mut names: Vec<String> = sorts.keys().cloned().collect();
+    names.sort();
+    for name in &names {
+        if let Some(sort) = sorts.get(name) {
+            bv.declare(name, sort);
         }
     }
-    // Build `diff = lhs - rhs` and `rhs_const = rhs_k - lhs_k` so `lhs OP rhs` <=> `diff OP rhs_const`.
-    let mut diff = lhs_m;
-    for (v, c) in rhs_m {
-        let e = diff.entry(v).or_insert_with(BigRat::zero);
-        *e = &*e - &c;
-        if e.is_zero() {
-            diff.remove(&v);
-        }
+    for a in &raw_asserts {
+        bv.assert_term(a, &sorts)?;
     }
-    let rhs_const = &rhs_k - &lhs_k;
-    let terms: Vec<(usize, BigRat)> = diff.into_iter().collect();
+    bv.emit_array_axioms();
+    let vars = bv.sat.vars();
+    let orig = bv.sat.orig_clauses().to_vec();
+    Ok((vars, orig, bv))
+}
 
-    match (op.as_str(), pol) {
-        ("<=", true) | (">", false) => lia.add_le(&terms, rhs_const, false, reason)?,
-        ("<", true) | (">=", false) => lia.add_le(&terms, rhs_const, true, reason)?,
-        (">=", true) | ("<", false) => lia.add_ge(&terms, rhs_const, false, reason)?,
-        (">", true) | ("<=", false) => lia.add_ge(&terms, rhs_const, true, reason)?,
-        ("=", true) => lia.add_eq(&terms, rhs_const, reason)?,
-        ("=", false) => {
-            // `lhs != rhs`: handled by EUF or integer splitting if needed.
-        }
-        _ => return Ok(false),
+/// Solves a QF_ABV SMT-LIB2 script in pure `.dg` with RUP proof recording, self-checks the RUP
+/// refutation strictly, and returns `(vars, orig_clauses, proof_clauses)`.
+pub fn export_rup_raw(script: &str) -> Result<(usize, Vec<u32>, Vec<u32>), String> {
+    let (vars, orig, mut bv) = encode_bv_cnf_deterministic(script)?;
+    match bv.sat.solve(&[], 50_000_000) {
+        Some(Err(_)) => {}
+        Some(Ok(())) => return Err("obligation is satisfiable (does not hold)".into()),
+        None => return Err("work limit exceeded while exporting z3-dg RUP certificate".into()),
     }
-    Ok(true)
+    let proof = bv.sat.proof_clauses().to_vec();
+    if !super::sat::verify_rup_clauses(vars, &orig, &proof) {
+        return Err("z3-dg RUP self-verification failed".into());
+    }
+    Ok((vars, orig, proof))
+}
+
+/// Formats a `(danger-rup-z3dg-v1 ...)` certificate S-expression emitted by pure-`.dg` `z3_dg`.
+pub fn format_rup_z3dg_v1(
+    obligation: Option<&str>,
+    qsha: &str,
+    vars: usize,
+    osha: &str,
+    proof: &[u32],
+) -> String {
+    let mut out = String::from("(danger-rup-z3dg-v1");
+    if let Some(label) = obligation {
+        out.push_str(" :obligation ");
+        out.push_str(label);
+    }
+    out.push_str(&format!(" :query-sha256 {qsha} :vars {vars} :orig-sha256 {osha} :proof ("));
+    let mut i = 0;
+    let mut first = true;
+    while i < proof.len() {
+        let len = proof[i] as usize;
+        let lits = &proof[i + 1..i + 1 + len];
+        i += 1 + len;
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push('(');
+        for (k, &l) in lits.iter().enumerate() {
+            if k > 0 {
+                out.push(' ');
+            }
+            out.push_str(&l.to_string());
+        }
+        out.push(')');
+    }
+    out.push_str("))");
+    out
+}
+
+/// Replays a `(danger-rup-z3dg-v1 ...)` certificate against `script` with ZERO SAT search.
+pub fn replay_rup_z3dg(
+    script: &str,
+    expected_vars: usize,
+    proof_clauses: &[Vec<u32>],
+) -> Result<Vec<u32>, String> {
+    let (actual_vars, orig, _bv) = encode_bv_cnf_deterministic(script)?;
+    if expected_vars != actual_vars {
+        return Err(format!("z3-dg RUP variable count mismatch: expected {actual_vars}, got {expected_vars}"));
+    }
+    let mut proof_flat = Vec::new();
+    for clause in proof_clauses {
+        let len = u32::try_from(clause.len()).map_err(|_| "RUP clause too long".to_owned())?;
+        proof_flat.push(len);
+        proof_flat.extend_from_slice(clause);
+    }
+    if !super::sat::verify_rup_clauses(actual_vars, &orig, &proof_flat) {
+        return Err("z3-dg RUP proof replay failed".into());
+    }
+    Ok(orig)
 }

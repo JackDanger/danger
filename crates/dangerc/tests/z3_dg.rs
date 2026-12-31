@@ -771,3 +771,100 @@ fn euf_persists_nodes_across_dpll_rounds() {
     assert_eq!(said, vec!["unsat", "sat"], "ours:\n{ours}");
     assert_eq!(said, expected, "ours:\n{ours}\ntheirs:\n{theirs}");
 }
+
+#[test]
+fn cdcl_t_incremental_push_pop_and_zero_dep_default_prover() {
+    // 1. Incremental CdclTCache across multiple push/pop frames in QF_LIA + EUF.
+    let script = r#"
+(declare-const x Int)
+(declare-const y Int)
+(declare-fun f (Int) Int)
+(assert (>= x 0))
+(assert (>= y 0))
+(assert (<= y 10))
+(assert (= (+ x y) 10))
+(push 1)
+(assert (> x 11))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (= x 4))
+(assert (= (f x) 99))
+(assert (not (= (f 4) 99)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (= x 4))
+(assert (= (f x) 99))
+(check-sat)
+(get-value (x y))
+(pop 1)
+"#;
+    let out = run_z3_dg(script);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "unsat", "push 1:\n{out}");
+    assert_eq!(lines[1], "unsat", "push 2:\n{out}");
+    assert_eq!(lines[2], "sat", "push 3:\n{out}");
+    assert!(lines[3].contains("(x 4)") && lines[3].contains("(y 6)"), "model:\n{out}");
+
+    // 2. Default zero-dependency prover: `danger prove` with NO `DANGER_Z3` and empty `PATH`
+    // settles `examples/crash_epochs.dg --spec Journal` using pure-.dg Z3 automatically.
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let shared = std::env::temp_dir().join(format!("danger-z3dg-default-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&shared);
+    let res = Command::new(danger_bin())
+        .current_dir(&root)
+        .env_remove("DANGER_Z3")
+        .env("PATH", "")
+        .env("DANGER_PROVE_ANSWERS", "off")
+        .env("DANGER_SHARED_DIR", &shared)
+        .args(["prove", "examples/crash_epochs.dg", "--spec", "Journal", "--check", "--brief"])
+        .output()
+        .expect("run danger prove with default pure-.dg Z3");
+    let _ = std::fs::remove_dir_all(&shared);
+    assert!(
+        res.status.success(),
+        "default zero-dep danger prove failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&res.stdout),
+        String::from_utf8_lossy(&res.stderr)
+    );
+}
+
+#[test]
+fn z3_dg_native_rup_certificate_cli_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("danger-z3dg-cert-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let smt = dir.join("prop.smt2");
+    std::fs::write(
+        &smt,
+        "(set-logic QF_ABV)\n(declare-const x (_ BitVec 16))\n(declare-const y (_ BitVec 16))\n\
+         (assert (not (= (bvadd x y) (bvadd y x))))\n(check-sat)\n",
+    )
+    .unwrap();
+    let exp = Command::new(danger_bin())
+        .args(["certificate", smt.to_str().unwrap(), "--export", "z3-dg"])
+        .output()
+        .expect("run danger certificate --export z3-dg");
+    assert!(
+        exp.status.success(),
+        "certificate export failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&exp.stdout),
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    let cert_path = smt.with_added_extension("alethe");
+    let cert = std::fs::read_to_string(&cert_path).unwrap();
+    assert!(cert.starts_with("(danger-rup-z3dg-v1 "), "unexpected cert:\n{cert}");
+    // Independently replay the certificate with ZERO solver flags.
+    let chk = Command::new(danger_bin())
+        .args(["certificate", smt.to_str().unwrap()])
+        .output()
+        .expect("run danger certificate replay");
+    assert!(
+        chk.status.success(),
+        "certificate replay failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&chk.stdout),
+        String::from_utf8_lossy(&chk.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

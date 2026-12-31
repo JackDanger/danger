@@ -14,7 +14,7 @@ use std::process::{Command, ExitCode, Stdio};
 
 use super::receipt::{self, AnttAudit, ClaimSummary, ReceiptInput};
 use crate::formal::control::contracts;
-use crate::formal::control::solver::own;
+use crate::formal::control::solver::{own, z3_dg};
 
 const MAX_CERT_BYTES: usize = 8 * 1_048_576;
 pub(super) const ALETHE_CHECKER: &str = "danger Boolean Alethe checker";
@@ -260,7 +260,10 @@ pub(crate) struct Obligation {
 }
 
 fn is_rup_entry(expr: &Expr<'_>) -> bool {
-    matches!(expr, Expr::List(items) if matches!(items.first(), Some(Expr::Atom("danger-rup-v1"))))
+    matches!(
+        expr,
+        Expr::List(items) if matches!(items.first(), Some(Expr::Atom("danger-rup-v1" | "danger-rup-z3dg-v1")))
+    )
 }
 
 fn detect_format(parsed: &[Expr<'_>]) -> Result<Format, String> {
@@ -288,11 +291,21 @@ fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn sha256_u32_slice(words: &[u32]) -> String {
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    super::toolchain::sha256_bytes(&bytes)
+}
+
 fn replay_rup_entry(obligation: &Obligation, expr: &Expr<'_>) -> Result<(), String> {
     use Expr::*;
     let items = expr.list()?;
-    let [Atom("danger-rup-v1"), rest @ ..] = items else {
-        return Err("expected danger-rup-v1 certificate entry".into());
+    let (is_z3dg, rest) = match items {
+        [Atom("danger-rup-v1"), rest @ ..] => (false, rest),
+        [Atom("danger-rup-z3dg-v1"), rest @ ..] => (true, rest),
+        _ => return Err("expected danger-rup-v1 or danger-rup-z3dg-v1 certificate entry".into()),
     };
     let (ob_label, rest) = match rest {
         [Atom(":obligation"), Atom(label), tail @ ..] => (Some(*label), tail),
@@ -326,6 +339,29 @@ fn replay_rup_entry(obligation: &Obligation, expr: &Expr<'_>) -> Result<(), Stri
             lits.push(l);
         }
         clauses.push(lits);
+    }
+    if is_z3dg {
+        if ob_label != obligation.name.as_deref() {
+            return Err(format!(
+                "RUP obligation mismatch: expected {:?}, got {ob_label:?}",
+                obligation.name.as_deref()
+            ));
+        }
+        let expected_qsha = super::toolchain::sha256_bytes(obligation.query.as_bytes());
+        if *qsha != expected_qsha {
+            return Err("RUP query SHA-256 mismatch".into());
+        }
+        let orig = z3_dg::solver::replay_rup_z3dg(&obligation.query, vars, &clauses).map_err(|e| {
+            match &obligation.name {
+                Some(name) => format!("{name}: {e}"),
+                None => e,
+            }
+        })?;
+        let expected_osha = sha256_u32_slice(&orig);
+        if *osha != expected_osha {
+            return Err("RUP CNF orig SHA-256 mismatch".into());
+        }
+        return Ok(());
     }
     own::replay_rup_parts(
         obligation.name.as_deref(),
@@ -457,6 +493,30 @@ pub(crate) fn export_rup_bundle(path: &Path, text: &str) -> Result<(Vec<Obligati
     Ok((queries, bundle))
 }
 
+pub(crate) fn export_rup_z3dg_bundle(path: &Path, text: &str) -> Result<(Vec<Obligation>, String), String> {
+    let queries = rup_obligations(path, text)?;
+    let mut bundle = String::new();
+    for obligation in &queries {
+        let (vars, orig, proof) = z3_dg::solver::export_rup_raw(&obligation.query).map_err(|e| {
+            match &obligation.name {
+                Some(name) => format!("{name}: {e}"),
+                None => e,
+            }
+        })?;
+        let qsha = super::toolchain::sha256_bytes(obligation.query.as_bytes());
+        let osha = sha256_u32_slice(&orig);
+        let part = z3_dg::solver::format_rup_z3dg_v1(obligation.name.as_deref(), &qsha, vars, &osha, &proof);
+        replay(std::slice::from_ref(obligation), &part)?;
+        bundle.push_str(&part);
+        bundle.push('\n');
+        if bundle.len() > MAX_CERT_BYTES {
+            return Err("certificate exceeds 8 MiB".into());
+        }
+    }
+    replay(&queries, &bundle)?;
+    Ok((queries, bundle))
+}
+
 pub(super) fn claims(queries: &[Obligation], scope: &str) -> Vec<ClaimSummary> {
     queries
         .iter()
@@ -504,7 +564,7 @@ fn export(cvc5: &OsString, text: &str) -> Result<String, String> {
 
 pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
     const USAGE: &str =
-        "usage: danger certificate FILE.smt2|FILE.rs [--export own|CVC5] [--receipt FILE]";
+        "usage: danger certificate FILE.smt2|FILE.rs [--export own|z3-dg|CVC5] [--receipt FILE]";
     let (file, mut args) = args.split_first().ok_or(USAGE)?;
     let input = Path::new(file);
     let path = input.with_added_extension("alethe");
@@ -524,6 +584,11 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
     let (proof, checked) = match solver {
         Some(exe) if exe == "own" => {
             let (_obligations, bundle) = export_rup_bundle(input, &text)?;
+            let checked = verify_source(input, &text, &bundle)?;
+            (bundle, checked)
+        }
+        Some(exe) if exe == "z3-dg" => {
+            let (_obligations, bundle) = export_rup_z3dg_bundle(input, &text)?;
             let checked = verify_source(input, &text, &bundle)?;
             (bundle, checked)
         }
@@ -692,6 +757,60 @@ mod tests {
         std::fs::write(&rs, rs_src.replace("x + 1", "x + 2")).unwrap();
         assert!(receipt::verify_receipt(&rs_receipt, None).is_err());
         assert!(super::super::lockfile::scan_workspace(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn z3dg_rup_export_replay_receipt_and_lock_reject_tampering() {
+        let dir = std::env::temp_dir().join(format!("danger-alethe-z3dg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+
+        let smt = dir.join("bv_dg.smt2");
+        let smt_src = "(set-logic QF_ABV)\n(declare-const a (_ BitVec 32))\n(declare-const b (_ BitVec 32))\n(declare-const m (Array (_ BitVec 64) (_ BitVec 8)))\n(declare-const i (_ BitVec 64))\n(assert (not (and (= (bvxor (bvxor a b) b) a) (= (select (store m i #x2a) i) #x2a))))\n(check-sat)\n";
+        std::fs::write(&smt, smt_src).unwrap();
+        let receipt_path = dir.join("bv_dg.receipt.json");
+        assert_eq!(
+            run(&[
+                smt.clone().into(),
+                "--export".into(),
+                "z3-dg".into(),
+                "--receipt".into(),
+                receipt_path.clone().into(),
+            ])
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        receipt::verify_receipt(&receipt_path, None).unwrap();
+        let smt_cert = std::fs::read_to_string(smt.with_added_extension("alethe")).unwrap();
+        assert!(smt_cert.starts_with("(danger-rup-z3dg-v1 "));
+        let checked = verify_source(&smt, smt_src, &smt_cert).unwrap();
+        assert_eq!(checked.format, Format::Rup);
+        assert_eq!(checked.checker, RUP_CHECKER);
+        assert!(verify_source(&smt, smt_src, &smt_cert.replace(":vars ", ":vars 999 ")).is_err());
+
+        let rs = dir.join("contract_dg.rs");
+        let rs_src = "#[requires(x < 200)] #[ensures(|r| r == x + 1)] pub fn inc(x: u8) -> u8 { x + 1 }\n";
+        std::fs::write(&rs, rs_src).unwrap();
+        let rs_receipt = dir.join("contract_dg.receipt.json");
+        assert_eq!(
+            run(&[
+                rs.clone().into(),
+                "--export".into(),
+                "z3-dg".into(),
+                "--receipt".into(),
+                rs_receipt.clone().into(),
+            ])
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        receipt::verify_receipt(&rs_receipt, None).unwrap();
+        let lock = super::super::lockfile::scan_workspace(&dir).unwrap();
+        assert_eq!(lock.entries.len(), 2);
+        assert!(lock.entries.iter().all(|e| e.solver == RUP_CHECKER));
+
+        std::fs::write(&rs, rs_src.replace("x + 1", "x + 2")).unwrap();
+        assert!(receipt::verify_receipt(&rs_receipt, None).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
