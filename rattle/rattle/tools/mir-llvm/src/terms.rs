@@ -1,7 +1,7 @@
 use crate::fx::FxHashMap;
 use crate::mir::*;
 use crate::program::Program;
-use std::rc::Rc;
+use std::sync::Arc;
 
 const DESCRIPTION_LIMIT: usize = 160;
 
@@ -18,14 +18,17 @@ pub enum Node {
     Witness(ItemId, Vec<Concrete>),
 }
 
-pub type Environment = Rc<Vec<Option<Concrete>>>;
+pub type Environment = Arc<Vec<Option<Concrete>>>;
 
-pub struct Terms<'p> {
+pub struct Terms<'b, 'p> {
     pub program: &'p Program,
+    base: Option<&'b Terms<'b, 'p>>,
+    base_len: usize,
     nodes: Vec<Node>,
     hashes: Vec<u64>,
     handles: FxHashMap<Node, Concrete>,
     impl_environments: Vec<Option<(ItemId, Environment)>>,
+    local_impl_environments: FxHashMap<Concrete, (ItemId, Environment)>,
     type_environments: FxHashMap<(ItemId, Vec<Concrete>), Environment>,
 }
 
@@ -34,24 +37,128 @@ fn fnv_mix(mut h: u64, v: u64) -> u64 {
     h.wrapping_mul(0x100000001b3)
 }
 
-impl<'p> Terms<'p> {
+impl<'b, 'p> Terms<'b, 'p> {
     pub fn new(program: &'p Program) -> Self {
         Terms {
             program,
+            base: None,
+            base_len: 0,
             nodes: Vec::new(),
             hashes: Vec::new(),
             handles: FxHashMap::default(),
             impl_environments: Vec::new(),
+            local_impl_environments: FxHashMap::default(),
             type_environments: FxHashMap::default(),
         }
     }
 
+    pub fn fork(&'b self) -> Terms<'b, 'p> {
+        Terms {
+            program: self.program,
+            base: Some(self),
+            base_len: self.nodes.len(),
+            nodes: Vec::new(),
+            hashes: Vec::new(),
+            handles: FxHashMap::default(),
+            impl_environments: Vec::new(),
+            local_impl_environments: FxHashMap::default(),
+            type_environments: FxHashMap::default(),
+        }
+    }
+
+    pub fn base_len(&self) -> usize {
+        self.base_len
+    }
+
+    pub fn into_local_parts(
+        self,
+    ) -> (
+        usize,
+        Vec<Node>,
+        FxHashMap<Concrete, (ItemId, Environment)>,
+        FxHashMap<(ItemId, Vec<Concrete>), Environment>,
+    ) {
+        (self.base_len, self.nodes, self.local_impl_environments, self.type_environments)
+    }
+
+    pub fn merge_cached_envs(
+        &mut self,
+        base_len: usize,
+        impl_envs: FxHashMap<Concrete, (ItemId, Environment)>,
+        type_envs: FxHashMap<(ItemId, Vec<Concrete>), Environment>,
+    ) {
+        for (witness, (id, env)) in impl_envs {
+            let idx = witness as usize;
+            if idx < base_len
+                && self.impl_environments.get(idx).is_none_or(Option::is_none)
+                && env.iter().all(|slot| slot.is_none_or(|c| (c as usize) < base_len))
+            {
+                if idx >= self.impl_environments.len() {
+                    self.impl_environments.resize(idx + 1, None);
+                }
+                self.impl_environments[idx] = Some((id, env));
+            }
+        }
+        for (key, env) in type_envs {
+            if key.1.iter().all(|&c| (c as usize) < base_len)
+                && !self.type_environments.contains_key(&key)
+                && env.iter().all(|slot| slot.is_none_or(|c| (c as usize) < base_len))
+            {
+                self.type_environments.insert(key, env);
+            }
+        }
+    }
+
+    pub fn import_concrete(
+        &mut self,
+        base_len: usize,
+        nodes: &[Node],
+        handle: Concrete,
+        remap: &mut FxHashMap<Concrete, Concrete>,
+    ) -> Concrete {
+        if (handle as usize) < base_len {
+            return handle;
+        }
+        if let Some(&mapped) = remap.get(&handle) {
+            return mapped;
+        }
+        let remapped = match &nodes[handle as usize - base_len] {
+            Node::Scalar(ty) => Node::Scalar(*ty),
+            Node::Array(elem, len) => Node::Array(self.import_concrete(base_len, nodes, *elem, remap), *len),
+            Node::Simd(elem, len) => Node::Simd(self.import_concrete(base_len, nodes, *elem, remap), *len),
+            Node::MaybeUninit(inner) => Node::MaybeUninit(self.import_concrete(base_len, nodes, *inner, remap)),
+            Node::Const(v) => Node::Const(*v),
+            Node::Named(id, args) => {
+                let mut out = Vec::with_capacity(args.len());
+                for &a in args {
+                    out.push(self.import_concrete(base_len, nodes, a, remap));
+                }
+                Node::Named(*id, out)
+            }
+            Node::Witness(id, args) => {
+                let mut out = Vec::with_capacity(args.len());
+                for &a in args {
+                    out.push(self.import_concrete(base_len, nodes, a, remap));
+                }
+                Node::Witness(*id, out)
+            }
+        };
+        let mapped = self.intern(remapped);
+        remap.insert(handle, mapped);
+        mapped
+    }
+
     pub fn intern(&mut self, node: Node) -> Concrete {
+        if let Some(base) = self.base
+            && let Some(&handle) = base.handles.get(&node)
+        {
+            return handle;
+        }
         if let Some(&handle) = self.handles.get(&node) {
             return handle;
         }
         let h = self.compute_hash(&node);
-        let handle = self.nodes.len() as Concrete;
+        let handle = (self.base_len + self.nodes.len()) as Concrete;
         self.nodes.push(node.clone());
         self.hashes.push(h);
         self.handles.insert(node, handle);
@@ -77,15 +184,15 @@ impl<'p> Terms<'p> {
                 };
                 fnv_mix(h, tag)
             }
-            Node::Array(elem, len) => fnv_mix(fnv_mix(fnv_mix(h, 2), self.hashes[*elem as usize]), *len),
-            Node::Simd(elem, len) => fnv_mix(fnv_mix(fnv_mix(h, 3), self.hashes[*elem as usize]), *len),
-            Node::MaybeUninit(inner) => fnv_mix(fnv_mix(h, 4), self.hashes[*inner as usize]),
+            Node::Array(elem, len) => fnv_mix(fnv_mix(fnv_mix(h, 2), self.stable_hash(*elem)), *len),
+            Node::Simd(elem, len) => fnv_mix(fnv_mix(fnv_mix(h, 3), self.stable_hash(*elem)), *len),
+            Node::MaybeUninit(inner) => fnv_mix(fnv_mix(h, 4), self.stable_hash(*inner)),
             Node::Const(v) => fnv_mix(fnv_mix(h, 5), *v),
             Node::Named(id, args) => {
                 h = fnv_mix(fnv_mix(h, 6), *id);
                 h = fnv_mix(h, args.len() as u64);
                 for &a in args {
-                    h = fnv_mix(h, self.hashes[a as usize]);
+                    h = fnv_mix(h, self.stable_hash(a));
                 }
                 h
             }
@@ -93,7 +200,7 @@ impl<'p> Terms<'p> {
                 h = fnv_mix(fnv_mix(h, 7), *id);
                 h = fnv_mix(h, args.len() as u64);
                 for &a in args {
-                    h = fnv_mix(h, self.hashes[a as usize]);
+                    h = fnv_mix(h, self.stable_hash(a));
                 }
                 h
             }
@@ -101,11 +208,23 @@ impl<'p> Terms<'p> {
     }
 
     pub fn stable_hash(&self, handle: Concrete) -> u64 {
-        self.hashes[handle as usize]
+        let idx = handle as usize;
+        if let Some(base) = self.base
+            && idx < self.base_len
+        {
+            return base.hashes[idx];
+        }
+        self.hashes[idx - self.base_len]
     }
 
     pub fn node(&self, handle: Concrete) -> &Node {
-        &self.nodes[handle as usize]
+        let idx = handle as usize;
+        if let Some(base) = self.base
+            && idx < self.base_len
+        {
+            return &base.nodes[idx];
+        }
+        &self.nodes[idx - self.base_len]
     }
 
     pub fn scalar(&mut self, ty: Ty) -> Concrete {
@@ -151,7 +270,7 @@ impl<'p> Terms<'p> {
             let value = self.evaluate(&values, term).ok();
             values.push(value);
         }
-        Rc::new(values)
+        Arc::new(values)
     }
 
     pub fn opened(&mut self, environment: &[Option<Concrete>], witness: Concrete, terms: &[Term]) -> Environment {
@@ -161,7 +280,7 @@ impl<'p> Terms<'p> {
             let value = self.evaluate(&values, term).ok();
             values.push(value);
         }
-        Rc::new(values)
+        Arc::new(values)
     }
 
     pub fn impl_of(&self, witness: Concrete) -> Option<(ItemId, usize)> {
@@ -207,6 +326,20 @@ impl<'p> Terms<'p> {
 
     pub fn impl_environment(&mut self, witness: Concrete) -> Result<(ItemId, Environment), String> {
         let idx = witness as usize;
+        if let Some(base) = self.base {
+            if let Some(Some((id, environment))) = base.impl_environments.get(idx) {
+                return Ok((*id, environment.clone()));
+            }
+            if let Some((id, environment)) = self.local_impl_environments.get(&witness) {
+                return Ok((*id, environment.clone()));
+            }
+            let (id, arguments) = self.as_witness(witness)?;
+            let program = self.program;
+            let implementation = program.impls.get(&id).ok_or_else(|| format!("no impl {id:#x}"))?;
+            let environment = self.instantiate(&implementation.generics, &arguments);
+            self.local_impl_environments.insert(witness, (id, environment.clone()));
+            return Ok((id, environment));
+        }
         if let Some(Some((id, environment))) = self.impl_environments.get(idx) {
             return Ok((*id, environment.clone()));
         }
@@ -310,6 +443,11 @@ impl<'p> Terms<'p> {
 
     pub fn type_environment(&mut self, id: ItemId, arguments: &[Concrete]) -> Result<Environment, String> {
         let key = (id, arguments.to_vec());
+        if let Some(base) = self.base
+            && let Some(environment) = base.type_environments.get(&key)
+        {
+            return Ok(environment.clone());
+        }
         if let Some(environment) = self.type_environments.get(&key) {
             return Ok(environment.clone());
         }

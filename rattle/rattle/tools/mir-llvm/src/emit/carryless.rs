@@ -1,6 +1,6 @@
 use super::*;
 
-impl FunctionEmitter<'_, '_> {
+impl FunctionEmitter<'_, '_, '_> {
     pub(super) fn carryless_in_hardware(&self, width: u32) -> bool {
         width <= 128
             && match self.module.target {

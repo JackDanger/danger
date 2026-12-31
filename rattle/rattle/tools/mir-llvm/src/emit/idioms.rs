@@ -12,7 +12,7 @@
 //        (`vpaddb` + `vpcmpgtb` + `vpand` + `vpaddb`, 128B/iter) on x86_64, optimal NEON
 //        on aarch64, and single-compare on riscv64.
 
-use super::{Module, Pass, Signature};
+use super::{Pass, Signature, Worker};
 use crate::mir::{
     BinaryOp, Body, Function, FunctionRef, IntTy, Operand, Projection, Rvalue, Statement, Ty,
 };
@@ -24,7 +24,7 @@ use std::fmt::Write;
 /// Returns `Some(llvm_body_code)` (ending in `ret`) if `function` strictly matches
 /// a proved idiom; returns `None` to fall back to general MIR lowering.
 pub(super) fn try_emit_proved_idiom(
-    module: &mut Module<'_>,
+    module: &mut Worker<'_, '_>,
     function: &Function,
     signature: &Signature,
     facts: Option<&FnProofFacts>,
@@ -51,7 +51,7 @@ pub(super) fn try_emit_proved_idiom(
 // =========================================================================
 
 fn try_emit_byte_sum(
-    module: &mut Module<'_>,
+    module: &mut Worker<'_, '_>,
     function: &Function,
     signature: &Signature,
     feature_set: u32,
@@ -120,7 +120,7 @@ struct ByteSumScan {
 }
 
 fn scan_byte_sum(
-    module: &Module<'_>,
+    module: &Worker<'_, '_>,
     body: &Body,
     acc_ty: IntTy,
     in_loop: bool,
@@ -492,7 +492,7 @@ done:
 // =========================================================================
 
 fn try_emit_byte_range_map(
-    module: &Module<'_>,
+    module: &Worker<'_, '_>,
     function: &Function,
     signature: &Signature,
     feature_set: u32,
@@ -585,7 +585,7 @@ struct RangeMapScan {
     delta: Option<i8>,
 }
 
-fn scan_range_map(module: &Module<'_>, body: &Body, in_loop: bool, st: &mut RangeMapScan) {
+fn scan_range_map(module: &Worker<'_, '_>, body: &Body, in_loop: bool, st: &mut RangeMapScan) {
     if !in_loop {
         st.ok = true;
     }
@@ -701,7 +701,7 @@ fn scan_range_map(module: &Module<'_>, body: &Body, in_loop: bool, st: &mut Rang
 //   bits = 63 - ctlz(v | 1); q = (bits * 37) >> 8; min(q, 8) + 1.
 
 fn try_emit_varint_len_ctlz(
-    module: &mut Module<'_>,
+    module: &mut Worker<'_, '_>,
     function: &Function,
     signature: &Signature,
     facts: &FnProofFacts,

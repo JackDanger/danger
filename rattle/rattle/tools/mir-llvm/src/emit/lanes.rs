@@ -40,7 +40,7 @@ fn fits_in_lanes(lane: Ty) -> bool {
     (is_integer(lane) && bits_of(lane) <= 64) || is_float(lane)
 }
 
-impl FunctionEmitter<'_, '_> {
+impl FunctionEmitter<'_, '_, '_> {
     fn lanes_of(&mut self, ty: Concrete) -> Option<Lanes> {
         let Node::Simd(lane, count) = self.module.terms.node(ty).clone() else { return None };
         let lane = self.concrete_scalar(lane)?;

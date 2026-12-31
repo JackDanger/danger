@@ -1,4 +1,4 @@
-use super::{FunctionEmitter, Module, Pad, Result, Signature, Value};
+use super::{FunctionEmitter, Pad, Result, Signature, Value, Worker};
 use std::collections::{HashMap, HashSet};
 use crate::mir::{Entry, Function, FunctionRef, ItemId, Local, Operand, Place, Rvalue, Statement, Ty};
 use crate::program::item_id;
@@ -31,8 +31,8 @@ pub(super) enum Leaving {
 /// What is known of the types that locals of Rust crates have.
 #[derive(Default)]
 pub(super) struct Linear {
-    of_type: HashMap<Concrete, bool>,
-    has_drop_impl: HashMap<ItemId, bool>,
+    pub(super) of_type: HashMap<Concrete, bool>,
+    pub(super) has_drop_impl: HashMap<ItemId, bool>,
 }
 
 /// Where each call of a function lands.
@@ -49,7 +49,7 @@ impl Landings {
     }
 }
 
-impl<'p> Module<'p> {
+impl<'b, 'p> Worker<'b, 'p> {
     /// `InTail`'s `drop`, with which an unwind tail drops a bare type parameter: the instance's own
     /// `Drop` where the facts can build its witness, an abort where the type is linear, and a leak
     /// otherwise, as before such tails dropped anything.
@@ -153,11 +153,11 @@ impl<'p> Module<'p> {
     fn may_hold_linear(&mut self, environment: &Environment, function: &Function) -> Result<bool> {
         for &ty in function.parameters.iter().chain(&function.variables) {
             let ty = self.terms.resolve(environment, ty)?;
-            let is_linear = match self.linear.of_type.get(&ty) {
-                Some(&known) => known,
+            let is_linear = match self.linear_of_type_cached(ty) {
+                Some(known) => known,
                 None => {
                     let found = self.is_linear(ty, true, &mut HashSet::new())?;
-                    self.linear.of_type.insert(ty, found);
+                    self.set_linear_of_type(ty, found);
                     found
                 }
             };
@@ -213,7 +213,7 @@ impl<'p> Module<'p> {
     }
 
     fn has_drop_impl(&mut self, id: ItemId, name: &str) -> bool {
-        if let Some(&known) = self.linear.has_drop_impl.get(&id) {
+        if let Some(known) = self.has_drop_impl_cached(id) {
             return known;
         }
         let (module, last) = name.rsplit_once("::").unwrap_or(("", name));
@@ -222,7 +222,7 @@ impl<'p> Module<'p> {
         let has_one = self.program.impl_names.values().any(|found| {
             *found == derived || found.strip_prefix(&written).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
         });
-        self.linear.has_drop_impl.insert(id, has_one);
+        self.set_has_drop_impl(id, has_one);
         has_one
     }
 }
@@ -246,7 +246,7 @@ fn saving_after(rest: &[Statement]) -> Option<&[Statement]> {
     (of == polled && on == tag && returned == result && matches!(saving.last(), Some(Statement::Store(..)))).then_some(saving)
 }
 
-impl<'m, 'p> FunctionEmitter<'m, 'p> {
+impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
     pub(super) fn set_landings(&mut self, landings: Landings) {
         self.pad = landings.pad;
         self.unwinding.sites = landings.sites;

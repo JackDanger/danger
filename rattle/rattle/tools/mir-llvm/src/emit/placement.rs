@@ -2,15 +2,21 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Placement {
-    featured: FxHashMap<(ItemId, Vec<Concrete>, u32), InstanceId>,
-    inherited: FxHashMap<usize, u32>,
-    wants: FxHashMap<ItemId, bool>,
+    pub(super) featured: FxHashMap<(ItemId, Vec<Concrete>, u32), InstanceId>,
+    pub(super) inherited: FxHashMap<usize, u32>,
+    pub(super) wants: FxHashMap<ItemId, bool>,
 }
 
 impl<'p> Module<'p> {
-    fn featured_instance(&mut self, id: ItemId, arguments: Vec<Concrete>, set: u32) -> InstanceId {
+    pub(super) fn featured_instance_with_name(
+        &mut self,
+        id: ItemId,
+        arguments: Vec<Concrete>,
+        set: u32,
+        name: String,
+    ) -> InstanceId {
         if set == 0 {
-            return self.instance(id, arguments);
+            return self.instance_with_name(id, arguments, name);
         }
         let key = (id, arguments, set);
         if let Some(&found) = self.placement.featured.get(&key) {
@@ -19,7 +25,6 @@ impl<'p> Module<'p> {
         let instance = InstanceId(self.instance_list.len());
         self.instance_list.push((id, key.1.clone()));
         self.placement.inherited.insert(instance.0, set);
-        let name = self.compute_instance_name(instance);
         self.instance_names.push(name);
         self.instance_signatures.push(None);
         self.placement.featured.insert(key, instance);
@@ -36,36 +41,9 @@ impl<'p> Module<'p> {
         let inherited = self.placement.inherited.get(&instance.0).copied().unwrap_or(0);
         self.features.joined(inherited, id)
     }
-
-    pub(super) fn function_attributes(&mut self, feature_set: u32, id: ItemId) -> String {
-        let mut attributes = self.hints.attributes(id);
-        if self.features.own(id).is_some() {
-            attributes = attributes.replace("alwaysinline ", "inlinehint ");
-        }
-        if let Some(features) = self.features.attribute(feature_set) {
-            attributes.push_str(&features);
-            attributes.push(' ');
-        }
-        attributes
-    }
-
-    fn wants_features(&mut self, id: ItemId) -> bool {
-        if let Some(&known) = self.placement.wants.get(&id) {
-            return known;
-        }
-        self.placement.wants.insert(id, false);
-        let program = self.program;
-        let Some((_, function)) = program.functions.get(&id) else { return false };
-        let mut callees = Vec::new();
-        let direct = body_wants(&function.body, &mut callees);
-        let wants = direct
-            || callees.into_iter().any(|callee| arch::needs_of(callee).is_some_and(|needs| !needs.is_empty()) || self.wants_features(callee));
-        self.placement.wants.insert(id, wants);
-        wants
-    }
 }
 
-impl FunctionEmitter<'_, '_> {
+impl FunctionEmitter<'_, '_, '_> {
     pub(super) fn callee_instance(&mut self, id: ItemId, arguments: Vec<Concrete>) -> InstanceId {
         if self.feature_set == 0 || self.module.features.own(id).is_some() || !self.module.wants_features(id) {
             return self.module.instance(id, arguments);
@@ -75,7 +53,7 @@ impl FunctionEmitter<'_, '_> {
     }
 }
 
-fn body_wants(body: &[Statement], callees: &mut Vec<ItemId>) -> bool {
+pub(super) fn body_wants(body: &[Statement], callees: &mut Vec<ItemId>) -> bool {
     let mut wants = false;
     for statement in body {
         wants |= match statement {

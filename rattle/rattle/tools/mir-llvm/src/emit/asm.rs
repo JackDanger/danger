@@ -243,29 +243,29 @@ enum Carried {
     Bytes(u64),
 }
 
-impl Module<'_> {
-    /// The text that a `Text` list holds.
-    fn description_of(&mut self, list: Concrete) -> Result<String> {
-        let (mut bytes, mut ty) = (Vec::new(), list);
-        for _ in 0..LONGEST_DESCRIPTION_LEVELS {
-            match self.terms.node(ty).clone() {
-                Node::Named(_, arguments) if arguments.is_empty() => {
-                    while bytes.last() == Some(&0) {
-                        bytes.pop();
-                    }
-                    return String::from_utf8(bytes).map_err(|_| "an assembly description that is not UTF-8".to_string());
+fn description_of(terms: &crate::terms::Terms<'_, '_>, list: Concrete) -> Result<String> {
+    let (mut bytes, mut ty) = (Vec::new(), list);
+    for _ in 0..LONGEST_DESCRIPTION_LEVELS {
+        match terms.node(ty).clone() {
+            Node::Named(_, arguments) if arguments.is_empty() => {
+                while bytes.last() == Some(&0) {
+                    bytes.pop();
                 }
-                Node::Named(_, arguments) if arguments.len() == 9 => {
-                    for &word in &arguments[1..] {
-                        bytes.extend_from_slice(&self.terms.as_const(word)?.to_le_bytes());
-                    }
-                    ty = arguments[0];
-                }
-                _ => return Err(format!("{} is not an assembly description", self.terms.describe(ty))),
+                return String::from_utf8(bytes).map_err(|_| "an assembly description that is not UTF-8".to_string());
             }
+            Node::Named(_, arguments) if arguments.len() == 9 => {
+                for &word in &arguments[1..] {
+                    bytes.extend_from_slice(&terms.as_const(word)?.to_le_bytes());
+                }
+                ty = arguments[0];
+            }
+            _ => return Err(format!("{} is not an assembly description", terms.describe(ty))),
         }
-        Err("an assembly description that is too long".into())
     }
+    Err("an assembly description that is too long".into())
+}
+
+impl Module<'_> {
 
     /// A `module asm` line for each line of each `global_asm!`, in the order of their types' names.
     pub(super) fn module_assembly(&mut self) -> Result<String> {
@@ -290,7 +290,7 @@ impl Module<'_> {
                 return Err(format!("{name} holds no assembly"));
             };
             let list = *arguments.first().ok_or_else(|| format!("{name} holds no assembly"))?;
-            let description = Description::parse(&self.description_of(list)?)?;
+            let description = Description::parse(&description_of(&self.terms, list)?)?;
             let template = llvm_template(&description.template, &[], &[], &[])?.replace("$$", "$");
             let mut lines: Vec<String> = Vec::new();
             if self.target == Target::X86_64 && !description.has("att_syntax") {
@@ -308,7 +308,7 @@ impl Module<'_> {
     }
 }
 
-impl FunctionEmitter<'_, '_> {
+impl FunctionEmitter<'_, '_, '_> {
     /// For a call of `core::inline_asm::block` or `diverging`, the inline assembly that it stands for.
     pub(super) fn inline_assembly(&mut self, callee: &FunctionRef, arguments: &[Operand]) -> Option<Result<()>> {
         let FunctionRef::Function(id, generic) = callee else {
@@ -367,7 +367,7 @@ impl FunctionEmitter<'_, '_> {
         let (&[list, inputs_ty, outputs_ty, ..], [inputs, outputs]) = (concrete.as_slice(), arguments) else {
             return Err("a call of an assembly stand-in with the wrong arguments".into());
         };
-        let description = Description::parse(&self.module.description_of(list)?)?;
+        let description = Description::parse(&description_of(&self.module.terms, list)?)?;
 
         let input_fields = self.fields_of(inputs_ty)?;
         let input_pointer = match self.operand(inputs)? {

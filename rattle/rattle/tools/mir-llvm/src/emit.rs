@@ -6,6 +6,7 @@ mod idioms;
 mod lanes;
 mod placement;
 mod tables;
+mod worker;
 
 use crate::features::Features;
 use crate::foreign::{Foreign, ForeignCall, Role};
@@ -23,7 +24,8 @@ use crate::unwind::{Facts, Known, UNWIND_THREAD_LOCAL_BYTES};
 use crate::weak::{self, Relaxing};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
-use std::rc::Rc;
+use std::sync::Arc;
+use worker::Worker;
 
 mod unwinding;
 
@@ -305,14 +307,11 @@ pub struct IntrinsicFallback {
 }
 
 pub struct Module<'p> {
-    pub terms: Terms<'p>,
+    pub terms: Terms<'p, 'p>,
     pub alias_attributes: bool,
-    /// In an unwind program, the facts that say where the barriers are.
     linear: unwinding::Linear,
     pub unwind: Option<Facts>,
-    /// The inline and cold attributes of the functions that MIR defines.
     pub hints: Hints,
-    /// Proof-derived optimization facts from Danger's SMT/AnTT/concurrency provers.
     pub proof_facts: ProofFacts,
     pub machine: Machine,
     pub features: Features,
@@ -324,13 +323,13 @@ pub struct Module<'p> {
     extern_symbols: BTreeSet<String>,
     extern_globals: BTreeSet<String>,
     frozen: Vec<u8>,
-    pub layouts: Layouts,
+    pub layouts: Layouts<'p>,
     program: &'p Program,
     target: Target,
     instances: FxHashMap<(ItemId, Vec<Concrete>), InstanceId>,
     instance_list: Vec<(ItemId, Vec<Concrete>)>,
     instance_names: Vec<String>,
-    instance_signatures: Vec<Option<Rc<Signature>>>,
+    instance_signatures: Vec<Option<Arc<Signature>>>,
     queue: VecDeque<InstanceId>,
     function_texts: Vec<String>,
     tables_seen_by_openers: BTreeMap<usize, usize>,
@@ -415,7 +414,7 @@ impl<'p> Module<'p> {
         }
     }
 
-    fn layout(&mut self, ty: Concrete) -> Result<Rc<Layout>> {
+    fn layout(&mut self, ty: Concrete) -> Result<Arc<Layout>> {
         self.layouts.of(&mut self.terms, ty)
     }
 
@@ -439,23 +438,6 @@ impl<'p> Module<'p> {
         }
     }
 
-    fn definition_suffix_with_section(&mut self, id: ItemId, attributes: &str) -> String {
-        let section = self
-            .sections
-            .section(id)
-            .map(|s| format!(" section \"{}\"", crate::sections::llvm_escape(s)))
-            .unwrap_or_default();
-        if self.unwind.is_some() {
-            self.declare("declare i32 @rattle_personality(...)");
-            format!("{attributes}#{FUNCTION_ATTRIBUTES}{section} personality ptr @rattle_personality")
-        } else {
-            format!("{attributes}#{FUNCTION_ATTRIBUTES}{section}")
-        }
-    }
-
-    /// An abort routine is `cold noreturn nounwind` in both abort and unwind modes: it never
-    /// returns or unwinds, and marking it `cold` tells LLVM's branch-probability, block-placement,
-    /// and inliner passes to keep panic/abort paths out of hot loops.
     fn declare_abort(&mut self, routine: &str) {
         if !self.declared_aborts.contains(routine) {
             self.declared_aborts.insert(routine.to_string());
@@ -478,10 +460,18 @@ impl<'p> Module<'p> {
         instance
     }
 
-    fn is_pair_method(&self, id: ItemId, args: &[Concrete], path: &str) -> bool {
-        matches!(args, [_, n] if matches!(self.terms.node(*n), Node::Const(2)))
-            && self.hints.prefers_inline(id)
-            && self.program.functions.get(&id).is_some_and(|(name, _)| name == path)
+    pub(super) fn instance_with_name(&mut self, id: ItemId, arguments: Vec<Concrete>, name: String) -> InstanceId {
+        let key = (id, arguments);
+        if let Some(&found) = self.instances.get(&key) {
+            return found;
+        }
+        let instance = InstanceId(self.instance_list.len());
+        self.instance_list.push(key.clone());
+        self.instance_names.push(name);
+        self.instance_signatures.push(None);
+        self.instances.insert(key, instance);
+        self.queue.push_back(instance);
+        instance
     }
 
     pub(super) fn compute_instance_name(&self, instance: InstanceId) -> String {
@@ -511,19 +501,6 @@ impl<'p> Module<'p> {
         self.instance_names[instance.0].clone()
     }
 
-    fn instance_signature(&mut self, instance: InstanceId) -> Result<Rc<Signature>> {
-        if let Some(sig) = &self.instance_signatures[instance.0] {
-            return Ok(sig.clone());
-        }
-        let (id, arguments) = self.instance_list[instance.0].clone();
-        let program = self.program;
-        let (_, function) = program.functions.get(&id).ok_or_else(|| format!("no MIR for {id:#x}"))?;
-        let environment = self.terms.instantiate(&function.generics, &arguments);
-        let sig = Rc::new(self.signature(&environment, function)?);
-        self.instance_signatures[instance.0] = Some(sig.clone());
-        Ok(sig)
-    }
-
     fn signature(&mut self, environment: &Environment, function: &Function) -> Result<Signature> {
         let mut parameters = Vec::new();
         for &ty in &function.parameters {
@@ -532,73 +509,6 @@ impl<'p> Module<'p> {
         }
         let result = self.terms.resolve(environment, function.result)?;
         Ok(Signature { parameters, result: self.pass_of(result)? })
-    }
-
-    /// Rust's attributes for each `&T` and `&mut T` parameter, each with a leading space, or none
-    /// at all unless the `.references` header agrees with this instance's MIR on every parameter.
-    fn reference_attributes(&mut self, id: ItemId, arguments: &[Concrete], function: &Function, environment: &Environment) -> Vec<String> {
-        if !self.alias_attributes {
-            return Vec::new();
-        }
-        let program = self.program;
-        let Some((kinds, header)) = program.references.get(&id) else { return Vec::new() };
-        let count = function.parameters.len();
-        if header.generics.parameter_count != function.generics.parameter_count
-            || header.parameters.len() != count
-            || header.variables.len() != count
-            || kinds.len() != count
-        {
-            return Vec::new();
-        }
-        let header_environment = self.terms.instantiate(&header.generics, arguments);
-        let mut attributes = Vec::new();
-        for (index, kind) in kinds.bytes().enumerate() {
-            let real = self.terms.resolve(environment, function.parameters[index]);
-            let claimed = self.terms.resolve(&header_environment, header.parameters[index]);
-            if real.is_err() || real != claimed {
-                return Vec::new();
-            }
-            let is_reference = matches!(kind, b's' | b'u') && function.parameters[index] == Ty::NonNull;
-            if !is_reference {
-                attributes.push(String::new());
-                continue;
-            }
-            let Ok(pointee) = self.terms.resolve(&header_environment, header.variables[index]) else { return Vec::new() };
-            let (Ok(layout), Ok(frozen)) = (self.layout(pointee), self.is_frozen(pointee)) else { return Vec::new() };
-            let aliasing = match (kind, frozen) {
-                (b'u', _) => " noalias",
-                (_, true) => " noalias readonly",
-                _ => "",
-            };
-            let dereferenceable = if layout.size > 0 { format!(" dereferenceable({})", layout.size) } else { String::new() };
-            attributes.push(format!("{aliasing} nonnull noundef align {}{dereferenceable}", layout.align));
-        }
-        attributes
-    }
-
-    fn runtime_system_call(&self, name: &str) -> Option<String> {
-        if self.foreign.is_some() && name == "exit_group" {
-            Some(String::from("rattle_hosted_exit_group"))
-        } else {
-            self.target.runtime_system_call(name)
-        }
-    }
-
-    fn slice_words(&mut self, ty: Concrete) -> Result<Option<(u64, u64)>> {
-        if let Some(slice) = self.slice_pass(ty)? {
-            return Ok(Some((slice.start_offset, slice.length_offset)));
-        }
-        let layout = self.layout(ty)?;
-        let Shape::Composite { variants, .. } = &layout.shape else { return Ok(None) };
-        let [only] = variants.as_slice() else { return Ok(None) };
-        let mut sized = Vec::new();
-        for (index, &field) in only.fields.iter().enumerate() {
-            if self.layout(field)?.size > 0 {
-                sized.push((field, only.offsets[index]));
-            }
-        }
-        let [(field, offset)] = sized[..] else { return Ok(None) };
-        Ok(self.slice_words(field)?.map(|(start, length)| (offset + start, offset + length)))
     }
 
     fn parameter_pass(&mut self, ty: Concrete) -> Result<Pass> {
@@ -795,8 +705,9 @@ impl<'p> Module<'p> {
             used_globals.push(format!("@static.{id:x}"));
         }
         loop {
-            while let Some(instance) = self.queue.pop_front() {
-                self.emit_instance(instance);
+            while !self.queue.is_empty() {
+                let wave: Vec<InstanceId> = self.queue.drain(..).collect();
+                self.emit_wave(wave);
             }
             while let Some(id) = self.static_queue.pop_front() {
                 if let Err(error) = self.emit_static(id) {
@@ -960,233 +871,6 @@ impl<'p> Module<'p> {
         Ok(())
     }
 
-    fn emit_instance(&mut self, instance: InstanceId) {
-        let (id, arguments) = self.instance_list[instance.0].clone();
-        let name = self.instance_name(instance);
-        self.tables_seen_by_openers.remove(&instance.0);
-        let result = self.instance_text(instance, id, &arguments, &name);
-        let text = match result {
-            Ok(text) => text,
-            Err(error) => {
-                let label = self.program.functions.get(&id).map(|(n, _)| n.clone()).unwrap_or(format!("{id:#x}"));
-                self.failures.push(format!("{label}: {error}"));
-                self.stub_text(id, &arguments, &name).unwrap_or_default()
-            }
-        };
-        if instance.0 >= self.function_texts.len() {
-            self.function_texts.resize_with(instance.0 + 1, String::new);
-        }
-        self.function_texts[instance.0] = text;
-    }
-
-    fn stub_text(&mut self, id: ItemId, arguments: &[Concrete], name: &str) -> Result<String> {
-        let program = self.program;
-        let (_, function) = program.functions.get(&id).ok_or("no function")?;
-        let environment = self.terms.instantiate(&function.generics, arguments);
-        let signature = self.signature(&environment, function)?;
-        let (ret, args) = split_signature(&signature.type_string());
-        let parameters: Vec<String> =
-            args.split(", ").filter(|a| !a.is_empty()).enumerate().map(|(i, a)| format!("{a} %p{i}")).collect();
-        self.declare_abort("@rattle_unsupported");
-        let suffix = self.definition_suffix("cold ");
-        Ok(format!(
-            "define internal {ret} {name}({}) {suffix} {{\n  call void @rattle_unsupported()\n  unreachable\n}}\n",
-            parameters.join(", ")
-        ))
-    }
-
-    fn instance_text(&mut self, instance: InstanceId, id: ItemId, arguments: &[Concrete], name: &str) -> Result<String> {
-        let program = self.program;
-        let (fn_path, function) = program.functions.get(&id).ok_or_else(|| format!("no MIR for {id:#x}"))?;
-        let environment = self.terms.instantiate(&function.generics, arguments);
-        let signature = if let Some(sig) = &self.instance_signatures[instance.0] {
-            sig.clone()
-        } else {
-            let sig = Rc::new(self.signature(&environment, function)?);
-            self.instance_signatures[instance.0] = Some(sig.clone());
-            sig
-        };
-        if self.machine == Machine::AcquireRelease && id == crate::program::item_id(&FENCE) {
-            return self.fence_text(name, id, &environment, function, &signature);
-        }
-        if id == crate::program::item_id(&FENCE_BY_SWAP) {
-            return self.fence_by_swap_text(name, id, &signature);
-        }
-        if !arguments.is_empty()
-            && program.functions.get(&id).is_some_and(|(n, _)| n == SPELLED_FINGERPRINT)
-        {
-            let h = self.terms.stable_hash(arguments[0]);
-            let suffix = self.definition_suffix(" ");
-            return Ok(format!(
-                "define internal i64 {name}(){suffix} {{\nentry:\n  ret i64 {}\n}}\n",
-                h as i64
-            ));
-        }
-        if let Some(text) = self.in_tail_text(id, arguments, name, &signature)? {
-            return Ok(text);
-        }
-        let known = self.unwind.as_ref().and_then(|_| Known::of(id));
-        match known {
-            Some(Known::Raise) => return self.raise_text(name, &signature),
-            Some(Known::Caught) => return self.caught_text(name, &environment, function, &signature),
-            Some(Known::Tell) => {
-                if let Some(text) = self.tell_text(name, &signature)? {
-                    return Ok(text);
-                }
-            }
-            _ => {}
-        }
-        let landings = self.landings(id, known, &environment, function, arguments)?;
-        let reference_attributes = self.reference_attributes(id, arguments, function, &environment);
-        let relaxing = if self.machine == Machine::Weak { weak::relaxing(id) } else { None };
-        let relaxed = relaxing == Some(Relaxing::Access) && is_relaxed_atomic(function);
-        let proof_facts = self.proof_facts.lookup_for_function(id, fn_path, function)?.cloned();
-        let feature_set = self.feature_set_of(instance, id);
-        if matches!(function.entry, Entry::Start)
-            && let Some(idiom_code) = idioms::try_emit_proved_idiom(
-                self,
-                function,
-                &signature,
-                proof_facts.as_ref(),
-                feature_set,
-            )
-        {
-            let mut emitter = FunctionEmitter::new(self, environment.clone(), &signature);
-            emitter.reference_attributes = reference_attributes;
-            emitter.feature_set = feature_set;
-            let params = emitter.parameters_signature();
-            let return_type = signature.defined_return_type();
-            let ret_range_attr = proof_facts
-                .as_ref()
-                .and_then(|f| f.ret_range)
-                .and_then(|r| match signature.result {
-                    Pass::Scalar(ty) => format_llvm_range_attr(ty, r),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            let attributes = self.function_attributes(feature_set, id);
-            let suffix = self.definition_suffix_with_section(id, &attributes);
-            return Ok(format!(
-                "define internal {ret_range_attr}{return_type} {name}({params}) {suffix} {{\n{idiom_code}}}\n"
-            ));
-        }
-        let mut emitter = FunctionEmitter::new(self, environment.clone(), &signature);
-        emitter.reference_attributes = reference_attributes;
-        emitter.feature_set = feature_set;
-        emitter.function_id = Some(id);
-        emitter.instance = instance.0;
-        emitter.steps_in_bounds = program.steps.contains(&id) && is_bare_step(function);
-        emitter.relaxed = relaxed;
-        emitter.proof_facts = proof_facts.clone();
-        emitter.set_landings(landings);
-        emitter.prologue(function)?;
-        emitter.emit_param_assumes();
-        if let Some(Relaxing::Fence(order)) = relaxing {
-            emitter.line(&format!("fence {order}"));
-        }
-        if let Entry::Resume(tag, tag_local, label_count) = &function.entry {
-            emitter.resume_at_label(tag, *tag_local, *label_count)?;
-        }
-        emitter.body(&function.body)?;
-        if !emitter.terminated {
-            emitter.line("call void @llvm.trap()");
-            emitter.line("unreachable");
-        }
-        emitter.abort_at_missing_labels();
-        emitter.write_pad()?;
-        emitter.write_unwind_pads()?;
-        let FunctionEmitter { allocas, code, parameters, .. } = emitter;
-        let return_type = signature.defined_return_type();
-        let ret_range_attr = proof_facts
-            .as_ref()
-            .and_then(|f| f.ret_range)
-            .and_then(|r| match signature.result {
-                Pass::Scalar(ty) => format_llvm_range_attr(ty, r),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let attributes = self.function_attributes(feature_set, id);
-        let suffix = self.definition_suffix_with_section(id, &attributes);
-        Ok(format!(
-            "define internal {ret_range_attr}{return_type} {name}({}) {suffix} {{\nstart:\n{allocas}  br label %body\nbody:\n{code}}}\n",
-            parameters.join(", ")
-        ))
-    }
-
-    /// Core's `fence` on the acquire/release machine is rustc's for `SeqCst`: LLVM's `fence
-    /// seq_cst`, `mfence` on x86-64 and `dmb ish` on AArch64, and nothing for the rest, since every
-    /// access already acquires and releases. Its body makes a `SeqCst` fence a `SeqCst` swap on a
-    /// fresh local, which the machine treats as a fence (`World.antt`); both instructions are full
-    /// barriers, which order every earlier access before every later one, as `Replay.antt` models a
-    /// fence, and the swap they replace was an `xchg` or `swpal` on memory no thread shares.
-    /// Core's `fence_by_swap`, which `seq_cst_fence` calls, is LLVM's `fence seq_cst` on either
-    /// machine, for the reason `fence_text` gives: its `SeqCst` swap on a fresh local is a fence in
-    /// Rattle's machine and in `Weak`, and LLVM's model would let an optimizer delete it.
-    fn fence_by_swap_text(&mut self, name: &str, id: ItemId, signature: &Signature) -> Result<String> {
-        if signature.type_string() != "void ()" {
-            return Err(format!("fence_by_swap has the signature {}", signature.type_string()));
-        }
-        let suffix = self.definition_suffix(&self.hints.attributes(id));
-        Ok(format!("define internal void {name}() {suffix} {{\nstart:\n  fence seq_cst\n  ret void\n}}\n"))
-    }
-
-    fn fence_text(&mut self, name: &str, id: ItemId, environment: &Environment, function: &Function, signature: &Signature) -> Result<String> {
-        if signature.type_string() != "void (ptr)" {
-            return Err(format!("fence has the signature {}", signature.type_string()));
-        }
-        let ordering = self.terms.resolve(environment, function.parameters[0])?;
-        let layout = self.layout(ordering)?;
-        let Shape::Composite { variants, tagging: Tagging::InFront { size } } = &layout.shape else {
-            return Err("fence's Ordering has no tag in front".into());
-        };
-        let [_relaxed, _release, _acquire, _acquire_release, seq_cst] = variants.as_slice() else {
-            return Err(format!("fence's Ordering has {} variants, not 5", variants.len()));
-        };
-        let tag = seq_cst.tag.ok_or("fence's SeqCst has no tag")?;
-        let bits = size * 8;
-        let suffix = self.definition_suffix(&self.hints.attributes(id));
-        Ok(format!(
-            "define internal void {name}(ptr %order) {suffix} {{\nstart:\n  %tag = load i{bits}, ptr %order, align 1\n  %is_seq_cst = icmp eq i{bits} %tag, {tag}\n  br i1 %is_seq_cst, label %fence, label %done\nfence:\n  fence seq_cst\n  br label %done\ndone:\n  ret void\n}}\n"
-        ))
-    }
-
-    /// `raise` hands its payload's two words to the runtime, which starts unwinding.
-    fn raise_text(&mut self, name: &str, signature: &Signature) -> Result<String> {
-        if signature.type_string() != "void (ptr, ptr)" {
-            return Err(format!("raise has the signature {}", signature.type_string()));
-        }
-        self.declare("declare void @rattle_pend(ptr, ptr, ptr, i64) nounwind");
-        self.declare("declare void @rattle_raise() noreturn");
-        let suffix = self.definition_suffix("");
-        Ok(format!(
-            "define internal void {name}(ptr %data, ptr %table) {suffix} {{\n  call void @rattle_pend(ptr %data, ptr %table, ptr null, i64 0)\n  call void @rattle_raise()\n  unreachable\n}}\n"
-        ))
-    }
-
-    /// `caught` gives the two words of the payload that the last catch took.
-    fn caught_text(&mut self, name: &str, environment: &Environment, function: &Function, signature: &Signature) -> Result<String> {
-        let result = self.terms.resolve(environment, function.result)?;
-        let layout = self.layout(result)?;
-        let Shape::Composite { variants, .. } = &layout.shape else {
-            return Err("caught gives no pair".into());
-        };
-        let [only] = variants.as_slice() else { return Err("caught gives no pair".into()) };
-        let [data_offset, table_offset] = only.offsets[..] else { return Err("caught gives no pair".into()) };
-        if signature.type_string() != "void (ptr)" {
-            return Err(format!("caught has the signature {}", signature.type_string()));
-        }
-        self.declare("declare void @rattle_take_caught(ptr) nounwind");
-        let suffix = self.definition_suffix("");
-        Ok(format!(
-            "define internal void {name}(ptr %out) {suffix} {{\n  %payload = alloca [256 x i8], align 8\n  call void @rattle_take_caught(ptr %payload)\n  %data = load ptr, ptr %payload\n  %table.at = getelementptr i8, ptr %payload, i64 8\n  %table = load ptr, ptr %table.at\n  %data.to = getelementptr i8, ptr %out, i64 {data_offset}\n  store ptr %data, ptr %data.to\n  %table.to = getelementptr i8, ptr %out, i64 {table_offset}\n  store ptr %table, ptr %table.to\n  ret void\n}}\n"
-        ))
-    }
-
-    fn part_query(&mut self, part: u32, is_size: bool) -> String {
-        self.part_queries.insert((part, is_size));
-        format!("@table.part.{part}.{}", if is_size { "size" } else { "align" })
-    }
-
     fn part_query_text(&mut self, part: u32, is_size: bool) -> String {
         let name = format!("@table.part.{part}.{}", if is_size { "size" } else { "align" });
         let column = if is_size { tables::Column::PartSize(part) } else { tables::Column::PartAlign(part) };
@@ -1220,100 +904,6 @@ impl<'p> Module<'p> {
             })
             .map(|(&witness, name)| (witness, name.clone()))
             .collect()
-    }
-
-    fn check_witness_bounds(&mut self, id: ItemId, arguments: &[Concrete]) -> Result<()> {
-        let mut visited = FxHashSet::default();
-        self.check_witness_bounds_inner(id, arguments, 8, &mut visited)
-    }
-
-    fn check_witness_bounds_inner(
-        &mut self,
-        id: ItemId,
-        arguments: &[Concrete],
-        depth: usize,
-        visited: &mut FxHashSet<(ItemId, Vec<Concrete>)>,
-    ) -> Result<()> {
-        if depth == 0 || !visited.insert((id, arguments.to_vec())) {
-            return Ok(());
-        }
-        let Some((_, function)) = self.program.functions.get(&id) else {
-            return Ok(());
-        };
-        let requirements = if let Some(cached) = self.witness_requirements.get(&id) {
-            cached.clone()
-        } else {
-            let base_len = function.generics.parameter_count + function.generics.terms.len() as u32;
-            let mut reqs = Vec::new();
-            collect_witness_requirements(&function.body, base_len, &mut reqs);
-            self.witness_requirements.insert(id, reqs.clone());
-            reqs
-        };
-        if requirements.is_empty() {
-            return Ok(());
-        }
-        let param_count = function.generics.parameter_count;
-        let mut env: Option<Environment> = None;
-        let mut resolve_term = |terms: &mut Terms<'p>, index: TermIndex| -> Option<Concrete> {
-            if index < param_count {
-                return arguments.get(index as usize).copied();
-            }
-            let environment = env.get_or_insert_with(|| terms.instantiate(&function.generics, arguments));
-            terms.lookup(environment, index).ok()
-        };
-        for req in requirements {
-            match req {
-                WitnessRequirement::Trait(term, trait_id) => {
-                    let Some(witness) = resolve_term(&mut self.terms, term) else { continue };
-                    if let Err(err) = self.terms.check_trait(witness, trait_id)
-                        && err.contains("is not of trait")
-                    {
-                        return Err(err);
-                    }
-                }
-                WitnessRequirement::Method(term, trait_id, index, extra) => {
-                    let Some(witness) = resolve_term(&mut self.terms, term) else { continue };
-                    let (sub_id, mut sub_args) = match self.terms.method(witness, trait_id, index) {
-                        Ok(found) => found,
-                        Err(err) if err.contains("is not of trait") => return Err(err),
-                        Err(_) => continue,
-                    };
-                    let mut ok = true;
-                    for t in extra {
-                        if let Some(c) = resolve_term(&mut self.terms, t) {
-                            sub_args.push(c);
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok && !sub_args.is_empty() {
-                        self.check_witness_bounds_inner(sub_id, &sub_args, depth - 1, visited)?;
-                    }
-                }
-                WitnessRequirement::Call(sub_id, arg_terms) => {
-                    let mut sub_args = Vec::with_capacity(arg_terms.len());
-                    let mut ok = true;
-                    for t in arg_terms {
-                        if let Some(c) = resolve_term(&mut self.terms, t) {
-                            sub_args.push(c);
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok && !sub_args.is_empty() {
-                        self.check_witness_bounds_inner(sub_id, &sub_args, depth - 1, visited)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn table_query(&mut self, part: u32) -> String {
-        self.part_tables.insert(part);
-        format!("@table.part.{part}.table")
     }
 
     fn close_part_tables(&mut self) {
@@ -1807,12 +1397,12 @@ impl TagRun {
 
 struct LocalSlot {
     ty: Concrete,
-    layout: Rc<Layout>,
+    layout: Arc<Layout>,
     slot: Option<String>,
 }
 
-pub struct FunctionEmitter<'m, 'p> {
-    module: &'m mut Module<'p>,
+pub struct FunctionEmitter<'m, 'b, 'p> {
+    module: &'m mut Worker<'b, 'p>,
     environment: Environment,
     locals: Vec<LocalSlot>,
     allocas: String,
@@ -1858,8 +1448,8 @@ enum Pad {
     Catch,
 }
 
-impl<'m, 'p> FunctionEmitter<'m, 'p> {
-    fn new(module: &'m mut Module<'p>, environment: Environment, signature: &Signature) -> Self {
+impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
+    fn new(module: &'m mut Worker<'b, 'p>, environment: Environment, signature: &Signature) -> Self {
         FunctionEmitter {
             module,
             environment,
@@ -2011,16 +1601,15 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
     fn open_witness(&mut self, table: &Operand, trait_id: ItemId, terms: &[Term], variables: &[Ty], body: &[Statement]) -> Result<()> {
         let table = self.pointer_operand(table)?;
         let candidates = self.module.tables_of_trait(trait_id);
-        let seen = self.module.tables.len();
-        let recorded = self.module.tables_seen_by_openers.entry(self.instance).or_insert(seen);
-        *recorded = (*recorded).min(seen);
+        let seen = self.module.tables_len();
+        self.module.record_opener(self.instance, seen);
         let join = self.label();
         let chooses = u32::from(candidates.len() > 1);
         let numbered = candidates.len() > tables::COMPARED_TABLES;
         let choose = self.label();
         let mut cases = Vec::new();
         if numbered {
-            self.module.opened_traits.insert(trait_id);
+            self.module.record_opened_trait(trait_id);
             self.terminate(&format!("br label %{choose}"));
         }
         for (index, (witness, candidate)) in candidates.into_iter().enumerate() {
@@ -3010,7 +2599,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 if !self.module.program.functions.contains_key(id)
                     && let Some(symbol) = self.module.program.foreign_symbols.get(id).cloned()
                 {
-                    self.module.extern_globals.insert(symbol.clone());
+                    self.module.record_extern_global(symbol.clone());
                     return Ok(Value::Scalar(Ty::RawPointer, format!("@\"{symbol}\"")));
                 }
                 let (instance, _) = self.static_callee(&FunctionRef::Function(*id, Vec::new()))?;
@@ -3022,11 +2611,17 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             }
             Rvalue::StaticPointer(id) => Ok(Value::Scalar(Ty::RawPointer, self.module.static_for(*id))),
             Rvalue::ThreadLocalPointer(id) => {
-                let offset = self.module.thread_local_offset(*id)?;
                 self.module.declare("declare ptr @rattle_thread_locals()");
                 let base = self.fresh();
                 self.line(&format!("{base} = call ptr @rattle_thread_locals()"));
-                Ok(Value::Scalar(Ty::RawPointer, self.offset_pointer(&base, offset)))
+                if let Some(offset) = self.module.known_thread_local_offset(*id) {
+                    Ok(Value::Scalar(Ty::RawPointer, self.offset_pointer(&base, offset)))
+                } else {
+                    self.module.request_thread_local(self.instance, *id)?;
+                    let moved = self.fresh();
+                    self.line(&format!("{moved} = getelementptr i8, ptr {base}, i64 __TLS_OFFSET_{:x}__", *id));
+                    Ok(Value::Scalar(Ty::RawPointer, moved))
+                }
             }
             Rvalue::Intrinsic(intrinsic, operands) => self.intrinsic(intrinsic, operands, target),
         }
@@ -3510,10 +3105,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
     /// 2. It is a for-loop over a fresh pair whose trip count LLVM can establish.
     fn loop_hint(&mut self, body: &[Statement]) -> String {
         if self.proof_facts.as_ref().and_then(|f| f.loop_bound).is_some_and(|b| b > 0 && b <= 16) {
-            let id = self.module.loop_metadata;
-            self.module.loop_metadata += 1;
-            writeln!(self.module.globals, "!{id} = distinct !{{!{id}, !{{!\"llvm.loop.unroll.full\"}}}}").unwrap();
-            return format!(", !llvm.loop !{id}");
+            return self.module.alloc_loop_metadata(self.instance);
         }
         let Some(pair) = self.fresh_pair.take() else { return String::new() };
         let [
@@ -3529,10 +3121,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             && let Ok((id, args)) = self.static_arguments(callee)
             && self.module.is_pair_method(id, &args, "core::array::iter::impl-Iterator-for-IntoIter-T-N::next")
         {
-            let id = self.module.loop_metadata;
-            self.module.loop_metadata += 1;
-            writeln!(self.module.globals, "!{id} = distinct !{{!{id}, !{{!\"llvm.loop.unroll.full\"}}}}").unwrap();
-            return format!(", !llvm.loop !{id}");
+            return self.module.alloc_loop_metadata(self.instance);
         }
         String::new()
     }
@@ -3550,7 +3139,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         })
     }
 
-    fn static_callee(&mut self, callee: &FunctionRef) -> Result<(InstanceId, Rc<Signature>)> {
+    fn static_callee(&mut self, callee: &FunctionRef) -> Result<(InstanceId, Arc<Signature>)> {
         let (id, arguments) = self.static_arguments(callee)?;
         if self.in_open_witness > 0 && !arguments.is_empty() {
             self.module.check_witness_bounds(id, &arguments)?;
@@ -3668,8 +3257,8 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                     return Ok(());
                 }
                 let (instance, signature) = self.static_callee(callee)?;
-                let (id, generics) = &self.module.instance_list[instance.0];
-                if self.module.is_pair_method(*id, generics, "core::array::iter::impl-IntoIterator-for-T-N::into_iter") {
+                let (id, generics) = self.module.instance_key(instance.0);
+                if self.module.is_pair_method(id, generics, "core::array::iter::impl-IntoIterator-for-T-N::into_iter") {
                     self.fresh_pair = Some(target);
                 }
                 let name = self.module.instance_name(instance);
@@ -3716,13 +3305,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 for &b in key.signature.as_bytes() {
                     dh = (dh.wrapping_mul(0x100000001b3)) ^ (b as u64);
                 }
-                let name = self
-                    .module
-                    .dispatchers
-                    .entry(key)
-                    .or_insert_with(|| (format!("@dispatch.{dh:016x}"), BTreeSet::new()))
-                    .0
-                    .clone();
+                let name = self.module.register_dispatcher(key, format!("@dispatch.{dh:016x}"));
                 self.finish_call(target, &name, result, Some(table), texts)
             }
             FunctionRef::Indirect(pointer) | FunctionRef::IndirectC(pointer) => {
@@ -4707,7 +4290,7 @@ fn int_of_width(width: u32) -> IntTy {
     }
 }
 
-impl FunctionEmitter<'_, '_> {
+impl FunctionEmitter<'_, '_, '_> {
     fn emit_param_assumes(&mut self) {
         let Some(facts) = self.proof_facts.clone() else { return };
         for (idx, fact) in facts.param_facts {

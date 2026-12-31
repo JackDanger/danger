@@ -1,6 +1,7 @@
+use crate::fx::FxHashMap;
 use crate::mir::*;
 use crate::terms::{Concrete, Node, Terms};
-use std::rc::Rc;
+use std::sync::Arc;
 
 const MAX_TYPE_BYTES: u64 = i64::MAX as u64;
 
@@ -454,21 +455,64 @@ fn arrange(variants: &mut [Variant]) -> Option<Plan> {
     Some(other)
 }
 
-pub struct Layouts {
-    memo: Vec<Option<Rc<Layout>>>,
+pub struct Layouts<'b> {
+    base: Option<&'b Layouts<'b>>,
+    memo: Vec<Option<Arc<Layout>>>,
+    local: FxHashMap<Concrete, Arc<Layout>>,
 }
 
-impl Layouts {
+impl<'b> Layouts<'b> {
     pub fn new() -> Self {
-        Layouts { memo: Vec::new() }
+        Layouts { base: None, memo: Vec::new(), local: FxHashMap::default() }
     }
 
-    pub fn of(&mut self, terms: &mut Terms, ty: Concrete) -> Result<Rc<Layout>, String> {
+    pub fn fork(&'b self) -> Layouts<'b> {
+        Layouts { base: Some(self), memo: Vec::new(), local: FxHashMap::default() }
+    }
+
+    pub fn merge_local(&mut self, local: FxHashMap<Concrete, Arc<Layout>>, base_len: usize, remap: &FxHashMap<Concrete, Concrete>) {
+        let map_c = |c: Concrete| -> Option<Concrete> {
+            if (c as usize) < base_len {
+                Some(c)
+            } else {
+                remap.get(&c).copied()
+            }
+        };
+        for (ty, layout) in local {
+            let Some(mapped_ty) = map_c(ty) else { continue };
+            let idx = mapped_ty as usize;
+            if self.memo.get(idx).is_some_and(Option::is_some) {
+                continue;
+            }
+            let Some(remapped) = remap_layout(&layout, &map_c) else { continue };
+            if idx >= self.memo.len() {
+                self.memo.resize(idx + 1, None);
+            }
+            self.memo[idx] = Some(remapped);
+        }
+    }
+
+    pub fn take_local(&mut self) -> FxHashMap<Concrete, Arc<Layout>> {
+        std::mem::take(&mut self.local)
+    }
+
+    pub fn of(&mut self, terms: &mut Terms, ty: Concrete) -> Result<Arc<Layout>, String> {
         let idx = ty as usize;
+        if let Some(base) = self.base {
+            if let Some(Some(found)) = base.memo.get(idx) {
+                return Ok(found.clone());
+            }
+            if let Some(found) = self.local.get(&ty) {
+                return Ok(found.clone());
+            }
+            let layout = Arc::new(self.compute(terms, ty)?);
+            self.local.insert(ty, layout.clone());
+            return Ok(layout);
+        }
         if let Some(Some(found)) = self.memo.get(idx) {
             return Ok(found.clone());
         }
-        let layout = Rc::new(self.compute(terms, ty)?);
+        let layout = Arc::new(self.compute(terms, ty)?);
         if idx >= self.memo.len() {
             self.memo.resize(idx + 1, None);
         }
@@ -592,6 +636,48 @@ impl Layouts {
             inhabited,
             shape: Shape::Composite { variants: laid_out, tagging: plan.tagging },
         })
+    }
+}
+
+fn remap_layout(layout: &Arc<Layout>, map_c: &impl Fn(Concrete) -> Option<Concrete>) -> Option<Arc<Layout>> {
+    match &layout.shape {
+        Shape::Scalar | Shape::MaybeUninit => Some(layout.clone()),
+        Shape::Array { element, count } => {
+            let mapped = map_c(*element)?;
+            if mapped == *element {
+                Some(layout.clone())
+            } else {
+                Some(Arc::new(Layout { shape: Shape::Array { element: mapped, count: *count }, ..(**layout).clone() }))
+            }
+        }
+        Shape::Simd { lane } => {
+            let mapped = map_c(*lane)?;
+            if mapped == *lane {
+                Some(layout.clone())
+            } else {
+                Some(Arc::new(Layout { shape: Shape::Simd { lane: mapped }, ..(**layout).clone() }))
+            }
+        }
+        Shape::Composite { variants, tagging } => {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(variants.len());
+            for v in variants {
+                let mut fields = Vec::with_capacity(v.fields.len());
+                for &f in &v.fields {
+                    let mapped = map_c(f)?;
+                    if mapped != f {
+                        changed = true;
+                    }
+                    fields.push(mapped);
+                }
+                out.push(VariantLayout { fields, offsets: v.offsets.clone(), tag: v.tag });
+            }
+            if !changed {
+                Some(layout.clone())
+            } else {
+                Some(Arc::new(Layout { shape: Shape::Composite { variants: out, tagging: *tagging }, ..(**layout).clone() }))
+            }
+        }
     }
 }
 

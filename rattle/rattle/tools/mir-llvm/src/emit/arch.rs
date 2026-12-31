@@ -964,7 +964,7 @@ fn parameter_type(kind: char) -> &'static str {
     }
 }
 
-impl FunctionEmitter<'_, '_> {
+impl FunctionEmitter<'_, '_, '_> {
     pub(super) fn arch_call(&mut self, target: Local, callee: &FunctionRef, arguments: &[Operand]) -> Result<bool> {
         let FunctionRef::Function(id, generics) = callee else { return Ok(false) };
         if self.module.target == Target::X86_64 && *id == cpuid_id() {
@@ -992,7 +992,7 @@ impl FunctionEmitter<'_, '_> {
                     .filter(|need| !self.module.features.has(self.feature_set, need))
                     .collect();
                 if !missing_features.is_empty() {
-                    let caller_id = self.module.instance_list[self.instance].0;
+                    let caller_id = self.module.instance_key(self.instance).0;
                     let caller_path = self
                         .module
                         .program
@@ -1002,7 +1002,7 @@ impl FunctionEmitter<'_, '_> {
                         .unwrap_or_else(|| format!("{caller_id:#x}"));
                     let [first, second, third] = module_of(row.isa);
                     let intrinsic_path = format!("{first}::{second}::{third}::{}", row.name);
-                    self.module.intrinsic_fallbacks.push(IntrinsicFallback {
+                    self.module.record_intrinsic_fallback(IntrinsicFallback {
                         caller_path,
                         intrinsic_path,
                         missing_features,
