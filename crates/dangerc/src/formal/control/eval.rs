@@ -2003,21 +2003,52 @@ impl<'w> Eval<'w> {
     fn overflows(&mut self, op: &str, signed: bool, a: T, b: T, out: T) -> T {
         let w = self.terms.width(a);
         if op == "*" {
-            if w > 32 {
+            if !signed {
+                let u_max = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+                if let Some(k) = self.terms.as_bv(b) {
+                    return if k == 0 {
+                        self.terms.bool(false)
+                    } else {
+                        let most = self.terms.bv(w, u_max / k);
+                        self.terms.cmp("bvult", most, a)
+                    };
+                }
+                if let Some(k) = self.terms.as_bv(a) {
+                    return if k == 0 {
+                        self.terms.bool(false)
+                    } else {
+                        let most = self.terms.bv(w, u_max / k);
+                        self.terms.cmp("bvult", most, b)
+                    };
+                }
                 let zero = self.terms.bv(w, 0);
                 let nothing = self.terms.eq(b, zero);
-                if self.terms.as_bv(b).is_some_and(|k| k != 0) && !signed {
-                    let k = self.terms.as_bv(b).unwrap();
-                    let most = self.terms.bv(w, u64::MAX / k);
-                    return self.terms.cmp("bvult", most, a);
-                }
-                if signed {
-                    return self.terms.not(nothing);
-                }
                 let back = self.terms.bin("bvudiv", out, b);
                 let same = self.terms.eq(back, a);
                 let fine = self.terms.or(&[nothing, same]);
                 return self.terms.not(fine);
+            }
+            if w > 32 {
+                if let Some(k) = self.terms.as_bv(b) {
+                    return const_signed_mul_overflow(self.terms, w, a, k);
+                }
+                if let Some(k) = self.terms.as_bv(a) {
+                    return const_signed_mul_overflow(self.terms, w, b, k);
+                }
+                let zero = self.terms.bv(w, 0);
+                let is_zero = self.terms.eq(b, zero);
+                let nonzero = self.terms.not(is_zero);
+                let min_bits = 1u64 << (w - 1);
+                let min = self.terms.bv(w, min_bits);
+                let neg_one = self.terms.bv(w, if w >= 64 { u64::MAX } else { (1u64 << w) - 1 });
+                let a_min = self.terms.eq(a, min);
+                let b_neg1 = self.terms.eq(b, neg_one);
+                let min_neg1 = self.terms.and(&[a_min, b_neg1]);
+                let back = self.terms.bin("bvsdiv", out, b);
+                let same = self.terms.eq(back, a);
+                let mismatch = self.terms.not(same);
+                let bad = self.terms.or(&[min_neg1, mismatch]);
+                return self.terms.and(&[nonzero, bad]);
             }
             let (x, y) = (self.terms.resize(a, 64, signed), self.terms.resize(b, 64, signed));
             let (wide, kept) = (self.terms.bin("bvmul", x, y), self.terms.resize(out, 64, signed));
@@ -2463,6 +2494,19 @@ impl<'w> Eval<'w> {
                 "None" => Ok(Val::Option { some: self.terms.bool(false), inner: Box::new(Val::Never) }),
                 "u8::MAX" | "u16::MAX" | "u32::MAX" | "u64::MAX" | "usize::MAX" => {
                     self.coerce(Val::lit(-1), &parse_ty(name.trim_end_matches("::MAX")), line)
+                }
+                "u8::MIN" | "u16::MIN" | "u32::MIN" | "u64::MIN" | "usize::MIN" => {
+                    self.coerce(Val::lit(0), &parse_ty(name.trim_end_matches("::MIN")), line)
+                }
+                "i8::MAX" | "i16::MAX" | "i32::MAX" | "i64::MAX" | "isize::MAX" => {
+                    let Ty::Int(w, true) = parse_ty(name.trim_end_matches("::MAX")) else { unreachable!() };
+                    let top = if w >= 64 { i64::MAX as u64 } else { (1u64 << (w - 1)) - 1 };
+                    Ok(Val::Int { signed: true, t: self.terms.bv(w, top) })
+                }
+                "i8::MIN" | "i16::MIN" | "i32::MIN" | "i64::MIN" | "isize::MIN" => {
+                    let Ty::Int(w, true) = parse_ty(name.trim_end_matches("::MIN")) else { unreachable!() };
+                    let least = if w >= 64 { 1u64 << 63 } else { 1u64 << (w - 1) };
+                    Ok(Val::Int { signed: true, t: self.terms.bv(w, least) })
                 }
                 _ => match self.variant(name) {
                     Some((ty, k)) => self.enumerated(&ty, k, Vec::new(), line),
@@ -4428,12 +4472,54 @@ impl<'w> Eval<'w> {
                     let b = self.int(arg, w, line)?;
                     return Ok(Val::Int { signed, t: self.terms.bin(op, t, b) });
                 }
+                if let Some(op) = name.strip_prefix("overflowing_") {
+                    let (smt_op, arith_op) = match op {
+                        "add" => ("bvadd", "+"),
+                        "sub" => ("bvsub", "-"),
+                        "mul" => ("bvmul", "*"),
+                        _ => return refuse(line, format!("the method `{name}`")),
+                    };
+                    let b = self.int(arg, w, line)?;
+                    let low = self.terms.bin(smt_op, t, b);
+                    let over = self.overflows(arith_op, signed, t, b, low);
+                    return Ok(Val::Tuple(vec![Val::Int { signed, t: low }, Val::Bool(over)]));
+                }
+                if let Some(op) = name.strip_prefix("checked_") {
+                    let (smt_op, arith_op) = match op {
+                        "add" => ("bvadd", "+"),
+                        "sub" => ("bvsub", "-"),
+                        "mul" => ("bvmul", "*"),
+                        _ => return refuse(line, format!("the method `{name}`")),
+                    };
+                    let b = self.int(arg, w, line)?;
+                    let low = self.terms.bin(smt_op, t, b);
+                    let over = self.overflows(arith_op, signed, t, b, low);
+                    let some = self.terms.not(over);
+                    return Ok(Val::Option { some, inner: Box::new(Val::Int { signed, t: low }) });
+                }
                 let b = self.int(arg, w, line)?;
                 let lt = if signed { "bvslt" } else { "bvult" };
                 let less = self.terms.cmp(lt, t, b);
                 match name {
                     "min" => Ok(Val::Int { signed, t: self.terms.ite(less, t, b) }),
                     "max" => Ok(Val::Int { signed, t: self.terms.ite(less, b, t) }),
+                    "saturating_mul" if w <= 64 => {
+                        let low = self.terms.bin("bvmul", t, b);
+                        let over = self.overflows("*", signed, t, b, low);
+                        let clamped = if !signed {
+                            self.terms.bv(w, if w >= 64 { u64::MAX } else { (1u64 << w) - 1 })
+                        } else {
+                            let zero = self.terms.bv(w, 0);
+                            let a_neg = self.terms.cmp("bvslt", t, zero);
+                            let b_neg = self.terms.cmp("bvslt", b, zero);
+                            let same_sign = self.terms.eq(a_neg, b_neg);
+                            let top = if w >= 64 { i64::MAX as u64 } else { (1u64 << (w - 1)) - 1 };
+                            let most = self.terms.bv(w, top);
+                            let least = self.terms.bv(w, if w >= 64 { 1u64 << 63 } else { 1u64 << (w - 1) });
+                            self.terms.ite(same_sign, most, least)
+                        };
+                        Ok(Val::Int { signed, t: self.terms.ite(over, clamped, low) })
+                    }
                     "saturating_sub" if !signed => {
                         let (zero, gap) = (self.terms.bv(w, 0), self.terms.bin("bvsub", t, b));
                         Ok(Val::Int { signed, t: self.terms.ite(less, zero, gap) })
@@ -5506,5 +5592,29 @@ pub mod profile {
         for (line, (made, times, took)) in all.iter().take(25) {
             eprintln!("  line {line}: {} ms, {made} terms in {times} runs", took.as_millis());
         }
+    }
+}
+
+fn const_signed_mul_overflow(terms: &mut Terms, w: u32, x: T, k_bits: u64) -> T {
+    let k = super::term::signed(w, k_bits);
+    if k == 0 || k == 1 {
+        return terms.bool(false);
+    }
+    if k == -1 {
+        let min_t = terms.bv(w, 1u64 << (w - 1));
+        return terms.eq(x, min_t);
+    }
+    let max_s = if w >= 64 { i64::MAX } else { (1i64 << (w - 1)) - 1 };
+    let min_s = if w >= 64 { i64::MIN } else { -(1i64 << (w - 1)) };
+    let hi = terms.bv(w, (max_s / k) as u64);
+    let lo = terms.bv(w, (min_s / k) as u64);
+    if k > 1 {
+        let over = terms.cmp("bvslt", hi, x);
+        let under = terms.cmp("bvslt", x, lo);
+        terms.or(&[over, under])
+    } else {
+        let over = terms.cmp("bvslt", x, hi);
+        let under = terms.cmp("bvslt", lo, x);
+        terms.or(&[over, under])
     }
 }

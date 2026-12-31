@@ -80,9 +80,11 @@ Where one does not hold yet, the gap is a request below.
 
 - **Prove overflow methods at the Rust contract boundary.** Translation validation checks
   the low word and flag of signed and unsigned add, subtract and multiply from Rattle
-  MIR. The contract checker still reports `overflowing_add` as undecided. Done when
-  `danger build --verify-codegen` proves both fields for these methods directly from
-  Rust contracts and a false claim about either field produces a counterexample.
+  MIR, and the contract checker now proves and refutes `overflowing_{add,sub,mul}`,
+  `checked_{add,sub,mul}` and `saturating_mul` across signed and unsigned widths
+  (including exact 64-bit signed multiply and `MIN`/`MAX` constants) and emits
+  `no_overflow`/`unreachable_trap` proof facts. Remaining: end-to-end
+  `danger build --verify-codegen` execution on a host with `clang-19` and `mir-llvm`.
 
 - **Check the ARM64 runtime alongside verified kernels.** The SQLite C caller in
   `tv/check_sqlite_abi.py` passes `validate-arm64` on Darwin and Linux. Linking the

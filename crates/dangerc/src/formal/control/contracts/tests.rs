@@ -1003,3 +1003,102 @@ pub fn count_to(n: u64) -> u64 {
     assert!(!stripped.contains("decreases"));
     assert_eq!(stripped.lines().count(), src.lines().count(), "line numbers must be preserved");
 }
+
+#[test]
+fn overflowing_methods_prove_low_and_flag_and_refute_false_claims() {
+    let mut src = String::new();
+    for ty in ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64"] {
+        let unsigned = ty.starts_with('u');
+        for (op, wrap) in [("add", "wrapping_add"), ("sub", "wrapping_sub"), ("mul", "wrapping_mul")] {
+            let flag_expr = match (op, unsigned) {
+                ("add", true) => "r.0 < a",
+                ("add", false) => "(a > 0 && b > 0 && r.0 < 0) || (a < 0 && b < 0 && r.0 >= 0)",
+                ("sub", true) => "a < b",
+                ("sub", false) => "(a >= 0 && b < 0 && r.0 < 0) || (a < 0 && b >= 0 && r.0 >= 0)",
+                ("mul", true) => "b != 0 && r.0 / b != a",
+                ("mul", false) => "",
+                _ => unreachable!(),
+            };
+            if op == "mul" && !unsigned {
+                src.push_str(&format!(
+                    "#[ensures(|r| r.0 == a.{wrap}(b))]\n\
+                     #[ensures(|r| !r.1 || b != 0)]\n\
+                     #[ensures(|r| !(a == {ty}::MIN && b == -1) || (r.1 && r.0 == {ty}::MIN))]\n\
+                     #[ensures(|r| !(b == 2 && a == {ty}::MAX) || r.1)]\n\
+                     #[ensures(|r| !(b == -2 && a == {ty}::MIN) || r.1)]\n\
+                     fn ov_{ty}_{op}(a: {ty}, b: {ty}) -> ({ty}, bool) {{ a.overflowing_{op}(b) }}\n"
+                ));
+            } else {
+                src.push_str(&format!(
+                    "#[ensures(|r| r.0 == a.{wrap}(b))]\n\
+                     #[ensures(|r| r.1 == ({flag_expr}))]\n\
+                     fn ov_{ty}_{op}(a: {ty}, b: {ty}) -> ({ty}, bool) {{ a.overflowing_{op}(b) }}\n"
+                ));
+            }
+        }
+    }
+    src.push_str(
+        "#[ensures(|r| r.0 == a.wrapping_add(b) && r.1 == (r.0 < a))]\n\
+         fn ov_destruct(a: u64, b: u64) -> (u64, bool) { let (v, ov) = a.overflowing_add(b); (v, ov) }\n\
+         #[ensures(|r| r.1 == (a == i64::MIN && b == -1))]\n\
+         fn ov_i64_mul_bad_flag(a: i64, b: i64) -> (i64, bool) { a.overflowing_mul(b) }\n\
+         #[ensures(|r| r.0 == a.wrapping_add(1))]\n\
+         fn ov_u8_add_bad_low(a: u8, b: u8) -> (u8, bool) { a.overflowing_add(b) }\n\
+         #[ensures(|r| !r.1)]\n\
+         fn ov_i64_mul_const_bad(a: i64) -> (i64, bool) { a.overflowing_mul(-2) }\n",
+    );
+    let prog = parse_prog(&src);
+    let report = verify("test", &prog, &[]);
+    for ty in ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64"] {
+        for op in ["add", "sub", "mul"] {
+            let name = format!("ov_{ty}_{op}");
+            assert!(report.proved.contains(&name), "{name} should prove: {:?}", report.results.iter().find(|r| r.name == name));
+        }
+    }
+    assert!(report.proved.contains("ov_destruct"), "ov_destruct should prove: {:?}", report.results);
+    for bad in ["ov_i64_mul_bad_flag", "ov_u8_add_bad_low", "ov_i64_mul_const_bad"] {
+        let entry = report.results.iter().find(|r| r.name == bad).unwrap();
+        assert!(matches!(&entry.verdict, ContractVerdict::Broken { kind: "ensures", counterexample, .. } if !counterexample.is_empty()), "{bad}: {:?}", entry.verdict);
+    }
+    let facts = crate::formal::control::elide::emit_proof_facts(&prog, &report);
+    assert!(facts.contains("no_overflow ov_u64_add") && facts.contains("unreachable_trap ov_u64_add"), "{facts}");
+    assert!(facts.contains("no_overflow ov_i64_mul") && facts.contains("unreachable_trap ov_i64_mul"), "{facts}");
+}
+
+#[test]
+fn checked_and_saturating_mul_contracts_prove_and_refute() {
+    let src = r#"
+#[ensures(|r| r.is_some() == (a <= u8::MAX - b))]
+fn chk_u8_add(a: u8, b: u8) -> Option<u8> { a.checked_add(b) }
+
+#[ensures(|r| r.is_none() == (a < b))]
+fn chk_u64_sub(a: u64, b: u64) -> Option<u64> { a.checked_sub(b) }
+
+#[ensures(|r| !(a == i64::MIN && b == -1) || r.is_none())]
+#[ensures(|r| !(a == i64::MAX && b == 2) || r.is_none())]
+#[ensures(|r| !(a == 10 && b == 20) || (r.is_some() && r.unwrap() == 200))]
+fn chk_i64_mul(a: i64, b: i64) -> Option<i64> { a.checked_mul(b) }
+
+#[ensures(|r| r.is_some())]
+fn chk_u8_add_bad(a: u8, b: u8) -> Option<u8> { a.checked_add(b) }
+
+#[ensures(|r| r >= a || b == 0)]
+fn sat_u64_mul(a: u64, b: u64) -> u64 { a.saturating_mul(b) }
+
+#[ensures(|r| !(a == i64::MIN && b == -1) || r == i64::MAX)]
+#[ensures(|r| !(a == i64::MIN && b == 2) || r == i64::MIN)]
+fn sat_i64_mul(a: i64, b: i64) -> i64 { a.saturating_mul(b) }
+
+#[ensures(|r| r < i64::MAX)]
+fn sat_i64_mul_bad(a: i64, b: i64) -> i64 { a.saturating_mul(b) }
+"#;
+    let prog = parse_prog(src);
+    let report = verify("test", &prog, &[]);
+    for ok in ["chk_u8_add", "chk_u64_sub", "chk_i64_mul", "sat_u64_mul", "sat_i64_mul"] {
+        assert!(report.proved.contains(ok), "{ok} should prove: {:?}", report.results.iter().find(|r| r.name == ok));
+    }
+    for bad in ["chk_u8_add_bad", "sat_i64_mul_bad"] {
+        let entry = report.results.iter().find(|r| r.name == bad).unwrap();
+        assert!(matches!(&entry.verdict, ContractVerdict::Broken { kind: "ensures", .. }), "{bad}: {:?}", entry.verdict);
+    }
+}
