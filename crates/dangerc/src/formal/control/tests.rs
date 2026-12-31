@@ -3723,3 +3723,39 @@ invariant ok: a < 2;
         assert!(!whole, "{src}\n{:?}", report.findings);
     }
 }
+
+#[test]
+fn euf_persists_preinterned_nodes_across_scopes() {
+    use super::solver::z3_dg::euf::EufSolver;
+    let mut euf = EufSolver::new();
+    let a = euf.intern("a", Vec::new());
+    let b = euf.intern("b", Vec::new());
+    let c = euf.intern("c", Vec::new());
+    let fa = euf.intern("f", vec![a]);
+    let fb = euf.intern("f", vec![b]);
+    let fc = euf.intern("f", vec![c]);
+    let nodes = euf.node_count();
+    assert_eq!(euf.scope_depth(), 0);
+
+    euf.push();
+    assert_eq!(euf.scope_depth(), 1);
+    assert!(euf.assert_eq(a, b, 1).is_ok());
+    assert!(euf.are_equal(fa, fb));
+    assert!(euf.assert_neq(fa, fb, 2).is_err());
+    euf.pop();
+
+    assert_eq!(euf.scope_depth(), 0);
+    assert!(!euf.are_equal(a, b));
+    assert!(!euf.are_equal(fa, fb));
+    assert_eq!(euf.node_count(), nodes);
+
+    euf.push();
+    assert!(euf.assert_eq(b, c, 3).is_ok());
+    assert!(euf.are_equal(fb, fc));
+    euf.pop();
+
+    assert_eq!(euf.scope_depth(), 0);
+    assert!(!euf.are_equal(b, c));
+    assert!(!euf.are_equal(fb, fc));
+    assert_eq!(euf.node_count(), nodes);
+}

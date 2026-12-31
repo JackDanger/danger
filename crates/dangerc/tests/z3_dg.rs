@@ -725,3 +725,49 @@ fn lia_reuses_tableau_across_dpll_rounds() {
     let check_core = format!("(reset)\n(declare-const a Int)\n(declare-const b Int)\n(declare-const c Int)\n(declare-const d Int)\n{core_asserts}(check-sat)\n");
     assert_eq!(verdicts(&z3(&check_core).unwrap()), vec!["unsat"], "invalid core {core_line}");
 }
+
+#[test]
+fn euf_persists_nodes_across_dpll_rounds() {
+    let z3 = |script: &str| {
+        let mut child = Command::new("z3").args(["-smt2", "-in"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
+        child.stdin.take()?.write_all(script.as_bytes()).ok()?;
+        Some(String::from_utf8(child.wait_with_output().ok()?.stdout).unwrap())
+    };
+    if z3("(check-sat)").is_none() {
+        return;
+    }
+    let script = r#"
+(reset)
+(declare-fun f (Int) Int)
+(declare-const a Int)
+(declare-const b Int)
+(declare-const c Int)
+(assert (or (= a b) (= b c)))
+(assert (or (= a c) (= b c)))
+(assert (= (f a) 1))
+(assert (or (= (f b) 2) (= (f c) 2)))
+(assert (not (= (f b) (f c))))
+(assert (or (not (= a b)) (not (= (f a) (f b)))))
+(assert (or (not (= b c)) (not (= (f b) (f c)))))
+(check-sat)
+(reset)
+(declare-fun f (Int) Int)
+(declare-const a Int)
+(declare-const b Int)
+(declare-const c Int)
+(assert (or (= a b) (= b c)))
+(assert (= (f a) 1))
+(assert (or (= (f b) 1) (= (f c) 2)))
+(assert (= (+ a b) 4))
+(assert (not (= a 0)))
+(assert (= (+ b c) 6))
+(check-sat)
+"#;
+    let verdicts = |out: &str| -> Vec<String> { out.lines().filter(|l| ["sat", "unsat", "unknown"].contains(l)).map(str::to_owned).collect() };
+    let ours = run_z3_dg(script);
+    let theirs = z3(script).unwrap();
+    let said = verdicts(&ours);
+    let expected = verdicts(&theirs);
+    assert_eq!(said, vec!["unsat", "sat"], "ours:\n{ours}");
+    assert_eq!(said, expected, "ours:\n{ours}\ntheirs:\n{theirs}");
+}
