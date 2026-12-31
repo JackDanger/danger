@@ -1,5 +1,6 @@
 // Copyright 2026 Jack Danger
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! Takes back what a program with no theorem promises of its numbers.
 //!
@@ -8,8 +9,10 @@
 //! before O3 each becomes the operation that wraps, which gives the same number wherever the promise
 //! holds.
 
+use base::ItemId;
 use mir::{
-    ArmBuf, BinaryOp, Body, BodyBuf, Function, Mode, PackedFunction, Rvalue, Statement, Ty,
+    Arm, ArmBuf, BinaryOp, Body, BodyBuf, Function, List, Local, Mode, Operand, PackedFunction, Rvalue,
+    Statement, Term, Ty, Walk,
 };
 use mir_library::{Bodies, Defined, Source};
 use pool::Pool;
@@ -70,58 +73,127 @@ fn wrapping(packed: &PackedFunction) -> Option<PackedFunction> {
     }))
 }
 
+/// What is written again already around the innermost body, which ends in one of these.
+#[derive(Drop)]
+enum Around<'a> {
+    Block(BodyBuf),
+    Loop(BodyBuf),
+    Storage(BodyBuf, Local, Ty),
+    Witness(BodyBuf, Operand, ItemId, List<'a, Term<'a>>, List<'a, Ty>),
+    /// With the other way.
+    Yes(BodyBuf, Operand, Body<'a>),
+    No(BodyBuf, Operand, BodyBuf),
+    Switch(Box<Arms<'a>>),
+}
+
+/// The arms of a switch. The innermost body is that of `keys`, or without them the last.
+#[derive(Drop)]
+struct Arms<'a> {
+    around: BodyBuf,
+    on: Operand,
+    written: ArmBuf,
+    keys: Option<List<'a, u128>>,
+    left: List<'a, Arm<'a>>,
+    last: Body<'a>,
+}
+
+impl<'a> Arms<'a> {
+    /// The next body to write.
+    fn next(&mut self) -> Body<'a> {
+        match self.left.next() {
+            Some(arm) => {
+                self.keys = Some(arm.keys);
+                arm.body
+            }
+            None => {
+                self.keys = None;
+                self.last.copy()
+            }
+        }
+    }
+}
+
 /// Returns whether any operation changed.
 #[partial]
 fn rewrite(body: &Body<'_>, out: &mut BodyBuf) -> bool {
     let mut changes = false;
-    for statement in body.clone() {
-        match statement {
-            Statement::Assign(to, value) => {
-                let (value, changed) = of_value(value);
-                changes |= changed;
-                out.push(&Statement::Assign(to, value));
+    let mut walk = Walk::new(body.copy());
+    'bodies: loop {
+        while let Some(statement) = walk.next() {
+            match statement {
+                Statement::Assign(to, value) => {
+                    let (value, changed) = of_value(value);
+                    changes |= changed;
+                    out.push(&Statement::Assign(to, value));
+                }
+                Statement::Cond(test, yes, no) => walk.enter(yes, Around::Yes(set_aside(out), test, no)),
+                Statement::Block(inner) => walk.enter(inner, Around::Block(set_aside(out))),
+                Statement::Loop(inner) => walk.enter(inner, Around::Loop(set_aside(out))),
+                Statement::WithStorage(pointer, ty, inner) => {
+                    walk.enter(inner, Around::Storage(set_aside(out), pointer, ty));
+                }
+                Statement::WithWitness(table, id, terms, variables, inner) => {
+                    walk.enter(inner, Around::Witness(set_aside(out), table, id, terms, variables));
+                }
+                Statement::Switch(on, arms, last) => {
+                    let mut all = Box::new(Arms {
+                        around: set_aside(out),
+                        on,
+                        written: ArmBuf::new(),
+                        keys: None,
+                        left: arms,
+                        last,
+                    });
+                    let first = all.next();
+                    walk.enter(first, Around::Switch(all));
+                }
+                other => out.push(&other),
             }
-            Statement::Cond(test, yes, no) => {
-                let (mut first, mut second) = (BodyBuf::new(), BodyBuf::new());
-                changes |= rewrite(&yes, &mut first);
-                changes |= rewrite(&no, &mut second);
-                out.push_cond(test, &mut first, &mut second);
-            }
-            Statement::Block(inner) => {
-                let mut own = BodyBuf::new();
-                changes |= rewrite(&inner, &mut own);
+        }
+        let Some(around) = walk.leave() else {
+            return changes;
+        };
+        let mut own = set_aside(out);
+        match around {
+            Around::Block(outer) => {
+                *out = outer;
                 out.push_block(&mut own);
             }
-            Statement::Loop(inner) => {
-                let mut own = BodyBuf::new();
-                changes |= rewrite(&inner, &mut own);
+            Around::Loop(outer) => {
+                *out = outer;
                 out.push_loop(&mut own);
             }
-            Statement::WithStorage(pointer, ty, inner) => {
-                let mut own = BodyBuf::new();
-                changes |= rewrite(&inner, &mut own);
+            Around::Storage(outer, pointer, ty) => {
+                *out = outer;
                 out.push_storage(pointer, ty, &mut own);
             }
-            Statement::WithWitness(table, id, terms, variables, inner) => {
-                let mut own = BodyBuf::new();
-                changes |= rewrite(&inner, &mut own);
+            Around::Witness(outer, table, id, terms, variables) => {
+                *out = outer;
                 out.push_witness(table, id, &terms, &variables, &mut own);
             }
-            Statement::Switch(on, arms, otherwise) => {
-                let mut all = ArmBuf::new();
-                for arm in arms {
-                    let mut own = BodyBuf::new();
-                    changes |= rewrite(&arm.body, &mut own);
-                    all.push_arm(arm.keys, &mut own);
-                }
-                let mut last = BodyBuf::new();
-                changes |= rewrite(&otherwise, &mut last);
-                out.push_switch(on, &mut all, &mut last);
+            Around::Yes(outer, test, no) => walk.enter(no, Around::No(outer, test, own)),
+            Around::No(outer, test, mut yes) => {
+                *out = outer;
+                out.push_cond(test, &mut yes, &mut own);
             }
-            other => out.push(&other),
+            Around::Switch(mut arms) => match arms.keys.take() {
+                Some(keys) => {
+                    arms.written.push_arm(keys, &mut own);
+                    let next = arms.next();
+                    walk.enter(next, Around::Switch(arms));
+                }
+                None => {
+                    let mut arms = Box::into_inner(arms);
+                    *out = arms.around;
+                    out.push_switch(arms.on, &mut arms.written, &mut own);
+                }
+            },
         }
     }
-    changes
+}
+
+fn set_aside(out: &mut BodyBuf) -> BodyBuf {
+    std::mem::replace(out, BodyBuf::new())
 }
 
 fn of_value(value: Rvalue<'_>) -> (Rvalue<'_>, bool) {

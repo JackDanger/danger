@@ -14,9 +14,9 @@ use crate::runtime::{is_word_type, rt_key};
 use base::ItemId;
 use layout::{Concrete, Environment, Types, View};
 use mir::{
-    AbortKind, BinaryOp, Body, BulkOp, Declaration, Entry, Format, Function, FunctionRef,
-    GenericArg, ImplConstant, IntTy, Intrinsic, Local, Mask, Operand, Place, Projection, Rvalue,
-    Statement, Ty, UnaryOp, VectorOp,
+    AbortKind, AllStatements, BinaryOp, Body, BulkOp, Declaration, Entry, Format, Function,
+    FunctionRef, GenericArg, ImplConstant, IntTy, Intrinsic, Local, Mask, Operand, Place, Projection,
+    Rvalue, Statement, Ty, UnaryOp, VectorOp,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -89,33 +89,15 @@ fn flip_cmp(op: BinaryOp) -> Option<BinaryOp> {
     }
 }
 
+/// How many bodies deep `is_dead_trap` and `unroll_stmts` look. They leave deeper code as it is.
+const DEEPEST_LOOK: u32 = 64;
+
 /// Conservative check: true if `body` might exit normally to an enclosing scope (`Return`/`Exit`/`Loop`).
 #[partial]
 fn body_may_escape(body: &Body<'_>) -> bool {
-    for stmt in body.clone() {
-        match stmt {
-            Statement::Return(_) | Statement::Exit(_) | Statement::Loop(_) => return true,
-            Statement::Block(inner) | Statement::WithStorage(_, _, inner) => {
-                if body_may_escape(&inner) {
-                    return true;
-                }
-            }
-            Statement::Cond(_, t, f) => {
-                if body_may_escape(&t) || body_may_escape(&f) {
-                    return true;
-                }
-            }
-            Statement::Switch(_, arms, otherwise) => {
-                if body_may_escape(&otherwise) {
-                    return true;
-                }
-                for arm in arms.clone() {
-                    if body_may_escape(&arm.body) {
-                        return true;
-                    }
-                }
-            }
-            _ => {}
+    for statement in AllStatements::new(body.copy()) {
+        if matches!(statement, Statement::Return(_) | Statement::Exit(_) | Statement::Loop(_)) {
+            return true;
         }
     }
     false
@@ -128,7 +110,11 @@ fn body_may_escape(body: &Body<'_>) -> bool {
 /// (including Rust/Rattle's `Location` construction + `panic_bounds_check` call followed by
 /// `Unreachable`) can never be entered at runtime and is eliminated.
 #[partial]
-fn is_dead_trap(body: &Body<'_>, fn_facts: Option<&FnProofFacts>) -> bool {
+fn is_dead_trap(body: &Body<'_>, fn_facts: Option<&FnProofFacts>, depth: u32) -> bool {
+    if depth > DEEPEST_LOOK {
+        return false;
+    }
+    let below = depth.wrapping_add(1);
     let Some(facts) = fn_facts else { return false; };
     if !facts.unreachable_trap && !facts.no_overflow {
         return false;
@@ -151,7 +137,7 @@ fn is_dead_trap(body: &Body<'_>, fn_facts: Option<&FnProofFacts>) -> bool {
                 return false;
             }
             Statement::Block(inner) | Statement::WithStorage(_, _, inner) => {
-                if is_dead_trap(&inner, fn_facts) {
+                if is_dead_trap(&inner, fn_facts, below) {
                     return true;
                 }
                 if !facts.unreachable_trap || body_may_escape(&inner) {
@@ -159,7 +145,7 @@ fn is_dead_trap(body: &Body<'_>, fn_facts: Option<&FnProofFacts>) -> bool {
                 }
             }
             Statement::Cond(_, t, f) => {
-                if is_dead_trap(&t, fn_facts) && is_dead_trap(&f, fn_facts) {
+                if is_dead_trap(&t, fn_facts, below) && is_dead_trap(&f, fn_facts, below) {
                     return true;
                 }
                 if !facts.unreachable_trap || body_may_escape(&t) || body_may_escape(&f) {
@@ -191,7 +177,12 @@ fn unroll_stmts(
     fn_facts: Option<&FnProofFacts>,
     count: &mut usize,
     max_stmts: usize,
+    depth: u32,
 ) -> bool {
+    if depth > DEEPEST_LOOK {
+        return false;
+    }
+    let below = depth.wrapping_add(1);
     for stmt in body.clone() {
         match stmt {
             Statement::Assign(_, _)
@@ -206,23 +197,23 @@ fn unroll_stmts(
                 }
             }
             Statement::Block(inner) => {
-                if !unroll_stmts(&inner, fn_facts, count, max_stmts) {
+                if !unroll_stmts(&inner, fn_facts, count, max_stmts, below) {
                     return false;
                 }
             }
             Statement::Cond(_, t, f) => {
-                let t_dead = is_dead_trap(&t, fn_facts);
-                let f_dead = is_dead_trap(&f, fn_facts);
+                let t_dead = is_dead_trap(&t, fn_facts, below);
+                let f_dead = is_dead_trap(&f, fn_facts, below);
                 if !t_dead && !f_dead {
                     *count = count.wrapping_add(1);
                     if *count > max_stmts {
                         return false;
                     }
                 }
-                if !t_dead && !unroll_stmts(&t, fn_facts, count, max_stmts) {
+                if !t_dead && !unroll_stmts(&t, fn_facts, count, max_stmts, below) {
                     return false;
                 }
-                if !f_dead && !unroll_stmts(&f, fn_facts, count, max_stmts) {
+                if !f_dead && !unroll_stmts(&f, fn_facts, count, max_stmts, below) {
                     return false;
                 }
             }
@@ -2731,10 +2722,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 return self.emit_body(f_body, cur_depth);
             }
         }
-        if is_dead_trap(t_body, self.fn_facts) {
+        if is_dead_trap(t_body, self.fn_facts, 0) {
             return self.emit_body(f_body, cur_depth);
         }
-        if is_dead_trap(f_body, self.fn_facts) {
+        if is_dead_trap(f_body, self.fn_facts, 0) {
             return self.emit_body(t_body, cur_depth);
         }
         let end = self.b.new_label();
@@ -3110,7 +3101,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         .unwrap_or(false)
                     {
                         let mut count: usize = 0;
-                        if unroll_stmts(&inner, self.fn_facts, &mut count, 48) {
+                        if unroll_stmts(&inner, self.fn_facts, &mut count, 48, 0) {
                             if count <= 16 { 4 } else { 2 }
                         } else {
                             1
