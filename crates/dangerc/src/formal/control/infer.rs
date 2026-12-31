@@ -193,16 +193,50 @@ fn instances(terms: &mut Terms, system: &System<'_>, (view, state): (&View, &Sta
 
 /// Adds the messages and set elements that some term below `roots` reads.
 fn named(terms: &Terms, groups: &BTreeMap<T, String>, roots: &[T], out: &mut Keys) -> bool {
+    let found = terms.keys(roots);
+    named_from(found.iter().map(|(m, k)| (*m, k.as_slice())), groups, out)
+}
+
+fn named_from<'a>(reads: impl Iterator<Item = (T, &'a [T])>, groups: &BTreeMap<T, String>, out: &mut Keys) -> bool {
     let mut grew = false;
-    for (map, key) in terms.keys(roots) {
+    for (map, key) in reads {
         let Some(group) = groups.get(&map) else { continue };
         let keys = out.entry(group.clone()).or_default();
-        if keys.len() < KEYS && !keys.contains(&key) {
-            keys.push(key);
+        if keys.len() < KEYS && !keys.iter().any(|k| k.as_slice() == key) {
+            keys.push(key.to_vec());
             grew = true;
         }
     }
     grew
+}
+
+fn merge_sorted_keys<'a>(a: &'a [(T, T, Vec<T>)], b: &'a [(T, T, Vec<T>)]) -> Vec<(T, &'a [T])> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].0.cmp(&b[j].0) {
+            std::cmp::Ordering::Less => {
+                out.push((a[i].1, a[i].2.as_slice()));
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push((b[j].1, b[j].2.as_slice()));
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.push((a[i].1, a[i].2.as_slice()));
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    for (_, map, key) in &a[i..] {
+        out.push((*map, key.as_slice()));
+    }
+    for (_, map, key) in &b[j..] {
+        out.push((*map, key.as_slice()));
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1435,7 +1469,12 @@ impl Search<'_, '_> {
             let mut net_roots = roots.clone();
             net_roots.extend(&given);
             let asked: Vec<T> = sides.iter().flatten().map(|s| s.unless).collect();
-            let met = if mail && !asked.is_empty() { system.world.mail.witnesses(&system.world, &mut self.terms, &pre, &asked, &mut keys, &mut BTreeSet::new()) } else { Vec::new() };
+            let met = if mail && !asked.is_empty() {
+                let read = self.terms.keys(&asked);
+                system.world.mail.witnesses_from(&system.world, &mut self.terms, &pre, read.iter().map(|(m, k)| (*m, k.as_slice())), &mut keys, &mut BTreeSet::new())
+            } else {
+                Vec::new()
+            };
             let mut network = self.network(&pre, &keys, &net_roots)?;
             network.extend(met);
             Assumed { known: vec![None; self.goals.len()], members: Vec::new(), network, spilled: Vec::new() }
@@ -1576,6 +1615,10 @@ impl Search<'_, '_> {
         let mut known: Vec<Option<T>> = Vec::new();
         let (mut told, mut witnessed) = (BTreeSet::new(), Vec::new());
         let (mut spilled, mut members) = (Vec::new(), Vec::new());
+        let mut seen_bits = Vec::new();
+        let mut found_keys = Vec::new();
+        let mut root_keys = Vec::new();
+        self.terms.keys_into(roots, &mut Vec::new(), &mut root_keys);
         for _ in 0..NAMED {
             known.clear();
             members.clear();
@@ -1602,10 +1645,18 @@ impl Search<'_, '_> {
                     }
                 });
             }
-            let mut read: Vec<T> = known.iter().flatten().copied().collect();
-            let named = named(&self.terms, groups, &read, keys);
-            read.extend(roots);
-            let found = system.world.mail.witnesses(&system.world, &mut self.terms, pre, &read, keys, &mut told);
+            let read: Vec<T> = known.iter().flatten().copied().collect();
+            self.terms.keys_into(&read, &mut seen_bits, &mut found_keys);
+            let named = named_from(found_keys.iter().map(|(_, m, k)| (*m, k.as_slice())), groups, keys);
+            let merged = merge_sorted_keys(&found_keys, &root_keys);
+            let found = system.world.mail.witnesses_from(
+                &system.world,
+                &mut self.terms,
+                pre,
+                merged.iter().copied(),
+                keys,
+                &mut told,
+            );
             let grew = named || !found.is_empty();
             witnessed.extend(found);
             if !grew {

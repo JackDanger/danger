@@ -249,7 +249,7 @@ impl Terms {
     }
 
     pub fn name_of(&self, t: T) -> Option<&str> {
-        self.names.iter().find(|(n, _)| *n == t).map(|(_, name)| name.as_str())
+        self.names.binary_search_by_key(&t, |(n, _)| *n).ok().map(|k| self.names[k].1.as_str())
     }
 
     /// Whether `t` is a constant whose value the script does not fix.
@@ -781,6 +781,12 @@ impl Terms {
         self.and(&parts)
     }
 
+    /// Equality of selected positions in `a` and `b` without allocating intermediate key slices.
+    pub fn same_at(&mut self, a: &[T], b: &[T], at: &[usize]) -> T {
+        let parts: Vec<T> = at.iter().map(|&p| self.eq(a[p], b[p])).collect();
+        self.and(&parts)
+    }
+
     pub fn get(&mut self, map: T, key: &[T]) -> T {
         if let Some(&t) = self.found.get(&(map, key.to_vec())) {
             return t;
@@ -813,26 +819,51 @@ impl Terms {
 
     /// The unknown maps that some term below `roots` reads, each with the key it reads.
     pub fn keys(&self, roots: &[T]) -> Vec<(T, Vec<T>)> {
-        let mut seen = Set::default();
-        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        let mut found = Vec::new();
+        self.keys_into(roots, &mut seen, &mut found);
+        found.into_iter().map(|(_, map, key)| (map, key)).collect()
+    }
+
+    /// Incremental version of [`Self::keys`]: skips any term already marked in `seen` and keeps
+    /// `found` sorted by term ID so repeated calls over growing `roots` walk each node once.
+    pub(super) fn keys_into(&self, roots: &[T], seen: &mut Vec<u64>, found: &mut Vec<(T, T, Vec<T>)>) {
+        if roots.is_empty() {
+            return;
+        }
+        let max = roots.iter().copied().max().unwrap() as usize;
+        let words = (max >> 6) + 1;
+        if seen.len() < words {
+            seen.resize(words, 0);
+        }
+        let before = found.len();
         let mut stack = roots.to_vec();
         while let Some(t) = stack.pop() {
-            if !seen.insert(t) {
+            let idx = t as usize;
+            let bit = 1u64 << (idx & 63);
+            if seen[idx >> 6] & bit != 0 {
                 continue;
             }
-            if let Node::App(op, args) = &self.nodes[t as usize].0 {
+            seen[idx >> 6] |= bit;
+            if let Node::App(op, args) = &self.nodes[idx].0 {
                 if op == "get" {
-                    out.push((t, args[0], args[1..].to_vec()));
+                    found.push((t, args[0], args[1..].to_vec()));
                 }
                 stack.extend(args);
             }
         }
-        out.sort_unstable();
-        out.into_iter().map(|(_, map, key)| (map, key)).collect()
+        if found.len() != before {
+            found.sort_unstable();
+        }
     }
 
     /// The constants that `t` depends on, and what a `lambda` in it binds.
     pub fn free(&self, t: T) -> Vec<T> {
+        match &self.nodes[t as usize].0 {
+            Node::Var(_) => return vec![t],
+            Node::Bool(_) | Node::Bv(..) | Node::Int(_) => return Vec::new(),
+            _ => {}
+        }
         let (mut seen, mut out, mut stack) = (Set::default(), Vec::new(), vec![t]);
         while let Some(t) = stack.pop() {
             if !seen.insert(t) {
@@ -884,6 +915,15 @@ impl Terms {
 
     /// Every index that some `select` below `roots` reads.
     pub fn indexes(&self, roots: &[T]) -> Vec<T> {
+        if roots.is_empty()
+            || (roots.len() == 1
+                && matches!(
+                    self.nodes[roots[0] as usize].0,
+                    Node::Bool(_) | Node::Bv(..) | Node::Int(_) | Node::Var(_)
+                ))
+        {
+            return Vec::new();
+        }
         let mut seen = Set::default();
         let mut out = Vec::new();
         let mut stack = roots.to_vec();
@@ -1102,8 +1142,42 @@ impl Terms {
     }
 
     /// Whether `t` is `of` or below it.
-    pub fn reads(&self, of: T, t: T) -> bool {
-        self.below(&[of]).0.contains(&t)
+    pub fn reads(&self, of: T, target: T) -> bool {
+        if of == target {
+            return true;
+        }
+        if of < target {
+            return false;
+        }
+        let mut seen = Set::default();
+        let mut stack = vec![of];
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            match &self.nodes[t as usize].0 {
+                Node::App(_, args) => {
+                    for &a in args {
+                        if a == target {
+                            return true;
+                        }
+                        if a > target {
+                            stack.push(a);
+                        }
+                    }
+                }
+                Node::Constant(v) | Node::Lambda(_, v) => {
+                    if *v == target {
+                        return true;
+                    }
+                    if *v > target {
+                        stack.push(*v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Every term below `roots`, and those that a lambda binds.
@@ -1583,7 +1657,8 @@ impl Terms {
     /// Adds the terms that `copy` made since it was made of these, when there were `from` of them, in the order in
     /// which it made them. A constant that it made up becomes another one here.
     pub fn absorb(&mut self, copy: &Terms, from: usize) -> Renamed {
-        let mut names = copy.names.iter().filter(|(t, _)| *t as usize >= from);
+        let first_name = copy.names.partition_point(|(t, _)| (*t as usize) < from);
+        let mut names = copy.names[first_name..].iter();
         let mut now = Renamed { from, to: Vec::with_capacity(copy.len() - from) };
         for t in from..copy.len() {
             let (node, sort) = &copy.nodes[t];

@@ -508,8 +508,7 @@ impl Mail {
                     }
                     out.push(terms.cmp("bvule", one, all));
                     for (m, other) in keys.iter().enumerate().take(n) {
-                        let part = |key: &[T]| -> Vec<T> { t.keep.iter().map(|p| key[*p]).collect() };
-                        let (alike, same) = (terms.same(&part(key), &part(other)), terms.same(key, other));
+                        let (alike, same) = (terms.same_at(key, other, &t.keep), terms.same(key, other));
                         let apart = terms.not(same);
                         let both = terms.and(&[alike, apart]);
                         let rest = terms.bin("bvsub", all, waits[m]);
@@ -849,8 +848,7 @@ impl Mail {
     /// message, unknown until now, joins `known`. `told` holds the totals already seen. Where the state
     /// keeps an order, one that a process sent matters even if nothing reads that, since it was received or
     /// still waits.
-    pub fn witnesses(&self, world: &World, terms: &mut Terms, state: &State, roots: &[T], known: &mut Keys, told: &mut BTreeSet<(usize, Vec<T>)>) -> Vec<T> {
-        let read = terms.keys(roots);
+    pub fn witnesses_from<'a>(&self, world: &World, terms: &mut Terms, state: &State, read: impl Iterator<Item = (T, &'a [T])> + Clone, known: &mut Keys, told: &mut BTreeSet<(usize, Vec<T>)>) -> Vec<T> {
         let mut out = Vec::new();
         for (k, t) in self.tracked.iter().enumerate() {
             let f = &self.families[t.family];
@@ -861,7 +859,7 @@ impl Mail {
             }
             let parts: Vec<Vec<T>> = match state.globals[&self.name(world, k)] {
                 _ if posted => state.slots.iter().filter(|s| f.senders.contains(&s.set)).map(|s| vec![terms.bv(8, s.set as u64), s.index]).collect(),
-                Val::Map(map) => read.iter().filter(|(m, _)| *m == map).map(|(_, key)| key.clone()).collect(),
+                Val::Map(map) => read.clone().filter(|(m, _)| *m == map).map(|(_, key)| key.to_vec()).collect(),
                 _ => vec![Vec::new()],
             };
             for part in parts {
