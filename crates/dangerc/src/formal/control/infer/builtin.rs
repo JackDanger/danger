@@ -16,7 +16,7 @@ use super::super::steps::{element, held, Locks, Stop, System, LATE};
 use super::super::term::{Env, Scalar, Set, Sort, Terms, Value, T};
 use super::super::facts::{view, watched, Atom, Fact, Keys, Order, Shape, Who, Word};
 use super::{all_instances, claim, instances, parts, Assumed, Case, Goal, Leans, Overflow, Search};
-use super::ask::Question;
+use super::ask::{Prepared, Question};
 
 /// The numbers that a word is compared with while an answer is due.
 const LITERALS: usize = 6;
@@ -683,11 +683,16 @@ impl Search<'_, '_> {
     /// `roots` or the message that `mover` takes name, and those that what is known of them names. It
     /// says less than what is true, never more. Those messages are left in `keys`.
     pub(super) fn around(&mut self, state: &State, mover: Option<&Stop>, known: &Known<'_>, roots: &[T], overflow: Overflow, keys: &mut Keys) -> Result<Vec<T>, Halt> {
+        let groups = self.system.world.mail.groups(state);
+        self.around_with(state, mover, &groups, known, roots, overflow, keys)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn around_with(&mut self, state: &State, mover: Option<&Stop>, groups: &BTreeMap<T, String>, known: &Known<'_>, roots: &[T], overflow: Overflow, keys: &mut Keys) -> Result<Vec<T>, Halt> {
         let system = self.system;
         if !system.partial() {
             return self.holds(state, known, roots);
         }
-        let groups = system.world.mail.groups(state);
         if mover.is_none() {
             for (group, more) in &self.generic {
                 keys.entry(group.clone()).or_default().extend(more.iter().cloned());
@@ -701,13 +706,14 @@ impl Search<'_, '_> {
         for slot in (0..state.slots.len()).filter(|k| mover.is_none_or(|m| m.slot == *k)) {
             out.extend(self.working_on(state, slot, keys)?);
         }
-        super::named(&self.terms, &groups, roots, keys);
+        super::named(&self.terms, groups, roots, keys);
         let mut at = self.places(roots, &[]);
         at.extend(self.cells());
-        let Assumed { known: claims, network, .. } = self.assumed(state, roots, keys, &at, overflow)?;
+        let now = watched(&mut self.terms, system, state);
+        let counts: Vec<Option<T>> = self.covers.iter().map(|c| c.as_ref().and_then(|c| c.bound(&mut self.terms, system, (&now, state)))).collect();
+        let Assumed { known: claims, network, .. } = self.assumed_with(state, groups, &counts, roots, keys, &at, overflow, super::Among::All)?;
         out.extend(network);
         out.extend(claims.into_iter().zip(known.proving).filter(|(_, proving)| **proving).filter_map(|(claim, _)| claim));
-        let now = watched(&mut self.terms, system, state);
         if let Some(leans) = &mut self.leans {
             leans.of.clear();
         }
@@ -798,15 +804,29 @@ impl Search<'_, '_> {
         let mut z3 = self.solver()?;
         let mut given = given;
         let mut sites = sites;
+        let mut prep: Option<Prepared> = None;
         if self.system.partial() {
             // Few of the hypotheses usually tell. What is left is asked with all of them.
             while let Some((site, rest)) = sites.split_first() {
-                let safe = self.terms.not(site.when);
-                if !told(gaps, site) && !self.little(&mut z3, base, &given, safe)? {
-                    break;
+                if !told(gaps, site) && self.terms.as_bool(site.when) != Some(false) {
+                    let safe = self.terms.not(site.when);
+                    let shown = if self.leans.is_none() {
+                        let p = prep.get_or_insert_with(|| self.prepare(base, &given));
+                        let res = self.judged_prepared(&mut z3, base, &given, p, safe).map(|(v, _)| v == Verdict::Unsat);
+                        if matches!(res, Err(Halt::Work)) { Ok(false) } else { res }
+                    } else {
+                        self.little(&mut z3, base, &given, safe)
+                    };
+                    if !shown? {
+                        break;
+                    }
                 }
-                if site.kind == Kind::Panic || (site.kind == Kind::Overflow && overflow == Overflow::Excluded) {
+                if (site.kind == Kind::Panic || (site.kind == Kind::Overflow && overflow == Overflow::Excluded))
+                    && self.terms.as_bool(site.when) != Some(false)
+                {
+                    let safe = self.terms.not(site.when);
                     given.push(safe);
+                    prep = None;
                 }
                 sites = rest;
             }
@@ -895,6 +915,87 @@ impl Search<'_, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn passes_independent(&mut self, given: &[T], base: &[T], sites: &[Site], shown: bool, gaps: &mut Vec<Gap>, where_at: &str) -> Result<(), Halt> {
+        if sites.is_empty() {
+            return Ok(());
+        }
+        let mut z3 = self.solver()?;
+        let unresolved: Vec<&Site> = if self.system.partial() {
+            let prep = self.leans.is_none().then(|| self.prepare(base, given));
+            let mut left = Vec::new();
+            for site in sites {
+                if told(gaps, site) || self.terms.as_bool(site.when) == Some(false) {
+                    continue;
+                }
+                let safe = self.terms.not(site.when);
+                let ok = if let Some(p) = &prep {
+                    let res = self.judged_prepared(&mut z3, base, given, p, safe).map(|(v, _)| v == Verdict::Unsat);
+                    if matches!(res, Err(Halt::Work)) { Ok(false) } else { res }
+                } else {
+                    self.little(&mut z3, base, given, safe)
+                }?;
+                if !ok {
+                    left.push(site);
+                }
+            }
+            left
+        } else {
+            sites.iter().filter(|s| !told(gaps, s) && self.terms.as_bool(s.when) != Some(false)).collect()
+        };
+        if unresolved.is_empty() {
+            self.solvers.lock().unwrap().push(z3);
+            return Ok(());
+        }
+        z3.reset()?;
+        let mut declared = Set::default();
+        if let Err(err) = self.assume(&mut z3, given, &mut declared) {
+            self.solvers.lock().unwrap().push(z3);
+            return match err {
+                Halt::Work => {
+                    for site in unresolved {
+                        if !told(gaps, site) {
+                            gaps.push(work_gap(site, where_at));
+                        }
+                    }
+                    Ok(())
+                }
+                halt => Err(halt),
+            };
+        }
+        for site in unresolved {
+            if told(gaps, site) {
+                continue;
+            }
+            let safe = self.terms.not(site.when);
+            let mut hit_work = false;
+            let example = match self.refute(&mut z3, &[safe], &mut declared) {
+                Ok(Verdict::Unsat) => None,
+                Ok(Verdict::Sat) if shown => Some(self.example(&mut z3, &declared).ok().flatten()),
+                Err(Halt::Work) => {
+                    hit_work = true;
+                    Some(None)
+                }
+                Ok(_) => Some(None),
+                Err(Halt::Failed(why)) if died(&why) => {
+                    z3 = self.solver()?;
+                    z3.reset()?;
+                    declared.clear();
+                    self.assume(&mut z3, given, &mut declared)?;
+                    z3.send("(push)\n")?;
+                    Some(None)
+                }
+                Err(halt) => return Err(halt),
+            };
+            z3.send("(pop)\n")?;
+            if let Some(example) = example {
+                gaps.push(if hit_work { work_gap(site, where_at) } else { gap(site, example) });
+            }
+        }
+        self.solvers.lock().unwrap().push(z3);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn builtins(
         &mut self,
         start: &Case,
@@ -908,6 +1009,7 @@ impl Search<'_, '_> {
         let system = self.system;
         let (reached, unread) = self.walked();
         let known = Known { pool, alive, proving };
+        let groups = system.world.mail.groups(&system.state);
         let mut gaps: Vec<Gap> = Vec::new();
         // A check in `aux` code speaks only for the claim that code which nobody can read leaves open already. What
         // may overflow or panic is asked all the same, since the proof of another claim says so.
@@ -922,13 +1024,16 @@ impl Search<'_, '_> {
             if stop.sites.is_empty() || (system.world.procs[set].symbolic && !first) {
                 continue;
             }
+            let stop_sites = asked(&stop.sites);
+            if stop_sites.is_empty() || stop_sites.iter().all(|s| self.terms.as_bool(s.when) == Some(false) || told(&mut gaps, s)) {
+                continue;
+            }
             let mut here = system.state.clone();
             here.slots[stop.slot].pc = self.terms.bv(16, stop.from as u64);
-            let mut roots: Vec<T> = stop.sites.iter().map(|s| s.when).collect();
+            let mut roots: Vec<T> = stop_sites.iter().map(|s| s.when).collect();
             roots.extend(&stop.facts);
             let label = self.step_label(stop);
-            let stop_sites = asked(&stop.sites);
-            let mut given = match self.around(&here, Some(stop), &known, &roots, overflow, &mut Keys::new()) {
+            let mut given = match self.around_with(&here, Some(stop), &groups, &known, &roots, overflow, &mut Keys::new()) {
                 Ok(given) => given,
                 Err(Halt::Work) => {
                     for site in &stop_sites {
@@ -945,7 +1050,7 @@ impl Search<'_, '_> {
             given.extend(stop.here.iter().chain(&stop.facts));
             self.passes(given, &base, &stop_sites, true, overflow, &mut gaps, &label)?;
         }
-        let evaluated = match self.predicates(start, cases, &known, overflow, &mut gaps) {
+        let evaluated = match self.predicates(start, cases, &groups, &known, overflow, &mut gaps) {
             Ok(eval) => eval,
             Err(Halt::Work) => BTreeSet::new(),
             Err(halt) => return Err(halt),
@@ -970,7 +1075,7 @@ impl Search<'_, '_> {
         }
         let stuck = match reached.get(&Id::Deadlock) {
             Some(gap) => vec![gap.clone()],
-            None => match self.stuck(&known, overflow) {
+            None => match self.stuck(&groups, &known, overflow) {
                 Ok(gaps) => gaps,
                 Err(Halt::Work) => vec![Gap { line: None, kind: None, real: false, pumped: false, sure: false, reason: "could not check deadlock before the work limit".into(), example: None, values: Vec::new() }],
                 Err(halt) => return Err(halt),
@@ -985,7 +1090,7 @@ impl Search<'_, '_> {
     ///
     /// Up to the first overflow, all that is known of a state rests on the claims not overflowing
     /// there. So that is shown from the state before, or from what the program starts with.
-    fn predicates(&mut self, start: &Case, cases: &[Case], known: &Known<'_>, overflow: Overflow, gaps: &mut Vec<Gap>) -> Result<BTreeSet<Kind>, Halt> {
+    fn predicates(&mut self, start: &Case, cases: &[Case], groups: &BTreeMap<T, String>, known: &Known<'_>, overflow: Overflow, gaps: &mut Vec<Gap>) -> Result<BTreeSet<Kind>, Halt> {
         let system = self.system;
         let state = system.state.clone();
         let mut sites = Vec::new();
@@ -1013,13 +1118,13 @@ impl Search<'_, '_> {
             gaps.push(Gap { line: None, kind: None, real: false, pumped: false, sure: false, reason: format!("{name} is only explored"), example: None, values: Vec::new() });
         }
         evaluated.extend(sites.iter().map(|s| s.kind));
+        let mut seen_sites = BTreeSet::new();
+        sites.retain(|s| self.terms.as_bool(s.when) != Some(false) && !told(gaps, s) && seen_sites.insert((s.line, s.kind, s.when)));
         if !sites.is_empty() {
             let roots: Vec<T> = sites.iter().map(|s| s.when).collect();
-            match self.around(&state, None, known, &roots, overflow, &mut Keys::new()) {
+            match self.around_with(&state, None, groups, known, &roots, overflow, &mut Keys::new()) {
                 Ok(given) => {
-                    for site in sites {
-                        self.passes(given.clone(), &system.shape, &[site], true, overflow, gaps, " in a predicate")?;
-                    }
+                    self.passes_independent(&given, &system.shape, &sites, true, gaps, " in a predicate")?;
                 }
                 Err(Halt::Work) => {
                     for site in &sites {
@@ -1045,20 +1150,19 @@ impl Search<'_, '_> {
                 .chain(&case.spilled)
                 .cloned()
                 .collect();
-            risky.retain(|site| !told(gaps, site));
+            let mut seen_risky = BTreeSet::new();
+            risky.retain(|s| self.terms.as_bool(s.when) != Some(false) && !told(gaps, s) && seen_risky.insert((s.line, s.kind, s.when)));
             if !risky.is_empty() {
                 let base: Vec<T> = when.iter().chain(&system.shape).copied().collect();
                 let given = self.hypotheses(case, base.clone(), known.alive, known.proving);
-                for site in risky {
-                    self.passes(given.clone(), &base, &[site], true, overflow, gaps, " in a predicate")?;
-                }
+                self.passes_independent(&given, &base, &risky, true, gaps, " in a predicate")?;
             }
         }
         Ok(evaluated)
     }
 
     /// Shows that no state satisfying what is known leaves every process waiting.
-    fn stuck(&mut self, known: &Known<'_>, overflow: Overflow) -> Result<Vec<Gap>, Halt> {
+    fn stuck(&mut self, groups: &BTreeMap<T, String>, known: &Known<'_>, overflow: Overflow) -> Result<Vec<Gap>, Halt> {
         let system = self.system;
         let state = system.state.clone();
         let mut given = Vec::new();
@@ -1070,7 +1174,7 @@ impl Search<'_, '_> {
         }
         let roots = given.clone();
         let mut keys = Keys::new();
-        given.extend(self.around(&state, None, known, &roots, overflow, &mut keys)?);
+        given.extend(self.around_with(&state, None, groups, known, &roots, overflow, &mut keys)?);
         given.extend(self.unanswered(&state, &keys)?);
         given.extend(system.witnesses.single(&mut self.terms, &state));
         let mut z3 = self.solver()?;

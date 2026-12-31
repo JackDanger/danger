@@ -759,10 +759,7 @@ impl Mail {
         if out.len() == self.families.len() || roots.is_empty() {
             return out;
         }
-        let mut free = super::term::Set::default();
-        for &r in roots {
-            free.extend(terms.free(r));
-        }
+        let free = terms.free_all(roots);
         for f in 0..self.families.len() {
             if out.contains(&f) {
                 continue;
@@ -1952,7 +1949,11 @@ impl<'w> Eval<'w> {
                     let mut guards = guards;
                     let mut key = key;
                     if *at == 2 {
-                        guards.push(self.terms.eq(key[1], number));
+                        let same_set = self.terms.eq(key[1], number);
+                        if self.terms.as_bool(same_set) == Some(false) {
+                            continue;
+                        }
+                        guards.push(same_set);
                         key[1] = number;
                     }
                     let Some(name) = name else {
@@ -1967,7 +1968,13 @@ impl<'w> Eval<'w> {
                         continue;
                     }
                     for (exists, index) in &members {
+                        if self.terms.as_bool(*exists) == Some(false) {
+                            continue;
+                        }
                         let here = self.terms.eq(key[*at], *index);
+                        if self.terms.as_bool(here) == Some(false) {
+                            continue;
+                        }
                         let (mut key, mut guards, mut bound) = (key.clone(), guards.clone(), bound.clone());
                         guards.extend([here, *exists]);
                         key[*at] = *index;
@@ -2002,6 +2009,9 @@ impl<'w> Eval<'w> {
                 let fits = self.fits(&pattern, &message, &mut bound, line)?;
                 guards.push(fits);
                 let guard = self.terms.and(&guards);
+                if matches!(self.reading, Reading::Assume(_)) && self.terms.as_bool(guard) == Some(false) {
+                    continue;
+                }
                 let (sites, scopes, seeking) = (self.sites.len(), self.scopes.len(), self.seeking);
                 self.scopes.push(bound);
                 self.depth = before;

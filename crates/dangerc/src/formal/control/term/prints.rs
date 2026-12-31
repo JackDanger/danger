@@ -5,14 +5,17 @@
 
 use std::collections::HashMap;
 
-use super::{Node, Numbered, Scalar, Sort, Terms, T};
+use super::{Node, Scalar, Sort, Terms, T};
 
 /// Operators whose arguments are kept in the order of their numbers, or that read the same in any order.
 const ANY_ORDER: [&str; 9] = ["and", "or", "=", "distinct", "bvadd", "bvmul", "bvand", "bvor", "bvxor"];
 
 #[derive(Clone, Default)]
 pub struct Prints {
-    of: HashMap<T, u64, Numbered>,
+    vals: Vec<u64>,
+    has: Vec<u64>,
+    stack: Vec<T>,
+    parts: Vec<u64>,
     /// How many of [`Terms::names`] were read, and how often each name was among them.
     read: usize,
     times: HashMap<String, u64>,
@@ -42,40 +45,75 @@ fn sorted(sort: Sort) -> u64 {
 }
 
 impl Prints {
-    pub fn of(&mut self, terms: &Terms, t: T) -> u64 {
-        for (var, name) in &terms.names[self.read..] {
-            let times = self.times.entry(name.clone()).or_default();
-            *times += 1;
-            self.of.insert(*var, mixed(mixed(spelled(name), *times), sorted(terms.sort(*var))));
+    #[inline]
+    fn get(&self, t: T) -> Option<u64> {
+        let idx = t as usize;
+        let word = *self.has.get(idx >> 6)?;
+        ((word & (1u64 << (idx & 63))) != 0).then(|| self.vals[idx])
+    }
+
+    #[inline]
+    fn set(&mut self, t: T, val: u64) {
+        let idx = t as usize;
+        if self.vals.len() <= idx {
+            self.vals.resize(idx + 1, 0);
         }
-        self.read = terms.names.len();
-        let mut left = vec![t];
-        while let Some(&t) = left.last() {
-            if self.of.contains_key(&t) {
-                left.pop();
+        let w = idx >> 6;
+        if self.has.len() <= w {
+            self.has.resize(w + 1, 0);
+        }
+        self.vals[idx] = val;
+        self.has[w] |= 1u64 << (idx & 63);
+    }
+
+    pub fn of(&mut self, terms: &Terms, t: T) -> u64 {
+        if self.read < terms.names.len() {
+            for (var, name) in &terms.names[self.read..] {
+                let count = {
+                    let times = self.times.entry(name.clone()).or_default();
+                    *times += 1;
+                    *times
+                };
+                self.set(*var, mixed(mixed(spelled(name), count), sorted(terms.sort(*var))));
+            }
+            self.read = terms.names.len();
+        }
+        if let Some(v) = self.get(t) {
+            return v;
+        }
+        self.stack.clear();
+        self.stack.push(t);
+        while let Some(&cur) = self.stack.last() {
+            if self.get(cur).is_some() {
+                self.stack.pop();
                 continue;
             }
-            let under: &[T] = match &terms.nodes[t as usize].0 {
+            let under: &[T] = match &terms.nodes[cur as usize].0 {
                 Node::App(_, args) => args,
                 Node::Constant(a) => std::slice::from_ref(a),
                 Node::Lambda(a, b) => &[*a, *b],
                 _ => &[],
             };
-            let before = left.len();
-            left.extend(under.iter().copied().filter(|a| !self.of.contains_key(a)));
-            if left.len() == before {
-                let print = self.made(terms, t, under);
-                self.of.insert(t, print);
-                left.pop();
+            let before = self.stack.len();
+            for &a in under {
+                if self.get(a).is_none() {
+                    self.stack.push(a);
+                }
+            }
+            if self.stack.len() == before {
+                let print = Self::made(terms, &self.vals, &mut self.parts, cur, under);
+                self.set(cur, print);
+                self.stack.pop();
             }
         }
-        self.of[&t]
+        self.vals[t as usize]
     }
 
     /// The name of `t` from those of the terms `under` it.
-    fn made(&self, terms: &Terms, t: T, under: &[T]) -> u64 {
+    fn made(terms: &Terms, vals: &[u64], parts: &mut Vec<u64>, t: T, under: &[T]) -> u64 {
         let (node, sort) = &terms.nodes[t as usize];
-        let mut parts: Vec<u64> = under.iter().map(|a| self.of[a]).collect();
+        parts.clear();
+        parts.extend(under.iter().map(|&a| vals[a as usize]));
         let kind = match node {
             Node::Bool(b) => u64::from(*b),
             Node::Bv(_, value) => mixed(2, *value),
@@ -90,7 +128,7 @@ impl Prints {
             Node::Constant(_) => 4,
             Node::Lambda(..) => 5,
         };
-        parts.into_iter().fold(mixed(kind, sorted(*sort)), mixed)
+        parts.iter().copied().fold(mixed(kind, sorted(*sort)), mixed)
     }
 }
 

@@ -238,7 +238,7 @@ pub struct Live {
 impl Live {
     pub fn new(terms: &Terms, system: &System<'_>, claims: &[T]) -> Self {
         let now = view(terms, &system.state);
-        let claimed: Set = claims.iter().flat_map(|t| terms.free(*t)).collect();
+        let claimed: Set = terms.free_all(claims);
         let mut by_set: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
         for (slot, of) in now.slots.iter().zip(&system.state.slots) {
             let named = slot.locals.iter().filter(|(n, l)| claimed.contains(&l.0) || n.starts_with("__added_"));

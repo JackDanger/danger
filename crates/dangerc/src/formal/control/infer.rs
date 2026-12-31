@@ -679,7 +679,7 @@ struct Heard {
 
 /// Which claims are read as hypotheses.
 #[derive(Clone, Copy)]
-enum Among {
+pub(super) enum Among {
     All,
     /// All but the lemmas after this one.
     Upto(usize),
@@ -1567,20 +1567,25 @@ impl Search<'_, '_> {
     }
 
     /// What goal `g` says as a hypothesis of `state`.
-    fn heard(&mut self, state: &State, g: usize, at: &[T], keys: &Keys, overflow: Overflow) -> Parsed<Claim> {
-        let place = self.heard.iter().position(|h| h.overflow == overflow && h.state == *state).unwrap_or_else(|| {
-            if self.heard.len() == HEARD {
-                self.heard.remove(0);
-            }
-            self.heard.push(Heard { state: state.clone(), overflow, goals: vec![Vec::new(); self.goals.len()] });
-            self.heard.len() - 1
-        });
-        if let Some((_, c)) = self.heard[place].goals[g].iter().find(|(cells, c)| (!c.used_cells || cells == at) && c.at(keys)) {
-            return Ok(c.clone());
+    fn heard_slot(&mut self, state: &State, overflow: Overflow) -> usize {
+        if let Some(place) = self.heard.iter().rposition(|h| h.overflow == overflow && h.state == *state) {
+            return place;
+        }
+        if self.heard.len() == HEARD {
+            self.heard.remove(0);
+        }
+        self.heard.push(Heard { state: state.clone(), overflow, goals: vec![Vec::new(); self.goals.len()] });
+        self.heard.len() - 1
+    }
+
+    fn heard_in(&mut self, place: usize, state: &State, g: usize, at: &[T], keys: &Keys, overflow: Overflow) -> Parsed<&Claim> {
+        if let Some(idx) = self.heard[place].goals[g].iter().position(|(cells, c)| (!c.used_cells || cells == at) && c.at(keys)) {
+            return Ok(&self.heard[place].goals[g][idx].1);
         }
         let c = claim(self.system, &mut self.terms, (state, None), &self.goals[g], Reading::Assume(at.to_vec()), overflow, (keys, &[]))?;
-        self.heard[place].goals[g].push((at.to_vec(), c.clone()));
-        Ok(c)
+        let bucket = &mut self.heard[place].goals[g];
+        bucket.push((at.to_vec(), c));
+        Ok(&bucket.last().expect("just pushed").1)
     }
 
     /// The claims and the network at `pre`, read at the messages in `keys` and at those that they
@@ -1619,6 +1624,7 @@ impl Search<'_, '_> {
         let mut found_keys = Vec::new();
         let mut root_keys = Vec::new();
         self.terms.keys_into(roots, &mut Vec::new(), &mut root_keys);
+        let place = self.heard_slot(pre, overflow);
         for _ in 0..NAMED {
             known.clear();
             members.clear();
@@ -1627,16 +1633,20 @@ impl Search<'_, '_> {
                 known.push(if goal.step || !among.has(self.goals, g) {
                     None
                 } else {
-                    match self.heard(pre, g, at, keys, overflow) {
+                    match self.heard_in(place, pre, g, at, keys, overflow) {
                         Ok(c) => {
-                            members.extend(c.skolems.into_iter().take(WITNESSES));
+                            members.extend(c.skolems.iter().take(WITNESSES).copied());
                             let mut holds = vec![c.holds];
                             holds.extend(counts[g]);
-                            for site in c.overflows.into_iter().filter(|s| !goal.helper && s.reached != Reached::Maybe) {
+                            let mut to_not = Vec::new();
+                            for site in c.overflows.iter().filter(|s| !goal.helper && s.reached != Reached::Maybe) {
                                 if overflow == Overflow::Excluded && site.reached == Reached::IfTrue {
-                                    holds.push(self.terms.not(site.when));
+                                    to_not.push(site.when);
                                 }
-                                spilled.push((g, site));
+                                spilled.push((g, site.clone()));
+                            }
+                            for when in to_not {
+                                holds.push(self.terms.not(when));
                             }
                             Some(self.terms.and(&holds))
                         }
@@ -1814,9 +1824,11 @@ impl Search<'_, '_> {
             says = self.exact(c, overflow, goal, extra_given, extra_spilled);
         }
         let mut stated = Vec::new();
+        let needs_next = self.goals[..g].iter().any(|earlier| earlier.lemma && goal.may_use(earlier));
+        let next_place = needs_next.then(|| self.heard_slot(&step.next, overflow));
         for (e, earlier) in self.goals[..g].iter().enumerate() {
             stated.push(if earlier.lemma && goal.may_use(earlier) {
-                Some(self.heard(&step.next, e, &at, &keys, overflow)?.holds)
+                Some(self.heard_in(next_place.expect("needs_next"), &step.next, e, &at, &keys, overflow)?.holds)
             } else {
                 None
             });

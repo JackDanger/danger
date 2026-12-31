@@ -881,6 +881,28 @@ impl Terms {
         out
     }
 
+    /// Union of [`Self::free`] across `roots` in a single DAG walk.
+    pub fn free_all(&self, roots: &[T]) -> Set {
+        let mut seen = Set::default();
+        let mut out = Set::default();
+        let mut stack = roots.to_vec();
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            match &self.nodes[t as usize].0 {
+                Node::Var(_) => {
+                    out.insert(t);
+                }
+                Node::App(_, args) => stack.extend(args),
+                Node::Constant(v) => stack.push(*v),
+                Node::Lambda(_, body) => stack.push(*body),
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// The small numbers that the program adds to its words.
     pub fn added(&self) -> BTreeSet<u64> {
         let mut out = BTreeSet::new();

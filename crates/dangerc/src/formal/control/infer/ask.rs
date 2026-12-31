@@ -72,6 +72,11 @@ impl Lessons {
 
 pub(super) const LAST_WAVE: usize = WAVES.len() - 1;
 
+pub(super) struct Prepared {
+    all: Vec<T>,
+    base_prints: Vec<u64>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Question<'a> {
     pub known: &'a [T],
@@ -102,6 +107,43 @@ impl Search<'_, '_> {
         let broken: Vec<String> = claims.iter().map(|t| format!("(not {})", self.terms.text(*t))).collect();
         z3.send(&format!("{text}(assert (or false {}))\n", broken.join(" ")))?;
         Ok((z3.check_step(effort, from, self.meter)?, declared))
+    }
+
+    pub(super) fn prepare(&mut self, known: &[T], others: &[T]) -> Prepared {
+        let mut all = parts(&self.terms, &[known, others].concat());
+        all.sort_by_cached_key(|t| self.prints.of(&self.terms, *t));
+        let mut base_prints: Vec<u64> = known.iter().map(|t| self.prints.of(&self.terms, *t)).collect();
+        base_prints.sort_unstable();
+        Prepared { all, base_prints }
+    }
+
+    pub(super) fn judged_prepared(&mut self, z3: &mut Solver, known: &[T], others: &[T], prep: &Prepared, claim: T) -> Result<(Verdict, Option<Vec<T>>), Halt> {
+        labelled("overflow or panic", || {
+            let mut each = parts(&self.terms, &[claim]);
+            each.sort_by_cached_key(|t| self.prints.of(&self.terms, *t));
+            let first = [Set::default(), Set::default()];
+            let work = z3.work;
+            let claim_print = self.prints.of(&self.terms, claim);
+            let name = prep.base_prints.iter().copied().chain([claim_print]).fold(trail::Name::of(prep.all.len()), trail::Name::and);
+            let told = trail::ask(name);
+            if let Some(needed) = &told {
+                z3.expected = true;
+                let (each_slice, skolems) = if needed.parts.len() == 1 && each.len() > 1 { (std::slice::from_ref(&claim), None) } else { (&each[..], Some(&[][..])) };
+                let retraced = self.retraced(z3, &prep.all, &first, (each_slice, skolems), needed);
+                z3.expected = false;
+                if let Some((verdict, used)) = retraced? {
+                    self.traced(name, None, z3.work - work, ("as the file says", verdict));
+                    self.meter.note((name, needed.clone(), z3.work - work));
+                    return Ok((verdict, used));
+                }
+            }
+            let question = Question { known, others, stated: &[], lemmas: &[], claim, skolems: &[] };
+            let found = self.sought(z3, &question, None, (name, &prep.all, &first, &each));
+            if let Ok((verdict, _)) = &found {
+                self.traced(name, None, z3.work - work, (if told.is_some() { "not as the file says" } else { "not in the file" }, *verdict));
+            }
+            found
+        })
     }
 
     /// Whether the claim follows from what is `known` and from `others`. It starts from `known`
