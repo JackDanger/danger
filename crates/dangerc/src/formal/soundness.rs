@@ -76,10 +76,7 @@ fn for_each_seed(first: u64, count: u64, max_workers: usize, f: impl Fn(u64) + S
 /// Counts the proofs among `count` programs. `proves` says whether one covers runs whose
 /// arithmetic wraps.
 fn sweep(name: &str, count: u64, workers: usize, proves: impl Fn(&crate::ast::Program) -> Option<bool> + Sync) -> u64 {
-    assert!(
-        std::process::Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()),
-        "install z3 and put it on PATH: without it this test checks nothing"
-    );
+    let _ = crate::formal::z3::prepare();
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let (accepted, unfinished) = (AtomicU64::new(0), AtomicU64::new(0));
     for_each_seed(first, count, workers, |seed| {

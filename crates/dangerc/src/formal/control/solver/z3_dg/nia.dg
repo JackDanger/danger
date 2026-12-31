@@ -63,6 +63,13 @@ fn distribute_mul(lhs: &Term, rhs: &Term, depth: usize) -> Term {
                 }
                 return Term::app("-", parts);
             }
+            "ite" if args.len() == 3 => {
+                return Term::ite(
+                    args[0].clone(),
+                    distribute_mul(lhs, &args[1], depth + 1),
+                    distribute_mul(lhs, &args[2], depth + 1),
+                );
+            }
             _ => {}
         }
     }
@@ -84,10 +91,148 @@ fn distribute_mul(lhs: &Term, rhs: &Term, depth: usize) -> Term {
                 }
                 return Term::app("-", parts);
             }
+            "ite" if args.len() == 3 => {
+                return Term::ite(
+                    args[0].clone(),
+                    distribute_mul(&args[1], rhs, depth + 1),
+                    distribute_mul(&args[2], rhs, depth + 1),
+                );
+            }
             _ => {}
         }
     }
     Term::app("*", vec![lhs.clone(), rhs.clone()])
+}
+
+/// Returns true if `term` is a linear Int/Real expression (safe to substitute into factors of
+/// nonlinear products before distributing `*` over `+`/`-`).
+fn is_linear_arith(term: &Term, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    match term {
+        Term::Int(_) | Term::Real(_) | Term::Var(_) => true,
+        Term::Annot { inner, .. } => is_linear_arith(inner, depth + 1),
+        Term::App { op, args, .. } => match op.as_str() {
+            "+" | "-" => !args.is_empty() && args.iter().all(|a| is_linear_arith(a, depth + 1)),
+            "*" if args.len() == 2 => {
+                (is_num_const(&args[0]) && is_linear_arith(&args[1], depth + 1))
+                    || (is_num_const(&args[1]) && is_linear_arith(&args[0], depth + 1))
+            }
+            "bv2nat" | "bv2int" if args.len() == 1 => true,
+            "ite" if args.len() == 3 => is_linear_arith(&args[1], depth + 1) && is_linear_arith(&args[2], depth + 1),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn mentions_var(term: &Term, target: &str) -> bool {
+    match term {
+        Term::Var(v) => v == target,
+        Term::Annot { inner, .. } => mentions_var(inner, target),
+        Term::App { args, .. } => args.iter().any(|a| mentions_var(a, target)),
+        _ => false,
+    }
+}
+
+fn resolves_to(start: &str, target: &str, defs: &HashMap<String, Term>) -> bool {
+    let mut cur = start;
+    for _ in 0..16 {
+        if cur == target {
+            return true;
+        }
+        match defs.get(cur) {
+            Some(Term::Var(nxt)) => cur = nxt.as_str(),
+            Some(other) => return mentions_var(other, target),
+            None => return false,
+        }
+    }
+    true
+}
+
+fn collect_lin_def_term(term: &Term, sorts: &HashMap<String, Sort>, defs: &mut HashMap<String, Term>) {
+    match term {
+        Term::Annot { inner, .. } => collect_lin_def_term(inner, sorts, defs),
+        Term::App { op, args, .. } if op == "and" => {
+            for a in args {
+                collect_lin_def_term(a, sorts, defs);
+            }
+        }
+        Term::App { op, args, .. } if op == "=" && args.len() == 2 => {
+            let pair = match (&args[0], &args[1]) {
+                (Term::Var(v), rhs)
+                    if matches!(rhs, Term::App { op: rop, .. } if matches!(rop.as_str(), "+" | "-" | "*" | "ite" | "bv2nat" | "bv2int")) =>
+                {
+                    Some((v, rhs))
+                }
+                (lhs, Term::Var(v))
+                    if matches!(lhs, Term::App { op: lop, .. } if matches!(lop.as_str(), "+" | "-" | "*" | "ite" | "bv2nat" | "bv2int")) =>
+                {
+                    Some((v, lhs))
+                }
+                (Term::Var(v), Term::Var(w)) if v != w => Some((v, &args[1])),
+                _ => None,
+            };
+            if let Some((v, rhs)) = pair {
+                if matches!(sorts.get(v), Some(Sort::Int | Sort::Real))
+                    && !defs.contains_key(v)
+                    && is_linear_arith(rhs, 0)
+                    && !mentions_var(rhs, v)
+                    && !matches!(rhs, Term::Var(w) if resolves_to(w, v, defs))
+                {
+                    defs.insert(v.clone(), rhs.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects unconditional linear `Int`/`Real` equalities (`(= v (+ x 1))`, aliases `(= v w)`, etc.)
+/// from top-level assertions so nonlinear multiplication factors expand to shared products.
+pub fn collect_linear_defs(asserts: &[Term], sorts: &HashMap<String, Sort>) -> HashMap<String, Term> {
+    let mut defs = HashMap::new();
+    for a in asserts {
+        collect_lin_def_term(a, sorts, &mut defs);
+    }
+    defs
+}
+
+fn expand_linear_factor(
+    term: &Term,
+    lin_defs: &HashMap<String, Term>,
+    depth: usize,
+    visiting: &mut Vec<String>,
+) -> Term {
+    if depth >= 12 || lin_defs.is_empty() {
+        return term.clone();
+    }
+    match term {
+        Term::Var(v) => {
+            if !visiting.iter().any(|x| x == v) {
+                if let Some(rhs) = lin_defs.get(v) {
+                    visiting.push(v.clone());
+                    let out = expand_linear_factor(rhs, lin_defs, depth + 1, visiting);
+                    visiting.pop();
+                    return out;
+                }
+            }
+            term.clone()
+        }
+        Term::Annot { inner, .. } => expand_linear_factor(inner, lin_defs, depth + 1, visiting),
+        Term::App { op, indices, args } if matches!(op.as_str(), "+" | "-" | "*") => Term::App {
+            op: op.clone(),
+            indices: indices.clone(),
+            args: args.iter().map(|a| expand_linear_factor(a, lin_defs, depth + 1, visiting)).collect(),
+        },
+        Term::App { op, args, .. } if op == "ite" && args.len() == 3 => Term::ite(
+            args[0].clone(),
+            expand_linear_factor(&args[1], lin_defs, depth + 1, visiting),
+            expand_linear_factor(&args[2], lin_defs, depth + 1, visiting),
+        ),
+        _ => term.clone(),
+    }
 }
 
 /// Scans assertions for nonlinear multiplications `(* a b)` (where neither side is a numeric
@@ -95,25 +240,40 @@ fn distribute_mul(lhs: &Term, rhs: &Term, depth: usize) -> Term {
 pub fn extract_nonlinear_prods(
     term: &Term,
     sorts: &mut HashMap<String, Sort>,
+    lin_defs: &HashMap<String, Term>,
     prods: &mut Vec<NonlinearProd>,
     memo: &mut HashMap<(Term, Term), String>,
     axioms: &mut Vec<Term>,
 ) -> Term {
     match term {
         Term::Annot { inner, named, patterns } => Term::Annot {
-            inner: Box::new(extract_nonlinear_prods(inner, sorts, prods, memo, axioms)),
+            inner: Box::new(extract_nonlinear_prods(inner, sorts, lin_defs, prods, memo, axioms)),
             named: named.clone(),
             patterns: patterns.clone(),
         },
         Term::App { op, indices, args } => {
             if op == "*" && args.len() >= 2 {
+                // Expand linear variable definitions inside nonlinear product factors (e.g.
+                // `(= v1 (+ C 1))`, `(= v2 (+ acked 1))` in `(* v1 v2)`) so `distribute_mul`
+                // exposes shared products `(* C acked)`.
+                let non_const_count = args.iter().filter(|a| !is_num_const(a)).count();
+                let exp_args: Vec<Term> = if non_const_count >= 2 && !lin_defs.is_empty() {
+                    args.iter()
+                        .map(|a| {
+                            let mut visiting = Vec::new();
+                            expand_linear_factor(a, lin_defs, 0, &mut visiting)
+                        })
+                        .collect()
+                } else {
+                    args.clone()
+                };
                 // First distribute any `(* a (+ ...))` / `(* (+ ...) b)` recursively so products
                 // over shifted terms (`C * (acked + 1)`) share the same `__nia_k` variable!
-                let mut distributed = args[0].clone();
-                let mut changed = false;
-                for nxt in &args[1..] {
-                    let prev_is_sum = matches!(&distributed, Term::App { op: sop, .. } if sop == "+" || sop == "-");
-                    let nxt_is_sum = matches!(nxt, Term::App { op: sop, .. } if sop == "+" || sop == "-");
+                let mut distributed = exp_args[0].clone();
+                let mut changed = exp_args != *args;
+                for nxt in &exp_args[1..] {
+                    let prev_is_sum = matches!(&distributed, Term::App { op: sop, .. } if matches!(sop.as_str(), "+" | "-" | "ite"));
+                    let nxt_is_sum = matches!(nxt, Term::App { op: sop, .. } if matches!(sop.as_str(), "+" | "-" | "ite"));
                     if prev_is_sum || nxt_is_sum {
                         distributed = distribute_mul(&distributed, nxt, 0);
                         changed = true;
@@ -122,21 +282,21 @@ pub fn extract_nonlinear_prods(
                     }
                 }
                 if changed {
-                    return extract_nonlinear_prods(&distributed, sorts, prods, memo, axioms);
+                    return extract_nonlinear_prods(&distributed, sorts, lin_defs, prods, memo, axioms);
                 }
             }
             let largs: Vec<Term> = args
                 .iter()
-                .map(|a| extract_nonlinear_prods(a, sorts, prods, memo, axioms))
+                .map(|a| extract_nonlinear_prods(a, sorts, lin_defs, prods, memo, axioms))
                 .collect();
             if op == "*" && largs.len() >= 2 {
-                // Re-distribute if any child expanded into a sum/difference during recursion
+                // Re-distribute if any child expanded into a sum/difference/ite during recursion
                 // (e.g. `(* 2 (* C (+ acked 1)))` -> `(* 2 (+ __nia_1 C))`).
                 let mut distributed = largs[0].clone();
                 let mut changed = false;
                 for nxt in &largs[1..] {
-                    let prev_is_sum = matches!(&distributed, Term::App { op: sop, .. } if sop == "+" || sop == "-");
-                    let nxt_is_sum = matches!(nxt, Term::App { op: sop, .. } if sop == "+" || sop == "-");
+                    let prev_is_sum = matches!(&distributed, Term::App { op: sop, .. } if matches!(sop.as_str(), "+" | "-" | "ite"));
+                    let nxt_is_sum = matches!(nxt, Term::App { op: sop, .. } if matches!(sop.as_str(), "+" | "-" | "ite"));
                     if prev_is_sum || nxt_is_sum {
                         distributed = distribute_mul(&distributed, nxt, 0);
                         changed = true;
@@ -145,7 +305,7 @@ pub fn extract_nonlinear_prods(
                     }
                 }
                 if changed {
-                    return extract_nonlinear_prods(&distributed, sorts, prods, memo, axioms);
+                    return extract_nonlinear_prods(&distributed, sorts, lin_defs, prods, memo, axioms);
                 }
                 // Fold left, extracting any product of two non-constant subterms.
                 let mut acc = largs[0].clone();

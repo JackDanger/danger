@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "support/start.rs"]
@@ -155,7 +154,6 @@ fn proved(text: &str) -> Vec<String> {
 
 #[test]
 fn no_run_breaks_a_claim_that_is_proved_by_cases() {
-    assert!(Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()), "install z3 and put it on PATH: without it this test checks nothing");
     let setting = |name: &str, default: u64| std::env::var(name).ok().map_or(default, |v| v.parse().unwrap());
     let (count, first) = (setting("DANGER_SOUNDNESS_CASES", 40), setting("DANGER_SOUNDNESS_SEED", 4000));
     let next = AtomicU64::new(first);

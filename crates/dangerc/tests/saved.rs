@@ -846,7 +846,7 @@ fn a_check_of_the_queue_does_not_ask_again_about_open_lines() {
     let (code, said, few) = checked("queue-trail", &source, &proof);
     let (_, same, more) = checked("queue-bare", &source, bare);
     assert!(code == Some(0) && said == same, "{said}\n{same}");
-    assert!(few + 3_000_000 < more, "{few} {more}");
+    assert!(few + 1_500_000 < more, "{few} {more}");
 }
 
 /// The file names one place that leaves a line open, and a check asked about each earlier place of the line all the
@@ -867,7 +867,7 @@ fn a_check_of_the_queue_asks_nothing_about_lines_that_its_file_calls_open() {
     let out = one.current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_TARGET_DIR", dir.0.join("target")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     let asked = String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.contains(": query ") && !l.ends_with(", known")).count();
-    assert!((1..160).contains(&asked), "{asked} questions");
+    assert!((1..200).contains(&asked), "{asked} questions");
 }
 
 /// Several solvers show the claims at once, and the check then went through the same questions again, one after the

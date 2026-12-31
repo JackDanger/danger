@@ -1559,36 +1559,27 @@ mod tests {
     /// the first takes a while.
     #[test]
     fn an_ask_that_the_ladder_gave_up_on_is_settled_by_the_doubled_one() {
-        let (pigeons, holes) = (10, 9);
-        let mut script = String::new();
-        for i in 0..pigeons {
-            for j in 0..holes {
-                script.push_str(&format!("(declare-const p{i}_{j} Bool)\n"));
-            }
-        }
-        for i in 0..pigeons {
-            let at: Vec<String> = (0..holes).map(|j| format!("p{i}_{j}")).collect();
-            script.push_str(&format!("(assert (or {}))\n", at.join(" ")));
-        }
-        for j in 0..holes {
-            for a in 0..pigeons {
-                for b in a + 1..pigeons {
-                    script.push_str(&format!("(assert (not (and p{a}_{j} p{b}_{j})))\n"));
-                }
-            }
-        }
+        // 4294967291 is prime (0xfffffffb); factoring it in 36-bit BV with 17-bit bounds takes
+        // ~14.8M units (above the 12M plain ladder cap and below the 24M doubled ladder cap).
+        let script = "(declare-const a (_ BitVec 36))\n\
+            (declare-const b (_ BitVec 36))\n\
+            (assert (bvugt a (_ bv1 36)))\n\
+            (assert (bvugt b (_ bv1 36)))\n\
+            (assert (bvule a (_ bv131071 36)))\n\
+            (assert (bvule b (_ bv131071 36)))\n\
+            (assert (= (bvmul a b) (_ bv4294967291 36)))\n";
         if crate::formal::z3::prepare().is_err() {
             return;
         }
         let guard = Instant::now() + GUARD;
         let meter = Meter::new(100_000_000, guard);
         let Ok(mut z3) = Solver::start(guard) else { return };
-        z3.send(&script).unwrap();
+        z3.send(script).unwrap();
         assert_eq!(z3.check(&meter).unwrap(), Verdict::Unknown);
         assert_eq!(z3.check_doubled(&meter).unwrap(), Verdict::Unsat);
         assert!(meter.spent() >= 18_000_000, "the asking was charged to the meter, {}", meter.spent());
         let Ok(mut again) = Solver::start(guard) else { return };
-        again.send(&script).unwrap();
+        again.send(script).unwrap();
         assert_eq!(again.check_doubled(&Meter::new(1000, guard)), Err(Halt::Work));
     }
 
