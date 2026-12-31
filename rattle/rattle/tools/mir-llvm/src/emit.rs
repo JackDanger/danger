@@ -1962,7 +1962,7 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
             return "zeroinitializer".to_string();
         }
         let loaded = self.fresh();
-        self.line(&format!("{loaded} = load {}, ptr {pointer}, align {align}", memory_type(ty)));
+        self.line(&format!("{loaded} = load {}, ptr {pointer}, align {align}, !noundef !2", memory_type(ty)));
         if ty == Ty::Bool {
             let narrowed = self.fresh();
             self.line(&format!("{narrowed} = trunc i8 {loaded} to i1"));
