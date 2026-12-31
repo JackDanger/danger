@@ -820,6 +820,9 @@ fn shared_kind(ty: &[Token], line: u32) -> Result<SharedKind> {
         }
         return Ok(SharedKind::Mutex { inner, len: None });
     }
+    if crate::aux_int::is_int_ty(ty) {
+        return Err(Error::at(line, "`Int` is an unbounded counter type for `aux` state only"));
+    }
     Err(Error::at(
         line,
         format!(

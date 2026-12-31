@@ -81,6 +81,7 @@ pub fn guesses(all: &mut Guesses<'_>, terms: &Terms, whos: &[(Who, usize)], (glo
             .map(|(s, signed)| match s {
                 Scalar::Bool => Shape::Bool,
                 Scalar::Bv(w) => Shape::Int(w, signed),
+                Scalar::Int => Shape::Int(64, true),
             })
             .collect();
         let telling = |k: usize| match k {

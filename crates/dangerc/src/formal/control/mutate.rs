@@ -74,6 +74,7 @@ fn has_unsupported_val(v: &Val) -> bool {
         Val::Range(a, b, _) => has_unsupported_val(a) || has_unsupported_val(b),
         Val::Bool(_)
         | Val::Int { .. }
+        | Val::MathInt(_)
         | Val::Words { .. }
         | Val::Slice { .. }
         | Val::Pid { .. }

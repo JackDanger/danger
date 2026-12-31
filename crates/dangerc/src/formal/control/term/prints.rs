@@ -29,7 +29,11 @@ fn spelled(text: &str) -> u64 {
 }
 
 fn sorted(sort: Sort) -> u64 {
-    let scalar = |s: Scalar| if let Scalar::Bv(width) = s { u64::from(width) } else { 0 };
+    let scalar = |s: Scalar| match s {
+        Scalar::Bv(width) => u64::from(width),
+        Scalar::Bool => 0,
+        Scalar::Int => 1 << 24,
+    };
     match sort {
         Sort::Scalar(s) => scalar(s),
         Sort::Array(s) => 1 << 32 | scalar(s),
@@ -75,6 +79,7 @@ impl Prints {
         let kind = match node {
             Node::Bool(b) => u64::from(*b),
             Node::Bv(_, value) => mixed(2, *value),
+            Node::Int(value) => mixed(6, *value as u64 ^ ((*value as u128 >> 64) as u64)),
             Node::Var(name) => spelled(name),
             Node::App(op, _) => {
                 if ANY_ORDER.contains(&op.as_str()) {

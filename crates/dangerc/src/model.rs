@@ -52,6 +52,7 @@ pub fn generated(
     let mut program = crate::messages::expand(program);
     let mut constraints_owned = constraints.to_vec();
     crate::array_ref::rewrite(&mut program, &mut constraints_owned);
+    crate::aux_int::rewrite(&mut program);
     let constraints: &[Tokens] = &constraints_owned;
     let points = Points::take(&mut program);
     let program = &program;
@@ -62,6 +63,9 @@ pub fn generated(
     // See `quick.rs`: the same search, already compiled in the runtime.
     out.push_str("#![allow(unexpected_cfgs)]\n#[cfg(not(danger_quick))]\nuse danger_rt::check as __check;\n#[cfg(danger_quick)]\nuse danger_rt::check::erased::check as __check;\n");
     out.push_str("use danger_rt::{Invariant as __Invariant, LeadsTo as __LeadsTo, Pid, Refinement as __Refinement, RefinementOf as __RefinementOf, Sender, Status as __Status, Transition as __Transition};\n");
+    if crate::aux_int::uses_int(program) {
+        out.push_str("#[allow(unused_imports)]\nuse danger_rt::Int;\n");
+    }
     out.push_str("macro_rules! log { ($($t:tt)*) => {} }\n");
     // What the program prints goes to stderr: the checker's stdout holds only its own answers, which
     // `danger` and scripts read, so no `println!` of a model can write a verdict line.

@@ -114,6 +114,9 @@ impl Ranges {
             return (u64::from(b), u64::from(b));
         }
         let Sort::Scalar(scalar) = terms.sort(t) else { return (0, u64::MAX) };
+        if scalar == Scalar::Int {
+            return (0, u64::MAX);
+        }
         let top = if let Scalar::Bv(w) = scalar { mask(w) } else { 1 };
         if let Some(n) = terms.as_bv(t) {
             return (n, n);

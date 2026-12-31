@@ -306,6 +306,7 @@ impl Writer<'_, '_> {
                 Some(match *words(world, &world.mail.families[self.fact.said.as_ref()?.family]).get(*k)? {
                     (Scalar::Bool, _) => Shape::Bool,
                     (Scalar::Bv(w), signed) => Shape::Int(w, signed),
+                    (Scalar::Int, _) => Shape::Int(64, true),
                 })
             }
             Word::Copies => Some(Shape::Int(64, false)),

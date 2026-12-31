@@ -665,6 +665,8 @@ pub fn state_view(program: &Program, symbols: &Symbols, state: &str) -> String {
     for (name, ty) in &symbols.auxes {
         if is_copy_prim(ty) {
             writeln!(out, "let {name} = {state}.g.{name};").unwrap();
+        } else if ty == "Int" || ty == "danger_rt::Int" {
+            writeln!(out, "let {name} = {state}.g.{name}.clone();").unwrap();
         } else {
             writeln!(out, "let {name} = &{state}.g.{name};").unwrap();
         }

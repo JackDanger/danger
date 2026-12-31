@@ -72,8 +72,8 @@ pub(super) fn row_type(ty: &str, names: &types::Names) -> bool {
 }
 
 fn row_type_at(tokens: &[String], at: &mut usize, depth: usize, names: &types::Names) -> bool {
-    const NAMES: [&str; 20] = [
-        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool", "char", "Vec", "Option", "Box", "BTreeSet", "Pending", "__Message",
+    const NAMES: [&str; 21] = [
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool", "char", "Int", "Vec", "Option", "Box", "BTreeSet", "Pending", "__Message",
     ];
     const PATHS: [&str; 3] = ["std", "collections", "danger_rt"];
     let next = |at: &mut usize| -> Option<&str> {

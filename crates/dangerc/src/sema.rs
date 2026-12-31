@@ -189,12 +189,21 @@ fn symbols(program: &Program) -> Result<Symbols> {
         }
         match &s.kind {
             SharedKind::Atomic { prim } => {
+                if prim == "Int" || prim == "danger_rt::Int" {
+                    return Err(Error::at(s.line, "`Int` is an unbounded counter type for `aux` state only"));
+                }
                 symbols.atomics.insert(s.name.clone(), (prim.clone(), false));
             }
             SharedKind::AtomicArray { prim, .. } => {
+                if prim == "Int" || prim == "danger_rt::Int" {
+                    return Err(Error::at(s.line, "`Int` is an unbounded counter type for `aux` state only"));
+                }
                 symbols.atomics.insert(s.name.clone(), (prim.clone(), true));
             }
             SharedKind::Mutex { inner, len } => {
+                if crate::aux_int::is_int_ty(inner) {
+                    return Err(Error::at(s.line, "`Int` is an unbounded counter type for `aux` state only"));
+                }
                 if len.is_some() {
                     symbols.lock_arrays.insert(s.name.clone());
                 }
@@ -209,6 +218,9 @@ fn symbols(program: &Program) -> Result<Symbols> {
     for p in &program.params {
         if ["me", "pid"].contains(&p.name.as_str()) {
             return Err(Error::at(p.line, format!("`{}` is a name that Danger gives to a process: call the param something else", p.name)));
+        }
+        if crate::aux_int::is_int_ty(&p.ty) {
+            return Err(Error::at(p.line, "`Int` is an unbounded counter type for `aux` state only"));
         }
         declare(&p.name, p.line)?;
         symbols.params.insert(p.name.clone(), render(&p.ty));

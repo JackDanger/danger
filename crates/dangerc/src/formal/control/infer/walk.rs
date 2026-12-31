@@ -47,6 +47,7 @@ impl Dice {
     fn pick(&mut self, sort: Sort) -> Value {
         match sort {
             Sort::Scalar(Scalar::Bool) => Value::Word(self.roll() & 1),
+            Sort::Scalar(Scalar::Int) => Value::Int(i128::from(self.roll() % 4)),
             Sort::Scalar(_) => Value::Word(self.roll() % 4),
             Sort::Array(_) => Value::Words(Arc::default(), self.roll() % 2),
             Sort::Map(_) => Value::Table(Arc::default(), 0),

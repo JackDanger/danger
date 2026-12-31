@@ -1113,6 +1113,7 @@ impl<'w> Eval<'w> {
         match s {
             Scalar::Bool => self.terms.bool(false),
             Scalar::Bv(w) => self.terms.bv(w, 0),
+            Scalar::Int => self.terms.int(0),
         }
     }
 

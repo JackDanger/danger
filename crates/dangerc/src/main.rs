@@ -4,6 +4,7 @@ mod arm64_validate;
 mod array_ref;
 mod ast;
 mod audit;
+mod aux_int;
 mod backend;
 mod cargo;
 mod checker_cache;

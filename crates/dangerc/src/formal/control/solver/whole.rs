@@ -105,6 +105,7 @@ fn parse(text: &str) -> Option<Vec<Node<'_>>> {
 enum Sort {
     Bool,
     Word(u32),
+    Int,
     /// The widths of the index and of the element, which is a truth value if it has none.
     Array(u32, Option<u32>),
 }
@@ -112,6 +113,9 @@ enum Sort {
 fn sort(n: &Node<'_>) -> Option<Sort> {
     if n.atom() == "Bool" {
         return Some(Sort::Bool);
+    }
+    if n.atom() == "Int" {
+        return Some(Sort::Int);
     }
     match n.list() {
         [_, name, w] if name.atom() == "BitVec" => w.atom().parse().ok().filter(|w| (1..=64).contains(w)).map(Sort::Word),
@@ -127,7 +131,7 @@ fn sort(n: &Node<'_>) -> Option<Sort> {
 fn written(s: Sort) -> &'static str {
     match s {
         Sort::Bool => "Bool",
-        Sort::Word(_) => "Int",
+        Sort::Word(_) | Sort::Int => "Int",
         Sort::Array(_, Some(_)) => "(Array Int Int)",
         Sort::Array(_, None) => "(Array Int Bool)",
     }
@@ -489,10 +493,18 @@ impl<'c, 's> Reader<'c, 's> {
         }
         let l = match e {
             Node::Atom(a) if matches!(*a, "true" | "false") => return Some(((*a).to_owned(), Sort::Bool)),
+            Node::Atom(a) if !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()) => return Some(((*a).to_owned(), Sort::Int)),
             Node::Atom(a) => return self.bound.iter().find(|b| b.0 == *a).map(|b| b.1.clone()).or_else(|| self.sorts.get(a).map(|s| ((*a).to_owned(), *s))),
             Node::List(l) => l,
         };
         let (op, rest) = l.split_first()?;
+        if op.atom() == "-" && rest.len() == 1 {
+            if let Node::Atom(a) = &rest[0] {
+                if !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some((format!("(- {a})"), Sort::Int));
+                }
+            }
+        }
         if let [head, same, s] = op.list() {
             if (head.atom(), same.atom()) == ("as", "const") {
                 let Sort::Array(i, elem) = sort(s)? else { return None };
@@ -550,6 +562,10 @@ impl<'c, 's> Reader<'c, 's> {
             ("store", [(_, Sort::Array(i, elem)), (_, Sort::Word(w)), (_, s)]) if i == w && *s == elem.map_or(Sort::Bool, Sort::Word) => {
                 Some((format!("(store {})", texts()), Sort::Array(*i, *elem)))
             }
+            ("bv2int", [(x, Sort::Word(_))]) => Some((x.clone(), Sort::Int)),
+            ("-", [(a, Sort::Int)]) => Some((format!("(- {a})"), Sort::Int)),
+            ("+" | "-" | "*" | "div" | "mod", [(a, Sort::Int), (b, Sort::Int)]) => Some((format!("({op} {a} {b})"), Sort::Int)),
+            ("<" | "<=" | ">" | ">=", [(a, Sort::Int), (b, Sort::Int)]) => Some((format!("({op} {a} {b})"), Sort::Bool)),
             (_, [(a, Sort::Word(w)), (b, Sort::Word(v))]) if v == w => self.words(op, a, b, *w),
             _ => None,
         }

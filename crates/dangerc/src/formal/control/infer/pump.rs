@@ -41,6 +41,7 @@ struct Taken {
 fn parts(v: &Value) -> (BTreeMap<u64, u64>, u64) {
     match v {
         Value::Word(w) => (BTreeMap::from([(0, *w)]), 0),
+        Value::Int(i) => (BTreeMap::from([(0, *i as u64)]), 0),
         Value::Words(all, rest) => (all.iter().filter(|(_, w)| *w != rest).map(|(k, w)| (*k, *w)).collect(), *rest),
         Value::Table(_, rest) => (BTreeMap::new(), *rest),
     }
@@ -157,7 +158,11 @@ impl Search<'_, '_> {
                 for (k, next) in nexts.iter().filter(|(k, _)| system.transitions[**k].slot == slot) {
                     let t = &system.transitions[*k];
                     let mut here = env.clone();
-                    let mut pick = |sort: Sort| if matches!(sort, Sort::Scalar(_)) { Value::Word(draw) } else { Value::zero(sort) };
+                    let mut pick = |sort: Sort| match sort {
+                        Sort::Scalar(Scalar::Int) => Value::Int(i128::from(draw)),
+                        Sort::Scalar(_) => Value::Word(draw),
+                        _ => Value::zero(sort),
+                    };
                     let runs = t.when.iter().all(|w| self.terms.word(*w, &mut here, &mut pick) == 1)
                         && !t.sites.iter().any(|s| s.kind.ends() && self.terms.word(s.when, &mut here, &mut pick) == 1);
                     if runs {
@@ -394,6 +399,12 @@ impl Search<'_, '_> {
 
     /// `base + by * k`. A Boolean never grows, so a round that changes one is not the last.
     fn line(&mut self, elem: Scalar, base: u64, by: u64, k: T) -> T {
+        if elem == Scalar::Int {
+            let (base, by) = (self.terms.int(i128::from(base)), self.terms.int(i128::from(by)));
+            let k = self.terms.bv_to_int(k, false);
+            let more = self.terms.int_bin("*", k, by);
+            return self.terms.int_bin("+", base, more);
+        }
         let Scalar::Bv(w) = elem else { return self.terms.bool(base == 1) };
         let (base, by) = (self.terms.bv(w, base), self.terms.bv(w, by));
         let k = self.terms.resize(k, w, false);

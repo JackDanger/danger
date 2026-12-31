@@ -300,9 +300,6 @@ Where one does not hold yet, the gap is a request below.
   emits no-wrap lower bounds for each side plus `var < param` / `var <= var` bounds, and
   derives `ios <= (C + 1) * acked` without manual lemmas. Remaining: full explorer-state
   import and unbounded costs.
-- **Count in `aux` without a limit.** A budget over `aux` counters of `usize` is proved up to the first
-  overflow of a counter that no build keeps. Done when an `aux` counter can be a number of any size, so that
-  such a claim has no limit.
 - **Prove liveness of `termination.dg`, `gzippy_ring.dg`, and `mpmc_queue.dg`.** `eventual.rs` now
   propagates `!Q` and stable `P` into waiting states, instantiates non-empty symbolic process sets in
   `helped()`, prioritizes boolean/literal atoms within `PAIRED`, and `response::eventually` keeps normal

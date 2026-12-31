@@ -2489,6 +2489,7 @@ fn blank(e: &mut Eval<'_>, v: &Val, name: &str) -> Val {
             let sort = e.terms.sort(*t);
             Val::Int { signed: *signed, t: e.terms.fresh(name, sort) }
         }
+        Val::MathInt(_) => Val::MathInt(e.terms.fresh(name, super::term::INT)),
         Val::Struct(kind, fields) => {
             Val::Struct(kind.clone(), fields.iter().map(|(f, v)| (f.clone(), blank(e, v, &format!("{name}.{f}")))).collect())
         }
@@ -2985,6 +2986,7 @@ fn untyped(before: &Val, after: &Val) -> bool {
         (Val::Opaque(_), _) | (_, Val::Opaque(_)) => false,
         (Val::Bool(_), Val::Bool(_))
         | (Val::Int { .. }, Val::Int { .. })
+        | (Val::MathInt(_), Val::MathInt(_))
         | (Val::Words { .. }, Val::Words { .. })
         | (Val::Slice { .. }, Val::Slice { .. })
         | (Val::Unit, Val::Unit) => false,
@@ -3006,6 +3008,7 @@ fn like(e: &mut Eval<'_>, current: &Val, v: Val, line: u32) -> Result<Val> {
             let ty = Ty::Int(e.terms.width(*t), *signed);
             e.coerce(v, &ty, line)
         }
+        (Val::MathInt(_), v @ (Val::Lit(..) | Val::Lits(..))) => e.coerce(v, &Ty::MathInt, line),
         (_, Val::Opaque(what)) => refuse(line, what),
         (_, v) if vague(&v) => refuse(line, UNWRITTEN),
         (_, v) if e.mistyped(current, &v) => refuse(line, MISTYPED),

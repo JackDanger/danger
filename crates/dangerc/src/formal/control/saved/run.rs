@@ -118,6 +118,7 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
         }
         let mut pick = |sort: Sort| match sort {
             Sort::Scalar(Scalar::Bool) => Value::Word(roll() & 1),
+            Sort::Scalar(Scalar::Int) => Value::Int(i128::from(roll() % 4)),
             Sort::Scalar(_) => Value::Word(roll() % 4),
             Sort::Array(_) => Value::Words(Arc::default(), roll() % 2),
             Sort::Map(_) => Value::Table(Arc::default(), 0),

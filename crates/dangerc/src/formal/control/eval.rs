@@ -9,7 +9,7 @@ use crate::formal::control::vals::Vals;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::syntax::{expression, known_expression, known_statements, refuse, Block, Expr, ExprKind, Item, LoopSpec, Pattern, Refusal, Result, MUTABLY};
-use super::term::{Scalar, Sort, Terms, BOOL, T};
+use super::term::{Scalar, Sort, Terms, BOOL, INT, T};
 use crate::ast::{Op, Rhs, Stmt, StmtKind, Tokens};
 use crate::lexer::{render, Token};
 use crate::sugar::split_top;
@@ -19,6 +19,7 @@ pub enum Ty {
     Unit,
     Bool,
     Int(u32, bool),
+    MathInt,
     Struct(String),
     Array(Box<Ty>, String),
     Slice(Box<Ty>),
@@ -44,6 +45,7 @@ pub enum Val {
     Never,
     Bool(T),
     Int { signed: bool, t: T },
+    MathInt(T),
     /// An integer literal whose type its use decides, with what the steps that computed it need of
     /// that type.
     Lit(i128, Need),
@@ -165,7 +167,7 @@ fn merges_with_itself(v: &Val) -> bool {
         Val::Array(parts) | Val::Tuple(parts) | Val::Enum { cases: parts, .. } => parts.iter().all(merges_with_itself),
         Val::Option { inner, .. } => merges_with_itself(inner),
         Val::Result { good, bad, .. } => merges_with_itself(good) && merges_with_itself(bad),
-        Val::Unit | Val::Never | Val::Bool(_) | Val::Int { .. } | Val::Lit(..) | Val::Slice { .. } | Val::Words { .. } => true,
+        Val::Unit | Val::Never | Val::Bool(_) | Val::Int { .. } | Val::MathInt(_) | Val::Lit(..) | Val::Slice { .. } | Val::Words { .. } => true,
         Val::Pid { .. } | Val::Map(_) | Val::Set { .. } | Val::Ref(_) | Val::Opaque(_) => true,
     }
 }
@@ -556,6 +558,7 @@ fn read_ty(text: &str) -> Ty {
         "u16" => return int(16, false),
         "u32" => return int(32, false),
         "u64" | "usize" => return int(64, false),
+        "Int" | "danger_rt::Int" => return Ty::MathInt,
         "i8" => return int(8, true),
         "i16" => return int(16, true),
         "i32" => return int(32, true),
@@ -804,6 +807,7 @@ impl<'w> Eval<'w> {
             }
             Ty::Unit => Val::Unit,
             Ty::Bool => Val::Bool(self.terms.fresh(name, BOOL)),
+            Ty::MathInt => Val::MathInt(self.terms.fresh(name, INT)),
             Ty::Int(w, signed) => Val::Int { signed: *signed, t: self.terms.fresh(name, Sort::Scalar(Scalar::Bv(*w))) },
             Ty::Slice(elem) => match scalar_of(elem) {
                 Some(sort) => Val::Slice {
@@ -850,6 +854,7 @@ impl<'w> Eval<'w> {
         match ty {
             Ty::Unit => Val::Unit,
             Ty::Bool => Val::Bool(self.terms.bool(false)),
+            Ty::MathInt => Val::MathInt(self.terms.int(0)),
             Ty::Int(w, signed) => Val::Int { signed: *signed, t: self.terms.bv(*w, 0) },
             Ty::Tuple(parts) => Val::Tuple(parts.iter().map(|ty| self.zero(ty, name)).collect()),
             Ty::Option(inner) => {
@@ -947,6 +952,11 @@ impl<'w> Eval<'w> {
                 v => self.coerce(v, ty, line),
             },
             (Val::Lit(n, need), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.literal(n, need, *w, *signed, line)? }),
+            (Val::Lit(n, _), Ty::MathInt) => Ok(Val::MathInt(self.terms.int(n))),
+            (Val::Lits(all, _), Ty::MathInt) => Ok(Val::MathInt(self.picked_int(&all))),
+            (Val::Int { signed, t }, Ty::MathInt) => Ok(Val::MathInt(self.terms.bv_to_int(t, signed))),
+            (Val::MathInt(t), Ty::MathInt) => Ok(Val::MathInt(t)),
+            (Val::MathInt(_), Ty::Int(..) | Ty::Bool | Ty::Array(..) | Ty::Tuple(..) | Ty::Option(..) | Ty::Result(..) | Ty::Struct(..) | Ty::Pid) => refuse(line, MISTYPED),
             (Val::Lits(all, need), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.chosen(&all, need, *w, *signed, line)? }),
             (Val::Int { signed, t }, Ty::Int(w, declared)) if signed != *declared || self.terms.width(t) != *w => refuse(line, MISTYPED),
             (v @ Val::Slice { .. }, Ty::Slice(_)) if self.val_matches_ty(&v, ty) => Ok(v),
@@ -1061,6 +1071,8 @@ impl<'w> Eval<'w> {
     pub(super) fn mistyped(&self, like: &Val, v: &Val) -> bool {
         match (like, v) {
             (Val::Int { signed, t }, Val::Int { signed: other, t: u }) => signed != other || self.terms.width(*t) != self.terms.width(*u),
+            (Val::MathInt(_), Val::MathInt(_) | Val::Lit(..) | Val::Lits(..)) => false,
+            (Val::MathInt(_), _) | (_, Val::MathInt(_)) => true,
             (Val::Int { signed, t }, Val::Lit(n, need)) => {
                 let w = self.terms.width(*t);
                 !fits(*n, w, *signed) || !need.holds(w, *signed)
@@ -1120,6 +1132,9 @@ impl<'w> Eval<'w> {
                 let w = self.terms.width(*t);
                 Val::Int { signed: *signed, t: self.terms.bv(w, n as u64) }
             }
+            (Val::MathInt(_), Val::Lit(n, _)) => Val::MathInt(self.terms.int(n)),
+            (Val::MathInt(_), Val::Lits(all, _)) => Val::MathInt(self.picked_int(&all)),
+            (Val::MathInt(_), Val::Int { signed, t }) => Val::MathInt(self.terms.bv_to_int(t, signed)),
             (Val::Int { signed, t }, Val::Lits(all, _)) => {
                 let w = self.terms.width(*t);
                 Val::Int { signed: *signed, t: self.picked(&all, w) }
@@ -1224,6 +1239,15 @@ impl<'w> Eval<'w> {
             }
             (a, b) if self.mistyped(&a, &b) => return refuse(line, MISTYPED),
             (Val::Int { signed, t }, Val::Int { t: u, .. }) => Val::Int { signed, t: self.terms.ite(c, t, u) },
+            (Val::MathInt(a), Val::MathInt(b)) => Val::MathInt(self.terms.ite(c, a, b)),
+            (Val::MathInt(a), Val::Lit(n, _)) => {
+                let b = self.terms.int(n);
+                Val::MathInt(self.terms.ite(c, a, b))
+            }
+            (Val::Lit(n, _), Val::MathInt(b)) => {
+                let a = self.terms.int(n);
+                Val::MathInt(self.terms.ite(c, a, b))
+            }
             (Val::Int { signed, t }, Val::Lit(n, need)) => {
                 let w = self.terms.width(t);
                 let u = self.literal(n, need, w, signed, line)?;
@@ -1838,6 +1862,14 @@ impl<'w> Eval<'w> {
         };
         match (op, a, b) {
             (op, a @ Val::Seq(_), b) | (op, a, b @ Val::Seq(_)) => self.counted(op, a, b, line),
+            (op, Val::MathInt(a), b) => {
+                let b = self.to_math_int(b, line)?;
+                self.math_int_bin(op, a, b, line)
+            }
+            (op, a, Val::MathInt(b)) => {
+                let a = self.to_math_int(a, line)?;
+                self.math_int_bin(op, a, b, line)
+            }
             ("==", a, b) => Ok(Val::Bool(self.equal(a, b, line)?)),
             ("!=", a, b) => {
                 let same = self.equal(a, b, line)?;
@@ -1967,9 +1999,80 @@ impl<'w> Eval<'w> {
         refuse(line, "a literal whose integer type is not written, and which does not fit the `i32` that Rust then gives it: write its type, as in `1u64 << 40`")
     }
 
+    fn picked_int(&mut self, all: &[(T, i128)]) -> T {
+        let mut out = self.terms.int(0);
+        for &(cond, n) in all.iter().rev() {
+            let v = self.terms.int(n);
+            out = self.terms.ite(cond, v, out);
+        }
+        out
+    }
+
+    fn to_math_int(&mut self, v: Val, line: u32) -> Result<T> {
+        match v {
+            Val::MathInt(t) => Ok(t),
+            Val::Lit(n, _) => Ok(self.terms.int(n)),
+            Val::Lits(all, _) => Ok(self.picked_int(&all)),
+            Val::Int { signed, t } => Ok(self.terms.bv_to_int(t, signed)),
+            Val::Opaque(what) => refuse(line, what),
+            _ => refuse(line, "an expression that is not an `Int`"),
+        }
+    }
+
+    fn math_int_bin(&mut self, op: &str, a: T, b: T, line: u32) -> Result<Val> {
+        match op {
+            "==" => Ok(Val::Bool(self.terms.int_cmp("=", a, b))),
+            "!=" => {
+                let same = self.terms.int_cmp("=", a, b);
+                Ok(Val::Bool(self.terms.not(same)))
+            }
+            "<" | "<=" | ">" | ">=" => Ok(Val::Bool(self.terms.int_cmp(op, a, b))),
+            "+" | "-" | "*" => Ok(Val::MathInt(self.terms.int_bin(op, a, b))),
+            "/" | "%" => {
+                let zero = self.terms.int(0);
+                let is_zero = self.terms.int_cmp("=", b, zero);
+                self.site(is_zero, line, Kind::Panic);
+                let q_euclid = self.terms.int_bin("div", a, b);
+                let r_euclid = self.terms.int_bin("mod", a, b);
+                let r_nonzero = {
+                    let rz = self.terms.int_cmp("=", r_euclid, zero);
+                    self.terms.not(rz)
+                };
+                let a_neg = self.terms.int_cmp("<", a, zero);
+                let b_pos = self.terms.int_cmp(">", b, zero);
+                let adjust = self.terms.and(&[a_neg, r_nonzero]);
+                let one = self.terms.int(1);
+                if op == "/" {
+                    let adj_q = {
+                        let up = self.terms.int_bin("+", q_euclid, one);
+                        let down = self.terms.int_bin("-", q_euclid, one);
+                        self.terms.ite(b_pos, up, down)
+                    };
+                    Ok(Val::MathInt(self.terms.ite(adjust, adj_q, q_euclid)))
+                } else {
+                    let abs_b = {
+                        let nb = self.terms.int_neg(b);
+                        self.terms.ite(b_pos, b, nb)
+                    };
+                    let adj_r = self.terms.int_bin("-", r_euclid, abs_b);
+                    Ok(Val::MathInt(self.terms.ite(adjust, adj_r, r_euclid)))
+                }
+            }
+            _ => refuse(line, format!("`{op}` on `Int`")),
+        }
+    }
+
     /// The order that `derive(PartialOrd)` gives compound values.
     fn below(&mut self, a: Val, b: Val, line: u32) -> Result<T> {
         match (a, b) {
+            (Val::MathInt(a), b) => {
+                let b = self.to_math_int(b, line)?;
+                Ok(self.terms.int_cmp("<", a, b))
+            }
+            (a, Val::MathInt(b)) => {
+                let a = self.to_math_int(a, line)?;
+                Ok(self.terms.int_cmp("<", a, b))
+            }
             (Val::Bool(a), Val::Bool(b)) => {
                 let not = self.terms.not(a);
                 Ok(self.terms.and(&[not, b]))
@@ -2248,6 +2351,14 @@ impl<'w> Eval<'w> {
                     _ => return refuse(line, UNWRITTEN),
                 };
                 return self.truth(v, line);
+            }
+            (Val::MathInt(a), b) => {
+                let b = self.to_math_int(b, line)?;
+                self.terms.int_cmp("=", a, b)
+            }
+            (a, Val::MathInt(b)) => {
+                let a = self.to_math_int(a, line)?;
+                self.terms.int_cmp("=", a, b)
             }
             (Val::Int { signed, t }, Val::Lit(n, need)) | (Val::Lit(n, need), Val::Int { signed, t }) => {
                 let w = self.terms.width(t);
@@ -2690,6 +2801,7 @@ impl<'w> Eval<'w> {
             }
             ExprKind::Unary(_, inner) => match self.expr(inner)? {
                 Val::Lit(n, need) => Ok(Val::Lit(-n, Need { minus: true, ..need })),
+                Val::MathInt(t) => Ok(Val::MathInt(self.terms.int_neg(t))),
                 Val::Int { signed: true, t } => {
                     let w = self.terms.width(t);
                     let zero = Val::Int { signed: true, t: self.terms.bv(w, 0) };
@@ -2760,6 +2872,9 @@ impl<'w> Eval<'w> {
                     }
                 }
                 match (v, &to) {
+                    (v @ (Val::Lit(..) | Val::Lits(..) | Val::Int { .. } | Val::MathInt(_)), Ty::MathInt) => {
+                        Ok(Val::MathInt(self.to_math_int(v, line)?))
+                    }
                     (v @ (Val::Lit(..) | Val::Lits(..)), Ty::Int(..)) => self.coerce(v, &to, line),
                     (Val::Int { signed, t }, Ty::Int(w, s)) => Ok(Val::Int { signed: *s, t: self.terms.resize(t, *w, signed) }),
                     (Val::Bool(t), Ty::Int(w, s)) => {
@@ -3565,7 +3680,7 @@ impl<'w> Eval<'w> {
 
     fn is_known_ty(&self, ty: &Ty) -> bool {
         match ty {
-            Ty::Unit | Ty::Bool | Ty::Int(..) | Ty::Pid => true,
+            Ty::Unit | Ty::Bool | Ty::Int(..) | Ty::MathInt | Ty::Pid => true,
             Ty::Struct(s) => self.world.structs.contains_key(s) || self.world.enums.contains_key(s),
             Ty::Array(elem, _) | Ty::Slice(elem) => self.is_known_ty(elem),
             Ty::Option(inner) => self.is_known_ty(inner),
@@ -3629,6 +3744,7 @@ impl<'w> Eval<'w> {
         match (val, ty) {
             (Val::Unit, Ty::Unit) => true,
             (Val::Bool(_), Ty::Bool) => true,
+            (Val::MathInt(_), Ty::MathInt) => true,
             (Val::Int { signed, t }, Ty::Int(w, s)) => *signed == *s && self.terms.width(*t) == *w,
             (Val::Lit(n, need), Ty::Int(w, s)) => literal_fits(*n, *need, *w, *s) && need.holds(*w, *s),
             (Val::Lits(all, need), Ty::Int(w, s)) => all.iter().all(|(_, n)| literal_fits(*n, *need, *w, *s)) && need.holds(*w, *s),
@@ -4008,6 +4124,13 @@ impl<'w> Eval<'w> {
             ("Some", [e]) => {
                 let inner = Box::new(self.expr(e)?);
                 return Ok(Val::Option { some: self.terms.bool(true), inner });
+            }
+            ("Int::zero" | "danger_rt::Int::zero", []) => {
+                return Ok(Val::MathInt(self.terms.int(0)));
+            }
+            ("Int::new" | "danger_rt::Int::new" | "Int::from" | "danger_rt::Int::from", [e]) => {
+                let v = self.expr(e)?;
+                return Ok(Val::MathInt(self.to_math_int(v, line)?));
             }
             ("__dg_choose", [e]) => {
                 let range = self.expr(e)?;

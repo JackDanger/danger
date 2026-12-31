@@ -431,11 +431,31 @@ pub struct Told<'r> {
     pub key: &'r [T],
 }
 
+fn collect_math_int(v: &Val, out: &mut Set) {
+    match v {
+        Val::MathInt(t) => {
+            out.insert(*t);
+        }
+        Val::Struct(_, fields) => fields.values().for_each(|v| collect_math_int(v, out)),
+        Val::Array(items) | Val::Tuple(items) => items.iter().for_each(|v| collect_math_int(v, out)),
+        Val::Option { inner, .. } => collect_math_int(inner, out),
+        Val::Result { good, bad, .. } => {
+            collect_math_int(good, out);
+            collect_math_int(bad, out);
+        }
+        Val::Enum { cases, .. } => cases.iter().for_each(|v| collect_math_int(v, out)),
+        _ => {}
+    }
+}
+
 /// The words of `state` whose value one of the states `nexts` leaves out, and those that take theirs
 /// from such a word. A run does not know them. What an option without a value holds is not one.
 pub fn unknown(terms: &Terms, state: &State, nexts: &[&State]) -> Set {
     let now = view(terms, state);
     let mut out = Set::default();
+    for v in state.globals.values().chain(state.slots.iter().flat_map(|s| s.locals.values())) {
+        collect_math_int(v, &mut out);
+    }
     let mut takes: Vec<(T, T)> = Vec::new();
     for next in nexts {
         let next = view(terms, next);

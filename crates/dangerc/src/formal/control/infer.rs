@@ -86,7 +86,7 @@ fn words(row: &Row) -> Option<T> {
 /// Collects every term inside `v`.
 pub(super) fn val_terms(v: &Val, out: &mut Vec<T>) {
     match v {
-        Val::Bool(t) | Val::Int { t, .. } | Val::Map(t) => out.push(*t),
+        Val::Bool(t) | Val::Int { t, .. } | Val::MathInt(t) | Val::Map(t) => out.push(*t),
         Val::Words { len, words, .. } | Val::Slice { len, words, .. } => out.extend([*len, *words]),
         Val::Set { map, .. } => out.push(*map),
         Val::Pid { set, index } => out.extend([*set, *index]),

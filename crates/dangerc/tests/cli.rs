@@ -3493,3 +3493,87 @@ fn fault_adversary_library_handles_multi_pending_late_drop_session_and_partial_d
         assert!(err.contains(reason), "{decl}: {err}");
     }
 }
+
+#[test]
+fn unbounded_aux_int_counters_prove_and_check_without_overflow() {
+    let p = Project::new("aux-int");
+    let model = |iters: &str, bad_budget: bool| {
+        let budget = if bad_budget { "ios <= (C as Int) * acked" } else { "ios <= (C as Int + 1) * acked" };
+        format!(
+            r#"
+use std::sync::Mutex;
+
+param C: usize = 4;
+shared buf: Mutex<usize> = 0;
+aux ios: Int = 0;
+aux acked: Int = 0;
+
+proc writer {{
+    {iters} {{
+        lock b = buf {{
+            if *b < C {{
+                *b += 1;
+                aux {{ acked += 1; }}
+            }}
+        }}
+    }}
+}}
+
+proc flusher {{
+    {iters} {{
+        lock b = buf {{
+            if *b > 0 {{
+                let n: usize = *b;
+                *b = 0;
+                aux {{
+                    ios += n as Int * (C as Int + 1);
+                }}
+            }}
+        }}
+    }}
+}}
+
+invariant credit: ios + (C as Int + 1) * (*buf) == (C as Int + 1) * acked;
+invariant budget: {budget};
+"#
+        )
+    };
+    p.file("budget_prove.dg", &model("loop", false));
+    let proved = stdout(p.run(&["prove", "budget_prove.dg", "--fresh"]));
+    assert!(proved.contains("invariant `credit`: proved"), "{proved}");
+    assert!(proved.contains("invariant `budget`: proved"), "{proved}");
+    assert!(!proved.contains("up to the first integer overflow"), "Int counters should not stop at overflow:\n{proved}");
+
+    p.file("budget_bad_prove.dg", &model("loop", true));
+    let bad_proved = p.run(&["prove", "budget_bad_prove.dg", "--fresh"]);
+    assert!(!bad_proved.status.success(), "expected broken Int budget proof to fail:\n{}", String::from_utf8_lossy(&bad_proved.stdout));
+    assert!(!String::from_utf8_lossy(&bad_proved.stdout).contains("invariant `budget`: proved"), "{}", String::from_utf8_lossy(&bad_proved.stdout));
+
+    p.file("budget_check.dg", &model("for _ in 0..3u64", false));
+    let checked = stdout(p.run(&["check", "budget_check.dg"]));
+    assert!(checked.contains("pass") || checked.contains("ok"), "{checked}");
+
+    p.file("budget_bad.dg", &model("for _ in 0..3u64", true));
+    let bad = p.run(&["check", "budget_bad.dg"]);
+    assert_eq!(bad.status.code(), Some(1), "expected broken budget to fail:\n{}", String::from_utf8_lossy(&bad.stdout));
+    assert!(String::from_utf8_lossy(&bad.stdout).contains("budget"), "{}", String::from_utf8_lossy(&bad.stdout));
+
+    p.file("grow.dg", r#"
+aux big: Int = 1_000_000_000_000;
+proc p {
+    for _ in 0..3u64 {
+        aux { big = big * big; }
+    }
+}
+invariant huge: big > 0;
+"#);
+    let grown = stdout(p.run(&["check", "grow.dg"]));
+    assert!(grown.contains("pass") || grown.contains("ok"), "{grown}");
+
+    p.file("bad_shared.dg", "shared x: Int = 0;\nproc p {}\n");
+    let err = error(p.run(&["check", "bad_shared.dg"]));
+    assert!(err.contains("aux` state only"), "{err}");
+
+    let built = p.run(&["build", "budget_check.dg", "--output", "budget_bin"]);
+    assert!(built.status.success(), "danger build should erase aux Int:\n{}", String::from_utf8_lossy(&built.stderr));
+}

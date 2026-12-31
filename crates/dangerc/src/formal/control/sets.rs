@@ -694,6 +694,7 @@ impl<'w> Eval<'w> {
                     let numbers: BTreeSet<T> = reach.numbers.iter().take(REACHED).map(|n| self.terms.bv(*w, *n)).collect();
                     numbers.into_iter().chain(words).collect()
                 }
+                Scalar::Int => Vec::new(),
             };
             out = out.iter().flat_map(|key: &Vec<T>| options.iter().map(move |o| [key.as_slice(), &[*o]].concat())).take(REACHED * REACHED).collect();
         }

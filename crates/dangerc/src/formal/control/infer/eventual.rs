@@ -502,6 +502,7 @@ impl Search<'_, '_> {
             seed ^= seed << 17;
             match sort {
                 Sort::Scalar(Scalar::Bool) => Value::Word(seed & 1),
+                Sort::Scalar(Scalar::Int) => Value::Int(i128::from(seed % 4)),
                 Sort::Scalar(_) => Value::Word(seed % 4),
                 Sort::Array(_) => Value::Words(Arc::default(), 0),
                 Sort::Map(_) => Value::Table(Arc::default(), 0),
@@ -559,6 +560,7 @@ impl Search<'_, '_> {
                 continue;
             }
             let mut zero = |sort: Sort| match sort {
+                Sort::Scalar(Scalar::Int) => Value::Int(0),
                 Sort::Scalar(_) => Value::Word(0),
                 Sort::Array(_) => Value::Words(Arc::default(), 0),
                 Sort::Map(_) => Value::Table(Arc::default(), 0),

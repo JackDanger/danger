@@ -17,6 +17,7 @@ pub type T = u32;
 pub enum Scalar {
     Bool,
     Bv(u32),
+    Int,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -33,6 +34,7 @@ pub enum Sort {
 enum Node {
     Bool(bool),
     Bv(u32, u64),
+    Int(i128),
     Var(String),
     App(String, Vec<T>),
     Constant(T),
@@ -91,6 +93,7 @@ const PICKING: usize = 1 << 16;
 const MANY: usize = 1 << 12;
 
 pub const BOOL: Sort = Sort::Scalar(Scalar::Bool);
+pub const INT: Sort = Sort::Scalar(Scalar::Int);
 
 fn mask(width: u32) -> u64 {
     if width >= 64 { u64::MAX } else { (1 << width) - 1 }
@@ -124,6 +127,7 @@ impl Terms {
         let width = |w: u32| if self.short { shorter(w) } else { w };
         let scalar = |s: Scalar| match s {
             Scalar::Bool => Cow::Borrowed("Bool"),
+            Scalar::Int => Cow::Borrowed("Int"),
             Scalar::Bv(64) if !self.short => Cow::Borrowed("(_ BitVec 64)"),
             Scalar::Bv(w) => Cow::Owned(format!("(_ BitVec {})", width(w))),
         };
@@ -191,7 +195,7 @@ impl Terms {
     }
 
     fn plainly(&mut self, node: &Node, sort: Sort) -> Plain {
-        let word = |t: T| matches!(self.sort(t), Sort::Scalar(_));
+        let word = |t: T| matches!(self.sort(t), Sort::Scalar(Scalar::Bool | Scalar::Bv(_)));
         match node {
             Node::Bool(b) => Plain::Word(u64::from(*b)),
             Node::Bv(_, v) => Plain::Word(*v),
@@ -202,7 +206,7 @@ impl Terms {
                     if op == "and" { Plain::And(from, many) } else { Plain::Or(from, many) }
                 }
                 ("not", [a]) => Plain::Not(*a),
-                ("ite", [c, a, b]) if matches!(sort, Sort::Scalar(_)) => Plain::Ite(*c, *a, *b),
+                ("ite", [c, a, b]) if matches!(sort, Sort::Scalar(Scalar::Bool | Scalar::Bv(_))) => Plain::Ite(*c, *a, *b),
                 ("=", [a, b]) if word(*a) && word(*b) => Plain::Eq(*a, *b),
                 ("bvult", [a, b]) => Plain::Less(*a, *b),
                 ("bvule", [a, b]) => Plain::AtMost(*a, *b),
@@ -259,6 +263,104 @@ impl Terms {
 
     pub fn bv(&mut self, width: u32, value: u64) -> T {
         self.add(Node::Bv(width, value & mask(width)), Sort::Scalar(Scalar::Bv(width)))
+    }
+
+    pub fn int(&mut self, value: i128) -> T {
+        self.add(Node::Int(value), INT)
+    }
+
+    pub fn is_int(&self, t: T) -> bool {
+        self.sort(t) == INT
+    }
+
+    pub fn as_int(&self, t: T) -> Option<i128> {
+        match self.nodes[t as usize].0 {
+            Node::Int(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn bv_to_int(&mut self, t: T, signed_bv: bool) -> T {
+        if self.is_int(t) {
+            return t;
+        }
+        let w = self.width(t);
+        if let Some(v) = self.as_bv(t) {
+            let n = if signed_bv { i128::from(signed(w, v)) } else { i128::from(v) };
+            return self.int(n);
+        }
+        let u = self.app("bv2int", &[t], INT);
+        if !signed_bv {
+            return u;
+        }
+        let zero = self.bv(w, 0);
+        let neg = self.cmp("bvslt", t, zero);
+        let modulus = self.int(1i128 << w);
+        let adjusted = self.int_bin("-", u, modulus);
+        self.ite(neg, adjusted, u)
+    }
+
+    pub fn int_neg(&mut self, a: T) -> T {
+        if let Some(v) = self.as_int(a) {
+            if let Some(n) = v.checked_neg() {
+                return self.int(n);
+            }
+        }
+        self.app("-", &[a], INT)
+    }
+
+    pub fn int_bin(&mut self, op: &str, a: T, b: T) -> T {
+        if let (Some(x), Some(y)) = (self.as_int(a), self.as_int(b)) {
+            let folded = match op {
+                "+" => x.checked_add(y),
+                "-" => x.checked_sub(y),
+                "*" => x.checked_mul(y),
+                "div" if y != 0 => {
+                    let q = x.checked_div(y);
+                    let r = x.checked_rem(y);
+                    match (q, r) {
+                        (Some(q), Some(r)) if r < 0 => {
+                            if y > 0 { q.checked_sub(1) } else { q.checked_add(1) }
+                        }
+                        (Some(q), Some(_)) => Some(q),
+                        _ => None,
+                    }
+                }
+                "mod" if y != 0 => x.checked_rem(y).map(|r| if r < 0 { r + y.abs() } else { r }),
+                _ => None,
+            };
+            if let Some(v) = folded {
+                return self.int(v);
+            }
+        }
+        match (op, self.as_int(a), self.as_int(b)) {
+            ("+", Some(0), _) => return b,
+            ("+", _, Some(0)) | ("-", _, Some(0)) => return a,
+            ("-", Some(0), _) => return self.int_neg(b),
+            ("*", Some(0), _) | ("*", _, Some(0)) => return self.int(0),
+            ("*", Some(1), _) => return b,
+            ("*", _, Some(1)) => return a,
+            _ => {}
+        }
+        self.app(op, &[a, b], INT)
+    }
+
+    pub fn int_cmp(&mut self, op: &str, a: T, b: T) -> T {
+        if let (Some(x), Some(y)) = (self.as_int(a), self.as_int(b)) {
+            let res = match op {
+                "<" => x < y,
+                "<=" => x <= y,
+                ">" => x > y,
+                ">=" => x >= y,
+                "=" => x == y,
+                _ => unreachable!("bad int cmp {op}"),
+            };
+            return self.bool(res);
+        }
+        if a == b {
+            return self.bool(matches!(op, "<=" | ">=" | "="));
+        }
+        self.app(op, &[a, b], BOOL)
     }
 
     pub fn as_bool(&self, t: T) -> Option<bool> {
@@ -852,7 +954,7 @@ impl Terms {
         all.sort_unstable();
         for t in all {
             let out = match self.nodes[t as usize].0.clone() {
-                Node::Bool(_) | Node::Bv(..) | Node::Var(_) => t,
+                Node::Bool(_) | Node::Bv(..) | Node::Int(_) | Node::Var(_) => t,
                 Node::Constant(v) if self.is_array(t) => self.constant_array(into[&v]),
                 Node::Constant(v) => self.constant_map(into[&v]),
                 Node::Lambda(bound, body) => self.lambda(bound, into[&body]),
@@ -879,7 +981,7 @@ impl Terms {
         }
         let node = self.nodes[t as usize].0.clone();
         let out = match node {
-            Node::Bool(_) | Node::Bv(..) | Node::Var(_) => t,
+            Node::Bool(_) | Node::Bv(..) | Node::Int(_) | Node::Var(_) => t,
             Node::Constant(v) => {
                 let v2 = self.specialize_in(v, var, memo);
                 if self.is_array(t) { self.constant_array(v2) } else { self.constant_map(v2) }
@@ -1141,6 +1243,8 @@ impl Terms {
             Node::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Node::Bv(w, v) if self.short => write!(out, "(_ bv{} {})", shortened(*w, *v), shorter(*w)).unwrap(),
             Node::Bv(w, v) => write!(out, "(_ bv{v} {w})").unwrap(),
+            Node::Int(v) if *v < 0 => write!(out, "(- {})", v.unsigned_abs()).unwrap(),
+            Node::Int(v) => write!(out, "{v}").unwrap(),
             Node::Var(name) => out.push_str(name),
             _ => write!(out, "t{t}").unwrap(),
         }
@@ -1204,7 +1308,7 @@ impl Terms {
                 Node::Constant(_) | Node::Lambda(..) => {
                     writeln!(out, "(define-fun t{t} () {} {})", self.sort_text(*sort), self.inline(t)).unwrap();
                 }
-                Node::Bool(_) | Node::Bv(..) => {}
+                Node::Bool(_) | Node::Bv(..) | Node::Int(_) => {}
             }
         }
     }
@@ -1264,6 +1368,7 @@ fn fold(op: &str, w: u32, x: u64, y: u64) -> Option<u64> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Value {
     Word(u64),
+    Int(i128),
     Words(Arc<BTreeMap<u64, u64>>, u64),
     Table(Arc<BTreeMap<Vec<u64>, u64>>, u64),
 }
@@ -1272,6 +1377,7 @@ impl Value {
     /// A constant of `sort` that is zero throughout.
     pub fn zero(sort: Sort) -> Self {
         match sort {
+            Sort::Scalar(Scalar::Int) => Self::Int(0),
             Sort::Scalar(_) => Self::Word(0),
             Sort::Array(_) => Self::Words(Arc::default(), 0),
             Sort::Map(_) => Self::Table(Arc::default(), 0),
@@ -1281,6 +1387,15 @@ impl Value {
     pub fn word(&self) -> u64 {
         match self {
             Value::Word(w) => *w,
+            Value::Int(v) => *v as u64,
+            Value::Words(..) | Value::Table(..) => 0,
+        }
+    }
+
+    pub fn int(&self) -> i128 {
+        match self {
+            Value::Int(v) => *v,
+            Value::Word(w) => i128::from(*w),
             Value::Words(..) | Value::Table(..) => 0,
         }
     }
@@ -1477,7 +1592,7 @@ impl Terms {
                     let (_, name) = names.next().expect("each constant has a name");
                     self.fresh(name, *sort)
                 }
-                Node::Bool(_) | Node::Bv(..) => self.add(node.clone(), *sort),
+                Node::Bool(_) | Node::Bv(..) | Node::Int(_) => self.add(node.clone(), *sort),
                 Node::Constant(value) => self.add(Node::Constant(now.of(*value)), *sort),
                 Node::Lambda(bound, body) => self.add(Node::Lambda(now.of(*bound), now.of(*body)), *sort),
                 Node::App(op, args) => {
@@ -1518,7 +1633,7 @@ impl Terms {
     /// Those of `declared` that a model gives one word each.
     pub fn leaves(&self, declared: &Set) -> Vec<T> {
         let free = |t: &T| match &self.nodes[*t as usize].0 {
-            Node::Var(_) => matches!(self.sort(*t), Sort::Scalar(_)),
+            Node::Var(_) => matches!(self.sort(*t), Sort::Scalar(Scalar::Bool | Scalar::Bv(_))),
             Node::App(op, _) => op == "get",
             _ => false,
         };
@@ -1560,6 +1675,7 @@ impl Terms {
         let (node, sort) = &self.nodes[t as usize];
         let v = match node {
             Node::Bool(_) | Node::Bv(..) => unreachable!("a plain word"),
+            Node::Int(n) => Value::Int(*n),
             Node::Var(_) => pick(*sort),
             Node::Constant(v) => {
                 let v = self.value(*v, known, pick).word();
@@ -1648,6 +1764,23 @@ impl Terms {
             return Value::Word(u64::from(vals[0] == vals[1]));
         }
         match (op, vals) {
+            ("bv2int", [a]) => return Value::Int(i128::from(a.word())),
+            ("-", [a]) if sort == INT => return Value::Int(a.int().wrapping_neg()),
+            ("+", [a, b]) if sort == INT => return Value::Int(a.int().wrapping_add(b.int())),
+            ("-", [a, b]) if sort == INT => return Value::Int(a.int().wrapping_sub(b.int())),
+            ("*", [a, b]) if sort == INT => return Value::Int(a.int().wrapping_mul(b.int())),
+            ("div", [a, b]) if sort == INT => {
+                let (x, y) = (a.int(), b.int());
+                return Value::Int(if y == 0 { 0 } else { x.div_euclid(y) });
+            }
+            ("mod", [a, b]) if sort == INT => {
+                let (x, y) = (a.int(), b.int());
+                return Value::Int(if y == 0 { 0 } else { x.rem_euclid(y) });
+            }
+            ("<", [a, b]) if matches!(self.sort(args[0]), Sort::Scalar(Scalar::Int)) => return Value::Word(u64::from(a.int() < b.int())),
+            ("<=", [a, b]) if matches!(self.sort(args[0]), Sort::Scalar(Scalar::Int)) => return Value::Word(u64::from(a.int() <= b.int())),
+            (">", [a, b]) if matches!(self.sort(args[0]), Sort::Scalar(Scalar::Int)) => return Value::Word(u64::from(a.int() > b.int())),
+            (">=", [a, b]) if matches!(self.sort(args[0]), Sort::Scalar(Scalar::Int)) => return Value::Word(u64::from(a.int() >= b.int())),
             ("get", [Value::Table(rows, rest), key @ ..]) => {
                 let key: Vec<u64> = key.iter().map(Value::word).collect();
                 return Value::Word(rows.get(&key).copied().unwrap_or(*rest));
