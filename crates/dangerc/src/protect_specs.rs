@@ -5,9 +5,8 @@
 //! Inspired by `mysticriverx/maracas` and `apenugon/maraca` (Apache-2.0).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode};
 
 use crate::ast::{Expectation, Invariant, Program, Property, Refines, SharedKind, Spec, Temporal, Tokens, Verdict};
 use crate::cli::quoted;
@@ -1384,32 +1383,9 @@ fn implies_via_z3(
         s
     };
 
-    if crate::formal::z3::prepare().is_err() {
-        return false;
-    }
-
-    let Ok(mut child) = crate::formal::z3::command()
-        .args(["-in", "-smt2"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+    let Ok(stdout) = crate::formal::control::solver::z3_dg::cli::eval_in_process(&[], &script) else {
         return false;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(script.as_bytes()).is_err() {
-            let _ = child.kill();
-            return false;
-        }
-    }
-    let Ok(output) = child.wait_with_output() else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
     stdout.lines().map(str::trim).find(|l| !l.is_empty()) == Some("unsat")
 }
 

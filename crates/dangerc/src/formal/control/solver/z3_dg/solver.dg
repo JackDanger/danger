@@ -253,6 +253,14 @@ impl Session {
         self.work_total
     }
 
+    pub fn last_verdict(&self) -> Option<Verdict> {
+        self.last_verdict
+    }
+
+    pub fn format_model_str(&self) -> String {
+        self.format_model()
+    }
+
     /// Executes an SMT-LIB2 script (one or more commands) and returns all output lines.
     pub fn eval_script(&mut self, script: &str) -> Result<Vec<String>, String> {
         let sexprs = parse_sexprs(script)?;
@@ -371,6 +379,8 @@ impl Session {
                 Ok(None)
             }
             Command::Assert(term) => {
+                let mut bound = std::collections::HashSet::new();
+                self.check_declared_symbols(&term, &mut bound)?;
                 let (name, body) = match &term {
                     Term::Annot { inner, named: Some(n), .. } => (Some(n.clone()), (**inner).clone()),
                     _ => (None, term),
@@ -384,6 +394,8 @@ impl Session {
                 Ok(None)
             }
             Command::AssertSoft(term, weight, group) => {
+                let mut bound = std::collections::HashSet::new();
+                self.check_declared_symbols(&term, &mut bound)?;
                 self.soft_assertions.push((term, weight, group));
                 Ok(None)
             }
@@ -526,17 +538,156 @@ impl Session {
         }
     }
 
+    fn check_declared_symbols<'a>(
+        &self,
+        term: &'a Term,
+        bound: &mut std::collections::HashSet<&'a str>,
+    ) -> Result<(), String> {
+        match term {
+            Term::Bool(_) | Term::Int(_) | Term::Real(_) | Term::BitVec { .. } | Term::Str(_) => Ok(()),
+            Term::Var(name) => {
+                if bound.contains(name.as_str())
+                    || self.const_sorts.contains_key(name)
+                    || self.fun_sigs.contains_key(name)
+                    || self.fun_defs.contains_key(name)
+                    || matches!(
+                        name.as_str(),
+                        "true"
+                            | "false"
+                            | "RNE"
+                            | "RNA"
+                            | "RTP"
+                            | "RTN"
+                            | "RTZ"
+                            | "roundNearestTiesToEven"
+                            | "roundNearestTiesToAway"
+                            | "roundTowardPositive"
+                            | "roundTowardNegative"
+                            | "roundTowardZero"
+                            | "re.none"
+                            | "re.all"
+                            | "re.allchar"
+                            | "str.empty"
+                            | "seq.empty"
+                            | "fp.nan"
+                            | "+oo"
+                            | "-oo"
+                            | "+zero"
+                            | "-zero"
+                    )
+                {
+                    Ok(())
+                } else {
+                    Err(format!("unknown constant {name}"))
+                }
+            }
+            Term::ConstArray { val, .. } => self.check_declared_symbols(val, bound),
+            Term::App { args, .. } => {
+                for a in args {
+                    self.check_declared_symbols(a, bound)?;
+                }
+                Ok(())
+            }
+            Term::Annot { inner, patterns, .. } => {
+                self.check_declared_symbols(inner, bound)?;
+                for pat in patterns {
+                    for p in pat {
+                        self.check_declared_symbols(p, bound)?;
+                    }
+                }
+                Ok(())
+            }
+            Term::Let { bindings, body } => {
+                for (_, v) in bindings {
+                    self.check_declared_symbols(v, bound)?;
+                }
+                let mut added = Vec::new();
+                for (k, _) in bindings {
+                    if bound.insert(k.as_str()) {
+                        added.push(k.as_str());
+                    }
+                }
+                let res = self.check_declared_symbols(body, bound);
+                for k in added {
+                    bound.remove(k);
+                }
+                res
+            }
+            Term::Forall { vars, body, patterns } | Term::Exists { vars, body, patterns } => {
+                let mut added = Vec::new();
+                for (k, _) in vars {
+                    if bound.insert(k.as_str()) {
+                        added.push(k.as_str());
+                    }
+                }
+                let mut res = self.check_declared_symbols(body, bound);
+                if res.is_ok() {
+                    'outer: for pat in patterns {
+                        for p in pat {
+                            if let Err(e) = self.check_declared_symbols(p, bound) {
+                                res = Err(e);
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                for k in added {
+                    bound.remove(k);
+                }
+                res
+            }
+            Term::Lambda { vars, body } => {
+                let mut added = Vec::new();
+                for (k, _) in vars {
+                    if bound.insert(k.as_str()) {
+                        added.push(k.as_str());
+                    }
+                }
+                let res = self.check_declared_symbols(body, bound);
+                for k in added {
+                    bound.remove(k);
+                }
+                res
+            }
+            Term::Match { scrutinee, arms } => {
+                self.check_declared_symbols(scrutinee, bound)?;
+                for (pat, rhs) in arms {
+                    let mut added = Vec::new();
+                    match pat {
+                        super::smt2::MatchPat::Var(v) => {
+                            if bound.insert(v.as_str()) {
+                                added.push(v.as_str());
+                            }
+                        }
+                        super::smt2::MatchPat::Ctor { vars: vs, .. } => {
+                            for v in vs {
+                                if bound.insert(v.as_str()) {
+                                    added.push(v.as_str());
+                                }
+                            }
+                        }
+                        super::smt2::MatchPat::Wildcard => {}
+                    }
+                    let res = self.check_declared_symbols(rhs, bound);
+                    for k in added {
+                        bound.remove(k);
+                    }
+                    res?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn inline_defs(&self, term: &Term, depth: usize, inline_zero_arg: bool) -> Term {
         if depth > 64 {
             return term.clone();
         }
         match term {
             Term::Var(name) => {
-                if inline_zero_arg {
-                    if let Some(def) = self.fun_defs.get(name) {
-                        if def.params.is_empty() {
-                            return self.inline_defs(&def.body, depth + 1, true);
-                        }
+                if let Some(def) = self.fun_defs.get(name) {
+                    if def.params.is_empty() && (inline_zero_arg || matches!(def.body, Term::Lambda { .. })) {
+                        return self.inline_defs(&def.body, depth + 1, inline_zero_arg);
                     }
                 }
                 term.clone()
@@ -579,6 +730,10 @@ impl Session {
                 vars: vars.clone(),
                 body: Box::new(self.inline_defs(body, depth + 1, inline_zero_arg)),
                 patterns: patterns.clone(),
+            },
+            Term::Lambda { vars, body } => Term::Lambda {
+                vars: vars.clone(),
+                body: Box::new(self.inline_defs(body, depth + 1, inline_zero_arg)),
             },
             Term::Match { scrutinee, arms } => Term::Match {
                 scrutinee: Box::new(self.inline_defs(scrutinee, depth + 1, inline_zero_arg)),
@@ -904,7 +1059,8 @@ impl Session {
             sorts = fp_ctx.sorts;
         }
 
-        let work_limit = if self.rlimit > 0 { self.rlimit.saturating_mul(80) } else { 50_000_000 };
+        let work_limit = if self.rlimit > 0 { self.rlimit.saturating_mul(20) } else { 50_000_000 };
+        let start_work_total = self.work_total;
 
         // MBQI loop: if no unexpanded Foralls exist, runs exactly once.
         let max_mbqi_rounds = if unexpanded_foralls.is_empty() { 1 } else { 8 };
@@ -926,16 +1082,43 @@ impl Session {
                 .map(|(at, t)| (name(at), t.clone()))
                 .unzip();
             self.names = names;
+            let used_cdcl_t;
             let v = if non_trivial.is_empty() && raw_assumps.iter().all(|t| matches!(t, Term::Bool(true))) {
+                used_cdcl_t = false;
                 self.populate_default_model(&sorts);
                 Verdict::Sat
             } else if self.is_bv_compatible(&non_trivial, &raw_assumps, &sorts) {
                 match self.solve_bv(&non_trivial, &raw_assumps, &sorts, work_limit) {
-                    Some(bv_v) => bv_v,
-                    None => self.solve_cdcl_t(&non_trivial, &raw_assumps, &mut sorts, work_limit),
+                    Some(bv_v) => {
+                        used_cdcl_t = false;
+                        bv_v
+                    }
+                    None => {
+                        used_cdcl_t = true;
+                        self.solve_cdcl_t(&non_trivial, &raw_assumps, &mut sorts, work_limit)
+                    }
                 }
             } else {
+                used_cdcl_t = true;
                 self.solve_cdcl_t(&non_trivial, &raw_assumps, &mut sorts, work_limit)
+            };
+
+            // Enforce per-query `:rlimit` ceiling so a query never bills more than requested.
+            if self.rlimit > 0 {
+                self.work_total = self.work_total.min(start_work_total.saturating_add(work_limit));
+            }
+
+            // Soundness guard: `solve_cdcl_t` abstracts BitVec operations as uninterpreted
+            // functions, so its `Unsat` is sound but its `Sat` must never be trusted when
+            // BitVec operations appear in the formula.
+            let v = if used_cdcl_t
+                && v == Verdict::Sat
+                && non_trivial.iter().chain(&raw_assumps).any(contains_bv_op)
+            {
+                self.last_reason_unknown = "bitvector formula requires bit-blasting".to_owned();
+                Verdict::Unknown
+            } else {
+                v
             };
 
             // Independent model self-check: never return a false `sat` if any ground assertion fails.
@@ -1203,27 +1386,60 @@ impl Session {
             .is_some_and(|v| v.as_atom() == Some("true"));
         // Always record and verify RUP refutations for live soundness checking on QF_ABV!
         let mut bv = BvSolver::new_with_proofs();
+        // Register 0-arg `define-fun` DAG nodes as direct AIG definitions instead of allocating
+        // separate SAT variables and equality gates (collapses identical sub-circuits like BV mul).
+        let mut dag_def_indices: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for (idx, a) in asserts.iter().enumerate() {
+            let is_named = self.names.get(idx).is_some_and(Option::is_some);
+            if is_named {
+                continue;
+            }
+            if let Term::App { op, args, .. } = a {
+                if op == "=" && args.len() == 2 {
+                    if let Term::Var(name) = &args[0] {
+                        if self.fun_defs.get(name).is_some_and(|d| {
+                            d.params.is_empty() && d.simp_body.as_ref() == Some(&args[1])
+                        })
+                            && !self.const_sorts.contains_key(name)
+                            && matches!(sorts.get(name), Some(Sort::Bool | Sort::BitVec(_)))
+                            && !bv.has_def(name)
+                        {
+                            bv.register_def(name.clone(), args[1].clone());
+                            dag_def_indices.insert(idx);
+                        }
+                    }
+                }
+            }
+        }
         if assumps.is_empty() && self.named_assertions.is_empty() {
             bv.learn_bounds(asserts, sorts);
         }
         let mut sorted_names: Vec<&String> = sorts.keys().collect();
         sorted_names.sort();
         for name in sorted_names {
-            bv.declare(name, &sorts[name]);
+            if !bv.has_def(name) {
+                bv.declare(name, &sorts[name]);
+            }
         }
         let mut assumed_lits: Vec<Lit> = Vec::new();
         let mut lit_to_name: HashMap<Lit, String> = HashMap::new();
         let mut lit_to_assump: HashMap<Lit, Term> = HashMap::new();
 
         if self.named_assertions.is_empty() {
-            for a in asserts {
+            for (idx, a) in asserts.iter().enumerate() {
+                if dag_def_indices.contains(&idx) {
+                    continue;
+                }
                 if bv.assert_term(a, sorts).is_err() {
                     return None;
                 }
             }
         } else {
             // Track named assertions via assumption literals so `get-unsat-core` is exact!
-            for (name, simp) in self.names.iter().zip(asserts) {
+            for (idx, (name, simp)) in self.names.iter().zip(asserts).enumerate() {
+                if dag_def_indices.contains(&idx) {
+                    continue;
+                }
                 if let Some(n) = name {
                     let Ok(l) = bv.encode_bool(simp, sorts) else { return None };
                     assumed_lits.push(l);
@@ -1239,8 +1455,11 @@ impl Session {
             lit_to_assump.insert(l, a.clone());
         }
 
-        let res = bv.solve(&assumed_lits, limit);
-        self.work_total += bv.sat.work + bv.sat.vars() as u64;
+        let setup = bv.sat.vars() as u64;
+        let search_limit = if self.rlimit > 0 { limit.saturating_sub(setup).max(1) } else { limit };
+        let res = bv.solve(&assumed_lits, search_limit);
+        let delta = bv.sat.work.saturating_add(setup);
+        self.work_total += if self.rlimit > 0 { delta.min(limit) } else { delta };
         match res {
             None => {
                 self.last_reason_unknown = "resource limit".to_owned();
@@ -1313,14 +1532,20 @@ impl Session {
                 let mut nia_memo: HashMap<(Term, Term), String> = HashMap::new();
                 let mut arr_defs: HashMap<String, Term> = HashMap::new();
                 collect_arr_defs(&asserts[..base_n], &base_sorts, &mut arr_defs);
+                let mut ediv_memo: HashMap<(Term, Term), (String, String)> = HashMap::new();
                 let pre_base: Vec<Term> = asserts[..base_n]
                     .iter()
                     .map(|a| {
-                        let a1 = lower_arrays_and_lia(a, &mut base_sorts, &arr_defs, &mut theory_counter, &mut theory_axioms);
+                        let a1 = lower_arrays_and_lia(a, &mut base_sorts, &arr_defs, &mut theory_counter, &mut ediv_memo, &mut theory_axioms);
                         let a2 = lower_symbolic_strings(&a1, &mut base_sorts, &mut str_len_vars, &mut theory_axioms);
                         extract_nonlinear_prods(&a2, &mut base_sorts, &mut nia_prods, &mut nia_memo, &mut theory_axioms)
                     })
                     .collect();
+                let raw_axioms = std::mem::take(&mut theory_axioms);
+                for a in &raw_axioms {
+                    let a2 = extract_nonlinear_prods(a, &mut base_sorts, &mut nia_prods, &mut nia_memo, &mut theory_axioms);
+                    theory_axioms.push(a2);
+                }
                 if nia_prods.is_empty() {
                     let mut parted = Parted { sigs: &self.fun_sigs, names: HashMap::new(), axioms: Vec::new() };
                     let pre_base: Vec<Term> = pre_base.iter().map(|a| parted.part(a, &mut base_sorts)).collect();
@@ -1425,10 +1650,11 @@ impl Session {
                 let mut theory_axioms: Vec<Term> = Vec::new();
                 let mut nia_prods: Vec<NonlinearProd> = Vec::new();
                 let mut nia_memo: HashMap<(Term, Term), String> = HashMap::new();
+                let mut ediv_memo: HashMap<(Term, Term), (String, String)> = HashMap::new();
                 let pre_delta: Vec<Term> = asserts[cache.base_asserts.len()..]
                     .iter()
                     .map(|a| {
-                        let a1 = lower_arrays_and_lia(a, &mut delta_sorts, &delta_arr_defs, &mut cache.theory_counter, &mut theory_axioms);
+                        let a1 = lower_arrays_and_lia(a, &mut delta_sorts, &delta_arr_defs, &mut cache.theory_counter, &mut ediv_memo, &mut theory_axioms);
                         let a2 = lower_symbolic_strings(&a1, &mut delta_sorts, &mut cache.str_len_vars, &mut theory_axioms);
                         extract_nonlinear_prods(&a2, &mut delta_sorts, &mut nia_prods, &mut nia_memo, &mut theory_axioms)
                     })
@@ -1436,11 +1662,16 @@ impl Session {
                 let pre_assumps: Vec<Term> = assumps
                     .iter()
                     .map(|a| {
-                        let a1 = lower_arrays_and_lia(a, &mut delta_sorts, &delta_arr_defs, &mut cache.theory_counter, &mut theory_axioms);
+                        let a1 = lower_arrays_and_lia(a, &mut delta_sorts, &delta_arr_defs, &mut cache.theory_counter, &mut ediv_memo, &mut theory_axioms);
                         let a2 = lower_symbolic_strings(&a1, &mut delta_sorts, &mut cache.str_len_vars, &mut theory_axioms);
                         extract_nonlinear_prods(&a2, &mut delta_sorts, &mut nia_prods, &mut nia_memo, &mut theory_axioms)
                     })
                     .collect();
+                let raw_axioms = std::mem::take(&mut theory_axioms);
+                for a in &raw_axioms {
+                    let a2 = extract_nonlinear_prods(a, &mut delta_sorts, &mut nia_prods, &mut nia_memo, &mut theory_axioms);
+                    theory_axioms.push(a2);
+                }
                 if nia_prods.is_empty() {
                     let mut parted = Parted {
                         sigs: &self.fun_sigs,
@@ -1543,10 +1774,11 @@ impl Session {
         let mut nia_memo: HashMap<(Term, Term), String> = HashMap::new();
         let mut arr_defs: HashMap<String, Term> = HashMap::new();
         collect_arr_defs(asserts, sorts, &mut arr_defs);
+        let mut ediv_memo: HashMap<(Term, Term), (String, String)> = HashMap::new();
         let pre_asserts: Vec<Term> = asserts
             .iter()
             .map(|a| {
-                let a1 = lower_arrays_and_lia(a, sorts, &arr_defs, &mut theory_counter, &mut theory_axioms);
+                let a1 = lower_arrays_and_lia(a, sorts, &arr_defs, &mut theory_counter, &mut ediv_memo, &mut theory_axioms);
                 let a2 = lower_symbolic_strings(&a1, sorts, &mut str_len_vars, &mut theory_axioms);
                 extract_nonlinear_prods(&a2, sorts, &mut nia_prods, &mut nia_memo, &mut theory_axioms)
             })
@@ -1554,11 +1786,16 @@ impl Session {
         let pre_assumps: Vec<Term> = assumps
             .iter()
             .map(|a| {
-                let a1 = lower_arrays_and_lia(a, sorts, &arr_defs, &mut theory_counter, &mut theory_axioms);
+                let a1 = lower_arrays_and_lia(a, sorts, &arr_defs, &mut theory_counter, &mut ediv_memo, &mut theory_axioms);
                 let a2 = lower_symbolic_strings(&a1, sorts, &mut str_len_vars, &mut theory_axioms);
                 extract_nonlinear_prods(&a2, sorts, &mut nia_prods, &mut nia_memo, &mut theory_axioms)
             })
             .collect();
+        let raw_axioms = std::mem::take(&mut theory_axioms);
+        for a in &raw_axioms {
+            let a2 = extract_nonlinear_prods(a, sorts, &mut nia_prods, &mut nia_memo, &mut theory_axioms);
+            theory_axioms.push(a2);
+        }
 
         // Each theory sees a name where a term of the other stands inside one of its own.
         let mut parted = Parted { sigs: &self.fun_sigs, names: HashMap::new(), axioms: Vec::new() };
@@ -2755,7 +2992,7 @@ fn collect_var_names(t: &Term, out: &mut Vec<String>) {
             }
             collect_var_names(body, out);
         }
-        Term::Forall { body, .. } | Term::Exists { body, .. } => collect_var_names(body, out),
+        Term::Forall { body, .. } | Term::Exists { body, .. } | Term::Lambda { body, .. } => collect_var_names(body, out),
         Term::Match { scrutinee, arms } => {
             collect_var_names(scrutinee, out);
             for (_, rhs) in arms {
@@ -2840,22 +3077,23 @@ fn lower_arrays_and_lia(
     sorts: &mut HashMap<String, Sort>,
     arr_defs: &HashMap<String, Term>,
     counter: &mut usize,
+    ediv_memo: &mut HashMap<(Term, Term), (String, String)>,
     axioms: &mut Vec<Term>,
 ) -> Term {
     match term {
         Term::Annot { inner, named, patterns } => Term::Annot {
-            inner: Box::new(lower_arrays_and_lia(inner, sorts, arr_defs, counter, axioms)),
+            inner: Box::new(lower_arrays_and_lia(inner, sorts, arr_defs, counter, ediv_memo, axioms)),
             named: named.clone(),
             patterns: patterns.clone(),
         },
         Term::ConstArray { sort, val } => Term::ConstArray {
             sort: sort.clone(),
-            val: Box::new(lower_arrays_and_lia(val, sorts, arr_defs, counter, axioms)),
+            val: Box::new(lower_arrays_and_lia(val, sorts, arr_defs, counter, ediv_memo, axioms)),
         },
         Term::App { op, indices, args } => {
             let largs: Vec<Term> = args
                 .iter()
-                .map(|a| lower_arrays_and_lia(a, sorts, arr_defs, counter, axioms))
+                .map(|a| lower_arrays_and_lia(a, sorts, arr_defs, counter, ediv_memo, axioms))
                 .collect();
             match op.as_str() {
                 "select" if largs.len() == 2 => lower_select(&largs[0], &largs[1], arr_defs, 0),
@@ -2906,7 +3144,46 @@ fn lower_arrays_and_lia(
                             return if op == "div" { q } else { r };
                         }
                     }
-                    Term::app(op.clone(), largs)
+                    // Non-constant Euclidean division: introduce canonical `(q, r)` for `(a, d)`
+                    // and assert the SMT-LIB2 `Ints` axiom when `d != 0`.
+                    let key = (largs[0].clone(), largs[1].clone());
+                    let (qname, rname) = if let Some(pair) = ediv_memo.get(&key) {
+                        pair.clone()
+                    } else {
+                        *counter += 1;
+                        let qn = format!("__ediv_q_{}", *counter);
+                        let rn = format!("__ediv_r_{}", *counter);
+                        sorts.insert(qn.clone(), Sort::Int);
+                        sorts.insert(rn.clone(), Sort::Int);
+                        let q = Term::Var(qn.clone());
+                        let r = Term::Var(rn.clone());
+                        let a = largs[0].clone();
+                        let d = largs[1].clone();
+                        let d_ne_0 = Term::not(Term::eq(d.clone(), Term::Int(BigInt::zero())));
+                        let abs_d = Term::ite(
+                            Term::app("<", vec![d.clone(), Term::Int(BigInt::zero())]),
+                            Term::app("-", vec![Term::Int(BigInt::zero()), d.clone()]),
+                            d.clone(),
+                        );
+                        axioms.push(Term::app(
+                            "=>",
+                            vec![
+                                d_ne_0.clone(),
+                                Term::eq(a, Term::app("+", vec![Term::app("*", vec![d, q]), r.clone()])),
+                            ],
+                        ));
+                        axioms.push(Term::app(
+                            "=>",
+                            vec![d_ne_0.clone(), Term::app("<=", vec![Term::Int(BigInt::zero()), r.clone()])],
+                        ));
+                        axioms.push(Term::app(
+                            "=>",
+                            vec![d_ne_0, Term::app("<", vec![r, abs_d])],
+                        ));
+                        ediv_memo.insert(key, (qn.clone(), rn.clone()));
+                        (qn, rn)
+                    };
+                    Term::Var(if op == "div" { qname } else { rname })
                 }
                 "to_real" if largs.len() == 1 => largs[0].clone(),
                 "to_int" if largs.len() == 1 => {
@@ -3449,4 +3726,67 @@ pub fn replay_rup_z3dg(
         return Err("z3-dg RUP proof replay failed".into());
     }
     Ok(orig)
+}
+
+fn contains_bv_op(t: &Term) -> bool {
+    match t {
+        Term::BitVec { .. } => true,
+        Term::Annot { inner, .. } => contains_bv_op(inner),
+        Term::ConstArray { val, .. } => contains_bv_op(val),
+        Term::Forall { body, .. } | Term::Exists { body, .. } | Term::Lambda { body, .. } => {
+            contains_bv_op(body)
+        }
+        Term::Let { bindings, body } => {
+            bindings.iter().any(|(_, v)| contains_bv_op(v)) || contains_bv_op(body)
+        }
+        Term::Match { scrutinee, arms } => {
+            contains_bv_op(scrutinee) || arms.iter().any(|(_, r)| contains_bv_op(r))
+        }
+        Term::App { op, args, .. } => {
+            matches!(
+                op.as_str(),
+                "bvnot"
+                    | "bvneg"
+                    | "bvand"
+                    | "bvor"
+                    | "bvxor"
+                    | "bvnand"
+                    | "bvnor"
+                    | "bvxnor"
+                    | "bvadd"
+                    | "bvsub"
+                    | "bvmul"
+                    | "bvudiv"
+                    | "bvurem"
+                    | "bvsdiv"
+                    | "bvsrem"
+                    | "bvsmod"
+                    | "bvshl"
+                    | "bvlshr"
+                    | "bvashr"
+                    | "bvult"
+                    | "bvule"
+                    | "bvugt"
+                    | "bvuge"
+                    | "bvslt"
+                    | "bvsle"
+                    | "bvsgt"
+                    | "bvsge"
+                    | "bvcomp"
+                    | "concat"
+                    | "extract"
+                    | "zero_extend"
+                    | "sign_extend"
+                    | "repeat"
+                    | "rotate_left"
+                    | "rotate_right"
+                    | "int2bv"
+                    | "bv2nat"
+                    | "bv2int"
+                    | "ubv_to_int"
+                    | "sbv_to_int"
+            ) || args.iter().any(contains_bv_op)
+        }
+        _ => false,
+    }
 }

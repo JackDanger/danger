@@ -179,30 +179,26 @@ fn a_checker_ends_with_the_danger_that_started_it() {
     assert!(ends_within(two, Duration::from_secs(1)));
 }
 
-/// A stand-in for Z3 or the checker for Go: it answers `--version`, and runs for minutes otherwise.
+/// A stand-in for the checker for Go: it runs for minutes until ended by the lifeline.
 fn script(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    fs::write(path, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'Z3 version 5.5.0 - 64 bit'; else exec sleep 611; fi\n").unwrap();
+    fs::write(path, "#!/bin/sh\nexec sleep 611\n").unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[test]
-fn a_solver_and_a_go_checker_end_with_their_danger() {
+fn a_go_checker_ends_with_its_danger() {
     let project = Project::new("others");
     // The checker for Go is looked for beside `danger`.
     let danger = project.0.join("danger");
     fs::copy(env!("CARGO_BIN_EXE_danger"), &danger).unwrap();
     script(&project.0.join("danger-go-check"));
-    script(&project.0.join("z3"));
-    fs::write(project.0.join("m.dg"), "shared n: u64 = 0;\nproc p[i in 0..2] { fetch n += 1; }\ninvariant small: n <= 2;\n").unwrap();
     fs::write(project.0.join("m.go"), "package main\n\nfunc main() {}\n").unwrap();
-    for (command, file) in [("prove", "m.dg"), ("check", "m.go")] {
+    for (command, file) in [("check", "m.go")] {
         for sig in ["KILL", "INT"] {
             let mut command_line = Command::new(&danger);
             command_line
                 .env("DANGER_HOME", project.0.join("runtime"))
-                .env("DANGER_Z3", project.0.join("z3"))
-                .env("DANGER_PROVE_ANSWERS", "off")
                 .env_remove("DANGER_LIFELINE")
                 .current_dir(&project.0)
                 .args([command, file])

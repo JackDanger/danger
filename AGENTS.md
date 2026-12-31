@@ -51,10 +51,9 @@ place of `--brief`.
 - **Report the scope.** `the model's values` means only the sizes you checked. `given overflow` means
   the claim holds only while nothing overflows.
 - **A `stuck` step isn't a bug.** It's a step the prover couldn't rule out, and may never happen.
-- **`danger prove` is experimental.** Use it to add to a check, not to replace one. It needs Z3,
-  pinned to one release: when no matching `z3` is installed, danger fetches it from Danger's own
-  release artifacts, and `DANGER_Z3` points it at a specific binary; when there is no such
-  artifact for this platform, the refusal names how to build that release from source.
+- **`danger prove` is zero-dependency.** Use it to add to a check, not to replace one. It runs
+  Danger's built-in pure-`.dg` SMT solver (`z3_dg`) directly in-process with live RUP, Farkas, EUF,
+  and model self-checking—no external Z3 binary is required.
 
 ## Where to look
 

@@ -2588,9 +2588,8 @@ mod verified_codegen {
             .arg(&output)
             .args(&libs)
             .arg(&input)
-            // A managed, version-pinned solver may be absent from PATH.
-            // Keep the contract and the translation checks on the same Z3.
-            .env("DANGER_Z3", formal::z3::prepare_external()?)
+            // Run translation validation against Danger's built-in pure-.dg Z3 engine.
+            .env("DANGER_Z3", formal::z3::prepare()?)
             .env("DANGER_TV_DRIVER", "1")
             .stdin(Stdio::null())
             .stderr(Stdio::inherit())
@@ -2733,11 +2732,6 @@ mod verified_codegen {
             return Ok(ExitCode::SUCCESS);
         }
         let req = parse(&args)?;
-        if std::env::var_os("DANGER_Z3").is_some_and(|z| z == "builtin") {
-            return Err(
-                "--verify-codegen needs the pinned external Z3. Unset DANGER_Z3=builtin".into(),
-            );
-        }
         let source = &req.file;
         let display = source.display().to_string();
         let text = fs::read_to_string(source).map_err(|e| format!("{display}: {e}"))?;

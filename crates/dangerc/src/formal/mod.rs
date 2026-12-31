@@ -828,15 +828,11 @@ pub(crate) fn prove_claims(name: &str, path: &Path, program: &Program, selected:
     (findings, answers)
 }
 
-/// Whether the live solver cases can run. CI installs Z3, so its absence there is a failure.
+/// Danger's pure-`.dg` built-in Z3 solver is always available with zero external dependencies.
 #[cfg(test)]
 pub(crate) fn live_z3() -> bool {
-    let live = danger_rt::engines::smt_induction::z3_available();
-    assert!(live || std::env::var_os("CI").is_none(), "CI runs the solver cases: put z3 on PATH");
-    if !live {
-        eprintln!("skipped: z3 is not on PATH");
-    }
-    live
+    let _ = z3::prepare();
+    true
 }
 
 #[cfg(test)]

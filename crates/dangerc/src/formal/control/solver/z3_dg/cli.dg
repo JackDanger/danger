@@ -29,10 +29,35 @@ expect [] spec CliReplState => pass;
 use super::solver::Session;
 use std::io::{BufRead as _, Write as _};
 
-/// Drop-in `danger z3` CLI entry point (`--version`, `-smt2`, `-in`, or `FILE.smt2`),
+/// In-process SMT-LIB2 evaluator for `danger-rt::engines::smt_induction`, avoiding OS subprocess
+/// spawning while respecting CLI options like `-model` and `rlimit=N`.
+pub fn eval_in_process(options: &[&str], script: &str) -> Result<String, String> {
+    let mut session = Session::new();
+    let mut emit_model = false;
+    for opt in options {
+        if *opt == "-model" {
+            emit_model = true;
+        } else if let Some(val) = opt.strip_prefix("rlimit=") {
+            let _ = session.eval_script(&format!("(set-option :rlimit {val})\n"));
+        }
+    }
+    let mut replies = session.eval_script(script)?;
+    if emit_model && session.last_verdict() == Some(super::solver::Verdict::Sat) {
+        replies.push(session.format_model_str());
+    }
+    let mut out = replies.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Drop-in `danger z3` CLI entry point (`--version`, `-smt2`, `-in`, `-model`, or `FILE.smt2`),
 /// implemented 100% in pure Danger (`.dg`).
 pub fn cli_main(args: &[String]) -> Result<(), String> {
     let mut read_stdin = false;
+    let mut emit_model = false;
+    let mut rlimit_opt: Option<String> = None;
     let mut files: Vec<String> = Vec::new();
     for arg in args {
         match arg.as_str() {
@@ -40,10 +65,14 @@ pub fn cli_main(args: &[String]) -> Result<(), String> {
                 println!("Z3 version 5.5.0 - 64 bit (danger-z3-dg)");
                 return Ok(());
             }
+            "-model" => emit_model = true,
             "-in" | "-smt2" => {
                 if arg == "-in" {
                     read_stdin = true;
                 }
+            }
+            a if a.starts_with("rlimit=") => {
+                rlimit_opt = a.strip_prefix("rlimit=").map(ToOwned::to_owned);
             }
             a if a.starts_with('-') || a.contains('=') => {}
             file => files.push(file.to_owned()),
@@ -51,6 +80,9 @@ pub fn cli_main(args: &[String]) -> Result<(), String> {
     }
 
     let mut session = Session::new();
+    if let Some(val) = rlimit_opt {
+        let _ = session.eval_script(&format!("(set-option :rlimit {val})\n"));
+    }
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
 
@@ -61,6 +93,9 @@ pub fn cli_main(args: &[String]) -> Result<(), String> {
             for line in replies {
                 writeln!(out, "{line}").map_err(|e| e.to_string())?;
             }
+        }
+        if emit_model && session.last_verdict() == Some(super::solver::Verdict::Sat) {
+            writeln!(out, "{}", session.format_model_str()).map_err(|e| e.to_string())?;
         }
         out.flush().map_err(|e| e.to_string())?;
         return Ok(());
@@ -117,6 +152,10 @@ pub fn cli_main(args: &[String]) -> Result<(), String> {
                 break;
             }
         }
+    }
+    if emit_model && session.last_verdict() == Some(super::solver::Verdict::Sat) {
+        writeln!(out, "{}", session.format_model_str()).map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
     }
     Ok(())
 }

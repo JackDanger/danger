@@ -31,6 +31,15 @@ pub struct Kept {
 
 static KEPT: OnceLock<Kept> = OnceLock::new();
 
+type InProcessSolver = fn(&[&str], &str) -> Result<String, String>;
+static IN_PROCESS: OnceLock<InProcessSolver> = OnceLock::new();
+
+/// Register an in-process SMT-LIB2 solver (such as Danger's pure-`.dg` `z3_dg` engine) so
+/// `smt_induction` executes directly in-process without spawning any external `z3` binary.
+pub fn set_in_process_solver(solver: InProcessSolver) -> bool {
+    IN_PROCESS.set(solver).is_ok()
+}
+
 /// Uses `kept` for every query of this process from now on. The first call wins.
 pub fn keep_answers(kept: Kept) {
     let _ = KEPT.set(kept);
@@ -42,6 +51,19 @@ fn ask<T>(options: &[&str], script: &str, read: impl Fn(bool, &[u8], &[u8]) -> O
     let question = || format!("{}\n{script}", options.join(" "));
     if let Some(before) = KEPT.get().and_then(|kept| (kept.find)(&question())).and_then(|reply| read(true, b"", reply.as_bytes())) {
         return Some(before);
+    }
+    if let Some(run_local) = IN_PROCESS.get() {
+        let out = match run_local(options, script) {
+            Ok(s) => s,
+            Err(_) => return None,
+        };
+        let said = read(true, b"", out.as_bytes())?;
+        if let Some(kept) = KEPT.get() {
+            if !out.contains("unknown") && !out.contains("timeout") {
+                (kept.keep)(&question(), &out);
+            }
+        }
+        return Some(said);
     }
     let mut child = solver().args(options).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
     let _watched = crate::lifeline::watch(&child);
@@ -81,6 +103,9 @@ fn answers_version(binary: &Path) -> bool {
 
 /// Returns whether the solver starts, probed once per binary per process.
 pub fn z3_available() -> bool {
+    if IN_PROCESS.get().is_some() {
+        return true;
+    }
     static AVAILABLE: OnceLock<(Option<PathBuf>, bool)> = OnceLock::new();
     let binary = PathBuf::from(solver().get_program());
     let (seen, live) = AVAILABLE.get_or_init(|| (Some(binary.clone()), answers_version(&binary)));

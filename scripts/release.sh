@@ -28,10 +28,6 @@ Rattle's own back end emits x86-64 only, so the AArch64 compiler is built throug
 docs/aarch64-host.md describes, and the AArch64 archive has no proof kits: there the fork checks
 programs and builds them with llvm, unproved. With --no-aarch64-rattle, the AArch64 archive has
 no toolchain at all, and there \`danger\` checks programs and builds them with rustc.
-The release also carries danger-z3-VERSION-TARGET.tar.gz archives (beside .sha256 sidecars),
-made by scripts/package-z3.sh in release-toolchain.yml: the one Z3 version that \`--prove\` pins.
-\`--prove\` fetches that archive from this release into the danger cache when no z3 of the pinned
-version is already installed; see crates/dangerc/src/formal/z3.rs.
 
 Run it where the fork's trusted build and its proof kits are. Before it packs anything it checks
 that both kits hold the same compiler, that the compiler has the model lowering and the explorer,

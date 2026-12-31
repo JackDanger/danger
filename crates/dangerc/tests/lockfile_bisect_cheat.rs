@@ -23,13 +23,6 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn run_danger(args: &[&str], cwd: &Path) -> std::process::Output {
     let mut cmd = Command::new(danger_bin());
     cmd.current_dir(cwd).args(args);
-    if let Some(home) = std::env::var_os("HOME") {
-        let cached_z3 = PathBuf::from(home)
-            .join(".cache/danger/z3/5.5.0/aarch64-apple-darwin/bin/z3");
-        if cached_z3.is_file() && std::env::var_os("DANGER_Z3").is_none() {
-            cmd.env("DANGER_Z3", cached_z3);
-        }
-    }
     cmd.output().expect("failed to execute danger")
 }
 

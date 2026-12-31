@@ -45,12 +45,16 @@ struct Watch {
 #[derive(Clone, Default)]
 struct RupState {
     clauses: Vec<u32>,
-    watches: Vec<Vec<u32>>,
+    deleted: Vec<bool>,
+    bin_watches: Vec<Vec<Lit>>,
+    watches: Vec<Vec<Watch>>,
     val: Vec<i8>,
     trail: Vec<Lit>,
     head: usize,
     orig_done: usize,
     proof_done: usize,
+    del_done: usize,
+    step_clauses: Vec<Option<u32>>,
     unsat: bool,
 }
 
@@ -59,6 +63,7 @@ impl RupState {
         let needed = 2 * vars;
         if self.val.len() < needed {
             self.val.resize(needed, 0);
+            self.bin_watches.resize_with(needed, Vec::new);
             self.watches.resize_with(needed, Vec::new);
         }
     }
@@ -88,23 +93,46 @@ impl RupState {
         while self.head < self.trail.len() {
             let gone = self.trail[self.head] ^ 1;
             self.head += 1;
+            // Fast binary-clause propagation first (zero clause-array indirection).
+            let bins = &self.bin_watches[gone as usize];
+            for idx in 0..bins.len() {
+                let other = self.bin_watches[gone as usize][idx];
+                match self.val[other as usize] {
+                    1 => continue,
+                    -1 => return false,
+                    _ => {
+                        self.val[other as usize] = 1;
+                        self.val[(other ^ 1) as usize] = -1;
+                        self.trail.push(other);
+                    }
+                }
+            }
             let mut all = std::mem::take(&mut self.watches[gone as usize]);
             let (mut from, mut to, mut conflict) = (0, 0, false);
             'next: while from < all.len() {
-                let c = all[from];
+                let w = all[from];
                 from += 1;
-                all[to] = c;
+                if self.deleted[w.clause as usize] {
+                    continue;
+                }
+                if self.val[w.other as usize] == 1 {
+                    all[to] = w;
+                    to += 1;
+                    continue;
+                }
+                all[to] = w;
                 to += 1;
                 if conflict {
                     continue;
                 }
-                let at = c as usize;
+                let at = w.clause as usize;
                 let len = self.clauses[at] as usize;
                 let start = at + 1;
                 if self.clauses[start] == gone {
                     self.clauses.swap(start, start + 1);
                 }
                 let first = self.clauses[start];
+                all[to - 1].other = first;
                 if self.val[first as usize] == 1 {
                     continue;
                 }
@@ -112,7 +140,7 @@ impl RupState {
                     let l = self.clauses[k];
                     if self.val[l as usize] != -1 {
                         self.clauses.swap(start + 1, k);
-                        self.watches[l as usize].push(c);
+                        self.watches[l as usize].push(Watch { clause: w.clause, other: first });
                         to -= 1;
                         continue 'next;
                     }
@@ -130,14 +158,14 @@ impl RupState {
         true
     }
 
-    fn add_verified(&mut self, lits: &[Lit]) -> bool {
+    fn add_verified(&mut self, lits: &[Lit]) -> (bool, Option<u32>) {
         if lits.len() <= 4 {
             let mut open = [0u32; 4];
             let mut n = 0usize;
             for &l in lits {
                 let v = self.val[l as usize];
                 if v == 1 {
-                    return true;
+                    return (true, None);
                 }
                 if v == 0 {
                     let mut dup = false;
@@ -154,46 +182,59 @@ impl RupState {
                 }
             }
             return match n {
-                0 => false,
-                1 => self.set(open[0]) && self.propagate(),
+                0 => (false, None),
+                1 => (self.set(open[0]) && self.propagate(), None),
+                2 => {
+                    self.bin_watches[open[0] as usize].push(open[1]);
+                    self.bin_watches[open[1] as usize].push(open[0]);
+                    (true, None)
+                }
                 _ => {
                     let at = self.clauses.len() as u32;
                     self.clauses.push(n as u32);
                     self.clauses.extend_from_slice(&open[..n]);
-                    self.watches[open[0] as usize].push(at);
-                    self.watches[open[1] as usize].push(at);
-                    true
+                    self.deleted.resize(self.clauses.len(), false);
+                    self.watches[open[0] as usize].push(Watch { clause: at, other: open[1] });
+                    self.watches[open[1] as usize].push(Watch { clause: at, other: open[0] });
+                    (true, Some(at))
                 }
             };
         }
         let mut open = Vec::with_capacity(lits.len());
         for &l in lits {
             if self.val[l as usize] == 1 {
-                return true;
+                return (true, None);
             }
             if self.val[l as usize] == 0 && !open.contains(&l) {
                 open.push(l);
             }
         }
         match open[..] {
-            [] => false,
-            [l] => self.set(l) && self.propagate(),
+            [] => (false, None),
+            [l] => (self.set(l) && self.propagate(), None),
+            [a, b] => {
+                self.bin_watches[a as usize].push(b);
+                self.bin_watches[b as usize].push(a);
+                (true, None)
+            }
             _ => {
                 let at = self.clauses.len() as u32;
                 self.clauses.push(open.len() as u32);
                 self.clauses.extend_from_slice(&open);
-                self.watches[open[0] as usize].push(at);
-                self.watches[open[1] as usize].push(at);
-                true
+                self.deleted.resize(self.clauses.len(), false);
+                self.watches[open[0] as usize].push(Watch { clause: at, other: open[1] });
+                self.watches[open[1] as usize].push(Watch { clause: at, other: open[0] });
+                (true, Some(at))
             }
         }
     }
 
-    fn sync_and_check(&mut self, vars: usize, orig: &[u32], proof: &[u32], assumed: &[Lit]) -> bool {
+    fn sync_and_check(&mut self, vars: usize, orig: &[u32], proof: &[u32], dels: &[(usize, usize)], assumed: &[Lit]) -> bool {
         self.ensure_vars(vars);
         if self.unsat {
             self.orig_done = orig.len();
             self.proof_done = proof.len();
+            self.del_done = dels.len();
             return true;
         }
         let mut i = self.orig_done;
@@ -201,10 +242,11 @@ impl RupState {
             let len = orig[i] as usize;
             let lits = &orig[i + 1..i + 1 + len];
             i += 1 + len;
-            if !self.add_verified(lits) {
+            if !self.add_verified(lits).0 {
                 self.unsat = true;
                 self.orig_done = orig.len();
                 self.proof_done = proof.len();
+                self.del_done = dels.len();
                 return true;
             }
         }
@@ -212,10 +254,18 @@ impl RupState {
 
         let mut j = self.proof_done;
         while j < proof.len() {
+            while self.del_done < dels.len() && dels[self.del_done].0 <= j {
+                let step_id = dels[self.del_done].1;
+                self.del_done += 1;
+                if let Some(Some(at)) = self.step_clauses.get(step_id) {
+                    self.deleted[*at as usize] = true;
+                }
+            }
             let len = proof[j] as usize;
             let lits = &proof[j + 1..j + 1 + len];
             let next_j = j + 1 + len;
             if lits.iter().any(|&l| self.val[l as usize] == 1) {
+                self.step_clauses.push(None);
                 j = next_j;
                 self.proof_done = j;
                 continue;
@@ -237,9 +287,12 @@ impl RupState {
             }
             j = next_j;
             self.proof_done = j;
-            if !self.add_verified(lits) {
+            let (live, at) = self.add_verified(lits);
+            self.step_clauses.push(at);
+            if !live {
                 self.unsat = true;
                 self.proof_done = proof.len();
+                self.del_done = dels.len();
                 return true;
             }
         }
@@ -264,7 +317,10 @@ pub struct Sat {
     clauses: Vec<u32>,
     orig: Vec<u32>,
     proof: Vec<u32>,
+    proof_steps: usize,
+    proof_dels: Vec<(usize, usize)>,
     learned: Vec<u32>,
+    learned_step: Vec<usize>,
     bin_watches: Vec<Vec<Watch>>,
     watches: Vec<Vec<Watch>>,
     value: Vec<i8>,
@@ -505,10 +561,15 @@ impl Sat {
                 let lbd = f64::from(levels);
                 lbd_fast = if conflicts == 1 { lbd } else { lbd_fast + (lbd - lbd_fast) / 32.0 };
                 lbd_slow = if conflicts == 1 { lbd } else { lbd_slow + (lbd - lbd_slow) / 1024.0 };
-                if self.produce_proofs {
+                let step_id = if self.produce_proofs {
+                    let sid = self.proof_steps;
+                    self.proof_steps += 1;
                     self.proof.push(clause.len() as u32);
                     self.proof.extend_from_slice(&clause);
-                }
+                    sid
+                } else {
+                    usize::MAX
+                };
                 self.back(back);
                 if clause.len() == 1 {
                     self.set(clause[0], NONE);
@@ -516,6 +577,7 @@ impl Sat {
                     let at = self.store(&clause, levels);
                     if clause.len() > 2 {
                         self.learned.push(at);
+                        self.learned_step.push(step_id);
                     }
                     self.set(clause[0], at);
                 }
@@ -596,6 +658,7 @@ impl Sat {
                                     let at = self.store(&lemma, (back_lvl as u32 + 1).min(lemma.len() as u32));
                                     if lemma.len() > 2 {
                                         self.learned.push(at);
+                                        self.learned_step.push(usize::MAX);
                                     }
                                     self.set(lemma[0], at);
                                 }
@@ -977,7 +1040,22 @@ impl Sat {
         gone.truncate(gone.len() / 2);
         gone.sort_unstable();
         self.watches.iter_mut().for_each(|all| all.retain(|w| gone.binary_search(&w.clause).is_err()));
-        self.learned.retain(|c| gone.binary_search(c).is_err());
+        let proof_pos = self.proof.len();
+        let mut new_learned = Vec::with_capacity(self.learned.len());
+        let mut new_steps = Vec::with_capacity(self.learned_step.len());
+        for (idx, &c) in self.learned.iter().enumerate() {
+            let sid = self.learned_step.get(idx).copied().unwrap_or(usize::MAX);
+            if gone.binary_search(&c).is_ok() {
+                if self.produce_proofs && sid != usize::MAX {
+                    self.proof_dels.push((proof_pos, sid));
+                }
+            } else {
+                new_learned.push(c);
+                new_steps.push(sid);
+            }
+        }
+        self.learned = new_learned;
+        self.learned_step = new_steps;
     }
 
     fn touch(&mut self, v: u32) {
@@ -1382,7 +1460,7 @@ impl Sat {
 
     /// Independently checks that the original clauses imply a contradiction via RUP.
     pub fn verify_unsat(&self) -> bool {
-        verify_rup_under(self.vars(), &self.orig, &self.proof, &[])
+        verify_rup_under(self.vars(), &self.orig, &self.proof, &self.proof_dels, &[])
     }
 
     /// Independently checks that the original clauses + `assumed` unit literals imply a
@@ -1391,7 +1469,7 @@ impl Sat {
     pub fn verify_unsat_under(&mut self, assumed: &[Lit]) -> bool {
         let vars = self.level.len();
         let rup = self.rup.get_or_insert_with(RupState::default);
-        rup.sync_and_check(vars, &self.orig, &self.proof, assumed)
+        rup.sync_and_check(vars, &self.orig, &self.proof, &self.proof_dels, assumed)
     }
 
     pub fn orig_clauses(&self) -> &[u32] {
@@ -1429,12 +1507,12 @@ impl Sat {
 }
 
 pub fn verify_rup_clauses(vars: usize, orig: &[u32], proof: &[u32]) -> bool {
-    verify_rup_under(vars, orig, proof, &[])
+    verify_rup_under(vars, orig, proof, &[], &[])
 }
 
-fn verify_rup_under(vars: usize, orig: &[u32], proof: &[u32], assumed: &[Lit]) -> bool {
+fn verify_rup_under(vars: usize, orig: &[u32], proof: &[u32], dels: &[(usize, usize)], assumed: &[Lit]) -> bool {
     let mut rup = RupState::default();
-    rup.sync_and_check(vars, orig, proof, assumed)
+    rup.sync_and_check(vars, orig, proof, dels, assumed)
 }
 
 fn luby(turn: u64) -> u64 {

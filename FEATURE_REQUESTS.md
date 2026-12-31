@@ -315,14 +315,6 @@ Where one does not hold yet, the gap is a request below.
   triggers at `start` before `active = true`, where `mail.rs`'s bag abstraction lets `Msg::Token` starve
   `Msg::Work`; `gzippy_ring.dg` (`writer_finishes`) and `mpmc_queue.dg` (`consumer_finishes`) need
   FIFO/slot-ownership witness instantiation without `STATES` truncation. Done when all three prove.
-- **Make the built-in solver good enough to run by default.** `DANGER_Z3=builtin` needs no Z3, is bit-for-bit
-  deterministic across processes, live-verifies every `unsat` (incremental RUP + Farkas + EUF replay) and every
-  scalar `sat` model, supports symbolic IEEE-754 `fp.add`/`fp.sub`/`fp.mul`/`fp.min`/`fp.max` + proof-carrying
-  `QF_FP` certificates, and finishes all 9 saved examples with the exact same verdicts as Z3 5.5.0 (`--release` vs
-  Z3 5.5.0: `two_phase_commit` 0.43s vs 1.17s, `termination` 0.64s vs 2.79s, `paxos` 0.86s vs 3.45s, `crash_epochs`
-  0.69s vs 0.83s, `peterson` 2.15s vs 3.42s including `no_starvation` for all `ROUNDS`, `postgres_fastpath` 1.75s vs
-  2.35s, `bank` 1.84s vs 1.63s). Remaining gap: speed up `mpmc_queue` (9.97s vs 3.86s) and `gzippy_ring` (0.71s vs
-  0.30s) to match Z3 5.5.0. Done when no example takes longer.
 ### Records and lints
 
 - **Ask the guards of the MIR explorer.** `danger check` reports an invariant `!G || C`, a

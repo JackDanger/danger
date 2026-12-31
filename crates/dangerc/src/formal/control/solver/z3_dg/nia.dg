@@ -38,6 +38,58 @@ pub struct NonlinearProd {
     pub is_int: bool,
 }
 
+/// Distributes integer/real multiplication over `+` and `-` so inductive steps like
+/// `C * (acked + 1)` or `(C + 1) * acked` expand into linear combinations of shared products
+/// (`C * acked + C`, `C * acked + acked`) before nonlinear extraction.
+fn distribute_mul(lhs: &Term, rhs: &Term, depth: usize) -> Term {
+    if depth > 6 {
+        return Term::app("*", vec![lhs.clone(), rhs.clone()]);
+    }
+    if let Term::App { op, args, .. } = rhs {
+        match op.as_str() {
+            "+" if args.len() >= 2 => {
+                let parts: Vec<Term> = args.iter().map(|a| distribute_mul(lhs, a, depth + 1)).collect();
+                return Term::app("+", parts);
+            }
+            "-" if args.len() == 1 => {
+                return Term::app("-", vec![distribute_mul(lhs, &args[0], depth + 1)]);
+            }
+            "-" if args.len() >= 2 => {
+                let first = distribute_mul(lhs, &args[0], depth + 1);
+                let mut parts = Vec::with_capacity(args.len());
+                parts.push(first);
+                for a in &args[1..] {
+                    parts.push(distribute_mul(lhs, a, depth + 1));
+                }
+                return Term::app("-", parts);
+            }
+            _ => {}
+        }
+    }
+    if let Term::App { op, args, .. } = lhs {
+        match op.as_str() {
+            "+" if args.len() >= 2 => {
+                let parts: Vec<Term> = args.iter().map(|a| distribute_mul(a, rhs, depth + 1)).collect();
+                return Term::app("+", parts);
+            }
+            "-" if args.len() == 1 => {
+                return Term::app("-", vec![distribute_mul(&args[0], rhs, depth + 1)]);
+            }
+            "-" if args.len() >= 2 => {
+                let first = distribute_mul(&args[0], rhs, depth + 1);
+                let mut parts = Vec::with_capacity(args.len());
+                parts.push(first);
+                for a in &args[1..] {
+                    parts.push(distribute_mul(a, rhs, depth + 1));
+                }
+                return Term::app("-", parts);
+            }
+            _ => {}
+        }
+    }
+    Term::app("*", vec![lhs.clone(), rhs.clone()])
+}
+
 /// Scans assertions for nonlinear multiplications `(* a b)` (where neither side is a numeric
 /// literal) and replaces each with a fresh variable `__nia_k` plus exact sign/zero/square axioms.
 pub fn extract_nonlinear_prods(
@@ -54,11 +106,47 @@ pub fn extract_nonlinear_prods(
             patterns: patterns.clone(),
         },
         Term::App { op, indices, args } => {
+            if op == "*" && args.len() >= 2 {
+                // First distribute any `(* a (+ ...))` / `(* (+ ...) b)` recursively so products
+                // over shifted terms (`C * (acked + 1)`) share the same `__nia_k` variable!
+                let mut distributed = args[0].clone();
+                let mut changed = false;
+                for nxt in &args[1..] {
+                    let prev_is_sum = matches!(&distributed, Term::App { op: sop, .. } if sop == "+" || sop == "-");
+                    let nxt_is_sum = matches!(nxt, Term::App { op: sop, .. } if sop == "+" || sop == "-");
+                    if prev_is_sum || nxt_is_sum {
+                        distributed = distribute_mul(&distributed, nxt, 0);
+                        changed = true;
+                    } else {
+                        distributed = Term::app("*", vec![distributed, nxt.clone()]);
+                    }
+                }
+                if changed {
+                    return extract_nonlinear_prods(&distributed, sorts, prods, memo, axioms);
+                }
+            }
             let largs: Vec<Term> = args
                 .iter()
                 .map(|a| extract_nonlinear_prods(a, sorts, prods, memo, axioms))
                 .collect();
             if op == "*" && largs.len() >= 2 {
+                // Re-distribute if any child expanded into a sum/difference during recursion
+                // (e.g. `(* 2 (* C (+ acked 1)))` -> `(* 2 (+ __nia_1 C))`).
+                let mut distributed = largs[0].clone();
+                let mut changed = false;
+                for nxt in &largs[1..] {
+                    let prev_is_sum = matches!(&distributed, Term::App { op: sop, .. } if sop == "+" || sop == "-");
+                    let nxt_is_sum = matches!(nxt, Term::App { op: sop, .. } if sop == "+" || sop == "-");
+                    if prev_is_sum || nxt_is_sum {
+                        distributed = distribute_mul(&distributed, nxt, 0);
+                        changed = true;
+                    } else {
+                        distributed = Term::app("*", vec![distributed, nxt.clone()]);
+                    }
+                }
+                if changed {
+                    return extract_nonlinear_prods(&distributed, sorts, prods, memo, axioms);
+                }
                 // Fold left, extracting any product of two non-constant subterms.
                 let mut acc = largs[0].clone();
                 for nxt in &largs[1..] {
@@ -67,21 +155,27 @@ pub fn extract_nonlinear_prods(
                     if c_acc || c_nxt {
                         acc = Term::app("*", vec![acc, nxt.clone()]);
                     } else {
-                        let key = (acc.clone(), nxt.clone());
+                        // Canonicalize commutative pair `(a, b)` so `C * acked` and `acked * C`
+                        // share one auxiliary variable.
+                        let key = if acc.format_smt2() <= nxt.format_smt2() {
+                            (acc.clone(), nxt.clone())
+                        } else {
+                            (nxt.clone(), acc.clone())
+                        };
                         if let Some(existing) = memo.get(&key) {
                             acc = Term::Var(existing.clone());
                         } else {
                             let idx = prods.len() + 1;
                             let name = format!("__nia_{idx}");
-                            let is_int = !is_real_expr(&acc, sorts) && !is_real_expr(nxt, sorts);
+                            let is_int = !is_real_expr(&key.0, sorts) && !is_real_expr(&key.1, sorts);
                             sorts.insert(name.clone(), if is_int { Sort::Int } else { Sort::Real });
-                            memo.insert(key, name.clone());
+                            memo.insert(key.clone(), name.clone());
                             let z = Term::Var(name.clone());
-                            emit_basic_nia_axioms(&z, &acc, nxt, axioms);
+                            emit_basic_nia_axioms(&z, &key.0, &key.1, axioms);
                             prods.push(NonlinearProd {
                                 prod_var: name,
-                                lhs: acc,
-                                rhs: nxt.clone(),
+                                lhs: key.0,
+                                rhs: key.1,
                                 is_int,
                             });
                             acc = z;

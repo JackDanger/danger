@@ -162,7 +162,15 @@ fn z3(smt: &str) -> Result<String, String> {
         #[cfg(not(test))]
         "z3".into()
     });
-    let mut child = Command::new(&solver)
+    let mut cmd = Command::new(&solver);
+    if std::path::Path::new(&solver)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "danger" || n == "danger.exe" || n.starts_with("danger-"))
+    {
+        cmd.arg("z3");
+    }
+    let mut child = cmd
         .args(["-smt2", "-in", "-T:60"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

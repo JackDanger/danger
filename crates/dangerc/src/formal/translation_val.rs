@@ -51,6 +51,7 @@ fn check_contract(module: &str, c: &Contract) -> Finding {
     let (Some(lhs), Some(rhs)) = (term(a, b, n), term(d, e, m)) else {
         return unsupported();
     };
+    let _ = super::z3::prepare();
     match validate_bv_equiv(64, &["x"], &lhs, &rhs) {
         SmtResult::Proved => Finding::pass(
             module,

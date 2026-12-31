@@ -40,7 +40,7 @@ fn mask(w: u32) -> u128 {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ArrVal {
     Var { id: u64, idx_w: u32, elem_w: u32 },
     Const { idx_w: u32, elem_w: u32, val: Vec<Lit> },
@@ -94,18 +94,77 @@ impl std::hash::Hasher for FastHasher {
 
 type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
 
+/// Exact linear polynomial in the wrapping ring Z / 2^width Z: `constant + sum(coeff * var)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BvLin {
+    width: u32,
+    constant: u128,
+    terms: std::collections::BTreeMap<String, u128>,
+}
+
+impl BvLin {
+    fn from_const(val: u128, width: u32) -> Self {
+        Self { width, constant: val & mask(width), terms: std::collections::BTreeMap::new() }
+    }
+
+    fn from_var(name: String, width: u32) -> Self {
+        let mut terms = std::collections::BTreeMap::new();
+        let m = mask(width);
+        if 1 & m != 0 {
+            terms.insert(name, 1);
+        }
+        Self { width, constant: 0, terms }
+    }
+
+    fn add_scaled(&mut self, other: &Self, scale: u128) {
+        let m = mask(self.width);
+        let s = scale & m;
+        if s == 0 {
+            return;
+        }
+        self.constant = self.constant.wrapping_add(other.constant.wrapping_mul(s)) & m;
+        for (k, &v) in &other.terms {
+            let delta = v.wrapping_mul(s) & m;
+            if delta == 0 {
+                continue;
+            }
+            let entry = self.terms.entry(k.clone()).or_insert(0);
+            *entry = entry.wrapping_add(delta) & m;
+            if *entry == 0 {
+                self.terms.remove(k);
+            }
+        }
+    }
+
+    fn scale(&mut self, factor: u128) {
+        let m = mask(self.width);
+        let f = factor & m;
+        self.constant = self.constant.wrapping_mul(f) & m;
+        self.terms.retain(|_, v| {
+            *v = v.wrapping_mul(f) & m;
+            *v != 0
+        });
+    }
+}
+
 /// Complete QF_ABV bit-blasting engine backed by `sat.dg`.
 pub struct BvSolver {
     pub sat: Sat,
     vars: HashMap<String, (Sort, Vec<Lit>)>,
     arrays: HashMap<String, ArrVal>,
     reads: HashMap<u64, Vec<ReadEntry>>,
+    arr_eqs: Vec<(Lit, ArrVal, ArrVal)>,
+    propagated_eq_idx: std::collections::HashSet<(usize, Vec<Lit>)>,
+    lin_defs: HashMap<String, BvLin>,
     ands: FastMap<(Lit, Lit), Lit>,
     xors: FastMap<(Lit, Lit), Lit>,
     ites: FastMap<(Lit, Lit, Lit), Lit>,
+    mosts: FastMap<(Lit, Lit, Lit), Lit>,
     arena: TermArena,
     term_cache: FastMap<TermId, Vec<Lit>>,
     fixed_bits: HashMap<String, (u128, u128)>,
+    def_terms: HashMap<String, Term>,
+    def_in_progress: std::collections::HashSet<String>,
     next_arr_id: u64,
 }
 
@@ -135,79 +194,155 @@ impl BvSolver {
             vars: HashMap::new(),
             arrays: HashMap::new(),
             reads: HashMap::new(),
+            arr_eqs: Vec::new(),
+            propagated_eq_idx: std::collections::HashSet::new(),
+            lin_defs: HashMap::new(),
             ands: FastMap::default(),
             xors: FastMap::default(),
             ites: FastMap::default(),
+            mosts: FastMap::default(),
             arena: TermArena::new(),
             term_cache: FastMap::default(),
             fixed_bits: HashMap::new(),
+            def_terms: HashMap::new(),
+            def_in_progress: std::collections::HashSet::new(),
             next_arr_id: 1,
         }
     }
 
-    /// Pre-scans top-level assertions to pin provably constant upper/lower bits of BV variables.
+    /// Registers a zero-arg `define-fun` DAG definition so references evaluate lazily to shared
+    /// AIG bit-vectors instead of allocating redundant SAT variables and equality gates.
+    pub fn register_def(&mut self, name: String, body: Term) {
+        self.def_terms.insert(name, body);
+    }
+
+    pub fn has_def(&self, name: &str) -> bool {
+        self.def_terms.contains_key(name)
+    }
+
+    /// Pre-scans top-level assertions to pin provably constant upper/lower bits of BV variables
+    /// and collect unconditional linear BV definitions (`(= v expr)` in Z/2^wZ) in topological order.
     pub fn learn_bounds(&mut self, assertions: &[Term], sorts: &HashMap<String, Sort>) {
-        for a in assertions {
-            match a {
-                // (bvult v C) => v <= C - 1
-                Term::App { op, args, .. } if op == "bvult" && args.len() == 2 => {
-                    if let (Term::Var(v), Term::BitVec { val, width }) = (&args[0], &args[1]) {
-                        if *val == 0 {
-                            self.sat.add(&[]);
-                        } else {
-                            let km = upper_zero_mask(*val - 1, *width);
-                            self.pin_bits(v, km, 0);
-                        }
-                    }
-                }
-                // (bvule v C) => v <= C
-                Term::App { op, args, .. } if op == "bvule" && args.len() == 2 => {
-                    if let (Term::Var(v), Term::BitVec { val, width }) = (&args[0], &args[1]) {
-                        let km = upper_zero_mask(*val, *width);
-                        self.pin_bits(v, km, 0);
-                    }
-                }
-                // (or (= v C1) (= v C2) ...)
-                Term::App { op, args, .. } if op == "or" && !args.is_empty() => {
-                    let mut target: Option<&str> = None;
-                    let mut or_all = 0u128;
-                    let mut and_all = u128::MAX;
-                    let mut w = 0u32;
-                    let mut ok = true;
-                    for arg in args {
-                        if let Term::App { op: eq_op, args: eq_args, .. } = arg {
-                            if eq_op == "=" && eq_args.len() == 2 {
-                                let pair = match (&eq_args[0], &eq_args[1]) {
-                                    (Term::Var(v), Term::BitVec { val, width }) => Some((v.as_str(), *val, *width)),
-                                    (Term::BitVec { val, width }, Term::Var(v)) => Some((v.as_str(), *val, *width)),
-                                    _ => None,
-                                };
-                                if let Some((v, val, width)) = pair {
-                                    if target.is_none() || target == Some(v) {
-                                        target = Some(v);
-                                        or_all |= val;
-                                        and_all &= val;
-                                        w = width;
-                                        continue;
+        // Only build linear BV ring polynomials when the formula actually uses `bvmul`/`bvshl`
+        // (avoids any overhead on ordinary bit-vector control-flow formulas).
+        let is_lin_op = |t: &Term| matches!(t, Term::App { op, .. } if matches!(op.as_str(), "bvadd" | "bvsub" | "bvneg" | "bvmul" | "bvshl"));
+        let has_mul = assertions.iter().any(|a| {
+            matches!(a, Term::App { op, args, .. } if op == "=" && args.len() == 2 && (matches!(&args[0], Term::App { op: o, .. } if o == "bvmul" || o == "bvshl") || matches!(&args[1], Term::App { op: o, .. } if o == "bvmul" || o == "bvshl")))
+        });
+        if has_mul {
+            for _ in 0..12 {
+                let mut changed = false;
+                for a in assertions.iter().rev() {
+                    if let Term::App { op, args, .. } = a {
+                        if op == "=" && args.len() == 2 {
+                            let pair = match (&args[0], &args[1]) {
+                                (Term::Var(v), rhs) if is_lin_op(rhs) => Some((v, rhs)),
+                                (lhs, Term::Var(v)) if is_lin_op(lhs) => Some((v, lhs)),
+                                _ => None,
+                            };
+                            if let Some((v, rhs)) = pair {
+                                if !self.lin_defs.contains_key(v) {
+                                    if let Some(poly) = self.eval_bv_lin(rhs, sorts, 0) {
+                                        if !poly.terms.contains_key(v) && poly.terms.len() <= 16 {
+                                            self.lin_defs.insert(v.clone(), poly);
+                                            changed = true;
+                                        }
                                     }
                                 }
                             }
                         }
-                        ok = false;
-                        break;
                     }
-                    if ok {
-                        if let Some(v) = target {
-                            if matches!(sorts.get(v), Some(Sort::BitVec(_))) {
-                                let wm = mask(w);
-                                let km = ((!or_all) | and_all) & wm;
-                                self.pin_bits(v, km, and_all & wm);
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        for a in assertions {
+            self.learn_bound_term(a, sorts);
+        }
+    }
+
+    fn learn_bound_term(&mut self, a: &Term, sorts: &HashMap<String, Sort>) {
+        match a {
+            Term::Annot { inner, .. } => self.learn_bound_term(inner, sorts),
+            Term::App { op, args, .. } if op == "and" => {
+                for sub in args {
+                    self.learn_bound_term(sub, sorts);
+                }
+            }
+            // (= v C) or (= C v) => pin all bits of `v` so pow2 div/rem/shift collapse to 0 gates!
+            Term::App { op, args, .. } if op == "=" && args.len() == 2 => {
+                let pair = match (&args[0], &args[1]) {
+                    (Term::Var(v), Term::BitVec { val, width }) => Some((v.as_str(), *val, *width)),
+                    (Term::BitVec { val, width }, Term::Var(v)) => Some((v.as_str(), *val, *width)),
+                    _ => None,
+                };
+                if let Some((v, val, width)) = pair {
+                    if matches!(sorts.get(v), Some(Sort::BitVec(_))) {
+                        let wm = mask(width);
+                        self.pin_bits(v, wm, val & wm);
+                    }
+                }
+            }
+            // (bvult v C) => v <= C - 1
+            Term::App { op, args, .. } if op == "bvult" && args.len() == 2 => {
+                if let (Term::Var(v), Term::BitVec { val, width }) = (&args[0], &args[1]) {
+                    if *val == 0 {
+                        self.sat.add(&[]);
+                    } else {
+                        let km = upper_zero_mask(*val - 1, *width);
+                        self.pin_bits(v, km, 0);
+                    }
+                }
+            }
+            // (bvule v C) => v <= C
+            Term::App { op, args, .. } if op == "bvule" && args.len() == 2 => {
+                if let (Term::Var(v), Term::BitVec { val, width }) = (&args[0], &args[1]) {
+                    let km = upper_zero_mask(*val, *width);
+                    self.pin_bits(v, km, 0);
+                }
+            }
+            // (or (= v C1) (= v C2) ...)
+            Term::App { op, args, .. } if op == "or" && !args.is_empty() => {
+                let mut target: Option<&str> = None;
+                let mut or_all = 0u128;
+                let mut and_all = u128::MAX;
+                let mut w = 0u32;
+                let mut ok = true;
+                for arg in args {
+                    if let Term::App { op: eq_op, args: eq_args, .. } = arg {
+                        if eq_op == "=" && eq_args.len() == 2 {
+                            let pair = match (&eq_args[0], &eq_args[1]) {
+                                (Term::Var(v), Term::BitVec { val, width }) => Some((v.as_str(), *val, *width)),
+                                (Term::BitVec { val, width }, Term::Var(v)) => Some((v.as_str(), *val, *width)),
+                                _ => None,
+                            };
+                            if let Some((v, val, width)) = pair {
+                                if target.is_none() || target == Some(v) {
+                                    target = Some(v);
+                                    or_all |= val;
+                                    and_all &= val;
+                                    w = width;
+                                    continue;
+                                }
                             }
                         }
                     }
+                    ok = false;
+                    break;
                 }
-                _ => {}
+                if ok {
+                    if let Some(v) = target {
+                        if matches!(sorts.get(v), Some(Sort::BitVec(_))) {
+                            let wm = mask(w);
+                            let km = ((!or_all) | and_all) & wm;
+                            self.pin_bits(v, km, and_all & wm);
+                        }
+                    }
+                }
             }
+            _ => {}
         }
     }
 
@@ -302,6 +437,31 @@ impl BvSolver {
                 Ok(())
             }
             Term::App { op, args, .. } if op == "=" && args.len() == 2 => {
+                if act.is_none() && !self.lin_defs.is_empty() {
+                    let is_def = match (&args[0], &args[1]) {
+                        (Term::Var(v), _) | (_, Term::Var(v)) => self.lin_defs.contains_key(v),
+                        _ => false,
+                    };
+                    if !is_def {
+                        if let (Some(la), Some(lb)) = (self.eval_bv_lin(&args[0], sorts, 0), self.eval_bv_lin(&args[1], sorts, 0)) {
+                            if la.width == lb.width && la.terms == lb.terms {
+                                if la.constant != lb.constant {
+                                    self.sat.add(&[]);
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                if let (Ok(arr_a), Ok(arr_b)) = (self.encode_array(&args[0], sorts), self.encode_array(&args[1], sorts)) {
+                    let l = self.array_eq(&arr_a, &arr_b)?;
+                    if let Some(g) = act {
+                        self.sat.add(&[g ^ 1, l]);
+                    } else {
+                        self.sat.add(&[l]);
+                    }
+                    return Ok(());
+                }
                 let a_bits = self.encode_bits(&args[0], sorts)?;
                 let b_bits = self.encode_bits(&args[1], sorts)?;
                 if a_bits.len() == 1 && b_bits.len() == 1 {
@@ -381,6 +541,9 @@ impl BvSolver {
                             continue;
                         }
                     }
+                    if !self.arr_eqs.is_empty() && self.refine_array_eqs() {
+                        continue;
+                    }
                     let mut model = HashMap::new();
                     for (name, (sort, bits)) in &self.vars {
                         let mut val = 0u128;
@@ -430,11 +593,119 @@ impl BvSolver {
         violated
     }
 
+    fn eval_arr_in_sat(&self, arr: &ArrVal, k: u128, read_vals: &HashMap<u64, FastMap<u128, u128>>) -> Option<u128> {
+        match arr {
+            ArrVal::Var { id, .. } => read_vals.get(id).and_then(|m| m.get(&k).copied()),
+            ArrVal::Const { val, .. } => Some(self.eval_bits_in_sat(val)),
+            ArrVal::Store { base, idx, val } => {
+                if self.eval_bits_in_sat(idx) == k {
+                    Some(self.eval_bits_in_sat(val))
+                } else {
+                    self.eval_arr_in_sat(base, k, read_vals)
+                }
+            }
+            ArrVal::Ite { cond, then_a, else_a } => {
+                if self.sat.is_true(*cond) {
+                    self.eval_arr_in_sat(then_a, k, read_vals)
+                } else {
+                    self.eval_arr_in_sat(else_a, k, read_vals)
+                }
+            }
+        }
+    }
+
+    fn collect_store_indices(arr: &ArrVal, out: &mut Vec<Vec<Lit>>) {
+        match arr {
+            ArrVal::Var { .. } | ArrVal::Const { .. } => {}
+            ArrVal::Store { base, idx, .. } => {
+                out.push(idx.clone());
+                Self::collect_store_indices(base, out);
+            }
+            ArrVal::Ite { then_a, else_a, .. } => {
+                Self::collect_store_indices(then_a, out);
+                Self::collect_store_indices(else_a, out);
+            }
+        }
+    }
+
+    /// Lazy extensionality refinement for wide (`idx_w > 4`) array equalities:
+    /// whenever `eq` holds in the SAT model and `a` and `b` disagree (or only one side is
+    /// constrained) at any read, store, or background index, adds `eq => select(a, idx) = select(b, idx)`.
+    fn refine_array_eqs(&mut self) -> bool {
+        let mut read_vals: HashMap<u64, FastMap<u128, u128>> = HashMap::new();
+        for (&id, reads) in &self.reads {
+            let map = read_vals.entry(id).or_default();
+            for (i, v) in reads {
+                map.insert(self.eval_bits_in_sat(i), self.eval_bits_in_sat(v));
+            }
+        }
+
+        let mut to_add: Vec<(usize, Lit, ArrVal, ArrVal, Vec<Lit>)> = Vec::new();
+        for (eq_idx, (eq, a, b)) in self.arr_eqs.iter().enumerate() {
+            if !self.sat.is_true(*eq) {
+                continue;
+            }
+            let (idx_w, _) = a.dims();
+            let mut candidates: Vec<Vec<Lit>> = Vec::new();
+            for reads in self.reads.values() {
+                for (i, _) in reads {
+                    if i.len() == idx_w as usize {
+                        candidates.push(i.clone());
+                    }
+                }
+            }
+            let mut store_idxs: Vec<Vec<Lit>> = Vec::new();
+            Self::collect_store_indices(a, &mut store_idxs);
+            Self::collect_store_indices(b, &mut store_idxs);
+            let mut store_vals: std::collections::HashSet<u128> = std::collections::HashSet::new();
+            for si in &store_idxs {
+                store_vals.insert(self.eval_bits_in_sat(si));
+            }
+            candidates.extend(store_idxs);
+
+            // Also test one concrete background index distinct from all store indices so
+            // `Store(Const(0), i, 1) = Const(1)` or `Const(0) = Const(1)` is always caught.
+            let mut k_bg = 0u128;
+            while store_vals.contains(&k_bg) && k_bg < 1024 {
+                k_bg += 1;
+            }
+            let bg_lits: Vec<Lit> = (0..idx_w)
+                .map(|bit| if (k_bg >> bit) & 1 == 1 { YES } else { NO })
+                .collect();
+            candidates.push(bg_lits);
+
+            for idx_lits in candidates {
+                let k = self.eval_bits_in_sat(&idx_lits);
+                let va = self.eval_arr_in_sat(a, k, &read_vals);
+                let vb = self.eval_arr_in_sat(b, k, &read_vals);
+                if va != vb && !self.propagated_eq_idx.contains(&(eq_idx, idx_lits.clone())) {
+                    to_add.push((eq_idx, *eq, a.clone(), b.clone(), idx_lits));
+                }
+            }
+        }
+
+        if to_add.is_empty() {
+            return false;
+        }
+        for (eq_idx, eq, a, b, idx_lits) in to_add {
+            if !self.propagated_eq_idx.insert((eq_idx, idx_lits.clone())) {
+                continue;
+            }
+            let va = self.select_array(&a, &idx_lits);
+            let vb = self.select_array(&b, &idx_lits);
+            for (&ab, &bb) in va.iter().zip(&vb) {
+                self.sat.add(&[eq ^ 1, ab ^ 1, bb]);
+                self.sat.add(&[eq ^ 1, ab, bb ^ 1]);
+            }
+        }
+        true
+    }
+
     fn encode_array(&mut self, term: &Term, sorts: &HashMap<String, Sort>) -> Result<ArrVal, String> {
         match term {
             Term::Var(name) => {
                 if !self.arrays.contains_key(name) {
-                    if let Some(s) = sorts.get(name) {
+                    if let Some(s @ Sort::Array(_, _)) = sorts.get(name) {
                         self.declare(name, s);
                     }
                 }
@@ -498,12 +769,100 @@ impl BvSolver {
         }
     }
 
+    fn eval_bv_lin(&self, term: &Term, sorts: &HashMap<String, Sort>, depth: usize) -> Option<BvLin> {
+        if depth > 24 {
+            return None;
+        }
+        match term {
+            Term::BitVec { val, width } if *width > 0 && *width <= 128 => Some(BvLin::from_const(*val, *width)),
+            Term::Var(name) => {
+                if let Some(poly) = self.lin_defs.get(name) {
+                    return Some(poly.clone());
+                }
+                if let Some(Sort::BitVec(w)) = sorts.get(name) {
+                    if *w > 0 && *w <= 128 {
+                        return Some(BvLin::from_var(name.clone(), *w));
+                    }
+                }
+                None
+            }
+            Term::Annot { inner, .. } => self.eval_bv_lin(inner, sorts, depth + 1),
+            Term::App { op, args, .. } => match op.as_str() {
+                "bvadd" if !args.is_empty() => {
+                    let mut acc = self.eval_bv_lin(&args[0], sorts, depth + 1)?;
+                    for a in &args[1..] {
+                        let rhs = self.eval_bv_lin(a, sorts, depth + 1)?;
+                        if rhs.width != acc.width {
+                            return None;
+                        }
+                        acc.add_scaled(&rhs, 1);
+                    }
+                    Some(acc)
+                }
+                "bvsub" if args.len() == 2 => {
+                    let mut acc = self.eval_bv_lin(&args[0], sorts, depth + 1)?;
+                    let rhs = self.eval_bv_lin(&args[1], sorts, depth + 1)?;
+                    if rhs.width != acc.width {
+                        return None;
+                    }
+                    let neg_one = 1u128.wrapping_neg() & mask(acc.width);
+                    acc.add_scaled(&rhs, neg_one);
+                    Some(acc)
+                }
+                "bvneg" if args.len() == 1 => {
+                    let mut acc = self.eval_bv_lin(&args[0], sorts, depth + 1)?;
+                    let neg_one = 1u128.wrapping_neg() & mask(acc.width);
+                    acc.scale(neg_one);
+                    Some(acc)
+                }
+                "bvmul" if !args.is_empty() => {
+                    let mut acc = self.eval_bv_lin(&args[0], sorts, depth + 1)?;
+                    for a in &args[1..] {
+                        let rhs = self.eval_bv_lin(a, sorts, depth + 1)?;
+                        if rhs.width != acc.width {
+                            return None;
+                        }
+                        if rhs.terms.is_empty() {
+                            acc.scale(rhs.constant);
+                        } else if acc.terms.is_empty() {
+                            let c = acc.constant;
+                            acc = rhs;
+                            acc.scale(c);
+                        } else {
+                            return None;
+                        }
+                    }
+                    Some(acc)
+                }
+                "bvshl" if args.len() == 2 => {
+                    let mut lhs = self.eval_bv_lin(&args[0], sorts, depth + 1)?;
+                    let rhs = self.eval_bv_lin(&args[1], sorts, depth + 1)?;
+                    if rhs.width != lhs.width || !rhs.terms.is_empty() {
+                        return None;
+                    }
+                    if rhs.constant >= u128::from(lhs.width) {
+                        lhs.scale(0);
+                    } else {
+                        let factor = (1u128 << (rhs.constant as u32)) & mask(lhs.width);
+                        lhs.scale(factor);
+                    }
+                    Some(lhs)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn array_eq(&mut self, a: &ArrVal, b: &ArrVal) -> Result<Lit, String> {
         let (idx_w, _) = a.dims();
         if idx_w != b.dims().0 || a.dims().1 != b.dims().1 {
             return Err("array sort mismatch in =".into());
         }
-        // Small-index extensionality (up to 16 entries) is exact; larger falls back to EUF/extensionality.
+        if a == b {
+            return Ok(YES);
+        }
+        // Small-index extensionality (up to 16 entries) is exact inline.
         if idx_w <= 4 {
             let mut eqs = Vec::with_capacity(1usize << idx_w);
             for k in 0..(1u128 << idx_w) {
@@ -514,7 +873,17 @@ impl BvSolver {
             }
             return Ok(self.all(eqs));
         }
-        Err("wide array equality requires extensionality solver".into())
+        // Wide-index extensionality: disequality witness `!eq => a[w] != b[w]` eager,
+        // and equality congruence `eq => a[i] = b[i]` lazy in `refine_array_eqs`.
+        let eq = self.sat.var();
+        let witness: Vec<Lit> = (0..idx_w).map(|_| self.sat.var()).collect();
+        let va = self.select_array(a, &witness);
+        let vb = self.select_array(b, &witness);
+        let same_w = self.same(&va, &vb);
+        self.sat.add(&[eq, same_w ^ 1]);
+        self.sat.add(&[eq ^ 1, same_w]);
+        self.arr_eqs.push((eq, a.clone(), b.clone()));
+        Ok(eq)
     }
 
     pub fn encode_bits(&mut self, term: &Term, sorts: &HashMap<String, Sort>) -> Result<Vec<Lit>, String> {
@@ -538,6 +907,16 @@ impl BvSolver {
             }
             Term::Var(name) => {
                 if !self.vars.contains_key(name) {
+                    if let Some(def_body) = self.def_terms.get(name).cloned() {
+                        if self.def_in_progress.insert(name.clone()) {
+                            let res = self.encode_bits(&def_body, sorts);
+                            self.def_in_progress.remove(name);
+                            let bits = res?;
+                            let sort = sorts.get(name).cloned().unwrap_or(Sort::BitVec(bits.len() as u32));
+                            self.vars.insert(name.clone(), (sort, bits.clone()));
+                            return Ok(bits);
+                        }
+                    }
                     if let Some(s) = sorts.get(name) {
                         self.declare(name, s);
                     }
@@ -578,6 +957,20 @@ impl BvSolver {
                     Ok(vec![rhs])
                 }
                 "=" if args.len() >= 2 => {
+                    if args.len() == 2 && !self.lin_defs.is_empty() {
+                        let involves_lin = |t: &Term| match t {
+                            Term::Var(v) => self.lin_defs.contains_key(v),
+                            Term::App { op, .. } => matches!(op.as_str(), "bvadd" | "bvsub" | "bvneg" | "bvmul" | "bvshl"),
+                            _ => false,
+                        };
+                        if involves_lin(&args[0]) || involves_lin(&args[1]) {
+                            if let (Some(la), Some(lb)) = (self.eval_bv_lin(&args[0], sorts, 0), self.eval_bv_lin(&args[1], sorts, 0)) {
+                                if la.width == lb.width && la.terms == lb.terms {
+                                    return Ok(vec![if la.constant == lb.constant { YES } else { NO }]);
+                                }
+                            }
+                        }
+                    }
                     if let (Ok(arr_a), Ok(arr_b)) = (self.encode_array(&args[0], sorts), self.encode_array(&args[1], sorts)) {
                         return Ok(vec![self.array_eq(&arr_a, &arr_b)?]);
                     }
@@ -1060,11 +1453,16 @@ impl BvSolver {
             _ if y ^ 1 == z => return x,
             _ => {}
         }
+        let key = (x, y, z);
+        if let Some(&out) = self.mosts.get(&key) {
+            return out;
+        }
         let out = self.sat.var();
         for (p, q) in [(x, y), (x, z), (y, z)] {
             self.sat.add(&[p ^ 1, q ^ 1, out]);
             self.sat.add(&[p, q, out ^ 1]);
         }
+        self.mosts.insert(key, out);
         out
     }
 

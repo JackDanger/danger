@@ -1,9 +1,9 @@
-//! End-to-end verification of Danger's pure-Danger (`.dg`) Z3 SMT solver (`danger z3` and `DANGER_Z3=builtin`).
+//! End-to-end verification of Danger's pure-Danger (`.dg`) built-in Z3 SMT solver (`danger z3`).
 //! Tests both:
 //! 1. Every `.dg` solver module passes `danger test` (its embedded `spec` + `invariant` + `expect`).
 //! 2. Full Z3 SMT-LIB2 feature coverage (SAT, RUP proofs, UNSAT cores, push/pop, BV, Arrays,
 //!    EUF, LIA, LRA, ADTs, Strings/RegLan, Quantifiers, Tactics, Simplify/Eval, Models).
-//! 3. `DANGER_Z3=builtin danger prove` proves real `.dg` examples without any external Z3 binary.
+//! 3. `danger prove` proves real `.dg` examples without any external Z3 binary.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -542,16 +542,15 @@ fn builtin_z3_dg_proves_real_examples_without_external_z3() {
         args.extend_from_slice(&["--check", "--brief"]);
         let out = Command::new(danger_bin())
             .current_dir(&root)
-            .env("DANGER_Z3", "builtin")
             .env("DANGER_PROVE_ANSWERS", "off")
             .env("DANGER_SHARED_DIR", &shared)
             .args(&args)
             .output()
-            .expect("run danger prove with DANGER_Z3=builtin");
+            .expect("run danger prove with built-in z3_dg");
         let _ = std::fs::remove_dir_all(&shared);
         assert!(
             out.status.success(),
-            "DANGER_Z3=builtin danger prove {example} --check failed:\nstdout:\n{}\nstderr:\n{}",
+            "danger prove {example} --check failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
@@ -807,14 +806,13 @@ fn cdcl_t_incremental_push_pop_and_zero_dep_prover() {
     assert_eq!(lines[2], "sat", "push 3:\n{out}");
     assert!(lines[3].contains("(x 4)") && lines[3].contains("(y 6)"), "model:\n{out}");
 
-    // 2. Zero-dependency prover: `danger prove` with `DANGER_Z3=builtin` and an empty `PATH`
+    // 2. Zero-dependency prover: `danger prove` with an empty `PATH`
     // settles `examples/crash_epochs.dg --spec Journal`.
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let shared = std::env::temp_dir().join(format!("danger-z3dg-default-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&shared);
     let res = Command::new(danger_bin())
         .current_dir(&root)
-        .env("DANGER_Z3", "builtin")
         .env("PATH", "")
         .env("DANGER_PROVE_ANSWERS", "off")
         .env("DANGER_SHARED_DIR", &shared)

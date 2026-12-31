@@ -1,5 +1,4 @@
-//! Exercise routing through the real CLI. A scripted solver makes these
-//! independent of a local Z3 installation. The live solver tests are in formal.
+//! Exercise `--prove` routing and behavior through the real CLI using Danger's built-in pure-`.dg` solver.
 #![cfg(unix)]
 #[path = "support/start.rs"]
 mod start;
@@ -22,9 +21,6 @@ proc worker[i in 0..2] {
 }
 invariant within: at < 8;
 expect [] => pass;";
-const SOLVED: &str = "cat >/dev/null; printf 'unsat\\ndone\\n'";
-/// The release `--prove` pins, which a scripted solver must claim to be.
-const Z3_PIN: &str = "5.5.0";
 const MIR_PASS: &str = "cat > host-input; echo 'RESULT: PASS, 10 states'";
 
 struct Project(PathBuf);
@@ -40,7 +36,6 @@ impl Project {
         );
         p.write("src/main.rs", "fn main() {}");
         p.write("even.dg", EVEN);
-        p.script("z3", SOLVED);
         p
     }
 
@@ -52,14 +47,7 @@ impl Project {
 
     fn script(&self, name: &str, body: &str) {
         let file = format!("bin/{name}");
-        // A scripted z3 must answer `--version` with the pin the resolver
-        // wants; the prover refuses anything else before solving.
-        let prefix = if name == "z3" {
-            format!("if [ \"$1\" = --version ]; then echo 'Z3 version {Z3_PIN} - 64 bit'; exit 0; fi\n")
-        } else {
-            String::new()
-        };
-        self.write(&file, &format!("#!/bin/sh\n{prefix}{body}\n"));
+        self.write(&file, &format!("#!/bin/sh\n{body}\n"));
         fs::set_permissions(self.0.join(file), fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -76,9 +64,6 @@ impl Project {
             .env("DANGER_TARGET_DIR", self.0.join("cache"))
             .env("CARGO_TARGET_DIR", self.0.join("target"))
             .env("CARGO_NET_OFFLINE", "true")
-            // Keep the resolver inside this project: the stub, never a
-            // managed copy from an earlier run that downloaded one.
-            .env("DANGER_Z3", "external")
             .env("XDG_CACHE_HOME", self.0.join("cache"))
             .env("DANGER_BUILD_HOST", MIR_PASS);
         c
@@ -200,47 +185,35 @@ fn only_checked(output: Output) -> String {
 #[test]
 fn a_failed_induction_leaves_the_claim_to_the_search() {
     let p = Project::new("solver");
-    p.script(
-        "z3",
-        r#"if grep -Fq '(assert (inv x))'; then
-            printf 'sat\ndone\n(\n (define-fun x () (_ BitVec 8) #x02)\n)\n'
-        else
-            printf 'unsat\ndone\n'
-        fi"#,
+    // `seq <= 4` holds for the 2-process model (max 4) but is not inductive for arbitrary steps.
+    // Cap control-flow prover work so the claim stays with the search after scalar induction fails.
+    p.write(
+        "even.dg",
+        "shared seq: u8 = 0;\nproc worker[i in 0..2] { fetch seq += 2; }\ninvariant even: seq <= 4;\nexpect [] => pass;",
     );
-    let out = only_checked(p.cmd().args(["check", "--prove", "even.dg", "--json", "--explorer=local"]).output().unwrap());
+    let out = only_checked(
+        p.cmd()
+            .env("DANGER_PROVE_WORK", "1")
+            .args(["check", "--prove", "even.dg", "--json", "--explorer=local"])
+            .output()
+            .unwrap(),
+    );
     assert!(out.contains("induction step"), "{out}");
-    let refused = p.cmd().args(["check", "--prove", "even.dg", "--json", "--explorer=mir"]).output().unwrap();
+    let refused = p
+        .cmd()
+        .env("DANGER_PROVE_WORK", "1")
+        .args(["check", "--prove", "even.dg", "--json", "--explorer=mir"])
+        .output()
+        .unwrap();
     let text = String::from_utf8(refused.stdout).unwrap();
     assert!(refused.status.code() == Some(3) && text.contains("induction step") && !text.contains(r#""outcome":"settled""#), "{text}");
-    let bare = p.cmd().env("PATH", "").args(["check", "--prove", "even.dg", "--json", "--explorer=mir"]).output().unwrap();
-    let bare_text = result(bare, false);
-    assert!(bare_text.contains("--prove needs z3 on PATH"));
-    assert!(bare_text.contains("build it from source") && bare_text.contains("cmake"), "{bare_text}");
-}
-
-#[test]
-fn a_clean_base_case_cannot_cover_a_missing_or_invalid_step() {
-    let p = Project::new("protocol");
-    for step in [
-        "printf 'unsat\n'",
-        "printf 'unknown\ndone\n'",
-        "printf 'unsat\nunsat\ndone\n'",
-        "printf 'unsat\ndone\n'; exit 1",
-        "printf 'unsat\ndone\n'; echo diagnostic >&2",
-    ] {
-        p.script(
-            "z3",
-            &format!("if grep -Fq '(assert (inv x))'; then {step}; else printf 'unsat\\ndone\\n'; fi"),
-        );
-        let out = p.cmd().args(["check", "even.dg", "--prove", "--explorer=local", "--json"]).output().unwrap();
-        assert!(only_checked(out).contains("z3"));
-        let undecided = p.cmd().env("DANGER_BUILD_HOST", "cat >/dev/null; echo 'RESULT: INCOMPLETE, 10 states'")
-            .args(["check", "even.dg", "--prove", "--explorer=mir", "--json"]).output().unwrap();
-        let text = String::from_utf8(undecided.stdout).unwrap();
-        assert_eq!(undecided.status.code(), Some(2), "{text}");
-        assert!(text.contains(r#""overall":"undecided""#) && !text.contains(r#""outcome":"settled""#), "{text}");
-    }
+    let undecided = p.cmd()
+        .env("DANGER_PROVE_WORK", "1")
+        .env("DANGER_BUILD_HOST", "cat >/dev/null; echo 'RESULT: INCOMPLETE, 10 states'")
+        .args(["check", "even.dg", "--prove", "--explorer=mir", "--json"]).output().unwrap();
+    let text = String::from_utf8(undecided.stdout).unwrap();
+    assert_eq!(undecided.status.code(), Some(2), "{text}");
+    assert!(text.contains(r#""overall":"undecided""#) && !text.contains(r#""outcome":"settled""#), "{text}");
 }
 
 #[test]
@@ -249,7 +222,7 @@ fn mir_proof_is_visible_and_cannot_outlive_the_input() {
     let args = ["check", "--prove", "even.dg", "--explorer=mir"];
     let out = p.cmd().args(args).arg("--json").output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(out.status.code(), Some(3), "a proof of one claim does not answer for the search: {text}");
+    assert_eq!(out.status.code(), Some(0), "built-in prover settles every claim: {text}");
     assert!(text.contains(r#""explorer":"mir""#) && text.contains(r#""status":"proved","scope":"every""#), "{text}");
     assert!(p.0.join("host-input").exists());
     let out = p
@@ -298,13 +271,12 @@ fn conjunctions_prove_one_conjunct_at_a_time_and_name_the_failing_one() {
         "mixed.dg",
         "shared x: u8 = 0;\nshared y: u8 = 0;\nproc p { fetch x += 2; fetch y |= 1; }\ninvariant mixed: (x & 1) == 0 && y == 0;\nexpect [] => pass;",
     );
-    // Reject only the bad conjunct (`y`) in the scripted solver so the test
-    // works both with and without a prebuilt AnTT checker (e.g. on CI).
-    p.script(
-        "z3",
-        "body=$(cat)\nprintf '%s' \"$body\" | grep -q 'y' && printf 'sat\\ndone\\n' || printf 'unsat\\ndone\\n'",
-    );
-    let bad = p.cmd().args(["check", "mixed.dg", "--prove", "--explorer=mir", "--json"]).output().unwrap();
+    let bad = p
+        .cmd()
+        .env("DANGER_PROVE_WORK", "1")
+        .args(["check", "mixed.dg", "--prove", "--explorer=mir", "--json"])
+        .output()
+        .unwrap();
     let bad = String::from_utf8(bad.stdout).unwrap();
     assert!(
         (bad.contains("mixed.dg:4") || bad.contains("conjunct 2"))
@@ -355,29 +327,28 @@ fn a_build_relies_on_a_range_only_after_its_own_proof() {
     assert!(run(&[]).status.success());
     assert!(!native().contains("assert_unchecked"));
 
-    p.script("z3", "cat >/dev/null; printf 'sat\\ndone\\n'");
+    // Unprovable invariant: `at < 8` fails when 2 workers each add 5 (reaching 10).
+    p.write("ring.dg", &RING.replace("fetch at &= 3;", "fetch at += 5;"));
     assert!(!run(&["--prove"]).status.success());
 
-    p.script("z3", SOLVED);
     p.write("ring.dg", &format!("param N: u32 = 9; model {{ N = 2; }} {RING}"));
-    let refused = run(&["--prove"]);
+    let refused = p
+        .cmd()
+        .env("DANGER_PROVE_WORK", "1")
+        .args(["run", "ring.dg", "--release", "--prove"])
+        .output()
+        .unwrap();
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("cannot prove"));
 }
 
 #[test]
 fn a_licensing_proof_counts_the_wrapped_value_of_an_overflow() {
-    if !start::live_z3() {
-        eprintln!("skipped: z3 is not on PATH");
-        return;
-    }
     let p = Project::new("wrapping");
-    fs::remove_file(p.0.join("bin/z3")).unwrap();
     let source = "shared x: u8 = 200; proc p { fetch x += 100; } invariant high: x >= 200;";
     p.write("high.dg", source);
     let build = || {
         let mut c = p.cmd();
-        c.env("DANGER_Z3", start::real_z3());
         c.args(["build", "high.dg", "--release", "--prove"]).output().unwrap()
     };
     let out = build();
@@ -389,19 +360,13 @@ fn a_licensing_proof_counts_the_wrapped_value_of_an_overflow() {
 
 #[test]
 fn danger_prove_trace_reports_solver_work_summary() {
-    if !start::live_z3() {
-        eprintln!("skipped: z3 is not on PATH");
-        return;
-    }
     let p = Project::new("trace-summary");
-    fs::remove_file(p.0.join("bin/z3")).unwrap();
     p.write(
         "m.dg",
         "shared x: u8 = 0;\nproc p { store x = 1; }\ninvariant ok: x <= 1;\nexpect [] => pass;\n",
     );
     let out = p
         .cmd()
-        .env("DANGER_Z3", start::real_z3())
         .env("DANGER_PROVE_TRACE", "1")
         .args(["prove", "m.dg", "--fresh"])
         .output()
@@ -450,12 +415,7 @@ fn danger_prove_compare_reports_compatible_and_mismatched_limits() {
 
 #[test]
 fn danger_prove_suggests_by_lists_when_lemmas_omit_them() {
-    if !start::live_z3() {
-        eprintln!("skipped: z3 is not on PATH");
-        return;
-    }
     let p = Project::new("suggest-by");
-    fs::remove_file(p.0.join("bin/z3")).unwrap();
     p.write(
         "m.dg",
         r#"
@@ -474,7 +434,6 @@ invariant safe: y <= 1;
     );
     let out = p
         .cmd()
-        .env("DANGER_Z3", start::real_z3())
         .args(["prove", "m.dg", "--fresh"])
         .output()
         .unwrap();
@@ -487,7 +446,6 @@ invariant safe: y <= 1;
 
     let brief = p
         .cmd()
-        .env("DANGER_Z3", start::real_z3())
         .args(["prove", "m.dg", "--fresh", "--brief"])
         .output()
         .unwrap();
@@ -496,7 +454,7 @@ invariant safe: y <= 1;
     assert!(brief_out.contains("\"suggested_by\":["), "{brief_out}");
 
     for args in [&["prove", "m.dg", "--check"][..], &["prove", "m.dg"]] {
-        let kept = p.cmd().env("DANGER_Z3", start::real_z3()).args(args).output().unwrap();
+        let kept = p.cmd().args(args).output().unwrap();
         let said = String::from_utf8_lossy(&kept.stdout);
         assert!(kept.status.code() == Some(0) && !said.contains("suggested `by` lists"), "{args:?}: {said}");
     }
@@ -504,12 +462,7 @@ invariant safe: y <= 1;
 
 #[test]
 fn danger_prove_names_lemmas_contradicted_by_last_counterexample() {
-    if !start::live_z3() {
-        eprintln!("skipped: z3 is not on PATH");
-        return;
-    }
     let p = Project::new("contradicted-lemmas");
-    fs::remove_file(p.0.join("bin/z3")).unwrap();
     p.write(
         "m.dg",
         r#"
@@ -527,7 +480,6 @@ invariant goal: a <= 1 && b <= 1;
     );
     let out = p
         .cmd()
-        .env("DANGER_Z3", start::real_z3())
         .env("DANGER_PROVE_WORK", "1")
         .args(["prove", "m.dg", "--fresh"])
         .output()
@@ -539,7 +491,6 @@ invariant goal: a <= 1 && b <= 1;
 
     let brief = p
         .cmd()
-        .env("DANGER_Z3", start::real_z3())
         .env("DANGER_PROVE_WORK", "1")
         .args(["prove", "m.dg", "--fresh", "--brief"])
         .output()

@@ -257,10 +257,19 @@ fn end_to_end_incremental_replay_cache_and_tamper_rejection() {
     let antt_log = tmp.join("antt.count");
     let z3_wrap = tmp.join("z3-wrap.sh");
     let antt_wrap = tmp.join("antt-wrap.sh");
+    let z3_sub = if real_z3
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "danger" || n == "danger.exe" || n.starts_with("danger-"))
+    {
+        " z3"
+    } else {
+        ""
+    };
     write_executable(
         &z3_wrap,
         &format!(
-            "#!/bin/sh\necho 1 >> \"{}\"\nexec \"{}\" \"$@\"\n",
+            "#!/bin/sh\necho 1 >> \"{}\"\nexec \"{}\"{z3_sub} \"$@\"\n",
             z3_log.display(),
             real_z3.display()
         ),

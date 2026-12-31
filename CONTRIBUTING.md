@@ -4,10 +4,9 @@ Thanks for helping! Everything lives in this one repository.
 
 ## Get building
 
-You need [stable Rust](https://rustup.rs), a native linker, Go 1.23 or later, and Z3 5.5.0:
+You need [stable Rust](https://rustup.rs), a native linker, and Go 1.23 or later (Danger's SMT solver is built in):
 
 ```sh
-pip install z3-solver==5.5.0
 scripts/test.sh
 ./danger demo
 ```

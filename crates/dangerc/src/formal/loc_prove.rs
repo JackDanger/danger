@@ -853,6 +853,7 @@ fn check_invariant(
 }
 
 pub(super) fn analyze_with_smt(module: &str, program: &Program, variants: &[String]) -> Vec<Finding> {
+    let _ = super::z3::prepare();
     match explore_and_prove(program) {
         Ok(explored) => explored
             .inv_results

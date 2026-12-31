@@ -187,9 +187,18 @@ pub struct LiaSolver {
     col_rows: Vec<Vec<usize>>,
     /// 2-variable linear constraints recorded for O(E) Bellman-Ford bound propagation.
     bin_bounds: Vec<BinBound>,
+    /// Un-pivoted original slack definitions `(s, coeffs)` (`s = sum c_i * v_i`) preserved
+    /// across Simplex pivots so integer interval tightening never loses sparse row structure.
+    orig_rows: Vec<(VarId, Vec<(VarId, BigRat)>)>,
     /// The variable that stands for each sum that has a bound.
     sums: HashMap<Vec<(VarId, BigRat)>, VarId>,
 }
+
+type TightenedBounds = (
+    Vec<Option<(BigRat, Vec<usize>)>>,
+    Vec<Option<(BigRat, Vec<usize>)>>,
+);
+const DERIVED_REASON_BASE: usize = usize::MAX / 2;
 
 impl LiaSolver {
     pub fn new() -> Self {
@@ -359,6 +368,7 @@ impl LiaSolver {
             }
             self.var_to_row[s] = new_ridx;
             self.rows.push(Row { basic: s, coeffs: vec_coeffs });
+            self.orig_rows.push((s, key.clone()));
             self.sums.insert(key, s);
             s
         };
@@ -767,6 +777,7 @@ impl LiaSolver {
             rows: self.rows.clone(),
             col_rows: self.col_rows.clone(),
             bin_bounds: Vec::new(),
+            orig_rows: Vec::new(),
             sums: HashMap::new(),
         }
     }
@@ -798,14 +809,75 @@ impl LiaSolver {
             return Ok(None);
         }
         // Fast read-only multi-variable row interval tightening with exact minimal conflict reasons!
-        self.propagate_row_bounds_readonly()?;
+        let (tight_lo, tight_hi) = self.propagate_row_bounds_readonly()?;
+        // Integer equality Gaussian elimination + GCD modular bound tightening:
+        // derives exact implied cuts like `r_s - r_r = 0` or `0 <= y - 25*q2 <= 24` with minimal reasons.
+        let eq_cuts = self.propagate_int_equalities(&tight_lo, &tight_hi)?;
+        let mut derived_reasons: Vec<Vec<usize>> = Vec::new();
+        let expand_reasons = |raw: Vec<usize>, derived: &[Vec<usize>]| -> Vec<usize> {
+            let mut out = Vec::new();
+            for r in raw {
+                if r == usize::MAX {
+                    continue;
+                }
+                if r >= DERIVED_REASON_BASE {
+                    if let Some(sub) = derived.get(r - DERIVED_REASON_BASE) {
+                        for &sr in sub {
+                            if sr != usize::MAX {
+                                out.push(sr);
+                            }
+                        }
+                    }
+                } else {
+                    out.push(r);
+                }
+            }
+            dedup_reasons(out)
+        };
+        let apply_tightened = |w: &mut Self, derived: &mut Vec<Vec<usize>>| -> Result<(), Vec<usize>> {
+            for (v, b) in tight_lo.iter().enumerate() {
+                if let Some((r, rs)) = b {
+                    let ok = w.lower[v].as_ref().is_none_or(|cur| cur.val.d.is_zero() && *r > cur.val.r);
+                    if ok {
+                        let tag = DERIVED_REASON_BASE + derived.len();
+                        derived.push(rs.clone());
+                        w.assert_lower(v, DeltaRat::from_rat(r.clone()), tag)?;
+                    }
+                }
+            }
+            for (v, b) in tight_hi.iter().enumerate() {
+                if let Some((r, rs)) = b {
+                    let ok = w.upper[v].as_ref().is_none_or(|cur| cur.val.d.is_zero() && *r < cur.val.r);
+                    if ok {
+                        let tag = DERIVED_REASON_BASE + derived.len();
+                        derived.push(rs.clone());
+                        w.assert_upper(v, DeltaRat::from_rat(r.clone()), tag)?;
+                    }
+                }
+            }
+            for (terms, lo_k, hi_k, rs) in &eq_cuts {
+                let tag = DERIVED_REASON_BASE + derived.len();
+                derived.push(rs.clone());
+                w.add_ge(terms, BigRat::from_int(lo_k.clone()), false, tag)?;
+                w.add_le(terms, BigRat::from_int(hi_k.clone()), false, tag)?;
+            }
+            Ok(())
+        };
 
-        // Run tightest-span Branch-and-Bound first so integer conflicts get exact minimal reasons
-        // (avoiding bloated `all_active_reasons()` clauses from Gomory cuts).
+        // Run tightest-span Branch-and-Bound first (seeded with tightened integer bounds!) so
+        // integer conflicts get exact minimal reasons without Gomory bloat.
         let bnb_res = {
             let mut work = self.clone_for_bnb();
-            let mut branches = 0usize;
-            work.solve_bnb(max_pivots, max_branches, &mut branches)
+            match apply_tightened(&mut work, &mut derived_reasons) {
+                Err(r) => Err(expand_reasons(r, &derived_reasons)),
+                Ok(()) => {
+                    let mut branches = 0usize;
+                    match work.solve_bnb(max_pivots, max_branches, &mut branches) {
+                        Err(r) => Err(expand_reasons(r, &derived_reasons)),
+                        other => other,
+                    }
+                }
+            }
         };
         if !matches!(bnb_res, Ok(None)) {
             return bnb_res;
@@ -813,29 +885,40 @@ impl LiaSolver {
 
         // Fallback: Gomory fractional cutting planes if B&B hit its branch budget.
         let mut cut_work = self.clone_for_bnb();
+        if let Err(r) = apply_tightened(&mut cut_work, &mut derived_reasons) {
+            return Err(expand_reasons(r, &derived_reasons));
+        }
         let mut used_cuts = false;
-        for _ in 0..4 {
+        for _ in 0..6 {
             match cut_work.add_gomory_cut() {
                 Ok(true) => used_cuts = true,
                 Ok(false) => break,
-                Err(_) => return Err(cut_work.all_active_reasons()),
+                Err(_) => return Err(expand_reasons(cut_work.all_active_reasons(), &derived_reasons)),
             }
             match cut_work.check_real(max_pivots) {
                 Ok(false) => return Ok(None),
                 Ok(true) => {}
-                Err(r) => return Err(if used_cuts { cut_work.all_active_reasons() } else { r }),
+                Err(r) => {
+                    let raw = if used_cuts { cut_work.all_active_reasons() } else { r };
+                    return Err(expand_reasons(raw, &derived_reasons));
+                }
             }
         }
         let mut cut_branches = 0usize;
         match cut_work.solve_bnb(max_pivots, max_branches, &mut cut_branches) {
-            Err(r) if used_cuts && r.contains(&usize::MAX) => Err(cut_work.all_active_reasons()),
+            Err(r) if used_cuts && r.contains(&usize::MAX) => {
+                Err(expand_reasons(cut_work.all_active_reasons(), &derived_reasons))
+            }
+            Err(r) => Err(expand_reasons(r, &derived_reasons)),
             other => other,
         }
     }
 
     /// Read-only interval bound tightening on multi-variable linear rows `b = sum a_j * x_j`
-    /// with exact minimal conflict reason tracking.
-    fn propagate_row_bounds_readonly(&self) -> Result<(), Vec<usize>> {
+    /// with exact minimal conflict reason tracking. Returns the tightened `(lo, hi)` bounds so
+    /// Branch-and-Bound starts with integer-rounded variable ranges (e.g. pinning 0..1 overflow
+    /// quotients to 0 before branching).
+    fn propagate_row_bounds_readonly(&self) -> Result<TightenedBounds, Vec<usize>> {
         let n = self.val.len();
         let mut lo: Vec<Option<(BigRat, Vec<usize>)>> = self
             .lower
@@ -847,19 +930,19 @@ impl LiaSolver {
             .iter()
             .map(|b| b.as_ref().filter(|x| x.val.d.is_zero()).map(|x| (x.val.r.clone(), vec![x.reason])))
             .collect();
-        for _ in 0..4 {
+        for _ in 0..8 {
             let mut changed = false;
-            for row in &self.rows {
-                if row.coeffs.len() > 8 {
+            for (b_ref, coeffs) in &self.orig_rows {
+                if coeffs.len() > 8 {
                     continue;
                 }
-                let b = row.basic;
+                let b = *b_ref;
+                if lo[b].is_none() && hi[b].is_none() {
+                    continue;
+                }
                 let lo_b = lo[b].clone();
                 let hi_b = hi[b].clone();
-                if lo_b.is_none() && hi_b.is_none() {
-                    continue;
-                }
-                for &(target_v, ref target_c) in &row.coeffs {
+                for &(target_v, ref target_c) in coeffs {
                     if !self.is_int[target_v] || target_c.is_zero() {
                         continue;
                     }
@@ -867,7 +950,7 @@ impl LiaSolver {
                         let mut min_rest = BigRat::zero();
                         let mut reasons = hb_r.clone();
                         let mut ok = true;
-                        for &(kv, ref kc) in &row.coeffs {
+                        for &(kv, ref kc) in coeffs {
                             if kv == target_v {
                                 continue;
                             }
@@ -915,7 +998,7 @@ impl LiaSolver {
                         let mut max_rest = BigRat::zero();
                         let mut reasons = lb_r.clone();
                         let mut ok = true;
-                        for &(kv, ref kc) in &row.coeffs {
+                        for &(kv, ref kc) in coeffs {
                             if kv == target_v {
                                 continue;
                             }
@@ -966,7 +1049,221 @@ impl LiaSolver {
             }
         }
         let _ = n;
-        Ok(())
+        Ok((lo, hi))
+    }
+
+    /// Integer equality Gaussian elimination + GCD modular bound tightening.
+    /// Eliminates unit-coefficient (`±1`) variables (preferring unbounded/widest variables) across
+    /// active integer equalities, checks GCD divisibility, and derives tight integer cuts
+    /// `ceil(S_min / d) <= sum_{j in W} (a_j / d) * x_j <= floor(S_max / d)` whenever the
+    /// remaining bounded terms `B` force a modular quotient into a tight range (e.g. `K == 0`
+    /// for `r_s - r_r = M * K`, or `0 <= y - 25*q2 <= 24` for `4*y - 100*q2 = r2 - r_y`).
+    #[allow(clippy::type_complexity)]
+    fn propagate_int_equalities(
+        &self,
+        lo: &[Option<(BigRat, Vec<usize>)>],
+        hi: &[Option<(BigRat, Vec<usize>)>],
+    ) -> Result<Vec<(Vec<(VarId, BigRat)>, BigInt, BigInt, Vec<usize>)>, Vec<usize>> {
+        struct IntEq {
+            coeffs: BTreeMap<VarId, BigInt>,
+            rhs: BigInt,
+            reasons: Vec<usize>,
+        }
+        let mut eqs: Vec<IntEq> = Vec::new();
+        for (b_ref, coeffs) in &self.orig_rows {
+            if eqs.len() >= 128 || coeffs.len() > 12 {
+                continue;
+            }
+            let b = *b_ref;
+            let (Some(lb), Some(ub)) = (&self.lower[b], &self.upper[b]) else { continue };
+            if !lb.val.d.is_zero() || !ub.val.d.is_zero() || lb.val.r != ub.val.r || !lb.val.r.is_int() {
+                continue;
+            }
+            if !coeffs.iter().all(|(v, c)| self.is_int[*v] && c.is_int()) {
+                continue;
+            }
+            let mut map = BTreeMap::new();
+            for (v, c) in coeffs {
+                if !c.is_zero() {
+                    map.insert(*v, c.num.clone());
+                }
+            }
+            if map.is_empty() {
+                continue;
+            }
+            let mut reasons = Vec::new();
+            if lb.reason != usize::MAX {
+                reasons.push(lb.reason);
+            }
+            if ub.reason != usize::MAX {
+                reasons.push(ub.reason);
+            }
+            eqs.push(IntEq { coeffs: map, rhs: lb.val.r.num.clone(), reasons: dedup_reasons(reasons) });
+        }
+        if eqs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let normalize = |eq: &mut IntEq| -> Result<(), Vec<usize>> {
+            eq.coeffs.retain(|_, c| !c.is_zero());
+            if eq.coeffs.is_empty() {
+                if !eq.rhs.is_zero() {
+                    return Err(eq.reasons.clone());
+                }
+                return Ok(());
+            }
+            let mut g = BigInt::zero();
+            for c in eq.coeffs.values() {
+                g = BigInt::gcd(&g, &c.abs());
+                if g.is_one() {
+                    break;
+                }
+            }
+            if !g.is_zero() && !g.is_one() {
+                let (q, r) = eq.rhs.div_rem(&g);
+                if !r.is_zero() {
+                    return Err(eq.reasons.clone());
+                }
+                eq.rhs = q;
+                for c in eq.coeffs.values_mut() {
+                    *c = c.div_rem(&g).0;
+                }
+            }
+            Ok(())
+        };
+
+        for eq in &mut eqs {
+            normalize(eq)?;
+        }
+
+        // Unit-pivot Gaussian elimination: eliminate `±1`-coefficient variables that appear in
+        // multiple unused equalities, preferring unbounded or widest-span variables first.
+        let one = BigInt::one();
+        let neg_one = -BigInt::one();
+        let mut used = vec![false; eqs.len()];
+        for _ in 0..64 {
+            let mut counts: HashMap<VarId, usize> = HashMap::new();
+            for (idx, eq) in eqs.iter().enumerate() {
+                if used[idx] {
+                    continue;
+                }
+                for &v in eq.coeffs.keys() {
+                    *counts.entry(v).or_insert(0) += 1;
+                }
+            }
+            let mut best_pivot: Option<(usize, VarId, Option<BigRat>)> = None;
+            for (idx, eq) in eqs.iter().enumerate() {
+                if used[idx] || eq.coeffs.len() > 8 {
+                    continue;
+                }
+                for (&v, c) in &eq.coeffs {
+                    if (*c == one || *c == neg_one) && counts.get(&v).copied().unwrap_or(0) >= 2 {
+                        let span = match (&lo[v], &hi[v]) {
+                            (Some((l, _)), Some((h, _))) => Some(h - l),
+                            _ => None,
+                        };
+                        let better = match (&best_pivot, &span) {
+                            (None, _) => true,
+                            (Some((_, _, Some(_))), None) => true,
+                            (Some((_, _, Some(bs))), Some(s)) => s > bs,
+                            _ => false,
+                        };
+                        if better {
+                            best_pivot = Some((idx, v, span));
+                        }
+                    }
+                }
+            }
+            let Some((pidx, pv, _)) = best_pivot else { break };
+            used[pidx] = true;
+            let p_coeff = eqs[pidx].coeffs[&pv].clone();
+            let p_rhs = eqs[pidx].rhs.clone();
+            let p_coeffs = eqs[pidx].coeffs.clone();
+            let p_reasons = eqs[pidx].reasons.clone();
+            for (qidx, qeq) in eqs.iter_mut().enumerate() {
+                if qidx == pidx || used[qidx] {
+                    continue;
+                }
+                let Some(qc) = qeq.coeffs.get(&pv).cloned() else { continue };
+                if qeq.coeffs.len() + p_coeffs.len() > 24 {
+                    continue;
+                }
+                // `qeq -= (qc / p_coeff) * peq` (exact since `p_coeff == ±1`).
+                let mult = if p_coeff == one { qc } else { -qc };
+                qeq.rhs = &qeq.rhs - &(&mult * &p_rhs);
+                for (&k, pc) in &p_coeffs {
+                    let delta = &mult * pc;
+                    let entry = qeq.coeffs.entry(k).or_insert_with(BigInt::zero);
+                    *entry = &*entry - &delta;
+                }
+                qeq.reasons.extend_from_slice(&p_reasons);
+                qeq.reasons = dedup_reasons(std::mem::take(&mut qeq.reasons));
+                normalize(qeq)?;
+            }
+        }
+
+        // Derive modular/GCD integer cuts from every reduced equality `sum a_j * x_j = rhs`.
+        let mut cuts: Vec<(Vec<(VarId, BigRat)>, BigInt, BigInt, Vec<usize>)> = Vec::new();
+        for eq in &eqs {
+            if eq.coeffs.len() < 2 {
+                continue;
+            }
+            let mut d = BigInt::zero();
+            let mut w_count = 0usize;
+            for c in eq.coeffs.values() {
+                let ca = c.abs();
+                if ca > one {
+                    d = BigInt::gcd(&d, &ca);
+                    w_count += 1;
+                }
+            }
+            if w_count == 0 || d <= one || w_count == eq.coeffs.len() {
+                continue;
+            }
+            // Partition into `W = { j : d | a_j }` and `B = { j : d ∤ a_j }`.
+            let mut s_min = BigRat::from_int(eq.rhs.clone());
+            let mut s_max = BigRat::from_int(eq.rhs.clone());
+            let mut reasons = eq.reasons.clone();
+            let mut w_terms: Vec<(VarId, BigRat)> = Vec::new();
+            let mut b_ok = true;
+            let mut b_count = 0usize;
+            for (&v, c) in &eq.coeffs {
+                let (q, r) = c.div_rem(&d);
+                if r.is_zero() {
+                    w_terms.push((v, BigRat::from_int(q)));
+                } else {
+                    b_count += 1;
+                    let (Some((lv, lr)), Some((hv, hr))) = (&lo[v], &hi[v]) else {
+                        b_ok = false;
+                        break;
+                    };
+                    let cr = BigRat::from_int(c.clone());
+                    if c.is_pos() {
+                        // `-c * x_v` is minimized at `hv` and maximized at `lv`.
+                        s_min = &s_min - &(&cr * hv);
+                        s_max = &s_max - &(&cr * lv);
+                    } else {
+                        s_min = &s_min - &(&cr * lv);
+                        s_max = &s_max - &(&cr * hv);
+                    }
+                    reasons.extend_from_slice(lr);
+                    reasons.extend_from_slice(hr);
+                }
+            }
+            if !b_ok || b_count == 0 || w_terms.is_empty() {
+                continue;
+            }
+            let d_rat = BigRat::from_int(d);
+            let k_min = (&s_min / &d_rat).ceil();
+            let k_max = (&s_max / &d_rat).floor();
+            reasons.retain(|&r| r != usize::MAX);
+            reasons = dedup_reasons(reasons);
+            if k_min > k_max {
+                return Err(reasons);
+            }
+            cuts.push((w_terms, k_min, k_max, reasons));
+        }
+        Ok(cuts)
     }
 
     /// Fast read-only Bellman-Ford / interval bound propagation on 2-variable linear inequalities
@@ -1087,19 +1384,34 @@ impl LiaSolver {
     }
 
     /// Generates a valid Gomory fractional cut from a basic integer row whose current value is
-    /// fractional and whose non-basic variables sit at their bounds.
+    /// fractional and whose non-basic variables (with non-integer coefficients) sit at their bounds.
+    /// Picks the eligible row with the smallest denominator to avoid `BigRat` coefficient blowup.
     fn add_gomory_cut(&mut self) -> Result<bool, Vec<usize>> {
+        struct GomoryCut {
+            score: usize,
+            terms: Vec<(VarId, BigRat)>,
+            rhs: BigRat,
+        }
+        let mut best: Option<GomoryCut> = None;
         for ridx in 0..self.rows.len() {
             let b = self.rows[ridx].basic;
             if !self.is_int[b] || !self.val[b].d.is_zero() || self.val[b].r.is_int() {
                 continue;
             }
             let f0 = &self.val[b].r - &BigRat::from_int(self.val[b].r.floor());
+            if f0.den.bit_len() > 256 {
+                continue;
+            }
             let one_minus_f0 = &BigRat::one() - &f0;
             let mut cut_coeffs: BTreeMap<VarId, BigRat> = BTreeMap::new();
             let mut rhs = BigRat::one();
             let mut all_at_bound = true;
             for &(nb, ref a_j) in &self.rows[ridx].coeffs {
+                // Integer non-basic variables with integer coefficients and integer current values
+                // drop out of the Gomory cut (`fj == 0`) without needing to sit at a bound.
+                if self.is_int[nb] && a_j.is_int() && self.val[nb].d.is_zero() && self.val[nb].r.is_int() {
+                    continue;
+                }
                 let at_lo = self.lower[nb].as_ref().is_some_and(|lo| lo.val == self.val[nb] && lo.val.d.is_zero());
                 let at_hi = self.upper[nb].as_ref().is_some_and(|hi| hi.val == self.val[nb] && hi.val.d.is_zero());
                 if !at_lo && !at_hi {
@@ -1120,6 +1432,10 @@ impl LiaSolver {
                     } else {
                         &(&BigRat::one() - &fj) / &one_minus_f0
                     };
+                    if coeff.den.bit_len() > 256 {
+                        all_at_bound = false;
+                        break;
+                    }
                     if at_lo {
                         let l = &self.lower[nb].as_ref().unwrap().val.r;
                         rhs = &rhs + &(&coeff * l);
@@ -1133,6 +1449,10 @@ impl LiaSolver {
                     // Continuous non-basic variable: standard MIR / Gomory mixed-integer coefficient.
                     let eff = if at_lo { -a_j } else { a_j.clone() };
                     let coeff = if eff.is_pos() { &eff / &f0 } else { &(-eff) / &one_minus_f0 };
+                    if coeff.den.bit_len() > 256 {
+                        all_at_bound = false;
+                        break;
+                    }
                     if at_lo {
                         let l = &self.lower[nb].as_ref().unwrap().val.r;
                         rhs = &rhs + &(&coeff * l);
@@ -1147,8 +1467,13 @@ impl LiaSolver {
             if !all_at_bound || cut_coeffs.is_empty() {
                 continue;
             }
-            let terms: Vec<(VarId, BigRat)> = cut_coeffs.into_iter().collect();
-            self.add_ge(&terms, rhs, false, usize::MAX)?;
+            let score = f0.den.bit_len() + cut_coeffs.len();
+            if best.as_ref().is_none_or(|b| score < b.score) {
+                best = Some(GomoryCut { score, terms: cut_coeffs.into_iter().collect(), rhs });
+            }
+        }
+        if let Some(cut) = best {
+            self.add_ge(&cut.terms, cut.rhs, false, usize::MAX)?;
             return Ok(true);
         }
         Ok(false)

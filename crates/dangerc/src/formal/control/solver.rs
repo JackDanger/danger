@@ -1469,7 +1469,7 @@ mod tests {
         assert!(!Meter::new(100, guard.mute()).apart(100).notes_whole(), "what is asked ahead changes what a file says");
     }
 
-    /// No two numbers from 2 to 4095 have a prime of 23 bits as their product, which takes z3 a while to see.
+    /// No two numbers from 2 to 16383 have a prime of 27 bits as their product, which takes the solver past the first rung.
     #[test]
     fn what_settled_a_question_settles_it_at_once_the_next_time() {
         let Ok(mut solver) = Solver::start(Instant::now() + GUARD) else { return };
@@ -1477,8 +1477,8 @@ mod tests {
         let mut ask = |from: usize| {
             let meter = Meter::new(100_000_000, Instant::now() + GUARD);
             solver.reset().unwrap();
-            let factor = |x: &str| format!("(declare-const {x} (_ BitVec 24))\n(assert (bvult #x000001 {x}))\n(assert (bvult {x} #x001000))\n");
-            solver.send(&format!("{}{}(assert (= (bvmul x y) #x7ffff1))\n(assert (bvule x y))\n", factor("x"), factor("y"))).unwrap();
+            let factor = |x: &str| format!("(declare-const {x} (_ BitVec 28))\n(assert (bvult #x0000001 {x}))\n(assert (bvult {x} #x0004000))\n");
+            solver.send(&format!("{}{}(assert (= (bvmul x y) #x7fffffd))\n(assert (bvule x y))\n", factor("x"), factor("y"))).unwrap();
             let verdict = solver.check_step(Ask::Full, &mut from.clone(), &meter).unwrap();
             (verdict, solver.way() as usize, meter.spent())
         };
@@ -1552,14 +1552,14 @@ mod tests {
     }
 
     /// A step ask whose first ladder gave up is asked once more with every rung doubled, and the
-    /// doubled ladder settles it. The formula is the pigeonhole of 12 pigeons in 11 holes: on the
-    /// pinned z3 its refutation counts about 15.3M units, past the last rung's 12M, so plain
+    /// doubled ladder settles it. The formula is the pigeonhole of 10 pigeons in 9 holes: on the
+    /// built-in solver its refutation counts about 13.7M units, past the last rung's 12M, so plain
     /// `check` gives up and doubled limits have room. A meter that cannot pay for the asking
-    /// gives up too. The z3 answers the first run keeps, so the second run of this test is quick;
+    /// gives up too. The solver answers the first run keeps, so the second run of this test is quick;
     /// the first takes a while.
     #[test]
     fn an_ask_that_the_ladder_gave_up_on_is_settled_by_the_doubled_one() {
-        let (pigeons, holes) = (12, 11);
+        let (pigeons, holes) = (10, 9);
         let mut script = String::new();
         for i in 0..pigeons {
             for j in 0..holes {

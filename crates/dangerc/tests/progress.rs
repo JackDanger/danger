@@ -1,8 +1,6 @@
 //! The progress argument under `--prove`: temporal obligations reach the
 //! proof report with their explicit fairness and recovery assumptions, and a
-//! run that disabled liveness has no progress argument at all. A scripted
-//! solver keeps this independent of a local Z3 installation; the live solver
-//! tests are in formal.
+//! run that disabled liveness has no progress argument at all.
 
 #![cfg(unix)]
 
@@ -10,13 +8,8 @@
 mod start;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-
-const SOLVED: &str = "cat >/dev/null; printf 'unsat\\ndone\\n'";
-/// The release `--prove` pins, which a scripted solver must claim to be.
-const Z3_PIN: &str = "5.5.0";
 
 /// The sweep under a permanently failing S3 cleanup, reduced to one property,
 /// one recovery assumption and one scalar invariant, all machine-checked.
@@ -51,7 +44,6 @@ impl Project {
         p.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n");
         p.write("src/main.rs", "fn main() {}");
         p.write("sweep.dg", model);
-        p.script("z3", SOLVED);
         p
     }
 
@@ -61,31 +53,13 @@ impl Project {
         fs::write(path, text).unwrap();
     }
 
-    fn script(&self, name: &str, body: &str) {
-        let file = format!("bin/{name}");
-        // A scripted z3 must answer `--version` with the pin the resolver
-        // wants; the prover refuses anything else before solving.
-        let prefix = if name == "z3" {
-            format!("if [ \"$1\" = --version ]; then echo 'Z3 version {Z3_PIN} - 64 bit'; exit 0; fi\n")
-        } else {
-            String::new()
-        };
-        self.write(&file, &format!("#!/bin/sh\n{prefix}{body}\n"));
-        fs::set_permissions(self.0.join(file), fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
     fn cmd(&self) -> Command {
         let mut c = start::danger();
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let paths = std::iter::once(self.0.join("bin")).chain(std::env::split_paths(&path));
         c.current_dir(&self.0)
-            .env("PATH", std::env::join_paths(paths).unwrap())
             .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
             .env("DANGER_TARGET_DIR", self.0.join("target"))
             .env("CARGO_TARGET_DIR", self.0.join("build"))
             .env("CARGO_NET_OFFLINE", "true")
-            // Keep the resolver inside this project: the stub, never a
-            // managed copy from an earlier run that downloaded one.
             .env("XDG_CACHE_HOME", self.0.join("cache"));
         c
     }
@@ -137,7 +111,12 @@ fn the_proof_report_records_the_progress_argument() {
 #[test]
 fn killing_liveness_kills_the_progress_argument() {
     let p = Project::new("no-live", SWEEP);
-    let output = p.cmd().args(["check", "sweep.dg", "--json", "--prove", "--", "--no-liveness"]).output().unwrap();
+    let output = p
+        .cmd()
+        .env("DANGER_PROVE_WORK", "1")
+        .args(["check", "sweep.dg", "--json", "--prove", "--", "--no-liveness"])
+        .output()
+        .unwrap();
     let out = String::from_utf8_lossy(&output.stdout).into_owned();
     assert_eq!(output.status.code(), Some(2), "{out}");
     assert!(out.contains(r#""outcome":"incomplete","verdict":null"#), "{out}");

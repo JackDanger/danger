@@ -41,7 +41,7 @@ inputs() {
         git -C "$root" ls-files -s -- ':!rattle' | awk '$1 != 100644 { print $1, $4 }'
         git -C "$root" diff --summary HEAD -- ':!rattle' | grep 'mode change' || true
     )
-    tools=$(rustc -vV; "${DANGER_Z3:-z3}" --version 2>&1 || true; go version 2>&1 || true
+    tools=$(rustc -vV; go version 2>&1 || true
         cat "${CARGO_HOME:-$HOME/.cargo}"/config{,.toml} 2>/dev/null || true
         env | grep -E '^(DANGER_|RATTLE|RUST|CC=|CFLAGS|GOFLAGS|CARGO_(PROFILE|BUILD|ENCODED|TARGET_.*_))' | grep -vE '^(RUST_TEST_THREADS|CARGO_TARGET_DIR)=' | sort || true)
     rattle=$(git -C "$root" rev-parse HEAD:rattle; git -C "$root" diff HEAD -- rattle; (command cd "$root" && git ls-files -z -o --exclude-standard -- rattle | hash_nul_files); ls -lR "$root/rattle/rattle/build" 2>&1 || true)

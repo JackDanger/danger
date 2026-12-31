@@ -1,8 +1,7 @@
-//! A conversation with z3 that starts it only for a question whose answer is not known.
+//! A conversation with Danger's built-in pure-`.dg` SMT solver (`z3_dg`) that starts a worker
+//! thread only for a question whose answer is not known.
 
 use std::collections::VecDeque;
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
@@ -67,42 +66,9 @@ impl Drop for Turn {
     }
 }
 
-enum Backend {
-    External {
-        child: Child,
-        /// None once nothing more will be said.
-        input: Option<ChildStdin>,
-        /// Dropped once the child is reaped.
-        _watched: danger_rt::lifeline::Watched,
-    },
-    /// Zero-IPC in-process pure-`.dg` Z3 session (`DANGER_Z3=builtin`).
-    Builtin(Option<Sender<String>>),
-}
-
-impl Backend {
-    fn send(&mut self, text: &str) -> Result<(), String> {
-        match self {
-            Backend::External { input, .. } => {
-                let stdin = input.as_mut().ok_or_else(|| "z3 was told that nothing follows".to_owned())?;
-                stdin.write_all(text.as_bytes()).and_then(|()| stdin.flush()).map_err(|e| e.to_string())
-            }
-            Backend::Builtin(tx) => {
-                let tx = tx.as_ref().ok_or_else(|| "z3 was told that nothing follows".to_owned())?;
-                tx.send(text.to_owned()).map_err(|e| e.to_string())
-            }
-        }
-    }
-
-    fn close(&mut self) {
-        match self {
-            Backend::External { input, .. } => *input = None,
-            Backend::Builtin(tx) => *tx = None,
-        }
-    }
-}
-
 struct Process {
-    backend: Backend,
+    /// None once nothing more will be said.
+    input: Option<Sender<String>>,
     lines: Receiver<String>,
     started: Instant,
     /// How many conversations it had before this one.
@@ -113,12 +79,14 @@ struct Process {
     idle: bool,
 }
 
-impl Drop for Process {
-    fn drop(&mut self) {
-        if let Backend::External { child, .. } = &mut self.backend {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+impl Process {
+    fn send(&mut self, text: &str) -> Result<(), String> {
+        let tx = self.input.as_ref().ok_or_else(|| "z3 was told that nothing follows".to_owned())?;
+        tx.send(text.to_owned()).map_err(|e| e.to_string())
+    }
+
+    fn close(&mut self) {
+        self.input = None;
     }
 }
 
@@ -136,13 +104,10 @@ fn settings(text: &str) -> String {
     text.lines().filter(|l| l.starts_with("(set-option ") && !l.starts_with("(set-option :rlimit ")).collect()
 }
 
-/// Up to how many free bytes a solver keeps.
-const KEPT: &str = "536870912";
-
 impl Process {
-    /// A process that answers a conversation that begins with `text` as a new one does. A `(reset)`
-    /// takes half the time of a start, and restarts z3's count of work too. Only settings
-    /// such as `:produce-unsat-cores` outlast it, so a spare one must have been told the same.
+    /// A worker that answers a conversation that begins with `text` as a new one does. A `(reset)`
+    /// restarts the solver's count of work too. Only settings such as `:produce-unsat-cores`
+    /// outlast it, so a spare one must have been told the same.
     fn take(options: &[String], text: &str, guard: Instant) -> Result<Process, String> {
         let wanted = settings(text);
         loop {
@@ -160,12 +125,12 @@ impl Process {
         }
     }
 
-    /// Lets another conversation have the process once it forgot this one, of `sent` bytes.
+    /// Lets another conversation have the worker once it forgot this one, of `sent` bytes.
     fn spare(mut self, sent: usize) {
         if !self.idle || self.reused >= REUSED || sent > LITTLE {
             return;
         }
-        if self.backend.send(&format!("(reset)\n(echo \"{FORGOT}\")\n")).is_err() {
+        if self.send(&format!("(reset)\n(echo \"{FORGOT}\")\n")).is_err() {
             return;
         }
         let mut all = SPARE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -175,63 +140,35 @@ impl Process {
         drop(oldest);
     }
 
-    fn start(options: &[String]) -> Result<Process, String> {
-        if crate::formal::z3::is_builtin() {
-            let (tx_in, rx_in) = channel::<String>();
-            let (answers, lines) = channel::<String>();
-            std::thread::spawn(move || {
-                let mut session = super::z3_dg::solver::Session::new();
-                for chunk in rx_in {
-                    match session.eval_script(&chunk) {
-                        Ok(replies) => {
-                            for reply in replies {
-                                for line in reply.lines() {
-                                    if answers.send(line.trim().to_owned()).is_err() {
-                                        return;
-                                    }
+    fn start(_options: &[String]) -> Result<Process, String> {
+        let (tx_in, rx_in) = channel::<String>();
+        let (answers, lines) = channel::<String>();
+        std::thread::spawn(move || {
+            let mut session = super::z3_dg::solver::Session::new();
+            for chunk in rx_in {
+                match session.eval_script(&chunk) {
+                    Ok(replies) => {
+                        for reply in replies {
+                            for line in reply.lines() {
+                                if answers.send(line.trim().to_owned()).is_err() {
+                                    return;
                                 }
                             }
                         }
-                        Err(err) => {
-                            if answers.send(format!("(error \"{}\")", err.replace('"', "'"))).is_err() {
-                                return;
-                            }
+                    }
+                    Err(err) => {
+                        if answers.send(format!("(error \"{}\")", err.replace('"', "'"))).is_err() {
+                            return;
                         }
                     }
-                    if session.is_exited() {
-                        break;
-                    }
                 }
-            });
-            return Ok(Process {
-                backend: Backend::Builtin(Some(tx_in)),
-                lines,
-                started: Instant::now(),
-                reused: 0,
-                settings: String::new(),
-                idle: true,
-            });
-        }
-        let failed = |e| {
-            super::CUT.store(true, std::sync::atomic::Ordering::Relaxed);
-            format!("cannot run `z3`: {e}. Install it and put it on PATH")
-        };
-        // One that gives its memory back after each question spends a tenth of a check on getting it again.
-        let kept = [("MALLOC_TRIM_THRESHOLD_", KEPT), ("MALLOC_MMAP_THRESHOLD_", KEPT), ("MALLOC_TOP_PAD_", "16777216")];
-        let mut child = crate::formal::z3::command().args(options).envs(kept).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(failed)?;
-        let watched = danger_rt::lifeline::watch(&child);
-        let input = child.stdin.take();
-        let output = BufReader::new(child.stdout.take().expect("the output is piped"));
-        let (answers, lines) = channel();
-        std::thread::spawn(move || {
-            for line in output.lines().map_while(Result::ok) {
-                if answers.send(line.trim().to_owned()).is_err() {
+                if session.is_exited() {
                     break;
                 }
             }
         });
         Ok(Process {
-            backend: Backend::External { child, input, _watched: watched },
+            input: Some(tx_in),
             lines,
             started: Instant::now(),
             reused: 0,
@@ -326,7 +263,7 @@ impl Talk {
         if process.reused == 0 || self.sent > 0 {
             process.settings.push_str(&settings(rest));
         }
-        process.backend.send(rest).map_err(|e| stopped(guard, &e))?;
+        process.send(rest).map_err(|e| stopped(guard, &e))?;
         self.sent = self.text.len();
         for k in 0..self.owed.len() {
             match self.owed[k].clone() {
@@ -338,10 +275,10 @@ impl Talk {
         Ok(())
     }
 
-    /// Tells z3 that nothing follows, so that it ends.
+    /// Tells the solver worker that nothing follows, so that it ends.
     pub fn close(&mut self) {
         if let Some(process) = &mut self.process {
-            process.backend.close();
+            process.close();
         }
     }
 

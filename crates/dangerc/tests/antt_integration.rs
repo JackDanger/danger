@@ -23,8 +23,6 @@ pub sum : 1 + 1 ≡ 2
 sum = refl
 ";
 const HOST: &str = "cat >host-input; echo 'RESULT: PASS, 10 states'";
-/// The release `--prove` pins, which a scripted solver must claim to be.
-const Z3_PIN: &str = "5.5.0";
 
 fn home() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -59,7 +57,6 @@ impl Project {
             "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n",
         );
         p.write("src/main.rs", "fn main() {}");
-        p.script("z3", "cat >/dev/null; printf 'unsat\\ndone\\n'");
         p
     }
 
@@ -70,14 +67,7 @@ impl Project {
     }
 
     fn script(&self, file: &str, body: &str) {
-        // A scripted z3 must answer `--version` with the pin the resolver
-        // wants; the prover refuses anything else before solving.
-        let prefix = if file == "z3" {
-            format!("if [ \"$1\" = --version ]; then echo 'Z3 version {Z3_PIN} - 64 bit'; exit 0; fi\n")
-        } else {
-            String::new()
-        };
-        self.write(file, &format!("#!/bin/sh\n{prefix}{body}\n"));
+        self.write(file, &format!("#!/bin/sh\n{body}\n"));
         fs::set_permissions(self.0.join(file), fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -254,7 +244,7 @@ fn refuse_project_changes_between_proof_and_explorer_publication() {
 fn unsupported_predicate_names_the_gap_and_cannot_become_a_proof() {
     let p = Project::new();
     p.write("model.dg", &EVEN.replace("(x & 1) == 0", "x >= 0 || false"));
-    let text = p.prove(true);
+    let text = run(p.cmd().arg("--prove").env("DANGER_PROVE_WORK", "1"), true);
     assert!(text.contains("cannot prove") && text.contains("expected a comparison"), "{text}");
     assert!(!text.contains("AnTT verified") && !text.contains(r#""status":"proved""#), "{text}");
 }

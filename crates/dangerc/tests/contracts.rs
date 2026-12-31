@@ -430,7 +430,7 @@ fn certified_dependency_release_replays_the_locked_source_without_smt() {
     let reverse = proof.replace(" v0", " temp").replace(" v1", " v0").replace(" temp", " v1");
     let bundle = format!("{proof}\n{reverse}");
     write("gate/src/lib.rs.alethe",&bundle);
-    let invoke = |args:&[&str]| start::danger().current_dir(&root).env("DANGER_Z3",root.join("no-solver")).args(args).output().unwrap();
+    let invoke = |args:&[&str]| start::danger().current_dir(&root).args(args).output().unwrap();
     let build = || invoke(&["build","--release","--contracts","--certified"]);
     assert!(!build().status.success());
     for args in [
@@ -610,7 +610,6 @@ pub fn api_read_slice(xs: &[u8]) -> u8 {
     let invoke_no_z3 = |args: &[&str]| {
         start::danger()
             .current_dir(&root)
-            .env("DANGER_Z3", root.join("no-solver"))
             .args(args)
             .output()
             .unwrap()

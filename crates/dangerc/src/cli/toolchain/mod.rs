@@ -295,14 +295,6 @@ pub(crate) fn release_archive_urls(
     Ok((archive_url, sha_url))
 }
 
-/// The release this binary was built for, or the newest one published.
-pub(crate) fn current_release_version() -> Result<String, String> {
-    match option_env!("DANGER_RELEASE_VERSION") {
-        Some(version) if !version.is_empty() => Ok(version.to_owned()),
-        _ => resolve_latest_version(),
-    }
-}
-
 fn validate_target(target: &str) -> Result<(), String> {
     if target.is_empty()
         || !target
@@ -774,7 +766,5 @@ mod sha256;
 #[cfg(all(test, unix))]
 mod tests;
 
-pub(crate) use self::archive::{
-    download_file, find_extracted_root, install_from_archive, validate_tar_entries, TempDir,
-};
+pub(crate) use self::archive::{download_file, install_from_archive, TempDir};
 pub(crate) use self::sha256::{sha256_bytes, sha256_file};

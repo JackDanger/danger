@@ -3,27 +3,12 @@
 `--prove` first tries induction over the shared words alone. What that
 cannot prove goes to [induction through control flow](#induction-through-control-flow).
 
-Run `danger check even.dg --prove` with `z3` on the executable search path.
+Run `danger check even.dg --prove`.
 This example has two workers, each of which adds two to the same byte.
 
-`--prove` runs one pinned Z3 release. A `z3` of another version is
-refused, not silently used: `danger` first honors `DANGER_Z3` (an explicit
-path), then a copy it fetched from its own release page under the danger
-cache dir (for example `~/.cache/danger/z3/5.5.0`), then a `z3` on `PATH`
-that reports the pinned version, and otherwise downloads the pinned
-archive from that release, checks its `.sha256` sidecar, and unpacks it
-there.
-
-When the release packages no archive for this platform and the fetch
-fails, the refusal names a recipe on its own: install z3 5.5.0, or build
-it from source — fetch
-<https://github.com/Z3Prover/z3/archive/refs/tags/z3-5.5.0.tar.gz>,
-unpack it, and run `cmake ../z3 -DCMAKE_BUILD_TYPE=Release && make -j4`
-with `../z3` the unpacked source, then point `DANGER_Z3` at a z3 5.5.0
-binary, and rerun.
-
-Where no pinned Z3 can be had, a run says so and uses Danger's built-in solver, which may not finish
-large models. `DANGER_Z3=builtin` always uses that one, and `DANGER_Z3=external` never does.
+`--prove` runs Danger's built-in pure-`.dg` SMT solver (`z3_dg`) directly
+in-process with zero external dependencies and live RUP, Farkas, EUF, and
+scalar model self-checking.
 
 ```rust
 shared seq: u8 = 0;

@@ -4,11 +4,8 @@ use super::arithmetic::Expr;
 use super::parse::{Claim, Module, Plan, Selection};
 use crate::cli::quoted as q;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 const RLIMIT: u64 = 5_000_000;
-const SENTINEL: &str = "__danger_plan_end__";
 
 enum Verdict {
     Unsat,
@@ -17,26 +14,13 @@ enum Verdict {
 }
 
 struct Z3 {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    session: crate::formal::control::solver::z3_dg::solver::Session,
 }
 
 impl Z3 {
     fn start() -> Result<Self, String> {
-        let mut child = crate::formal::z3::command()
-            .arg("-in")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("cannot start Z3 for plan proof: {e}"))?;
-        let stdin = child.stdin.take().ok_or("missing Z3 stdin")?;
-        let stdout = BufReader::new(child.stdout.take().ok_or("missing Z3 stdout")?);
         let mut solver = Self {
-            child,
-            stdin,
-            stdout,
+            session: crate::formal::control::solver::z3_dg::solver::Session::new(),
         };
         solver.send("(set-option :produce-models true)")?;
         solver.send(&format!("(set-option :rlimit {RLIMIT})"))?;
@@ -44,35 +28,18 @@ impl Z3 {
     }
 
     fn send(&mut self, line: &str) -> Result<(), String> {
-        writeln!(self.stdin, "{line}").map_err(|e| format!("Z3 write failed: {e}"))?;
-        self.stdin
-            .flush()
-            .map_err(|e| format!("Z3 flush failed: {e}"))
+        self.session
+            .eval_script(line)
+            .map(|_| ())
+            .map_err(|e| format!("built-in solver error during plan proof: {e}"))
     }
 
     fn ask(&mut self, cmd: &str) -> Result<String, String> {
-        writeln!(self.stdin, "{cmd}").map_err(|e| format!("Z3 write failed: {e}"))?;
-        writeln!(self.stdin, "(echo \"{SENTINEL}\")")
-            .map_err(|e| format!("Z3 write failed: {e}"))?;
-        self.stdin
-            .flush()
-            .map_err(|e| format!("Z3 flush failed: {e}"))?;
-        let mut out = String::new();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = self
-                .stdout
-                .read_line(&mut line)
-                .map_err(|e| format!("Z3 read failed: {e}"))?;
-            if n == 0 {
-                return Err("Z3 exited unexpectedly during plan proof".into());
-            }
-            if line.trim() == SENTINEL {
-                return Ok(out);
-            }
-            out.push_str(&line);
-        }
+        let replies = self
+            .session
+            .eval_script(cmd)
+            .map_err(|e| format!("built-in solver error during plan proof: {e}"))?;
+        Ok(replies.join("\n"))
     }
 
     fn check_sat(&mut self) -> Result<Verdict, String> {
@@ -230,17 +197,6 @@ impl Z3 {
             self.send("(pop 1)")?;
         }
         Ok(best)
-    }
-}
-
-impl Drop for Z3 {
-    fn drop(&mut self) {
-        let _ = writeln!(self.stdin, "(exit)");
-        let _ = self.stdin.flush();
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-        }
-        let _ = self.child.wait();
     }
 }
 
