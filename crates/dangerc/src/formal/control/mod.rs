@@ -1618,7 +1618,9 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 let meter = Meter::new(self.job.budget / 2, sifting);
                 self.once(held, &Plan { source: Source::Sifted, reduce: None, say: Say::Names }, Overflow::Wraps, Some(&seeds), &meter)
             };
-            let wants_sift = self.job.program.procs.iter().any(|p| p.mailbox.is_some()) && facts.values().any(|v| !v.is_empty());
+            let wants_sift = self.job.program.procs.iter().any(|p| p.mailbox.is_some())
+                && facts.values().any(|v| !v.is_empty())
+                && !own.whole.as_deref().is_some_and(beside::is_settled_but_for_overflows);
             let told = || response::settle(&Job { seeds: Some(&seeds), guard: Some(guard), ..*self.job }, findings, &[]);
             let mut settle = || {
                 drop(beside::settle(&mut own, Some(&seeds)));
