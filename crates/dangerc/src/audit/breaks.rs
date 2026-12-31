@@ -342,6 +342,19 @@ fn tag_origin(source: &mut String, id: u32) {
     source.push_str(&id.to_string());
 }
 
+/// Whether the statement is the compiler's own, such as the host's (src/parser/host.rs): its lock,
+/// its condition or its name is one that only the compiler writes. Breaking it would test the
+/// compiler, not the program's claims. The statements inside it are the program's, and are broken.
+fn machinery(s: &Stmt) -> bool {
+    let named = |tokens: &[Token]| tokens.iter().any(|t| t.is_ident() && t.text.starts_with("__") && !t.text.starts_with("__dg"));
+    match &s.kind {
+        StmtKind::Lock { lock, .. } => lock.starts_with("__"),
+        StmtKind::If { cond, .. } | StmtKind::While { cond, .. } => named(cond),
+        StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } => name.starts_with("__") && !name.starts_with("__dg"),
+        _ => s.op().and_then(Op::place).is_some_and(|p| p.name.starts_with("__") && !p.name.starts_with("__dg")),
+    }
+}
+
 fn source_of(s: &Stmt) -> String {
     let text = strip_origin(&s.source).trim().trim_end_matches(';').trim_end().replace(" : ", ": ").replace(" @ ", "@");
     match text.split_once("until | ") {
@@ -585,6 +598,9 @@ impl Cutter<'_> {
         let place = |s: &Stmt| s.op().and_then(Op::place).cloned();
         let s = &stmts[i];
         let Some(here) = place(s) else { return };
+        if machinery(s) || stmts.get(i + 1).is_some_and(machinery) {
+            return;
+        }
         if let Some((next, there)) = stmts.get(i + 1).and_then(|n| Some((n, place(n)?))) {
             if here.name != there.name && independent(s, next) {
                 let what = format!("`{}` and `{}` change places", source_of(s), source_of(next));
@@ -610,6 +626,9 @@ impl Cutter<'_> {
     /// The breaks of one statement: each one's number and what runs instead.
     fn single(&mut self, s: &Stmt) -> Vec<(usize, Vec<Stmt>)> {
         let mut cuts = Vec::new();
+        if machinery(s) {
+            return cuts;
+        }
         let source = source_of(s);
         if let Some(op) = s.op() {
             let Some(place) = op.place().cloned() else { return cuts };
@@ -776,7 +795,7 @@ impl Cutter<'_> {
                 if let (Some(otherwise), true) = (otherwise, fixed != Some(true)) {
                     *otherwise = self.block(otherwise);
                 }
-                if fixed.is_none() {
+                if fixed.is_none() && !machinery(s) {
                     let checks = free_identifiers(cond).iter().any(|t| self.set_by.contains_key(&t.text) || self.lock_of(&t.text).is_some());
                     let leaves = matches!(&then[..], [only] if matches!(only.kind, StmtKind::Break));
                     let shown = self.shown(cond);
@@ -910,6 +929,9 @@ impl Cutter<'_> {
     }
 
     fn bounds_at(&mut self, tokens: &mut Tokens, line: u32, place: &str) {
+        if tokens.iter().any(|t| t.is_ident() && t.text.starts_with("__") && !t.text.starts_with("__dg")) {
+            return;
+        }
         if !free_identifiers(tokens).iter().any(|t| self.locals.contains(&t.text) || self.lock_of(&t.text).is_some()) {
             return;
         }

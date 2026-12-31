@@ -104,6 +104,8 @@ trait Table: Sync {
     fn is_daemon(&self, pid: usize) -> bool;
     fn is_fair(&self, pid: usize) -> bool;
     fn is_strong(&self, pid: usize) -> bool;
+    fn is_idle(&self, pid: usize) -> bool;
+    fn tick_bounds(&self) -> Vec<(String, usize)>;
     fn is_done(&self, s: &State, pid: usize) -> bool;
     fn step(&self, s: &mut State, pid: usize, oracle: &mut Oracle) -> Status;
     fn location(&self, s: &State, pid: usize) -> String;
@@ -193,6 +195,14 @@ impl<M: Model<State: 'static>> Table for Of<M> {
 
     fn is_strong(&self, pid: usize) -> bool {
         M::is_strong(pid)
+    }
+
+    fn is_idle(&self, pid: usize) -> bool {
+        M::is_idle(pid)
+    }
+
+    fn tick_bounds(&self) -> Vec<(String, usize)> {
+        M::tick_bounds()
     }
 
     fn is_done(&self, s: &State, pid: usize) -> bool {
@@ -344,6 +354,14 @@ impl Model for Named {
 
     fn is_strong(pid: usize) -> bool {
         table().is_strong(pid)
+    }
+
+    fn is_idle(pid: usize) -> bool {
+        table().is_idle(pid)
+    }
+
+    fn tick_bounds() -> Vec<(String, usize)> {
+        table().tick_bounds()
     }
 
     fn is_done(s: &State, pid: usize) -> bool {

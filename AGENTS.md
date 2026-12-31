@@ -65,6 +65,7 @@ place of `--brief`.
 | Messages, liveness, refinement, step by step | [docs/tutorial.md](docs/tutorial.md) |
 | The full grammar | [docs/syntax-v3.md](docs/syntax-v3.md#the-grammar) |
 | Effect DAGs, schedules and closed executors | `danger help plan`, [docs/plans.md](docs/plans.md) |
+| Time, condition variables, tasks, thread pools, callbacks | [docs/host.md](docs/host.md) |
 | Two locks at once, lemmas, `accept` | the end of `danger help language` |
 | Claims about messages, and when a claim is judged | [docs/syntax.md](docs/syntax.md#claims-about-messages) |
 | Weak claims, and how to strengthen them | [docs/audit.md](docs/audit.md) |

@@ -614,7 +614,9 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         }
         let late_unlocks = match program {
             Program { fine: true, .. } => Unlocks::All,
-            Program { fair: true, .. } if proc.unfair => Unlocks::All,
+            // An idle proc moves only when the rest wait, which the prover does not follow: it
+            // proves for any schedule of it, as for an unfair one.
+            Program { fair: true, .. } if proc.unfair || program.idle.contains(&proc.name) => Unlocks::All,
             Program { fair: true, .. } => Unlocks::Taken,
             _ => Unlocks::None,
         };
@@ -922,7 +924,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
     }
     let indexes = program.procs.iter().filter_map(|p| p.index.as_ref()).map(|(var, _, _)| var.clone()).collect();
     let daemons = program.procs.iter().map(|p| p.daemon).collect();
-    let fair = program.procs.iter().map(|p| !p.unfair).collect();
+    let fair = program.procs.iter().map(|p| !p.unfair && !program.idle.contains(&p.name)).collect();
     let system = System {
         world,
         locations,

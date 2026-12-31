@@ -94,7 +94,7 @@ const COUNTS: &str = "\n        danger_rt::check::count_steps();\n";
 /// What [`Interpreted`] does as the checker says, and at the end what only changes how states are kept and
 /// shared between threads.
 const KNOWN: &[&str] = &[
-    "init", "processes", "process_name", "is_daemon", "is_fair", "is_strong", "is_done", "step", "location", "describe", "invariants", "properties",
+    "init", "processes", "process_name", "is_daemon", "is_fair", "is_strong", "is_idle", "tick_bounds", "is_done", "step", "location", "describe", "invariants", "properties",
     "refinements", "persistence", "constraints", "antecedents", "transition_antecedents", "leaked", "mir_decides", "stands_apart", "weak_orderings", "interchangeable", "permute",
     "process_key", "tells_apart", "snapshots", "rows", "send_state",
 ];
@@ -337,6 +337,15 @@ impl Model for Interpreted {
 
     fn is_strong(k: usize) -> bool {
         call("is_strong", None, pid(k)).is_some_and(truth)
+    }
+
+    fn is_idle(k: usize) -> bool {
+        call("is_idle", None, pid(k)).is_some_and(truth)
+    }
+
+    fn tick_bounds() -> Vec<(String, usize)> {
+        let Some(all) = call("tick_bounds", None, Vec::new()) else { return Vec::new() };
+        all.parts().iter().map(|bound| (text(&bound.parts()[0]), number(&bound.parts()[1]) as usize)).collect()
     }
 
     fn is_done(s: &Value, k: usize) -> bool {

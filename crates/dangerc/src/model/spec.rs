@@ -439,7 +439,26 @@ pub(super) fn model_impl(
             None => writeln!(out, "        if pid >= pid::base_{0}() && pid < pid::base_{0}() + pid::count_{0}() {{ return true; }}", f.proc).unwrap(),
         }
     }
-    out.push_str("        false\n    }\n\n    fn is_done(s: &__State, pid: usize) -> bool {\n");
+    out.push_str("        false\n    }\n\n");
+    if !program.idle.is_empty() {
+        out.push_str("    fn is_idle(pid: usize) -> bool {\n");
+        out.push_str(&dispatch(&|p| format!("return {};", program.idle.contains(&p.name))));
+        out.push_str("    }\n\n");
+    }
+    let ticks: Vec<String> = program
+        .properties
+        .iter()
+        .filter_map(|p| match &p.formula {
+            Temporal::WithinTicks { ticks, .. } => {
+                Some(format!("(\"{}\".to_string(), usize::try_from({}).expect(\"a number of ticks\"))", p.name, render(ticks)))
+            }
+            _ => None,
+        })
+        .collect();
+    if !ticks.is_empty() {
+        writeln!(out, "    fn tick_bounds() -> Vec<(String, usize)> {{\n        vec![{}]\n    }}\n", ticks.join(", ")).unwrap();
+    }
+    out.push_str("    fn is_done(s: &__State, pid: usize) -> bool {\n");
     out.push_str(&dispatch(&|p| {
         let unstarted = if p.dormant { "!s.g.__started[pid] || " } else { "" };
         if has_pending {
@@ -639,6 +658,8 @@ fn properties_code(properties: &[Property], fixed: &std::collections::BTreeSet<S
     for prop in properties {
         let (formula, within) = match &prop.formula {
             Temporal::Within { formula, steps } => (&**formula, format!("Some(usize::try_from({}).expect(\"a number of steps\"))", render(steps))),
+            // The bound on ticks is `tick_bounds`'s; here it is a `leads_to`.
+            Temporal::WithinTicks { formula, .. } => (&**formula, "None".to_owned()),
             formula => (formula, "None".to_owned()),
         };
         let (p, q) = match formula {
@@ -650,7 +671,7 @@ fn properties_code(properties: &[Property], fixed: &std::collections::BTreeSet<S
             },
             Temporal::AlwaysEventually { p } => ("true".to_string(), render(p)),
             Temporal::Eventually { p } => ("__is_initial(__s)".to_string(), render(p)),
-            Temporal::EventuallyAlways { .. } | Temporal::Within { .. } => continue,
+            Temporal::EventuallyAlways { .. } | Temporal::Within { .. } | Temporal::WithinTicks { .. } => continue,
         };
         let (open, close, label) = instances(prop);
         writeln!(

@@ -12,8 +12,9 @@ pub(super) fn analyze(module: &str, program: &Program, liveness_checked: bool, m
     if program.properties.is_empty() && program.fairness.is_empty() && program.recoveries.is_empty() {
         return Vec::new();
     }
-    let weak: Vec<String> = program.procs.iter().filter(|p| !p.unfair).map(proc_label).collect();
-    let unfair: Vec<String> = program.procs.iter().filter(|p| p.unfair).map(proc_label).collect();
+    let idle = |p: &&Proc| program.idle.contains(&p.name);
+    let weak: Vec<String> = program.procs.iter().filter(|p| !p.unfair && !idle(p)).map(proc_label).collect();
+    let unfair: Vec<String> = program.procs.iter().filter(|p| p.unfair || idle(p)).map(proc_label).collect();
     let strong: Vec<String> = program
         .fairness
         .iter()

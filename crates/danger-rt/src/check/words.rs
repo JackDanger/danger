@@ -247,6 +247,18 @@ pub fn in_time(name: &str, triggers: usize, latest: usize, most: usize) {
     say!("liveness `{name}` holds within {latest} steps, of the {most} it allows (triggered in {triggers} states)");
 }
 
+pub fn in_ticks(name: &str, triggers: usize, latest: usize, most: usize) {
+    say!("liveness `{name}` holds within {latest} ticks, of the {most} it allows (triggered in {triggers} states)");
+}
+
+#[inline(never)]
+pub fn late_ticks(name: &str, most: usize, since: usize, cycle: bool) {
+    say!("\nLIVENESS VIOLATED: `{name}`: the goal does not hold within {most} ticks");
+    let since = if since == 0 { "at first".to_owned() } else { format!("after step {since}") };
+    let how = if cycle { "time can pass for ever without it" } else { "the steps shown let more ticks pass without it" };
+    say!("  The left side holds {since}, and {how}. A tick is a step of the clock, which moves only when every fair process waits.");
+}
+
 #[inline(never)]
 pub fn late(name: &str, most: usize, since: usize, cycle: bool) {
     say!("\nLIVENESS VIOLATED: `{name}`: the goal does not hold within {most} steps");

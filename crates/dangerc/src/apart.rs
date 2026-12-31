@@ -61,7 +61,7 @@ fn is_vacuous_temporal(formula: &Temporal) -> bool {
     match formula {
         Temporal::LeadsTo { p: lhs, q: rhs } => is_trivially_false(lhs) || is_trivially_true(rhs),
         Temporal::Eventually { p: inner } | Temporal::AlwaysEventually { p: inner } | Temporal::EventuallyAlways { p: inner } => is_trivially_true(inner),
-        Temporal::Within { formula, .. } => is_vacuous_temporal(formula),
+        Temporal::Within { formula, .. } | Temporal::WithinTicks { formula, .. } => is_vacuous_temporal(formula),
     }
 }
 

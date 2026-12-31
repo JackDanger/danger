@@ -67,6 +67,9 @@ pub struct Program {
     pub bindings: Vec<RustBinding>,
     /// `restarts N [keeps NAME, ..];` (src/parser/restarts.rs).
     pub restarts: Option<Restarts>,
+    /// The `idle` procs, such as the model clock: each moves only when no fair process that is not
+    /// idle can (src/parser/host.rs, docs/host.md).
+    pub idle: std::collections::BTreeSet<String>,
     /// Recovery blocks for crash-consistency analysis (`recovery { .. }`).
     pub recoveries: Vec<RecoveryBlock>,
     /// Explicit stratification of invariants (`local` vs `assumed`).
@@ -459,6 +462,9 @@ pub enum Temporal {
     EventuallyAlways { p: Tokens },
     /// `FORMULA within STEPS`, for a formula that promises one state.
     Within { formula: Box<Temporal>, steps: Tokens },
+    /// `FORMULA within TICKS ticks`: at most so many steps of the `idle` procs, the clock's ticks,
+    /// pass before the goal holds. Checked by `danger check` only (docs/host.md).
+    WithinTicks { formula: Box<Temporal>, ticks: Tokens },
 }
 
 impl Temporal {
@@ -467,7 +473,7 @@ impl Temporal {
         match self {
             Temporal::LeadsTo { p, q } => vec![p, q],
             Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => vec![p],
-            Temporal::Within { formula, .. } => formula.parts(),
+            Temporal::Within { formula, .. } | Temporal::WithinTicks { formula, .. } => formula.parts(),
         }
     }
 
@@ -475,7 +481,7 @@ impl Temporal {
         match self {
             Temporal::LeadsTo { p, q } => vec![p, q],
             Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => vec![p],
-            Temporal::Within { formula, .. } => formula.parts_mut(),
+            Temporal::Within { formula, .. } | Temporal::WithinTicks { formula, .. } => formula.parts_mut(),
         }
     }
 

@@ -496,6 +496,17 @@ pub trait Model {
     fn is_strong(_pid: usize) -> bool {
         false
     }
+    /// An `idle` process, such as the model clock: it moves only in a state in which no fair
+    /// process that is not idle can move, so its steps take the time in which everyone else waits.
+    fn is_idle(_pid: usize) -> bool {
+        false
+    }
+    /// `P leads_to Q within K ticks`: the name of each such property and its `K`. A tick is a step
+    /// of an idle process, and the property is also one of [`Model::properties`], so that whether
+    /// `Q` comes at all is decided as for any `leads_to`.
+    fn tick_bounds() -> Vec<(String, usize)> {
+        Vec::new()
+    }
     fn is_done(s: &Self::State, pid: usize) -> bool;
     fn step(s: &mut Self::State, pid: usize, oracle: &mut Oracle) -> Status;
     fn location(s: &Self::State, pid: usize) -> String;
@@ -979,7 +990,21 @@ impl<'a, M: Model + 'a> Iterator for Successors<'a, M> {
     type Item = Result<Step<M::State>, StepError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut oracle = Oracle::new(self.prefix.take()?);
+        let prefix = self.prefix.take()?;
+        let idle = M::is_idle(self.pid);
+        // An idle process's first step only comes to its first statement, and every idle process
+        // takes it before anyone else moves, so that it is never counted among the ticks.
+        if !idle && prefix.is_empty() && (0..M::processes(self.state)).any(|q| M::is_idle(q) && M::location(self.state, q).ends_with(": start")) {
+            return Some(Ok(Step::Stopped(Status::Blocked)));
+        }
+        if idle && !M::location(self.state, self.pid).ends_with(": start") {
+            let (fair, any) = others_move::<M>(self.state, self.pid);
+            if fair {
+                return Some(Ok(Step::Stopped(Status::Blocked)));
+            }
+            QUIET.with(|quiet| quiet.set(!any));
+        }
+        let mut oracle = Oracle::new(prefix);
         let mut successor = match self.spare.take() {
             Some(mut spare) => {
                 (*spare).clone_from(self.state);
@@ -988,7 +1013,11 @@ impl<'a, M: Model + 'a> Iterator for Successors<'a, M> {
             None => Box::new(self.state.clone()),
         };
         let pid = self.pid;
-        Some(match catch_unwind(AssertUnwindSafe(|| M::step(&mut successor, pid, &mut oracle))) {
+        let stepped = catch_unwind(AssertUnwindSafe(|| M::step(&mut successor, pid, &mut oracle)));
+        if idle {
+            QUIET.with(|quiet| quiet.set(false));
+        }
+        Some(match stepped {
             Err(payload) if payload.is::<StepLimit>() => Err(StepError::StepLimit),
             Err(_) => {
                 let message = PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default();
@@ -1013,6 +1042,33 @@ impl<'a, M: Model + 'a> Iterator for Successors<'a, M> {
             }
         })
     }
+}
+
+/// Whether a fair process that is not idle can move from `state`, and whether any process that is
+/// not idle can: in the first case the idle process `pid` waits. A step that panics or runs out of
+/// fuel counts as a move, as the search will report it.
+fn others_move<M: Model>(state: &M::State, pid: usize) -> (bool, bool) {
+    let moves = |q: usize| {
+        let mut probe = Successors::<M> { state, pid: q, prefix: Some(Vec::new()), spare: None };
+        std::iter::from_fn(|| probe.next()).any(|step| !matches!(step, Ok(Step::Stopped(_))))
+    };
+    let others: Vec<usize> = (0..M::processes(state)).filter(|&q| q != pid && !M::is_idle(q) && !M::is_done(state, q)).collect();
+    let fair = others.iter().any(|&q| M::is_fair(q) && moves(q));
+    let any = fair || others.iter().any(|&q| !M::is_fair(q) && moves(q));
+    // The probe's accesses are not the idle process's.
+    crate::hb::take();
+    PANIC_MESSAGE.with(|m| m.borrow_mut().take());
+    (fair, any)
+}
+
+thread_local! {
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// In a step of an `idle` process: whether no other process can move, fair or not, so that nothing
+/// but time passing can change the state. False everywhere else, and in a native build.
+pub fn quiet() -> bool {
+    QUIET.with(std::cell::Cell::get)
 }
 
 /// How many states one thread takes at a time, at least once there are that many and at most, and
@@ -2967,6 +3023,7 @@ impl<M: Model> Explorer<M> {
             };
             if let Some(waits) = broken {
                 let reason = match waits.late {
+                    Some(most) if waits.ticks => format!("a run does not reach what it promises within {most} ticks"),
                     Some(most) => format!("a run does not reach what it promises within {most} steps"),
                     None => format!("a fair run never reaches what it promises{}", waits.reason),
                 };
@@ -3221,10 +3278,34 @@ impl<M: Model> Explorer<M> {
 
     fn check_leads_to(&self, k: usize) -> io::Result<Option<Waits>> {
         let never = self.check_eventually(k)?;
-        match self.properties[k].within {
-            Some(most) if never.is_none() => self.check_within(k, most),
+        let ticks = M::tick_bounds().into_iter().find(|(name, _)| name == family(&self.properties[k].name)).map(|(_, most)| most);
+        match (self.properties[k].within, ticks) {
+            (_, Some(most)) if never.is_none() => self.check_ticks(k, most),
+            (Some(most), _) if never.is_none() => self.check_within(k, most),
             _ => Ok(never),
         }
+    }
+
+    /// `P leads_to Q within K ticks`: after `P`, at most `K` steps of the idle processes pass
+    /// before `Q`, on every run. Every fair run reaches `Q`, which `check_eventually` has shown.
+    fn check_ticks(&self, k: usize, most: usize) -> io::Result<Option<Waits>> {
+        let live = self.liveness.as_ref().expect("liveness data is kept when properties exist");
+        let (name, p, q) = (&self.properties[k].name, &live.p[k], &live.q[k]);
+        let tick = |pid: u16| M::is_idle(pid as usize);
+        let idle = (0..self.processes).filter(|&pid| M::is_idle(pid)).count();
+        let ticks = bounded::latest_ticks(&live.edges, p, q, &tick, idle)?;
+        let starts = || (0..ticks.len()).filter(|&id| p.get(id) && !q.get(id));
+        let Some(start) = starts().find(|&id| ticks[id] as usize > most) else {
+            words::in_ticks(name, starts().count(), starts().map(|id| ticks[id] as usize).max().unwrap_or(0), most);
+            return Ok(None);
+        };
+        let mut run = self.path_from_root(start)?;
+        let since = run.len();
+        let (late, back) = bounded::longest_ticks(&live.edges, q, &ticks, start, most, &tick)?;
+        run.extend(late);
+        words::late_ticks(name, most, since, back.is_some());
+        self.print_behavior(&run, back.map(|step| since + step))?;
+        Ok(Some(Waits { late: Some(most), ticks: true, ..Waits::default() }))
     }
 
     fn check_within(&self, k: usize, most: usize) -> io::Result<Option<Waits>> {
@@ -3366,6 +3447,8 @@ impl<M: Model> Explorer<M> {
 struct Waits {
     /// The bound on steps that a run does not keep, though every fair run gets there.
     late: Option<usize>,
+    /// Whether `late` counts ticks of the clock rather than steps.
+    ticks: bool,
     reason: String,
     next: String,
 }
@@ -3418,6 +3501,7 @@ impl<M: Model> Explorer<M> {
         words::settles(claim, &phrased("without", "with"));
         Ok(Waits {
             late: None,
+            ticks: false,
             reason: format!(": {who} {} making progress", if one { "stops" } else { "stop" }),
             next: format!(
                 "change the program so that {who} {} a turn, or {} if the real locks and scheduler promise that",

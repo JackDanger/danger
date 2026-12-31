@@ -115,7 +115,7 @@ pub(crate) fn covers(program: &Program) -> bool {
 fn uncovered(program: &Program) -> Option<String> {
     let Program {
         rust_items, not_inlined, shared, auxes, params, variants, procs, invariants, transitions, lemmas: _, properties, fairness, specs, effects, refinements, monitors,
-        models, expectations: _, acceptances: _, unwinds, placed: _, told: _, fine: _, fair: _, in_order: _, contracts, bindings, restarts, spec_refinements, abstractions: _, recoveries, invariant_scopes, records, codes, names, shapes, covers, coverages, deprecations: _, discipline: _,
+        models, expectations: _, acceptances: _, unwinds, placed: _, told: _, fine: _, fair: _, in_order: _, contracts, bindings, restarts, idle, spec_refinements, abstractions: _, recoveries, invariant_scopes, records, codes, names, shapes, covers, coverages, deprecations: _, discipline: _,
     } = &program.for_model();
     let named = |found: bool, what: &str| found.then(|| what.to_owned());
     let mut constants = Names::default();
@@ -142,6 +142,7 @@ fn uncovered(program: &Program) -> Option<String> {
         .or_else(|| bindings.first().map(|b| format!("the `binds` at line {}", b.line)))
         .or_else(|| recoveries.first().map(|r| format!("the `recovery` at line {}", r.line)))
         .or_else(|| restarts.as_ref().map(|r| format!("the `restarts` at line {}", r.line)))
+        .or_else(|| idle.first().map(|p| format!("`idle` on `{p}`")))
         .or_else(|| spec_refinements.first().map(|r| format!("`refines {} from {}`", r.spec, r.from.as_deref().unwrap_or_default())))
         .or_else(|| invariant_scopes.first().map(|(name, _)| format!("the scope of `{name}`")))
         .or_else(|| rust_items.iter().find_map(item))

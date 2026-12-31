@@ -1,0 +1,1035 @@
+//! The execution machinery of a host process, written as Danger: the model clock, condition
+//! variables, scheduled tasks, thread pools, and callbacks that a foreign thread delivers
+//! (docs/host.md).
+//!
+//! ```text
+//! clock;                                       time: `sleep for D;`, `wait .. for D`, `schedule T after D;`
+//! condvar NAME [spurious N];                   a condition variable; N wakeups without a notify in a run
+//! pool NAME threads T [queue Q];               T threads; with jobs, at most Q of them queued
+//! task NAME [on POOL] { .. }                   a BackgroundSchedulePool task
+//! job NAME[(x: u64)] on POOL { .. }            what a job submitted to POOL runs
+//! events NAME capacity C;                      a foreign thread that runs callbacks in order
+//! callback NAME[(x: u64)] on EVENTS { .. }     code that EVENTS' thread, or any thread inline, runs
+//! ```
+//!
+//! Statements: `sleep for D;`, `wait CV [once] until COND [for D];` as a statement of a `lock`
+//! block (also `let ok = wait ..;`), `notify_one CV;`, `notify_all CV;`, `schedule T [after D];`,
+//! `deactivate T;`, `activate T;`, `activate_and_schedule T;`, `submit JOB(e);`,
+//! `let ok = submit JOB(e);`, `join POOL;`, `fire CB(e) [inline];`. In claims: `T.scheduled()`,
+//! `T.running()`, `T.active()`, `CV.waiters()`, `POOL.free()`, `POOL.queued()`, `POOL.busy()`,
+//! `EVENTS.queued()`.
+//!
+//! Everything is one `shared __host: Mutex<[u64; N]> level 0`, a word per thread and per object,
+//! taken only for one step and never while waiting on another lock, so that it may be taken under
+//! any lock of level 1 or more, as an effect's spec is. A thread waits on its own word. The clock is
+//! the proc `clock`, `idle`: it moves only when no fair process can, so local work takes no time.
+//! Each of its steps is one tick, which counts down every armed timer and wakes the threads and
+//! tasks whose timer ran out. When nothing at all can move and no timer is armed, a tick wakes each
+//! thread that waits on a condition variable without a timeout, which then reports a lost wakeup
+//! if its condition holds, and otherwise stays asleep for ever.
+
+use crate::diag::{Error, Result};
+use crate::lexer::{render, Token};
+use crate::sugar::toks;
+
+type Tokens = Vec<Token>;
+
+struct Cv {
+    name: String,
+    spurious: Option<Tokens>,
+    line: u32,
+}
+
+struct Task {
+    name: String,
+    pool: Option<String>,
+    body: Tokens,
+    line: u32,
+}
+
+struct Pool {
+    name: String,
+    threads: Tokens,
+    queue: Option<Tokens>,
+    line: u32,
+}
+
+struct Job {
+    name: String,
+    param: Option<(String, Tokens)>,
+    pool: String,
+    body: Tokens,
+    line: u32,
+}
+
+struct Events {
+    name: String,
+    capacity: Tokens,
+    line: u32,
+}
+
+struct Callback {
+    name: String,
+    param: Option<(String, Tokens)>,
+    events: String,
+    body: Tokens,
+    line: u32,
+}
+
+#[derive(Default)]
+struct Host {
+    clock: Option<u32>,
+    cvs: Vec<Cv>,
+    tasks: Vec<Task>,
+    pools: Vec<Pool>,
+    jobs: Vec<Job>,
+    events: Vec<Events>,
+    callbacks: Vec<Callback>,
+    /// How many threads each user `proc` or `machine` set has.
+    sizes: Vec<String>,
+    /// The condition variables that some wait with a timeout waits on.
+    timed: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    /// Fresh names for the locals of each `wait`.
+    fresh: std::cell::Cell<usize>,
+}
+
+fn deeper(t: &Token) -> i32 {
+    match t.text.as_str() {
+        "(" | "[" | "{" => 1,
+        ")" | "]" | "}" => -1,
+        _ => 0,
+    }
+}
+
+/// Where the bracket that `tokens[open]` opens closes.
+fn close_of(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (k, t) in tokens.iter().enumerate().skip(open) {
+        depth += deeper(t);
+        if depth == 0 {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// The first `{` at the depth of `from`, or a `;` there, whichever comes first.
+fn next_at_depth(tokens: &[Token], from: usize, what: &[&str]) -> Option<usize> {
+    let mut depth = 0i32;
+    for (k, t) in tokens.iter().enumerate().skip(from) {
+        if depth == 0 && what.iter().any(|w| t.is(w)) {
+            return Some(k);
+        }
+        depth += deeper(t);
+        if depth < 0 {
+            return None;
+        }
+    }
+    None
+}
+
+fn is_item_start(tokens: &[Token], i: usize) -> bool {
+    i == 0 || matches!(tokens[i - 1].text.as_str(), ";" | "}" | "]")
+}
+
+fn is_stmt_start(tokens: &[Token], i: usize) -> bool {
+    i == 0 || matches!(tokens[i - 1].text.as_str(), ";" | "}" | "{")
+}
+
+fn text(tokens: &[Token]) -> String {
+    render(tokens)
+}
+
+/// `(x: T)` after a name: the parameter, if there is one, and where the tokens go on.
+fn param(tokens: &[Token], at: usize, line: u32, what: &str) -> Result<(Option<(String, Tokens)>, usize)> {
+    if !tokens.get(at).is_some_and(|t| t.is("(")) {
+        return Ok((None, at));
+    }
+    let close = close_of(tokens, at).ok_or_else(|| Error::at(line, format!("{what}: `(` without its `)`")))?;
+    let inner = &tokens[at + 1..close];
+    if inner.is_empty() {
+        return Ok((None, close + 1));
+    }
+    match inner {
+        [name, colon, ty @ ..] if name.is_ident() && colon.is(":") && !ty.is_empty() => {
+            let unsigned = matches!(text(ty).as_str(), "u8" | "u16" | "u32" | "u64" | "usize");
+            if !unsigned {
+                return Err(Error::at(line, format!("{what}: its one parameter is an unsigned integer, `x: u64`, which a queue entry carries")));
+            }
+            Ok((Some((name.text.clone(), ty.to_vec())), close + 1))
+        }
+        _ => Err(Error::at(line, format!("{what} takes at most one parameter, written `(x: u64)`"))),
+    }
+}
+
+/// Whether `body` leaves the code it is copied into: a `return`, or a `break` or `continue` that
+/// no loop of its own takes.
+fn escapes(body: &[Token]) -> Option<&'static str> {
+    // Each open brace, and whether it is a loop's body.
+    let mut braces: Vec<bool> = Vec::new();
+    let mut loop_head: Vec<i32> = Vec::new();
+    let mut depth = 0i32;
+    for t in body {
+        if t.is("loop") || t.is("while") || t.is("for") {
+            loop_head.push(depth);
+        }
+        if t.is("{") {
+            let is_loop = loop_head.last() == Some(&depth);
+            if is_loop {
+                loop_head.pop();
+            }
+            braces.push(is_loop);
+        }
+        if t.is("}") {
+            braces.pop();
+        }
+        depth += deeper(t);
+        if t.is("return") {
+            return Some("return");
+        }
+        if (t.is("break") || t.is("continue")) && !braces.iter().any(|&l| l) {
+            return Some(if t.is("break") { "break" } else { "continue" });
+        }
+    }
+    None
+}
+
+impl Host {
+    fn any(&self) -> bool {
+        self.clock.is_some() || !self.cvs.is_empty() || !self.tasks.is_empty() || !self.pools.is_empty() || !self.events.is_empty()
+    }
+
+    fn cv(&self, name: &str) -> Option<usize> {
+        self.cvs.iter().position(|c| c.name == name)
+    }
+
+    fn task(&self, name: &str) -> Option<usize> {
+        self.tasks.iter().position(|t| t.name == name)
+    }
+
+    fn pool(&self, name: &str) -> Option<usize> {
+        self.pools.iter().position(|p| p.name == name)
+    }
+
+    fn job(&self, name: &str) -> Option<usize> {
+        self.jobs.iter().position(|j| j.name == name)
+    }
+
+    fn event(&self, name: &str) -> Option<usize> {
+        self.events.iter().position(|e| e.name == name)
+    }
+
+    fn callback(&self, name: &str) -> Option<usize> {
+        self.callbacks.iter().position(|c| c.name == name)
+    }
+
+    fn has_workers(&self, pool: usize) -> bool {
+        self.jobs.iter().any(|j| j.pool == self.pools[pool].name)
+    }
+
+    fn needs_clock(&self) -> bool {
+        self.clock.is_some() || !self.cvs.is_empty()
+    }
+
+    /// The number of threads, as an expression: every user thread, then the host's own.
+    fn threads(&self) -> String {
+        let mut parts: Vec<String> = self.sizes.clone();
+        parts.push(format!("{}", usize::from(self.needs_clock()) + self.tasks.len() + self.events.len()));
+        for (k, pool) in self.pools.iter().enumerate() {
+            if self.has_workers(k) {
+                parts.push(format!("({})", text(&pool.threads)));
+            }
+        }
+        format!("({})", parts.join(" + "))
+    }
+
+    fn task_word(&self, i: usize) -> String {
+        format!("({} + {i})", self.threads())
+    }
+
+    fn spurious_word(&self, c: usize) -> String {
+        format!("({} + {} + {c})", self.threads(), self.tasks.len())
+    }
+
+    fn queue_len(&self, pool: usize) -> String {
+        match &self.pools[pool].queue {
+            Some(q) if self.has_workers(pool) => format!("({})", text(q)),
+            _ => "0".into(),
+        }
+    }
+
+    /// The first word of pool `p`: its threads in use, its running jobs, then its queue's head and
+    /// length, and the queue.
+    fn pool_word(&self, p: usize) -> String {
+        let mut at = format!("{} + {} + {}", self.threads(), self.tasks.len(), self.cvs.len());
+        for k in 0..p {
+            at = format!("{at} + 3 + {}", self.queue_len(k));
+        }
+        format!("({at})")
+    }
+
+    fn events_word(&self, e: usize) -> String {
+        let mut at = self.pool_word(self.pools.len());
+        for k in 0..e {
+            at = format!("{at} + 1 + ({})", text(&self.events[k].capacity));
+        }
+        format!("({at})")
+    }
+
+    fn len(&self) -> String {
+        self.events_word(self.events.len())
+    }
+
+    fn fresh(&self) -> usize {
+        let n = self.fresh.get();
+        self.fresh.set(n + 1);
+        n
+    }
+
+    fn need_clock(&self, line: u32, what: &str) -> Result<()> {
+        if self.clock.is_none() {
+            return Err(Error::at(line, format!("{what} needs the model clock: declare `clock;`")));
+        }
+        Ok(())
+    }
+}
+
+/// Reads the host items out of `tokens`, the declarations that all of them need.
+fn declarations(tokens: &[Token]) -> Result<(Host, Tokens)> {
+    let mut host = Host::default();
+    let mut rest = Vec::new();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        let next = tokens.get(i + 1);
+        let named = next.is_some_and(Token::is_ident);
+        let top = depth == 0 && is_item_start(tokens, i);
+        let line = t.line;
+        if top && (t.is("proc") || t.is("machine")) && named {
+            let size = match tokens.get(i + 2) {
+                Some(open) if open.is("[") => {
+                    let close = close_of(tokens, i + 2).ok_or_else(|| Error::at(line, "a process set's `[` without its `]`"))?;
+                    let inner = &tokens[i + 3..close];
+                    let range = inner.iter().position(|t| t.is("in")).map(|k| &inner[k + 1..]).unwrap_or_default();
+                    let dots = range.iter().position(|t| t.is("..") || t.is("..="));
+                    match dots {
+                        Some(k) if range[k].is("..=") => format!("(({}) - ({}) + 1)", text(&range[k + 1..]), text(&range[..k])),
+                        Some(k) => format!("(({}) - ({}))", text(&range[k + 1..]), text(&range[..k])),
+                        None => return Err(Error::at(line, "a process set is indexed `[i in LO..HI]`")),
+                    }
+                }
+                _ => "1".into(),
+            };
+            host.sizes.push(size);
+        }
+        if top && t.is("clock") && next.is_some_and(|n| n.is(";")) {
+            if host.clock.is_some() {
+                return Err(Error::at(line, "a program has one clock: one `clock;` item"));
+            }
+            host.clock = Some(line);
+            i += 2;
+            continue;
+        }
+        if top && t.is("condvar") && named {
+            let end = next_at_depth(tokens, i, &[";"]).ok_or_else(|| Error::at(line, "`condvar NAME;` ends with `;`"))?;
+            let name = tokens[i + 1].text.clone();
+            let spurious = match &tokens[i + 2..end] {
+                [] => None,
+                [word, n @ ..] if word.is("spurious") && !n.is_empty() => Some(n.to_vec()),
+                _ => return Err(Error::at(line, "the item is `condvar NAME;` or `condvar NAME spurious N;`")),
+            };
+            host.cvs.push(Cv { name, spurious, line });
+            i = end + 1;
+            continue;
+        }
+        if top && t.is("pool") && named && tokens.get(i + 2).is_some_and(|t| t.is("threads")) {
+            let end = next_at_depth(tokens, i, &[";"]).ok_or_else(|| Error::at(line, "`pool NAME threads T;` ends with `;`"))?;
+            let body = &tokens[i + 3..end];
+            let queue_at = body.iter().position(|t| t.is("queue"));
+            let threads = body[..queue_at.unwrap_or(body.len())].to_vec();
+            let queue = queue_at.map(|q| body[q + 1..].to_vec());
+            if threads.is_empty() || queue.as_ref().is_some_and(Vec::is_empty) {
+                return Err(Error::at(line, "the item is `pool NAME threads T;` or `pool NAME threads T queue Q;`"));
+            }
+            host.pools.push(Pool { name: tokens[i + 1].text.clone(), threads, queue, line });
+            i = end + 1;
+            continue;
+        }
+        if top && t.is("events") && named && tokens.get(i + 2).is_some_and(|t| t.is("capacity")) {
+            let end = next_at_depth(tokens, i, &[";"]).ok_or_else(|| Error::at(line, "`events NAME capacity C;` ends with `;`"))?;
+            let capacity = tokens[i + 3..end].to_vec();
+            if capacity.is_empty() {
+                return Err(Error::at(line, "the item is `events NAME capacity C;`"));
+            }
+            host.events.push(Events { name: tokens[i + 1].text.clone(), capacity, line });
+            i = end + 1;
+            continue;
+        }
+        if top && (t.is("task") || t.is("job") || t.is("callback")) && named {
+            let kind = t.text.clone();
+            let name = tokens[i + 1].text.clone();
+            let what = format!("{kind} `{name}`");
+            let (param, at) = if kind == "task" { (None, i + 2) } else { param(tokens, i + 2, line, &what)? };
+            let open = next_at_depth(tokens, at, &["{", ";"]).filter(|&k| tokens[k].is("{")).ok_or_else(|| Error::at(line, format!("{what} needs a body in braces")))?;
+            let head = &tokens[at..open];
+            let on = match head {
+                [] if kind == "task" => None,
+                [word, place] if word.is("on") && place.is_ident() => Some(place.text.clone()),
+                _ if kind == "task" => return Err(Error::at(line, format!("the item is `task {name} {{ .. }}` or `task {name} on POOL {{ .. }}`"))),
+                _ => return Err(Error::at(line, format!("the item is `{kind} {name}(x: u64) on {} {{ .. }}`", if kind == "job" { "POOL" } else { "EVENTS" }))),
+            };
+            let close = close_of(tokens, open).ok_or_else(|| Error::at(line, format!("{what}: `{{` without its `}}`")))?;
+            let body = tokens[open + 1..close].to_vec();
+            if let Some(how) = escapes(&body) {
+                return Err(Error::at(line, format!("{what}: a `{how}` would leave the thread that runs it, not the {kind}: end the body instead")));
+            }
+            match kind.as_str() {
+                "task" => host.tasks.push(Task { name, pool: on, body, line }),
+                "job" => host.jobs.push(Job { name, param, pool: on.expect("a job has a pool"), body, line }),
+                _ => host.callbacks.push(Callback { name, param, events: on.expect("a callback has its events"), body, line }),
+            }
+            i = close + 1;
+            continue;
+        }
+        depth += deeper(t);
+        rest.push(t.clone());
+        i += 1;
+    }
+    let mut names = std::collections::BTreeSet::new();
+    let all = host
+        .cvs
+        .iter()
+        .map(|c| (&c.name, c.line))
+        .chain(host.tasks.iter().map(|t| (&t.name, t.line)))
+        .chain(host.pools.iter().map(|p| (&p.name, p.line)))
+        .chain(host.jobs.iter().map(|j| (&j.name, j.line)))
+        .chain(host.events.iter().map(|e| (&e.name, e.line)))
+        .chain(host.callbacks.iter().map(|c| (&c.name, c.line)));
+    for (name, line) in all {
+        if !names.insert(name.clone()) {
+            return Err(Error::at(line, format!("`{name}` names two host objects")));
+        }
+    }
+    for task in &host.tasks {
+        if let Some(pool) = &task.pool {
+            if host.pool(pool).is_none() {
+                return Err(Error::at(task.line, format!("task `{}` runs on `{pool}`, and there is no `pool {pool} threads T;`", task.name)));
+            }
+        }
+    }
+    for job in &host.jobs {
+        match host.pool(&job.pool) {
+            None => return Err(Error::at(job.line, format!("job `{}` runs on `{}`, and there is no `pool {} threads T;`", job.name, job.pool, job.pool))),
+            Some(p) if host.pools[p].queue.is_none() => {
+                return Err(Error::at(job.line, format!("pool `{}` runs jobs, so it needs a bound on its queue: `pool {} threads T queue Q;`", job.pool, job.pool)))
+            }
+            Some(_) => {}
+        }
+    }
+    for cb in &host.callbacks {
+        if host.event(&cb.events).is_none() {
+            return Err(Error::at(cb.line, format!("callback `{}` runs on `{}`, and there is no `events {} capacity C;`", cb.name, cb.events, cb.events)));
+        }
+    }
+    Ok((host, rest))
+}
+
+/// The tokens with every host item and statement written out, and the items they need.
+pub fn expand(tokens: Vec<Token>) -> Result<Vec<Token>> {
+    let (host, rest) = declarations(&tokens)?;
+    if !host.any() {
+        if let Some(t) = rest.iter().enumerate().find(|&(i, t)| is_stmt_start(&rest, i) && t.is("sleep") && rest.get(i + 1).is_some_and(|n| n.is("for"))).map(|(_, t)| t) {
+            return Err(Error::at(t.line, "`sleep for D;` needs the model clock: declare `clock;`"));
+        }
+        return Ok(rest);
+    }
+    let mut out = host.rewrite(&rest, 0)?;
+    out.extend(host.items()?);
+    Ok(out)
+}
+
+impl Host {
+    /// Writes out the host statements of `tokens`.
+    fn rewrite(&self, tokens: &[Token], nested: usize) -> Result<Tokens> {
+        if nested > 16 {
+            let line = tokens.first().map_or(0, |t| t.line);
+            return Err(Error::at(line, "callbacks fired inline call each other more than 16 deep: is one firing itself?"));
+        }
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < tokens.len() {
+            let t = &tokens[i];
+            let line = t.line;
+            let start = is_stmt_start(tokens, i);
+            let name_at = |k: usize| tokens.get(k).filter(|n| n.is_ident()).map(|n| n.text.as_str());
+            let semi = || next_at_depth(tokens, i, &[";"]).ok_or_else(|| Error::at(line, format!("`{}` ends with `;`", t.text)));
+            // `lock g = m { .. wait cv until c; .. }`
+            if start && t.is("lock") && name_at(i + 1).is_some() && tokens.get(i + 2).is_some_and(|n| n.is("=")) {
+                if let Some(open) = next_at_depth(tokens, i + 3, &["{"]) {
+                    let close = close_of(tokens, open).ok_or_else(|| Error::at(line, "a `lock` block's `{` without its `}`"))?;
+                    let body = &tokens[open + 1..close];
+                    if let Some((at, end)) = self.top_wait(body)? {
+                        out.extend(self.split(&tokens[i..open], body, at, end, nested)?);
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            if start && t.is("sleep") && tokens.get(i + 1).is_some_and(|n| n.is("for")) {
+                self.need_clock(line, "`sleep for D;`")?;
+                let end = semi()?;
+                let d = self.rewrite(&tokens[i + 2..end], nested)?;
+                out.extend(toks(
+                    &format!(
+                        "{{ lock __h = __host {{ __host_sleep(&mut *__h, me.index(), ({}) as u64); }} lock __h = __host until (__h[me.index()] & 255) != 0 {{ __h[me.index()] = 0; }} }}",
+                        text(&d)
+                    ),
+                    line,
+                ));
+                i = end + 1;
+                continue;
+            }
+            if start && (t.is("notify_one") || t.is("notify_all")) {
+                if let Some(c) = name_at(i + 1).and_then(|n| self.cv(n)) {
+                    if !tokens.get(i + 2).is_some_and(|n| n.is(";")) {
+                        return Err(Error::at(line, format!("`{} {};` takes nothing else", t.text, self.cvs[c].name)));
+                    }
+                    let nt = self.threads();
+                    let code = if t.is("notify_all") {
+                        format!("lock __h = __host {{ __host_notify(&mut *__h, {nt}, {c}, true, 0); }}")
+                    } else {
+                        format!(
+                            "lock __h = __host {{ let __n: u64 = __host_waiters(&*__h, {nt}, {c}); if __n > 0 {{ let __pick: u64 = choose(0..__n); __host_notify(&mut *__h, {nt}, {c}, false, __pick); }} }}"
+                        )
+                    };
+                    out.extend(toks(&code, line));
+                    i += 3;
+                    continue;
+                }
+            }
+            if start && (t.is("schedule") || t.is("deactivate") || t.is("activate") || t.is("activate_and_schedule")) {
+                if let Some(k) = name_at(i + 1).and_then(|n| self.task(n)) {
+                    let word = self.task_word(k);
+                    let end = semi()?;
+                    let tail = &tokens[i + 2..end];
+                    let code = match (t.text.as_str(), tail) {
+                        ("schedule", []) => format!("lock __h = __host {{ __host_schedule(&mut *__h, {word}); }}"),
+                        ("schedule", [after, d @ ..]) if after.is("after") && !d.is_empty() => {
+                            self.need_clock(line, "`schedule TASK after D;`")?;
+                            let d = self.rewrite(d, nested)?;
+                            format!("lock __h = __host {{ __host_schedule_after(&mut *__h, {word}, ({}) as u64); }}", text(&d))
+                        }
+                        ("deactivate", []) => format!("lock __h = __host until (__h[{word}] & 4) == 0 {{ __host_deactivate(&mut *__h, {word}); }}"),
+                        ("activate", []) => format!("lock __h = __host {{ __h[{word}] &= !2u64; }}"),
+                        ("activate_and_schedule", []) => format!("lock __h = __host {{ __h[{word}] &= !2u64; __host_schedule(&mut *__h, {word}); }}"),
+                        _ => return Err(Error::at(line, format!("`{} {}` takes nothing else{}", t.text, self.tasks[k].name, if t.is("schedule") { " but `after D`" } else { "" }))),
+                    };
+                    out.extend(toks(&code, line));
+                    i = end + 1;
+                    continue;
+                }
+            }
+            if start && t.is("join") {
+                if let Some(p) = name_at(i + 1).and_then(|n| self.pool(n)) {
+                    let w = self.pool_word(p);
+                    out.extend(toks(&format!("lock __h = __host until (__h[{w} + 2] & 4294967295) == 0 && __h[{w} + 1] == 0 {{ }}"), line));
+                    i = semi()? + 1;
+                    continue;
+                }
+            }
+            // `submit JOB(e);` and `let ok[: bool] = submit JOB(e);`
+            if start && (t.is("submit") || t.is("let")) {
+                let (result, at) = if t.is("let") {
+                    let eq = next_at_depth(tokens, i, &["=", ";"]);
+                    match eq {
+                        Some(eq) if tokens[eq].is("=") && tokens.get(eq + 1).is_some_and(|n| n.is("submit")) => (Some(&tokens[i + 1..eq]), eq + 1),
+                        _ => (None, usize::MAX),
+                    }
+                } else {
+                    (None, i)
+                };
+                if at != usize::MAX {
+                    if let Some(j) = name_at(at + 1).and_then(|n| self.job(n)) {
+                        let end = semi()?;
+                        let args = &tokens[at + 2..end];
+                        let arg = match args {
+                            [open, inner @ .., close] if open.is("(") && close.is(")") => self.rewrite(inner, nested)?,
+                            _ => return Err(Error::at(line, format!("`submit {}(e);` passes the job's argument in parentheses", self.jobs[j].name))),
+                        };
+                        let job = &self.jobs[j];
+                        if arg.is_empty() == job.param.is_some() {
+                            return Err(Error::at(line, format!("job `{}` takes {}", job.name, if job.param.is_some() { "one argument" } else { "no argument" })));
+                        }
+                        let p = self.pool(&job.pool).expect("checked");
+                        let (w, q) = (self.pool_word(p), self.queue_len(p));
+                        let arg = if arg.is_empty() { "0".to_string() } else { text(&arg) };
+                        let kind = self.jobs.iter().filter(|o| o.pool == job.pool).position(|o| o.name == job.name).expect("its own pool") + 1;
+                        let entry = format!("({kind} as u64) | ((({arg}) as u64) << 8)");
+                        let n = self.fresh();
+                        let code = match result {
+                            Some(binding) => {
+                                let name = binding.first().filter(|b| b.is_ident()).map(|b| b.text.clone()).ok_or_else(|| Error::at(line, "`let NAME = submit ..;` binds one name"))?;
+                                format!("let mut {name}: bool = false; lock __h = __host {{ {name} = __host_submit(&mut *__h, {w}, {q}, {entry}); }}")
+                            }
+                            None => format!(
+                                "let mut __sub{n}: bool = false; lock __h = __host {{ __sub{n} = __host_submit(&mut *__h, {w}, {q}, {entry}); }} assert!(__sub{n}, \"CANNOT_SCHEDULE_TASK: the queue of pool `{}` is full\");",
+                                job.pool
+                            ),
+                        };
+                        out.extend(toks(&code, line));
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+            if start && t.is("fire") {
+                if let Some(c) = name_at(i + 1).and_then(|n| self.callback(n)) {
+                    let end = semi()?;
+                    let mut rest = &tokens[i + 2..end];
+                    let inline = rest.last().is_some_and(|l| l.is("inline"));
+                    if inline {
+                        rest = &rest[..rest.len() - 1];
+                    }
+                    let arg = match rest {
+                        [] => Vec::new(),
+                        [open, inner @ .., close] if open.is("(") && close.is(")") => self.rewrite(inner, nested)?,
+                        _ => return Err(Error::at(line, format!("the statement is `fire {}(e);` or `fire {}(e) inline;`", self.callbacks[c].name, self.callbacks[c].name))),
+                    };
+                    let cb = &self.callbacks[c];
+                    if arg.is_empty() == cb.param.is_some() {
+                        return Err(Error::at(line, format!("callback `{}` takes {}", cb.name, if cb.param.is_some() { "one argument" } else { "no argument" })));
+                    }
+                    if inline {
+                        out.extend(toks("{", line));
+                        if let Some((x, ty)) = &cb.param {
+                            out.extend(toks(&format!("let {x}: {} = {};", text(ty), text(&arg)), line));
+                        }
+                        out.extend(self.rewrite(&cb.body, nested + 1)?);
+                        out.extend(toks("}", line));
+                    } else {
+                        let e = self.event(&cb.events).expect("checked");
+                        let w = self.events_word(e);
+                        let cap = text(&self.events[e].capacity);
+                        let arg = if arg.is_empty() { "0".to_string() } else { text(&arg) };
+                        let n = self.fresh();
+                        let id = self.callbacks.iter().filter(|o| o.events == cb.events).position(|o| o.name == cb.name).expect("its own events") + 1;
+                        out.extend(toks(
+                            &format!(
+                                "let mut __fire{n}: bool = false; lock __h = __host {{ __fire{n} = __host_push(&mut *__h, {w}, ({cap}) as u64, ({id} as u64) | ((({arg}) as u64) << 8)); }} assert!(__fire{n}, \"events `{}`: more than its capacity of callbacks queued at once: raise it\");",
+                                cb.events
+                            ),
+                            line,
+                        ));
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            // A claim's view of a host object: `T.running()`.
+            if t.is_ident() && tokens.get(i + 1).is_some_and(|n| n.is(".")) && tokens.get(i + 3).is_some_and(|n| n.is("(")) && tokens.get(i + 4).is_some_and(|n| n.is(")")) && (i == 0 || !tokens[i - 1].is(".")) {
+                if let Some(code) = self.accessor(&t.text, &tokens[i + 2].text) {
+                    out.extend(toks(&format!("({code})"), line));
+                    i += 5;
+                    continue;
+                }
+            }
+            if t.is("wait") && name_at(i + 1).is_some_and(|n| self.cv(n).is_some()) {
+                return Err(Error::at(
+                    line,
+                    "`wait CV ..;` is a statement of the body of the `lock` it releases, not nested in an `if`, a loop or a block, and the only `wait` there",
+                ));
+            }
+            out.push(t.clone());
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    fn accessor(&self, name: &str, what: &str) -> Option<String> {
+        if let Some(k) = self.task(name) {
+            let w = self.task_word(k);
+            return match what {
+                "scheduled" => Some(format!("(__host[{w}] & 1) != 0")),
+                "running" => Some(format!("(__host[{w}] & 4) != 0")),
+                "active" => Some(format!("(__host[{w}] & 2) == 0")),
+                "delayed" => Some(format!("(__host[{w}] & 8) != 0")),
+                _ => None,
+            };
+        }
+        if let Some(c) = self.cv(name) {
+            return (what == "waiters").then(|| format!("__host_waiters(&__host[..], {}, {c})", self.threads()));
+        }
+        if let Some(p) = self.pool(name) {
+            let w = self.pool_word(p);
+            return match what {
+                "free" => Some(format!("({}) as u64 - __host[{w}]", text(&self.pools[p].threads))),
+                "queued" => Some(format!("__host[{w} + 2] & 4294967295")),
+                "busy" => Some(format!("__host[{w} + 1]")),
+                _ => None,
+            };
+        }
+        if let Some(e) = self.event(name) {
+            return (what == "queued").then(|| format!("__host[{}] & 4294967295", self.events_word(e)));
+        }
+        None
+    }
+
+    /// The `wait` statement at the top of a lock's body, from its first token to its `;`.
+    fn top_wait(&self, body: &[Token]) -> Result<Option<(usize, usize)>> {
+        let mut depth = 0i32;
+        let mut found = None;
+        for (k, t) in body.iter().enumerate() {
+            if depth == 0 && is_stmt_start(body, k) {
+                let at_wait = |j: usize| body.get(j).is_some_and(|w| w.is("wait")) && body.get(j + 1).is_some_and(|c| c.is_ident() && self.cv(&c.text).is_some());
+                let starts = if at_wait(k) {
+                    true
+                } else if t.is("let") {
+                    next_at_depth(body, k, &["=", ";"]).is_some_and(|eq| body[eq].is("=") && at_wait(eq + 1))
+                } else {
+                    false
+                };
+                if starts {
+                    if found.is_some() {
+                        return Err(Error::at(t.line, "one `wait` in a `lock` block: write the code after it as its own block"));
+                    }
+                    let end = next_at_depth(body, k, &[";"]).ok_or_else(|| Error::at(t.line, "`wait CV until COND;` ends with `;`"))?;
+                    found = Some((k, end));
+                }
+            }
+            depth += deeper(t);
+        }
+        Ok(found)
+    }
+
+    /// `lock g = m [until c0] { A; [let ok =] wait cv [once] until COND [for D]; B }`.
+    fn split(&self, head: &[Token], body: &[Token], at: usize, end: usize, nested: usize) -> Result<Tokens> {
+        let line = body[at].line;
+        let (before, statement, after) = (&body[..at], &body[at..end], &body[end + 1..]);
+        let (result, statement) = if statement[0].is("let") {
+            let eq = statement.iter().position(|t| t.is("=")).expect("found by `top_wait`");
+            let name = statement.get(1).filter(|n| n.is_ident() && !n.is("mut")).map(|n| n.text.clone());
+            let name = match name {
+                Some(n) => n,
+                None => statement.get(2).filter(|n| n.is_ident()).map(|n| n.text.clone()).ok_or_else(|| Error::at(line, "`let NAME = wait ..;` binds one name"))?,
+            };
+            (Some(name), &statement[eq + 1..])
+        } else {
+            (None, statement)
+        };
+        let cv = self.cv(&statement[1].text).expect("found by `top_wait`");
+        let cv_name = &self.cvs[cv].name;
+        let mut rest = &statement[2..];
+        let once = rest.first().is_some_and(|t| t.is("once"));
+        if once {
+            rest = &rest[1..];
+        }
+        if !rest.first().is_some_and(|t| t.is("until")) {
+            return Err(Error::at(line, format!("`wait {cv_name} until COND;`: the condition it waits for, under the lock; `until false` waits for a notify only")));
+        }
+        rest = &rest[1..];
+        let mut depth = 0;
+        let mut for_at = None;
+        for (k, t) in rest.iter().enumerate() {
+            if depth == 0 && t.is("for") {
+                for_at = Some(k);
+            }
+            depth += deeper(t);
+        }
+        let (cond, timeout) = match for_at {
+            Some(k) => (&rest[..k], Some(&rest[k + 1..])),
+            None => (rest, None),
+        };
+        if cond.is_empty() || timeout.is_some_and(<[Token]>::is_empty) {
+            return Err(Error::at(line, format!("the statement is `wait {cv_name} until COND;` or `wait {cv_name} until COND for D;`")));
+        }
+        if timeout.is_some() {
+            self.need_clock(line, "a `wait .. for D`")?;
+            self.timed.borrow_mut().insert(cv_name.clone());
+        }
+        for (k, t) in before.iter().enumerate() {
+            if t.is("let") && is_stmt_start(before, k) {
+                return Err(Error::at(t.line, "a `let` before a `wait` in its `lock` block ends with the first wakeup: declare it before the `lock`"));
+            }
+        }
+        if let Some(how) = escapes(after) {
+            return Err(Error::at(line, format!("a `{how}` after a `wait` in its `lock` block: the wait is a loop of its own; set a flag and leave after the block")));
+        }
+        let (guard_head, until) = match head.iter().position(|t| t.is("until")) {
+            Some(u) => (&head[..u], Some(&head[u + 1..])),
+            None => (head, None),
+        };
+        let before = self.rewrite(before, nested)?;
+        let after = self.rewrite(after, nested)?;
+        let cond = self.rewrite(cond, nested)?;
+        let n = self.fresh();
+        let (w, r, c) = (format!("__w{n}"), format!("__r{n}"), format!("__c{n}"));
+        let timed = timeout.is_some();
+        let ticks = match timeout {
+            Some(d) => format!("({}) as u64", text(&self.rewrite(d, nested)?)),
+            None => "0".into(),
+        };
+        let spurious = match &self.cvs[cv].spurious {
+            Some(budget) => {
+                let sw = self.spurious_word(cv);
+                format!(" if __h[{sw}] < ({}) as u64 {{ if choose(0..2usize) == 1 {{ __h[{sw}] += 1; __h[me.index()] |= 8; }} }}", text(budget))
+            }
+            None => String::new(),
+        };
+        let mut s = String::new();
+        use std::fmt::Write;
+        if let Some(ok) = &result {
+            write!(s, "let mut {ok}: bool = false; ").unwrap();
+        }
+        write!(s, "{{ let mut {w}: u64 = 0; let mut {r}: u64 = 0; loop {{ ").unwrap();
+        write!(s, "if {w} == 1 {{ lock __h = __host until (__h[me.index()] & 255) != 0 {{ {r} = __h[me.index()] & 255; __h[me.index()] &= !65535u64; }} }} ").unwrap();
+        let mut out = toks(&s, line);
+        out.extend(guard_head.iter().cloned());
+        if let Some(until) = until {
+            out.extend(toks(&format!("until ({w} != 0) || ("), line));
+            out.extend(self.rewrite(until, nested)?);
+            out.extend(toks(")", line));
+        }
+        out.extend(toks(&format!("{{ if {w} == 0 {{"), line));
+        out.extend(before);
+        out.extend(toks(&format!("}} let {c}: bool = "), line));
+        out.extend(cond);
+        let ok = result.as_ref().map(|ok| format!("{ok} = {c}; ")).unwrap_or_default();
+        let s = format!(
+            "; if {w} == 1 && ({r} & 4) != 0 {{ aux {{ if {c} {{ __lw_{cv_name} = true; }} }} {w} = 3; }} \
+             else if {c} || ({w} == 1 && ({once} || ({r} & 2) != 0)) {{ \
+               {backstop}{ok}if {w} == 1 || {timed} {{ lock __h = __host {{ __h[me.index()] = 0; }} }} {w} = 2; }} \
+             else {{ lock __h = __host {{ __host_wait(&mut *__h, me.index(), {cv}, {w} == 0, {timed}, {ticks});{spurious} }} {w} = 1; }} \
+             if {w} == 2 {{",
+            backstop = if timed { format!("if {w} == 1 && {c} && ({r} & 2) != 0 && ({r} & 1) == 0 {{ aux {{ __bs_{cv_name} = true; }} }} ") } else { String::new() },
+        );
+        out.extend(toks(&s, line));
+        out.extend(after);
+        out.extend(toks(&format!("}} }} if {w} == 2 {{ break; }} if {w} == 3 {{ lock __h = __host until false {{ }} }} }} }}"), line));
+        Ok(out)
+    }
+
+    /// The items that the host statements use.
+    fn items(&self) -> Result<Tokens> {
+        use std::fmt::Write;
+        let line = [self.clock]
+            .into_iter()
+            .flatten()
+            .chain(self.cvs.iter().map(|c| c.line))
+            .chain(self.tasks.iter().map(|t| t.line))
+            .chain(self.pools.iter().map(|p| p.line))
+            .chain(self.events.iter().map(|e| e.line))
+            .min()
+            .unwrap_or(1);
+        let nt = self.threads();
+        let len = self.len();
+        let ntasks = self.tasks.len();
+        let mut s = String::new();
+        writeln!(s, "shared __host: Mutex<[u64; {len}]> level 0 = [0; {len}];").unwrap();
+        s.push_str(HELPERS);
+        if self.needs_clock() {
+            writeln!(
+                s,
+                "#[model] proc clock idle daemon {{ loop {{ lock __h = __host until __host_ready(&*__h, {nt}, {ntasks}, danger_rt::quiet()) {{ __host_tick(&mut *__h, {nt}, {ntasks}); }} }} }}"
+            )
+            .unwrap();
+        }
+        for cv in &self.cvs {
+            writeln!(s, "aux __lw_{0}: bool = false;\ninvariant {0}_lost_wakeup: !__lw_{0};", cv.name).unwrap();
+            if self.timed.borrow().contains(&cv.name) {
+                writeln!(s, "aux __bs_{0}: bool = false;\ncover {0}_backstop: __bs_{0};", cv.name).unwrap();
+            }
+        }
+        let mut out = toks(&s, line);
+        for (k, task) in self.tasks.iter().enumerate() {
+            let w = self.task_word(k);
+            let free = match &task.pool {
+                Some(p) => {
+                    let p = self.pool(p).expect("checked");
+                    format!("{}, ({}) as u64", self.pool_word(p), text(&self.pools[p].threads))
+                }
+                None => "usize::MAX, 0".into(),
+            };
+            out.extend(toks(
+                &format!(
+                    "proc {} daemon {{ loop {{ lock __h = __host until __host_task_ready(&*__h, {w}, {free}) {{ __host_task_start(&mut *__h, {w}, {free}); }} {{",
+                    task.name
+                ),
+                task.line,
+            ));
+            out.extend(self.rewrite(&task.body, 0)?);
+            out.extend(toks(&format!("}} lock __h = __host {{ __host_task_end(&mut *__h, {w}, {free}); }} }} }}"), task.line));
+        }
+        for (p, pool) in self.pools.iter().enumerate() {
+            if !self.has_workers(p) {
+                continue;
+            }
+            let (w, q) = (self.pool_word(p), self.queue_len(p));
+            out.extend(toks(
+                &format!(
+                    "proc {0}_worker[__i in 0..({1})] daemon {{ loop {{ let mut __job: u64 = 0; lock __h = __host until __host_job_ready(&*__h, {w}, ({1}) as u64) {{ __job = __host_job_take(&mut *__h, {w}, {q}); }} let __arg: u64 = __job >> 8;",
+                    pool.name,
+                    text(&pool.threads)
+                ),
+                pool.line,
+            ));
+            let mut first = true;
+            for (kind, job) in self.jobs.iter().filter(|j| j.pool == pool.name).enumerate() {
+                let open = if first { "" } else { "else " };
+                first = false;
+                out.extend(toks(&format!("{open}if (__job & 255) == {} {{", kind + 1), job.line));
+                if let Some((x, ty)) = &job.param {
+                    out.extend(toks(&format!("let {x}: {} = __arg as {};", text(ty), text(ty)), job.line));
+                }
+                out.extend(self.rewrite(&job.body, 0)?);
+                out.extend(toks("}", job.line));
+            }
+            out.extend(toks(&format!("lock __h = __host {{ __host_job_end(&mut *__h, {w}); }} }} }}"), pool.line));
+        }
+        for (e, events) in self.events.iter().enumerate() {
+            let w = self.events_word(e);
+            let cap = text(&events.capacity);
+            out.extend(toks(
+                &format!(
+                    "proc {} daemon {{ loop {{ let mut __event: u64 = 0; lock __h = __host until (__h[{w}] & 4294967295) != 0 {{ __event = __host_pop(&mut *__h, {w}, ({cap}) as u64); }} let __arg: u64 = __event >> 8;",
+                    events.name
+                ),
+                events.line,
+            ));
+            let mut first = true;
+            for (id, cb) in self.callbacks.iter().filter(|c| c.events == events.name).enumerate() {
+                let open = if first { "" } else { "else " };
+                first = false;
+                out.extend(toks(&format!("{open}if (__event & 255) == {} {{", id + 1), cb.line));
+                if let Some((x, ty)) = &cb.param {
+                    out.extend(toks(&format!("let {x}: {} = __arg as {};", text(ty), text(ty)), cb.line));
+                }
+                out.extend(self.rewrite(&cb.body, 0)?);
+                out.extend(toks("}", cb.line));
+            }
+            out.extend(toks("} }", events.line));
+        }
+        Ok(out)
+    }
+}
+
+/// The host's words, as plain functions over the array: see the module's comment.
+const HELPERS: &str = r#"
+const __HOST_WAKE: u64 = 255;
+const __HOST_TIMED: u64 = 1 << 16;
+const __HOST_LOW: u64 = 4294967295;
+fn __host_waiting(w: u64) -> bool { ((w >> 8) & 255) != 0 && (w & __HOST_WAKE) == 0 }
+fn __host_timers(h: &[u64], threads: usize, tasks: usize) -> bool {
+    let mut any = false;
+    for k in 0..threads { if (h[k] & __HOST_TIMED) != 0 { any = true; } }
+    for i in 0..tasks { if (h[threads + i] & 8) != 0 { any = true; } }
+    any
+}
+fn __host_ready(h: &[u64], threads: usize, tasks: usize, quiet: bool) -> bool {
+    if __host_timers(h, threads, tasks) { return true; }
+    let mut stalled = false;
+    for k in 0..threads { if __host_waiting(h[k]) && (h[k] & __HOST_TIMED) == 0 { stalled = true; } }
+    quiet && stalled
+}
+fn __host_tick(h: &mut [u64], threads: usize, tasks: usize) {
+    if !__host_timers(h, threads, tasks) {
+        for k in 0..threads { if __host_waiting(h[k]) && (h[k] & __HOST_TIMED) == 0 { h[k] |= 4; } }
+        return;
+    }
+    for k in 0..threads {
+        let w = h[k];
+        if (w & __HOST_TIMED) != 0 {
+            let left = w >> 32;
+            if left <= 1 { h[k] = (w & __HOST_LOW & !__HOST_TIMED) | 2; } else { h[k] = (w & __HOST_LOW) | ((left - 1) << 32); }
+        }
+    }
+    for i in 0..tasks {
+        let w = h[threads + i];
+        if (w & 8) != 0 {
+            let left = w >> 32;
+            if left <= 1 {
+                let mut next = w & __HOST_LOW & !8u64;
+                if (next & 2) == 0 { next |= 1; }
+                h[threads + i] = next;
+            } else {
+                h[threads + i] = (w & __HOST_LOW) | ((left - 1) << 32);
+            }
+        }
+    }
+}
+fn __host_sleep(h: &mut [u64], k: usize, ticks: u64) {
+    h[k] = if ticks == 0 { 2 } else { __HOST_TIMED | (ticks << 32) };
+}
+fn __host_wait(h: &mut [u64], k: usize, cv: usize, first: bool, timed: bool, ticks: u64) {
+    let mut w = (h[k] & !(__HOST_WAKE | (255u64 << 8))) | (((cv as u64) + 1) << 8);
+    if first && timed {
+        if ticks == 0 { w |= 2; } else { w = (w & __HOST_LOW) | __HOST_TIMED | (ticks << 32); }
+    }
+    h[k] = w;
+}
+fn __host_waiters(h: &[u64], threads: usize, cv: usize) -> u64 {
+    let mut n = 0u64;
+    for k in 0..threads { if __host_waiting(h[k]) && ((h[k] >> 8) & 255) == (cv as u64) + 1 { n += 1; } }
+    n
+}
+fn __host_notify(h: &mut [u64], threads: usize, cv: usize, all: bool, pick: u64) {
+    let mut seen = 0u64;
+    for k in 0..threads {
+        if __host_waiting(h[k]) && ((h[k] >> 8) & 255) == (cv as u64) + 1 {
+            if all || seen == pick { h[k] |= 1; }
+            seen += 1;
+        }
+    }
+}
+fn __host_schedule(h: &mut [u64], t: usize) {
+    if (h[t] & 3) == 0 { h[t] = (h[t] & !8u64 & __HOST_LOW) | 1; }
+}
+fn __host_schedule_after(h: &mut [u64], t: usize, ticks: u64) {
+    if (h[t] & 11) == 0 {
+        if ticks == 0 { h[t] |= 1; } else { h[t] = (h[t] & __HOST_LOW) | 8 | (ticks << 32); }
+    }
+}
+fn __host_deactivate(h: &mut [u64], t: usize) {
+    h[t] = (h[t] & 4) | 2;
+}
+fn __host_task_ready(h: &[u64], t: usize, pool: usize, threads: u64) -> bool {
+    (h[t] & 7) == 1 && (pool == usize::MAX || h[pool] < threads)
+}
+fn __host_task_start(h: &mut [u64], t: usize, pool: usize, _threads: u64) {
+    h[t] = (h[t] & !1u64) | 4;
+    if pool != usize::MAX { h[pool] += 1; }
+}
+fn __host_task_end(h: &mut [u64], t: usize, pool: usize, _threads: u64) {
+    h[t] &= !4u64;
+    if pool != usize::MAX { h[pool] -= 1; }
+}
+fn __host_push(h: &mut [u64], at: usize, capacity: u64, entry: u64) -> bool {
+    let (head, len) = (h[at] >> 32, h[at] & __HOST_LOW);
+    if len >= capacity { return false; }
+    h[at + 1 + ((head + len) % capacity) as usize] = entry;
+    h[at] = (head << 32) | (len + 1);
+    true
+}
+fn __host_pop(h: &mut [u64], at: usize, capacity: u64) -> u64 {
+    let (head, len) = (h[at] >> 32, h[at] & __HOST_LOW);
+    let entry = h[at + 1 + head as usize];
+    h[at + 1 + head as usize] = 0;
+    h[at] = (((head + 1) % capacity) << 32) | (len - 1);
+    entry
+}
+fn __host_submit(h: &mut [u64], pool: usize, queue: u64, entry: u64) -> bool {
+    __host_push(h, pool + 2, queue, entry)
+}
+fn __host_job_ready(h: &[u64], pool: usize, threads: u64) -> bool {
+    (h[pool + 2] & __HOST_LOW) != 0 && h[pool] < threads
+}
+fn __host_job_take(h: &mut [u64], pool: usize, queue: u64) -> u64 {
+    h[pool] += 1;
+    h[pool + 1] += 1;
+    __host_pop(h, pool + 2, queue)
+}
+fn __host_job_end(h: &mut [u64], pool: usize) {
+    h[pool] -= 1;
+    h[pool + 1] -= 1;
+}
+"#;

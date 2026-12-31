@@ -1,0 +1,197 @@
+# The host: time, condition variables, tasks, pools and callbacks
+
+A server's concurrency is more than its locks. It has threads that sleep for a time, condition
+variables that can lose a notify, scheduled tasks that a pool runs one at a time, thread pools
+that reject work when their queue is full, and callbacks that a foreign thread delivers, sometimes
+synchronously inside a call that already holds a lock. Danger has a word for each of these, so a
+model can say what the C++ does and `danger check` can find the schedule that breaks it.
+
+Every form here is sugar. The parser rewrites it into ordinary Danger (`shared`, `lock .. until`,
+`choose`, `aux`, procs) before the rest of the compiler sees it, in
+`crates/dangerc/src/parser/host.rs`. So everything the checker already does (traces, `audit`,
+`expect`, variants, the compiled checker) works on it unchanged.
+
+| Form | What it models |
+|---|---|
+| `clock;` | Time. Needed by `sleep`, `wait .. for D` and `schedule T after D` |
+| `sleep for D;` | `std::this_thread::sleep_for(D)` |
+| `condvar NAME [spurious N];` | A `std::condition_variable`. `N` spurious wakeups at most in a run |
+| `wait CV until COND [for D];` | `cv.wait(lk, pred)` or `cv.wait_for(lk, D, pred)` |
+| `wait CV once until COND [for D];` | `if (!pred) cv.wait(lk);`: one wakeup is trusted |
+| `let ok = wait CV until COND for D;` | The `bool` that `wait_for` returns: `COND` when it woke |
+| `notify_one CV;`, `notify_all CV;` | `cv.notify_one()`, `cv.notify_all()` |
+| `pool NAME threads T [queue Q];` | A pool of `T` threads: a `BackgroundSchedulePool`, or a `ThreadPool` with a queue of `Q` |
+| `task NAME [on POOL] { .. }` | A `BackgroundSchedulePool::TaskHolder` |
+| `schedule T [after D];` | `task->schedule()`, `task->scheduleAfter(D)` |
+| `deactivate T;`, `activate T;`, `activate_and_schedule T;` | The same `TaskHolder` methods |
+| `job NAME[(x: u64)] on POOL { .. }` | What a job submitted to a `ThreadPool` runs |
+| `submit JOB(e);` | `pool.scheduleOrThrowOnError(..)`: a full queue is an assertion, `CANNOT_SCHEDULE_TASK` |
+| `let ok = submit JOB(e);` | `pool.trySchedule(..)`: rejection is the value `false` |
+| `join POOL;` | `pool.wait()`: until no job is queued or running |
+| `events NAME capacity C;` | A foreign thread (Keeper's event thread) that runs callbacks in order, at most `C` queued |
+| `callback NAME[(x: u64)] on EVENTS { .. }` | A watch or reply callback |
+| `fire CB(e);` | Queue `CB` on its events thread |
+| `fire CB(e) inline;` | Run `CB` now, on this thread, under whatever it holds: synchronous delivery |
+
+In claims: `T.scheduled()`, `T.running()`, `T.active()`, `T.delayed()`, `CV.waiters()`,
+`POOL.free()`, `POOL.queued()`, `POOL.busy()`, `EVENTS.queued()`.
+
+The examples are the fixtures in `crates/dangerc/tests/fixtures/host_exec/`. Each states its
+verdicts in `expect` lines, and `danger test` runs them.
+
+## Time
+
+Time is discrete, and it passes only when nothing else can happen. The `clock` is a proc with the
+modifier `idle`: an idle proc may take a step only in a state where no fair, non-idle proc can take
+one. Each step of the clock is one *tick*. It counts down every armed timer by one and wakes the
+threads and tasks whose timer ran out. Local work takes no time, and that is the usual
+assumption of a timed model, *maximal progress*: a thread that can run, runs before time passes.
+So in `clock.dg` the busy proc finishes all three of its steps before the sleeper's first tick,
+and `invariant zero_time` holds.
+
+Timers are relative counters (ticks left), not absolute times. So the state space stays finite.
+A model with a clock is still a finite graph, and every check is still decidable. Nothing about
+the clock is approximate: the explorer runs every schedule, with every tick placed at the only
+points where maximal progress lets one fall.
+
+What a tick does not model: a thread that takes time to compute, or two clocks that drift. A
+`sleep for 1;` in a loop is the way to say that a step takes time.
+
+### `within K ticks`
+
+```
+property recovered: true leads_to seen within 2 ticks;
+```
+
+`P leads_to Q within K ticks` holds when every run, from every state where `P` holds, reaches `Q`
+before more than `K` ticks pass. It is checked in two parts:
+
+1. The plain `P leads_to Q`, under the program's fairness, as for any `leads_to`.
+2. The longest path from a `P` state to a `Q` state, counting only the clock's steps. The checker
+   finds the strongly connected parts of the graph that avoid `Q`. A cycle there that contains a
+   tick can pass time for ever, and the claim breaks. A cycle with no tick in it is left to
+   fairness, which part 1 already judged. What remains is acyclic, and its longest tick-weighted
+   path is the bound.
+
+So "every wait ends within B or with a timeout outcome" is a `within B ticks` claim, and it is
+exact for the model's values. The ticks the clock takes to reach its first statement are not
+counted.
+
+`within K` without `ticks` keeps its old meaning: a bound on steps, not on time.
+
+## Condition variables
+
+```
+condvar ready_cv;
+lock g = m { wait ready_cv until *g; }
+```
+
+`wait CV until COND;` is a statement of the body of a `lock` block, and it releases that lock while
+it waits, as `cv.wait(lk, pred)` does. It may not be nested in an `if`, a loop or an inner block,
+and a block has one `wait` at most. Statements before it run once, before the first check.
+Statements after it run once, after the wait ends, still under the lock. A `let` before the wait,
+or a `break`, `continue` or `return` after it, is refused, since the wait is a loop of its own.
+
+A waiter checks `COND` under the lock. If it is false, the waiter registers on the condition
+variable and releases the lock in one step, so a notify between the check and the sleep cannot
+happen. It sleeps until a notify, a timeout or a spurious wakeup. Then it takes the lock again and
+checks again. `notify_one` wakes one waiter, chosen by the explorer among all of them.
+`notify_all` wakes them all. A notify with no waiter does nothing, as in C++.
+
+### The lost-wakeup verdict
+
+Each `condvar NAME` adds `invariant NAME_lost_wakeup`. It breaks when a thread sleeps on `NAME`
+for ever although `COND` is true. That is the bug of a notify that comes before the change it
+announces, or before the waiter registers (`lost_wakeup.dg`, `backstop.dg`).
+
+The checker sees it this way. When no fair process can move and no timer is armed, the clock takes
+one more tick, a *stall*. A stall wakes each thread that waits on a condition variable without a
+timeout. The thread checks its condition. If `COND` is true, nothing was ever going to wake it,
+yet it should be awake, and the invariant breaks with the trace. If `COND` is false, the thread
+goes back to sleep for ever, and the run is a deadlock or a broken liveness claim as usual.
+
+Since an armed timer stops the stall, a wait with a timeout never reports a lost wakeup: its
+timeout is the recovery.
+
+### Spurious wakeups
+
+`condvar NAME spurious N;` lets the explorer wake a waiter, with no notify, up to `N` times in a
+run. `wait CV until COND` checks again and goes back to sleep. `wait CV once until COND` trusts
+the one wakeup, as `if (!ready) cv.wait(lk);` does, and goes on with `COND` false
+(`spurious.dg`).
+
+### Backstops
+
+```
+lock g = changes { wait changed until *g > 0 for BACKSTOP; }
+```
+
+`wait .. for D` wakes after `D` ticks if nothing else woke it, as `wait_for` does, and then checks
+`COND` once. When a timeout finds `COND` true with no notify, the notify was lost and the backstop
+recovered it. Such a condition variable gets `cover NAME_backstop`, which prints `COVERED` when
+some run reaches it. "A lost notify is recovered within the backstop period" is then a claim like
+`true leads_to seen within BACKSTOP ticks`, which `backstop.dg` checks, and which breaks with a
+bound one tick too short.
+
+## Tasks
+
+`task NAME [on POOL] { .. }` follows `BackgroundSchedulePool`:
+
+- `schedule T;` marks the task scheduled. A scheduled task runs once, on a free thread of its pool.
+  Scheduling it again before it runs does nothing more.
+- A schedule while it runs makes it run once more after this run.
+- A task never runs on two threads at once.
+- `deactivate T;` waits for a run in progress to end. After it, no run begins, and `schedule` does
+  nothing, until `activate T;` or `activate_and_schedule T;`.
+- `schedule T after D;` runs it `D` ticks later, unless something schedules it sooner.
+
+A pool's `threads T` bounds how many tasks run at once. A task with no `on POOL` has a thread of its
+own. The body may not `return`, `break` or `continue`. `task.dg` checks each of these.
+
+## Thread pools
+
+`pool NAME threads T queue Q;` with `job` items is a `ThreadPool`: `T` worker threads and a queue
+of at most `Q` jobs waiting. `submit` adds a job to the queue. When the queue is full, the job is
+rejected: `submit JOB(e);` breaks an assertion named `CANNOT_SCHEDULE_TASK`, and
+`let ok = submit JOB(e);` makes `ok` false, an outcome the model must handle. `join POOL;` waits
+until no job is queued and none runs. A worker takes jobs in the order they were queued. A job's
+argument is one integer, `x: u64` or a smaller unsigned type.
+
+## Callbacks from a foreign thread
+
+`events NAME capacity C;` is a thread that the model does not own, such as Keeper's event thread.
+`fire CB(e);` queues `CB` on it, and it runs the callbacks one at a time in order. More than `C`
+queued at once is an assertion: raise `C` until the model never reaches it.
+
+`fire CB(e) inline;` runs the callback's body right there, on the thread that fires it, under every
+lock that thread holds. That is synchronous delivery, as when a session's finalize calls the watch
+callbacks while it holds the sessions mutex. Because it is the same code under the same locks, the
+checker finds a lock-order deadlock between the callback and the rest of the program
+(`callback.dg`), and the level rules check it like any other code. A callback that fires itself
+inline is refused at 16 levels deep.
+
+## How it is built, and what that costs
+
+All the host state is one `shared __host: Mutex<[u64; N]> level 0`: a word per thread, task,
+condition variable, pool and events object. Every host statement takes it for one step and never
+waits on another lock while it holds it, so it is a leaf. Level 0 lets it be taken under any lock of
+level 1 or more, the convention of an effect's spec. A program that takes a host statement under a
+lock of level 0 is refused by the level rules, so give such a lock level 1.
+
+The lock steps of the idle clock are whole, one step for each tick, so a tick does not add
+interleavings of its own. A model without any host form is not changed at all.
+
+## What is checked and what is not
+
+- **Explored.** Every host form is checked by `danger check` and `danger test`, over every schedule
+  of the model's values. `danger audit` skips the code the host forms generate, and breaks only
+  the program's own decisions.
+- **Not proved.** `danger prove` refuses a model with host forms, because the generated code uses
+  `me` and array writes the prover does not translate. The prover treats an `idle` proc as unfair,
+  which is sound, but in practice it does not get that far.
+- **Native builds.** The clock is `#[model]`: in a native build timers never fire, and `sleep` and
+  timed waits wait for a notify alone. The other forms build natively as the locks and loops they
+  expand to, which is a model of the C++, not a replacement for it.
+- **Limits.** A job's or callback's argument is one integer. `wait` is one per `lock` block. The
+  interpreter does not run `danger_rt::quiet()`, so a model with a clock is checked by the
+  compiled checker.

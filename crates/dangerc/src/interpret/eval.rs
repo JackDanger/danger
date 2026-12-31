@@ -601,7 +601,16 @@ impl<'p, 'o> Machine<'p, 'o> {
             Node::Const(value) => value.clone(),
             Node::Local(k) => self.slots[self.base + k].clone(),
             Node::Global(k) => self.global(*k)?,
-            Node::Ref(on) => Value::Ref(self.place(on)?),
+            // `&mut list[..]` must reach the list: a copy of the part would take writes that
+            // the list never sees. A reference to a smaller part is left to rustc.
+            Node::Ref(on) => match on.as_ref() {
+                Node::Index(list, k) if matches!(**k, Node::Range(None, None, false)) => {
+                    let p = self.place(list)?;
+                    Value::Ref(self.follow(p)?)
+                }
+                Node::Index(_, k) if matches!(**k, Node::Range(..)) => return stop("a reference to a part of a list"),
+                _ => Value::Ref(self.place(on)?),
+            },
             Node::Deref(_) | Node::Field(..) | Node::Index(..) => {
                 let p = self.place(node)?;
                 self.at(&p)?.clone()

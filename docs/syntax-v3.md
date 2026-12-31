@@ -103,7 +103,7 @@ cline       := "column" STRING ":" IDENT "[" IDENT "]" ["when" IDENT cmp INT {"&
 
 proc        := "proc" IDENT [index] {modifier} {clause} block
 index       := "[" IDENT "in" expr "]"
-modifier    := "daemon" | "unfair" | "dormant" | mailbox
+modifier    := "daemon" | "unfair" | "dormant" | "idle" | mailbox
 mailbox     := "mailbox" "<" type ["," "reply" type] ">" ["(" discipline {"," discipline} ")"]
 discipline  := "unordered" | "lossy" | "duplicating"
 
@@ -119,7 +119,7 @@ timeout     := "else" ["after" expr] "=>" block
 invariant   := "invariant" IDENT ":" expr ";"
 transition  := "transition" IDENT ":" expr ";"
 property    := "property" IDENT ["for" IDENT "in" expr] ":" temporal ";"
-temporal    := promise ["within" expr]
+temporal    := promise ["within" expr ["ticks"]]
              | "eventually" "always" expr
 promise     := expr "leads_to" expr
              | "eventually" expr
@@ -169,6 +169,11 @@ clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "tot
 | `fair weak A;`, `fair strong A;` | Fairness on a named action. |
 | `durable`, `volatile`, `crash epochs`, `fsync failures`, `recovery` in a spec | Declare words, a crash bound, and an optional flush-failure bound. End an action or recovery step with `fsync();`, `fsync(w1, w2);`, or `fsync(...) else { .. }` to flush all or selected durable words and model failed flushes. A crash may interrupt recovery between `step` blocks. See [storage specifications](formal-analysis.md#storage-specifications). |
 | `spec`, `refines`, `monitor`, `model`, `expect` | As v2. `model` may hold `constraint EXPR;`, which reads what an invariant reads and never a mailbox or a lock's owner, so both atomicity modes prune alike (`proofs/src/Stuttering.antt`, `constraints_agree`). Verdicts gain `race` and `leak`. |
+
+An `idle` proc moves only in a state where no fair, non-idle proc can, and `within K ticks` bounds a
+`leads_to` by the steps of the idle `clock` rather than by all steps. Both serve the host forms,
+`clock`, `condvar`, `task`, `pool`, `job`, `events` and `callback`, which [host.md](host.md)
+describes with their statements.
 
 `#[model]` and `#[native]` keep an item in one build. `#[inductive]` on an `invariant` asks for the
 proof obligations of [proved invariants](#beyond-the-bounds). `#[total]` applies to a `proc`,
@@ -398,7 +403,9 @@ valid Rattle. "`.dg` only" means the sequence is a valid, if useless, Rattle exp
 | `forall`, `exists` | word, then an identifier, then `in` | expression start, anywhere |
 | `until`, `leads_to`, `within`, `from`, `when`, `observes`, `level`, `reply`, `after` | word, at a point where an expression or type has just ended | inside a Danger form |
 | `invariant`, `measure` | word, then `{`, after a loop's head | loop clause, anywhere |
-| `daemon`, `unfair`, `dormant`, `mailbox`, `var`, `state`, `start`, `hot`, `entry`, `on`, `defer`, `action`, `always`, `eventually`, `constraint`, `weak`, `strong`, the orderings, the disciplines, the verdicts | word | inside a Danger form whose grammar is not Rattle's block grammar |
+| `clock`, `condvar`, `pool`, `task`, `job`, `events`, `callback` | word, then an identifier or `;` | item start, `.dg` only ([host.md](host.md)) |
+| `sleep`, `wait`, `notify_one`, `notify_all`, `schedule`, `deactivate`, `activate`, `activate_and_schedule`, `submit`, `join`, `fire` | word, then `for` or a declared host object | statement start, `.dg` only |
+| `daemon`, `unfair`, `dormant`, `idle`, `mailbox`, `var`, `state`, `start`, `hot`, `entry`, `on`, `defer`, `action`, `always`, `eventually`, `constraint`, `weak`, `strong`, the orderings, the disciplines, the verdicts | word | inside a Danger form whose grammar is not Rattle's block grammar |
 
 `ghost`, `requires`, `ensures`, `else`, `in`, `for`, `if`, `let`, `self` are Rattle keywords and
 keep their meaning. Three v2 forms could not meet the two-token rule and changed:

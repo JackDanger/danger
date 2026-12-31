@@ -27,7 +27,7 @@ pub mod trace;
 
 #[doc(hidden)]
 pub use check::audit;
-pub use check::{check, fine, splits_locks, Invariant, LeadsTo, Model, Options, Refinement, RefinementOf, Status, Transition};
+pub use check::{check, fine, quiet, splits_locks, Invariant, LeadsTo, Model, Options, Refinement, RefinementOf, Status, Transition};
 pub use int::Int;
 pub use net::{History, Net, Pending};
 pub use oracle::Oracle;

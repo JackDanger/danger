@@ -93,7 +93,7 @@ fn rewrite_temporal(t: &mut Temporal, ints: &BTreeSet<String>, line: u32) {
         Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => {
             *p = rewrite_expr(p, ints, false, line).0;
         }
-        Temporal::Within { formula, .. } => {
+        Temporal::Within { formula, .. } | Temporal::WithinTicks { formula, .. } => {
             rewrite_temporal(formula, ints, line);
         }
     }

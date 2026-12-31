@@ -20,6 +20,7 @@ mod faults;
 mod network;
 mod storage;
 mod restarts;
+mod host;
 
 const RUST_ITEMS: &[&str] = &["use", "const", "static", "type", "struct", "enum", "fn", "impl", "trait", "mod", "extern"];
 
@@ -41,6 +42,8 @@ struct Parser {
     inline: Option<Inline>,
     not_inlined: Vec<Error>,
     deprecations: Vec<Deprecation>,
+    /// The procs that were declared `idle`.
+    idle: BTreeSet<String>,
 }
 
 /// The function whose body is being parsed into the process that calls it.
@@ -152,6 +155,7 @@ fn written_with(tokens: Vec<Token>, allow_contract_mangled: bool) -> Result<Prog
     // After the test for reserved names, which the items that effects need take.
     let (tokens, effects) = effects::expand(tokens)?;
     let (tokens, restarts) = restarts::expand(tokens)?;
+    let tokens = host::expand(tokens)?;
     let tokens = flatten(tokens)?;
     let functions = Rc::new(Functions::of(&tokens));
     let names = tokens.iter().filter(|t| t.is_ident()).map(|t| t.text.clone()).collect();
@@ -421,6 +425,10 @@ fn written_with(tokens: Vec<Token>, allow_contract_mangled: bool) -> Result<Prog
         }
     }
     program.not_inlined = std::mem::take(&mut p.not_inlined);
+    program.idle = std::mem::take(&mut p.idle);
+    // An idle proc's step is whole, as the environment's is: a tick takes and releases its lock in
+    // one step, so that each step of it is one tick.
+    program.procs.iter_mut().filter(|proc| program.idle.contains(&proc.name)).for_each(|proc| proc.environment = true);
     program.not_inlined.extend(misplaced_calls(&program, &p.functions));
     let monitors: Vec<String> = program.monitors.iter().map(|m| m.name.clone()).collect();
     for m in &program.monitors {
@@ -1372,12 +1380,15 @@ impl Parser {
                 "daemon" => proc.daemon = true,
                 "unfair" => proc.unfair = true,
                 "dormant" => proc.dormant = true,
+                "idle" => {
+                    self.idle.insert(proc.name.clone());
+                }
                 "strong" => {
                     return Err(Error::at(at, format!("v2's `strong` modifier is an item in v3: `fair strong {};`", proc.name)))
                 }
                 "mailbox" => proc.mailbox = Some(self.mailbox(at)?),
                 other => {
-                    return Err(Error::at(at, format!("unknown modifier `{other}`: expected daemon, unfair, dormant or mailbox<M>(..)")))
+                    return Err(Error::at(at, format!("unknown modifier `{other}`: expected daemon, unfair, dormant, idle or mailbox<M>(..)")))
                 }
             }
         }
@@ -1853,6 +1864,10 @@ impl Parser {
         let formula = match steps {
             Some(_) if matches!(formula, Temporal::EventuallyAlways { .. }) => {
                 return Err(Error::at(line, format!("property `{name}`: `eventually always P` has no `within`, as it promises no one state")));
+            }
+            Some(mut ticks) if ticks.last().is_some_and(|t| t.is("ticks")) && ticks.len() > 1 => {
+                ticks.pop();
+                Temporal::WithinTicks { formula: Box::new(formula), ticks }
             }
             Some(steps) => Temporal::Within { formula: Box::new(formula), steps },
             None => formula,

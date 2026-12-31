@@ -316,6 +316,7 @@ enum NormTemporal<'a> {
     Eventually(Vec<&'a str>),
     EventuallyAlways(Vec<&'a str>),
     Within(Box<NormTemporal<'a>>, Vec<&'a str>),
+    WithinTicks(Box<NormTemporal<'a>>, Vec<&'a str>),
 }
 
 fn norm_temporal(t: &Temporal) -> NormTemporal<'_> {
@@ -325,6 +326,7 @@ fn norm_temporal(t: &Temporal) -> NormTemporal<'_> {
         Temporal::Eventually { p } => NormTemporal::Eventually(norm_tokens(p)),
         Temporal::EventuallyAlways { p } => NormTemporal::EventuallyAlways(norm_tokens(p)),
         Temporal::Within { formula, steps } => NormTemporal::Within(Box::new(norm_temporal(formula)), norm_tokens(steps)),
+        Temporal::WithinTicks { formula, ticks } => NormTemporal::WithinTicks(Box::new(norm_temporal(formula)), norm_tokens(ticks)),
     }
 }
 
