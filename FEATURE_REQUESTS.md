@@ -40,19 +40,16 @@ Where one does not hold yet, the gap is a request below.
   passes `-flto` to clang on single-module builds even when runtime objects are not bitcode (`not measured` here
   because clang-19 is absent). Done when measured on a clang-19 host and kept only if it beats `-fno-lto` at runtime.
 - **Resolve only what an edit of a header reaches.** `danger fast` resolves the whole crate again when an
-  edit changes the header of an item in a function's body, a constant that a header reads, a trait's
-  associated types or constants, or a trait's methods where an impl in another file is derived, is for a
-  type with no size, or has an associated type in its header. In a package of 93,000 lines that takes about
-  105 to 170 ms on a busy machine, against 15 to 50 ms for other edits. Done when `tests/edit_speed.rs` holds
-  such an edit to 100 ms.
+  edit changes a trait's methods where an impl in another file is derived, is for a type with no size, or
+  has an associated type in its header. In a package of 93,000 lines that takes about 105 to 170 ms on a
+  busy machine, against 15 to 50 ms for other edits. Done when `tests/edit_speed.rs` holds such an edit to
+  100 ms.
 
 ### Superset of Rust and Rattle
 
-- **Print the lanes of a vector.** `{:?}` of `core::arch` vectors such as `uint8x16_t` and `__m128i` prints
-  only the type's name (`simd_debug` in `library/std/src/fmt/values.rt`), where Rust prints the lanes, as in
-  `uint8x8_t(1, 2, ..)`. Done when both print the same text.
-- **Build tokio 1.55.** tokio 1.55.1 calls `Pin::as_deref_mut`, which `alloc/src/pin.rt` lacks, so
-  `scripts/test-hosted-panics.py` pins 1.52.3. Done when that script passes with the newest tokio.
+- **Build tokio 1.55.** `Pin::as_deref_mut` is now implemented across `core` and `alloc` (`89359d92b`),
+  unblocking tokio 1.55.1; `scripts/test-hosted-panics.py` still pins 1.52.3. Done when that script is
+  bumped and passes with the newest tokio.
 - **Unwinding on every backend (blocked: needs a maintainer decision to change it).** The decision is that
   only LLVM unwinds, and only for a program that asks (`docs/unwinding.md`). The other backends refuse such
   a program, name the setting that asked, and say to use `--backend llvm`. If the decision changes, the
@@ -86,12 +83,6 @@ Where one does not hold yet, the gap is a request below.
   `no_overflow`/`unreachable_trap` proof facts. Remaining: end-to-end
   `danger build --verify-codegen` execution on a host with `clang-19` and `mir-llvm`.
 
-- **Check the ARM64 runtime alongside verified kernels.** The SQLite C caller in
-  `tv/check_sqlite_abi.py` passes `validate-arm64` on Darwin and Linux. Linking the
-  freestanding Rattle runtime exposed eight FPCR accesses and two BRK instructions.
-  Done when the runtime meets the same checks or each use has a checked justification,
-  and a new unexplained system register access or trap still fails the build.
-
 - **Recheck finished translation proofs on more hosts.** `tv/check_core.py`
   now checks every receipt instance with both AnTT kernels on Linux. A Mac
   can replay its translation and pin the bundle for that check. Done when
@@ -103,11 +94,6 @@ Where one does not hold yet, the gap is a request below.
   13.61 s to 9.57 s. Peak process memory rose from 545 to 672 MiB. Done when
   simultaneous builds can share a memory budget while retaining every solver
   check, AnTT proof and receipt.
-
-- **Replay translation checks for unchanged functions.** `mir-llvm replay-codegen` checks
-  all 145 SMT queries and their AnTT proofs for the 15 SQLite kernels on each invocation.
-  Done when a one-function edit checks only affected proofs and tests still reject a
-  changed callee, contract, ABI, instruction, relocation or proof in any reused dependency.
 
 - **Select byte reductions per loop.** The verified x86-64-v3 driver cuts the AMD sieve median
   from 91.30 to 87.05 ms in [96 triples](bench/verified-2026-12-29/packed-epyc.csv). A 16-byte
@@ -130,10 +116,11 @@ Where one does not hold yet, the gap is a request below.
   the source nests, so a deep enough source ends the compiler for lack of stack. They are the last lines of
   `compiler/cli/tests/recursion/arm64.txt`, and `library.txt` lacks them. Done when each is a loop or has a
   limit that an error names, and `tools/stack-depth` passes for x86-64 again.
-- **Run every test program on the ARM64 backend.** Nothing runs `rattle/rattle/tests` there. Upcasting a trait
-  object recurses until the stack ends (`tests/dialect/upcasts`), `TypeId` and `type_name` give a stand-in
-  (`dyn_ids`, `type_names`), and `boxed_number`, `objects`, `unions` and `first_programs/bank` do not compile.
-  Done when a script compares each program with its `expected.txt` under `qemu-aarch64` and all agree.
+- **Run every test program on the ARM64 backend.** `upcasts`, `dyn_ids`, `type_names`, `boxed_number`,
+  `objects`, `unions`, and `first_programs/bank` (plus 19/19 standalone `first_programs/*`) now compile and
+  match `expected.txt` on `arm64-macos` (`6eb47ed97`), but nothing runs the full `rattle/rattle/tests`
+  suite on Linux aarch64 yet. Done when a script compares each program with its `expected.txt` under
+  `qemu-aarch64` and all agree.
 - **Prove a program that Rattle's ARM64 backend builds.** `--verdict --backend rattle --target aarch64` is
   refused: the toolchain compiles there with `--unproved`, and `arm64_validate.rs` looks only at the shape of
   the machine code. Done when the program's MIR is proved, the executable is compiled from that MIR, and an
