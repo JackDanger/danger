@@ -165,7 +165,7 @@ fn scalars(system: &System<'_>, now: &View) -> Vec<Leaf> {
         let signed = matches!(system.world.constants.get(name), Some(super::super::eval::Val::Int { signed: true, .. }));
         out.push(Leaf { name: Name::Param(name.clone()), t: *t, shape: Shape::Int(0, signed) });
     }
-    for (name, (t, shape)) in now.globals.iter().filter(|(n, _)| !hidden(system, n)) {
+    for (name, (t, shape)) in now.globals.iter().filter(|(n, l)| !hidden(system, n) && l.1 != Shape::MathInt) {
         out.push(Leaf { name: Name::Global(name.clone()), t: *t, shape: *shape });
     }
     for (k, slot) in now.slots.iter().enumerate() {
@@ -173,7 +173,7 @@ fn scalars(system: &System<'_>, now: &View) -> Vec<Leaf> {
         if system.world.procs[system.state.slots[k].set].symbolic {
             out.push(Leaf { name: Name::Index(k), t: index, shape: Shape::Int(64, false) });
         }
-        for (name, (t, shape)) in slot.locals.iter().filter(|(n, l)| l.0 != index && !ghostly(n)) {
+        for (name, (t, shape)) in slot.locals.iter().filter(|(n, l)| l.0 != index && !ghostly(n) && l.1 != Shape::MathInt) {
             out.push(Leaf { name: Name::Local(k, name.clone()), t: *t, shape: *shape });
         }
     }

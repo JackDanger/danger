@@ -59,6 +59,7 @@ impl Guesses<'_> {
                         out.extend([Order::Eq, Order::Ne].map(|op| Atom::Compare(op, a.clone(), c.clone())));
                     }
                 }
+                Shape::MathInt => {}
             }
         }
         let every: Vec<&(Word, Shape)> = words.iter().chain(beside).collect();
@@ -213,6 +214,7 @@ fn turns(all: &mut Guesses<'_>, terms: &Terms, whos: &[(Who, usize)], globals: &
             let rest: Vec<Atom> = globals.iter().filter(|(w, _)| w != word).flat_map(|(w, s)| match s {
                 Shape::Bool => vec![Atom::Is(w.clone(), true), Atom::Is(w.clone(), false)],
                 Shape::Int(..) => [0, 1].map(|n| Atom::Compare(Order::Eq, w.clone(), Word::Number(n))).to_vec(),
+                Shape::MathInt => Vec::new(),
             }).collect();
             for at in all.places(*slot) {
                 for (atom, late) in rest.iter().flat_map(|a| late.iter().map(move |l| (a, l))) {

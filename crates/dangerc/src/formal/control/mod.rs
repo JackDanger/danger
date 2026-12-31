@@ -1239,8 +1239,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// suggests one only if neither that nor what small runs show ends in a proof.
     fn advise(&mut self, tried: &Tried, pinned: &[String], seeds: Option<&Seeds>, on: bool) -> Result<Turn, Halt> {
         let turn = self.follow(tried, pinned, seeds, on)?;
-        let priced = !self.job.program.params.is_empty()
-            && self.goals.iter().any(|g| g.expr.iter().any(|t| t.is("*") || t.is("wrapping_mul")));
+        let priced = self.goals.iter().any(|g| g.expr.iter().any(|t| t.is("*") || t.is("wrapping_mul")));
         if (!on && !priced) || matches!(turn, Turn::Proves(_) | Turn::Refutes(..)) {
             return Ok(turn);
         }

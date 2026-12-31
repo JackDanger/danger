@@ -44,9 +44,10 @@ enum Context {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Column {
     word: Word,
-    /// The width, or 1 for a flag.
+    /// The width, or 1 for a flag, or 0 for an unbounded `Int`.
     width: u32,
     signed: bool,
+    math_int: bool,
     param: bool,
 }
 
@@ -65,8 +66,8 @@ struct Table {
     /// The values that the element of a [`Context::Cell`] had, and whether it is a flag.
     elements: BTreeSet<u64>,
     flag: bool,
-    rows: Vec<Vec<u64>>,
-    seen: HashSet<Vec<u64>>,
+    rows: Vec<Vec<i128>>,
+    seen: HashSet<Vec<i128>>,
 }
 
 fn element(array: &str) -> Word {
@@ -115,7 +116,18 @@ impl Search<'_, '_> {
                         }
                         table.elements.insert(self.terms.word(element, &mut memo, &mut Value::zero));
                     }
-                    let row: Vec<u64> = part.terms.iter().map(|t| self.terms.word(*t, &mut memo, &mut Value::zero)).collect();
+                    let row: Vec<i128> = part
+                        .terms
+                        .iter()
+                        .zip(&table.columns)
+                        .map(|(t, col)| {
+                            if col.math_int {
+                                self.terms.value(*t, &mut memo, &mut Value::zero).int()
+                            } else {
+                                i128::from(self.terms.word(*t, &mut memo, &mut Value::zero))
+                            }
+                        })
+                        .collect();
                     if table.seen.insert(row.clone()) {
                         table.rows.push(row);
                     }
@@ -129,8 +141,7 @@ impl Search<'_, '_> {
         for table in &tables {
             let found = relations(&table.columns, &table.rows).into_iter().chain(bounds(&table.columns, &table.rows, all.then_some(&numbers)));
             let mut found: Vec<Atom> = found.filter(|a| !always.contains(a)).collect();
-            if table.context == Context::Always && !self.system.params.is_empty() {
-                // Only try prices that a claim involving multiplication names.
+            if table.context == Context::Always {
                 let prices: BTreeSet<&str> = self.goals.iter()
                     .filter(|g| g.expr.iter().any(|t| t.is("*") || t.is("wrapping_mul")))
                     .flat_map(|g| g.expr.iter().map(|t| t.text.as_str()))
@@ -177,8 +188,9 @@ impl Search<'_, '_> {
         let system = self.system;
         let seen = watched(&mut self.terms, system, &system.state);
         let column = |word: Word, shape: Shape, param| match shape {
-            Shape::Bool => Some(Column { word, width: 1, signed: false, param }),
-            Shape::Int(width, signed) if width <= 64 => Some(Column { word, width, signed, param }),
+            Shape::Bool => Some(Column { word, width: 1, signed: false, math_int: false, param }),
+            Shape::Int(width, signed) if width <= 64 => Some(Column { word, width, signed, math_int: false, param }),
+            Shape::MathInt => Some(Column { word, width: 0, signed: true, math_int: true, param }),
             Shape::Int(..) => None,
         };
         let simple = |name: &str| !name.contains(".unwrap") && !name.contains(" variant");
@@ -229,7 +241,7 @@ impl Search<'_, '_> {
                 for (array, row) in &own.arrays {
                     let array = format!("{OWN}{array}");
                     let mut beside: Vec<Column> = column(element(&array), row.shape, false).into_iter().collect();
-                    beside.push(Column { word: Word::Cell(0), width: 64, signed: false, param: false });
+                    beside.push(Column { word: Word::Cell(0), width: 64, signed: false, math_int: false, param: false });
                     beside.extend(locals.iter().chain(&shared).cloned());
                     beside.truncate(BESIDE);
                     let ends = [None].into_iter().chain(indexes.iter().cloned().map(Some));
@@ -240,19 +252,25 @@ impl Search<'_, '_> {
         let mut out = Vec::new();
         for (context, slots, mut columns) in tables {
             for divisor in divisors.iter().filter(|_| !matches!(context, Context::Cell(..))) {
-                let wide = |c: &&Column| !c.param && c.width > 1 && matches!(c.word, Word::Global(_) | Word::Local(..));
+                let wide = |c: &&Column| !c.param && !c.math_int && c.width > 1 && matches!(c.word, Word::Global(_) | Word::Local(..));
                 let rests: Vec<Column> = columns.iter().filter(wide).map(|c| Column { word: Word::Op(Arith::Rem, Box::new(c.word.clone()), Box::new(divisor.clone())), ..c.clone() }).collect();
                 columns.extend(rests);
             }
-            let mut read = |slot: Option<usize>, word: &Word, width: u32, is_signed: bool, cell: &[T]| {
+            let mut read = |slot: Option<usize>, word: &Word, col: &Column, cell: &[T]| {
                 let picked: Vec<usize> = slot.into_iter().collect();
-                let shape = if width == 1 { Shape::Bool } else { Shape::Int(width, is_signed) };
+                let shape = if col.math_int {
+                    Shape::MathInt
+                } else if col.width == 1 {
+                    Shape::Bool
+                } else {
+                    Shape::Int(col.width, col.signed)
+                };
                 Reader { system, view: &seen, picked: &picked, cells: cell, told: None }.word(&mut self.terms, word, Some(shape)).filter(|(_, s)| *s == shape).map(|(t, _)| t)
             };
-            columns.retain(|c| slots.iter().all(|s| read(*s, &c.word, c.width, c.signed, &[0]).is_some()));
+            columns.retain(|c| slots.iter().all(|s| read(*s, &c.word, c, &[0]).is_some()));
             columns.truncate(COLUMNS);
             let Context::Cell(_, _, array, end) = &context else {
-                let parts = slots.iter().map(|s| Part { slot: *s, terms: columns.iter().filter_map(|c| read(*s, &c.word, c.width, c.signed, &[])).collect(), cell: None }).collect();
+                let parts = slots.iter().map(|s| Part { slot: *s, terms: columns.iter().filter_map(|c| read(*s, &c.word, c, &[])).collect(), cell: None }).collect();
                 out.push(Table { context, columns, parts, elements: BTreeSet::new(), flag: false, rows: Vec::new(), seen: HashSet::new() });
                 continue;
             };
@@ -302,6 +320,12 @@ impl Search<'_, '_> {
 
 /// Words added up less others, at the width that all of them have, or at 64 bits.
 fn sum(columns: &[Column], more: &[usize], less: &[usize]) -> Word {
+    if more.iter().chain(less).any(|k| columns[*k].math_int) {
+        return match (more, less) {
+            ([one], []) => columns[*one].word.clone(),
+            _ => Word::Sum(more.iter().map(|k| columns[*k].word.clone()).collect(), less.iter().map(|k| columns[*k].word.clone()).collect()),
+        };
+    }
     let mut all = more.iter().chain(less).map(|k| columns[*k].width);
     let first = all.next().unwrap_or(64);
     let same = first > 1 && all.all(|w| w == first);
@@ -354,17 +378,20 @@ fn fits_signed(width: u32, v: i128) -> bool {
     v >= i128::from(min_signed(width)) && v <= i128::from(max_signed(width))
 }
 
-fn field(c: &Column, raw: u64) -> u64 {
-    if c.signed {
-        let v = signed(c.width, raw);
+fn field(c: &Column, raw: i128) -> u64 {
+    if c.math_int {
+        let p = i128::from(PRIME);
+        ((raw % p + p) % p) as u64
+    } else if c.signed {
+        let v = signed(c.width, raw as u64);
         if v >= 0 { (v as u64) % PRIME } else { (PRIME - (v.unsigned_abs() % PRIME)) % PRIME }
     } else {
-        raw % PRIME
+        (raw as u64) % PRIME
     }
 }
 
 /// A basis of the linear relations that every row meets, each as a factor for every column.
-fn vanishing(columns: &[Column], rows: &[Vec<u64>]) -> Vec<Vec<u64>> {
+fn vanishing(columns: &[Column], rows: &[Vec<i128>]) -> Vec<Vec<u64>> {
     let Some(first) = rows.first() else { return Vec::new() };
     let first: Vec<u64> = first.iter().enumerate().map(|(k, v)| field(&columns[k], *v)).collect();
     let mut basis: Vec<(usize, Vec<u64>)> = Vec::new();
@@ -418,13 +445,52 @@ fn small(relation: &[u64]) -> Option<(Vec<usize>, Vec<usize>)> {
     })
 }
 
-fn relations(columns: &[Column], rows: &[Vec<u64>]) -> Vec<Atom> {
+fn row_math_diff(row: &[i128], more: &[usize], away: &[usize]) -> Option<i128> {
+    let mut acc = 0i128;
+    for &k in more {
+        acc = acc.checked_add(row[k])?;
+    }
+    for &k in away {
+        acc = acc.checked_sub(row[k])?;
+    }
+    Some(acc)
+}
+
+fn relations(columns: &[Column], rows: &[Vec<i128>]) -> Vec<Atom> {
     let Some(first) = rows.first() else { return Vec::new() };
     let mut out = Vec::new();
     for relation in vanishing(columns, rows) {
         let Some((mut more, mut away)) = small(&relation) else { continue };
         let every: BTreeSet<usize> = more.iter().chain(&away).copied().collect();
-        if every.is_empty() || every.iter().all(|k| columns[*k].param) || every.len() == 1 && columns[*every.first().unwrap()].width == 1 {
+        if every.is_empty() || every.iter().all(|k| columns[*k].param) || every.len() == 1 && !columns[*every.first().unwrap()].math_int && columns[*every.first().unwrap()].width == 1 {
+            continue;
+        }
+        let any_math = every.iter().any(|k| columns[*k].math_int);
+        let all_math = every.iter().all(|k| columns[*k].math_int);
+        if any_math && !all_math {
+            continue;
+        }
+        if all_math {
+            let Some(mut diff) = row_math_diff(first, &more, &away) else { continue };
+            if more.is_empty() || (!away.is_empty() && diff < 0) {
+                std::mem::swap(&mut more, &mut away);
+                let Some(neg) = diff.checked_neg() else { continue };
+                diff = neg;
+            }
+            if !rows.iter().all(|row| row_math_diff(row, &more, &away) == Some(diff)) {
+                continue;
+            }
+            let Ok(apart) = u64::try_from(diff) else { continue };
+            let atom = if away.is_empty() {
+                Atom::Compare(Order::Eq, sum(columns, &more, &[]), Word::Number(apart))
+            } else if apart == 0 {
+                Atom::Compare(Order::Eq, sum(columns, &more, &[]), sum(columns, &away, &[]))
+            } else if let ([a], [b]) = (&more[..], &away[..]) {
+                Atom::Compare(Order::Eq, columns[*a].word.clone(), plus(columns[*b].word.clone(), apart))
+            } else {
+                Atom::Compare(Order::Eq, sum(columns, &more, &[]), plus(sum(columns, &away, &[]), apart))
+            };
+            out.push(atom);
             continue;
         }
         let any_signed = every.iter().any(|k| columns[*k].signed);
@@ -437,7 +503,7 @@ fn relations(columns: &[Column], rows: &[Vec<u64>]) -> Vec<Atom> {
             if !every.iter().all(|k| columns[*k].width == width) {
                 continue;
             }
-            let total = |of: &[usize]| of.iter().map(|k| i128::from(signed(width, first[*k]))).sum::<i128>();
+            let total = |of: &[usize]| of.iter().map(|k| i128::from(signed(width, first[*k] as u64))).sum::<i128>();
             if more.is_empty() || (!away.is_empty() && total(&more) < total(&away)) {
                 std::mem::swap(&mut more, &mut away);
             }
@@ -447,7 +513,7 @@ fn relations(columns: &[Column], rows: &[Vec<u64>]) -> Vec<Atom> {
             }
             mask(width, diff as i64)
         } else {
-            let total = |of: &[usize]| of.iter().map(|k| u128::from(first[*k])).sum::<u128>();
+            let total = |of: &[usize]| of.iter().map(|k| u128::from(first[*k] as u64)).sum::<u128>();
             if more.is_empty() || total(&more) < total(&away) {
                 std::mem::swap(&mut more, &mut away);
             }
@@ -476,55 +542,183 @@ fn relations(columns: &[Column], rows: &[Vec<u64>]) -> Vec<Atom> {
     out
 }
 
+fn lift_math_word(c: &Column) -> Word {
+    if c.math_int { c.word.clone() } else { Word::AsInt(Box::new(c.word.clone())) }
+}
+
+fn has_product(a: &Atom) -> bool {
+    let product = |w: &Word| matches!(w, Word::Op(Arith::Times, ..));
+    matches!(a, Atom::Compare(Order::Eq, x, y) if x.any(&product) || y.any(&product))
+}
+
+fn has_as_int(w: &Word) -> bool {
+    w.any(&|x| matches!(x, Word::AsInt(..)))
+}
+
+fn is_math_atom(a: &Atom, columns: &[Column]) -> bool {
+    let checks = |w: &Word| {
+        w.any(&|x| {
+            matches!(x, Word::AsInt(..)) || columns.iter().any(|c| c.math_int && c.word == *x)
+        })
+    };
+    match a {
+        Atom::Compare(_, x, y) => checks(x) || checks(y),
+        _ => false,
+    }
+}
+
+fn products_math_int(columns: &[Column], rows: &[Vec<i128>], prices: &BTreeSet<&str>) -> Vec<Atom> {
+    let Some(first) = rows.first() else { return Vec::new() };
+    let varies = |k: usize| rows.iter().any(|row| row[k] != first[k]);
+    let eligible_global = |c: &Column| !c.param && matches!(c.word, Word::Global(_)) && (c.math_int || (!c.signed && c.width > 1));
+    let globals: Vec<usize> = columns.iter().enumerate()
+        .filter(|(k, c)| eligible_global(c) && varies(*k))
+        .map(|(k, _)| k)
+        .take(8)
+        .collect();
+    if globals.is_empty() || !globals.iter().any(|&k| columns[k].math_int) {
+        return Vec::new();
+    }
+    let lifted_globals: Vec<Column> = globals.iter().map(|&k| Column {
+        word: lift_math_word(&columns[k]),
+        width: 0,
+        signed: true,
+        math_int: true,
+        param: false,
+    }).collect();
+    let mut found = Vec::new();
+    let has_bv_global = globals.iter().any(|&k| !columns[k].math_int);
+    if has_bv_global {
+        let base_rows: Vec<Vec<i128>> = rows.iter().map(|row| globals.iter().map(|&k| row[k]).collect()).collect();
+        for atom in relations(&lifted_globals, &base_rows) {
+            if let Atom::Compare(Order::Eq, x, y) = &atom {
+                let touches_as_int = has_as_int(x) || has_as_int(y);
+                let touches_math = globals.iter().filter(|&&k| columns[k].math_int).any(|&k| {
+                    let w = &columns[k].word;
+                    x.any(&|t| t == w) || y.any(&|t| t == w)
+                });
+                if touches_as_int && touches_math {
+                    found.push(atom);
+                }
+            }
+        }
+    }
+    if prices.is_empty() {
+        return found;
+    }
+    let price_cols: Vec<usize> = columns.iter().enumerate()
+        .filter(|(k, c)| (c.math_int || (!c.signed && c.width > 1)) && matches!(&c.word, Word::Param(name) if prices.contains(name.as_str())) && varies(*k))
+        .map(|(k, _)| k)
+        .take(2)
+        .collect();
+    let mut run_for = |selected: &[usize]| {
+        let mut cols = lifted_globals.clone();
+        for &p in selected {
+            let p_word = lift_math_word(&columns[p]);
+            for g in &lifted_globals {
+                cols.push(Column {
+                    word: Word::Op(Arith::Times, Box::new(p_word.clone()), Box::new(g.word.clone())),
+                    width: 0,
+                    signed: true,
+                    math_int: true,
+                    param: false,
+                });
+            }
+        }
+        let mut samples = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut out: Vec<i128> = globals.iter().map(|&k| row[k]).collect();
+            for &p in selected {
+                let pv = row[p];
+                for &k in &globals {
+                    let Some(prod) = row[k].checked_mul(pv) else { return };
+                    out.push(prod);
+                }
+            }
+            samples.push(out);
+        }
+        for atom in relations(&cols, &samples) {
+            if has_product(&atom) && !found.contains(&atom) {
+                found.push(atom);
+            }
+        }
+    };
+    for &p in &price_cols {
+        run_for(&[p]);
+    }
+    if price_cols.len() == 2 && globals.len() <= 5 {
+        run_for(&price_cols);
+    }
+    found
+}
+
 /// A parameter that changes between runs can be the cost of an operation.
 /// Give the relation finder both the count and its cost. For example, if
 /// a flush costs C per buffered item, the extra columns let it recover
 /// ios + C * buffered == acked + C * acked. The guesses go through the
 /// same refutation and inductive checks as the linear ones.
-fn products(columns: &[Column], rows: &[Vec<u64>], prices: &BTreeSet<&str>) -> Vec<Atom> {
+fn products(columns: &[Column], rows: &[Vec<i128>], prices: &BTreeSet<&str>) -> Vec<Atom> {
     let Some(first) = rows.first() else { return Vec::new() };
-    if prices.is_empty() {
-        return Vec::new();
+    let mut found = products_math_int(columns, rows, prices);
+    if !prices.is_empty() {
+        // Bound the matrix and the number of nonlinear solver questions.
+        let varies = |k: usize| rows.iter().any(|row| row[k] != first[k]);
+        let wide = |c: &Column| !c.math_int && c.width == 64 && !c.signed;
+        let globals: Vec<usize> = columns.iter().enumerate()
+            .filter(|(k, c)| wide(c) && matches!(c.word, Word::Global(_)) && varies(*k))
+            .map(|(k, _)| k).take(8).collect();
+        if !globals.is_empty() {
+            let price_cols: Vec<usize> = columns.iter().enumerate()
+                .filter(|(k, c)| wide(c) && matches!(&c.word, Word::Param(name) if prices.contains(name.as_str())) && varies(*k))
+                .map(|(k, _)| k)
+                .take(2)
+                .collect();
+            let mut run_u64 = |selected: &[usize]| {
+                let mut cols: Vec<Column> = globals.iter().map(|&k| columns[k].clone()).collect();
+                for &p in selected {
+                    let price_word = columns[p].word.clone();
+                    for &k in &globals {
+                        let c = &columns[k];
+                        cols.push(Column {
+                            word: Word::Op(Arith::Times, Box::new(price_word.clone()), Box::new(c.word.clone())),
+                            ..c.clone()
+                        });
+                    }
+                }
+                let samples: Vec<Vec<i128>> = rows.iter().map(|row| {
+                    let mut out: Vec<i128> = globals.iter().map(|&k| row[k]).collect();
+                    for &p in selected {
+                        let pv = row[p] as u64;
+                        for &k in &globals {
+                            out.push(i128::from((row[k] as u64).wrapping_mul(pv)));
+                        }
+                    }
+                    out
+                }).collect();
+                for atom in relations(&cols, &samples) {
+                    if has_product(&atom) && !found.contains(&atom) {
+                        found.push(atom);
+                    }
+                }
+            };
+            for &p in &price_cols {
+                run_u64(&[p]);
+            }
+            if price_cols.len() == 2 && globals.len() <= 5 {
+                run_u64(&price_cols);
+            }
+        }
     }
-    // Bound the matrix and the number of nonlinear solver questions.
-    let varies = |k: usize| rows.iter().any(|row| row[k] != first[k]);
-    let wide = |c: &Column| c.width == 64 && !c.signed;
-    let globals: Vec<usize> = columns.iter().enumerate()
-        .filter(|(k, c)| wide(c) && matches!(c.word, Word::Global(_)) && varies(*k))
-        .map(|(k, _)| k).take(8).collect();
-    if globals.is_empty() {
-        return Vec::new();
-    }
-    let mut found = Vec::new();
-    for (p, price) in columns.iter().enumerate()
-        .filter(|(k, c)| wide(c) && matches!(&c.word, Word::Param(name) if prices.contains(name.as_str())) && varies(*k))
-        .take(2)
-    {
-        let words = globals.iter().map(|&k| columns[k].clone());
-        let costs = words.clone().map(|c| Column {
-            word: Word::Op(Arith::Times, Box::new(price.word.clone()), Box::new(c.word.clone())),
-            ..c
-        });
-        let cols: Vec<_> = words.chain(costs).collect();
-        let samples: Vec<Vec<u64>> = rows.iter().map(|row| {
-            let counts = globals.iter().map(|&k| row[k]);
-            counts.clone().chain(counts.map(|v| v.wrapping_mul(row[p]))).collect()
-        }).collect();
-        let product = |w: &Word| matches!(w, Word::Op(Arith::Times, ..));
-        found.extend(relations(&cols, &samples).into_iter().filter(|a| {
-            matches!(a, Atom::Compare(Order::Eq, x, y) if x.any(&product) || y.any(&product))
-        }));
-    }
-    found.truncate(4);
+    found.truncate(6);
     found
 }
 
-fn eval_credit_word(w: &Word, columns: &[Column], row: &[u64]) -> Option<u128> {
+fn eval_credit_word(w: &Word, columns: &[Column], row: &[i128]) -> Option<u128> {
     match w {
         Word::Number(n) => Some(u128::from(*n)),
         Word::Global(_) | Word::Param(_) => {
             let idx = columns.iter().position(|c| c.word == *w)?;
-            Some(u128::from(row[idx]))
+            Some(u128::from(row[idx] as u64))
         }
         Word::Op(Arith::Times, a, b) => {
             let x = eval_credit_word(a, columns, row)?;
@@ -537,12 +731,15 @@ fn eval_credit_word(w: &Word, columns: &[Column], row: &[u64]) -> Option<u128> {
 }
 
 /// Emit no-wrap lower bounds for each side of an exact, non-wrapping credit equation.
-fn credit_bounds(columns: &[Column], rows: &[Vec<u64>], equations: &[Atom]) -> Vec<Atom> {
+fn credit_bounds(columns: &[Column], rows: &[Vec<i128>], equations: &[Atom]) -> Vec<Atom> {
     let mut out = Vec::new();
     if rows.is_empty() {
         return out;
     }
     for eq in equations {
+        if is_math_atom(eq, columns) {
+            continue;
+        }
         let Atom::Compare(Order::Eq, Word::Sum(more, less), Word::Number(0)) = eq else { continue };
         let ok = rows.iter().all(|row| {
             let sum_side = |side: &[Word]| -> Option<u128> {
@@ -654,10 +851,32 @@ fn say_unsigned(word: Word, values: &[u64], known: bool, numbers: Option<&BTreeS
     }
 }
 
-fn bounds(columns: &[Column], rows: &[Vec<u64>], numbers: Option<&BTreeSet<u64>>) -> Vec<Atom> {
+fn bounds(columns: &[Column], rows: &[Vec<i128>], numbers: Option<&BTreeSet<u64>>) -> Vec<Atom> {
     let mut out = Vec::new();
-    let all = |k: usize| rows.iter().map(move |r| r[k]);
-    for (k, c) in columns.iter().enumerate().filter(|(_, c)| c.width > 1 && !c.param) {
+    let all = |k: usize| rows.iter().map(move |r| r[k] as u64);
+    let all_int = |k: usize| rows.iter().map(move |r| r[k]);
+    if !rows.is_empty() {
+        for (k, c) in columns.iter().enumerate().filter(|(_, c)| c.math_int && !c.param) {
+            if all_int(k).all(|v| v >= 0) && (all_int(k).any(|v| v == 0) || numbers.is_some()) {
+                out.push(Atom::Compare(Order::Ge, c.word.clone(), Word::Number(0)));
+            }
+        }
+        for (a, x) in columns.iter().enumerate().filter(|(_, c)| c.math_int && !c.param) {
+            for (b, y) in columns.iter().enumerate().filter(|(b, c)| *b != a && c.math_int && !c.param) {
+                if all_int(b).zip(all_int(a)).all(|(bv, av)| bv <= av) && all_int(b).zip(all_int(a)).any(|(bv, av)| bv < av) {
+                    out.push(Atom::Compare(Order::Le, y.word.clone(), x.word.clone()));
+                }
+            }
+        }
+        for (g, gx) in columns.iter().enumerate().filter(|(_, c)| !c.math_int && !c.signed && c.width > 1 && !c.param) {
+            for (m, mx) in columns.iter().enumerate().filter(|(_, c)| c.math_int && !c.param) {
+                if all_int(g).zip(all_int(m)).all(|(gv, mv)| gv <= mv) && all_int(g).zip(all_int(m)).any(|(gv, mv)| gv < mv) {
+                    out.push(Atom::Compare(Order::Le, Word::AsInt(Box::new(gx.word.clone())), mx.word.clone()));
+                }
+            }
+        }
+    }
+    for (k, c) in columns.iter().enumerate().filter(|(_, c)| !c.math_int && c.width > 1 && !c.param) {
         if c.signed {
             let values: Vec<i64> = all(k).map(|v| signed(c.width, v)).collect();
             say_signed(c.word.clone(), c.width, &values, numbers, &mut out);
@@ -667,8 +886,11 @@ fn bounds(columns: &[Column], rows: &[Vec<u64>], numbers: Option<&BTreeSet<u64>>
     }
     let mut under: Vec<(Word, Vec<u64>)> = Vec::new();
     for (a, x) in columns.iter().enumerate() {
+        if x.math_int {
+            continue;
+        }
         for (b, y) in columns.iter().enumerate().filter(|(b, _)| *b != a) {
-            if x.param && y.param {
+            if y.math_int || (x.param && y.param) {
                 continue;
             }
             if x.signed && y.signed {
@@ -712,7 +934,7 @@ fn bounds(columns: &[Column], rows: &[Vec<u64>], numbers: Option<&BTreeSet<u64>>
             }
         }
     }
-    for (p, param) in columns.iter().enumerate().filter(|(_, c)| numbers.is_some() && c.param && c.width == 64 && !c.signed) {
+    for (p, param) in columns.iter().enumerate().filter(|(_, c)| numbers.is_some() && c.param && !c.math_int && c.width == 64 && !c.signed) {
         for (word, values) in &under {
             let narrow = matches!(word, Word::Sum(more, _) if more.iter().any(|w| !matches!(w, Word::Wide(..)) && columns.iter().any(|c| c.word == *w && c.width != 64)));
             let within = values.iter().zip(all(p)).all(|(v, p)| *v <= p);
@@ -722,8 +944,8 @@ fn bounds(columns: &[Column], rows: &[Vec<u64>], numbers: Option<&BTreeSet<u64>>
         }
     }
     if !rows.is_empty() {
-        for (k, c) in columns.iter().enumerate().filter(|(_, c)| c.width > 1 && !c.signed && !c.param) {
-            for (p, param) in columns.iter().enumerate().filter(|(_, p)| p.param && p.width == c.width && !p.signed) {
+        for (k, c) in columns.iter().enumerate().filter(|(_, c)| !c.math_int && c.width > 1 && !c.signed && !c.param) {
+            for (p, param) in columns.iter().enumerate().filter(|(_, p)| p.param && !p.math_int && p.width == c.width && !p.signed) {
                 if all(k).zip(all(p)).all(|(v, pv)| v < pv) && all(k).zip(all(p)).any(|(v, pv)| v.checked_add(1) == Some(pv)) {
                     out.push(Atom::Compare(Order::Lt, c.word.clone(), param.word.clone()));
                 } else if all(k).zip(all(p)).all(|(v, pv)| v <= pv) && all(k).zip(all(p)).any(|(v, pv)| v == pv) {
@@ -731,8 +953,8 @@ fn bounds(columns: &[Column], rows: &[Vec<u64>], numbers: Option<&BTreeSet<u64>>
                 }
             }
         }
-        for (a, x) in columns.iter().enumerate().filter(|(_, c)| c.width > 1 && !c.signed && !c.param) {
-            for (b, y) in columns.iter().enumerate().filter(|(b, c)| *b != a && c.width == x.width && !c.signed && !c.param) {
+        for (a, x) in columns.iter().enumerate().filter(|(_, c)| !c.math_int && c.width > 1 && !c.signed && !c.param) {
+            for (b, y) in columns.iter().enumerate().filter(|(b, c)| *b != a && !c.math_int && c.width == x.width && !c.signed && !c.param) {
                 if all(b).zip(all(a)).all(|(bv, av)| bv <= av) && all(b).zip(all(a)).any(|(bv, av)| bv < av) {
                     out.push(Atom::Compare(Order::Le, y.word.clone(), x.word.clone()));
                 }
@@ -747,18 +969,18 @@ mod tests {
     use super::*;
 
     fn columns(names: &[(&str, u32)]) -> Vec<Column> {
-        names.iter().map(|(n, width)| Column { word: Word::Global((*n).into()), width: *width, signed: false, param: false }).collect()
+        names.iter().map(|(n, width)| Column { word: Word::Global((*n).into()), width: *width, signed: false, math_int: false, param: false }).collect()
     }
 
     #[test]
     fn finds_signed_remainders_relations_and_bounds() {
         let all: Vec<Column> = [("n", 32), ("a", 32), ("b", 32)]
             .iter()
-            .map(|(n, width)| Column { word: Word::Global((*n).into()), width: *width, signed: true, param: false })
+            .map(|(n, width)| Column { word: Word::Global((*n).into()), width: *width, signed: true, math_int: false, param: false })
             .collect();
-        let rows: Vec<Vec<u64>> = [(-6, -4), (-4, -1), (-2, 2), (0, -3), (2, 0), (4, 6), (6, 3)]
+        let rows: Vec<Vec<i128>> = [(-6, -4), (-4, -1), (-2, 2), (0, -3), (2, 0), (4, 6), (6, 3)]
             .iter()
-            .map(|(n, a)| vec![mask(32, *n), mask(32, *a), mask(32, a - 3)])
+            .map(|(n, a)| vec![i128::from(mask(32, *n)), i128::from(mask(32, *a)), i128::from(mask(32, a - 3))])
             .collect();
         let word = |n: &str| Word::Global(n.into());
         let found_rel = relations(&all, &rows);
@@ -773,7 +995,7 @@ mod tests {
     #[test]
     fn finds_the_linear_relations_of_some_rows() {
         let all = columns(&[("a", 64), ("b", 64), ("c", 64), ("d", 64)]);
-        let rows: Vec<Vec<u64>> = [(1, 5), (2, 9), (7, 0), (4, 4), (0, 1)].iter().map(|(a, c)| vec![*a, a + 3, *c, 2 * a + c]).collect();
+        let rows: Vec<Vec<i128>> = [(1, 5), (2, 9), (7, 0), (4, 4), (0, 1)].iter().map(|(a, c)| vec![*a, a + 3, *c, 2 * a + c]).collect();
         let word = |n: &str| Word::Global(n.into());
         let found = relations(&all, &rows);
         assert_eq!(found.len(), 2, "{found:?}");
@@ -789,8 +1011,8 @@ mod tests {
         all[0].param = true;
         let prices = BTreeSet::from(["C"]);
         let mut rows = Vec::new();
-        for c in [2, 3, 5] {
-            for acked in 0..16 {
+        for c in [2i128, 3, 5] {
+            for acked in 0..16i128 {
                 let buf = acked % 4;
                 rows.push(vec![c, acked, buf, acked + c * (acked - buf)]);
             }
@@ -816,8 +1038,8 @@ mod tests {
         all[0].param = true;
         let prices = BTreeSet::from(["C"]);
         let mut rows = Vec::new();
-        for c in [2, 3, 5] {
-            for acked in 0..16 {
+        for c in [2i128, 3, 5] {
+            for acked in 0..16i128 {
                 let buf = acked % 4;
                 rows.push(vec![c, acked, buf, acked + c * (acked - buf)]);
             }
@@ -829,7 +1051,7 @@ mod tests {
         assert!(guards.iter().all(|a| matches!(a, Atom::Compare(Order::Le, _, Word::Sum(side, less)) if side.len() == 2 && less.is_empty())), "{guards:?}");
         let mut wrapped = rows.clone();
         let big = u64::MAX - 2;
-        wrapped.push(vec![2, big, 1, big.wrapping_add(2u64.wrapping_mul(big - 1))]);
+        wrapped.push(vec![2, i128::from(big), 1, i128::from(big.wrapping_add(2u64.wrapping_mul(big - 1)))]);
         assert!(credit_bounds(&all, &wrapped, &eqs).is_empty());
     }
 
@@ -940,12 +1162,200 @@ invariant disjoint: forall a in 0..N { forall b in 0..N {
     #[test]
     fn finds_remainders_and_narrow_differences() {
         let all = columns(&[("n", 32), ("sent", 32), ("taken", 32)]);
-        let rows: Vec<Vec<u64>> = (0..40).map(|k| vec![3 * k + 1, k * k + k % 5, k * k]).collect();
+        let rows: Vec<Vec<i128>> = (0..40i128).map(|k| vec![3 * k + 1, k * k + k % 5, k * k]).collect();
         let found = bounds(&all, &rows, Some(&BTreeSet::from([4])));
         let word = |n: &str| Word::Global(n.into());
         let rest = Word::Op(Arith::Rem, Box::new(word("n")), Box::new(Word::Number(3)));
         assert!(found.contains(&Atom::Compare(Order::Eq, rest, Word::Number(1))), "{found:?}");
         let apart = Word::Sum(vec![word("sent")], vec![word("taken")]);
         assert!(found.contains(&Atom::Compare(Order::Le, apart, Word::Number(4))), "{found:?}");
+    }
+
+    #[test]
+    fn finds_unbounded_math_int_credit_equation_and_rejects_wrong_charge() {
+        use crate::formal::control::{
+            saved::written,
+            solver::{hang_guard, Meter},
+            stated,
+            steps::{build, Setup},
+            term::Terms,
+        };
+        let math_col = |word: Word, param: bool| Column { word, width: 0, signed: true, math_int: true, param };
+        let all = vec![
+            Column { word: Word::Param("C".into()), width: 64, signed: false, math_int: false, param: true },
+            math_col(Word::Global("acked".into()), false),
+            Column { word: Word::Global("buf".into()), width: 64, signed: false, math_int: false, param: false },
+            math_col(Word::Global("ios".into()), false),
+        ];
+        let prices = BTreeSet::from(["C"]);
+        let mut rows = Vec::new();
+        for c in [4i128, 5, 10_000] {
+            for k in 0..8i128 {
+                let acked = 10_000_000_000_000_000_000i128 + k * 7;
+                let buf = k % 4;
+                let ios = (acked - buf) * (c + 1);
+                rows.push(vec![c, acked, buf, ios]);
+            }
+        }
+        let eqs = products(&all, &rows, &prices);
+        assert_eq!(eqs.len(), 1, "{eqs:?}");
+        assert!(credit_bounds(&all, &rows, &eqs).is_empty(), "MathInt equations need no wrap guards");
+        let source = r#"
+use std::sync::Mutex;
+param C: usize = 4;
+shared buf: Mutex<usize> = 0;
+aux ios: Int = 0;
+aux acked: Int = 0;
+proc writer {
+    loop {
+        lock b = buf {
+            if *b < C {
+                *b += 1;
+                aux { acked += 1; }
+            }
+        }
+    }
+}
+proc flusher {
+    loop {
+        lock b = buf {
+            if *b > 0 {
+                let n: usize = *b;
+                *b = 0;
+                aux { ios += n as Int * (C as Int + 1); }
+            }
+        }
+    }
+}
+invariant budget: ios <= (C as Int + 1) * acked;
+"#;
+        let parsed = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap();
+        let mut program = parsed.for_build(crate::ast::Only::Model);
+        program.apply_model(None).unwrap();
+        let mut terms = Terms::default();
+        let setup = Setup {
+            program: &program, selected: &[], unlimited: false, pinned: &[], offsets: &[], witnesses: false,
+            promise: None, asked: &[], most: None, facts: Vec::new(), ordered: false,
+        };
+        let system = build(&setup, &mut terms).unwrap_or_else(|e| panic!("{}", e.what));
+        let goals = stated(&program);
+        let meter = Meter::new(40_000_000, std::time::Instant::now() + hang_guard());
+        let mut search = Search::new(&system, terms, &goals, &meter);
+        let fact = Fact::new(Vec::new(), Vec::new(), eqs);
+        let text = written::fact(&search.terms, &system, &search.names, &fact).expect("format math int credit");
+        assert!(text.contains("(buf as Int)") && text.contains("(C as Int)"), "{text}");
+        assert!(!text.contains("wrapping_"), "{text}");
+        crate::formal::control::saved::Fact::parse(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        let mut bad = rows;
+        bad[5][3] += 1;
+        assert!(products(&all, &bad, &prices).is_empty());
+        let _ = &mut search;
+    }
+
+    #[test]
+    fn finds_two_price_credit_equation() {
+        let mut all = columns(&[("C", 64), ("D", 64), ("acked", 64), ("buf", 64), ("ios", 64)]);
+        all[0].word = Word::Param("C".into());
+        all[0].param = true;
+        all[1].word = Word::Param("D".into());
+        all[1].param = true;
+        let prices = BTreeSet::from(["C", "D"]);
+        let mut rows = Vec::new();
+        for (c, d) in [(2i128, 3i128), (3, 5), (4, 7), (5, 2)] {
+            for acked in 0..8i128 {
+                let buf = acked % 3;
+                rows.push(vec![c, d, acked, buf, (c + d) * (acked - buf)]);
+            }
+        }
+        let eqs = products(&all, &rows, &prices);
+        assert!(eqs.iter().any(|a| {
+            let Atom::Compare(Order::Eq, Word::Sum(more, less), Word::Number(0)) = a else { return false };
+            let both = more.iter().chain(less);
+            let names = both.cloned().collect::<Vec<_>>();
+            let has_price = |p: &str| names.iter().any(|w| matches!(w, Word::Op(Arith::Times, x, _) if **x == Word::Param(p.into())));
+            has_price("C") && has_price("D")
+        }), "{eqs:?}");
+    }
+
+    #[test]
+    fn bfs_explorer_reaches_constrained_params_and_imports_states() {
+        use crate::formal::control::{
+            saved::written,
+            solver::{hang_guard, Meter},
+            stated,
+            steps::{build, Setup},
+            term::{Terms, Value},
+        };
+        let source = r#"
+use std::sync::Mutex;
+param C: usize = 10;
+model { constraint C >= 10; }
+shared buf: Mutex<usize> = 0;
+aux ios: Int = 0;
+aux acked: Int = 0;
+proc writer {
+    loop {
+        lock b = buf {
+            if *b < C {
+                *b += 1;
+                aux { acked += 1; }
+            }
+        }
+    }
+}
+proc flusher {
+    loop {
+        lock b = buf {
+            if *b > 0 {
+                let n: usize = *b;
+                *b = 0;
+                aux { ios += n as Int * (C as Int + 1); }
+            }
+        }
+    }
+}
+invariant budget: ios <= (C as Int + 1) * acked;
+"#;
+        let parsed = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap();
+        let mut program = parsed.for_build(crate::ast::Only::Model);
+        program.apply_model(None).unwrap();
+        let mut terms = Terms::default();
+        let setup = Setup {
+            program: &program, selected: &[], unlimited: false, pinned: &[], offsets: &[], witnesses: false,
+            promise: None, asked: &[], most: None, facts: Vec::new(), ordered: false,
+        };
+        let system = build(&setup, &mut terms).unwrap_or_else(|e| panic!("{}", e.what));
+        let goals = stated(&program);
+        let meter = Meter::new(40_000_000, std::time::Instant::now() + hang_guard());
+        let mut search = Search::new(&system, terms, &goals, &meter);
+        search.explore(600, &mut BTreeMap::new()).unwrap();
+        let facts = search.measured(false).unwrap();
+        let texts: Vec<String> = facts.iter().filter_map(|f| written::fact(&search.terms, &system, &search.names, f)).collect();
+        assert!(texts.iter().any(|t| t.contains("ios") && t.contains("(buf as Int)") && t.contains("(C as Int)")), "{texts:?}");
+
+        let mut import_search = Search::new(&system, search.terms.clone(), &goals, &meter);
+        let now = view(&import_search.terms, &system.state);
+        let c_term = system.params.iter().find(|p| p.0 == "C").unwrap().1;
+        let buf_term = now.globals["buf"].0;
+        let ios_term = now.globals["ios"].0;
+        let acked_term = now.globals["acked"].0;
+        let mut snapshots = Vec::new();
+        for c in [10u64, 11, 13] {
+            for acked in 0..5i128 {
+                let buf = acked % 3;
+                let ios = (acked - buf) * (i128::from(c) + 1);
+                let mut snap = BTreeMap::new();
+                snap.insert(c_term, Value::Word(c));
+                snap.insert(buf_term, Value::Word(buf as u64));
+                snap.insert(ios_term, Value::Int(ios));
+                snap.insert(acked_term, Value::Int(acked));
+                snapshots.push(snap);
+            }
+        }
+        assert_eq!(import_search.import_states(&snapshots), snapshots.len());
+        assert_eq!(import_search.import_states(&snapshots), 0);
+        let imported = import_search.measured(false).unwrap();
+        let imported_texts: Vec<String> = imported.iter().filter_map(|f| written::fact(&import_search.terms, &system, &import_search.names, f)).collect();
+        assert!(imported_texts.iter().any(|t| t.contains("ios") && t.contains("(buf as Int)") && t.contains("(C as Int)")), "{imported_texts:?}");
     }
 }

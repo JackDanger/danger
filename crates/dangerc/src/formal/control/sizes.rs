@@ -45,6 +45,7 @@ fn word(w: &Word, name: &str, value: u64, sums: bool) -> Word {
     match w {
         Word::Op(op, a, b) => Word::Op(*op, Box::new(word(a, name, value, sums)), Box::new(param(b, *op == Arith::Rem))),
         Word::At(path, index) => Word::At(path.clone(), Box::new(word(index, name, value, sums))),
+        Word::AsInt(inner) => Word::AsInt(Box::new(word(inner, name, value, sums))),
         Word::Number(n) if sums && *n == value => Word::Param(name.to_owned()),
         _ => w.clone(),
     }

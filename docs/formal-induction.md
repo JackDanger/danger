@@ -697,18 +697,22 @@ workers overlap, which `danger check` can show with three workers.
 ## Finding parameter-dependent costs
 
 For a claim such as `reads <= C * acked`, the prover samples reachable states
-from short runs at several values of `C`. It tries the products of up to two
-varying unsigned 64-bit parameters in such claims with up to eight varying
-unsigned 64-bit shared or auxiliary words. Linear relations among those
-columns can express a cost per operation or a credit for buffered work.
-The search tries at most four new equations and emits no-wrap lower bounds for
-each non-wrapping side alongside inferred variable-to-parameter and
-variable-to-variable order bounds (such as `*buf < B` and `*buf <= acked`).
-Each goes through the usual induction checks before it can support a proof, so
-bounds such as `ios <= (C + 1) * acked` can be proved without a manual credit
-lemma. A saved `C.wrapping_mul(acked)` is a fixed-width product; the generated
-no-wrap guards prove that the sums stay within `u64` up to the first integer
-overflow.
+from short runs and bounded breadth-first exploration across several valid
+values of the parameters (including values shifted to satisfy `constraint`
+relations). It tries the products of up to two varying parameters in such
+claims (individually and jointly) with up to eight varying shared or auxiliary
+words. Linear relations among those columns can express a cost per operation or
+a credit for buffered work. For unbounded `aux` counters of type `Int`, unsigned
+words and parameters are lifted with `as Int` so the mined equations cover every
+value without wrapping or `"up to the first integer overflow"` caveats,
+including constant-price equations with no `param`. The search emits no-wrap
+lower bounds for fixed-width sides alongside inferred non-negativity and order
+bounds (such as `acked >= 0`, `ios >= 0`, `(buf as Int) <= acked`, and
+`buf <= C`). Each goes through the usual induction checks before it can support
+a proof, so bounds such as `ios <= (C + 1) * acked` and
+`ios <= (C as Int + 1) * acked` can be proved without a manual credit lemma. A
+saved `C.wrapping_mul(acked)` is a fixed-width product; `Int` credit equations
+remain unbounded across all parameter values.
 
 ## Specs
 

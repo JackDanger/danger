@@ -99,10 +99,15 @@ struct Layout {
     asked: Vec<(T, Shape)>,
 }
 
-fn leaves(now: &Leaves, found: &Leaves, asked: &mut Vec<(T, Shape)>) -> Vec<Leaf> {
+fn leaves(now: &Leaves, found: &Leaves, asked: &mut Vec<(T, Shape)>, zero: T) -> Vec<Leaf> {
     let names: Vec<&String> = now.keys().collect();
     let mut out = Vec::new();
     for (name, (old, shape)) in now {
+        if *shape == Shape::MathInt {
+            asked.push((zero, Shape::Bool));
+            out.push(Leaf { name: name.clone(), guard: guard(name, &names), missing: true });
+            continue;
+        }
         let here = found.get(name).map(|l| l.0);
         asked.push((here.unwrap_or(*old), *shape));
         out.push(Leaf { name: name.clone(), guard: guard(name, &names), missing: here.is_none() });
@@ -111,8 +116,9 @@ fn leaves(now: &Leaves, found: &Leaves, asked: &mut Vec<(T, Shape)>) -> Vec<Leaf
 }
 
 fn layout(terms: &mut Terms, system: &System<'_>, now: &View, view: &View, at: &[T]) -> Layout {
+    let zero = terms.bool(false);
     let mut asked = Vec::new();
-    let mut globals = leaves(&now.globals, &view.globals, &mut asked);
+    let mut globals = leaves(&now.globals, &view.globals, &mut asked, zero);
     for (name, t, _) in &system.params {
         asked.push((*t, Shape::Int(terms.width(*t), false)));
         globals.push(Leaf { name: name.clone(), guard: None, missing: false });
@@ -136,7 +142,7 @@ fn layout(terms: &mut Terms, system: &System<'_>, now: &View, view: &View, at: &
     let mut slots = Vec::new();
     for (slot, old) in view.slots.iter().zip(&now.slots) {
         asked.extend([(slot.exists, Shape::Bool), (slot.pc, Shape::Int(16, false))]);
-        slots.push(leaves(&old.locals, &slot.locals, &mut asked));
+        slots.push(leaves(&old.locals, &slot.locals, &mut asked, zero));
     }
     Layout { globals, arrays, slots, at: at.len(), asked }
 }
@@ -200,7 +206,7 @@ impl Layout {
     fn point(&self, terms: &Terms, values: &[u64], live: &Live) -> Point {
         let mut values = values.iter().zip(&self.asked).map(|(v, (_, shape))| match shape {
             Shape::Int(w, signed) => terms.lengthened(*w, *signed, *v),
-            Shape::Bool => *v,
+            Shape::Bool | Shape::MathInt => *v,
         });
         let mut take = |n: usize| -> Vec<u64> { values.by_ref().take(n).collect() };
         let real = |leaves: &[Leaf], values: &[u64], k: usize| !leaves[k].missing && leaves[k].guard.is_none_or(|(by, wanted)| values[by] == wanted);

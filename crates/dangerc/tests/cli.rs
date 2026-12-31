@@ -3617,6 +3617,111 @@ invariant huge: big > 0;
 }
 
 #[test]
+fn unbounded_aux_int_credit_equation_proves_without_manual_lemma() {
+    let p = Project::new("aux-int-auto");
+    let model = |extra: &str, bad_budget: bool| {
+        let budget = if bad_budget { "ios <= (C as Int) * acked" } else { "ios <= (C as Int + 1) * acked" };
+        format!(
+            r#"
+use std::sync::Mutex;
+
+param C: usize = 4;
+{extra}
+shared buf: Mutex<usize> = 0;
+aux ios: Int = 0;
+aux acked: Int = 0;
+
+proc writer {{
+    loop {{
+        lock b = buf {{
+            if *b < C {{
+                *b += 1;
+                aux {{ acked += 1; }}
+            }}
+        }}
+    }}
+}}
+
+proc flusher {{
+    loop {{
+        lock b = buf {{
+            if *b > 0 {{
+                let n: usize = *b;
+                *b = 0;
+                aux {{
+                    ios += n as Int * (C as Int + 1);
+                }}
+            }}
+        }}
+    }}
+}}
+
+invariant budget: {budget};
+"#
+        )
+    };
+    p.file("auto.dg", &model("", false));
+    let proved = stdout(p.run(&["prove", "auto.dg", "--fresh"]));
+    assert!(proved.contains("invariant `budget`: proved"), "{proved}");
+    assert!(!proved.contains("up to the first integer overflow"), "{proved}");
+    let checked = stdout(p.run(&["prove", "auto.dg", "--check"]));
+    assert!(checked.contains("invariant `budget`: proved"), "{checked}");
+
+    p.file("auto_bad.dg", &model("", true));
+    let bad = p.run(&["prove", "auto_bad.dg", "--fresh"]);
+    assert!(!bad.status.success(), "{}", String::from_utf8_lossy(&bad.stdout));
+    assert!(!String::from_utf8_lossy(&bad.stdout).contains("invariant `budget`: proved"), "{}", String::from_utf8_lossy(&bad.stdout));
+
+    p.file("constrained.dg", &model("model { C = 10; constraint C >= 10; }", false));
+    let c_proved = stdout(p.run(&["prove", "constrained.dg", "--fresh"]));
+    assert!(c_proved.contains("invariant `budget`: proved"), "{c_proved}");
+    assert!(!c_proved.contains("up to the first integer overflow"), "{c_proved}");
+    let c_checked = stdout(p.run(&["prove", "constrained.dg", "--check"]));
+    assert!(c_checked.contains("invariant `budget`: proved"), "{c_checked}");
+
+    p.file(
+        "const_price.dg",
+        r#"
+use std::sync::Mutex;
+
+shared buf: Mutex<usize> = 0;
+aux ios: Int = 0;
+aux acked: Int = 0;
+
+proc writer {
+    loop {
+        lock b = buf {
+            if *b < 4 {
+                *b += 1;
+                aux { acked += 1; }
+            }
+        }
+    }
+}
+
+proc flusher {
+    loop {
+        lock b = buf {
+            if *b > 0 {
+                let n: usize = *b;
+                *b = 0;
+                aux {
+                    ios += n as Int * 3;
+                }
+            }
+        }
+    }
+}
+
+invariant budget: ios <= 3 * acked;
+"#,
+    );
+    let const_proved = stdout(p.run(&["prove", "const_price.dg", "--fresh"]));
+    assert!(const_proved.contains("invariant `budget`: proved"), "{const_proved}");
+    assert!(!const_proved.contains("up to the first integer overflow"), "{const_proved}");
+}
+
+#[test]
 fn declarative_mailbox_disciplines_check_sim_and_replay() {
     let p = Project::new("mailbox-disciplines");
     let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/network_rounds.dg");

@@ -962,6 +962,7 @@ impl Search<'_, '_> {
                     failures.clear();
                 }
                 if let Source::Measured { all } = plan.source {
+                    self.explore(1500, &mut failures)?;
                     pool.extend(self.measured(all)?);
                 } else if self.goals.iter().any(|g| g.expr.iter().any(|t| t.is("wrapping_sub"))) {
                     // Try observed separation before falling back to fixed counts.

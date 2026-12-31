@@ -39,6 +39,8 @@ pub enum Word {
     Taken,
     /// An unsigned word made this many bits long, or a flag as 0 or 1.
     Wide(Box<Word>, u32),
+    /// A word lifted to an unbounded mathematical integer.
+    AsInt(Box<Word>),
     /// The first words less the second, without a sign.
     Sum(Vec<Word>, Vec<Word>),
     /// At another width, without a sign.
@@ -147,7 +149,7 @@ impl Word {
     fn renumber(&mut self, role: &[usize]) {
         match self {
             Word::Local(k, _) => *k = role[*k],
-            Word::At(_, index) | Word::Wide(index, _) => index.renumber(role),
+            Word::At(_, index) | Word::Wide(index, _) | Word::AsInt(index) => index.renumber(role),
             Word::Op(_, a, b) => {
                 a.renumber(role);
                 b.renumber(role);
@@ -164,7 +166,7 @@ impl Word {
     pub fn any(&self, test: &dyn Fn(&Word) -> bool) -> bool {
         test(self)
             || match self {
-                Word::At(_, w) | Word::Wide(w, _) | Word::Sized(w, _) => w.any(test),
+                Word::At(_, w) | Word::Wide(w, _) | Word::Sized(w, _) | Word::AsInt(w) => w.any(test),
                 Word::Op(_, a, b) => a.any(test) || b.any(test),
                 Word::Sum(more, less) => more.iter().chain(less).any(|w| w.any(test)),
                 _ => false,
@@ -239,6 +241,8 @@ pub enum Shape {
     Bool,
     /// The width, and whether it is signed.
     Int(u32, bool),
+    /// Unbounded mathematical integer (`Int`).
+    MathInt,
 }
 
 pub type Leaves = BTreeMap<String, (T, Shape)>;
@@ -304,6 +308,9 @@ fn flatten(name: &str, v: &Val, (out, arrays): Found<'_>) {
         }
         Val::Int { signed, t } => {
             out.insert(name.to_owned(), (*t, Shape::Int(0, *signed)));
+        }
+        Val::MathInt(t) => {
+            out.insert(name.to_owned(), (*t, Shape::MathInt));
         }
         Val::Enum { tag, cases, .. } => {
             out.insert(format!("{name} variant"), (*tag, Shape::Int(0, false)));
@@ -431,31 +438,11 @@ pub struct Told<'r> {
     pub key: &'r [T],
 }
 
-fn collect_math_int(v: &Val, out: &mut Set) {
-    match v {
-        Val::MathInt(t) => {
-            out.insert(*t);
-        }
-        Val::Struct(_, fields) => fields.values().for_each(|v| collect_math_int(v, out)),
-        Val::Array(items) | Val::Tuple(items) => items.iter().for_each(|v| collect_math_int(v, out)),
-        Val::Option { inner, .. } => collect_math_int(inner, out),
-        Val::Result { good, bad, .. } => {
-            collect_math_int(good, out);
-            collect_math_int(bad, out);
-        }
-        Val::Enum { cases, .. } => cases.iter().for_each(|v| collect_math_int(v, out)),
-        _ => {}
-    }
-}
-
 /// The words of `state` whose value one of the states `nexts` leaves out, and those that take theirs
 /// from such a word. A run does not know them. What an option without a value holds is not one.
 pub fn unknown(terms: &Terms, state: &State, nexts: &[&State]) -> Set {
     let now = view(terms, state);
     let mut out = Set::default();
-    for v in state.globals.values().chain(state.slots.iter().flat_map(|s| s.locals.values())) {
-        collect_math_int(v, &mut out);
-    }
     let mut takes: Vec<(T, T)> = Vec::new();
     for next in nexts {
         let next = view(terms, next);
@@ -520,13 +507,16 @@ impl Reader<'_> {
                 };
                 (t, row.shape)
             }
-            Word::Number(n) => {
-                let Shape::Int(w, signed) = wanted? else { return None };
-                if w < 64 && *n >> w != 0 {
-                    return None;
+            Word::Number(n) => match wanted? {
+                Shape::MathInt => (terms.int(i128::from(*n)), Shape::MathInt),
+                Shape::Int(w, signed) => {
+                    if w < 64 && *n >> w != 0 {
+                        return None;
+                    }
+                    (terms.bv(w, *n), Shape::Int(w, signed))
                 }
-                (terms.bv(w, *n), Shape::Int(w, signed))
-            }
+                Shape::Bool => return None,
+            },
             Word::Param(name) => match self.system.world.constants.get(name)? {
                 Val::Int { t, signed } => (*t, Shape::Int(terms.width(*t), *signed)),
                 _ => return None,
@@ -547,38 +537,85 @@ impl Reader<'_> {
                 };
                 (t, Shape::Int(*width, false))
             }
+            Word::AsInt(w) => {
+                let (t, shape) = self.word(terms, w, None)?;
+                let t = match shape {
+                    Shape::MathInt => t,
+                    Shape::Int(_, is_signed) => terms.bv_to_int(t, is_signed),
+                    Shape::Bool => {
+                        let (one, zero) = (terms.int(1), terms.int(0));
+                        terms.ite(t, one, zero)
+                    }
+                };
+                (t, Shape::MathInt)
+            }
             Word::Op(op, a, b) => {
                 let (a, b, shape) = self.pair(terms, a, b, wanted)?;
-                let op = match op {
-                    Arith::Plus => "bvadd",
-                    Arith::Times => "bvmul",
-                    Arith::Minus => "bvsub",
-                    Arith::Rem if matches!(shape, Shape::Int(_, true)) => "bvsrem",
-                    Arith::Rem => "bvurem",
-                    Arith::Over => "bvudiv",
-                };
-                (terms.bin(op, a, b), shape)
+                if shape == Shape::MathInt {
+                    let op = match op {
+                        Arith::Plus => "+",
+                        Arith::Times => "*",
+                        Arith::Minus => "-",
+                        Arith::Rem => "mod",
+                        Arith::Over => "div",
+                    };
+                    (terms.int_bin(op, a, b), Shape::MathInt)
+                } else {
+                    let op = match op {
+                        Arith::Plus => "bvadd",
+                        Arith::Times => "bvmul",
+                        Arith::Minus => "bvsub",
+                        Arith::Rem if matches!(shape, Shape::Int(_, true)) => "bvsrem",
+                        Arith::Rem => "bvurem",
+                        Arith::Over => "bvudiv",
+                    };
+                    (terms.bin(op, a, b), shape)
+                }
             }
             Word::Sum(more, less) => {
-                let mut sum = None;
-                let mut signed = None;
-                for (op, w) in more.iter().map(|w| ("bvadd", w)).chain(less.iter().map(|w| ("bvsub", w))) {
-                    let (t, shape) = self.word(terms, w, None)?;
-                    let Shape::Int(width, is_signed) = shape else {
-                        return None;
-                    };
-                    if signed.is_some_and(|s| s != is_signed) {
-                        return None;
+                let first_shape = more.iter().chain(less).next().and_then(|w| self.word(terms, w, None)).map(|(_, s)| s)?;
+                if first_shape == Shape::MathInt {
+                    let mut sum: Option<T> = None;
+                    for w in more {
+                        let (t, shape) = self.word(terms, w, Some(Shape::MathInt))?;
+                        if shape != Shape::MathInt {
+                            return None;
+                        }
+                        sum = Some(match sum {
+                            Some(acc) => terms.int_bin("+", acc, t),
+                            None => t,
+                        });
                     }
-                    signed = Some(is_signed);
-                    let before = sum.unwrap_or_else(|| terms.bv(width, 0));
-                    if terms.width(before) != width {
-                        return None;
+                    let mut sum = sum.unwrap_or_else(|| terms.int(0));
+                    for w in less {
+                        let (t, shape) = self.word(terms, w, Some(Shape::MathInt))?;
+                        if shape != Shape::MathInt {
+                            return None;
+                        }
+                        sum = terms.int_bin("-", sum, t);
                     }
-                    sum = Some(terms.bin(op, before, t));
+                    (sum, Shape::MathInt)
+                } else {
+                    let mut sum = None;
+                    let mut signed = None;
+                    for (op, w) in more.iter().map(|w| ("bvadd", w)).chain(less.iter().map(|w| ("bvsub", w))) {
+                        let (t, shape) = self.word(terms, w, None)?;
+                        let Shape::Int(width, is_signed) = shape else {
+                            return None;
+                        };
+                        if signed.is_some_and(|s| s != is_signed) {
+                            return None;
+                        }
+                        signed = Some(is_signed);
+                        let before = sum.unwrap_or_else(|| terms.bv(width, 0));
+                        if terms.width(before) != width {
+                            return None;
+                        }
+                        sum = Some(terms.bin(op, before, t));
+                    }
+                    let sum = sum?;
+                    (sum, Shape::Int(terms.width(sum), signed.unwrap_or(false)))
                 }
-                let sum = sum?;
-                (sum, Shape::Int(terms.width(sum), signed.unwrap_or(false)))
             }
             Word::Sized(w, width) => {
                 let t = self.word(terms, w, None)?.0;
@@ -651,17 +688,31 @@ impl Reader<'_> {
             }
             Atom::Compare(op, a, b) => {
                 let (a, b, shape) = self.pair(terms, a, b, None)?;
-                let (lt, le) = if matches!(shape, Shape::Int(_, true)) { ("bvslt", "bvsle") } else { ("bvult", "bvule") };
-                match op {
-                    Order::Eq => terms.eq(a, b),
-                    Order::Ne => {
-                        let same = terms.eq(a, b);
-                        terms.not(same)
+                if shape == Shape::MathInt {
+                    match op {
+                        Order::Eq => terms.eq(a, b),
+                        Order::Ne => {
+                            let same = terms.eq(a, b);
+                            terms.not(same)
+                        }
+                        Order::Lt => terms.int_cmp("<", a, b),
+                        Order::Le => terms.int_cmp("<=", a, b),
+                        Order::Gt => terms.int_cmp("<", b, a),
+                        Order::Ge => terms.int_cmp("<=", b, a),
                     }
-                    Order::Lt => terms.cmp(lt, a, b),
-                    Order::Le => terms.cmp(le, a, b),
-                    Order::Gt => terms.cmp(lt, b, a),
-                    Order::Ge => terms.cmp(le, b, a),
+                } else {
+                    let (lt, le) = if matches!(shape, Shape::Int(_, true)) { ("bvslt", "bvsle") } else { ("bvult", "bvule") };
+                    match op {
+                        Order::Eq => terms.eq(a, b),
+                        Order::Ne => {
+                            let same = terms.eq(a, b);
+                            terms.not(same)
+                        }
+                        Order::Lt => terms.cmp(lt, a, b),
+                        Order::Le => terms.cmp(le, a, b),
+                        Order::Gt => terms.cmp(lt, b, a),
+                        Order::Ge => terms.cmp(le, b, a),
+                    }
                 }
             }
             Atom::Total(name) => {

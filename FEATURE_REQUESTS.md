@@ -262,11 +262,6 @@ Where one does not hold yet, the gap is a request below.
   `Sat::propagate`, 22% of it for `termination.dg` and 7% for `two_phase_commit.dg`, so a faster one saves at most
   about 7% and 4% of all CPU time. Done when finding takes under 10 s and
   checking under 1 s on an idle machine.
-- **Turn a credit equation into a spending bound.** The reached-state miner in
-  `formal/control/infer/measured.rs` now recovers `ios + C * buffered == acked + C * acked`,
-  emits no-wrap lower bounds for each side plus `var < param` / `var <= var` bounds, and
-  derives `ios <= (C + 1) * acked` without manual lemmas. Remaining: full explorer-state
-  import and unbounded costs.
 - **Prove liveness of `termination.dg`, `gzippy_ring.dg`, and `mpmc_queue.dg`.** `eventual.rs` now
   propagates `!Q` and stable `P` into waiting states, instantiates non-empty symbolic process sets in
   `helped()`, prioritizes boolean/literal atoms within `PAIRED`, and `response::eventually` keeps normal

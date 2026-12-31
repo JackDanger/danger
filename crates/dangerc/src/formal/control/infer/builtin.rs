@@ -259,6 +259,7 @@ pub(super) fn old_clauses(terms: &Terms, system: &System<'_>) -> Vec<Fact> {
                             }
                         }
                     }
+                    Shape::MathInt => {}
                 }
             }
         }
@@ -305,6 +306,7 @@ pub(super) fn due(terms: &Terms, system: &System<'_>) -> Vec<Fact> {
                 let numbers = system.witnesses.literals.iter().filter(|n| *width == 64 || **n < 1 << *width).take(LITERALS);
                 numbers.flat_map(|n| [Order::Eq, Order::Ne].map(|op| Atom::Compare(op, word.clone(), Word::Number(*n)))).collect()
             }
+            Shape::MathInt => Vec::new(),
         };
         out.extend(told.into_iter().map(|told| Fact::new(Vec::new(), Vec::new(), vec![late(), told])));
     }

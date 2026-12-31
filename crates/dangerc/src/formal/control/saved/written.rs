@@ -141,7 +141,7 @@ pub fn number(shape: Shape, value: u64) -> String {
     match shape {
         Shape::Bool => (value == 1).to_string(),
         Shape::Int(w, true) => signed(w, value).to_string(),
-        Shape::Int(..) => value.to_string(),
+        Shape::Int(..) | Shape::MathInt => value.to_string(),
     }
 }
 
@@ -321,11 +321,12 @@ impl Writer<'_, '_> {
                 Some(match *words(world, &world.mail.families[self.fact.said.as_ref()?.family]).get(*k)? {
                     (Scalar::Bool, _) => Shape::Bool,
                     (Scalar::Bv(w), signed) => Shape::Int(w, signed),
-                    (Scalar::Int, _) => Shape::Int(64, true),
+                    (Scalar::Int, _) => Shape::MathInt,
                 })
             }
             Word::Copies => Some(Shape::Int(64, false)),
             Word::Wide(_, width) | Word::Sized(_, width) => Some(Shape::Int(*width, false)),
+            Word::AsInt(_) => Some(Shape::MathInt),
             Word::Sum(more, less) => more.iter().chain(less).find_map(|w| self.shape(w)),
             Word::Taken => Some(Shape::Bool),
             Word::Param(name) => {
@@ -397,25 +398,61 @@ impl Writer<'_, '_> {
                 format!("{}({})", seen.word(), self.message(said, false)?)
             }
             Word::Wide(w, width) | Word::Sized(w, width) => format!("({} as u{width})", self.word(w, None)?),
+            Word::AsInt(w) => format!("({} as Int)", self.word(w, None)?),
             Word::Sum(more, less) => {
-                let (first, rest) = more.split_first()?;
-                let mut out = self.word(first, None)?;
-                for (op, w) in rest.iter().map(|w| ("add", w)).chain(less.iter().map(|w| ("sub", w))) {
-                    out = format!("{out}.wrapping_{op}({})", self.word(w, None)?);
+                let math_int = more.iter().chain(less).find_map(|x| self.shape(x)) == Some(Shape::MathInt);
+                if math_int {
+                    let mut fmt_term = |w: &Word| -> Option<String> {
+                        let s = self.word(w, Some(Shape::MathInt))?;
+                        Some(if matches!(w, Word::Op(..) | Word::Sum(..)) { format!("({s})") } else { s })
+                    };
+                    let mut out = if let Some((first, rest)) = more.split_first() {
+                        let mut acc = fmt_term(first)?;
+                        for w in rest {
+                            acc = format!("{acc} + {}", fmt_term(w)?);
+                        }
+                        acc
+                    } else {
+                        "0".to_owned()
+                    };
+                    for w in less {
+                        out = format!("{out} - {}", fmt_term(w)?);
+                    }
+                    out
+                } else {
+                    let (first, rest) = more.split_first()?;
+                    let mut out = self.word(first, None)?;
+                    for (op, w) in rest.iter().map(|w| ("add", w)).chain(less.iter().map(|w| ("sub", w))) {
+                        out = format!("{out}.wrapping_{op}({})", self.word(w, None)?);
+                    }
+                    out
                 }
-                out
             }
             Word::Fixed(_) => return None,
             Word::Op(op, a, b) => {
                 let (x, y) = self.pair(a, b, beside)?;
-                let x = if matches!(**a, Word::Op(Arith::Rem | Arith::Over, ..)) { format!("({x})") } else { x };
-                match op {
-                    Arith::Plus => format!("{x}.wrapping_add({y})"),
-                    Arith::Times => format!("{x}.wrapping_mul({y})"),
-                    Arith::Minus => format!("{x}.wrapping_sub({y})"),
-                    Arith::Rem | Arith::Over => {
-                        let sign = if *op == Arith::Rem { "%" } else { "/" };
-                        format!("{x} {sign} {}", if matches!(**b, Word::Op(..)) { format!("({y})") } else { y })
+                let math_int = self.shape(a).or_else(|| self.shape(b)).or(beside) == Some(Shape::MathInt);
+                if math_int {
+                    let x = if matches!(**a, Word::Op(..) | Word::Sum(..)) { format!("({x})") } else { x };
+                    let y = if matches!(**b, Word::Op(..) | Word::Sum(..)) { format!("({y})") } else { y };
+                    let sign = match op {
+                        Arith::Plus => "+",
+                        Arith::Times => "*",
+                        Arith::Minus => "-",
+                        Arith::Rem => "%",
+                        Arith::Over => "/",
+                    };
+                    format!("{x} {sign} {y}")
+                } else {
+                    let x = if matches!(**a, Word::Op(Arith::Rem | Arith::Over, ..)) { format!("({x})") } else { x };
+                    match op {
+                        Arith::Plus => format!("{x}.wrapping_add({y})"),
+                        Arith::Times => format!("{x}.wrapping_mul({y})"),
+                        Arith::Minus => format!("{x}.wrapping_sub({y})"),
+                        Arith::Rem | Arith::Over => {
+                            let sign = if *op == Arith::Rem { "%" } else { "/" };
+                            format!("{x} {sign} {}", if matches!(**b, Word::Op(..)) { format!("({y})") } else { y })
+                        }
                     }
                 }
             }
