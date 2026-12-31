@@ -5,27 +5,84 @@
 
 use crate::ItemId;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::atomic::Ordering::Relaxed;
 
-/// Each key sets two bits. Clones share them.
+/// Each key sets two bits. Clones share them, and [`KeyFilter::of_headers`] has its own.
 #[derive(Clone, Drop)]
 pub struct KeyFilter {
     words: Option<Arc<Vec<AtomicU64>>>,
+    headers: Option<Arc<Headers>>,
 }
+
+/// The keys that were noted while headers were resolved.
+#[derive(Drop)]
+struct Headers {
+    words: Arc<Vec<AtomicU64>>,
+    is_open: AtomicBool,
+    /// Those since [`KeyFilter::settle_headers`], as far as they fit. The rest are among the words.
+    recent: Vec<AtomicU64>,
+    recent_count: AtomicUsize,
+}
+
+const MOST_RECENT: usize = 4096;
 
 const WORDS_PER_ITEM: usize = 16;
 
 impl KeyFilter {
     /// It records nothing, and may have everything.
     pub fn none() -> Self {
-        KeyFilter { words: None }
+        KeyFilter { words: None, headers: None }
     }
 
     pub fn for_items(count: usize) -> Self {
         let words = count.saturating_add(4).saturating_mul(WORDS_PER_ITEM);
         KeyFilter {
-            words: Some(Arc::new((0..words).map(|_| AtomicU64::new(0)).collect())),
+            words: Some(zeros(words)),
+            headers: None,
+        }
+    }
+
+    /// It also keeps apart what headers ask, which is everything until [`Self::set_in_headers`].
+    pub fn with_headers(self) -> Self {
+        let headers = self.words.as_ref().map(|it| {
+            Arc::new(Headers {
+                words: zeros(it.len()),
+                is_open: AtomicBool::new(true),
+                recent: (0..MOST_RECENT).map(|_| AtomicU64::new(0)).collect(),
+                recent_count: AtomicUsize::new(0),
+            })
+        });
+        KeyFilter { words: self.words, headers }
+    }
+
+    /// Says whether what is noted from now on is asked for headers. No other thread may be adding.
+    pub fn set_in_headers(&self, is_open: bool) {
+        if let Some(headers) = &self.headers {
+            headers.is_open.store(is_open, Relaxed);
+        }
+    }
+
+    /// From now on [`Self::of_headers`] has everything that was noted before this. No other thread may be adding.
+    pub fn settle_headers(&self) {
+        if let Some(headers) = &self.headers {
+            let count = headers.recent_count.load(Relaxed);
+            for key in headers.recent.iter().take(count) {
+                add_to(&headers.words, ItemId::from_bits(key.load(Relaxed)));
+            }
+            headers.recent_count.store(0, Relaxed);
+        }
+    }
+
+    /// The keys that were asked for headers before they were last settled, and maybe others. It has all
+    /// keys if those of headers are not kept apart.
+    pub fn of_headers(&self) -> KeyFilter {
+        match &self.headers {
+            Some(headers) => KeyFilter {
+                words: Some(headers.words.clone()),
+                headers: None,
+            },
+            None => self.clone(),
         }
     }
 
@@ -47,27 +104,53 @@ impl KeyFilter {
     #[partial]
     #[never_panics]
     fn add(&self, key: ItemId) {
-        for half in halves(key) {
-            if let Some((word, bit)) = self.place_of(half)
-                && word.load(Relaxed) & bit == 0
-            {
-                word.fetch_or(bit, Relaxed);
+        if let Some(words) = &self.words {
+            add_to(words, key);
+        }
+        if let Some(headers) = &self.headers
+            && headers.is_open.load(Relaxed)
+            && !has_in(&headers.words, key)
+        {
+            let index = headers.recent_count.fetch_add(1, Relaxed);
+            match headers.recent.get(index) {
+                Some(place) => place.store(key.to_bits(), Relaxed),
+                None => add_to(&headers.words, key),
             }
         }
     }
 
     pub fn may_have(&self, key: ItemId) -> bool {
-        halves(key).iter().all(|&half| match self.place_of(half) {
-            Some((word, bit)) => word.load(Relaxed) & bit != 0,
+        match &self.words {
+            Some(words) => has_in(words, key),
             None => true,
-        })
+        }
     }
+}
 
-    fn place_of(&self, half: u64) -> Option<(&AtomicU64, u64)> {
-        let words = self.words.as_ref()?;
-        let index = (half / 64).checked_rem(words.len() as u64)?;
-        Some((words.get(index as usize)?, 1 << (half % 64)))
+fn zeros(count: usize) -> Arc<Vec<AtomicU64>> {
+    Arc::new((0..count).map(|_| AtomicU64::new(0)).collect())
+}
+
+fn add_to(words: &Vec<AtomicU64>, key: ItemId) {
+    for half in halves(key) {
+        if let Some((word, bit)) = place_in(words, half)
+            && word.load(Relaxed) & bit == 0
+        {
+            word.fetch_or(bit, Relaxed);
+        }
     }
+}
+
+fn has_in(words: &Vec<AtomicU64>, key: ItemId) -> bool {
+    halves(key).iter().all(|&half| match place_in(words, half) {
+        Some((word, bit)) => word.load(Relaxed) & bit != 0,
+        None => true,
+    })
+}
+
+fn place_in(words: &Vec<AtomicU64>, half: u64) -> Option<(&AtomicU64, u64)> {
+    let index = (half / 64).checked_rem(words.len() as u64)?;
+    Some((words.get(index as usize)?, 1 << (half % 64)))
 }
 
 fn halves(key: ItemId) -> [u64; 2] {

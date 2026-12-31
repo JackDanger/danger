@@ -527,6 +527,18 @@ fn an_edit_of_a_large_package_is_quick() {
             ["pub trait LocalSpec {\n    type Out@;\n    const TAG@: u64 = 1 + @;\n    fn spec(&self) -> Self::Out@;\n}\n\nimpl LocalSpec for Shape {\n    type Out@ = u64;\n    fn spec(&self) -> u64 {\n        Self::TAG@\n    }\n}\n\npub fn uses_spec() -> u64 {\n    Shape::Empty.spec()\n}\n\nimpl<T: Measure + Clone> Store<T> {", "names: HashMap::new() }"],
         ),
         (
+            "another bound of a generic impl",
+            "m334.rs",
+            [store, made],
+            ["impl<T: Measure + Clone> Store<T>\nwhere\n    [u8; @]: Copy,\n{", made],
+        ),
+        (
+            "a comment on a type, and a lint",
+            "m335.rs",
+            [store, "pub enum Shape {"],
+            [store, "/// It is number @.\n#[allow(dead_code, reason = \"@\")]\npub enum Shape {"],
+        ),
+        (
             "a constant that a header reads",
             "m333.rs",
             ["pub const BUF_LEN: usize = 4;", made],
@@ -542,6 +554,21 @@ fn an_edit_of_a_large_package_is_quick() {
         if taken > PROMISED {
             slow.push(format!("{what}: {taken:.1?}"));
         }
+    }
+    let traits = ["Binary", "LowerExp", "LowerHex", "Octal", "Pointer", "UpperExp", "UpperHex", "Write"];
+    let taken = rust.edit_all("m336.rs", &[store, run], |index, n| {
+        if index == 1 {
+            return format!("{run}\n    let seed = seed ^ {n};");
+        }
+        let one = |name: &&str| match *name {
+            "Write" => "impl std::fmt::Write for Shape {\n    fn write_str(&mut self, _: &str) -> std::fmt::Result {\n        Ok(())\n    }\n}\n\n".to_owned(),
+            name => format!("impl std::fmt::{name} for Shape {{\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{\n        f.write_str(\"{name}\")\n    }}\n}}\n\n"),
+        };
+        traits.iter().take(n as usize).map(one).collect::<String>() + store
+    });
+    println!("  one more trait of the library for a type: {taken:.1?}");
+    if taken > PROMISED {
+        slow.push(format!("one more trait of the library for a type: {taken:.1?}"));
     }
     let taken = rust.rename_across("m330.rs", "m331.rs");
     println!("  another name for a type that two files use: {taken:.1?}");

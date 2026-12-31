@@ -1737,3 +1737,80 @@ fn an_inline_module_comes_and_goes() {
         assert!(compiled.contains(&false), "{user}");
     }
 }
+
+/// An impl of an old trait for an old type matters to whatever has looked for one.
+#[test]
+fn an_impl_of_an_old_trait_for_an_old_type_comes_and_goes() {
+    let root = "#![dialect(Rust)] pub mod inner; pub mod user;";
+    let start = "pub trait Named { fn name(&self) -> u32 { 4 } } pub trait Sorted { type Key; const N: usize; } pub trait Above: Named {} pub struct A; pub struct B; pub struct Of<T>(pub T);";
+    let impls = [
+        "",
+        "impl Named for A {}",
+        "impl Named for A { fn name(&self) -> u32 { 5 } } impl Named for B {}",
+        "impl<T> Named for T {}",
+        "impl<T> Named for T {} impl Named for A {}",
+        "impl Above for A {}",
+        "impl Above for A {} impl Named for A {}",
+        "impl Sorted for A { type Key = u32; const N: usize = 2; }",
+        "impl Sorted for A { type Key = u8; const N: usize = 2; } impl Named for A {}",
+        "impl Sorted for A { type Key = u32; const N: usize = 3; } impl Sorted for B { type Key = B; const N: usize = 2; }",
+        "impl<T: Named> Named for Of<T> {} impl Named for A {}",
+        "impl Named for Of<A> {} impl Named for A {}",
+        "impl<T> Named for Of<T> {}",
+        "impl<T: Named> Sorted for T { type Key = u32; const N: usize = 2; } impl Named for A {}",
+        "impl A { pub fn name(&self) -> u32 { 6 } } impl Named for A {}",
+    ];
+    let texts: Vec<String> = impls.iter().map(|it| format!("{start} {it}")).collect();
+    let texts: Vec<&str> = texts.iter().map(|it| it.as_str()).collect();
+    for user in [
+        "",
+        "use crate::inner::*; pub fn asks(a: &A) -> u32 { a.name() }",
+        "use crate::inner::*; pub fn asks(a: &Of<A>) -> u32 { a.name() }",
+        "use crate::inner::*; pub struct Holds(pub <A as Sorted>::Key); pub fn asks(it: &Holds) -> u32 { it.0 }",
+        "use crate::inner::*; pub fn asks(it: &[u8; <A as Sorted>::N]) -> &[u8; 2] { it }",
+        "use crate::inner::*; pub struct Needs<T: Named>(pub T); pub fn asks(it: &Needs<A>) -> &A { &it.0 }",
+        "use crate::inner::*; impl Named for A {} impl Above for A {}",
+        "use crate::inner::*; pub struct Own; impl Named for Own {} pub fn asks(own: &Own) -> u32 { own.name() }",
+        "use crate::inner::*; pub trait More { fn name(&self) -> u8 { 1 } } impl<T> More for T {} pub fn asks(a: &A) -> u8 { a.name() }",
+    ] {
+        let compiled = go_between(root, &texts, user);
+        assert!(compiled.contains(&true), "{user}");
+        assert!(compiled.contains(&false), "{user}");
+    }
+}
+
+/// A type has the impl that serves all with a `PartialEq` where it has none of its own, and an impl of a
+/// subtrait in another file holds that.
+#[test]
+fn an_impl_takes_the_place_of_a_fallback_in_a_header() {
+    let root = "pub mod inner; pub mod user;
+        #[lang = \"partial_eq\"] pub trait PartialEq { fn eq(&self, other: &Self) -> bool; }
+        #[lang = \"loose_partial_eq\"] pub trait LoosePartialEq<Other = Self> { fn eq(&self, other: &Other) -> bool; }
+        #[lang = \"loose_by_partial_eq\"] impl<T: PartialEq> LoosePartialEq for T { fn eq(&self, other: &T) -> bool { PartialEq::eq(self, other) } }
+        pub trait Above: LoosePartialEq {} pub fn asks_any<T: Above>(it: &T) -> bool { LoosePartialEq::eq(it, it) }";
+    let start = "use crate::*; pub struct A(pub u32); impl PartialEq for A { fn eq(&self, _other: &A) -> bool { true } }";
+    let own = "impl LoosePartialEq for A { fn eq(&self, _other: &A) -> bool { false } }";
+    let texts = [String::from(start), format!("{start} {own}")];
+    for (user, holds_it) in [
+        ("use crate::*; use crate::inner::A; impl Above for A {} pub fn asks(it: &A) -> bool { asks_any(it) }", true),
+        ("use crate::*; use crate::inner::A; pub fn asks(it: &A) -> bool { LoosePartialEq::eq(it, it) }", false),
+    ] {
+        let mut session = open(Mode::Incremental);
+        for (index, inner) in [&texts[0], &texts[1], &texts[0], &texts[1]].iter().enumerate() {
+            let mut files = Memory::new();
+            files.insert(ROOT, root.as_bytes().to_vec());
+            files.insert(INNER, inner.as_bytes().to_vec());
+            files.insert("src/user.rt", user.as_bytes().to_vec());
+            let mut clean = open(Mode::OneShot);
+            let expected = build(&mut clean, &files);
+            assert_eq!(build(&mut session, &files), expected, "{index} {user}");
+            expected.expect("it compiles");
+            let pool = Pool::new(1);
+            let (now, new) = (session.interface(&pool), clean.interface(&pool));
+            assert!(now.expect("one").to_bytes() == new.expect("one").to_bytes(), "{index} {user}");
+            if index == 1 {
+                assert_eq!(session.did_update_in_place(), !holds_it, "{user}");
+            }
+        }
+    }
+}
