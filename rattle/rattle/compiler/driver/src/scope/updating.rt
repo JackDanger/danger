@@ -16,8 +16,8 @@ use crate::session::Session;
 use base::{ItemId, Span};
 use pool::Pool;
 use resolve::{
-    Changes, Derived, Expansion, Extension, NamesGone, Rounds, has_name, imported_names,
-    public_imported_names,
+    Changes, Derived, Expansion, Extension, NamesGone, Rounds, Surroundings, has_name,
+    imported_names, public_imported_names,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -58,17 +58,25 @@ fn update_each(
     for_constants: &Pool,
     waiting: &mut Vec<Changes>,
 ) -> Result<Update, Failure> {
+    let included = std::mem::replace(&mut session.included, HashMap::new());
     let Some(edited) = session.edited.take() else {
         return Ok(Update::Refused);
     };
     let Some(is_unused) = update_below(session) else {
         return Ok(Update::Refused);
     };
-    session.are_outputs_kept = is_unused && edited.is_empty();
+    session.are_outputs_kept = is_unused && edited.is_empty() && included.is_empty();
 
     // An update from below changes none of the crate's own items.
     let (mut keeps_items, mut keeps_values) = (true, true);
-    let (mut files, mut steps) = (files_of(session, &edited), 0);
+    if edited.iter().any(|it| included.contains_key(it)) {
+        return Ok(Update::Refused);
+    }
+    let Some(mut files) = include_again(session, &included) else {
+        return Ok(Update::Refused);
+    };
+    files.append(&mut files_of(session, &edited));
+    let mut steps = 0;
     // Those that take out a type come last, since the others may name it until then.
     let mut put_off = Vec::new();
     while let Some((module, mut file)) = files.pop() {
@@ -231,6 +239,55 @@ fn step_to(
 ) -> Option<Arc<ParsedFile>> {
     let extension = extension_of(session, module)?;
     first_step(&session.batches.files.get(&module)?.file, new, extension, has_others)
+}
+
+/// The new expansions that have the text of a changed file. `earlier` has what these modules included.
+fn include_again(
+    session: &mut Session,
+    earlier: &HashMap<ItemId, Arc<Surroundings>>,
+) -> Option<Vec<(ItemId, Arc<ParsedFile>)>> {
+    if earlier.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let mut again = Vec::new();
+    let scope = &session.passes.scope;
+    for (index, module) in session.modules.iter().enumerate() {
+        let Some(old) = earlier.get(&module.id()) else {
+            continue;
+        };
+        let written = source(module.id(), module.file())
+            .with_extension(module.extension())
+            .with_configuration(&session.configuration);
+        let (before, after) = (
+            written.with_surroundings(old),
+            written.with_surroundings(module.surroundings()),
+        );
+        for (_, expansion) in family_of(&scope.expansions, module.id()) {
+            if !expansion.includes {
+                continue;
+            }
+            if expansion.parent != module.id() {
+                return None;
+            }
+            let (file, origins) =
+                scope.definitions.include_again(index, before, after, &expansion)?;
+            if file.source().as_str() != expansion.file.source().as_str() {
+                again.push((expansion.id, Arc::new(file), origins));
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    for (id, file, origins) in again {
+        for expansion in &mut session.passes.scope.expansions {
+            if expansion.id == id {
+                expansion.origins = origins.clone();
+            }
+        }
+        files.push((id, file));
+    }
+    Some(files)
 }
 
 /// They are taken from the end. The others may name the types that the last ones add.

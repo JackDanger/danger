@@ -12,6 +12,7 @@ pub(crate) mod bodies;
 mod finder;
 pub(crate) mod helpers;
 mod imports;
+mod included;
 pub(crate) mod known;
 mod recheck;
 mod rounds;
@@ -60,6 +61,8 @@ pub struct Expansion {
     pub parent: ItemId,
     pub span: Span,
     pub origins: Origins,
+    /// Whether a macro in it has asked for a file that the source includes.
+    pub includes: bool,
 }
 
 impl Expansion {
@@ -567,13 +570,13 @@ impl<'s> Resolver<'s> {
         }
 
         let sites = std::mem::replace(waiting, Vec::new());
-        for (site, (outcome, found)) in sites.into_iter().zip(outcomes.into_iter()) {
+        for (site, (outcome, used)) in sites.into_iter().zip(outcomes.into_iter()) {
             expanded.succeeded.push(outcome.is_ok());
             match outcome {
                 Ok((file, origins)) => {
-                    let is_asked = has_line(&self.definitions, &found);
+                    let is_asked = has_line(&self.definitions, &used.found);
                     note_line(&mut self.definitions.with_lines, site.source, is_asked);
-                    files.push(add_expansion(site, found, file, origins, expanded))
+                    files.push(add_expansion(site, used, file, origins, expanded))
                 }
                 Err(error) => {
                     if error.1 == Error::Macro(expansion::Error::UnknownMacro) {
@@ -677,7 +680,7 @@ fn drop_optional(sites: &mut Vec<Site<'_>>) {
 
 fn add_expansion<'s>(
     site: Site<'s>,
-    found: Vec<Found>,
+    used: Used,
     file: ParsedFile,
     origins: Origins,
     expanded: &mut Expanded<'s>,
@@ -695,8 +698,9 @@ fn add_expansion<'s>(
         parent: site.source,
         span: site.item.span(),
         origins,
+        includes: used.includes,
     });
-    expanded.sites.push((site, found));
+    expanded.sites.push((site, used.found));
     (id, module, file)
 }
 
@@ -717,7 +721,7 @@ fn expand_all(
     definitions: &Definitions,
     sites: &[Site<'_>],
     expanded: &mut Expanded<'_>,
-) -> Vec<(Rewritten, Vec<Found>)> {
+) -> Vec<(Rewritten, Used)> {
     let (mut all, bytes) = (Vec::new(), &mut expanded.bytes);
     if !expand_rest(pool, definitions, &Files::none(), sites, &mut all, bytes) {
         if expanded.breaks.is_empty() {
@@ -736,7 +740,7 @@ fn expand_rest(
     definitions: &Definitions,
     files: &Files<'_, '_>,
     sites: &[Site<'_>],
-    all: &mut Vec<(Rewritten, Vec<Found>)>,
+    all: &mut Vec<(Rewritten, Used)>,
     bytes: &mut usize,
 ) -> bool {
     let most = definitions.items().limits().max_expanded_bytes;
@@ -770,7 +774,7 @@ fn expand_anywhere(
     definitions: &Definitions,
     files: &Files<'_, '_>,
     site: &Site<'_>,
-) -> (Rewritten, Vec<Found>) {
+) -> (Rewritten, Used) {
     let first = expand_site(definitions, &Files::none(), site);
     if files.are_given && needs_source(&first.0) {
         expand_site(definitions, files, site)
@@ -790,19 +794,19 @@ fn expand_site(
     definitions: &Definitions,
     files: &Files<'_, '_>,
     site: &Site<'_>,
-) -> (Rewritten, Vec<Found>) {
+) -> (Rewritten, Used) {
     let (input, start) = (site.input, site.item.span().start());
     let limits = definitions.items().limits();
     let mut locals = Locals::new(definitions.names().root(), start);
     let bodies = match site.kind {
-        SiteKind::Hoisted { offset } => return (parse_hoisted(input, start, offset), Vec::new()),
-        SiteKind::IndexSlice => return (parse_index_slice_twin(site.item), Vec::new()),
+        SiteKind::Hoisted { offset } => return (parse_hoisted(input, start, offset), Used::nothing()),
+        SiteKind::IndexSlice => return (parse_index_slice_twin(site.item), Used::nothing()),
         SiteKind::Calls => early_bodies(&definitions.writers, site.item),
         SiteKind::Derive(_) | SiteKind::Allocator { .. } | SiteKind::Program => Vec::new(),
     };
     let calls = match calls_and_locals(site.item, &bodies, &mut locals) {
         Ok(calls) => calls,
-        Err(error) => return (Err(error), Vec::new()),
+        Err(error) => return (Err(error), Used::nothing()),
     };
 
     let (module, place) = (site.module.id(), Some(site.place()));
@@ -828,7 +832,7 @@ fn expand_site(
     };
 
     let outcome = explained(&finder, outcome);
-    (outcome, finder.into_found())
+    (outcome, finder.into_used())
 }
 
 fn calls_and_locals<'a>(
@@ -853,6 +857,23 @@ fn explained(
     match outcome {
         Ok(rewritten) => Ok(rewritten),
         Err((span, error)) => Err((span, finder.explain(error))),
+    }
+}
+
+/// What an expansion was made with.
+#[derive(Drop)]
+struct Used {
+    found: Vec<Found>,
+    /// See [`Expansion::includes`].
+    includes: bool,
+}
+
+impl Used {
+    fn nothing() -> Self {
+        Used {
+            found: Vec::new(),
+            includes: false,
+        }
     }
 }
 

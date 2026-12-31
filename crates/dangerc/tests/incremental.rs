@@ -402,6 +402,54 @@ fn foreign_calls_come_and_go() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Each edit is to a file that a source includes, alone or with one of the source itself.
+#[test]
+fn an_edit_to_an_included_file_reaches_what_includes_it() {
+    if !has_local_rattle_toolchain() {
+        return;
+    }
+    let dir = temp_dir();
+    let (pkg, target) = (dir.join("app"), dir.join("t"));
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(pkg.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    let write = |name: &str, text: &str| fs::write(pkg.join("src").join(name), text).unwrap();
+    let texts = |after: &str| {
+        write("texts.rs", &format!(
+            "pub const SIZE: usize = include_str!(\"a\").len();\n\
+             pub static BYTES: &[u8] = include_bytes!(\"b\");\n\
+             pub fn both() -> &'static str {{ static KEPT: u8 = 0; let _ = KEPT; concat!(include_str!(\"a\"), \"-\", include_str!(\"b\")) }}\n\
+             macro_rules! make {{ ($n:ident) => {{ pub fn $n() -> &'static str {{ include_str!(\"a\") }} }} }}\nmake!(made);\n\
+             pub fn after() -> &'static str {{ \"{after}\" }}\n"
+        ))
+    };
+    write("main.rs", "mod texts;\nfn main() { println!(\"{} {:?} {} {} {}\", texts::SIZE, texts::BYTES, texts::both(), texts::made(), texts::after()); }\n");
+    texts("one");
+    write("a", "a");
+    write("b", "b");
+    let run = |expected: &str| {
+        let out = run_danger(&["fast"], &pkg, &target, &[]);
+        assert!(out.status.success(), "{expected}: {}", String::from_utf8_lossy(&out.stderr));
+        let path = String::from_utf8_lossy(&out.stdout).lines().last().unwrap().trim().to_owned();
+        assert_eq!(String::from_utf8_lossy(&Command::new(path).output().unwrap().stdout).trim(), expected);
+    };
+
+    run("1 [98] a-b a one");
+    write("a", "\\\"");
+    run("2 [98] \\\"-b \\\" one");
+    write("b", "cc");
+    run("2 [99, 99] \\\"-cc \\\" one");
+    write("a", "a");
+    write("b", "b");
+    texts("two");
+    run("1 [98] a-b a two");
+    texts("three");
+    run("1 [98] a-b a three");
+    write("b", "");
+    run("1 [] a- a three");
+    let _ = run_danger(&["daemon", "stop"], &pkg, &target, &[]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// An optimized build starts programs and calls C, compiles only after a change, and notices each: of the
 /// source, of a file that it includes, and of the executable. A file outside the package may be one of them.
 #[test]
