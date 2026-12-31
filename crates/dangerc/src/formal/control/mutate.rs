@@ -1453,7 +1453,7 @@ impl WorkerSession {
                         Some((init, sites)) => (init, sites.as_slice()),
                         None => (&base.system.init, base.system.start_sites.as_slice()),
                     };
-                    if let Some(verdict) = self.bmc_kill_mutant(
+                    let verdict = self.bmc_kill_mutant(
                         base,
                         &world,
                         &mut terms,
@@ -1462,15 +1462,12 @@ impl WorkerSession {
                         &affected_procs,
                         &all_trs,
                         mutated,
-                    ) {
-                        #[cfg(test)]
-                        {
-                            self.fast_decisions += 1;
-                        }
-                        Some(verdict)
-                    } else {
-                        None
+                    );
+                    #[cfg(test)]
+                    if verdict.is_some() {
+                        self.fast_decisions += 1;
                     }
+                    verdict
                 }
                 CheckOutcome::SolverErr => {
                     self.recover(base);
