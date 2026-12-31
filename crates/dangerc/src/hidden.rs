@@ -212,10 +212,20 @@ fn scan_fs_ops(
     }
 }
 
+fn collect_idents(tokens: &[Token], out: &mut BTreeSet<String>) -> bool {
+    let mut grew = false;
+    for t in tokens {
+        if t.is_ident() && out.insert(t.text.clone()) {
+            grew = true;
+        }
+    }
+    grew
+}
+
 fn check_fs_channel(program: &Program) -> Result<()> {
     let mut imports = FsImports::default();
-    let mut mod_tokens: Vec<Vec<Token>> = Vec::new();
-    for item in &program.rust_items {
+    let mut mod_tokens: Vec<(usize, Vec<Token>)> = Vec::new();
+    for (idx, item) in program.rust_items.iter().enumerate() {
         if item.only == Some(Only::Native) {
             continue;
         }
@@ -225,20 +235,96 @@ fn check_fs_channel(program: &Program) -> Result<()> {
             let here = |e: Error| Error::at(line, format!("in `mod {}`: {}", item.name.as_deref().unwrap_or("_"), e.message));
             let toks = lex(source).map_err(here)?;
             collect_fs_imports(&toks, &mut imports);
-            mod_tokens.push(toks);
+            mod_tokens.push((idx, toks));
+        }
+    }
+
+    let mut reachable: BTreeSet<String> = BTreeSet::new();
+    for p in &program.procs {
+        walk(&p.body, &mut |s| {
+            for tokens in s.tokens() {
+                collect_idents(tokens, &mut reachable);
+            }
+        });
+    }
+    for claim in program
+        .invariants
+        .iter()
+        .chain(&program.lemmas)
+        .chain(&program.transitions)
+        .chain(&program.covers)
+    {
+        collect_idents(&claim.expr, &mut reachable);
+    }
+    for prop in &program.properties {
+        for part in prop.formula.parts() {
+            collect_idents(part, &mut reachable);
+        }
+    }
+    for r in &program.refinements {
+        for (_, expr) in &r.fields {
+            collect_idents(expr, &mut reachable);
+        }
+    }
+    for spec in &program.specs {
+        for v in &spec.vars {
+            collect_idents(&v.init, &mut reachable);
+        }
+        for a in &spec.actions {
+            if let Some(g) = &a.guard {
+                collect_idents(g, &mut reachable);
+            }
+            collect_idents(&a.body, &mut reachable);
+        }
+        for c in spec.invariants.iter().chain(&spec.lemmas).chain(&spec.covers) {
+            collect_idents(&c.expr, &mut reachable);
+        }
+        for prop in &spec.properties {
+            for part in prop.formula.parts() {
+                collect_idents(part, &mut reachable);
+            }
+        }
+    }
+
+    let mut reached_items = vec![false; program.rust_items.len()];
+    loop {
+        let mut grew = false;
+        for (idx, item) in program.rust_items.iter().enumerate() {
+            if item.only == Some(Only::Native) || reached_items[idx] {
+                continue;
+            }
+            let hit = item.name.as_deref().is_some_and(|n| reachable.contains(n))
+                || (item.keyword == "impl"
+                    && item
+                        .body
+                        .iter()
+                        .take_while(|t| !t.is("{"))
+                        .any(|t| t.is_ident() && reachable.contains(&t.text)));
+            if hit {
+                reached_items[idx] = true;
+                grew |= collect_idents(&item.body, &mut reachable);
+                if let Some((_, toks)) = mod_tokens.iter().find(|(i, _)| *i == idx) {
+                    grew |= collect_idents(toks, &mut reachable);
+                }
+            }
+        }
+        if !grew {
+            break;
         }
     }
 
     let mut write_site: Option<(u32, String)> = None;
     let mut read_site: Option<(u32, String)> = None;
-    for item in &program.rust_items {
-        if item.only == Some(Only::Native) {
+    for (idx, item) in program.rust_items.iter().enumerate() {
+        if item.only == Some(Only::Native) || !reached_items[idx] {
             continue;
         }
         scan_fs_ops(&item.body, &imports, &mut write_site, &mut read_site);
     }
-    for toks in &mod_tokens {
-        scan_fs_ops(toks, &imports, &mut write_site, &mut read_site);
+    for (idx, toks) in &mod_tokens {
+        if reached_items[*idx] {
+            scan_fs_ops(toks, &imports, &mut write_site, &mut read_site);
+        }
     }
     for p in &program.procs {
         walk(&p.body, &mut |s| {
@@ -388,10 +474,11 @@ mod tests {
         assert!(refused(&format!("{r}\n{w}"), "let n = count(); set(3);").unwrap().contains("hidden state"));
 
         let imported = "use std::fs::{write, read};\nfn set(v: u8) { let _ = write(\"f\", [v]); }\nfn count() -> u8 { read(\"f\").map(|b| b.len() as u8).unwrap_or(0) }";
-        assert!(refused(imported, "").unwrap().contains("hidden state"));
+        assert!(refused(imported, "set(3); let _ = count();").unwrap().contains("hidden state"));
+        assert_eq!(refused(&format!("{w}\n{r}"), "let _ = count();"), None);
 
         let opts = "use std::fs::OpenOptions;\nfn rw() { let _ = OpenOptions::new().create(true).write(true).read(true).open(\"f\"); }";
-        assert!(refused(opts, "").unwrap().contains("hidden state"));
+        assert!(refused(opts, "rw();").unwrap().contains("hidden state"));
 
         let log_only = "use std::fs::OpenOptions;\nfn log_it() { let _ = OpenOptions::new().create(true).append(true).open(\"log\"); }";
         assert_eq!(refused(log_only, ""), None);

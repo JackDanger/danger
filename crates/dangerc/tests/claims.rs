@@ -805,6 +805,7 @@ fn a_step_that_reads_a_counter_in_a_file_gives_no_verdict() {
     let models = [
         "proc p[i in 0..2] { let n: u8 = count(); set((n + 1) % 7); store x = n; }",
         "proc q { let n: u8 = count(); store x = n; }\nproc p { set(3); store y = 1; }",
+        "proc p { set(3); store y = 1; }\nproc q { let n: u8 = count(); store x = n; }",
     ];
     for body in models {
         let p = Project::new("file");
@@ -812,7 +813,9 @@ fn a_step_that_reads_a_counter_in_a_file_gives_no_verdict() {
         for args in [&["check"][..], &["check", "--fine"], &["check", "--json"], &["test"]] {
             let _ = fs::remove_file(p.0.join("count"));
             let run = p.run(&source, args);
-            assert!(run.code == 3 && run.text.contains("always end the same") && !run.text.contains("RESULT: PASS"), "{args:?}: {}", run.text);
+            let refused_channel = run.code == 4 && run.text.contains("declare it `shared`");
+            let refused_nondet = run.code == 3 && run.text.contains("always end the same");
+            assert!((refused_channel || refused_nondet) && !run.text.contains("RESULT: PASS"), "{args:?}: {}", run.text);
         }
     }
     let p = Project::new("fixed-file");
@@ -996,7 +999,7 @@ fn a_type_error_in_a_package_is_told_in_the_model_without_cargo() {
 fn claims_read_the_functions_of_another_file() {
     let p = Project::new("imports");
     let decisions = |more: &str| format!("const LIMIT: u32 = 4;\nenum Side {{ Left, Right }}\nimpl Side {{ fn step(&self) -> u32 {{ match self {{ Side::Left => 1, Side::Right => 2 }} }} }}\n\
-        pub fn room(n: u32) -> bool {{ n < LIMIT{more} }}\npub fn next(n: u32) -> u32 {{ if room(n) {{ n + 1 }} else {{ n }} }}\nfn side() -> u32 {{ Side::Right.step() }}\nfn unused() -> u32 {{ missing() }}\n");
+        pub fn room(n: u32) -> bool {{ n < LIMIT{more} }}\npub fn next(n: u32) -> u32 {{ if room(n) {{ n + 1 }} else {{ n }} }}\npub fn side() -> u32 {{ Side::Right.step() }}\nfn hidden_helper() -> u32 {{ 1 }}\nfn unused() -> u32 {{ missing() }}\n");
     let claims = "use decisions::{next};\nshared x: u32 = 0;\nproc p { loop { let v = load x; store x = next(v); } }\ninvariant small: x <= 4;\nexpect [] => pass;\n";
     fs::write(p.0.join("decisions.dg"), decisions("")).unwrap();
     for command in ["check", "test", "prove"] {
@@ -1011,16 +1014,18 @@ fn claims_read_the_functions_of_another_file() {
     for args in [&["check"][..], &["prove", "--check"]] {
         assert_ne!(p.run(claims, args).code, 0, "{args:?} reads the functions as they are now");
     }
+    fs::write(p.0.join("decisions.dg"), decisions("")).unwrap();
+    let aliased = p.run(&claims.replace("{next}", "{next as f}").replace("next(v)", "f(v)"), &["check"]);
+    assert_eq!(aliased.code, 0, "{}", aliased.text);
     for (source, why) in [
         (claims.replace("{next}", "{gone}"), "m.dg:1: ./decisions.dg declares no function, constant, type, param, variant, spec or record `gone`"),
-        (claims.replace("{next}", "{next as f}"), "name each item as it is there"),
+        (claims.replace("{next}", "{hidden_helper}"), "is private"),
     ] {
         let run = p.run(&source, &["check"]);
         assert!(run.code == 4 && run.text.contains(why.trim_start_matches("m.dg:1: ./")), "{why}\n{}", run.text);
     }
     // A constant of this file with the name of one that the functions need: theirs is renamed, and
     // `decisions::LIMIT` names it here.
-    fs::write(p.0.join("decisions.dg"), decisions("")).unwrap();
     let local = format!("{claims}const LIMIT: u32 = 9;\ninvariant ours: LIMIT == 9 && decisions::LIMIT == 4;\n");
     let run = p.run(&local, &["check"]);
     assert_eq!(run.code, 0, "{}", run.text);
