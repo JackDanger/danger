@@ -6,6 +6,7 @@ Use `danger plan` when the overlap itself is a requirement. Unlike `depth!` and
 
 ```sh
 danger plan docs/plan-example/executor.dg --json
+danger plan docs/plan-example/executor.dg --prove --json
 danger plan docs/plan-example/executor.dg --bind small 7,3
 danger plan docs/plan-example/executor.dg --trace small docs/plan-example/run.trace
 ```
@@ -102,7 +103,17 @@ Output is always one JSON object (`danger.plan.v1`): `executor`, `root`,
 checks passed, 1 a false claim or surviving plant, 4 invalid input including a
 malformed or non-DAG trace (diagnostic on stderr instead of a manifest).
 
-This checks concrete instances, not all parameter values or all schedules.
+With `--prove`, Danger also proves every claim symbolically over all parameter
+values (exact mathematical integers via Z3, without materializing any DAG) and
+adds a `proofs` array (`plan`, `claim`, `status`, `parameters`,
+`counterexample`, `failures`) to the JSON manifest. Each proof checks `paired`
+dependencies, `Selection::Same` cardinality equality, `Selection::One` index
+bounds, duplicate edges, exact `work[resource]`, critical path `depth`,
+`depth[resource]`, and policy/claim width positivity and equality. Exit 0 means
+all concrete runs and symbolic proofs passed, 1 a false claim, surviving plant,
+or refuted proof obligation, 2 an undecided proof, and 4 invalid input.
+
+Without `--prove`, this checks concrete instances, not all parameter values or all schedules.
 Each expansion is limited to one million nodes and four million edges. There
 are no replies, durations, external effects or native executor here. A passing
 reference run does not imply that a host ran it; a supplied trace only witnesses

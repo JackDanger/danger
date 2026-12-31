@@ -192,3 +192,66 @@ fn manifest_is_closed_recursively() {
     );
     f.run(&[], 4, "ungated plan");
 }
+
+#[test]
+fn parametric_plan_families_prove_and_refute_without_materializing() {
+    let f = Fixture::new("prove");
+    let proved = f.run(&["--prove"], 0, "\"status\":\"proved\"");
+    assert!(proved.contains("\"pass\":true") && proved.contains("\"counterexample\":null"), "{proved}");
+
+    let pipe_f = Fixture::new("pipe");
+    let _ = fs::remove_file(pipe_f.0.join("cost.dg"));
+    pipe_f.write(
+        "executor.dg",
+        "plan pipeline(n: u64, batch: Width, w: Width) {\n\
+             let marker[1] = effect coord.mark;\n\
+             let list[ceil_div(n, batch)] = effect s3.list;\n\
+             let load[ceil_div(n, batch)] = effect s3.load after list[i], marker[0];\n\
+             let commit[1] = effect coord.commit after load[*];\n\
+             schedule work_conserving(w);\n\
+         }\n\
+         claim pipe_cost over pipeline {\n\
+             work[coord.mark] == 1;\n\
+             work[s3.list] == ceil_div(n, batch);\n\
+             work[s3.load] == ceil_div(n, batch);\n\
+             work[coord.commit] == 1;\n\
+             depth <= 3;\n\
+             depth[s3.list] <= 1;\n\
+             whenever ready > 0 { active == min(w, ready) }\n\
+         }\n\
+         executor Store {\n\
+             let sample = pipeline(4, 2, 2);\n\
+             gate sample checks pipe_cost;\n\
+             expect [serial] sample => violates pipe_cost.active;\n\
+         }\n",
+    );
+    let pipe = pipe_f.run(&["--prove"], 0, "\"status\":\"proved\"");
+    assert!(pipe.contains("\"pass\":true"), "{pipe}");
+
+    f.write("executor.dg", &ROOT.replace(" after list[i]", ""));
+    let missing = f.run(&["--prove"], 1, "\"status\":\"broken\"");
+    assert!(missing.contains("cost.paired") && missing.contains("\"counterexample\":{"), "{missing}");
+
+    f.write("executor.dg", &ROOT.replace("load[n]", "load[n + 1]"));
+    let card = f.run(&["--prove"], 1, "\"status\":\"broken\"");
+    assert!(card.contains("cardinality mismatch"), "{card}");
+
+    f.write("cost.dg", &COST.replace("paired load after list;\n", ""));
+    f.write("executor.dg", &ROOT.replace("after list[i]", "after list[0]"));
+    let oob = f.run(&["--prove"], 1, "\"status\":\"broken\"");
+    assert!(oob.contains("index out of range") && oob.contains("\"n\":0"), "{oob}");
+
+    f.write("executor.dg", ROOT);
+    f.write("cost.dg", &COST.replace("s3.load] == n", "s3.load] == n + 1"));
+    let bad_work = f.run(&["--prove"], 1, "\"status\":\"broken\"");
+    assert!(bad_work.contains("cost.work[s3.load]"), "{bad_work}");
+
+    f.write("cost.dg", &COST.replace("depth <= 2", "depth <= 1"));
+    let bad_depth = f.run(&["--prove"], 1, "\"status\":\"broken\"");
+    assert!(bad_depth.contains("cost.depth") && bad_depth.contains("\"n\":1"), "{bad_depth}");
+
+    f.write("cost.dg", COST);
+    f.write("executor.dg", &ROOT.replace("work_conserving(w)", "work_conserving(w + 1)"));
+    let bad_width = f.run(&["--prove"], 1, "\"status\":\"broken\"");
+    assert!(bad_width.contains("cost.width"), "{bad_width}");
+}

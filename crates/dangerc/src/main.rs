@@ -3014,6 +3014,7 @@ fn drive_args(mut raw: Vec<std::ffi::OsString>) -> Result<ExitCode, String> {
     let mut args = raw.iter().skip_while(|arg| arg.as_encoded_bytes().starts_with(b"+"));
     let command = args.next().and_then(|arg| arg.to_str());
     let checking = matches!(command, Some("check" | "c"));
+    let planning = command == Some("plan");
     let building = matches!(command, Some("build" | "b" | "run" | "r"))
         && args.clone().take_while(|arg| *arg != "--").any(|arg| Path::new(arg).extension().is_some_and(|e| e == "dg"));
     let mut proving = false;
@@ -3024,10 +3025,10 @@ fn drive_args(mut raw: Vec<std::ffi::OsString>) -> Result<ExitCode, String> {
             if checking && forwarded {
                 return Err("place --prove before the explorer argument separator `--`".into());
             }
-            if !checking && !building && !forwarded {
+            if !checking && !building && !planning && !forwarded {
                 return Err("--prove requires `danger check` on a .dg model, or `danger build` or `danger run` on a .dg file".into());
             }
-            proving = !forwarded;
+            proving = !forwarded && !planning;
         }
     }
     if let Some(result) = cli::projects::route(&mut raw)? {

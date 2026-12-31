@@ -3,6 +3,7 @@
 pub(crate) mod arithmetic;
 mod dag;
 mod parse;
+mod prove;
 
 use crate::cli::quoted as q;
 use arithmetic::Env;
@@ -17,9 +18,12 @@ use std::process::ExitCode;
 
 pub(crate) const HELP: &str = "Check a closed executor and print its concrete effect DAGs as JSON.
 
-Usage: danger plan FILE.dg [--json] [--bind VALUE ARGS] [--trace VALUE FILE]
+Usage: danger plan FILE.dg [--json] [--prove] [--bind VALUE ARGS] [--trace VALUE FILE]
 
 Each gate checks exact work by resource, critical depth and utilization.
+--prove proves work, critical depth, edge validity, paired dependencies, and
+width equality symbolically for all parameter values via Z3 without
+materializing any DAG.
 --bind adds a run of a gated value with comma-separated decimal arguments.
 --trace checks one schedule (one round per line of id:resource pairs),
 using the added binding if present. See docs/plans.md.";
@@ -272,9 +276,11 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     let file = args.next().ok_or(HELP)?;
     let mut bind = None;
     let mut trace = None;
+    let mut prove = false;
     while let Some(flag) = args.next() {
         match flag {
             "--json" => (),
+            "--prove" => prove = true,
             "--bind" if bind.is_none() => {
                 let key = args.next().ok_or(HELP)?;
                 let values = args
@@ -296,17 +302,26 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
         }
     }
     let m = Module::load(Path::new(file))?;
+    let proof_state = if prove {
+        Some(prove::prove_module(&m)?)
+    } else {
+        None
+    };
+    let proof_broken = proof_state.as_ref().is_some_and(|(_, _, b)| *b);
     let mut reports = Vec::new();
     let mut pass = true;
     let mut check = |key: &str, args: &[u64], plant, trace: Option<&str>| {
         if !m.values.contains_key(key) {
             return Err(format!("unknown plan value `{key}`"));
         }
-        let (report, ok) = m
-            .check(key, args, plant, trace)
-            .map_err(|e| format!("{key}: {e}"))?;
-        reports.push(report);
-        pass &= ok;
+        match m.check(key, args, plant, trace) {
+            Ok((report, ok)) => {
+                reports.push(report);
+                pass &= ok;
+            }
+            Err(_) if proof_broken && trace.is_none() => pass = false,
+            Err(e) => return Err(format!("{key}: {e}")),
+        }
         Ok::<_, String>(())
     };
     for (key, (_, args)) in &m.values {
@@ -321,12 +336,30 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
         let (_, args) = m.values.get(key).ok_or("unknown trace value")?;
         check(key, args, false, Some(&text))?;
     }
+    let (proofs_json, exit_code) = if let Some((entries, all_proved, any_broken)) = proof_state {
+        let field = format!(r#","proofs":[{}]"#, entries.join(","));
+        pass &= all_proved;
+        let code = if !runs_ok(&reports, &pass) || any_broken {
+            1
+        } else if !all_proved {
+            2
+        } else {
+            0
+        };
+        (field, code)
+    } else {
+        (String::new(), u8::from(!pass))
+    };
     println!(
-        r#"{{"schema":"danger.plan.v1","executor":{},"root":{},"includes":[{}],"runs":[{}],"pass":{pass}}}"#,
+        r#"{{"schema":"danger.plan.v1","executor":{},"root":{},"includes":[{}],"runs":[{}]{proofs_json},"pass":{pass}}}"#,
         q(&m.executor),
         q(file),
         strings(m.files.iter()),
         reports.join(",")
     );
-    Ok(ExitCode::from(u8::from(!pass)))
+    Ok(ExitCode::from(exit_code))
+}
+
+fn runs_ok(reports: &[String], pass: &bool) -> bool {
+    *pass || reports.iter().all(|r| r.contains(r#""failures":[]"#))
 }
