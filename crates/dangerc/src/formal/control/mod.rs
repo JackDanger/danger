@@ -866,7 +866,8 @@ impl<'t, 'j> Attempts<'t, 'j> {
             vain.lock().unwrap().insert(name, most);
         }
         if let Some(key) = key {
-            key.learn(matches!(tried, Err(Halt::Work)));
+            let about = || format!("{} with {pinned:?} held, overflow {overflow:?}, {} units and {} left", plan.source.name(), meter.spent(), meter.left());
+            key.learn(matches!(tried, Err(Halt::Work)), about);
         }
         if let Ok(tried) = &tried {
             let (notes, partly_noted) = meter.noted();

@@ -45,10 +45,10 @@ impl Tiring {
         (answers::wanted() == Use::On).then_some(&self.0)
     }
 
-    /// Takes note of how the attempt ended.
-    pub fn learn(&self, spent: bool) {
+    /// Takes note of how the attempt ended, which `about` describes.
+    pub fn learn(&self, spent: bool, about: impl FnOnce() -> String) {
         if answers::wanted() == Use::Verify {
-            assert!(spent || !self.kept(), "an attempt ended that spent all of its work before");
+            assert!(spent || !self.kept(), "an attempt ended that spent all of its work before: {}", about());
         } else if spent {
             answers::keep(&self.0, Shelf::Slow, &[SPENT.to_owned()]);
         }

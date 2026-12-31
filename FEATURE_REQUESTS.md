@@ -240,8 +240,8 @@ Where one does not hold yet, the gap is a request below.
   attempts that mostly has one question in flight, so what shortens it is to run attempts beside each other
   (`Attempts::go_ahead`), and the sum of the time of its questions does not tell what it waits for. Tried without
   gain where facts are chosen or a file is written: asking over integers first, giving each try to drop a fact at
-  most twice the work of the proof, and asking about deadlocks beside panics and overflows, which take almost
-  nothing. A core over integers there gives more and longer facts. Nor does it help to try the next facts to drop while
+  most twice the work of the proof, and asking about deadlocks beside panics and overflows, which saves
+  1 s of `paxos.dg` and nothing elsewhere, and words the questions otherwise than the saved files do. A core over integers there gives more and longer facts. Nor does it help to try the next facts to drop while
   the slowest of eight is still out. About half the CPU time of `two_phase_commit.dg` and a third of that of
   `termination.dg` is Danger's own and not z3's; another allocator (jemalloc), larger `MALLOC_*` thresholds and huge pages
   make neither faster. Those two take 75 and 115 CPU-seconds, so on eight cores only less work gets them
@@ -262,6 +262,10 @@ Where one does not hold yet, the gap is a request below.
   `Sat::propagate`, 22% of it for `termination.dg` and 7% for `two_phase_commit.dg`, so a faster one saves at most
   about 7% and 4% of all CPU time. Done when finding takes under 10 s and
   checking under 1 s on an idle machine.
+- **Have every attempt end alike each time.** An attempt that spent its work limit is skipped the next time, as it would
+  end the same way. Once, on `e30d0fa0a`, the online `soundness` run had one end that had spent its limit before (`evens` in
+  `following_the_suggestions_ends`). That can lose a proof and never make one. It passed on `4e1bcb204`, and twice here with
+  all prover tests at once: `not reproduced`. The message now names the attempt. Done when the cause is known and gone.
 - **Prove liveness of `termination.dg`, `gzippy_ring.dg`, and `mpmc_queue.dg`.** `eventual.rs` now
   propagates `!Q` and stable `P` into waiting states, instantiates non-empty symbolic process sets in
   `helped()`, prioritizes boolean/literal atoms within `PAIRED`, and `response::eventually` keeps normal
