@@ -544,6 +544,9 @@ impl Sources {
                     let flat = folder.join(format!("{name}.rs"));
                     let child = folder.join(name);
                     let nested = child.join("mod.rs");
+                    if !flat.is_file() && !nested.is_file() && folder.join(format!("{name}.dg")).is_file() {
+                        continue;
+                    }
                     if flat.is_file() == nested.is_file() {
                         return Err(format!("expected exactly one source file for {key}"));
                     }
@@ -1223,7 +1226,20 @@ fn dir_has_contract_tokens(dir: &Path) -> bool {
                         || text.contains("decreases")
                         || text.contains("antt_proof")
                     {
-                        return true;
+                        if let Ok(tokens) = crate::lexer::lex(&text) {
+                            if tokens.windows(3).any(|w| {
+                                w[0].is("#")
+                                    && w[1].is("[")
+                                    && matches!(
+                                        w[2].text.as_str(),
+                                        "requires" | "ensures" | "decreases" | "antt_proof"
+                                    )
+                            }) {
+                                return true;
+                            }
+                        } else {
+                            return true;
+                        }
                     }
                 }
             }
