@@ -446,3 +446,98 @@ fn danger_prove_compare_reports_compatible_and_mismatched_limits() {
     let missing = p.cmd().args(["prove", "--compare", "a.json", "missing.json"]).output().unwrap();
     assert_eq!(missing.status.code(), Some(4), "{}", String::from_utf8_lossy(&missing.stderr));
 }
+
+#[test]
+fn danger_prove_suggests_by_lists_when_lemmas_omit_them() {
+    if !start::live_z3() {
+        eprintln!("skipped: z3 is not on PATH");
+        return;
+    }
+    let p = Project::new("suggest-by");
+    fs::remove_file(p.0.join("bin/z3")).unwrap();
+    p.write(
+        "m.dg",
+        r#"
+shared x: u64 = 0;
+shared y: u64 = 0;
+proc p {
+    if load x == 0 {
+        store x = 1;
+        store y = 1;
+    }
+}
+lemma a: x <= 1;
+lemma b: y <= x;
+invariant safe: y <= 1;
+"#,
+    );
+    let out = p
+        .cmd()
+        .env("DANGER_Z3", start::real_z3())
+        .args(["prove", "m.dg", "--fresh"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(stdout.contains("suggested `by` lists:"), "{stdout}");
+    assert!(stdout.contains("lemma a by ()"), "{stdout}");
+    assert!(stdout.contains("invariant safe by"), "{stdout}");
+
+    let brief = p
+        .cmd()
+        .env("DANGER_Z3", start::real_z3())
+        .args(["prove", "m.dg", "--fresh", "--brief"])
+        .output()
+        .unwrap();
+    let brief_out = String::from_utf8_lossy(&brief.stdout);
+    assert_eq!(brief.status.code(), Some(0), "{brief_out}");
+    assert!(brief_out.contains("\"suggested_by\":["), "{brief_out}");
+}
+
+#[test]
+fn danger_prove_names_lemmas_contradicted_by_last_counterexample() {
+    if !start::live_z3() {
+        eprintln!("skipped: z3 is not on PATH");
+        return;
+    }
+    let p = Project::new("contradicted-lemmas");
+    fs::remove_file(p.0.join("bin/z3")).unwrap();
+    p.write(
+        "m.dg",
+        r#"
+shared a: u64 = 0;
+shared b: u64 = 0;
+proc p {
+    if load a == 0 {
+        store a = 1;
+        store b = 1;
+    }
+}
+lemma eq_ab: a == b;
+invariant goal: a <= 1 && b <= 1;
+"#,
+    );
+    let out = p
+        .cmd()
+        .env("DANGER_Z3", start::real_z3())
+        .env("DANGER_PROVE_WORK", "1")
+        .args(["prove", "m.dg", "--fresh"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stdout}\n{stderr}");
+    assert!(stdout.contains("last counterexample contradicts lemmas: `eq_ab`"), "{stdout}");
+
+    let brief = p
+        .cmd()
+        .env("DANGER_Z3", start::real_z3())
+        .env("DANGER_PROVE_WORK", "1")
+        .args(["prove", "m.dg", "--fresh", "--brief"])
+        .output()
+        .unwrap();
+    let brief_out = String::from_utf8_lossy(&brief.stdout);
+    assert_eq!(brief.status.code(), Some(2), "{brief_out}");
+    assert!(brief_out.contains("\"contradicted_lemmas\":[\"eq_ab\"]"), "{brief_out}");
+}

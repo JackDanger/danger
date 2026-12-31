@@ -249,12 +249,14 @@ pub struct Failure {
     pub stuck: Option<Stuck>,
     /// Typed cause when Z3 gave up or spent its work limit.
     pub cause: Option<danger_rt::claims::Cause>,
+    /// Declared lemmas that are false in this failure's counterexample state.
+    pub contradicted_lemmas: Vec<String>,
 }
 
 impl Failure {
     /// Of a claim that is not tried, and so cannot be assumed.
     pub fn untried() -> Failure {
-        Failure { round: 0, real: false, reached: false, reason: "not tried".into(), example: None, values: Vec::new(), movers: Vec::new(), stuck: None, cause: None }
+        Failure { round: 0, real: false, reached: false, reason: "not tried".into(), example: None, values: Vec::new(), movers: Vec::new(), stuck: None, cause: None, contradicted_lemmas: Vec::new() }
     }
 }
 
@@ -1048,12 +1050,12 @@ impl Search<'_, '_> {
         if matches!(plan.source, Source::Timed(_)) && !failures.keys().any(|g| !self.goals[*g].helper) && !self.moves(&builtin::Known { pool: &pool, alive: &alive, proving: &proving })? {
             let last = self.goals.len() - 1;
             let reason = "nothing shows that some process can step before the answer".to_owned();
-            failures.insert(last, Failure { round, real: false, reached: false, reason, example: None, values: Vec::new(), movers: Vec::new(), stuck: None, cause: None });
+            failures.insert(last, Failure { round, real: false, reached: false, reason, example: None, values: Vec::new(), movers: Vec::new(), stuck: None, cause: None, contradicted_lemmas: Vec::new() });
         }
         if matches!(plan.source, Source::Eventual { .. }) && !failures.keys().any(|g| !self.goals[*g].helper) {
             if let Some(reason) = self.eventually(&builtin::Known { pool: &pool, alive: &alive, proving: &proving }, overflow)? {
                 let last = self.goals.iter().rposition(|g| !g.helper).unwrap_or(0);
-                failures.insert(last, Failure { round, real: false, reached: false, reason, example: None, values: Vec::new(), movers: Vec::new(), stuck: None, cause: None });
+                failures.insert(last, Failure { round, real: false, reached: false, reason, example: None, values: Vec::new(), movers: Vec::new(), stuck: None, cause: None, contradicted_lemmas: Vec::new() });
             }
         }
         self.leans = plan.reduce.filter(|_| system.partial()).map(|_| Leans::default());
@@ -2282,7 +2284,7 @@ impl Search<'_, '_> {
                     Verdict::Unsat => None,
                     Verdict::Unknown => {
                         let cause = Some(if work_limited { danger_rt::claims::Cause::WorkLimit } else { danger_rt::claims::Cause::GaveUp });
-                        Some(Failure { round: 0, real: false, reached: false, reason: format!("z3 gave up on it{}", self.during(step)), example: None, stuck: None, cause, values: Vec::new(), movers: Vec::new() })
+                        Some(Failure { round: 0, real: false, reached: false, reason: format!("z3 gave up on it{}", self.during(step)), example: None, stuck: None, cause, values: Vec::new(), movers: Vec::new(), contradicted_lemmas: Vec::new() })
                     }
                     Verdict::Sat => {
                         let reason = match step {
@@ -2292,7 +2294,7 @@ impl Search<'_, '_> {
                             Some(_) if goal.step => format!("a step breaks it{}", self.during(step)),
                             Some(_) => format!("it is not inductive{}", self.during(step)),
                         };
-                        Some(Failure { round: 0, real, reached: real, reason, example: None, stuck: None, cause: None, values: Vec::new(), movers: Vec::new() })
+                        Some(Failure { round: 0, real, reached: real, reason, example: None, stuck: None, cause: None, values: Vec::new(), movers: Vec::new(), contradicted_lemmas: Vec::new() })
                     }
                 };
                 if let Some(failure) = failure {
@@ -2350,6 +2352,19 @@ impl Search<'_, '_> {
                     if unshown {
                         failure.reason = format!("{UNFOUND}{}", self.during(step));
                     }
+                    let mut contradicted = Vec::new();
+                    for (h, goal_h) in self.goals.iter().enumerate() {
+                        if !goal_h.lemma {
+                            continue;
+                        }
+                        if let Some(t) = case.known.get(h).and_then(|o| *o) {
+                            let mut known: Env = values.iter().map(|(&k, &v)| (k, Value::Word(v))).collect();
+                            if self.terms.word(t, &mut known, &mut |_| Value::Word(0)) == 0 {
+                                contradicted.push(goal_h.name.to_owned());
+                            }
+                        }
+                    }
+                    failure.contradicted_lemmas = contradicted;
                     stuck.whole.extend(self.post(&letters, &values));
                     stuck
                 });

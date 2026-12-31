@@ -2003,7 +2003,12 @@ fn caveat(job: &Job<'_>, f: &infer::Failure, broken: &[&str]) -> String {
 fn stuck_at(module: &str, goal: &Goal<'_>, f: &infer::Failure, elsewhere: bool, next: String, caveat: &str) -> Finding {
     let (analysis, noun) = named(goal);
     let example = f.example.as_ref().map_or_else(String::new, |e| format!("\n{e}"));
-    let finding = Finding::error(module, analysis, Some(goal.line), format!("{noun} `{}` is not proved: {}{example}{caveat}\n    next: {next}", goal.name, f.reason));
+    let contradicted = if f.contradicted_lemmas.is_empty() {
+        String::new()
+    } else {
+        format!("\n    last counterexample contradicts lemmas: {}", f.contradicted_lemmas.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", "))
+    };
+    let finding = Finding::error(module, analysis, Some(goal.line), format!("{noun} `{}` is not proved: {}{example}{contradicted}{caveat}\n    next: {next}", goal.name, f.reason));
     if goal.lemma {
         return finding;
     }
@@ -2552,4 +2557,265 @@ pub(crate) fn unreachable_covers(program: &Program, selected: &[String], finding
         }
     }
     out
+}
+
+/// For each proved lemma/invariant/transition that lacks an explicit `by` list, computes the
+/// minimal set of other proved lemmas/invariants that Z3's unsat core used across all steps.
+pub(crate) fn suggest_by(
+    program: &Program,
+    selected: &[String],
+    findings: &[Finding],
+) -> Vec<(String, String, Vec<String>)> {
+    if program.lemmas.is_empty() {
+        return Vec::new();
+    }
+    let needs_any = program
+        .lemmas
+        .iter()
+        .chain(&program.invariants)
+        .chain(&program.transitions)
+        .any(|c| c.by.is_none());
+    if !needs_any {
+        return Vec::new();
+    }
+    let proved: BTreeSet<&str> = findings
+        .iter()
+        .filter(|f| f.severity == super::Severity::Pass)
+        .filter_map(|f| {
+            f.certificate.as_ref().map(|c| c.invariant.as_str()).or_else(|| {
+                let start = f.message.find('`')? + 1;
+                let end = f.message[start..].find('`')? + start;
+                Some(&f.message[start..end])
+            })
+        })
+        .collect();
+    let mut terms = Terms::default();
+    let setup = Setup {
+        program,
+        selected,
+        unlimited: false,
+        pinned: &[],
+        offsets: &[],
+        witnesses: false,
+        asked: &[],
+        most: None,
+        promise: None,
+        facts: Vec::new(),
+        ordered: false,
+    };
+    let Ok(system) = steps::build(&setup, &mut terms) else {
+        return Vec::new();
+    };
+    let eval_state_pred = |terms: &mut Terms, state: &eval::State, expr: &[Token]| -> Option<term::T> {
+        if expr.iter().any(|t| t.is("old")) {
+            return None;
+        }
+        let line = expr.first().map_or(1, |t| t.line);
+        let mut e = eval::Eval::new(&system.world, terms, state.clone());
+        let val = e.predicate(expr, line).ok()?;
+        if !e.sites.is_empty() || !e.risks.is_empty() || !e.facts.is_empty() || !e.skolems.is_empty() {
+            return None;
+        }
+        e.truth(val, line).ok()
+    };
+
+    let mut items: Vec<(&'static str, &str, &[Token], bool, Option<term::T>)> = Vec::new();
+    for (kind, list) in [("lemma", &program.lemmas), ("invariant", &program.invariants)] {
+        for claim in list {
+            if proved.contains(claim.name.as_str()) {
+                let pre = eval_state_pred(&mut terms, &system.state, &claim.expr);
+                items.push((kind, claim.name.as_str(), &claim.expr, claim.by.is_none(), pre));
+            }
+        }
+    }
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let meter = Meter::new(solver::scale(4_000_000), Instant::now() + std::time::Duration::from_secs(10));
+    let Ok(mut z3) = solver::Solver::start(meter.guard()) else {
+        return Vec::new();
+    };
+    let mut suggestions = Vec::new();
+    for (idx, &(kind, name, expr, missing_by, pre_g)) in items.iter().enumerate() {
+        if !missing_by {
+            continue;
+        }
+        let mut used: BTreeSet<String> = BTreeSet::new();
+        let mut complete = true;
+        for step in &system.transitions {
+            let Some(post_t) = eval_state_pred(&mut terms, &step.next, expr) else {
+                complete = false;
+                break;
+            };
+            if terms.as_bool(post_t) == Some(true) {
+                continue;
+            }
+            let mut declared = Default::default();
+            let mut base_smt = String::new();
+            for t in system.shape.iter().chain(&step.when).chain(pre_g.iter()) {
+                terms.declare(*t, &mut declared, &mut base_smt);
+                base_smt.push_str(&format!("(assert {})\n", terms.text(*t)));
+            }
+            terms.declare(post_t, &mut declared, &mut base_smt);
+            if z3.reset().is_err()
+                || z3.send(&format!("{base_smt}(assert (not {}))\n", terms.text(post_t))).is_err()
+            {
+                complete = false;
+                break;
+            }
+            if matches!(z3.check_aside(&meter), Ok(solver::Verdict::Unsat)) {
+                continue;
+            }
+            let mut declared = Default::default();
+            let mut core_smt = String::from("(set-option :produce-unsat-cores true)\n");
+            for t in system.shape.iter().chain(&step.when).chain(pre_g.iter()) {
+                terms.declare(*t, &mut declared, &mut core_smt);
+                core_smt.push_str(&format!("(assert {})\n", terms.text(*t)));
+            }
+            let mut named_items: Vec<&str> = Vec::new();
+            for (h, &(_, h_name, _, _, h_pre)) in items.iter().enumerate() {
+                if h == idx {
+                    continue;
+                }
+                let Some(h_t) = h_pre else { continue };
+                let n = named_items.len();
+                named_items.push(h_name);
+                terms.declare(h_t, &mut declared, &mut core_smt);
+                core_smt.push_str(&format!("(assert (! {} :named h{n}))\n", terms.text(h_t)));
+            }
+            terms.declare(post_t, &mut declared, &mut core_smt);
+            core_smt.push_str(&format!("(assert (not {}))\n", terms.text(post_t)));
+            if z3.reset().is_err() || z3.send(&core_smt).is_err() {
+                complete = false;
+                break;
+            }
+            let verdict = z3.check_once(&meter);
+            if !matches!(verdict, Ok(solver::Verdict::Unsat)) {
+                complete = false;
+                break;
+            }
+            match z3.core() {
+                Ok(Some(indices)) => {
+                    for k in indices {
+                        if let Some(dep) = named_items.get(k) {
+                            used.insert((*dep).to_owned());
+                        }
+                    }
+                }
+                _ => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if complete {
+            suggestions.push((kind.to_owned(), name.to_owned(), used.into_iter().collect()));
+        }
+    }
+    suggestions
+}
+
+/// Finds declared lemmas contradicted by a state that violates an unproved claim.
+pub(crate) fn contradicted_lemmas(
+    program: &Program,
+    selected: &[String],
+    findings: &[Finding],
+) -> Vec<String> {
+    if program.lemmas.is_empty() {
+        return Vec::new();
+    }
+    let proved: BTreeSet<&str> = findings
+        .iter()
+        .filter(|f| f.severity == super::Severity::Pass)
+        .filter_map(|f| {
+            f.certificate.as_ref().map(|c| c.invariant.as_str()).or_else(|| {
+                let start = f.message.find('`')? + 1;
+                let end = f.message[start..].find('`')? + start;
+                Some(&f.message[start..end])
+            })
+        })
+        .collect();
+    let open_invs: Vec<_> = program
+        .invariants
+        .iter()
+        .filter(|inv| !proved.contains(inv.name.as_str()) && !inv.expr.iter().any(|t| t.is("old")))
+        .collect();
+    if open_invs.is_empty() {
+        return Vec::new();
+    }
+    let mut terms = Terms::default();
+    let setup = Setup {
+        program,
+        selected,
+        unlimited: false,
+        pinned: &[],
+        offsets: &[],
+        witnesses: false,
+        asked: &[],
+        most: None,
+        promise: None,
+        facts: Vec::new(),
+        ordered: false,
+    };
+    let Ok(system) = steps::still(&setup, &mut terms) else {
+        return Vec::new();
+    };
+    let eval_pred = |terms: &mut Terms, expr: &[Token]| -> Option<term::T> {
+        if expr.iter().any(|t| t.is("old")) {
+            return None;
+        }
+        let line = expr.first().map_or(1, |t| t.line);
+        let mut e = eval::Eval::new(&system.world, terms, system.state.clone());
+        let val = e.predicate(expr, line).ok()?;
+        if !e.sites.is_empty() || !e.risks.is_empty() || !e.facts.is_empty() || !e.skolems.is_empty() {
+            return None;
+        }
+        e.truth(val, line).ok()
+    };
+    let mut lemma_terms = Vec::new();
+    for lem in &program.lemmas {
+        if let Some(t) = eval_pred(&mut terms, &lem.expr) {
+            lemma_terms.push((lem.name.as_str(), t));
+        }
+    }
+    if lemma_terms.is_empty() {
+        return Vec::new();
+    }
+    let meter = Meter::new(2_000_000, Instant::now() + std::time::Duration::from_secs(5));
+    let Ok(mut z3) = solver::Solver::start(meter.guard()) else {
+        return Vec::new();
+    };
+    for inv in open_invs {
+        let Some(inv_t) = eval_pred(&mut terms, &inv.expr) else { continue };
+        let mut declared = Default::default();
+        let mut smt = String::new();
+        for t in system.shape.iter().chain([inv_t].iter()).chain(lemma_terms.iter().map(|(_, t)| t)) {
+            terms.declare(*t, &mut declared, &mut smt);
+        }
+        for t in &system.shape {
+            smt.push_str(&format!("(assert {})\n", terms.text(*t)));
+        }
+        smt.push_str(&format!("(assert (not {}))\n", terms.text(inv_t)));
+        let any_false: Vec<String> = lemma_terms.iter().map(|(_, t)| format!("(not {})", terms.text(*t))).collect();
+        smt.push_str(&format!("(assert (or false {}))\n", any_false.join(" ")));
+        if z3.reset().is_err() || z3.send(&smt).is_err() {
+            break;
+        }
+        if !matches!(z3.check_budget(&meter), Ok(solver::Verdict::Sat)) {
+            continue;
+        }
+        let query: Vec<String> = lemma_terms.iter().map(|(_, t)| terms.text(*t)).collect();
+        if let Ok(vals) = z3.values(&query) {
+            let hit: Vec<String> = lemma_terms
+                .iter()
+                .zip(vals)
+                .filter(|(_, v)| v.trim() == "false")
+                .map(|((name, _), _)| (*name).to_owned())
+                .collect();
+            if !hit.is_empty() {
+                return hit;
+            }
+        }
+    }
+    Vec::new()
 }

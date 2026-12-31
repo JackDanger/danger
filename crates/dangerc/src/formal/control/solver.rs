@@ -948,6 +948,11 @@ impl Solver {
         self.climb(ladder, meter)
     }
 
+    /// Runs one default check bounded directly by `meter` (unscaled by `DANGER_PROVE_WORK`).
+    pub fn check_budget(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
+        self.climb(&[(LADDER[0].0, REST)], meter)
+    }
+
     /// The answer without z3, if there is one that counts here.
     fn by_itself(&mut self, meter: &Meter) -> Result<Option<Verdict>, Halt> {
         if self.off || self.expected && self.alone == Alone::Shown {

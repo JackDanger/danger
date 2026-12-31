@@ -190,7 +190,7 @@ impl Search<'_, '_> {
                                     if shape.domain.is_some() { format!("{}[{}]", shape.name, index.unwrap_or(0)) } else { shape.name.clone() }
                                 };
                                 let movers = moved.iter().map(name).collect();
-                                failures.insert(*g, Failure { round: 0, real, reached: true, reason: reason.into(), example: Some(example), values, movers, stuck: None, cause: None });
+                                failures.insert(*g, Failure { round: 0, real, reached: true, reason: reason.into(), example: Some(example), values, movers, stuck: None, cause: None, contradicted_lemmas: Vec::new() });
                             }
                         }
                     }

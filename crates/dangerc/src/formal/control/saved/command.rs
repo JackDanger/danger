@@ -250,6 +250,10 @@ struct Answer {
     untriggered: Vec<(String, String)>,
     /// `cover` goals that hold in no reachable state allowed by proved invariants.
     unreachable_covers: Vec<String>,
+    /// Suggested `by` dependency lists for proved lemmas/invariants that omitted `by`.
+    suggested_by: Vec<(String, String, Vec<String>)>,
+    /// Declared lemmas contradicted by a counterexample state when a proof is undecided.
+    contradicted_lemmas: Vec<String>,
     notes: Vec<String>,
     next: Option<String>,
 }
@@ -617,6 +621,9 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         if out.code == SETTLED {
             out.untriggered = super::super::unsatisfiable_guards(&program, &request.variants, &out.findings);
             out.unreachable_covers = super::super::unreachable_covers(&program, &request.variants, &out.findings);
+            out.suggested_by = super::super::suggest_by(&program, &request.variants, &out.findings);
+        } else if out.code == UNDECIDED {
+            out.contradicted_lemmas = super::super::contradicted_lemmas(&program, &request.variants, &out.findings);
         }
         ledger.record(&program, request, &out);
         return Ok(narrowed(request, out));
@@ -666,6 +673,9 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
     if out.code == SETTLED {
         out.untriggered = super::super::unsatisfiable_guards(&program, &request.variants, &out.findings);
         out.unreachable_covers = super::super::unreachable_covers(&program, &request.variants, &out.findings);
+        out.suggested_by = super::super::suggest_by(&program, &request.variants, &out.findings);
+    } else if out.code == UNDECIDED {
+        out.contradicted_lemmas = super::super::contradicted_lemmas(&program, &request.variants, &out.findings);
     }
     ledger.record(&program, request, &out);
     let mut out = narrowed(request, out);
@@ -1430,6 +1440,20 @@ impl Answer {
             let all: Vec<String> = self.not_checked.iter().map(|c| format!("`{c}`")).collect();
             out.push_str(&format!("not settled here: {}, which `danger check` settles for the model's values\n", all.join(", ")));
         }
+        if !self.suggested_by.is_empty() {
+            out.push_str("suggested `by` lists:\n");
+            for (kind, name, deps) in &self.suggested_by {
+                if deps.is_empty() {
+                    out.push_str(&format!("  {kind} {name} by ()\n"));
+                } else {
+                    out.push_str(&format!("  {kind} {name} by {}\n", deps.join(", ")));
+                }
+            }
+        }
+        if !self.contradicted_lemmas.is_empty() {
+            let names: Vec<String> = self.contradicted_lemmas.iter().map(|n| format!("`{n}`")).collect();
+            out.push_str(&format!("last counterexample contradicts lemmas: {}\n", names.join(", ")));
+        }
         if let Some(Offer { fact, holds }) = &self.offer {
             let worth = if *holds { "it holds, but does not complete the proof" } else { "no run tried contradicts it, but it is not proved" };
             out.push_str(&format!("suggested: {fact}\n  {worth}\n"));
@@ -1512,8 +1536,25 @@ impl Answer {
         } else {
             format!(",\"unreachable_covers\":{}", list(&self.unreachable_covers))
         };
+        let suggested_by_field = if self.suggested_by.is_empty() {
+            String::new()
+        } else {
+            let items: Vec<String> = self
+                .suggested_by
+                .iter()
+                .map(|(kind, claim, deps)| {
+                    format!("{{\"kind\":{},\"claim\":{},\"by\":{}}}", quoted(kind), quoted(claim), list(deps))
+                })
+                .collect();
+            format!(",\"suggested_by\":[{}]", items.join(","))
+        };
+        let contradicted_field = if self.contradicted_lemmas.is_empty() {
+            String::new()
+        } else {
+            format!(",\"contradicted_lemmas\":{}", list(&self.contradicted_lemmas))
+        };
         format!(
-            "{{\"version\":1,\"command\":\"prove\",\"outcome\":{},\"status\":{},\"exit_code\":{}{top_cause},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"limits\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{},\"not_checked\":{},\"unproved\":[{}]{untriggered_field}{unreachable_covers_field}}}",
+            "{{\"version\":1,\"command\":\"prove\",\"outcome\":{},\"status\":{},\"exit_code\":{}{top_cause},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"limits\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{},\"not_checked\":{},\"unproved\":[{}]{untriggered_field}{unreachable_covers_field}{suggested_by_field}{contradicted_field}}}",
             quoted(status),
             quoted(status),
             self.code,
