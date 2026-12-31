@@ -170,10 +170,14 @@ fn is_dead_trap(body: &Body<'_>, fn_facts: Option<&FnProofFacts>, depth: u32) ->
 }
 
 /// Counts non-dead statements in a small, call-free, label-free inner loop body safe to unroll.
+/// Direct-lowered slice indexing / bounds-check / length calls do not emit real calls and do not
+/// block 2x/4x unrolling.
 /// Returns `true` if the body is eligible and has at most `max_stmts` non-dead statements.
 #[partial]
 fn unroll_stmts(
     body: &Body<'_>,
+    types: &Types<'_>,
+    env: &Environment,
     fn_facts: Option<&FnProofFacts>,
     count: &mut usize,
     max_stmts: usize,
@@ -196,8 +200,21 @@ fn unroll_stmts(
                     return false;
                 }
             }
+            Statement::Call(_, fref, _) => {
+                let Some(kind) = match_inline_slice_call(types, env, &fref) else {
+                    return false;
+                };
+                let elided = matches!(kind, SliceIndexKind::CheckBound)
+                    && fn_facts.map(|f| f.unreachable_trap).unwrap_or(false);
+                if !elided {
+                    *count = count.wrapping_add(1);
+                    if *count > max_stmts {
+                        return false;
+                    }
+                }
+            }
             Statement::Block(inner) => {
-                if !unroll_stmts(&inner, fn_facts, count, max_stmts, below) {
+                if !unroll_stmts(&inner, types, env, fn_facts, count, max_stmts, below) {
                     return false;
                 }
             }
@@ -210,10 +227,10 @@ fn unroll_stmts(
                         return false;
                     }
                 }
-                if !t_dead && !unroll_stmts(&t, fn_facts, count, max_stmts, below) {
+                if !t_dead && !unroll_stmts(&t, types, env, fn_facts, count, max_stmts, below) {
                     return false;
                 }
-                if !f_dead && !unroll_stmts(&f, fn_facts, count, max_stmts, below) {
+                if !f_dead && !unroll_stmts(&f, types, env, fn_facts, count, max_stmts, below) {
                     return false;
                 }
             }
@@ -271,6 +288,121 @@ fn match_atomic_wrapper(callee_id: ItemId) -> Option<(Width, IntTy, u8)> {
         i = i.wrapping_add(1);
     }
     None
+}
+
+/// Kind of slice/array indexing, bounds-check, or length call lowered directly in `emit_body`.
+#[derive(Clone, Copy)]
+enum SliceIndexKind {
+    /// `core::slice::check_bound(index: usize, len: usize, ...)` -> `()`
+    CheckBound,
+    /// `core::slice::impl-RefSlice-a-T-3::len(slice: &[T])` -> `usize`
+    SliceLen,
+    /// `core::slice::checked_index(slice, index)` / `checked_index_mut(slice, index)` -> `&T`/`&mut T`
+    SliceValChecked,
+    /// `core::slice::impl-RefSlice-a-T::index(slice, index)` / `impl-MutSlice-a-T-3::index_mut`
+    SliceValUnchecked,
+    /// `core::slice::index::index_slice` / `index_slice_mut` / `RefSlice::index` / `MutSlice::index_mut`
+    /// with generic `[T, I, ...]`, lowered only when `I == usize`.
+    SliceValGenericIdx,
+    /// `core::slice::index::impl-SliceIndexOf-T-for-usize::{index,index_mut}` /
+    /// `impl-SliceIndex-a-{,mut-}T-for-usize::index`: `(index: usize, slice)` -> `&T`/`&mut T`.
+    IdxThenSliceVal,
+    /// `core::slice::index::impl-crate-ops-Index{,Mut}-I-for-{,mut-}T::{index,index_mut}`
+    /// with generic `[T, I, ...]`, lowered only when `I == usize`; `arg0` is a pointer to the slice.
+    SliceRefGenericIdx,
+    /// `core::array::traits::impl-Index{,Mut}-usize-for-T-N::{index,index_mut}` with generic `[T, N]`.
+    ArrayRefIdx,
+}
+
+/// Identifies a `core::slice` or `core::array` indexing / bounds-check / length call.
+fn match_slice_index_call(callee_id: ItemId) -> Option<SliceIndexKind> {
+    let slice = ItemId::root("core").child("slice");
+    if callee_id == slice.child("check_bound") {
+        return Some(SliceIndexKind::CheckBound);
+    }
+    if callee_id == slice.child("impl-RefSlice-a-T-3").child("len") {
+        return Some(SliceIndexKind::SliceLen);
+    }
+    if callee_id == slice.child("checked_index") || callee_id == slice.child("checked_index_mut") {
+        return Some(SliceIndexKind::SliceValChecked);
+    }
+    if callee_id == slice.child("impl-RefSlice-a-T").child("index")
+        || callee_id == slice.child("impl-MutSlice-a-T-3").child("index_mut")
+    {
+        return Some(SliceIndexKind::SliceValUnchecked);
+    }
+    if callee_id == slice.child("impl-RefSlice-a-T-2").child("index")
+        || callee_id == slice.child("impl-MutSlice-a-T-2").child("index_mut")
+    {
+        return Some(SliceIndexKind::SliceValGenericIdx);
+    }
+
+    let sidx = slice.child("index");
+    if callee_id == sidx.child("index_slice") || callee_id == sidx.child("index_slice_mut") {
+        return Some(SliceIndexKind::SliceValGenericIdx);
+    }
+    let of_usize = sidx.child("impl-SliceIndexOf-T-for-usize");
+    if callee_id == of_usize.child("index")
+        || callee_id == of_usize.child("index_mut")
+        || callee_id == sidx.child("impl-SliceIndex-a-T-for-usize").child("index")
+        || callee_id == sidx.child("impl-SliceIndex-a-mut-T-for-usize").child("index")
+    {
+        return Some(SliceIndexKind::IdxThenSliceVal);
+    }
+    if callee_id == sidx.child("impl-crate-ops-Index-I-for-T").child("index")
+        || callee_id == sidx.child("impl-crate-ops-Index-I-for-mut-T").child("index")
+        || callee_id == sidx.child("impl-crate-ops-IndexMut-I-for-mut-T").child("index_mut")
+    {
+        return Some(SliceIndexKind::SliceRefGenericIdx);
+    }
+
+    let arr = ItemId::root("core").child("array").child("traits");
+    if callee_id == arr.child("impl-Index-usize-for-T-N").child("index")
+        || callee_id == arr.child("impl-IndexMut-usize-for-T-N").child("index_mut")
+    {
+        return Some(SliceIndexKind::ArrayRefIdx);
+    }
+    None
+}
+
+fn is_usize_view(v: View) -> bool {
+    matches!(v, View::Scalar(Ty::Usize | Ty::Int(IntTy::U64)))
+}
+
+/// Checks whether a `FunctionRef` is a slice/array call eligible for direct inline lowering
+/// (including verifying `I == usize` for generic index calls and `Const(N)` for arrays).
+fn match_inline_slice_call(
+    types: &Types<'_>,
+    env: &Environment,
+    fref: &FunctionRef<'_>,
+) -> Option<SliceIndexKind> {
+    let FunctionRef::Function(callee_id, gargs) = fref else {
+        return None;
+    };
+    let kind = match_slice_index_call(*callee_id)?;
+    match kind {
+        SliceIndexKind::SliceValGenericIdx | SliceIndexKind::SliceRefGenericIdx => {
+            let mut it = gargs.clone();
+            let GenericArg::Known(_) = it.next()? else { return None; };
+            let GenericArg::Known(idx_arg) = it.next()? else { return None; };
+            let idx_c = env.lookup(idx_arg).ok()?;
+            if !is_usize_view(types.view(idx_c)) {
+                return None;
+            }
+            Some(kind)
+        }
+        SliceIndexKind::ArrayRefIdx => {
+            let mut it = gargs.clone();
+            let GenericArg::Known(_) = it.next()? else { return None; };
+            let GenericArg::Known(len_arg) = it.next()? else { return None; };
+            let len_c = env.lookup(len_arg).ok()?;
+            if !matches!(types.view(len_c), View::Const(_)) {
+                return None;
+            }
+            Some(kind)
+        }
+        _ => Some(kind),
+    }
 }
 
 // Match the entire numbered description produced by syntax/expand. A
@@ -2810,6 +2942,187 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 
     #[partial]
+    fn try_emit_slice_index_call(
+        &mut self,
+        to: Local,
+        fref: &FunctionRef<'_>,
+        arg_ops: &[Operand],
+    ) -> bool {
+        let Some(kind) = match_inline_slice_call(self.types, &self.env, fref) else {
+            return false;
+        };
+        let FunctionRef::Function(_, gargs) = fref else {
+            return false;
+        };
+        let skip_bounds = self
+            .fn_facts
+            .map(|f| f.unreachable_trap)
+            .unwrap_or(false);
+
+        match kind {
+            SliceIndexKind::CheckBound => {
+                let (Some(&idx_op), Some(&len_op)) = (arg_ops.get(0), arg_ops.get(1)) else {
+                    return false;
+                };
+                let Ok(idx_ty) = self.operand_ty(idx_op) else { return false; };
+                let Ok(len_ty) = self.operand_ty(len_op) else { return false; };
+                if !is_usize_view(self.types.view(idx_ty))
+                    || !is_usize_view(self.types.view(len_ty))
+                {
+                    return false;
+                }
+                if !skip_bounds {
+                    self.load_word(idx_op, X0);
+                    self.load_word(len_op, X1);
+                    self.b.emit(cmp_reg(X0, X1));
+                    let ok = self.b.new_label();
+                    self.b.b_cond(Cond::Lo, ok);
+                    self.b.jump_item(rt_key(RT_OVERFLOW));
+                    self.b.bind(ok);
+                }
+                true
+            }
+            SliceIndexKind::SliceLen => {
+                let Some(&Operand::Copy(sl)) = arg_ops.get(0) else {
+                    return false;
+                };
+                let sh = self.home(sl);
+                let th = self.home(to);
+                if sh.size != 16 || !th.is_word || th.size != 8 {
+                    return false;
+                }
+                self.b
+                    .load_at(Width::B64, X0, FP, neg_off(sh.depth).wrapping_add(8));
+                self.store_word(to, X0);
+                true
+            }
+            SliceIndexKind::SliceValChecked
+            | SliceIndexKind::SliceValUnchecked
+            | SliceIndexKind::SliceValGenericIdx
+            | SliceIndexKind::IdxThenSliceVal => {
+                let (slice_op, idx_op) = if matches!(kind, SliceIndexKind::IdxThenSliceVal) {
+                    let (Some(&i), Some(&s)) = (arg_ops.get(0), arg_ops.get(1)) else {
+                        return false;
+                    };
+                    (s, i)
+                } else {
+                    let (Some(&s), Some(&i)) = (arg_ops.get(0), arg_ops.get(1)) else {
+                        return false;
+                    };
+                    (s, i)
+                };
+                let Operand::Copy(sl) = slice_op else {
+                    return false;
+                };
+                let sh = self.home(sl);
+                let th = self.home(to);
+                if sh.size != 16 || !th.is_word || th.size != 8 {
+                    return false;
+                }
+                let Ok(idx_ty) = self.operand_ty(idx_op) else { return false; };
+                if !is_usize_view(self.types.view(idx_ty)) {
+                    return false;
+                }
+                let mut it = gargs.clone();
+                let Some(GenericArg::Known(elem_arg)) = it.next() else { return false; };
+                let Ok(elem_ty) = self.env.lookup(elem_arg) else { return false; };
+                let Ok(elem_layout) = self.types.layout(elem_ty) else { return false; };
+                let elem_sz = elem_layout.size();
+
+                let need_check = !matches!(kind, SliceIndexKind::SliceValUnchecked) && !skip_bounds;
+                self.load_word(idx_op, X1);
+                if need_check {
+                    self.b
+                        .load_at(Width::B64, X2, FP, neg_off(sh.depth).wrapping_add(8));
+                    self.b.emit(cmp_reg(X1, X2));
+                    let ok = self.b.new_label();
+                    self.b.b_cond(Cond::Lo, ok);
+                    self.b.jump_item(rt_key(RT_OVERFLOW));
+                    self.b.bind(ok);
+                }
+                self.b.load_at(Width::B64, X0, FP, neg_off(sh.depth));
+                if elem_sz > 0 {
+                    self.b.add_index(X0, X1, elem_sz);
+                }
+                self.store_word(to, X0);
+                true
+            }
+            SliceIndexKind::SliceRefGenericIdx => {
+                let (Some(&slice_ref_op), Some(&idx_op)) = (arg_ops.get(0), arg_ops.get(1)) else {
+                    return false;
+                };
+                let th = self.home(to);
+                if !th.is_word || th.size != 8 {
+                    return false;
+                }
+                let Ok(idx_ty) = self.operand_ty(idx_op) else { return false; };
+                if !is_usize_view(self.types.view(idx_ty)) {
+                    return false;
+                }
+                let mut it = gargs.clone();
+                let Some(GenericArg::Known(elem_arg)) = it.next() else { return false; };
+                let Ok(elem_ty) = self.env.lookup(elem_arg) else { return false; };
+                let Ok(elem_layout) = self.types.layout(elem_ty) else { return false; };
+                let elem_sz = elem_layout.size();
+
+                self.load_word(slice_ref_op, X9);
+                self.load_word(idx_op, X1);
+                if !skip_bounds {
+                    self.b.load_at(Width::B64, X2, X9, 8);
+                    self.b.emit(cmp_reg(X1, X2));
+                    let ok = self.b.new_label();
+                    self.b.b_cond(Cond::Lo, ok);
+                    self.b.jump_item(rt_key(RT_OVERFLOW));
+                    self.b.bind(ok);
+                }
+                self.b.load_at(Width::B64, X0, X9, 0);
+                if elem_sz > 0 {
+                    self.b.add_index(X0, X1, elem_sz);
+                }
+                self.store_word(to, X0);
+                true
+            }
+            SliceIndexKind::ArrayRefIdx => {
+                let (Some(&arr_ref_op), Some(&idx_op)) = (arg_ops.get(0), arg_ops.get(1)) else {
+                    return false;
+                };
+                let th = self.home(to);
+                if !th.is_word || th.size != 8 {
+                    return false;
+                }
+                let Ok(idx_ty) = self.operand_ty(idx_op) else { return false; };
+                if !is_usize_view(self.types.view(idx_ty)) {
+                    return false;
+                }
+                let mut it = gargs.clone();
+                let Some(GenericArg::Known(elem_arg)) = it.next() else { return false; };
+                let Some(GenericArg::Known(len_arg)) = it.next() else { return false; };
+                let Ok(elem_ty) = self.env.lookup(elem_arg) else { return false; };
+                let Ok(len_c) = self.env.lookup(len_arg) else { return false; };
+                let View::Const(arr_len) = self.types.view(len_c) else { return false; };
+                let Ok(elem_layout) = self.types.layout(elem_ty) else { return false; };
+                let elem_sz = elem_layout.size();
+
+                self.load_word(arr_ref_op, X0);
+                self.load_word(idx_op, X1);
+                if !skip_bounds {
+                    self.b.load_imm(X2, arr_len);
+                    self.b.emit(cmp_reg(X1, X2));
+                    let ok = self.b.new_label();
+                    self.b.b_cond(Cond::Lo, ok);
+                    self.b.jump_item(rt_key(RT_OVERFLOW));
+                    self.b.bind(ok);
+                }
+                if elem_sz > 0 {
+                    self.b.add_index(X0, X1, elem_sz);
+                }
+                self.store_word(to, X0);
+                true
+            }
+        }
+    }
+
+    #[partial]
     fn emit_body(&mut self, body: &Body<'_>, cur_depth: u64) -> Result<(), String> {
         for stmt in body.clone() {
             match stmt {
@@ -2907,6 +3220,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         }
                     }
                     if self.try_emit_proved_atomic_call(to, &fref, &arg_ops) {
+                        let _ = self.local_ranges.remove(&to);
+                        let _ = self.known_bools.remove(&to);
+                        continue;
+                    }
+                    if self.try_emit_slice_index_call(to, &fref, &arg_ops) {
                         let _ = self.local_ranges.remove(&to);
                         let _ = self.known_bools.remove(&to);
                         continue;
@@ -3101,7 +3419,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         .unwrap_or(false)
                     {
                         let mut count: usize = 0;
-                        if unroll_stmts(&inner, self.fn_facts, &mut count, 48, 0) {
+                        if unroll_stmts(&inner, self.types, &self.env, self.fn_facts, &mut count, 48, 0) {
                             if count <= 16 { 4 } else { 2 }
                         } else {
                             1
