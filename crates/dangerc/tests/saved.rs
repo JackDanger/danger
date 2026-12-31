@@ -745,6 +745,18 @@ fn an_outline_at_every_size_waits_for_the_lemma_that_counts() {
     assert_eq!(facts(&dir.proof().unwrap()), facts(&read("two_phase_commit.proof")));
 }
 
+/// The claims of this program fall into two groups, which are proved apart. What is asked of all claims together is not
+/// asked ahead beside each group: nobody could use the answers.
+#[test]
+fn a_group_of_claims_asks_nothing_that_is_asked_of_all() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let dir = Dir::new("groups", &fs::read_to_string(examples.join("s3_cleanup.dg")).unwrap());
+    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--fresh"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let trace = String::from_utf8_lossy(&out.stderr);
+    let asked = trace.lines().filter(|l| l.starts_with("danger prove: attempt at an answer") && !l.ends_with("as before")).count();
+    assert!((1..=4).contains(&asked), "{asked}\n{trace}");
+}
+
 /// Guesses about messages are asked about over integers, all at once. Over words the queries of this search took 248
 /// million units of work, and 43 of them gave up.
 #[test]

@@ -214,6 +214,9 @@ fn meanwhile<'t, 'j, O>(all: &mut Attempts<'t, 'j>, now: impl FnOnce(&mut Attemp
 
 /// The same, but `ahead` goes on to its end if what `now` found says that it `comes` next.
 fn unless<'t, 'j, O>(all: &mut Attempts<'t, 'j>, now: impl FnOnce(&mut Attempts<'t, 'j>) -> O, comes: impl FnOnce(&O) -> bool, ahead: impl FnOnce(Attempts<'t, 'j>) + Send) -> O {
+    if !solver::Tiring::is_kept_for_later() {
+        return now(all);
+    }
     let (guard, unwanted) = all.guard.mute().unless();
     let own = Attempts { guard, ..all.clone() };
     let now = || {
@@ -1521,7 +1524,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
 
     /// Asks what comes next once the proof that `found` these facts is kept, and at the same time whether it can be.
     /// Only the answers of the solver and the outcomes of attempts stay, so whoever does ask has them at once, and
-    /// nothing else depends on this.
+    /// nothing else depends on this. Of some of the claims, only the latter: what comes next is asked of all of them.
     fn go_ahead(self, found: &Found, findings: &[Finding], held: &[String]) {
         let Some(few) = found.few.as_ref().filter(|_| self.job.reduce.is_some()) else { return };
         let mut wordings = self.wordings(few);
@@ -1555,6 +1558,9 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 needless.raise();
             };
             let mut next = || {
+                if !self.entire {
+                    return;
+                }
                 both(&mut settle, || both(|| drop(told()), || drop(mailboxes.then(sift))));
             };
             if !matches!(both(again, &mut next).0, Ok(None)) {
@@ -2089,7 +2095,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
         fates: tried.fates,
     };
     if report.proved && job.reduce.is_some() {
-        if job.shared.is_some() {
+        if job.shared.is_some() && solver::Tiring::is_kept_for_later() {
             Attempts { guard: all.guard.mute(), ..all.clone() }.go_ahead(&tried.facts, &report.findings, &pinned);
         }
         match all.kept(&tried.facts, &pinned)? {

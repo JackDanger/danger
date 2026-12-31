@@ -35,6 +35,11 @@ impl Tiring {
         answers::wanted() == Use::On && self.kept()
     }
 
+    /// Whether this run uses again what an attempt came to. Otherwise nothing is gained by making one ahead of its turn.
+    pub fn is_kept_for_later() -> bool {
+        answers::wanted() == Use::On && super::dumps().is_none()
+    }
+
     /// The name of the attempt, if this run may use again what it came to.
     pub fn name(&self) -> Option<&str> {
         (answers::wanted() == Use::On).then_some(&self.0)
