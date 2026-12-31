@@ -219,15 +219,17 @@ pub(super) fn answers(program: &Program, goals: usize, system: &steps::System<'_
     goals.chain(every).collect()
 }
 
-/// The same as [`turns`]. In a program without mailboxes an attempt keeps about one core busy, so a search looks at the
+/// The same as [`turns`]. With `again` the claims are asked once more, now that messages keep their order. That only
+/// counts if it rules out more, and what rules out an overflow need not go on past one.
+/// In a program without mailboxes an attempt keeps about one core busy, so a search looks at the
 /// sizes of the model meanwhile, which are up next if the claims hold for no others.
-fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, Halt> {
+fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, again: bool) -> Result<Answers, Halt> {
     let mailboxes = all.job.program.procs.iter().any(|p| p.mailbox.is_some());
     if all.job.reduce.is_none() || mailboxes || all.pins.params.is_empty() || seeds.is_some_and(|s| !s.held.is_empty()) {
-        return turns(all, seeds, None);
+        return turns(all, seeds, None, again);
     }
     let pins = all.pins.params.clone();
-    super::meanwhile(all, |all| turns(all, seeds, None), |mut own| drop(turns(&mut own, seeds, Some(&pins))))
+    super::meanwhile(all, |all| turns(all, seeds, None, again), |mut own| drop(turns(&mut own, seeds, Some(&pins), again)))
 }
 
 /// Proves the built-in claims, with witnesses that say which process another waits for.
@@ -237,7 +239,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
 /// reachable, a proof up to it could never be settled, so none is tried.
 ///
 /// With `ahead` only the attempts with guesses that hold these params are made.
-fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[String]>) -> Result<Answers, Halt> {
+fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[String]>, again: bool) -> Result<Answers, Halt> {
     let mut found = Answers::default();
     let Job { program, selected, budget, .. } = *all.job;
     all.left = budget / SHARE;
@@ -319,7 +321,7 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
     // Where the declared claims hold only up to an overflow, they need no proof in an attempt that ends there too.
     let until: Vec<&[String]> = contexts.iter().copied().filter(|c| all.only_until(c)).collect();
     let overflows = |c: &[String]| if narrow.is_some() || until.contains(&c) { [Overflow::Excluded, Overflow::Wraps] } else { [Overflow::Wraps, Overflow::Excluded] };
-    let plan: Vec<(&[String], Overflow)> = contexts.iter().flat_map(|c| overflows(c).into_iter().map(move |o| (*c, o))).collect();
+    let plan: Vec<(&[String], Overflow)> = contexts.iter().flat_map(|c| overflows(c).into_iter().map(move |o| (*c, o))).filter(|(_, o)| !again || found.overflows() || *o == Overflow::Excluded).collect();
     // Where the attempt up to an overflow comes first, it is often the only one.
     let shared = narrow.is_none() && until.is_empty() && program.procs.iter().any(|p| p.mailbox.is_some());
     let mut spent = false;
@@ -718,7 +720,7 @@ fn unlimited(all: &mut Attempts<'_, '_>, pinned: &[String], overflow: Overflow, 
 pub(super) fn settle(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> (Vec<Finding>, BTreeSet<String>) {
     let Job { module, program, selected, .. } = *all.job;
     all.refuted.clear();
-    let (found, halt) = match beside(all, seeds) {
+    let (found, halt) = match beside(all, seeds, false) {
         Ok(mut found) => {
             found.lacks(&all.decided);
             let wants_order = all.job.search != super::Effort::None
@@ -727,7 +729,7 @@ pub(super) fn settle(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> (Vec<
                 && super::mail::in_order(all.job.program);
             if wants_order {
                 all.ordered = true;
-                match beside(all, seeds) {
+                match beside(all, seeds, true) {
                     Ok(mut second) => {
                         second.lacks(&all.decided);
                         if second.wanting().len() < found.wanting().len() {

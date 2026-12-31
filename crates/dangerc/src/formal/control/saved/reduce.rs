@@ -269,7 +269,7 @@ fn grown<'k>(search: &Search<'_, '_>, kept: &'k Kept<'k>, from: &BTreeSet<Item>,
         }
         Ok(())
     };
-    let steps = system.transitions.iter().map(|s| (s.when.as_slice(), s.sites.as_slice()));
+    let steps = system.transitions.iter().map(|s| (s.bare.as_ref().unwrap_or(&s.when).as_slice(), s.sites.as_slice()));
     let mut batch = Vec::new();
     for (place, (case, (when, sites))) in kept.all().zip([(system.starts.as_slice(), &[][..])].into_iter().chain(steps)).enumerate() {
         for site in sites.iter().chain(&case.spilled).filter(|s| kept.leaned.is_none() && !kept.open.contains(&(s.line, s.kind))) {
