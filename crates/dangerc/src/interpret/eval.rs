@@ -142,7 +142,8 @@ fn overflow<T>(op: Op) -> Run<T> {
 fn shift(op: Op, a: i128, by: i128, num: Num) -> Run<Value> {
     let (_, _, bits) = num.range();
     if num == Num::Any {
-        let n = if (0..64).contains(&by) { if op == Op::Shl { a << by } else { a >> by } } else { i128::MAX };
+        // Every type has this many bits, and any that has no more panics at a longer shift.
+        let n = if (0..8).contains(&by) { if op == Op::Shl { a << by } else { a >> by } } else { i128::MAX };
         return if num.holds(n) { Ok(Value::Int(n, num)) } else { stop("a shift of a number whose type is not known") };
     }
     if by < 0 || by >= bits.into() {

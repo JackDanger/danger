@@ -240,3 +240,16 @@ fn a_type_error_is_told_in_the_source_without_cargo() {
     let (code, text) = dir.run(&["check", "m.dg"]);
     assert!(code != 0 && text.contains("m.dg:2: mismatched types") && !dir.0.join("cache/danger-build/release").exists(), "{text}");
 }
+
+/// Rust reads a number that nothing gives a type as an `i32`, which a shift by 32 overflows.
+#[test]
+fn a_long_shift_of_a_number_without_a_type_overflows_however_it_is_checked() {
+    for claim in ["(5 >> (x + 29)) != 2", "(0 << (x + 29)) == 0", "(if (5 >> (x + 29)) == 2 { 5 } else { 1 }) == 1"] {
+        let source = format!("shared x: u64 = 3;\nproc p {{ let v = load x; store x = v; }}\ninvariant c: {claim};\n");
+        let quick = Dir::new("shift", &source).run(&["check", "m.dg"]);
+        let compiled = Dir::new("shift", &source).ran(start::danger().env("DANGER_CHECKER", "compiled"), &["check", "m.dg"]);
+        for (code, text) in [quick, compiled] {
+            assert!(code == 1 && text.contains("BROKEN    overflow"), "{claim}\n{text}");
+        }
+    }
+}
