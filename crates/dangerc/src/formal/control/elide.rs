@@ -165,6 +165,69 @@ fn is_public_fn(item: &RustItem) -> bool {
     item.body.first().is_some_and(|t| t.is("pub"))
 }
 
+/// Which closed-set safe projection rule matches a contracted function, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectionKind {
+    Bounds,
+    Unwrap,
+}
+
+/// Checks whether a precondition-free contracted function matches Danger's closed-set
+/// bounds or guarded-unwrap projection rewriter (`bounds.rs` / `unwrap.rs`).
+pub(crate) fn fn_projection_elision(item: &RustItem) -> Option<ProjectionKind> {
+    if !item.contract.requires.is_empty() || item.contract.ensures.is_empty() {
+        return None;
+    }
+    let words: Vec<&str> = item.body.iter().map(|t| t.text.as_str()).collect();
+    if bounds::expression(&words).is_some() {
+        return Some(ProjectionKind::Bounds);
+    }
+    if unwrap::expression(&words).is_some() {
+        return Some(ProjectionKind::Unwrap);
+    }
+    None
+}
+
+/// Returns the individual proof-fact lines (`no_overflow`, `unreachable_trap`,
+/// `param_range`, `ret_range`, `loop_bound`, ...) emitted for an eligible function.
+pub(crate) fn fn_proof_fact_lines(name: &str, item: &RustItem) -> Vec<String> {
+    let mut buf = String::new();
+    emit_fn_proof_facts(&mut buf, name, item);
+    buf.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Lists unproved function/process/spec callers referencing `target` in `program`.
+pub(crate) fn unproved_callers_of(
+    program: &Program,
+    report: &ContractReport,
+    target: &str,
+) -> Vec<String> {
+    let mut callers = BTreeSet::new();
+    for item in &program.rust_items {
+        if item.keyword != "fn" {
+            continue;
+        }
+        let caller_name = item.name.as_deref().unwrap_or("");
+        if caller_name == target || report.proved.contains(caller_name) {
+            continue;
+        }
+        if item.body.iter().any(|tok| tok.text == target) {
+            callers.insert(caller_name.to_owned());
+        }
+    }
+    if !program.procs.is_empty() {
+        callers.insert("<.dg proc>".to_owned());
+    }
+    if !program.specs.is_empty() {
+        callers.insert("<.dg spec>".to_owned());
+    }
+    callers.into_iter().collect()
+}
+
 /// Lowers checked integer arithmetic (`+`, `-`, `*`, `+=`, `-=`, `*=`) inside eligible
 /// proved-no-overflow functions to wrapping operations (`wrapping_add`, `wrapping_sub`,
 /// `wrapping_mul`) and annotates each rewritten function with `#[allow(arithmetic_overflow)]`.

@@ -8,6 +8,7 @@ pub(crate) mod examples;
 mod help;
 mod sim;
 pub(crate) mod lockfile;
+pub(crate) mod opt_report;
 pub(crate) mod projects;
 pub(crate) mod receipt;
 pub(crate) mod sarif;
@@ -254,6 +255,7 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
             println!("Receipt and input digests match. Any embedded Boolean certificate was replayed.");
         }
         "lock" => return lockfile::run(options).map(Some),
+        "opt-report" => return opt_report::run(options).map(Some),
         "bisect" => return bisect::run(options).map(Some),
         "validate-arm64" => return crate::arm64_validate::run(options).map(Some),
         "validate-win64" => return crate::win64_validate::run(options).map(Some),
