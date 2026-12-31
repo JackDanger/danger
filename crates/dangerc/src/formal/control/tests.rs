@@ -1708,6 +1708,33 @@ fn claims_that_share_no_state_are_proved_apart() {
     assert!(report.broken && !report.proved);
 }
 
+#[test]
+fn claims_that_read_the_same_state_are_told_from_others_without_a_step() {
+    if !live_z3() {
+        return;
+    }
+    let at_a_glance = |more: &str| super::apart::at_a_glance(&Job::new("test", &model(&strangers(more)), &[], BUDGET));
+    assert!(!at_a_glance(""), "each claim is about its own lock");
+    assert!(!at_a_glance("proc r { load a until |v| v == 1; store b = 0; }"), "only a step carries one into the other");
+    assert!(at_a_glance("invariant third: forall i in 0..N { !q[i].at(cs) || true } by first, second;"), "a claim names both");
+    let paxos = include_str!("../../../../../examples/paxos.dg");
+    assert!(super::apart::at_a_glance(&Job::new("paxos", &model(paxos), &[], BUDGET)));
+}
+
+/// `acceptor[*a]`, for an `a` out of a set, says something only once the model fixes how many acceptors there are.
+#[test]
+fn a_size_that_a_claim_needs_is_found_without_a_step() {
+    if !live_z3() {
+        return;
+    }
+    let program = model(include_str!("../../../../../examples/paxos.dg"));
+    let job = Job::new("paxos", &program, &[], BUDGET);
+    let all = super::Attempts::new(&job).ok().unwrap();
+    let is_readable = |held: &[&str]| all.is_readable(&held.iter().map(|h| (*h).to_owned()).collect::<Vec<_>>(), None);
+    assert!(is_readable(&["ACCEPTORS", "PROPOSERS"]));
+    assert!(!is_readable(&["PROPOSERS"]) && !is_readable(&["ACCEPTORS"]));
+}
+
 /// Voters that each send one vote, to one of two candidates that wait for a majority.
 fn ballots(body: &str, claims: &str) -> String {
     let candidate = |name: &str| format!("proc {name} mailbox<Rep> {{\n    let mut votes: usize = 0;\n    while votes <= N / 2 {{ receive {{ Rep::Yes => {{ votes += 1; }} }} }}\n    label won;\n}}\n");

@@ -1074,6 +1074,15 @@ impl<'t, 'j> Attempts<'t, 'j> {
         split.or(followed)
     }
 
+    /// Whether each claim can be read with only `pinned` held, which takes no step to see. No attempt ends well otherwise.
+    fn is_readable(&self, pinned: &[String], seeds: Option<&Seeds>) -> bool {
+        let Job { program, selected, .. } = *self.job;
+        let (mut terms, asked) = (Terms::default(), self.asked(seeds));
+        let setup = Setup { program, selected, unlimited: false, pinned, offsets: &self.offsets, witnesses: false, promise: None, asked: &asked, facts: worded(program, seeds), most: None, ordered: self.ordered };
+        let Ok(system) = steps::still(&setup, &mut terms) else { return false };
+        self.goals.iter().filter(|g| !g.step).all(|g| infer::is_readable(&system, &mut terms, g))
+    }
+
     /// An attempt with no search. Each claim that names what it rests on brings work of its own, as if
     /// proved by a run of its own, so that a long proof in small parts needs no larger limit.
     fn plainly(&mut self, pinned: &[String], plan: &Plan, seeds: Option<&Seeds>, share: u64) -> Result<Tried, Halt> {
@@ -1854,7 +1863,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
                 let recheck_plan = Plan { source: Source::Given(Vec::new()), reduce: job.reduce, say: Say::First };
                 for drop_param in order {
                     let candidate: Vec<String> = held.iter().filter(|p| *p != &drop_param).cloned().collect();
-                    if candidate.is_empty() {
+                    if candidate.is_empty() || !all.is_readable(&candidate, Some(seeds)) {
                         continue;
                     }
                     let saved_helpers = all.helpers.clone();
@@ -2012,7 +2021,7 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
                 let mut changed = false;
                 for drop_param in order {
                     let candidate: Vec<String> = pinned.iter().filter(|p| *p != &drop_param).cloned().collect();
-                    if candidate.is_empty() && !changed {
+                    if candidate.is_empty() && !changed || !all.is_readable(&candidate, seeds) {
                         continue;
                     }
                     let dropped_held: Vec<(String, u64)> = tried.facts.held.iter().filter(|(name, _)| name == &drop_param).cloned().collect();

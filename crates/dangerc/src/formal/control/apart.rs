@@ -97,12 +97,17 @@ impl Parts {
         out
     }
 
-    /// The state that `goal` rests on, or nothing if that cannot be read off.
-    fn about(&self, system: &System<'_>, terms: &mut Terms, goal: &Goal<'_>) -> Option<BTreeSet<Part>> {
+    /// The state that `goal` reads itself, or nothing if that cannot be read off.
+    fn read_by(&self, system: &System<'_>, terms: &mut Terms, goal: &Goal<'_>) -> Option<BTreeSet<Part>> {
         let old = goal.step.then_some(&system.state);
         let c = infer::claim(system, terms, (&system.state, old), goal, Reading::Claim(Vec::new()), Overflow::Wraps, (&Keys::new(), &[])).ok()?;
         let all: Vec<T> = [c.holds].into_iter().chain(c.overflows.iter().chain(&c.panics).chain(&c.spared).map(|s| s.when)).collect();
-        Some(self.cone(self.read(terms, &all))).filter(|cone| !cone.is_empty())
+        Some(self.read(terms, &all))
+    }
+
+    /// The state that `goal` rests on, or nothing if that cannot be read off.
+    fn about(&self, system: &System<'_>, terms: &mut Terms, goal: &Goal<'_>) -> Option<BTreeSet<Part>> {
+        Some(self.cone(self.read_by(system, terms, goal)?)).filter(|cone| !cone.is_empty())
     }
 }
 
@@ -116,10 +121,37 @@ struct Group {
 fn groups(all: &Attempts<'_, '_>) -> Option<Vec<Group>> {
     // Claims that share state in a program of one size share it in all, and one size is quick to look at.
     let held: Vec<String> = all.job.seeds.iter().flat_map(|s| s.held.iter().cloned()).collect();
+    if is_one(all, &held)? {
+        return None;
+    }
     if !held.is_empty() {
         grouped(all, &held)?;
     }
     grouped(all, &[])
+}
+
+/// Whether the claims belong together by what they read themselves, which takes no step to see.
+fn is_one(all: &Attempts<'_, '_>, pinned: &[String]) -> Option<bool> {
+    let Job { program, selected, seeds, .. } = *all.job;
+    let mut terms = Terms::default();
+    let asked = all.asked(seeds);
+    let system = steps::still(&steps::Setup { program, selected, unlimited: false, pinned, offsets: &all.offsets, witnesses: false, promise: None, asked: &asked, facts: super::worded(program, seeds), most: None, ordered: false }, &mut terms).ok()?;
+    let parts = Parts::new(&terms, &system);
+    let mut groups: Vec<(BTreeSet<Part>, BTreeSet<&str>)> = Vec::new();
+    for goal in &all.goals {
+        let mut mine = parts.read_by(&system, &mut terms, goal)?;
+        // Where processes are is no part that ties claims together.
+        mine.retain(|p| !matches!(p, Part::Place(_)));
+        let mut names: BTreeSet<&str> = goal.by.into_iter().flatten().map(String::as_str).chain([goal.name]).collect();
+        let (met, rest): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(theirs, named)| !theirs.is_disjoint(&mine) || !named.is_disjoint(&names));
+        groups = rest;
+        for (theirs, named) in met {
+            mine.extend(theirs);
+            names.extend(named);
+        }
+        groups.push((mine, names));
+    }
+    Some(groups.len() < 2)
 }
 
 /// These, with the model's values for the params in `pinned`.
@@ -165,6 +197,12 @@ pub(super) fn names(job: &Job<'_>) -> Vec<Vec<String>> {
     let all = Attempts::new(job).ok().unwrap();
     let names = |g: Group| g.goals.iter().map(|g| all.goals[*g].name.to_owned()).collect();
     groups(&all).into_iter().flatten().map(names).collect()
+}
+
+/// Whether no step is needed to see that all claims belong together.
+#[cfg(test)]
+pub(super) fn at_a_glance(job: &Job<'_>) -> bool {
+    is_one(&Attempts::new(job).ok().unwrap(), &[]) != Some(false)
 }
 
 /// What `prove` says of each group of claims, put together, or nothing if all of them belong together.

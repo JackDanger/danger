@@ -560,6 +560,20 @@ fn standing(alive: &[bool], covers: &[Vec<usize>]) -> Vec<bool> {
     (0..alive.len()).map(|k| alive[k] && !covers.get(k).is_some_and(|by| by.iter().any(|by| alive[*by]))).collect()
 }
 
+/// Whether each step can read `goal`, at any message, any member of a set and any index. [`meaning`] reads it at none.
+pub fn is_readable(system: &System<'_>, terms: &mut Terms, goal: &Goal<'_>) -> bool {
+    let world = &system.world;
+    let mut any = world.mail.any_messages(world, terms);
+    for v in system.state.globals.values() {
+        if let Val::Set { name, key, .. } = v {
+            let member = super::mail::scalars(world, key).into_iter().flatten().map(|s| terms.fresh("member", Sort::Scalar(s))).collect();
+            any.insert(name.clone(), vec![member]);
+        }
+    }
+    let at = vec![terms.fresh("some index", Sort::Scalar(Scalar::Bv(64)))];
+    [Reading::Claim(Vec::new()), Reading::Assume(at)].into_iter().all(|reading| claim(system, terms, (&system.state, None), goal, reading, Overflow::Excluded, (&any, &[])).is_ok())
+}
+
 /// Why `goal` says nothing about the states of `system`.
 pub fn meaning(system: &System<'_>, terms: &mut Terms, goal: &Goal<'_>) -> Result<(), String> {
     for state in [&system.state, &system.init] {
