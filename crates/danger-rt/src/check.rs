@@ -1155,7 +1155,8 @@ impl<S> Common<S> {
             }
             drop(tree);
         } else {
-            let hand = Hand { rows: None, symmetry: &self.symmetry, por: self.por.as_ref(), processes: self.processes, raw: self.raw, states: self.states };
+            // The log finds a state by the fingerprints of its row, whether or not the tree has it.
+            let hand = Hand { rows: self.rows.as_ref(), symmetry: &self.symmetry, por: self.por.as_ref(), processes: self.processes, raw: self.raw, states: self.states };
             for (id, state) in (share.first..).zip(share.raw_states.drain(..)) {
                 let within = claims.and_then(|all| first_broken("constraint", &all.constraints, &state).ok()).map(|broken| broken.is_none());
                 if within == Some(false) && id != 0 {
@@ -1728,8 +1729,6 @@ struct Explorer<M: Model> {
     keep: usize,
     packed: Option<packed::Cache<M::State>>,
     tried_packing: bool,
-    /// The age of a full tree that a fresh one was tried for, so that it is tried once a tree.
-    tried_replacing_full: Option<u32>,
     liveness: Option<Liveness>,
     /// States that break a constraint: kept, never expanded, and never a stopping point.
     outside: HashSet<usize>,
@@ -1804,7 +1803,6 @@ impl<M: Model> Explorer<M> {
             keep: 65_536,
             packed: None,
             tried_packing: false,
-            tried_replacing_full: None,
             liveness,
             outside: HashSet::new(),
             race: None,
@@ -1858,24 +1856,7 @@ impl<M: Model> Explorer<M> {
     }
 
     /// Keeps the packed row of the state just admitted, or else the state itself among the recent ones.
-    fn keep(&mut self, mut state: Option<Box<M::State>>, mut root: Option<tree::Root>, step: (usize, usize, usize), prints: (u64, u64), cursor: usize) -> io::Result<()> {
-        if root.is_none()
-            && self.rows.as_ref().is_some_and(|kept| {
-                let tree = kept.tree.read();
-                kept.tree.is_full() && !tree.has_spilled() && tree.is_exact() && self.tried_replacing_full != Some(kept.tree.age())
-            })
-        {
-            self.tried_replacing_full = self.rows.as_ref().map(|kept| kept.tree.age());
-            // The tree ran out of room: a fresh one of the same rows in the same order has room
-            // again, and every state keeps its number, so nothing else of the search changes.
-            if self.replace_full_tree(threads()) {
-                let kept = self.rows.as_ref().expect("the rows are still there");
-                let state = state.get_or_insert_with(|| self.stepped(step.0, step.1, step.2));
-                let mut words = Vec::new();
-                kept.rows.encode(state, &mut words);
-                root = kept.tree.add(&words);
-            }
-        }
+    fn keep(&mut self, state: Option<Box<M::State>>, root: Option<tree::Root>, step: (usize, usize, usize), prints: (u64, u64), cursor: usize) -> io::Result<()> {
         if let (Some(kept), Some(root)) = (&mut self.rows, root) {
             let id = kept.tree.read().root_count();
             if id + 1 == self.history.len() && u32::try_from(id).ok().is_some_and(|id| kept.tree.admit_root(id, root)) {
@@ -1939,19 +1920,6 @@ impl<M: Model> Explorer<M> {
         let Some(tree) = order.and_then(|order| kept.tree.reordered(order, threads)) else { return false };
         let old = std::mem::replace(&mut kept.tree, Arc::new(tree));
         old.read().give_back();
-        true
-    }
-
-    /// Replaces a tree that could not grow with a fresh one of the same rows, which has room where
-    /// it had none. Every state keeps its number. True if there is a new tree.
-    fn replace_full_tree(&mut self, threads: usize) -> bool {
-        let Some(kept) = self.rows.as_mut() else { return false };
-        if kept.tree.read().root_count() != self.history.len() {
-            return false;
-        }
-        let Some(tree) = kept.tree.rebuilt(threads) else { return false };
-        // The fresh tree already took the old one's budget: the old one goes without giving back.
-        kept.tree = Arc::new(tree);
         true
     }
 
@@ -2661,12 +2629,13 @@ impl<M: Model> Explorer<M> {
                         }
                         // While every state has a root in an exact tree, the roots alone say which state
                         // this is, and the discovery log, which may be on disk, is not read.
-                        let exact_whole = root.is_some()
-                            && self.rows.as_ref().is_some_and(|kept| {
-                                let tree = kept.tree.read();
-                                tree.is_exact() && tree.root_count() == self.history.len()
-                            });
-                        if !exact_whole {
+                        // One look at the tree both says that it is exact and finds the root, as another thread
+                        // that runs out of room empties the table of roots.
+                        let found = root.zip(self.rows.as_ref()).and_then(|(root, kept)| {
+                            let tree = kept.tree.read();
+                            (tree.is_exact() && tree.root_count() == self.history.len()).then(|| if known.is_some() { known } else { tree.find_root(root) })
+                        });
+                        if found.is_none() {
                             if let Some(err) = self.rows.as_ref().and_then(|kept| kept.tree.read().spill_error()) {
                                 return Err(io::Error::other(err));
                             }
@@ -2680,8 +2649,8 @@ impl<M: Model> Explorer<M> {
                         };
                         let known = if let Some(known) = known {
                             Some(known as usize)
-                        } else if exact_whole {
-                            self.rows.as_ref().and_then(|kept| kept.tree.read().find_root(root.expect("exact_whole"))).map(|id| id as usize)
+                        } else if let Some(found) = found {
+                            found.map(|id| id as usize)
                         } else { self.history.find(fp, fp2, |id| {
                             if let (Some(root), Some(kept)) = (root, self.rows.as_ref().filter(|kept| kept.tree.read().has_state(id))) {
                                 return Ok(kept.tree.read().matches_state(id, root));

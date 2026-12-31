@@ -84,11 +84,6 @@ pub(super) fn tree_gave_back(bytes: u64) {
     TREE_TAKEN.store(TREE_TAKEN.load(Ordering::Relaxed).saturating_sub(bytes), Ordering::Relaxed);
 }
 
-/// Counts as taken again what a tree that stays had given back: a rebuild that failed keeps the old tree.
-pub(super) fn tree_took(bytes: u64) {
-    TREE_TAKEN.store(TREE_TAKEN.load(Ordering::Relaxed).saturating_add(bytes), Ordering::Relaxed);
-}
-
 /// Whether the tree takes from a budget `budget_tree` gave, so that a tree that goes has something to give back.
 pub(super) fn tree_budgeted() -> bool {
     TREE_BUDGET.load(Ordering::Relaxed) != 0

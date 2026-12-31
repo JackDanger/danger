@@ -1076,3 +1076,74 @@ fn explorer_spills_tree_into_non_exact_mode_and_keeps_every_row() {
     assert!(!tree.is_exact(), "expected tree to switch to non-exact mode");
     assert_eq!(tree.root_count(), ex.history.len());
 }
+
+/// Three counters, and words that no two states share, so that nearly every state needs a leaf of its own.
+struct Counters;
+
+const COUNT: u64 = 26;
+
+fn counted(count: [u64; 3]) -> [u64; 7] {
+    let mixed = |k: u64| (count[0] + COUNT * (count[1] + COUNT * count[2]) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(k as u32 * 13);
+    [count[0], count[1], count[2], mixed(1), mixed(2), mixed(3), mixed(4)]
+}
+
+impl Model for Counters {
+    type State = [u64; 7];
+    fn init() -> [u64; 7] { counted([0; 3]) }
+    fn processes(_: &[u64; 7]) -> usize { 3 }
+    fn process_name(pid: usize) -> String { format!("c{pid}") }
+    fn is_daemon(_: usize) -> bool { false }
+    fn is_fair(_: usize) -> bool { false }
+    fn is_done(s: &[u64; 7], pid: usize) -> bool { s[pid] == COUNT - 1 }
+    fn step(s: &mut [u64; 7], pid: usize, _: &mut Oracle) -> Status {
+        if s[pid] == COUNT - 1 { return Status::Done; }
+        let mut count = [s[0], s[1], s[2]];
+        count[pid] += 1;
+        *s = counted(count);
+        Status::Ran
+    }
+    fn location(_: &[u64; 7], _: usize) -> String { "count".into() }
+    fn describe(s: &[u64; 7]) -> Vec<(String, String)> { vec![("counts".into(), format!("{s:?}"))] }
+    fn invariants() -> Vec<Invariant<[u64; 7]>> { Vec::new() }
+    fn properties() -> Vec<LeadsTo<[u64; 7]>> { Vec::new() }
+    fn refinements() -> Vec<Box<dyn Refinement<[u64; 7]>>> { Vec::new() }
+    fn rows() -> Option<rows::Rows<[u64; 7]>> { Some(rows::Rows::of()) }
+}
+
+#[test]
+fn a_tree_without_room_at_any_moment_loses_no_state_and_counts_none_twice() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    static NONE_FROM: AtomicUsize = AtomicUsize::new(0);
+    static NONE_TO: AtomicUsize = AtomicUsize::new(0);
+    fn may_take(_: u64) -> bool {
+        let asked = ASKED.fetch_add(1, Ordering::Relaxed);
+        !(NONE_FROM.load(Ordering::Relaxed)..NONE_TO.load(Ordering::Relaxed)).contains(&asked)
+    }
+    let run = |none: std::ops::Range<usize>, threads: usize, spills: bool| {
+        ASKED.store(0, Ordering::Relaxed);
+        NONE_FROM.store(none.start, Ordering::Relaxed);
+        NONE_TO.store(none.end, Ordering::Relaxed);
+        let options = Options { max_states: 1 << 20, ..Default::default() };
+        let mut ex = Explorer::<Counters>::new("counters", &options, History::with_settings(1 << 18, std::path::PathBuf::new(), 0));
+        // States that have no tree are read back from the log.
+        ex.keep = 1 << 10;
+        ex.rows.as_mut().expect("the states have rows").tree = Arc::new(tree::Shared::new(if spills {
+            let budget = Arc::new(history::SpillBudget::new(std::env::temp_dir(), 1 << 30, 1 << 20));
+            tree::Tree::with_spill(7, may_take, |_| {}, budget)
+        } else {
+            tree::Tree::new(7, may_take)
+        }));
+        let verdict = catch_unwind(AssertUnwindSafe(|| ex.search_on(&options, threads)));
+        assert!(matches!(verdict, Ok(Ok(Verdict::Pass))), "no room {none:?} on {threads} threads, spills: {spills}");
+        assert_eq!(ex.history.len() as u64, COUNT.pow(3), "no room {none:?} on {threads} threads, spills: {spills}");
+        ASKED.load(Ordering::Relaxed)
+    };
+    for spills in [false, true] {
+        let asked = run(0..0, 4, spills);
+        for from in (0..asked).step_by(asked.div_ceil(12)) {
+            run(from..from + 1, 1 + from % 4, spills);
+            run(from..usize::MAX, 4, spills);
+        }
+    }
+}

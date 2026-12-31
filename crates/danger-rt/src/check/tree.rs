@@ -1320,35 +1320,6 @@ impl Shared {
         self.copy_into(&old, Tree::ordered(order, old.may_take), threads)
     }
 
-    /// A tree with the same admitted states in the same order, grown fresh. The old tree's budget
-    /// goes to the new one before it is built; the caller drops the old tree without giving it back.
-    pub fn rebuilt(&self, threads: usize) -> Option<Self> {
-        let old = self.read();
-        let gave = memory::tree_budgeted().then(|| {
-            let bytes = (old.bytes() + old.root_bytes()) as u64;
-            memory::tree_gave_back(bytes);
-            bytes
-        });
-        let same = Tree { least: old.least, order: old.order.clone(), ..Tree::new(0, old.may_take) };
-        let built = self.copy_into(&old, same, threads);
-        if built.is_none() {
-            if let Some(bytes) = gave {
-                memory::tree_took(bytes);
-            }
-        }
-        built
-    }
-
-    /// Whether the tree could not grow. It adds no more until it is replaced.
-    pub fn is_full(&self) -> bool {
-        self.full.load(Ordering::Relaxed)
-    }
-
-    /// How many trees the search had before this one, which marks the room a thread works with.
-    pub fn age(&self) -> u32 {
-        self.age
-    }
-
     /// Builds `into` with states `0..old.root_count()` in parallel, then bulk-packs `roots` and builds
     /// `root_table` once without CAS contention.
     fn copy_into(&self, old: &Tree, into: Tree, threads: usize) -> Option<Self> {
@@ -1467,7 +1438,7 @@ impl Reading<'_> {
     }
 
     /// Builds a row's leaves and internal nodes and returns its encoded root pair without touching
-    /// `root_table` (used during parallel `reordered`/`rebuilt`).
+    /// `root_table` (used during parallel `reordered`).
     fn build_pair(&mut self, row: &[u64]) -> Option<u64> {
         loop {
             let tree = self.tree.as_ref().expect("the tree is read again once it has grown");
@@ -2441,48 +2412,6 @@ mod tests {
         found.sort();
         found.dedup();
         assert_eq!(distinct.len(), found.len());
-    }
-
-    #[test]
-    fn a_tree_that_could_not_grow_is_rebuilt_with_room_and_the_same_rows() {
-        static SHUT: AtomicBool = AtomicBool::new(false);
-        fn may_take(_: u64) -> bool {
-            !SHUT.load(Ordering::Relaxed)
-        }
-        let tree = shared(3, may_take);
-        let row = |n: u64| vec![n % 1_000, n / 1_000, n % 7];
-        for n in 0..100_000u64 {
-            add_and_admit(&tree, &row(n), n as u32);
-        }
-        SHUT.store(true, Ordering::Relaxed);
-        let mut room = Room::default();
-        let mut more = 100_000u64;
-        let filled = loop {
-            if more >= 400_000 {
-                break false;
-            }
-            match tree.reading(&mut room).add(&row(more), None) {
-                Some(added) if tree.admit_root(more as u32, added.root) => more += 1,
-                _ => break true,
-            }
-        };
-        assert!(filled, "a tree that may not take never runs out");
-        assert!(tree.is_full());
-        SHUT.store(false, Ordering::Relaxed);
-        let new = tree.rebuilt(3).expect("room for the same rows, grown fresh");
-        assert!(!new.is_full());
-        assert_eq!(new.age(), tree.age() + 1);
-        for n in 0..more {
-            assert_eq!(new.read().read_state(n as u32).unwrap().words(), row(n));
-            assert_eq!(add(&new, &row(n)).known, Some(n as u32));
-        }
-        for n in 0..50_000u64 {
-            let added = add(&new, &row(more + n));
-            assert!(added.known.is_none());
-            assert!(new.admit_root((more + n) as u32, added.root));
-            assert_eq!(new.read().read_state((more + n) as u32).unwrap().words(), row(more + n));
-        }
-        assert_eq!(new.read().root_count(), more as usize + 50_000);
     }
 
     #[test]
