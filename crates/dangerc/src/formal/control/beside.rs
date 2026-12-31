@@ -570,6 +570,10 @@ fn deeper(
     Ok(())
 }
 
+/// The most work for finding facts back from where a built-in claim may fail. Of the examples, those that find some
+/// take 5 million at most.
+const BACK: u64 = 30_000_000;
+
 /// Facts that rule out each state in which one of `ids` may fail, if the search ends.
 fn demanded(
     all: &mut Attempts<'_, '_>,
@@ -580,7 +584,7 @@ fn demanded(
     sifted: Option<&[super::facts::Fact]>,
 ) -> Result<Vec<Fact>, Halt> {
     let overflow = if found.overflows() { Overflow::Wraps } else { Overflow::Excluded };
-    let meter = Meter::new(all.left / 2, all.guard);
+    let meter = Meter::new((all.left / 2).min(BACK), all.guard);
     let source = Source::Demanded(ids.clone(), sifted.unwrap_or_default().to_vec());
     let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, seeds, &meter);
     all.left -= meter.spent();
