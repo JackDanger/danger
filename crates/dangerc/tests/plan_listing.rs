@@ -745,7 +745,70 @@ void failure(size_t id, const char *reply, bool release=false) {
     check_abort(trace);
 }
 
+struct Pool {
+    DangerPlan *h;
+    int mode;
+    int listings=0, installs=0, effects=0;
+    bool assisting=false;
+};
+
+int submit(void *ctx, const char *event, int held) {
+    auto &p=*static_cast<Pool *>(ctx);
+    std::string s=event;
+    if (s.rfind("install ",0)==0) {
+        assert(!held && p.assisting);
+        auto id=std::stoul(s.substr(8));
+        assert(id==++p.installs);
+        assert(!danger_plan_release(p.h,id));
+    } else {
+        auto id=std::stoul(s);
+        if (!id) {
+            assert(!held);
+            assert(!danger_plan_done(p.h,0,"q,p"));
+            assert(danger_plan_dispatch(p.h,0,submit,ctx)==(p.mode ? -1 : 0));
+        } else if (id<=2) {
+            assert(held==1 && !p.assisting && id==++p.listings);
+            if (p.mode==1) return 7;
+            if (p.mode==2) { danger_plan_cancel(p.h); return 0; }
+            // The other listing must already be active, but stay buffered
+            // while this worker runs its effects and install inline.
+            assert(!danger_plan_done(p.h,id,id==1 ? "a" : "-"));
+            p.assisting=true;
+            assert(!danger_plan_dispatch(p.h,1,submit,ctx));
+            p.assisting=false;
+            assert(p.installs==p.listings);
+        } else {
+            assert(!held && p.assisting);
+            ++p.effects;
+            assert(!danger_plan_done(p.h,id,"-"));
+        }
+    }
+    assert(s==event);
+    return 0;
+}
+
+void dispatch_tests() {
+    for (int mode : {0,1,2}) {
+        std::string trace;
+        Pool p{open_plan(trace),mode};
+        auto callback=submit;
+        assert(danger_plan_dispatch(p.h,0,callback,&p)==(mode ? -1 : 0));
+        if (mode) {
+            assert(danger_plan_status(p.h)==(mode==1 ? -1 : 2));
+            assert(danger_plan_dispatch(p.h,0,callback,&p)==-1);
+            assert(p.listings==1);
+            assert(std::string(danger_plan_cancel(p.h))=="request:1 request:2 held:1 held:2");
+            check_abort(trace);
+        } else {
+            assert(p.effects>0 && p.installs==2 && danger_plan_status(p.h)==1);
+            assert(!danger_plan_dispatch(p.h,0,callback,&p));
+        }
+        danger_plan_close(p.h);
+    }
+}
+
 int main() {
+    dispatch_tests();
     assert(!danger_plan_open("absent"));
     cancellation(false);
     cancellation(true);

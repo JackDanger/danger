@@ -16,6 +16,7 @@ pub struct Handle {
     status: i32,
     trace: Option<Trace>,
     installing: BTreeSet<usize>,
+    pending: std::collections::VecDeque<(CString, bool)>,
 }
 
 // No unwinding assumed: generated libraries also run with panic=abort.
@@ -49,28 +50,44 @@ impl Handle {
         -1
     }
 
-    fn poll(&mut self) -> Result<String> {
+    // None means wait (running) or end (finished).
+    fn poll(&mut self) -> Result<Option<(CString, bool)>> {
         let m = &mut self.machine;
-        if let Some(id) = m.next_ready() {
+        let (event, held) = if let Some(id) = m.next_ready() {
             let event = m.start(id)?;
+            let held = m.held.contains_key(&id);
             if let Some(t) = &self.trace {
-                if m.held.contains_key(&id) {
+                if held {
                     t.send(format!("{} acquire {id}", t.sid));
                 }
                 t.send(format!("{} start {event}", t.sid));
             }
-            Ok(event)
+            (event, held)
         } else if let Some(id) = m.installs.pop_first() {
             self.installing.insert(id);
-            Ok(format!("install {id}"))
-        } else if m.finished() {
-            self.status = 1;
-            if let Some(t) = self.trace.take() {
-                t.send(format!("end {}", t.sid));
-            }
-            Ok("end".into())
+            (format!("install {id}"), false)
         } else {
-            Ok("wait".into())
+            if m.finished() {
+                self.status = 1;
+                if let Some(t) = self.trace.take() {
+                    t.send(format!("end {}", t.sid));
+                }
+            }
+            return Ok(None);
+        };
+        CString::new(event).map(|s| Some((s, held))).map_err(|_| "invalid dispatch token".into())
+    }
+
+    fn take_submission(&mut self, effects_only: bool) -> Result<Option<(CString, bool)>> {
+        // complete() rejects replies while a lane could still be filled.
+        while let Some(event) = self.poll()? {
+            self.pending.push_back(event);
+        }
+        if effects_only {
+            let index = self.pending.iter().position(|(_, held)| !held);
+            Ok(index.and_then(|i| self.pending.remove(i)))
+        } else {
+            Ok(self.pending.pop_front())
         }
     }
 }
@@ -81,7 +98,7 @@ pub unsafe extern "C" fn danger_plan_open(value: *const c_char) -> *mut Handle {
     let Some(machine) = open(value) else { return std::ptr::null_mut() };
     Box::into_raw(Box::new(Handle {
         machine, value: value.into(), output: CString::default(), error: CString::default(),
-        status: 0, trace: None, installing: BTreeSet::new(),
+        status: 0, trace: None, installing: BTreeSet::new(), pending: Default::default(),
     }))
 }
 
@@ -118,11 +135,39 @@ pub unsafe extern "C" fn danger_plan_trace(h: *mut Handle, sid: *const c_char, s
 #[no_mangle]
 pub unsafe extern "C" fn danger_plan_next(h: *mut Handle) -> *const c_char {
     let Some(h) = h.as_mut() else { return std::ptr::null() };
-    if h.status == 1 { return h.output.as_ptr(); }
+    if h.status == 1 { return b"end\0".as_ptr().cast(); }
     if h.status != 0 { return std::ptr::null(); }
-    match h.poll().and_then(|s| CString::new(s).map_err(|_| "invalid dispatch token".into())) {
-        Ok(s) => { h.output = s; h.output.as_ptr() }
+    match h.poll() {
+        Ok(Some((s, _))) => { h.output = s; h.output.as_ptr() }
+        Ok(None) if h.status == 1 => b"end\0".as_ptr().cast(),
+        Ok(None) => b"wait\0".as_ptr().cast(),
         Err(e) => { h.fail(e); std::ptr::null() }
+    }
+}
+
+type Submit = unsafe extern "C" fn(*mut c_void, *const c_char, i32) -> i32;
+
+#[no_mangle]
+pub unsafe extern "C" fn danger_plan_dispatch(
+    h: *mut Handle, effects_only: i32, submit: Option<Submit>, context: *mut c_void,
+) -> i32 {
+    if h.is_null() { return -1; }
+    let Some(submit) = submit else { return (*h).fail("null submit callback".into()) };
+    loop {
+        // Own the event and end the handle borrow before the host can unlock.
+        let (event, held) = {
+            let handle = &mut *h;
+            if handle.status == 1 { return 0; }
+            if handle.status != 0 { return -1; }
+            match handle.take_submission(effects_only != 0) {
+                Ok(Some(event)) => event,
+                Ok(None) => return 0,
+                Err(e) => return handle.fail(e),
+            }
+        };
+        if submit(context, event.as_ptr(), held as i32) != 0 {
+            return (*h).fail("submission rejected".into());
+        }
     }
 }
 

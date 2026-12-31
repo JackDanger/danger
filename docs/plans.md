@@ -302,7 +302,27 @@ refill. For held plans `install ID` asks you to run that partition's install;
 when finished call `danger_plan_release(handle, ID)` and refill, not `done`.
 Only `end` is success. See `crates/dangerc/tests/plan_listing.rs` for a compiled driver.
 
-Before the first `next`, optionally call `danger_plan_trace(handle, sid, sink, context)`
+For a pool, use `danger_plan_dispatch(handle, effects_only, submit, context)`
+**instead of** `next`. Call with the host lock held, initially and after each
+`done` or `release` before unlocking. Dispatch drains to `wait` or `end` before
+calling `submit(context, event, held)` and refills after each callback. The
+handle queues events in issue order. `held` is 1 only for a held partition
+listing; ordinary requests and `install ID` notifications get 0. Use mode 0
+normally. Inside a held worker, mode 1 lets you assist inline: it skips held
+listings, leaving them queued for a mode 0 caller. Make sure that caller runs.
+
+`submit` may drop the lock to enqueue work, but must reacquire it before
+returning. Other threads and inline workers may complete work and reenter
+`dispatch` under the same lock, even before `submit` returns. Each call uses
+its own callback and context for whichever pending events it takes. The event
+string stays valid through that callback only; copy it for asynchronous use.
+Never throw across the ABI or close until all calls and workers have returned.
+Return 0 for acceptance, nonzero for rejection (do not complete rejected work).
+Dispatch returns 0 on success (check status for end), -1 on error, cancellation
+or rejection. Rejection fails a running handle and aborts its trace. Trace starts
+and cancellation snapshots include issued work even if still buffered.
+
+Before the first `next` or `dispatch`, optionally call `danger_plan_trace(handle, sid, sink, context)`
 once. The synchronous `sink(context, line)` receives one borrowed, NUL-terminated
 `danger.listing.v1` line without a newline. Copy it before returning. Registration
 emits `begin`; `next` emits `acquire` immediately before a held partition's

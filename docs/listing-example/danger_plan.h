@@ -16,7 +16,12 @@ const char * danger_plan_cancel(DangerPlan *);
 // Dispatch a request ("id resource partition inputs"), "install id", "wait", "end", or
 // nullptr on error. Copy this borrowed string before the next handle call.
 const char * danger_plan_next(DangerPlan *);
-// Submit one completion after draining next() to "wait". Nonzero is fatal.
+// Alternative to next(): enter locked. submit may unlock but must relock before
+// returning 0 (accepted) or nonzero (fatal). event is borrowed until it returns.
+// effects_only=1 defers held listings; installs are always sent with held=0.
+typedef int (*DangerPlanSubmit)(void * context, const char * event, int held);
+int danger_plan_dispatch(DangerPlan *, int effects_only, DangerPlanSubmit submit, void * context);
+// Submit one completion after draining to "wait". Nonzero is fatal.
 int danger_plan_done(DangerPlan *, size_t id, const char * reply);
 // After finishing an issued install, release its partition and refill.
 int danger_plan_release(DangerPlan *, size_t id);

@@ -149,6 +149,10 @@ Where one does not hold yet, the gap is a request below.
   runs of `bench/` under the Rattle ARM64 backend against the LLVM backend.
 ### Checker
 
+- **Distinguish queued work in cancellation snapshots.** Let pool hosts tell which
+  issued requests are still buffered by `danger_plan_dispatch` without tracking
+  every submission themselves. Keep the existing snapshot format available.
+
 - **Report trace sink failures.** Let a fallible sink reject a listing event without
   reentering the handle. Done when a failed write stops dispatch and the host can
   still retrieve the outstanding work through `danger_plan_cancel`.
