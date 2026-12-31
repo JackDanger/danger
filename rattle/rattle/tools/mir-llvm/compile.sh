@@ -70,8 +70,8 @@ if [ -n "${CLANG:-}" ]; then
   clang=$CLANG
 else
   clang=clang-19
-  for cand in clang-19 clang-20 clang-18 clang; do
-    if command -v "$cand" >/dev/null 2>&1; then
+  for cand in clang-19 clang-20 clang-18 /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang clang; do
+    if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then
       clang=$cand
       break
     fi
@@ -87,20 +87,35 @@ else
       break
     fi
   done
+  if ! command -v "$lld" >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1; then
+    sysroot=$(rustc --print sysroot 2>/dev/null || true)
+    for cand in "$sysroot"/lib/rustlib/*/bin/gcc-ld/ld.lld; do
+      if [ -x "$cand" ]; then
+        lld=$cand
+        break
+      fi
+    done
+  fi
 fi
-if [ "$(uname -s)" = Darwin ] && [ "$target" = aarch64 ] && [ -z "$verdict" ]; then
+if [ "$(uname -s)" = Darwin ] && [ "$target" = aarch64 ] && [ -z "$verdict" ] && [ -z "${DANGER_LINUX_ELF:-}" ]; then
   mac_cpu=${target_cpu:-${CPU:-apple-m1}}
   case "$mac_cpu" in
     ""|armv*|arm64*|native) mac_cpu=apple-m1 ;;
   esac
   mac_features=+crc,+crypto,+neon
   [ -z "$target_features" ] || mac_features="$mac_features,$target_features"
-  mac_emit_opts=(--target aarch64 --target-triple arm64-apple-macosx15.0.0 --target-cpu "$mac_cpu" --target-feature "$mac_features")
+  mac_datalayout="e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
+  mac_emit_opts=(--target aarch64 --target-triple arm64-apple-macosx14.0.0 --target-datalayout "$mac_datalayout" --target-cpu "$mac_cpu" --target-feature "$mac_features")
   if [ "$hosted" = false ]; then
     mac_emit_opts+=(--hosted)
   fi
   "$tool" emit "${program[@]}" "${mac_emit_opts[@]}" ${emit_options[@]+"${emit_options[@]}"} --output "$output.ll"
-  "$clang" -O"$opt" -mcpu="$mac_cpu" -fPIC -Wno-override-module -c "$output.ll" -o "$output.program.o"
+  if [ "$lto" = true ] && [ "$opt" != 0 ] && [ "$opt" != 1 ]; then
+    "$clang" -O"$opt" -mcpu="$mac_cpu" -fPIC -Wno-override-module -emit-llvm -c "$output.ll" -o "$output.opt.bc"
+    "$clang" -O"$opt" -mcpu="$mac_cpu" -fPIC -Wno-override-module -c "$output.opt.bc" -o "$output.program.o"
+  else
+    "$clang" -O"$opt" -mcpu="$mac_cpu" -fPIC -Wno-override-module -c "$output.ll" -o "$output.program.o"
+  fi
   hosted_flags=(-mcpu="$mac_cpu" -O2 -fPIC -fno-stack-protector)
   [ "$unwind" = false ] || hosted_flags+=(-DRATTLE_UNWINDS -funwind-tables)
   [ "$library" = false ] || hosted_flags+=(-DRATTLE_LIBRARY)

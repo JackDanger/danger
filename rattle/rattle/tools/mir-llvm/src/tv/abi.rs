@@ -148,7 +148,11 @@ impl Abi {
                     // Custom external probes are unsupported by the ARM64
                     // Mach-O backend. The machine validator rejects unproved
                     // stack use on reachable paths.
-                    result.push_str(&line.replace(" \"probe-stack\"=\"__chkstk_darwin\"", ""));
+                    result.push_str(
+                        &line
+                            .replace(" \"probe-stack\"=\"__chkstk_darwin\"", "")
+                            .replace(" \"probe-stack\"=\"inline-asm\"", ""),
+                    );
                 } else {
                     result.push_str(line);
                 }

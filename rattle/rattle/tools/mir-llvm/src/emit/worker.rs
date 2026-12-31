@@ -199,6 +199,19 @@ impl<'b, 'p> Worker<'b, 'p> {
         if self.features.own(id).is_some() {
             attributes = attributes.replace("alwaysinline ", "inlinehint ");
         }
+        if let Some((name, _)) = self.program.functions.get(&id)
+            && super::is_known_cold_path(name)
+        {
+            if !attributes.contains("cold ") {
+                attributes.push_str("cold ");
+            }
+            if name == "alloc::vec::buffer::resize_or_abort"
+                && !attributes.contains("noinline ")
+                && !attributes.contains("alwaysinline ")
+            {
+                attributes.push_str("noinline ");
+            }
+        }
         if let Some(features) = self.features.attribute(feature_set) {
             attributes.push_str(&features);
             attributes.push(' ');
@@ -434,11 +447,14 @@ impl<'b, 'p> Worker<'b, 'p> {
         let Shape::Composite { variants, .. } = &layout.shape else { return Ok(None) };
         let [only] = variants.as_slice() else { return Ok(None) };
         let [start_offset, length_offset] = only.offsets[..] else { return Ok(None) };
-        let element_align = self.layout(element)?.align;
+        let element_layout = self.layout(element)?;
+        let element_size = element_layout.size;
+        let element_align = element_layout.align;
         let frozen = self.is_frozen(element)?;
         Ok(Some(SlicePass {
             start_offset,
             length_offset,
+            element_size,
             element_align,
             unique: unique && self.alias_attributes,
             frozen: frozen && self.alias_attributes,

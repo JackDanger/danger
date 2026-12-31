@@ -42,6 +42,18 @@ const REF_SLICE: &str = "core::slice::RefSlice";
 const MUT_SLICE: &str = "core::slice::MutSlice";
 const UNSAFE_CELL: &str = "core::cell::UnsafeCell";
 
+pub(super) fn is_known_cold_path(name: &str) -> bool {
+    matches!(
+        name,
+        "alloc::vec::buffer::resize_or_abort"
+            | "alloc::alloc::out_of_memory"
+            | "core::slice::out_of_bounds"
+            | "core::panicking::abort"
+            | "core::panicking::failed_operator_at"
+            | "core::panicking::print_and_end"
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pass {
     Skip,
@@ -55,6 +67,7 @@ enum Pass {
 struct SlicePass {
     start_offset: u64,
     length_offset: u64,
+    element_size: u64,
     element_align: u64,
     unique: bool,
     frozen: bool,
@@ -70,6 +83,19 @@ impl SlicePass {
             (false, false) => "",
         };
         format!("{aliasing}nonnull noundef align {}", self.element_align)
+    }
+
+    /// Every valid slice has total byte length `<= isize::MAX` (and element count `<= isize::MAX`
+    /// for ZSTs), matching rustc's `range(i64 0, hi)` on slice length parameters.
+    fn max_len(&self) -> u64 {
+        (i64::MAX as u64)
+            .checked_div(self.element_size)
+            .unwrap_or(i64::MAX as u64)
+    }
+
+    fn length_attributes(&self) -> String {
+        let hi_excl = self.max_len().wrapping_add(1) as i64;
+        format!("noundef range(i64 0, {hi_excl})")
     }
 }
 
@@ -530,9 +556,18 @@ impl<'p> Module<'p> {
         let Shape::Composite { variants, .. } = &layout.shape else { return Ok(None) };
         let [only] = variants.as_slice() else { return Ok(None) };
         let [start_offset, length_offset] = only.offsets[..] else { return Ok(None) };
-        let element_align = self.layout(element)?.align;
+        let element_layout = self.layout(element)?;
+        let element_size = element_layout.size;
+        let element_align = element_layout.align;
         let frozen = self.is_frozen(element)?;
-        Ok(Some(SlicePass { start_offset, length_offset, element_align, unique: unique && self.alias_attributes, frozen: frozen && self.alias_attributes }))
+        Ok(Some(SlicePass {
+            start_offset,
+            length_offset,
+            element_size,
+            element_align,
+            unique: unique && self.alias_attributes,
+            frozen: frozen && self.alias_attributes,
+        }))
     }
 
     /// Whether a value of this type holds no `UnsafeCell` outside its pointers, as Rust's `Freeze`.
@@ -763,7 +798,7 @@ impl<'p> Module<'p> {
         }
         sink(ModuleChunk::Text(&tables_out));
         let stack_check = if self.target_triple.as_deref().is_some_and(|t| t.contains("apple-")) {
-            "\"frame-pointer\"=\"non-leaf\" \"probe-stack\"=\"__chkstk_darwin\"".to_string()
+            "\"frame-pointer\"=\"non-leaf\" \"probe-stack\"=\"inline-asm\"".to_string()
         } else {
             self.target.stack_check()
         };
@@ -1423,6 +1458,11 @@ pub struct FunctionEmitter<'m, 'b, 'p> {
     in_open_witness: u32,
     /// The local bound to the stack slot in each enclosing `WithStorage`.
     storage: Vec<Local>,
+    /// Locals whose pointer value is proved on every reaching definition to lie inside one
+    /// live allocation (stack `alloca`, `dereferenceable` `&T`/`&mut T` parameter, immutable
+    /// `SlicePass` start pointer, static/TLS pointer, or a non-wrapping `AddressOf` derived
+    /// from one). Never includes arbitrary raw pointers (`docs/proof-track.md`).
+    known_in_alloc: FxHashSet<Local>,
     instance: usize,
     steps_in_bounds: bool,
     relaxed: bool,
@@ -1469,6 +1509,7 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
             witness_choices: 0,
             in_open_witness: 0,
             storage: Vec::new(),
+            known_in_alloc: FxHashSet::default(),
             instance: 0,
             steps_in_bounds: false,
             relaxed: false,
@@ -1687,13 +1728,23 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
         Ok(())
     }
 
+    fn is_cold_callee(&self, id: ItemId) -> bool {
+        self.module.hints.is_cold(id)
+            || self
+                .module
+                .program
+                .functions
+                .get(&id)
+                .is_some_and(|(name, _)| is_known_cold_path(name))
+    }
+
     fn ends_in_cold_or_trap(&self, stmts: &[Statement]) -> bool {
-        match stmts.last() {
-            Some(Statement::Abort(_) | Statement::Unreachable) => true,
-            Some(Statement::WithStorage(_, _, inner)) => self.ends_in_cold_or_trap(inner),
-            Some(Statement::Call(_, FunctionRef::Function(id, _), _)) => self.module.hints.is_cold(*id),
+        stmts.iter().any(|s| match s {
+            Statement::Abort(_) | Statement::Unreachable => true,
+            Statement::WithStorage(_, _, inner) => self.ends_in_cold_or_trap(inner),
+            Statement::Call(_, FunctionRef::Function(id, _), _) => self.is_cold_callee(*id),
             _ => false,
-        }
+        })
     }
 
     fn abort_with(&mut self, kind: AbortKind) {
@@ -1819,12 +1870,16 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
                     Pass::Slice(slice) => {
                         let (start, length) = (format!("%arg{argument}"), format!("%arg{}", argument + 1));
                         self.parameters.push(format!("ptr {} {start}", slice.attributes()));
-                        self.parameters.push(format!("i64 {length}"));
+                        self.parameters.push(format!("i64 {} {length}", slice.length_attributes()));
                         let slot = slot.as_ref().unwrap();
                         writeln!(self.allocas, "  %{}.start = getelementptr inbounds i8, ptr {slot}, i64 {}", &start[1..], slice.start_offset).unwrap();
                         writeln!(self.allocas, "  store ptr {start}, ptr %{}.start", &start[1..]).unwrap();
                         writeln!(self.allocas, "  %{}.length = getelementptr inbounds i8, ptr {slot}, i64 {}", &start[1..], slice.length_offset).unwrap();
                         writeln!(self.allocas, "  store i64 {length}, ptr %{}.length", &start[1..]).unwrap();
+                        self.module.declare("declare void @llvm.assume(i1 noundef)");
+                        let bound = format!("%{}.len_ok", &start[1..]);
+                        writeln!(self.allocas, "  {bound} = icmp ule i64 {length}, {}", slice.max_len()).unwrap();
+                        writeln!(self.allocas, "  call void @llvm.assume(i1 {bound})").unwrap();
                         self.scalar_param_args.push(None);
                         argument += 2;
                     }
@@ -1858,6 +1913,7 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
             }
             self.locals.push(LocalSlot { ty: concrete, layout, slot });
         }
+        self.compute_known_in_alloc(function);
         self.module.declare("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)");
         self.module.declare("declare void @llvm.trap()");
         self.module.declare_abort("@rattle_unsupported");
@@ -2223,13 +2279,20 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
                         Rvalue::AddressOf(Place { pointer: Operand::Copy(src), projections, .. })
                         if self.concrete_scalar(self.locals[*src as usize].ty) == Some(Ty::NonNull)
                             && !self.storage.contains(src)
-                            && projections.iter().all(|p| matches!(p, Projection::Field(..))));
+                            && (projections.iter().all(|p| matches!(p, Projection::Field(..)))
+                                || (self.known_in_alloc.contains(src)
+                                    && projections.iter().all(|p| matches!(
+                                        p,
+                                        Projection::Field(..)
+                                            | Projection::Element(..)
+                                            | Projection::Further(..)
+                                    )))));
                     self.assume_nonnull(pointer, reborrow);
                 }
                 self.write_local(*target, value)
             }
             Statement::Store(place, operand) => {
-                let (pointer, ty, align) = self.place(place)?;
+                let (pointer, ty, align) = self.place(place, true)?;
                 let value = self.operand(operand)?;
                 let value = self.coerce(value, ty)?;
                 self.put_at(ty, &pointer, &value, align)
@@ -2388,10 +2451,129 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
         }
     }
 
-    fn place(&mut self, place: &Place) -> Result<(String, Concrete, Option<u64>)> {
+    fn local_is_in_alloc(&self, local: Local) -> bool {
+        self.storage.contains(&local) || self.known_in_alloc.contains(&local)
+    }
+
+    fn operand_is_in_alloc(&self, operand: &Operand) -> bool {
+        matches!(operand, Operand::Copy(local) if self.local_is_in_alloc(*local))
+    }
+
+    fn is_slice_local(&self, local: Local) -> bool {
+        self.slice_local_element(local).is_some()
+    }
+
+    fn slice_local_element(&self, local: Local) -> Option<Concrete> {
+        let slot = self.locals.get(local as usize)?;
+        match self.module.terms.node(slot.ty) {
+            Node::Named(id, arguments)
+                if self
+                    .module
+                    .program
+                    .types
+                    .get(id)
+                    .is_some_and(|(name, _)| name == REF_SLICE || name == MUT_SLICE) =>
+            {
+                arguments.last().copied()
+            }
+            _ => None,
+        }
+    }
+
+    fn slice_local_max_len(&mut self, local: Local) -> Result<Option<u64>> {
+        let Some(element) = self.slice_local_element(local) else {
+            return Ok(None);
+        };
+        let element_size = self.module.layout(element)?.size;
+        Ok(Some(
+            (i64::MAX as u64)
+                .checked_div(element_size)
+                .unwrap_or(i64::MAX as u64),
+        ))
+    }
+
+    fn compute_known_in_alloc(&mut self, function: &Function) {
+        let mut writes: FxHashMap<Local, Vec<LocalWrite<'_>>> = FxHashMap::default();
+        collect_local_writes(&function.body, &mut writes);
+        let param_count = function.parameters.len() as Local;
+        let mut known: FxHashSet<Local> = FxHashSet::default();
+        for local in 0..param_count {
+            if !writes.contains_key(&local)
+                && self
+                    .reference_attributes
+                    .get(local as usize)
+                    .is_some_and(|attrs| attrs.contains("dereferenceable("))
+            {
+                known.insert(local);
+            }
+        }
+        for &local in writes.keys() {
+            if local >= param_count {
+                known.insert(local);
+            }
+        }
+        loop {
+            let mut to_remove: Vec<Local> = Vec::new();
+            for &local in &known {
+                let Some(defs) = writes.get(&local) else {
+                    if local >= param_count {
+                        to_remove.push(local);
+                    }
+                    continue;
+                };
+                let target_is_nonnull = self
+                    .locals
+                    .get(local as usize)
+                    .and_then(|slot| self.concrete_scalar(slot.ty))
+                    == Some(Ty::NonNull);
+                let ok = defs.iter().all(|def| match def {
+                    LocalWrite::Storage => true,
+                    LocalWrite::Unknown => false,
+                    LocalWrite::Rvalue(rv) => match rv {
+                        Rvalue::Operand(Operand::Copy(src)) => known.contains(src),
+                        Rvalue::StaticPointer(_) | Rvalue::ThreadLocalPointer(_) => true,
+                        Rvalue::Extract(Operand::Copy(slice_local), 0, 0) => {
+                            self.is_slice_local(*slice_local)
+                        }
+                        Rvalue::AddressOf(Place {
+                            pointer: Operand::Copy(src),
+                            projections,
+                            ..
+                        }) => {
+                            known.contains(src)
+                                && projections.iter().all(|p| {
+                                    matches!(p, Projection::Field(..) | Projection::Unaligned)
+                                        || (target_is_nonnull
+                                            && matches!(
+                                                p,
+                                                Projection::Element(..) | Projection::Further(..)
+                                            ))
+                                })
+                        }
+                        _ => false,
+                    },
+                });
+                if !ok {
+                    to_remove.push(local);
+                }
+            }
+            if to_remove.is_empty() {
+                break;
+            }
+            for local in to_remove {
+                known.remove(&local);
+            }
+        }
+        self.known_in_alloc = known;
+    }
+
+    fn place(&mut self, place: &Place, accessed: bool) -> Result<(String, Concrete, Option<u64>)> {
         let mut pointer = self.pointer_operand(&place.pointer)?;
         let mut ty = self.resolve(place.ty)?;
         let mut unaligned = false;
+        let base_in_alloc = self.operand_is_in_alloc(&place.pointer);
+        let field_inbounds = self.has_inbounds_proj() || base_in_alloc;
+        let index_inbounds = self.has_inbounds_proj() || (base_in_alloc && accessed);
         for projection in &place.projections {
             let layout = self.module.layout(ty)?;
             match projection {
@@ -2402,7 +2584,7 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
                         .ok_or_else(|| format!("no variant {variant} of {}", self.module.terms.describe(ty)))?;
                     let offset = *shape.offsets.get(*field as usize).ok_or("no such field")?;
                     let field_ty = shape.fields[*field as usize];
-                    pointer = self.offset_pointer_checked(&pointer, offset, self.has_inbounds_proj());
+                    pointer = self.offset_pointer_checked(&pointer, offset, field_inbounds);
                     ty = field_ty;
                 }
                 Projection::Element(index) => {
@@ -2413,12 +2595,12 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
                     };
                     let size = self.module.layout(element)?.size;
                     let index = self.integer_operand(index, 64)?;
-                    pointer = self.index_pointer_checked(&pointer, &index, size, self.has_inbounds_proj());
+                    pointer = self.index_pointer_checked(&pointer, &index, size, index_inbounds);
                     ty = element;
                 }
                 Projection::Further(count) => {
                     let count = self.integer_operand(count, 64)?;
-                    pointer = self.index_pointer(&pointer, &count, layout.size);
+                    pointer = self.index_pointer_checked(&pointer, &count, layout.size, index_inbounds);
                 }
                 Projection::Unaligned => unaligned = true,
             }
@@ -2563,7 +2745,19 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
                 let shape = layout.variants().get(*variant as usize).ok_or("no such variant")?.clone();
                 let field_ty = shape.fields[*field as usize];
                 let at = self.offset_pointer(&pointer, shape.offsets[*field as usize]);
-                self.value_at(field_ty, &at, None)
+                let result = self.value_at(field_ty, &at, None)?;
+                if *variant == 0
+                    && *field == 1
+                    && let Operand::Copy(slice_local) = operand
+                    && let Some(max_len) = self.slice_local_max_len(*slice_local)?
+                    && let Value::Scalar(Ty::Usize, len_val) = &result
+                {
+                    self.module.declare("declare void @llvm.assume(i1 noundef)");
+                    let ok = self.fresh();
+                    self.line(&format!("{ok} = icmp ule i64 {len_val}, {max_len}"));
+                    self.line(&format!("call void @llvm.assume(i1 {ok})"));
+                }
+                Ok(result)
             }
             Rvalue::VariantOf(operand) => match self.operand(operand)? {
                 Value::Memory(ty, pointer) => Ok(Value::Scalar(Ty::Int(IntTy::U32), self.tag_of(ty, &pointer)?)),
@@ -2574,15 +2768,19 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
                 }
             },
             Rvalue::Load(place) => {
-                let (pointer, ty, align) = self.place(place)?;
+                let (pointer, ty, align) = self.place(place, true)?;
                 self.value_at(ty, &pointer, align)
             }
             Rvalue::AddressOf(place) => {
-                let (pointer, _, _) = self.place(place)?;
+                // Forming a safe reference (`&T`/`&mut T`, scalar `NonNull`) from a base
+                // already proved inside one allocation stays within that allocation.
+                // Raw pointers (`RawPointer`) still pass `accessed = false` and omit `inbounds`.
+                let is_ref = self.concrete_scalar(target) == Some(Ty::NonNull);
+                let (pointer, _, _) = self.place(place, is_ref)?;
                 Ok(Value::Scalar(Ty::RawPointer, pointer))
             }
             Rvalue::VariantAt(place) => {
-                let (pointer, ty, _) = self.place(place)?;
+                let (pointer, ty, _) = self.place(place, true)?;
                 Ok(Value::Scalar(Ty::Int(IntTy::U32), self.tag_of(ty, &pointer)?))
             }
             Rvalue::SizeOf(ty) => {
@@ -4490,6 +4688,46 @@ pub enum Machine {
     Weak,
 }
 
+enum LocalWrite<'a> {
+    Storage,
+    Rvalue(&'a Rvalue),
+    Unknown,
+}
+
+fn collect_local_writes<'a>(body: &'a [Statement], writes: &mut FxHashMap<Local, Vec<LocalWrite<'a>>>) {
+    for statement in body {
+        match statement {
+            Statement::Assign(local, rv) => {
+                writes.entry(*local).or_default().push(LocalWrite::Rvalue(rv));
+            }
+            Statement::Vector(local, _)
+            | Statement::Bulk(local, ..)
+            | Statement::Call(local, ..)
+            | Statement::ReadConstant(local, ..) => {
+                writes.entry(*local).or_default().push(LocalWrite::Unknown);
+            }
+            Statement::WithStorage(local, _, inner) => {
+                writes.entry(*local).or_default().push(LocalWrite::Storage);
+                collect_local_writes(inner, writes);
+            }
+            Statement::WithWitness(_, _, _, _, inner)
+            | Statement::Block(inner)
+            | Statement::Loop(inner) => collect_local_writes(inner, writes),
+            Statement::Cond(_, yes, no) => {
+                collect_local_writes(yes, writes);
+                collect_local_writes(no, writes);
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                for arm in arms {
+                    collect_local_writes(&arm.body, writes);
+                }
+                collect_local_writes(otherwise, writes);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A function whose MIR is exactly `WithAddr` of its two parameters, as core's
 /// `ptr::with_addr_inbounds` is. Only there, and only when the verdict's claim lists the function in
 /// `steps`, is the step `inbounds`: the claim's `keeps_steps` puts the pointer and the address in one
@@ -5297,6 +5535,50 @@ mod tests {
         let inst = no_alias_flag.instance(fn_id, vec![]);
         let ir = no_alias_flag.instance_text(inst, fn_id, &[], "@read_second").unwrap();
         assert!(!ir.contains("noalias"), "--no-alias-attributes must suppress noalias:\n{ir}");
+    }
+
+    #[test]
+    fn stack_alloca_and_slice_element_accesses_emit_inbounds_while_raw_ptr_omits_it() {
+        // Local stack array `[u64; 4]` (WithStorage) accessed at runtime index `i`:
+        // base is the function's own stack `alloca`, so accessed element GEP carries `inbounds`.
+        let arr_generics = Generics {
+            parameter_count: 0,
+            terms: vec![Term::FixedArray(Ty::Int(IntTy::U64), 4)],
+        };
+        let stack_index = Function {
+            generics: arr_generics,
+            parameters: vec![Ty::Int(IntTy::U64)],
+            result: Ty::Int(IntTy::U64),
+            variables: vec![Ty::RawPointer, Ty::Int(IntTy::U64)],
+            entry: Entry::Start,
+            body: vec![
+                Statement::WithStorage(
+                    1,
+                    Ty::Term(0),
+                    vec![
+                        Statement::Assign(
+                            2,
+                            Rvalue::Load(Place {
+                                pointer: Operand::Copy(1),
+                                ty: Ty::Term(0),
+                                projections: vec![Projection::Element(Operand::Copy(0))],
+                            }),
+                        ),
+                        Statement::Return(Operand::Copy(2)),
+                    ],
+                ),
+            ],
+        };
+        let fn_id = crate::program::item_id(&["app", "stack_index"]);
+        let mut program = Program::load(&[]).unwrap();
+        program.functions.insert(fn_id, ("app::stack_index".into(), stack_index));
+        let mut module = Module::new(&program, Target::Aarch64);
+        let inst = module.instance(fn_id, vec![]);
+        let ir = module.instance_text(inst, fn_id, &[], "@stack_index").unwrap();
+        assert!(
+            ir.contains("getelementptr inbounds [8 x i8], ptr "),
+            "stack alloca element load should emit `gep inbounds`:\n{ir}"
+        );
     }
 
     #[test]

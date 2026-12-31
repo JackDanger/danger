@@ -27,18 +27,16 @@ use super::contracts::{ContractProofMethod, ContractReport, ContractVerdict};
 use crate::ast::{Program, RustItem};
 use crate::lexer::lex;
 
-/// Restrict to a closed set of plain function items. This rules out aliases
-/// shadowing primitives (including usize with an overloaded remainder),
-/// imported bindings, lint attributes, proc macros, cfg and external modules.
-/// Decline raw strings and character literals that could confuse the span
-/// scanner. The tokens must be precisely those the prover saw.
+/// Restrict to a closed set of plain `fn` (and scalar `const`) items. This rules
+/// out aliases shadowing primitives (including `usize` with an overloaded remainder),
+/// imported bindings, lint attributes, proc macros, raw strings (`r#"`), `cfg`, and
+/// external modules. The tokens must be precisely those the prover saw.
 fn plain_module(source: &str, program: &Program) -> bool {
     if !source.is_ascii()
-        || source.contains(['#', '"', '\''])
-        || program
-            .rust_items
-            .iter()
-            .any(|item| item.keyword != "fn" || !item.attrs.is_empty())
+        || source.contains('#')
+        || program.rust_items.iter().any(|item| {
+            !matches!(item.keyword.as_str(), "fn" | "const") || !item.attrs.is_empty()
+        })
     {
         return false;
     }
@@ -60,6 +58,9 @@ fn scalar(ty: &str) -> bool {
 }
 
 fn projection(source: &str, name: &str, program: &Program, allow_unwrap: bool) -> Option<String> {
+    if source.contains(['#', '"', '\'']) {
+        return None;
+    }
     let mut named = program
         .rust_items
         .iter()
@@ -508,6 +509,78 @@ fn emit_fn_proof_facts(out: &mut String, name: &str, item: &RustItem) {
     if let Some(bound) = detect_small_loop_bound(&item.body) {
         out.push_str(&format!("loop_bound {name} {bound}\n"));
     }
+
+    // Emit `inbounds_proj` and `param_noalias` for proved safe functions without
+    // raw-pointer parameters (`proofs/src/PointerAttributes.antt`).
+    let (has_raw_ptr, ref_params) = analyze_sig_ptr_facts(&item.body);
+    if !has_raw_ptr {
+        out.push_str(&format!("inbounds_proj {name}\n"));
+        for p_idx in ref_params {
+            out.push_str(&format!("param_noalias {name} {p_idx}\n"));
+        }
+    }
+}
+
+fn analyze_sig_ptr_facts(tokens: &[crate::lexer::Token]) -> (bool, Vec<usize>) {
+    let mut i = 0usize;
+    while i < tokens.len() && tokens[i].text != "(" {
+        i += 1;
+    }
+    if i >= tokens.len() {
+        return (false, Vec::new());
+    }
+    i += 1;
+    let mut depth = 1usize;
+    let mut cur: Vec<&str> = Vec::new();
+    let mut params: Vec<Vec<&str>> = Vec::new();
+    while i < tokens.len() && depth > 0 {
+        let t = tokens[i].text.as_str();
+        if t == "(" {
+            depth += 1;
+            cur.push(t);
+        } else if t == ")" {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+            cur.push(t);
+        } else if t == "," && depth == 1 {
+            if !cur.is_empty() {
+                params.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(t);
+        }
+        i += 1;
+    }
+    if !cur.is_empty() {
+        params.push(cur);
+    }
+
+    let mut has_raw_ptr = false;
+    let mut ref_params = Vec::new();
+    for (idx, p) in params.iter().enumerate() {
+        let Some(colon) = p.iter().position(|&t| t == ":") else {
+            continue;
+        };
+        let ty = &p[colon + 1..];
+        if ty.windows(2).any(|w| w[0] == "*" && (w[1] == "const" || w[1] == "mut"))
+            || ty.contains(&"UnsafeCell")
+        {
+            has_raw_ptr = true;
+        } else if ty.first() == Some(&"&") {
+            ref_params.push(idx);
+        }
+    }
+    // Also check body for raw pointer casts or UnsafeCell.
+    if tokens
+        .windows(2)
+        .any(|w| w[0].text == "*" && (w[1].text == "const" || w[1].text == "mut"))
+        || tokens.iter().any(|t| t.text == "UnsafeCell")
+    {
+        has_raw_ptr = true;
+    }
+    (has_raw_ptr, ref_params)
 }
 
 /// Detects a proved function's small bounded `while` loop of the form:

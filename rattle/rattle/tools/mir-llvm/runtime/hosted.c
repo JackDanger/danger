@@ -51,14 +51,55 @@ __attribute__((noreturn)) void rattle_unsupported(void) {
     _exit(125);
 }
 
+#define RATTLE_PAGE_CACHE_SLOTS 8
+#define RATTLE_PAGE_CACHE_MAX_SIZE (1024u * 1024u)
+
+struct rattle_cached_pages {
+    void *ptr;
+    u64 size;
+};
+
+static pthread_mutex_t rattle_page_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct rattle_cached_pages rattle_page_cache[RATTLE_PAGE_CACHE_SLOTS];
+static int rattle_page_cache_len = 0;
+
 void *rattle_map_pages(u64 size) {
     if (size == 0) size = 4096;
+    if (size <= RATTLE_PAGE_CACHE_MAX_SIZE) {
+        void *cached = NULL;
+        pthread_mutex_lock(&rattle_page_cache_mu);
+        for (int i = rattle_page_cache_len - 1; i >= 0; --i) {
+            if (rattle_page_cache[i].size == size) {
+                cached = rattle_page_cache[i].ptr;
+                rattle_page_cache[i] = rattle_page_cache[--rattle_page_cache_len];
+                break;
+            }
+        }
+        pthread_mutex_unlock(&rattle_page_cache_mu);
+        if (cached) {
+            memset(cached, 0, (size_t)size);
+            return cached;
+        }
+    }
     void *p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     return p == MAP_FAILED ? NULL : p;
 }
 
 void rattle_unmap_pages(void *pointer, u64 size) {
-    if (pointer && size) munmap(pointer, (size_t)size);
+    if (!pointer || !size) return;
+    if (size >= 4096 && size <= RATTLE_PAGE_CACHE_MAX_SIZE) {
+        int stashed = 0;
+        pthread_mutex_lock(&rattle_page_cache_mu);
+        if (rattle_page_cache_len < RATTLE_PAGE_CACHE_SLOTS) {
+            rattle_page_cache[rattle_page_cache_len].ptr = pointer;
+            rattle_page_cache[rattle_page_cache_len].size = size;
+            rattle_page_cache_len++;
+            stashed = 1;
+        }
+        pthread_mutex_unlock(&rattle_page_cache_mu);
+        if (stashed) return;
+    }
+    munmap(pointer, (size_t)size);
 }
 
 void *rattle_remap_pages(void *pointer, u64 old_size, u64 new_size) {
@@ -71,6 +112,7 @@ void *rattle_remap_pages(void *pointer, u64 old_size, u64 new_size) {
 }
 
 static _Thread_local u64 *rattle_tls_block = NULL;
+static _Thread_local u64 rattle_tls_inline[64];
 static pthread_key_t rattle_tls_key;
 static pthread_once_t rattle_tls_once = PTHREAD_ONCE_INIT;
 
@@ -85,6 +127,11 @@ static void rattle_make_tls_key(void) {
 u64 *rattle_thread_locals(void) {
     if (rattle_tls_block) return rattle_tls_block;
     u64 sz = rattle_thread_local_size;
+    if (sz <= sizeof(rattle_tls_inline)) {
+        rattle_tls_inline[0] = (u64)(uintptr_t)rattle_tls_inline;
+        rattle_tls_block = rattle_tls_inline;
+        return rattle_tls_inline;
+    }
     if (sz < 4096) sz = 4096;
     u64 *b = rattle_map_pages(sz);
     if (!b) rattle_resource_abort();
@@ -354,12 +401,7 @@ i64 rattle_system_call(i64 nr, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
     }
 }
 
-static void *rattle_run_main_mac(void *status) {
-    rattle_thread_locals();
-    *(u8 *)status = rattle_main_function();
-    return NULL;
-}
-
+#ifndef RATTLE_LIBRARY
 static void rattle_find_input_bounds(int count, char **arguments, char **variables) {
     char **end = variables;
     while (*end) end++;
@@ -381,16 +423,11 @@ static void rattle_find_input_bounds(int count, char **arguments, char **variabl
 int main(int count, char **arguments, char **variables) {
     rattle_find_input_bounds(count, arguments, variables);
     signal(SIGPIPE, SIG_IGN);
-    pthread_attr_t attr;
-    if (pthread_attr_init(&attr) != 0) rattle_resource_abort();
-    pthread_attr_setstacksize(&attr, 16u << 20);
-    u8 status = 0;
-    pthread_t t;
-    int failed = pthread_create(&t, &attr, rattle_run_main_mac, &status);
-    pthread_attr_destroy(&attr);
-    if (failed != 0 || pthread_join(t, NULL) != 0) rattle_resource_abort();
+    rattle_thread_locals();
+    u8 status = rattle_main_function();
     exit(status);
 }
+#endif
 #else
 #define RATTLE_HOSTED
 #include "runtime.c"

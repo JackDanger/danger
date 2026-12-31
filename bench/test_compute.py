@@ -7,8 +7,10 @@ import compute
 
 class ComputeBenchTest(unittest.TestCase):
     def test_all_kernel_sources_exist_and_are_valid_utf8(self):
-        for name in compute.KERNELS:
-            path = compute.COMPUTE_DIR / f"{name}.rs"
+        self.assertEqual(len(compute.KERNELS), 6)
+        self.assertEqual(len(compute.RELEASE_BENCHMARKS), 7)
+        for name in compute.ALL_KERNELS:
+            path = compute.kernel_source(name)
             self.assertTrue(path.is_file(), f"missing kernel {path}")
             text = path.read_text(encoding="utf-8")
             self.assertIn("fn main()", text)

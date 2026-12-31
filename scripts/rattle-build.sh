@@ -26,7 +26,7 @@ section 7 measures an unwind crate against rustc -O.
   CLANG           the clang that compiles an llvm build (default clang-19)
 install.sh's toolchain sets each of these when \`danger build\` runs it on this machine."
 
-backend='' check='' staticlib='' edition=2021 crate_name='' target=x86_64 release='' target_cpu='' unwinds=''
+backend='' check='' staticlib='' edition=2021 crate_name='' target=x86_64 release='' target_cpu='' unwinds='' auto_proof_facts=''
 features=() emit_options=() positional=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -50,6 +50,7 @@ while [ $# -gt 0 ]; do
       esac ;;
     --no-alias-attributes) emit_options+=("$1"); shift ;;
     --proof-facts) emit_options+=("$1" "$2"); shift 2 ;;
+    --auto-proof-facts) auto_proof_facts=$2; shift 2 ;;
     --panic-unwind) unwinds=1; shift ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) positional+=("$1"); shift ;;
@@ -88,8 +89,8 @@ fi
 clang=${CLANG:-}
 if [ -z "$clang" ]; then
   clang=clang-19
-  for cand in clang-19 clang-20 clang-18 clang; do
-    if command -v "$cand" > /dev/null 2>&1; then
+  for cand in clang-19 clang-20 clang-18 /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang clang; do
+    if command -v "$cand" > /dev/null 2>&1 || [ -x "$cand" ]; then
       clang=$cand
       break
     fi
@@ -97,16 +98,25 @@ if [ -z "$clang" ]; then
 fi
 [ -x "$rattle" ] || { echo "no Rattle compiler at $rattle. Set RATTLE on the build host." >&2; exit 1; }
 if [[ $backend == llvm && -z $check ]]; then
+  darwin_native_link=false
+  if [[ $(uname -s) == Darwin && $target == aarch64 && -z $staticlib && -z ${DANGER_LINUX_ELF:-} ]]; then
+    darwin_native_link=true
+  fi
   lld=${LLD:-}
   for cand in ld.lld ld.lld-19 ld.lld-20 ld.lld-18; do
     if [ -z "$lld" ] && command -v "$cand" > /dev/null 2>&1; then lld=$cand; fi
   done
-  if [ "$(uname -s)" = Darwin ] && [ "$target" = aarch64 ]; then
-    if ! command -v "$clang" > /dev/null; then
-      echo "the llvm back end on macOS ARM64 needs clang on PATH (install Xcode Command Line Tools or set CLANG)." >&2
-      exit 1
-    fi
-  elif ! command -v "$clang" > /dev/null || [ -z "$lld" ]; then
+  if [ -z "$lld" ] && command -v rustc > /dev/null 2>&1; then
+    sysroot=$(rustc --print sysroot 2>/dev/null || true)
+    for cand in "$sysroot"/lib/rustlib/*/bin/gcc-ld/ld.lld; do
+      if [ -z "$lld" ] && [ -x "$cand" ]; then lld=$cand; fi
+    done
+  fi
+  if ! command -v "$clang" > /dev/null 2>&1 && [ ! -x "$clang" ]; then
+    echo "the llvm back end needs clang-19 (or Homebrew llvm clang on macOS). Or set CLANG." >&2
+    exit 1
+  fi
+  if [ "$darwin_native_link" = false ] && [ -z "$lld" ]; then
     echo "the llvm back end needs clang-19 and ld.lld on PATH. On Debian or Ubuntu run: sudo apt install clang-19 lld-19 llvm-19 (an older release gets them from https://apt.llvm.org). Or set CLANG and LLD." >&2
     exit 1
   fi
@@ -194,6 +204,47 @@ case $backend in
     done
     "$rattle" mir ${panic_options[@]+"${panic_options[@]}"} --crate-name "$name" --output "$output.rtm" --library-crates "$crate_list" ${options[@]+"${options[@]}"} \
       "${interfaces[@]}" "$source_file"
+    if [[ -n $auto_proof_facts && -f $auto_proof_facts ]]; then
+      "$mir_llvm/target/release/mir-llvm" digests ${unwinds:+--erase-unwind} "$output.rtm" > "$output.digests"
+      awk -v crate="$name" '
+        NR == FNR {
+          split($0, f, "\t")
+          if (length(f) == 2 && index(f[2], crate "::") == 1) {
+            short_name = substr(f[2], length(crate) + 3)
+            if (index(short_name, "::") == 0) {
+              digest[short_name] = f[1]
+              full[short_name] = f[2]
+            }
+          }
+          next
+        }
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ || $0 == "format 1" || $0 == "format 2" { next }
+        {
+          kind = $1
+          target = $2
+          if (kind == "bind") next
+          if (target in digest) {
+            if (!(target in bound)) {
+              bound[target] = 1
+              binds[++nb] = "bind " full[target] " mir_sha256 " digest[target]
+            }
+            rest = ""
+            for (i = 3; i <= NF; i++) rest = rest " " $i
+            facts[++nf] = kind " " full[target] rest
+          }
+        }
+        END {
+          if (nb > 0) {
+            print "format 2"
+            for (i = 1; i <= nb; i++) print binds[i]
+            for (i = 1; i <= nf; i++) print facts[i]
+          }
+        }
+      ' "$output.digests" "$auto_proof_facts" > "$output.auto.pfacts"
+      if [ -s "$output.auto.pfacts" ]; then
+        emit_options+=(--proof-facts "$output.auto.pfacts")
+      fi
+    fi
     if [[ -n $staticlib ]]; then
       sha256=$("${hash256_cmd[@]}" < "$output.rtm" | cut -c1-64)
       { echo "rtm-sha256 $sha256"; "$mir_llvm/target/release/mir-llvm" digests ${unwinds:+--erase-unwind} "$output.rtm"; } > "$output.note"
@@ -201,7 +252,7 @@ case $backend in
         --mir-sha256 "$sha256" --crate "$name" --target "$target" ${emit_options[@]+"${emit_options[@]}"} --output "$output" "${library_mir[@]}" "$output.rtm"
       exit 0
     fi
-    MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --crate "$name" --target "$target" ${emit_options[@]+"${emit_options[@]}"} \
+    MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang LLD=$lld CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --crate "$name" --target "$target" ${emit_options[@]+"${emit_options[@]}"} \
       --output "$output" "${library_mir[@]}" "$output.rtm"
     ;;
   *) echo "$usage" >&2; exit 2 ;;

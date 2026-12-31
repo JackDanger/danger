@@ -837,6 +837,7 @@ impl Source {
             target_cpu: invocation.target_cpu.as_deref(),
             verdict: invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release)),
             machine,
+            auto_proof_facts: None,
             output: &output,
         };
         if invocation.on_host { return build.execute("2021", &invocation.passthrough); }
@@ -1408,6 +1409,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     // proved arithmetic checks and locally validated array or enum checks (see
     // `proofs/src/ContractElision.antt`).
     let mut compile_source = direct.source.clone();
+    let mut auto_proof_facts: Option<String> = None;
     if !direct.is_rattle {
         if let Ok(raw_text) = std::fs::read_to_string(&direct.source) {
             if let Some(mut stripped) = formal::control::contracts::strip_contract_attrs(&raw_text) {
@@ -1439,6 +1441,21 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
                                     );
                                 }
                                 stripped = elided.source;
+                            }
+                            if backend == Backend::Llvm && !verdict {
+                                let pfacts = formal::control::elide::emit_proof_facts(&program, &report);
+                                let has_facts = pfacts.lines().any(|line| {
+                                    let t = line.trim();
+                                    !t.is_empty() && !t.starts_with('#') && t != "format 1"
+                                });
+                                if has_facts {
+                                    if invocation.verbose {
+                                        eprintln!(
+                                            "danger: attaching format-2 proof facts (no_overflow/inbounds/noalias) for LLVM lowering"
+                                        );
+                                    }
+                                    auto_proof_facts = Some(pfacts);
+                                }
                             }
                         }
                     }
@@ -1502,6 +1519,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
         target_cpu: invocation.target_cpu.as_deref(),
         verdict,
         machine,
+        auto_proof_facts: auto_proof_facts.as_deref(),
         output: &output,
     };
     if invocation.rattle_deps {
