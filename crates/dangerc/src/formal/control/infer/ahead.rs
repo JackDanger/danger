@@ -70,6 +70,35 @@ struct Spot<'r> {
     safe: super::T,
 }
 
+/// What came of the questions about spots.
+struct Line {
+    /// The first question so far that left a place open.
+    open: BTreeMap<(u32, Kind), usize>,
+    /// Whether each left its place open, and what it took.
+    ended: Vec<Option<(bool, Meter)>>,
+    /// How many are counted, and the places that those left open.
+    at: usize,
+    first: BTreeSet<(u32, Kind)>,
+}
+
+impl Line {
+    /// Charges `whole` with the questions that no earlier one still has to end before.
+    fn count(&mut self, turns: &[(usize, Spot<'_>)], whole: &Meter) -> Result<(), Halt> {
+        while let Some((is_open, meter)) = self.ended.get_mut(self.at).and_then(Option::take) {
+            let place = turns[self.at].1.at;
+            self.at += 1;
+            if !self.first.contains(&place) {
+                whole.absorb(&meter);
+                if is_open {
+                    self.first.insert(place);
+                }
+                whole.charge(meter.spent())?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<'s> Search<'s, '_> {
     /// In which order the claims of `case` are asked: first those that share hypotheses.
     pub(super) fn order(&self, case: &Case) -> Vec<usize> {
@@ -210,6 +239,7 @@ impl<'s> Search<'s, '_> {
         let told = own.told(all, alive, proving);
         open.extend(&told);
         spots.retain(|spot| !told.contains(&spot.at));
+        own.terms.settle();
         let complete = own.spots_ahead(spots, alive, proving, &mut open);
         complete.then(|| (open, meter.spent(), meter.noted().0))
     }
@@ -235,46 +265,55 @@ impl<'s> Search<'s, '_> {
     }
 
     /// One process that may fail at a line leaves the line open, so each line is asked about once before any twice.
+    /// Counts those questions, and keeps their notes, that would be asked one after another, whichever worker is faster.
+    /// Whether that is no more work than there is.
     fn spots_ahead(&self, spots: Vec<Spot<'_>>, alive: &[bool], proving: &[bool], found: &mut BTreeSet<(u32, Kind)>) -> bool {
         let mut seen: BTreeMap<(u32, Kind), usize> = BTreeMap::new();
         let mut turns: Vec<(usize, Spot<'_>)> = spots.into_iter().map(|s| (*seen.entry(s.at).and_modify(|n| *n += 1).or_default(), s)).collect();
         turns.sort_by_key(|(turn, _)| *turn);
         let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MOST).min(turns.len());
-        let (next, open, complete) = (AtomicUsize::new(0), Mutex::new(BTreeSet::new()), AtomicBool::new(true));
+        let (next, complete) = (AtomicUsize::new(0), AtomicBool::new(true));
+        let most = self.meter.left();
+        let line = Mutex::new(Line { open: BTreeMap::new(), ended: turns.iter().map(|_| None).collect(), at: 0, first: BTreeSet::new() });
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
-                    let mut own = self.apart(self.meter);
-                    let Ok(mut z3) = own.solver() else {
+                    let Ok(mut z3) = self.solver() else {
                         complete.store(false, Relaxed);
                         return;
                     };
-                    while let Some((_, spot)) = turns.get(next.fetch_add(1, Relaxed)) {
-                        if open.lock().unwrap().contains(&spot.at) {
-                            continue;
+                    loop {
+                        let n = next.fetch_add(1, Relaxed);
+                        let Some((_, spot)) = turns.get(n).filter(|_| complete.load(Relaxed)) else { break };
+                        let needless = line.lock().unwrap().open.get(&spot.at).is_some_and(|first| *first < n);
+                        let meter = self.meter.apart(most);
+                        let is_open = !needless && {
+                            let mut own = self.apart(&meter);
+                            let hypotheses = own.risked(spot.risk, alive, proving);
+                            match own.averted(&mut z3, spot.risk, &hypotheses, spot.safe, spot.at.1) {
+                                Ok(verdict) => verdict != Verdict::Unsat,
+                                Err(Halt::Work) if meter.left() > 0 => true,
+                                Err(Halt::Failed(why)) if super::super::solver::died(&why) => true,
+                                Err(_) => {
+                                    complete.store(false, Relaxed);
+                                    return;
+                                }
+                            }
+                        };
+                        let mut line = line.lock().unwrap();
+                        if is_open {
+                            line.open.entry(spot.at).and_modify(|first| *first = n.min(*first)).or_insert(n);
                         }
-                        let hypotheses = own.risked(spot.risk, alive, proving);
-                        match own.averted(&mut z3, spot.risk, &hypotheses, spot.safe, spot.at.1) {
-                            Ok(Verdict::Unsat) => {}
-                            Ok(_) => {
-                                open.lock().unwrap().insert(spot.at);
-                            }
-                            Err(Halt::Work) if self.meter.left() > 0 => {
-                                open.lock().unwrap().insert(spot.at);
-                            }
-                            Err(Halt::Failed(why)) if super::super::solver::died(&why) => {
-                                open.lock().unwrap().insert(spot.at);
-                            }
-                            Err(_) => {
-                                complete.store(false, Relaxed);
-                                return;
-                            }
+                        line.ended[n] = Some((is_open, meter));
+                        if line.count(&turns, self.meter).is_err() {
+                            complete.store(false, Relaxed);
                         }
                     }
+                    self.solvers.lock().unwrap().push(z3);
                 });
             }
         });
-        found.extend(open.into_inner().unwrap());
+        found.extend(line.into_inner().unwrap().first);
         complete.load(Relaxed)
     }
 

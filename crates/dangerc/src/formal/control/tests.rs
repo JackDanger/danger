@@ -208,6 +208,35 @@ fn an_attempt_that_spends_its_work_is_known_the_next_time() {
     assert!(other(&[], &same, Overflow::Excluded));
 }
 
+/// The first time, its questions are asked several at once, and the second time one after another, as when all is asked
+/// again. An attempt that ran out of work once may not end the next time.
+#[test]
+fn an_attempt_takes_as_much_work_however_its_questions_are_asked() {
+    if !live_z3() || std::env::var_os("DANGER_PROVE_ANSWERS").is_some() {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    for turn in 0..6 {
+        // Whether several of them overflow a line depends on the process, and nobody asked about this model before.
+        let program = model(&format!(
+            "shared only_{now}_{turn}: u32 = 0; shared a: u32 = 0; shared b: u32 = 0;
+            proc p[i in 0..6] {{ loop {{ let v: u32 = load a; store b = v * 3 + 1; let w: u32 = load b; store a = w * 5 + v; }} }}
+            invariant same: only_{now}_{turn} == 0;"
+        ));
+        let job = Job::new("test", &program, &[], 50_000_000);
+        let all = super::Attempts::new(&job).unwrap();
+        let plan = Plan { source: Source::Given(Vec::new()), reduce: None, say: Say::Steps };
+        let spent = || {
+            let meter = Meter::new(50_000_000, all.guard);
+            drop(all.once(&[], &plan, Overflow::Excluded, None, &meter));
+            meter.spent()
+        };
+        let first = spent();
+        assert!(first > 0);
+        assert_eq!(first, spent());
+    }
+}
+
 #[test]
 fn counts_the_updates_of_two_processes() {
     if !live_z3() {
