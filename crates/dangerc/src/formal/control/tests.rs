@@ -4036,4 +4036,209 @@ lemma read_back: slot[0] == 0 || start_at[0] == 0 || creator[0].my_off == 0 || c
     assert!(!cross, "a fact couples different elements: {guesses:?}");
 }
 
+#[test]
+fn cas_inc_local_and_is_lit() {
+    let make = |name: &str, index: Option<&str>, old: &str, new: &str| crate::ast::Op::Cas {
+        place: crate::ast::Place { name: name.to_owned(), index: index.map(|s| lexer::lex(s).unwrap()) },
+        success: crate::ast::Ordering::SeqCst,
+        failure: crate::ast::Ordering::SeqCst,
+        scope: None,
+        weak: false,
+        old: lexer::lex(old).unwrap(),
+        new: lexer::lex(new).unwrap(),
+    };
+    let cas = super::steps::witness::cas_inc_local;
+    assert_eq!(cas(&make("x", None, "old", "old + 1")), Some("old".to_owned()));
+    assert_eq!(cas(&make("x", None, "old", "old.wrapping_add(1)")), Some("old".to_owned()));
+    assert_eq!(cas(&make("x", None, "old", "old + 1u64")), Some("old".to_owned()));
+    assert_eq!(cas(&make("x", None, "old", "old + 0x1")), Some("old".to_owned()));
+    assert_eq!(cas(&make("x", None, "old", "old.wrapping_add(1_u64)")), Some("old".to_owned()));
+    assert_eq!(cas(&make("x", None, "old", "old + 2")), None);
+    assert_eq!(cas(&make("x", None, "old", "old - 1")), None);
+    assert_eq!(cas(&make("x", None, "old", "old + 0")), None);
+    assert_eq!(cas(&make("a", Some("i"), "old", "old + 1")), None);
+}
+
+#[test]
+fn claims_covers_omits_contradictory_every_value_when_params_held() {
+    let program = model("param CAP: usize = 4;\nmodel { CAP = 2; }\nshared x: u64 = 0;\nproc p { store x = 1; }\ninvariant ok: x <= 1;\n");
+    let cert = |scope: ParamScope| Certificate {
+        kind: danger_rt::claims::Kind::LeadsTo,
+        invariant: "done".to_owned(),
+        engine: super::super::Engine::Control,
+        variants: Vec::new(),
+        params: vec![("CAP".to_owned(), scope)],
+        assumptions: Vec::new(),
+        bounds: vec!["CAP >= 2".to_owned()],
+        order: MemoryOrder::SequentiallyConsistent,
+        arithmetic: Arithmetic::Wraps,
+        outlives_panics: true,
+        given: Vec::new(),
+    };
+    let held = super::super::claims::covers(&cert(ParamScope::Only("2".to_owned())), &program);
+    assert!(held.contains(", where CAP >= 2"), "{held}");
+    assert!(!held.contains("for every value of the params where"), "{held}");
+    let every = super::super::claims::covers(&cert(ParamScope::Every), &program);
+    assert!(every.contains(", for every value of the params where CAP >= 2"), "{every}");
+}
+
+#[test]
+fn liveness_fifo_receive_helper_respects_ordered_and_fairness() {
+    if !live_z3() {
+        return;
+    }
+    let source = "enum Msg { Work, Ping }
+proc sender {
+    send to recv: Msg::Work;
+    loop {
+        label ping;
+        send to recv: Msg::Ping;
+    }
+}
+proc recv daemon mailbox<Msg> {
+    let mut done: bool = false;
+    loop {
+        receive {
+            Msg::Work => { done = true; }
+            Msg::Ping => {}
+        }
+    }
+}
+lemma work_present: recv.done || sender.at(\"start\") || waiting(Msg::Work to recv) >= 1;
+property work_runs: !recv.done leads_to recv.done;";
+    assert!(!promised(source).is_empty());
+    assert!(promised(&source.replace("mailbox<Msg>", "mailbox<Msg>(unordered)")).is_empty());
+    assert!(promised(&source.replace("proc recv daemon", "proc recv daemon unfair")).is_empty());
+    let big = "const BIG: u64 = 18446744073709551615;
+enum Msg { Work, Ping }
+shared flag: u64 = 0;
+proc sender {
+    let x = load flag;
+    if x == BIG { store flag = 1; }
+    send to recv: Msg::Work;
+    loop {
+        label ping;
+        send to recv: Msg::Ping;
+    }
+}
+proc recv daemon unfair mailbox<Msg> {
+    let mut done: bool = false;
+    loop {
+        receive {
+            Msg::Work => { done = true; }
+            Msg::Ping => {}
+        }
+    }
+}
+lemma flag_zero: flag == 0;
+lemma work_present: recv.done || sender.at(\"start\") || sender.at(\"let x = load flag\") || sender.at(\"store flag = 1\") || sender.at(\"send to recv : Msg::Work\") || waiting(Msg::Work to recv) >= 1;
+property work_runs: !recv.done leads_to recv.done;";
+    assert!(promised(big).is_empty());
+    let send_done = "enum Msg { Work }
+shared done: bool = false;
+proc sender {
+    send to recv: Msg::Work;
+    store done = true;
+}
+proc recv daemon mailbox<Msg> {
+    loop {
+        receive {
+            Msg::Work => {}
+        }
+    }
+}
+property finishes: !done leads_to done;";
+    assert!(!promised(send_done).is_empty());
+}
+
+#[test]
+fn liveness_quota_bounds_and_rejects_short_producer() {
+    if !live_z3() {
+        return;
+    }
+    let source = "const PRODUCERS: usize = 2;
+const PER_PRODUCER: u64 = 2;
+shared pushed: u64 = 0;
+shared popped: u64 = 0;
+proc producer[p in 0..PRODUCERS] {
+    for n in 0..PER_PRODUCER {
+        fetch pushed += 1;
+    }
+}
+proc consumer {
+    let mut seen: u64 = 0;
+    while seen < PRODUCERS as u64 * PER_PRODUCER {
+        load pushed until |v| v > seen;
+        fetch popped += 1;
+        seen += 1;
+    }
+}
+lemma synced: consumer.seen == popped && popped <= pushed;
+property done_ok: eventually consumer.done();";
+    assert!(!promised(source).is_empty());
+    assert!(promised(&source.replace("for n in 0..PER_PRODUCER", "for n in 0..PER_PRODUCER - 1")).is_empty());
+}
+
+#[test]
+fn liveness_clean_level_and_branch_entry_rejects_never_whiten() {
+    if !live_z3() {
+        return;
+    }
+    let source = "const N: usize = 2;
+enum Msg { Token { sum: u8, black: bool } }
+shared done: bool = false;
+proc node[i in 0..N] daemon mailbox<Msg> {
+    let mut black: bool = i == 0;
+    let mut token: Option<(u8, bool)> = if i == 0 { Some((0, true)) } else { None };
+    let mut announced: bool = false;
+    while !announced {
+        if token.is_some() {
+            if i == 0 {
+                if !token.unwrap().1 && !black && token.unwrap().0 == 0 {
+                    announced = true;
+                } else {
+                    send to node[N - 1]: Msg::Token { sum: 0, black: false };
+                    black = false;
+                }
+            } else {
+                send to node[i - 1]: Msg::Token { sum: token.unwrap().0, black: token.unwrap().1 || black };
+                black = false;
+            }
+            token = None;
+        } else {
+            receive {
+                Msg::Token { sum, black: b } => {
+                    token = Some((sum, b));
+                }
+            }
+        }
+    }
+    store done = true;
+}
+lemma only_zero: forall k in 0..N { k == 0 || !node[k].announced };
+lemma at_recv: forall k in 0..N { !node[k].at(\"receive { Msg::Token { sum, black : b } => { token = Some((sum, b))\") || node[k].token.is_none() };
+lemma one_token: waiting(Msg::Token { .. } to node) <= 1 && waiting(Msg::Token { .. } to node) + (0..N).filter(|k| node[*k].token.is_some()).count() <= 1;
+lemma token_exists: !node[0].started() || node[0].announced || waiting(Msg::Token { .. } to node) + (0..N).filter(|k| node[*k].token.is_some()).count() >= 1;
+lemma no_token_early: node[0].started() || (waiting(Msg::Token { .. } to node) == 0 && (0..N).all(|k| node[k].token.is_none()));
+lemma stored_when_announced: !done || node[0].announced;
+lemma done_means_done: forall k in 0..N { !node[k].done() || done };
+lemma held_sum_zero: forall k in 0..N { match node[k].token { Some((s, _)) => s == 0, None => true } };
+lemma sent_sum_zero: forall Msg::Token { sum, black: _ } to node[t] in waiting { sum == 0 };
+lemma token_held: forall t in 0..N { match node[t].token {
+    Some((sum, stained)) => stained || (0..=t).any(|k| node[k].black) || ((t + 1..N).all(|k| node[k].started() && !node[k].black) && sum == 0),
+    None => true,
+} };
+lemma token_sent: forall Msg::Token { sum, black: stained } to node[t] in waiting {
+    stained || (0..=t).any(|k| node[k].black) || ((t + 1..N).all(|k| node[k].started() && !node[k].black) && sum == 0)
+};
+property terminates: !done leads_to done;";
+    assert!(!promised(source).is_empty());
+    let broken = source.replace(
+        "send to node[N - 1]: Msg::Token { sum: 0, black: false };\n                    black = false;",
+        "send to node[N - 1]: Msg::Token { sum: 0, black: false };",
+    );
+    assert!(promised(&broken).is_empty());
+}
+
+
 

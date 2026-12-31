@@ -47,7 +47,7 @@ enum Code<'a> {
     Forget(usize),
 }
 
-enum Term {
+pub(super) enum Term {
     Open,
     Goto(usize),
     Branch(Tokens, usize, usize),
@@ -74,7 +74,7 @@ pub struct Location<'a> {
     /// The `receive` arms around it, whose patterns bind names here.
     arms: Vec<(usize, &'a ReceiveArm)>,
     code: Vec<Code<'a>>,
-    term: Term,
+    pub(super) term: Term,
     /// At the head of a `for` over literals, the most times that one step can pass it.
     turns: Option<usize>,
     /// How often a step may come here, whatever it has met, before that counts as a loop without an end. One that
@@ -109,6 +109,17 @@ impl Location<'_> {
     pub fn holds(&self) -> &[Guard] {
         let taken = self.guards.len() - usize::from(matches!(self.head, Head::Lock { .. }));
         &self.guards[..taken]
+    }
+
+    pub(super) fn perform_effect(&self) -> Option<usize> {
+        self.code.iter().find_map(|c| match c {
+            Code::Perform(eff, _) => Some(*eff),
+            _ => None,
+        })
+    }
+
+    pub(super) fn has_defer(&self, eff: usize) -> bool {
+        self.code.iter().any(|c| matches!(c, Code::Defer(e) if *e == eff))
     }
 }
 
@@ -399,6 +410,7 @@ pub struct Transition {
     pub from: usize,
     /// What the step assumes: where the process is, the branches it takes, the values it draws.
     pub when: Vec<T>,
+    pub room: Vec<T>,
     /// The same without what follows only if the `#[invariant]` of each loop holds, where the step has such a loop.
     /// Whether they hold is asked with this.
     pub bare: Option<Vec<T>>,
@@ -699,7 +711,8 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         info.hoisted.iter().map(|h| (h.name.clone(), ty(h))).collect()
     };
     let mut types: Vec<BTreeMap<String, Ty>> = infos.iter().enumerate().map(typed).collect();
-    world.mail = Mail::of(&live, &world, &setup.facts, setup.ordered)?;
+    let liveness = setup.promise.is_some_and(|p| p.limit.is_none());
+    world.mail = Mail::of(&live, &world, &setup.facts, setup.ordered, liveness)?;
     world.sets = Sets::of(&live, &world, terms);
     let mut linked = linked(program);
     for ((late, types), linked) in lates.iter().zip(&mut types).zip(&mut linked) {
@@ -714,7 +727,9 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
             if let Some(op) = s.op() {
                 let Some(place) = op.place() else { return };
                 let entry = writers.entry(place.name.clone()).or_insert((true, true));
-                if !matches!(op, Op::Load { .. } | Op::Fetch { kind: FetchOp::Add | FetchOp::Sub, .. }) {
+                if !matches!(op, Op::Load { .. } | Op::Fetch { kind: FetchOp::Add | FetchOp::Sub, .. })
+                    && !(liveness && witness::cas_inc_local(op).is_some())
+                {
                     entry.0 = false;
                 }
                 if world.procs[k].symbolic && !matches!(op, Op::Load { .. }) {
@@ -749,8 +764,8 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         }
     }
     if setup.asked.iter().any(|t| t.iter().any(|t| t.is("count"))) {
-        let any = arbitrary(program, &world, terms, &types, &tallied, &init)?;
-        let other = arbitrary(program, &world, terms, &types, &tallied, &init)?;
+        let any = arbitrary(program, &world, terms, &types, &tallied, &[], &init)?;
+        let other = arbitrary(program, &world, terms, &types, &tallied, &[], &init)?;
         let places: Vec<Vec<u64>> = locations
             .iter()
             .map(|all| all.iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64).chain([all.len() as u64]).collect())
@@ -796,7 +811,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         let late = promise.late(&world, terms, &init, None)?;
         init.globals.insert(LATE.to_owned(), Val::Int { signed: false, t: late });
     }
-    let state = arbitrary(program, &world, terms, &types, &tallied, &init)?;
+    let state = arbitrary(program, &world, terms, &types, &tallied, &witnesses.quotas, &init)?;
     let (mut promise_asks, mut promise_answers) = (None, None);
     if let Some(promise) = setup.promise {
         promise_answers = Some(promise.holds(&world, terms, &state, &promise.answers)?);
@@ -899,6 +914,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
                     witnesses: &witnesses,
                     index_var,
                     promise: setup.promise,
+                    liveness,
                     slot,
                 };
                 let (started, before) = (super::solver::tracing().then(std::time::Instant::now), terms.len());
@@ -1020,6 +1036,7 @@ pub(super) fn restep_proc(
                 witnesses: &system.witnesses,
                 index_var,
                 promise: None,
+                liveness: false,
                 slot,
             };
             let (step, stop) = run.transition(terms, &system.state, from)?;
@@ -2626,6 +2643,7 @@ fn arbitrary(
     terms: &mut Terms,
     types: &[BTreeMap<String, Ty>],
     tallied: &[String],
+    quotas: &[witness::Quota],
     init: &State,
 ) -> Result<State> {
     let mut e = Eval::new(world, terms, State::default());
@@ -2653,6 +2671,15 @@ fn arbitrary(
         for name in tallied {
             let v = like(&mut e, &init.globals[name], &format!("{who} added to {name}"));
             slot.locals.insert(tally(name), v);
+        }
+        for q in quotas {
+            if slot.set == q.set {
+                let key = q.added();
+                if let Some(v) = slot.locals.get(&key).cloned() {
+                    let fresh = like(&mut e, &v, &format!("{who}.{key}"));
+                    slot.locals.insert(key, fresh);
+                }
+            }
         }
     }
     Ok(state)
@@ -2712,6 +2739,7 @@ struct Run<'r, 'a> {
     witnesses: &'r Witnesses,
     index_var: Option<&'r String>,
     promise: Option<&'r super::response::Promise>,
+    liveness: bool,
     slot: usize,
 }
 
@@ -2875,7 +2903,7 @@ impl Run<'_, '_> {
         let mut when = base;
         when.push(guard);
         when.append(&mut e.facts);
-        Ok((Some(Transition { slot: self.slot, from, when, bare, next, sites: e.sites, drawn: e.drawn, arrival, tallied, choices: e.choices, largest_subterm: e.largest_subterm }), stop))
+        Ok((Some(Transition { slot: self.slot, from, when, room: e.room, bare, next, sites: e.sites, drawn: e.drawn, arrival, tallied, choices: e.choices, largest_subterm: e.largest_subterm }), stop))
     }
 
     /// A wait for a value that the engine does not track.
@@ -2887,6 +2915,7 @@ impl Run<'_, '_> {
     fn takes(&self, from: usize) -> Option<String> {
         match &self.locations[from].head {
             Head::Op(Op::Fetch { place, .. }, _) if place.index.is_none() => Some(place.name.clone()),
+            Head::Op(op @ Op::Cas { place, .. }, _) if self.liveness && place.index.is_none() && witness::cas_inc_local(op).is_some() => Some(place.name.clone()),
             _ => None,
         }
     }
@@ -3039,6 +3068,16 @@ impl Run<'_, '_> {
                 let new = like(e, &current, new, line)?;
                 let kept = e.merge(hit, new, current.clone(), line)?;
                 write(e, kept)?;
+                if self.liveness && self.tallied.contains(&place.name) && witness::cas_inc_local(op).is_some() {
+                    let ledger = tally(&place.name);
+                    let slot = &e.state.slots[self.slot];
+                    if let Val::Int { signed, t } = slot.locals[&ledger].clone() {
+                        let one = e.terms.bv(e.terms.width(t), 1);
+                        let bumped = e.terms.bin("bvadd", t, one);
+                        let next_t = e.terms.ite(hit, bumped, t);
+                        e.state.slots[self.slot].locals.insert(ledger, Val::Int { signed, t: next_t });
+                    }
+                }
                 Ok(Val::Result { ok: hit, good: Box::new(old), bad: Box::new(current) })
             }
             Op::Fence { .. } | Op::Choose(_) => Ok(Val::Unit),

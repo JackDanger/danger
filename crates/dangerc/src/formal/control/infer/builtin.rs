@@ -10,13 +10,13 @@ use std::sync::{Arc, Mutex};
 use super::super::both;
 use super::super::eval::{Eval, Kind, Reading, Site, State, Val};
 use super::super::mail::{group, Seen};
-use super::super::saved::{stuck::shrink, trail};
+use super::super::saved::{stuck::shrink, trail, written::hidden};
 use super::super::solver::{died, Ask, Halt, Solver, Verdict};
 use super::super::steps::witness::{count_name, ghostly, inside, size, INDEX};
 use super::super::response::ME;
 use super::super::steps::{element, held, Locks, Stop, System, LATE};
 use super::super::term::{Env, Scalar, Set, Sort, Terms, Value, T};
-use super::super::facts::{view, watched, Atom, Fact, Keys, Order, Shape, Who, Word};
+use super::super::facts::{view, watched, Arith, Atom, Cells, Fact, Keys, Order, Shape, Who, Word};
 use super::{all_instances, claim, instances, parts, Assumed, Case, Goal, Leans, Overflow, Search};
 use super::ask::{Prepared, Question};
 
@@ -352,9 +352,800 @@ pub(super) fn queued(system: &System<'_>) -> Vec<Fact> {
     out
 }
 
-/// Guesses about the numbers that the program mentions, and about the witnesses that [`super::super::steps::witness`] adds.
-pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
-    let mut out = Vec::new();
+fn push_lines_basic(system: &System<'_>, out: &mut Vec<Fact>) {
+    let global = |name: &str| Word::Global(name.to_owned());
+    let mut put = |who: &[Who], at: &[u64], any: &[Atom]| {
+        let places = at.iter().enumerate().map(|(role, at)| Atom::Here(role, *at, false));
+        out.push(Fact::new(who.to_vec(), Vec::new(), places.chain(any.iter().cloned()).collect()));
+    };
+    let sets = system.world.procs.len();
+    let whos = whos(system);
+    let places = |set: usize| places(system, set);
+    let absent = |pointer: &super::super::steps::witness::Pointer, set: usize| {
+        [Atom::Is(global(&pointer.of(set)), false), Atom::Compare(Order::Ne, global(&pointer.index()), Word::Local(0, INDEX.into()))]
+    };
+    for (up, down) in &system.witnesses.lines {
+        let Some(pointer) = system.witnesses.pointers.iter().find(|p| p.took && p.word == *up) else { continue };
+        let pick = global(&pointer.pick());
+        let outside = [Atom::Compare(Order::Lt, pick.clone(), global(down)), Atom::Compare(Order::Ge, pick.clone(), global(up))];
+        let mut known = outside.to_vec();
+        known.extend((0..sets).map(|set| Atom::Is(global(&pointer.of(set)), true)));
+        put(&[], &[], &known);
+        for (set, who) in &whos {
+            let mut unless = outside.to_vec();
+            unless.extend(absent(pointer, *set));
+            for at in places(*set) {
+                put(std::slice::from_ref(who), &[at], &unless);
+                for (_, _, x) in system.witnesses.takes.iter().filter(|(s, w, _)| s == set && w == up) {
+                    let mut held = unless.clone();
+                    held.push(Atom::Compare(Order::Eq, Word::Local(0, x.clone()), pick.clone()));
+                    put(std::slice::from_ref(who), &[at], &held);
+                }
+            }
+        }
+    }
+}
+
+fn push_lines_facts(terms: &mut Terms, system: &System<'_>, out: &mut Vec<Fact>, include_lower_bounds: bool, has_lemmas: bool) {
+    let mut cell_facts = Vec::new();
+    let global = |name: &str| Word::Global(name.to_owned());
+    let mut put = |who: &[Who], at: &[u64], any: &[Atom]| {
+        let places = at.iter().enumerate().map(|(role, at)| Atom::Here(role, *at, false));
+        out.push(Fact::new(who.to_vec(), Vec::new(), places.chain(any.iter().cloned()).collect()));
+    };
+    let sets = system.world.procs.len();
+    let whos = whos(system);
+    let places = |set: usize| places(system, set);
+    let absent = |pointer: &super::super::steps::witness::Pointer, set: usize| {
+        [Atom::Is(global(&pointer.of(set)), false), Atom::Compare(Order::Ne, global(&pointer.index()), Word::Local(0, INDEX.into()))]
+    };
+    for (up, down) in &system.witnesses.lines {
+        let Some(pointer) = system.witnesses.pointers.iter().find(|p| p.took && p.word == *up) else { continue };
+        let pick = global(&pointer.pick());
+        let outside = [Atom::Compare(Order::Lt, pick.clone(), global(down)), Atom::Compare(Order::Ge, pick.clone(), global(up))];
+        let mut known = outside.to_vec();
+        known.extend((0..sets).map(|set| Atom::Is(global(&pointer.of(set)), true)));
+        put(&[], &[], &known);
+        for (set, who) in &whos {
+            let mut unless = outside.to_vec();
+            unless.extend(absent(pointer, *set));
+            for at in places(*set) {
+                put(std::slice::from_ref(who), &[at], &unless);
+                for (_, _, x) in system.witnesses.takes.iter().filter(|(s, w, _)| s == set && w == up) {
+                    let mut held = unless.clone();
+                    held.push(Atom::Compare(Order::Eq, Word::Local(0, x.clone()), pick.clone()));
+                    put(std::slice::from_ref(who), &[at], &held);
+                }
+            }
+        }
+        let arr_view = view(terms, &system.state);
+        let mut published_atoms: Vec<Atom> = Vec::new();
+        // Only consider arrays actually accessed with an index expression in a transition (skips aux copies).
+        let read_arrays: BTreeSet<String> = system
+            .locations
+            .iter()
+            .flatten()
+            .filter_map(|l| {
+                let op = l.accesses()?;
+                let place = op.place()?;
+                (place.index.is_some() && matches!(op, crate::ast::Op::Load { .. })).then(|| place.name.clone())
+            })
+            .collect();
+        for (path, row) in &arr_view.arrays {
+            let Some(arr_name) = path.strip_suffix("[]") else { continue };
+            if ghostly(arr_name) || hidden(system, arr_name) || system.world.weak.iter().any(|w| w == arr_name) || !read_arrays.contains(arr_name) {
+                continue;
+            }
+            let modulus = match &row.cells {
+                Cells::Parts(parts) if !parts.is_empty() => Word::Number(parts.len() as u64),
+                Cells::Words { len, .. } => {
+                    if let Some((pname, ..)) = system.params.iter().find(|(_, t, _)| t == len) {
+                        Word::Param(pname.clone())
+                    } else if let Some(n) = terms.as_bv(*len).filter(|&n| n > 0) {
+                        Word::Number(n)
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            let idx = Word::Op(Arith::Rem, Box::new(pick.clone()), Box::new(modulus));
+            let cell = Word::At(path.clone(), Box::new(idx));
+            match row.shape {
+                Shape::Bool => published_atoms.push(Atom::Is(cell, true)),
+                Shape::Int(64, false) => {
+                    let want = Word::Op(Arith::Plus, Box::new(pick.clone()), Box::new(Word::Number(1)));
+                    published_atoms.push(Atom::Compare(Order::Eq, cell, want));
+                }
+                _ => {}
+            }
+        }
+        let mut upper_words: Vec<Option<Word>> = vec![None];
+        let mut take_terms: Set = system
+            .witnesses
+            .takes
+            .iter()
+            .filter(|(_, w, _)| w == up)
+            .flat_map(|(set, _, x)| {
+                system.state.slots.iter().filter(move |s| s.set == *set).filter_map(move |s| match s.locals.get(x) {
+                    Some(Val::Int { t, .. }) => Some(*t),
+                    _ => None,
+                })
+            })
+            .collect();
+        if let Some(Val::Int { t, .. }) = system.state.globals.get(up) {
+            take_terms.insert(*t);
+        }
+        if let Some(Val::Int { t, .. }) = system.state.globals.get(down) {
+            take_terms.insert(*t);
+        }
+        let step_guards: Vec<T> = system
+            .transitions
+            .iter()
+            .flat_map(|t| t.when.iter().copied().chain([t.next.slots[t.slot].pc]))
+            .collect();
+        for (pname, pt, _) in &system.params {
+            if terms.width(*pt) != 64 || pname == ME {
+                continue;
+            }
+            let guards_take = step_guards.iter().any(|g| {
+                let free: Set = terms.free(*g).into_iter().collect();
+                free.contains(pt) && take_terms.iter().any(|tt| free.contains(tt))
+            });
+            if guards_take && !upper_words.iter().any(|u| matches!(u, Some(Word::Param(p)) if p == pname)) {
+                upper_words.push(Some(Word::Param(pname.clone())));
+            }
+        }
+        for &pt in &system.pinned {
+            if terms.width(pt) != 64 {
+                continue;
+            }
+            let Some(n) = terms.as_bv(pt).filter(|&n| n > 0) else { continue };
+            let guards_take = step_guards.iter().any(|g| {
+                terms.free(*g).iter().any(|tt| take_terms.contains(tt))
+                    && terms.numbers(&[*g]).contains(&(64, n))
+            });
+            if guards_take && !upper_words.iter().any(|u| matches!(u, Some(Word::Number(m)) if *m == n)) {
+                upper_words.push(Some(Word::Number(n)));
+            }
+        }
+        let adv_sites: Vec<(usize, u64)> = system
+            .state
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !system.world.procs[s.set].symbolic)
+            .flat_map(|(slot_idx, s)| {
+                system.locations[s.set].iter().enumerate().filter_map(move |(at, l)| {
+                    if !system.graphs[s.set].contains_key(&(at as u64)) {
+                        return None;
+                    }
+                    let op = l.accesses()?;
+                    let place = op.place()?;
+                    let writes_down = place.index.is_none()
+                        && place.name == *down
+                        && matches!(op, crate::ast::Op::Store { .. } | crate::ast::Op::Fetch { kind: crate::ast::FetchOp::Add, .. } | crate::ast::Op::Cas { .. });
+                    writes_down.then_some((slot_idx, at as u64))
+                })
+            })
+            .collect();
+        if include_lower_bounds {
+            cell_facts.push(Fact::new(Vec::new(), Vec::new(), vec![Atom::Compare(Order::Le, global(down), global(up))]));
+            for u in upper_words.iter().flatten() {
+                cell_facts.push(Fact::new(Vec::new(), Vec::new(), vec![Atom::Compare(Order::Le, global(down), u.clone())]));
+                cell_facts.push(Fact::new(Vec::new(), Vec::new(), vec![Atom::Compare(Order::Le, global(up), u.clone())]));
+                for (set, who) in &whos {
+                    for (_, _, x) in system.witnesses.takes.iter().filter(|(s, w, _)| s == set && w == up) {
+                        for at in places(*set) {
+                            let here = Atom::Here(0, at, false);
+                            cell_facts.push(Fact::new(vec![*who], Vec::new(), vec![here.clone(), Atom::Compare(Order::Lt, Word::Local(0, x.clone()), u.clone())]));
+                            cell_facts.push(Fact::new(vec![*who], Vec::new(), vec![here, Atom::Compare(Order::Ge, Word::Local(0, x.clone()), u.clone())]));
+                        }
+                    }
+                }
+                let mut seen_adv = BTreeSet::new();
+                for &(adv_slot, _) in &adv_sites {
+                    if !seen_adv.insert(adv_slot) {
+                        continue;
+                    }
+                    let adv_who = Who::Slot(adv_slot);
+                    let adv_set = system.state.slots[adv_slot].set;
+                    for at in places(adv_set) {
+                        let here = Atom::Here(0, at, false);
+                        cell_facts.push(Fact::new(vec![adv_who], Vec::new(), vec![here.clone(), Atom::Compare(Order::Lt, global(down), u.clone())]));
+                        cell_facts.push(Fact::new(vec![adv_who], Vec::new(), vec![here, Atom::Compare(Order::Ge, global(down), u.clone())]));
+                    }
+                }
+            }
+            let down_starts_zero = matches!(system.init.globals.get(down), Some(Val::Int { t, .. }) if terms.as_bv(*t) == Some(0));
+            for (slot_idx, slot) in system.state.slots.iter().enumerate().filter(|(_, s)| !system.world.procs[s.set].symbolic) {
+                let who = Who::Slot(slot_idx);
+                let set = slot.set;
+                if down_starts_zero {
+                    cell_facts.push(Fact::new(vec![who], Vec::new(), vec![Atom::Here(0, 0, false), Atom::Compare(Order::Eq, global(down), Word::Number(0))]));
+                }
+                for (loc_name, loc_val) in &slot.locals {
+                    if ghostly(loc_name) || loc_name.starts_with("__") {
+                        continue;
+                    }
+                    let Val::Int { t, .. } = loc_val else { continue };
+                    if terms.width(*t) != 64 {
+                        continue;
+                    }
+                    let loc = Word::Local(0, loc_name.clone());
+                    let loc_starts_zero = matches!(system.init.slots[slot_idx].locals.get(loc_name), Some(Val::Int { t, .. }) if terms.as_bv(*t) == Some(0));
+                    if down_starts_zero && loc_starts_zero {
+                        cell_facts.push(Fact::new(vec![who], Vec::new(), vec![Atom::Here(0, 0, false), Atom::Compare(Order::Eq, loc.clone(), Word::Number(0))]));
+                    }
+                    let loc_plus_1 = Word::Op(Arith::Plus, Box::new(loc.clone()), Box::new(Word::Number(1)));
+                    let eq_down = Atom::Compare(Order::Eq, loc.clone(), global(down));
+                    let le_down = Atom::Compare(Order::Le, loc.clone(), global(down));
+                    let le_up = Atom::Compare(Order::Le, loc, global(up));
+                    let plus_eq_down = Atom::Compare(Order::Eq, loc_plus_1, global(down));
+                    cell_facts.push(Fact::new(vec![who], Vec::new(), vec![eq_down.clone()]));
+                    cell_facts.push(Fact::new(vec![who], Vec::new(), vec![le_down.clone()]));
+                    cell_facts.push(Fact::new(vec![who], Vec::new(), vec![le_up]));
+                    for at in places(set) {
+                        let here = Atom::Here(0, at, false);
+                        cell_facts.push(Fact::new(vec![who], Vec::new(), vec![here.clone(), eq_down.clone()]));
+                        cell_facts.push(Fact::new(vec![who], Vec::new(), vec![here.clone(), plus_eq_down.clone()]));
+                        cell_facts.push(Fact::new(vec![who], Vec::new(), vec![here, le_down.clone()]));
+                    }
+                }
+            }
+            let mut seen_moduli: BTreeSet<String> = BTreeSet::new();
+            for (path, row) in &arr_view.arrays {
+                let Some(arr_name) = path.strip_suffix("[]") else { continue };
+                if ghostly(arr_name) || hidden(system, arr_name) {
+                    continue;
+                }
+                if row.shape == Shape::Bool && read_arrays.contains(arr_name) {
+                    let modulus = match &row.cells {
+                        Cells::Parts(parts) if !parts.is_empty() => Some(Word::Number(parts.len() as u64)),
+                        Cells::Words { len, .. } => system
+                            .params
+                            .iter()
+                            .find(|(_, t, _)| t == len)
+                            .map(|(pname, ..)| Word::Param(pname.clone()))
+                            .or_else(|| terms.as_bv(*len).filter(|&n| n > 0).map(Word::Number)),
+                        _ => None,
+                    };
+                    if let Some(modulus) = modulus {
+                        let rem = Word::Op(Arith::Rem, Box::new(global(down)), Box::new(modulus.clone()));
+                        let diff_ud = Word::Sum(vec![global(up)], vec![global(down)]);
+                        cell_facts.push(Fact::new(
+                            Vec::new(),
+                            vec![path.clone()],
+                            vec![
+                                Atom::Compare(Order::Lt, Word::Cell(0), rem.clone()),
+                                Atom::Is(Word::At(path.clone(), Box::new(Word::Cell(0))), false),
+                                Atom::Compare(Order::Lt, Word::Sum(vec![Word::Cell(0)], vec![rem.clone()]), diff_ud.clone()),
+                            ],
+                        ));
+                        cell_facts.push(Fact::new(
+                            Vec::new(),
+                            vec![path.clone()],
+                            vec![
+                                Atom::Compare(Order::Ge, Word::Cell(0), rem.clone()),
+                                Atom::Is(Word::At(path.clone(), Box::new(Word::Cell(0))), false),
+                                Atom::Compare(Order::Lt, Word::Sum(vec![Word::Cell(0), modulus.clone()], vec![rem.clone()]), diff_ud),
+                            ],
+                        ));
+                        if adv_sites.len() == 1 {
+                            let (adv_slot, _) = adv_sites[0];
+                            let adv_who = Who::Slot(adv_slot);
+                            let adv_set = system.state.slots[adv_slot].set;
+                            for at in places(adv_set) {
+                                cell_facts.push(Fact::new(vec![adv_who], Vec::new(), vec![Atom::Here(0, at, false), Atom::Compare(Order::Lt, global(down), global(up))]));
+                                cell_facts.push(Fact::new(vec![adv_who], Vec::new(), vec![Atom::Here(0, at, false), Atom::Is(Word::At(path.clone(), Box::new(rem.clone())), false)]));
+                                cell_facts.push(Fact::new(vec![adv_who], Vec::new(), vec![Atom::Here(0, at, false), Atom::Is(Word::At(path.clone(), Box::new(rem.clone())), true)]));
+                                for (k_name, k_val) in &system.state.slots[adv_slot].locals {
+                                    if ghostly(k_name) || k_name.starts_with("__") || k_name == down {
+                                        continue;
+                                    }
+                                    if let Val::Int { t, signed: false } = k_val {
+                                        if terms.width(*t) == 64 {
+                                            cell_facts.push(Fact::new(
+                                                vec![adv_who],
+                                                Vec::new(),
+                                                vec![Atom::Here(0, at, false), Atom::Compare(Order::Eq, Word::Local(0, k_name.clone()), rem.clone())],
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (set, who) in &whos {
+                            let set_slot = system.state.slots.iter().find(|s| s.set == *set);
+                            for (_, _, x) in system.witnesses.takes.iter().filter(|(s, w, _)| s == set && w == up) {
+                                let x_word = Word::Local(0, x.clone());
+                                let x_rem = Word::Op(Arith::Rem, Box::new(x_word.clone()), Box::new(modulus.clone()));
+                                let x_minus_down = Word::Sum(vec![x_word.clone()], vec![global(down)]);
+                                for at in places(*set) {
+                                    cell_facts.push(Fact::new(vec![*who], Vec::new(), vec![Atom::Here(0, at, false), Atom::Compare(Order::Le, global(down), x_word.clone())]));
+                                    cell_facts.push(Fact::new(vec![*who], Vec::new(), vec![Atom::Here(0, at, false), Atom::Compare(Order::Lt, x_word.clone(), global(up))]));
+                                    cell_facts.push(Fact::new(
+                                        vec![*who],
+                                        Vec::new(),
+                                        vec![
+                                            Atom::Here(0, at, false),
+                                            Atom::Compare(Order::Ge, x_minus_down.clone(), modulus.clone()),
+                                            Atom::Is(Word::At(path.clone(), Box::new(x_rem.clone())), false),
+                                        ],
+                                    ));
+                                    if let Some(slot) = set_slot {
+                                        for (k_name, k_val) in &slot.locals {
+                                            if ghostly(k_name) || k_name.starts_with("__") || k_name == x {
+                                                continue;
+                                            }
+                                            if let Val::Int { t, signed: false } = k_val {
+                                                if terms.width(*t) == 64 {
+                                                    cell_facts.push(Fact::new(
+                                                        vec![*who],
+                                                        Vec::new(),
+                                                        vec![Atom::Here(0, at, false), Atom::Compare(Order::Eq, Word::Local(0, k_name.clone()), x_rem.clone())],
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !system.world.weak.iter().any(|w| w == arr_name)
+                    && read_arrays.contains(arr_name)
+                    && matches!(row.shape, Shape::Bool | Shape::Int(64, false))
+                    && adv_sites.len() == 1
+                {
+                    let modulus = match &row.cells {
+                        Cells::Parts(parts) if !parts.is_empty() => Some(Word::Number(parts.len() as u64)),
+                        Cells::Words { len, .. } => system
+                            .params
+                            .iter()
+                            .find(|(_, t, _)| t == len)
+                            .map(|(pname, ..)| Word::Param(pname.clone()))
+                            .or_else(|| terms.as_bv(*len).filter(|&n| n > 0).map(Word::Number)),
+                        _ => None,
+                    };
+                    if let Some(modulus) = modulus {
+                        let mod_key = format!("{modulus:?}");
+                        let bound = Word::Op(Arith::Plus, Box::new(global(down)), Box::new(modulus.clone()));
+                        if seen_moduli.insert(mod_key) {
+                            let (adv_slot, _) = adv_sites[0];
+                            let adv_who = Who::Slot(adv_slot);
+                            let adv_set = system.state.slots[adv_slot].set;
+                            for at in places(adv_set) {
+                                cell_facts.push(Fact::new(
+                                    vec![adv_who],
+                                    Vec::new(),
+                                    vec![Atom::Here(0, at, false), Atom::Compare(Order::Lt, global(up), bound.clone())],
+                                ));
+                            }
+                        }
+                        if !has_lemmas && row.shape == Shape::Bool {
+                            let pick_lt_ring = Atom::Compare(
+                                Order::Lt,
+                                Word::Sum(vec![pick.clone()], vec![global(down)]),
+                                modulus,
+                            );
+                            for upper in &upper_words {
+                                for (set, who) in &whos {
+                                    if !system.witnesses.takes.iter().any(|(s, w, _)| s == set && w == up) {
+                                        continue;
+                                    }
+                                    let mut ring = outside.to_vec();
+                                    ring.push(pick_lt_ring.clone());
+                                    if let Some(u) = upper {
+                                        ring.push(Atom::Compare(Order::Ge, pick.clone(), u.clone()));
+                                    }
+                                    ring.extend(absent(pointer, *set));
+                                    for at in places(*set) {
+                                        let atoms: Vec<Atom> = std::iter::once(Atom::Here(0, at, false)).chain(ring.iter().cloned()).collect();
+                                        cell_facts.push(Fact::new(vec![*who], Vec::new(), atoms));
+                                        for (_, _, x) in system.witnesses.takes.iter().filter(|(s, w, _)| s == set && w == up) {
+                                            let mut held = vec![Atom::Here(0, at, false)];
+                                            held.extend(ring.iter().cloned());
+                                            held.push(Atom::Compare(Order::Eq, Word::Local(0, x.clone()), pick.clone()));
+                                            cell_facts.push(Fact::new(vec![*who], Vec::new(), held));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if ghostly(arr_name) || hidden(system, arr_name) || system.world.weak.iter().any(|w| w == arr_name) || !matches!(row.shape, Shape::Int(64, false)) {
+                    continue;
+                }
+                let lb = Atom::Compare(Order::Ge, Word::At(path.clone(), Box::new(Word::Cell(0))), global(down));
+                cell_facts.push(Fact::new(Vec::new(), vec![path.clone()], vec![lb.clone()]));
+                if adv_sites.len() == 1 {
+                    let (adv_slot, _) = adv_sites[0];
+                    let adv_who = Who::Slot(adv_slot);
+                    let adv_set = system.state.slots[adv_slot].set;
+                    for at in places(adv_set) {
+                        cell_facts.push(Fact::new(vec![adv_who], vec![path.clone()], vec![Atom::Here(0, at, false), lb.clone()]));
+                        if !has_lemmas {
+                            cell_facts.push(Fact::new(vec![adv_who], vec![path.clone()], vec![Atom::Here(0, at, true), lb.clone()]));
+                        }
+                    }
+                    let modulus = match &row.cells {
+                        Cells::Parts(parts) if !parts.is_empty() => Some(Word::Number(parts.len() as u64)),
+                        Cells::Words { len, .. } => system
+                            .params
+                            .iter()
+                            .find(|(_, t, _)| t == len)
+                            .map(|(pname, ..)| Word::Param(pname.clone()))
+                            .or_else(|| terms.as_bv(*len).filter(|&n| n > 0).map(Word::Number)),
+                        _ => None,
+                    };
+                    if let Some(modulus) = modulus {
+                        for (loc_name, loc_val) in &system.state.slots[adv_slot].locals {
+                            if ghostly(loc_name) || loc_name.starts_with("__") {
+                                continue;
+                            }
+                            if let Val::Int { t, .. } = loc_val {
+                                if terms.width(*t) == 64 {
+                                    let rem = Word::Op(Arith::Rem, Box::new(Word::Local(0, loc_name.clone())), Box::new(modulus.clone()));
+                                    cell_facts.push(Fact::new(
+                                        vec![adv_who],
+                                        vec![path.clone()],
+                                        vec![Atom::Compare(Order::Ne, Word::Cell(0), rem), lb.clone()],
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let mut t_slots: Vec<(usize, usize, String)> = Vec::new();
+            for (slot_idx, slot) in system.state.slots.iter().enumerate() {
+                if system.world.procs[slot.set].symbolic {
+                    continue;
+                }
+                if let Some((_, _, x)) = system.witnesses.takes.iter().find(|(s, w, _)| *s == slot.set && w == up) {
+                    t_slots.push((slot_idx, slot.set, x.clone()));
+                }
+            }
+            if (1..=3).contains(&t_slots.len()) && t_slots.iter().all(|(_, s, _)| *s == t_slots[0].1) {
+                let set = t_slots[0].1;
+                let done_pc = system.world.procs[set].done;
+                let locs = &system.locations[set];
+                let graph = &system.graphs[set];
+                let mut in_flight: BTreeSet<u64> = BTreeSet::new();
+                for &at in graph.keys() {
+                    if at == 0 || at == done_pc {
+                        continue;
+                    }
+                    let Some(loc) = locs.get(at as usize) else { continue };
+                    let Some(crate::ast::Op::Store { place, .. }) = loc.accesses() else { continue };
+                    if place.index.is_some()
+                        && read_arrays.contains(&place.name)
+                        && !system.world.weak.iter().any(|w| w == &place.name)
+                    {
+                        in_flight.insert(at);
+                    }
+                }
+                let is_take_site = |at: u64| {
+                    let Some(op) = locs.get(at as usize).and_then(|l| l.accesses()) else { return false };
+                    match op {
+                        crate::ast::Op::Cas { place, .. } => place.index.is_none() && place.name == *up,
+                        crate::ast::Op::Fetch { place, kind: crate::ast::FetchOp::Add, .. } => {
+                            place.index.is_none() && place.name == *up
+                        }
+                        _ => false,
+                    }
+                };
+                loop {
+                    let mut changed = false;
+                    for (&at, nexts) in graph {
+                        if at == 0 || at == done_pc || in_flight.contains(&at) || is_take_site(at) {
+                            continue;
+                        }
+                        if !nexts.is_empty() && nexts.iter().all(|n| in_flight.contains(n)) {
+                            in_flight.insert(at);
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                if !in_flight.is_empty() && in_flight.len() <= 4 {
+                    let row_modulus = |terms: &Terms, row: &super::super::facts::Row| -> Option<Word> {
+                        match &row.cells {
+                            Cells::Parts(parts) if !parts.is_empty() => Some(Word::Number(parts.len() as u64)),
+                            Cells::Words { len, .. } => system
+                                .params
+                                .iter()
+                                .find(|(_, t, _)| t == len)
+                                .map(|(pname, ..)| Word::Param(pname.clone()))
+                                .or_else(|| terms.as_bv(*len).filter(|&n| n > 0).map(Word::Number)),
+                            _ => None,
+                        }
+                    };
+                    let mut bool_arrs: Vec<(String, Word)> = Vec::new();
+                    let mut int_arrs: Vec<(String, Word)> = Vec::new();
+                    for (path, row) in &arr_view.arrays {
+                        let Some(arr_name) = path.strip_suffix("[]") else { continue };
+                        if ghostly(arr_name) || hidden(system, arr_name) || system.world.weak.iter().any(|w| w == arr_name) {
+                            continue;
+                        }
+                        let Some(modulus) = row_modulus(terms, row) else { continue };
+                        match row.shape {
+                            Shape::Bool => bool_arrs.push((path.clone(), modulus)),
+                            Shape::Int(64, false) => int_arrs.push((path.clone(), modulus)),
+                            _ => {}
+                        }
+                    }
+                    let who_slots: Vec<Who> = t_slots.iter().map(|(k, _, _)| Who::Slot(*k)).collect();
+                    for (bpath, bmod) in &bool_arrs {
+                        let bkey = format!("{bmod:?}");
+                        for (ipath, imod) in &int_arrs {
+                            if format!("{imod:?}") != bkey {
+                                continue;
+                            }
+                            for mask in 0..(1usize << t_slots.len()) {
+                                let mut atoms = vec![
+                                    Atom::Is(Word::At(bpath.clone(), Box::new(Word::Cell(0))), true),
+                                    Atom::Compare(Order::Ge, Word::At(ipath.clone(), Box::new(Word::Cell(0))), global(up)),
+                                ];
+                                for (role, (_, _, x)) in t_slots.iter().enumerate() {
+                                    if (mask >> role) & 1 == 0 {
+                                        for &pc in &in_flight {
+                                            atoms.push(Atom::Here(role, pc, true));
+                                        }
+                                    } else {
+                                        let rem = Word::Op(Arith::Rem, Box::new(Word::Local(role, x.clone())), Box::new(imod.clone()));
+                                        atoms.push(Atom::Compare(Order::Eq, rem, Word::Cell(0)));
+                                    }
+                                }
+                                cell_facts.push(Fact::new(who_slots.clone(), vec![ipath.clone()], atoms));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for pub_atom in &published_atoms {
+            for upper in &upper_words {
+                let mut base_outside = outside.to_vec();
+                base_outside.push(pub_atom.clone());
+                if let Some(u) = upper {
+                    base_outside.push(Atom::Compare(Order::Ge, pick.clone(), u.clone()));
+                }
+                let mut known_base = base_outside.clone();
+                known_base.extend((0..sets).map(|set| Atom::Is(global(&pointer.of(set)), true)));
+                put(&[], &[], &known_base);
+                for (set, who) in &whos {
+                    if !system.witnesses.takes.iter().any(|(s, w, _)| s == set && w == up) {
+                        continue;
+                    }
+                    let mut unless = base_outside.clone();
+                    unless.extend(absent(pointer, *set));
+                    for at in places(*set) {
+                        put(std::slice::from_ref(who), &[at], &unless);
+                        for (_, _, x) in system.witnesses.takes.iter().filter(|(s, w, _)| s == set && w == up) {
+                            let mut held = unless.clone();
+                            held.push(Atom::Compare(Order::Eq, Word::Local(0, x.clone()), pick.clone()));
+                            put(std::slice::from_ref(who), &[at], &held);
+                        }
+                    }
+                }
+                if adv_sites.len() == 1 && !has_lemmas {
+                    let (adv_slot, adv_at) = adv_sites[0];
+                    let adv_who = Who::Slot(adv_slot);
+                    let eq_down = Atom::Compare(Order::Eq, pick.clone(), global(down));
+                    let mut known_eq = known_base.clone();
+                    known_eq.push(eq_down.clone());
+                    put(&[], &[], &known_eq);
+                    let mut known_at = known_base.clone();
+                    known_at.push(Atom::Here(0, adv_at, true));
+                    put(&[adv_who], &[], &known_at);
+                    for (set, who) in &whos {
+                        if !system.witnesses.takes.iter().any(|(s, w, _)| s == set && w == up) {
+                            continue;
+                        }
+                        let mut unless = base_outside.clone();
+                        unless.extend(absent(pointer, *set));
+                        let mut u_eq = unless.clone();
+                        u_eq.push(eq_down.clone());
+                        let mut u_at = unless.clone();
+                        u_at.push(Atom::Here(1, adv_at, true));
+                        for at in places(*set) {
+                            put(&[*who], &[at], &u_eq);
+                            put(&[*who, adv_who], &[at], &u_at);
+                            for (_, _, x) in system.witnesses.takes.iter().filter(|(s, w, _)| s == set && w == up) {
+                                let same_x = Atom::Compare(Order::Eq, Word::Local(0, x.clone()), pick.clone());
+                                let mut hx_eq = u_eq.clone();
+                                hx_eq.push(same_x.clone());
+                                put(&[*who], &[at], &hx_eq);
+                                let mut hx_at = u_at.clone();
+                                hx_at.push(same_x);
+                                put(&[*who, adv_who], &[at], &hx_at);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.extend(cell_facts);
+}
+
+fn push_quota_facts(terms: &mut Terms, system: &System<'_>, out: &mut Vec<Fact>) {
+    let global = |name: &str| Word::Global(name.to_owned());
+    let mut put = |who: &[Who], at: &[u64], any: &[Atom]| {
+        let places = at.iter().enumerate().map(|(role, at)| Atom::Here(role, *at, false));
+        out.push(Fact::new(who.to_vec(), Vec::new(), places.chain(any.iter().cloned()).collect()));
+    };
+    let whos = whos(system);
+    let places = |set: usize| places(system, set);
+    for q in &system.witnesses.quotas {
+        let bound_word = if q.bound.len() == 1 && q.bound[0].is_ident() {
+            if system.params.iter().any(|(n, ..)| n == &q.bound[0].text) {
+                Some(Word::Param(q.bound[0].text.clone()))
+            } else if let Some(Val::Int { t, .. }) = system.world.constants.get(&q.bound[0].text) {
+                terms.as_bv(*t).map(Word::Number)
+            } else {
+                None
+            }
+        } else if q.bound.len() == 1 {
+            super::super::syntax::number(&q.bound[0].text).and_then(|(n, _)| u64::try_from(n).ok()).map(Word::Number)
+        } else {
+            None
+        };
+        let Some(bound) = bound_word else { continue };
+        let added = Word::Local(0, q.added());
+        let loop_var = Word::Local(0, q.loop_var.clone());
+        let next_var = Word::Op(Arith::Plus, Box::new(loop_var.clone()), Box::new(Word::Number(1)));
+        let done_pc = system.world.procs[q.set].done;
+        for &(s, who) in &whos {
+            if s != q.set {
+                continue;
+            }
+            for at in places(q.set) {
+                if at == done_pc {
+                    put(&[who], &[at], &[Atom::Compare(Order::Eq, added.clone(), bound.clone())]);
+                } else {
+                    if at == 0 {
+                        put(&[who], &[at], &[Atom::Compare(Order::Eq, added.clone(), Word::Number(0))]);
+                        put(&[who], &[at], &[Atom::Compare(Order::Eq, loop_var.clone(), Word::Number(0))]);
+                    } else {
+                        put(&[who], &[at], &[Atom::Compare(Order::Lt, loop_var.clone(), bound.clone())]);
+                    }
+                    put(&[who], &[at], &[Atom::Compare(Order::Eq, added.clone(), loop_var.clone())]);
+                    put(&[who], &[at], &[Atom::Compare(Order::Eq, added.clone(), next_var.clone())]);
+                    put(&[who], &[at], &[Atom::Compare(Order::Le, added.clone(), bound.clone())]);
+                    put(&[who], &[at], &[Atom::Compare(Order::Lt, added.clone(), bound.clone())]);
+                }
+            }
+        }
+        let size_word = {
+            let shape = &system.world.procs[q.set];
+            let as_word = |t: T| {
+                system.params.iter().find(|(_, pt, _)| *pt == t).map(|(n, ..)| Word::Param(n.clone())).or_else(|| terms.as_bv(t).map(Word::Number))
+            };
+            match (as_word(shape.lo), as_word(shape.hi)) {
+                (Some(Word::Number(0)), Some(hi)) => Some(hi),
+                (Some(lo), Some(hi)) => Some(Word::Sum(vec![hi], vec![lo])),
+                _ => None,
+            }
+        };
+        if let Some(size_w) = size_word {
+            if system.world.procs[q.set].symbolic {
+                let not_done = global(&count_name(q.count_not_done, q.set));
+                let done_cnt = Word::Sum(vec![size_w.clone()], vec![not_done]);
+                let expected = Word::Op(Arith::Times, Box::new(done_cnt), Box::new(bound.clone()));
+                put(&[], &[], &[Atom::Compare(Order::Eq, global(&q.done_sum()), expected)]);
+            }
+            let total_w = match (&size_w, &bound) {
+                (Word::Number(s), Word::Number(b)) => s
+                    .checked_mul(*b)
+                    .map(Word::Number)
+                    .unwrap_or_else(|| Word::Op(Arith::Times, Box::new(size_w.clone()), Box::new(bound.clone()))),
+                (Word::Number(n), _) if (1..=4).contains(n) => Word::Sum(vec![bound.clone(); *n as usize], Vec::new()),
+                _ => Word::Op(Arith::Times, Box::new(size_w), Box::new(bound.clone())),
+            };
+            put(&[], &[], &[Atom::Compare(Order::Le, global(&q.word), total_w.clone())]);
+            if !system.world.procs[q.set].symbolic {
+                let q_slots: Vec<usize> = system
+                    .state
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.set == q.set)
+                    .map(|(k, _)| k)
+                    .collect();
+                if !q_slots.is_empty() && q_slots.len() <= 8 {
+                    let who_all: Vec<Who> = q_slots.iter().map(|&k| Who::Slot(k)).collect();
+                    let added_sum = Word::Sum((0..q_slots.len()).map(|role| Word::Local(role, q.added())).collect(), Vec::new());
+                    put(&who_all, &[], &[Atom::Compare(Order::Eq, added_sum, global(&q.word))]);
+                    for &slot_idx in &q_slots {
+                        let who = Who::Slot(slot_idx);
+                        for at in places(q.set) {
+                            if at != done_pc {
+                                put(&[who], &[at], &[Atom::Compare(Order::Lt, global(&q.word), total_w.clone())]);
+                            }
+                        }
+                    }
+                }
+            }
+            for (up, down) in &system.witnesses.lines {
+                if up != &q.word {
+                    continue;
+                }
+                put(&[], &[], &[Atom::Compare(Order::Le, global(down), total_w.clone())]);
+                for (slot_idx, slot) in system.state.slots.iter().enumerate() {
+                    if slot.set == q.set || system.world.procs[slot.set].symbolic {
+                        continue;
+                    }
+                    let who = Who::Slot(slot_idx);
+                    let slot_done = system.world.procs[slot.set].done;
+                    for at in places(slot.set) {
+                        put(&[who], &[at], &[Atom::Compare(Order::Lt, global(down), total_w.clone())]);
+                    }
+                    for loc_name in &system.stepped[slot.set] {
+                        let Some(Val::Int { t, signed: false }) = slot.locals.get(loc_name) else {
+                            continue;
+                        };
+                        if terms.width(*t) != 64 {
+                            continue;
+                        }
+                        let loc = Word::Local(0, loc_name.clone());
+                        put(&[who], &[], &[Atom::Compare(Order::Le, loc.clone(), total_w.clone())]);
+                        for at in places(slot.set) {
+                            if at != slot_done {
+                                put(&[who], &[at], &[Atom::Compare(Order::Lt, loc.clone(), total_w.clone())]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        put(&[], &[], &[Atom::Compare(Order::Eq, Word::Sum(vec![global(&q.done_sum()), global(&q.live_sum())], Vec::new()), global(&q.word))]);
+        put(&[], &[], &[Atom::Compare(Order::Le, global(&q.done_sum()), global(&q.word))]);
+        put(&[], &[], &[Atom::Compare(Order::Le, global(&q.live_sum()), global(&q.word))]);
+    }
+}
+
+fn push_stepped_facts(terms: &Terms, system: &System<'_>, out: &mut Vec<Fact>) {
+    let mut put = |who: &[Who], at: &[u64], any: &[Atom]| {
+        let places = at.iter().enumerate().map(|(role, at)| Atom::Here(role, *at, false));
+        out.push(Fact::new(who.to_vec(), Vec::new(), places.chain(any.iter().cloned()).collect()));
+    };
+    let whos = whos(system);
+    let places = |set: usize| places(system, set);
+    let free = system.params.iter().map(|(name, t, _)| (*t, Word::Param(name.clone())));
+    let held = system.pinned.iter().filter_map(|t| Some((*t, Word::Number(terms.as_bv(*t)?))));
+    let params: Vec<(T, Word)> = free.chain(held).collect();
+    for (set, who) in &whos {
+        let Some(slot) = system.state.slots.iter().find(|s| s.set == *set) else { continue };
+        for (name, v) in slot.locals.iter().filter(|(n, _)| system.stepped[*set].contains(*n)) {
+            let Val::Int { t, .. } = v else { continue };
+            let width = terms.width(*t);
+            for (t, p) in &params {
+                if terms.width(*t) != width {
+                    continue;
+                }
+                let (mine, most) = (Word::Local(0, name.clone()), p.clone());
+                let below = Atom::Compare(Order::Lt, mine.clone(), most.clone());
+                let started = vec![below.clone(), Atom::Compare(Order::Eq, mine.clone(), Word::Number(0))];
+                for at in places(*set) {
+                    for any in [&vec![Atom::Compare(Order::Le, mine.clone(), most.clone())], &vec![below.clone()], &started] {
+                        put(std::slice::from_ref(who), &[at], any);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn push_counts_facts(terms: &mut Terms, system: &System<'_>, out: &mut Vec<Fact>) {
     let global = |name: &str| Word::Global(name.to_owned());
     let mut put = |who: &[Who], at: &[u64], any: &[Atom]| {
         let places = at.iter().enumerate().map(|(role, at)| Atom::Here(role, *at, false));
@@ -428,33 +1219,265 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
             }
         }
     }
-    for (up, down) in &system.witnesses.lines {
-        let Some(pointer) = system.witnesses.pointers.iter().find(|p| p.took && p.word == *up) else { continue };
-        let pick = global(&pointer.pick());
-        let outside = [Atom::Compare(Order::Lt, pick.clone(), global(down)), Atom::Compare(Order::Ge, pick.clone(), global(up))];
-        let mut known = outside.to_vec();
-        known.extend((0..sets).map(|set| Atom::Is(global(&pointer.of(set)), true)));
-        put(&[], &[], &known);
-        for (set, who) in &whos {
-            let mut unless = outside.to_vec();
-            unless.extend(absent(pointer, *set));
-            for at in places(*set) {
-                put(std::slice::from_ref(who), &[at], &unless);
-                for (_, _, x) in system.witnesses.takes.iter().filter(|(s, w, _)| s == set && w == up) {
-                    let mut held = unless.clone();
-                    held.push(Atom::Compare(Order::Eq, Word::Local(0, x.clone()), pick.clone()));
-                    put(std::slice::from_ref(who), &[at], &held);
-                }
+}
+
+/// Per-PC boolean invariants on each process's own boolean locals.
+pub(super) fn local_bools(terms: &Terms, system: &System<'_>) -> Vec<Fact> {
+    let mut out = Vec::new();
+    let shown = view(terms, &system.state);
+    for (set, who) in whos(system) {
+        let slot = match who {
+            Who::Slot(k) => k,
+            Who::Any(s) => match system.state.slots.iter().position(|sl| sl.set == s) {
+                Some(k) => k,
+                None => continue,
+            },
+        };
+        let pcs = places(system, set);
+        for (name, (_, shape)) in &shown.slots[slot].locals {
+            if ghostly(name) || name.starts_with("__") || *shape != Shape::Bool {
+                continue;
+            }
+            for &at in &pcs {
+                out.push(Fact::new(vec![who], Vec::new(), vec![Atom::Here(0, at, false), Atom::Is(Word::Local(0, name.clone()), true)]));
+                out.push(Fact::new(vec![who], Vec::new(), vec![Atom::Here(0, at, false), Atom::Is(Word::Local(0, name.clone()), false)]));
             }
         }
     }
+    out
+}
+
+fn push_branch_entry_facts(terms: &mut Terms, system: &System<'_>, out: &mut Vec<Fact>) {
+    fn flatten_conj(terms: &Terms, t: T, pol: bool, out: &mut Vec<(T, bool)>) {
+        match (terms.applied(t), pol) {
+            (Some(("not", [inner])), _) => flatten_conj(terms, *inner, !pol, out),
+            (Some(("and", parts)), true) => {
+                for p in parts {
+                    flatten_conj(terms, *p, true, out);
+                }
+            }
+            (Some(("or", parts)), false) => {
+                for p in parts {
+                    flatten_conj(terms, *p, false, out);
+                }
+            }
+            _ => out.push((t, pol)),
+        }
+    }
+    fn flatten_disj(terms: &Terms, t: T, pol: bool, out: &mut Vec<(T, bool)>) {
+        match (terms.applied(t), pol) {
+            (Some(("not", [inner])), _) => flatten_disj(terms, *inner, !pol, out),
+            (Some(("and", parts)), false) => {
+                for p in parts {
+                    flatten_disj(terms, *p, false, out);
+                }
+            }
+            (Some(("or", parts)), true) => {
+                for p in parts {
+                    flatten_disj(terms, *p, true, out);
+                }
+            }
+            _ => out.push((t, pol)),
+        }
+    }
+    fn collect_bvadd(terms: &Terms, t: T, locals: &BTreeMap<T, (String, Shape)>, out: &mut Vec<Word>) -> bool {
+        if out.len() >= 4 {
+            return false;
+        }
+        if let Some((name, Shape::Int(..))) = locals.get(&t) {
+            out.push(Word::Local(0, name.clone()));
+            return true;
+        }
+        if let Some(("bvadd", [a, b])) = terms.applied(t) {
+            return collect_bvadd(terms, *a, locals, out) && collect_bvadd(terms, *b, locals, out);
+        }
+        false
+    }
+    let word_of = |terms: &Terms, t: T, locals: &BTreeMap<T, (String, Shape)>| -> Option<Word> {
+        if let Some(n) = terms.as_bv(t) {
+            return Some(Word::Number(n));
+        }
+        if let Some((name, Shape::Int(..))) = locals.get(&t) {
+            return Some(Word::Local(0, name.clone()));
+        }
+        if let Some(("bvadd", [a, b])) = terms.applied(t) {
+            let mut sum = Vec::new();
+            if collect_bvadd(terms, *a, locals, &mut sum) && collect_bvadd(terms, *b, locals, &mut sum) {
+                return Some(Word::Sum(sum, Vec::new()));
+            }
+        }
+        None
+    };
+    let shown = view(terms, &system.state);
+    let mut seen: BTreeSet<Fact> = BTreeSet::new();
+    for (slot_idx, slot) in system.state.slots.iter().enumerate() {
+        if system.world.procs[slot.set].symbolic {
+            continue;
+        }
+        let set = slot.set;
+        let locs = &system.locations[set];
+        let mut preds: Vec<Vec<(usize, Option<bool>)>> = vec![Vec::new(); locs.len()];
+        for (from, loc) in locs.iter().enumerate() {
+            match &loc.term {
+                super::super::steps::Term::Goto(to) if *to < locs.len() => preds[*to].push((from, None)),
+                super::super::steps::Term::Branch(_, yes, no) => {
+                    if *yes < locs.len() {
+                        preds[*yes].push((from, Some(true)));
+                    }
+                    if *no < locs.len() {
+                        preds[*no].push((from, Some(false)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (to, loc) in locs.iter().enumerate() {
+            if let Some(eff) = loc.perform_effect() {
+                for (from, fl) in locs.iter().enumerate() {
+                    if fl.has_defer(eff) {
+                        preds[to].push((from, None));
+                    }
+                }
+            }
+        }
+        let locals: BTreeMap<T, (String, Shape)> = shown.slots[slot_idx]
+            .locals
+            .iter()
+            .filter(|(name, _)| !name.starts_with("__") && !ghostly(name))
+            .map(|(name, (t, shape))| (*t, (name.clone(), *shape)))
+            .collect();
+        let who = Who::Slot(slot_idx);
+        for (target_pc, loc) in locs.iter().enumerate() {
+            if target_pc == 0 || !loc.boundary {
+                continue;
+            }
+            let mut cur = target_pc;
+            for _ in 0..16 {
+                if preds[cur].len() != 1 {
+                    break;
+                }
+                let (pred, pol) = preds[cur][0];
+                if locs[pred].boundary {
+                    break;
+                }
+                if let (Some(branch_pol), super::super::steps::Term::Branch(cond_toks, _, _)) = (pol, &locs[pred].term) {
+                    let cond_t = {
+                        let mut e = Eval::new(&system.world, terms, system.state.clone());
+                        e.me = Some(slot_idx);
+                        e.tokens(cond_toks, locs[pred].line)
+                            .and_then(|v| e.truth(v, locs[pred].line))
+                            .ok()
+                    };
+                    if let Some(cond_t) = cond_t {
+                        let mut conjs = Vec::new();
+                        flatten_conj(terms, cond_t, branch_pol, &mut conjs);
+                        for (c, cpol) in conjs {
+                            let mut disj = Vec::new();
+                            flatten_disj(terms, c, cpol, &mut disj);
+                            for _ in 0..32 {
+                                let mut replaced = None;
+                                for (idx, &(dt, dpol)) in disj.iter().enumerate() {
+                                    let mut sub = Vec::new();
+                                    flatten_conj(terms, dt, dpol, &mut sub);
+                                    if sub.len() < 2 {
+                                        continue;
+                                    }
+                                    let mut unmatched = Vec::new();
+                                    for (q, qpol) in sub {
+                                        let negated = disj.iter().enumerate().any(|(j, &(x, xp))| j != idx && x == q && xp == !qpol);
+                                        if !negated {
+                                            unmatched.push((q, qpol));
+                                        }
+                                    }
+                                    if unmatched.len() == 1 {
+                                        replaced = Some((idx, unmatched[0]));
+                                        break;
+                                    }
+                                }
+                                let Some((idx, (rem, rem_pol))) = replaced else { break };
+                                disj.swap_remove(idx);
+                                flatten_disj(terms, rem, rem_pol, &mut disj);
+                            }
+                            disj.sort();
+                            disj.dedup();
+                            let mut atoms = Vec::with_capacity(disj.len() + 1);
+                            let mut has_sum = false;
+                            let mut ok = true;
+                            for (d, dpol) in disj {
+                                if let Some((name, Shape::Bool)) = locals.get(&d) {
+                                    atoms.push(Atom::Is(Word::Local(0, name.clone()), dpol));
+                                } else if let Some(("=", [lhs, rhs])) = terms.applied(d) {
+                                    let (Some(wl), Some(wr)) = (word_of(terms, *lhs, &locals), word_of(terms, *rhs, &locals)) else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    if matches!(wl, Word::Sum(..)) || matches!(wr, Word::Sum(..)) {
+                                        has_sum = true;
+                                    }
+                                    let op = if dpol { Order::Eq } else { Order::Ne };
+                                    atoms.push(Atom::Compare(op, wl, wr));
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if !ok || atoms.len() > 6 || (atoms.len() < 2 && !(atoms.len() == 1 && has_sum)) {
+                                continue;
+                            }
+                            atoms.insert(0, Atom::Here(0, target_pc as u64, false));
+                            let fact = Fact::new(vec![who], Vec::new(), atoms);
+                            if seen.insert(fact.clone()) {
+                                out.push(fact);
+                            }
+                        }
+                    }
+                }
+                cur = pred;
+            }
+        }
+    }
+}
+
+/// Branch-entry guards for mailbox programs.
+pub(super) fn branch_entry(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
+    let mut out = Vec::new();
+    push_branch_entry_facts(terms, system, &mut out);
+    out
+}
+
+/// Focused witness facts for liveness (`lean = true`): counts, lines (with 1-cell lower bounds and ring-ready facts), quotas, and loop bounds.
+pub(super) fn witnessed_liveness(terms: &mut Terms, system: &System<'_>, has_lemmas: bool) -> Vec<Fact> {
+    let mut out = Vec::new();
+    push_counts_facts(terms, system, &mut out);
+    push_lines_facts(terms, system, &mut out, true, has_lemmas);
+    push_quota_facts(terms, system, &mut out);
+    push_stepped_facts(terms, system, &mut out);
+    out
+}
+
+/// Guesses about the numbers that the program mentions, and about the witnesses that [`super::super::steps::witness`] adds.
+pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
+    let mut out = Vec::new();
+    let global = |name: &str| Word::Global(name.to_owned());
+    let put = |out: &mut Vec<Fact>, who: &[Who], at: &[u64], any: &[Atom]| {
+        let places = at.iter().enumerate().map(|(role, at)| Atom::Here(role, *at, false));
+        out.push(Fact::new(who.to_vec(), Vec::new(), places.chain(any.iter().cloned()).collect()));
+    };
+    let sets = system.world.procs.len();
+    let whos = whos(system);
+    let places = |set: usize| places(system, set);
+    let absent = |pointer: &super::super::steps::witness::Pointer, set: usize| {
+        [Atom::Is(global(&pointer.of(set)), false), Atom::Compare(Order::Ne, global(&pointer.index()), Word::Local(0, INDEX.into()))]
+    };
+    push_counts_facts(terms, system, &mut out);
+    push_lines_basic(system, &mut out);
     for pointer in system.witnesses.pointers.iter().filter(|p| !p.took) {
         let name = global(&pointer.word);
         let mut guards: Vec<Atom> = Vec::new();
         if let Some(array) = &pointer.array {
             let taken = Word::At(format!("{}[]", held(array)), Box::new(global(&pointer.pick())));
             for on in [true, false] {
-                put(&[], &[], &[Atom::Is(name.clone(), on), Atom::Is(taken.clone(), !on)]);
+                put(&mut out, &[], &[], &[Atom::Is(name.clone(), on), Atom::Is(taken.clone(), !on)]);
             }
         }
         match &system.state.globals[&pointer.word] {
@@ -471,7 +1494,7 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
         for guard in guards {
             let mut known = vec![guard.clone()];
             known.extend((0..sets).map(|set| Atom::Is(global(&pointer.of(set)), true)));
-            put(&[], &[], &known);
+            put(&mut out, &[], &[], &known);
             for (set, who) in &whos {
                 let mut unless = vec![guard.clone()];
                 unless.extend(absent(pointer, *set));
@@ -482,34 +1505,12 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
                         let picked = (pointer.array.as_deref() == Some(lock)).then(|| global(&pointer.pick()));
                         same.chain(picked).map(move |at| Atom::Compare(Order::Eq, index.clone(), at)).collect::<Vec<_>>()
                     });
-                    put(std::slice::from_ref(who), &[at], &unless.iter().cloned().chain(here).collect::<Vec<_>>());
+                    put(&mut out, std::slice::from_ref(who), &[at], &unless.iter().cloned().chain(here).collect::<Vec<_>>());
                 }
             }
         }
     }
-    let free = system.params.iter().map(|(name, t, _)| (*t, Word::Param(name.clone())));
-    let held = system.pinned.iter().filter_map(|t| Some((*t, Word::Number(terms.as_bv(*t)?))));
-    let params: Vec<(T, Word)> = free.chain(held).collect();
-    for (set, who) in &whos {
-        let Some(slot) = system.state.slots.iter().find(|s| s.set == *set) else { continue };
-        for (name, v) in slot.locals.iter().filter(|(n, _)| system.stepped[*set].contains(*n)) {
-            let Val::Int { t, .. } = v else { continue };
-            let width = terms.width(*t);
-            for (t, p) in &params {
-                if terms.width(*t) != width {
-                    continue;
-                }
-                let (mine, most) = (Word::Local(0, name.clone()), p.clone());
-                let below = Atom::Compare(Order::Lt, mine.clone(), most.clone());
-                let started = vec![below.clone(), Atom::Compare(Order::Eq, mine.clone(), Word::Number(0))];
-                for at in places(*set) {
-                    for any in [&vec![Atom::Compare(Order::Le, mine.clone(), most.clone())], &vec![below.clone()], &started] {
-                        put(std::slice::from_ref(who), &[at], any);
-                    }
-                }
-            }
-        }
-    }
+    push_stepped_facts(terms, system, &mut out);
     let bounds = |word: Word, width: u32| -> Vec<Atom> {
         let numbers = system.witnesses.literals.iter().filter(|n| width == 64 || **n < 1 << width);
         numbers.flat_map(|n| BOUNDS.map(|op| Atom::Compare(op, word.clone(), Word::Number(*n)))).collect()
@@ -518,7 +1519,7 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
     for (name, (_, shape)) in shown.globals.iter().filter(|(n, _)| !ghostly(n)) {
         let Shape::Int(width, _) = shape else { continue };
         for bound in bounds(global(name), *width) {
-            put(&[], &[], &[bound]);
+            put(&mut out, &[], &[], &[bound]);
         }
     }
     for (set, who) in &whos {
@@ -526,9 +1527,9 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
         for (name, (_, shape)) in shown.slots[slot].locals.iter().filter(|(n, _)| !ghostly(n)) {
             let Shape::Int(width, _) = shape else { continue };
             for bound in bounds(Word::Local(0, name.clone()), *width) {
-                put(std::slice::from_ref(who), &[], std::slice::from_ref(&bound));
+                put(&mut out, std::slice::from_ref(who), &[], std::slice::from_ref(&bound));
                 for at in places(*set) {
-                    put(std::slice::from_ref(who), &[at], std::slice::from_ref(&bound));
+                    put(&mut out, std::slice::from_ref(who), &[at], std::slice::from_ref(&bound));
                 }
             }
         }

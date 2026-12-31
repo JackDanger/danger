@@ -370,6 +370,7 @@ impl<'s> Search<'s, '_> {
             prints: Default::default(),
             foretold: Default::default(),
             foretold_open: None,
+            mail_wraps: false,
         }
     }
 

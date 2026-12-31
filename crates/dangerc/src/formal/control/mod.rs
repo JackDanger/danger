@@ -176,7 +176,8 @@ fn settle_as(
             (scalar, false)
         };
         let found = all.helpers.clone();
-        let ((more, _), (told, _)) = both(|| beside::settle(&mut all, job.seeds), || response::settle(&job, &findings, &found));
+        let outright = all.outright.clone();
+        let ((more, _), (told, _)) = both(|| beside::settle(&mut all, job.seeds), || response::settle(&job, &findings, &found, &outright));
         join(program, &mut findings, more);
         findings.extend(told);
         let problems = book.iter().flat_map(|b| &b.problems);
@@ -582,7 +583,7 @@ fn sources(program: &Program) -> Vec<Token> {
 /// What a proof covers. It says nothing of what comes after a panic, and an attempt at the built-in claims
 /// that may use it says no more.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Outright {
+pub(super) struct Outright {
     /// It covers each run only up to the first overflow, so only an attempt that does the same may use it.
     until: bool,
     /// The params that it held at the model's values.
@@ -1624,7 +1625,8 @@ impl<'t, 'j> Attempts<'t, 'j> {
             let wants_sift = self.job.program.procs.iter().any(|p| p.mailbox.is_some())
                 && facts.values().any(|v| !v.is_empty())
                 && !own.whole.as_deref().is_some_and(beside::is_settled_but_for_overflows);
-            let told = || response::settle(&Job { seeds: Some(&seeds), guard: Some(guard), ..*self.job }, findings, &[]);
+            let outright = own.outright.clone();
+            let told = || response::settle(&Job { seeds: Some(&seeds), guard: Some(guard), ..*self.job }, findings, &[], &outright);
             let mut settle = || {
                 drop(beside::settle(&mut own, Some(&seeds)));
                 needless.raise();
@@ -1784,7 +1786,7 @@ fn at_once<'t, 'j>(mut all: Attempts<'t, 'j>, mut ahead: Attempts<'t, 'j>) -> Re
                 unwanted.raise();
                 return (found, None);
             };
-            let told = response::settle(job, &report.findings, &[]);
+            let told = response::settle(job, &report.findings, &[], &all.outright);
             (found, Some(told))
         },
         || beside::settle(&mut ahead, job.seeds),
@@ -1817,18 +1819,19 @@ fn with_built_in(mut all: Attempts<'_, '_>, mut report: Report) -> Result<Report
             all.helpers.clear();
         }
         let seeds = kept.as_ref().or(job.seeds);
-        let (every, told) = both(|| beside::settle(&mut all, seeds), || response::settle(&Job { seeds, ..*job }, &report.findings, &found));
+        let outright = all.outright.clone();
+        let (every, told) = both(|| beside::settle(&mut all, seeds), || response::settle(&Job { seeds, ..*job }, &report.findings, &found, &outright));
         return Ok(put_together(all, report, every, told));
     }
     races::within(job.program, &mut report.findings);
     Ok(report)
 }
 
-fn put_together(all: Attempts<'_, '_>, mut report: Report, (more, until): (Vec<Finding>, BTreeSet<String>), (told, tired): (Vec<Finding>, BTreeSet<String>)) -> Report {
+fn put_together(all: Attempts<'_, '_>, mut report: Report, (more, until): (Vec<Finding>, BTreeSet<String>), (told, tired): (Vec<Finding>, saved::Open)) -> Report {
     let program = all.job.program;
     join(program, &mut report.findings, more);
     report.open = all.unproved;
-    report.open.extend(tired.into_iter().map(|name| (name, Vec::new())));
+    report.open.extend(tired);
     report.refused = all.refused;
     report.until = until;
     report.more = !all.deeper.is_empty() || all.lost;
@@ -1844,7 +1847,7 @@ fn put_together(all: Attempts<'_, '_>, mut report: Report, (more, until): (Vec<F
 /// engine proves the declared ones.
 fn alongside(job: &Job<'_>) -> Vec<Finding> {
     let mut findings = Attempts::new(job).map_or_else(|_| Vec::new(), |mut all| beside::settle(&mut all, None).0);
-    findings.extend(response::settle(job, &findings, &[]).0);
+    findings.extend(response::settle(job, &findings, &[], &[]).0);
     races::within(job.program, &mut findings);
     findings
 }
@@ -2443,7 +2446,7 @@ pub(super) fn findings(program: &Program, budget: u64) -> Vec<Finding> {
     let mut all = Attempts::new(&job).unwrap();
     let mut out = search(&mut all).map_or_else(|_| Vec::new(), |r| r.findings);
     join(program, &mut out, beside::settle(&mut all, None).0);
-    let (told, _) = response::settle(&job, &out, &all.helpers);
+    let (told, _) = response::settle(&job, &out, &all.helpers, &all.outright);
     out.extend(told);
     out
 }

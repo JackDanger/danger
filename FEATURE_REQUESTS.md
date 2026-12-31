@@ -360,13 +360,6 @@ Where one does not hold yet, the gap is a request below.
   `/mnt/bixby-cache/danger-agents/slow-questions`, to run with `danger z3 FILE`. `mpmc_queue.dg` no longer ends within
   125 s for this. The solver also reads `:smt.core.minimize` and does nothing with it, so what it says that a proof rests on may be
   more than it needs. Done when none of the three takes longer than with Z3.
-- **Prove liveness of `termination.dg`, `gzippy_ring.dg`, and `mpmc_queue.dg`.** `eventual.rs` now
-  propagates `!Q` and stable `P` into waiting states, instantiates non-empty symbolic process sets in
-  `helped()`, prioritizes boolean/literal atoms within `PAIRED`, and `response::eventually` keeps normal
-  step boundaries with a scaled meter and process-pin turn. Remaining gaps: `termination.dg` (`detected`)
-  triggers at `start` before `active = true`, where `mail.rs`'s bag abstraction lets `Msg::Token` starve
-  `Msg::Work`; `gzippy_ring.dg` (`writer_finishes`) and `mpmc_queue.dg` (`consumer_finishes`) need
-  FIFO/slot-ownership witness instantiation without `STATES` truncation. Done when all three prove.
 ### Records and lints
 
 - **Ask the guards of the MIR explorer.** `danger check` reports an invariant `!G || C`, a

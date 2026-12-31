@@ -268,17 +268,84 @@ pub fn arrivals(step: &Transition, system: &System<'_>, state: &impl Known, term
     let mut out = Vec::new();
     let known = |t: T| terms.as_bv(t).or_else(|| state.word(t));
     let took = terms.as_bool(arrival.took).is_none();
+    if !system.world.mail.liveness {
+        for choice in &arrival.choices {
+            let map = system.world.mail.map(&system.state, Seen::Waiting, choice.family);
+            let Some(Value::Table(rows, _)) = state.get(map) else { continue };
+            for row in rows.keys().filter(|row| known(arrival.to) == Some(row[0])).take(ENTRIES) {
+                let mut set: Vec<(T, u64)> = choice.words.iter().map(|(k, t)| (*t, row[*k])).collect();
+                set.extend(choice.tag);
+                if took {
+                    set.push((arrival.took, 1));
+                }
+                out.push(set);
+            }
+        }
+        if took {
+            out.push(vec![(arrival.took, 0)]);
+        }
+        return out;
+    }
+    let set = system.state.slots[step.slot].set;
+    let no_defers = system.locations[set]
+        .get(step.from)
+        .and_then(|l| l.receive())
+        .is_some_and(|(defers, _)| defers.is_empty());
+    let Some(to) = known(arrival.to) else { return Vec::new() };
+    let blocked = |family: usize, ch: &[u64]| -> bool {
+        if !no_defers || system.world.mail.behind.is_empty() {
+            return false;
+        }
+        for (k, b) in system.world.mail.behind.iter().enumerate().filter(|(_, b)| b.earlier == family) {
+            let line_map = match system.state.globals.get(&system.world.mail.line(&system.world, k)) {
+                Some(super::super::eval::Val::Map(m)) => *m,
+                _ => continue,
+            };
+            let may = match state.get(line_map) {
+                Some(Value::Table(rows, default)) => rows.get(ch).copied().unwrap_or(default) != 0,
+                _ => true,
+            };
+            if may {
+                continue;
+            }
+            let Some(trk) = system.world.mail.tracked.iter().position(|t| (t.family, t.seen, t.keep.as_slice()) == (b.later, Seen::Waiting, &[0, 1, 2])) else {
+                continue;
+            };
+            let cnt_map = match system.state.globals.get(&system.world.mail.name(&system.world, trk)) {
+                Some(super::super::eval::Val::Map(m)) => *m,
+                _ => continue,
+            };
+            if let Some(Value::Table(rows, default)) = state.get(cnt_map) {
+                if rows.get(ch).copied().unwrap_or(default) > 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    };
     for choice in &arrival.choices {
         let map = system.world.mail.map(&system.state, Seen::Waiting, choice.family);
-        let Some(Value::Table(rows, _)) = state.get(map) else { continue };
-        for row in rows.keys().filter(|row| known(arrival.to) == Some(row[0])).take(ENTRIES) {
+        let Some(Value::Table(rows, default)) = state.get(map) else { continue };
+        let mut taken = 0usize;
+        for (row, &count) in rows.iter() {
+            if taken >= ENTRIES {
+                break;
+            }
+            if count == 0 || row.first().copied() != Some(to) {
+                continue;
+            }
+            if row.len() >= HEADER && blocked(choice.family, &row[..HEADER]) {
+                continue;
+            }
             let mut set: Vec<(T, u64)> = choice.words.iter().map(|(k, t)| (*t, row[*k])).collect();
             set.extend(choice.tag);
             if took {
                 set.push((arrival.took, 1));
             }
             out.push(set);
+            taken += 1;
         }
+        let _ = default;
     }
     if took {
         out.push(vec![(arrival.took, 0)]);

@@ -6,8 +6,6 @@
 //! an invariant like any other. With it, some process has to be able to step whenever one waits, or a
 //! run could end there. No fairness is assumed, as `within` counts the steps of every process.
 
-use std::collections::BTreeSet;
-
 use super::super::{claims, Arithmetic, Finding};
 use super::eval::{Eval, State, Ty, Val, World};
 use super::facts::Fact;
@@ -17,7 +15,7 @@ use super::solver::{Halt, Meter};
 use super::steps::LATE;
 use super::syntax::{refuse, Result as Parsed};
 use super::term::{Terms, T};
-use super::{Attempts, Job, Overflow, Plan, Say, TRYING};
+use super::{Attempts, Job, Outright, Overflow, Plan, Say, TRYING};
 use crate::ast::{Proc, Program, Property, Temporal, Tokens};
 use crate::lexer::{lex, render, Token};
 use danger_rt::claims::Kind;
@@ -29,7 +27,7 @@ pub const ME: &str = "__me";
 const FEW: u64 = 6;
 
 /// The work on a promise without a bound. The examples need at most half of it.
-const MOST: u64 = 6 * TRYING;
+const MOST: u64 = 10 * TRYING;
 /// The part of it that an attempt has after one that spent all of it.
 const TIRED: u64 = 8;
 
@@ -116,8 +114,8 @@ fn counted(property: &Property) -> Option<(Promise, Tokens)> {
 /// What to say of each `property` with a bound on its steps, given what became of the other claims.
 /// The count is of the steps of `--fine`, whichever ones those claims were proved with. Those for which
 /// the search ran out of work come beside.
-pub(super) fn settle(job: &Job<'_>, findings: &[Finding], facts: &[Fact]) -> (Vec<Finding>, BTreeSet<String>) {
-    let (mut out, open) = eventually(job, findings, facts);
+pub(super) fn settle(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[Outright]) -> (Vec<Finding>, super::saved::Open) {
+    let (mut out, open) = eventually(job, findings, facts, outright);
     let promises: Vec<_> = job.program.properties.iter().filter_map(|p| Some((p, counted(p)?))).collect();
     if promises.is_empty() {
         return (out, open);
@@ -133,28 +131,71 @@ pub(super) fn settle(job: &Job<'_>, findings: &[Finding], facts: &[Fact]) -> (Ve
 
 /// What to say of each `property` with no bound, if weak fairness is enough for it. A check does not look
 /// again for what a file says is open.
-fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact]) -> (Vec<Finding>, BTreeSet<String>) {
-    let open = |p: &&Property| job.reduce.is_none() && job.seeds.is_some_and(|s| s.open.contains_key(&p.name));
+fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[Outright]) -> (Vec<Finding>, super::saved::Open) {
+    let check = job.reduce.is_none();
+    let seeds = job.seeds;
+    let open = |p: &&Property| check && seeds.is_some_and(|s| s.open.get(&p.name).is_some_and(Vec::is_empty));
+    let unless_of = |p: &Property| check.then(|| seeds.and_then(|s| s.open.get(&p.name)).map(Vec::as_slice).filter(|u| !u.is_empty())).flatten();
     let line = |p: &Property| p.formula.parts().first().and_then(|p| p.first()).map_or(1, |t| t.line);
     let promises: Vec<_> = job.program.properties.iter().filter(|p| !open(p)).filter_map(|p| Some((p, promise(&p.formula, None, line(p))?))).collect();
-    // A process that may panic and stop there promises nothing.
     if promises.is_empty() || job.program.procs.iter().any(|p| p.may_panic) {
-        return (Vec::new(), BTreeSet::new());
+        return (Vec::new(), super::saved::Open::new());
     }
-    let seeds = job.seeds;
+    let orig = job.program;
     let mut fair = job.program.clone();
     crate::moments::part(&mut fair);
     let job = Job { program: &fair, seeds: None, reduce: None, ..*job };
-    let Ok(mut all) = Attempts::new(&job) else { return (Vec::new(), BTreeSet::new()) };
+    let Ok(mut all) = Attempts::new(&job) else { return (Vec::new(), super::saved::Open::new()) };
     all.helpers = facts.to_vec();
+    if !fair.fair && crate::moments::alike(orig, &fair) {
+        all.outright = outright.to_vec();
+    }
     let proved = |name: &str| findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.invariant == name);
     let unwrapped = findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.arithmetic != Arithmetic::Wraps);
-    let (mut out, mut open) = (Vec::new(), BTreeSet::new());
+    let record_open = |open: &mut super::saved::Open, property: &Property, found: &Finding| {
+        let held: Vec<String> = found
+            .certificate
+            .as_ref()
+            .into_iter()
+            .flat_map(|c| &c.params)
+            .filter(|(_, scope)| matches!(scope, super::super::ParamScope::Only(_)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if !held.is_empty() && held.iter().any(|p| !seeds.is_some_and(|s| s.held.contains(p))) {
+            open.insert(property.name.clone(), held);
+        } else {
+            open.remove(&property.name);
+        }
+    };
+    let (mut out, mut open) = (Vec::new(), super::saved::Open::new());
+    let mut retry_ordered = Vec::new();
     for (property, promise) in promises {
-        match at_last(&all, property, &promise, seeds, unwrapped, &proved) {
-            Ok(found) => out.extend(found),
-            Err(Halt::Work) => drop(open.insert(property.name.clone())),
+        match at_last(&all, property, &promise, seeds, unless_of(property), unwrapped, &proved) {
+            Ok(Some(found)) => {
+                record_open(&mut open, property, &found);
+                out.push(found);
+            }
+            Ok(None) => retry_ordered.push((property, promise)),
+            Err(Halt::Work) => {
+                open.insert(property.name.clone(), Vec::new());
+                retry_ordered.push((property, promise));
+            }
             Err(_) => {}
+        }
+    }
+    if !retry_ordered.is_empty() && super::mail::in_order(&fair) {
+        all.ordered = true;
+        for (property, promise) in retry_ordered {
+            match at_last(&all, property, &promise, seeds, unless_of(property), unwrapped, &proved) {
+                Ok(Some(found)) => {
+                    record_open(&mut open, property, &found);
+                    out.push(found);
+                }
+                Err(Halt::Work) => {
+                    open.insert(property.name.clone(), Vec::new());
+                }
+                Ok(None) | Err(_) => {}
+            }
         }
     }
     (out, open)
@@ -203,7 +244,7 @@ fn each(program: &Program, property: &Property, promise: &Promise, pinned: &[Str
     Some(vec![one])
 }
 
-fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds: Option<&Seeds>, unwrapped: bool, holds: &dyn Fn(&str) -> bool) -> Result<Option<Finding>, Halt> {
+fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds: Option<&Seeds>, unless: Option<&[String]>, unwrapped: bool, holds: &dyn Fn(&str) -> bool) -> Result<Option<Finding>, Halt> {
     let (program, sure) = (all.job.program, lex("true").unwrap_or_default());
     let mine = Goal { name: &property.name, line: promise.line, expr: &sure, step: false, lemma: false, helper: false, given: false, by: None, pre_all: false };
     let goals: Vec<Goal<'_>> = all.goals.iter().filter(|g| (g.lemma || holds(g.name)) && !g.step).copied().chain([mine]).collect();
@@ -217,17 +258,30 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
         .collect();
     let mail = program.procs.iter().any(|p| p.mailbox.is_some());
     let mut turns: Vec<(Vec<String>, bool)> = Vec::new();
-    if !mail || pins.is_empty() {
-        turns.extend([(Vec::new(), true), (Vec::new(), false)]);
-    }
-    if !pins.is_empty() {
-        turns.extend([(pins.clone(), true), (pins.clone(), false)]);
-    }
-    if !proc_pins.is_empty() && proc_pins != pins && proc_pins != every {
-        turns.push((proc_pins, false));
-    }
-    if every.len() > pins.len() {
-        turns.push((every, false));
+    if let Some(u) = unless.filter(|u| !u.is_empty() && u.iter().all(|h| program.params.iter().any(|p| p.name == *h))) {
+        turns.extend([(u.to_vec(), true), (u.to_vec(), false)]);
+    } else {
+        if !mail || pins.is_empty() {
+            turns.extend([(Vec::new(), true), (Vec::new(), false)]);
+        }
+        if !pins.is_empty() {
+            turns.extend([(pins.clone(), true), (pins.clone(), false)]);
+        }
+        if !proc_pins.is_empty() && proc_pins != pins && proc_pins != every {
+            turns.push((proc_pins.clone(), false));
+        }
+        let mut union_pins = pins.clone();
+        for p in &proc_pins {
+            if !union_pins.contains(p) {
+                union_pins.push(p.clone());
+            }
+        }
+        if !union_pins.is_empty() && union_pins != pins && union_pins != proc_pins && union_pins != every {
+            turns.push((union_pins, false));
+        }
+        if every.len() > pins.len() {
+            turns.push((every, false));
+        }
     }
     let overflows = if unwrapped { [Overflow::Excluded, Overflow::Wraps] } else { [Overflow::Wraps, Overflow::Excluded] };
     let mut tired = false;
@@ -248,7 +302,7 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
             let modes: &[bool] = if !all.helpers.is_empty() || seeds.is_some() || goals.len() > 1 { &[true, false] } else { &[false] };
             for &lean in modes {
                 // One that spent all of it seldom leaves anything to those after it.
-                let turn_meter = Meter::new(super::solver::scale(if tired { MOST / TIRED } else { MOST }), all.guard);
+                let turn_meter = Meter::new(super::solver::scale(if tired && !lean { MOST / TIRED } else { MOST }), all.guard);
                 let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (overflow, lean), seeds, &turn_meter)).collect();
                 match found {
                     Ok(found) if n == 1 && more => {
@@ -277,8 +331,16 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
 /// nothing, and is left out.
 fn shown(all: &Attempts<'_, '_>, goals: &[Goal<'_>], promise: &Promise, pinned: &[String], (overflow, lean): (Overflow, bool), seeds: Option<&Seeds>, meter: &Meter) -> Result<Finding, Halt> {
     let mut goals = goals.to_vec();
+    let (known_claims, sure) = all.known(pinned, overflow);
+    let last = goals.len() - 1;
+    for g in &mut goals[..last] {
+        if known_claims.iter().any(|k| k.name == g.name && k.given) {
+            g.given = true;
+        }
+    }
     loop {
-        let own = all.promised(goals.clone(), promise);
+        let mut own = all.promised(goals.clone(), promise);
+        own.sure = sure.clone();
         let plan = Plan { source: Source::Eventual { facts: own.helpers.clone(), lean }, reduce: None, say: Say::Names };
         let mut tried = own.once(pinned, &plan, overflow, seeds, meter)?;
         let last = goals.len() - 1;

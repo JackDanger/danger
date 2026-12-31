@@ -93,7 +93,11 @@ pub(super) fn covers(proof: &Certificate, program: &Program) -> String {
         out.push_str(&format!(", only where {}", proof.assumptions.join(" and ")));
     }
     if !proof.bounds.is_empty() {
-        out.push_str(&format!("{WHERE}{}", proof.bounds.join(" and ")));
+        if held.is_empty() {
+            out.push_str(&format!("{WHERE}{}", proof.bounds.join(" and ")));
+        } else {
+            out.push_str(&format!(", where {}", proof.bounds.join(" and ")));
+        }
     }
     if proof.order == MemoryOrder::Weaker {
         out.push_str(", whatever value a read weaker than `seqcst` returns");

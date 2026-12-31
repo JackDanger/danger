@@ -23,20 +23,20 @@ use super::{Keys, Overflow, Search};
 use crate::formal::control::eval::Kind;
 
 /// The states of one small instance that are looked at, and the steps of all of them.
-const STATES: usize = 1200;
-const EDGES: usize = 30_000;
+const STATES: usize = 8000;
+const EDGES: usize = 150_000;
 /// How few states a test of the solver's part alone looks at.
 #[cfg(test)]
 const BLIND: [usize; 4] = [8, 16, 40, 160];
 /// How often a step that draws a value is tried from one state.
 const DRAWS: usize = 6;
 /// The comparisons that tell the processes of one set apart, and those that are also tried in pairs.
-const ATOMS: usize = 120;
-const PAIRED: usize = 36;
-const LEVELS: usize = 12;
+const ATOMS: usize = 128;
+const PAIRED: usize = 48;
+const LEVELS: usize = 40;
 /// How often a measure is learned again without what the solver refuted.
-const TRIES: usize = 16;
-const COUNTERS: usize = 400;
+const TRIES: usize = 24;
+const COUNTERS: usize = 1200;
 /// The numbers of the program that a word is compared with or measured from.
 const NUMBERS: usize = 6;
 
@@ -45,6 +45,7 @@ struct Group {
     set: usize,
     slots: Vec<usize>,
     atoms: Vec<Vec<T>>,
+    priority: usize,
 }
 
 /// Where a process is, and what the comparisons of a table say of it.
@@ -58,15 +59,24 @@ struct Table {
 }
 
 /// A word that may count what is left. One that a process owns counts only at some of its places.
+#[derive(Clone, Copy)]
 struct Counter {
     word: T,
     slot: Option<usize>,
+    tier: u8,
+}
+
+#[derive(Clone, Debug)]
+struct CleanSpec {
+    held: crate::ast::Tokens,
+    sent: crate::ast::Tokens,
 }
 
 #[derive(Clone, Debug)]
 enum Level {
     Word(T, Option<(usize, BTreeSet<u64>)>),
     Table(Table),
+    Clean(usize),
 }
 
 /// What identifies a level to one that the solver has refuted: a table by what it tells apart.
@@ -77,6 +87,7 @@ impl Level {
         match self {
             Level::Word(t, _) => (Some(*t), 0, Vec::new()),
             Level::Table(table) => (None, table.group, table.atoms.clone()),
+            Level::Clean(idx) => (None, usize::MAX - idx, Vec::new()),
         }
     }
 }
@@ -87,6 +98,8 @@ impl Level {
 struct Refuted {
     levels: BTreeSet<Name>,
     helpers: BTreeSet<(usize, Vec<usize>)>,
+    bad_places: BTreeSet<(usize, Vec<usize>, u64)>,
+    recv_helpers: BTreeSet<(usize, usize, usize)>,
 }
 
 #[derive(Debug)]
@@ -94,7 +107,7 @@ enum Falls {
     Always,
     NoHelper,
     /// A step puts the answer off, for all that is shown of these levels and helpers.
-    Lost { why: String, levels: Vec<usize>, helpers: Vec<usize> },
+    Lost { why: String, from: Option<u64>, levels: Vec<usize>, helpers: Vec<usize>, recv_helpers: Vec<usize> },
 }
 
 /// What a condition on a step is about.
@@ -102,6 +115,7 @@ enum Falls {
 enum About {
     Level(usize),
     Helper(usize),
+    RecvHelper(usize),
 }
 
 /// The processes of a group that are at one of these places and able to step are helpers.
@@ -112,10 +126,21 @@ struct Helpers {
     places: BTreeSet<Place>,
 }
 
+/// Strong per-sender receive helper on a fair, pairwise-FIFO (`!unordered`) mailbox.
+#[derive(Clone, Debug)]
+struct ReceiveHelper {
+    receiver: usize,
+    sender: usize,
+    family: usize,
+    /// Maps receiver PC -> local return rank (`0` iff at a receive accepting `family`).
+    return_ranks: BTreeMap<u64, u64>,
+}
+
 struct Edge {
     from: usize,
     to: usize,
     slot: usize,
+    recv_from: Option<(usize, usize)>,
 }
 
 /// The states of small instances in which an answer is due, and the steps between two of them.
@@ -128,6 +153,11 @@ struct Sample {
     edges: Vec<Edge>,
     /// What each counter says.
     words: Vec<Vec<u64>>,
+    /// Value (`1` = dirty, `0` = clean) of each extracted `CleanSpec` per sampled state.
+    cleans: Vec<Vec<u64>>,
+    /// Waiting message count for each `(receiver, sender, family)` candidate channel per sampled state.
+    channels: Vec<(usize, usize, usize)>,
+    channel_counts: Vec<Vec<u64>>,
     /// For each group, the places of its processes in every state.
     stand: Vec<Stand>,
 }
@@ -231,38 +261,95 @@ impl Search<'_, '_> {
     pub(super) fn eventually(&mut self, known: &Known<'_>, overflow: Overflow) -> Result<Option<String>, Halt> {
         let fair = self.system.fair.clone();
         let able = self.able();
+        let cleans = self.clean_specs();
         let (mut groups, words) = self.compared();
-        let Some(sample) = self.sample(&mut groups, &able, &words)? else { return Ok(Some("no small instance shows how the answer comes".to_owned())) };
+        let Some(sample) = self.sample(&mut groups, &able, &words, &cleans)? else { return Ok(Some("no small instance shows how the answer comes".to_owned())) };
         let waits_facts = self.waits_facts(known, overflow)?;
         if sample.at.is_empty() {
-            let never = matches!(self.falls(known, overflow, &groups, &able, (&[], &[]), &waits_facts)?, Falls::Always);
+            let never = matches!(self.falls(known, overflow, &groups, &able, (&[], &[], &[]), &cleans, &waits_facts)?, Falls::Always);
             return Ok((!never).then(|| "no small run asks for an answer".to_owned()));
         }
         let mut last = "in small instances no simple measure falls until the answer comes".to_owned();
         let mut tried: HashSet<String> = HashSet::new();
         let mut refuted = Refuted::default();
+        let mut recv_accepts: BTreeMap<(usize, usize), BTreeSet<u64>> = BTreeMap::new();
+        for &(r, _, f) in &sample.channels {
+            let set = self.system.state.slots[r].set;
+            let pcs: BTreeSet<u64> = self.system.locations[set]
+                .iter()
+                .enumerate()
+                .filter_map(|(pc, loc)| {
+                    let (defers, _) = loc.receive()?;
+                    let mut e = super::super::eval::Eval::new(&self.system.world, &mut self.terms, self.system.state.clone());
+                    e.never_deferred(f, defers, loc.line).then_some(pc as u64)
+                })
+                .collect();
+            recv_accepts.insert((r, f), pcs);
+        }
         for sizes in [(0, 0), (0, 1), (1, 1), (1, 2), (2, 2)] {
+            let mut no_helper_retries = 0usize;
+            let mut min_levels = 0usize;
+            let mut drain_retries = 0usize;
             for _ in 0..TRIES {
-                let Some((levels, helpers)) = measure(&groups, &sample, &words, &fair, sizes, &refuted) else { break };
-                if !tried.insert(format!("{levels:?}{helpers:?}")) {
+                let Some((levels, helpers, recv_helpers)) = measure(&groups, &sample, &words, &fair, sizes, &refuted, &recv_accepts, min_levels) else {
+                    if min_levels > 0 {
+                        min_levels = 0;
+                        drain_retries = 4;
+                        continue;
+                    }
+                    break;
+                };
+                if !tried.insert(format!("{levels:?}{helpers:?}{recv_helpers:?}")) {
+                    if min_levels > 0 {
+                        min_levels = 0;
+                        drain_retries = 4;
+                        continue;
+                    }
                     break;
                 }
-                let answer = self.falls(known, overflow, &groups, &able, (&levels, &helpers), &waits_facts)?;
+                let answer = self.falls(known, overflow, &groups, &able, (&levels, &helpers, &recv_helpers), &cleans, &waits_facts)?;
                 match answer {
                     Falls::Always => return Ok(None),
                     Falls::NoHelper => {
                         last = "nothing shows that some process can go on that brings the answer nearer".to_owned();
+                        if sizes.0 > 0 && levels.len() < LEVELS && drain_retries < 4 {
+                            drain_retries += 1;
+                            min_levels = (levels.len() + 2).min(LEVELS);
+                            continue;
+                        }
+                        min_levels = levels.len();
+                        let mut added = false;
                         for h in &helpers {
-                            if h.atoms.len() < 2 && !groups[h.group].atoms.is_empty() {
-                                refuted.helpers.insert((h.group, h.atoms.clone()));
+                            if (sizes.1 == 0 || h.atoms.len() == sizes.1) && !groups[h.group].atoms.is_empty() {
+                                added |= refuted.helpers.insert((h.group, h.atoms.clone()));
                             }
                         }
-                        break;
+                        for rh in &recv_helpers {
+                            added |= refuted.recv_helpers.insert((rh.receiver, rh.sender, rh.family));
+                        }
+                        no_helper_retries += 1;
+                        if !added || sizes.1 == 0 || no_helper_retries >= 12 {
+                            break;
+                        }
                     }
-                    Falls::Lost { why, levels: grows, helpers: stops } => {
+                    Falls::Lost { why, from, levels: grows, helpers: stops, recv_helpers: bad_recv } => {
+                        min_levels = 0;
+                        drain_retries = 0;
                         last = why;
                         refuted.levels.extend(grows.iter().map(|k| levels[*k].name()));
-                        refuted.helpers.extend(stops.iter().map(|k| (helpers[*k].group, helpers[*k].atoms.clone())));
+                        for k in stops {
+                            let h = &helpers[k];
+                            if let Some(pc) = from {
+                                if h.places.iter().any(|&(p, _)| p == pc)
+                                    && h.places.iter().any(|&(p, _)| p != pc)
+                                    && refuted.bad_places.insert((h.group, h.atoms.clone(), pc))
+                                {
+                                    continue;
+                                }
+                            }
+                            refuted.helpers.insert((h.group, h.atoms.clone()));
+                        }
+                        refuted.recv_helpers.extend(bad_recv.iter().map(|k| (recv_helpers[*k].receiver, recv_helpers[*k].sender, recv_helpers[*k].family)));
                     }
                 }
             }
@@ -288,7 +375,6 @@ impl Search<'_, '_> {
                     let parts: Vec<T> = stop.here.iter().copied().chain([ready]).collect();
                     any.push(self.terms.and(&parts));
                 } else if self.terms.constants(&[stop.enabled]).iter().all(|t| mine.contains(t)) {
-                    // What a step draws may differ from one moment to the next.
                     let parts: Vec<T> = stop.here.iter().copied().chain([stop.enabled]).collect();
                     any.push(self.terms.and(&parts));
                 }
@@ -341,15 +427,31 @@ impl Search<'_, '_> {
             let like = groups.iter_mut().find(|g| system.world.procs[slot.set].symbolic && !mine && g.set == slot.set);
             match like {
                 Some(group) => group.slots.push(k),
-                None => groups.push(Group { set: slot.set, slots: vec![k], atoms: Vec::new() }),
+                None => groups.push(Group { set: slot.set, slots: vec![k], atoms: Vec::new(), priority: 0 }),
             }
         }
-        let steps: Vec<T> = system.transitions.iter().flat_map(|t| t.when.iter().copied().chain([t.next.slots[t.slot].pc])).collect();
+        let steps: Vec<T> = system
+            .transitions
+            .iter()
+            .flat_map(|t| t.when.iter().filter(|g| !t.room.contains(g)).copied().chain([t.next.slots[t.slot].pc]))
+            .collect();
         let numbers: Vec<(u32, u64)> = self.terms.numbers(&steps).into_iter().filter(|(w, _)| *w != 16).take(NUMBERS).collect();
         let plain = |name: &str| !name.starts_with("__") && !name.contains(".unwrap");
         let mut shared: Vec<(T, Shape)> = state.globals.iter().filter(|(n, _)| !hidden(system, n) && plain(n)).map(|(_, l)| *l).collect();
         let shaped = |terms: &super::Terms, t: T| (t, Shape::Int(terms.width(t), false));
-        shared.extend(system.params.iter().filter(|(n, ..)| n != super::super::response::ME).map(|p| shaped(&self.terms, p.1)));
+        let mut limit_words: Vec<T> = system.params.iter().filter(|(n, ..)| n != super::super::response::ME).map(|p| p.1).collect();
+        shared.extend(limit_words.iter().copied().map(|t| shaped(&self.terms, t)));
+        let param_terms = limit_words.clone();
+        for lim in self.terms.limits(&steps, &param_terms) {
+            if !limit_words.contains(&lim) {
+                limit_words.push(lim);
+            }
+            let entry = shaped(&self.terms, lim);
+            if !shared.contains(&entry) {
+                shared.push(entry);
+            }
+        }
+        let mut mail_totals: HashSet<T> = HashSet::new();
         for family in 0..system.world.mail.families.len() {
             let total = system
                 .world
@@ -360,30 +462,567 @@ impl Search<'_, '_> {
             if let Some(total) = total {
                 let count = system.world.mail.read(&system.world, &mut self.terms, &system.state, total, &[]);
                 shared.push((count, Shape::Int(64, false)));
+                mail_totals.insert(count);
+            }
+        }
+        // Boolean payload flags on waiting messages (e.g., stained Token in transit).
+        let mut msg_flag_bools: Vec<T> = Vec::new();
+        for (k, t) in system.world.mail.tracked.iter().enumerate() {
+            if t.seen != super::super::mail::Seen::Waiting || t.keep.len() != 1 || t.keep[0] < super::super::mail::HEADER {
+                continue;
+            }
+            let f = &system.world.mail.families[t.family];
+            let part = t.keep[0];
+            if super::super::mail::words(&system.world, f).get(part).is_some_and(|(s, _)| *s == Scalar::Bool) {
+                let mut key: Vec<T> = super::super::mail::sorts(&system.world, f)
+                    .into_iter()
+                    .map(|s| match s {
+                        Scalar::Bool => self.terms.bool(false),
+                        Scalar::Bv(w) => self.terms.bv(w, 0),
+                        Scalar::Int => self.terms.int(0),
+                    })
+                    .collect();
+                key[part] = self.terms.bool(true);
+                let count = system.world.mail.read(&system.world, &mut self.terms, &system.state, k, &key);
+                let zero = self.terms.bv(64, 0);
+                let empty = self.terms.eq(count, zero);
+                msg_flag_bools.push(self.terms.not(empty));
+            }
+        }
+        // Per-channel `behind` flags when message ordering is tracked.
+        let mut behind_bools: Vec<T> = Vec::new();
+        if !system.world.mail.behind.is_empty() {
+            let zero = self.terms.bv(64, 0);
+            for (k, b) in system.world.mail.behind.iter().enumerate() {
+                let f = &system.world.mail.families[b.later];
+                if let Some(super::super::eval::Val::Map(map)) = system.state.globals.get(&system.world.mail.line(&system.world, k)) {
+                    let mut sum = zero;
+                    for sender in system.state.slots.iter().filter(|s| f.senders.contains(&s.set)) {
+                        let set_bv = self.terms.bv(8, sender.set as u64);
+                        for recv in system.state.slots.iter().filter(|r| r.set == f.to) {
+                            let may = self.terms.get(*map, &[recv.index, set_bv, sender.index]);
+                            behind_bools.push(may);
+                            let one = self.terms.bv(64, 1);
+                            let bit = self.terms.ite(may, one, zero);
+                            sum = self.terms.bin("bvadd", sum, bit);
+                        }
+                    }
+                    if sum != zero {
+                        shared.push((sum, Shape::Int(64, false)));
+                    }
+                }
             }
         }
         // The processes that there is one of say as much to the others as shared state does.
         let single: Vec<usize> = groups.iter().filter(|g| g.slots.len() == 1).map(|g| g.slots[0]).collect();
-        let own: Vec<Vec<(T, Shape)>> = (0..state.slots.len()).map(|k| self.own(&state, k)).collect();
-        let counts = |all: &[(T, Shape)], slot: Option<usize>| -> Vec<Counter> { all.iter().filter(|(_, s)| matches!(s, Shape::Int(_, false))).map(|(word, _)| Counter { word: *word, slot }).collect() };
+        let read_arrays: BTreeSet<String> = system
+            .locations
+            .iter()
+            .flatten()
+            .filter_map(|l| {
+                let op = l.accesses()?;
+                let place = op.place()?;
+                (place.index.is_some() && matches!(op, crate::ast::Op::Load { order, .. } if *order != crate::ast::Ordering::Relaxed)).then(|| place.name.clone())
+            })
+            .collect();
+        type OwnInfo = (Vec<(T, Shape)>, Vec<T>, BTreeSet<String>);
+        let own_triples: Vec<OwnInfo> = (0..state.slots.len()).map(|k| self.own(&state, k, &steps, &read_arrays)).collect();
+        let mut own = Vec::with_capacity(own_triples.len());
+        let mut own_read_cells = Vec::with_capacity(own_triples.len());
+        let mut own_index_names = Vec::with_capacity(own_triples.len());
+        for (o, rc, idx_n) in own_triples {
+            own.push(o);
+            own_read_cells.push(rc);
+            own_index_names.push(idx_n);
+        }
+        let counts = |all: &[(T, Shape)], slot: Option<usize>| -> Vec<Counter> { all.iter().filter(|(_, s)| matches!(s, Shape::Int(_, false))).map(|(word, _)| Counter { word: *word, slot, tier: 0 }).collect() };
         let mut more = Vec::new();
+        let mut priority_words: Vec<Counter> = Vec::new();
+        for (family, f) in system.world.mail.families.iter().enumerate() {
+            if system.world.procs[f.to].symbolic {
+                continue;
+            }
+            let per_recv = system
+                .world
+                .mail
+                .tracked
+                .iter()
+                .position(|t| (t.family, t.seen, t.keep.as_slice()) == (family, super::super::mail::Seen::Waiting, &[0]));
+            if let Some(per_recv) = per_recv {
+                for s in system.state.slots.iter().filter(|s| s.set == f.to) {
+                    let count = system.world.mail.read(&system.world, &mut self.terms, &system.state, per_recv, &[s.index]);
+                    priority_words.push(Counter { word: count, slot: None, tier: 1 });
+                }
+            }
+        }
         let mut words = counts(&shared, None);
-        words.extend(single.iter().flat_map(|k| counts(&own[*k], Some(*k))));
-        for a in 0..words.len() {
-            let width = self.terms.width(words[a].word);
-            let others: Vec<(T, Option<usize>)> = words.iter().enumerate().filter(|(b, _)| *b != a).map(|(_, w)| (w.word, w.slot)).collect();
-            let fixed: Vec<(T, Option<usize>)> = numbers.iter().filter(|(w, n)| *w == width && *n > 0).map(|(w, n)| (self.terms.bv(*w, *n), None)).collect();
-            for (other, slot) in others.into_iter().chain(fixed) {
-                if self.terms.width(other) == width {
-                    let word = self.terms.bin("bvsub", other, words[a].word);
-                    more.push(Counter { word, slot: words[a].slot.or(slot) });
+        let mut stepped_locals: HashSet<T> = HashSet::new();
+        for &k in &single {
+            let set = system.state.slots[k].set;
+            for (name, (t, shape)) in &state.slots[k].locals {
+                if !name.starts_with("__") && !name.contains(".unwrap") && matches!(shape, Shape::Int(_, false)) {
+                    words.push(Counter { word: *t, slot: Some(k), tier: 5 });
+                    if system.stepped[set].contains(name) {
+                        stepped_locals.insert(*t);
+                    }
+                }
+            }
+        }
+        let base_words = words.clone();
+        let saved_priority = priority_words.clone();
+        words.append(&mut priority_words);
+        // Aggregate boolean sums across explicit slots of each set (e.g., sum active, sum black, sum announced).
+        let mut set_slots: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (k, s) in system.state.slots.iter().enumerate() {
+            if !system.world.procs[s.set].symbolic {
+                set_slots.entry(s.set).or_default().push(k);
+            }
+        }
+        let (zero64, one64) = (self.terms.bv(64, 0), self.terms.bv(64, 1));
+        let mut at_start_terms: Vec<T> = Vec::new();
+        for slots in set_slots.values() {
+            if slots.len() < 2 {
+                continue;
+            }
+            let pc0 = self.terms.bv(16, 0);
+            let mut at_start = zero64;
+            for &k in slots {
+                let here = self.terms.eq(system.state.slots[k].pc, pc0);
+                let bit = self.terms.ite(here, one64, zero64);
+                at_start = self.terms.bin("bvadd", at_start, bit);
+            }
+            at_start_terms.push(at_start);
+            words.push(Counter { word: at_start, slot: None, tier: 0 });
+            let set = system.state.slots[slots[0]].set;
+            let done_pc = system.world.procs[set].done;
+            for &p in system.graphs[set].keys().filter(|&&p| p != 0 && p != done_pc) {
+                let p_bv = self.terms.bv(16, p);
+                let mut at_p = zero64;
+                for &k in slots {
+                    let here = self.terms.eq(system.state.slots[k].pc, p_bv);
+                    let bit = self.terms.ite(here, one64, zero64);
+                    at_p = self.terms.bin("bvadd", at_p, bit);
+                }
+                words.push(Counter { word: at_p, slot: None, tier: 1 });
+            }
+            for (name, _) in state.slots[slots[0]].locals.iter().filter(|(n, (_, s))| !n.starts_with("__") && !n.contains(".unwrap") && *s == Shape::Bool) {
+                let mut sum = zero64;
+                let mut ok = true;
+                for &k in slots {
+                    match state.slots[k].locals.get(name) {
+                        Some((t, Shape::Bool)) => {
+                            let bit = self.terms.ite(*t, one64, zero64);
+                            sum = self.terms.bin("bvadd", sum, bit);
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    words.push(Counter { word: sum, slot: None, tier: 0 });
+                }
+            }
+        }
+        // Track how many explicit processes hold a stale copy of a `lines` `up` global.
+        for (up, _) in &system.witnesses.lines {
+            let Some(&(up_t, Shape::Int(64, false))) = state.globals.get(up) else {
+                continue;
+            };
+            for (tset, tw, x) in &system.witnesses.takes {
+                if tw != up || system.world.procs[*tset].symbolic {
+                    continue;
+                }
+                let mut sum = zero64;
+                let mut count = 0usize;
+                for (slot_idx, slot) in system.state.slots.iter().enumerate() {
+                    if slot.set != *tset {
+                        continue;
+                    }
+                    if let Some(&(x_t, Shape::Int(64, false))) = state.slots[slot_idx].locals.get(x) {
+                        let same = self.terms.eq(x_t, up_t);
+                        let stale = self.terms.ite(same, zero64, one64);
+                        sum = self.terms.bin("bvadd", sum, stale);
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    words.push(Counter { word: sum, slot: None, tier: 1 });
+                }
+            }
+        }
+        // Also add single boolean flags as 0/1 and 1/0 counters so booleans like `black` or `!announced` can be levels.
+        let mut single_bool_words: Vec<T> = Vec::new();
+        for &k in &single {
+            for (name, (t, shape)) in &state.slots[k].locals {
+                if !name.starts_with("__") && !name.contains(".unwrap") && *shape == Shape::Bool {
+                    let bit = self.terms.ite(*t, one64, zero64);
+                    let inv = self.terms.ite(*t, zero64, one64);
+                    words.push(Counter { word: bit, slot: None, tier: 1 });
+                    words.push(Counter { word: inv, slot: None, tier: 1 });
+                    single_bool_words.push(bit);
+                    single_bool_words.push(inv);
+                }
+            }
+        }
+        for b in &msg_flag_bools {
+            let bit = self.terms.ite(*b, one64, zero64);
+            words.push(Counter { word: bit, slot: None, tier: 1 });
+        }
+        for b in &behind_bools {
+            let bit = self.terms.ite(*b, one64, zero64);
+            words.push(Counter { word: bit, slot: None, tier: 1 });
+        }
+        let mut quiescent_atom: Option<T> = None;
+        if !system.world.mail.families.is_empty() && !system.world.procs.iter().any(|p| p.symbolic) {
+            let max64 = self.terms.bv(64, u64::MAX);
+            if let Some(p) = system.promise_asks {
+                let mut qparts = vec![p];
+                for &as_t in &at_start_terms {
+                    qparts.push(self.terms.eq(as_t, zero64));
+                }
+                let quiescent = self.terms.and(&qparts);
+                quiescent_atom = Some(quiescent);
+                for c in saved_priority.iter().map(|c| c.word).chain(single_bool_words.iter().copied()) {
+                    let gated = self.terms.ite(quiescent, c, max64);
+                    words.push(Counter { word: gated, slot: None, tier: 2 });
+                }
+            }
+            if quiescent_atom.is_none() {
+                let gate_globals: Vec<T> = shared
+                    .iter()
+                    .filter(|(g, s)| *s == Shape::Int(64, false) && !limit_words.contains(g))
+                    .map(|(g, _)| *g)
+                    .take(6)
+                    .collect();
+                for g in gate_globals {
+                    let g_zero = self.terms.eq(g, zero64);
+                    for c in saved_priority.iter().map(|c| c.word).chain(single_bool_words.iter().copied()) {
+                        if g != c {
+                            let gated = self.terms.ite(g_zero, c, max64);
+                            words.push(Counter { word: gated, slot: None, tier: 3 });
+                        }
+                    }
+                }
+            }
+        }
+        // Saturating differences: `(param / limits / fixed literal) - counter` first so they are never truncated,
+        // then counter - counter.
+        let push_sat = |other: T, slot: Option<usize>, tier: u8, w: &Counter, terms: &mut super::Terms, more: &mut Vec<Counter>| {
+            let width = terms.width(w.word);
+            if w.word != other && terms.width(other) == width {
+                let diff = terms.bin("bvsub", other, w.word);
+                let lt = terms.cmp("bvult", w.word, other);
+                let zero = terms.bv(width, 0);
+                let word = terms.ite(lt, diff, zero);
+                more.push(Counter { word, slot, tier });
+            }
+        };
+        let mut fixed_limits: Vec<T> = numbers.iter().filter(|(_, n)| *n > 0).map(|(w, n)| self.terms.bv(*w, *n)).collect();
+        for &pt in &system.pinned {
+            if self.terms.width(pt) == 64 && self.terms.as_bv(pt).is_some_and(|n| n > 0) && !fixed_limits.contains(&pt) {
+                fixed_limits.push(pt);
+            }
+        }
+        for q in &system.witnesses.quotas {
+            let shape = &system.world.procs[q.set];
+            let (Some(lo), Some(hi)) = (self.terms.as_bv(shape.lo), self.terms.as_bv(shape.hi)) else {
+                continue;
+            };
+            let Some(size) = hi.checked_sub(lo).filter(|&s| s > 0) else {
+                continue;
+            };
+            let bound = if q.bound.len() == 1 && q.bound[0].is_ident() {
+                match system.world.constants.get(&q.bound[0].text) {
+                    Some(super::super::eval::Val::Int { t, .. }) => self.terms.as_bv(*t),
+                    _ => None,
+                }
+            } else if q.bound.len() == 1 {
+                super::super::syntax::number(&q.bound[0].text).and_then(|(n, _)| u64::try_from(n).ok())
+            } else {
+                None
+            };
+            if let Some(total) = bound.filter(|&b| b > 0).and_then(|b| size.checked_mul(b)) {
+                let tv = self.terms.bv(64, total);
+                if !fixed_limits.contains(&tv) {
+                    fixed_limits.push(tv);
+                }
+            }
+        }
+        let line_word_terms: HashSet<T> = system
+            .witnesses
+            .lines
+            .iter()
+            .flat_map(|(up, down)| [up.as_str(), down.as_str()])
+            .filter_map(|name| state.globals.get(name).map(|(t, _)| *t))
+            .collect();
+        let has_mail = !system.world.mail.families.is_empty();
+        for &other in &limit_words {
+            if has_mail && self.terms.as_bv(other) == Some(u64::MAX) {
+                continue;
+            }
+            for w in &base_words {
+                if !limit_words.contains(&w.word) && !mail_totals.contains(&w.word) {
+                    let non_sym_stepped = w.slot.is_some_and(|k| {
+                        !system.world.procs[system.state.slots[k].set].symbolic && stepped_locals.contains(&w.word)
+                    });
+                    let (slot, tier) = if w.slot.is_none() || non_sym_stepped { (None, 0) } else { (w.slot, 3) };
+                    push_sat(other, slot, tier, w, &mut self.terms, &mut more);
+                }
+            }
+        }
+        for &other in &fixed_limits {
+            if has_mail && self.terms.as_bv(other) == Some(u64::MAX) {
+                continue;
+            }
+            for w in &base_words {
+                if !limit_words.contains(&w.word) && !mail_totals.contains(&w.word) {
+                    let non_sym_stepped = w.slot.is_some_and(|k| {
+                        !system.world.procs[system.state.slots[k].set].symbolic && stepped_locals.contains(&w.word)
+                    });
+                    let (slot, tier) = if (w.slot.is_none() && line_word_terms.contains(&w.word)) || non_sym_stepped {
+                        (None, 0)
+                    } else {
+                        (w.slot, 3)
+                    };
+                    push_sat(other, slot, tier, w, &mut self.terms, &mut more);
+                }
+            }
+        }
+        for b in 0..base_words.len() {
+            if limit_words.contains(&base_words[b].word) {
+                continue;
+            }
+            let (other, oslot) = (base_words[b].word, base_words[b].slot);
+            if has_mail && self.terms.as_bv(other) == Some(u64::MAX) {
+                continue;
+            }
+            for (a, word_a) in base_words.iter().enumerate() {
+                if a != b
+                    && !mail_totals.contains(&word_a.word)
+                    && (word_a.slot.is_none() || oslot.is_none() || word_a.slot == oslot)
+                {
+                    let slot = word_a.slot.or(oslot);
+                    let tier = if slot.is_none() {
+                        if line_word_terms.contains(&other) { 1 } else { 2 }
+                    } else {
+                        3
+                    };
+                    push_sat(other, slot, tier, word_a, &mut self.terms, &mut more);
                 }
             }
         }
         words.append(&mut more);
+        let mut best_tier: HashMap<(T, Option<usize>), u8> = HashMap::new();
+        for c in &words {
+            best_tier.entry((c.word, c.slot)).and_modify(|t| *t = (*t).min(c.tier)).or_insert(c.tier);
+        }
+        let mut seen_c: HashSet<(T, Option<usize>)> = HashSet::new();
+        words.sort_by_key(|c| c.tier);
+        words.retain(|c| best_tier[&(c.word, c.slot)] == c.tier && seen_c.insert((c.word, c.slot)));
         words.truncate(COUNTERS);
+        let takes_names: BTreeSet<&str> = system.witnesses.takes.iter().map(|(_, _, x)| x.as_str()).collect();
+        let line_names: BTreeSet<&str> = system.witnesses.lines.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]).collect();
+        let priority_shared: Vec<(T, Shape)> = state
+            .globals
+            .iter()
+            .filter(|(n, _)| line_names.contains(n.as_str()))
+            .map(|(_, l)| *l)
+            .collect();
         for group in &mut groups {
-            // Put boolean flags (own, shared, mailbox) first so they stay within PAIRED.
+            if let Some(q) = quiescent_atom {
+                let qatom = vec![q; group.slots.len()];
+                if !group.atoms.contains(&qatom) {
+                    group.atoms.push(qatom);
+                }
+            }
+            // Priority 0b: `line_names` global-indexed `read_arrays` cells (e.g., `sequence[dequeue_pos & 1] == dequeue_pos + 1`).
+            let one64 = self.terms.bv(64, 1);
+            for line_name in &line_names {
+                let Some(&(g_t, Shape::Int(64, false))) = state.globals.get(*line_name) else {
+                    continue;
+                };
+                for (path, row) in &state.arrays {
+                    let Some(arr_name) = path.strip_suffix("[]") else { continue };
+                    if !read_arrays.contains(arr_name) || hidden(system, arr_name) || system.world.weak.iter().any(|w| w == arr_name) {
+                        continue;
+                    }
+                    if !matches!(row.shape, Shape::Bool | Shape::Int(64, false)) {
+                        continue;
+                    }
+                    let cell = match &row.cells {
+                        super::super::facts::Cells::Parts(parts) if !parts.is_empty() && parts.len() <= 8 => {
+                            let len = parts.len() as u64;
+                            let idx = if len.is_power_of_two() {
+                                let mask = self.terms.bv(64, len - 1);
+                                self.terms.bin("bvand", g_t, mask)
+                            } else {
+                                let m = self.terms.bv(64, len);
+                                self.terms.bin("bvurem", g_t, m)
+                            };
+                            let mut val = *parts.last().unwrap();
+                            for (pos, part) in parts.iter().enumerate().rev().skip(1) {
+                                let pos_bv = self.terms.bv(64, pos as u64);
+                                let hit = self.terms.eq(idx, pos_bv);
+                                val = self.terms.ite(hit, *part, val);
+                            }
+                            val
+                        }
+                        super::super::facts::Cells::Words { words, len } if self.terms.width(*len) == 64 => {
+                            let idx = match self.terms.as_bv(*len).filter(|&v| v > 0 && v.is_power_of_two()) {
+                                Some(v) => {
+                                    let mask = self.terms.bv(64, v - 1);
+                                    self.terms.bin("bvand", g_t, mask)
+                                }
+                                None => self.terms.bin("bvurem", g_t, *len),
+                            };
+                            self.terms.select(*words, idx)
+                        }
+                        _ => continue,
+                    };
+                    match row.shape {
+                        Shape::Bool => {
+                            let atom = vec![cell; group.slots.len()];
+                            if !group.atoms.contains(&atom) {
+                                group.atoms.push(atom);
+                            }
+                        }
+                        Shape::Int(64, false) => {
+                            let eq_g = vec![self.terms.eq(cell, g_t); group.slots.len()];
+                            if !group.atoms.contains(&eq_g) {
+                                group.atoms.push(eq_g);
+                            }
+                            let gp1 = self.terms.bin("bvadd", g_t, one64);
+                            let eq_gp1 = vec![self.terms.eq(cell, gp1); group.slots.len()];
+                            if !group.atoms.contains(&eq_gp1) {
+                                group.atoms.push(eq_gp1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            group.priority = group.atoms.len();
+            // Priority 0: transition `t.when` guards and `next.slots[slot].pc` `ite` branch conditions.
+            let slot0 = group.slots[0];
+            let t0s: Vec<usize> = system
+                .transitions
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.slot == slot0)
+                .map(|(i, _)| i)
+                .collect();
+            for ti in t0s {
+                let t0 = &system.transitions[ti];
+                let mut matched: Vec<&Transition> = Vec::with_capacity(group.slots.len());
+                if group.slots.len() == 1 {
+                    matched.push(t0);
+                } else {
+                    let mut ok = true;
+                    for &k in &group.slots {
+                        let mut found = system.transitions.iter().filter(|tk| tk.slot == k && tk.from == t0.from && tk.when.len() == t0.when.len());
+                        match (found.next(), found.next()) {
+                            (Some(tk), None) => matched.push(tk),
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                }
+                for gi in 0..t0.when.len() {
+                    if t0.room.contains(&t0.when[gi]) || matched.iter().any(|tk| tk.room.contains(&tk.when[gi])) {
+                        continue;
+                    }
+                    let mut candidates: Vec<Vec<T>> = vec![matched.iter().map(|tk| tk.when[gi]).collect()];
+                    let split: Option<Vec<&[T]>> = matched
+                        .iter()
+                        .map(|tk| match self.terms.applied(tk.when[gi]) {
+                            Some(("and", parts)) => Some(parts),
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some(parts_list) = split {
+                        if let Some(first_len) = parts_list.first().map(|p| p.len()) {
+                            if parts_list.iter().all(|p| p.len() == first_len) {
+                                for ci in 0..first_len {
+                                    candidates.push(parts_list.iter().map(|p| p[ci]).collect());
+                                }
+                            }
+                        }
+                    }
+                    for guards in candidates {
+                        let ok = group.slots.iter().zip(&guards).all(|(&slot_idx, &g)| {
+                            self.terms.sort(g) == Sort::Scalar(Scalar::Bool)
+                                && self.terms.as_bool(g).is_none()
+                                && !self.terms.free(g).iter().any(|&v| {
+                                    v == system.state.slots[slot_idx].pc
+                                        || self.terms.name_of(v).is_some_and(|n| n.starts_with("__"))
+                                })
+                        });
+                        if ok && !group.atoms.contains(&guards) {
+                            group.atoms.push(guards);
+                        }
+                    }
+                }
+                // Also extract `ite` branch conditions from `next.slots[slot].pc` (up to depth 6).
+                fn collect_ite_conds(terms: &super::Terms, t: T, depth: usize, out: &mut Vec<T>) {
+                    if depth == 0 {
+                        return;
+                    }
+                    if let Some(("ite", [cond, yes, no])) = terms.applied(t) {
+                        out.push(*cond);
+                        collect_ite_conds(terms, *yes, depth - 1, out);
+                        collect_ite_conds(terms, *no, depth - 1, out);
+                    }
+                }
+                let mut pc_conds: Vec<Vec<T>> = vec![Vec::new(); matched.len()];
+                for (mi, tk) in matched.iter().enumerate() {
+                    collect_ite_conds(&self.terms, tk.next.slots[tk.slot].pc, 6, &mut pc_conds[mi]);
+                }
+                if let Some(first_len) = pc_conds.first().map(Vec::len) {
+                    if pc_conds.iter().all(|c| c.len() == first_len) {
+                        for ci in 0..first_len {
+                            let cond_vec: Vec<T> = pc_conds.iter().map(|c| c[ci]).collect();
+                            let mut candidates: Vec<Vec<T>> = vec![cond_vec];
+                            let split: Option<Vec<&[T]>> = pc_conds
+                                .iter()
+                                .map(|c| match self.terms.applied(c[ci]) {
+                                    Some(("and", parts)) => Some(parts),
+                                    _ => None,
+                                })
+                                .collect();
+                            if let Some(parts_list) = split {
+                                if let Some(plen) = parts_list.first().map(|p| p.len()) {
+                                    if parts_list.iter().all(|p| p.len() == plen) {
+                                        for pi in 0..plen {
+                                            candidates.push(parts_list.iter().map(|p| p[pi]).collect());
+                                        }
+                                    }
+                                }
+                            }
+                            for guards in candidates {
+                                let ok = group.slots.iter().zip(&guards).all(|(&slot_idx, &g)| {
+                                    self.terms.sort(g) == Sort::Scalar(Scalar::Bool)
+                                        && self.terms.as_bool(g).is_none()
+                                        && !self.terms.free(g).iter().any(|&v| {
+                                            v == system.state.slots[slot_idx].pc
+                                                || self.terms.name_of(v).is_some_and(|n| n.starts_with("__"))
+                                        })
+                                });
+                                if ok && !group.atoms.contains(&guards) {
+                                    group.atoms.push(guards);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Priority 1: own booleans, shared booleans, single-slot booleans from other groups.
             for (a, (_, shape)) in own[group.slots[0]].iter().enumerate() {
                 if *shape == Shape::Bool {
                     group.atoms.push(group.slots.iter().map(|k| own[*k][a].0).collect());
@@ -394,6 +1033,71 @@ impl Search<'_, '_> {
                     group.atoms.push(vec![*w; group.slots.len()]);
                 }
             }
+            for &other in &single {
+                if group.slots.contains(&other) {
+                    continue;
+                }
+                for (name, (w, shape)) in &state.slots[other].locals {
+                    if !name.starts_with("__") && !name.contains(".unwrap") && *shape == Shape::Bool {
+                        group.atoms.push(vec![*w; group.slots.len()]);
+                    }
+                }
+            }
+            // Priority 1b: `takes` locals vs `lines` globals before `t.when` guards so they stay in `PAIRED`.
+            for (name, l) in &state.slots[group.slots[0]].locals {
+                if !takes_names.contains(name.as_str()) {
+                    continue;
+                }
+                let Shape::Int(width, false) = l.1 else { continue };
+                for (sw, sshape) in &priority_shared {
+                    if *sshape == Shape::Int(width, false) {
+                        let pairs: Vec<(T, T)> = group
+                            .slots
+                            .iter()
+                            .filter_map(|k| Some((state.slots[*k].locals.get(name)?.0, *sw)))
+                            .collect();
+                        if pairs.len() == group.slots.len() {
+                            group.atoms.push(pairs.iter().map(|(x, y)| self.terms.eq(*x, *y)).collect());
+                            group.atoms.push(pairs.iter().map(|(x, y)| self.terms.cmp("bvult", *x, *y)).collect());
+                            group.atoms.push(pairs.iter().map(|(x, y)| self.terms.cmp("bvult", *y, *x)).collect());
+                        }
+                    }
+                }
+            }
+            // Priority 1c: slot index `u64` locals vs `read_arrays` `u64` cells (e.g., `pos == seq[pos % CAP]`, `pos + 1 == seq[pos % CAP]`).
+            for (name, l) in &state.slots[group.slots[0]].locals {
+                if name.starts_with("__") || name.contains(".unwrap") || l.1 != Shape::Int(64, false) || !own_index_names[group.slots[0]].contains(name) {
+                    continue;
+                }
+                let cell_count = own_read_cells[group.slots[0]].len();
+                if group.slots.iter().any(|&k| own_read_cells[k].len() != cell_count) {
+                    continue;
+                }
+                #[allow(clippy::needless_range_loop)]
+                for ci in 0..cell_count {
+                    let pairs: Vec<(T, T)> = group
+                        .slots
+                        .iter()
+                        .filter_map(|&k| Some((state.slots[k].locals.get(name)?.0, own_read_cells[k][ci])))
+                        .collect();
+                    if pairs.len() == group.slots.len() {
+                        group.atoms.push(pairs.iter().map(|(x, y)| self.terms.eq(*x, *y)).collect());
+                        group.atoms.push(pairs.iter().map(|(x, y)| self.terms.cmp("bvult", *x, *y)).collect());
+                        group.atoms.push(pairs.iter().map(|(x, y)| self.terms.cmp("bvult", *y, *x)).collect());
+                        let one = self.terms.bv(64, 1);
+                        group.atoms.push(
+                            pairs
+                                .iter()
+                                .map(|(x, y)| {
+                                    let xp1 = self.terms.bin("bvadd", *x, one);
+                                    self.terms.eq(xp1, *y)
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            // Priority 2: mailbox waiting flags, boolean-field waiting flags, behind flags.
             for (family, _) in system.world.mail.families.iter().enumerate().filter(|(_, f)| f.to == group.set) {
                 let total = system
                     .world
@@ -416,6 +1120,39 @@ impl Search<'_, '_> {
                     group.atoms.push(has);
                 }
             }
+            for b in &msg_flag_bools {
+                group.atoms.push(vec![*b; group.slots.len()]);
+            }
+            for b in &behind_bools {
+                group.atoms.push(vec![*b; group.slots.len()]);
+            }
+            // Priority 3: `own` vs `shared`.
+            for a in 0..own[group.slots[0]].len() {
+                let (_, shape) = own[group.slots[0]][a];
+                if shape == Shape::Bool {
+                    continue;
+                }
+                let of = |k: usize| own[k][a].0;
+                let outside = shared.iter().copied().chain(single.iter().filter(|k| !group.slots.contains(k)).flat_map(|k| own[*k].iter().copied()));
+                for other in outside.filter(|o| matches!((o.1, shape), (Shape::Int(w, _), Shape::Int(v, false)) if w == v)) {
+                    let pairs: Vec<(T, T)> = group.slots.iter().map(|k| (of(*k), other.0)).collect();
+                    group.atoms.push(pairs.iter().map(|(x, y)| self.terms.eq(*x, *y)).collect());
+                    group.atoms.push(pairs.iter().map(|(x, y)| self.terms.cmp("bvult", *x, *y)).collect());
+                    group.atoms.push(pairs.iter().map(|(x, y)| self.terms.cmp("bvult", *y, *x)).collect());
+                }
+            }
+            // Priority 4: shared vs shared comparisons (e.g., `next_block < blocks_written`, `dequeue_pos == enqueue_pos`).
+            for (i, (a, sa)) in shared.iter().enumerate() {
+                let Shape::Int(w, false) = *sa else { continue };
+                for (b, sb) in shared.iter().skip(i + 1) {
+                    if *sb == Shape::Int(w, false) {
+                        group.atoms.push(vec![self.terms.eq(*a, *b); group.slots.len()]);
+                        group.atoms.push(vec![self.terms.cmp("bvult", *a, *b); group.slots.len()]);
+                        group.atoms.push(vec![self.terms.cmp("bvult", *b, *a); group.slots.len()]);
+                    }
+                }
+            }
+            // Priority 5: own == literals, own vs own, shared == literals.
             for (a, (_, shape)) in own[group.slots[0]].iter().enumerate() {
                 if let Shape::Int(width, false) = *shape {
                     let of = |k: usize| own[k][a].0;
@@ -431,19 +1168,14 @@ impl Search<'_, '_> {
                     continue;
                 }
                 let of = |k: usize| own[k][a].0;
-                let mut others: Vec<Vec<(T, Shape)>> = Vec::new();
-                let outside = shared.iter().copied().chain(single.iter().filter(|k| !group.slots.contains(k)).flat_map(|k| own[*k].iter().copied()));
-                others.extend(outside.map(|w| vec![w; group.slots.len()]));
-                for (w, n) in &numbers {
-                    let n = self.terms.bv(*w, *n);
-                    others.push(vec![(n, Shape::Int(*w, false)); group.slots.len()]);
-                }
-                others.extend((0..own[group.slots[0]].len()).filter(|b| *b > a).map(|b| group.slots.iter().map(|k| own[*k][b]).collect()));
-                for other in others.into_iter().filter(|o| matches!((o[0].1, shape), (Shape::Int(w, _), Shape::Int(v, false)) if w == v)) {
-                    let pairs: Vec<(T, T)> = group.slots.iter().zip(&other).map(|(k, o)| (of(*k), o.0)).collect();
-                    group.atoms.push(pairs.iter().map(|(a, b)| self.terms.eq(*a, *b)).collect());
-                    group.atoms.push(pairs.iter().map(|(a, b)| self.terms.cmp("bvult", *a, *b)).collect());
-                    group.atoms.push(pairs.iter().map(|(a, b)| self.terms.cmp("bvult", *b, *a)).collect());
+                #[allow(clippy::needless_range_loop)]
+                for b in (a + 1)..own[group.slots[0]].len() {
+                    if matches!((own[group.slots[0]][b].1, shape), (Shape::Int(w, _), Shape::Int(v, false)) if w == v) {
+                        let pairs: Vec<(T, T)> = group.slots.iter().map(|k| (of(*k), own[*k][b].0)).collect();
+                        group.atoms.push(pairs.iter().map(|(x, y)| self.terms.eq(*x, *y)).collect());
+                        group.atoms.push(pairs.iter().map(|(x, y)| self.terms.cmp("bvult", *x, *y)).collect());
+                        group.atoms.push(pairs.iter().map(|(x, y)| self.terms.cmp("bvult", *y, *x)).collect());
+                    }
                 }
             }
             for (w, shape) in &shared {
@@ -459,35 +1191,456 @@ impl Search<'_, '_> {
         (groups, words)
     }
 
-    /// What one process has to itself: its locals, its index, and the cells of shared arrays that these
-    /// name.
-    fn own(&mut self, state: &View, k: usize) -> Vec<(T, Shape)> {
+    /// What one process has to itself: its locals, its index, and the cells of shared arrays (both
+    /// symbolic `Cells::Words` and fixed `Cells::Parts`) indexed by its locals or modular expressions.
+    /// Also returns the `Int(64, false)` cell expressions from `read_arrays` and index local names for Priority 1c atoms.
+    fn own(&mut self, state: &View, k: usize, steps: &[T], read_arrays: &BTreeSet<String>) -> (Vec<(T, Shape)>, Vec<T>, BTreeSet<String>) {
         let index = self.system.state.slots[k].index;
         let locals = state.slots[k].locals.iter().filter(|(n, l)| {
             !n.starts_with("__") && (!n.contains(".unwrap") || l.1 == Shape::Bool) && l.0 != index
         });
         let mut out: Vec<(T, Shape)> = locals.map(|(_, l)| *l).collect();
+        let mut read_cells: Vec<T> = Vec::new();
         let named = self.system.world.procs[self.system.state.slots[k].set].domain.is_some();
         let mut at: Vec<T> = out.iter().filter(|(_, s)| *s == Shape::Int(64, false)).map(|(t, _)| *t).collect();
         if named {
             out.push((index, Shape::Int(64, false)));
             at.insert(0, index);
         }
+        let set = self.system.state.slots[k].set;
         let system = self.system;
-        for (array, shape) in state.whole().iter().filter(|(n, _)| !hidden(system, n)).map(|(_, l)| *l).collect::<Vec<_>>() {
-            for at in &at {
-                out.push((self.terms.select(array, *at), shape));
+        let mut index_names: BTreeSet<String> = BTreeSet::new();
+        let mut direct_index_names: BTreeSet<String> = BTreeSet::new();
+        for loc in &system.locations[set] {
+            if let Some(op) = loc.accesses() {
+                if let Some(place) = op.place() {
+                    if let Some(toks) = &place.index {
+                        let single_ident = toks.len() == 1 && toks[0].is_ident();
+                        for tok in toks {
+                            if tok.is_ident()
+                                && matches!(state.slots[k].locals.get(&tok.text), Some((_, Shape::Int(64, false))))
+                            {
+                                index_names.insert(tok.text.clone());
+                                if single_ident {
+                                    direct_index_names.insert(tok.text.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut has_takes = false;
+        for (tset, _, x) in &system.witnesses.takes {
+            if *tset == set {
+                has_takes = true;
+                if matches!(state.slots[k].locals.get(x), Some((_, Shape::Int(64, false)))) {
+                    index_names.insert(x.clone());
+                }
+            }
+        }
+        if !has_takes {
+            for sname in &system.stepped[set] {
+                if matches!(state.slots[k].locals.get(sname), Some((_, Shape::Int(64, false)))) {
+                    index_names.insert(sname.clone());
+                }
+            }
+        }
+        let idx_at: Vec<T> = index_names
+            .iter()
+            .filter_map(|n| state.slots[k].locals.get(n).map(|(t, _)| *t))
+            .collect();
+        let direct_idx_terms: HashSet<T> = direct_index_names
+            .iter()
+            .filter_map(|n| state.slots[k].locals.get(n).map(|(t, _)| *t))
+            .collect();
+        let use_at: &[T] = if idx_at.is_empty() { &at } else { &idx_at };
+        let mut moduli: BTreeSet<T> = BTreeSet::new();
+        for (pname, pt, _) in &system.params {
+            if pname != super::super::response::ME && self.terms.width(*pt) == 64 {
+                moduli.insert(*pt);
+            }
+        }
+        for row in state.arrays.values() {
+            match &row.cells {
+                super::super::facts::Cells::Parts(parts) if !parts.is_empty() => {
+                    moduli.insert(self.terms.bv(64, parts.len() as u64));
+                }
+                super::super::facts::Cells::Words { len, .. } if self.terms.width(*len) == 64 => {
+                    moduli.insert(*len);
+                }
+                _ => {}
+            }
+        }
+        let _ = steps;
+        let extra_bases: Vec<T> = state
+            .globals
+            .iter()
+            .filter(|(n, (_, s))| !hidden(system, n) && !n.starts_with("__") && *s == Shape::Int(64, false))
+            .map(|(_, (t, _))| *t)
+            .collect();
+        for (path, row) in &state.arrays {
+            let Some(name) = path.strip_suffix("[]") else { continue };
+            if hidden(system, name) || name.starts_with("__") {
+                continue;
+            }
+            let is_read = read_arrays.contains(name);
+            if row.shape != Shape::Bool && !is_read {
+                continue;
+            }
+            let own_mod = match &row.cells {
+                super::super::facts::Cells::Parts(parts) if !parts.is_empty() => Some(self.terms.bv(64, parts.len() as u64)),
+                super::super::facts::Cells::Words { len, .. } if self.terms.width(*len) == 64 => Some(*len),
+                _ => None,
+            };
+            let mut idx_exprs: Vec<T> = Vec::new();
+            if let Some(m) = own_mod {
+                let pow2_mask = self.terms.as_bv(m).filter(|&v| v > 0 && v.is_power_of_two()).map(|v| v - 1);
+                for &x in use_at.iter().take(8) {
+                    let r = match pow2_mask {
+                        Some(mask) => {
+                            let mt = self.terms.bv(64, mask);
+                            self.terms.bin("bvand", x, mt)
+                        }
+                        None => self.terms.bin("bvurem", x, m),
+                    };
+                    if !idx_exprs.contains(&r) {
+                        idx_exprs.push(r);
+                    }
+                }
+            }
+            for &x in use_at {
+                if (own_mod.is_none() || direct_idx_terms.contains(&x)) && !idx_exprs.contains(&x) {
+                    idx_exprs.push(x);
+                }
+            }
+            if idx_at.is_empty() {
+                for &m in moduli.iter().take(4) {
+                    for &x in extra_bases.iter().take(8) {
+                        let r = self.terms.bin("bvurem", x, m);
+                        if !idx_exprs.contains(&r) {
+                            idx_exprs.push(r);
+                        }
+                    }
+                }
+            }
+            match &row.cells {
+                super::super::facts::Cells::Words { words, .. } => {
+                    for &idx in &idx_exprs {
+                        let cell = self.terms.select(*words, idx);
+                        out.push((cell, row.shape));
+                        if is_read && row.shape == Shape::Int(64, false) {
+                            read_cells.push(cell);
+                        }
+                    }
+                }
+                super::super::facts::Cells::Parts(parts) if !parts.is_empty() && parts.len() <= 8 => {
+                    for &idx in &idx_exprs {
+                        let mut val = *parts.last().unwrap();
+                        for (pos, part) in parts.iter().enumerate().rev().skip(1) {
+                            let pos_bv = self.terms.bv(64, pos as u64);
+                            let hit = self.terms.eq(idx, pos_bv);
+                            val = self.terms.ite(hit, *part, val);
+                        }
+                        out.push((val, row.shape));
+                        if is_read && row.shape == Shape::Int(64, false) {
+                            read_cells.push(val);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (out, read_cells, index_names)
+    }
+
+    /// Extracts clean-token / clean-message phase predicates from `forall ... in waiting` lemmas
+    /// over non-symbolic process sets.
+    fn clean_specs(&self) -> Vec<CleanSpec> {
+        let mut out = Vec::new();
+        if self.system.world.procs.iter().any(|p| p.symbolic) {
+            return out;
+        }
+        let split_top_or = |toks: &[crate::lexer::Token]| -> Vec<Vec<crate::lexer::Token>> {
+            let mut parts = Vec::new();
+            let (mut depth, mut start) = (0i32, 0usize);
+            for (i, t) in toks.iter().enumerate() {
+                match t.text.as_str() {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    "||" if depth == 0 => {
+                        parts.push(toks[start..i].to_vec());
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            parts.push(toks[start..].to_vec());
+            parts
+        };
+        let strip_parens = |mut toks: Vec<crate::lexer::Token>| -> Vec<crate::lexer::Token> {
+            loop {
+                if toks.len() < 2 || !toks[0].is("(") || !toks[toks.len() - 1].is(")") {
+                    return toks;
+                }
+                let mut depth = 0i32;
+                let mut wraps = true;
+                for (i, t) in toks.iter().enumerate() {
+                    if t.is("(") { depth += 1; } else if t.is(")") { depth -= 1; }
+                    if depth == 0 && i + 1 < toks.len() { wraps = false; break; }
+                }
+                if wraps {
+                    toks = toks[1..toks.len() - 1].to_vec();
+                } else {
+                    return toks;
+                }
+            }
+        };
+        let extract_clean_body = |body: &[crate::lexer::Token]| -> Option<(String, Vec<crate::ast::Tokens>)> {
+            let disj = split_top_or(body);
+            if disj.len() < 2 {
+                return None;
+            }
+            let first = strip_parens(disj[0].clone());
+            if first.len() != 1 || !first[0].is_ident() {
+                return None;
+            }
+            let stain = first[0].text.clone();
+            let last = strip_parens(disj.last()?.clone());
+            // Split top-level `&&` inside the final disjunct and keep the last conjunct (the sum check).
+            let mut depth = 0i32;
+            let mut last_and = None;
+            for (i, t) in last.iter().enumerate() {
+                match t.text.as_str() {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    "&&" if depth == 0 => last_and = Some(i),
+                    _ => {}
+                }
+            }
+            let tail_eq = match last_and {
+                Some(i) => last[i + 1..].to_vec(),
+                None => last.clone(),
+            };
+            if !tail_eq.iter().any(|t| t.is("==")) {
+                return None;
+            }
+            let below_any = (disj.len() >= 3)
+                .then(|| strip_parens(disj[1].clone()))
+                .filter(|toks| toks.iter().any(|t| t.is("..=")) && toks.windows(2).any(|w| w[0].is(".") && w[1].is("any")));
+            let mut bodies = Vec::new();
+            if let Some(below) = below_any {
+                let comp_range = last.windows(2).position(|w| w[0].is(".") && (w[1].is("all") || w[1].is("map"))).and_then(|dot_pos| {
+                    let close_pos = dot_pos.checked_sub(1)?;
+                    if !last[close_pos].is(")") {
+                        return None;
+                    }
+                    let mut d = 0i32;
+                    for j in (0..=close_pos).rev() {
+                        if last[j].is(")") {
+                            d += 1;
+                        } else if last[j].is("(") {
+                            d -= 1;
+                            if d == 0 {
+                                return Some(last[j + 1..close_pos].to_vec());
+                            }
+                        }
+                    }
+                    None
+                });
+                if let (Some(comp), Some(any_dot)) = (comp_range, below.windows(2).position(|w| w[0].is(".") && w[1].is("any"))) {
+                    if let Some(close_pos) = any_dot.checked_sub(1).filter(|&p| below[p].is(")")) {
+                        let mut d = 0i32;
+                        let mut open_pos = None;
+                        for j in (0..=close_pos).rev() {
+                            if below[j].is(")") {
+                                d += 1;
+                            } else if below[j].is("(") {
+                                d -= 1;
+                                if d == 0 {
+                                    open_pos = Some(j);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(open) = open_pos {
+                            let mut above_any = below[..=open].to_vec();
+                            above_any.extend(comp);
+                            above_any.extend_from_slice(&below[close_pos..]);
+                            if let Ok(toks) = crate::lexer::lex(&format!("!({})", crate::lexer::render(&above_any))) {
+                                bodies.push(toks);
+                            }
+                        }
+                    }
+                }
+                let mut neg_mids: Vec<String> = Vec::new();
+                for mid in &disj[1..disj.len() - 1] {
+                    let m = strip_parens(mid.clone());
+                    neg_mids.push(format!("!({})", crate::lexer::render(&m)));
+                }
+                let clean_text = if neg_mids.is_empty() {
+                    format!("!{stain} && ({})", crate::lexer::render(&tail_eq))
+                } else {
+                    format!("!{stain} && {} && ({})", neg_mids.join(" && "), crate::lexer::render(&tail_eq))
+                };
+                bodies.push(crate::lexer::lex(&clean_text).ok()?);
+            } else {
+                let mut neg_mids: Vec<String> = Vec::new();
+                for mid in &disj[1..disj.len() - 1] {
+                    let m = strip_parens(mid.clone());
+                    neg_mids.push(format!("!({})", crate::lexer::render(&m)));
+                }
+                let clean_text = if neg_mids.is_empty() {
+                    format!("!{stain} && ({})", crate::lexer::render(&tail_eq))
+                } else {
+                    format!("!{stain} && {} && ({})", neg_mids.join(" && "), crate::lexer::render(&tail_eq))
+                };
+                bodies.push(crate::lexer::lex(&clean_text).ok()?);
+            }
+            Some((stain, bodies))
+        };
+        for sent in self.goals.iter().filter(|g| g.lemma) {
+            let expr = sent.expr;
+            let line = expr.first().map_or(1, |t| t.line);
+            if expr.len() < 4 || !expr[0].is(crate::messages::MACRO) || !expr[1].is("!") || !expr[2].is("(") {
+                continue;
+            }
+            let Some(close) = crate::sugar::matching_close(expr, 2) else { continue };
+            let Some(asked) = crate::messages::Asked::read(&expr[3..close], line) else { continue };
+            if asked.how != crate::messages::How::Forall || asked.seen != crate::messages::Seen::Waiting {
+                continue;
+            }
+            let Some((stain, sent_clean_bodies)) = extract_clean_body(&asked.body) else {
+                continue;
+            };
+            let (mut depth, mut semis, mut semi4) = (0i32, 0usize, None);
+            for (i, t) in expr[3..close].iter().enumerate() {
+                match t.text.as_str() {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    ";" if depth == 0 => {
+                        semis += 1;
+                        if semis == 4 {
+                            semi4 = Some(3 + i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(semi4) = semi4 else { continue };
+            for held in self.goals.iter().filter(|g| g.lemma) {
+                let hexpr = held.expr;
+                if hexpr.iter().any(|t| t.is(crate::messages::MACRO)) {
+                    continue;
+                }
+                let Some(arm_idx) = hexpr.windows(2).position(|w| w[0].is("=>") && w[1].is(&stain)) else { continue };
+                let mut hdepth = 0i32;
+                let Some(comma_idx) = hexpr[arm_idx + 1..].iter().position(|t| {
+                    match t.text.as_str() {
+                        "(" | "[" | "{" => { hdepth += 1; false }
+                        ")" | "]" | "}" => { hdepth -= 1; false }
+                        "," => hdepth == 0,
+                        _ => false,
+                    }
+                }).map(|i| arm_idx + 1 + i) else { continue };
+                let hbody = &hexpr[arm_idx + 1..comma_idx];
+                let Some((hstain, held_clean_bodies)) = extract_clean_body(hbody) else {
+                    continue;
+                };
+                if hstain != stain || held_clean_bodies.len() != sent_clean_bodies.len() {
+                    continue;
+                }
+                for (clean_sent_body, clean_held_body) in sent_clean_bodies.iter().zip(held_clean_bodies) {
+                    let mut sent_clean = expr[..=semi4].to_vec();
+                    for mut t in clean_sent_body.clone() {
+                        t.line = line;
+                        sent_clean.push(t);
+                    }
+                    sent_clean.extend_from_slice(&expr[close..]);
+                    let mut held_clean = hexpr[..arm_idx + 1].to_vec();
+                    for mut t in clean_held_body {
+                        t.line = line;
+                        held_clean.push(t);
+                    }
+                    held_clean.extend_from_slice(&hexpr[comma_idx..]);
+                    out.push(CleanSpec { held: held_clean, sent: sent_clean });
+                }
+                break;
             }
         }
         out
     }
 
     /// Every state of small instances in which an answer is due.
-    fn sample(&mut self, groups: &mut [Group], able: &[T], words: &[Counter]) -> Result<Option<Sample>, Halt> {
+    fn sample(&mut self, groups: &mut [Group], able: &[T], words: &[Counter], cleans: &[CleanSpec]) -> Result<Option<Sample>, Halt> {
         let system = self.system;
         let now = view(&self.terms, &system.state);
         let Some(due) = now.globals.get(LATE).map(|l| l.0) else { return Ok(None) };
         let every = || system.transitions.iter().chain(&system.mirrored);
+        type CleanEval = (T, T, usize, Vec<T>);
+        let terms_snapshot_cleans: Vec<Option<CleanEval>> = cleans
+            .iter()
+            .map(|spec| {
+                let hline = spec.held.first().map_or(1, |t| t.line);
+                let sline = spec.sent.first().map_or(1, |t| t.line);
+                let mut eh = super::super::eval::Eval::new(&system.world, &mut self.terms, system.state.clone());
+                let hv = eh.predicate(&spec.held, hline).ok()?;
+                let ht = eh.truth(hv, hline).ok()?;
+                let mut es = super::super::eval::Eval::new(&system.world, &mut self.terms, system.state.clone());
+                let sv = es.predicate(&spec.sent, sline).ok()?;
+                let st = es.truth(sv, sline).ok()?;
+                if es.msg_keys.len() != 1 {
+                    return None;
+                }
+                let (fam, key) = es.msg_keys.pop()?;
+                Some((ht, st, fam, key))
+            })
+            .collect();
+        let channels: Vec<(usize, usize, usize)> = {
+            let mut ch = Vec::new();
+            for (r, rs) in system.state.slots.iter().enumerate() {
+                if system.world.procs[rs.set].symbolic || !system.fair[rs.set] {
+                    continue;
+                }
+                for (f, fam) in system.world.mail.families.iter().enumerate() {
+                    if !fam.signed || fam.to != rs.set {
+                        continue;
+                    }
+                    let has_trk = system
+                        .world
+                        .mail
+                        .tracked
+                        .iter()
+                        .any(|t| (t.family, t.seen, t.keep.as_slice()) == (f, super::super::mail::Seen::Waiting, &[0, 1, 2]));
+                    if !has_trk {
+                        continue;
+                    }
+                    for (s, ss) in system.state.slots.iter().enumerate() {
+                        if !system.world.procs[ss.set].symbolic && fam.senders.contains(&ss.set) {
+                            ch.push((r, s, f));
+                        }
+                    }
+                }
+            }
+            ch
+        };
+        let channel_maps: Vec<(T, T, u64, T)> = channels
+            .iter()
+            .filter_map(|&(r, s, f)| {
+                let trk = system
+                    .world
+                    .mail
+                    .tracked
+                    .iter()
+                    .position(|t| (t.family, t.seen, t.keep.as_slice()) == (f, super::super::mail::Seen::Waiting, &[0, 1, 2]))?;
+                let map = match system.state.globals.get(&system.world.mail.name(&system.world, trk)) {
+                    Some(super::super::eval::Val::Map(m)) => *m,
+                    _ => return None,
+                };
+                Some((map, system.state.slots[r].index, system.state.slots[s].set as u64, system.state.slots[s].index))
+            })
+            .collect();
         let terms = &self.terms;
         let vars = leaves(&now, &now, &system.state);
         let first = leaves(&now, &view(terms, &system.init), &system.init);
@@ -508,21 +1661,106 @@ impl Search<'_, '_> {
                 Sort::Map(_) => Value::Table(Arc::default(), 0),
             }
         };
-        let mut out = Sample { whole: Vec::new(), at: Vec::new(), able: Vec::new(), edges: Vec::new(), words: Vec::new(), stand: Vec::new() };
+        let mut out = Sample {
+            whole: Vec::new(),
+            at: Vec::new(),
+            able: Vec::new(),
+            edges: Vec::new(),
+            words: Vec::new(),
+            cleans: Vec::new(),
+            channels,
+            channel_counts: Vec::new(),
+            stand: Vec::new(),
+        };
         let mut says: Vec<Vec<Vec<Vec<bool>>>> = groups.iter().map(|_| Vec::new()).collect();
         let me = system.world.me.as_ref().map(|m| m.0);
         let mut memo = Memo::new(terms.len());
         let most = STATES;
         #[cfg(test)]
         let most = if super::super::is_blind() { BLIND[terms.len() % BLIND.len()] } else { most };
+        // Build small-first parameter schedules before `(given, given + 1)` so bounded instances
+        // finish completely without hitting `STATES`.
+        let mut param_schedules: Vec<(Vec<(T, u64)>, usize)> = Vec::new();
+        let mut seen_sched: HashSet<(Vec<u64>, usize)> = HashSet::new();
+        let base_params: Vec<(T, u64)> = {
+            let mut v = Vec::new();
+            for (name, t, given) in system.params.iter().filter(|(_, t, _)| Some(*t) != me) {
+                let Some(val) = given.filter(|val| *val < u64::MAX - 1 || name.is_empty()) else { return Ok(None) };
+                v.push((*t, val));
+            }
+            v
+        };
+        let mut push_sched = |vals: Vec<(T, u64)>, role: usize| {
+            let key: Vec<u64> = vals.iter().map(|(_, v)| *v).collect();
+            if seen_sched.insert((key, role)) {
+                param_schedules.push((vals, role));
+            }
+        };
+        #[cfg(test)]
+        let add_small = !super::super::is_blind();
+        #[cfg(not(test))]
+        let add_small = true;
+        if add_small {
+            // Try the smallest constraint-satisfying instances first (stop once we have a complete graph
+            // covering at least one 2-iteration schedule so loops show their back-edges).
+            let mut small_candidates: Vec<Vec<(T, u64)>> = Vec::new();
+            if base_params.len() <= 4 {
+                fn cartesian(base: &[(T, u64)], idx: usize, cur: &mut Vec<(T, u64)>, out: &mut Vec<Vec<(T, u64)>>) {
+                    if idx == base.len() {
+                        out.push(cur.clone());
+                        return;
+                    }
+                    let (t, max_v) = base[idx];
+                    for v in [0u64, 1, 2] {
+                        if v <= max_v {
+                            cur.push((t, v));
+                            cartesian(base, idx + 1, cur, out);
+                            cur.pop();
+                        }
+                    }
+                }
+                let mut cur = Vec::with_capacity(base_params.len());
+                cartesian(&base_params, 0, &mut cur, &mut small_candidates);
+            } else {
+                for target in [0u64, 1, 2] {
+                    for i in 0..base_params.len() {
+                        if target < base_params[i].1 {
+                            let mut lowered = base_params.clone();
+                            lowered[i].1 = target;
+                            small_candidates.push(lowered);
+                        }
+                    }
+                }
+                for target in [0u64, 1, 2] {
+                    small_candidates.push(base_params.iter().map(|&(t, v)| (t, v.min(target))).collect());
+                }
+            }
+            small_candidates.sort_by_key(|vals| {
+                (vals.iter().map(|(_, v)| *v).sum::<u64>(), vals.iter().map(|(_, v)| *v).max().unwrap_or(0))
+            });
+            for vals in small_candidates {
+                push_sched(vals, 0);
+            }
+        }
         for (more, role) in [(0, 0), (0, 1), (1, 1), (1, 0), (0, 2), (1, 2)] {
-            if role > 0 && me.is_none() && more == 0 {
+            if role > 0 && me.is_none() {
                 continue;
             }
+            let bumped: Vec<(T, u64)> = base_params.iter().map(|&(t, v)| (t, v + more)).collect();
+            push_sched(bumped, role);
+        }
+        let need_two = base_params.iter().any(|(_, v)| *v >= 2);
+        let mut has_two = !need_two;
+        let mut complete_runs = 0usize;
+        let mut total_states = 0usize;
+        for (vals, role) in param_schedules {
+            let sched_has_two = vals.iter().any(|(_, v)| *v >= 2);
+            if total_states >= most || (complete_runs >= 2 && has_two && me.is_none()) {
+                break;
+            }
             let mut fixed = Env::default();
-            for (name, t, given) in system.params.iter().filter(|(_, t, _)| Some(*t) != me) {
-                let Some(v) = given.filter(|v| *v < u64::MAX - 1 || name.is_empty()) else { return Ok(None) };
-                fixed.insert(*t, Value::Word(v + more));
+            for (t, v) in vals {
+                fixed.insert(t, Value::Word(v));
             }
             let mut missing = false;
             for set in 0..system.world.procs.len() {
@@ -578,7 +1816,7 @@ impl Search<'_, '_> {
             // The number of a state among those of the sample, if an answer is due there.
             let mut seen: HashMap<Vec<Option<Value>>, Option<usize>> = HashMap::new();
             let mut queue = VecDeque::from([start.clone()]);
-            let mut keep = |out: &mut Sample, memo: &mut Memo, pick: &mut dyn FnMut(Sort) -> Value| {
+            let mut keep = |out: &mut Sample, memo: &mut Memo, pick: &mut dyn FnMut(Sort) -> Value, state_vals: &[Option<Value>]| {
                 if terms.word(due, memo, pick) == 0 {
                     return None;
                 }
@@ -586,51 +1824,158 @@ impl Search<'_, '_> {
                 out.at.push(system.state.slots.iter().map(|s| slot(s, memo, pick)).collect());
                 out.able.push(able.iter().map(|t| terms.word(*t, memo, pick) == 1).collect());
                 out.words.push(words.iter().map(|c| terms.word(c.word, memo, pick)).collect());
+                let mut clean_vals = Vec::with_capacity(terms_snapshot_cleans.len());
+                for c in &terms_snapshot_cleans {
+                    let dirty = match c {
+                        None => 0u64,
+                        Some((ht, st, fam, key)) => {
+                            let held_ok = terms.word(*ht, memo, pick) == 1;
+                            if !held_ok {
+                                1
+                            } else {
+                                let map_t = system.world.mail.map(&system.state, super::super::mail::Seen::Waiting, *fam);
+                                let mut all_ok = true;
+                                if let Some(Value::Table(rows, _)) = memo.get(map_t) {
+                                    let rows = rows.clone();
+                                    for (row, &cnt) in &*rows {
+                                        if cnt == 0 || row.len() != key.len() {
+                                            continue;
+                                        }
+                                        let mut cm = Memo::new(terms.len());
+                                        fixed.iter().for_each(|(t, v)| cm.put(*t, v.clone()));
+                                        vars.iter().zip(state_vals).filter_map(|(var, v)| Some(((*var)?, v.clone()?))).for_each(|(t, v)| cm.put(t, v));
+                                        for (kt, rv) in key.iter().zip(row) {
+                                            cm.put(*kt, Value::Word(*rv));
+                                        }
+                                        if terms.word(*st, &mut cm, pick) == 0 {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                u64::from(!all_ok)
+                            }
+                        }
+                    };
+                    clean_vals.push(dirty);
+                }
+                out.cleans.push(clean_vals);
+                let ch_counts: Vec<u64> = channel_maps
+                    .iter()
+                    .map(|&(map_t, r_idx, s_set, s_idx)| {
+                        let r_v = terms.word(r_idx, memo, pick);
+                        let s_v = terms.word(s_idx, memo, pick);
+                        match memo.get(map_t) {
+                            Some(Value::Table(rows, default)) => rows.get(&vec![r_v, s_set, s_v]).copied().unwrap_or(default),
+                            _ => 0,
+                        }
+                    })
+                    .collect();
+                out.channel_counts.push(ch_counts);
                 out.whole.push(false);
                 for (says, group) in says.iter_mut().zip(groups.iter()) {
                     says.push((0..group.slots.len()).map(|k| group.atoms.iter().map(|a| terms.word(a[k], memo, pick) == 1).collect()).collect());
                 }
                 Some(out.at.len() - 1)
             };
-            let n = keep(&mut out, &mut memo, &mut pick);
-            seen.insert(start, n);
-            while let Some(state) = queue.pop_front() {
-                let from = seen[&state];
-                if seen.len() >= most || out.edges.len() >= EDGES {
-                    break;
+            let n = keep(&mut out, &mut memo, &mut pick, &start);
+            seen.insert(start.clone(), n);
+            let sched_start_states = out.at.len();
+            let mut hit_cap = false;
+            let mut node_states: HashMap<usize, Vec<Option<Value>>> = HashMap::new();
+            if let Some(idx) = n {
+                node_states.insert(idx, start.clone());
+            }
+            type KeepFn<'a> = dyn FnMut(&mut Sample, &mut Memo, &mut dyn FnMut(Sort) -> Value, &[Option<Value>]) -> Option<usize> + 'a;
+            let expand_step = |state: &[Option<Value>],
+                               from: Option<usize>,
+                               record_edges: bool,
+                               memo: &mut Memo,
+                               out: &mut Sample,
+                               seen: &mut HashMap<Vec<Option<Value>>, Option<usize>>,
+                               node_states: &mut HashMap<usize, Vec<Option<Value>>>,
+                               mut queue: Option<&mut VecDeque<Vec<Option<Value>>>>,
+                               pick: &mut dyn FnMut(Sort) -> Value,
+                               keep: &mut KeepFn<'_>|
+             -> Vec<Vec<Option<Value>>> {
+                let mut succs = Vec::new();
+                if record_edges {
+                    if let Some(from) = from {
+                        out.whole[from] = true;
+                    }
                 }
-                if let Some(from) = from {
-                    out.whole[from] = true;
-                }
-                show(&state, &mut memo);
+                show(state, memo);
                 let mark = memo.mark();
                 for (step, after) in &steps {
-                    if step.arrival.is_some() {
-                        let arrivals = super::messages::arrivals(step, system, &memo, terms);
+                    if let Some(arr) = &step.arrival {
+                        let arrivals = super::messages::arrivals(step, system, memo, terms);
                         for arrival in arrivals {
                             memo.back(mark);
-                            for (t, v) in arrival {
+                            for &(t, v) in &arrival {
                                 memo.put(t, Value::Word(v));
                             }
+                            let recv_from = {
+                                let took = terms.as_bool(arr.took) == Some(true)
+                                    || arrival.iter().any(|&(t, v)| t == arr.took && v == 1);
+                                if !took {
+                                    None
+                                } else {
+                                    let picked_choice = if arr.choices.len() == 1 {
+                                        arr.choices.first()
+                                    } else {
+                                        arr.choices.iter().find(|c| match c.tag {
+                                            Some((tag_t, tag_v)) => {
+                                                arrival
+                                                    .iter()
+                                                    .find(|(at, _)| *at == tag_t)
+                                                    .map(|(_, v)| *v)
+                                                    .unwrap_or_else(|| terms.word(tag_t, memo, pick))
+                                                    == tag_v
+                                            }
+                                            None => true,
+                                        })
+                                    };
+                                    picked_choice.and_then(|c| {
+                                        let set_v = c.words.iter().find(|(p, _)| *p == 1).and_then(|(_, t)| arrival.iter().find(|(at, _)| at == t).map(|(_, v)| *v));
+                                        let idx_v = c.words.iter().find(|(p, _)| *p == 2).and_then(|(_, t)| arrival.iter().find(|(at, _)| at == t).map(|(_, v)| *v));
+                                        set_v.zip(idx_v).and_then(|(sv, iv)| {
+                                            let s = system.state.slots.iter().position(|s| {
+                                                !system.world.procs[s.set].symbolic
+                                                    && s.set as u64 == sv
+                                                    && terms.word(s.index, memo, pick) == iv
+                                            })?;
+                                            Some((s, c.family))
+                                        })
+                                    })
+                                }
+                            };
                             let mut choose = |s: Sort| pick(s);
-                            let runs = step.when.iter().all(|t| terms.word(*t, &mut memo, &mut choose) == 1)
-                                && !step.sites.iter().any(|s| s.kind.ends() && terms.word(s.when, &mut memo, &mut choose) == 1);
+                            let runs = step.when.iter().all(|t| terms.word(*t, memo, &mut choose) == 1)
+                                && !step.sites.iter().any(|s| s.kind.ends() && terms.word(s.when, memo, &mut choose) == 1);
                             if runs {
-                                let next: Vec<Option<Value>> = after.iter().map(|t| t.map(|t| terms.value(t, &mut memo, &mut choose))).collect();
+                                let next: Vec<Option<Value>> = after.iter().map(|t| t.map(|t| terms.value(t, memo, &mut choose))).collect();
                                 let to = match seen.get(&next) {
                                     Some(to) => *to,
                                     None => {
                                         let mut there = Memo::new(terms.len());
                                         show(&next, &mut there);
-                                        let to = keep(&mut out, &mut there, &mut choose);
+                                        let to = keep(out, &mut there, &mut choose, &next);
                                         seen.insert(next.clone(), to);
-                                        queue.push_back(next);
+                                        if let Some(idx) = to {
+                                            node_states.insert(idx, next.clone());
+                                        }
+                                        if let Some(q) = queue.as_deref_mut() {
+                                            q.push_back(next.clone());
+                                        }
                                         to
                                     }
                                 };
-                                if let (Some(from), Some(to)) = (from, to) {
-                                    out.edges.push(Edge { from, to, slot: step.slot });
+                                if record_edges {
+                                    if let (Some(from), Some(to)) = (from, to) {
+                                        out.edges.push(Edge { from, to, slot: step.slot, recv_from });
+                                    }
                                 }
+                                succs.push(next);
                             }
                         }
                         continue;
@@ -642,30 +1987,99 @@ impl Search<'_, '_> {
                             drew = true;
                             pick(s)
                         };
-                        let runs = step.when.iter().all(|t| terms.word(*t, &mut memo, &mut choose) == 1) && !step.sites.iter().any(|s| s.kind.ends() && terms.word(s.when, &mut memo, &mut choose) == 1);
+                        let runs = step.when.iter().all(|t| terms.word(*t, memo, &mut choose) == 1) && !step.sites.iter().any(|s| s.kind.ends() && terms.word(s.when, memo, &mut choose) == 1);
                         if runs {
-                            let next: Vec<Option<Value>> = after.iter().map(|t| t.map(|t| terms.value(t, &mut memo, &mut choose))).collect();
+                            let next: Vec<Option<Value>> = after.iter().map(|t| t.map(|t| terms.value(t, memo, &mut choose))).collect();
                             let to = match seen.get(&next) {
                                 Some(to) => *to,
                                 None => {
                                     let mut there = Memo::new(terms.len());
                                     show(&next, &mut there);
-                                    let to = keep(&mut out, &mut there, &mut choose);
+                                    let to = keep(out, &mut there, &mut choose, &next);
                                     seen.insert(next.clone(), to);
-                                    queue.push_back(next);
+                                    if let Some(idx) = to {
+                                        node_states.insert(idx, next.clone());
+                                    }
+                                    if let Some(q) = queue.as_deref_mut() {
+                                        q.push_back(next.clone());
+                                    }
                                     to
                                 }
                             };
-                            if let (Some(from), Some(to)) = (from, to) {
-                                out.edges.push(Edge { from, to, slot: step.slot });
+                            if record_edges {
+                                if let (Some(from), Some(to)) = (from, to) {
+                                    out.edges.push(Edge { from, to, slot: step.slot, recv_from: None });
+                                }
                             }
+                            succs.push(next);
                         }
                         if !drew {
                             break;
                         }
                     }
                 }
-                self.meter.charge(memo.work())?;
+                succs
+            };
+            while let Some(state) = queue.pop_front() {
+                let from = seen[&state];
+                if seen.len() >= most || out.edges.len() >= EDGES || total_states + seen.len() >= most * 2 {
+                    hit_cap = true;
+                    break;
+                }
+                expand_step(&state, from, true, &mut memo, &mut out, &mut seen, &mut node_states, Some(&mut queue), &mut pick, &mut keep);
+                self.meter.charge(20)?;
+            }
+            if hit_cap {
+                let frontier: Vec<Vec<Option<Value>>> = if !queue.is_empty() {
+                    queue.iter().cloned().collect()
+                } else {
+                    let unexpanded: Vec<Vec<Option<Value>>> = node_states
+                        .iter()
+                        .filter(|&(&idx, _)| !out.whole[idx])
+                        .map(|(_, st)| st.clone())
+                        .collect();
+                    if unexpanded.is_empty() { vec![start.clone()] } else { unexpanded }
+                };
+                let playout_start = out.at.len();
+                let mut prng = 0x517c_c1b7_2722_0a95u64;
+                for pi in 0..128 {
+                    if out.at.len().saturating_sub(playout_start) >= 4000 || out.edges.len() >= EDGES {
+                        break;
+                    }
+                    prng ^= prng << 13;
+                    prng ^= prng >> 7;
+                    prng ^= prng << 17;
+                    let mut cur = if pi % 4 == 0 {
+                        start.clone()
+                    } else {
+                        frontier[(pi * 97 + (prng as usize)) % frontier.len()].clone()
+                    };
+                    for _ in 0..160 {
+                        let Some(&Some(from)) = seen.get(&cur) else { break };
+                        let record = !out.whole[from];
+                        let succs = expand_step(&cur, Some(from), record, &mut memo, &mut out, &mut seen, &mut node_states, None, &mut pick, &mut keep);
+                        self.meter.charge(20)?;
+                        if succs.is_empty() || out.at.len().saturating_sub(playout_start) >= 4000 || out.edges.len() >= EDGES {
+                            break;
+                        }
+                        prng ^= prng << 13;
+                        prng ^= prng >> 7;
+                        prng ^= prng << 17;
+                        let non_self: Vec<&Vec<Option<Value>>> = succs.iter().filter(|s| **s != cur).collect();
+                        let pool = if non_self.is_empty() { &succs.iter().collect::<Vec<_>>()[..] } else { &non_self[..] };
+                        let chosen = pool[(prng as usize) % pool.len()].clone();
+                        cur = chosen;
+                    }
+                }
+            }
+            let _ = node_states;
+            let added = out.at.len().saturating_sub(sched_start_states);
+            total_states += added;
+            if !hit_cap && added >= 20 {
+                complete_runs += 1;
+                if sched_has_two {
+                    has_two = true;
+                }
             }
         }
         for (says, group) in says.iter_mut().zip(groups) {
@@ -722,8 +2136,12 @@ impl Search<'_, '_> {
             }
             let roots: Vec<T> = given.iter().copied().chain([p_next]).collect();
             let mover = system.stops.iter().find(|s| (s.slot, s.from) == (step.slot, step.from));
-            given.extend(self.around(&system.state, mover, known, &roots, overflow, &mut Keys::new())?);
-            given.extend(self.around(&step.next, None, known, &roots, overflow, &mut Keys::new())?);
+            let mut keys = Keys::new();
+            for choice in step.arrival.iter().flat_map(|a| &a.choices) {
+                keys.entry(super::super::mail::group(choice.family)).or_default().push(choice.key.clone());
+            }
+            given.extend(self.around(&system.state, mover, known, &roots, overflow, &mut keys)?);
+            given.extend(self.around(&step.next, None, known, &roots, overflow, &mut keys)?);
             let mut z3 = self.solver()?;
             let lost = self.unproved(&mut z3, &given, &[(0, p_next)]);
             self.solvers.lock().unwrap().push(z3);
@@ -737,7 +2155,17 @@ impl Search<'_, '_> {
     }
 
     /// Why the solver does not show that the measure falls, or nothing if it does.
-    fn falls(&mut self, known: &Known<'_>, overflow: Overflow, groups: &[Group], able: &[T], (levels, helpers): (&[Level], &[Helpers]), waits_facts: &[T]) -> Result<Falls, Halt> {
+    #[allow(clippy::too_many_arguments)]
+    fn falls(
+        &mut self,
+        known: &Known<'_>,
+        overflow: Overflow,
+        groups: &[Group],
+        able: &[T],
+        (levels, helpers, recv_helpers): (&[Level], &[Helpers], &[ReceiveHelper]),
+        cleans: &[CleanSpec],
+        waits_facts: &[T],
+    ) -> Result<Falls, Halt> {
         let system = self.system;
         let state = view(&self.terms, &system.state);
         let vars = leaves(&state, &state, &system.state);
@@ -753,16 +2181,17 @@ impl Search<'_, '_> {
             s.terms.and(&parts)
         };
         // The numbers of a level, each with the slot whose process has to exist.
-        let mut numbers: Vec<Vec<(Option<usize>, T)>> = Vec::new();
+        type LevelNumbers = Vec<(Option<usize>, T)>;
+        let mut numbers: Vec<Option<LevelNumbers>> = Vec::new();
         for level in levels {
             numbers.push(match level {
-                Level::Word(t, None) => vec![(None, *t)],
+                Level::Word(t, None) => Some(vec![(None, *t)]),
                 Level::Word(t, Some((slot, places))) => {
                     let any: Vec<T> = places.iter().map(|at| self.terms.bv(16, *at)).collect();
                     let any: Vec<T> = any.into_iter().map(|at| self.terms.eq(slots[*slot].pc, at)).collect();
                     let there = self.terms.or(&any);
                     let zero = self.terms.bv(self.terms.width(*t), 0);
-                    vec![(None, self.terms.ite(there, *t, zero))]
+                    Some(vec![(None, self.terms.ite(there, *t, zero))])
                 }
                 Level::Table(table) => {
                     let mut all = Vec::new();
@@ -775,8 +2204,9 @@ impl Search<'_, '_> {
                         }
                         all.push((Some(*slot), rank));
                     }
-                    all
+                    Some(all)
                 }
+                Level::Clean(_) => None,
             });
         }
         // Whether a slot holds a helper, one term for each kind of them.
@@ -790,10 +2220,70 @@ impl Search<'_, '_> {
             }
             helps.push(all);
         }
+        // Guards and return ranks for strong per-sender receive helpers (pairwise-FIFO, fair receiver).
+        let recv_nus: Vec<T> = recv_helpers
+            .iter()
+            .map(|rh| {
+                let pc = slots[rh.receiver].pc;
+                let mut rank = self.terms.bv(16, u16::MAX as u64);
+                for (&loc_pc, &r) in &rh.return_ranks {
+                    let at = self.terms.bv(16, loc_pc);
+                    let here = self.terms.eq(pc, at);
+                    let val = self.terms.bv(16, r);
+                    rank = self.terms.ite(here, val, rank);
+                }
+                rank
+            })
+            .collect();
+        let max16 = self.terms.bv(16, u16::MAX as u64);
+        let recv_guards: Vec<T> = recv_helpers
+            .iter()
+            .enumerate()
+            .filter_map(|(n, rh)| {
+                let r_set = slots[rh.receiver].set;
+                if !system.fair[r_set] || !system.world.mail.families[rh.family].signed {
+                    return None;
+                }
+                let zero_pcs: Vec<u64> = rh.return_ranks.iter().filter(|&(_, &r)| r == 0).map(|(&pc, _)| pc).collect();
+                if zero_pcs.is_empty() {
+                    return None;
+                }
+                for pc in zero_pcs {
+                    let loc = system.locations[r_set].get(pc as usize)?;
+                    let (defers, _) = loc.receive()?;
+                    let mut e = super::super::eval::Eval::new(&system.world, &mut self.terms, system.state.clone());
+                    if !e.never_deferred(rh.family, defers, loc.line) {
+                        return None;
+                    }
+                }
+                let trk = system
+                    .world
+                    .mail
+                    .tracked
+                    .iter()
+                    .position(|t| (t.family, t.seen, t.keep.as_slice()) == (rh.family, super::super::mail::Seen::Waiting, &[0, 1, 2]))?;
+                let set_bv = self.terms.bv(8, slots[rh.sender].set as u64);
+                let cnt = system.world.mail.read(
+                    &system.world,
+                    &mut self.terms,
+                    &system.state,
+                    trk,
+                    &[slots[rh.receiver].index, set_bv, slots[rh.sender].index],
+                );
+                let zero = self.terms.bv(64, 0);
+                let empty = self.terms.eq(cnt, zero);
+                let has = self.terms.not(empty);
+                let in_ranks = self.terms.cmp("bvult", recv_nus[n], max16);
+                Some(self.terms.and(&[slots[rh.receiver].exists, slots[rh.sender].exists, has, in_ranks]))
+            })
+            .collect();
+        if recv_guards.len() != recv_helpers.len() {
+            return Ok(Falls::NoHelper);
+        }
         let zero = self.terms.bv(64, 0);
         let answered = self.terms.eq(due, zero);
         let waits = self.terms.not(answered);
-        if !self.helped(known, overflow, waits, waits_facts, &helps)? {
+        if !self.helped(known, overflow, waits, waits_facts, &helps, &recv_guards)? {
             return Ok(Falls::NoHelper);
         }
         // The arbitrary process takes every step that the first of its set does.
@@ -804,6 +2294,42 @@ impl Search<'_, '_> {
                 return Ok(Falls::NoHelper);
             }
         }
+        let mut mail_consts = Set::default();
+        for f in 0..system.world.mail.families.len() {
+            for seen in [super::super::mail::Seen::Sent, super::super::mail::Seen::Received, super::super::mail::Seen::Waiting] {
+                let m = system.world.mail.map(&system.state, seen, f);
+                mail_consts.extend(self.terms.constants(&[m]));
+            }
+        }
+        for k in 0..system.world.mail.tracked.len() {
+            if let Some(super::super::eval::Val::Int { t, .. } | super::super::eval::Val::Bool(t) | super::super::eval::Val::Map(t)) =
+                system.state.globals.get(&system.world.mail.name(&system.world, k))
+            {
+                mail_consts.extend(self.terms.constants(&[*t]));
+            }
+        }
+        for k in 0..system.world.mail.behind.len() {
+            if let Some(super::super::eval::Val::Map(t)) = system.state.globals.get(&system.world.mail.line(&system.world, k)) {
+                mail_consts.extend(self.terms.constants(&[*t]));
+            }
+        }
+        for k in 0..system.world.mail.mono.len() {
+            for kind in ["has_sent", "last_sent", "nondec", "strict", "head_known", "head_val"] {
+                if let Some(super::super::eval::Val::Map(t)) = system.state.globals.get(&system.world.mail.mono_name(&system.world, k, kind)) {
+                    mail_consts.extend(self.terms.constants(&[*t]));
+                }
+            }
+        }
+        let helper_uses_mail: Vec<bool> = helpers
+            .iter()
+            .map(|h| {
+                h.atoms.iter().any(|&a| {
+                    groups[h.group].atoms[a]
+                        .iter()
+                        .any(|&t| self.terms.constants(&[t]).iter().any(|c| mail_consts.contains(c)))
+                })
+            })
+            .collect();
         let mine = |t: &&Transition| system.world.me.as_ref().is_some_and(|(me, _)| slots[t.slot].index == *me);
         for step in system.transitions.iter().chain(system.mirrored.iter().filter(mine)) {
             let after = leaves(&state, &view(&self.terms, &step.next), &step.next);
@@ -816,7 +2342,7 @@ impl Search<'_, '_> {
                 });
                 into.insert(*var, t);
             }
-            let mut given = step.when.clone();
+            let mut given: Vec<T> = step.when.iter().filter(|t| !step.room.contains(t)).copied().collect();
             for site in step.sites.iter().filter(|s| s.kind == Kind::Panic || (s.kind == Kind::Overflow && overflow == Overflow::Excluded)) {
                 given.push(self.terms.not(site.when));
             }
@@ -827,9 +2353,74 @@ impl Search<'_, '_> {
             }
             let mut fell: Vec<T> = Vec::new();
             let mut wanted = Vec::new();
-            for (n, level) in numbers.iter().enumerate() {
+            let mut keys = Keys::new();
+            for choice in step.arrival.iter().flat_map(|a| &a.choices) {
+                keys.entry(super::super::mail::group(choice.family)).or_default().push(choice.key.clone());
+            }
+            for (n, level) in levels.iter().enumerate() {
+                if let Level::Clean(idx) = level {
+                    let Some(spec) = cleans.get(*idx) else {
+                        return Ok(Falls::Lost { why: "missing clean predicate".into(), from: None, levels: vec![n], helpers: Vec::new(), recv_helpers: Vec::new() });
+                    };
+                    let hline = spec.held.first().map_or(1, |t| t.line);
+                    let sline = spec.sent.first().map_or(1, |t| t.line);
+                    let mut e_after = super::super::eval::Eval::new(&system.world, &mut self.terms, step.next.clone());
+                    e_after.reading = super::super::eval::Reading::Claim(Vec::new());
+                    let Ok(hv_a) = e_after.predicate(&spec.held, hline) else {
+                        return Ok(Falls::Lost { why: "cannot evaluate clean predicate".into(), from: None, levels: vec![n], helpers: Vec::new(), recv_helpers: Vec::new() });
+                    };
+                    let Ok(ht_a) = e_after.truth(hv_a, hline) else {
+                        return Ok(Falls::Lost { why: "cannot evaluate clean predicate".into(), from: None, levels: vec![n], helpers: Vec::new(), recv_helpers: Vec::new() });
+                    };
+                    let Ok(sv_a) = e_after.predicate(&spec.sent, sline) else {
+                        return Ok(Falls::Lost { why: "cannot evaluate clean predicate".into(), from: None, levels: vec![n], helpers: Vec::new(), recv_helpers: Vec::new() });
+                    };
+                    let Ok(st_a) = e_after.truth(sv_a, sline) else {
+                        return Ok(Falls::Lost { why: "cannot evaluate clean predicate".into(), from: None, levels: vec![n], helpers: Vec::new(), recv_helpers: Vec::new() });
+                    };
+                    let after_drawn = e_after.drawn;
+                    let after_sites = e_after.sites;
+                    for (fam, key) in e_after.msg_keys {
+                        keys.entry(super::super::mail::group(fam)).or_default().push(key);
+                    }
+                    let clean_after = self.terms.and(&[ht_a, st_a]);
+                    let mut e_before = super::super::eval::Eval::new(&system.world, &mut self.terms, system.state.clone());
+                    e_before.reading = super::super::eval::Reading::Assume(Vec::new());
+                    e_before.known = super::super::eval::Offered::new(&keys);
+                    let Ok(hv_b) = e_before.predicate(&spec.held, hline) else {
+                        return Ok(Falls::Lost { why: "cannot evaluate clean predicate".into(), from: None, levels: vec![n], helpers: Vec::new(), recv_helpers: Vec::new() });
+                    };
+                    let Ok(ht_b) = e_before.truth(hv_b, hline) else {
+                        return Ok(Falls::Lost { why: "cannot evaluate clean predicate".into(), from: None, levels: vec![n], helpers: Vec::new(), recv_helpers: Vec::new() });
+                    };
+                    let Ok(sv_b) = e_before.predicate(&spec.sent, sline) else {
+                        return Ok(Falls::Lost { why: "cannot evaluate clean predicate".into(), from: None, levels: vec![n], helpers: Vec::new(), recv_helpers: Vec::new() });
+                    };
+                    let Ok(st_b) = e_before.truth(sv_b, sline) else {
+                        return Ok(Falls::Lost { why: "cannot evaluate clean predicate".into(), from: None, levels: vec![n], helpers: Vec::new(), recv_helpers: Vec::new() });
+                    };
+                    let before_drawn = e_before.drawn;
+                    let before_sites = e_before.sites;
+                    if after_drawn
+                        || before_drawn
+                        || after_sites
+                            .iter()
+                            .chain(&before_sites)
+                            .any(|s| s.kind != Kind::Overflow && self.terms.as_bool(s.when) != Some(false))
+                    {
+                        return Ok(Falls::Lost { why: "clean predicate evaluation may fail or draw".into(), from: None, levels: vec![n], helpers: Vec::new(), recv_helpers: Vec::new() });
+                    }
+                    let clean_before = self.terms.and(&[ht_b, st_b]);
+                    let dirty_before = self.terms.not(clean_before);
+                    let mut most = fell.clone();
+                    most.extend([dirty_before, clean_after]);
+                    wanted.push((About::Level(n), false, self.terms.or(&most)));
+                    fell.push(self.terms.and(&[dirty_before, clean_after]));
+                    continue;
+                }
+                let Some(level_nums) = &numbers[n] else { continue };
                 let mut falling = Vec::new();
-                for (slot, before) in level {
+                for (slot, before) in level_nums {
                     let after = self.terms.moved(*before, &mut into);
                     let exists = slot.map_or_else(|| self.terms.bool(true), |s| slots[s].exists);
                     let less = self.terms.cmp("bvult", after, *before);
@@ -838,7 +2429,7 @@ impl Search<'_, '_> {
                     let absent = self.terms.not(exists);
                     let mut any = fell.clone();
                     any.extend([absent, most]);
-                    wanted.push((About::Level(n), self.terms.or(&any)));
+                    wanted.push((About::Level(n), false, self.terms.or(&any)));
                 }
                 fell.extend(falling);
             }
@@ -850,20 +2441,96 @@ impl Search<'_, '_> {
                     if *slot != step.slot {
                         any.push(self.terms.moved(*helps, &mut into));
                     }
-                    wanted.push((About::Helper(n), self.terms.or(&any)));
+                    wanted.push((About::Helper(n), *slot != step.slot && !helper_uses_mail[n], self.terms.or(&any)));
                 }
+            }
+            for (n, rh) in recv_helpers.iter().enumerate() {
+                let guard = recv_guards[n];
+                let not_guard = self.terms.not(guard);
+                let nu = recv_nus[n];
+                let nu_after = self.terms.moved(nu, &mut into);
+                let zero16 = self.terms.bv(16, 0);
+                let nu_is_zero = self.terms.eq(nu, zero16);
+                let nu_pos = self.terms.not(nu_is_zero);
+                let from_sender = if step.slot == rh.receiver {
+                    step.arrival.as_ref().and_then(|arr| {
+                        let choice = arr.choices.iter().find(|c| c.family == rh.family)?;
+                        let set_t = choice.words.iter().find(|(p, _)| *p == 1).map(|(_, t)| *t)?;
+                        let idx_t = choice.words.iter().find(|(p, _)| *p == 2).map(|(_, t)| *t)?;
+                        let sbv = self.terms.bv(8, slots[rh.sender].set as u64);
+                        let mut parts = vec![arr.took, self.terms.eq(set_t, sbv), self.terms.eq(idx_t, slots[rh.sender].index)];
+                        if let Some((tag_t, tag_v)) = choice.tag {
+                            let tv = self.terms.bv(self.terms.width(tag_t), tag_v);
+                            parts.push(self.terms.eq(tag_t, tv));
+                        }
+                        Some(self.terms.and(&parts))
+                    })
+                } else {
+                    None
+                };
+                if let Some(fs) = from_sender {
+                    let mut helpful = fell.clone();
+                    helpful.extend([not_guard, self.terms.not(fs)]);
+                    wanted.push((About::RecvHelper(n), false, self.terms.or(&helpful)));
+                    let mut persist = fell.clone();
+                    persist.extend([not_guard, fs, self.terms.moved(guard, &mut into)]);
+                    wanted.push((About::RecvHelper(n), true, self.terms.or(&persist)));
+                } else {
+                    let mut persist = fell.clone();
+                    persist.extend([not_guard, self.terms.moved(guard, &mut into)]);
+                    wanted.push((About::RecvHelper(n), true, self.terms.or(&persist)));
+                }
+                let mut able_now = fell.clone();
+                able_now.extend([not_guard, nu_is_zero, able[rh.receiver]]);
+                wanted.push((About::RecvHelper(n), false, self.terms.or(&able_now)));
+                let mut prog = fell.clone();
+                if step.slot == rh.receiver {
+                    prog.extend([not_guard, nu_is_zero, self.terms.cmp("bvult", nu_after, nu)]);
+                } else {
+                    prog.extend([not_guard, nu_is_zero, self.terms.cmp("bvule", nu_after, nu)]);
+                    let mut keep_able = fell.clone();
+                    keep_able.extend([not_guard, nu_is_zero, self.terms.moved(able[rh.receiver], &mut into)]);
+                    wanted.push((About::RecvHelper(n), true, self.terms.or(&keep_able)));
+                }
+                let _ = nu_pos;
+                wanted.push((About::RecvHelper(n), false, self.terms.or(&prog)));
             }
             let mut pre = system.state.clone();
             pre.slots[step.slot].pc = self.terms.bv(16, step.from as u64);
-            wanted.retain(|(_, t)| self.terms.as_bool(*t) != Some(true));
-            let roots: Vec<T> = given.iter().copied().chain(wanted.iter().map(|w| w.1)).collect();
+            wanted.retain(|(_, _, t)| self.terms.as_bool(*t) != Some(true));
+            let roots: Vec<T> = given.iter().copied().chain(wanted.iter().map(|w| w.2)).collect();
             let mover = system.stops.iter().find(|s| (s.slot, s.from) == (step.slot, step.from));
-            given.extend(self.around(&system.state, mover, known, &roots, overflow, &mut Keys::new())?);
-            given.extend(self.around(&step.next, None, known, &roots, overflow, &mut Keys::new())?);
-            let (about, wanted): (Vec<About>, Vec<T>) = wanted.into_iter().unzip();
-            let wanted: Vec<(usize, T)> = wanted.into_iter().enumerate().collect();
+            let base_given = given.clone();
+            let base_keys = keys.clone();
+            let g1 = self.around(&system.state, mover, known, &roots, overflow, &mut keys)?;
+            self.mail_wraps = !step.room.is_empty();
+            let g2 = self.around(&step.next, None, known, &roots, overflow, &mut keys);
+            self.mail_wraps = false;
+            given.extend(g1);
+            given.extend(g2?);
+            let mut about = Vec::with_capacity(wanted.len());
+            let mut allow_room = Vec::with_capacity(wanted.len());
+            let mut queries = Vec::with_capacity(wanted.len());
+            for (k, (a, allow, t)) in wanted.into_iter().enumerate() {
+                about.push(a);
+                allow_room.push(allow);
+                queries.push((k, t));
+            }
             let mut z3 = self.solver()?;
-            let lost = self.unproved(&mut z3, &given, &wanted);
+            let lost = (|| -> Result<BTreeSet<usize>, Halt> {
+                let mut lost = self.unproved(&mut z3, &given, &queries)?;
+                if !step.room.is_empty() && lost.iter().any(|&k| allow_room[k]) {
+                    let retry: Vec<(usize, T)> = lost.iter().copied().filter(|&k| allow_room[k]).map(|k| (k, queries[k].1)).collect();
+                    let mut given_room = base_given;
+                    given_room.extend(&step.room);
+                    let mut keys_room = base_keys;
+                    given_room.extend(self.around(&system.state, mover, known, &roots, overflow, &mut keys_room)?);
+                    given_room.extend(self.around(&step.next, None, known, &roots, overflow, &mut keys_room)?);
+                    let still = self.unproved(&mut z3, &given_room, &retry)?;
+                    lost.retain(|k| !allow_room[*k] || still.contains(k));
+                }
+                Ok(lost)
+            })();
             self.solvers.lock().unwrap().push(z3);
             let lost = lost?;
             if !lost.is_empty() {
@@ -873,14 +2540,23 @@ impl Search<'_, '_> {
                 let of = |f: &dyn Fn(About) -> Option<usize>| lost.iter().filter_map(|k| f(about[*k])).collect::<BTreeSet<usize>>().into_iter().collect();
                 let levels = of(&|a| if let About::Level(n) = a { Some(n) } else { None });
                 let helpers = of(&|a| if let About::Helper(n) = a { Some(n) } else { None });
-                return Ok(Falls::Lost { why, levels, helpers });
+                let recv_helpers = of(&|a| if let About::RecvHelper(n) = a { Some(n) } else { None });
+                return Ok(Falls::Lost { why, from: Some(step.from as u64), levels, helpers, recv_helpers });
             }
         }
         Ok(Falls::Always)
     }
 
     /// Whether there is a helper in every state in which an answer is due.
-    fn helped(&mut self, known: &Known<'_>, overflow: Overflow, waits: T, waits_facts: &[T], helps: &[Vec<(usize, T)>]) -> Result<bool, Halt> {
+    fn helped(
+        &mut self,
+        known: &Known<'_>,
+        overflow: Overflow,
+        waits: T,
+        waits_facts: &[T],
+        helps: &[Vec<(usize, T)>],
+        recv_guards: &[T],
+    ) -> Result<bool, Halt> {
         let system = self.system;
         let state = system.state.clone();
         let mut given = vec![waits];
@@ -891,8 +2567,67 @@ impl Search<'_, '_> {
                 given.push(self.terms.implies(non_empty, first.exists));
             }
         }
+        for q in &system.witnesses.quotas {
+            let slots: Vec<&super::super::eval::Slot> = state.slots.iter().filter(|s| s.set == q.set).collect();
+            let ptrs = system.witnesses.pointers.len();
+            let me_in_set = system.world.me.as_ref().is_some_and(|(_, sets)| sets.contains(&system.world.procs[q.set].name));
+            if let Some(super::super::eval::Val::Int { t: not_done, .. }) =
+                state.globals.get(&super::super::steps::witness::count_name(q.count_not_done, q.set))
+            {
+                let (zero, one) = (self.terms.bv(64, 0), self.terms.bv(64, 1));
+                let done_pc = self.terms.bv(16, system.world.procs[q.set].done);
+                if !system.world.procs[q.set].symbolic {
+                    let mut sum_active = zero;
+                    for s in &slots {
+                        let is_done = self.terms.eq(s.pc, done_pc);
+                        let active = self.terms.not(is_done);
+                        let bit = self.terms.ite(active, one, zero);
+                        sum_active = self.terms.bin("bvadd", sum_active, bit);
+                    }
+                    given.push(self.terms.eq(*not_done, sum_active));
+                    if let (Some(super::super::eval::Val::Int { t: done_sum, .. }), Some(super::super::eval::Val::Int { t: live_sum, .. })) = (
+                        state.globals.get(&q.done_sum()),
+                        state.globals.get(&q.live_sum()),
+                    ) {
+                        let (mut sum_done, mut sum_live) = (zero, zero);
+                        let mut ok = true;
+                        for s in &slots {
+                            let Some(super::super::eval::Val::Int { t: added, .. }) = s.locals.get(&q.added()) else {
+                                ok = false;
+                                break;
+                            };
+                            let is_done = self.terms.eq(s.pc, done_pc);
+                            let d_part = self.terms.ite(is_done, *added, zero);
+                            let l_part = self.terms.ite(is_done, zero, *added);
+                            sum_done = self.terms.bin("bvadd", sum_done, d_part);
+                            sum_live = self.terms.bin("bvadd", sum_live, l_part);
+                        }
+                        if ok {
+                            given.push(self.terms.eq(*done_sum, sum_done));
+                            given.push(self.terms.eq(*live_sum, sum_live));
+                        }
+                    }
+                } else if slots.len() > ptrs + usize::from(me_in_set) {
+                    let empty = self.terms.eq(*not_done, zero);
+                    let some = self.terms.not(empty);
+                    let any_alive: Vec<T> = slots
+                        .iter()
+                        .map(|s| {
+                            let is_done = self.terms.eq(s.pc, done_pc);
+                            let active = self.terms.not(is_done);
+                            self.terms.and(&[s.exists, active])
+                        })
+                        .collect();
+                    let exists_shown = self.terms.or(&any_alive);
+                    given.push(self.terms.implies(some, exists_shown));
+                }
+            }
+        }
         for (_, helps) in helps.iter().flatten() {
             given.push(self.terms.not(*helps));
+        }
+        for &rg in recv_guards {
+            given.push(self.terms.not(rg));
         }
         // Read here, the steps name what the processes wait for.
         let mut roots = given.clone();
@@ -903,19 +2638,25 @@ impl Search<'_, '_> {
         let mut z3 = self.solver()?;
         self.saturate(&mut z3, &mut given)?;
         let mut free = false;
+        let mail = !system.world.mail.families.is_empty();
+        let no = self.terms.bool(false);
         for extra in self.arrangements(&state) {
+            let all: Vec<T> = given.iter().chain(&extra).copied().collect();
+            if mail {
+                if let Some(broken) = self.refuted_by_numbers(&mut z3, &all, &[no])? {
+                    if broken.is_empty() {
+                        free = true;
+                        break;
+                    }
+                    continue;
+                }
+            }
             z3.reset()?;
             let mut declared = Set::default();
-            let all: Vec<T> = given.iter().chain(&extra).copied().collect();
             self.assume(&mut z3, &all, &mut declared)?;
-            let no = self.terms.bool(false);
-            match self.refute(&mut z3, &[no], &mut declared) {
-                Ok(Verdict::Unsat) => {
-                    free = true;
-                    break;
-                }
-                Ok(_) | Err(Halt::Work) => {}
-                Err(halt) => return Err(halt),
+            if matches!(self.refute(&mut z3, &[no], &mut declared)?, Verdict::Unsat) {
+                free = true;
+                break;
             }
         }
         self.solvers.lock().unwrap().push(z3);
@@ -938,25 +2679,133 @@ fn distinct(says: &mut [Vec<Vec<bool>>], group: &mut Group) {
     for s in says.iter_mut().flatten() {
         *s = kept.iter().map(|a| s[*a]).collect();
     }
+    group.priority = kept.iter().filter(|&&a| a < group.priority).count();
     group.atoms = kept.iter().map(|a| group.atoms[*a].clone()).collect();
 }
 
 /// A measure that the sample allows, whose tables use up to `sizes.0` comparisons, with helpers that use
 /// up to `sizes.1`.
-fn measure(groups: &[Group], sample: &Sample, words: &[Counter], fair: &[bool], sizes: (usize, usize), refuted: &Refuted) -> Option<(Vec<Level>, Vec<Helpers>)> {
+#[allow(clippy::too_many_arguments)]
+fn measure(
+    groups: &[Group],
+    sample: &Sample,
+    words: &[Counter],
+    fair: &[bool],
+    sizes: (usize, usize),
+    refuted: &Refuted,
+    recv_accepts: &BTreeMap<(usize, usize), BTreeSet<u64>>,
+    min_levels: usize,
+) -> Option<(Vec<Level>, Vec<Helpers>, Vec<ReceiveHelper>)> {
     let mut left: Vec<&Edge> = sample.edges.iter().collect();
     let mut levels = Vec::new();
+    let clean_count = sample.cleans.first().map_or(0, Vec::len);
     loop {
-        if let Some(helpers) = helpers(groups, sample, fair, &left, sizes.1, refuted) {
-            return Some((levels, helpers));
+        if levels.len() >= min_levels {
+            if let Some((helpers, recv_helpers)) = helpers(groups, sample, fair, &left, sizes.1, refuted, recv_accepts) {
+                return Some((levels, helpers, recv_helpers));
+            }
         }
         if levels.len() == LEVELS {
             return None;
         }
         let mut best: Option<(usize, Level, Vec<bool>)> = None;
         for size in 0..=sizes.0 {
+            if size == 0 {
+                // Pass A: tier 0 global Word counters.
+                for (w, counter) in words
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.slot.is_none() && c.tier == 0 && !refuted.levels.contains(&(Some(c.word), 0, Vec::new())))
+                {
+                    let Some((_, falls)) = counted(sample, &left, w, None) else { continue };
+                    let count = falls.iter().filter(|f| **f).count();
+                    if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
+                        best = Some((count, Level::Word(counter.word, None), falls));
+                    }
+                }
+                if best.is_some() {
+                    break;
+                }
+                // Pass B: Clean predicates in order (Clean(0) above Clean(1)), then tier 1 global Word counters.
+                for idx in 0..clean_count {
+                    let name = (None, usize::MAX - idx, Vec::new());
+                    if refuted.levels.contains(&name) {
+                        continue;
+                    }
+                    if left.iter().any(|e| sample.cleans[e.to][idx] > sample.cleans[e.from][idx]) {
+                        continue;
+                    }
+                    let falls: Vec<bool> = left.iter().map(|e| sample.cleans[e.to][idx] < sample.cleans[e.from][idx]).collect();
+                    let count = falls.iter().filter(|f| **f).count();
+                    if count > 0 {
+                        best = Some((count, Level::Clean(idx), falls));
+                        break;
+                    }
+                }
+                if best.is_some() {
+                    break;
+                }
+                for (w, counter) in words
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.slot.is_none() && c.tier == 1 && !refuted.levels.contains(&(Some(c.word), 0, Vec::new())))
+                {
+                    let Some((_, falls)) = counted(sample, &left, w, None) else { continue };
+                    let count = falls.iter().filter(|f| **f).count();
+                    if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
+                        best = Some((count, Level::Word(counter.word, None), falls));
+                    }
+                }
+                if best.is_some() {
+                    break;
+                }
+                // Pass C: tier 2 gated global counters.
+                for (w, counter) in words
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.slot.is_none() && c.tier == 2 && !refuted.levels.contains(&(Some(c.word), 0, Vec::new())))
+                {
+                    let Some((_, falls)) = counted(sample, &left, w, None) else { continue };
+                    let count = falls.iter().filter(|f| **f).count();
+                    if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
+                        best = Some((count, Level::Word(counter.word, None), falls));
+                    }
+                }
+                if best.is_some() {
+                    break;
+                }
+                // Pass D: tier 3 global Word counters.
+                for (w, counter) in words
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.slot.is_none() && c.tier == 3 && !refuted.levels.contains(&(Some(c.word), 0, Vec::new())))
+                {
+                    let Some((_, falls)) = counted(sample, &left, w, None) else { continue };
+                    let count = falls.iter().filter(|f| **f).count();
+                    if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
+                        best = Some((count, Level::Word(counter.word, None), falls));
+                    }
+                }
+                if best.is_some() {
+                    break;
+                }
+                // Pass E: size-0 Tables.
+                for (g, group) in groups.iter().enumerate() {
+                    for atoms in choices(group.atoms.len(), 0).into_iter().filter(|a| !refuted.levels.contains(&(None, g, a.clone()))) {
+                        let Some((table, falls)) = table(groups, sample, &left, g, atoms) else { continue };
+                        let count = falls.iter().filter(|f| **f).count();
+                        if best.as_ref().is_none_or(|b| b.0 < count) {
+                            best = Some((count, Level::Table(table), falls));
+                        }
+                    }
+                }
+                if best.is_some() {
+                    break;
+                }
+                continue;
+            }
             for (g, group) in groups.iter().enumerate() {
-                for atoms in choices(group.atoms.len(), size).into_iter().filter(|a| !refuted.levels.contains(&(None, g, a.clone()))) {
+                for atoms in choices(group.priority, size).into_iter().filter(|a| !refuted.levels.contains(&(None, g, a.clone()))) {
                     let Some((table, falls)) = table(groups, sample, &left, g, atoms) else { continue };
                     let count = falls.iter().filter(|f| **f).count();
                     if best.as_ref().is_none_or(|b| b.0 < count) {
@@ -964,19 +2813,43 @@ fn measure(groups: &[Group], sample: &Sample, words: &[Counter], fair: &[bool], 
                     }
                 }
             }
+            if best.is_none() {
+                for (g, group) in groups.iter().enumerate() {
+                    for atoms in choices(group.atoms.len().min(20), size).into_iter().filter(|a| !refuted.levels.contains(&(None, g, a.clone()))) {
+                        let Some((table, falls)) = table(groups, sample, &left, g, atoms) else { continue };
+                        let count = falls.iter().filter(|f| **f).count();
+                        if best.as_ref().is_none_or(|b| b.0 < count) {
+                            best = Some((count, Level::Table(table), falls));
+                        }
+                    }
+                }
+            }
+            if best.is_none() {
+                for (g, group) in groups.iter().enumerate() {
+                    for atoms in choices(group.atoms.len(), size).into_iter().filter(|a| !refuted.levels.contains(&(None, g, a.clone()))) {
+                        let Some((table, falls)) = table(groups, sample, &left, g, atoms) else { continue };
+                        let count = falls.iter().filter(|f| **f).count();
+                        if best.as_ref().is_none_or(|b| b.0 < count) {
+                            best = Some((count, Level::Table(table), falls));
+                        }
+                    }
+                }
+            }
             if best.is_some() {
                 break;
             }
-            if size == 0 {
-                for (w, counter) in words.iter().enumerate().filter(|(_, c)| !refuted.levels.contains(&(Some(c.word), 0, Vec::new()))) {
-                    let Some((places, falls)) = counted(sample, &left, w, counter.slot) else { continue };
-                    let count = falls.iter().filter(|f| **f).count();
-                    if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
-                        best = Some((count, Level::Word(counter.word, counter.slot.map(|s| (s, places))), falls));
-                    }
-                }
-                if best.is_some() {
-                    break;
+        }
+        if best.is_none() {
+            // Pass F: slot-owned Word counters after all Table sizes.
+            for (w, counter) in words
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.slot.is_some() && !refuted.levels.contains(&(Some(c.word), 0, Vec::new())))
+            {
+                let Some((places, falls)) = counted(sample, &left, w, counter.slot) else { continue };
+                let count = falls.iter().filter(|f| **f).count();
+                if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
+                    best = Some((count, Level::Word(counter.word, counter.slot.map(|s| (s, places))), falls));
                 }
             }
         }
@@ -1032,15 +2905,115 @@ fn table(groups: &[Group], sample: &Sample, left: &[&Edge], group: usize, atoms:
 }
 
 /// Helpers for every state of the sample, where the steps in `left` do not lower the measure.
-fn helpers(groups: &[Group], sample: &Sample, fair: &[bool], left: &[&Edge], size: usize, refuted: &Refuted) -> Option<Vec<Helpers>> {
+fn helpers(
+    groups: &[Group],
+    sample: &Sample,
+    fair: &[bool],
+    left: &[&Edge],
+    size: usize,
+    refuted: &Refuted,
+    recv_accepts: &BTreeMap<(usize, usize), BTreeSet<u64>>,
+) -> Option<(Vec<Helpers>, Vec<ReceiveHelper>)> {
     let mut bare: Vec<bool> = sample.whole.clone();
     let mut out = Vec::new();
+    let mut recv_out = Vec::new();
     let mut moves: Vec<Vec<bool>> = sample.able.iter().map(|a| vec![false; a.len()]).collect();
     left.iter().for_each(|e| moves[e.from][e.slot] = true);
-    if !helpable(groups, sample, fair, left, &moves) {
+    let mut weak_ok = helpable(groups, sample, fair, left, &moves);
+    let mut recv_candidates: Vec<(ReceiveHelper, Vec<usize>)> = Vec::new();
+    let mut valid_recv: Vec<ReceiveHelper> = Vec::new();
+    let mut rf_ranks: BTreeMap<(usize, usize), BTreeMap<u64, u64>> = BTreeMap::new();
+    for (&(r, f), accepts) in recv_accepts {
+        if accepts.is_empty() {
+            continue;
+        }
+        let cis: Vec<usize> = sample
+            .channels
+            .iter()
+            .enumerate()
+            .filter_map(|(ci, &(cr, _, cf))| (cr == r && cf == f).then_some(ci))
+            .collect();
+        if cis.is_empty() {
+            continue;
+        }
+        let mut pc_edges: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        let mut seen_pcs: BTreeSet<u64> = accepts.clone();
+        for e in left {
+            if e.slot != r || !cis.iter().any(|&ci| sample.channel_counts[e.from][ci] > 0) {
+                continue;
+            }
+            if let (Some(fp), Some(tp)) = (sample.at[e.from][r], sample.at[e.to][r]) {
+                seen_pcs.insert(fp);
+                seen_pcs.insert(tp);
+                if !accepts.contains(&fp) {
+                    pc_edges.entry(fp).or_default().insert(tp);
+                }
+            }
+        }
+        let mut ranks: BTreeMap<u64, u64> = accepts.iter().map(|&pc| (pc, 0)).collect();
+        loop {
+            let mut changed = false;
+            for &pc in &seen_pcs {
+                if ranks.contains_key(&pc) {
+                    continue;
+                }
+                let Some(nexts) = pc_edges.get(&pc) else { continue };
+                if !nexts.is_empty() && nexts.iter().all(|tp| ranks.contains_key(tp)) {
+                    let h = nexts.iter().map(|tp| ranks[tp] + 1).max().unwrap();
+                    ranks.insert(pc, h);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        rf_ranks.insert((r, f), ranks);
+    }
+    for (ci, &(r, s, f)) in sample.channels.iter().enumerate() {
+        if refuted.recv_helpers.contains(&(r, s, f)) {
+            continue;
+        }
+        let Some(ranks) = rf_ranks.get(&(r, f)) else { continue };
+        let bad = left.iter().any(|e| sample.channel_counts[e.from][ci] > 0 && e.slot == r && e.recv_from == Some((s, f)));
+        if bad {
+            continue;
+        }
+        let persists = left.iter().all(|e| {
+            sample.channel_counts[e.from][ci] == 0
+                || (e.slot == r && e.recv_from == Some((s, f)))
+                || sample.channel_counts[e.to][ci] > 0
+        });
+        if !persists {
+            continue;
+        }
+        let stays_in = left.iter().all(|e| {
+            if sample.channel_counts[e.from][ci] == 0 || e.slot != r || e.recv_from == Some((s, f)) {
+                return true;
+            }
+            let Some(fp) = sample.at[e.from][r] else { return true };
+            let Some(&fr) = ranks.get(&fp) else { return true };
+            let Some(tp) = sample.at[e.to][r] else { return false };
+            let Some(&tr) = ranks.get(&tp) else { return false };
+            fr == 0 || (sample.able[e.from][r] && tr < fr)
+        });
+        if !stays_in {
+            continue;
+        }
+        let rh = ReceiveHelper { receiver: r, sender: s, family: f, return_ranks: ranks.clone() };
+        let states: Vec<usize> = (0..bare.len())
+            .filter(|&n| sample.whole[n] && sample.channel_counts[n][ci] > 0 && sample.at[n][r].is_some_and(|pc| ranks.contains_key(&pc)))
+            .collect();
+        if !states.is_empty() {
+            weak_ok = true;
+            recv_candidates.push((rh.clone(), states));
+        }
+        valid_recv.push(rh);
+    }
+    if !weak_ok {
         return None;
     }
-    for size in 0..=size {
+    'sizes: for size in 0..=size {
         // Those of each choice, with the states that have one. More helpers change neither.
         let mut all: Vec<(Helpers, Vec<usize>)> = Vec::new();
         for (g, group) in groups.iter().enumerate().filter(|(_, g)| fair[g.set]) {
@@ -1050,7 +3023,13 @@ fn helpers(groups: &[Group], sample: &Sample, fair: &[bool], left: &[&Edge], siz
                 for (n, able) in sample.able.iter().enumerate() {
                     group.slots.iter().zip(&mut at[n * slots..]).filter(|(s, _)| !able[**s]).for_each(|(_, at)| *at = NOBODY);
                 }
-                let good = steady(&group.slots, sample, left, &moves, &at, stand.places(&atoms));
+                let banned_pcs: BTreeSet<u64> = refuted
+                    .bad_places
+                    .iter()
+                    .filter(|(bg, ba, _)| *bg == g && *ba == atoms)
+                    .map(|(_, _, pc)| *pc)
+                    .collect();
+                let good = steady(&group.slots, sample, left, &moves, &at, stand.places(&atoms), &banned_pcs, stand, &atoms);
                 let helped = |n: &usize| bare[*n] && at[n * slots..][..slots].iter().any(|at| *at != NOBODY && good[*at as usize]);
                 let states: Vec<usize> = (0..bare.len()).filter(helped).collect();
                 if !states.is_empty() {
@@ -1059,16 +3038,85 @@ fn helpers(groups: &[Group], sample: &Sample, fair: &[bool], left: &[&Edge], siz
                 }
             }
         }
+        let complete_siblings = |out: &mut Vec<Helpers>, all: &[(Helpers, Vec<usize>)]| {
+            if size > 0 {
+                let mut present: BTreeSet<usize> = out.iter().filter(|h| h.atoms.len() == size).map(|h| h.group).collect();
+                let snapshot: Vec<(usize, Vec<usize>)> = out
+                    .iter()
+                    .filter(|h| h.atoms.len() == size)
+                    .map(|h| (h.group, h.atoms.clone()))
+                    .collect();
+                for (g_done, atoms_done) in snapshot {
+                    let set = groups[g_done].set;
+                    for (g2, group2) in groups.iter().enumerate() {
+                        if group2.set != set || present.contains(&g2) {
+                            continue;
+                        }
+                        let match_h = all
+                            .iter()
+                            .find(|(h2, _)| h2.group == g2 && h2.atoms == atoms_done)
+                            .or_else(|| all.iter().find(|(h2, _)| h2.group == g2 && h2.atoms.len() == size));
+                        if let Some((h2, _)) = match_h {
+                            out.push(h2.clone());
+                            present.insert(g2);
+                        }
+                    }
+                }
+            }
+        };
         while bare.contains(&true) {
             all.iter_mut().for_each(|(_, states)| states.retain(|n| bare[*n]));
-            // The first of those that help most.
-            let Some(most) = all.iter().map(|a| a.1.len()).max().filter(|most| *most > 0) else { break };
-            let Some(best) = all.iter().position(|a| a.1.len() == most) else { break };
+            let prio_most = if size > 0 {
+                all.iter()
+                    .filter(|(h, _)| h.atoms.iter().all(|&a| a < groups[h.group].priority))
+                    .map(|a| a.1.len())
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let best = if prio_most > 0 {
+                all.iter().position(|(h, states)| {
+                    states.len() == prio_most && h.atoms.iter().all(|&a| a < groups[h.group].priority)
+                })
+            } else {
+                if size > 0 && !recv_candidates.is_empty() {
+                    let all_recv_covered = bare
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &b)| b)
+                        .all(|(n, _)| recv_candidates.iter().any(|(_, states)| states.contains(&n)));
+                    if all_recv_covered {
+                        complete_siblings(&mut out, &all);
+                        break 'sizes;
+                    }
+                }
+                let Some(most) = all.iter().map(|a| a.1.len()).max().filter(|most| *most > 0) else { break };
+                all.iter().position(|a| a.1.len() == most)
+            };
+            let Some(best) = best else { break };
             all[best].1.iter().for_each(|n| bare[*n] = false);
             out.push(all[best].0.clone());
             if !bare.contains(&true) {
-                return Some(out);
+                complete_siblings(&mut out, &all);
+                return Some((out, recv_out));
             }
+        }
+    }
+    while bare.contains(&true) {
+        recv_candidates.iter_mut().for_each(|(_, states)| states.retain(|n| bare[*n]));
+        let Some(most) = recv_candidates.iter().map(|a| a.1.len()).max().filter(|most| *most > 0) else { break };
+        let Some(best) = recv_candidates.iter().position(|a| a.1.len() == most) else { break };
+        recv_candidates[best].1.iter().for_each(|n| bare[*n] = false);
+        recv_out.push(recv_candidates[best].0.clone());
+        if !bare.contains(&true) {
+            let fams: BTreeSet<usize> = recv_out.iter().map(|rh| rh.family).collect();
+            for rh in valid_recv {
+                if fams.contains(&rh.family) && !recv_out.iter().any(|x| (x.receiver, x.sender, x.family) == (rh.receiver, rh.sender, rh.family)) {
+                    recv_out.push(rh);
+                }
+            }
+            return Some((out, recv_out));
         }
     }
     None
@@ -1099,8 +3147,24 @@ fn helpable(groups: &[Group], sample: &Sample, fair: &[bool], left: &[&Edge], mo
 
 /// The places at which every able process of the group lowers the measure by its next step, and stays at
 /// such a place and able until something lowers it. `at` has the place of each process that is able.
-fn steady(slots: &[usize], sample: &Sample, left: &[&Edge], moves: &[Vec<bool>], at: &[u32], places: usize) -> Vec<bool> {
+#[allow(clippy::too_many_arguments)]
+fn steady(
+    slots: &[usize],
+    sample: &Sample,
+    left: &[&Edge],
+    moves: &[Vec<bool>],
+    at: &[u32],
+    places: usize,
+    banned_pcs: &BTreeSet<u64>,
+    stand: &Stand,
+    atoms: &[usize],
+) -> Vec<bool> {
     let (mut good, mut bad) = (vec![false; places], vec![false; places]);
+    for (p, is_bad) in bad.iter_mut().enumerate() {
+        if banned_pcs.contains(&stand.place(atoms, p).0) {
+            *is_bad = true;
+        }
+    }
     for (n, moves) in moves.iter().enumerate().filter(|(n, _)| sample.whole[*n]) {
         for (slot, at) in slots.iter().zip(&at[n * slots.len()..]).filter(|(_, at)| **at != NOBODY) {
             if moves[*slot] { bad[*at as usize] = true } else { good[*at as usize] = true };

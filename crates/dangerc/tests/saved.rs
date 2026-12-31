@@ -612,8 +612,10 @@ fn the_proofs_beside_the_examples_are_current() {
 #[test]
 fn a_search_does_not_ask_for_more_where_less_failed() {
     let source = fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/gzippy_ring.dg")).unwrap();
-    let dir = Dir::new("less-failed", &source);
-    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--fresh"]).env("DANGER_PROVE_WORK", "25000000").env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let broken = source.replace("if idx >= BLOCKS { break; }", "if idx >= BLOCKS - 1 { break; }");
+    assert_ne!(broken, source);
+    let dir = Dir::new("less-failed", &broken);
+    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--fresh"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_WORK", "25000000").env("DANGER_PROVE_TRACE", "1").output().unwrap();
     let trace = String::from_utf8_lossy(&out.stderr);
     let tried = |start: &str| -> Vec<String> { trace.lines().filter_map(|l| Some(l.strip_prefix("danger prove: ")?.strip_prefix(start)?.split(": ").next()?.to_owned())).collect() };
     // Two attempts run at once, and the first to end decides whether the same is asked again with other facts.
@@ -710,7 +712,7 @@ fn a_search_for_a_proof_of_paxos_asks_over_integers() {
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
     let dir = Dir::new("search-paxos", &read("paxos.dg"));
-    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--fresh"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--fresh"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
     let trace = String::from_utf8_lossy(&out.stderr);
     let work: u64 = trace.lines().filter_map(attempted).sum();
     let facts = |proof: &str| proof.lines().filter(|l| !l.starts_with("//")).collect::<Vec<_>>().join("\n").split("trail {").next().map(str::to_owned);
@@ -858,7 +860,10 @@ fn a_check_of_the_queue_asks_nothing_about_lines_that_its_file_calls_open() {
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
     let dir = Dir::new("lines-open", &read("mpmc_queue.dg"));
-    dir.write("m.proof", &read("mpmc_queue.proof"));
+    let proof = read("mpmc_queue.proof");
+    let without_liveness = proof.replace("open unless CAP, PER_PRODUCER, PRODUCERS;", "open;");
+    assert_ne!(without_liveness, proof);
+    dir.write("m.proof", &without_liveness);
     let status = fs::read_to_string("/proc/self/status").unwrap();
     let may = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap().trim();
     let core = may.split([',', '-']).next().unwrap();
@@ -1286,4 +1291,21 @@ fn a_folder_proves_each_of_its_models_and_checks_each_saved_proof() {
     for name in ["plain.dg", "lag.dg", "lag.proof", "gone.proof"] {
         fs::remove_file(dir.0.join(name)).unwrap();
     }
+}
+
+#[test]
+fn a_file_says_which_params_a_liveness_proof_holds() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
+    let ring_proof = read("gzippy_ring.proof");
+    let queue_proof = read("mpmc_queue.proof");
+    assert!(ring_proof.contains("open unless BLOCKS, SLOTS, WORKERS;"), "{ring_proof}");
+    assert!(queue_proof.contains("open unless CAP, PER_PRODUCER, PRODUCERS;"), "{queue_proof}");
+    let ring = read("gzippy_ring.dg");
+    let broken = ring.replace("if idx >= BLOCKS { break; }", "if idx >= BLOCKS - 1 { break; }");
+    assert_ne!(broken, ring);
+    let dir = Dir::new("liveness-unless", &broken);
+    dir.write("m.proof", &ring_proof);
+    let (_, text) = dir.run("prove", &["--check"]);
+    assert!(!text.contains("`writer_finishes`: proved"), "{text}");
 }

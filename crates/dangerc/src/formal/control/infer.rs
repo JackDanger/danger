@@ -660,6 +660,7 @@ pub struct Search<'s, 'a> {
     prints: super::term::prints::Prints,
     foretold: Foretold,
     foretold_open: Option<ahead::OpenAhead>,
+    mail_wraps: bool,
 }
 
 /// What the attempt goes on to ask once all claims hold, where the file that it follows says that they do.
@@ -938,7 +939,7 @@ impl<'s, 'a> Search<'s, 'a> {
             .iter()
             .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Stated::of(&mut terms, system, &now, &e)))
             .collect();
-        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false, integral: false, only: None, prints: Default::default(), foretold: Foretold::Nothing, foretold_open: None }
+        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new(), leans: None, lessons: Default::default(), trims: false, integral: false, only: None, prints: Default::default(), foretold: Foretold::Nothing, foretold_open: None, mail_wraps: false }
     }
 
     #[cfg(test)]
@@ -1076,9 +1077,6 @@ impl Search<'_, '_> {
                 if matches!(plan.source, Source::Eventual { .. }) {
                     more.extend(builtin::queued(system));
                     more.extend(builtin::due(&self.terms, system));
-                    if !mail {
-                        more.extend(self.measured(true)?);
-                    }
                 }
                 self.walk(FEW, &mut failures)?;
                 for some in [&mut pool, &mut more] {
@@ -1114,9 +1112,17 @@ impl Search<'_, '_> {
                 return Ok(Outcome { failures, helpers, open: BTreeSet::new(), facts, builtins: Vec::new() });
             }
             Source::Eventual { facts, lean: true } => {
+                let mail = !system.world.mail.families.is_empty();
                 let mut pool = builtin::due(&self.terms, system);
-                pool.retain(|g| builtin::telling(system, g, overflow));
+                pool.extend(builtin::local_bools(&self.terms, system));
+                if mail {
+                    pool.extend(builtin::branch_entry(&mut self.terms, system));
+                } else {
+                    pool.extend(builtin::indexed(&self.terms, system));
+                    pool.extend(builtin::witnessed_liveness(&mut self.terms, system, self.goals.iter().any(|g| g.lemma)));
+                }
                 self.walk(FEW, &mut failures)?;
+                pool.retain(|g| builtin::telling(system, g, overflow));
                 self.unrefuted(&mut pool)?;
                 pool.extend(facts.iter().filter(|f| builtin::fits(system, f)).cloned());
                 pool
@@ -2009,19 +2015,27 @@ impl Search<'_, '_> {
             return Ok(Vec::new());
         }
         let families = mail.touched(world, &self.terms, state, roots, keys);
-        let mut out = if let Some(cached) = self.heard[place].consistent.get(keys) {
+        let mut out = if self.mail_wraps {
+            let mut computed = mail.consistent(world, &mut self.terms, state, keys, true);
+            computed.retain(|t| self.terms.as_bool(*t) != Some(true));
+            computed
+        } else if let Some(cached) = self.heard[place].consistent.get(keys) {
             cached.clone()
         } else {
-            let mut computed = mail.consistent(world, &mut self.terms, state, keys);
+            let mut computed = mail.consistent(world, &mut self.terms, state, keys, false);
             computed.retain(|t| self.terms.as_bool(*t) != Some(true));
             self.heard[place].consistent.insert(keys.clone(), computed.clone());
             computed
         };
         let fam_key: Vec<usize> = families.iter().copied().collect();
-        if let Some(cached) = self.heard[place].balanced.get(&fam_key) {
+        if self.mail_wraps {
+            let mut computed = mail.balanced(world, &mut self.terms, state, &families, true);
+            computed.retain(|t| self.terms.as_bool(*t) != Some(true));
+            out.extend(computed);
+        } else if let Some(cached) = self.heard[place].balanced.get(&fam_key) {
             out.extend(cached.iter().copied());
         } else {
-            let mut computed = mail.balanced(world, &mut self.terms, state, &families);
+            let mut computed = mail.balanced(world, &mut self.terms, state, &families, false);
             computed.retain(|t| self.terms.as_bool(*t) != Some(true));
             out.extend(computed.iter().copied());
             self.heard[place].balanced.insert(fam_key, computed);

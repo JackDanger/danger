@@ -2041,7 +2041,13 @@ impl Session {
     ) -> Verdict {
         let max_theory_rounds = 8192;
         let online_interval = if lit_to_atom.is_empty() { 0 } else { 64 };
+        let start_sat_work = sat.work;
         for _ in 0..max_theory_rounds {
+            let rem = limit.saturating_sub(sat.work.saturating_sub(start_sat_work));
+            if rem == 0 {
+                self.last_reason_unknown = "resource limit".to_owned();
+                return Verdict::Unknown;
+            }
             if euf.scope_depth() > 0 {
                 euf.pop();
             }
@@ -2070,7 +2076,9 @@ impl Session {
             }
 
             let before = sat.work;
-            let sat_res = sat.solve_with_theory(assumed_lits, limit.saturating_sub(before), online_interval, |s| {
+            let lia_w0 = lia.work;
+            let lia_online_limit = lia_w0.saturating_add(rem.max(1));
+            let sat_res = sat.solve_with_theory(assumed_lits, rem, online_interval, |s| {
                 // Fast online BCP theory consistency check using pre-compiled EUF/LIA atoms.
                 let mut partial_lits: Vec<(Lit, bool, usize)> = Vec::new();
                 for (atom_idx, &(l, _)) in lit_to_atom.iter().enumerate() {
@@ -2115,13 +2123,15 @@ impl Session {
                     }
                 }
                 if has_lia {
-                    if let Err(reasons) = lia.check_real(16) {
+                    if let Err(reasons) = lia.check_real_budget(16, lia_online_limit) {
                         return Some(reasons.into_iter().map(|i| partial_lits[i].0 ^ 1).collect());
                     }
                 }
                 None
             });
-            self.work_total += sat.work - before;
+            let lia_delta = lia.work.saturating_sub(lia_w0);
+            sat.work = sat.work.saturating_add(lia_delta);
+            self.work_total += sat.work.saturating_sub(before);
             match sat_res {
                 None => {
                     self.last_reason_unknown = "resource limit".to_owned();
@@ -2207,10 +2217,25 @@ impl Session {
                 continue;
             }
             let lia_model = if has_lia {
-                match lia.solve(4096, 128) {
+                let rem_lia = limit.saturating_sub(sat.work.saturating_sub(start_sat_work));
+                if rem_lia == 0 {
+                    self.last_reason_unknown = "resource limit".to_owned();
+                    return Verdict::Unknown;
+                }
+                let lia_w0 = lia.work;
+                let lia_res = lia.solve_budget(4096, 128, lia_w0.saturating_add(rem_lia.max(1)));
+                let lia_delta = lia.work.saturating_sub(lia_w0);
+                sat.work = sat.work.saturating_add(lia_delta);
+                self.work_total += lia_delta;
+                match lia_res {
                     Ok(Some(m)) => Some(m),
                     Ok(None) => {
-                        self.last_reason_unknown = "lia solver budget".to_owned();
+                        self.last_reason_unknown = if sat.work.saturating_sub(start_sat_work) >= limit {
+                            "resource limit"
+                        } else {
+                            "lia solver budget"
+                        }
+                        .to_owned();
                         return Verdict::Unknown;
                     }
                     Err(reasons) => {

@@ -22,7 +22,7 @@ pub const INDEX: &str = "~index";
 const LITERALS: usize = 8;
 const POINTERS: usize = 8;
 const COUNTS: usize = 6;
-const LINES: usize = 2;
+const LINES: usize = 4;
 /// At most how many places that a step writes to are looked at for each count.
 const PLACES: usize = 4;
 
@@ -93,6 +93,48 @@ pub struct Tallied {
     pub sides: Vec<Vec<Side>>,
 }
 
+/// A symbolic per-process quota tally for a symbolic process set `set` whose processes loop
+/// `for <var> in 0..<bound>` and monotonically increment `word` by 1.
+#[derive(Clone, Debug)]
+pub struct Quota {
+    pub set: usize,
+    pub word: String,
+    pub bound: crate::ast::Tokens,
+    pub loop_var: String,
+    pub count_not_done: usize,
+}
+
+impl Quota {
+    pub fn added(&self) -> String {
+        format!("{MARK}added {}", self.word)
+    }
+
+    pub fn done_sum(&self) -> String {
+        format!("{MARK}done_sum {}", self.word)
+    }
+
+    pub fn live_sum(&self) -> String {
+        format!("{MARK}live_sum {}", self.word)
+    }
+}
+
+fn is_lit(tok: &crate::lexer::Token, n: u64) -> bool {
+    tok.kind == crate::lexer::Kind::Literal
+        && super::super::syntax::number(&tok.text).is_some_and(|(v, _)| v == i128::from(n))
+}
+
+/// Returns the local variable name if `op` is a scalar `cas word: old => old + 1` (or `wrapping_add(1)`).
+pub fn cas_inc_local(op: &Op) -> Option<String> {
+    let Op::Cas { place, old, new, .. } = op else { return None };
+    if place.index.is_some() || old.len() != 1 || !old[0].is_ident() {
+        return None;
+    }
+    let name = &old[0].text;
+    let is_plus_one = (new.len() == 3 && new[0].is(name) && new[1].is("+") && is_lit(&new[2], 1))
+        || (new.len() == 6 && new[0].is(name) && new[1].is(".") && new[2].is("wrapping_add") && new[3].is("(") && is_lit(&new[4], 1) && new[5].is(")"));
+    is_plus_one.then(|| name.clone())
+}
+
 #[derive(Default)]
 pub struct Witnesses {
     /// The numbers that the program mentions, smallest first.
@@ -106,8 +148,11 @@ pub struct Witnesses {
     pub takes: Vec<(usize, String, String)>,
     /// Counts of the processes of a set that pass a filter on their locals (and optionally globals).
     pub passing: Vec<(usize, Filter)>,
+    /// Per-process quota tallies for symbolic sets that increment a monotone-by-1 shared counter.
+    pub quotas: Vec<Quota>,
     /// The words that steps only raise by one.
     raised: Vec<String>,
+    spins: bool,
     sets: usize,
 }
 
@@ -242,8 +287,8 @@ impl Witnesses {
     }
 
     pub fn plan(program: &Program, world: &World, locations: &[Vec<Location<'_>>], graphs: &[Graph], init: &State, terms: &mut Terms, spins: bool) -> Self {
-        let mut out = Witnesses { sets: world.procs.len(), literals: literals(program), ..Witnesses::default() };
-        out.count(program, world, locations, graphs, init, terms);
+        let mut out = Witnesses { sets: world.procs.len(), literals: literals(program), spins, ..Witnesses::default() };
+        out.count(program, world, locations, graphs, init, terms, spins);
         let mut waited: BTreeSet<String> = BTreeSet::new();
         let mut long: BTreeSet<String> = BTreeSet::new();
         for l in locations.iter().flatten() {
@@ -269,21 +314,178 @@ impl Witnesses {
             _ => None,
         };
         let mut ups: Vec<&String> = out.counts.iter().filter(|c| c.down.is_none() && c.scale == 1).filter_map(|c| c.up.as_ref()).collect();
+        let cas_ups = out.raised.clone();
         if spins {
-            ups.extend(out.raised.iter().filter(|w| !ups.contains(w)).collect::<Vec<_>>());
+            for w in &cas_ups {
+                if !ups.contains(&w) {
+                    ups.push(w);
+                }
+            }
+            let mut mono_writers: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+            let mut non_mono_words: BTreeSet<String> = BTreeSet::new();
+            for (set, all) in locations.iter().enumerate() {
+                for &at in graphs[set].keys() {
+                    let l = &all[at as usize];
+                    let Head::Op(op, _) = &l.head else { continue };
+                    let Some(place) = op.place() else { continue };
+                    if place.index.is_some() {
+                        continue;
+                    }
+                    match op {
+                        Op::Load { .. } => {}
+                        Op::Fetch { kind: FetchOp::Add, value, .. }
+                            if value.len() == 1 && is_lit(&value[0], 1) =>
+                        {
+                            mono_writers.entry(place.name.clone()).or_default().insert(set);
+                        }
+                        Op::Cas { .. } if cas_inc_local(op).is_some() => {
+                            mono_writers.entry(place.name.clone()).or_default().insert(set);
+                        }
+                        _ => {
+                            non_mono_words.insert(place.name.clone());
+                        }
+                    }
+                }
+            }
+            let single_proc = |set: usize| {
+                !world.procs[set].symbolic
+                    && terms.as_bv(world.procs[set].lo).zip(terms.as_bv(world.procs[set].hi)).is_some_and(|(lo, hi)| hi <= lo + 1)
+            };
+            let has_multi_up = ups.iter().any(|u| {
+                mono_writers.get(*u).is_some_and(|sets| sets.iter().any(|&s| !single_proc(s)))
+            });
+            for up in ups {
+                if has_multi_up && mono_writers.get(up).is_some_and(|sets| !sets.is_empty() && sets.iter().all(|&s| single_proc(s))) {
+                    continue;
+                }
+                let paired = |w: &String| out.counts.iter().any(|c| c.up.as_ref() == Some(up) && c.down.as_ref() == Some(w));
+                let moves: Vec<(String, String)> = waited
+                    .iter()
+                    .filter(|w| {
+                        *w != up
+                            && kind(w).is_some()
+                            && kind(w) == kind(up)
+                            && !paired(w)
+                            && !out.lines.iter().any(|(a, b)| (a == up && b == *w) || (a == *w && b == up))
+                    })
+                    .map(|w| (up.clone(), w.clone()))
+                    .collect();
+                out.lines.extend(moves);
+                let up_sets = mono_writers.get(up);
+                for (down, down_sets) in &mono_writers {
+                    if down == up || non_mono_words.contains(down) || kind(down).is_none() || kind(down) != kind(up) || paired(down) {
+                        continue;
+                    }
+                    let disjoint = up_sets.is_some_and(|u| down_sets.iter().all(|s| !u.contains(s)));
+                    if disjoint && !out.lines.iter().any(|(a, b)| (a == up && b == down) || (a == down && b == up)) {
+                        out.lines.push((up.clone(), down.clone()));
+                    }
+                }
+            }
+            out.lines.truncate(LINES);
+        } else {
+            for up in ups {
+                let paired = |w: &String| out.counts.iter().any(|c| c.up.as_ref() == Some(up) && c.down.as_ref() == Some(w));
+                let moves = waited.iter().filter(|w| *w != up && kind(w).is_some() && kind(w) == kind(up) && !paired(w));
+                out.lines.extend(moves.map(|w| (up.clone(), w.clone())));
+            }
+            out.lines.truncate(2);
         }
-        for up in ups {
-            let paired = |w: &String| out.counts.iter().any(|c| c.up.as_ref() == Some(up) && c.down.as_ref() == Some(w));
-            let moves = waited.iter().filter(|w| *w != up && kind(w).is_some() && kind(w) == kind(up) && !paired(w));
-            out.lines.extend(moves.map(|w| (up.clone(), w.clone())));
-        }
-        out.lines.truncate(LINES);
         let paired = out.counts.iter().filter(|c| c.down.is_some()).filter_map(|c| c.up.clone());
         let taken: BTreeSet<String> = paired.chain(out.lines.iter().map(|(up, _)| up.clone())).collect();
         for (set, l) in locations.iter().enumerate().flat_map(|(set, all)| all.iter().map(move |l| (set, l))) {
-            if let Head::Op(Op::Fetch { place, .. }, Some(local)) = &l.head {
-                if taken.contains(&place.name) && !out.takes.iter().any(|t| (t.0, &t.1, &t.2) == (set, &place.name, local)) {
-                    out.takes.push((set, place.name.clone(), local.clone()));
+            match &l.head {
+                Head::Op(Op::Fetch { place, .. }, Some(local)) if taken.contains(&place.name) => {
+                    if !out.takes.iter().any(|t| (t.0, &t.1, &t.2) == (set, &place.name, local)) {
+                        out.takes.push((set, place.name.clone(), local.clone()));
+                    }
+                }
+                Head::Op(op @ Op::Cas { place, .. }, _) if spins && taken.contains(&place.name) => {
+                    if let Some(local) = cas_inc_local(op) {
+                        if !out.takes.iter().any(|t| (t.0, &t.1, &t.2) == (set, &place.name, &local)) {
+                            out.takes.push((set, place.name.clone(), local));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if spins {
+            let mut mono_writers: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+            let mut non_mono_words: BTreeSet<String> = BTreeSet::new();
+            for (set, all) in locations.iter().enumerate() {
+                for &at in graphs[set].keys() {
+                    let l = &all[at as usize];
+                    let Head::Op(op, _) = &l.head else { continue };
+                    let Some(place) = op.place() else { continue };
+                    if place.index.is_some() {
+                        continue;
+                    }
+                    match op {
+                        Op::Load { .. } => {}
+                        Op::Fetch { kind: FetchOp::Add, value, .. }
+                            if value.len() == 1 && is_lit(&value[0], 1) =>
+                        {
+                            mono_writers.entry(place.name.clone()).or_default().insert(set);
+                        }
+                        Op::Cas { .. } if cas_inc_local(op).is_some() => {
+                            mono_writers.entry(place.name.clone()).or_default().insert(set);
+                        }
+                        _ => {
+                            non_mono_words.insert(place.name.clone());
+                        }
+                    }
+                }
+            }
+            for (word, writers) in &mono_writers {
+                if non_mono_words.contains(word) || writers.len() != 1 {
+                    continue;
+                }
+                let set = *writers.iter().next().unwrap();
+                let Some(Val::Int { signed: false, t: init_t }) = init.globals.get(word) else { continue };
+                if terms.as_bv(*init_t) != Some(0) || terms.width(*init_t) != 64 {
+                    continue;
+                }
+                let inc_locs: Vec<&Location<'_>> = graphs[set]
+                    .keys()
+                    .map(|&at| &locations[set][at as usize])
+                    .filter(|l| match &l.head {
+                        Head::Op(op, _) => op.place().is_some_and(|p| p.index.is_none() && p.name == *word)
+                            && (matches!(op, Op::Fetch { kind: FetchOp::Add, value, .. } if value.len() == 1 && is_lit(&value[0], 1))
+                                || cas_inc_local(op).is_some()),
+                        _ => false,
+                    })
+                    .collect();
+                if inc_locs.is_empty() {
+                    continue;
+                }
+                let common_for: Option<(String, crate::ast::Tokens)> = inc_locs[0]
+                    .within_for
+                    .iter()
+                    .find(|(v, from, _)| {
+                        from.len() == 1
+                            && is_lit(&from[0], 0)
+                            && inc_locs.iter().all(|l| l.within_for.iter().any(|(v2, f2, _)| v2 == v && f2.len() == 1 && is_lit(&f2[0], 0)))
+                    })
+                    .map(|(v, _, to)| (v.clone(), to.clone()))
+                    .or_else(|| {
+                        inc_locs[0]
+                            .within
+                            .iter()
+                            .find(|(v, lo, hi)| {
+                                *lo == 0
+                                    && *hi > 0
+                                    && inc_locs.iter().all(|l| l.within.iter().any(|(v2, lo2, hi2)| v2 == v && *lo2 == 0 && *hi2 == *hi))
+                            })
+                            .map(|(v, _, hi)| (v.clone(), crate::lexer::lex(&hi.to_string()).unwrap_or_default()))
+                    });
+                if let Some((loop_var, bound)) = common_for {
+                    let within: BTreeSet<u64> = (0..locations[set].len() as u64).collect();
+                    let count_not_done = out.counts.iter().position(|c| c.within.get(&set) == Some(&within)).unwrap_or_else(|| {
+                        out.counts.push(Count { up: None, down: None, scale: 1, within: BTreeMap::from([(set, within)]) });
+                        out.counts.len() - 1
+                    });
+                    out.quotas.push(Quota { set, word: word.clone(), bound, loop_var, count_not_done });
                 }
             }
         }
@@ -294,20 +496,51 @@ impl Witnesses {
         out
     }
 
-    fn count(&mut self, program: &Program, world: &World, locations: &[Vec<Location<'_>>], graphs: &[Graph], init: &State, terms: &mut Terms) {
+    #[allow(clippy::too_many_arguments)]
+    fn count(&mut self, program: &Program, world: &World, locations: &[Vec<Location<'_>>], graphs: &[Graph], init: &State, terms: &mut Terms, spins: bool) {
         let mut words: BTreeSet<&str> = program
             .shared
             .iter()
             .filter(|s| matches!(&s.kind, SharedKind::Atomic { prim } if prim != "bool") && !world.weak.contains(&s.name))
             .map(|s| s.name.as_str())
             .collect();
-        for (set, shape) in world.procs.iter().enumerate() {
-            for at in graphs[set].keys() {
-                let Head::Op(op, _) = &locations[set][*at as usize].head else { continue };
-                let Some(place) = op.place() else { continue };
-                let counts = shape.symbolic && matches!(op, Op::Fetch { kind: FetchOp::Add | FetchOp::Sub, .. });
-                if !counts && !matches!(op, Op::Load { .. }) {
-                    words.remove(place.name.as_str());
+        let mut cas_raised: BTreeSet<String> = BTreeSet::new();
+        if spins {
+            let mut cas_only = words.clone();
+            for (set, shape) in world.procs.iter().enumerate() {
+                for at in graphs[set].keys() {
+                    let Head::Op(op, _) = &locations[set][*at as usize].head else { continue };
+                    let Some(place) = op.place() else { continue };
+                    let counts = shape.symbolic && matches!(op, Op::Fetch { kind: FetchOp::Add | FetchOp::Sub, .. });
+                    if !counts && !matches!(op, Op::Load { .. }) {
+                        words.remove(place.name.as_str());
+                    }
+                    let is_inc = (matches!(op, Op::Fetch { kind: FetchOp::Add, value, .. } if value.len() == 1 && is_lit(&value[0], 1))
+                        || cas_inc_local(op).is_some())
+                        && place.index.is_none();
+                    if !is_inc && !matches!(op, Op::Load { .. }) {
+                        cas_only.remove(place.name.as_str());
+                    }
+                }
+            }
+            for (set, _) in world.procs.iter().enumerate() {
+                for at in graphs[set].keys() {
+                    let Head::Op(op, _) = &locations[set][*at as usize].head else { continue };
+                    let Some(place) = op.place() else { continue };
+                    if place.index.is_none() && cas_only.contains(place.name.as_str()) && !matches!(op, Op::Load { .. }) {
+                        cas_raised.insert(place.name.clone());
+                    }
+                }
+            }
+        } else {
+            for (set, shape) in world.procs.iter().enumerate() {
+                for at in graphs[set].keys() {
+                    let Head::Op(op, _) = &locations[set][*at as usize].head else { continue };
+                    let Some(place) = op.place() else { continue };
+                    let counts = shape.symbolic && matches!(op, Op::Fetch { kind: FetchOp::Add | FetchOp::Sub, .. });
+                    if !counts && !matches!(op, Op::Load { .. }) {
+                        words.remove(place.name.as_str());
+                    }
                 }
             }
         }
@@ -318,7 +551,13 @@ impl Witnesses {
         }
         let changed: BTreeSet<&str> = all.values().flat_map(|e| e.values().map(|(w, _)| w.as_str())).filter(|w| words.contains(w)).collect();
         let by_one = |w: &&&str| all.values().flat_map(|e| e.values()).all(|(word, by)| word != **w || *by == 1);
-        self.raised = changed.iter().filter(by_one).map(|w| (*w).to_owned()).collect();
+        if spins {
+            let mut raised: BTreeSet<String> = changed.iter().filter(by_one).map(|w| (*w).to_owned()).collect();
+            raised.extend(cas_raised);
+            self.raised = raised.into_iter().collect();
+        } else {
+            self.raised = changed.iter().filter(by_one).map(|w| (*w).to_owned()).collect();
+        }
         let kinds: BTreeMap<&str, _> = changed
             .iter()
             .filter_map(|w| match init.globals.get(*w) {
@@ -402,6 +641,13 @@ impl Witnesses {
                 init.globals.insert(count_name(k, *set), Val::Int { signed: false, t });
             }
         }
+        for q in &self.quotas {
+            init.globals.insert(q.done_sum(), Val::Int { signed: false, t: zero });
+            init.globals.insert(q.live_sum(), Val::Int { signed: false, t: zero });
+            for slot in init.slots.iter_mut().filter(|s| s.set == q.set) {
+                slot.locals.insert(q.added(), Val::Int { signed: false, t: zero });
+            }
+        }
     }
 
     /// Counts in `init` the processes that pass each filter, where all of a set are alike.
@@ -434,7 +680,18 @@ impl Witnesses {
                 else {
                     continue;
                 };
-                terms.eq(*value, *pick)
+                let eq = terms.eq(*value, *pick);
+                if self.spins {
+                    if let Some(Val::Int { t: after, .. }) = next.globals.get(&p.word) {
+                        let same = terms.eq(*value, *after);
+                        let changed = terms.not(same);
+                        terms.and(&[eq, changed])
+                    } else {
+                        eq
+                    }
+                } else {
+                    eq
+                }
             } else {
                 let kept = match (&old.globals[&p.word], &next.globals[&p.word]) {
                     (Val::Int { t: a, .. }, Val::Int { t: b, .. }) | (Val::Bool(a), Val::Bool(b)) => terms.eq(*a, *b),
@@ -466,6 +723,32 @@ impl Witnesses {
             let t = terms.bin("bvadd", t, more);
             let t = terms.bin("bvsub", t, less);
             next.globals.insert(name, Val::Int { signed: false, t });
+        }
+        for q in &self.quotas {
+            if set != q.set {
+                continue;
+            }
+            let (Some(Val::Int { t: prev_word, .. }), Some(Val::Int { t: next_word, .. })) = (old.globals.get(&q.word), next.globals.get(&q.word)) else { continue };
+            let (Some(Val::Int { t: added, .. }), Some(Val::Int { t: done_sum, .. }), Some(Val::Int { t: live_sum, .. })) = (
+                old.slots[slot].locals.get(&q.added()),
+                old.globals.get(&q.done_sum()),
+                old.globals.get(&q.live_sum()),
+            ) else { continue };
+            let (zero, one) = (terms.bv(64, 0), terms.bv(64, 1));
+            let same = terms.eq(*prev_word, *next_word);
+            let bumped = terms.not(same);
+            let delta = terms.ite(bumped, one, zero);
+            let added_after = terms.bin("bvadd", *added, delta);
+            let done_pc = terms.bv(16, world.procs[set].done);
+            let finishes = terms.eq(next.slots[slot].pc, done_pc);
+            let done_bumped = terms.bin("bvadd", *done_sum, added_after);
+            let done_next = terms.ite(finishes, done_bumped, *done_sum);
+            let live_inc = terms.bin("bvadd", *live_sum, delta);
+            let live_dec = terms.bin("bvsub", live_inc, added_after);
+            let live_next = terms.ite(finishes, live_dec, live_inc);
+            next.slots[slot].locals.insert(q.added(), Val::Int { signed: false, t: added_after });
+            next.globals.insert(q.done_sum(), Val::Int { signed: false, t: done_next });
+            next.globals.insert(q.live_sum(), Val::Int { signed: false, t: live_next });
         }
         self.recount(world, terms, old, next, slot, from)
     }
@@ -665,6 +948,20 @@ impl Witnesses {
             between(world, terms, state, (*set, &passing_name(k)), &mut |terms, slot| filter.passes(world, terms, state, slot).ok(), &mut out);
         }
         self.apart(world, terms, state, &mut out);
+        for q in &self.quotas {
+            let (Some(Val::Int { t: word, .. }), Some(Val::Int { t: done_sum, .. }), Some(Val::Int { t: live_sum, .. }), Some(Val::Int { t: not_done, .. })) = (
+                state.globals.get(&q.word),
+                state.globals.get(&q.done_sum()),
+                state.globals.get(&q.live_sum()),
+                state.globals.get(&count_name(q.count_not_done, q.set)),
+            ) else { continue };
+            let zero = terms.bv(64, 0);
+            let sum = terms.bin("bvadd", *done_sum, *live_sum);
+            out.push(terms.eq(*word, sum));
+            let none_live = terms.eq(*not_done, zero);
+            let live_zero = terms.eq(*live_sum, zero);
+            out.push(terms.implies(none_live, live_zero));
+        }
         out
     }
 

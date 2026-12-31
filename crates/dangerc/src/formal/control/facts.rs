@@ -573,7 +573,7 @@ impl Reader<'_> {
                 }
             }
             Word::Sum(more, less) => {
-                let first_shape = more.iter().chain(less).next().and_then(|w| self.word(terms, w, None)).map(|(_, s)| s)?;
+                let first_shape = more.iter().chain(less).find_map(|w| self.word(terms, w, None).map(|(_, s)| s)).or(wanted)?;
                 if first_shape == Shape::MathInt {
                     let mut sum: Option<T> = None;
                     for w in more {
@@ -599,7 +599,7 @@ impl Reader<'_> {
                     let mut sum = None;
                     let mut signed = None;
                     for (op, w) in more.iter().map(|w| ("bvadd", w)).chain(less.iter().map(|w| ("bvsub", w))) {
-                        let (t, shape) = self.word(terms, w, None)?;
+                        let (t, shape) = self.word(terms, w, Some(first_shape))?;
                         let Shape::Int(width, is_signed) = shape else {
                             return None;
                         };

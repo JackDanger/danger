@@ -105,6 +105,7 @@ pub struct Mail {
     pub mono: Vec<Mono>,
     /// Some mailbox keeps its messages in order, which the proof forgets.
     pub reorders: bool,
+    pub liveness: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -214,8 +215,8 @@ impl Mail {
 
     /// With `ordered`, the state keeps the order of every two kinds of message. If not, only that of those
     /// that a claim or a fact names.
-    pub fn of(program: &Program, world: &World, facts: &[&Tokens], ordered: bool) -> Result<Self> {
-        let mut out = Self::default();
+    pub fn of(program: &Program, world: &World, facts: &[&Tokens], ordered: bool, liveness: bool) -> Result<Self> {
+        let mut out = Self { liveness, ..Self::default() };
         for (to, proc) in program.procs.iter().enumerate() {
             let Some(mailbox) = &proc.mailbox else { continue };
             out.reorders |= !mailbox.unordered;
@@ -283,18 +284,25 @@ impl Mail {
                 }
                 let mut added = 0usize;
                 for (part, (scalar, signed)) in words(world, f).into_iter().enumerate().skip(HEADER) {
-                    if let Scalar::Bv(width) = scalar {
-                        out.mono.push(Mono { family, part, width, signed });
-                        added += 1;
-                        if added >= 2 {
-                            break;
+                    if liveness && scalar == Scalar::Bool {
+                        let flag_wait = Tracked { family, seen: Seen::Waiting, keep: vec![part] };
+                        if !out.tracked.contains(&flag_wait) {
+                            out.tracked.push(flag_wait);
+                        }
+                    } else if let Scalar::Bv(width) = scalar {
+                        if added < 2 {
+                            out.mono.push(Mono { family, part, width, signed });
+                            added += 1;
                         }
                     }
                 }
             }
         }
         for k in 0..out.families.len() {
-            if out.behind.iter().any(|b| b.later == k || b.earlier == k) || out.mono.iter().any(|m| m.family == k) {
+            let need_channel = out.behind.iter().any(|b| b.later == k || b.earlier == k)
+                || out.mono.iter().any(|m| m.family == k)
+                || (liveness && out.families[k].signed && !out.families[k].senders.is_empty());
+            if need_channel {
                 let waiting = Tracked { family: k, seen: Seen::Waiting, keep: CHANNEL.to_vec() };
                 if !out.tracked.contains(&waiting) {
                     out.tracked.push(waiting);
@@ -478,7 +486,7 @@ impl Mail {
 
     /// What every reachable network satisfies at the messages in `known`: the state's parts are
     /// updated together, so this needs no proof by the solver.
-    pub fn consistent(&self, world: &World, terms: &mut Terms, state: &State, known: &BTreeMap<String, Vec<Vec<T>>>) -> Vec<T> {
+    pub fn consistent(&self, world: &World, terms: &mut Terms, state: &State, known: &BTreeMap<String, Vec<Vec<T>>>, wraps: bool) -> Vec<T> {
         let mut out = Vec::new();
         let zero = terms.bv(64, 0);
         for f in 0..self.families.len() {
@@ -506,19 +514,21 @@ impl Mail {
                         out.push(terms.implies(one, all));
                         continue;
                     }
-                    out.push(terms.cmp("bvule", one, all));
-                    for (m, other) in keys.iter().enumerate().take(n) {
-                        let (alike, same) = (terms.same_at(key, other, &t.keep), terms.same(key, other));
-                        let apart = terms.not(same);
-                        let both = terms.and(&[alike, apart]);
-                        let rest = terms.bin("bvsub", all, waits[m]);
-                        let fits = terms.cmp("bvule", one, rest);
-                        out.push(terms.implies(both, fits));
+                    if !wraps {
+                        out.push(terms.cmp("bvule", one, all));
+                        for (m, other) in keys.iter().enumerate().take(n) {
+                            let (alike, same) = (terms.same_at(key, other, &t.keep), terms.same(key, other));
+                            let apart = terms.not(same);
+                            let both = terms.and(&[alike, apart]);
+                            let rest = terms.bin("bvsub", all, waits[m]);
+                            let fits = terms.cmp("bvule", one, rest);
+                            out.push(terms.implies(both, fits));
+                        }
                     }
                 }
             }
         }
-        out.extend(self.lined_up(world, terms, state, known));
+        out.extend(self.lined_up(world, terms, state, known, wraps));
         out.retain(|t| terms.as_bool(*t) != Some(true));
         out
     }
@@ -545,7 +555,7 @@ impl Mail {
 
     /// What the counts and the orders say of each other between the processes that the messages in
     /// `known` name, and between any two. A message that is never lost was received or still waits.
-    fn lined_up(&self, world: &World, terms: &mut Terms, state: &State, known: &Keys) -> Vec<T> {
+    fn lined_up(&self, world: &World, terms: &mut Terms, state: &State, known: &Keys, wraps: bool) -> Vec<T> {
         let mut out = Vec::new();
         if self.behind.is_empty() && self.mono.is_empty() {
             return out;
@@ -555,7 +565,7 @@ impl Mail {
         for (f, family) in self.families.iter().enumerate() {
             for key in known.get(&group(f)).into_iter().flatten() {
                 channels.insert((family.to, key[..HEADER].to_vec()));
-                if !family.copies.contains(&0) {
+                if !wraps && !family.copies.contains(&0) {
                     let [sent, received, waiting] = Seen::ALL.map(|seen| terms.get(self.map(state, seen, f), key));
                     let none = terms.eq(waiting, zero);
                     let some = terms.not(none);
@@ -573,12 +583,14 @@ impl Mail {
                 let may = self.may_wait(terms, state, world, k, &channel);
                 for family in [b.later, b.earlier] {
                     let Some(all) = self.between(terms, state, world, family, &channel) else { continue };
-                    let none = terms.eq(all, zero);
-                    let some = terms.not(none);
-                    out.push(terms.implies(may, some));
-                    for (total, _) in self.tracked.iter().enumerate().filter(|(_, t)| t.family == family && t.seen == Seen::Waiting && t.keep.len() < HEADER && t.keep.iter().all(|p| *p < HEADER)) {
-                        let more = self.read(world, terms, state, total, &channel);
-                        out.push(terms.cmp("bvule", all, more));
+                    if !wraps {
+                        let none = terms.eq(all, zero);
+                        let some = terms.not(none);
+                        out.push(terms.implies(may, some));
+                        for (total, _) in self.tracked.iter().enumerate().filter(|(_, t)| t.family == family && t.seen == Seen::Waiting && t.keep.len() < HEADER && t.keep.iter().all(|p| *p < HEADER)) {
+                            let more = self.read(world, terms, state, total, &channel);
+                            out.push(terms.cmp("bvule", all, more));
+                        }
                     }
                 }
             }
@@ -594,14 +606,18 @@ impl Mail {
                 if let Some(all) = self.between(terms, state, world, m.family, &channel) {
                     let none = terms.eq(all, zero);
                     let some = terms.not(none);
-                    out.push(terms.implies(head_known, some));
+                    if !wraps {
+                        out.push(terms.implies(head_known, some));
+                    }
                     out.push(terms.implies(some, has_sent));
                     let not_has_recv = terms.not(has_recv);
                     let first_waiting = terms.and(&[not_has_recv, some]);
                     out.push(terms.implies(first_waiting, head_known));
-                    for (total, _) in self.tracked.iter().enumerate().filter(|(_, t)| t.family == m.family && t.seen == Seen::Waiting && t.keep.len() < HEADER && t.keep.iter().all(|p| *p < HEADER)) {
-                        let more = self.read(world, terms, state, total, &channel);
-                        out.push(terms.cmp("bvule", all, more));
+                    if !wraps {
+                        for (total, _) in self.tracked.iter().enumerate().filter(|(_, t)| t.family == m.family && t.seen == Seen::Waiting && t.keep.len() < HEADER && t.keep.iter().all(|p| *p < HEADER)) {
+                            let more = self.read(world, terms, state, total, &channel);
+                            out.push(terms.cmp("bvule", all, more));
+                        }
                     }
                 }
                 let m_zero = terms.bv(m.width, 0);
@@ -799,32 +815,115 @@ impl Mail {
 
     /// The counts of all messages against those of each process, which every reachable network
     /// satisfies by construction.
-    pub fn balanced(&self, world: &World, terms: &mut Terms, state: &State, families: &BTreeSet<usize>) -> Vec<T> {
+    pub fn balanced(&self, world: &World, terms: &mut Terms, state: &State, families: &BTreeSet<usize>, wraps: bool) -> Vec<T> {
         let mut out = Vec::new();
         for (k, t) in self.tracked.iter().enumerate() {
             if !families.contains(&t.family) {
                 continue;
             }
             let f = &self.families[t.family];
-            let sets: Vec<usize> = match t.keep.as_slice() {
-                [0] => vec![f.to],
-                [1, 2] => f.senders.clone(),
-                _ => continue,
-            };
+            if !self.liveness {
+                let sets: Vec<usize> = match t.keep.as_slice() {
+                    [0] => vec![f.to],
+                    [1, 2] => f.senders.clone(),
+                    _ => continue,
+                };
+                if t.seen != Seen::Waiting {
+                    continue;
+                }
+                let all = self.tracked.iter().position(|o| o.family == t.family && o.seen == t.seen && o.keep.is_empty());
+                let Some(all) = all else { continue };
+                let all = self.read(world, terms, state, all, &[]);
+                let mut sum = terms.bv(64, 0);
+                for slot in state.slots.iter().filter(|s| sets.contains(&s.set)) {
+                    let set = terms.bv(8, slot.set as u64);
+                    let count = self.read(world, terms, state, k, &[slot.index, set, slot.index]);
+                    let zero = terms.bv(64, 0);
+                    let count = terms.ite(slot.exists, count, zero);
+                    if !wraps {
+                        let rest = terms.bin("bvsub", all, sum);
+                        out.push(terms.cmp("bvule", count, rest));
+                    }
+                    sum = terms.bin("bvadd", sum, count);
+                }
+                if sets.iter().all(|s| !world.procs[*s].symbolic) {
+                    out.push(terms.eq(sum, all));
+                }
+                continue;
+            }
             if t.seen != Seen::Waiting {
                 continue;
             }
             let all = self.tracked.iter().position(|o| o.family == t.family && o.seen == t.seen && o.keep.is_empty());
             let Some(all) = all else { continue };
             let all = self.read(world, terms, state, all, &[]);
+            if let [part] = t.keep.as_slice() {
+                if *part >= HEADER && words(world, f).get(*part).is_some_and(|(s, _)| *s == Scalar::Bool) {
+                    let mut key: Vec<T> = sorts(world, f)
+                        .into_iter()
+                        .map(|s| match s {
+                            Scalar::Bool => terms.bool(false),
+                            Scalar::Bv(w) => terms.bv(w, 0),
+                            Scalar::Int => terms.int(0),
+                        })
+                        .collect();
+                    let c_false = self.read(world, terms, state, k, &key);
+                    key[*part] = terms.bool(true);
+                    let c_true = self.read(world, terms, state, k, &key);
+                    let sum = terms.bin("bvadd", c_false, c_true);
+                    if !wraps {
+                        out.push(terms.cmp("bvule", c_false, all));
+                        out.push(terms.cmp("bvule", c_true, all));
+                    }
+                    out.push(terms.eq(sum, all));
+                    continue;
+                }
+            }
+            if self.liveness
+                && t.keep.as_slice() == CHANNEL
+                && !world.procs[f.to].symbolic
+                && f.senders.iter().all(|s| !world.procs[*s].symbolic)
+            {
+                let per_recv = self
+                    .tracked
+                    .iter()
+                    .position(|o| o.family == t.family && o.seen == t.seen && o.keep.as_slice() == [0]);
+                let mut total_sum = terms.bv(64, 0);
+                for r in state.slots.iter().filter(|s| s.set == f.to) {
+                    let mut r_sum = terms.bv(64, 0);
+                    for s in state.slots.iter().filter(|s| f.senders.contains(&s.set)) {
+                        let set_bv = terms.bv(8, s.set as u64);
+                        let count = self.read(world, terms, state, k, &[r.index, set_bv, s.index]);
+                        if !wraps {
+                            let rest = terms.bin("bvsub", all, total_sum);
+                            out.push(terms.cmp("bvule", count, rest));
+                        }
+                        r_sum = terms.bin("bvadd", r_sum, count);
+                        total_sum = terms.bin("bvadd", total_sum, count);
+                    }
+                    if let Some(pr) = per_recv {
+                        let r_all = self.read(world, terms, state, pr, &[r.index]);
+                        out.push(terms.eq(r_sum, r_all));
+                    }
+                }
+                out.push(terms.eq(total_sum, all));
+                continue;
+            }
+            let sets: Vec<usize> = match t.keep.as_slice() {
+                [0] => vec![f.to],
+                [1, 2] => f.senders.clone(),
+                _ => continue,
+            };
             let mut sum = terms.bv(64, 0);
             for slot in state.slots.iter().filter(|s| sets.contains(&s.set)) {
                 let set = terms.bv(8, slot.set as u64);
                 let count = self.read(world, terms, state, k, &[slot.index, set, slot.index]);
                 let zero = terms.bv(64, 0);
                 let count = terms.ite(slot.exists, count, zero);
-                let rest = terms.bin("bvsub", all, sum);
-                out.push(terms.cmp("bvule", count, rest));
+                if !wraps {
+                    let rest = terms.bin("bvsub", all, sum);
+                    out.push(terms.cmp("bvule", count, rest));
+                }
                 sum = terms.bin("bvadd", sum, count);
             }
             if sets.iter().all(|s| !world.procs[*s].symbolic) {
@@ -1468,10 +1567,11 @@ impl<'w> Eval<'w> {
                 Seen::Received => continue,
                 Seen::Waiting => {
                     let now = mail.read(world, self.terms, &self.state, k, key);
+                    let next = self.terms.bin("bvadd", now, copies);
                     if t.keep.is_empty() {
-                        self.room(now);
+                        self.room(when, now, next);
                     }
-                    self.terms.bin("bvadd", now, copies)
+                    next
                 }
             };
             mail.write(world, self.terms, &mut self.state, k, key, (when, value));
@@ -1515,10 +1615,11 @@ impl<'w> Eval<'w> {
     }
 
     /// No memory holds 2^64 messages, so a count of them never wraps.
-    fn room(&mut self, count: T) {
-        let most = self.terms.bv(64, u64::MAX - 2);
-        let fits = self.terms.cmp("bvult", count, most);
+    fn room(&mut self, when: T, count: T, next: T) {
+        let ok = self.terms.cmp("bvule", count, next);
+        let fits = self.terms.implies(when, ok);
         self.facts.push(fits);
+        self.room.push(fits);
     }
 
     /// Takes any waiting message for the process that moves, or times out.
@@ -1963,7 +2064,9 @@ impl<'w> Eval<'w> {
         let Some(generic) = self.arbitrary(all) else { return refuse(line, "a quantifier over messages whose polarity is unclear") };
         let keys = if generic {
             let key = sorts(world, f).into_iter().enumerate();
-            vec![key.map(|(n, s)| self.skolem(&format!("{} {}", f.path, part_name(world, f, n)), s)).collect()]
+            let key: Vec<T> = key.map(|(n, s)| self.skolem(&format!("{} {}", f.path, part_name(world, f, n)), s)).collect();
+            self.msg_keys.push((k, key.clone()));
+            vec![key]
         } else {
             self.partial |= !matches!(self.reading, Reading::Assume(_));
             self.known.at(&group(k))

@@ -192,6 +192,9 @@ pub struct LiaSolver {
     orig_rows: Vec<(VarId, Vec<(VarId, BigRat)>)>,
     /// The variable that stands for each sum that has a bound.
     sums: HashMap<Vec<(VarId, BigRat)>, VarId>,
+    total_nnz: usize,
+    bloated: bool,
+    pub work: u64,
 }
 
 type TightenedBounds = (
@@ -199,6 +202,8 @@ type TightenedBounds = (
     Vec<Option<(BigRat, Vec<usize>)>>,
 );
 const DERIVED_REASON_BASE: usize = usize::MAX / 2;
+const MAX_COEFF_BITS: usize = 512;
+const MAX_TABLEAU_NNZ: usize = 150_000;
 
 impl LiaSolver {
     pub fn new() -> Self {
@@ -213,6 +218,60 @@ impl LiaSolver {
             self.upper[v] = None;
         }
         self.bin_bounds.clear();
+        if self.bloated || self.total_nnz > MAX_TABLEAU_NNZ / 2 {
+            self.rebuild_from_orig();
+        }
+    }
+
+    fn rebuild_from_orig(&mut self) {
+        if self.orig_rows.is_empty() {
+            return;
+        }
+        let mut is_slack = vec![false; self.val.len()];
+        for (s, _) in &self.orig_rows {
+            is_slack[*s] = true;
+        }
+        if self.orig_rows.iter().any(|(_, coeffs)| coeffs.iter().any(|(v, _)| is_slack[*v])) {
+            return;
+        }
+        for v in 0..self.val.len() {
+            self.is_basic[v] = false;
+            self.var_to_row[v] = usize::MAX;
+            self.val[v] = DeltaRat::zero();
+            self.col_rows[v].clear();
+        }
+        self.rows.clear();
+        self.total_nnz = 0;
+        self.bloated = false;
+        for (s, coeffs) in &self.orig_rows {
+            let ridx = self.rows.len();
+            self.is_basic[*s] = true;
+            self.var_to_row[*s] = ridx;
+            for &(v, _) in coeffs {
+                self.col_rows[v].push(ridx);
+            }
+            self.total_nnz += coeffs.len();
+            self.rows.push(Row { basic: *s, coeffs: coeffs.clone() });
+        }
+    }
+
+    fn sync_nonbasic_bounds(&mut self) {
+        for idx in 0..self.bounded_lower.len() {
+            let v = self.bounded_lower[idx];
+            if !self.is_basic[v] {
+                if let Some(target) = self.lower[v].as_ref().filter(|lo| self.val[v] < lo.val).map(|lo| lo.val.clone()) {
+                    self.update_nonbasic(v, target);
+                }
+            }
+        }
+        for idx in 0..self.bounded_upper.len() {
+            let v = self.bounded_upper[idx];
+            if !self.is_basic[v] {
+                if let Some(target) = self.upper[v].as_ref().filter(|hi| self.val[v] > hi.val).map(|hi| hi.val.clone()) {
+                    self.update_nonbasic(v, target);
+                }
+            }
+        }
     }
 
     pub fn var(&mut self, name: &str, is_int: bool) -> VarId {
@@ -367,6 +426,7 @@ impl LiaSolver {
                 self.col_rows[nb].push(new_ridx);
             }
             self.var_to_row[s] = new_ridx;
+            self.total_nnz += vec_coeffs.len();
             self.rows.push(Row { basic: s, coeffs: vec_coeffs });
             self.orig_rows.push((s, key.clone()));
             self.sums.insert(key, s);
@@ -515,7 +575,15 @@ impl LiaSolver {
 
     /// Dual Simplex phase 1: restores feasibility of all basic variables using Bland's rule.
     pub fn check_real(&mut self, max_pivots: usize) -> Result<bool, Vec<usize>> {
+        self.check_real_budget(max_pivots, u64::MAX)
+    }
+
+    pub fn check_real_budget(&mut self, max_pivots: usize, work_limit: u64) -> Result<bool, Vec<usize>> {
         for _ in 0..max_pivots {
+            if self.bloated || self.work >= work_limit {
+                return Ok(false);
+            }
+            self.work = self.work.saturating_add(1);
             // Bland's rule: pick violated basic variable with smallest VarId,
             // scanning ONLY variables that currently carry a lower or upper bound!
             let mut chosen: Option<(usize, VarId, bool)> = None;
@@ -639,6 +707,7 @@ impl LiaSolver {
 
     fn pivot_and_update(&mut self, ridx: usize, b: VarId, nb: VarId, target_b: DeltaRat) {
         let a_ij = self.rows[ridx].remove(nb).unwrap();
+        let old_ridx_len = self.rows[ridx].coeffs.len() + 1;
         let theta = target_b.sub(&self.val[b]).div_rat(&a_ij);
         self.val[b] = target_b;
         self.val[nb] = self.val[nb].add_scaled(&BigRat::one(), &theta);
@@ -646,7 +715,6 @@ impl LiaSolver {
         let a_is_one = a_ij.den.is_one() && a_ij.num.is_one();
         let a_is_neg_one = a_ij.den.is_one() && a_ij.num == BigInt::from_i64(-1);
 
-        // Rewrite row `ridx`: `nb = (1/a_ij) * b - sum_{k != nb} (a_ik / a_ij) * x_k`, keeping sorted order.
         let old_ridx = std::mem::take(&mut self.rows[ridx].coeffs);
         let mut new_coeffs: Vec<(VarId, BigRat)> = Vec::with_capacity(old_ridx.len() + 1);
         let inv_a = if a_is_one {
@@ -656,6 +724,7 @@ impl LiaSolver {
         } else {
             &BigRat::one() / &a_ij
         };
+        let mut max_bits = inv_a.num.bit_len().max(inv_a.den.bit_len());
         let mut inserted_b = false;
         for (k, c) in old_ridx {
             if !inserted_b && b < k {
@@ -669,19 +738,27 @@ impl LiaSolver {
             } else {
                 -(&(&c / &a_ij))
             };
+            max_bits = max_bits.max(scaled.num.bit_len().max(scaled.den.bit_len()));
             new_coeffs.push((k, scaled));
         }
         if !inserted_b {
             new_coeffs.push((b, inv_a));
         }
+        let new_ridx_len = new_coeffs.len();
+        self.total_nnz = self.total_nnz.saturating_sub(old_ridx_len) + new_ridx_len;
+        let mut touched = new_ridx_len;
         self.rows[ridx] = Row { basic: nb, coeffs: new_coeffs.clone() };
         self.is_basic[b] = false;
         self.var_to_row[b] = usize::MAX;
         self.is_basic[nb] = true;
         self.var_to_row[nb] = ridx;
+        let col_cap = self.rows.len().saturating_mul(2).max(64);
         self.col_rows[b].push(ridx);
+        if self.col_rows[b].len() > col_cap {
+            self.col_rows[b].sort_unstable();
+            self.col_rows[b].dedup();
+        }
 
-        // Substitute `nb` only into deduplicated rows listed in its sparse column index `col_rows[nb]`.
         let mut affected = std::mem::take(&mut self.col_rows[nb]);
         affected.sort_unstable();
         affected.dedup();
@@ -690,6 +767,7 @@ impl LiaSolver {
                 continue;
             }
             if let Some(c_nb) = self.rows[i].remove(nb) {
+                let old_i_len = self.rows[i].coeffs.len() + 1;
                 let row_b = self.rows[i].basic;
                 self.val[row_b] = self.val[row_b].add_scaled(&c_nb, &theta);
                 let c_is_one = c_nb.den.is_one() && c_nb.num.is_one();
@@ -707,7 +785,6 @@ impl LiaSolver {
                         &c_nb * nc
                     }
                 };
-                // O(|row_i| + |new_coeffs|) cache-friendly two-pointer merge moving untouched elements!
                 let old = std::mem::take(&mut self.rows[i].coeffs);
                 let mut merged = Vec::with_capacity(old.len() + new_coeffs.len());
                 let mut old_it = old.into_iter().peekable();
@@ -725,8 +802,13 @@ impl LiaSolver {
                         Ordering::Greater => {
                             let prod = mul_c(nc);
                             if !prod.is_zero() {
+                                max_bits = max_bits.max(prod.num.bit_len().max(prod.den.bit_len()));
                                 merged.push((nk, prod));
                                 self.col_rows[nk].push(i);
+                                if self.col_rows[nk].len() > col_cap {
+                                    self.col_rows[nk].sort_unstable();
+                                    self.col_rows[nk].dedup();
+                                }
                             }
                             q += 1;
                         }
@@ -740,6 +822,7 @@ impl LiaSolver {
                                 &oc + &mul_c(nc)
                             };
                             if !sum.is_zero() {
+                                max_bits = max_bits.max(sum.num.bit_len().max(sum.den.bit_len()));
                                 merged.push((ok, sum));
                             }
                             q += 1;
@@ -750,13 +833,25 @@ impl LiaSolver {
                     let (nk, ref nc) = new_coeffs[q];
                     let prod = mul_c(nc);
                     if !prod.is_zero() {
+                        max_bits = max_bits.max(prod.num.bit_len().max(prod.den.bit_len()));
                         merged.push((nk, prod));
                         self.col_rows[nk].push(i);
+                        if self.col_rows[nk].len() > col_cap {
+                            self.col_rows[nk].sort_unstable();
+                            self.col_rows[nk].dedup();
+                        }
                     }
                     q += 1;
                 }
+                let new_i_len = merged.len();
+                self.total_nnz = self.total_nnz.saturating_sub(old_i_len) + new_i_len;
+                touched += old_i_len + new_ridx_len;
                 self.rows[i].coeffs = merged;
             }
+        }
+        self.work = self.work.saturating_add(4 + touched as u64);
+        if max_bits > MAX_COEFF_BITS || self.total_nnz > MAX_TABLEAU_NNZ {
+            self.bloated = true;
         }
     }
 
@@ -779,16 +874,24 @@ impl LiaSolver {
             bin_bounds: Vec::new(),
             orig_rows: Vec::new(),
             sums: HashMap::new(),
+            total_nnz: self.total_nnz,
+            bloated: self.bloated,
+            work: self.work,
         }
     }
 
-    /// Solves QF_LRA / QF_LIA with fast 2-variable bound propagation and warm-started Dual Simplex,
-    /// running Gomory fractional cutting planes and Branch-and-Bound on a clone so cut rows never
-    /// accumulate across rounds.
-    /// Returns `Ok(Some(model))` on SAT, `Ok(None)` on Unknown, `Err(reasons)` on UNSAT.
     pub fn solve(&mut self, max_pivots: usize, max_branches: usize) -> Result<Option<HashMap<String, BigRat>>, Vec<usize>> {
+        self.solve_budget(max_pivots, max_branches, u64::MAX)
+    }
+
+    pub fn solve_budget(
+        &mut self,
+        max_pivots: usize,
+        max_branches: usize,
+        work_limit: u64,
+    ) -> Result<Option<HashMap<String, BigRat>>, Vec<usize>> {
         self.propagate_bin_bounds()?;
-        if !self.check_real(max_pivots)? {
+        if !self.check_real_budget(max_pivots, work_limit)? {
             return Ok(None);
         }
         let concrete = self.concrete_values();
@@ -864,28 +967,53 @@ impl LiaSolver {
             Ok(())
         };
 
-        // Run tightest-span Branch-and-Bound first (seeded with tightened integer bounds!) so
-        // integer conflicts get exact minimal reasons without Gomory bloat.
-        let bnb_res = {
-            let mut work = self.clone_for_bnb();
-            match apply_tightened(&mut work, &mut derived_reasons) {
+        let bnb_res = if eq_cuts.is_empty() {
+            let saved_lower = self.lower.clone();
+            let saved_upper = self.upper.clone();
+            let saved_bl = self.bounded_lower.clone();
+            let saved_bu = self.bounded_upper.clone();
+            let applied = apply_tightened(self, &mut derived_reasons);
+            let res = match applied {
                 Err(r) => Err(expand_reasons(r, &derived_reasons)),
                 Ok(()) => {
                     let mut branches = 0usize;
-                    match work.solve_bnb(max_pivots, max_branches, &mut branches) {
+                    match self.solve_bnb(max_pivots, max_branches, &mut branches, work_limit) {
                         Err(r) => Err(expand_reasons(r, &derived_reasons)),
                         other => other,
                     }
                 }
-            }
+            };
+            self.lower = saved_lower;
+            self.upper = saved_upper;
+            self.bounded_lower = saved_bl;
+            self.bounded_upper = saved_bu;
+            self.sync_nonbasic_bounds();
+            res
+        } else {
+            let mut work = self.clone_for_bnb();
+            let res = match apply_tightened(&mut work, &mut derived_reasons) {
+                Err(r) => Err(expand_reasons(r, &derived_reasons)),
+                Ok(()) => {
+                    let mut branches = 0usize;
+                    match work.solve_bnb(max_pivots, max_branches, &mut branches, work_limit) {
+                        Err(r) => Err(expand_reasons(r, &derived_reasons)),
+                        other => other,
+                    }
+                }
+            };
+            self.work = work.work;
+            res
         };
         if !matches!(bnb_res, Ok(None)) {
             return bnb_res;
         }
+        if self.bloated || self.work >= work_limit {
+            return Ok(None);
+        }
 
-        // Fallback: Gomory fractional cutting planes if B&B hit its branch budget.
         let mut cut_work = self.clone_for_bnb();
         if let Err(r) = apply_tightened(&mut cut_work, &mut derived_reasons) {
+            self.work = cut_work.work;
             return Err(expand_reasons(r, &derived_reasons));
         }
         let mut used_cuts = false;
@@ -893,25 +1021,34 @@ impl LiaSolver {
             match cut_work.add_gomory_cut() {
                 Ok(true) => used_cuts = true,
                 Ok(false) => break,
-                Err(_) => return Err(expand_reasons(cut_work.all_active_reasons(), &derived_reasons)),
+                Err(_) => {
+                    self.work = cut_work.work;
+                    return Err(expand_reasons(cut_work.all_active_reasons(), &derived_reasons));
+                }
             }
-            match cut_work.check_real(max_pivots) {
-                Ok(false) => return Ok(None),
+            match cut_work.check_real_budget(max_pivots, work_limit) {
+                Ok(false) => {
+                    self.work = cut_work.work;
+                    return Ok(None);
+                }
                 Ok(true) => {}
                 Err(r) => {
+                    self.work = cut_work.work;
                     let raw = if used_cuts { cut_work.all_active_reasons() } else { r };
                     return Err(expand_reasons(raw, &derived_reasons));
                 }
             }
         }
         let mut cut_branches = 0usize;
-        match cut_work.solve_bnb(max_pivots, max_branches, &mut cut_branches) {
+        let cut_res = match cut_work.solve_bnb(max_pivots, max_branches, &mut cut_branches, work_limit) {
             Err(r) if used_cuts && r.contains(&usize::MAX) => {
                 Err(expand_reasons(cut_work.all_active_reasons(), &derived_reasons))
             }
             Err(r) => Err(expand_reasons(r, &derived_reasons)),
             other => other,
-        }
+        };
+        self.work = cut_work.work;
+        cut_res
     }
 
     /// Read-only interval bound tightening on multi-variable linear rows `b = sum a_j * x_j`
@@ -1205,6 +1342,11 @@ impl LiaSolver {
                 qeq.reasons.extend_from_slice(&p_reasons);
                 qeq.reasons = dedup_reasons(std::mem::take(&mut qeq.reasons));
                 normalize(qeq)?;
+                if qeq.rhs.bit_len() > MAX_COEFF_BITS
+                    || qeq.coeffs.values().any(|c| c.bit_len() > MAX_COEFF_BITS)
+                {
+                    return Ok(Vec::new());
+                }
             }
         }
 
@@ -1492,15 +1634,13 @@ impl LiaSolver {
         max_pivots: usize,
         max_branches: usize,
         branches: &mut usize,
+        work_limit: u64,
     ) -> Result<Option<HashMap<String, BigRat>>, Vec<usize>> {
-        let ok = self.check_real(max_pivots)?;
+        let ok = self.check_real_budget(max_pivots, work_limit)?;
         if !ok {
             return Ok(None);
         }
-        // Compute concrete rational values (picking a tiny positive delta for strict bounds).
         let concrete = self.concrete_values();
-        // Pick the fractional integer variable with the tightest bound span (e.g. 0..1 quotients
-        // before 64-bit variables) to minimize Branch-and-Bound tree size.
         let mut frac_var: Option<(VarId, BigRat, Option<BigRat>)> = None;
         for (v, val) in concrete.iter().enumerate() {
             if self.is_int[v] && !self.names[v].starts_with("__s") && !val.is_int() {
@@ -1535,22 +1675,36 @@ impl LiaSolver {
         let fl = val.floor();
         let cl = val.ceil();
 
-        // Branch 1: v <= floor(val) — scoped so `left` is freed before Branch 2 recurses.
-        let left_res = {
-            let mut left = self.clone_for_bnb();
-            match left.assert_upper(v, DeltaRat::from_rat(BigRat::from_int(fl)), usize::MAX) {
-                Ok(()) => left.solve_bnb(max_pivots, max_branches, branches),
-                Err(r) => Err(r),
-            }
+        let old_upper = self.upper[v].clone();
+        let old_bu_len = self.bounded_upper.len();
+        let left_res = match self.assert_upper(v, DeltaRat::from_rat(BigRat::from_int(fl)), usize::MAX) {
+            Ok(()) => self.solve_bnb(max_pivots, max_branches, branches, work_limit),
+            Err(r) => Err(r),
         };
+        self.upper[v] = old_upper;
+        self.bounded_upper.truncate(old_bu_len);
+        self.sync_nonbasic_bounds();
         if let Ok(Some(m)) = left_res {
             return Ok(Some(m));
         }
-        // Branch 2: v >= ceil(val) — mutate `self` in place (tail-branch: zero clone!).
+        if let Err(ref r1) = left_res {
+            if !r1.contains(&usize::MAX) {
+                return left_res;
+            }
+        }
+        if self.bloated || self.work >= work_limit {
+            return Ok(None);
+        }
+
+        let old_lower = self.lower[v].clone();
+        let old_bl_len = self.bounded_lower.len();
         let right_res = match self.assert_lower(v, DeltaRat::from_rat(BigRat::from_int(cl)), usize::MAX) {
-            Ok(()) => self.solve_bnb(max_pivots, max_branches, branches),
+            Ok(()) => self.solve_bnb(max_pivots, max_branches, branches, work_limit),
             Err(r) => Err(r),
         };
+        self.lower[v] = old_lower;
+        self.bounded_lower.truncate(old_bl_len);
+        self.sync_nonbasic_bounds();
         if let Ok(Some(m)) = right_res {
             return Ok(Some(m));
         }

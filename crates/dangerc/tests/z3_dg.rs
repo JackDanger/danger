@@ -1280,3 +1280,90 @@ fn a_kept_solver_takes_each_name_for_what_it_means_now() {
         ]
     );
 }
+
+#[test]
+fn in_place_branch_and_bound_handles_backtracking_and_unsat() {
+    let script = r#"
+(declare-const x Int)
+(declare-const y Int)
+(declare-const z Int)
+(assert (>= x 0))
+(assert (<= x 2))
+(assert (>= y 0))
+(assert (<= y 2))
+(assert (>= z 0))
+(assert (<= z 2))
+(push 1)
+(assert (>= (+ (* 2 x) (* 3 y)) 7))
+(assert (<= (+ x y) 3))
+(check-sat)
+(get-value (x y))
+(pop 1)
+(push 1)
+(assert (>= (+ (* 2 x) (* 2 y)) 5))
+(assert (<= (+ (* 2 x) (* 2 y)) 5))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (>= (+ (* 2 x) y) 4))
+(assert (>= (+ x (* 2 y)) 4))
+(assert (<= (+ x y) 2))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (= (+ (* 3 x) (* 3 y) (* 2 z)) 7))
+(assert (= (+ x y) 1))
+(assert (= z 2))
+(check-sat)
+(get-value (x y z))
+(pop 1)
+(push 1)
+(assert (>= (+ (* 2 x) (* 2 y) (* 2 z)) 7))
+(assert (<= (+ (* 2 x) (* 2 y) (* 2 z)) 7))
+(check-sat)
+(pop 1)
+"#;
+    let out = run_z3_dg(script);
+    let lines: Vec<&str> = out.lines().map(str::trim).collect();
+    assert_eq!(lines[0], "sat", "{out}");
+    assert!(lines[1] == "((x 1) (y 2))" || lines[1] == "((x 2) (y 1))", "{out}");
+    assert_eq!(lines[2], "unsat", "{out}");
+    assert_eq!(lines[3], "unsat", "{out}");
+    assert_eq!(lines[4], "sat", "{out}");
+    assert_eq!(lines[6], "unsat", "{out}");
+}
+
+#[test]
+fn lia_query_respects_rlimit_budget() {
+    let mut script = String::from("(set-option :rlimit 5000)\n");
+    for i in 0..16 {
+        script.push_str(&format!("(declare-const x{i} Int)\n"));
+        script.push_str(&format!("(declare-const q{i} Int)\n"));
+        script.push_str(&format!("(declare-const r{i} Int)\n"));
+        script.push_str(&format!("(assert (<= 0 x{i}))\n"));
+        script.push_str(&format!("(assert (<= 0 r{i}))\n"));
+        script.push_str(&format!("(assert (< r{i} 18446744073709551616))\n"));
+        script.push_str(&format!("(assert (= x{i} (+ r{i} (* 18446744073709551616 q{i}))))\n"));
+    }
+    for i in 0..15 {
+        script.push_str(&format!(
+            "(assert (or (= (+ r{i} 1) r{}) (and (= r{i} 18446744073709551615) (= r{} 0))))\n",
+            i + 1,
+            i + 1
+        ));
+    }
+    script.push_str("(assert (= r0 0))\n(assert (= r15 1000))\n(check-sat)\n(get-info :reason-unknown)\n");
+    let out = run_z3_dg(&script);
+    let lines: Vec<&str> = out.lines().map(str::trim).collect();
+    assert!(
+        matches!(lines.first().copied(), Some("unknown" | "unsat")),
+        "unexpected verdict:\n{out}"
+    );
+    if lines.first() == Some(&"unknown") {
+        let reason = lines.get(1).copied().unwrap_or("");
+        assert!(
+            reason.contains("resource limit") || reason.contains("lia solver budget"),
+            "unexpected reason:\n{out}"
+        );
+    }
+}

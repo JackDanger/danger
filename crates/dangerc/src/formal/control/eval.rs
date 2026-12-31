@@ -451,6 +451,7 @@ pub struct Eval<'w> {
     pub drawn: bool,
     /// Constraints on the fresh constants an evaluation introduced.
     pub facts: Vec<T>,
+    pub room: Vec<T>,
     /// Upper bounds on unsigned terms introduced during evaluation, such as bounded `choose` draws.
     bounds: BTreeMap<T, u64>,
     /// Fresh terms introduced by `choose(...)`, in evaluation order.
@@ -525,6 +526,8 @@ pub struct Eval<'w> {
     pub(super) depth: usize,
     /// Whether evaluation read the `known` cell list inside `Reading::Assume(known)`.
     pub used_cells: bool,
+    /// Fresh message keys created for generic quantifiers over messages during this evaluation.
+    pub msg_keys: Vec<(usize, Vec<T>)>,
 }
 
 const UNROLL: usize = 512;
@@ -665,6 +668,7 @@ impl<'w> Eval<'w> {
             assumed: yes,
             drawn: false,
             facts: Vec::new(),
+            room: Vec::new(),
             bounds: BTreeMap::new(),
             choices: Vec::new(),
             largest_subterm: None,
@@ -705,6 +709,7 @@ impl<'w> Eval<'w> {
             leaning: 0,
             depth: 0,
             used_cells: false,
+            msg_keys: Vec::new(),
         }
     }
 
