@@ -1863,11 +1863,11 @@ impl<'w> Eval<'w> {
         match (op, a, b) {
             (op, a @ Val::Seq(_), b) | (op, a, b @ Val::Seq(_)) => self.counted(op, a, b, line),
             (op, Val::MathInt(a), b) => {
-                let b = self.to_math_int(b, line)?;
+                let b = self.math_int_of(b, line)?;
                 self.math_int_bin(op, a, b, line)
             }
             (op, a, Val::MathInt(b)) => {
-                let a = self.to_math_int(a, line)?;
+                let a = self.math_int_of(a, line)?;
                 self.math_int_bin(op, a, b, line)
             }
             ("==", a, b) => Ok(Val::Bool(self.equal(a, b, line)?)),
@@ -2008,7 +2008,7 @@ impl<'w> Eval<'w> {
         out
     }
 
-    fn to_math_int(&mut self, v: Val, line: u32) -> Result<T> {
+    fn math_int_of(&mut self, v: Val, line: u32) -> Result<T> {
         match v {
             Val::MathInt(t) => Ok(t),
             Val::Lit(n, _) => Ok(self.terms.int(n)),
@@ -2066,11 +2066,11 @@ impl<'w> Eval<'w> {
     fn below(&mut self, a: Val, b: Val, line: u32) -> Result<T> {
         match (a, b) {
             (Val::MathInt(a), b) => {
-                let b = self.to_math_int(b, line)?;
+                let b = self.math_int_of(b, line)?;
                 Ok(self.terms.int_cmp("<", a, b))
             }
             (a, Val::MathInt(b)) => {
-                let a = self.to_math_int(a, line)?;
+                let a = self.math_int_of(a, line)?;
                 Ok(self.terms.int_cmp("<", a, b))
             }
             (Val::Bool(a), Val::Bool(b)) => {
@@ -2353,11 +2353,11 @@ impl<'w> Eval<'w> {
                 return self.truth(v, line);
             }
             (Val::MathInt(a), b) => {
-                let b = self.to_math_int(b, line)?;
+                let b = self.math_int_of(b, line)?;
                 self.terms.int_cmp("=", a, b)
             }
             (a, Val::MathInt(b)) => {
-                let a = self.to_math_int(a, line)?;
+                let a = self.math_int_of(a, line)?;
                 self.terms.int_cmp("=", a, b)
             }
             (Val::Int { signed, t }, Val::Lit(n, need)) | (Val::Lit(n, need), Val::Int { signed, t }) => {
@@ -2873,7 +2873,7 @@ impl<'w> Eval<'w> {
                 }
                 match (v, &to) {
                     (v @ (Val::Lit(..) | Val::Lits(..) | Val::Int { .. } | Val::MathInt(_)), Ty::MathInt) => {
-                        Ok(Val::MathInt(self.to_math_int(v, line)?))
+                        Ok(Val::MathInt(self.math_int_of(v, line)?))
                     }
                     (v @ (Val::Lit(..) | Val::Lits(..)), Ty::Int(..)) => self.coerce(v, &to, line),
                     (Val::Int { signed, t }, Ty::Int(w, s)) => Ok(Val::Int { signed: *s, t: self.terms.resize(t, *w, signed) }),
@@ -4130,7 +4130,7 @@ impl<'w> Eval<'w> {
             }
             ("Int::new" | "danger_rt::Int::new" | "Int::from" | "danger_rt::Int::from", [e]) => {
                 let v = self.expr(e)?;
-                return Ok(Val::MathInt(self.to_math_int(v, line)?));
+                return Ok(Val::MathInt(self.math_int_of(v, line)?));
             }
             ("__dg_choose", [e]) => {
                 let range = self.expr(e)?;
