@@ -1142,6 +1142,7 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
                 exit_code: 1,
                 arm64_validate_digest: Some(report.verdict_digest.clone()),
                 relink_deterministic: None,
+                limits: Vec::new(),
             };
             crate::cli::receipt::write(rp, &r_input)?;
         }
@@ -1183,6 +1184,7 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
             exit_code: 0,
             arm64_validate_digest: Some(report.verdict_digest.clone()),
             relink_deterministic: relink_report.as_ref().map(|_| true),
+            limits: Vec::new(),
         };
         crate::cli::receipt::write(rp, &r_input)?;
     }

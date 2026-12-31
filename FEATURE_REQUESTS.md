@@ -71,11 +71,6 @@ Where one does not hold yet, the gap is a request below.
 
 ### Every architecture
 
-- **Report proof limits at the point of use.** `prove --brief` now preserves
-  fixed parameter values and arithmetic limits from each restricted certificate.
-  Done when a consumer can ask whether two proofs cover the same sizes, arithmetic
-  and assumptions before composing them, with a diagnostic for each mismatch.
-
 - **Replay optimization proofs per MIR operation.** Format 2 `.pfacts` now bind
   every optimization fact to the canonical `mir_sha256` digest of each MIR function
   (refusing unbound format-1 external files and stale digests in `mir-llvm`).

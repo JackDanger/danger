@@ -414,3 +414,35 @@ fn danger_prove_trace_reports_solver_work_summary() {
     assert!(stderr.contains("units"), "{stderr}");
     assert!(stderr.contains("ms"), "{stderr}");
 }
+
+#[test]
+fn danger_prove_compare_reports_compatible_and_mismatched_limits() {
+    let p = Project::new("compare-limits");
+    p.write(
+        "a.json",
+        r#"{"version":1,"command":"prove","outcome":"settled","limits":[{"claim":"safe","fixed":{"N":"4"},"arithmetic":"wrapping","outlives_panics":true,"given":[],"assumptions":[],"bounds":[]}]}"#,
+    );
+    p.write(
+        "b.json",
+        r#"{"version":1,"command":"prove","outcome":"settled","limits":[{"claim":"safe","fixed":{"N":"4"},"arithmetic":"wrapping","outlives_panics":true,"given":[],"assumptions":[],"bounds":[]}]}"#,
+    );
+    p.write(
+        "c.json",
+        r#"{"version":1,"command":"prove","outcome":"settled","limits":[{"claim":"safe","fixed":{"N":"8"},"arithmetic":"until_overflow","outlives_panics":false,"given":["overflow"],"assumptions":[],"bounds":[]}]}"#,
+    );
+    let ok = p.cmd().args(["prove", "--compare", "a.json", "b.json", "--brief"]).output().unwrap();
+    assert_eq!(ok.status.code(), Some(0), "{}{}", String::from_utf8_lossy(&ok.stdout), String::from_utf8_lossy(&ok.stderr));
+    let ok_txt = String::from_utf8_lossy(&ok.stdout);
+    assert!(ok_txt.contains("\"compatible\":true"), "{ok_txt}");
+
+    let diff = p.cmd().args(["prove", "--compare", "a.json", "c.json", "--json"]).output().unwrap();
+    assert_eq!(diff.status.code(), Some(1), "{}{}", String::from_utf8_lossy(&diff.stdout), String::from_utf8_lossy(&diff.stderr));
+    let diff_txt = String::from_utf8_lossy(&diff.stdout);
+    assert!(diff_txt.contains("\"compatible\":false"), "{diff_txt}");
+    assert!(diff_txt.contains("\"kind\":\"size\""), "{diff_txt}");
+    assert!(diff_txt.contains("\"kind\":\"arithmetic\""), "{diff_txt}");
+    assert!(diff_txt.contains("\"kind\":\"panic\""), "{diff_txt}");
+
+    let missing = p.cmd().args(["prove", "--compare", "a.json", "missing.json"]).output().unwrap();
+    assert_eq!(missing.status.code(), Some(4), "{}", String::from_utf8_lossy(&missing.stderr));
+}

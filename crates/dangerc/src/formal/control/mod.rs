@@ -17,7 +17,7 @@ mod mail;
 mod pure;
 mod races;
 mod response;
-mod saved;
+pub(super) mod saved;
 mod sets;
 mod sizes;
 pub(crate) mod solver;

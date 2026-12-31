@@ -680,6 +680,7 @@ pub(crate) fn checked_model(
             exit_code: result.code,
             arm64_validate_digest: None,
             relink_deterministic: None,
+            limits: Vec::new(),
         };
         if let Err(msg) = super::receipt::write(receipt_path, &r_input) {
             error(&msg);
@@ -1241,6 +1242,7 @@ impl<'a> Report<'a> {
                 exit_code: self.exit,
                 arm64_validate_digest: None,
                 relink_deterministic: None,
+                limits: Vec::new(),
             };
             if let Err(msg) = super::receipt::write(receipt_path, &r_input) {
                 error(&msg);

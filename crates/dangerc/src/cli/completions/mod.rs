@@ -72,7 +72,7 @@ fn flags(cmd: &str) -> String {
         "run" => format!("{CARGO} {BUILD} --rattle-deps --on-host"),
         "check" => format!("{CARGO} {CHECK} --rattle-deps --model --variant --spec --gates --verdict --strict-vacuity --sarif"),
         "test" => format!("{CARGO} {CHECK} --quick --list --no-run --no-fail-fast --verdict --sarif"),
-        "prove" => "--try --variant --model --spec --gates --verdict --check --fresh --json --brief --sarif".into(),
+        "prove" => "--try --variant --model --spec --gates --verdict --check --fresh --compare --receipt --json --brief --sarif".into(),
         "lint" => "--prod --json --brief".into(),
         "coverage" => "--coverage --jobs --results --spec --variant --fresh --json --brief".into(),
         "digest" => "--json --brief".into(),

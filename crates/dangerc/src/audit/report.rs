@@ -159,6 +159,7 @@ pub fn print_all(package: &Path, models: &[Audited]) -> ExitCode {
             exit_code: code,
             arm64_validate_digest: None,
             relink_deterministic: None,
+            limits: Vec::new(),
         };
         if let Err(why) = crate::cli::receipt::write(receipt_path, &r_input) {
             error(models.first().is_some_and(|(r, _)| r.json), &why);
@@ -224,6 +225,7 @@ pub fn print(request: &Request, audit: &Audit) -> ExitCode {
             exit_code: code,
             arm64_validate_digest: None,
             relink_deterministic: None,
+            limits: Vec::new(),
         };
         if let Err(why) = crate::cli::receipt::write(receipt_path, &r_input) {
             error(request.json, &why);

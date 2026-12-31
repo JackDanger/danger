@@ -20,7 +20,7 @@ use crate::ast::{Only, Program, Temporal};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
-const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--protect-specs REF] [--json | --brief | --sarif], or danger prove FILE.dg|FILE.rs [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--solver PROGRAM] [--dual-kernel] [--fresh] [--cases [--no-split]] [--only CLAIM [--assume LEMMA]...] [--protect-specs REF] [--receipt FILE] [--timeout SECS] [--json | --brief | --sarif]";
+const USAGE: &str = "usage: danger prove FOLDER [--check] [--fresh] [--protect-specs REF] [--json | --brief | --sarif], danger prove --compare LEFT RIGHT [--json | --brief | --sarif], or danger prove FILE.dg|FILE.rs [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--solver PROGRAM] [--dual-kernel] [--fresh] [--cases [--no-split]] [--only CLAIM [--assume LEMMA]...] [--protect-specs REF] [--receipt FILE] [--timeout SECS] [--json | --brief | --sarif]";
 
 /// How many characters of a reason the list of unproved claims keeps.
 const MOST_REASON: usize = 160;
@@ -306,6 +306,9 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
     if let Some(all) = every(args) {
         return Ok(package::run(&all));
     }
+    if args.iter().any(|a| a == "--compare") {
+        return Ok(run_compare(args));
+    }
     struct SummaryGuard;
     impl Drop for SummaryGuard {
         fn drop(&mut self) {
@@ -406,6 +409,13 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
         } else {
             "unproved".into()
         };
+        let limits = answer
+            .findings
+            .iter()
+            .filter_map(|f| f.certificate.as_ref())
+            .filter(|c| !super::super::whole(c))
+            .map(crate::formal::limits::ProofLimit::from_certificate)
+            .collect();
         let r_input = crate::cli::receipt::ReceiptInput {
             command: "prove".into(),
             input_path,
@@ -423,6 +433,7 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
             exit_code: answer.code,
             arm64_validate_digest: None,
             relink_deterministic: None,
+            limits,
         };
         if let Err(why) = crate::cli::receipt::write(&receipt_path, &r_input) {
             eprintln!("danger: {why}");
@@ -443,6 +454,73 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
 
 fn say(json: bool, said: &str) {
     if json { brief::emit(said) } else { print!("{said}") }
+}
+
+fn run_compare(args: &[OsString]) -> ExitCode {
+    let mut json = false;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut err: Option<String> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let Some(s) = arg.to_str() else {
+            err = Some("arguments must be UTF-8".into());
+            break;
+        };
+        match s {
+            "--compare" => {
+                match (iter.next(), iter.next()) {
+                    (Some(a), Some(b)) => {
+                        paths.push(PathBuf::from(a));
+                        paths.push(PathBuf::from(b));
+                    }
+                    _ => {
+                        err = Some("--compare takes two files: LEFT RIGHT".into());
+                        break;
+                    }
+                }
+            }
+            "--json" | "--brief" | "--sarif" => json = true,
+            _ if s.starts_with('-') => {
+                err = Some(format!("unknown option `{s}` with --compare. {USAGE}"));
+                break;
+            }
+            _ => {
+                err = Some(format!("unexpected argument `{s}` with --compare. {USAGE}"));
+                break;
+            }
+        }
+    }
+    let result = match err {
+        Some(why) => Err(why),
+        None if paths.len() != 2 => Err("--compare takes two files: LEFT RIGHT".into()),
+        None => {
+            let left = crate::formal::limits::ProofProfile::load(&paths[0]);
+            let right = crate::formal::limits::ProofProfile::load(&paths[1]);
+            left.and_then(|l| right.map(|r| crate::formal::limits::compare(&l, &r)))
+        }
+    };
+    match result {
+        Ok(report) => {
+            let code = if report.compatible { SETTLED } else { BROKEN };
+            if json {
+                brief::emit(&crate::formal::limits::render_json(&report));
+            } else {
+                print!("{}", crate::formal::limits::render_text(&report));
+            }
+            ExitCode::from(code)
+        }
+        Err(why) => {
+            if json {
+                brief::emit(&format!(
+                    "{{\"version\":1,\"command\":\"prove\",\"mode\":\"compare\",\"outcome\":\"error\",\"exit_code\":{INVALID},\"error\":{}}}",
+                    quoted(&why)
+                ));
+            } else {
+                eprintln!("danger: {why}");
+            }
+            ExitCode::from(INVALID)
+        }
+    }
 }
 
 /// Decides, unless `settled` is left with what the same command said before.
@@ -1376,23 +1454,8 @@ impl Answer {
         // Use the certificates themselves, never a substring of a translated message.
         let limits = self.findings.iter().filter_map(|f| f.certificate.as_ref())
             .filter(|c| !super::super::whole(c))
-            .map(|c| {
-                use crate::formal::{Arithmetic, ParamScope};
-                let fixed = c.params.iter().filter_map(|(name, scope)| match scope {
-                    ParamScope::Only(value) => Some(format!("{}:{}", quoted(name), quoted(value))),
-                    ParamScope::Every => None,
-                }).collect::<Vec<_>>().join(",");
-                let arithmetic = match c.arithmetic {
-                    Arithmetic::Wraps => "wrapping",
-                    Arithmetic::UntilOverflow => "until_overflow",
-                    Arithmetic::Unbounded => "unbounded",
-                };
-                format!(
-                    "{{\"claim\":{},\"fixed\":{{{fixed}}},\"arithmetic\":{},\"outlives_panics\":{},\"given\":{},\"assumptions\":{},\"bounds\":{}}}",
-                    quoted(&c.invariant), quoted(arithmetic), c.outlives_panics,
-                    list(&c.given), list(&c.assumptions), list(&c.bounds),
-                )
-            }).collect::<Vec<_>>();
+            .map(|c| crate::formal::limits::ProofLimit::from_certificate(c).to_json())
+            .collect::<Vec<_>>();
         let mut headline = self.headline.clone();
         if !limits.is_empty() && self.code == SETTLED && headline.starts_with("every ") {
             headline.push_str(" within the listed proof limits");

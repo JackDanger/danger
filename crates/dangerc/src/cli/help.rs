@@ -128,6 +128,7 @@ const PROVE: &str = "Prove a .dg model by induction and save the helper facts th
 
 Usage: danger prove FILE.dg [OPTIONS]
        danger prove FOLDER [--check] [--fresh] [--json | --brief]
+       danger prove --compare LEFT RIGHT [--json | --brief]
 
 A folder or package means every model in it, and each variant and spec that has
 a saved proof. With --check it means every saved proof.
@@ -157,6 +158,8 @@ a saved proof. With --check it means every saved proof.
                    Fail if claims, lemmas, expects or accepts were weakened
                    or removed relative to git REF
   --receipt FILE   Emit a tamper-evident verification proof receipt JSON
+  --compare L R    Compare two prove JSON reports, receipts, or .proof files
+                   for matching sizes, arithmetic, and assumptions
   --json           Print one JSON object
   --brief          The same, cut to what is left to do
   --sarif          Emit SARIF 2.1.0 for code scanning

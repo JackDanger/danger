@@ -386,6 +386,7 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
                 exit_code: 0,
                 arm64_validate_digest: None,
                 relink_deterministic: None,
+                limits: Vec::new(),
             },
             &proof,
         )?;

@@ -50,6 +50,7 @@ pub struct ReceiptInput {
     pub exit_code: u8,
     pub arm64_validate_digest: Option<String>,
     pub relink_deterministic: Option<bool>,
+    pub limits: Vec<crate::formal::limits::ProofLimit>,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +74,7 @@ struct CanonicalReceipt {
     exit_code: u8,
     arm64_validate_digest: Option<String>,
     relink_deterministic: Option<bool>,
+    limits: Vec<crate::formal::limits::ProofLimit>,
 }
 
 impl CanonicalReceipt {
@@ -126,6 +128,12 @@ impl CanonicalReceipt {
         if let Some(relink) = self.relink_deterministic {
             fields.push_str(",\"relink_deterministic\":");
             fields.push_str(if relink { "true" } else { "false" });
+        }
+        if !self.limits.is_empty() {
+            let lims: Vec<String> = self.limits.iter().map(crate::formal::limits::ProofLimit::to_json).collect();
+            fields.push_str(",\"limits\":[");
+            fields.push_str(&lims.join(","));
+            fields.push(']');
         }
         fields
     }
@@ -197,6 +205,7 @@ fn render(input: &ReceiptInput, alethe: Option<String>) -> Result<String, String
         exit_code: input.exit_code,
         arm64_validate_digest: input.arm64_validate_digest.clone(),
         relink_deterministic: input.relink_deterministic,
+        limits: input.limits.clone(),
     };
     Ok(canonical.render())
 }
@@ -307,6 +316,15 @@ pub fn verify_receipt(receipt_path: &Path, input_override: Option<&Path>) -> Res
             root.get("relink_deterministic"),
             "relink_deterministic",
         )?,
+        limits: if root.get("limits").is_null() {
+            Vec::new()
+        } else {
+            root.get("limits")
+                .array()
+                .iter()
+                .map(crate::formal::limits::ProofLimit::from_json)
+                .collect::<Result<Vec<_>, _>>()?
+        },
     };
 
     if antt.get("clean") != &Json::Bool(canonical.antt_audit.clean()) {
@@ -406,6 +424,7 @@ mod tests {
             exit_code: 0,
             arm64_validate_digest: None,
             relink_deterministic: None,
+            limits: Vec::new(),
         };
 
         write(&receipt_path, &input).unwrap();
@@ -468,6 +487,7 @@ mod tests {
             exit_code: 0,
             arm64_validate_digest: Some(digest.clone()),
             relink_deterministic: Some(true),
+            limits: Vec::new(),
         };
 
         write(&receipt_path, &input).unwrap();
@@ -492,6 +512,47 @@ mod tests {
         let err = verify_receipt(&tampered_relink_path, None).unwrap_err();
         assert!(err.contains("self-digest mismatch"), "unexpected error: {err}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn receipt_with_limits_verifies_and_detects_tampering() {
+        let dir = temp_dir("limits");
+        let model = dir.join("model.dg");
+        let receipt_path = dir.join("model.receipt.json");
+        std::fs::write(&model, "shared x: u8 = 0;\ninvariant ok: x <= 1;\nproc p { store x = 1; }\n").unwrap();
+        let input = ReceiptInput {
+            command: "prove".into(),
+            input_path: model,
+            second_solver: None,
+            antt_audit: AnttAudit::default(),
+            claims: Vec::new(),
+            settled: 1,
+            open: 0,
+            broken: 0,
+            scope: "limited proof".into(),
+            exit_code: 0,
+            arm64_validate_digest: None,
+            relink_deterministic: None,
+            limits: vec![crate::formal::limits::ProofLimit {
+                claim: "ok".into(),
+                fixed: std::collections::BTreeMap::from([("N".into(), "4".into())]),
+                arithmetic: "until_overflow".into(),
+                outlives_panics: false,
+                given: vec!["overflow".into()],
+                assumptions: Vec::new(),
+                bounds: Vec::new(),
+            }],
+        };
+        write(&receipt_path, &input).unwrap();
+        verify_receipt(&receipt_path, None).expect("receipt with limits must verify");
+        let raw = std::fs::read_to_string(&receipt_path).unwrap();
+        assert!(raw.contains("\"limits\":["), "{raw}");
+        let tampered = raw.replace("\"until_overflow\"", "\"wrapping\"");
+        let tampered_path = dir.join("tampered.json");
+        std::fs::write(&tampered_path, tampered).unwrap();
+        let err = verify_receipt(&tampered_path, None).unwrap_err();
+        assert!(err.contains("self-digest mismatch"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
