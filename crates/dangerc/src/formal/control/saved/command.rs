@@ -250,7 +250,8 @@ struct Answer {
     untriggered: Vec<(String, String)>,
     /// `cover` goals that hold in no reachable state allowed by proved invariants.
     unreachable_covers: Vec<String>,
-    /// Suggested `by` dependency lists for proved lemmas/invariants that omitted `by`.
+    /// Suggested `by` dependency lists for proved lemmas/invariants that omitted `by`. They take a search of their own,
+    /// so they come with new facts and not with a check of saved ones.
     suggested_by: Vec<(String, String, Vec<String>)>,
     /// Declared lemmas contradicted by a counterexample state when a proof is undecided.
     contradicted_lemmas: Vec<String>,
@@ -621,7 +622,9 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         if out.code == SETTLED {
             out.untriggered = super::super::unsatisfiable_guards(&program, &request.variants, &out.findings);
             out.unreachable_covers = super::super::unreachable_covers(&program, &request.variants, &out.findings);
-            out.suggested_by = super::super::suggest_by(&program, &request.variants, &out.findings);
+            if request.fresh || out.wrote.is_some() {
+                out.suggested_by = super::super::suggest_by(&program, &request.variants, &out.findings);
+            }
         } else if out.code == UNDECIDED {
             out.contradicted_lemmas = super::super::contradicted_lemmas(&program, &request.variants, &out.findings);
         }
@@ -673,7 +676,9 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
     if out.code == SETTLED {
         out.untriggered = super::super::unsatisfiable_guards(&program, &request.variants, &out.findings);
         out.unreachable_covers = super::super::unreachable_covers(&program, &request.variants, &out.findings);
-        out.suggested_by = super::super::suggest_by(&program, &request.variants, &out.findings);
+        if request.fresh || out.wrote.is_some() {
+            out.suggested_by = super::super::suggest_by(&program, &request.variants, &out.findings);
+        }
     } else if out.code == UNDECIDED {
         out.contradicted_lemmas = super::super::contradicted_lemmas(&program, &request.variants, &out.findings);
     }

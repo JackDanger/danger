@@ -493,6 +493,12 @@ invariant safe: y <= 1;
     let brief_out = String::from_utf8_lossy(&brief.stdout);
     assert_eq!(brief.status.code(), Some(0), "{brief_out}");
     assert!(brief_out.contains("\"suggested_by\":["), "{brief_out}");
+
+    for args in [&["prove", "m.dg", "--check"][..], &["prove", "m.dg"]] {
+        let kept = p.cmd().env("DANGER_Z3", start::real_z3()).args(args).output().unwrap();
+        let said = String::from_utf8_lossy(&kept.stdout);
+        assert!(kept.status.code() == Some(0) && !said.contains("suggested `by` lists"), "{args:?}: {said}");
+    }
 }
 
 #[test]
