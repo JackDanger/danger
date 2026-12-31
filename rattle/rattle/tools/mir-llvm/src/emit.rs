@@ -2007,6 +2007,11 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
     /// below 1 as a fault (`Layout/Scalars.antt`), so a run with no fault never holds one, which is
     /// the same fact a reference parameter's `nonnull` states and, unlike that attribute, outlives inlining.
     fn assume_nonnull(&mut self, pointer: &str, reborrow: bool) {
+        if pointer.starts_with('@') {
+            // Defined globals and functions are statically known non-null by LLVM;
+            // emitting a redundant nonnull assume bloats inline cost in every caller.
+            return;
+        }
         self.module.declare("declare void @llvm.assume(i1 noundef)");
         if reborrow {
             // LLVM 19 keeps even redundant nonnull bundles on reborrowed references
@@ -2277,16 +2282,18 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
                     // spills in an LLVM 19 decode loop (docs/llvm-backend.md).
                     let reborrow = matches!(rvalue,
                         Rvalue::AddressOf(Place { pointer: Operand::Copy(src), projections, .. })
-                        if self.concrete_scalar(self.locals[*src as usize].ty) == Some(Ty::NonNull)
-                            && !self.storage.contains(src)
-                            && (projections.iter().all(|p| matches!(p, Projection::Field(..)))
-                                || (self.known_in_alloc.contains(src)
-                                    && projections.iter().all(|p| matches!(
-                                        p,
-                                        Projection::Field(..)
-                                            | Projection::Element(..)
-                                            | Projection::Further(..)
-                                    )))));
+                        if !self.storage.contains(src)
+                            && ((self.concrete_scalar(self.locals[*src as usize].ty) == Some(Ty::NonNull)
+                                && (projections.iter().all(|p| matches!(p, Projection::Field(..)))
+                                    || (self.known_in_alloc.contains(src)
+                                        && projections.iter().all(|p| matches!(
+                                            p,
+                                            Projection::Field(..)
+                                                | Projection::Element(..)
+                                                | Projection::Further(..)
+                                        )))))
+                                || (self.has_inbounds_proj()
+                                    && self.concrete_scalar(self.locals[*src as usize].ty) == Some(Ty::RawPointer))));
                     self.assume_nonnull(pointer, reborrow);
                 }
                 self.write_local(*target, value)
@@ -4032,7 +4039,7 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
                 }
                 let result = self.value_at(to, &memory, Some(1))?;
                 if let Value::Scalar(Ty::NonNull, pointer) = &result {
-                    self.assume_nonnull(pointer, false);
+                    self.assume_nonnull(pointer, self.has_inbounds_proj());
                 }
                 Ok(result)
             }
