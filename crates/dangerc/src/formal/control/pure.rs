@@ -6,7 +6,7 @@ mod split;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -209,6 +209,22 @@ impl Asker<'_, '_> {
     }
 
     fn answer(&self, z3: &mut Solver, any: &[T], meter: &Meter) -> Result<Answer, Halt> {
+        if let Some(bound) = self.indexed_param(any) {
+            let mass: usize = any.iter().map(|t| self.terms.size(*t)).sum();
+            if mass >= 256 {
+                if let Some(answer) = self.by_index(z3, any, bound, meter)? {
+                    return Ok(answer);
+                }
+            } else {
+                let first = self.ask(z3, any, (&[], Ask::Short), meter)?;
+                if !matches!(first, Answer::Unknown(..)) {
+                    return Ok(first);
+                }
+                if let Some(answer) = self.by_index(z3, any, bound, meter)? {
+                    return Ok(answer);
+                }
+            }
+        }
         let factors: Set = split::products(self.terms, any).iter().flat_map(|(_, a, b)| [a, b]).flat_map(|t| self.terms.free(*t)).collect();
         if !factors.is_empty() {
             let share = Meter::new(meter.left() / 2, meter.guard());
@@ -221,6 +237,130 @@ impl Asker<'_, '_> {
             }
         }
         self.ask(z3, any, (&[], Ask::Full), meter)
+    }
+
+    fn indexed_param(&self, any: &[T]) -> Option<(T, u64, u64)> {
+        let top = |t: T| if self.terms.width(t) >= 64 { u64::MAX } else { (1 << self.terms.width(t)) - 1 };
+        let words: Vec<T> = self.system.params.iter().map(|p| p.1).filter(|t| self.terms.is_word(*t)).collect();
+        if words.is_empty() {
+            return None;
+        }
+        let within: Vec<(T, split::Range)> = words.iter().map(|&t| (t, (0, top(t)))).collect();
+        let ranges = split::Ranges::under(self.terms, &within, self.given);
+        let compared = self.terms.compared(any, &words);
+        let indexes = self.terms.indexes(any);
+        words
+            .into_iter()
+            .zip(compared)
+            .filter_map(|(p, (eq, _, _))| {
+                let (lo, hi) = ranges.of(self.terms, p);
+                let fits = lo <= hi && hi - lo <= 2048;
+                if fits && (eq.len() >= 8 || indexes.contains(&p)) {
+                    Some((eq.len(), hi - lo, p, lo, hi))
+                } else {
+                    None
+                }
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
+            .map(|(_, _, p, lo, hi)| (p, lo, hi))
+    }
+
+    fn by_index(&self, z3: &mut Solver, any: &[T], (p, lo, hi): (T, u64, u64), meter: &Meter) -> Result<Option<Answer>, Halt> {
+        let w = self.terms.width(p);
+        let max_w = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let p_text = self.terms.text(p);
+        let mut outside = Vec::new();
+        if lo > 0 {
+            outside.push(format!("(bvult {p_text} (_ bv{lo} {w}))"));
+        }
+        if hi < max_w {
+            outside.push(format!("(bvult (_ bv{hi} {w}) {p_text})"));
+        }
+        if !outside.is_empty() {
+            z3.reset()?;
+            let (mut declared, mut text) = (Set::default(), String::new());
+            let params: Vec<T> = self.system.params.iter().map(|(_, t, _)| *t).collect();
+            for t in params.iter().chain(self.given) {
+                self.terms.declare(*t, &mut declared, &mut text);
+            }
+            for t in self.given {
+                text.push_str(&format!("(assert {})\n", self.terms.text(*t)));
+            }
+            z3.send(&format!("{text}(assert (or false {}))\n", outside.join(" ")))?;
+            if z3.check_alone(Ask::Short, meter)? != Verdict::Unsat {
+                return Ok(None);
+            }
+        }
+        let mut local = self.terms.clone();
+        let mut buckets: HashMap<(Vec<T>, Vec<T>), u64> = HashMap::new();
+        let mut order = Vec::new();
+        for k in lo..=hi {
+            let kv = local.bv(w, k);
+            let mut spec_given = Vec::with_capacity(self.given.len());
+            let mut dead = false;
+            for &g in self.given {
+                let g2 = local.specialize(g, p, kv);
+                match local.as_bool(g2) {
+                    Some(false) => {
+                        dead = true;
+                        break;
+                    }
+                    Some(true) => {}
+                    None => spec_given.push(g2),
+                }
+            }
+            if dead {
+                continue;
+            }
+            let mut spec_any = Vec::with_capacity(any.len());
+            for &a in any {
+                let a2 = local.specialize(a, p, kv);
+                if local.as_bool(a2) != Some(false) {
+                    spec_any.push(a2);
+                }
+            }
+            if spec_any.is_empty() {
+                continue;
+            }
+            let key = (spec_given, spec_any);
+            if let std::collections::hash_map::Entry::Vacant(e) = buckets.entry(key) {
+                order.push((e.key().clone(), k));
+                e.insert(k);
+            }
+        }
+        let params: Vec<T> = self.system.params.iter().map(|(_, t, _)| *t).collect();
+        let p_pos = params.iter().position(|&t| t == p);
+        for ((spec_given, spec_any), sample_k) in order {
+            z3.reset()?;
+            let (mut declared, mut text) = (Set::default(), String::new());
+            for t in params.iter().chain(&spec_given).chain(&spec_any) {
+                local.declare(*t, &mut declared, &mut text);
+            }
+            for &g in &spec_given {
+                text.push_str(&format!("(assert {})\n", local.text(g)));
+            }
+            text.push_str(&format!("(assert (= {p_text} (_ bv{sample_k} {w})))\n"));
+            let broken: Vec<String> = spec_any.iter().map(|t| local.text(*t)).collect();
+            z3.send(&format!("{text}(assert (or false {}))\n", broken.join(" ")))?;
+            match z3.check_alone(Ask::Short, meter)? {
+                Verdict::Unsat => {}
+                Verdict::Unknown => return Ok(None),
+                Verdict::Sat => {
+                    let names: Vec<String> = params.iter().map(|t| local.text(*t)).collect();
+                    let mut values: Vec<u64> = z3
+                        .values(&names)?
+                        .iter()
+                        .map(|v| number(v))
+                        .collect::<Option<_>>()
+                        .ok_or_else(|| Halt::Failed("unexpected z3 model".into()))?;
+                    if let Some(pos) = p_pos {
+                        values[pos] = sample_k;
+                    }
+                    return Ok(Some(Answer::When(values)));
+                }
+            }
+        }
+        Ok(Some(Answer::Never))
     }
 
     /// Decides `any` over parts of the params in `factors`, each half of one that was too hard, so

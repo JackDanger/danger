@@ -252,10 +252,6 @@ Where one does not hold yet, the gap is a request below.
   one call. Done when a client can reuse a checked sequential interface over many calls per
   process with separately recorded input arguments and responses.
 
-- **Read a long output array at a symbolic index.** A claim that reads `out[J]` of a `[u64; 529]` step
-  result for a param `J` ends in z3 "gave up" (SharedMergeTree step functions), so the claim is unrolled
-  over literal `j` by hand. Every literal index proves since `BIT_BLAST` expands selects of stores. Done
-  when the symbolic read proves as fast as the unrolled claims.
 - **Kill mutants of a step function in seconds.** A downstream mutation run takes about 19 s per mutant
   per job, and one step-function module has about 5,000 mutants: hours per module. Reuse one z3 context
   across mutants (`push`/`pop` of the changed step only), and skip mutants of code outside every claim's

@@ -853,6 +853,118 @@ impl Terms {
         into[&t]
     }
 
+    /// Top-down substitution `var -> val` with short-circuiting on `ite`, `and`, `or`, and literal `select(store(..))`.
+    pub fn specialize(&mut self, root: T, var: T, val: T) -> T {
+        let mut memo = HashMap::new();
+        memo.insert(var, val);
+        self.specialize_in(root, var, &mut memo)
+    }
+
+    fn specialize_in(&mut self, t: T, var: T, memo: &mut HashMap<T, T>) -> T {
+        if let Some(&known) = memo.get(&t) {
+            return known;
+        }
+        let node = self.nodes[t as usize].0.clone();
+        let out = match node {
+            Node::Bool(_) | Node::Bv(..) | Node::Var(_) => t,
+            Node::Constant(v) => {
+                let v2 = self.specialize_in(v, var, memo);
+                if self.is_array(t) { self.constant_array(v2) } else { self.constant_map(v2) }
+            }
+            Node::Lambda(bound, body) => {
+                if bound == var {
+                    t
+                } else {
+                    let body2 = self.specialize_in(body, var, memo);
+                    self.lambda(bound, body2)
+                }
+            }
+            Node::App(op, args) => match (op.as_str(), args.as_slice()) {
+                ("ite", [c, a, b]) => {
+                    let c2 = self.specialize_in(*c, var, memo);
+                    match self.as_bool(c2) {
+                        Some(true) => self.specialize_in(*a, var, memo),
+                        Some(false) => self.specialize_in(*b, var, memo),
+                        None => {
+                            let a2 = self.specialize_in(*a, var, memo);
+                            let b2 = self.specialize_in(*b, var, memo);
+                            self.ite(c2, a2, b2)
+                        }
+                    }
+                }
+                ("and", parts) => {
+                    let mut out = Vec::with_capacity(parts.len());
+                    for &p in parts {
+                        let p2 = self.specialize_in(p, var, memo);
+                        if self.as_bool(p2) == Some(false) {
+                            memo.insert(t, p2);
+                            return p2;
+                        }
+                        if self.as_bool(p2) != Some(true) {
+                            out.push(p2);
+                        }
+                    }
+                    self.and(&out)
+                }
+                ("or", parts) => {
+                    let mut out = Vec::with_capacity(parts.len());
+                    for &p in parts {
+                        let p2 = self.specialize_in(p, var, memo);
+                        if self.as_bool(p2) == Some(true) {
+                            memo.insert(t, p2);
+                            return p2;
+                        }
+                        if self.as_bool(p2) != Some(false) {
+                            out.push(p2);
+                        }
+                    }
+                    self.or(&out)
+                }
+                ("select", [arr, idx]) => {
+                    let idx2 = self.specialize_in(*idx, var, memo);
+                    if self.as_bv(idx2).is_some() {
+                        let mut cur = *arr;
+                        loop {
+                            let cur_node = self.nodes[cur as usize].0.clone();
+                            match cur_node {
+                                Node::Constant(v) => {
+                                    let v2 = self.specialize_in(v, var, memo);
+                                    memo.insert(t, v2);
+                                    return v2;
+                                }
+                                Node::App(sop, sargs) if sop == "store" && sargs.len() == 3 => {
+                                    let k2 = self.specialize_in(sargs[1], var, memo);
+                                    if k2 == idx2 {
+                                        let v2 = self.specialize_in(sargs[2], var, memo);
+                                        memo.insert(t, v2);
+                                        return v2;
+                                    }
+                                    if self.as_bv(k2).is_some() {
+                                        cur = sargs[0];
+                                        continue;
+                                    }
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        let arr2 = self.specialize_in(cur, var, memo);
+                        self.select(arr2, idx2)
+                    } else {
+                        let arr2 = self.specialize_in(*arr, var, memo);
+                        self.select(arr2, idx2)
+                    }
+                }
+                _ => {
+                    let new_args: Vec<T> = args.iter().map(|&a| self.specialize_in(a, var, memo)).collect();
+                    self.again(t, &op, &new_args)
+                }
+            },
+        };
+        memo.insert(t, out);
+        out
+    }
+
     /// The operation of `t` on other arguments.
     fn again(&mut self, t: T, op: &str, args: &[T]) -> T {
         match (op, args) {

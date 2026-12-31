@@ -234,6 +234,18 @@ impl Search<'_, '_> {
                     Verdict::Unknown => {}
                 }
             }
+            if verdict == Verdict::Unknown {
+                if let Some(v) = self.split_indexed_word(z3, known, others, part, skolems)? {
+                    match v {
+                        Verdict::Unsat => {
+                            whole = false;
+                            continue;
+                        }
+                        Verdict::Sat => return Ok((Verdict::Sat, None)),
+                        Verdict::Unknown => {}
+                    }
+                }
+            }
             if verdict != Verdict::Unsat {
                 return Ok((verdict, None));
             }
@@ -598,6 +610,78 @@ impl Search<'_, '_> {
             worklist.push((next_conds, true_known, true_others, true_claim, depth + 1));
         }
         Ok(Verdict::Unsat)
+    }
+
+    fn split_indexed_word(&mut self, z3: &mut Solver, known: &[T], others: &[T], claim: T, skolems: &[T]) -> Result<Option<Verdict>, Halt> {
+        let mut cands: Vec<T> = self.system.params.iter().map(|(_, t, _)| *t).collect();
+        cands.extend(skolems.iter().copied());
+        cands.retain(|w| self.terms.is_word(*w) && self.terms.as_bv(*w).is_none());
+        if cands.is_empty() {
+            return Ok(None);
+        }
+        let compared = self.terms.compared(&[claim], &cands);
+        let Some((p, eq)) = cands.into_iter().zip(compared).filter(|(_, (eq, _, _))| eq.len() >= 8).max_by_key(|(_, (eq, _, _))| eq.len()).map(|(p, (eq, _, _))| (p, eq)) else {
+            return Ok(None);
+        };
+        let w = self.terms.width(p);
+        let hi = self
+            .system
+            .world
+            .limits
+            .get(&p)
+            .copied()
+            .filter(|&l| l <= 1024)
+            .or_else(|| eq.iter().copied().max().filter(|&m| m <= 1024));
+        let Some(hi) = hi else { return Ok(None) };
+        let limit_t = self.terms.bv(w, hi);
+        let bounded = self.terms.cmp("bvule", p, limit_t);
+        if self.follow(z3, &[known, others].concat(), &[bounded], Ask::Glance)? != Verdict::Unsat {
+            return Ok(None);
+        }
+        let mut buckets: HashMap<(Vec<T>, Vec<T>, T), u64> = HashMap::new();
+        let mut order = Vec::new();
+        for k in 0..=hi {
+            let kv = self.terms.bv(w, k);
+            let spec_claim = self.terms.specialize(claim, p, kv);
+            if self.terms.as_bool(spec_claim) == Some(true) {
+                continue;
+            }
+            let spec_known: Vec<T> = known
+                .iter()
+                .filter_map(|&t| {
+                    let s = self.terms.specialize(t, p, kv);
+                    (self.terms.as_bool(s) != Some(true)).then_some(s)
+                })
+                .collect();
+            if spec_known.iter().any(|&t| self.terms.as_bool(t) == Some(false)) {
+                continue;
+            }
+            let spec_others: Vec<T> = others
+                .iter()
+                .filter_map(|&t| {
+                    let s = self.terms.specialize(t, p, kv);
+                    (self.terms.as_bool(s) != Some(true)).then_some(s)
+                })
+                .collect();
+            let key = (spec_known, spec_others, spec_claim);
+            if let std::collections::hash_map::Entry::Vacant(e) = buckets.entry(key) {
+                order.push((e.key().clone(), k));
+                e.insert(k);
+            }
+        }
+        for ((spec_known, spec_others, spec_claim), sample_k) in order {
+            let kv = self.terms.bv(w, sample_k);
+            let pin = self.terms.eq(p, kv);
+            let mut hyps = spec_known;
+            hyps.extend(spec_others);
+            hyps.push(pin);
+            match self.follow(z3, &hyps, &[spec_claim], Ask::Short)? {
+                Verdict::Unsat => {}
+                Verdict::Sat => return Ok(Some(Verdict::Sat)),
+                Verdict::Unknown => return Ok(Some(Verdict::Unknown)),
+            }
+        }
+        Ok(Some(Verdict::Unsat))
     }
 }
 

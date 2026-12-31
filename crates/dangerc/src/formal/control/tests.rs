@@ -3310,3 +3310,46 @@ spec WeakSafe {
         outcome_weak.claims
     );
 }
+
+#[test]
+fn symbolic_read_of_long_output_array_proves_as_fast_as_unrolled() {
+    if !live_z3() {
+        return;
+    }
+    let src = |buggy: bool| {
+        let tweak = if buggy { "out[417] = 0;" } else { "" };
+        format!(
+            "param A: u64 = 3;\n\
+             param J: usize = 0;\n\
+             model {{ constraint J < 529; }}\n\
+             fn fill(a: u64) -> [u64; 529] {{\n\
+                 let mut out: [u64; 529] = [0; 529];\n\
+                 let mut k: usize = 0;\n\
+                 while k < 300 {{\n\
+                     out[k] = a.wrapping_add(k as u64);\n\
+                     k += 1;\n\
+                 }}\n\
+                 while k < 529 {{\n\
+                     out[k] = a.wrapping_add(k as u64);\n\
+                     k += 1;\n\
+                 }}\n\
+                 {tweak}\n\
+                 out\n\
+             }}\n\
+             shared s: u64 = 0;\n\
+             proc idle {{ store s = 0; }}\n\
+             invariant read_j: fill(A)[J] == A.wrapping_add(J as u64);"
+        )
+    };
+    let good = findings(&model(&src(false)), BUDGET);
+    let read_j = good.iter().find(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "read_j"));
+    assert!(
+        read_j.is_some_and(|f| f.certificate.as_ref().unwrap().params.iter().any(|(n, s)| n == "J" && *s == ParamScope::Every)),
+        "expected read_j proved for every J: {good:?}"
+    );
+    let bad = findings(&model(&src(true)), BUDGET);
+    assert!(
+        bad.iter().any(|f| f.severity == Severity::Error && f.message.contains("read_j") && f.message.contains("417")),
+        "expected read_j refuted at J = 417: {bad:?}"
+    );
+}
