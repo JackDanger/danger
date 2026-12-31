@@ -47,7 +47,7 @@ fn acts(tokens: &[Token], i: usize) -> bool {
         "receive" => next("{"),
         "choose" => next("{") || next("("),
         "label" | "start" => names && tokens.get(i + 2).is_some_and(|t| t.is(";") || t.is("[")),
-        "fence" => next(";"),
+        "fence" => next(";") || next("@"),
         _ => false,
     }
 }

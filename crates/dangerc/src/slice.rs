@@ -49,8 +49,10 @@
 //!   with the same claims, so its verdict is the same, whatever order a search takes. A broken claim's
 //!   trace runs through S and is still a run. A search that did not finish is undecided, which a
 //!   carry may keep.
-//! - The run's options, the binary and the files of `#[path]` modules are in every slice. A program
-//!   with processes is not cut: its front end reads functions to lay out the steps.
+//! - The run's options, the binary and the files of `#[path]` modules are in every slice. For
+//!   programs with processes, uncalled pure helpers are cut while op-bearing inlined functions
+//!   (and contracted functions under `--prove`) and functions directly named by process/machine
+//!   roots remain pinned.
 //!
 //! What this leaves open: nondeterminism that the inputs do not fix (a `HashMap`'s random order in
 //! the model's own code), and code that does not compile but never runs.
@@ -483,7 +485,7 @@ pub fn slice(pieces: &[Piece], claim: &str, sel: &Selection) -> Result<Slice, St
 
     // The closure, by name. With the calls of a search (see [`Selection::called`]), a function that
     // the search never called is left out when only other functions name it.
-    let cuts = sel.called.as_ref().filter(|_| spec_claims && !pieces.iter().any(|p| matches!(p.kind.as_str(), "proc" | "machine")));
+    let cuts = sel.called.as_ref();
     let excludable = |p: &Piece| {
         let head = p.tokens.iter().position(|t| t.is("fn")).map_or(&p.tokens[..], |at| &p.tokens[..at]);
         p.kind == "fn" && !head.iter().any(|t| t.is("const") || t.is("async")) && p.name.as_ref().is_some_and(|n| !sel.pinned.contains(n))

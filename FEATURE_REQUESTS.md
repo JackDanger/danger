@@ -312,16 +312,6 @@ Where one does not hold yet, the gap is a request below.
 - **Spill-to-disk without a hard stop (Track C, 2026-12-29).** `check` with DANGER_STATE_DISK_MB stops at the cap
   ("INCOMPLETE, 27,262,976 states", tdrop_data) and loses the run. Done when a run can be resumed from its spill
   on a larger box, or the cap pauses rather than ends (see "resumable checking").
-## Per-claim slice digest: finer than a name (newengine Track C, 2026-12-29)
-- **Shipped.** `danger digest FILE --claim C | --claims [--spec S] [--model M] [--variant V..] [--prove] [-- OPTS]`
-  (docs/cli.md, Digests). The slice closes by name over the claim, spec state/init/actions, model constraints/params,
-  and variants; folds bound `param`/`variant` `if` and `match` branches; propagates finite scalar and array-slot
-  dispatch-word domains (e.g. `w[slot]`, up to 64 slots) across spec `var`s and direct-called top-level `fn` parameters
-  (widening soundly on mutation, `&mut`, mutating methods, shadowing, macros, or non-call uses); and cuts unread
-  functions via `--record-calls SIDECAR` / `--carry SIDECAR` for both `danger check --explorer local` and
-  `danger prove` / `danger check --prove`.
-- **Still to do.** A program with processes is not cut (its front end reads functions to lay out the steps).
-
 ### Proof lockfile, bisect & adversarial contract audit
 
 - **Carry all SMT obligations through a dependency build.** `danger certificate` checks

@@ -108,7 +108,12 @@ pub(crate) fn slices(text: &str, path: &Path, request: &Request, wanted: Option<
         crate::slice::claims(&pieces, spec.as_deref()).into_iter().map(|(n, _)| n).chain([crate::slice::RUN.to_string()]).collect()
     };
     let mode = if prove { crate::slice::Mode::Prove } else { crate::slice::Mode::Check };
-    let pinned = program.rust_items.iter().filter(|i| i.inlined).filter_map(|i| i.name.clone()).collect();
+    let pinned = program
+        .rust_items
+        .iter()
+        .filter(|i| i.inlined || (prove && !i.contract.is_empty()))
+        .filter_map(|i| i.name.clone())
+        .collect();
     // Features may turn a variant on where the fold would read it as off: then nothing folds.
     let features = run.iter().any(|o| matches!(o.as_str(), "--features" | "-F" | "--all-features") || o.starts_with("--features="));
     let selection = crate::slice::Selection { spec: spec.as_deref(), mode, variants, params, constraints, fixed, called: called.clone(), pinned, fold: *fold && !features };

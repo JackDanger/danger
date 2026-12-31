@@ -3114,6 +3114,44 @@ fn a_recorded_proof_carries_through_a_function_the_prover_never_read() {
 }
 
 #[test]
+fn a_recorded_process_check_and_proof_cut_uncalled_helpers_and_pin_inlined_ops() {
+    let p = Project::new("record-calls-proc");
+    let program = "variant alt;\n\
+                   shared val: u64 = 0;\n\
+                   fn step_a(x: u64) -> u64 { x + 1 }\n\
+                   fn step_b(x: u64) -> u64 { x + 2 }\n\
+                   fn step_of(x: u64) -> u64 { if !alt { step_a(x) } else { step_b(x) } }\n\
+                   fn do_store(v: u64) { store val = v; }\n\
+                   proc p {\n    let y: u64 = step_of(0);\n    do_store(y);\n}\n\
+                   invariant small: val <= 3;\n";
+    p.file("t.dg", program);
+    let check = p.run(&["check", "t.dg", "--explorer", "local", "--record-calls", "c.calls"]);
+    assert!(check.status.success(), "{}{}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+    let prove = p.run(&["prove", "t.dg", "--record-calls", "p.calls"]);
+    assert!(prove.status.success(), "{}{}", String::from_utf8_lossy(&prove.stdout), String::from_utf8_lossy(&prove.stderr));
+    let sidecar_c = fs::read_to_string(p.0.join("c.calls")).unwrap();
+    let sidecar_p = fs::read_to_string(p.0.join("p.calls")).unwrap();
+    assert!(sidecar_c.contains("called step_a ") && !sidecar_c.contains("called step_b "), "{sidecar_c}");
+    assert!(sidecar_p.contains("called step_a ") && !sidecar_p.contains("called step_b "), "{sidecar_p}");
+    let carries = |sidecar: &str, text: &str| {
+        p.file("e.dg", text);
+        let out = p.run(&["digest", "--carry", sidecar, "e.dg"]);
+        assert!(matches!(out.status.code(), Some(0 | 1)), "{}", String::from_utf8_lossy(&out.stderr));
+        out.status.success()
+    };
+    let edit_uncalled = program.replace("x + 2 }", "x + 9 }");
+    let edit_called = program.replace("x + 1 }", "x + 9 }");
+    let edit_inlined = program.replace("store val = v;", "store val = v + 0;");
+    let add_op_to_uncalled = program.replace("fn step_b(x: u64) -> u64 { x + 2 }", "fn step_b(x: u64) -> u64 { store val = x; x + 2 }");
+    for sidecar in ["c.calls", "p.calls"] {
+        assert!(carries(sidecar, &edit_uncalled), "{sidecar}: uncalled pure helper must carry");
+        assert!(!carries(sidecar, &edit_called), "{sidecar}: called helper must invalidate");
+        assert!(!carries(sidecar, &edit_inlined), "{sidecar}: inlined op helper must invalidate");
+        assert!(!carries(sidecar, &add_op_to_uncalled), "{sidecar}: adding Danger op to uncalled helper must pin and invalidate");
+    }
+}
+
+#[test]
 fn linearization_matches_the_worker_identity_and_result_at_the_label() {
     let p = Project::new("linear_queue");
     p.file("queue.dg", include_str!("../../../examples/linear_queue.dg"));
