@@ -48,7 +48,7 @@ pub(crate) fn program() -> Option<PathBuf> {
 }
 
 /// Whether the user explicitly requested Danger's pure-`.dg` built-in Z3 solver (`DANGER_Z3=builtin`).
-fn is_builtin() -> bool {
+pub(crate) fn is_builtin() -> bool {
     std::env::var_os("DANGER_Z3").is_some_and(|v| v == "builtin")
 }
 

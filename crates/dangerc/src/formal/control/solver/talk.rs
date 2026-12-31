@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -67,10 +67,42 @@ impl Drop for Turn {
     }
 }
 
+enum Backend {
+    External {
+        child: Child,
+        /// None once nothing more will be said.
+        input: Option<ChildStdin>,
+        /// Dropped once the child is reaped.
+        _watched: danger_rt::lifeline::Watched,
+    },
+    /// Zero-IPC in-process pure-`.dg` Z3 session (`DANGER_Z3=builtin`).
+    Builtin(Option<Sender<String>>),
+}
+
+impl Backend {
+    fn send(&mut self, text: &str) -> Result<(), String> {
+        match self {
+            Backend::External { input, .. } => {
+                let stdin = input.as_mut().ok_or_else(|| "z3 was told that nothing follows".to_owned())?;
+                stdin.write_all(text.as_bytes()).and_then(|()| stdin.flush()).map_err(|e| e.to_string())
+            }
+            Backend::Builtin(tx) => {
+                let tx = tx.as_ref().ok_or_else(|| "z3 was told that nothing follows".to_owned())?;
+                tx.send(text.to_owned()).map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        match self {
+            Backend::External { input, .. } => *input = None,
+            Backend::Builtin(tx) => *tx = None,
+        }
+    }
+}
+
 struct Process {
-    child: Child,
-    /// None once nothing more will be said.
-    input: Option<ChildStdin>,
+    backend: Backend,
     lines: Receiver<String>,
     started: Instant,
     /// How many conversations it had before this one.
@@ -79,14 +111,14 @@ struct Process {
     settings: String,
     /// Whether everything it was asked is answered, and each answer was read to its end.
     idle: bool,
-    /// Dropped once the child is reaped.
-    _watched: danger_rt::lifeline::Watched,
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Backend::External { child, .. } = &mut self.backend {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -133,8 +165,7 @@ impl Process {
         if !self.idle || self.reused >= REUSED || sent > LITTLE {
             return;
         }
-        let Some(input) = &mut self.input else { return };
-        if input.write_all(format!("(reset)\n(echo \"{FORGOT}\")\n").as_bytes()).and_then(|()| input.flush()).is_err() {
+        if self.backend.send(&format!("(reset)\n(echo \"{FORGOT}\")\n")).is_err() {
             return;
         }
         let mut all = SPARE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -145,6 +176,42 @@ impl Process {
     }
 
     fn start(options: &[String]) -> Result<Process, String> {
+        if crate::formal::z3::is_builtin() {
+            let (tx_in, rx_in) = channel::<String>();
+            let (answers, lines) = channel::<String>();
+            std::thread::spawn(move || {
+                let mut session = super::z3_dg::solver::Session::new();
+                for chunk in rx_in {
+                    match session.eval_script(&chunk) {
+                        Ok(replies) => {
+                            for reply in replies {
+                                for line in reply.lines() {
+                                    if answers.send(line.trim().to_owned()).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if answers.send(format!("(error \"{}\")", err.replace('"', "'"))).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    if session.is_exited() {
+                        break;
+                    }
+                }
+            });
+            return Ok(Process {
+                backend: Backend::Builtin(Some(tx_in)),
+                lines,
+                started: Instant::now(),
+                reused: 0,
+                settings: String::new(),
+                idle: true,
+            });
+        }
         let failed = |e| {
             super::CUT.store(true, std::sync::atomic::Ordering::Relaxed);
             format!("cannot run `z3`: {e}. Install it and put it on PATH")
@@ -163,7 +230,14 @@ impl Process {
                 }
             }
         });
-        Ok(Process { child, input, lines, started: Instant::now(), reused: 0, settings: String::new(), idle: true, _watched: watched })
+        Ok(Process {
+            backend: Backend::External { child, input, _watched: watched },
+            lines,
+            started: Instant::now(),
+            reused: 0,
+            settings: String::new(),
+            idle: true,
+        })
     }
 }
 
@@ -249,8 +323,7 @@ impl Talk {
         if process.reused == 0 || self.sent > 0 {
             process.settings.push_str(&settings(rest));
         }
-        let input = process.input.as_mut().ok_or_else(|| "z3 was told that nothing follows".to_owned())?;
-        input.write_all(rest.as_bytes()).and_then(|()| input.flush()).map_err(|e| stopped(guard, &e.to_string()))?;
+        process.backend.send(rest).map_err(|e| stopped(guard, &e))?;
         self.sent = self.text.len();
         for k in 0..self.owed.len() {
             match self.owed[k].clone() {
@@ -265,7 +338,7 @@ impl Talk {
     /// Tells z3 that nothing follows, so that it ends.
     pub fn close(&mut self) {
         if let Some(process) = &mut self.process {
-            process.input = None;
+            process.backend.close();
         }
     }
 

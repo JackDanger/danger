@@ -59,6 +59,7 @@ impl ArrVal {
 }
 
 type ReadEntry = (Vec<Lit>, Vec<Lit>);
+type ViolatedRead = (Vec<Lit>, Vec<Lit>, Vec<Lit>, Vec<Lit>);
 pub type BvModel = HashMap<String, (Sort, u128)>;
 
 /// Fast non-cryptographic FxHash for high-frequency gate & term hash tables (zero dependencies).
@@ -298,24 +299,78 @@ impl BvSolver {
         self.reads = all.into_iter().collect();
     }
 
+    /// Lazy Ackermann CEGAR loop: solves without eager O(R^2) array-congruence clauses, then
+    /// verifies read consistency in the SAT model and adds congruence clauses only for violated pairs.
     pub fn solve(&mut self, assumed: &[Lit], most: u64) -> Option<Result<BvModel, Vec<Lit>>> {
-        self.emit_array_axioms();
-        match self.sat.solve(assumed, most)? {
-            Err(core) => Some(Err(core)),
-            Ok(()) => {
-                let mut model = HashMap::new();
-                for (name, (sort, bits)) in &self.vars {
-                    let mut val = 0u128;
-                    for (k, &l) in bits.iter().enumerate() {
-                        if k < 128 && self.sat.is_true(l) {
-                            val |= 1u128 << k;
+        let start_work = self.sat.work;
+        loop {
+            let remaining = most.saturating_sub(self.sat.work.saturating_sub(start_work));
+            match self.sat.solve(assumed, remaining.max(1))? {
+                Err(core) => return Some(Err(core)),
+                Ok(()) => {
+                    if !self.reads.is_empty() {
+                        let violated = self.find_violated_array_reads();
+                        if !violated.is_empty() {
+                            for (i, v, j, w) in violated {
+                                let same = self.same(&i, &j);
+                                if same == NO {
+                                    continue;
+                                }
+                                for (&vb, &wb) in v.iter().zip(w.iter()) {
+                                    self.sat.add(&[same ^ 1, vb ^ 1, wb]);
+                                    self.sat.add(&[same ^ 1, vb, wb ^ 1]);
+                                }
+                            }
+                            continue;
                         }
                     }
-                    model.insert(name.clone(), (sort.clone(), val));
+                    let mut model = HashMap::new();
+                    for (name, (sort, bits)) in &self.vars {
+                        let mut val = 0u128;
+                        for (k, &l) in bits.iter().enumerate() {
+                            if k < 128 && self.sat.is_true(l) {
+                                val |= 1u128 << k;
+                            }
+                        }
+                        model.insert(name.clone(), (sort.clone(), val));
+                    }
+                    return Some(Ok(model));
                 }
-                Some(Ok(model))
             }
         }
+    }
+
+    fn eval_bits_in_sat(&self, bits: &[Lit]) -> u128 {
+        let mut val = 0u128;
+        for (k, &l) in bits.iter().enumerate() {
+            if k < 128 && self.sat.is_true(l) {
+                val |= 1u128 << k;
+            }
+        }
+        val
+    }
+
+    fn find_violated_array_reads(&self) -> Vec<ViolatedRead> {
+        let mut violated = Vec::new();
+        for reads in self.reads.values() {
+            if reads.len() < 2 {
+                continue;
+            }
+            let mut seen_by_idx: FastMap<u128, (usize, u128)> = FastMap::default();
+            for (k, (i, v)) in reads.iter().enumerate() {
+                let iv = self.eval_bits_in_sat(i);
+                let vv = self.eval_bits_in_sat(v);
+                if let Some(&(prev_k, prev_v)) = seen_by_idx.get(&iv) {
+                    if prev_v != vv {
+                        let (ref j, ref w) = reads[prev_k];
+                        violated.push((i.clone(), v.clone(), j.clone(), w.clone()));
+                    }
+                } else {
+                    seen_by_idx.insert(iv, (k, vv));
+                }
+            }
+        }
+        violated
     }
 
     fn encode_array(&mut self, term: &Term, sorts: &HashMap<String, Sort>) -> Result<ArrVal, String> {
