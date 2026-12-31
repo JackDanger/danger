@@ -947,6 +947,41 @@ pub fn readings(world: &World, name: &str, ty: &Ty) -> Vec<Option<String>> {
     }
 }
 
+/// Number of flat scalar words that hold a value of `ty`, without allocating.
+pub fn scalar_len(world: &World, ty: &Ty) -> Option<usize> {
+    Some(match ty {
+        Ty::Unit => 0,
+        Ty::Bool | Ty::Int(..) => 1,
+        Ty::Pid => 2,
+        Ty::Tuple(all) => all.iter().try_fold(0usize, |acc, t| Some(acc + scalar_len(world, t)?))?,
+        Ty::Option(inner) => 1 + scalar_len(world, inner)?,
+        Ty::Struct(name) => match (world.structs.get(name), world.enums.get(name)) {
+            (Some(fields), _) => fields.iter().try_fold(0usize, |acc, (_, t)| Some(acc + scalar_len(world, t)?))?,
+            (_, Some(variants)) => {
+                let mut total = 1usize;
+                for (_, fields) in variants {
+                    for (_, t) in fields {
+                        total += scalar_len(world, t)?;
+                    }
+                }
+                total
+            }
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// Whether every bit pattern of `ty`'s scalar encoding is already canonical.
+fn is_always_canonical(world: &World, ty: &Ty) -> bool {
+    match ty {
+        Ty::Unit | Ty::Bool | Ty::Int(..) | Ty::Pid => true,
+        Ty::Tuple(parts) => parts.iter().all(|t| is_always_canonical(world, t)),
+        Ty::Struct(name) => world.structs.get(name).is_some_and(|fields| fields.iter().all(|(_, t)| is_always_canonical(world, t))),
+        _ => false,
+    }
+}
+
 /// The words that hold a value of `ty`.
 pub fn scalars(world: &World, ty: &Ty) -> Option<Vec<Scalar>> {
     Some(match ty {
@@ -1151,12 +1186,28 @@ impl<'w> Eval<'w> {
 
     /// Whether `key` is what [`Eval::flatten`] makes of some value.
     pub fn canonical(&mut self, key: &[T], ty: &Ty, line: u32) -> Result<T> {
+        if is_always_canonical(self.world, ty) && scalar_len(self.world, ty) == Some(key.len()) {
+            return Ok(self.terms.bool(true));
+        }
         let v = self.unflatten(ty, &mut key.iter().copied(), line)?;
         let mut again = Vec::new();
         self.flatten(&v, ty, &mut again, line)?;
         let mut parts = vec![self.terms.same(key, &again)];
         self.tags(&v, &mut parts);
         Ok(self.terms.and(&parts))
+    }
+
+    /// Unflattens `key` once and returns both the value and its canonicality predicate.
+    pub fn canonical_val(&mut self, key: &[T], ty: &Ty, line: u32) -> Result<(Val, T)> {
+        let v = self.unflatten(ty, &mut key.iter().copied(), line)?;
+        if is_always_canonical(self.world, ty) {
+            return Ok((v, self.terms.bool(true)));
+        }
+        let mut again = Vec::new();
+        self.flatten(&v, ty, &mut again, line)?;
+        let mut parts = vec![self.terms.same(key, &again)];
+        self.tags(&v, &mut parts);
+        Ok((v, self.terms.and(&parts)))
     }
 
     /// What holds of every message that was ever sent.
@@ -1173,7 +1224,7 @@ impl<'w> Eval<'w> {
         let mut facts = vec![self.terms.or(&senders), self.within(f.to, key[0])];
         let mut at = HEADER;
         for (_, ty) in &f.fields {
-            let n = scalars(world, ty).map_or(0, |s| s.len());
+            let n = scalar_len(world, ty).unwrap_or(0);
             facts.push(self.canonical(&key[at..at + n], ty, line)?);
             at += n;
         }
@@ -1938,12 +1989,18 @@ impl<'w> Eval<'w> {
             keys.push(key);
         }
         let around = self.probing;
+        let map = world.mail.map(&self.state, asked.seen, k);
+        let zero = (asked.seen == Seen::Waiting).then(|| self.terms.bv(64, 0));
+        let end_members: Vec<Vec<(T, T)>> = ends
+            .iter()
+            .map(|(_, _, set)| self.state.slots.iter().filter(|s| s.set == *set).map(|s| (s.exists, s.index)).collect())
+            .collect();
+        let field_lens: Vec<usize> = f.fields.iter().map(|(_, ty)| scalar_len(world, ty).unwrap_or(0)).collect();
         for (n, key) in keys.into_iter().enumerate() {
             self.probing |= n == tried;
             let mut placed: Vec<Placed> = vec![(key, Vec::new(), Vals::new())];
-            for (at, name, set) in &ends {
+            for ((at, name, set), members) in ends.iter().zip(&end_members) {
                 let number = self.terms.bv(8, *set as u64);
-                let members: Vec<(T, T)> = self.state.slots.iter().filter(|s| s.set == *set).map(|s| (s.exists, s.index)).collect();
                 let mut next = Vec::new();
                 for (key, guards, bound) in placed {
                     let mut guards = guards;
@@ -1967,7 +2024,7 @@ impl<'w> Eval<'w> {
                         next.push((key, guards, bound));
                         continue;
                     }
-                    for (exists, index) in &members {
+                    for (exists, index) in members {
                         if self.terms.as_bool(*exists) == Some(false) {
                             continue;
                         }
@@ -1985,22 +2042,24 @@ impl<'w> Eval<'w> {
                 placed = next;
             }
             for (key, mut guards, mut bound) in placed {
-                let map = world.mail.map(&self.state, asked.seen, k);
                 let there = self.terms.get(map, &key);
-                guards.push(if asked.seen == Seen::Waiting {
-                    let zero = self.terms.bv(64, 0);
+                let present = if let Some(zero) = zero {
                     let none = self.terms.eq(there, zero);
                     self.terms.not(none)
                 } else {
                     there
-                });
-                let mut words = key[HEADER..].iter().copied();
-                let mut values = Vec::new();
-                for (_, ty) in &f.fields {
-                    let n = scalars(world, ty).map_or(0, |s| s.len());
-                    let part: Vec<T> = words.by_ref().take(n).collect();
-                    guards.push(self.canonical(&part, ty, line)?);
-                    values.push(self.unflatten(ty, &mut part.iter().copied(), line)?);
+                };
+                if self.terms.as_bool(present) == Some(false) {
+                    continue;
+                }
+                guards.push(present);
+                let mut offset = HEADER;
+                let mut values = Vec::with_capacity(f.fields.len());
+                for ((_, ty), &n) in f.fields.iter().zip(&field_lens) {
+                    let (v, canon) = self.canonical_val(&key[offset..offset + n], ty, line)?;
+                    offset += n;
+                    guards.push(canon);
+                    values.push(v);
                 }
                 if self.terms.and(&guards) == self.terms.bool(false) {
                     continue;
@@ -2170,4 +2229,54 @@ pub(super) fn known_asked(tokens: &[Token], line: u32) -> std::rc::Rc<Option<Ask
 
 pub fn message_pattern(tokens: &[Token], line: u32) -> Result<Pattern> {
     Parser::new(tokens, line).message_pattern()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_val_matches_canonical_and_unflatten_across_types() {
+        let mut world = World::default();
+        world.structs.insert("Pair".into(), vec![("a".into(), Ty::Bool), ("b".into(), Ty::Int(16, false))]);
+        world.enums.insert(
+            "Kind".into(),
+            vec![
+                ("Empty".into(), Vec::new()),
+                ("Val".into(), vec![("0".into(), Ty::Int(8, false))]),
+            ],
+        );
+        let mut terms = Terms::default();
+        let types = [
+            Ty::Unit,
+            Ty::Bool,
+            Ty::Int(32, false),
+            Ty::Pid,
+            Ty::Tuple(vec![Ty::Bool, Ty::Int(8, true)]),
+            Ty::Struct("Pair".into()),
+            Ty::Option(Box::new(Ty::Int(8, false))),
+            Ty::Struct("Kind".into()),
+        ];
+        for ty in &types {
+            let expected_len = scalars(&world, ty).unwrap().len();
+            assert_eq!(scalar_len(&world, ty), Some(expected_len));
+            let key: Vec<T> = scalars(&world, ty).unwrap().into_iter().map(|s| terms.fresh("k", Sort::Scalar(s))).collect();
+            let mut eval = Eval::new(&world, &mut terms, State::default());
+            let expected_canon = {
+                let v = eval.unflatten(ty, &mut key.iter().copied(), 1).unwrap_or_else(|e| panic!("{}", e.what));
+                let mut again = Vec::new();
+                eval.flatten(&v, ty, &mut again, 1).unwrap_or_else(|e| panic!("{}", e.what));
+                let mut parts = vec![eval.terms.same(&key, &again)];
+                eval.tags(&v, &mut parts);
+                eval.terms.and(&parts)
+            };
+            let fast_canon = eval.canonical(&key, ty, 1).unwrap_or_else(|e| panic!("{}", e.what));
+            let (_, val_canon) = eval.canonical_val(&key, ty, 1).unwrap_or_else(|e| panic!("{}", e.what));
+            assert_eq!(fast_canon, expected_canon, "{ty:?}");
+            assert_eq!(val_canon, expected_canon, "{ty:?}");
+        }
+        assert!(is_always_canonical(&world, &Ty::Struct("Pair".into())));
+        assert!(!is_always_canonical(&world, &Ty::Option(Box::new(Ty::Int(8, false)))));
+        assert!(!is_always_canonical(&world, &Ty::Struct("Kind".into())));
+    }
 }

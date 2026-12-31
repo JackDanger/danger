@@ -391,6 +391,14 @@ struct Chosen {
 /// The constants that a claim reads and where it may overflow, unless each step has to read it again.
 type GoalReads = Option<(Set, Vec<Site>)>;
 
+struct CaseCtx<'a> {
+    pool: &'a [Fact],
+    pool_families: &'a BTreeSet<usize>,
+    goal_reads: &'a [GoalReads],
+    skip_given: &'a [bool],
+    groups: &'a BTreeMap<T, String>,
+}
+
 /// What a look at the claims of one step adds to its case.
 struct Focused {
     lenses: Vec<Option<Lens>>,
@@ -1344,8 +1352,9 @@ impl Search<'_, '_> {
             }
         }
         let pool_families: BTreeSet<usize> = pool.iter().filter_map(|p| Some(p.said.as_ref()?.family)).collect();
-        let (goal_reads, skip_given, pool_families) = (&goal_reads, &skip_given, &pool_families);
-        let one = |own: &mut Search<'_, '_>, step: &Transition| own.case(step, (pool, pool_families, goal_reads, skip_given), overflow, alone);
+        let groups = system.world.mail.groups(&system.state);
+        let ctx = CaseCtx { pool, pool_families: &pool_families, goal_reads: &goal_reads, skip_given: &skip_given, groups: &groups };
+        let one = |own: &mut Search<'_, '_>, step: &Transition| own.case(step, &ctx, overflow, alone);
         if mail {
             return self.each_step(|own, place| one(own, &system.transitions[place]));
         }
@@ -1359,7 +1368,8 @@ impl Search<'_, '_> {
     }
 
     /// One step, with what is known before it.
-    fn case(&mut self, step: &Transition, (pool, pool_families, goal_reads, skip_given): (&[Fact], &BTreeSet<usize>, &[GoalReads], &[bool]), overflow: Overflow, alone: bool) -> Result<Case, Halt> {
+    fn case(&mut self, step: &Transition, ctx: &CaseCtx<'_>, overflow: Overflow, alone: bool) -> Result<Case, Halt> {
+        let CaseCtx { pool, pool_families, goal_reads, skip_given, groups } = *ctx;
         let system = self.system;
         let mail = !system.world.mail.families.is_empty();
         let mut pre = system.state.clone();
@@ -1377,7 +1387,6 @@ impl Search<'_, '_> {
                 given.push(self.terms.not(site.when));
             }
         }
-        let groups = system.world.mail.groups(&system.state);
         let mut keys = Keys::new();
         for &f in pool_families {
             if let Some(g) = self.generic.get(&group(f)) {
@@ -1388,7 +1397,7 @@ impl Search<'_, '_> {
             keys.entry(group(choice.family)).or_default().push(choice.key.clone());
         }
         let kept = self.working_on(&pre, step.slot, &mut keys)?;
-        named(&self.terms, &groups, &given, &mut keys);
+        named(&self.terms, groups, &given, &mut keys);
         let own = given.len();
         let (before, after) = (watched(&mut self.terms, system, &pre), watched(&mut self.terms, system, &step.next));
         let fresh = self.cells();
@@ -1454,8 +1463,8 @@ impl Search<'_, '_> {
         if mail {
             roots.extend(sides.iter().flatten().map(|s| s.unless));
         }
-        named(&self.terms, &groups, &roots, &mut keys);
-        for v in view(&self.terms, &step.next).arrays.values() {
+        named(&self.terms, groups, &roots, &mut keys);
+        for v in after.arrays.values() {
             roots.extend(words(v));
         }
         if !mail {
@@ -1470,18 +1479,26 @@ impl Search<'_, '_> {
         let mut at = self.places(&roots, &held);
         at.extend(&fresh);
         let all_skip = (0..self.goals.len()).all(|g| skip_given[g]) && sides.is_empty() && !pool.iter().any(|f| f.said.is_some());
-        let pool_unchanged = if all_skip {
+        let (pool_unchanged, cached_after) = if all_skip {
             let terms = &mut self.terms;
             let generic = &self.generic;
-            pool.iter().all(|f| {
+            let mut post_all = Vec::with_capacity(pool.len());
+            let mut unchanged = true;
+            for f in pool {
                 let pre_t = instances(terms, system, (&before, &pre), f, &at, &keys);
                 let post_t = shown(terms, system, Some(&before), (&after, &step.next), f, &fresh, generic);
-                post_t.is_some_and(|post| {
-                    post.iter().all(|t| terms.as_bool(*t) == Some(true) || pre_t.as_ref().is_some_and(|b| b.contains(t)))
-                })
-            })
+                if unchanged
+                    && !post_t.as_ref().is_some_and(|post| {
+                        post.iter().all(|t| terms.as_bool(*t) == Some(true) || pre_t.as_ref().is_some_and(|b| b.contains(t)))
+                    })
+                {
+                    unchanged = false;
+                }
+                post_all.push(post_t);
+            }
+            (unchanged, Some(post_all))
         } else {
-            false
+            (false, None)
         };
         let Assumed { known, members, mut network, spilled: presumable } = if alone || pool_unchanged {
             let mut net_roots = roots.clone();
@@ -1497,7 +1514,7 @@ impl Search<'_, '_> {
             network.extend(met);
             Assumed { known: vec![None; self.goals.len()], members: Vec::new(), network, spilled: Vec::new() }
         } else {
-            self.assumed(&pre, &roots, &mut keys, &at, overflow)?
+            self.assumed_in(&pre, groups, &before, &roots, &mut keys, &at, overflow, Among::All)?
         };
         network.extend(kept);
         if sought {
@@ -1527,13 +1544,15 @@ impl Search<'_, '_> {
         }
         let (counts, tallies) = self.counted(pool, (&after, &step.next), &implied);
         let terms = &mut self.terms;
-        let (before, after) = (watched(terms, system, &pre), watched(terms, system, &step.next));
         let generic = &self.generic;
+        let post = cached_after.unwrap_or_else(|| {
+            pool.iter().map(|g| shown(terms, system, Some(&before), (&after, &step.next), g, &fresh, generic)).collect()
+        });
         Ok(Case {
             own,
             given,
             before: pool.iter().map(|g| instances(terms, system, (&before, &pre), g, &at, &keys)).collect(),
-            after: pool.iter().map(|g| shown(terms, system, Some(&before), (&after, &step.next), g, &fresh, generic)).collect(),
+            after: post,
             counts,
             tallies,
             implied,
@@ -1625,8 +1644,24 @@ impl Search<'_, '_> {
         let system = self.system;
         let groups = system.world.mail.groups(&system.state);
         let now = watched(&mut self.terms, system, pre);
-        let counts: Vec<Option<T>> = self.covers.iter().map(|c| c.as_ref().and_then(|c| c.bound(&mut self.terms, system, (&now, pre)))).collect();
-        self.assumed_with(pre, &groups, &counts, roots, keys, at, overflow, among)
+        self.assumed_in(pre, &groups, &now, roots, keys, at, overflow, among)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assumed_in(
+        &mut self,
+        pre: &State,
+        groups: &BTreeMap<T, String>,
+        now: &View,
+        roots: &[T],
+        keys: &mut Keys,
+        at: &[T],
+        overflow: Overflow,
+        among: Among,
+    ) -> Result<Assumed, Halt> {
+        let system = self.system;
+        let counts: Vec<Option<T>> = self.covers.iter().map(|c| c.as_ref().and_then(|c| c.bound(&mut self.terms, system, (now, pre)))).collect();
+        self.assumed_with(pre, groups, &counts, roots, keys, at, overflow, among)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1648,6 +1683,7 @@ impl Search<'_, '_> {
         let mut seen_bits = Vec::new();
         let mut found_keys = Vec::new();
         let mut root_keys = Vec::new();
+        let mut read = Vec::new();
         self.terms.keys_into(roots, &mut Vec::new(), &mut root_keys);
         let place = self.heard_slot(pre, overflow);
         for _ in 0..NAMED {
@@ -1680,7 +1716,8 @@ impl Search<'_, '_> {
                     }
                 });
             }
-            let read: Vec<T> = known.iter().flatten().copied().collect();
+            read.clear();
+            read.extend(known.iter().flatten().copied());
             self.terms.keys_into(&read, &mut seen_bits, &mut found_keys);
             let named = named_from(found_keys.iter().map(|(_, m, k)| (*m, k.as_slice())), groups, keys);
             let merged = merge_sorted_keys(&found_keys, &root_keys);

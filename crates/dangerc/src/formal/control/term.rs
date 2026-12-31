@@ -1731,6 +1731,7 @@ impl Terms {
         let first_name = copy.names.partition_point(|(t, _)| (*t as usize) < from);
         let mut names = copy.names[first_name..].iter();
         let mut now = Renamed { from, to: Vec::with_capacity(copy.len() - from) };
+        let mut args_buf = Vec::new();
         for t in from..copy.len() {
             let (node, sort) = &copy.nodes[t];
             let here = match node {
@@ -1742,14 +1743,16 @@ impl Terms {
                 Node::Constant(value) => self.add(Node::Constant(now.of(*value)), *sort),
                 Node::Lambda(bound, body) => self.add(Node::Lambda(now.of(*bound), now.of(*body)), *sort),
                 Node::App(op, args) => {
-                    let mut args: Vec<T> = args.iter().map(|a| now.of(*a)).collect();
+                    args_buf.clear();
+                    args_buf.extend(args.iter().map(|a| now.of(*a)));
                     if matches!(op.as_str(), "and" | "or" | "=") {
-                        args.sort_unstable();
+                        args_buf.sort_unstable();
                     }
-                    let here = self.app(op, &args, *sort);
+                    let before_app = self.nodes.len();
+                    let here = self.app(op, &args_buf, *sort);
                     if op == "get" {
-                        let reads = self.reads.entry(args[0]).or_default();
-                        if !reads.contains(&here) {
+                        let reads = self.reads.entry(args_buf[0]).or_default();
+                        if (here as usize) >= before_app || !reads.contains(&here) {
                             reads.push(here);
                         }
                     }
