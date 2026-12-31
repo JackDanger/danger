@@ -204,10 +204,12 @@ impl Search<'_, '_> {
         let mut now: Vec<Value> = first.iter().map(|t| plain(self.terms.value(*t, &mut memo, &mut zero))).collect();
         let mut run: Vec<Taken> = Vec::new();
         let slots = system.state.slots.len();
-        let (most, mut mover) = match movers {
+        let (mut most, mut mover) = match movers {
             Movers::One(slot) => (STEPS, slot),
             Movers::Turns => (TOGETHER, 0),
         };
+        // Where each state of a run of one process first was, by its hash.
+        let mut first_at: HashMap<u64, usize> = HashMap::new();
         let mut tries = TRIES;
         let mut failed: Vec<Failed> = Vec::new();
         // For how many steps up to the last one the run has done what it did this many steps earlier.
@@ -248,6 +250,15 @@ impl Search<'_, '_> {
             }
             run.push(taken);
             now = after;
+            if movers != Movers::Turns && most == STEPS {
+                // Each step follows from the state alone, so from a state that was there before the run goes in a circle,
+                // and no word grows any more. Some laps show all rounds that began before it.
+                let hash = std::hash::BuildHasher::hash_one(first_at.hasher(), &run[run.len() - 1].from);
+                let at = *first_at.entry(hash).or_insert(run.len() - 1);
+                if at < run.len() - 1 && run[at].from == run[run.len() - 1].from {
+                    most = most.min(run.len() + 2 * (run.len() - 1 - at));
+                }
+            }
             for start in (run.len().div_ceil(2)..run.len()).rev() {
                 let length = run.len() - start;
                 // Part of a round can look like one, such as the turns of a loop inside it.
@@ -271,6 +282,9 @@ impl Search<'_, '_> {
                     tries -= 1;
                     if let Some(gap) = self.confirm(start, &run[start..], &run[start - length..start], &vars, &nexts, &fixed)? {
                         return Ok(Some(gap));
+                    }
+                    if tries == 0 {
+                        return Ok(None);
                     }
                     failed.push(Failed { start, length, delta });
                 }
