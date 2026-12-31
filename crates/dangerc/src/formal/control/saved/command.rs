@@ -1823,7 +1823,7 @@ fn only(request: &Request, program: Program) -> Result<Program, String> {
     let mut out = program;
     let first = out.invariants.first().or(out.lemmas.first()).cloned();
     out.acceptances.retain(|a| kept(&a.claim) || BUILT_IN.contains(&a.claim.as_str()));
-    let obligation = |c: &crate::ast::Invariant| request.only.iter().any(|n| *n == c.name);
+    let obligation = |c: &crate::ast::Invariant| request.only.contains(&c.name);
     if !out.invariants.iter().chain(&out.lemmas).chain(&out.transitions).any(obligation) {
         let Some(mut stand_in) = first else { return Ok(out) };
         stand_in.name = ONLY_TRUE.to_owned();
