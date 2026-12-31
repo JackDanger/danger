@@ -3929,7 +3929,12 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
                 let pointer = self.pointer_operand(&operands[0])?;
                 let offset = self.integer_operand(&operands[1], 64)?;
                 let moved = self.fresh();
-                self.line(&format!("{moved} = getelementptr i8, ptr {pointer}, i64 {offset}"));
+                let flag = if self.proof_facts.as_ref().is_some_and(|f| f.inbounds_proj) {
+                    "inbounds "
+                } else {
+                    ""
+                };
+                self.line(&format!("{moved} = getelementptr {flag}i8, ptr {pointer}, i64 {offset}"));
                 Ok(Value::Scalar(Ty::RawPointer, moved))
             }
             Intrinsic::Distance => {
