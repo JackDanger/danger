@@ -995,27 +995,44 @@ impl<'t, 'j> Attempts<'t, 'j> {
         self.note(pinned, &tried);
         let told = self.job.reduce.is_none() && self.goals.iter().any(|g| seeds.is_some_and(|s| s.until(g.name)));
         if tried.missed == 0 && tried.overflows && !told {
-            let found = Source::Given(tried.helpers.clone());
-            let mut sources = vec![(found, meter.spent())];
-            if matches!(plan.source, Source::Search) && (self.job.reduce.is_some() || self.job.program.procs.iter().any(|p| p.mailbox.is_some())) {
-                sources.push((Source::Search, UPGRADE));
-            }
-            for (source, share) in sources {
-                let meter = Meter::new(self.left.min(share), self.guard);
-                let say = if plan.say == Say::Every { Say::Every } else { Say::First };
-                let wrapping = self.once(pinned, &Plan { source, say, ..*plan }, Overflow::Wraps, seeds, &meter);
-                self.left -= meter.spent();
-                match wrapping {
-                    Ok(wrapping) if wrapping.missed == 0 => {
-                        self.note(pinned, &wrapping);
-                        return self.widened(pinned, wrapping, Overflow::Wraps, seeds);
-                    }
-                    Err(Halt::Clock) => return Err(Halt::Clock),
-                    _ => {}
-                }
+            // If it holds no longer than that, what comes next is to keep the facts chosen.
+            let wrapping = unless(
+                self,
+                |all| all.outlasting(pinned, plan, &tried, seeds, meter.spent()),
+                |wrapping| matches!(wrapping, Ok(None)),
+                |own| {
+                    // As [`Self::at_once`] notes of it.
+                    let whole = if matches!(plan.source, Source::Witnessed(..)) { Some(Arc::new((pinned.to_vec(), tried.clone()))) } else { own.whole.clone() };
+                    Attempts { whole, ..own }.go_ahead(&tried.facts, &tried.findings, pinned);
+                },
+            )?;
+            if let Some(wrapping) = wrapping {
+                self.note(pinned, &wrapping);
+                return self.widened(pinned, wrapping, Overflow::Wraps, seeds);
             }
         }
         self.widened(pinned, tried, Overflow::Excluded, seeds)
+    }
+
+    /// The proof of what `tried` proves up to an overflow for runs that go on past one, if there is one. `spent` is what
+    /// `tried` took.
+    fn outlasting(&mut self, pinned: &[String], plan: &Plan, tried: &Tried, seeds: Option<&Seeds>, spent: u64) -> Result<Option<Tried>, Halt> {
+        let mut sources = vec![(Source::Given(tried.helpers.clone()), spent)];
+        if matches!(plan.source, Source::Search) && (self.job.reduce.is_some() || self.job.program.procs.iter().any(|p| p.mailbox.is_some())) {
+            sources.push((Source::Search, UPGRADE));
+        }
+        for (source, share) in sources {
+            let meter = Meter::new(self.left.min(share), self.guard);
+            let say = if plan.say == Say::Every { Say::Every } else { Say::First };
+            let wrapping = self.once(pinned, &Plan { source, say, ..*plan }, Overflow::Wraps, seeds, &meter);
+            self.left -= meter.spent();
+            match wrapping {
+                Ok(wrapping) if wrapping.missed == 0 => return Ok(Some(wrapping)),
+                Err(Halt::Clock) => return Err(Halt::Clock),
+                _ => {}
+            }
+        }
+        Ok(None)
     }
 
     /// An attempt at the declared claims together with those that every program makes. With messages both start from
