@@ -782,6 +782,14 @@ over every process that acquires it, its members times the most units one acquir
 `contended` is `demand > capacity`, where some user waits for a unit. Every user is in the model, so
 the checker accounts the units across all of them, not per plan.
 
+`--plan EXECUTOR.dg` (repeatable) adds the statements of a plan executor whose
+`share lane capacity(C) pool(P) semaphore(NAME);` names a semaphore of the model
+([plans.md](plans.md#lanes-shared-by-concurrent-statements)). The executor's capacity must equal the
+semaphore's, or the command fails. Any number of statements may run, so a plan with a held value adds
+`C` units to `demand`, and the semaphore's `plans` lists each executor, its held values and its
+`user`s. The `user`s stand for code outside plans, such as the model's own processes, so they are
+listed and not added again.
+
 `danger locks FILE.dg --trace TRACE.jsonl [--json]` holds a host's lock events against the same
 rules. One JSON object per line:
 

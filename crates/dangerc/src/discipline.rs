@@ -722,6 +722,25 @@ pub fn count(program: &Program, tokens: &[Token]) -> Option<u64> {
     })
 }
 
+/// The executor at `path`, whose `share lane` must name a semaphore of `program` with its capacity.
+fn shared_lanes(program: &Program, path: &Path) -> std::result::Result<crate::plan::Lanes, String> {
+    let lanes = crate::plan::lanes(path)?;
+    let at = path.display();
+    let name = lanes.semaphore.clone().ok_or_else(|| format!("{at}: its `share lane` names no semaphore of the model: add `semaphore(NAME)`"))?;
+    let capacity = program.discipline.semaphores.get(&name).ok_or_else(|| format!("{at}: `semaphore({name})`, and the model has no `Semaphore` of that name"))?;
+    match count(program, capacity) {
+        Some(c) if c == lanes.capacity => Ok(lanes),
+        Some(c) => Err(format!("{at}: its lanes have capacity({}), and the model's `{name}` has {c}: they are one set of lanes", lanes.capacity)),
+        None => Err(format!("{at}: the capacity of `{name}`, `{}`, is not a constant to compare with capacity({})", render(capacity), lanes.capacity)),
+    }
+}
+
+/// The most units of `pool` that the plans' statements hold at once: the whole capacity, since
+/// any number of them may run, unless no plan value holds lanes.
+fn planned(plans: &[crate::plan::Lanes], pool: &str) -> u64 {
+    plans.iter().filter(|p| p.semaphore.as_deref() == Some(pool) && !p.held.is_empty()).map(|p| p.capacity).max().unwrap_or(0)
+}
+
 /// The most units of `pool` that all processes can hold at once, when every count is constant: each
 /// member holds at most one `acquire` of a semaphore at a time, so it holds its largest.
 pub fn demand(program: &Program, uses: &Uses, pool: &str) -> Option<u64> {
@@ -737,7 +756,7 @@ pub fn demand(program: &Program, uses: &Uses, pool: &str) -> Option<u64> {
     Some(total)
 }
 
-fn table_json(file: &str, program: &Program) -> String {
+fn table_json(file: &str, program: &Program, plans: &[crate::plan::Lanes]) -> String {
     let q = crate::cli::quoted;
     let uses = uses(program);
     let all = locks(program);
@@ -749,14 +768,23 @@ fn table_json(file: &str, program: &Program) -> String {
                 write!(out, ",\"order\":{}", q(if l.level.is_none() { "none" } else if l.ascending { "ascending" } else { "one" })).unwrap();
             }
             if let Some(c) = &l.capacity {
-                let d = demand(program, &uses, &l.name);
+                let d = demand(program, &uses, &l.name).and_then(|d| d.checked_add(planned(plans, &l.name)));
                 let cap = program.discipline.semaphores.get(&l.name).and_then(|c| count(program, c));
                 let contended = match (d, cap) {
                     (Some(d), Some(c)) => if d > c { "true" } else { "false" }.to_string(),
                     _ => "null".into(),
                 };
                 let users: Vec<String> = uses.acquires.iter().filter(|a| a.0 == l.name).map(|a| format!("{{\"proc\":{},\"units\":{},\"line\":{}}}", q(&a.1), q(&a.2), a.3)).collect();
-                write!(out, ",\"capacity\":{},\"demand\":{},\"contended\":{contended},\"users\":[{}]", q(c), d.map_or("null".into(), |d| d.to_string()), users.join(",")).unwrap();
+                let planned: Vec<String> = plans
+                    .iter()
+                    .filter(|p| p.semaphore.as_deref() == Some(l.name.as_str()))
+                    .map(|p| {
+                        let held: Vec<String> = p.held.iter().map(|(v, k, b)| format!("{{\"value\":{},\"lanes\":{k},\"blocked\":{b}}}", q(v))).collect();
+                        let users: Vec<String> = p.users.iter().map(|(v, k, b)| format!("{{\"name\":{},\"lanes\":{k},\"blocked\":{b}}}", q(v))).collect();
+                        format!("{{\"executor\":{},\"pool\":{},\"holds\":{},\"held\":[{}],\"users\":[{}]}}", q(&p.executor), p.pool, if p.held.is_empty() { 0 } else { p.capacity }, held.join(","), users.join(","))
+                    })
+                    .collect();
+                write!(out, ",\"capacity\":{},\"demand\":{},\"contended\":{contended},\"users\":[{}],\"plans\":[{}]", q(c), d.map_or("null".into(), |d| d.to_string()), users.join(","), planned.join(",")).unwrap();
             }
             if let Some(a) = &l.across {
                 write!(out, ",\"held_across\":{}", exception_json(None, &l.name, a)).unwrap();
@@ -782,7 +810,7 @@ fn table_json(file: &str, program: &Program) -> String {
     )
 }
 
-fn table_text(program: &Program) -> String {
+fn table_text(program: &Program, plans: &[crate::plan::Lanes]) -> String {
     let uses = uses(program);
     let mut out = String::new();
     let mut all = locks(program);
@@ -796,10 +824,12 @@ fn table_text(program: &Program) -> String {
         };
         write!(out, "{}: {} {level}{order}", l.name, l.kind).unwrap();
         if let Some(c) = &l.capacity {
-            match demand(program, &uses, &l.name) {
+            let by_plans = planned(plans, &l.name);
+            match demand(program, &uses, &l.name).and_then(|d| d.checked_add(by_plans)) {
                 Some(d) => {
                     let over = program.discipline.semaphores.get(&l.name).and_then(|c| count(program, c)).is_some_and(|c| d > c);
-                    write!(out, ", capacity {c}, its users hold at most {d}{}", if over { ": contended, a user may wait" } else { ": no user waits" }).unwrap()
+                    let with = if by_plans > 0 { format!(" ({by_plans} of them by plan statements)") } else { String::new() };
+                    write!(out, ", capacity {c}, its users hold at most {d}{with}{}", if over { ": contended, a user may wait" } else { ": no user waits" }).unwrap()
                 }
                 None => write!(out, ", capacity {c}").unwrap(),
             }
@@ -817,6 +847,11 @@ fn table_text(program: &Program) -> String {
     }
     for (o, e, p, l) in &uses.across {
         writeln!(out, "{p}:{l}: blocking `{e}` under `{o}`, which says `held across` it").unwrap();
+    }
+    for p in plans {
+        let held: Vec<String> = p.held.iter().map(|(v, k, _)| format!("`{v}` lane({k})")).collect();
+        let pool = p.semaphore.as_deref().unwrap_or("?");
+        writeln!(out, "executor {}: plan statements hold units of `{pool}`: {}, at most {} in all", p.executor, if held.is_empty() { "none".into() } else { held.join(", ") }, p.capacity).unwrap();
     }
     out
 }
@@ -1136,13 +1171,15 @@ fn out_of_order(program: &Program, all: &[Lock], lock: &Lock, index: Option<u64>
 
 pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCode, String> {
     let args: Vec<String> = options.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-    let usage = "usage: danger locks FILE.dg [--trace TRACE.jsonl] [--header OUT.h | --header -] [--json]";
+    let usage = "usage: danger locks FILE.dg [--plan EXECUTOR.dg] [--trace TRACE.jsonl] [--header OUT.h | --header -] [--json]";
     let (mut file, mut trace, mut header_to, mut json) = (None, None, None, false);
+    let mut plans: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--trace" => trace = Some(it.next().ok_or("--trace takes a file of host lock events, one JSON object per line")?.clone()),
             "--header" => header_to = Some(it.next().ok_or("--header takes the file to write, or - for stdout")?.clone()),
+            "--plan" => plans.push(it.next().ok_or("--plan takes an executor whose `share lane .. semaphore(NAME)` names a semaphore of the model")?.clone()),
             "--json" | "--brief" => json = true,
             a if a.starts_with('-') => return Err(format!("unknown option `{a}`. See `danger help locks`.")),
             a => {
@@ -1160,6 +1197,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
     let mut model = program.for_model();
     model.apply_model(None).map_err(|e| format!("{file}: {}", e.message))?;
     crate::sema::analyze(&model).map_err(|e| format!("{file}: line {}: {}", e.line, e.message))?;
+    let plans = plans.iter().map(|p| shared_lanes(&model, Path::new(p))).collect::<std::result::Result<Vec<_>, String>>()?;
     if let Some(to) = &header_to {
         let text = header(&file, &program);
         if to == "-" {
@@ -1177,9 +1215,9 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
     let q = crate::cli::quoted;
     let Some(trace) = trace else {
         if json {
-            crate::cli::brief::emit(&table_json(&file, &model));
+            crate::cli::brief::emit(&table_json(&file, &model, &plans));
         } else {
-            print!("{}", table_text(&model));
+            print!("{}", table_text(&model, &plans));
         }
         return Ok(ExitCode::SUCCESS);
     };

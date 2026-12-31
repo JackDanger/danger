@@ -224,9 +224,11 @@ Where one does not hold yet, the gap is a request below.
 - **CET for x86-64 C objects.** A `--functions` object for x86-64 has no IBT or shadow-stack note.
   Done when `-Zcf-protection=full` (nightly) builds it and the core it links, and the build checks the note.
 
-- **Host locks: order by a key, and plans as users.** `ascending` orders an array by index only, and a
-  plan's `hold lane(L) .. capacity(C)` is not counted in a semaphore's `demand`. Done when a plan can
-  name the model's semaphore and `danger locks` sums it with the other users.
+- **Host locks: order by a key.** `ascending` orders an array by index only. Done when an array's
+  elements can nest by a key the model computes (a partition id, a part name), with the same
+  compile-time evidence as an index. A plan's `share lane .. semaphore(NAME)` is counted in
+  `danger locks --plan`, but its statements are not processes of the model, so `danger check` does not
+  see the units they hold: model them as a proc that acquires up to the capacity when that matters.
 
 ### Prover
 - **Read the shapes a codec-class model carries.** Densed port hot paths keep the prover out

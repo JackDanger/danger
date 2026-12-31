@@ -67,6 +67,31 @@ fn inventory(root: &Path) -> Result<BTreeSet<String>, String> {
     Ok(paths)
 }
 
+/// What an executor's `share lane` says of the lanes it shares with a model's semaphore.
+pub(crate) struct Lanes {
+    pub executor: String,
+    pub semaphore: Option<String>,
+    pub capacity: u64,
+    pub pool: u64,
+    /// Each held plan value: its name, its lane limit and its blocked threads.
+    pub held: Vec<(String, u64, u64)>,
+    /// Each `user`: its name, its lanes and its blocked threads.
+    pub users: Vec<(String, u64, u64)>,
+}
+
+/// The shared lanes of the executor `file`, which must have a `share lane`.
+pub(crate) fn lanes(file: &Path) -> Result<Lanes, String> {
+    let m = Module::load(file)?;
+    let share = m.share.ok_or_else(|| format!("{}: the executor has no `share lane`", file.display()))?;
+    let held = m
+        .values
+        .iter()
+        .filter_map(|(key, (plan, _))| m.plans[plan].listing.as_ref().and_then(|l| l.hold).map(|h| (key.clone(), h.limit, h.blocked)))
+        .collect();
+    let users = m.users.iter().map(|(n, u)| (n.clone(), u.lanes, u.blocked)).collect();
+    Ok(Lanes { executor: m.executor.clone(), semaphore: m.semaphore.clone(), capacity: share.capacity, pool: share.pool, held, users })
+}
+
 fn read(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -200,9 +225,10 @@ impl Module {
         let ok = failures.is_empty();
         Some((
             format!(
-                r#","share":{{"resource":"lane","capacity":{},"pool":{},"holders":[{}],"demand":{demand},"trace":{},"failures":[{}]}}"#,
+                r#","share":{{"resource":"lane","capacity":{},"pool":{},"semaphore":{},"holders":[{}],"demand":{demand},"trace":{},"failures":[{}]}}"#,
                 share.capacity,
                 share.pool,
+                self.semaphore.as_deref().map_or("null".into(), q),
                 holders.join(","),
                 trace.unwrap_or_else(|| "null".into()),
                 strings(failures.iter())

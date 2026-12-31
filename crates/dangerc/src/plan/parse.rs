@@ -50,6 +50,9 @@ pub(super) struct Module {
     pub serial: BTreeMap<String, String>,
     /// `share lane capacity(C) pool(P);`: one set of lanes for every held value and user.
     pub share: Option<Share>,
+    /// `share lane .. semaphore(NAME);`: the model's `Semaphore` that these lanes are, so that
+    /// `danger locks MODEL.dg --plan EXECUTOR.dg` counts the plan among its users.
+    pub semaphore: Option<String>,
     /// `user NAME lane(K) blocked(B);`: code outside a plan that holds up to K shared lanes.
     pub users: BTreeMap<String, User>,
 }
@@ -461,6 +464,11 @@ impl<'a> Parser<'a> {
                 self.need("lane")?;
                 let capacity = self.field("capacity")?;
                 let pool = self.field("pool")?;
+                if self.take("semaphore") {
+                    self.need("(")?;
+                    m.semaphore = Some(self.name()?);
+                    self.need(")")?;
+                }
                 m.share = Some(Share { capacity, pool });
             } else if self.take("user") {
                 let name = self.name()?;

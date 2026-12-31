@@ -1088,3 +1088,38 @@ fn statements_share_one_set_of_lanes() {
     assert!(!t.run(&[], 0, "pass").contains(r#""share""#));
     t.run(&["--shared", "joint"], 4, "needs a `share lane`");
 }
+
+/// `danger locks MODEL.dg --plan EXECUTOR.dg` counts the statements of a plan whose `share lane`
+/// names the model's semaphore among the semaphore's users.
+#[test]
+fn a_plan_that_names_the_models_semaphore_is_one_of_its_users() {
+    let t = Test::new("semaphore");
+    let small = "hold lane(2) until install capacity(3) blocked(1) pool(3);";
+    let shared = "    share lane capacity(3) pool(3) semaphore(lanes);\n    user insert lane(1) blocked(0);\n    gate install checks install_cost;";
+    let executor = EXECUTOR.replace(HOLD, small).replace("    gate install checks install_cost;", shared);
+    t.write("executor.dg", &executor);
+    t.run(&[], 0, r#""semaphore":"lanes""#);
+    // The model lives apart from the plan's closed world of files.
+    let model_dir = t.0.with_extension("model");
+    fs::create_dir_all(&model_dir).unwrap();
+    let model = model_dir.join("server.dg");
+    let text = "shared lanes: Semaphore level 40 = 3;\nproc insert[i in 0..2] { acquire lanes { } }\n";
+    fs::write(&model, text).unwrap();
+    let locks = |model: &PathBuf| {
+        let out = Command::new(env!("CARGO_BIN_EXE_danger")).args(["locks", model.to_str().unwrap(), "--plan", t.0.join("executor.dg").to_str().unwrap(), "--json"]).output().unwrap();
+        (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let (code, out) = locks(&model);
+    assert_eq!(code, Some(0), "{out}");
+    // Two processes of one unit, and the plan's statements, which may hold all three.
+    assert!(out.contains(r#""capacity":"3","demand":5,"contended":true"#), "{out}");
+    assert!(out.contains(r#""plans":[{"executor":"#) && out.contains(r#""holds":3,"held":[{"value":"install","lanes":2,"blocked":1},"#), "{out}");
+    fs::write(&model, text.replace("= 3;", "= 4;")).unwrap();
+    let (code, out) = locks(&model);
+    assert_ne!(code, Some(0), "{out}");
+    assert!(out.contains("its lanes have capacity(3), and the model's `lanes` has 4"), "{out}");
+    fs::write(&model, text.replace("lanes", "slots")).unwrap();
+    let (_, out) = locks(&model);
+    assert!(out.contains("`semaphore(lanes)`, and the model has no `Semaphore` of that name"), "{out}");
+    let _ = fs::remove_dir_all(&model_dir);
+}

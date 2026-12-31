@@ -243,6 +243,12 @@ executor Store {
 }
 ```
 
+When the lanes are a `Semaphore` of a model of the same server, name it:
+`share lane capacity(16) pool(16) semaphore(lanes);`. The plan's JSON then says
+`"semaphore":"lanes"` in its `share` object, and `danger locks MODEL.dg --plan executor.dg`
+counts the plan's statements among the semaphore's users (their capacity must be the
+semaphore's), so its `demand` covers the processes and the plans together.
+
 Every held value must then name the same `capacity` and `pool` in its `hold`, and
 each `user NAME lane(K) blocked(B);` holds at most `0 < K <= capacity` lanes at once,
 each blocking `B` pool threads. However many statements run, at most `capacity`

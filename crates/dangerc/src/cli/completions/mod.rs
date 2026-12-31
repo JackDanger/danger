@@ -88,7 +88,7 @@ fn flags(cmd: &str) -> String {
         "validate-win64" => "--allow-traps --require-mfence-or-lock --expect-text-sha256 --json".into(),
         "sim" => "--seed --seeds --steps --fine --model --spec --variant --fault --write-trace".into(),
         "replay" => "--trace --spec --project --variant --json --brief".into(),
-        "locks" => "--trace --header --json --brief".into(),
+        "locks" => "--plan --trace --header --json --brief".into(),
         "new" | "init" => "--rattle --model --go --lib --bin --edition --name --vcs --offline".into(),
         "audit" => "--variant --model --max-states --memory-mb --json --brief --verbose".into(),
         "demo" => "--source --trace".into(),
