@@ -15,10 +15,13 @@
 //! or removal of a `Type`/`Impl` declaration triggers a full clean invalidation, so that layouts
 //! are a fresh build's. The program behaves like a fresh build's, but its bytes can differ.
 
+mod patching;
+
 use crate::arm64::{b_rel, bl_rel, movk, movz};
 use crate::buf::*;
 use crate::darwin::{DylibImport, LIBSYSTEM_IMPORTS};
 use crate::data::{self, EncodedData, Interner};
+use crate::digest;
 use crate::emit;
 use crate::linux_elf;
 use crate::linux_runtime::{self, linux_base_imports};
@@ -33,8 +36,10 @@ use codegen::Unit;
 use foreign::{Crossing, Role};
 use layout::{Concrete, ItemMap, Types, View};
 use limits::CompilationConfig;
+pub use patching::Patch;
 use mir::{Declaration, Generics, List, PackedDeclaration, PackedFunction, Term, TermBuf, Ty};
 use std::collections::{HashMap, HashSet};
+use patching::{Edits, Linked, Mark, spare_room};
 use std::sync::Arc;
 
 /// Table-independent structural representation of a `layout::Concrete` handle.
@@ -475,6 +480,15 @@ struct OffsetTable {
 const UNSET_OFF: u64 = u64::MAX;
 
 impl OffsetTable {
+    /// Also for a function that is newer than the table.
+    #[partial]
+    fn insert_growing(&mut self, function: u32, off: u64) {
+        while self.fn_offs.len() <= function as usize {
+            self.fn_offs.push(UNSET_OFF);
+        }
+        self.insert(CanonTarget::Function(function), off);
+    }
+
     fn new(n_fn: usize, n_table: usize, n_sys: usize) -> Self {
         OffsetTable {
             fn_offs: vec![UNSET_OFF; n_fn],
@@ -552,6 +566,17 @@ pub struct Arm64Incremental {
     local_cache: HashMap<u64, CachedLocal>,
     syscall_cache: Vec<Option<CachedCode>>,
     adapter_cache: HashMap<(u64, u32), CachedCode>,
+    linked: Option<Linked>,
+}
+
+/// What a round makes of the executable.
+#[derive(Drop)]
+pub enum Output<'a> {
+    Whole(Vec<u8>),
+    /// The whole file again, which the backend keeps.
+    Kept(&'a [u8]),
+    /// The parts of the last one that change.
+    Patches(Vec<Patch>),
 }
 
 /// Stands in for the GOT slot in the cache key of an `extern "C" fn`'s adapter, which has none.
@@ -603,6 +628,49 @@ fn write_u32_le_at(buf: &mut [u8], off: usize, v: u32) {
     if let Some(s) = buf.get_mut(off.wrapping_add(3)) {
         *s = ((v >> 24) & 0xFF) as u8;
     }
+}
+
+/// Writes the addresses of what the code uses. Its first byte is at `base` in `bytes`, and at `place` in
+/// the image.
+#[partial]
+fn apply_fixups(
+    bytes: &mut [u8],
+    base: usize,
+    place: u64,
+    fixups: &[CanonFixup],
+    offsets: &OffsetTable,
+) -> Result<(), String> {
+    for &fix in fixups {
+        let Some(target_off) = offsets.get(fix.target) else {
+            return Err(String::from("arm64: unresolved incremental code fixup"));
+        };
+        let at = base.wrapping_add(fix.byte_off as usize);
+        match fix.kind {
+            FixupKind::Branch { link } => {
+                let pc = place.wrapping_add(fix.byte_off as u64);
+                let delta = target_off.wrapping_sub(pc) as i64;
+                if delta < -0x0800_0000 || delta >= 0x0800_0000 || (delta & 3) != 0 {
+                    return Err(String::from("arm64: text branch out of range"));
+                }
+                let word = if link { bl_rel(delta >> 2) } else { b_rel(delta >> 2) };
+                write_u32_le_at(bytes, at, word);
+            }
+            FixupKind::U32Offset { rd, addend } => {
+                let value = target_off.wrapping_add(addend);
+                if value > 0xFFFF_FFFF {
+                    return Err(String::from("arm64: image exceeds 4 GiB offset limit"));
+                }
+                write_u32_le_at(bytes, at, movz(rd, (value & 0xFFFF) as u32, 0));
+                write_u32_le_at(bytes, at.wrapping_add(4), movk(rd, ((value >> 16) & 0xFFFF) as u32, 1));
+            }
+            FixupKind::AdrpAdd { .. } | FixupKind::CallExt => {
+                return Err(String::from(
+                    "arm64: unexpected relocatable fixup in incremental executable",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[partial]
@@ -901,6 +969,85 @@ fn same_crossings(a: &[(u64, PackedDeclaration)], b: &[(u64, PackedDeclaration)]
     true
 }
 
+fn is_armv80(cpu: Arm64Cpu) -> bool {
+    matches!(cpu, Arm64Cpu::Armv80A)
+}
+
+/// What compiling a function takes.
+#[derive(Drop)]
+struct Compiling<'a, 't> {
+    types: &'a mut Types<'t>,
+    canon_to_c: &'a mut HashMap<u32, Concrete>,
+    c_to_canon: &'a mut HashMap<Concrete, u32>,
+    canon_types: &'a mut CanonTypes,
+    canon_callees: &'a mut CanonCallees,
+    canon_syscalls: &'a mut CanonSyscalls,
+    foreign_adapter_ids: &'a HashSet<u64>,
+    armv80_atomics: bool,
+    short_branches: bool,
+}
+
+impl Compiling<'_, '_> {
+    /// Compiles the function, unless the slot has the code of the same MIR.
+    #[partial]
+    fn bring_up_to_date(
+        &mut self,
+        slot: &mut Option<CachedFunc>,
+        callee: &CanonCalleeKey,
+        entry: &FuncEntry,
+        fn_facts: Option<&crate::pfacts::FnProofFacts>,
+        all_facts: Option<&crate::pfacts::ProofFacts>,
+    ) -> Result<(), String> {
+        if let Some(cached) = slot
+            && cached.crate_idx == entry.crate_idx
+            && (cached.crate_gen == entry.crate_gen || cached.pf.is_same(&entry.pf))
+        {
+            cached.crate_gen = entry.crate_gen;
+            return Ok(());
+        }
+
+        let mut arguments = Vec::with_capacity(callee.args.len());
+        for &it in &callee.args {
+            arguments.push(self.canon_types.to_concrete(
+                it,
+                self.types,
+                self.canon_to_c,
+                self.c_to_canon,
+            )?);
+        }
+        let mut tmp = Interner::new();
+        let buf = emit::compile_function(
+            self.types,
+            &entry.pf.get(),
+            &arguments,
+            &mut tmp,
+            self.foreign_adapter_ids,
+            self.armv80_atomics,
+            self.short_branches,
+            false,
+            fn_facts,
+            all_facts,
+        )
+        .map_err(|message| emit::in_function(message, entry.name.as_str()))?;
+        let code = translate_code_buf(
+            &buf,
+            &tmp,
+            self.types,
+            self.canon_types,
+            self.canon_callees,
+            self.canon_syscalls,
+            self.c_to_canon,
+        )?;
+        *slot = Some(CachedFunc {
+            crate_idx: entry.crate_idx,
+            crate_gen: entry.crate_gen,
+            pf: entry.pf.clone(),
+            code,
+        });
+        Ok(())
+    }
+}
+
 impl Arm64Incremental {
     pub fn new(os: Arm64Os, cpu: Arm64Cpu, limits: CompilationConfig) -> Self {
         Arm64Incremental {
@@ -927,6 +1074,7 @@ impl Arm64Incremental {
             local_cache: HashMap::new(),
             syscall_cache: Vec::new(),
             adapter_cache: HashMap::new(),
+            linked: None,
         }
     }
 
@@ -943,12 +1091,14 @@ impl Arm64Incremental {
     /// Synchronize crate units with incremental state, updating only edited crates
     /// and automatically invalidating caches on any `Type`/`Impl` modification or removal.
     #[partial]
-    fn sync_crates(&mut self, units: &[Arc<Unit>]) {
+    fn sync_crates(&mut self, units: &[Arc<Unit>]) -> Edits {
         if self.needs_full_sync || units.len() != self.crates.len() {
             self.full_sync(units);
-            return;
+            return Edits::Many;
         }
 
+        let (mut functions, mut statics) = (HashSet::new(), HashSet::new());
+        let mut others_changed = false;
         let mut structural_invalidated = false;
         let mut crossings_changed = false;
         let mut changed_indices: Vec<usize> = Vec::new();
@@ -963,7 +1113,7 @@ impl Arm64Incremental {
         }
 
         if changed_indices.is_empty() {
-            return;
+            return Edits::Of { functions, statics };
         }
 
         self.generation = self.generation.wrapping_add(1);
@@ -1033,28 +1183,22 @@ impl Arm64Incremental {
                     crossings_changed = true;
                 }
 
-                // Remove old functions/statics/locals owned by this crate.
-                for &fid in &old_snap.func_ids {
-                    if matches!(self.funcs.get(&fid), Some(e) if e.crate_idx == idx) {
-                        self.funcs.remove(&fid);
-                    }
-                }
-                for &sid in &old_snap.static_ids {
-                    if matches!(self.statics.get(&sid), Some(e) if e.crate_idx == idx) {
-                        self.statics.remove(&sid);
-                    }
-                }
-                for &lid in &old_snap.local_ids {
-                    if matches!(self.locals.get(&lid), Some(e) if e.crate_idx == idx) {
-                        self.locals.remove(&lid);
-                    }
-                }
             }
 
-            // Insert updated functions/statics/locals for this crate.
             for f in new_unit.functions() {
                 let fid = f.id().to_bits();
                 new_func_ids.push(fid);
+                if let Some(entry) = self.funcs.get_mut(&fid)
+                    && entry.crate_idx == idx
+                {
+                    entry.crate_gen = cur_gen;
+                    if !entry.pf.is_same(f.item()) {
+                        functions.insert(fid);
+                        entry.pf = f.item().clone();
+                    }
+                    continue;
+                }
+                functions.insert(fid);
                 self.funcs.insert(
                     fid,
                     FuncEntry {
@@ -1067,28 +1211,46 @@ impl Arm64Incremental {
             }
             for d in new_unit.declarations() {
                 let id_bits = d.id().to_bits();
-                match d.item().get() {
-                    Declaration::Static(_) => {
-                        self.statics.insert(
-                            id_bits,
-                            DeclEntry {
-                                crate_idx: idx,
-                                crate_gen: cur_gen,
-                                pd: d.item().clone(),
-                            },
-                        );
+                let is_static = match d.item().get() {
+                    Declaration::Static(_) => true,
+                    Declaration::ThreadLocal(_) => false,
+                    _ => continue,
+                };
+                let entries = if is_static { &mut self.statics } else { &mut self.locals };
+                let entry = DeclEntry {
+                    crate_idx: idx,
+                    crate_gen: cur_gen,
+                    pd: d.item().clone(),
+                };
+                let old = entries.insert(id_bits, entry);
+                if !old.is_some_and(|old| old.crate_idx == idx && old.pd.is_same(d.item())) {
+                    if is_static {
+                        statics.insert(id_bits);
+                    } else {
+                        others_changed = true;
                     }
-                    Declaration::ThreadLocal(_) => {
-                        self.locals.insert(
-                            id_bits,
-                            DeclEntry {
-                                crate_idx: idx,
-                                crate_gen: cur_gen,
-                                pd: d.item().clone(),
-                            },
-                        );
+                }
+            }
+
+            // What this crate had, and has no more.
+            if let Some(old_snap) = self.crates.get(idx) {
+                for &fid in &old_snap.func_ids {
+                    if matches!(self.funcs.get(&fid), Some(e) if e.crate_idx == idx && e.crate_gen != cur_gen) {
+                        self.funcs.remove(&fid);
+                        functions.insert(fid);
                     }
-                    _ => {}
+                }
+                for &sid in &old_snap.static_ids {
+                    if matches!(self.statics.get(&sid), Some(e) if e.crate_idx == idx && e.crate_gen != cur_gen) {
+                        self.statics.remove(&sid);
+                        statics.insert(sid);
+                    }
+                }
+                for &lid in &old_snap.local_ids {
+                    if matches!(self.locals.get(&lid), Some(e) if e.crate_idx == idx && e.crate_gen != cur_gen) {
+                        self.locals.remove(&lid);
+                        others_changed = true;
+                    }
                 }
             }
 
@@ -1121,6 +1283,10 @@ impl Arm64Incremental {
             self.func_cache.clear();
             self.adapter_cache.clear();
         }
+        if structural_invalidated || crossings_changed || others_changed {
+            return Edits::Many;
+        }
+        Edits::Of { functions, statics }
     }
 
     #[partial]
@@ -1266,7 +1432,8 @@ impl Arm64Incremental {
         }
     }
 
-    /// Incrementally compile and link all crates into a ready-to-run native ARM64 executable.
+    /// Compiles what changed, and links it. `may_patch` says that the last executable is still there, as
+    /// it was written.
     #[partial]
     pub fn compile(
         &mut self,
@@ -1274,24 +1441,42 @@ impl Arm64Incremental {
         main_crate: &str,
         foreign_dylibs: &[&str],
         dynamic_linker: Option<&str>,
-    ) -> Result<Vec<u8>, String> {
-        self.sync_crates(units);
-        let outcome = self.link_round(main_crate, foreign_dylibs, dynamic_linker);
-        match outcome {
-            Ok(Some(bytes)) => Ok(bytes),
-            Ok(None) => {
-                // Text exceeded +/-128 MiB with short branches: recompile with full-width calls.
-                self.short_branches = false;
-                self.func_cache.clear();
-                self.syscall_cache.clear();
-                self.adapter_cache.clear();
-                match self.link_round(main_crate, foreign_dylibs, dynamic_linker)? {
-                    Some(bytes) => Ok(bytes),
-                    None => Err(String::from("arm64: text image exceeds branch range")),
-                }
+        may_patch: bool,
+    ) -> Result<Output<'_>, String> {
+        let edits = self.sync_crates(units);
+        let keeps_file = matches!(self.os, Arm64Os::Macos);
+        if may_patch || keeps_file {
+            if let Some((linked, patches)) =
+                self.patches(&edits, main_crate, foreign_dylibs, dynamic_linker)?
+            {
+                let linked = self.linked.insert(linked);
+                return Ok(match &linked.mark {
+                    Mark::Signed(signed) => Output::Kept(signed.file()),
+                    _ => Output::Patches(patches),
+                });
             }
-            Err(err) => Err(err),
         }
+        self.linked = None;
+
+        let mut linked = self.link_round(main_crate, foreign_dylibs, dynamic_linker)?;
+        if linked.is_none() {
+            // Text exceeded +/-128 MiB with short branches: recompile with full-width calls.
+            self.short_branches = false;
+            self.func_cache.clear();
+            self.syscall_cache.clear();
+            self.adapter_cache.clear();
+            linked = self.link_round(main_crate, foreign_dylibs, dynamic_linker)?;
+        }
+        let Some(bytes) = linked else {
+            return Err(String::from("arm64: text image exceeds branch range"));
+        };
+        if keeps_file
+            && let Some(linked) = &mut self.linked
+            && let Some(signed) = macho::Signed::new(&bytes)
+        {
+            linked.mark = Mark::Signed(signed);
+        }
+        Ok(Output::Whole(bytes))
     }
 
     /// Returns `Ok(None)` only when `short_branches` is true and `.text` exceeds 128 MiB.
@@ -1303,7 +1488,7 @@ impl Arm64Incremental {
         dynamic_linker: Option<&str>,
     ) -> Result<Option<Vec<u8>>, String> {
         let is_linux = matches!(self.os, Arm64Os::Linux);
-        let armv80_atomics = matches!(self.cpu, Arm64Cpu::Armv80A);
+        let armv80_atomics = is_armv80(self.cpu);
         let is_bionic = matches!(
             linux_elf::detect_libc(dynamic_linker),
             linux_elf::LinuxLibc::Bionic
@@ -1421,57 +1606,25 @@ impl Arm64Incremental {
                         &entry.pf,
                     )?;
                     ensure_opt_slot(&mut self.func_cache, ccid as usize);
-                    let mut is_hit = false;
-                    if let Some(Some(cached)) = self.func_cache.get_mut(ccid as usize) {
-                        if cached.crate_idx == entry.crate_idx
-                            && (cached.crate_gen == entry.crate_gen || cached.pf.is_same(&entry.pf))
-                        {
-                            cached.crate_gen = entry.crate_gen;
-                            is_hit = true;
-                        }
-                    }
-
-                    if !is_hit {
-                        let mut concrete_args = Vec::with_capacity(callee_key.args.len());
-                        for &aid in &callee_key.args {
-                            concrete_args.push(self.canon_types.to_concrete(
-                                aid,
-                                &mut types,
-                                &mut canon_to_c,
-                                &mut c_to_canon,
-                            )?);
-                        }
-                        let func = entry.pf.get();
-                        let mut tmp = Interner::new();
-                        let buf = emit::compile_function(
-                            &mut types,
-                            &func,
-                            &concrete_args,
-                            &mut tmp,
-                            &self.foreign_adapter_ids,
+                    if let Some(slot) = self.func_cache.get_mut(ccid as usize) {
+                        let mut compiling = Compiling {
+                            types: &mut types,
+                            canon_to_c: &mut canon_to_c,
+                            c_to_canon: &mut c_to_canon,
+                            canon_types: &mut self.canon_types,
+                            canon_callees: &mut self.canon_callees,
+                            canon_syscalls: &mut self.canon_syscalls,
+                            foreign_adapter_ids: &self.foreign_adapter_ids,
                             armv80_atomics,
                             short_branches,
-                            false,
+                        };
+                        compiling.bring_up_to_date(
+                            slot,
+                            &callee_key,
+                            entry,
                             fn_facts,
                             if proof_facts.is_empty() { None } else { Some(&proof_facts) },
-                        ).map_err(|message| emit::in_function(message, entry.name.as_str()))?;
-                        let code = translate_code_buf(
-                            &buf,
-                            &tmp,
-                            &types,
-                            &mut self.canon_types,
-                            &mut self.canon_callees,
-                            &mut self.canon_syscalls,
-                            &mut c_to_canon,
                         )?;
-                        if let Some(slot) = self.func_cache.get_mut(ccid as usize) {
-                            *slot = Some(CachedFunc {
-                                crate_idx: entry.crate_idx,
-                                crate_gen: entry.crate_gen,
-                                pf: entry.pf.clone(),
-                                code,
-                            });
-                        }
                     }
 
                     if let Some(Some(cached)) = self.func_cache.get(ccid as usize) {
@@ -1977,6 +2130,9 @@ impl Arm64Incremental {
             i = i.wrapping_add(1);
         }
 
+        // Later edits put here what doesn't fit where it was.
+        text_size = align_up(text_size, 16).wrapping_add(spare_room(text_size));
+
         if short_branches && text_size > 0x0800_0000 {
             return Ok(None);
         }
@@ -2161,61 +2317,14 @@ impl Arm64Incremental {
                 if let Some(code) = code_opt {
                     let base_off = text_bytes.len();
                     text_bytes.extend_from_slice(&code.bytes);
-                    let mut fi: usize = 0;
-                    while fi < code.fixups.len() {
-                        if let Some(fix) = code.fixups.get(fi).copied() {
-                            let Some(target_off) = offsets.get(fix.target) else {
-                                return Err(String::from("arm64: unresolved incremental code fixup"));
-                            };
-                            let patch_off = base_off.wrapping_add(fix.byte_off as usize);
-                            match fix.kind {
-                                FixupKind::Branch { link } => {
-                                    let pc = layout.text_start.wrapping_add(patch_off as u64);
-                                    let delta = target_off.wrapping_sub(pc) as i64;
-                                    if delta < -0x0800_0000
-                                        || delta >= 0x0800_0000
-                                        || (delta & 3) != 0
-                                    {
-                                        return Err(String::from("arm64: text branch out of range"));
-                                    }
-                                    let w = if link {
-                                        bl_rel(delta >> 2)
-                                    } else {
-                                        b_rel(delta >> 2)
-                                    };
-                                    write_u32_le_at(&mut text_bytes, patch_off, w);
-                                }
-                                FixupKind::U32Offset { rd, addend } => {
-                                    let val = target_off.wrapping_add(addend);
-                                    if val > 0xFFFF_FFFF {
-                                        return Err(String::from(
-                                            "arm64: image exceeds 4 GiB offset limit",
-                                        ));
-                                    }
-                                    write_u32_le_at(
-                                        &mut text_bytes,
-                                        patch_off,
-                                        movz(rd, (val & 0xFFFF) as u32, 0),
-                                    );
-                                    write_u32_le_at(
-                                        &mut text_bytes,
-                                        patch_off.wrapping_add(4),
-                                        movk(rd, ((val >> 16) & 0xFFFF) as u32, 1),
-                                    );
-                                }
-                                FixupKind::AdrpAdd { .. } | FixupKind::CallExt => {
-                                    return Err(String::from(
-                                        "arm64: unexpected relocatable fixup in incremental executable",
-                                    ));
-                                }
-                            }
-                        }
-                        fi = fi.wrapping_add(1);
-                    }
+                    let place = layout.text_start.wrapping_add(base_off as u64);
+                    apply_fixups(&mut text_bytes, base_off, place, &code.fixups, &offsets)?;
                 }
             }
             i = i.wrapping_add(1);
         }
+        let spare = text_bytes.len() as u64;
+        pad_zeros(&mut text_bytes, text_size as usize);
 
         // 8. Emit `rodata`, `data`, and `pointers` relocation table
         let mut rodata_bytes: Vec<u8> = Vec::with_capacity(rodata_size as usize);
@@ -2307,13 +2416,35 @@ impl Arm64Incremental {
             i = i.wrapping_add(1);
         }
 
+        let mut room: Vec<u32> = vec![0; self.canon_callees.len()];
+        for (_, src) in &code_items {
+            if let CodeSource::CachedFunc(ccid) = *src
+                && let Some(Some(cached)) = self.func_cache.get(ccid as usize)
+                && let Some(slot) = room.get_mut(ccid as usize)
+            {
+                *slot = cached.code.bytes.len() as u32;
+            }
+        }
+        let text_digest = digest::quick(&text_bytes);
+        let mut mark = Mark::None;
+
         // 9. Emit complete native ARM64 executable (Linux ELF64 or self-signed macOS Mach-O)
         if is_linux {
             let image = if let Some(ref plan) = linux_dyn_plan {
+                let (offset, id) = linux_elf::build_id_of(
+                    plan,
+                    entry_offset,
+                    &text_digest,
+                    &pointers_bytes,
+                    &rodata_bytes,
+                    &data_bytes,
+                );
+                mark = Mark::BuildId { offset, id };
                 linux_elf::emit_dynamic_executable(
                     layout,
                     plan,
                     entry_offset,
+                    &text_digest,
                     &pointers_bytes,
                     &rodata_bytes,
                     &text_bytes,
@@ -2329,6 +2460,16 @@ impl Arm64Incremental {
                     &data_bytes,
                 )
             };
+            self.linked = Some(Linked {
+                main_crate: String::from(main_crate),
+                dylibs: foreign_dylibs.iter().map(|it| String::from(*it)).collect(),
+                dynamic_linker: dynamic_linker.map(String::from),
+                offsets,
+                room,
+                spare: layout.text_start.wrapping_add(align_up(spare, 16)),
+                spare_end: layout.text_start.wrapping_add(text_size),
+                mark,
+            });
             return Ok(Some(image));
         }
 
@@ -2340,6 +2481,7 @@ impl Arm64Incremental {
         let image = macho::emit_executable(
             layout,
             entry_offset,
+            &text_digest,
             &pointers_bytes,
             &rodata_bytes,
             &text_bytes,
@@ -2347,6 +2489,16 @@ impl Arm64Incremental {
             &imports,
             active_dylibs,
         )?;
+        self.linked = Some(Linked {
+            main_crate: String::from(main_crate),
+            dylibs: foreign_dylibs.iter().map(|it| String::from(*it)).collect(),
+            dynamic_linker: dynamic_linker.map(String::from),
+            offsets,
+            room,
+            spare: layout.text_start.wrapping_add(align_up(spare, 16)),
+            spare_end: layout.text_start.wrapping_add(text_size),
+            mark,
+        });
         Ok(Some(image))
     }
 }

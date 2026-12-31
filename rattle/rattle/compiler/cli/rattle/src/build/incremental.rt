@@ -25,7 +25,9 @@ use limits::{
 use mir::PackedFunction;
 use pool::Pool;
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -228,6 +230,27 @@ impl Arm64State {
         }
         Ok(())
     }
+}
+
+/// Sets the last executable aside and opens it, if it's still what this process wrote. One that is
+/// running can't be opened.
+#[never_panics]
+#[unconfined]
+fn patchable(output: &str, partial: &str, stamp: Stamp) -> Option<File> {
+    if Stamp::of(std::fs::symlink_metadata(output))? != stamp {
+        return None;
+    }
+    std::fs::rename(output, partial).ok()?;
+    OpenOptions::new().write(true).open(partial).ok()
+}
+
+#[never_panics]
+#[unconfined]
+fn write_parts(file: &File, parts: &[arm64_macos::Patch]) -> std::io::Result<()> {
+    for (offset, bytes) in parts {
+        file.write_all_at(bytes, *offset)?;
+    }
+    Ok(())
 }
 
 /// No executable of an earlier build is left either.
@@ -495,19 +518,48 @@ impl Build {
         {
             return super::note_unproved();
         }
-        state.last_output = None;
-        // Remove any previous executable first so a failed round never leaves a stale binary.
+        // A failed round never leaves a stale executable, since the last one has another name until it is
+        // patched.
+        let partial = disk::partial_path(arguments.output);
+        let last_stamp = state.last_output.take().map(|(_, stamp)| stamp);
+        let last = last_stamp.and_then(|stamp| patchable(arguments.output, &partial, stamp));
         disk::remove_old(arguments.output)?;
-        state.check_all_ids(&units, &foreign_by_crate, arguments.crate_name)?;
-        let image = state
-            .backend
-            .compile(
-                &units,
-                arguments.crate_name,
-                &arguments.images,
-                arguments.dynamic_linker,
-            )?;
-        disk::write_executable_bytes(arguments.output, &image)?;
+        let outcome = state
+            .check_all_ids(&units, &foreign_by_crate, arguments.crate_name)
+            .and_then(|()| {
+                state.backend.compile(
+                    &units,
+                    arguments.crate_name,
+                    &arguments.images,
+                    arguments.dynamic_linker,
+                    last.is_some(),
+                )
+            });
+        match (outcome, last) {
+            (Ok(arm64_macos::Output::Patches(patches)), Some(file)) => {
+                let written = write_parts(&file, &patches)
+                    .and_then(|()| std::fs::rename(&partial, arguments.output));
+                if let Err(error) = written {
+                    disk::remove_old(&partial)?;
+                    return Err(disk::cannot("write", arguments.output, &error));
+                }
+            }
+            (Ok(arm64_macos::Output::Patches(_)), None) => {
+                return Err(String::from("error: internal missing file to patch"));
+            }
+            (Ok(arm64_macos::Output::Whole(bytes)), _) => {
+                disk::remove_old(&partial)?;
+                disk::write_executable_bytes(arguments.output, &bytes)?;
+            }
+            (Ok(arm64_macos::Output::Kept(bytes)), _) => {
+                disk::remove_old(&partial)?;
+                disk::write_executable_bytes(arguments.output, bytes)?;
+            }
+            (Err(message), _) => {
+                disk::remove_old(&partial)?;
+                return Err(message);
+            }
+        }
         if let Some(stamp) = Stamp::of(std::fs::symlink_metadata(arguments.output)) {
             state.last_output = Some((units, stamp));
         }

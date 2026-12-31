@@ -1,0 +1,301 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Changing the last executable where an edit changed its code, instead of linking it all again.
+//!
+//! Every function and constant stays where it is. A function that no longer fits moves to spare room
+//! at the end of `.text`, and a jump at its old place leads there, so no caller changes. What the edit
+//! newly uses goes there too, if it's code or a constant with no pointers in it. Anything else, such as
+//! a new method table, takes a whole link, and so does running out of room. What nothing uses any more
+//! stays until then.
+
+use super::{
+    Arm64Incremental, CachedStatic, CanonFixup, CanonTarget, Compiling, DataSection, OffsetTable,
+    apply_fixups, ensure_opt_slot,
+};
+use crate::arm64::b_rel;
+use crate::data::{self, Interner};
+use crate::pfacts::ProofFacts;
+use crate::{align_up, linux_elf, macho};
+use layout::{Concrete, Types};
+use mir::Declaration;
+use std::collections::{HashMap, HashSet};
+
+/// What an edit changed since the last link.
+#[derive(Drop)]
+pub(super) enum Edits {
+    /// More than functions and constants.
+    Many,
+    Of {
+        functions: HashSet<u64>,
+        statics: HashSet<u64>,
+    },
+}
+
+/// Where the last executable has everything.
+#[derive(Drop)]
+pub(super) struct Linked {
+    pub main_crate: String,
+    pub dylibs: Vec<String>,
+    pub dynamic_linker: Option<String>,
+    pub offsets: OffsetTable,
+    /// How many bytes each function may take where it is.
+    pub room: Vec<u32>,
+    pub spare: u64,
+    pub spare_end: u64,
+    pub mark: Mark,
+}
+
+/// What tells an executable from another, and has to change with it.
+#[derive(Drop)]
+pub(super) enum Mark {
+    None,
+    BuildId { offset: u64, id: [u8; 20] },
+    /// The whole file, since macOS wants a new one with its pages' hashes.
+    Signed(macho::Signed),
+}
+
+/// A part of the file to write, by its offset.
+pub type Patch = (u64, Vec<u8>);
+
+/// How much of `.text` to leave free.
+pub(super) fn spare_room(text: u64) -> u64 {
+    align_up((text / 32).max(16 * 1024).min(1024 * 1024), 16)
+}
+
+impl Linked {
+    fn is_for(&self, main_crate: &str, dylibs: &[&str], dynamic_linker: Option<&str>) -> bool {
+        self.main_crate.as_str() == main_crate
+            && self.dynamic_linker.as_deref() == dynamic_linker
+            && self.dylibs.len() == dylibs.len()
+            && self.dylibs.iter().zip(dylibs).all(|(ours, given)| ours.as_str() == *given)
+    }
+
+    #[partial]
+    fn take(&mut self, bytes: u64, align: u64) -> Option<u64> {
+        let at = align_up(self.spare, align.max(4));
+        let end = at.wrapping_add(bytes);
+        if end > self.spare_end {
+            return None;
+        }
+        self.spare = end;
+        Some(at)
+    }
+
+    /// The place for a function's code, and the old one if it moves.
+    #[partial]
+    fn place(&mut self, function: u32, bytes: u64) -> Option<(u64, Option<u64>)> {
+        ensure_room(&mut self.room, function as usize);
+        let old = self.offsets.get(CanonTarget::Function(function));
+        let room = *self.room.get(function as usize)?;
+        if let Some(at) = old
+            && bytes <= room as u64
+        {
+            return Some((at, None));
+        }
+        // The next edit is likely to change it again.
+        let wanted = align_up(bytes.wrapping_add(bytes / 4).wrapping_add(64), 16);
+        let at = self.take(wanted, 16)?;
+        self.offsets.insert_growing(function, at);
+        if let Some(slot) = self.room.get_mut(function as usize) {
+            *slot = wanted as u32;
+        }
+        Some((at, old))
+    }
+}
+
+#[partial]
+fn ensure_room(room: &mut Vec<u32>, function: usize) {
+    while room.len() <= function {
+        room.push(0);
+    }
+}
+
+impl Arm64Incremental {
+    /// The parts of the last executable that change, or nothing if it takes a whole link.
+    #[partial]
+    pub(super) fn patches(
+        &mut self,
+        edits: &Edits,
+        main_crate: &str,
+        dylibs: &[&str],
+        dynamic_linker: Option<&str>,
+    ) -> Result<Option<(Linked, Vec<Patch>)>, String> {
+        let Some(mut linked) = self.linked.take() else {
+            return Ok(None);
+        };
+        let Edits::Of { functions, statics } = edits else {
+            return Ok(None);
+        };
+        let proof_facts = ProofFacts::from_env()?;
+        if !self.short_branches
+            || !proof_facts.is_empty()
+            || !linked.is_for(main_crate, dylibs, dynamic_linker)
+        {
+            return Ok(None);
+        }
+
+        let (mut queue, mut queued) = (Vec::new(), HashSet::new());
+        if !functions.is_empty() {
+            for (ccid, callee) in self.canon_callees.items.iter().enumerate() {
+                let target = CanonTarget::Function(ccid as u32);
+                if functions.contains(&callee.id.to_bits()) && linked.offsets.get(target).is_some() {
+                    queued.insert(target);
+                    queue.push(target);
+                }
+            }
+        }
+        for &id in statics {
+            let target = CanonTarget::Static(id);
+            if linked.offsets.get(target).is_some() {
+                queued.insert(target);
+                queue.push(target);
+            }
+        }
+
+        let mut types = Types::new(&self.type_impl_map);
+        let mut canon_to_c: HashMap<u32, Concrete> = HashMap::new();
+        let mut c_to_canon: HashMap<Concrete, u32> = HashMap::new();
+        let mut placed: Vec<(CanonTarget, u64)> = Vec::new();
+        let mut patches: Vec<Patch> = Vec::new();
+
+        let mut next: usize = 0;
+        while let Some(&target) = queue.get(next) {
+            next = next.wrapping_add(1);
+            let mut wanted: Vec<CanonTarget> = Vec::new();
+            match target {
+                CanonTarget::Function(ccid) => {
+                    let Some(callee) = self.canon_callees.items.get(ccid as usize) else {
+                        return Ok(None);
+                    };
+                    let Some(entry) = self.funcs.get(&callee.id.to_bits()) else {
+                        return Ok(None);
+                    };
+                    let callee = callee.clone();
+                    ensure_opt_slot(&mut self.func_cache, ccid as usize);
+                    let mut compiling = Compiling {
+                        types: &mut types,
+                        canon_to_c: &mut canon_to_c,
+                        c_to_canon: &mut c_to_canon,
+                        canon_types: &mut self.canon_types,
+                        canon_callees: &mut self.canon_callees,
+                        canon_syscalls: &mut self.canon_syscalls,
+                        foreign_adapter_ids: &self.foreign_adapter_ids,
+                        armv80_atomics: super::is_armv80(self.cpu),
+                        short_branches: true,
+                    };
+                    let Some(slot) = self.func_cache.get_mut(ccid as usize) else {
+                        return Ok(None);
+                    };
+                    compiling.bring_up_to_date(slot, &callee, entry, None, None)?;
+                    let Some(cached) = slot else {
+                        return Ok(None);
+                    };
+                    for it in &cached.code.fixups {
+                        wanted.push(it.target);
+                    }
+                    wanted.extend_from_slice(&cached.code.extra_deps);
+
+                    let length = cached.code.bytes.len() as u64;
+                    let Some((at, old)) = linked.place(ccid, length) else {
+                        return Ok(None);
+                    };
+                    if let Some(old) = old {
+                        let words = (at.wrapping_sub(old) as i64) >> 2;
+                        patches.push((old, b_rel(words).to_le_bytes().to_vec()));
+                    }
+                    placed.push((target, at));
+                }
+                CanonTarget::Static(id) => {
+                    let Some(entry) = self.statics.get(&id) else {
+                        return Ok(None);
+                    };
+                    let old = linked.offsets.get(target);
+                    let room = match self.static_cache.get(&id) {
+                        Some(cached) if cached.data.section != DataSection::Rodata => return Ok(None),
+                        Some(cached) => cached.data.bytes.len(),
+                        None => 0,
+                    };
+                    let Declaration::Static(decl) = entry.pd.get() else {
+                        return Ok(None);
+                    };
+                    let mut tmp = Interner::new();
+                    let encoded = data::encode_static(&mut types, &decl, &mut tmp)?;
+                    let data = super::translate_encoded_data(
+                        encoded,
+                        true,
+                        &tmp,
+                        &types,
+                        &mut self.canon_types,
+                        &mut self.canon_callees,
+                        &mut self.canon_syscalls,
+                        &mut c_to_canon,
+                    )?;
+                    if data.section != DataSection::Rodata {
+                        return Ok(None);
+                    }
+                    wanted.extend_from_slice(&data.extra_deps);
+
+                    let at = match old {
+                        Some(at) if data.bytes.len() <= room => at,
+                        // Code that didn't change may still point to the old place.
+                        Some(_) => return Ok(None),
+                        None => match linked.take(data.bytes.len() as u64, data.align) {
+                            Some(at) => at,
+                            None => return Ok(None),
+                        },
+                    };
+                    linked.offsets.insert(target, at);
+                    patches.push((at, data.bytes.clone()));
+                    self.static_cache.insert(
+                        id,
+                        CachedStatic {
+                            crate_idx: entry.crate_idx,
+                            crate_gen: entry.crate_gen,
+                            pd: entry.pd.clone(),
+                            data,
+                        },
+                    );
+                }
+                _ => return Ok(None),
+            }
+            for it in wanted {
+                if linked.offsets.get(it).is_none() && queued.insert(it) {
+                    queue.push(it);
+                }
+            }
+        }
+
+        for (target, at) in placed {
+            let CanonTarget::Function(ccid) = target else {
+                continue;
+            };
+            let Some(Some(cached)) = self.func_cache.get(ccid as usize) else {
+                return Ok(None);
+            };
+            let mut bytes = cached.code.bytes.clone();
+            let fixups: &[CanonFixup] = &cached.code.fixups;
+            apply_fixups(&mut bytes, 0, at, fixups, &linked.offsets)?;
+            patches.push((at, bytes));
+        }
+        linked.mark.update(&mut patches);
+        Ok(Some((linked, patches)))
+    }
+}
+
+impl Mark {
+    #[partial]
+    fn update(&mut self, patches: &mut Vec<Patch>) {
+        if patches.is_empty() {
+            return;
+        }
+        match self {
+            Mark::None => {}
+            Mark::BuildId { offset, id } => {
+                *id = linux_elf::next_build_id(id, &*patches);
+                patches.push((*offset, id.to_vec()));
+            }
+            Mark::Signed(signed) => signed.patch(&*patches),
+        }
+    }
+}

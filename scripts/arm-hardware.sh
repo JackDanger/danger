@@ -13,7 +13,10 @@ build compiles the programs below for AArch64 with the LLVM back end and with Ra
 records what the x86-64 build prints. run starts each build ROUNDS times (default 5), and fails if
 
   - ordering.rs sees a forbidden outcome, or never sees the one that its control allows,
-  - another program prints anything else than on x86-64."
+  - another program prints anything else than on x86-64.
+
+build also edits a program step by step while the daemon of the \`rattle\` back end is up, which changes
+its last executable in place where it can. run starts what each step left."
 
 tests=rattle/rattle/tools/mir-llvm/tests
 programs=(
@@ -22,6 +25,49 @@ programs=(
   bench/agent/handoff/handoff.dg
   bench/native/{inbox,ordinary_lock,stream}.dg
 )
+
+# Each step is one edit of the program before: other numbers, code that grows twice, a new function with
+# a new string, a new method table, and the way back.
+edits() {
+  local danger=$1 out=$2 dir=$2/edited step target
+  mkdir -p "$dir"
+  export DANGER_TARGET_DIR=$PWD/$dir/target
+  for step in 0 1 2 3 4 5 6; do
+    {
+      echo 'use std::fmt::Display;'
+      echo 'fn work(n: u64) -> u64 {'
+      echo "    let mut total = $((step == 6 ? 0 : step)) + n;"
+      if [ "$step" -ge 2 ] && [ "$step" -le 5 ]; then
+        echo '    for i in 0..n { total = total.wrapping_mul(31).wrapping_add(i ^ (total >> 7)); }'
+      fi
+      if [ "$step" -ge 3 ] && [ "$step" -le 5 ]; then
+        echo '    let mut all: Vec<u64> = (0..n).map(|i| i.wrapping_mul(total) % 1009).collect();'
+        echo '    all.sort();'
+        echo '    for (at, it) in all.iter().enumerate() { total = total.rotate_left(5) ^ (it + at as u64); }'
+      fi
+      if [ "$step" -ge 4 ] && [ "$step" -le 5 ]; then echo '    total += told("a string that is new", n);'; fi
+      if [ "$step" -eq 5 ]; then
+        echo '    let shown: [Box<dyn Display>; 2] = [Box::new(n), Box::new("five")];'
+        echo '    for it in &shown { println!("{it}"); }'
+      fi
+      echo '    total'
+      echo '}'
+      if [ "$step" -ge 4 ] && [ "$step" -le 5 ]; then
+        echo 'fn told(words: &str, n: u64) -> u64 { println!("{words} {n}"); words.len() as u64 }'
+      fi
+      echo 'fn main() { for n in [3, 40, 500] { println!("{}", work(n)); } }'
+    } > "$dir/program.rs"
+    for target in aarch64 x86_64; do
+      env -u DANGER_NO_DAEMON "$danger" build "$dir/program.rs" --backend rattle --unproved --target "$target" -o "$dir/$target" > /dev/null
+      cp "$dir/$target" "$dir/$step.$target"
+    done
+    timeout 60 "$dir/$step.x86_64" > "$dir/$step.printed"
+    [ -x "$dir/$step.aarch64" ]
+  done
+  env -u DANGER_NO_DAEMON "$danger" daemon stop > /dev/null 2>&1 || true
+  unset DANGER_TARGET_DIR
+  find "$dir/target" -delete
+}
 
 build() {
   local root danger out=$1 program name backend
@@ -38,11 +84,22 @@ build() {
     "$danger" build "$root/$program" --unproved --release --backend llvm --target x86-64 --output "$out/$name.x86-64" > /dev/null
     timeout 120 "$out/$name.x86-64" | LC_ALL=C sort > "$out/$name.expected"
   done
+  edits "$danger" "$out"
 }
 
 run() {
   local dir=$1 failed=0 round expected name backend
   [ "$(uname -m)" = aarch64 ] || { echo "this machine is no AArch64" >&2; exit 2; }
+  for expected in "$dir"/edited/*.printed; do
+    name=${expected%.printed}
+    if timeout 60 "$name.aarch64" 2> "$dir/err" | cmp - "$expected"; then
+      echo "edit $(basename "$name") agrees with x86-64"
+    else
+      echo "FAILED: edit $(basename "$name") differs from x86-64"
+      tail -n 5 "$dir/err"
+      failed=1
+    fi
+  done
   for backend in llvm rattle; do
     for ((round = 1; round <= ${ROUNDS:-5}; round++)); do
       echo "== ordering.$backend, round $round"
