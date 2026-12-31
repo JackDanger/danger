@@ -887,7 +887,14 @@ impl Search<'_, '_> {
                 }
                 pool
             }
-            Source::Given(facts) | Source::Checked(facts, ..) => facts.iter().filter(|f| builtin::fits(system, f)).cloned().collect(),
+            Source::Given(facts) | Source::Checked(facts, ..) => {
+                // A run that gets to code that the prover cannot read shows that no search helps.
+                let mut sites = system.stops.iter().flat_map(|s| &s.sites);
+                if matches!(plan.source, Source::Checked(..)) && sites.any(|s| s.kind == super::eval::Kind::Unread) {
+                    self.walk(FEW, &mut BTreeMap::new())?;
+                }
+                facts.iter().filter(|f| builtin::fits(system, f)).cloned().collect()
+            }
             Source::Timed(facts) => {
                 let mut pool = plain::guesses(&mut self.terms, system, true);
                 pool.extend(builtin::exclusion(system));

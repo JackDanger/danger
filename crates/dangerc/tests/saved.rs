@@ -851,6 +851,22 @@ fn a_check_of_termination_starts_from_all_lemmas_where_one_needs_them() {
     assert_eq!(refuted("lemmas-untold", proof.split_once("// What the questions").unwrap().0), 3);
 }
 
+/// The prover cannot read what the consumer does to a list, so no search shows that nothing panics. A search and a check
+/// tried for 15 seconds and 5, though a run of a few steps gets to that line. A read that may return any value kept them
+/// from looking at one. The proof that nobody is stuck still ends at an overflow.
+#[test]
+fn code_that_the_prover_cannot_read_ends_the_search_also_with_relaxed_reads() {
+    let source = |order: &str| format!("shared x: u64 = 0;\nshared y: u64 = 0;\naux seen: Vec<u64> = vec![0; 2];\nproc p {{\n    loop {{\n        store{order} y = 1;\n        store x = 1;\n        aux {{ seen.push(1); let at = seen.iter().position(|&v| v == 1); assert!(at.is_some()); seen.remove(at.unwrap()); }}\n    }}\n}}\ninvariant small: x <= 1;\n");
+    for (name, order) in [("unread-strong", ""), ("unread-relaxed", "@relaxed")] {
+        let dir = Dir::new(name, &source(order));
+        let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--fresh"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+        let (said, trace) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(said.contains("`panic` is not proved: the code here may overflow or panic"), "{said}");
+        let tried: Vec<&str> = trace.lines().filter(|l| l.contains("attempt at the built-in claims") || l.contains("attempt worked back")).collect();
+        assert!(!tried.is_empty() && tried.iter().all(|l| l.contains("with given facts")), "{name}: {tried:#?}");
+    }
+}
+
 /// Several claims at once are more than z3 takes, which cost it half a second in every check. The file says so, and a
 /// check asks about each of them alone.
 #[test]

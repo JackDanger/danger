@@ -728,9 +728,12 @@ impl Search<'_, '_> {
         let (reached, unread) = self.walked();
         let known = Known { pool, alive, proving };
         let mut gaps: Vec<Gap> = Vec::new();
+        // A check in `aux` code speaks only for the claim that code which nobody can read leaves open already. What
+        // may overflow or panic is asked all the same, since the proof of another claim says so.
+        let asked = |sites: &[Site]| -> Vec<Site> { sites.iter().filter(|s| unread.is_empty() || s.kind != Kind::Ghost).cloned().collect() };
         let mut opening = system.shape.clone();
         opening.extend(&system.starts);
-        self.passes(opening, &system.start_sites, false, overflow, &mut gaps)?;
+        self.passes(opening, &asked(&system.start_sites), false, overflow, &mut gaps)?;
         for stop in &system.stops {
             let set = system.state.slots[stop.slot].set;
             let first = system.state.slots.iter().position(|s| s.set == set) == Some(stop.slot);
@@ -743,7 +746,7 @@ impl Search<'_, '_> {
             roots.extend(&stop.facts);
             let mut given = self.around(&here, Some(stop), &known, &roots, overflow, &mut Keys::new())?;
             given.extend(stop.here.iter().chain(&stop.facts));
-            self.passes(given, &stop.sites, true, overflow, &mut gaps)?;
+            self.passes(given, &asked(&stop.sites), true, overflow, &mut gaps)?;
         }
         let evaluated = self.predicates(start, cases, &known, overflow, &mut gaps)?;
         let mut out = Vec::new();
@@ -1077,7 +1080,8 @@ impl Search<'_, '_> {
     }
 
     /// The claims that a state of a small real run breaks, and the lines that such a run gets to and the
-    /// prover cannot read.
+    /// prover cannot read. Where a read may return any value, such a run need not be real. No proof rules it out
+    /// all the same, so it tells of the lines only.
     fn walked(&self) -> (BTreeMap<Id, Gap>, BTreeSet<u32>) {
         let (system, mut reached) = (self.system, BTreeMap::new());
         // Every run starts there.
@@ -1087,7 +1091,7 @@ impl Search<'_, '_> {
         if super::super::is_blind() {
             return (reached, unread);
         }
-        if !system.world.weak.is_empty() || system.partial() {
+        if system.partial() {
             return (reached, unread);
         }
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -1111,6 +1115,9 @@ impl Search<'_, '_> {
                 end(shape.hi).saturating_sub(end(shape.lo)) <= shown
             });
             self.fails(&env, whole, (&mut reached, &mut unread), &mut pick);
+        }
+        if !system.world.weak.is_empty() {
+            reached.clear();
         }
         (reached, unread)
     }
