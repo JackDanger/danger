@@ -42,8 +42,9 @@ const RUN: [(&str, u64); 3] = [("(check-sat)", 300_000), (INTEGERS, 1_000_000), 
 /// blast.
 ///
 /// Often the question has a counterexample that the integers miss, since they know little of the
-/// multiples of a free number. With a small number in its place the same is easy to find.
-const DIVIDING: [(&str, u64); 4] = [(INTEGERS, 1_000_000), (PINNED, 2_000_000), (FLAT, 1_000_000), (FLAT_SMT, 3_000_000)];
+/// multiples of a free number. With a small number in its place the same is easy to find. They have twice the work
+/// that they have elsewhere, since what they settle here with a little more, the others give up on.
+const DIVIDING: [(&str, u64); 4] = [(INTEGERS, 2_000_000), (PINNED, 2_000_000), (FLAT, 1_000_000), (FLAT_SMT, 3_000_000)];
 /// Every work limit of a proof, times [`scale`]: `DANGER_PROVE_WORK` is the work of one claim that
 /// reads only params, [`DEFAULT_WORK`] unless it is set, and every other limit grows with it. Each
 /// limit counts z3's own units, so a verdict does not depend on how busy the machine is.

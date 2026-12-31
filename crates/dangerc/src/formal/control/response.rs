@@ -30,6 +30,8 @@ const FEW: u64 = 6;
 
 /// The work on a promise without a bound. The examples need at most half of it.
 const MOST: u64 = 6 * TRYING;
+/// The part of it that an attempt has after one that spent all of it.
+const TIRED: u64 = 8;
 
 /// What the steps count.
 #[derive(Clone, Debug)]
@@ -245,7 +247,8 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
             }
             let modes: &[bool] = if !all.helpers.is_empty() || seeds.is_some() || goals.len() > 1 { &[true, false] } else { &[false] };
             for &lean in modes {
-                let turn_meter = Meter::new(super::solver::scale(MOST), all.guard);
+                // One that spent all of it seldom leaves anything to those after it.
+                let turn_meter = Meter::new(super::solver::scale(if tired { MOST / TIRED } else { MOST }), all.guard);
                 let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (overflow, lean), seeds, &turn_meter)).collect();
                 match found {
                     Ok(found) if n == 1 && more => {

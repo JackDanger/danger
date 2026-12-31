@@ -958,7 +958,9 @@ fn a_check_of_the_queue_does_not_ask_what_z3_gives_up_on() {
         dir.write("m.proof", proof);
         let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
         assert_eq!(out.status.code(), Some(0));
-        String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.contains("rlimit 300000: Unknown")).count()
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!trace.contains("rlimit 3000000: Unknown"), "the integers settle each division before the costly ways");
+        trace.lines().filter(|l| l.contains("rlimit 300000: Unknown")).count()
     };
     assert_eq!(given_up("queue-told", &proof), 0);
     assert!(given_up("queue-untold", proof.split_once("// What the questions").unwrap().0) > 0);
