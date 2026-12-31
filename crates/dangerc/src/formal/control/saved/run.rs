@@ -20,7 +20,7 @@ const EXACT: u64 = 64;
 const BMC_MAX_DEPTH: usize = 30;
 const BMC_MILESTONES: [usize; 5] = [0, 6, 12, 20, 30];
 const BMC_MAX_STEPS: usize = 512;
-const BMC_TOTAL_WORK: u64 = 20_000_000;
+const BMC_TOTAL_WORK: u64 = 10_000_000;
 const BMC_STEP_WORK: u64 = 4_000_000;
 
 /// The steps of a run and the state it ends in.
@@ -67,18 +67,40 @@ pub fn leaves(like: &View, v: &View, state: &super::super::eval::State) -> Vec<O
     out
 }
 
-/// A run to a state in which `bad` holds, as [`reach`] finds it or a longer one that z3 does, which may take
-/// [`BMC_TOTAL_WORK`]. So it is for what is told, and not for each fact that an attempt fails to keep.
-pub fn reach_far(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Option<Run> {
-    reach(terms, system, names, bad).or_else(|| bmc(terms, system, names, bad))
+/// What z3 may spend on long runs, against however many claims of one proof.
+pub fn far() -> Meter {
+    Meter::new(super::super::solver::scale(BMC_TOTAL_WORK), Instant::now() + super::super::solver::hang_guard())
+}
+
+/// A run to a state in which `bad` holds, as [`reach`] finds it or a longer one that z3 does within what `most`
+/// has left. So it is for what is told, and not for each fact that an attempt fails to keep.
+pub fn reach_far(terms: &Terms, system: &System<'_>, names: &Names, bad: T, most: &Meter) -> Option<Run> {
+    match search(terms, system, names, bad) {
+        Searched::Found(run) => Some(run),
+        Searched::Everything => None,
+        Searched::Some => bmc(terms, system, names, bad, most),
+    }
 }
 
 /// A shortest run found to a state in which `bad` holds. `bad` reads the state of `system`.
-///
-/// Nothing is reported where the model of a step admits more than the program does.
 pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Option<Run> {
+    match search(terms, system, names, bad) {
+        Searched::Found(run) => Some(run),
+        Searched::Everything | Searched::Some => None,
+    }
+}
+
+enum Searched {
+    Found(Run),
+    /// `bad` holds in no state that the steps reach, however many are taken.
+    Everything,
+    Some,
+}
+
+/// Nothing is found where the model of a step admits more than the program does.
+fn search(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Searched {
     if !system.world.weak.is_empty() || !system.world.mail.families.is_empty() || system.state.globals.values().any(|v| matches!(v, Val::Opaque(_))) {
-        return None;
+        return Searched::Some;
     }
     let now = view(terms, &system.state);
     let every = || system.transitions.iter().chain(&system.mirrored);
@@ -86,7 +108,7 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
     let mut unknown = unknown(terms, &system.state, &states);
     unknown.extend(system.witnesses.global_count_vars(&system.state));
     if reads(terms, bad, &unknown) {
-        return None;
+        return Searched::Some;
     }
     let follows = |s: &Transition| {
         let ends = s.sites.iter().filter(|s| s.kind.ends()).map(|s| s.when);
@@ -107,6 +129,7 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
         seed
     };
     let mut scratch = Memo::new(terms.len());
+    let one_instance = system.params.is_empty() && !system.state.slots.iter().any(|s| system.world.procs[s.set].symbolic);
     for round in 0..4u64 {
         let mut fixed = Env::default();
         for (n, (_, t, given)) in system.params.iter().enumerate() {
@@ -160,6 +183,8 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
         if system.shape.iter().any(|t| terms.word(*t, &mut here, &mut pick) == 0) {
             continue;
         }
+        // Whether no value was drawn and no state left out.
+        let mut exact = one_instance && !drew;
         let mut seen: HashSet<Vec<Option<Value>>> = HashSet::from([start.clone()]);
         let mut nodes = vec![Node { state: start, from: None }];
         let mut queue = VecDeque::from([0]);
@@ -176,8 +201,9 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
                 pick(s)
             };
             if terms.word(bad, &mut scratch, &mut guess) == 1 && !unsure {
-                return Some(retrace(terms, system, names, &nodes, n, &steps, &env));
+                return Searched::Found(retrace(terms, system, names, &nodes, n, &steps, &env));
             }
+            exact &= !unsure;
             for (k, (step, after)) in steps.iter().enumerate() {
                 for _ in 0..DRAWS {
                     scratch.back(mark);
@@ -188,6 +214,7 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
                     };
                     let runs = step.when.iter().all(|t| terms.word(*t, &mut scratch, &mut choose) == 1)
                         && !step.drawn && !step.sites.iter().any(|s| s.kind.ends() && terms.word(s.when, &mut scratch, &mut choose) == 1);
+                    exact &= !(runs && nodes.len() >= STATES);
                     if runs && nodes.len() < STATES {
                         let state: Vec<Option<Value>> = after.iter().map(|t| t.map(|t| terms.value(t, &mut scratch, &mut choose))).collect();
                         if seen.insert(state.clone()) {
@@ -195,14 +222,18 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
                             nodes.push(Node { state, from: Some((n, k)) });
                         }
                     }
+                    exact &= !drew;
                     if !drew {
                         break;
                     }
                 }
             }
         }
+        if exact {
+            return Searched::Everything;
+        }
     }
-    None
+    Searched::Some
 }
 
 fn send_new(z3: &mut Solver, terms: &Terms, declared: &mut Set, asserts: &[T]) -> Result<(), Halt> {
@@ -216,8 +247,8 @@ fn send_new(z3: &mut Solver, terms: &Terms, declared: &mut Set, asserts: &[T]) -
     if text.is_empty() { Ok(()) } else { z3.send(&text) }
 }
 
-fn bmc(orig_terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Option<Run> {
-    if system.start_drawn || !system.world.weak.is_empty() || !system.world.mail.families.is_empty() {
+fn bmc(orig_terms: &Terms, system: &System<'_>, names: &Names, bad: T, meter: &Meter) -> Option<Run> {
+    if meter.left() == 0 || system.start_drawn || !system.world.weak.is_empty() || !system.world.mail.families.is_empty() {
         return None;
     }
     let mut terms = orig_terms.clone();
@@ -287,7 +318,6 @@ fn bmc(orig_terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Option
         .map(|i| steps.iter().any(|(_, after)| after[i].is_some_and(|t| t != vars[i])))
         .collect();
     let guard = Instant::now() + super::super::solver::hang_guard();
-    let meter = Meter::new(super::super::solver::scale(BMC_TOTAL_WORK), guard);
     let mut z3 = Solver::start(guard).ok()?;
     z3.off = true;
     let mut declared = Set::default();
@@ -375,7 +405,7 @@ fn bmc(orig_terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Option
             return None;
         }
         let step_meter = meter.apart(BMC_STEP_WORK.min(meter.left()));
-        let verdict = z3.check(&step_meter);
+        let verdict = z3.check_run(&step_meter);
         if meter.charge(step_meter.spent()).is_err() {
             return None;
         }
@@ -451,13 +481,9 @@ fn bmc(orig_terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Option
                 let values = system.params.iter().zip(param_vals).map(|((n, _, _), &v)| (n.clone(), v)).collect();
                 return Some(Run { values, steps: taken, movers, ends });
             }
-            Ok(Verdict::Unsat) | Ok(Verdict::Unknown) | Err(Halt::Work) => {
-                if meter.left() == 0 {
-                    return None;
-                }
-                z3.send("(pop)\n").ok()?;
-            }
-            Err(Halt::Clock) | Err(Halt::Failed(_)) => return None,
+            Ok(Verdict::Unsat) => z3.send("(pop)\n").ok()?,
+            // A question about longer runs asks about these too, so it is harder still.
+            Ok(Verdict::Unknown) | Err(_) => return None,
         }
     }
     None

@@ -3280,7 +3280,7 @@ spec DeepBug {
     let setup = super::steps::Setup { program: &lowered, selected: &[], unlimited: false, pinned: &[], offsets: &[], witnesses: false, asked: &[], most: None, facts: Vec::new(), promise: None, ordered: false };
     let system = super::steps::build(&setup, &mut terms).unwrap_or_else(|r| panic!("line {}: {}", r.line, r.what));
     let goals = super::stated(&lowered);
-    let run = super::infer::contradicted(&system, &mut terms, &goals[0], true).expect("bmc should find 12-step run");
+    let run = super::infer::contradicted(&system, &mut terms, &goals[0], Some(&super::saved::run::far())).expect("bmc should find 12-step run");
     assert!(run.steps.len() >= 12, "expected >= 12 steps, got {}: {}", run.steps.len(), run.text());
     let outcome = super::cases::prove(&lowered, &[], &plan, "DeepBug", false).unwrap();
     assert!(

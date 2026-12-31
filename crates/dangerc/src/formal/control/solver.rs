@@ -36,6 +36,8 @@ const LADDER: [(&str, u64); 5] = [
 const ASIDE: [(&str, u64); 2] = [("(check-sat)", 300_000), (FREED, 500_000)];
 /// The rungs of [`Solver::check_case`].
 const CASES: [(&str, u64); 3] = [("(check-sat)", 20_000_000), (INTEGERS, 2_000_000), (BIT_BLAST, 20_000_000)];
+/// For a run of many steps, whose bits take long to make and in random specs never showed one.
+const RUN: [(&str, u64); 3] = [("(check-sat)", 300_000), (INTEGERS, 1_000_000), (SMT, 2_000_000)];
 /// The same for a division of long words by one that is not a number, which has too many bits to
 /// blast.
 ///
@@ -882,6 +884,11 @@ impl Solver {
     /// finish, then bit-blasting.
     pub fn check_case(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
         self.climb(&CASES, meter)
+    }
+
+    /// Whether some steps lead to a state, where nothing rests on an answer that there are none.
+    pub fn check_run(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
+        self.climb(&RUN, meter)
     }
 
     /// Like [`Self::check`], where nothing was pushed since the last reset.

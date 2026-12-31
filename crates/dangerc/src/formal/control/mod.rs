@@ -888,7 +888,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         goals.iter_mut().filter(|g| g.helper && self.sure.contains(g.name)).for_each(|g| g.given = true);
         let (mut outcome, mut terms) = infer::run(&system, terms, &goals, overflow, plan, &self.refuted, meter)?;
         for (g, failure) in outcome.failures.iter_mut().filter(|(g, f)| self.job.reduce.is_some() && f.real && **g < self.goals.len() && !self.refuted.contains_key(g)) {
-            if let Some(run) = infer::contradicted(&system, &mut terms, &goals[*g], false) {
+            if let Some(run) = infer::contradicted(&system, &mut terms, &goals[*g], None) {
                 failure.example = Some(run.text());
                 failure.movers = run.movers.clone();
                 failure.values = run.values;
@@ -903,7 +903,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 Ok(g) => match outcome.failures.remove(&g) {
                     None => proved.clone(),
                     Some(failure) => {
-                        let run = if self.job.reduce.is_some() { infer::contradicted(&system, &mut terms, &goals[g], fact.tried) } else { None };
+                        let run = if self.job.reduce.is_some() { infer::contradicted(&system, &mut terms, &goals[g], fact.tried.then(saved::run::far).as_ref()) } else { None };
                         Fate::Failed { failure: Box::new(failure), run }
                     }
                 },

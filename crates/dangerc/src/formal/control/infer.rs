@@ -532,15 +532,18 @@ pub fn meaning(system: &System<'_>, terms: &mut Terms, goal: &Goal<'_>) -> Resul
     claim(system, terms, (&system.state, None), goal, Reading::Assume(Vec::new()), Overflow::Wraps, (&Keys::new(), &[])).map(drop).map_err(|r| r.what)
 }
 
-/// A real run to a state that contradicts `goal`, if a small one does, or with `far` a long one.
-pub fn contradicted(system: &System<'_>, terms: &mut Terms, goal: &Goal<'_>, far: bool) -> Option<Run> {
+/// A real run to a state that contradicts `goal`, if a small one does, or a long one within what `far` has left.
+pub fn contradicted(system: &System<'_>, terms: &mut Terms, goal: &Goal<'_>, far: Option<&Meter>) -> Option<Run> {
     let says = claim(system, terms, (&system.state, None), goal, Reading::Seen, Overflow::Wraps, (&Keys::new(), &[])).ok().filter(|c| !c.partial)?;
     let mut either: Vec<T> = says.overflows.iter().map(|s| s.when).collect();
     either.push(says.holds);
     let fine = terms.or(&either);
     let bad = terms.not(fine);
-    let search = if far { run::reach_far } else { run::reach };
-    search(terms, system, &Names::new(system), bad)
+    let names = Names::new(system);
+    match far {
+        Some(most) => run::reach_far(terms, system, &names, bad, most),
+        None => run::reach(terms, system, &names, bad),
+    }
 }
 
 impl Case {

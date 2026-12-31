@@ -562,9 +562,10 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
     if program.procs.len() <= 256 && claims.iter().any(|c| matches!(c.3, Fate::Broken(_, None))) {
         let mut terms = Terms::default();
         if let Ok(system) = built(program, selected, &mut terms) {
+            let far = super::saved::run::far();
             for (g, claim) in claims.iter_mut().enumerate() {
                 if let Fate::Broken(_, run @ None) = &mut claim.3 {
-                    *run = infer::contradicted(&system, &mut terms, &goals[g], true);
+                    *run = infer::contradicted(&system, &mut terms, &goals[g], Some(&far));
                 }
             }
         }
