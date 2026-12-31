@@ -119,10 +119,12 @@ Where one does not hold yet, the gap is a request below.
   runs on other supported LLVM versions and targets before any wider rollout.
 
 - **Prove the LLVM projection and argument attributes.** The verdict driver passes optional inline and
-  feature sidecars to mir-llvm. Arbitrary MIR projections still cannot take `inbounds` (the
-  before-allocation counterexample in `docs/proof-track.md`). Done when an AnTT witness identifies
-  eligible projections and disjoint argument storage, and all seven release benchmarks meet
-  `rustc -O` with and without a proof kit.
+  feature sidecars to mir-llvm. `proofs/src/PointerAttributes.antt` and format-2 `mir_sha256`-bound
+  `.pfacts` (`inbounds_proj`, `param_noalias`, `sret_noalias`) now let `mir-llvm` attach `inbounds`
+  to verified projections and `noalias` to proved-disjoint indirect/pointer/sret parameters while
+  preserving defined behavior on unproved before-allocation projections (`docs/proof-track.md`).
+  Remaining: automatically emit `inbounds_proj`/`param_noalias` from the whole-program verdict
+  driver and verify all seven release benchmarks meet `rustc -O` with and without a proof kit.
 
 - **Bound every recursion of the compiler.** Some passes of the front end recurse once for each level that
   the source nests, so a deep enough source ends the compiler for lack of stack. They are the last lines of
@@ -145,15 +147,14 @@ Where one does not hold yet, the gap is a request below.
 - **Finish RISC-V.** `--target riscv64` builds with the LLVM backend and has run only under `qemu`. It has no
   verdict, no unwinding, no foreign code and no stack probes, and nobody has checked its fences against the
   memory model. `docs/new-target.md` has the list. Done when its table has no gap for RISC-V.
-- **Emit NEON instructions for the aarch64 intrinsics.** `library/core/src/arch/aarch64.rt` answers the
-  NEON intrinsics that `httparse`, `simd-adler32` and `vsimd` reach for (lane-wise add/sub/compare,
-  min/max both by lane and across the vector, saturating add/sub, widen, the pairwise `v*` family,
-  `vtbl2`/`vqtbl2` lookups, `vuzp`/`vzip` in their 64- and 128-bit forms, `vld1q_dup`, the `x2`
-  pair loads and stores, and the rev/hadd/tst/bsl ones) as bodies over the portable `simd_*`
-  operations, which the backend lowers opcode by opcode. `interface` passes with
-  `--target aarch64-linux`, and the workspace reach got past `vsimd` once the pair types landed.
-  Done when each body maps to its instruction (or a small family), checked by comparing
-  `qemu-aarch64` runs of `bench/` and the same program through the LLVM backend.
+- **Emit NEON instructions for the aarch64 intrinsics.** All 210 intrinsics in
+  `library/core/src/arch/aarch64.rt` (lane-wise add/sub/mul/compare, signed/unsigned/float min/max,
+  saturating add/sub, widen, MLA/QDMULH, across-vector and pairwise `v*`/`vp*`, `vtbl2`/`vqtbl2`,
+  64- and 128-bit `vuzp`/`vzip`, `vld1q_dup`, `x2` pair loads/stores, rev/hadd/tst/bsl, and all
+  `vreinterpret*`) now lower directly to native AArch64 NEON LLVM IR/intrinsics in
+  `mir-llvm/src/emit/arch.rs` (210/210 coverage), and `bench/compute/simd_scan.rs` passes
+  differential execution against `rustc -O` on Apple silicon. Remaining: compare `qemu-aarch64`
+  runs of `bench/` under the Rattle ARM64 backend against the LLVM backend.
 ### Checker
 
 - **Locate listing trace failures.** `danger plan --trace` names the statement but not
