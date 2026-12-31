@@ -41,8 +41,9 @@ const NODE: usize = WIDE / 2;
 const NONE: u32 = u32::MAX;
 
 /// Every number of a block or a node is less than this. A root's height goes in the two bits above it,
-/// of the first two children, which every root has.
-const NUMBERS: u32 = 1 << 30;
+/// of the first two children, which every root has. Keeping bit 0..30 strictly below all-ones ensures
+/// `!pair` is never zero for any valid pair (internal or root).
+const NUMBERS: u32 = (1 << 30) - 1;
 
 /// Set in a root that is a node: a row of one leaf has its block for a root.
 const TALL: u32 = 1 << 31;
@@ -556,15 +557,24 @@ fn kept_node([first, rest]: [u64; NODE]) -> [u64; NODE] {
     [!first, rest]
 }
 
+/// A pair as it is kept, and back: inverted so that it is never zero, as both children are strictly
+/// below `NUMBERS`.
+#[inline]
+fn kept_pair([both]: [u64; 1]) -> [u64; 1] {
+    [!both]
+}
+
 /// The levels of a tree from the leaves up to the root's children: where each starts among the
-/// tree's numbers, how many it has, and how many of them make a node.
+/// tree's numbers, how many it has, and how many of them make a node. Using pairs for width <= 4
+/// keeps every tree with >= 2 leaves on an 8-byte root and shares 8-byte internal pairs on 4-leaf rows.
 #[inline]
 fn levels(leaves: usize) -> impl Iterator<Item = (usize, usize, usize)> {
     let (mut below, mut width) = (0, leaves);
     std::iter::from_fn(move || {
-        let level = (below, width, width.min(WIDE));
+        let wide = if width <= 4 { 2 } else { WIDE };
+        let level = (below, width, wide);
         below += width;
-        width /= level.2;
+        width /= wide;
         (level.1 > 1).then_some(level)
     })
 }
@@ -631,16 +641,16 @@ impl Read {
     }
 }
 
-/// The states of the roots that are blocks, and of those that are nodes: one word for each number that
+/// The states of the roots that are blocks, and of those that are pairs: one word for each number that
 /// a root may have, zero or the state plus one.
 #[derive(Clone, Default)]
-struct Names([Vec<Arc<[AtomicU32]>>; 3]);
+struct Names([Vec<Arc<[AtomicU32]>>; 2]);
 
 impl Names {
     #[inline]
     fn get(&self, root: u32) -> Option<&AtomicU32> {
         let number = (root & !(TALL | PAIR)) as usize;
-        self.0[usize::from(root & TALL != 0) + usize::from(root & PAIR != 0)].get(number / NAMED).map(|names| &names[number % NAMED])
+        self.0[usize::from(root & TALL != 0)].get(number / NAMED).map(|names| &names[number % NAMED])
     }
 
     #[inline]
@@ -730,7 +740,8 @@ impl Shared {
     /// An order of the words, or of the bytes of a short row, in which the rows of these roots would share more nodes, if there is one that
     /// is worth a new tree.
     pub fn better_order(&self, roots: &[u32]) -> Option<Order> {
-        let (mut rows, mut leaves, mut nodes) = (Vec::with_capacity(roots.len()), HashSet::new(), HashSet::new());
+        let (mut rows, mut leaves, mut internal_nodes, mut internal_pairs) =
+            (Vec::with_capacity(roots.len()), HashSet::new(), HashSet::new(), HashSet::new());
         let mut tops = 0.0;
         for some in roots.chunks(1024) {
             // A few rows at a time, as the tree does not grow while it is read.
@@ -739,14 +750,29 @@ impl Shared {
                 let Read { padded, numbers, .. } = tree.read(root)?;
                 let (of_leaves, above) = numbers.split_at(padded.len() / LEAF);
                 leaves.extend(of_leaves.iter().copied());
-                nodes.extend(above.split_last().into_iter().flat_map(|(_, below)| below).copied());
-                // A leaf that is a root counts as a leaf.
-                tops += if root & PAIR != 0 { PAIR_BYTES } else if root & TALL != 0 { NODE_BYTES } else { 0.0 };
+                let mut at_n = 0;
+                for (_, level_w, wide) in levels(padded.len() / LEAF) {
+                    let next_w = level_w / wide;
+                    if next_w == 1 {
+                        tops += PAIR_BYTES;
+                    } else {
+                        let slice = &above[at_n..at_n + next_w];
+                        if wide == 2 {
+                            internal_pairs.extend(slice.iter().copied());
+                        } else {
+                            internal_nodes.extend(slice.iter().copied());
+                        }
+                        at_n += next_w;
+                    }
+                }
                 rows.push(padded);
             }
         }
         // Rows that need fewer leaves than others have no nodes below their root now.
-        let before = leaves.len() as f64 * LEAF_BYTES + nodes.len() as f64 * NODE_BYTES + tops;
+        let before = leaves.len() as f64 * LEAF_BYTES
+            + internal_nodes.len() as f64 * NODE_BYTES
+            + internal_pairs.len() as f64 * PAIR_BYTES
+            + tops;
         let width = rows.iter().map(Vec::len).max()?;
         if width <= FEW {
             let mut sample = Sample::new(FEW * 8);
@@ -754,21 +780,24 @@ impl Shared {
                 row.resize(FEW, 0);
                 sample.add(row.into_iter().flat_map(u64::to_le_bytes).map(u64::from));
             }
-            let order = sample.order(LEAF * 8, &[LEAF * 8], before - roots.len() as f64 * PAIR_BYTES)?;
+            let order = sample.order(&[(LEAF * 8, LEAF_BYTES)], before - roots.len() as f64 * PAIR_BYTES)?;
             return Some(Order::Bytes(Box::new(std::array::from_fn(|place| order[place] as u8))));
         }
-        let mut groups: Vec<usize> = levels(width / LEAF).skip(1).map(|(_, width_there, _)| width / width_there).collect();
+        let mut groups: Vec<(usize, f64)> = levels(width / LEAF)
+            .filter(|&(_, level_w, wide)| level_w / wide > 1)
+            .map(|(_, level_w, wide)| (width / (level_w / wide), if wide == 2 { PAIR_BYTES } else { NODE_BYTES }))
+            .collect();
         groups.reverse();
         if groups.is_empty() {
             return None;
         }
+        groups.push((LEAF, LEAF_BYTES));
         let mut sample = Sample::new(width);
         for mut row in rows {
             row.resize(width, 0);
             sample.add(row);
         }
-        let top = if width / groups[0] == 2 { PAIR_BYTES } else { NODE_BYTES };
-        sample.order(LEAF, &groups, before - roots.len() as f64 * top).map(Order::Words)
+        sample.order(&groups, before - roots.len() as f64 * PAIR_BYTES).map(Order::Words)
     }
 
     /// A tree with the same rows, each in this order, and the root of each of `roots` in
@@ -941,11 +970,9 @@ impl Tree {
         self.nodes.get(number as usize * NODE).map(kept_node)
     }
 
-    /// The children of a root that is no leaf.
     #[inline]
-    fn top(&self, root: u32) -> Option<[u64; NODE]> {
-        let number = root & !(TALL | PAIR);
-        if root & PAIR == 0 { self.node(number) } else { self.pairs.get(number as usize).map(|[both]| [both, u64::MAX]) }
+    fn pair(&self, number: u32) -> Option<u64> {
+        self.pairs.get(number as usize).map(kept_pair).map(|[both]| both)
     }
 
     #[inline]
@@ -967,7 +994,7 @@ impl Tree {
 
     #[inline]
     fn add_pair(&self, pair: [u64; 1], room: &mut Range<u32>) -> Result<u32, Short> {
-        Self::add_small(&self.pairs, &self.pair_table, pair, hash_block(&pair), room)
+        Self::add_small(&self.pairs, &self.pair_table, kept_pair(pair), hash_block(&pair), room)
     }
 
     /// Adds words of which the first is not zero, as the table grows from all those that are not.
@@ -998,7 +1025,7 @@ impl Tree {
             && self.blocks.grow(self.may_take) && self.nodes.grow(self.may_take) && self.pairs.grow(self.may_take)
             && self.block_table.grow(self.may_take)
             && Self::grow_small(&self.nodes, &mut self.node_table, self.may_take, |kept| hash_block(&kept_node(kept)))
-            && Self::grow_small(&self.pairs, &mut self.pair_table, self.may_take, |pair: [u64; 1]| hash_block(&pair))
+            && Self::grow_small(&self.pairs, &mut self.pair_table, self.may_take, |kept: [u64; 1]| hash_block(&kept_pair(kept)))
             && self.name()
     }
 
@@ -1010,9 +1037,8 @@ impl Tree {
     /// Makes room for the name of every number that a root may have.
     fn name(&mut self) -> bool {
         let blocks = if self.least == 1 { self.blocks.chunks.len() * CHUNK / LEAF } else { 0 };
-        let nodes = self.nodes.chunks.len() * CHUNK / NODE;
         let pairs = self.pairs.chunks.len() * CHUNK;
-        for (names, numbers) in self.names.0.iter_mut().zip([blocks, nodes, pairs]) {
+        for (names, numbers) in self.names.0.iter_mut().zip([blocks, pairs]) {
             while names.len() * NAMED < numbers {
                 if !(self.may_take)(NAMED as u64 * 4) {
                     return false;
@@ -1067,9 +1093,12 @@ impl Tree {
                 let number = match old.filter(|old| old.numbers[at..at + wide] == *children) {
                     Some(old) => old.numbers[below + width + j],
                     None if width == wide => {
-                        let [first, rest] = node_of(children);
-                        let first = first | height(leaves);
-                        if wide == 2 { self.add_pair([first], pairs)? | TALL | PAIR } else { self.add_node([first, rest], nodes)? | TALL }
+                        let [first, _] = node_of(children);
+                        self.add_pair([first | height(leaves)], pairs)? | TALL | PAIR
+                    }
+                    None if wide == 2 => {
+                        let [first, _] = node_of(children);
+                        self.add_pair([first], pairs)?
                     }
                     None => self.add_node(node_of(children), nodes)?,
                 };
@@ -1091,29 +1120,38 @@ impl Tree {
         let Read { padded, ordered, numbers } = read;
         let mut leaves = 1;
         if root & TALL != 0 {
-            let [first, _] = self.top(root)?;
+            let first = self.pair(root & !(TALL | PAIR))?;
             leaves <<= first >> 62 | (first >> 30 & 3) << 2;
         }
         numbers.clear();
         numbers.resize(size(leaves), NONE);
-        let mut top = numbers.len() - 1;
-        numbers[top] = root;
-        // From the root down: level by level, each node's children are just below it.
-        let (mut width, mut wide) = (1, if leaves.ilog2().is_multiple_of(2) { WIDE } else { 2 });
-        while width < leaves {
-            let below = top - wide * width;
+        let mut plan = [(0usize, 0usize, 0usize); 16];
+        let mut depth = 0usize;
+        for level in levels(leaves) {
+            plan[depth] = level;
+            depth += 1;
+        }
+        let last = numbers.len() - 1;
+        numbers[last] = root;
+        for &(below, width_below, wide) in plan[..depth].iter().rev() {
+            let width = width_below / wide;
+            let top = below + width_below;
             for j in 0..width {
-                let mut node = if width == 1 { self.top(root)? } else { self.node(numbers[top + j])? };
                 if width == 1 {
-                    node[0] ^= height(leaves);
-                }
-                for (k, child) in numbers[below + wide * j..][..wide].iter_mut().enumerate() {
-                    *child = (node[k / 2] >> (32 * (1 - k % 2))) as u32;
+                    let first = self.pair(root & !(TALL | PAIR))? ^ height(leaves);
+                    numbers[below] = (first >> 32) as u32;
+                    numbers[below + 1] = first as u32;
+                } else if wide == 2 {
+                    let first = self.pair(numbers[top + j])?;
+                    numbers[below + 2 * j] = (first >> 32) as u32;
+                    numbers[below + 2 * j + 1] = first as u32;
+                } else {
+                    let node = self.node(numbers[top + j])?;
+                    for (k, child) in numbers[below + wide * j..][..wide].iter_mut().enumerate() {
+                        *child = (node[k / 2] >> (32 * (1 - k % 2))) as u32;
+                    }
                 }
             }
-            top = below;
-            width *= wide;
-            wide = WIDE;
         }
         padded.clear();
         for &number in &numbers[..leaves] {
@@ -1366,10 +1404,11 @@ mod tests {
             let distinct: HashSet<u32> = roots[0].iter().copied().collect();
             assert_eq!(distinct.len(), 300_000);
             let tree = tree.read();
-            let top = if width == 14 { &tree.node_table } else { &tree.pair_table };
+            let top = &tree.pair_table;
             let taken: usize = top.taken.iter().map(|taken| taken.0.load(Ordering::Relaxed)).sum();
             let slots = top.shards.iter().flatten().filter(|slot| slot.load(Ordering::Relaxed) != 0).count();
-            assert_eq!((taken, slots), (300_000, 300_000), "{width}");
+            let expected = if width == 14 { 301_100 } else { 300_000 };
+            assert_eq!((taken, slots), (expected, expected), "{width}");
             assert!((0..300_000).step_by(997).all(|n| tree.read(roots[0][n]).unwrap().words() == row(n as u64)));
         }
     }

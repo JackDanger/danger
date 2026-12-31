@@ -137,21 +137,19 @@ impl Sample {
         sums
     }
 
-    /// The bytes that the leaves and the nodes below the root take in this order. `groups` are the sizes
-    /// of what each node of a level below the root holds, in words.
-    fn bytes(&self, order: &[u32], leaf: usize, groups: &[usize], counter: &mut Counter) -> f64 {
+    fn bytes(&self, order: &[u32], groups: &[(usize, f64)], counter: &mut Counter) -> f64 {
         let mut all = |size: usize| order.chunks(size).map(|group| counter.count(self.sums(group).into_iter())).sum::<f64>();
-        all(leaf) * LEAF_BYTES + groups.iter().filter(|&&size| size > leaf).map(|&size| all(size)).sum::<f64>() * NODE_BYTES
+        groups.iter().map(|&(size, cost)| all(size) * cost).sum()
     }
 
-    /// The word of the row that each place of the tree gets, if that is worth it, for leaves of `leaf`
-    /// words. `groups` are the sizes of what each child of a root holds, and each node below, the largest
-    /// first. `before` is the most that the leaves and the nodes below the roots may take for these rows.
-    pub fn order(&self, leaf: usize, groups: &[usize], before: f64) -> Option<Vec<u32>> {
+    /// The word of the row that each place of the tree gets, if that is worth it. `groups` are the
+    /// sizes of each level below the root paired with that level's bytes per entry, largest first.
+    /// `before` is the most that the leaves and the nodes below the roots may take for these rows.
+    pub fn order(&self, groups: &[(usize, f64)], before: f64) -> Option<Vec<u32>> {
         let mut counter = Counter { bits: vec![0; BITS / 64], left: MOST_COUNTS };
         let mut order: Vec<u32> = (0..self.words.len() as u32).collect();
         let mut whole = order.len();
-        for &size in groups {
+        for &(size, _) in groups {
             for part in order.chunks_mut(whole) {
                 self.gather(part, size, &mut counter);
                 self.climb(part, size, &mut counter);
@@ -160,7 +158,7 @@ impl Sample {
         }
         // Within the smallest groups, words that were neighbors stay so.
         order.chunks_mut(whole).for_each(<[u32]>::sort_unstable);
-        let after = self.bytes(&order, leaf, groups, &mut counter);
+        let after = self.bytes(&order, groups, &mut counter);
         (after + WORTH * self.words[0].len() as f64 <= before).then_some(order)
     }
 
@@ -273,7 +271,7 @@ mod tests {
             let row: Vec<u64> = (0..32).map(|at| if one.contains(&at) { n % 100 * (at as u64 + 1) } else if at % 2 == 1 { n / 100 + at as u64 } else { 7 }).collect();
             sample.add(row);
         }
-        let order = sample.order(4, &[16], 20_000.0 * NODE_BYTES).expect("100 and 100 values, not 10,000");
+        let order = sample.order(&[(16, NODE_BYTES)], 20_000.0 * NODE_BYTES).expect("100 and 100 values, not 10,000");
         let mut sorted = order.clone();
         sorted.sort_unstable();
         assert!(sorted.into_iter().eq(0..32), "each word has one place");
@@ -301,6 +299,6 @@ mod tests {
     fn an_order_that_brings_nothing_is_none() {
         let mut sample = Sample::new(32);
         (0..5_000u64).for_each(|n| sample.add(std::array::from_fn::<u64, 32, _>(|at| if at == 3 { n } else { 0 })));
-        assert!(sample.order(4, &[16], 5_000.0 * (NODE_BYTES + LEAF_BYTES)).is_none());
+        assert!(sample.order(&[(16, NODE_BYTES), (4, LEAF_BYTES)], 5_000.0 * (NODE_BYTES + LEAF_BYTES)).is_none());
     }
 }
