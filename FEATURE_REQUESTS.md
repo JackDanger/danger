@@ -168,12 +168,6 @@ Where one does not hold yet, the gap is a request below.
   liveness property. One word with `seqcst` and weaker operations has runs in C++ that the explorer does
   not make. Done when `examples/two_phase_commit.dg` and `examples/termination.dg` pass with `--explorer mir`,
   and 2,000 random programs with all that they contain end without a wrong pass.
-- **Keep fewer bytes for each state.** A state costs its share of the tree of hash-consed 4-word leaves
-  (8 B for a pair node or root, 16 B for a 4-child node, 32 B for a leaf, and about 6 B of table for a
-  node), 4 B to name each root's state, about 2 B to say its root, and 1 to 3 B of the discovery log.
-  Binary top/internal pairs for width <= 4 cut `paxos.dg` from 49 B -> 41 B at 1M states and 41 B -> 39 B
-  at 3M states (log 2, tree 29, index 7). Extending `Order::Bytes` to 16 words regressed it back to 42 B.
-  Done when paxos.dg costs under 30 B.
 - **Measure how the explorer scales on a quiet machine.** Every thread expands states and adds them to
   the tree, and one decides each step in order, which takes 0.35 s of paxos's 22 s of work. With a load
   of 12 to 15 on 8 cores, paxos takes 22.0 s on 1 thread and 5.0 on 8. Done when 8 threads are measured

@@ -81,9 +81,11 @@ impl Near {
 }
 
 /// How many numbers of a list are packed together.
+#[cfg(test)]
 const FULL: usize = 1 << 14;
 
 /// A list of numbers of which any `FULL` that follow each other are close, in chunks that never move.
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct List {
     full: Vec<Near>,
@@ -91,6 +93,7 @@ pub(super) struct List {
     bytes: usize,
 }
 
+#[cfg(test)]
 impl List {
     pub fn len(&self) -> usize {
         self.full.len() * FULL + self.last.len()

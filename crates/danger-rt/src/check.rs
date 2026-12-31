@@ -1031,7 +1031,8 @@ struct Share<S> {
     first: usize,
     /// The tree that these and the roots of the steps are of.
     tree: Option<Arc<tree::Shared>>,
-    roots: Vec<u32>,
+    /// How many admitted states starting at `first` are read directly from `tree`.
+    root_count: usize,
     raw_states: Vec<Box<S>>,
     states: Vec<Expansion<S>>,
     steps: Steps<S>,
@@ -1039,13 +1040,13 @@ struct Share<S> {
 
 impl<S> Share<S> {
     fn len(&self) -> usize {
-        self.roots.len().max(self.raw_states.len())
+        self.root_count.max(self.raw_states.len())
     }
 }
 
 impl<S> Default for Share<S> {
     fn default() -> Self {
-        Share { first: 0, tree: None, roots: Vec::new(), raw_states: Vec::new(), states: Vec::new(), steps: Steps::default() }
+        Share { first: 0, tree: None, root_count: 0, raw_states: Vec::new(), states: Vec::new(), steps: Steps::default() }
     }
 }
 
@@ -1135,13 +1136,13 @@ impl<S> Common<S> {
         });
         share.states.clear();
         share.steps.clear();
-        if !share.roots.is_empty() {
+        if share.root_count > 0 {
             let rows = self.rows.as_ref().expect("a share with roots is of states with rows");
             let mut tree = share.tree.as_ref().expect("a share is of states with roots").reading(room);
             let hand = Hand { rows: Some(rows), symmetry: &self.symmetry, por: self.por.as_ref(), processes: self.processes, raw: self.raw, states: self.states };
             let mut read = tree::Read::default();
-            for (id, &root) in (share.first..).zip(&share.roots) {
-                tree.tree().read_over(root, &mut read).unwrap_or_else(|| replay_diverged());
+            for id in share.first..share.first + share.root_count {
+                tree.tree().read_state_over(id as u32, &mut read).unwrap_or_else(|| replay_diverged());
                 let state = Box::new(rows.decode(read.words()).unwrap_or_else(|| replay_diverged()));
                 let within = claims.and_then(|all| first_broken("constraint", &all.constraints, &state).ok()).map(|broken| broken.is_none());
                 if within == Some(false) && id != 0 {
@@ -1175,14 +1176,10 @@ impl<S> Common<S> {
 struct Sent<T>(T);
 unsafe impl<T> Send for Sent<T> {}
 
-/// A model's rows, the tree of every state kept and the root of each, which states 0 up to its
-/// length have.
+/// A model's rows and the tree of every state kept, indexed directly by sequential state ID.
 struct Kept<S> {
     rows: rows::Rows<S>,
     tree: Arc<tree::Shared>,
-    roots: bits::List,
-    /// The state of each root.
-    index: tree::Index,
 }
 
 /// A state, when the search needs more of it than its row, and where what its steps did ends among
@@ -1450,7 +1447,7 @@ pub(crate) struct Ran<S> {
     prints: Option<(u64, u64)>,
     /// The state's root, for a model that writes rows and a row that fits, and its number if the search
     /// had come to it.
-    root: Option<u32>,
+    root: Option<tree::Root>,
     known: Option<u32>,
     sender: u16,
     spurious: bool,
@@ -1825,7 +1822,7 @@ impl<M: Model> Explorer<M> {
                     }
                 };
                 let tree = tree::Tree::new(width, may_take);
-                Kept { rows, tree: Arc::new(tree::Shared::new(tree)), roots: bits::List::default(), index: tree::Index::default() }
+                Kept { rows, tree: Arc::new(tree::Shared::new(tree)) }
             }),
         }
     }
@@ -1857,7 +1854,7 @@ impl<M: Model> Explorer<M> {
     }
 
     /// Keeps the packed row of the state just admitted, or else the state itself among the recent ones.
-    fn keep(&mut self, mut state: Option<Box<M::State>>, mut root: Option<u32>, step: (usize, usize, usize), prints: (u64, u64), cursor: usize) -> io::Result<()> {
+    fn keep(&mut self, mut state: Option<Box<M::State>>, mut root: Option<tree::Root>, step: (usize, usize, usize), prints: (u64, u64), cursor: usize) -> io::Result<()> {
         if root.is_none() && self.rows.as_ref().is_some_and(|kept| kept.tree.is_full() && self.tried_replacing_full != Some(kept.tree.age())) {
             self.tried_replacing_full = self.rows.as_ref().map(|kept| kept.tree.age());
             // The tree ran out of room: a fresh one of the same rows in the same order has room
@@ -1871,8 +1868,8 @@ impl<M: Model> Explorer<M> {
             }
         }
         if let (Some(kept), Some(root)) = (&mut self.rows, root) {
-            let id = kept.roots.len();
-            if id + 1 == self.history.len() && kept.index.add(root, id, &kept.tree) && kept.roots.push(root) {
+            let id = kept.tree.read().root_count();
+            if id + 1 == self.history.len() && u32::try_from(id).ok().is_some_and(|id| kept.tree.admit_root(id, root)) {
                 return Ok(());
             }
         }
@@ -1884,24 +1881,29 @@ impl<M: Model> Explorer<M> {
     }
 
     /// The fingerprints of the state whose tree has this root.
-    fn prints_of(&self, root: u32) -> Option<(u64, u64)> {
+    fn prints_of(&self, root: tree::Root) -> Option<(u64, u64)> {
         let kept = self.rows.as_ref()?;
-        Some(kept.tree.read().read(root).unwrap_or_else(|| replay_diverged()).prints())
+        Some(kept.tree.read().read_root(root).unwrap_or_else(|| replay_diverged()).prints())
     }
 
     /// Goes on with a tree that shares more nodes, once the search has many states and has learned from the
     /// first of them which words of a row change together. It gives every state a root in the new tree. States
     /// keep their numbers, so nothing else of the search changes. True if there is a new tree.
     fn reorder(&mut self, learning: &mut Learning, threads: usize) -> bool {
-        let Some(kept) = self.rows.as_mut().filter(|kept| kept.roots.len() == self.history.len()) else { return false };
+        let Some(kept) = self.rows.as_mut() else { return false };
+        let count = kept.tree.read().root_count();
+        if count != self.history.len() {
+            return false;
+        }
         let order = match std::mem::replace(learning, Learning::Over) {
-            Learning::Waits if kept.roots.len() < LEARN_AT => {
+            Learning::Waits if count < LEARN_AT => {
                 *learning = Learning::Waits;
                 return false;
             }
             Learning::Waits => {
-                let (tree, roots) = (Arc::clone(&kept.tree), kept.roots.iter().take(LEARN_FROM).collect::<Vec<_>>());
-                let learn = move || tree.better_order(&roots);
+                let tree = Arc::clone(&kept.tree);
+                let sample = count.min(LEARN_FROM);
+                let learn = move || tree.better_order(sample);
                 if threads > 1 {
                     *learning = std::thread::Builder::new().spawn(learn).map_or(Learning::Over, Learning::Runs);
                     return false;
@@ -1915,32 +1917,22 @@ impl<M: Model> Explorer<M> {
             Learning::Runs(thread) => thread.join().ok().flatten(),
             Learning::Over => return false,
         };
-        let Some((tree, roots)) = order.and_then(|order| kept.tree.reordered(order, &kept.roots.iter().collect::<Vec<_>>(), threads)) else { return false };
-        let mut index = tree::Index::default();
-        let mut list = bits::List::default();
-        if !roots.into_iter().enumerate().all(|(id, root)| index.add(root, id, &tree) && list.push(root)) {
-            return false;
-        }
+        let Some(tree) = order.and_then(|order| kept.tree.reordered(order, threads)) else { return false };
         let old = std::mem::replace(&mut kept.tree, Arc::new(tree));
         old.read().give_back();
-        (kept.roots, kept.index) = (list, index);
         true
     }
 
     /// Replaces a tree that could not grow with a fresh one of the same rows, which has room where
     /// it had none. Every state keeps its number. True if there is a new tree.
     fn replace_full_tree(&mut self, threads: usize) -> bool {
-        let Some(kept) = self.rows.as_mut().filter(|kept| kept.roots.len() == self.history.len()) else { return false };
-        let roots = kept.roots.iter().collect::<Vec<_>>();
-        let Some((tree, roots)) = kept.tree.rebuilt(&roots, threads) else { return false };
-        let mut index = tree::Index::default();
-        let mut list = bits::List::default();
-        if !roots.into_iter().enumerate().all(|(id, root)| index.add(root, id, &tree) && list.push(root)) {
+        let Some(kept) = self.rows.as_mut() else { return false };
+        if kept.tree.read().root_count() != self.history.len() {
             return false;
         }
+        let Some(tree) = kept.tree.rebuilt(threads) else { return false };
         // The fresh tree already took the old one's budget: the old one goes without giving back.
         kept.tree = Arc::new(tree);
-        (kept.roots, kept.index) = (list, index);
         true
     }
 
@@ -1957,7 +1949,7 @@ impl<M: Model> Explorer<M> {
             let What::Ran(ran) = &mut event.what else { continue };
             // A state that the search had come to has the same number as before.
             let Some(root) = ran.root.filter(|_| ran.known.is_none()) else { continue };
-            let read = old.read(root).unwrap_or_else(|| replay_diverged());
+            let read = old.read_root(root).unwrap_or_else(|| replay_diverged());
             match new.add(read.words(), None) {
                 Some(added) => (ran.root, ran.known) = (Some(added.root), added.known),
                 None => (ran.root, ran.prints) = (None, Some(read.prints())),
@@ -1970,8 +1962,8 @@ impl<M: Model> Explorer<M> {
     #[inline(never)]
     fn fatten(&mut self, last: Option<(u64, u64)>) -> io::Result<()> {
         let (Some(kept), true) = (&self.rows, self.history.is_lean()) else { return Ok(()) };
-        self.history.fatten(|id| match kept.roots.get(id) {
-            Some(root) => kept.tree.read().read(root).unwrap_or_else(|| replay_diverged()).prints(),
+        self.history.fatten(|id| match u32::try_from(id).ok().and_then(|id| kept.tree.read().read_state(id)) {
+            Some(read) => read.prints(),
             None => last.expect("only the newest state has no tree"),
         })
     }
@@ -2031,8 +2023,9 @@ impl<M: Model> Explorer<M> {
     /// `Send` states when `M::send_state()` is `Some` (or the row tree is full).
     fn share(&mut self, first: usize, current: usize, threads: usize, share: &mut Share<M::State>) -> io::Result<bool> {
         if let Some(kept) = &self.rows {
-            if kept.roots.len() > first {
-                let left = kept.roots.len().min(self.history.len()).min(current + AHEAD * threads).saturating_sub(first);
+            let root_len = kept.tree.read().root_count();
+            if root_len > first {
+                let left = root_len.min(self.history.len()).min(current + AHEAD * threads).saturating_sub(first);
                 let count = left.min(if left >= threads * MOST { MOST } else { SHARE });
                 if count == 0 || count < SHARE && first > current {
                     return Ok(false);
@@ -2048,9 +2041,8 @@ impl<M: Model> Explorer<M> {
                 let kept = self.rows.as_ref().expect("the rows are still there");
                 share.first = first;
                 share.tree = Some(Arc::clone(&kept.tree));
-                share.roots.clear();
+                share.root_count = count;
                 share.raw_states.clear();
-                share.roots.extend((first..first + count).filter_map(|id| kept.roots.get(id)));
                 return Ok(true);
             }
         }
@@ -2064,7 +2056,7 @@ impl<M: Model> Explorer<M> {
         }
         share.first = first;
         share.tree = None;
-        share.roots.clear();
+        share.root_count = 0;
         share.raw_states.clear();
         for id in first..first + count {
             let state = self.state(id)?;
@@ -2083,7 +2075,7 @@ impl<M: Model> Explorer<M> {
     fn kept_bytes(&self) -> (usize, usize, usize) {
         let (tree, index) = self.rows.as_ref().map_or((0, 0), |kept| {
             let tree = kept.tree.read();
-            (tree.bytes(), tree.name_bytes() + kept.roots.bytes())
+            (tree.bytes(), tree.root_bytes())
         });
         (self.history.bytes(), tree, index)
     }
@@ -2370,8 +2362,8 @@ impl<M: Model> Explorer<M> {
     }
 
     fn state(&self, id: usize) -> io::Result<Rc<M::State>> {
-        if let Some((kept, root)) = self.rows.as_ref().and_then(|kept| Some((kept, kept.roots.get(id)?))) {
-            let read = kept.tree.read().read(root).unwrap_or_else(|| replay_diverged());
+        if let Some(read) = self.rows.as_ref().and_then(|kept| u32::try_from(id).ok().and_then(|id| kept.tree.read().read_state(id))) {
+            let kept = self.rows.as_ref().expect("just read");
             return Ok(Rc::new(kept.rows.decode(read.words()).unwrap_or_else(|| replay_diverged())));
         }
         let first = self.cached_end - self.recent.len();
@@ -2659,14 +2651,14 @@ impl<M: Model> Explorer<M> {
                             (None, Some(root)) if known.is_none() && !self.history.is_lean() => self.prints_of(root).unwrap_or_default(),
                             _ => (0, 0),
                         };
-                        let whole = self.rows.as_ref().filter(|kept| kept.roots.len() == self.history.len());
+                        let whole = self.rows.as_ref().filter(|kept| kept.tree.read().root_count() == self.history.len());
                         let known = if let Some(known) = known {
                             Some(known as usize)
                         } else if let (Some(kept), Some(root)) = (whole, root) {
-                            kept.index.find(root)
+                            kept.tree.read().find_root(root).map(|id| id as usize)
                         } else { self.history.find(fp, fp2, |id| {
-                            if let (Some(root), Some(kept)) = (root, self.rows.as_ref().and_then(|kept| kept.roots.get(id))) {
-                                return Ok(root == kept);
+                            if let (Some(root), Some(kept)) = (root, self.rows.as_ref().filter(|kept| kept.tree.read().has_state(id))) {
+                                return Ok(kept.tree.read().matches_state(id, root));
                             }
                             let next = match &next {
                                 Some(next) => std::borrow::Cow::Borrowed(&**next),
@@ -2831,7 +2823,6 @@ impl<M: Model> Explorer<M> {
             live.edges.seal()?;
             // Every state is found, so the claims about whole runs can have the room of what finds them.
             if let Some(kept) = &mut self.rows {
-                kept.index = tree::Index::default();
                 kept.tree.finish();
             }
         }
