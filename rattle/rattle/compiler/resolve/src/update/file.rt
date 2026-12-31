@@ -18,7 +18,7 @@ use crate::{Definitions, Expansion, Rounds};
 use base::{ItemId, Span};
 use pool::Pool;
 use std::collections::{HashMap, HashSet};
-use syntax::{Fields, ItemKind, Visibility};
+use syntax::{Fields, ItemKind, Visibility, token_after};
 use types::{Head, Item, Ty};
 
 impl Definitions {
@@ -297,7 +297,8 @@ impl<'s> Contents<'s> {
     }
 
     /// The text that has to stay. Otherwise two files could come to define something by each other, and
-    /// the one that isn't resolved again would supply the old answer.
+    /// the one that isn't resolved again would supply the old answer. An inherent impl's own header defines nothing,
+    /// but its constants and aliases have to stay.
     /// The same, dropping any item whose outline names one of `gone`, and its members.
     pub(super) fn outlines_without(
         &self,
@@ -314,6 +315,11 @@ impl<'s> Contents<'s> {
             }
             match entry.item.kind() {
                 ItemKind::Function(_) => {}
+                ItemKind::Impl(it) if it.trait_path().is_none() => {
+                    if has_any_name(without_fields(text, entry)?, &gone.items) {
+                        dropped.insert(index);
+                    }
+                }
                 ItemKind::TypeAlias { .. } | ItemKind::Const { .. }
                     if self.is_trait_or_trait_impl_member(entry.parent) => {}
                 ItemKind::Use(_) if is_leaf => {}
@@ -348,6 +354,7 @@ impl<'s> Contents<'s> {
         for entry in &self.others {
             match entry.item.kind() {
                 ItemKind::Function(_) => {}
+                ItemKind::Impl(it) if it.trait_path().is_none() => {}
                 ItemKind::TypeAlias { .. } | ItemKind::Const { .. }
                     if self.is_trait_or_trait_impl_member(entry.parent) => {}
                 ItemKind::Use(_) if is_leaf => {}
@@ -431,11 +438,73 @@ fn before_tuple<'s>(header: &'s str, it: syntax::Struct<'s>) -> Option<&'s str> 
 
 pub(super) fn is_subsequence(mut part: &[(ItemId, &str)], whole: &[(ItemId, &str)]) -> bool {
     for &(module, text) in whole {
-        if matches!(part.first(), Some(next) if next.0 == module && next.1 == text) {
+        if matches!(part.first(), Some(next) if next.0 == module && is_same_outline(next.1, text)) {
             part = &part[1..];
         }
     }
     part.is_empty()
+}
+
+/// Whether two outlines differ at most in comments, and in attributes that say nothing about an item's own
+/// header. What a type derives is an expansion's, whose outlines have to stay too.
+fn is_same_outline(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (mut left, mut right) = (0usize, 0usize);
+    loop {
+        let (start, one) = next_in_outline(a, left);
+        let (other_start, other) = next_in_outline(b, right);
+        if one != other {
+            return false;
+        }
+        let Some(spelling) = one else {
+            // The rest of either could be what no token is.
+            return a.get(start..).is_none_or(|it| it.is_empty())
+                && b.get(other_start..).is_none_or(|it| it.is_empty());
+        };
+        (left, right) = (start + spelling.len(), other_start + spelling.len());
+    }
+}
+
+const ATTRIBUTES_ASIDE: [&str; 6] = ["derive", "doc", "allow", "expect", "warn", "must_use"];
+
+/// Where the next token that counts starts, and its spelling.
+fn next_in_outline(text: &str, mut position: usize) -> (usize, Option<&str>) {
+    loop {
+        let (start, found) = token_after(text, position);
+        match end_of_aside(text, start) {
+            Some(end) => position = end,
+            None => return (start, found.map(|it| it.1)),
+        }
+    }
+}
+
+/// The end of such an attribute, if one starts here.
+fn end_of_aside(text: &str, start: usize) -> Option<usize> {
+    let mut position = start;
+    for expected in ["#", "["] {
+        let (at, found) = token_after(text, position);
+        (found?.1 == expected).then_some(())?;
+        position = at + expected.len();
+    }
+    let (at, name) = token_after(text, position);
+    let name = name?.1;
+    ATTRIBUTES_ASIDE.contains(&name).then_some(())?;
+    position = at + name.len();
+
+    let mut depth = 1usize;
+    while depth > 0 {
+        let (at, found) = token_after(text, position);
+        let spelling = found?.1;
+        match spelling {
+            "[" => depth += 1,
+            "]" => depth -= 1,
+            _ => {}
+        }
+        position = at + spelling.len();
+    }
+    Some(position)
 }
 
 /// A finished outline could lead the file's own to one of its traits or impls before that is back.

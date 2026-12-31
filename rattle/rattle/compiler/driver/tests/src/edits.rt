@@ -1621,3 +1621,119 @@ fn an_enum_becomes_a_module_that_a_glob_opens() {
         }
     }
 }
+
+/// Goes between each two of `inner`, where `user` stays, and expects a clean build's answers.
+fn go_between(root: &str, inner: &[&str], user: &str) -> Vec<bool> {
+    let mut session = open(Mode::Incremental);
+    let mut expected = Vec::new();
+    for text in inner {
+        let clean = build(&mut open(Mode::OneShot), &three_files(root, text, user));
+        expected.push(clean);
+    }
+    for (from, first) in inner.iter().enumerate() {
+        for (to, second) in inner.iter().enumerate() {
+            for (index, text) in [(from, first), (to, second)] {
+                let files = three_files(root, text, user);
+                assert_eq!(build(&mut session, &files), expected[index], "{first}\nto\n{second}\nat {index}");
+            }
+        }
+    }
+    expected.iter().map(|it| it.is_ok()).collect()
+}
+
+fn three_files(root: &str, inner: &str, user: &str) -> Memory {
+    let mut files = Memory::new();
+    files.insert(ROOT, root.as_bytes().to_vec());
+    files.insert("src/inner.rs", inner.as_bytes().to_vec());
+    files.insert("src/user.rs", user.as_bytes().to_vec());
+    files
+}
+
+/// A header can read a constant of an inherent impl, and which one it is can depend on the impl's header.
+#[test]
+fn an_inherent_impls_header_changes_in_place() {
+    let root = "#![dialect(Rust)] pub mod inner; pub mod user;";
+    let start = "pub struct Own<T>(pub T); pub struct A; pub struct B; pub trait Named { fn name(&self) -> u32; } pub trait Other {} impl Named for A { fn name(&self) -> u32 { 1 } } impl Named for B { fn name(&self) -> u32 { 2 } } impl Other for A {}";
+    let headers = [
+        "impl<T> Own<T> { pub const N: usize = 2; pub fn get(&self) -> u32 { 1 } }",
+        "impl<T: Named> Own<T> { pub const N: usize = 2; pub fn get(&self) -> u32 { self.0.name() } }",
+        "impl<T> Own<T> where T: Named { pub const N: usize = 2; pub fn get(&self) -> u32 { self.0.name() } }",
+        "impl<T: Other> Own<T> { pub const N: usize = 2; pub fn get(&self) -> u32 { 1 } }",
+        "impl Own<A> { pub const N: usize = 2; pub fn get(&self) -> u32 { 1 } }",
+        "impl Own<B> { pub const N: usize = 2; pub fn get(&self) -> u32 { 1 } }",
+        "impl Own<A> { pub const N: usize = 2; pub fn get(&self) -> u32 { 1 } } impl Own<B> { pub const N: usize = 3; pub fn get(&self) -> u32 { 2 } }",
+        "impl Own<B> { pub const N: usize = 2; pub fn get(&self) -> u32 { 1 } } impl Own<A> { pub const N: usize = 3; pub fn get(&self) -> u32 { 2 } }",
+        "impl<T> Own<T> { pub const N: usize = 3; pub fn get(&self) -> u32 { 1 } }",
+        "impl A { pub const N: usize = 2; pub fn get(&self) -> u32 { 1 } }",
+        "",
+    ];
+    let texts: Vec<String> = headers.iter().map(|it| format!("{start} {it}")).collect();
+    let texts: Vec<&str> = texts.iter().map(|it| it.as_str()).collect();
+    for (user, some) in [
+        ("use crate::inner::*; pub fn asks(own: &Own<A>) -> u32 { own.get() }", true),
+        ("use crate::inner::*; pub fn asks(own: &Own<B>) -> u32 { own.get() }", true),
+        ("use crate::inner::*; pub fn asks<T: Named>(own: &Own<T>) -> u32 { own.get() }", true),
+        ("use crate::inner::*; pub struct Holds(pub [u8; Own::<A>::N]); pub fn asks(it: &Holds) -> &[u8; 2] { &it.0 }", true),
+        ("use crate::inner::*; pub fn asks(it: &[u8; Own::<B>::N]) -> &[u8; 2] { it }", true),
+        ("use crate::inner::*; pub const COUNT: usize = Own::<A>::N; pub fn asks(it: &[u8; COUNT]) -> &[u8; 3] { it }", true),
+        ("use crate::inner::*; pub static COUNT: usize = Own::<B>::N;", true),
+    ] {
+        let compiled = go_between(root, &texts, user);
+        assert_eq!(compiled.contains(&true), some, "{user}");
+        assert!(compiled.contains(&false), "{user}");
+    }
+}
+
+/// What a header says is the same with another comment, lint or derive.
+#[test]
+fn what_stands_beside_a_header_changes_in_place() {
+    let root = "#![dialect(Rust)] pub mod inner; pub mod user;";
+    let traits = "pub trait Named { fn name(&self) -> u32; }";
+    let texts = [
+        "pub struct Own { pub it: u32 } pub enum Kind { One, Two(Own) }",
+        "/// One. ]\npub struct Own { pub it: u32 } pub enum Kind { One, Two(Own) }",
+        "#[allow(dead_code)] #[doc = \"a ] b\"] pub struct Own { pub it: u32 } #[must_use] pub enum Kind { /* a */ One, #[doc(hidden)] Two(Own) }",
+        "#[repr(C)] pub struct Own { pub it: u32 } pub enum Kind { One, Two(Own) }",
+        "#[allow(dead_code)] #[repr(C)] pub struct Own { /** b */ pub it: u32 } pub enum Kind { One, Two(Own) }",
+        "#[repr(align(16))] pub struct Own { pub it: u32 } pub enum Kind { One, Two(Own) }",
+        "#[non_exhaustive] pub struct Own { pub it: u32 } pub enum Kind { One, Two(Own) }",
+        "pub struct Own { pub it: u32 } #[repr(u8)] pub enum Kind { One, Two(Own) }",
+        "pub struct Own { #[allow(dead_code)] pub it: u16 } pub enum Kind { One, Two(Own) }",
+    ];
+    let texts: Vec<String> = texts.iter().map(|it| format!("{traits} {it}")).collect();
+    let texts: Vec<&str> = texts.iter().map(|it| it.as_str()).collect();
+    let user = "use crate::inner::*; pub struct Holds(pub Own); impl Named for Own { fn name(&self) -> u32 { self.it } } pub fn asks(it: &Kind) -> u32 { match it { Kind::One => 1, Kind::Two(own) => own.name() } }";
+    let compiled = go_between(root, &texts, user);
+    assert_eq!(compiled, [true, true, true, true, true, true, true, true, false]);
+}
+
+/// Its globs bring names to it alone.
+#[test]
+fn an_inline_module_comes_and_goes() {
+    let root = "#![dialect(Rust)] pub mod inner; pub mod user;";
+    let start = "pub fn first() -> u32 { 1 } fn hidden() -> u32 { 2 } pub trait Named { fn name(&self) -> u32 { 4 } } pub struct Own;";
+    let modules = [
+        "",
+        "mod helper { pub fn one() -> u32 { 1 } }",
+        "mod helper { use super::*; pub fn one() -> u32 { hidden() } }",
+        "mod helper { use super::*; impl Named for Own {} pub fn one() -> u32 { Own.name() } }",
+        "pub mod helper { pub use super::*; pub fn one() -> u32 { deep::two() } mod deep { use super::*; pub fn two() -> u32 { hidden() } } }",
+        "pub mod helper { pub use super::*; pub fn first() -> u64 { 3 } }",
+        "pub mod helper { pub fn first() -> u64 { 3 } } pub use helper::first as other;",
+        "mod helper { use super::*; pub fn one() -> u32 { missing() } }",
+        "mod helper { use super::*; pub fn one() -> u32 { hidden() } } mod second { use super::helper::*; pub fn three() -> u32 { one() } }",
+        "mod hidden { use super::*; pub fn one() -> u32 { first() } }",
+        "mod Own { pub fn one() -> u32 { 1 } }",
+    ];
+    let texts: Vec<String> = modules.iter().map(|it| format!("{start} {it}")).collect();
+    let texts: Vec<&str> = texts.iter().map(|it| it.as_str()).collect();
+    for user in [
+        "use crate::inner::*; pub fn asks() -> u32 { first() }",
+        "use crate::inner::*; pub fn asks(own: &Own) -> u32 { own.name() }",
+        "pub mod helper { pub fn first() -> u8 { 1 } } use crate::inner::*; pub fn asks() -> u8 { helper::first() }",
+        "use crate::inner::*; use crate::inner::helper::*; pub fn asks() -> u64 { first() }",
+    ] {
+        let compiled = go_between(root, &texts, user);
+        assert!(compiled.contains(&false), "{user}");
+    }
+}
