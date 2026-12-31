@@ -70,8 +70,18 @@ impl Executable {
         if let Some(image_path) = arguments.single_image() {
             return self.link_hosted(objects, image_path, arguments, pool);
         }
+        let needs_no_image = match arguments.image_on_demand {
+            // A program that has an image keeps it when its last foreign call goes.
+            Some(_) if self.hosted.is_some() => Err(String::new()),
+            _ => self.check_needs_no_image(&objects),
+        };
+        if needs_no_image.is_err()
+            && let Some(image_path) = arguments.image_on_demand
+        {
+            return self.link_hosted(objects, image_path, arguments, pool);
+        }
+        needs_no_image?;
         self.hosted = None;
-        self.check_needs_no_image(&objects)?;
 
         let mut program = match self.take_patchable() {
             Some(program) => program,
@@ -137,6 +147,9 @@ impl Executable {
         }
 
         self.last = None;
+        if image_stamp.is_none() && arguments.image_on_demand.is_some() {
+            return Err(ask_for_image(&objects, image_path, arguments));
+        }
         let raw_image = disk::read(image_path)?;
         let image_stamp = Stamp::of(fs::symlink_metadata(image_path));
         let mut image =
@@ -149,11 +162,13 @@ impl Executable {
             .map_err(|error| format!("error: {}", messages::adapter_error(&error)))?;
         let linked_objects = prepared.objects();
         let linked_unshared = link::unshare(&linked_objects);
-        let stubs = Arc::new(
-            image
-                .stubs(&boundary, &linked_unshared)
-                .map_err(|error| steps::image_error(image_path, &error))?,
-        );
+        let stubs = match image.stubs(&boundary, &linked_unshared) {
+            Ok(stubs) => Arc::new(stubs),
+            Err(_) if arguments.image_on_demand.is_some() => {
+                return Err(ask_for_image(&objects, image_path, arguments));
+            }
+            Err(error) => return Err(steps::image_error(image_path, &error)),
+        };
         let program_offset = image
             .program_file_offset()
             .ok_or_else(|| steps::image_error(image_path, &hosted::Error::Malformed))?;
@@ -270,6 +285,20 @@ impl Executable {
     fn patch(&self, patches: &[Patch], base_offset: u64) -> io::Result<()> {
         write_patches(&self.open()?, patches, base_offset)?;
         fs::rename(&self.partial, &self.path)
+    }
+}
+
+/// Writes what the image has to be linked with, and says so.
+#[never_panics]
+#[unconfined]
+fn ask_for_image(objects: &[Arc<Object>], path: &str, arguments: &Arguments<'_>) -> String {
+    let boundary = match Boundary::of(&link::unshare(objects), arguments.crate_name) {
+        Ok(boundary) => boundary,
+        Err(error) => return format!("error: {}", messages::export_error(&error)),
+    };
+    match disk::write(&format!("{path}.imports.o"), &hosted::imports(&boundary)) {
+        Ok(()) => format!("error: {}", messages::wants_image(path)),
+        Err(message) => message,
     }
 }
 

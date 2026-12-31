@@ -25,6 +25,7 @@ mod fast;
 mod files;
 mod forms;
 mod host;
+mod image;
 mod listing;
 pub(crate) mod json;
 mod metadata;
@@ -49,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
-use crate::backend::{self, Backend, LIBRARY_SCRIPT};
+use crate::backend::{self, Backend, IMAGE_SCRIPT, LIBRARY_SCRIPT};
 use cfg::Cfg;
 use metadata::{Graph, Package, Target, TargetPlatform};
 pub use metadata::Selection;
@@ -809,6 +810,7 @@ fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Reques
         "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"$builds/cargo-{program}.XXXXXX\")\n\
          {stage_block}\
          cat > \"$dir/rattle-library.sh\" <<'{END_OF_TEXT}'\n{LIBRARY_SCRIPT}{END_OF_TEXT}\n\
+         cat > \"$dir/link-image.sh\" <<'{END_OF_TEXT}'\n{IMAGE_SCRIPT}{END_OF_TEXT}\n\
          cat > \"$dir/{runner_name}\" <<'{END_OF_TEXT}'\n{runner_body}{END_OF_TEXT}\n\
          {save_image_env}bash \"$dir/{runner_name}\"{flags} \"$dir\" \"$dir/{program}.out\" >&2\n"
     );

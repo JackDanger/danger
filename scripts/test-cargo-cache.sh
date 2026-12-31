@@ -8,7 +8,7 @@ work=$(cd "$(mktemp -d)" && pwd -P)
 trap 'find "$work" -depth -delete' EXIT
 
 mkdir -p "$work/scripts" "$work/bin" "$work/mir-llvm/target/release" "$work/sources/library" "$work/cache"
-cp "$root/scripts/cargo-build.sh" "$root/scripts/rattle-library.sh" "$work/scripts/"
+cp "$root/scripts/cargo-build.sh" "$root/scripts/rattle-library.sh" "$root/scripts/link-image.sh" "$work/scripts/"
 chmod +x "$work/scripts/cargo-build.sh"
 
 # Minimal library sources so rattle-library.sh computes a deterministic library key.

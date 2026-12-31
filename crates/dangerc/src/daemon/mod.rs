@@ -153,6 +153,10 @@ pub(crate) struct DirectRattleSpec {
 /// The compiler's option to compile every crate and link none, which released ones may lack.
 pub(crate) const NO_LINK: &str = "--no-link";
 
+/// The compiler's option to say what an image for foreign code has to be linked with, instead of needing
+/// one from the start. Released compilers may lack it.
+pub(crate) const IMAGE_ON_DEMAND: &str = "--image-on-demand";
+
 impl DirectRattleSpec {
     pub(crate) fn rattle_args(&self, incremental: bool) -> Vec<String> {
         self.rattle_args_mode(if incremental { Some("--incremental") } else { None })
@@ -190,7 +194,14 @@ impl DirectRattleSpec {
             }
         }
         // Only a build that runs again takes it.
-        args.extend(self.extra_options.iter().filter(|option| mode.is_some() || *option != NO_LINK).cloned());
+        let mut options = self.extra_options.iter();
+        while let Some(option) = options.next() {
+            if mode.is_some() || (option != NO_LINK && option != IMAGE_ON_DEMAND) {
+                args.push(option.clone());
+            } else if option == IMAGE_ON_DEMAND {
+                options.next();
+            }
+        }
         args.extend(self.stdlib_specs.iter().cloned());
         args.extend(self.user_specs.iter().cloned());
         args

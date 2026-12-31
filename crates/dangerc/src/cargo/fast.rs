@@ -3,7 +3,7 @@
 //! `--backend rattle-o3` (direct local `rattle build -O3` with prebuilt stdlib).
 
 use super::{
-    collect_dir_files, dg_modules, host, is_immutable_package, metadata, prepare_units, scripts, units,
+    collect_dir_files, dg_modules, host, image, is_immutable_package, metadata, prepare_units, scripts, units,
     PrepareOptions, Request,
 };
 use crate::backend::{self, Backend};
@@ -19,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const PLAN_VERSION: &str = "fast-plan-v11";
+const PLAN_VERSION: &str = "fast-plan-v12";
 
 struct LazyAlone {
     package_dir: PathBuf,
@@ -240,7 +240,17 @@ pub(super) fn try_local_rattle(
     let run_result = if request.backend == Backend::Rattle && daemon::enabled() {
         let kind = if is_lib { "cargo-lib" } else { "cargo" };
         let label = format!("{kind}:{} ({})", plan.program, canonical_manifest.display());
-        daemon::run_via_daemon(&daemon_key, &label, &stdlib_key, &spec, Some(&rewrite))
+        let run = || daemon::run_via_daemon(&daemon_key, &label, &stdlib_key, &spec, Some(&rewrite));
+        let first = run();
+        match on_demand(&plan.extra_options) {
+            // The daemon has compiled everything by now, so it only has to link.
+            Some(image) if first.is_err() && told.get() == Some(Foreign::Wanted) => {
+                told.set(None);
+                image::link(&image)?;
+                run()
+            }
+            _ => first,
+        }
     } else {
         daemon::run_direct_once(&spec, Some(&rewrite))
     };
@@ -258,6 +268,7 @@ pub(super) fn try_local_rattle(
             }
             Some(Foreign::Missing) => return Err("the program calls foreign code, which only `--backend rattle` on x86_64 and `--backend llvm` link".into()),
             Some(Foreign::None) => return Err("a build script links a library that the program calls nothing of, and `--backend rattle` cannot leave it out".into()),
+            Some(Foreign::Wanted) => return Err(format!("the compiler asks again for the image of foreign code that it got. {err}")),
             Some(Foreign::Other) | None => {
                 if let Some(image_path) = hosted_image.filter(|_| told.get().is_some()) {
                     let _ = fs::remove_file(&image_path);
@@ -383,6 +394,9 @@ pub(super) fn watch_local_rattle(
     let stage_units = plan.stage_dir.join("units");
     let origins = plan.origins.clone();
     let rewriter: daemon::OwnedStderrRewriter = Box::new(move |buf: &mut Vec<u8>| {
+        if Foreign::told_in(buf) == Some(Foreign::Wanted) {
+            *buf = b"error: the program calls foreign code that is not linked yet; run `danger fast` once, then `--watch` again\n".to_vec();
+        }
         rewrite_staged_paths(buf, &stage_units, &origins);
     });
 
@@ -513,8 +527,16 @@ fn build_plan(
         });
     let rattle_stamp = FileStamp::of(rattle_path)
         .ok_or_else(|| format!("cannot stat Rattle compiler {}", rattle_path.display()))?;
+    let compiler_says = compiler_help(rattle_path);
+    // Without a daemon, nothing would be left of a build that asks for an image.
+    let asks_for_image = request.backend == Backend::Rattle
+        && request.target == backend::Target::X86_64
+        && !request.lib
+        && daemon::enabled()
+        && !foreign_marker(work, plan_key).is_file()
+        && compiler_says.contains(daemon::IMAGE_ON_DEMAND);
     // A library is checked beside an empty `main`, which calls nothing of what is linked.
-    let hosted_image = if has_native_links && !request.lib {
+    let hosted_image = if has_native_links && !request.lib && !asks_for_image {
         let mut key_buf = format!(
             "{plan_key}\n{}\n{}\n{}\n",
             rattle_stamp.size, rattle_stamp.mtime_sec, rattle_stamp.mtime_nsec
@@ -815,11 +837,7 @@ fn build_plan(
         }
     }
 
-    let takes_no_link = || {
-        let said = std::process::Command::new(rattle_path).arg("--help").output();
-        said.is_ok_and(|said| [said.stdout, said.stderr].iter().any(|text| String::from_utf8_lossy(text).contains(daemon::NO_LINK)))
-    };
-    if request.lib && takes_no_link() {
+    if request.lib && compiler_says.contains(daemon::NO_LINK) {
         extra_options.push(daemon::NO_LINK.to_string());
     }
 
@@ -849,6 +867,12 @@ fn build_plan(
         }
     }
 
+    if asks_for_image {
+        let image_path = work.join("hosted-images").join(format!("{plan_key}.image"));
+        image::expect(&image_path, &prepared.dir, has_native_links)?;
+        extra_options.push(daemon::IMAGE_ON_DEMAND.to_string());
+        extra_options.push(image_path.to_string_lossy().into_owned());
+    }
     if let Some(image_path) = &hosted_image {
         extra_options.push("--image".to_string());
         extra_options.push(image_path.to_string_lossy().into_owned());
@@ -1027,6 +1051,8 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
 /// system's linker makes of libc, of the libraries and of the names that the program calls.
 #[derive(Clone, Copy, PartialEq)]
 enum Foreign {
+    /// There are some, and the image that the daemon expects isn't there or was made for other calls.
+    Wanted,
     /// There are some, and no image was given.
     Missing,
     /// There are none, and one was.
@@ -1038,10 +1064,19 @@ enum Foreign {
 impl Foreign {
     fn told_in(errors: &[u8]) -> Option<Self> {
         let text = String::from_utf8_lossy(errors);
-        [(Self::Missing, "so it needs an `--image`"), (Self::None, "so it takes no `--image`"), (Self::Other, "/hosted-images/")]
+        [(Self::Wanted, ".image.imports.o"), (Self::Missing, "so it needs an `--image`"), (Self::None, "so it takes no `--image`"), (Self::Other, "/hosted-images/")]
             .into_iter()
             .find_map(|(it, words)| text.contains(words).then_some(it))
     }
+}
+
+fn on_demand(options: &[String]) -> Option<PathBuf> {
+    options.windows(2).find(|w| w[0] == daemon::IMAGE_ON_DEMAND).map(|w| PathBuf::from(&w[1]))
+}
+
+fn compiler_help(rattle: &Path) -> String {
+    let said = std::process::Command::new(rattle).arg("--help").output();
+    said.map(|said| [said.stdout, said.stderr].map(|text| String::from_utf8_lossy(&text).into_owned()).concat()).unwrap_or_default()
 }
 
 /// It is there once the program was found to call foreign code that no build script told of.

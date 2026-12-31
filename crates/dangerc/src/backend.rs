@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(super) const LIBRARY_SCRIPT: &str = include_str!("../../../scripts/rattle-library.sh");
+pub(super) const IMAGE_SCRIPT: &str = include_str!("../../../scripts/link-image.sh");
 const BUILD_SCRIPT: &str = include_str!("../../../scripts/rattle-build.sh");
 const VERDICT_SCRIPT: &str = include_str!("../../../scripts/rattle-verdict.sh");
 const END_OF_TEXT: &str = "__DANGER_END_OF_TEXT__";
