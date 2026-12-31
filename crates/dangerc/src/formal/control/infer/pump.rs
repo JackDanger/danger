@@ -30,7 +30,12 @@ enum Movers {
     Turns,
 }
 
-type RoundSig = Vec<(usize, Vec<(T, u64)>)>;
+/// A round that was put to the solver in vain: where in the run it began, how many steps it had, and what it added.
+struct Failed {
+    start: usize,
+    length: usize,
+    delta: Vec<Value>,
+}
 
 fn scaled(by: &Value, times: u64, mask: u64) -> Value {
     match by {
@@ -48,6 +53,13 @@ struct Taken {
     step: usize,
     from: Vec<Value>,
     drew: Vec<(T, u64)>,
+}
+
+impl Taken {
+    /// Whether it is the same step with the same draws, from whatever values.
+    fn repeats(&self, other: &Taken) -> bool {
+        self.step == other.step && self.drew == other.drew
+    }
 }
 
 /// The parts of a value by index, where a word has one, and what an array holds elsewhere.
@@ -72,6 +84,12 @@ fn changed(v: &Value, by: &Value, mask: u64, change: impl Fn(u64, u64) -> u64) -
 
 /// How far `b` is from `a`, or nothing if arrays differ where no step wrote.
 fn grown(a: &Value, b: &Value, mask: u64) -> Option<Value> {
+    if let (Value::Word(a), Value::Word(b)) = (a, b) {
+        return Some(Value::Word(b.wrapping_sub(*a) & mask));
+    }
+    if matches!(a, Value::Words(..)) && a == b {
+        return Some(Value::Words(Arc::default(), 0));
+    }
     let ((from, rest), (to, other)) = (parts(a), parts(b));
     let part = |k: &u64| to.get(k).copied().unwrap_or(other).wrapping_sub(from.get(k).copied().unwrap_or(rest)) & mask;
     match (a, b) {
@@ -88,6 +106,9 @@ fn plain(v: Value) -> Value {
 }
 
 fn still(by: &Value) -> bool {
+    if let Value::Word(w) = by {
+        return *w == 0;
+    }
     parts(by).0.values().all(|w| *w == 0)
 }
 
@@ -188,7 +209,9 @@ impl Search<'_, '_> {
             Movers::Turns => (TOGETHER, 0),
         };
         let mut tries = TRIES;
-        let mut failed: HashMap<RoundSig, Vec<Vec<Value>>> = HashMap::new();
+        let mut failed: Vec<Failed> = Vec::new();
+        // For how many steps up to the last one the run has done what it did this many steps earlier.
+        let mut repeated = vec![0usize; most + 1];
         while run.len() < most {
             let mut env = fixed.clone();
             env.extend(vars.iter().zip(&now).map(|(t, v)| (*t, v.clone())));
@@ -220,32 +243,28 @@ impl Search<'_, '_> {
             }
             let Some((taken, after, slot)) = found else { return Ok(None) };
             mover = slot;
+            for back in 1..=run.len() {
+                repeated[back] = if run[run.len() - back].repeats(&taken) { repeated[back] + 1 } else { 0 };
+            }
             run.push(taken);
             now = after;
             for start in (run.len().div_ceil(2)..run.len()).rev() {
                 let length = run.len() - start;
-                let same = (0..length).all(|k| run[start + k].step == run[start - length + k].step && run[start + k].drew == run[start - length + k].drew);
                 // Part of a round can look like one, such as the turns of a loop inside it.
-                if tries > 0 && same && self.steady(&run[start - length..], length, &now, &vars) {
-                    let sig: RoundSig = run[start..].iter().map(|t| (t.step, t.drew.clone())).collect();
+                if tries > 0 && repeated[length] >= length && self.steady(&run[start - length..], length, &now, &vars) {
                     let Some(delta) = (0..vars.len())
                         .map(|v| grown(&run[start].from[v], &now[v], self.mask(vars[v])))
                         .collect::<Option<Vec<Value>>>()
                     else {
                         continue;
                     };
-                    let seen = failed.get(&sig).is_some_and(|ds| ds.contains(&delta))
-                        || (1..=length / 2).any(|d| {
-                            length.is_multiple_of(d)
-                                && (d..length).all(|k| sig[k] == sig[k - d])
-                                && failed.get(&sig[..d]).is_some_and(|ds| {
-                                    let times = (length / d) as u64;
-                                    ds.iter().any(|base| {
-                                        base.len() == vars.len()
-                                            && (0..vars.len()).all(|v| scaled(&base[v], times, self.mask(vars[v])) == delta[v])
-                                    })
-                                })
-                        });
+                    // One that is an earlier one some times over fails as that did.
+                    let seen = failed.iter().any(|it| {
+                        length.is_multiple_of(it.length)
+                            && repeated[it.length] >= length - it.length
+                            && (0..it.length).all(|k| run[start + k].repeats(&run[it.start + k]))
+                            && (0..vars.len()).all(|v| scaled(&it.delta[v], (length / it.length) as u64, self.mask(vars[v])) == delta[v])
+                    });
                     if seen {
                         continue;
                     }
@@ -253,7 +272,7 @@ impl Search<'_, '_> {
                     if let Some(gap) = self.confirm(start, &run[start..], &run[start - length..start], &vars, &nexts, &fixed)? {
                         return Ok(Some(gap));
                     }
-                    failed.entry(sig).or_default().push(delta);
+                    failed.push(Failed { start, length, delta });
                 }
             }
         }
