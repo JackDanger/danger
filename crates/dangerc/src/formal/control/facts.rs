@@ -365,8 +365,8 @@ fn maps(name: &str, v: &Val, out: &mut BTreeMap<String, T>) {
 pub fn watched(terms: &mut Terms, system: &System<'_>, state: &State) -> View {
     let mut out = view(terms, state);
     for (k, slot) in out.slots.iter_mut().enumerate() {
-        for (name, t) in system.world.mail.about(&system.world, terms, state, k) {
-            let shape = if terms.sort(t) == super::term::BOOL { Shape::Bool } else { Shape::Int(64, false) };
+        for (name, t, signed) in system.world.mail.about(&system.world, terms, state, k) {
+            let shape = if terms.sort(t) == super::term::BOOL { Shape::Bool } else { Shape::Int(terms.width(t), signed) };
             slot.locals.insert(name, (t, shape));
         }
     }

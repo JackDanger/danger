@@ -145,11 +145,20 @@ pub fn obvious(system: &System<'_>, terms: &Terms, f: &Fact) -> bool {
         return match rest.as_slice() {
             [] | [Atom::Is(..)] => true,
             [Atom::Compare(Order::Le, Word::Copies, _) | Atom::Compare(Order::Le, Word::Part(_), Word::Number(_))] => true,
-            [Atom::Compare(Order::Eq, a, b)] => f.who.is_empty() && known(a) && known(b),
+            [Atom::Compare(Order::Eq | Order::Ne, a, b)] => f.who.is_empty() && known(a) && known(b),
             _ => false,
         };
     }
     if matches!(rest.as_slice(), [Atom::Is(Word::Local(_, n), false)] if super::super::mail::orders(n)) {
+        return true;
+    }
+    let is_mono = |w: &Word| matches!(w, Word::Local(_, n) if n.starts_with("__mono_"));
+    if match rest.as_slice() {
+        [Atom::Is(w, _)] if is_mono(w) => true,
+        [Atom::Compare(Order::Eq | Order::Ne, w, Word::Number(_))] if is_mono(w) => true,
+        [Atom::Compare(_, a @ Word::Local(..), b @ Word::Local(..))] if is_mono(a) || is_mono(b) => true,
+        _ => false,
+    } {
         return true;
     }
     let ([who], Some(at)) = (f.who.as_slice(), place) else { return false };

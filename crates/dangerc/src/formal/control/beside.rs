@@ -717,7 +717,34 @@ pub(super) fn settle(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> (Vec<
     let (found, halt) = match beside(all, seeds) {
         Ok(mut found) => {
             found.lacks(&all.decided);
-            (found, Halt::Failed(SPENT.into()))
+            let wants_order = all.job.search != super::Effort::None
+                && !all.ordered
+                && (found.wanting().contains(&Id::Panic) || found.wanting().contains(&Id::Overflow))
+                && super::mail::in_order(all.job.program);
+            if wants_order {
+                all.ordered = true;
+                match beside(all, seeds) {
+                    Ok(mut second) => {
+                        second.lacks(&all.decided);
+                        if second.wanting().len() < found.wanting().len() {
+                            (second, Halt::Failed(SPENT.into()))
+                        } else {
+                            all.ordered = false;
+                            (found, Halt::Failed(SPENT.into()))
+                        }
+                    }
+                    Err(Halt::Clock) => {
+                        all.ordered = false;
+                        (Answers::default(), Halt::Clock)
+                    }
+                    Err(_) => {
+                        all.ordered = false;
+                        (found, Halt::Failed(SPENT.into()))
+                    }
+                }
+            } else {
+                (found, Halt::Failed(SPENT.into()))
+            }
         }
         Err(halt) => (Answers::default(), halt),
     };

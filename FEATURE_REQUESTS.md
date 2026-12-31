@@ -261,10 +261,6 @@ Where one does not hold yet, the gap is a request below.
   that can repeat without an interleaving point": after the `store` the proof no longer knows that
   `i` is 9. A function that loops up to a param without a limit is refused too.
   Done when both prove, or a fact about the loop does.
-- **Prove what depends on the order of messages of one kind.** A proof keeps the order of two kinds of
-  message from one sender, and lets two of one kind overtake each other. After `send Msg::Data { n: 1 };
-  send Msg::Data { n: 2 }` to a default mailbox, `check` settles that 2 is not received first, and
-  `--prove` does not. Done when a receiver of numbered messages is proved to see the numbers rise.
 - **Prove the built-in claims of `paxos.dg`.** `votes.iter().filter(..).count()` in `chosen_by` is read only in
   part, so `panic`, `overflow` and `deadlock` stay open there. Done when they prove from the lemmas.
 - **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 31 CPU-seconds for

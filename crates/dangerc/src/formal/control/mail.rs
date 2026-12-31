@@ -84,6 +84,17 @@ struct Bound {
     from: Option<String>,
 }
 
+/// A numeric field of an ordered mailbox family whose FIFO monotonicity is tracked per channel.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Mono {
+    pub family: usize,
+    pub part: usize,
+    pub width: u32,
+    pub signed: bool,
+}
+
+const MONO_SLOTS: [&str; 8] = ["has_sent", "last_sent", "nondec", "strict", "has_recv", "last_recv", "head_known", "head_val"];
+
 #[derive(Debug, Default)]
 pub struct Mail {
     /// The arms of each process set that bind a name.
@@ -91,6 +102,7 @@ pub struct Mail {
     pub families: Vec<Family>,
     pub tracked: Vec<Tracked>,
     pub behind: Vec<Behind>,
+    pub mono: Vec<Mono>,
     /// Some mailbox keeps its messages in order, which the proof forgets.
     pub reorders: bool,
 }
@@ -165,15 +177,27 @@ pub fn orders(name: &str) -> bool {
     name.strip_prefix("__").and_then(|n| n.strip_prefix(BEHIND)).is_some_and(|n| n.starts_with('('))
 }
 
-/// Whether some process may send two kinds of message to a mailbox that keeps their order.
+/// Whether some process may send two kinds of message, or integer-carrying messages, to a mailbox that keeps their order.
 pub fn in_order(program: &Program) -> bool {
+    let is_int = |ty: &str| {
+        matches!(
+            ty.trim(),
+            "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+        )
+    };
     program.procs.iter().enumerate().any(|(to, proc)| {
         let Some(mailbox) = proc.mailbox.as_ref().filter(|m| !m.unordered) else { return false };
         let name = render(&mailbox.message);
-        let item = program.rust_items.iter().find(|i| i.keyword == "enum" && i.name.as_deref() == Some(&name));
-        let kinds = item.and_then(|i| crate::messages::variants(&i.body)).unwrap_or_default();
+        let item = program.rust_items.iter().find(|i| matches!(i.keyword.as_str(), "enum" | "struct") && i.name.as_deref() == Some(&name));
+        let kinds = item.filter(|i| i.keyword == "enum").and_then(|i| crate::messages::variants(&i.body)).unwrap_or_default();
         let paths: Vec<String> = kinds.iter().map(|v| format!("{name}::{}", v.name)).collect();
-        (0..program.procs.len()).any(|k| paths.iter().filter(|p| sends(program, k, to, Some(p))).count() > 1)
+        if (0..program.procs.len()).any(|k| paths.iter().filter(|p| sends(program, k, to, Some(p))).count() > 1) {
+            return true;
+        }
+        let msg_has_int = is_int(&name)
+            || kinds.iter().any(|v| v.fields.iter().any(|(_, ty)| is_int(&render(ty))))
+            || item.is_some_and(|i| i.keyword == "struct" && i.body.iter().any(|t| is_int(&t.text)));
+        msg_has_int && (0..program.procs.len()).any(|k| sends(program, k, to, None))
     })
 }
 
@@ -253,10 +277,28 @@ impl Mail {
             for later in 0..out.families.len() {
                 (0..out.families.len()).for_each(|earlier| out.order(later, earlier));
             }
+            for (family, f) in out.families.iter().enumerate() {
+                if !f.signed || f.senders.is_empty() {
+                    continue;
+                }
+                let mut added = 0usize;
+                for (part, (scalar, signed)) in words(world, f).into_iter().enumerate().skip(HEADER) {
+                    if let Scalar::Bv(width) = scalar {
+                        out.mono.push(Mono { family, part, width, signed });
+                        added += 1;
+                        if added >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
         }
         for k in 0..out.families.len() {
-            if out.behind.iter().any(|b| b.later == k || b.earlier == k) {
-                out.tracked.push(Tracked { family: k, seen: Seen::Waiting, keep: CHANNEL.to_vec() });
+            if out.behind.iter().any(|b| b.later == k || b.earlier == k) || out.mono.iter().any(|m| m.family == k) {
+                let waiting = Tracked { family: k, seen: Seen::Waiting, keep: CHANNEL.to_vec() };
+                if !out.tracked.contains(&waiting) {
+                    out.tracked.push(waiting);
+                }
             }
         }
         Ok(out)
@@ -296,6 +338,20 @@ impl Mail {
         let earlier: String = asked.body.iter().map(|t| t.text.as_str()).collect();
         let of = |k: usize| (0..self.families.len()).filter(|e| self.families[*e].to == self.families[k].to && self.families[*e].path == earlier).map(move |e| (k, e)).collect::<Vec<_>>();
         (0..self.families.len()).filter(|k| names(world, asked, &self.families[*k])).flat_map(of).collect()
+    }
+
+    /// What the state calls a per-channel monotonicity map for `self.mono[k]`.
+    pub fn mono_name(&self, world: &World, k: usize, slot_kind: &str) -> String {
+        let m = &self.mono[k];
+        let f = &self.families[m.family];
+        format!("mono_{slot_kind}({}.{} to {})", f.path, part_name(world, f, m.part), world.procs[f.to].name)
+    }
+
+    fn mono_val(&self, terms: &mut Terms, state: &State, world: &World, k: usize, slot_kind: &str, channel: &[T]) -> T {
+        match state.globals[&self.mono_name(world, k, slot_kind)] {
+            Val::Map(map) => terms.get(map, channel),
+            _ => unreachable!("a mono tracker is a map"),
+        }
     }
 
     /// What the state calls the order `k`.
@@ -369,6 +425,21 @@ impl Mail {
         for k in 0..self.behind.len() {
             let none = terms.constant_map(no);
             state.globals.insert(self.line(world, k), Val::Map(none));
+        }
+        for (k, m) in self.mono.iter().enumerate() {
+            let dup = self.families[m.family].copies.contains(&2);
+            let z = terms.bv(m.width, 0);
+            let yes = terms.bool(true);
+            for slot_kind in MONO_SLOTS {
+                let init = match slot_kind {
+                    "last_sent" | "last_recv" | "head_val" => z,
+                    "nondec" => yes,
+                    "strict" => terms.bool(!dup),
+                    _ => no,
+                };
+                let map = terms.constant_map(init);
+                state.globals.insert(self.mono_name(world, k, slot_kind), Val::Map(map));
+            }
         }
     }
 
@@ -477,7 +548,7 @@ impl Mail {
     /// `known` name, and between any two. A message that is never lost was received or still waits.
     fn lined_up(&self, world: &World, terms: &mut Terms, state: &State, known: &Keys) -> Vec<T> {
         let mut out = Vec::new();
-        if self.behind.is_empty() {
+        if self.behind.is_empty() && self.mono.is_empty() {
             return out;
         }
         let zero = terms.bv(64, 0);
@@ -511,6 +582,70 @@ impl Mail {
                         out.push(terms.cmp("bvule", all, more));
                     }
                 }
+            }
+            for (k, m) in self.mono.iter().enumerate().filter(|(_, m)| self.families[m.family].to == to) {
+                let has_sent = self.mono_val(terms, state, world, k, "has_sent", &channel);
+                let last_sent = self.mono_val(terms, state, world, k, "last_sent", &channel);
+                let nondec = self.mono_val(terms, state, world, k, "nondec", &channel);
+                let strict = self.mono_val(terms, state, world, k, "strict", &channel);
+                let has_recv = self.mono_val(terms, state, world, k, "has_recv", &channel);
+                let last_recv = self.mono_val(terms, state, world, k, "last_recv", &channel);
+                let head_known = self.mono_val(terms, state, world, k, "head_known", &channel);
+                let le = if m.signed { "bvsle" } else { "bvule" };
+                if let Some(all) = self.between(terms, state, world, m.family, &channel) {
+                    let none = terms.eq(all, zero);
+                    let some = terms.not(none);
+                    out.push(terms.implies(head_known, some));
+                    out.push(terms.implies(some, has_sent));
+                    let not_has_recv = terms.not(has_recv);
+                    let first_waiting = terms.and(&[not_has_recv, some]);
+                    out.push(terms.implies(first_waiting, head_known));
+                    for (total, _) in self.tracked.iter().enumerate().filter(|(_, t)| t.family == m.family && t.seen == Seen::Waiting && t.keep.len() < HEADER && t.keep.iter().all(|p| *p < HEADER)) {
+                        let more = self.read(world, terms, state, total, &channel);
+                        out.push(terms.cmp("bvule", all, more));
+                    }
+                }
+                let m_zero = terms.bv(m.width, 0);
+                let not_has_recv = terms.not(has_recv);
+                let recv_zero = terms.eq(last_recv, m_zero);
+                out.push(terms.implies(not_has_recv, recv_zero));
+                out.push(terms.implies(strict, nondec));
+                let both_sr = terms.and(&[nondec, has_sent, has_recv]);
+                let ord_sr = terms.cmp(le, last_recv, last_sent);
+                out.push(terms.implies(both_sr, ord_sr));
+            }
+        }
+        for (k, m) in self.mono.iter().enumerate() {
+            let dup = self.families[m.family].copies.contains(&2);
+            let (le, lt) = if m.signed { ("bvsle", "bvslt") } else { ("bvule", "bvult") };
+            for key in known.get(&group(m.family)).into_iter().flatten() {
+                let ch = &key[..HEADER];
+                let waiting = terms.get(self.map(state, Seen::Waiting, m.family), key);
+                let none = terms.eq(waiting, zero);
+                let some = terms.not(none);
+                let has_sent = self.mono_val(terms, state, world, k, "has_sent", ch);
+                let last_sent = self.mono_val(terms, state, world, k, "last_sent", ch);
+                let nondec = self.mono_val(terms, state, world, k, "nondec", ch);
+                let strict = self.mono_val(terms, state, world, k, "strict", ch);
+                let has_recv = self.mono_val(terms, state, world, k, "has_recv", ch);
+                let last_recv = self.mono_val(terms, state, world, k, "last_recv", ch);
+                let head_known = self.mono_val(terms, state, world, k, "head_known", ch);
+                let head_val = self.mono_val(terms, state, world, k, "head_val", ch);
+                let val = key[m.part];
+                let p_sent = terms.and(&[some, nondec, has_sent]);
+                let c_sent = terms.cmp(le, val, last_sent);
+                out.push(terms.implies(p_sent, c_sent));
+                let p_recv = terms.and(&[some, nondec, has_recv]);
+                let c_recv = terms.cmp(le, last_recv, val);
+                out.push(terms.implies(p_recv, c_recv));
+                if !dup {
+                    let p_strict = terms.and(&[some, strict, has_recv]);
+                    let c_strict = terms.cmp(lt, last_recv, val);
+                    out.push(terms.implies(p_strict, c_strict));
+                }
+                let p_head = terms.and(&[some, head_known, nondec]);
+                let c_head = terms.cmp(le, head_val, val);
+                out.push(terms.implies(p_head, c_head));
             }
         }
         out.extend(self.shared_out(world, terms, state));
@@ -555,7 +690,7 @@ impl Mail {
     }
 
     /// What the network holds of and for one process, which facts read as if they were its locals.
-    pub fn about(&self, world: &World, terms: &mut Terms, state: &State, slot: usize) -> Vec<(String, T)> {
+    pub fn about(&self, world: &World, terms: &mut Terms, state: &State, slot: usize) -> Vec<(String, T, bool)> {
         let me = &state.slots[slot];
         let (set, index) = (me.set, me.index);
         let mine = terms.bv(8, set as u64);
@@ -569,7 +704,7 @@ impl Mail {
             };
             if known {
                 let v = self.read(world, terms, state, k, &[index, mine, index]);
-                out.push((self.beside(world, k), v));
+                out.push((self.beside(world, k), v, false));
             }
         }
         for (k, b) in self.behind.iter().enumerate() {
@@ -580,8 +715,35 @@ impl Mail {
             for (side, is) in [(Side::Sender, f.senders.contains(&set)), (Side::Receiver, f.to == set)] {
                 if is {
                     let mine = |terms: &mut Terms, from: usize, to: usize| terms.bool(slot == if side == Side::Sender { from } else { to });
-                    out.push((self.line_beside(world, k, side), self.some_behind(world, terms, state, k, &mine)));
+                    out.push((self.line_beside(world, k, side), self.some_behind(world, terms, state, k, &mine), false));
                 }
+            }
+        }
+        let single = |terms: &Terms, s: usize| {
+            let (lo, hi) = (world.procs[s].lo, world.procs[s].hi);
+            (!world.procs[s].symbolic && terms.as_bv(lo).zip(terms.as_bv(hi)).is_some_and(|(l, h)| l.checked_add(1) == Some(h))).then_some(lo)
+        };
+        for (k, m) in self.mono.iter().enumerate() {
+            let f = &self.families[m.family];
+            if f.senders.len() != 1 {
+                continue;
+            }
+            let s = f.senders[0];
+            let from_single = (set == f.to).then(|| single(terms, s)).flatten();
+            let to_single = (set == s).then(|| single(terms, f.to)).flatten();
+            let mut add = |terms: &mut Terms, side: &str, ch: [T; HEADER], slots: &[&str]| {
+                for slot_kind in slots {
+                    let v = self.mono_val(terms, state, world, k, slot_kind, &ch);
+                    out.push((format!("__{} by {side}", self.mono_name(world, k, slot_kind)), v, m.signed));
+                }
+            };
+            if let Some(from_idx) = from_single {
+                let s_bv = terms.bv(8, s as u64);
+                add(terms, "receiver", [index, s_bv, from_idx], &["has_recv", "last_recv", "head_val", "nondec", "strict"]);
+            }
+            if let Some(to_idx) = to_single {
+                let s_bv = terms.bv(8, s as u64);
+                add(terms, "sender", [to_idx, s_bv, index], &["has_sent", "last_sent", "head_val", "nondec", "strict"]);
             }
         }
         out
@@ -623,6 +785,16 @@ impl Mail {
                 _ => false,
             });
             if ordered {
+                out.insert(f);
+                continue;
+            }
+            let mono = self.mono.iter().enumerate().filter(|(_, m)| m.family == f).any(|(k, _)| {
+                MONO_SLOTS.iter().any(|slot_kind| match state.globals.get(&self.mono_name(world, k, slot_kind)) {
+                    Some(Val::Map(t)) => free.contains(t),
+                    _ => false,
+                })
+            });
+            if mono {
                 out.insert(f);
             }
         }
@@ -1189,6 +1361,40 @@ impl<'w> Eval<'w> {
         };
         let yes = self.terms.bool(true);
         let zero = self.terms.bv(64, 0);
+        let lost = self.terms.eq(copies, zero);
+        let not_lost = self.terms.not(lost);
+        let arrives = self.terms.and(&[when, not_lost]);
+        for (k, m) in mail.mono.iter().enumerate().filter(|(_, m)| m.family == family) {
+            let dup = mail.families[family].copies.contains(&2);
+            let ch = &key[..HEADER];
+            let val = key[m.part];
+            let before_cnt = mail.between(self.terms, &self.state, world, family, key);
+            let was_empty = before_cnt.map(|c| self.terms.eq(c, zero));
+            let cur_has_sent = mail.mono_val(self.terms, &self.state, world, k, "has_sent", ch);
+            let cur_last_sent = mail.mono_val(self.terms, &self.state, world, k, "last_sent", ch);
+            let cur_nondec = mail.mono_val(self.terms, &self.state, world, k, "nondec", ch);
+            let cur_strict = mail.mono_val(self.terms, &self.state, world, k, "strict", ch);
+            let cur_head_known = mail.mono_val(self.terms, &self.state, world, k, "head_known", ch);
+            let cur_head_val = mail.mono_val(self.terms, &self.state, world, k, "head_val", ch);
+            let (le_op, lt_op) = if m.signed { ("bvsle", "bvslt") } else { ("bvule", "bvult") };
+            let ge = self.terms.cmp(le_op, cur_last_sent, val);
+            let gt = self.terms.cmp(lt_op, cur_last_sent, val);
+            let not_has_sent = self.terms.not(cur_has_sent);
+            let ge_or_first = self.terms.or(&[not_has_sent, ge]);
+            let gt_or_first = self.terms.or(&[not_has_sent, gt]);
+            let next_nondec = self.terms.and(&[cur_nondec, ge_or_first]);
+            let next_strict = if dup { self.terms.bool(false) } else { self.terms.and(&[cur_strict, gt_or_first]) };
+            let (next_head_known, next_head_val) = match was_empty {
+                Some(empty) => (self.terms.ite(empty, yes, cur_head_known), self.terms.ite(empty, val, cur_head_val)),
+                None => (self.terms.bool(false), cur_head_val),
+            };
+            self.set_mono(k, ch, "nondec", arrives, next_nondec);
+            self.set_mono(k, ch, "strict", arrives, next_strict);
+            self.set_mono(k, ch, "last_sent", arrives, val);
+            self.set_mono(k, ch, "has_sent", arrives, yes);
+            self.set_mono(k, ch, "head_known", arrives, next_head_known);
+            self.set_mono(k, ch, "head_val", arrives, next_head_val);
+        }
         for (k, b) in mail.behind.iter().enumerate().filter(|(_, b)| b.later == family) {
             let Some(before) = mail.between(self.terms, &self.state, world, b.earlier, key) else { continue };
             let (lost, none) = (self.terms.eq(copies, zero), self.terms.eq(before, zero));
@@ -1229,6 +1435,14 @@ impl<'w> Eval<'w> {
         let name = self.world.mail.line(self.world, k);
         let Val::Map(map) = self.state.globals[&name] else { unreachable!("an order is a map") };
         let put = self.terms.put(map, &key[..HEADER], may);
+        let map = self.terms.ite(when, put, map);
+        self.state.globals.insert(name, Val::Map(map));
+    }
+
+    fn set_mono(&mut self, k: usize, channel: &[T], slot_kind: &str, when: T, val: T) {
+        let name = self.world.mail.mono_name(self.world, k, slot_kind);
+        let Val::Map(map) = self.state.globals[&name] else { unreachable!("a mono tracker is a map") };
+        let put = self.terms.put(map, channel, val);
         let map = self.terms.ite(when, put, map);
         self.state.globals.insert(name, Val::Map(map));
     }
@@ -1330,10 +1544,49 @@ impl<'w> Eval<'w> {
             let this = self.terms.and(&[took, *here]);
             when.push(self.terms.implies(this, first));
         }
+        let mut defer_mono: BTreeSet<usize> = BTreeSet::new();
+        let mut checked_defer: BTreeMap<usize, bool> = BTreeMap::new();
+        for (k, m) in world.mail.mono.iter().enumerate().filter(|(_, m)| world.mail.families[m.family].to == mine) {
+            let deferrable = match checked_defer.get(&m.family) {
+                Some(&d) => d,
+                None => {
+                    let d = self.deferrable(m.family, defers, line)?;
+                    checked_defer.insert(m.family, d);
+                    d
+                }
+            };
+            if deferrable {
+                defer_mono.insert(m.family);
+                continue;
+            }
+            let Some((_, key, here)) = keys.iter().find(|(family, ..)| *family == m.family) else { continue };
+            let dup = world.mail.families[m.family].copies.contains(&2);
+            let ch = &key[..HEADER];
+            let val = key[m.part];
+            let head_known = world.mail.mono_val(self.terms, &self.state, world, k, "head_known", ch);
+            let head_val = world.mail.mono_val(self.terms, &self.state, world, k, "head_val", ch);
+            let nondec = world.mail.mono_val(self.terms, &self.state, world, k, "nondec", ch);
+            let strict = world.mail.mono_val(self.terms, &self.state, world, k, "strict", ch);
+            let has_recv = world.mail.mono_val(self.terms, &self.state, world, k, "has_recv", ch);
+            let last_recv = world.mail.mono_val(self.terms, &self.state, world, k, "last_recv", ch);
+            let (le_op, lt_op) = if m.signed { ("bvsle", "bvslt") } else { ("bvule", "bvult") };
+            let this = self.terms.and(&[took, *here]);
+            let p_head = self.terms.and(&[this, head_known]);
+            let c_head = self.terms.eq(val, head_val);
+            when.push(self.terms.implies(p_head, c_head));
+            let p_nondec = self.terms.and(&[this, nondec, has_recv]);
+            let c_nondec = self.terms.cmp(le_op, last_recv, val);
+            when.push(self.terms.implies(p_nondec, c_nondec));
+            if !dup {
+                let p_strict = self.terms.and(&[this, strict, has_recv]);
+                let c_strict = self.terms.cmp(lt_op, last_recv, val);
+                when.push(self.terms.implies(p_strict, c_strict));
+            }
+        }
         self.path.clone_from(when);
         for (k, key, here) in keys {
             let when = self.terms.and(&[took, here]);
-            self.consume(k, &key, when);
+            self.consume(k, &key, when, &defer_mono);
         }
         self.incoming = Some(Incoming { took, from, message });
         Ok(Arrival { took, to: my_index, choices })
@@ -1382,7 +1635,7 @@ impl<'w> Eval<'w> {
         Ok(out)
     }
 
-    fn consume(&mut self, family: usize, key: &[T], when: T) {
+    fn consume(&mut self, family: usize, key: &[T], when: T, defer_mono: &BTreeSet<usize>) {
         let world = self.world;
         let mail = &world.mail;
         let (yes, one) = (self.terms.bool(true), self.terms.bv(64, 1));
@@ -1415,6 +1668,17 @@ impl<'w> Eval<'w> {
             let none = self.terms.eq(left, zero);
             let when = self.terms.and(&[when, none]);
             self.line_up(k, key, when, no);
+        }
+        let ch = &key[..HEADER];
+        for (k, m) in mail.mono.iter().enumerate().filter(|(_, m)| m.family == family) {
+            self.set_mono(k, ch, "head_known", when, no);
+            self.set_mono(k, ch, "has_recv", when, yes);
+            if defer_mono.contains(&family) {
+                self.set_mono(k, ch, "nondec", when, no);
+                self.set_mono(k, ch, "strict", when, no);
+            } else {
+                self.set_mono(k, ch, "last_recv", when, key[m.part]);
+            }
         }
     }
 

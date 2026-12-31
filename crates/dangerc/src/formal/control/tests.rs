@@ -3493,3 +3493,63 @@ invariant x_bound: x <= 2;
         assert!(hint.contains("largest subterm: `branchy` at line 7 (42 terms)"), "unexpected hint: {hint}");
     }
 }
+
+#[test]
+fn ordered_mailbox_proves_same_kind_fifo_and_rising_numbers() {
+    if !live_z3() {
+        return;
+    }
+    let two_msgs = |kind: &str| {
+        format!(
+            "#[derive(Clone, Copy)]\n\
+             enum Msg {{ Data {{ n: u8 }} }}\n\
+             shared first: u8 = 0;\n\
+             proc a {{ send to b: Msg::Data {{ n: 1 }}; send to b: Msg::Data {{ n: 2 }}; }}\n\
+             proc b mailbox<Msg>{kind} {{\n\
+                 receive {{ Msg::Data {{ n }} => {{ store first = n; }} }}\n\
+                 receive {{ Msg::Data {{ n }} => {{}} }}\n\
+             }}\n\
+             invariant first_not_two: first != 2;"
+        )
+    };
+    assert!(proves(&two_msgs(""), &[]), "default ordered mailbox must prove first != 2");
+    assert!(!proves(&two_msgs("(unordered)"), &[]), "unordered mailbox must not prove first != 2");
+
+    let rising = |kind: &str, first_n: u8, second_n: u8| {
+        format!(
+            "#[derive(Clone, Copy)]\n\
+             enum Msg {{ Data {{ n: u8 }} }}\n\
+             proc a {{ send to b: Msg::Data {{ n: {first_n} }}; send to b: Msg::Data {{ n: {second_n} }}; }}\n\
+             proc b mailbox<Msg>{kind} {{\n\
+                 let mut prev: u8 = 0;\n\
+                 loop {{\n\
+                     receive {{ Msg::Data {{ n }} => {{ assert!(n > prev); prev = n; }} }}\n\
+                 }}\n\
+             }}\n\
+             invariant ok: true;"
+        )
+    };
+    assert_eq!(settled(&rising("", 1, 2), "panic"), "whole");
+    assert_ne!(settled(&rising("(unordered)", 1, 2), "panic"), "whole");
+    assert_ne!(settled(&rising("", 2, 1), "panic"), "whole");
+
+    let rising_loop = r#"
+#[derive(Clone, Copy)]
+enum Msg { Data { n: u8 } }
+proc a {
+    let mut k: u8 = 1;
+    while k < 10 {
+        send to b: Msg::Data { n: k };
+        k += 1;
+    }
+}
+proc b mailbox<Msg> {
+    let mut prev: u8 = 0;
+    loop {
+        receive { Msg::Data { n } => { assert!(n > prev); prev = n; } }
+    }
+}
+invariant ok: true;
+"#;
+    assert_eq!(settled(rising_loop, "panic"), "whole");
+}
