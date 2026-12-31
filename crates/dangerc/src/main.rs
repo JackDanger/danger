@@ -17,6 +17,7 @@ mod deprecations;
 mod diag;
 mod win64_validate;
 mod diagnose;
+mod discipline;
 mod endless;
 mod demo;
 mod formal;
@@ -703,6 +704,7 @@ impl Source {
         let display = file.display().to_string();
         let mut program = parsed(&text, file).map_err(|e| located(&display, &text, e))?;
         deprecations::record(&display, &program.deprecations);
+        discipline::record(&display, &program);
         if let Some(only) = ONLY.get() {
             keep_only(&mut program, only).map_err(|why| format!("{display}: {why}"))?;
         }

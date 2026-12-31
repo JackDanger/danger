@@ -19,7 +19,7 @@ fn own_args() -> impl Iterator<Item = String> {
 
 /// Prints the report of a command, whole, in brief, or as SARIF 2.1.0.
 pub(crate) fn emit(report: &str) {
-    let report = crate::deprecations::inject_json(report);
+    let report = crate::discipline::inject_json(&crate::deprecations::inject_json(report));
     if own_args().any(|a| a == "--sarif") {
         println!("{}", super::sarif::render(&report));
     } else if own_args().any(|a| a == "--brief") {

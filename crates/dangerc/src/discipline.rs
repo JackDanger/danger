@@ -1,0 +1,942 @@
+//! The lock discipline of a model of a host process: what a `shared` lock says beyond its level, and
+//! `danger locks`, which ties the discipline to a C++ build.
+//!
+//! - `shared parts: [Mutex<T>; N] level 4 ascending = ..;` lets a thread hold several elements of
+//!   one array at once, taken in ascending index order. Without `ascending`, a leveled array is held
+//!   one element at a time, as two locks of one level are.
+//! - `shared lanes: Semaphore level 3 = 16;` is a count of free units under a lock. `acquire lanes
+//!   { .. }` (or `acquire lanes(K) { .. }`) waits for K units, holds them for the block and gives them
+//!   back. The wait is a leveled acquisition: legal under locks of higher levels only.
+//! - `effect put(..) by S3.put blocking;` says the host's call may take unbounded time. No leveled
+//!   lock or semaphore is held across it, unless the lock lists it:
+//!   `shared merge: Mutex<()> level 9 held across put "a merge uploads its part under it" = ();`.
+//! - `#[host("partition->mutex")]` names the C++ object a lock stands for, in the header that
+//!   `danger locks --header` writes.
+//!
+//! `sema` checks these rules at compile time. The order of every acquisition is then a strictly
+//! decreasing key `(level, -index)` along each thread's held set, so no set of threads waits for one
+//! another, for any number of threads, elements or units (the argument is in `docs/syntax-v3.md`,
+//! S6). `danger locks FILE.dg --trace T.jsonl` holds what a host build did against the same rules.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+use std::path::Path;
+use std::process::ExitCode;
+
+use crate::ast::{Program, Rhs, Shared, SharedKind, Stmt, StmtKind, Tokens};
+use crate::diag::{Error, Result};
+use crate::lexer::{render, Kind, Token};
+use crate::sugar::toks;
+
+/// The guard of the lock that takes a semaphore's units, and of the one that gives them back.
+pub const ACQUIRE: &str = "__dg_acquire_";
+pub const RELEASE: &str = "__dg_release_";
+/// The local that holds how many units an `acquire` takes.
+const UNITS: &str = "__dg_units_";
+
+/// `held across E, .. "WHY"`: the blocking effects a lock may be held across, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Across {
+    pub effects: Vec<String>,
+    pub reason: String,
+    pub line: u32,
+}
+
+/// What one `shared` declaration says after its level.
+#[derive(Debug, Default)]
+pub struct Rules {
+    ascending: bool,
+    across: Option<Across>,
+    semaphore: bool,
+    pub host: Option<String>,
+}
+
+impl Rules {
+    /// The words between `level N` and `=`.
+    pub fn read(tokens: &[Token], line: u32) -> Result<Rules> {
+        let bad = || {
+            Error::at(line, "after its level a lock takes `ascending` (an array whose elements nest in ascending index order) or `held across EFFECT, .. \"WHY\"` (the blocking effects it may be held across)")
+        };
+        let mut rules = Rules::default();
+        let mut i = 0;
+        while i < tokens.len() {
+            if tokens[i].is("ascending") && !rules.ascending {
+                rules.ascending = true;
+                i += 1;
+            } else if tokens[i].is("held") && tokens.get(i + 1).is_some_and(|t| t.is("across")) && rules.across.is_none() {
+                i += 2;
+                let mut effects = Vec::new();
+                loop {
+                    let Some(name) = tokens.get(i).filter(|t| t.is_ident()) else { return Err(bad()) };
+                    effects.push(name.text.clone());
+                    i += 1;
+                    if !tokens.get(i).is_some_and(|t| t.is(",")) {
+                        break;
+                    }
+                    i += 1;
+                }
+                let reason = tokens.get(i).filter(|t| t.kind == Kind::Literal && t.text.starts_with('"')).ok_or_else(|| {
+                    Error::at(line, "`held across` ends with a string that says why the lock is held across those effects: `held across put \"a merge uploads under it\"`")
+                })?;
+                let reason = reason.text.trim_matches('"').to_string();
+                if reason.trim().is_empty() {
+                    return Err(Error::at(line, "the reason after `held across` is empty: say why the lock is held across those effects"));
+                }
+                rules.across = Some(Across { effects, reason, line });
+                i += 1;
+            } else {
+                return Err(bad());
+            }
+        }
+        Ok(rules)
+    }
+
+    /// Whether the type is `Semaphore`, which notes it.
+    pub fn semaphore(&mut self, ty: &[Token]) -> bool {
+        self.semaphore = matches!(ty, [t] if t.is("Semaphore"));
+        self.semaphore
+    }
+}
+
+/// `#[host("NAME")]`: the C++ name of a lock.
+pub fn host_attribute(group: &[Token]) -> Option<String> {
+    match group {
+        [hash, open, word, l, name, r, close] if hash.is("#") && open.is("[") && word.is("host") && l.is("(") && r.is(")") && close.is("]") && name.text.starts_with('"') => {
+            Some(name.text.trim_matches('"').to_string())
+        }
+        _ => None,
+    }
+}
+
+/// The discipline of every lock of a program.
+#[derive(Debug, Clone, Default)]
+pub struct Discipline {
+    /// The arrays of locks whose elements nest in ascending index order.
+    pub ascending: BTreeSet<String>,
+    /// The locks that may be held across some blocking effects.
+    pub across: BTreeMap<String, Across>,
+    /// Each `Semaphore`, with its capacity.
+    pub semaphores: BTreeMap<String, Tokens>,
+    /// The C++ name of a lock, where it is not the lock's own.
+    pub host: BTreeMap<String, String>,
+}
+
+impl Discipline {
+    pub fn declare(&mut self, shared: &Shared, rules: Rules) -> Result<()> {
+        let name = &shared.name;
+        let array = matches!(shared.kind, SharedKind::Mutex { len: Some(_), .. });
+        if rules.ascending {
+            if !array || rules.semaphore {
+                return Err(Error::at(shared.line, format!("`{name}`: only an array of locks is `ascending`")));
+            }
+            if shared.level.is_none() {
+                return Err(Error::at(shared.line, format!("`{name}`: `ascending` orders the elements within a level: give the array a level first")));
+            }
+            self.ascending.insert(name.clone());
+        }
+        if let Some(across) = rules.across {
+            if shared.level.is_none() {
+                return Err(Error::at(shared.line, format!("`{name}` has no level, so no rule keeps it from being held across a blocking effect: `held across` needs a level")));
+            }
+            self.across.insert(name.clone(), across);
+        }
+        if rules.semaphore {
+            if shared.init.is_empty() {
+                return Err(Error::at(shared.line, format!("`{name}`: a `Semaphore` starts with its capacity: `= 16;`")));
+            }
+            if let Some(cap) = literal(&shared.init) {
+                if cap == 0 {
+                    return Err(Error::at(shared.line, format!("`{name}`: a `Semaphore` of no units can never be acquired")));
+                }
+            }
+            self.semaphores.insert(name.clone(), shared.init.clone());
+        }
+        if let Some(host) = rules.host {
+            self.host.insert(name.clone(), host);
+        }
+        Ok(())
+    }
+
+    /// Whether `lock` may be held across the blocking effect `effect`.
+    pub fn held_across(&self, lock: &str, effect: &str) -> bool {
+        self.across.get(lock).is_some_and(|a| a.effects.iter().any(|e| e == effect))
+    }
+}
+
+/// The value of an integer literal, or of one in parentheses.
+pub fn literal(tokens: &[Token]) -> Option<u64> {
+    match tokens {
+        [t] if t.kind == Kind::Literal => {
+            let digits: String = t.text.chars().take_while(|c| c.is_ascii_digit() || *c == '_').filter(|c| *c != '_').collect();
+            digits.parse().ok()
+        }
+        [open, inner @ .., close] if open.is("(") && close.is(")") => literal(inner),
+        _ => None,
+    }
+}
+
+fn plain(line: u32, source: &str, kind: StmtKind) -> Stmt {
+    Stmt { line, source: source.into(), kind }
+}
+
+/// `acquire POOL(UNITS) { BODY }` as the statements the rest of the compiler knows: a lock that waits
+/// until the units are free and takes them, the body, and a lock that gives them back. `sema` knows
+/// the pair by its guards' names.
+pub fn acquire(pool: &str, units: Tokens, body: Vec<Stmt>, n: usize, line: u32) -> Result<Vec<Stmt>> {
+    if units.is_empty() {
+        return Err(Error::at(line, format!("`acquire {pool}()` takes no units: write `acquire {pool} {{ .. }}` for one")));
+    }
+    let (take, give, count) = (format!("{ACQUIRE}{n}"), format!("{RELEASE}{n}"), format!("{UNITS}{n}"));
+    let mut cast = toks("(", line);
+    cast.extend(units);
+    cast.extend(toks(") as u64", line));
+    let count_let = plain(line, "", StmtKind::Let { name: count.clone(), ty: Some(toks("u64", line)), mutable: false, aux: false, rhs: Rhs::Expr(cast) });
+    let rust = |text: &str| plain(line, "", StmtKind::Rust(toks(text, line)));
+    let positive = rust(&format!("assert!({count} > 0, \"`acquire {pool}` takes no units\");"));
+    let taken = plain(
+        line,
+        &format!("acquire {pool}"),
+        StmtKind::Lock { guard: take.clone(), lock: pool.into(), index: None, until: Some(toks(&format!("*{take} >= {count}"), line)), body: vec![rust(&format!("*{take} -= {count};"))] },
+    );
+    let given = plain(line, &format!("release {pool}"), StmtKind::Lock { guard: give.clone(), lock: pool.into(), index: None, until: None, body: vec![rust(&format!("*{give} += {count};"))] });
+    Ok(vec![count_let, positive, plain(line, "", StmtKind::Block(vec![taken, plain(line, "", StmtKind::Block(body)), given]))])
+}
+
+/// The pool and the units of a block that `acquire` wrote, with its body.
+pub fn acquired(body: &[Stmt]) -> Option<(&str, &str, &[Stmt])> {
+    let [Stmt { kind: StmtKind::Lock { guard, lock, until: Some(_), .. }, .. }, Stmt { kind: StmtKind::Block(held), .. }, Stmt { kind: StmtKind::Lock { guard: back, .. }, .. }] = body else { return None };
+    let n = guard.strip_prefix(ACQUIRE)?;
+    (back.strip_prefix(RELEASE) == Some(n)).then_some((lock.as_str(), n, held.as_slice()))
+}
+
+/// The units local of the `acquire` numbered `n`.
+pub fn units_local(n: &str) -> String {
+    format!("{UNITS}{n}")
+}
+
+/// Each `held across` names effects of the program that are `blocking`, and each `#[host]` a lock.
+pub fn check_declarations(program: &Program) -> Result<()> {
+    for (lock, across) in &program.discipline.across {
+        for name in &across.effects {
+            match program.effects.iter().find(|e| &e.name == name) {
+                None => return Err(Error::at(across.line, format!("`{lock}` is `held across {name}`, and no effect of that name is declared"))),
+                Some(e) if !e.blocking => {
+                    return Err(Error::at(across.line, format!("`{lock}` is `held across {name}`, which is not `blocking`: nothing needs the exception")))
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `(EXPR) as usize` (or `as u64`) as `EXPR`.
+pub fn uncast(tokens: &[Token]) -> Tokens {
+    match tokens {
+        [open, inner @ .., close, r#as, _] if open.is("(") && close.is(")") && r#as.is("as") && crate::rename::group_end(tokens, 0) == tokens.len() - 2 => inner.to_vec(),
+        _ => tokens.to_vec(),
+    }
+}
+
+/// The conjuncts of a condition, split at each `&&` outside brackets. A `let` condition has none.
+pub fn conjuncts(cond: &[Token]) -> Vec<Tokens> {
+    if cond.first().is_some_and(|t| t.is("let")) || cond.iter().any(|t| t.is("||")) {
+        return Vec::new();
+    }
+    crate::sugar::split_top(cond, "&&").into_iter().filter(|c| !c.is_empty()).collect()
+}
+
+fn same(a: &[Token], b: &[Token]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.text == y.text)
+}
+
+/// Whether `inner` is evidently greater than `outer`: two literals, `OUTER + K` with a literal
+/// `K > 0`, or a fact `OUTER < INNER` (or `INNER > OUTER`) of an `if` around both.
+pub fn evidently_below(outer: &[Token], inner: &[Token], facts: &[Tokens]) -> bool {
+    if let (Some(a), Some(b)) = (literal(outer), literal(inner)) {
+        return a < b;
+    }
+    if let [head @ .., plus, k] = inner {
+        if plus.is("+") && same(head, outer) && literal(std::slice::from_ref(k)).is_some_and(|k| k > 0) {
+            return true;
+        }
+    }
+    let strip = |t: &[Token]| -> Tokens {
+        match t {
+            [open, inner @ .., close] if open.is("(") && close.is(")") && crate::rename::group_end(t, 0) == t.len() => inner.to_vec(),
+            _ => t.to_vec(),
+        }
+    };
+    facts.iter().any(|fact| {
+        let at = |op: &str| fact.iter().position(|t| t.is(op) && t.kind == Kind::Punct);
+        match (at("<"), at(">")) {
+            (Some(k), None) => same(&strip(&fact[..k]), &strip(outer)) && same(&strip(&fact[k + 1..]), &strip(inner)),
+            (None, Some(k)) => same(&strip(&fact[..k]), &strip(inner)) && same(&strip(&fact[k + 1..]), &strip(outer)),
+            _ => false,
+        }
+    })
+}
+
+/// Whether a statement of `body` may change a name that `expr` reads: it assigns it, binds it again,
+/// or lends it mutably. Conservative: it does not ask where.
+pub fn rebinds(body: &[Stmt], expr: &[Token]) -> bool {
+    let names: BTreeSet<&str> = expr.iter().filter(|t| t.is_ident()).map(|t| t.text.as_str()).collect();
+    if names.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    crate::ast::walk(body, &mut |s| {
+        let mut bound: Vec<String> = Vec::new();
+        match &s.kind {
+            StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } | StmtKind::For { var: name, .. } | StmtKind::Lock { guard: name, .. } => bound.push(name.clone()),
+            StmtKind::Match { arms, .. } => bound.extend(arms.iter().flat_map(|(head, _)| crate::rename::binders(head))),
+            StmtKind::Receive { arms, .. } => bound.extend(arms.iter().flat_map(|a| crate::rename::binders(&a.pattern))),
+            _ => {}
+        }
+        if bound.iter().any(|b| names.contains(b.as_str())) {
+            changed = true;
+        }
+        for tokens in s.tokens() {
+            for (i, t) in tokens.iter().enumerate() {
+                if !t.is_ident() || !names.contains(t.text.as_str()) {
+                    continue;
+                }
+                let before = i.checked_sub(1).map(|j| tokens[j].text.as_str());
+                let after = tokens.get(i + 1).map(|n| n.text.as_str());
+                let assigned = after.is_some_and(|a| ["=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>="].contains(&a));
+                let rebound = matches!(before, Some("let" | "mut" | "|" | "for" | "ref" | "@"))
+                    || tokens.iter().take(i).any(|t| t.is("let") || t.is("|"));
+                if (assigned && !matches!(before, Some("." | "::"))) || rebound {
+                    changed = true;
+                }
+            }
+        }
+    });
+    changed
+}
+
+// ---------------------------------------------------------------------------------------------
+// The exceptions in every answer.
+
+fn exceptions() -> &'static std::sync::Mutex<Vec<(String, String, Across)>> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<Vec<(String, String, Across)>>> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Notes each `held across` of a program that a command reads: on stderr once, and in its JSON.
+pub(crate) fn record(file: &str, program: &Program) {
+    let mut list = exceptions().lock().unwrap_or_else(|e| e.into_inner());
+    for (lock, across) in &program.discipline.across {
+        if list.iter().any(|(f, l, a)| f == file && l == lock && a == across) {
+            continue;
+        }
+        eprintln!("note: {file}:{}: `{lock}` may be held across blocking {}: {}", across.line, across.effects.iter().map(|e| format!("`{e}`")).collect::<Vec<_>>().join(", "), across.reason);
+        list.push((file.to_owned(), lock.clone(), across.clone()));
+    }
+}
+
+/// `report` with `"held_across":[..]`, the exceptions of the programs read, when there are any.
+pub(crate) fn inject_json(report: &str) -> String {
+    let list = exceptions().lock().unwrap_or_else(|e| e.into_inner());
+    let trimmed = report.trim();
+    if list.is_empty() || !trimmed.starts_with('{') || !trimmed.ends_with('}') || trimmed.contains("\"held_across\":") {
+        return report.to_owned();
+    }
+    let q = crate::cli::quoted;
+    let entries: Vec<String> = list.iter().map(|(file, lock, a)| exception_json(Some(file), lock, a)).collect();
+    let _ = q;
+    let sep = if trimmed == "{}" { "" } else { "," };
+    format!("{}{sep}\"held_across\":[{}]}}", &trimmed[..trimmed.len() - 1], entries.join(","))
+}
+
+fn exception_json(file: Option<&str>, lock: &str, a: &Across) -> String {
+    let q = crate::cli::quoted;
+    let file = file.map(|f| format!("\"file\":{},", q(f))).unwrap_or_default();
+    format!(
+        "{{{file}\"line\":{},\"lock\":{},\"effects\":[{}],\"reason\":{}}}",
+        a.line,
+        q(lock),
+        a.effects.iter().map(|e| q(e)).collect::<Vec<_>>().join(","),
+        q(&a.reason)
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// The table: every lock, its rules, and what the processes do with them.
+
+/// One lock as `danger locks` lists it.
+#[derive(Debug, Clone)]
+pub struct Lock {
+    pub name: String,
+    pub kind: &'static str,
+    pub level: Option<u32>,
+    pub ascending: bool,
+    pub capacity: Option<String>,
+    pub across: Option<Across>,
+    pub host: String,
+    pub line: u32,
+}
+
+/// What the processes of a model do with the locks, read from their code.
+#[derive(Debug, Default)]
+pub struct Uses {
+    /// A lock taken while another is held: outer, inner, the process and the line.
+    pub nested: BTreeSet<(String, String, String, u32)>,
+    /// A blocking effect called while a lock is held that says `held across` it.
+    pub across: BTreeSet<(String, String, String, u32)>,
+    /// Each `acquire`: the semaphore, the process, its units as written, and the line.
+    pub acquires: Vec<(String, String, String, u32)>,
+}
+
+pub fn locks(program: &Program) -> Vec<Lock> {
+    let d = &program.discipline;
+    program
+        .shared
+        .iter()
+        .filter_map(|s| {
+            let SharedKind::Mutex { len, .. } = &s.kind else { return None };
+            let semaphore = d.semaphores.contains_key(&s.name);
+            let kind = if semaphore { "semaphore" } else if len.is_some() { "array" } else { "mutex" };
+            Some(Lock {
+                name: s.name.clone(),
+                kind,
+                level: s.level,
+                ascending: d.ascending.contains(&s.name),
+                capacity: d.semaphores.get(&s.name).map(|c| render(c)),
+                across: d.across.get(&s.name).cloned(),
+                host: d.host.get(&s.name).cloned().unwrap_or_else(|| s.name.clone()),
+                line: s.line,
+            })
+        })
+        // The lock of a spec's state is the checker's, not the host's.
+        .filter(|l| !program.effects.iter().any(|e| e.spec == l.name))
+        .collect()
+}
+
+pub fn uses(program: &Program) -> Uses {
+    let mut uses = Uses::default();
+    for proc in &program.procs {
+        let mut held = Vec::new();
+        visit(program, &proc.name, &proc.body, &mut held, &mut uses);
+    }
+    uses
+}
+
+fn visit(program: &Program, proc: &str, body: &[Stmt], held: &mut Vec<String>, uses: &mut Uses) {
+    for s in body {
+        if let StmtKind::Block(inner) = &s.kind {
+            if let Some((pool, n, hold)) = acquired(inner) {
+                let units = body.iter().find_map(|u| match &u.kind {
+                    StmtKind::Let { name, rhs: Rhs::Expr(e), .. } if *name == units_local(n) => Some(render(&uncast(e))),
+                    _ => None,
+                });
+                uses.acquires.push((pool.to_owned(), proc.to_owned(), units.unwrap_or_else(|| "1".into()), s.line));
+                if let Some(outer) = held.last() {
+                    uses.nested.insert((outer.clone(), pool.to_owned(), proc.to_owned(), s.line));
+                }
+                held.push(pool.to_owned());
+                visit(program, proc, hold, held, uses);
+                held.pop();
+                continue;
+            }
+        }
+        if let StmtKind::Lock { lock, body: inner, .. } = &s.kind {
+            if let Some(effect) = program.effects.iter().find(|e| e.spec == *lock && mentions(inner, &format!("__dg_eff_{}_take", e.name))) {
+                if effect.blocking {
+                    for h in held.iter().filter(|h| program.discipline.held_across(h, &effect.name)) {
+                        uses.across.insert((h.clone(), effect.name.clone(), proc.to_owned(), s.line));
+                    }
+                }
+                continue;
+            }
+            if let Some(outer) = held.last() {
+                uses.nested.insert((outer.clone(), lock.clone(), proc.to_owned(), s.line));
+            }
+            held.push(lock.clone());
+            visit(program, proc, inner, held, uses);
+            held.pop();
+            continue;
+        }
+        for child in s.children() {
+            visit(program, proc, child, held, uses);
+        }
+    }
+}
+
+fn mentions(body: &[Stmt], word: &str) -> bool {
+    let mut found = false;
+    crate::ast::walk(body, &mut |s| found |= s.tokens().iter().any(|t| t.iter().any(|t| t.is(word))));
+    found
+}
+
+/// How many members a process set has at the model's sizes, when its range is constant.
+fn members(program: &Program, proc: &crate::ast::Proc) -> Option<u64> {
+    let Some((_, lo, hi)) = &proc.index else { return Some(1) };
+    Some(count(program, hi)?.saturating_sub(count(program, lo)?))
+}
+
+/// The value of a constant count: an integer literal, or a `param` whose value is one.
+pub fn count(program: &Program, tokens: &[Token]) -> Option<u64> {
+    literal(tokens).or_else(|| match tokens {
+        [name] => program.params.iter().find(|p| p.name == name.text).and_then(|p| literal(&p.value)),
+        _ => None,
+    })
+}
+
+/// The most units of `pool` that all processes can hold at once, when every count is constant: each
+/// member holds at most one `acquire` of a semaphore at a time, so it holds its largest.
+pub fn demand(program: &Program, uses: &Uses, pool: &str) -> Option<u64> {
+    let mut total = 0u64;
+    for proc in &program.procs {
+        let sites: Vec<&(String, String, String, u32)> = uses.acquires.iter().filter(|a| a.0 == pool && a.1 == proc.name).collect();
+        if sites.is_empty() {
+            continue;
+        }
+        let most = sites.iter().map(|a| count(program, &crate::lexer::lex(&a.2).ok()?)).collect::<Option<Vec<u64>>>()?.into_iter().max()?;
+        total = total.checked_add(most.checked_mul(members(program, proc)?)?)?;
+    }
+    Some(total)
+}
+
+fn table_json(file: &str, program: &Program) -> String {
+    let q = crate::cli::quoted;
+    let uses = uses(program);
+    let all = locks(program);
+    let lock_json: Vec<String> = all
+        .iter()
+        .map(|l| {
+            let mut out = format!("{{\"name\":{},\"kind\":{},\"level\":{},\"host\":{},\"line\":{}", q(&l.name), q(l.kind), l.level.map_or("null".into(), |v| v.to_string()), q(&l.host), l.line);
+            if l.kind == "array" {
+                write!(out, ",\"order\":{}", q(if l.level.is_none() { "none" } else if l.ascending { "ascending" } else { "one" })).unwrap();
+            }
+            if let Some(c) = &l.capacity {
+                let d = demand(program, &uses, &l.name);
+                let cap = program.discipline.semaphores.get(&l.name).and_then(|c| count(program, c));
+                let contended = match (d, cap) {
+                    (Some(d), Some(c)) => if d > c { "true" } else { "false" }.to_string(),
+                    _ => "null".into(),
+                };
+                let users: Vec<String> = uses.acquires.iter().filter(|a| a.0 == l.name).map(|a| format!("{{\"proc\":{},\"units\":{},\"line\":{}}}", q(&a.1), q(&a.2), a.3)).collect();
+                write!(out, ",\"capacity\":{},\"demand\":{},\"contended\":{contended},\"users\":[{}]", q(c), d.map_or("null".into(), |d| d.to_string()), users.join(",")).unwrap();
+            }
+            if let Some(a) = &l.across {
+                write!(out, ",\"held_across\":{}", exception_json(None, &l.name, a)).unwrap();
+            }
+            out.push('}');
+            out
+        })
+        .collect();
+    let effects: Vec<String> = program
+        .effects
+        .iter()
+        .map(|e| format!("{{\"name\":{},\"blocking\":{},\"waits\":{},\"line\":{}}}", q(&e.name), e.blocking, e.waits, e.line))
+        .collect();
+    let nested: Vec<String> = uses.nested.iter().map(|(o, i, p, l)| format!("{{\"outer\":{},\"inner\":{},\"proc\":{},\"line\":{l}}}", q(o), q(i), q(p))).collect();
+    let across: Vec<String> = uses.across.iter().map(|(o, e, p, l)| format!("{{\"lock\":{},\"effect\":{},\"proc\":{},\"line\":{l}}}", q(o), q(e), q(p))).collect();
+    format!(
+        "{{\"version\":1,\"command\":\"locks\",\"input\":{},\"exit_code\":0,\"locks\":[{}],\"effects\":[{}],\"nested\":[{}],\"held_across_uses\":[{}]}}",
+        q(file),
+        lock_json.join(","),
+        effects.join(","),
+        nested.join(","),
+        across.join(",")
+    )
+}
+
+fn table_text(program: &Program) -> String {
+    let uses = uses(program);
+    let mut out = String::new();
+    let mut all = locks(program);
+    all.sort_by_key(|l| std::cmp::Reverse(l.level));
+    for l in &all {
+        let level = l.level.map_or("no level".to_string(), |v| format!("level {v}"));
+        let order = match (l.kind, l.level, l.ascending) {
+            ("array", Some(_), true) => ", elements in ascending index order",
+            ("array", Some(_), false) => ", one element at a time",
+            _ => "",
+        };
+        write!(out, "{}: {} {level}{order}", l.name, l.kind).unwrap();
+        if let Some(c) = &l.capacity {
+            match demand(program, &uses, &l.name) {
+                Some(d) => {
+                    let over = program.discipline.semaphores.get(&l.name).and_then(|c| count(program, c)).is_some_and(|c| d > c);
+                    write!(out, ", capacity {c}, its users hold at most {d}{}", if over { ": contended, a user may wait" } else { ": no user waits" }).unwrap()
+                }
+                None => write!(out, ", capacity {c}").unwrap(),
+            }
+        }
+        if let Some(a) = &l.across {
+            write!(out, "; held across {} (line {}: {})", a.effects.join(", "), a.line, a.reason).unwrap();
+        }
+        out.push('\n');
+    }
+    for e in program.effects.iter().filter(|e| e.blocking) {
+        writeln!(out, "effect {}: blocking", e.name).unwrap();
+    }
+    for (o, i, p, l) in &uses.nested {
+        writeln!(out, "{p}:{l}: `{i}` inside `{o}`").unwrap();
+    }
+    for (o, e, p, l) in &uses.across {
+        writeln!(out, "{p}:{l}: blocking `{e}` under `{o}`, which says `held across` it").unwrap();
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// The C++ header: the order for Clang's thread safety analysis, and the ids a host trace names.
+
+fn ident_of(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+}
+
+pub fn header(file: &str, program: &Program) -> String {
+    let all = locks(program);
+    let blocking: Vec<&crate::ast::Effect> = program.effects.iter().filter(|e| e.blocking).collect();
+    let mut out = String::new();
+    let stem = Path::new(file).file_name().map_or(file.to_string(), |f| f.to_string_lossy().into_owned());
+    writeln!(out, "// Generated by `danger locks {stem} --header`. Do not edit: change the model and generate it again.").unwrap();
+    out.push_str(
+        "//
+// DANGER_LOCK_ORDER_<lock> goes on the declaration of a mutex member, `std::mutex m DANGER_LOCK_ORDER_m;`:
+// it says the mutex is acquired after every lock of a higher level (Clang: -Wthread-safety-beta checks it).
+// DANGER_EXCLUDES_<effect> goes on the function that performs a blocking effect: no lock that may not be
+// held across it can be held at its call (Clang: -Wthread-safety). Both name members of one class; an
+// array of locks or a semaphore has no such name, and only `danger locks --trace` checks it.
+// DANGER_BLOCKING_EFFECTS(X) and DANGER_HELD_ACROSS_<lock>(X) list the effects, and lock_names,
+// lock_levels and effect_names are what a host lock trace writes.
+#pragma once
+#include <cstdint>
+
+#if defined(__clang__)
+#define DANGER_TSA_ACQUIRED_AFTER(...) __attribute__((acquired_after(__VA_ARGS__)))
+#define DANGER_TSA_EXCLUDES(...) __attribute__((locks_excluded(__VA_ARGS__)))
+#else
+#define DANGER_TSA_ACQUIRED_AFTER(...)
+#define DANGER_TSA_EXCLUDES(...)
+#endif
+
+",
+    );
+    // A scalar mutex of the host: what an attribute can name.
+    let named: Vec<&Lock> = all.iter().filter(|l| l.kind == "mutex" && l.level.is_some()).collect();
+    for l in &all {
+        let id = ident_of(&l.name);
+        let above: Vec<&str> = named.iter().filter(|h| h.level > l.level && l.level.is_some()).map(|h| h.host.as_str()).collect();
+        let level = l.level.map_or("no level".to_string(), |v| format!("level {v}"));
+        if above.is_empty() || l.kind != "mutex" {
+            writeln!(out, "#define DANGER_LOCK_ORDER_{id} /* {}, {level} */", l.kind).unwrap();
+        } else {
+            writeln!(out, "#define DANGER_LOCK_ORDER_{id} DANGER_TSA_ACQUIRED_AFTER({}) /* {level} */", above.join(", ")).unwrap();
+        }
+    }
+    out.push('\n');
+    let list = |items: Vec<String>| if items.is_empty() { String::new() } else { format!(" {}", items.join(" ")) };
+    writeln!(out, "#define DANGER_BLOCKING_EFFECTS(X){}", list(blocking.iter().map(|e| format!("X({})", e.name)).collect())).unwrap();
+    for l in &all {
+        let effects = l.across.as_ref().map(|a| a.effects.iter().map(|e| format!("X({e})")).collect()).unwrap_or_default();
+        writeln!(out, "#define DANGER_HELD_ACROSS_{}(X){}", ident_of(&l.name), list(effects)).unwrap();
+    }
+    for e in &blocking {
+        let excluded: Vec<&str> = named.iter().filter(|l| !program.discipline.held_across(&l.name, &e.name)).map(|l| l.host.as_str()).collect();
+        if excluded.is_empty() {
+            writeln!(out, "#define DANGER_EXCLUDES_{}", e.name).unwrap();
+        } else {
+            writeln!(out, "#define DANGER_EXCLUDES_{} DANGER_TSA_EXCLUDES({})", e.name, excluded.join(", ")).unwrap();
+        }
+    }
+    let q = crate::cli::quoted;
+    out.push_str("\nnamespace danger::locks\n{\n");
+    // A C++ array has at least one element: an empty table is left out.
+    let table = |out: &mut String, decl: &str, items: Vec<String>| {
+        if !items.is_empty() {
+            writeln!(out, "inline constexpr {decl}[] = {{ {} }};", items.join(", ")).unwrap();
+        }
+    };
+    writeln!(out, "enum class Lock : std::uint32_t {{ {} }};", all.iter().enumerate().map(|(k, l)| format!("{} = {k}", ident_of(&l.name))).collect::<Vec<_>>().join(", ")).unwrap();
+    table(&mut out, "const char * lock_names", all.iter().map(|l| q(&l.name)).collect());
+    out.push_str("/// UINT32_MAX: no level.\n");
+    table(&mut out, "std::uint32_t lock_levels", all.iter().map(|l| l.level.map_or("UINT32_MAX".to_string(), |v| v.to_string())).collect());
+    let effects: Vec<&crate::ast::Effect> = program.effects.iter().collect();
+    writeln!(out, "enum class Effect : std::uint32_t {{ {} }};", effects.iter().enumerate().map(|(k, e)| format!("{} = {k}", e.name)).collect::<Vec<_>>().join(", ")).unwrap();
+    table(&mut out, "const char * effect_names", effects.iter().map(|e| q(&e.name)).collect());
+    table(&mut out, "bool effect_blocking", effects.iter().map(|e| e.blocking.to_string()).collect());
+    out.push_str("}\n");
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// A host's lock trace against the rules.
+
+/// A lock or units a thread of the trace holds.
+#[derive(Debug, Clone)]
+struct Taken {
+    lock: String,
+    index: Option<u64>,
+    units: u64,
+    line: usize,
+}
+
+impl Taken {
+    fn named(&self) -> String {
+        match self.index {
+            Some(i) => format!("{}[{i}]", self.lock),
+            None => self.lock.clone(),
+        }
+    }
+}
+
+/// What a replay found.
+#[derive(Debug)]
+pub enum Replayed {
+    /// Every event keeps the rules: the events, the threads, and what is still held at the end.
+    Kept { events: usize, threads: usize, open: usize },
+    /// The first event that breaks a rule, its rule, why, and what its thread holds.
+    Broken { line: usize, thread: String, rule: &'static str, message: String, held: Vec<(String, usize)> },
+}
+
+/// Replays `text`, one JSON object per line, against the locks and effects of `program`. An error is
+/// a line that is not an event of the program's words.
+pub fn replay(program: &Program, text: &str) -> std::result::Result<Replayed, String> {
+    use crate::cargo::json::Json;
+    let all = locks(program);
+    let mut held: BTreeMap<String, Vec<Taken>> = BTreeMap::new();
+    let mut busy: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
+    let mut used: BTreeMap<String, u64> = BTreeMap::new();
+    let mut events = 0;
+    for (k, raw) in text.lines().enumerate() {
+        let line = k + 1;
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let event = Json::parse(raw).map_err(|e| format!("line {line}: {e}"))?;
+        let thread = match event.get("thread") {
+            Json::Str(s) => s.clone(),
+            Json::Number(n) => format!("{n}"),
+            _ => return Err(format!("line {line}: an event names its `thread`, a string or a number")),
+        };
+        let number = |key: &str| -> std::result::Result<Option<u64>, String> {
+            match event.get(key) {
+                Json::Null => Ok(None),
+                Json::Number(n) if *n >= 0.0 && n.fract() == 0.0 => Ok(Some(*n as u64)),
+                _ => Err(format!("line {line}: `{key}` is a whole number")),
+            }
+        };
+        let op = event.get("op").text().to_owned();
+        events += 1;
+        let mine = held.entry(thread.clone()).or_default();
+        let broken = |rule: &'static str, message: String, mine: &[Taken]| Replayed::Broken { line, thread: thread.clone(), rule, message, held: mine.iter().map(|t| (t.named(), t.line)).collect() };
+        match op.as_str() {
+            "acquire" | "release" => {
+                let name = event.get("lock").text();
+                let lock = all.iter().find(|l| l.name == name || l.host == name).ok_or_else(|| format!("line {line}: no lock `{name}` in the model"))?;
+                let index = number("index")?;
+                if (lock.kind == "array") != index.is_some() {
+                    return Err(format!("line {line}: `{}` {}", lock.name, if index.is_some() { "is not an array: an event of it has no `index`" } else { "is an array of locks: its event gives the `index`" }));
+                }
+                let units = number("n")?.unwrap_or(1);
+                if op == "release" {
+                    let Some(at) = mine.iter().rposition(|t| t.lock == lock.name && t.index == index) else {
+                        let what = Taken { lock: lock.name.clone(), index, units, line }.named();
+                        return Ok(broken("release", format!("thread {thread} releases `{what}`, which it does not hold"), mine));
+                    };
+                    let t = mine.remove(at);
+                    if lock.kind == "semaphore" {
+                        *used.entry(lock.name.clone()).or_default() -= t.units.min(used[&lock.name]);
+                    }
+                    continue;
+                }
+                let taken = Taken { lock: lock.name.clone(), index, units, line };
+                let tried = matches!(event.get("try"), Json::Bool(true));
+                if let Some(same) = mine.iter().find(|t| t.lock == lock.name && t.index == index) {
+                    if !tried {
+                        return Ok(broken("self", format!("thread {thread} takes `{}` again, which it took at line {}: it would wait for itself", taken.named(), same.line), mine));
+                    }
+                }
+                if lock.kind != "semaphore" {
+                    let other = held.iter().find(|(t, h)| **t != thread && h.iter().any(|h| h.lock == lock.name && h.index == index));
+                    if let Some((other, h)) = other {
+                        let at = h.iter().find(|h| h.lock == lock.name && h.index == index).map_or(0, |h| h.line);
+                        let mine = &held[&thread];
+                        return Ok(broken("exclusive", format!("thread {thread} takes `{}`, which thread {other} holds since line {at}: the trace has two holders of one lock", taken.named()), mine));
+                    }
+                }
+                let mine = held.get_mut(&thread).unwrap();
+                // A try never waits, so it is in no order; what it takes is held as any lock is.
+                if !tried {
+                    if let Some((message, rule)) = out_of_order(program, &all, lock, index, mine) {
+                        return Ok(broken(rule, message, mine));
+                    }
+                    if let Some((effect, began)) = busy.get(&thread).and_then(|b| b.last()) {
+                        return Ok(broken("inside-effect", format!("thread {thread} takes `{}` inside the effect `{effect}` that began at line {began}: an effect is one step of the model", taken.named()), mine));
+                    }
+                }
+                if lock.kind == "semaphore" {
+                    let cap = program.discipline.semaphores.get(&lock.name).and_then(|c| count(program, c));
+                    let now = used.entry(lock.name.clone()).or_default();
+                    *now += units;
+                    if let Some(cap) = cap {
+                        if *now > cap {
+                            let total = *now;
+                            return Ok(broken("capacity", format!("thread {thread} takes {units} of `{}`, and {total} are then out of {cap}: the host has more units than the model", lock.name), mine));
+                        }
+                    }
+                }
+                mine.push(taken);
+            }
+            "begin" | "end" => {
+                let name = event.get("effect").text();
+                let effect = program.effects.iter().find(|e| e.name == name).ok_or_else(|| format!("line {line}: no effect `{name}` in the model"))?;
+                let open = busy.entry(thread.clone()).or_default();
+                if op == "end" {
+                    match open.iter().rposition(|(e, _)| e == name) {
+                        Some(at) => {
+                            open.remove(at);
+                        }
+                        None => return Ok(broken("end", format!("thread {thread} ends the effect `{name}`, which it did not begin"), mine)),
+                    }
+                    continue;
+                }
+                open.push((name.to_owned(), line));
+                let leveled = |t: &&Taken| all.iter().find(|l| l.name == t.lock).is_some_and(|l| l.level.is_some());
+                if effect.waits {
+                    if let Some(t) = mine.iter().rev().find(leveled) {
+                        return Ok(broken("wait", format!("thread {thread} begins `{name}`, which waits, while holding `{}` (line {}): a leveled lock is not held across a wait", t.named(), t.line), mine));
+                    }
+                }
+                if effect.blocking {
+                    if let Some(t) = mine.iter().rev().filter(leveled).find(|t| !program.discipline.held_across(&t.lock, name)) {
+                        return Ok(broken(
+                            "blocking",
+                            format!("thread {thread} begins the blocking effect `{name}` while holding `{}` (line {}), which does not say `held across {name}`", t.named(), t.line),
+                            mine,
+                        ));
+                    }
+                }
+            }
+            other => return Err(format!("line {line}: `op` is acquire, release, begin or end, not `{other}`")),
+        }
+    }
+    Ok(Replayed::Kept { events, threads: held.len().max(busy.len()), open: held.values().map(Vec::len).sum() })
+}
+
+/// Why taking `lock` (at `index`) while holding `mine` breaks the order, if it does.
+fn out_of_order(program: &Program, all: &[Lock], lock: &Lock, index: Option<u64>, mine: &[Taken]) -> Option<(String, &'static str)> {
+    let level_of = |name: &str| all.iter().find(|l| l.name == name).and_then(|l| l.level);
+    for t in mine.iter().rev() {
+        let Some(outer) = level_of(&t.lock) else { continue };
+        let what = Taken { lock: lock.name.clone(), index, units: 0, line: 0 }.named();
+        match lock.level {
+            None => return Some((format!("`{what}` has no level, and is taken while holding `{}` (level {outer}, line {})", t.named(), t.line), "order")),
+            Some(inner) if inner < outer => {}
+            Some(inner) if inner == outer && t.lock == lock.name && lock.kind == "array" => {
+                if !program.discipline.ascending.contains(&lock.name) {
+                    return Some((format!("`{what}` is taken while holding `{}` (line {}): the elements of `{}` are held one at a time", t.named(), t.line, lock.name), "order"));
+                }
+                if index <= t.index {
+                    return Some((format!("`{what}` is taken while holding `{}` (line {}): `{}` is `ascending`, so a later element has a higher index", t.named(), t.line, lock.name), "order"));
+                }
+            }
+            Some(inner) => {
+                return Some((format!("`{what}` (level {inner}) is taken while holding `{}` (level {outer}, line {}): a nested lock must have a strictly lower level", t.named(), t.line), "order"))
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------------------------
+// `danger locks`.
+
+pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCode, String> {
+    let args: Vec<String> = options.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let usage = "usage: danger locks FILE.dg [--trace TRACE.jsonl] [--header OUT.h | --header -] [--json]";
+    let (mut file, mut trace, mut header_to, mut json) = (None, None, None, false);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--trace" => trace = Some(it.next().ok_or("--trace takes a file of host lock events, one JSON object per line")?.clone()),
+            "--header" => header_to = Some(it.next().ok_or("--header takes the file to write, or - for stdout")?.clone()),
+            "--json" | "--brief" => json = true,
+            a if a.starts_with('-') => return Err(format!("unknown option `{a}`. See `danger help locks`.")),
+            a => {
+                if file.replace(a.to_owned()).is_some() {
+                    return Err("danger locks takes one .dg file".into());
+                }
+            }
+        }
+    }
+    let file: String = file.ok_or(usage)?;
+    let path = Path::new(&file);
+    let program = crate::gates::load(path)?;
+    // The rules are the compiler's: a program that breaks them has no table to hold a trace against.
+    // At the model's sizes: a `model` block's values count the members of each process.
+    let mut model = program.for_model();
+    model.apply_model(None).map_err(|e| format!("{file}: {}", e.message))?;
+    crate::sema::analyze(&model).map_err(|e| format!("{file}: line {}: {}", e.line, e.message))?;
+    if let Some(to) = &header_to {
+        let text = header(&file, &program);
+        if to == "-" {
+            print!("{text}");
+        } else {
+            std::fs::write(to, text).map_err(|e| format!("cannot write {to}: {e}"))?;
+            if !json {
+                eprintln!("danger: wrote {to}");
+            }
+        }
+        if trace.is_none() {
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+    let q = crate::cli::quoted;
+    let Some(trace) = trace else {
+        if json {
+            crate::cli::brief::emit(&table_json(&file, &model));
+        } else {
+            print!("{}", table_text(&model));
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    let text = std::fs::read_to_string(&trace).map_err(|e| format!("cannot read {trace}: {e}"))?;
+    let found = match replay(&model, &text) {
+        Ok(found) => found,
+        Err(why) if json => {
+            crate::cli::brief::emit(&format!("{{\"version\":1,\"command\":\"locks\",\"input\":{},\"trace\":{},\"exit_code\":4,\"outcome\":\"invalid\",\"reason\":{}}}", q(&file), q(&trace), q(&why)));
+            return Ok(ExitCode::from(4));
+        }
+        Err(why) => return Err(format!("{trace}: {why}")),
+    };
+    match found {
+        Replayed::Kept { events, threads, open } => {
+            if json {
+                crate::cli::brief::emit(&format!(
+                    "{{\"version\":1,\"command\":\"locks\",\"input\":{},\"trace\":{},\"exit_code\":0,\"outcome\":\"kept\",\"events\":{events},\"threads\":{threads},\"held_at_end\":{open}}}",
+                    q(&file),
+                    q(&trace)
+                ));
+            } else {
+                println!("KEPT: {events} events of {threads} threads keep the lock order and the blocking rules{}", if open > 0 { format!("; {open} still held at the end") } else { String::new() });
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Replayed::Broken { line, thread, rule, message, held } => {
+            if json {
+                let held: Vec<String> = held.iter().map(|(n, l)| format!("{{\"lock\":{},\"line\":{l}}}", q(n))).collect();
+                crate::cli::brief::emit(&format!(
+                    "{{\"version\":1,\"command\":\"locks\",\"input\":{},\"trace\":{},\"exit_code\":1,\"outcome\":\"broken\",\"line\":{line},\"thread\":{},\"rule\":{},\"message\":{},\"held\":[{}]}}",
+                    q(&file),
+                    q(&trace),
+                    q(&thread),
+                    q(rule),
+                    q(&message),
+                    held.join(",")
+                ));
+            } else {
+                println!("BROKEN: line {line}: {message}");
+                for (name, at) in &held {
+                    println!("  thread {thread} holds `{name}`, taken at line {at}");
+                }
+            }
+            Ok(ExitCode::from(1))
+        }
+    }
+}

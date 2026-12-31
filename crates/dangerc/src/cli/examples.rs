@@ -131,6 +131,7 @@ fn describe(name: &str) -> Option<&'static str> {
         "fault_queue" => "Fault adversaries: late writes, a session loss and partial deletes",
         "gst_link" => "Retry before stabilization and bounded delivery afterward",
         "gzippy_ring" => "A bounded ring for parallel compression",
+        "host_locks" => "A server's lock order, partition locks, lanes and blocking requests",
         "lemma_decomposition" => "A claim that needs a helper lemma",
         "linear_counter" => "A shared counter that behaves like a sequential one",
         "linear_queue" => "A two-slot queue whose calls take effect one at a time",

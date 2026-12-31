@@ -1,4 +1,4 @@
-//! `effect NAME(a: T, ..) [-> R] by SPEC.ACTION [returns VAR] [waits];`: an effect that the host performs,
+//! `effect NAME(a: T, ..) [-> R] by SPEC.ACTION [returns VAR] [waits] [blocking];`: an effect that the host performs,
 //! bound to an action of a spec that says what the host may do.
 //!
 //! The checker runs the action: a call is one step under the lock of the spec's state, the `shared`
@@ -169,7 +169,7 @@ fn blank(ty: &[Token]) -> String {
 /// where it ends (its `;`).
 fn declaration(tokens: &[Token], at: usize) -> Result<(Effect, usize)> {
     let line = tokens[at].line;
-    let bad = |why: &str| Error::at(line, format!("{why}: an effect is `effect NAME(a: T, ..) -> R by SPEC.ACTION;`, with `returns VAR` to give the spec's VAR after the action, and `waits` before the `;` for a call that waits for an answer"));
+    let bad = |why: &str| Error::at(line, format!("{why}: an effect is `effect NAME(a: T, ..) -> R by SPEC.ACTION;`, with `returns VAR` to give the spec's VAR after the action, `waits` before the `;` for a call that waits for an answer, and `blocking` for one that may take unbounded time"));
     let name = tokens.get(at + 1).filter(|t| t.is_ident()).ok_or_else(|| bad("a name after `effect`"))?.text.clone();
     let open = at + 2;
     let close = close_of(tokens, open).ok_or_else(|| bad("its parameters"))?;
@@ -220,14 +220,19 @@ fn declaration(tokens: &[Token], at: usize) -> Result<(Effect, usize)> {
     } else {
         None
     };
-    let waits = tokens.get(k).is_some_and(|t| t.is("waits"));
-    if waits {
+    // `waits` and `blocking`, in either order.
+    let (mut waits, mut blocking) = (false, false);
+    while let Some(word) = tokens.get(k).filter(|t| t.is("waits") || t.is("blocking")) {
+        let seen = if word.is("waits") { &mut waits } else { &mut blocking };
+        if std::mem::replace(seen, true) {
+            return Err(bad(&format!("`{}` twice", word.text)));
+        }
         k += 1;
     }
     if !tokens.get(k).is_some_and(|t| t.is(";")) {
         return Err(bad("`;` at the end"));
     }
-    let effect = Effect { name, params, ret, spec: spec.text.clone(), action: action.text.clone(), returns, action_params: Vec::new(), choices: Vec::new(), checked: Vec::new(), waits, line };
+    let effect = Effect { name, params, ret, spec: spec.text.clone(), action: action.text.clone(), returns, action_params: Vec::new(), choices: Vec::new(), checked: Vec::new(), waits, blocking, line };
     Ok((effect, k))
 }
 
@@ -569,6 +574,7 @@ fn environment(out: &mut String, spec: &Spec, bound: &BTreeSet<(String, String)>
             choices: Vec::new(),
             checked: Vec::new(),
             waits: false,
+            blocking: false,
             line: action.line,
         };
         if let Some(e) = effects.iter().find(|e| e.name == effect.name) {

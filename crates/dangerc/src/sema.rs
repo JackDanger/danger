@@ -124,12 +124,13 @@ fn analyzed(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
         }
         return Err(first);
     }
+    crate::discipline::check_declarations(program)?;
     for (proc, info) in program.procs.iter().zip(&infos) {
         let mut initial = HashSet::new();
         if let Some((var, _, _)) = &proc.index {
             initial.insert(var.clone());
         }
-        let mut checker = Checker { program, symbols: &symbols, info, proc, locks: Vec::new(), loops: 0, scopes: vec![initial] };
+        let mut checker = Checker { program, symbols: &symbols, info, proc, locks: Vec::new(), loops: 0, scopes: vec![initial], indexes: BTreeMap::new(), facts: Vec::new() };
         checker.stmts(&proc.body)?;
     }
     check_linearizable(program, &infos)?;
@@ -1154,11 +1155,14 @@ fn hoist(info: &mut ProcInfo, name: &str, ty: String, aux: bool, line: u32) -> R
     Ok(())
 }
 
-/// A lock the checker is inside: the guard's name, the lock and its level.
+/// A lock the checker is inside: the guard's name, the lock and its level. For an element of an
+/// array, the index expression as written, when no statement of the lock's body can change its value.
+/// A semaphore's units held by an `acquire` have no guard.
 struct Held {
     guard: String,
     lock: String,
     level: Option<u32>,
+    index: Option<Tokens>,
 }
 
 struct Checker<'a> {
@@ -1169,6 +1173,10 @@ struct Checker<'a> {
     locks: Vec<Held>,
     loops: usize,
     scopes: Vec<HashSet<String>>,
+    /// The index expression of each lock's index local (`__at_g`), and the units of each `acquire`.
+    indexes: BTreeMap<String, Tokens>,
+    /// The conditions of the `if`s around this point that no statement inside changes.
+    facts: Vec<Tokens>,
 }
 
 /// Identifiers bound inline inside a raw Rust/aux token slice (`let x`, `let (a, b)`, `for x in`, `|x|`, `|(a, _)|`).
@@ -1831,6 +1839,9 @@ impl Checker<'_> {
             }
             StmtKind::Let { name, rhs: Rhs::Expr(e), .. } => {
                 self.real(e)?;
+                if name.starts_with("__at_") || name.starts_with("__dg_units_") {
+                    self.indexes.insert(name.clone(), crate::discipline::uncast(e));
+                }
                 if name != "_" {
                     if let Some(frame) = self.scopes.last_mut() {
                         frame.insert(name.clone());
@@ -1865,14 +1876,30 @@ impl Checker<'_> {
                     (Some(index), true) => self.real(index)?,
                     (None, false) => {}
                 }
-                if index.is_none() && self.locks.iter().any(|h| h.lock == *lock) {
-                    return Err(Error::at(s.line, format!("`{lock}` is already locked here: it would deadlock")));
+                let taking = guard.starts_with(crate::discipline::ACQUIRE);
+                let pooled = taking || guard.starts_with(crate::discipline::RELEASE);
+                if self.program.discipline.semaphores.contains_key(lock) != pooled {
+                    return Err(Error::at(s.line, match pooled {
+                        true => format!("`acquire {lock}`: `{lock}` is not a `Semaphore`"),
+                        false => format!("`{lock}` is a `Semaphore`: hold its units with `acquire {lock} {{ .. }}`"),
+                    }));
                 }
+                if index.is_none() && self.locks.iter().any(|h| h.lock == *lock) {
+                    return Err(Error::at(s.line, match taking {
+                        true => format!("`acquire {lock}` while this process holds units of `{lock}`: it would wait for itself"),
+                        false => format!("`{lock}` is already locked here: it would deadlock"),
+                    }));
+                }
+                if let Some(effect) = self.blocking_effect(lock, body) {
+                    self.not_held_across(effect, s.line)?;
+                }
+                let written = index.as_ref().and_then(|i| self.written_index(i));
                 if let Some(outer) = self.locks.iter().filter_map(|h| h.level.map(|l| (l, &h.lock))).min() {
                     match level {
                         None => {
                             return Err(Error::at(s.line, format!("`{lock}` has no level, and is taken while holding `{}`, which has one", outer.1)))
                         }
+                        Some(inner) if *inner == outer.0 && outer.1 == lock && index.is_some() => self.ascends(lock, written.as_ref(), s.line)?,
                         Some(inner) if *inner >= outer.0 => {
                             return Err(Error::at(
                                 s.line,
@@ -1883,13 +1910,18 @@ impl Checker<'_> {
                     }
                 }
                 if let Some(cond) = until {
-                    self.not_under_level("`lock .. until` waits", s.line)?;
+                    // A semaphore's wait is a leveled acquisition, ordered as a nested lock is.
+                    if !taking {
+                        self.not_under_level("`lock .. until` waits", s.line)?;
+                    }
                     self.scoped(std::slice::from_ref(guard), |s| s.real(cond))?;
                 }
                 if self.proc.total && level.is_none() {
                     return Err(Error::at(s.line, format!("`#[total]` `{}` takes `{lock}`, which has no level", self.proc.name)));
                 }
-                self.locks.push(Held { guard: guard.clone(), lock: lock.clone(), level: *level });
+                // The index serves as evidence of order only while nothing in the body changes it.
+                let index = written.filter(|w| !crate::discipline::rebinds(body, w));
+                self.locks.push(Held { guard: guard.clone(), lock: lock.clone(), level: *level, index });
                 let result = self.scoped(&[], |s| s.stmts(body));
                 self.locks.pop();
                 result
@@ -1946,7 +1978,11 @@ impl Checker<'_> {
                     self.real(cond)?;
                     Vec::new()
                 };
-                self.scoped(&cond_binders, |s| s.stmts(then))?;
+                let known = crate::discipline::conjuncts(cond).into_iter().filter(|c| !crate::discipline::rebinds(then, c)).count();
+                self.facts.extend(crate::discipline::conjuncts(cond).into_iter().filter(|c| !crate::discipline::rebinds(then, c)));
+                let result = self.scoped(&cond_binders, |s| s.stmts(then));
+                self.facts.truncate(self.facts.len() - known);
+                result?;
                 if let Some(o) = otherwise {
                     self.scoped(&[], |s| s.stmts(o))?;
                 }
@@ -1975,7 +2011,10 @@ impl Checker<'_> {
                 }
                 Ok(())
             }
-            StmtKind::Block(body) => self.scoped(&[], |s| s.stmts(body)),
+            StmtKind::Block(body) => match crate::discipline::acquired(body) {
+                Some((pool, n, held)) => self.acquire(&body[0], pool, n, held, &body[2]),
+                None => self.scoped(&[], |s| s.stmts(body)),
+            },
             StmtKind::Break | StmtKind::Continue => {
                 if self.loops == 0 {
                     Err(Error::at(s.line, "`break`/`continue` outside a loop"))
@@ -1984,6 +2023,89 @@ impl Checker<'_> {
                 }
             }
             StmtKind::Return => Ok(()),
+        }
+    }
+
+    /// `acquire POOL(K) { HELD }`: the lock that takes the units, then `HELD` with the units held at
+    /// the semaphore's level, then the lock that gives them back.
+    fn acquire(&mut self, take: &Stmt, pool: &str, n: &str, held: &[Stmt], give: &Stmt) -> Result<()> {
+        let capacity = self.program.discipline.semaphores.get(pool).and_then(|c| crate::discipline::count(self.program, c));
+        let units = self.indexes.get(&crate::discipline::units_local(n)).and_then(|u| crate::discipline::count(self.program, u));
+        if let (Some(capacity), Some(units)) = (capacity, units) {
+            if units > capacity {
+                return Err(Error::at(take.line, format!("`acquire {pool}({units})` waits for more units than `{pool}` has ({capacity}): it would wait forever")));
+            }
+        }
+        self.stmt(take)?;
+        if let Some(out) = held.iter().find(|s| s.escapes(0)) {
+            return Err(Error::at(out.line, format!("this leaves the block that holds units of `{pool}` (checker limit): the units are given back only at the block's end")));
+        }
+        let level = self.symbols.mutexes.get(pool).and_then(|(_, l)| *l);
+        self.locks.push(Held { guard: String::new(), lock: pool.into(), level, index: None });
+        let result = self.scoped(&[], |s| s.stmts(held));
+        self.locks.pop();
+        result?;
+        self.stmt(give)
+    }
+
+    /// The effect whose call `lock` and its body are, if it is `blocking`: an effect's call is a
+    /// step under the lock of its spec's state (src/parser/effects.rs).
+    fn blocking_effect(&self, lock: &str, body: &[Stmt]) -> Option<&Effect> {
+        let program = self.program;
+        let mut found = None;
+        walk(body, &mut |s| {
+            for tokens in s.tokens() {
+                for t in tokens {
+                    let named = t.text.strip_prefix("__dg_eff_").and_then(|n| n.strip_suffix("_take"));
+                    if let Some(e) = named.and_then(|n| program.effects.iter().find(|e| e.name == n && e.spec == lock)) {
+                        found = found.or(Some(e));
+                    }
+                }
+            }
+        });
+        found.filter(|e| e.blocking)
+    }
+
+    /// No leveled lock or semaphore that does not say `held across EFFECT` is held here.
+    fn not_held_across(&self, effect: &Effect, line: u32) -> Result<()> {
+        let Some(held) = self.locks.iter().rev().find(|h| h.level.is_some() && !self.program.discipline.held_across(&h.lock, &effect.name)) else { return Ok(()) };
+        let what = if self.program.discipline.semaphores.contains_key(&held.lock) { "units of the semaphore" } else { "the leveled lock" };
+        Err(Error::at(
+            line,
+            format!(
+                "the blocking effect `{}` is called while holding {what} `{}`: a leveled lock is held only across steps that cannot block. To hold it across `{}` on purpose, declare `{}` with `held across {} \"WHY\"`",
+                effect.name, held.lock, effect.name, held.lock, effect.name
+            ),
+        ))
+    }
+
+    /// The index expression as written, from the local that the parser put it in.
+    fn written_index(&self, index: &Tokens) -> Option<Tokens> {
+        match index.as_slice() {
+            [local] => self.indexes.get(&local.text).cloned(),
+            _ => None,
+        }
+    }
+
+    /// An element of `lock`, an array at the level of the lowest lock held, is taken while its own
+    /// elements are held: legal only for an `ascending` array, at an index evidently above the last
+    /// element taken.
+    fn ascends(&self, lock: &str, inner: Option<&Tokens>, line: u32) -> Result<()> {
+        if !self.program.discipline.ascending.contains(lock) {
+            return Err(Error::at(
+                line,
+                format!("an element of `{lock}` is taken while holding another: the elements of a leveled array are held one at a time, unless it is declared `ascending` and they are taken in ascending index order"),
+            ));
+        }
+        let outer = self.locks.iter().rev().find(|h| h.lock == lock).and_then(|h| h.index.as_ref());
+        match (outer, inner) {
+            (Some(outer), Some(inner)) if crate::discipline::evidently_below(outer, inner, &self.facts) => Ok(()),
+            _ => Err(Error::at(
+                line,
+                format!(
+                    "`{lock}` is `ascending`, and this element's index is not evidently above the one held: write it `OUTER + K` with a literal K > 0, or take it inside `if OUTER < INNER {{ .. }}` (nothing in between may change either index)"
+                ),
+            )),
         }
     }
 

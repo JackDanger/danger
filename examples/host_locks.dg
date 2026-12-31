@@ -1,0 +1,72 @@
+// A server's lock discipline: the order of its mutexes, an array of per-partition locks, a pool of
+// executor lanes, and which locks may be held across a network request.
+//
+// The shape is ClickHouse's SharedMergeTree: a merge holds `merge_mutex` across its S3 upload, a
+// partition's sync holds that partition's lock while it waits for a lane, a lane is held across the
+// Keeper and S3 requests of one step, and `state_mutex` is held only for local work. Each lock held
+// across a request says so, with the reason, and `danger check` and `danger locks` list it. The compiler
+// checks the order and the blocking rules; `danger check` runs every schedule.
+//
+//   danger check examples/host_locks.dg                    every schedule of three threads
+//   danger locks examples/host_locks.dg                    the lock table, nestings and exceptions
+//   danger locks examples/host_locks.dg --header Locks.h   the order as Clang thread-safety attributes
+//   danger locks examples/host_locks.dg --trace T.jsonl    a C++ build's lock events against the rules
+//
+// Try: call `s3_put` inside `lock s = state_mutex`, take `parts[p]` inside `parts[p + 1]`, or take a
+// lane before the partition's lock. Each is a compile error that names the rule.
+variant lost_install;
+
+param NP: usize = 2;
+param LANES: u64 = 2;
+
+spec Keeper {
+    var zxid: u64 = 0;
+    action multi(op: u64 in 0..4u64) { zxid = zxid + 1; }
+}
+spec S3 {
+    var objects: u64 = 0;
+    action put(key: u64 in 0..4u64) { objects = objects + 1; }
+}
+effect keeper_multi(op: u64) by Keeper.multi blocking;
+effect s3_put(key: u64) by S3.put blocking;
+
+shared merge_mutex: Mutex<u64> level 70 held across s3_put, keeper_multi "a merge uploads its part and commits it under the lock that serializes merges" = 0;
+#[host("sync->mutex")]
+shared parts: [Mutex<u64>; NP] level 50 ascending held across keeper_multi "a partition's sync runs its whole step under the partition's lock" = [0; NP];
+shared lanes: Semaphore level 40 held across keeper_multi, s3_put "a lane is the executor of one step's requests" = LANES;
+shared state_mutex: Mutex<u64> level 20 = 0;
+
+// A merge of two partitions' parts: both partitions in index order, one lane, then the upload.
+proc merger {
+    lock m = merge_mutex {
+        lock a = parts[0] {
+            lock b = parts[0 + 1] {
+                acquire lanes { keeper_multi(1); }
+                *a += 1;
+                *b += 1;
+            }
+        }
+        s3_put(1);
+        *m += 1;
+    }
+    lock s = state_mutex { *s += 1; }
+}
+
+// The sync of one partition: its lock, then a lane for the step's requests, then the install.
+proc sync[p in 0..2] {
+    lock part = parts[p] {
+        acquire lanes {
+            keeper_multi(2);
+        }
+        *part += 1;
+    }
+    if !(lost_install && p == 1) {
+        lock s = state_mutex { *s += 1; }
+    }
+}
+
+invariant every_install_is_counted: !(merger[0].done() && sync[0].done() && sync[1].done()) || *state_mutex == 3;
+invariant no_lane_is_lost: !(merger[0].done() && sync[0].done() && sync[1].done()) || *lanes == LANES;
+
+expect [] => pass;
+expect [lost_install] => violates every_install_is_counted;

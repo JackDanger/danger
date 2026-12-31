@@ -1,0 +1,159 @@
+//! `danger locks FILE.dg [--trace T.jsonl] [--header OUT.h]`: a model's lock discipline, a host's
+//! lock trace held against it, and the C++ header that carries it into a host build.
+#[path = "support/start.rs"]
+mod start;
+
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+fn example() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/host_locks.dg")
+}
+
+fn scratch(name: &str, text: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("locks");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(name);
+    std::fs::write(&file, text).unwrap();
+    file
+}
+
+fn run(args: &[&str]) -> (i32, String, String) {
+    let Output { status, stdout, stderr } = start::danger().args(args).output().expect("danger runs");
+    (status.code().unwrap_or(-1), String::from_utf8_lossy(&stdout).into_owned(), String::from_utf8_lossy(&stderr).into_owned())
+}
+
+fn replay(name: &str, events: &[&str], json: bool) -> (i32, String) {
+    let trace = scratch(name, &(events.join("\n") + "\n"));
+    let model = example();
+    let mut args = vec!["locks", model.to_str().unwrap(), "--trace", trace.to_str().unwrap()];
+    if json {
+        args.push("--json");
+    }
+    let (code, out, err) = run(&args);
+    (code, out + &err)
+}
+
+#[test]
+fn the_table_lists_each_lock_its_rules_and_each_exception_with_its_reason() {
+    let model = example();
+    let (code, out, err) = run(&["locks", model.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    for said in [
+        r#""name":"parts","kind":"array","level":50,"host":"sync->mutex""#,
+        r#""order":"ascending""#,
+        r#""name":"lanes","kind":"semaphore","level":40"#,
+        r#""capacity":"LANES","demand":3,"contended":true"#,
+        r#""reason":"a lane is the executor of one step's requests""#,
+        r#"{"name":"s3_put","blocking":true,"waits":false"#,
+        r#"{"outer":"parts","inner":"lanes","proc":"sync""#,
+        r#"{"lock":"merge_mutex","effect":"s3_put","proc":"merger""#,
+    ] {
+        assert!(out.contains(said), "{said} in {out}");
+    }
+    // `danger check` says each exception too: on stderr, and in its JSON.
+    let (code, out, err) = run(&["check", model.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(err.contains("`merge_mutex` may be held across blocking `s3_put`, `keeper_multi`"), "{err}");
+    assert!(out.contains(r#""held_across":[{"#) && out.contains(r#""lock":"lanes","effects":["keeper_multi","s3_put"]"#), "{out}");
+}
+
+#[test]
+fn a_trace_that_keeps_the_rules_passes_and_the_first_event_that_breaks_one_is_named() {
+    let good = [
+        r#"{"thread": 1, "op": "acquire", "lock": "merge_mutex"}"#,
+        r#"{"thread": 1, "op": "acquire", "lock": "parts", "index": 0}"#,
+        r#"{"thread": 1, "op": "acquire", "lock": "sync->mutex", "index": 1}"#,
+        r#"{"thread": 2, "op": "acquire", "lock": "lanes"}"#,
+        r#"{"thread": 2, "op": "begin", "effect": "keeper_multi"}"#,
+        r#"{"thread": 2, "op": "end", "effect": "keeper_multi"}"#,
+        r#"{"thread": 2, "op": "release", "lock": "lanes"}"#,
+        r#"{"thread": 1, "op": "release", "lock": "parts", "index": 1}"#,
+        r#"{"thread": 1, "op": "release", "lock": "parts", "index": 0}"#,
+        r#"{"thread": 1, "op": "begin", "effect": "s3_put"}"#,
+        r#"{"thread": 1, "op": "end", "effect": "s3_put"}"#,
+        r#"{"thread": "t3", "op": "acquire", "lock": "state_mutex"}"#,
+        r#"{"thread": "t3", "op": "acquire", "lock": "parts", "index": 0, "try": true}"#,
+        r#"{"thread": 1, "op": "release", "lock": "merge_mutex"}"#,
+    ];
+    let (code, text) = replay("good.jsonl", &good, false);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("KEPT: 14 events of 3 threads") && text.contains("2 still held at the end"), "{text}");
+
+    let state = r#"{"thread": 4, "op": "acquire", "lock": "state_mutex"}"#;
+    let cases: [(&[&str], &str, &str); 7] = [
+        (&[state, r#"{"thread": 4, "op": "acquire", "lock": "merge_mutex"}"#], "order", "`merge_mutex` (level 70) is taken while holding `state_mutex` (level 20, line 1)"),
+        (&[r#"{"thread": 4, "op": "acquire", "lock": "parts", "index": 1}"#, r#"{"thread": 4, "op": "acquire", "lock": "parts", "index": 0}"#], "order", "`parts` is `ascending`, so a later element has a higher index"),
+        (&[state, r#"{"thread": 4, "op": "begin", "effect": "s3_put"}"#], "blocking", "begins the blocking effect `s3_put` while holding `state_mutex` (line 1)"),
+        (&[r#"{"thread": 4, "op": "acquire", "lock": "parts", "index": 0}"#, r#"{"thread": 4, "op": "begin", "effect": "s3_put"}"#], "blocking", "which does not say `held across s3_put`"),
+        (&[r#"{"thread": 4, "op": "acquire", "lock": "lanes"}"#, r#"{"thread": 5, "op": "acquire", "lock": "lanes"}"#, r#"{"thread": 6, "op": "acquire", "lock": "lanes"}"#], "capacity", "3 are then out of 2"),
+        (&[state, state], "self", "takes `state_mutex` again, which it took at line 1"),
+        (&[r#"{"thread": 4, "op": "release", "lock": "state_mutex"}"#], "release", "which it does not hold"),
+    ];
+    for (events, rule, said) in cases {
+        let (code, text) = replay("bad.jsonl", events, true);
+        assert_eq!(code, 1, "{events:?}: {text}");
+        assert!(text.contains(&format!(r#""rule":"{rule}""#)) && text.contains(said), "{events:?}: {said} in {text}");
+        assert!(text.contains(&format!(r#""line":{}"#, events.len())), "{events:?}: the last line breaks it: {text}");
+    }
+    // The witness: what the thread held, each with the line that took it.
+    let (_, text) = replay("held.jsonl", &[r#"{"thread": 4, "op": "acquire", "lock": "parts", "index": 0}"#, r#"{"thread": 4, "op": "acquire", "lock": "lanes"}"#, r#"{"thread": 4, "op": "acquire", "lock": "merge_mutex"}"#], false);
+    assert!(text.contains("BROKEN: line 3") && text.contains("thread 4 holds `parts[0]`, taken at line 1") && text.contains("thread 4 holds `lanes`, taken at line 2"), "{text}");
+
+    for (event, said) in [
+        (r#"{"thread": 1, "op": "acquire", "lock": "nope"}"#, "no lock `nope` in the model"),
+        (r#"{"thread": 1, "op": "acquire", "lock": "parts"}"#, "its event gives the `index`"),
+        (r#"{"thread": 1, "op": "begin", "effect": "nope"}"#, "no effect `nope`"),
+        (r#"{"thread": 1, "op": "wait", "lock": "lanes"}"#, "not `wait`"),
+        (r#"{"op": "acquire", "lock": "lanes"}"#, "names its `thread`"),
+    ] {
+        let (code, text) = replay("invalid.jsonl", &[event], true);
+        assert_eq!(code, 4, "{event}: {text}");
+        assert!(text.contains(r#""outcome":"invalid""#) && text.contains(said), "{event}: {said} in {text}");
+    }
+}
+
+#[test]
+fn the_header_orders_the_mutexes_for_clang_and_excludes_them_from_blocking_calls() {
+    let model = example();
+    let (code, header, err) = run(&["locks", model.to_str().unwrap(), "--header", "-"]);
+    assert_eq!(code, 0, "{err}");
+    for said in [
+        "#define DANGER_LOCK_ORDER_merge_mutex /* mutex, level 70 */",
+        "#define DANGER_LOCK_ORDER_parts /* array, level 50 */",
+        "#define DANGER_LOCK_ORDER_state_mutex DANGER_TSA_ACQUIRED_AFTER(merge_mutex) /* level 20 */",
+        "#define DANGER_BLOCKING_EFFECTS(X) X(keeper_multi) X(s3_put)",
+        "#define DANGER_HELD_ACROSS_lanes(X) X(keeper_multi) X(s3_put)",
+        "#define DANGER_EXCLUDES_s3_put DANGER_TSA_EXCLUDES(state_mutex)",
+        r#"inline constexpr const char * lock_names[] = { "merge_mutex", "parts", "lanes", "state_mutex" };"#,
+    ] {
+        assert!(header.contains(said), "{said} in {header}");
+    }
+    // Where a Clang is installed, its thread safety analysis enforces the order and the exclusions.
+    let Some(clang) = ["clang++", "clang++-21", "clang++-19", "clang++-18"].into_iter().find(|c| std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success())) else {
+        return;
+    };
+    let h = scratch("DangerLocks.h", &header);
+    let source = format!(
+        "#include \"{}\"\n\
+         struct __attribute__((capability(\"mutex\"))) Mutex {{ void lock() __attribute__((acquire_capability())); void unlock() __attribute__((release_capability())); }};\n\
+         struct Table {{\n  Mutex merge_mutex DANGER_LOCK_ORDER_merge_mutex;\n  Mutex state_mutex DANGER_LOCK_ORDER_state_mutex;\n  void s3_put() DANGER_EXCLUDES_s3_put;\n\
+           void good() {{ merge_mutex.lock(); state_mutex.lock(); state_mutex.unlock(); s3_put(); merge_mutex.unlock(); }}\n\
+         #ifdef BAD\n  void order() {{ state_mutex.lock(); merge_mutex.lock(); merge_mutex.unlock(); state_mutex.unlock(); }}\n  void put() {{ state_mutex.lock(); s3_put(); state_mutex.unlock(); }}\n#endif\n}};\n",
+        h.display()
+    );
+    let cpp = scratch("tsa.cpp", &source);
+    let compile = |bad: bool| {
+        let mut c = std::process::Command::new(clang);
+        c.args(["-std=c++20", "-fsyntax-only", "-Wthread-safety", "-Wthread-safety-beta", "-Werror"]).arg(&cpp);
+        if bad {
+            c.arg("-DBAD");
+        }
+        let o = c.output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let (ok, text) = compile(false);
+    assert!(ok, "{text}");
+    let (ok, text) = compile(true);
+    assert!(!ok && text.contains("mutex 'merge_mutex' must be acquired before 'state_mutex'") && text.contains("cannot call function 's3_put' while mutex 'state_mutex' is held"), "{text}");
+}

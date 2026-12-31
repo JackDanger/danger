@@ -12,6 +12,7 @@ const COMMANDS: &[&str] = &[
     "audit",
     "prove",
     "lint",
+    "locks",
     "opt-report",
     "coverage",
     "digest",
@@ -54,7 +55,7 @@ fn names() -> String {
 }
 
 const SHELLS: &str = "bash zsh fish powershell";
-const EXAMPLES: &str = "counter bank alternating_bit byzantine_multicast crash_epochs epoch_reclamation even fairness_probe fault_queue gst_link gzippy_ring lemma_decomposition linear_counter linear_queue linear_repeated mpmc_queue network_rounds paxos peterson postgres_deadlock postgres_fastpath postgres_group postgres_lmgr postgres_releaseprocess quorum_ack redo_log s3_cleanup schedule stale_generation termination three_counters two_phase_commit unwind_linear unwind_worker";
+const EXAMPLES: &str = "counter bank alternating_bit byzantine_multicast crash_epochs epoch_reclamation even fairness_probe fault_queue gst_link gzippy_ring host_locks lemma_decomposition linear_counter linear_queue linear_repeated mpmc_queue network_rounds paxos peterson postgres_deadlock postgres_fastpath postgres_group postgres_lmgr postgres_releaseprocess quorum_ack redo_log s3_cleanup schedule stale_generation termination three_counters two_phase_commit unwind_linear unwind_worker";
 const CARGO: &str = "--cargo --go --manifest-path --package --bin --features --no-default-features --all-features --locked --offline --frozen --target-dir --quiet --verbose --release";
 const BUILD: &str = "--fast --native --codegen --backend --target --target-cpu --edition --output --variant --verdict --trust-deps --unproved --prove";
 const CHECK: &str = "--explorer --module --fine --max-states --no-liveness --no-symmetry --allow-slow-storage --json --brief --lib --edition --workspace --all-targets";
@@ -87,6 +88,7 @@ fn flags(cmd: &str) -> String {
         "validate-win64" => "--allow-traps --require-mfence-or-lock --expect-text-sha256 --json".into(),
         "sim" => "--seed --seeds --steps --fine --model --spec --variant --fault --write-trace".into(),
         "replay" => "--trace --spec --project --variant --json --brief".into(),
+        "locks" => "--trace --header --json --brief".into(),
         "new" | "init" => "--rattle --model --go --lib --bin --edition --name --vcs --offline".into(),
         "audit" => "--variant --model --max-states --memory-mb --json --brief --verbose".into(),
         "demo" => "--source --trace".into(),

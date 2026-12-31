@@ -569,7 +569,7 @@ fn nested_locks_must_descend_in_level() {
     rejected_with(&format!("{header}proc p {{ lock y = b {{ lock x = a {{ *y += *x; }} }} }}"), "a nested lock must have a strictly lower level");
     rejected_with(&format!("{header}proc p {{ lock x = a {{ lock z = c {{ *z += *x; }} }} }}"), "has no level, and is taken while holding");
     rejected_with(&format!("{header}proc p {{ lock x = a {{ lock y = a {{ }} }} }}"), "already locked here");
-    rejected_with("shared x: u64 level 1 = 0;\nproc p { }", "only a `Mutex` has a level");
+    rejected_with("shared x: u64 level 1 = 0;\nproc p { }", "only a `Mutex` or a `Semaphore` has a level");
 }
 
 #[test]
@@ -577,6 +577,67 @@ fn a_leveled_lock_is_not_held_across_a_blocking_step() {
     let header = format!("{MESSAGES}shared a: Mutex<u64> level 1 = 0;\nshared x: u64 = 0;\n");
     rejected_with(&format!("{header}proc p mailbox<Msg> {{ lock g = a {{ receive {{ Msg::Ping => {{ }} Msg::Pong => {{ }} }} }} }}"), "a leveled lock");
     rejected_with(&format!("{header}proc p {{ lock g = a {{ let v = load x until |v| v > 0; }} }}"), "a leveled lock");
+}
+
+/// An effect that may block, and the locks of a host: a mutex, an array, a semaphore.
+const HOST: &str = "spec S3 { var n: u64 = 0; action put(k: u64 in 0..2u64) { n = n + 1; } action get(k: u64 in 0..2u64) { } }\neffect put(k: u64) by S3.put blocking;\neffect quick(k: u64) by S3.get;\n\
+shared parts: [Mutex<u64>; 3] level 5 ascending = [0; 3];\nshared one: [Mutex<u64>; 3] level 6 = [0; 3];\nshared lanes: Semaphore level 3 = 2;\nshared state: Mutex<u64> level 1 = 0;\n";
+
+#[test]
+fn a_blocking_effect_is_not_called_under_a_leveled_lock_unless_the_lock_says_so() {
+    rejected_with(&format!("{HOST}proc p {{ lock s = state {{ put(1); }} }}"), "the blocking effect `put` is called while holding the leveled lock `state`");
+    rejected_with(&format!("{HOST}proc p {{ acquire lanes {{ put(1); }} }}"), "units of the semaphore `lanes`");
+    // Through a function the process calls, too.
+    rejected_with(&format!("{HOST}fn upload() {{ put(1); }}\nproc p {{ lock a = parts[0] {{ upload(); }} }}"), "while holding the leveled lock `parts`");
+    // An effect that is not `blocking` is a step like any other, and no lock without a level is ruled.
+    compiles(&format!("{HOST}proc p {{ lock s = state {{ quick(1); }} }}"));
+    compiles(&format!("{HOST}shared free: Mutex<u64> = 0;\nproc p {{ lock f = free {{ put(1); }} }}"));
+    // The exception names the effect and says why, and only that effect is let through.
+    let across = "shared merge: Mutex<u64> level 9 held across put \"a merge uploads under it\" = 0;\n";
+    compiles(&format!("{HOST}{across}proc p {{ lock m = merge {{ put(1); }} }}"));
+    rejected_with(&format!("{HOST}{across}proc p {{ lock m = merge {{ lock s = state {{ put(1); }} }} }}"), "holding the leveled lock `state`");
+    rejected_with(&format!("{HOST}shared m: Mutex<u64> level 9 held across put = 0;\nproc p {{ }}"), "ends with a string that says why");
+    rejected_with(&format!("{HOST}shared m: Mutex<u64> level 9 held across nope \"x\" = 0;\nproc p {{ }}"), "no effect of that name");
+    rejected_with(&format!("{HOST}shared m: Mutex<u64> level 9 held across quick \"x\" = 0;\nproc p {{ }}"), "which is not `blocking`");
+    rejected_with(&format!("{HOST}shared m: Mutex<u64> held across put \"x\" = 0;\nproc p {{ }}"), "`held across` needs a level");
+    // A call that waits stays banned under a leveled lock, exception or not: it could deadlock.
+    let waits = "spec W { var n: u64 = 0; action go(k: u64 in 0..2u64) when n > 0 { } }\neffect wait_go(k: u64) by W.go waits blocking;\n\
+shared m: Mutex<u64> level 9 held across wait_go \"x\" = 0;\n";
+    rejected_with(&format!("{waits}proc p {{ lock g = m {{ wait_go(1); }} }}"), "waits while holding `m`");
+}
+
+#[test]
+fn elements_of_an_ascending_array_nest_in_evidently_rising_index_order() {
+    compiles(&format!("{HOST}proc p {{ let i: usize = 0; lock a = parts[i] {{ lock b = parts[i + 1] {{ *a += *b; }} }} }}"));
+    compiles(&format!("{HOST}proc p {{ lock a = parts[0] {{ lock b = parts[2] {{ }} }} }}"));
+    compiles(&format!("{HOST}proc p[k in 0..2] {{ let j: usize = 2; if k < j {{ lock a = parts[k] {{ lock b = parts[j] {{ }} }} }} }}"));
+    compiles(&format!("{HOST}proc p {{ let i: usize = 0; let j: usize = 1; lock a = parts[i] {{ if j > i {{ lock b = parts[j] {{ }} }} }} }}"));
+    let unordered = "is not evidently above the one held";
+    rejected_with(&format!("{HOST}proc p {{ lock a = parts[2] {{ lock b = parts[1] {{ }} }} }}"), unordered);
+    rejected_with(&format!("{HOST}proc p {{ let i: usize = 0; let j: usize = 2; lock a = parts[j] {{ lock b = parts[i] {{ }} }} }}"), unordered);
+    // A changed index is no evidence: neither an assignment nor a new binding.
+    rejected_with(&format!("{HOST}proc p {{ let mut i: usize = 0; lock a = parts[i] {{ i = 1; lock b = parts[i + 1] {{ }} }} }}"), unordered);
+    rejected_with(&format!("{HOST}proc p {{ let i: usize = 0; lock a = parts[i] {{ let i: usize = 2; lock b = parts[i + 1] {{ }} }} }}"), unordered);
+    rejected_with(&format!("{HOST}proc p {{ let mut i: usize = 0; let j: usize = 1; if i < j {{ i = 2; lock a = parts[i] {{ lock b = parts[j] {{ }} }} }} }}"), unordered);
+    // A leveled array that is not `ascending` is held one element at a time.
+    rejected_with(&format!("{HOST}proc p {{ lock a = one[0] {{ lock b = one[1] {{ }} }} }}"), "held one at a time");
+    rejected_with("shared m: Mutex<u64> level 1 ascending = 0;\nproc p { }", "only an array of locks is `ascending`");
+    rejected_with("shared ms: [Mutex<u64>; 2] ascending = [0; 2];\nproc p { }", "give the array a level first");
+}
+
+#[test]
+fn a_semaphore_is_acquired_in_level_order_and_holds_its_units_for_the_block() {
+    let (native_rs, model_rs) = compiles(&format!("{HOST}proc p {{ lock a = parts[0] {{ acquire lanes {{ lock s = state {{ *s += 1; }} }} }} }}\nproc q {{ acquire lanes(2) {{ }} }}\ninvariant free: *lanes <= 2;"));
+    assert!(native_rs.contains("lanes") && model_rs.contains("lanes"), "{model_rs}");
+    rejected_with(&format!("{HOST}proc p {{ lock s = state {{ acquire lanes {{ }} }} }}"), "`lanes` (level 3) is taken while holding `state` (level 1)");
+    rejected_with(&format!("{HOST}proc p {{ acquire lanes(3) {{ }} }}"), "waits for more units than `lanes` has (2)");
+    rejected_with(&format!("{HOST}proc p {{ acquire lanes {{ acquire lanes {{ }} }} }}"), "it would wait for itself");
+    rejected_with(&format!("{HOST}proc p {{ lock g = lanes {{ }} }}"), "hold its units with `acquire lanes");
+    rejected_with(&format!("{HOST}proc p {{ acquire state {{ }} }}"), "`state` is not a `Semaphore`");
+    rejected_with(&format!("{HOST}proc p {{ loop {{ acquire lanes {{ break; }} }} }}"), "leaves the block that holds units of `lanes`");
+    rejected_with(&format!("{HOST}proc p mailbox<u64> {{ acquire lanes {{ receive {{ _ => {{ }} }} }} }}"), "a leveled lock");
+    rejected_with("shared lanes: [Semaphore; 2] level 1 = [1; 2];\nproc p { }", "");
+    rejected_with("shared lanes: Semaphore = 0;\nproc p { }", "can never be acquired");
 }
 
 #[test]
@@ -1828,7 +1889,7 @@ fn an_array_of_locks_remembers_the_element_it_locked() {
     assert!(!native_rs.contains("__at_g_2"), "{native_rs}");
     rejected_with(&program("lock g = ms { }"), "`ms` is an array of locks: index it");
     rejected_with(&program("lock g = m[0] { }"), "`m` is not an array");
-    rejected_with("shared ms: [Mutex<u64>; 2] level 1 = [0; 2];\nproc p { lock a = ms[0] { lock b = ms[1] { } } }", "must have a strictly lower level");
+    rejected_with("shared ms: [Mutex<u64>; 2] level 1 = [0; 2];\nproc p { lock a = ms[0] { lock b = ms[1] { } } }", "the elements of a leveled array are held one at a time");
 }
 
 #[test]

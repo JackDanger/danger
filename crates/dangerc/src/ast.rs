@@ -86,6 +86,9 @@ pub struct Program {
     pub coverages: Vec<crate::coverage::Matrix>,
     /// Deprecated constructs encountered while parsing this file.
     pub deprecations: Vec<Deprecation>,
+    /// What the `shared` locks say of their discipline beyond a level: `ascending`, `held across`,
+    /// `Semaphore`, `#[host(..)]` (src/discipline.rs).
+    pub discipline: crate::discipline::Discipline,
 }
 
 impl Program {
@@ -543,6 +546,9 @@ pub struct Effect {
     pub checked: Vec<bool>,
     /// `waits`: a call waits until the action allows an answer, instead of failing the check.
     pub waits: bool,
+    /// `blocking`: the host's call may take unbounded time (a network request, a pool's wait). A
+    /// leveled lock is not held across it unless the lock says `held across` it (src/discipline.rs).
+    pub blocking: bool,
     pub line: u32,
 }
 

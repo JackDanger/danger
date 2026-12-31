@@ -185,7 +185,9 @@ fn written_with(tokens: Vec<Token>, allow_contract_mangled: bool) -> Result<Prog
         match word.as_str() {
             "shared" if next_is_ident => {
                 p.bump();
-                program.shared.push(p.shared(&attrs, line)?);
+                let (shared, rules) = p.shared(&attrs, line)?;
+                program.discipline.declare(&shared, rules)?;
+                program.shared.push(shared);
             }
             "aux" if next_is_ident => {
                 p.expect_attrs_empty(&attrs, "aux")?;
@@ -1190,22 +1192,28 @@ impl Parser {
         Ok((name, ty, value))
     }
 
-    fn shared(&mut self, attrs: &[Token], line: u32) -> Result<Shared> {
+    fn shared(&mut self, attrs: &[Token], line: u32) -> Result<(Shared, crate::discipline::Rules)> {
         let name = self.ident()?;
         self.expect(":")?;
-        let ty = cell_type(&self.until(&["=", "level"])?);
+        let ty = cell_type(&self.until(&["=", "level", "held", "ascending"])?);
         let level = if self.eat("level") { Some(literal_u32(Some(&self.bump()), line, "`level`")?) } else { None };
+        // After the level: `ascending`, `held across E, .. "WHY"` (src/discipline.rs).
+        let mut rules = crate::discipline::Rules::read(&self.until(&["="])?, line)?;
         self.expect("=")?;
         let init = cell_value(&self.until(&[";"])?);
         self.expect(";")?;
+        // `Semaphore` is a count of free units under a lock, which `acquire` takes and gives back.
+        let ty = if rules.semaphore(&ty) { toks("Mutex<u64>", line) } else { ty };
         let kind = shared_kind(&ty, line)?;
         if level.is_some() && !matches!(kind, SharedKind::Mutex { .. }) {
-            return Err(Error::at(line, format!("`{name}`: only a `Mutex` has a level")));
+            return Err(Error::at(line, format!("`{name}`: only a `Mutex` or a `Semaphore` has a level")));
         }
         let mut shared = Shared { name, ty, kind, init, level, align: None, havoc: false, durable: false, line };
         for group in attribute_groups(attrs) {
             let text = render(&group);
-            if text == "# [ model ( havoc ) ]" {
+            if let Some(host) = crate::discipline::host_attribute(&group) {
+                rules.host = Some(host);
+            } else if text == "# [ model ( havoc ) ]" {
                 shared.havoc = true;
             } else if text == "# [ durable ]" {
                 shared.durable = true;
@@ -1217,13 +1225,13 @@ impl Parser {
                 }
                 shared.align = Some(align);
             } else {
-                return Err(Error::at(line, format!("a `shared` item takes `#[align(N)]`, `#[durable]`, `#[wake]` or `#[model(havoc)]`, not `{text}`")));
+                return Err(Error::at(line, format!("a `shared` item takes `#[align(N)]`, `#[durable]`, `#[wake]`, `#[host(\"NAME\")]` or `#[model(havoc)]`, not `{text}`")));
             }
         }
         if shared.havoc && matches!(shared.kind, SharedKind::Mutex { .. }) {
             return Err(Error::at(line, "`#[model(havoc)]` applies to atomics, not to a `Mutex`"));
         }
-        Ok(shared)
+        Ok((shared, rules))
     }
 
     fn rust_item(&mut self, attrs: Tokens) -> Result<RustItem> {
@@ -2436,6 +2444,20 @@ impl Parser {
                 self.one(StmtKind::Aux(code))
             }
             "ghost" if next == "{" || next == "let" => Err(Error::at(line, format!("v2's `ghost {next}` is `aux {next}` in v3"))),
+            // `acquire POOL [(UNITS)] { .. }`: hold units of a `Semaphore` for the block (src/discipline.rs).
+            "acquire" if self.tokens.get(self.at + 1).is_some_and(Token::is_ident) && self.tokens.get(self.at + 2).is_some_and(|t| t.is("{") || t.is("(")) => {
+                self.bump();
+                let pool = self.ident()?;
+                let units = if self.peek_is("(") {
+                    let inner = self.balanced()?;
+                    self.hoister(line).forbid(&inner[1..inner.len() - 1], "the units of an `acquire`")?
+                } else {
+                    toks("1", line)
+                };
+                let body = self.block()?;
+                self.fresh += 1;
+                crate::discipline::acquire(&pool, units, body, self.fresh, line)
+            }
             "lock" if self.tokens.get(self.at + 1).is_some_and(Token::is_ident) => {
                 self.bump();
                 let guard = self.ident()?;
