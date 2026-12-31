@@ -13,6 +13,7 @@ use super::kept::Kept;
 use super::round::{self, Bases};
 use super::specialized::Export;
 use super::stamp::Stamp;
+use arm64_macos::Parts;
 use base::{ItemId, Name};
 use cli::arguments::{Arguments, Target};
 use cli::{disk, messages};
@@ -68,14 +69,14 @@ pub fn run(arguments: &Arguments<'_>, listed: &[Crate<'_>], pool: &Pool) -> Resu
 #[derive(Drop)]
 struct Arm64State {
     backend: arm64_macos::Arm64Incremental,
-    checked_units: Vec<Arc<Unit>>,
+    checked_units: Vec<Arc<Parts>>,
     checked_foreign: Vec<Name>,
     id_names: HashMap<ItemId, (usize, Name)>,
     id_funcs: HashMap<ItemId, (usize, PackedFunction)>,
     crate_name_ids: Vec<Vec<ItemId>>,
     crate_func_ids: Vec<Vec<ItemId>>,
     ids_dirty: bool,
-    last_output: Option<(Vec<Arc<Unit>>, Stamp)>,
+    last_output: Option<(Vec<Arc<Parts>>, Stamp)>,
 }
 
 impl Arm64State {
@@ -98,7 +99,7 @@ impl Arm64State {
     #[never_panics]
     fn check_all_ids(
         &mut self,
-        units: &[Arc<Unit>],
+        units: &[Arc<Parts>],
         foreign_by_crate: &[Vec<Name>],
         main_crate: &str,
     ) -> Result<(), String> {
@@ -131,7 +132,7 @@ impl Arm64State {
                 (usize::MAX, Name::from_string(format!("{main_crate}::main"))),
             );
             for (idx, unit) in units.iter().enumerate() {
-                crate::foreign::check_ids(unit, &foreign)?;
+                crate::foreign::check_ids(&units_of(unit), &foreign)?;
                 let (mut owned_names, mut owned_funcs) = (Vec::new(), Vec::new());
                 self.check_and_add_unit(idx, unit, &mut owned_names, &mut owned_funcs)?;
                 self.crate_name_ids.push(owned_names);
@@ -145,6 +146,9 @@ impl Arm64State {
 
         let foreign_changed = foreign != self.checked_foreign;
         for (idx, unit) in units.iter().enumerate() {
+            if !foreign_changed && self.takes_bodies(idx, unit) {
+                continue;
+            }
             let is_same = matches!(self.checked_units.get(idx), Some(old) if Arc::ptr_eq(old, unit));
             if !is_same {
                 if let Some(old_names) = self.crate_name_ids.get(idx) {
@@ -161,7 +165,7 @@ impl Arm64State {
                         }
                     }
                 }
-                if let Err(err) = crate::foreign::check_ids(unit, &foreign) {
+                if let Err(err) = crate::foreign::check_ids(&units_of(unit), &foreign) {
                     self.ids_dirty = true;
                     return Err(err);
                 }
@@ -180,7 +184,7 @@ impl Arm64State {
                     *slot = Arc::clone(unit);
                 }
             } else if foreign_changed {
-                if let Err(err) = crate::foreign::check_ids(unit, &foreign) {
+                if let Err(err) = crate::foreign::check_ids(&units_of(unit), &foreign) {
                     self.ids_dirty = true;
                     return Err(err);
                 }
@@ -190,11 +194,33 @@ impl Arm64State {
         Ok(())
     }
 
+    /// Takes a crate whose ids and names are as they were. Only functions that are its own may differ.
+    #[never_panics]
+    fn takes_bodies(&mut self, idx: usize, unit: &Arc<Parts>) -> bool {
+        let Some(old) = self.checked_units.get_mut(idx) else {
+            return false;
+        };
+        let Some(edited) = unit.edited_since(old) else {
+            return false;
+        };
+        if !edited
+            .iter()
+            .all(|it| matches!(self.id_funcs.get(&it.id()), Some((owner, _)) if *owner == idx))
+        {
+            return false;
+        }
+        for function in edited {
+            self.id_funcs.insert(function.id(), (idx, function.item().clone()));
+        }
+        *old = Arc::clone(unit);
+        true
+    }
+
     #[never_panics]
     fn check_and_add_unit(
         &mut self,
         idx: usize,
-        unit: &Unit,
+        unit: &Parts,
         owned_names: &mut Vec<ItemId>,
         owned_funcs: &mut Vec<ItemId>,
     ) -> Result<(), String> {
@@ -230,6 +256,11 @@ impl Arm64State {
         }
         Ok(())
     }
+}
+
+#[never_panics]
+fn units_of(parts: &Parts) -> Vec<&Unit> {
+    parts.units().iter().map(|it| &**it).collect()
 }
 
 /// Sets the last executable aside and opens it, if it's still what this process wrote. One that is

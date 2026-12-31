@@ -11,13 +11,14 @@ use super::specialized::{Export, Specialized};
 use super::whole;
 use crate::config;
 use backend::Generator;
+use arm64_macos::Parts;
 use base::Name;
 use cli::arguments::{Arguments, Target};
 use cli::disk;
 use cli::header::Kind;
 use cli::proc_macro;
 use codegen::Unit;
-use driver::{KeptBodies, Scratches, Session};
+use driver::{Given, KeptBodies, Scratches, Session};
 use engine::Mode;
 use limits::CompilationConfig;
 use link_versions::Versions;
@@ -31,9 +32,11 @@ use std::sync::Arc;
 #[derive(Drop)]
 pub struct Arm64Kept {
     by_batch: KeptBodies,
-    pub unit: Option<Arc<Unit>>,
-    /// Retained across failed rounds so a revert to identical MIR reuses the same `Arc<Unit>`.
-    last_unit: Option<Arc<Unit>>,
+    pub unit: Option<Arc<Parts>>,
+    /// Retained across failed rounds so a revert to identical MIR reuses the same parts.
+    last_unit: Option<Arc<Parts>>,
+    /// What `last_unit` has each of its parts from.
+    given: Vec<Arc<Given>>,
     pub foreign: Vec<Name>,
 }
 
@@ -44,6 +47,7 @@ impl Arm64Kept {
             by_batch: KeptBodies::new(),
             unit: None,
             last_unit: None,
+            given: Vec::new(),
             foreign: Vec::new(),
         }
     }
@@ -364,8 +368,10 @@ impl Kept {
                     arm64.unit = arm64.last_unit.clone();
                     return Ok(());
                 }
-                let (functions, declarations) = arm64.by_batch.items();
-                let unit = Arc::new(whole::unit_of_items(&functions, &declarations)?);
+                let given = arm64.by_batch.given().to_vec();
+                let old = arm64.last_unit.as_ref().map_or(&[][..], |it| it.units());
+                let unit = Arc::new(Parts::new(parts_of(&given, &arm64.given, old)?));
+                arm64.given = given;
                 arm64.foreign = new_foreign;
                 arm64.last_unit = Some(Arc::clone(&unit));
                 arm64.unit = Some(unit);
@@ -377,7 +383,7 @@ impl Kept {
                 if let Some(interfaces) = &self.interfaces {
                     interfaces.add_to(&mut versions);
                 }
-                let unit = Arc::new(whole::unit_of(&bodies)?);
+                let unit = Arc::new(Parts::new(vec![Arc::new(whole::unit_of(&bodies)?)]));
                 arm64.foreign = bodies.foreign().to_vec();
                 arm64.last_unit = Some(Arc::clone(&unit));
                 arm64.unit = Some(unit);
@@ -386,6 +392,49 @@ impl Kept {
             }
         }
     }
+}
+
+/// The unit of each, which is the old one if it was given the same.
+#[never_panics]
+fn parts_of(
+    given: &[Arc<Given>],
+    old_given: &[Arc<Given>],
+    old: &[Arc<Unit>],
+) -> Result<Vec<Arc<Unit>>, String> {
+    let is_kept = |(a, b): &(&Arc<Given>, &Arc<Given>)| Arc::ptr_eq(*a, *b);
+    let before = given.iter().zip(old_given.iter()).take_while(is_kept).count();
+    let after = given
+        .iter()
+        .rev()
+        .zip(old_given.iter().rev())
+        .take_while(is_kept)
+        .count()
+        .min(given.len().min(old_given.len()).saturating_sub(before));
+
+    let end = given.len().saturating_sub(after);
+    let mut parts = Vec::with_capacity(given.len());
+    for (at, it) in given.iter().enumerate() {
+        let old_at = if at < before {
+            Some(at)
+        } else if at >= end {
+            at.checked_sub(end).and_then(|it| old.len().saturating_sub(after).checked_add(it))
+        } else {
+            None
+        };
+        // One in between has usually stayed in its place.
+        let same = match old_given.get(at) {
+            Some(was) if Arc::ptr_eq(was, it) => Some(at),
+            _ => old_at,
+        };
+        match same.and_then(|at| old.get(at)) {
+            Some(unit) => parts.push(Arc::clone(unit)),
+            None => {
+                let items = it.items();
+                parts.push(Arc::new(whole::unit_of_items(items.functions(), items.declarations())?));
+            }
+        }
+    }
+    Ok(parts)
 }
 
 /// Gives the last object, if the crate's own MIR is as it was.

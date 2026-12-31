@@ -32,7 +32,7 @@ use crate::{
     split_darwin_dylibs,
 };
 use base::ItemId;
-use codegen::Unit;
+use crate::parts::Parts;
 use foreign::{Crossing, Role};
 use layout::{Concrete, ItemMap, Types, View};
 use limits::CompilationConfig;
@@ -387,7 +387,7 @@ struct DeclEntry {
 
 #[derive(Drop)]
 struct CrateSnapshot {
-    unit: Arc<Unit>,
+    unit: Arc<Parts>,
     crate_gen: u64,
     func_ids: Vec<u64>,
     static_ids: Vec<u64>,
@@ -1091,7 +1091,7 @@ impl Arm64Incremental {
     /// Synchronize crate units with incremental state, updating only edited crates
     /// and automatically invalidating caches on any `Type`/`Impl` modification or removal.
     #[partial]
-    fn sync_crates(&mut self, units: &[Arc<Unit>]) -> Edits {
+    fn sync_crates(&mut self, units: &[Arc<Parts>]) -> Edits {
         if self.needs_full_sync || units.len() != self.crates.len() {
             self.full_sync(units);
             return Edits::Many;
@@ -1118,6 +1118,7 @@ impl Arm64Incremental {
 
         self.generation = self.generation.wrapping_add(1);
         let cur_gen = self.generation;
+        changed_indices.retain(|&idx| !self.sync_bodies(units, idx, &mut functions));
 
         // First inspect changed crates to classify structural (`Type`/`Impl`) and crossing deltas.
         let mut new_type_impls_to_insert: Vec<(ItemId, PackedDeclaration)> = Vec::new();
@@ -1289,8 +1290,40 @@ impl Arm64Incremental {
         Edits::Of { functions, statics }
     }
 
+    /// Takes a crate's edits if they are only to functions' bodies.
     #[partial]
-    fn full_sync(&mut self, units: &[Arc<Unit>]) {
+    fn sync_bodies(
+        &mut self,
+        units: &[Arc<Parts>],
+        idx: usize,
+        functions: &mut HashSet<u64>,
+    ) -> bool {
+        let (Some(snapshot), Some(unit)) = (self.crates.get_mut(idx), units.get(idx)) else {
+            return false;
+        };
+        let Some(edited) = unit.edited_since(&snapshot.unit) else {
+            return false;
+        };
+        // Another crate may have the same function.
+        if !edited.iter().all(|it| {
+            matches!(self.funcs.get(&it.id().to_bits()), Some(entry) if entry.crate_idx == idx)
+        }) {
+            return false;
+        }
+        for function in edited {
+            let id = function.id().to_bits();
+            if let Some(entry) = self.funcs.get_mut(&id) {
+                entry.crate_gen = self.generation;
+                entry.pf = function.item().clone();
+                functions.insert(id);
+            }
+        }
+        snapshot.unit = Arc::clone(unit);
+        true
+    }
+
+    #[partial]
+    fn full_sync(&mut self, units: &[Arc<Parts>]) {
         self.generation = self.generation.wrapping_add(1);
         let cur_gen = self.generation;
         self.crates.clear();
@@ -1437,7 +1470,7 @@ impl Arm64Incremental {
     #[partial]
     pub fn compile(
         &mut self,
-        units: &[Arc<Unit>],
+        units: &[Arc<Parts>],
         main_crate: &str,
         foreign_dylibs: &[&str],
         dynamic_linker: Option<&str>,
