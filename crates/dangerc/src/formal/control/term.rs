@@ -900,6 +900,26 @@ impl Terms {
         (seen, bound)
     }
 
+    /// Non-constant Boolean `ite` guards reachable from `roots` without lambda-bound variables,
+    /// ordered by total branch term size descending.
+    pub fn ite_guards(&self, roots: &[T]) -> Vec<(T, usize)> {
+        let (seen, bound) = self.below(roots);
+        let mut scores: HashMap<T, usize> = HashMap::new();
+        for t in seen {
+            if let Node::App(op, args) = &self.nodes[t as usize].0 {
+                if op == "ite" && args.len() == 3 {
+                    let [c, a, b] = [args[0], args[1], args[2]];
+                    if self.as_bool(c).is_none() && !self.below(&[c]).0.iter().any(|x| bound.contains(x)) {
+                        *scores.entry(c).or_default() += self.size(a) + self.size(b);
+                    }
+                }
+            }
+        }
+        let mut out: Vec<(T, usize)> = scores.into_iter().collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
     /// For each of `words`, the literals that some term below `roots` says it equals, the numbers on
     /// either side of each bound that one compares it with, and how many such terms there are: what
     /// decides the branches that a step takes on it.

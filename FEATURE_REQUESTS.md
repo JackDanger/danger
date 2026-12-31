@@ -271,9 +271,6 @@ Where one does not hold yet, the gap is a request below.
   helper facts spent its work limit", after 775 s and 1.2 GB, so every proof stays "up to the first
   integer overflow". Done when the built-ins of such a model are proved from the declared lemmas, or
   prove with their own budget.
-- **Prove a big step.** One `aux` block with all of the actions of a model made z3 give up; the same
-  actions each behind its own `load` (one step each) prove. Done when a step's query is split by its
-  branches before it goes to z3.
 - **Show overflows that need billions of steps beside weak orderings.** The engine follows one process
   that repeats a loop, or several that take turns (`infer/pump.rs`). A weak ordering or a mailbox leaves
   `overflow` unproved. So does a turn that depends on more than who can step, and a round of over 100 steps.

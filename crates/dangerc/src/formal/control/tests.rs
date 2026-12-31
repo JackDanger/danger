@@ -3210,3 +3210,45 @@ fn subtracting_ghost_proves_linearly_from_lemma_lower_bound() {
     assert!(!proves(&spec("pend > 0", 8, "mops + owe <= credit"), &[]));
     assert!(!proves(&spec("pend > 0", 10, "mops + owe <= credit"), &[]));
 }
+
+#[test]
+fn big_aux_step_proves_by_splitting_branches() {
+    if !live_z3() {
+        return;
+    }
+    let big = |bad_branch: bool| {
+        let branch8 = if bad_branch {
+            "else if op == 8 { if active > 0 { active -= 1; done += 2; } }"
+        } else {
+            "else if op == 8 { if active > 0 { active -= 1; done += 1; } }"
+        };
+        format!(
+            "shared gate: Mutex<u64> = 0;\n\
+             aux credit: u64 = 0;\naux active: u64 = 0;\naux done: u64 = 0;\naux tag: u64 = 0;\n\
+             proc driver {{\n\
+                 loop {{\n\
+                     lock g = gate {{\n\
+                         let op: u64 = *g;\n\
+                         *g = (op + 1) % 10;\n\
+                         aux {{\n\
+                             if op == 0 {{ credit += 2; active += 2; tag = 1; }}\n\
+                             else if op == 1 {{ credit += 3; active += 3; tag = 2; }}\n\
+                             else if op == 2 {{ if active >= 2 {{ active -= 2; done += 2; tag = 3; }} }}\n\
+                             else if op == 3 {{ credit += 1; active += 1; tag = 4; }}\n\
+                             else if op == 4 {{ if active > 0 {{ active -= 1; done += 1; tag = 5; }} }}\n\
+                             else if op == 5 {{ credit += 4; active += 4; tag = 6; }}\n\
+                             else if op == 6 {{ if active >= 3 {{ active -= 3; done += 3; tag = 7; }} }}\n\
+                             else if op == 7 {{ if active >= 1 {{ active -= 1; done += 1; tag = 8; }} }}\n\
+                             {branch8}\n\
+                             else {{ if active == 0 {{ tag = 0; }} }}\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             invariant conserved: active + done == credit;"
+        )
+    };
+    let good = attempt(&big(false), &[]).unwrap();
+    assert!(good.proved && good.held.is_empty(), "big aux step failed: {:?}", good.findings);
+    assert!(!proves(&big(true), &[]));
+}

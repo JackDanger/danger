@@ -27,6 +27,10 @@ const WHOLE: u64 = 4;
 const BY_CASES: u32 = 32;
 /// The most work for finding which hypotheses prove one part of a claim.
 const CORE: u64 = 20_000_000;
+/// Thresholds for splitting hard branchy step queries on `ite` conditions.
+const BIG_STEP_SIZE: usize = 300;
+const BRANCH_DEPTH: usize = 6;
+const BRANCH_LEAVES: usize = 64;
 
 /// What proved each claim at the steps before, which the question about the next step starts from.
 ///
@@ -194,10 +198,42 @@ impl Search<'_, '_> {
                     _ => {}
                 }
             }
+            let mut tried_split = false;
+            if self.terms.size(part) >= BIG_STEP_SIZE && self.terms.ite_guards(&[part]).len() >= 3 || self.terms.ite_guards(known).len() >= 5 {
+                tried_split = true;
+                match self.split_branches(z3, known, others, first, part, skolems)? {
+                    Verdict::Unsat => {
+                        whole = false;
+                        continue;
+                    }
+                    Verdict::Sat => return Ok((Verdict::Sat, None)),
+                    Verdict::Unknown => {}
+                }
+            }
             if left.is_empty() {
+                if !tried_split {
+                    match self.split_branches(z3, known, others, first, part, skolems)? {
+                        Verdict::Unsat => {
+                            whole = false;
+                            continue;
+                        }
+                        Verdict::Sat => return Ok((Verdict::Sat, None)),
+                        Verdict::Unknown => {}
+                    }
+                }
                 return Ok((Verdict::Unknown, None));
             }
             let verdict = self.follow(z3, &[known, others].concat(), &[part], Ask::Full)?;
+            if verdict == Verdict::Unknown && !tried_split {
+                match self.split_branches(z3, known, others, first, part, skolems)? {
+                    Verdict::Unsat => {
+                        whole = false;
+                        continue;
+                    }
+                    Verdict::Sat => return Ok((Verdict::Sat, None)),
+                    Verdict::Unknown => {}
+                }
+            }
             if verdict != Verdict::Unsat {
                 return Ok((verdict, None));
             }
@@ -485,6 +521,83 @@ impl Search<'_, '_> {
             cases = cases.iter().flat_map(|case| each.iter().map(move |is| [case.as_slice(), &[*is]].concat())).collect();
         }
         Ok(cases)
+    }
+
+    fn pick_branch_guard(&self, roots: &[T], forbidden: &Set) -> Option<T> {
+        self.terms.ite_guards(roots).into_iter().map(|(c, _)| c).find(|c| !forbidden.contains(c))
+    }
+
+    fn simplify_branch(&mut self, items: &[T], cond: T, holds: bool) -> Vec<T> {
+        let mut map = HashMap::new();
+        map.insert(cond, self.terms.bool(holds));
+        let simplified: Vec<T> = items.iter().map(|t| self.terms.moved(*t, &mut map)).collect();
+        parts(&self.terms, &simplified)
+    }
+
+    fn split_branches(&mut self, z3: &mut Solver, known: &[T], others: &[T], first: &[Set; 2], claim: T, skolems: &[T]) -> Result<Verdict, Halt> {
+        let mut worklist = vec![(Set::default(), known.to_vec(), others.to_vec(), claim, 0usize)];
+        let mut leaves_solved = 0usize;
+        let false_t = self.terms.bool(false);
+        while let Some((branch_conds, cur_known, cur_others, cur_claim, depth)) = worklist.pop() {
+            if self.terms.as_bool(cur_claim) == Some(true) || cur_known.iter().any(|t| self.terms.as_bool(*t) == Some(false)) {
+                leaves_solved += 1;
+                continue;
+            }
+            if depth > 0 {
+                if self.follow(z3, &cur_known, &[false_t], Ask::Glance)? == Verdict::Unsat {
+                    leaves_solved += 1;
+                    continue;
+                }
+                let mut used = parts(&self.terms, &cur_known);
+                let mut left = parts(&self.terms, &cur_others);
+                let mut way = 0;
+                match self.pursued(z3, &mut used, &mut left, first, cur_claim, Some(skolems), &mut way)? {
+                    Verdict::Unsat => {
+                        leaves_solved += 1;
+                        continue;
+                    }
+                    Verdict::Sat => return Ok(Verdict::Sat),
+                    Verdict::Unknown => {}
+                }
+            }
+            let cond = self
+                .pick_branch_guard(&[cur_claim], &branch_conds)
+                .or_else(|| self.pick_branch_guard(&cur_known, &branch_conds));
+            if depth >= BRANCH_DEPTH || leaves_solved + worklist.len() + 2 > BRANCH_LEAVES || cond.is_none() {
+                if depth == 0 {
+                    return Ok(Verdict::Unknown);
+                }
+                let verdict = self.follow(z3, &[cur_known, cur_others].concat(), &[cur_claim], Ask::Full)?;
+                match verdict {
+                    Verdict::Unsat => {
+                        leaves_solved += 1;
+                        continue;
+                    }
+                    other => return Ok(other),
+                }
+            }
+            let cond = cond.expect("checked Some");
+            let mut next_conds = branch_conds;
+            next_conds.insert(cond);
+            let mut true_known = self.simplify_branch(&cur_known, cond, true);
+            true_known.push(cond);
+            let true_others = self.simplify_branch(&cur_others, cond, true);
+            let mut map_true = HashMap::new();
+            map_true.insert(cond, self.terms.bool(true));
+            let true_claim = self.terms.moved(cur_claim, &mut map_true);
+
+            let neg = self.terms.not(cond);
+            let mut false_known = self.simplify_branch(&cur_known, cond, false);
+            false_known.push(neg);
+            let false_others = self.simplify_branch(&cur_others, cond, false);
+            let mut map_false = HashMap::new();
+            map_false.insert(cond, self.terms.bool(false));
+            let false_claim = self.terms.moved(cur_claim, &mut map_false);
+
+            worklist.push((next_conds.clone(), false_known, false_others, false_claim, depth + 1));
+            worklist.push((next_conds, true_known, true_others, true_claim, depth + 1));
+        }
+        Ok(Verdict::Unsat)
     }
 }
 
