@@ -788,6 +788,36 @@ invariant disjoint: forall a in 0..N { forall b in 0..N {
     }
 
     #[test]
+    fn distinct_workers_keep_parameterized_gap_and_reject_short_step() {
+        let source = r#"param N: usize = 3;
+param K: u32 = 2;
+model { N = 2; K = 2; }
+shared next: u32 = 0;
+shared active: u32 = 0;
+proc worker[i in 0..N] {
+    let start: u32 = fetch next += K;
+    label reserved;
+    fetch active += 1;
+    label busy;
+    fetch active -= 1;
+}
+invariant disjoint: forall a in 0..N { forall b in 0..N {
+    a == b || !worker[a].at(busy) || !worker[b].at(busy)
+    || worker[a].start.wrapping_sub(worker[b].start) >= K
+} };
+"#;
+        let written = from_runs(source);
+        let has_gap = |s: &str| s.matches("forall ").count() == 2 && s.contains("start.wrapping_sub(") && s.contains(">= K");
+        let text = written.iter().find(|s| has_gap(s)).unwrap_or_else(|| panic!("missing parameterized spacing in {written:?}"));
+        crate::formal::control::saved::Fact::parse(text).unwrap();
+        let short = source
+            .replace("model { N = 2; K = 2; }", "model { N = 2; K = 2; constraint K >= 2; }")
+            .replace("fetch next += K;", "fetch next += K - 1;");
+        let broken = from_runs(&short);
+        assert!(!broken.iter().any(|s| has_gap(s)), "{broken:?}");
+    }
+
+    #[test]
     fn a_price_times_a_count_is_mined_from_runs_and_can_be_saved() {
         let source = "param C: usize = 3;
             shared n: usize = 0; aux reads: usize = 0; aux acked: usize = 0;

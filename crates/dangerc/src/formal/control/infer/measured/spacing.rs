@@ -65,26 +65,106 @@ impl Search<'_, '_> {
                         }
                     }
                 }
-                let Some(k) = gap.filter(|k| *k > 0 && numbers.contains(k)) else { continue };
                 let who = Who::Any(set);
                 let local = |role| Word::Local(role, name.clone());
-                let apart = |x| Atom::Compare(Order::Ge, Word::Op(Arith::Minus, Box::new(x), Box::new(local(0))), Word::Number(k));
-                out.push(Fact::new(vec![who, who], vec![], guard(0).chain(guard(1)).chain([apart(local(1))]).collect()));
+                if let Some(k) = gap.filter(|k| *k > 0 && numbers.contains(k)) {
+                    let apart = |x| Atom::Compare(Order::Ge, Word::Op(Arith::Minus, Box::new(x), Box::new(local(0))), Word::Number(k));
+                    out.push(Fact::new(vec![who, who], vec![], guard(0).chain(guard(1)).chain([apart(local(1))]).collect()));
 
-                // A fresh reservation has to be separated from all old ones.
-                // Look for a shared frontier that stays ahead by at least k.
-                for (global, v) in system.state.globals.iter().take(8) {
-                    let Val::Int { t, signed: false } = v else { continue };
-                    if self.terms.width(*t) != width || super::hidden(system, global) {
+                    // A fresh reservation has to be separated from all old ones.
+                    // Look for a shared frontier that stays ahead by at least k.
+                    for (global, v) in system.state.globals.iter().take(8) {
+                        let Val::Int { t, signed: false } = v else { continue };
+                        if self.terms.width(*t) != width || super::hidden(system, global) {
+                            continue;
+                        }
+                        let ahead = rows.iter().all(|(state, row)| row.iter().all(|(pc, x)| {
+                            !active.contains(pc) || state.get(*t).is_some_and(|g| g.word().checked_sub(*x).is_some_and(|d| d >= k))
+                        }));
+                        if ahead {
+                            let end = Word::Global(global.clone());
+                            for atom in [Atom::Compare(Order::Lt, local(0), end.clone()), apart(end)] {
+                                out.push(Fact::new(vec![who], vec![], guard(0).chain([atom]).collect()));
+                            }
+                        }
+                    }
+                }
+                for (pname, pt, _) in &system.params {
+                    if !self.goals.iter().any(|g| g.expr.iter().any(|t| t.is(pname))) {
                         continue;
                     }
-                    let ahead = rows.iter().all(|(state, row)| row.iter().all(|(pc, x)| {
-                        !active.contains(pc) || state.get(*t).is_some_and(|g| g.word().checked_sub(*x).is_some_and(|d| d >= k))
-                    }));
-                    if ahead {
-                        let end = Word::Global(global.clone());
-                        for atom in [Atom::Compare(Order::Lt, local(0), end.clone()), apart(end)] {
-                            out.push(Fact::new(vec![who], vec![], guard(0).chain([atom]).collect()));
+                    if !matches!(system.world.constants.get(pname), Some(Val::Int { signed: false, .. })) {
+                        continue;
+                    }
+                    let pwidth = self.terms.width(*pt);
+                    let mut holds = true;
+                    let mut seen_pair = false;
+                    for (state, row) in &rows {
+                        let Some(raw_k) = state.get(*pt).map(|v| v.word()) else {
+                            holds = false;
+                            break;
+                        };
+                        if pwidth > width && (raw_k & mask) != raw_k {
+                            holds = false;
+                            break;
+                        }
+                        let kv = raw_k & mask;
+                        for (pos, (pc, a)) in row.iter().enumerate() {
+                            if !active.contains(pc) {
+                                continue;
+                            }
+                            for (other, b) in &row[..pos] {
+                                if active.contains(other) {
+                                    if kv > 0 {
+                                        seen_pair = true;
+                                    }
+                                    let d = (a.wrapping_sub(*b) & mask).min(b.wrapping_sub(*a) & mask);
+                                    if d < kv {
+                                        holds = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !holds {
+                                break;
+                            }
+                        }
+                        if !holds {
+                            break;
+                        }
+                    }
+                    if !holds || !seen_pair {
+                        continue;
+                    }
+                    let k_word = if pwidth == width {
+                        Word::Param(pname.clone())
+                    } else if pwidth < width {
+                        Word::Wide(Box::new(Word::Param(pname.clone())), width)
+                    } else {
+                        Word::Sized(Box::new(Word::Param(pname.clone())), width)
+                    };
+                    let apart = |x| Atom::Compare(Order::Ge, Word::Op(Arith::Minus, Box::new(x), Box::new(local(0))), k_word.clone());
+                    out.push(Fact::new(vec![who, who], vec![], guard(0).chain(guard(1)).chain([apart(local(1))]).collect()));
+                    for (global, v) in system.state.globals.iter().take(8) {
+                        let Val::Int { t, signed: false } = v else { continue };
+                        if self.terms.width(*t) != width || super::hidden(system, global) {
+                            continue;
+                        }
+                        let ahead = rows.iter().all(|(state, row)| {
+                            let Some(raw_k) = state.get(*pt).map(|v| v.word()) else { return false };
+                            if pwidth > width && (raw_k & mask) != raw_k {
+                                return false;
+                            }
+                            let kv = raw_k & mask;
+                            row.iter().all(|(pc, x)| {
+                                !active.contains(pc) || state.get(*t).is_some_and(|g| g.word().checked_sub(*x).is_some_and(|d| d >= kv))
+                            })
+                        });
+                        if ahead {
+                            let end = Word::Global(global.clone());
+                            for atom in [Atom::Compare(Order::Le, local(0), end.clone()), apart(end)] {
+                                out.push(Fact::new(vec![who], vec![], guard(0).chain([atom]).collect()));
+                            }
                         }
                     }
                 }

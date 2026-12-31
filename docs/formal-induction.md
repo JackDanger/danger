@@ -648,7 +648,11 @@ The search samples at most 1,500 states and four unsigned locals. It
 uses the same induction checks as the other helper facts. A sampled
 distance is never a proof. Here the saved proof of `disjoint` has three
 facts and covers **every N up to the first integer overflow**. Overflow
-itself may have a narrower scope. Run `danger prove reservations.dg --check`
+itself may have a narrower scope. Replacing `2` with an unsigned `param K`
+referenced by the claim lets the prover infer and verify the symbolic
+distance `K` across distinct workers and against the shared frontier,
+covering every `N` and every `K` up to overflow. Run
+`danger prove reservations.dg --check`
 to recheck the facts. Changing the first fetch to add one lets two busy
 workers overlap, which `danger check` can show with three workers.
 

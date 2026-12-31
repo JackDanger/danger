@@ -3060,3 +3060,33 @@ fn prover_settles_vec_with_capacity_const_tables_strings_and_bitwise_not() {
         "ok",
     );
 }
+
+#[test]
+fn parameterized_reservation_width_proves_for_every_k() {
+    if !live_z3() {
+        return;
+    }
+    let source = r#"param N: usize = 3;
+param K: u32 = 2;
+model { N = 2; K = 2; }
+shared next: u32 = 0;
+shared active: u32 = 0;
+proc worker[i in 0..N] {
+    let start: u32 = fetch next += K;
+    label reserved;
+    fetch active += 1;
+    label busy;
+    fetch active -= 1;
+}
+invariant disjoint: forall a in 0..N { forall b in 0..N {
+    a == b || !worker[a].at(busy) || !worker[b].at(busy)
+    || worker[a].start.wrapping_sub(worker[b].start) >= K
+} };
+"#;
+    let found = attempt(source, &[]).unwrap();
+    assert!(found.proved && found.held.is_empty(), "{:?}", found.findings);
+    let short = source
+        .replace("model { N = 2; K = 2; }", "model { N = 2; K = 2; constraint K >= 2; }")
+        .replace("fetch next += K;", "fetch next += K / 2;");
+    assert!(!proves(&short, &[]));
+}

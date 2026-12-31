@@ -271,10 +271,6 @@ Where one does not hold yet, the gap is a request below.
   helper facts spent its work limit", after 775 s and 1.2 GB, so every proof stays "up to the first
   integer overflow". Done when the built-ins of such a model are proved from the declared lemmas, or
   prove with their own budget.
-- **Infer parameterized reservation widths.** In [the reservation example](docs/formal-induction.md#spacing-between-concurrent-reservations)
-  `danger prove reservations.dg` can guess a spacing of two from observed starts.
-  Done when a symbolic width `K` can replace two in the allocation and separation
-  claim, and the same proof covers every positive `K` up to overflow.
 - **Prove a big step.** One `aux` block with all of the actions of a model made z3 give up; the same
   actions each behind its own `load` (one step each) prove. Done when a step's query is split by its
   branches before it goes to z3.
