@@ -103,7 +103,7 @@ fn z3_agrees_that_random_questions_have_no_answer() {
 }
 
 #[test]
-fn a_core_has_no_answer_and_needs_each_of_its_parts() {
+fn a_core_has_no_answer_and_needs_each_of_its_parts_once_searched_for() {
     let mut draw = Draw(3);
     let mut some = 0;
     for _ in 0..600 {
@@ -116,14 +116,28 @@ fn a_core_has_no_answer_and_needs_each_of_its_parts() {
         if own.check(&script(&|_| true), u64::MAX) != Some(false) {
             continue;
         }
+        let at_once = Own::new().core(&script(&|_| true), 0, 0).is_some();
         let core = own.core(&script(&|_| true), u64::MAX, u64::MAX).expect("nothing limits it");
         some += usize::from(core.len() > 1);
         assert_eq!(Own::new().check(&script(&|n| n == 0 || core.contains(&n)), u64::MAX), Some(false));
-        for gone in &core {
+        // One that is seen without a search may name more than it needs.
+        for gone in core.iter().filter(|_| !at_once) {
             assert_eq!(Own::new().check(&script(&|n| n == 0 || (n != *gone && core.contains(&n))), u64::MAX), Some(true), "{core:?} without {gone}");
         }
     }
     assert!(some > 50, "{some}");
+}
+
+/// Two 64-bit factors of a number are a long search, which nobody needs who has seen the answer already.
+#[test]
+fn a_core_that_was_seen_at_once_is_not_searched_for_another() {
+    let mut own = Own::new();
+    let script = "(declare-const x (_ BitVec 64))\n(declare-const y (_ BitVec 64))\n\
+        (assert (! (= (bvmul x y) #xfffffffb00000005) :named h0))\n(assert (! (bvugt x #x0000000000000001) :named h1))\n\
+        (assert (! (= y #x0000000000000007) :named h2))\n(assert (! false :named h3))\n";
+    let few = own.core(script, 10_000_000, 10_000_000).unwrap();
+    assert_eq!(few, [3]);
+    assert!(own.work < 10_000, "{} units", own.work);
 }
 
 #[test]

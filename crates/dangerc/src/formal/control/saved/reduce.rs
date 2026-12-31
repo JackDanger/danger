@@ -396,6 +396,11 @@ fn rests(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_
     // Most steps keep a fact by the fact itself, which others need already.
     let itself: BTreeSet<Item> = need.owner.into_iter().filter(|o| from.contains(o)).collect();
     if !itself.is_empty() {
+        // A step that changes nothing that it reads asks for the same terms, whatever else the step does.
+        let before: Set = parts(&search.terms, &assumed(search, need, &itself).into_iter().map(|(_, t)| t).collect::<Vec<_>>()).into_iter().collect();
+        if need.holds() && parts(&search.terms, &need.shown).iter().all(|t| before.contains(t)) {
+            return Ok(Some((itself, Some(Vec::new()))));
+        }
         let need = known.as_ref().map_or(need, |(_, bare)| bare);
         if let Core::Of(core, base) = seen(search, z3, meter, need, &itself, cost, true)? {
             return Ok(Some((core, base.or_else(|| Some(need.base.clone())))));

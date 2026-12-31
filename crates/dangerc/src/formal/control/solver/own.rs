@@ -260,7 +260,7 @@ impl Own {
 
     /// The numbers of a few named assertions of `script` that no assignment satisfies together with those that
     /// have no name. None if that is not known after `most` work. The tries to do without one more take about
-    /// `each_most` at most.
+    /// `each_most` at most, and none is made where no search was needed.
     pub fn core(&mut self, script: &str, most: u64, each_most: u64) -> Option<Vec<usize>> {
         self.rests(script, usize::MAX, (most, each_most)).ok().map(|rests| rests.few)
     }
@@ -286,7 +286,8 @@ impl Own {
                 continue;
             }
             let fewer: Vec<usize> = (0..named.len()).filter(|k| !chosen[*k] || (*k != without && found.0.contains(k))).collect();
-            let left = end - self.work;
+            // What was seen without a search is not worth one now.
+            let left = if found.1.is_some() { 0 } else { end - self.work };
             if let Ok(blamed) = self.blamed(&plain, &named, &chosen, &fewer, (left, left)) {
                 found = blamed;
             }
