@@ -1108,6 +1108,10 @@ fn make_model_invocation(
         prod: None,
         enum_prefixes: Vec::new(),
         check: None,
+        emit_kind: None,
+        prefix: None,
+        exports: None,
+        refuse_panics: None,
         protect_specs: None,
         receipt: None,
     }

@@ -236,6 +236,17 @@ Common options
       --variant NAME         Select a .dg variant (repeatable)
       --target-cpu CPU       Select a CPU for rustc or LLVM
 
+A .dg file's functions as a C library (no runtime, no libc)
+      --functions            Build its pub fns into a freestanding object with
+                             a C ABI, and OUT.h, a C header for it
+      --emit obj|staticlib   Write a relocatable .o or a .a (default: by -o)
+      --prefix P             Name each export P + fn (default: STEM_)
+      --export F,G           Export these fns only (each must have a C form);
+                             F=SYMBOL exports F as SYMBOL
+      --panic trap|refuse    A panic traps (default), or the build fails if
+                             any panic survives optimization
+      --target ARCH          x86_64 or aarch64 Linux (aarch64: BTI and PAC)
+
 Cargo projects
   -p, --package NAME         Select a workspace member
       --bin NAME             Build one executable

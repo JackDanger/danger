@@ -132,10 +132,7 @@ pub fn functions(program: &Program) -> Result<String, String> {
         writeln!(out, "#[allow(non_upper_case_globals)]\npub const {0}: bool = cfg!(feature = \"{0}\");", v.name).unwrap();
     }
     out.push('\n');
-    for item in &program.rust_items {
-        if item.inlined || item.only == Some(Only::Model) || crate::parser::host_only(item) {
-            continue;
-        }
+    for item in function_items(program) {
         let name = item.name.as_deref().unwrap_or("an item");
         let uses = |word: &str| item.body.iter().any(|t| t.is(word));
         if let Some(word) = ["choose", "log", "danger_rt", "Pid", "Mutex", "spawn"].into_iter().find(|w| uses(w)) {
@@ -153,6 +150,11 @@ pub fn functions(program: &Program) -> Result<String, String> {
         writeln!(out, "{}\n", render(&body)).unwrap();
     }
     Ok(out)
+}
+
+/// The items of the program that `--functions` writes: those a build without Danger's runtime keeps.
+pub fn function_items(program: &Program) -> impl Iterator<Item = &RustItem> {
+    program.rust_items.iter().filter(|item| !(item.inlined || item.only == Some(Only::Model) || crate::parser::host_only(item)))
 }
 
 fn strip_lint_attrs(attrs: &mut Vec<Token>) {

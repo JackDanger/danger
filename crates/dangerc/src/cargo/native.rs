@@ -167,14 +167,14 @@ fn danger_options(
             "-w" => "--watch",
             other => other,
         };
-        if !matches!(flag, "--features" | "--variant" | "--only" | "--enum") && !seen.insert(flag.to_owned()) {
+        if !matches!(flag, "--features" | "--variant" | "--only" | "--enum" | "--export") && !seen.insert(flag.to_owned()) {
             return Err(format!("pass {flag} only once"));
         }
         match flag {
             "--manifest-path" | "--package" | "--backend" | "--codegen" | "--bin" | "--target"
             | "--target-cpu" | "--machine" | "--libc" | "--output" | "--features" | "--variant" | "--model" | "--module"
             | "--spec" | "--explorer" | "--trace" | "--max-states" | "--checkpoint" | "--resume" | "--shards" | "--shard" | "--shard-dir" | "--edition" | "--arch"
-            | "--memory-model" | "--only" | "--records" | "--namespace" | "--abi" | "--prod" | "--enum" | "--check" | "--protect-specs" | "--receipt" | "--refuse" => {
+            | "--memory-model" | "--only" | "--records" | "--namespace" | "--abi" | "--prod" | "--enum" | "--check" | "--protect-specs" | "--receipt" | "--refuse" | "--emit" | "--prefix" | "--export" | "--panic" => {
                 let value = inline
                     .map(OsString::from)
                     .or_else(|| iter.next())

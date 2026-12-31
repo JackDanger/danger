@@ -195,6 +195,15 @@ Where one does not hold yet, the gap is a request below.
   beside the archive for ELF and Mach-O (via `ld -r -exported_symbols_list` + `libtool -static`),
   tested by hosts linking two libraries; Windows COFF still refuses. Done when COFF seals with an
   equivalent and is tested by a host that links two libraries.
+- **The plan runtime as a freestanding C object.** `danger build FILE.dg --functions` makes pure
+  functions a C object (`crates/dangerc/src/cabi.rs`, `tests/cabi.rs`); `danger plan --emit-runtime`
+  still writes a std Rust machine that a host builds as a `no_std` crate with its own allocator shim.
+  Done when `danger plan FILE.dg --emit-runtime --emit obj` writes the open/next/done/release/close
+  object, with a header, that allocates only through a host hook and needs nothing else of libc.
+- **Say which function keeps a panic.** `--panic refuse` fails a `--functions` build when any panic
+  survives optimization, without naming the function or line. Done when it names each.
+- **CET for x86-64 C objects.** A `--functions` object for x86-64 has no IBT or shadow-stack note.
+  Done when `-Zcf-protection=full` (nightly) builds it and the core it links, and the build checks the note.
 
 ### Prover
 

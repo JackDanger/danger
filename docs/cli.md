@@ -10,7 +10,7 @@ Run `danger` to see commands for the nearest project. Use `danger help build` fo
 | Standalone `.rs` | rustc | rustc type check | `rustc --test` and the test binary |
 | Standalone `.dg` | Generate native Rust and compile it | Local model checker | Compare expectations in coarse and fine modes |
 | Rattle program or a directory with `src/main.rt` | Rattle on Linux | Rattle MIR explorer | Use `danger check` |
-| Rattle library (`lib.rt` or `--lib`) | Compile without linking. Only programs can run. | Type-check the library | Use a program to explore schedules |
+| Rattle library (`lib.rt` or `--lib`) | Compile without linking. Only programs can run. For a `.dg` file's functions as a C object, see [Functions that C calls](#functions-that-c-calls). | Type-check the library | Use a program to explore schedules |
 | Cargo package containing model declarations in `src/*.dg` or subdirectories | Select a [fork backend](backends.md) to compile mixed sources | Check all default models | Compare all model expectations and specifications |
 
 With no path, Danger looks for the nearest `Cargo.toml`, `src/main.rt` or `src/lib.rt`, starting at your working directory. Cargo takes precedence in a directory with both. You can always pass a source file, directory or manifest. A `.dg` extension alone doesn't make a Rust-compatible Cargo source a model.
@@ -501,6 +501,65 @@ other op after the cut may not have happened. The report lists the core, the ops
 cut and the states before it; `--json` gives the core's ops as `core`. Fixtures:
 `fixtures/replay/register.dg`, `register_ok.jsonl` and the planted `register_lost.jsonl`, and the
 documents `register_doc_ok.json` and `register_doc_lost.json`.
+
+### Functions that C calls
+
+`danger build FILE.dg --functions [-o libSTEM.a | STEM.o]` compiles the file's functions, the same
+ones `danger emit --functions` writes, into a freestanding relocatable object with a C ABI, and writes
+`OUT.h`, a C99/C++ header for it, and `OUT.exports` beside the output. The host needs no Rust: it
+links the object with `cc`. `-o x.o` or `--emit obj` writes the object; otherwise (`--emit staticlib`)
+an archive of that one object. Without `-o` the output goes under `target/danger-build/cabi/`, and the
+path is printed.
+
+```sh
+danger build steps.dg --functions -o libsteps.a        # libsteps.a, libsteps.a.h, libsteps.a.exports
+cc host.c libsteps.a -o host
+danger build steps.dg --functions --target x86_64 --emit obj -o steps-x86.o
+```
+
+Each `pub fn` whose parameters and result have a C form is exported as `PREFIX` + its name, where
+`PREFIX` is the file's stem and `_` unless `--prefix P` says otherwise. `--export f,g` exports only
+those (and fails, naming the reason, for one with no C form); `--export f=SYMBOL` exports `f` as
+`SYMBOL`. A `pub fn` left out is listed with its reason at the end of the header. The C forms:
+
+| Danger | C |
+|---|---|
+| `u8`..`u64`, `i8`..`i64`, `usize`, `isize`, `f32`, `f64`, `bool` | `uint8_t`..`int64_t`, `uintptr_t`, `intptr_t`, `float`, `double`, `bool` |
+| a fieldless `enum E` | `PREFIX_E`, a `uint32_t`, and `#define PREFIX_E_V` for each variant |
+| a `struct S` with named fields of these types | `PREFIX_S`, a C struct of the same fields in order |
+| `[T; N]` parameter | `const T name[N]`, a pointer to N items |
+| `[T; N]` result | a last parameter `T out[N]` (`out_` if a parameter is `out`), and the function returns `void` |
+
+Tuples, slices, references, `Option`, generics, `String` and `Vec` have no C form. The header also
+defines every integer and `bool` `param`, `variant` and `pub const` as `#define PREFIX_NAME` (with
+the build's `--variant`s), so `PREFIX_SW` sizes the host's arrays. Every number in the header comes
+from the compiled object (a `.danger.cabi` section of `u64`s that rustc computed), and each struct's
+size, alignment and field offsets are `_Static_assert`s (`static_assert` in C++), so a compiler that
+lays a struct out differently fails to compile the header.
+
+The object is sealed as a `--lib` archive is: its only global symbols are the exports. It has no
+`_start`, no runtime to start and no allocator, and its only undefined symbols may be `memcpy`,
+`memmove`, `memset`, `memcmp` and `bcmp`; the build fails if it would need anything else (a function
+that uses `Vec` or `String` is refused by rustc first). A function that reads no `static` of the file
+is reentrant and safe to call from any thread. Every pointer must be valid and aligned for its array.
+
+A panic inside a function (an index out of bounds, an overflow while overflow checks are on, which is
+the default and off with `--release`, a division by zero, an `assert!`) and an enum argument that names
+no variant run a trap instruction, as `__builtin_trap()` does (`brk #0x3e8` on aarch64, which Linux
+reports as `SIGTRAP`; `ud2` on x86-64, `SIGILL`). Nothing unwinds into the caller and no libc is
+called. `--panic refuse` makes a panic a build error instead: the build fails unless every panic is
+optimized away, which a link that keeps only what the exports reach (`ld -shared --gc-sections`)
+tells.
+
+`--target aarch64` or `x86_64` picks the architecture; the default is this machine's. The object is
+for Linux (ELF), and uses no libc, so glibc and musl hosts alike link it. On aarch64 the object
+carries the `GNU_PROPERTY_AARCH64_FEATURE_1_BTI` and `_PAC` notes: it and the `core` it links are
+compiled with `-Zbranch-protection=bti,pac-ret`, with a nightly rustc as for `--lib` (above), and the
+build checks the notes with `readelf -n`. `DANGER_BRANCH_PROTECTION=off` builds without them with the
+stable rustc. On x86-64 there is no CET (IBT or shadow stack) note. Building for x86-64 needs
+`rustup target add x86_64-unknown-linux-gnu`. `tests/cabi.rs` links a C host
+(`tests/fixtures/cabi/host.c`) and a program with no libc and no C runtime (`freestanding.c`), and
+runs the x86-64 one under `qemu-x86_64` on other machines.
 
 ### A runtime that a host links
 

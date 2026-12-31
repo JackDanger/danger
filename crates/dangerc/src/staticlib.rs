@@ -99,6 +99,31 @@ pub fn archive_of(object: &[u8]) -> Vec<u8> {
     ar::archive("danger.o", object, &[])
 }
 
+/// The one object of the archive at `path`, as [`seal`] leaves it.
+pub fn sole_object(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    match ar::members(&bytes)?.as_slice() {
+        [one] => Ok(one.to_vec()),
+        many => Err(format!("{} holds {} objects, not one", path.display(), many.len())),
+    }
+}
+
+/// The symbols, defined or not, that the exports of the sealed ELF `object` reach: those that a link
+/// which drops every section nothing reaches (`ld -shared --gc-sections`, whose roots are the global
+/// symbols) keeps. `rustc` is the compiler whose toolchain's linker is used.
+pub fn reached_symbols(object: &Path, rustc: &Path) -> Result<BTreeSet<String>, String> {
+    let tools = Tools::find(rustc)?;
+    let linked = object.with_extension(format!("{}.gc.so", std::process::id()));
+    let mut ld = Command::new(&tools.ld.0);
+    ld.args(&tools.ld.1).args(["-shared", "--gc-sections", "-o"]).arg(&linked).arg(object);
+    let result = run(ld, "reachability link").and_then(|_| {
+        let bytes = std::fs::read(&linked).map_err(|e| format!("cannot read {}: {e}", linked.display()))?;
+        Ok(elf::symbols(&bytes)?.symbols.into_iter().filter(|s| !s.name.is_empty()).map(|s| s.name).collect())
+    });
+    let _ = std::fs::remove_file(&linked);
+    result
+}
+
 /// The bytes of the section `name` in the first object of the archive at `path` that has it.
 pub fn archived_section(path: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;

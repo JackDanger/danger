@@ -57,6 +57,7 @@ mod names;
 mod trace_history;
 mod trace_replay;
 mod abi;
+mod cabi;
 mod relaxed;
 mod rename;
 mod repeat_payload;
@@ -152,6 +153,14 @@ struct Invocation {
     enum_prefixes: Vec<String>,
     /// `--check FILE` of `emit --functions|--records|--abi`: compare FILE with a fresh emit, write nothing.
     check: Option<PathBuf>,
+    /// `danger build --functions --emit obj|staticlib`: what the freestanding C ABI build writes.
+    emit_kind: Option<cabi::Emit>,
+    /// `--prefix P` of `build --functions`: what each exported C name starts with.
+    prefix: Option<String>,
+    /// `--export a,b` of `build --functions`: the functions to export, instead of every `pub fn`.
+    exports: Option<Vec<String>>,
+    /// `--panic trap|refuse` of `build --functions`.
+    refuse_panics: Option<bool>,
 }
 
 impl Invocation {
@@ -272,6 +281,10 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         prod: None,
         enum_prefixes: Vec::new(),
         check: None,
+        emit_kind: None,
+        prefix: None,
+        exports: None,
+        refuse_panics: None,
     };
     let mut only: Vec<String> = Vec::new();
     let mut functions = false;
@@ -283,6 +296,19 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--spec" => invocation.spec = Some(args.next().ok_or("--spec takes a name")?),
             "--only" => only.push(args.next().ok_or("--only takes the name of a claim")?),
             "--functions" => functions = true,
+            "--emit" => invocation.emit_kind = Some(cabi::Emit::parse(&args.next().ok_or("--emit takes obj or staticlib")?)?),
+            "--panic" => {
+                invocation.refuse_panics = Some(match args.next().as_deref() {
+                    Some("trap") => false,
+                    Some("refuse") => true,
+                    _ => return Err("--panic takes trap or refuse".into()),
+                })
+            }
+            "--prefix" => invocation.prefix = Some(args.next().ok_or("--prefix takes what each exported C name starts with")?),
+            "--export" => invocation
+                .exports
+                .get_or_insert_with(Vec::new)
+                .extend(args.next().ok_or("--export takes the names of functions, such as f,g")?.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned)),
             "--records" => {
                 let lang = args.next().ok_or("--records takes rust or cpp")?;
                 if !matches!(lang.as_str(), "rust" | "cpp") {
@@ -404,10 +430,16 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         return Err("formal analysis options require `danger check` on a .dg model".into());
     }
     if functions {
-        if invocation.command != "emit" {
-            return Err("--functions goes with `danger emit FILE.dg`".into());
+        if !matches!(invocation.command.as_str(), "emit" | "build") || (invocation.command == "build" && !is_dg) {
+            return Err("--functions goes with `danger emit FILE.dg` or `danger build FILE.dg`".into());
         }
         invocation.functions = true;
+    }
+    if (invocation.emit_kind.is_some() || invocation.prefix.is_some() || invocation.exports.is_some() || invocation.refuse_panics.is_some()) && !(functions && invocation.command == "build") {
+        return Err("--emit, --prefix, --export and --panic go with `danger build FILE.dg --functions`".into());
+    }
+    if functions && invocation.command == "build" && (invocation.on_host || invocation.backend.is_some_and(|b| b != Backend::Rustc) || invocation.libc.is_some() || invocation.check.is_some()) {
+        return Err("`danger build --functions` compiles with rustc on this machine, for no libc: drop --on-host, --backend, --libc and --check".into());
     }
     if (invocation.records.is_some() || invocation.namespace.is_some()) && (invocation.command != "emit" || functions) {
         return Err("--records and --abi go with `danger emit FILE.dg`, without --functions".into());
@@ -3112,6 +3144,49 @@ fn drive_args(mut raw: Vec<std::ffi::OsString>) -> Result<ExitCode, String> {
     drive_model(&invocation, &invocation.file)
 }
 
+/// `danger build FILE.dg --functions`: the functions as a freestanding object with a C ABI ([`cabi`]).
+fn build_functions(invocation: &Invocation, source: &Source) -> Result<ExitCode, String> {
+    let host = match std::env::consts::ARCH {
+        "x86_64" => Target::X86_64,
+        "riscv64" => Target::Riscv64,
+        _ => Target::Aarch64,
+    };
+    let target = invocation.target.unwrap_or(host);
+    let emit = invocation.emit_kind.unwrap_or_else(|| match &invocation.output {
+        Some(o) if o.extension().is_some_and(|e| e == "o") => cabi::Emit::Object,
+        _ => cabi::Emit::Archive,
+    });
+    let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
+    let dir = source.home.work.join("danger-build/cabi").join(&source.key).join(format!("{}{variants}-{}", source.stem, target.name()));
+    let output = invocation.output.clone().unwrap_or_else(|| match emit {
+        cabi::Emit::Object => dir.join(format!("{}.o", source.stem)),
+        cabi::Emit::Archive => dir.join(format!("lib{}.a", source.stem)),
+    });
+    let built = cabi::build(&cabi::Request {
+        program: &source.program,
+        display: &source.display,
+        stamp: source.stamp(),
+        prefix: invocation.prefix.clone().unwrap_or_else(|| cabi::default_prefix(&source.stem)),
+        exports: invocation.exports.clone(),
+        emit,
+        target,
+        variants: &invocation.variants,
+        release: invocation.release,
+        refuse_panics: invocation.refuse_panics.unwrap_or(false),
+        target_cpu: invocation.target_cpu.as_deref(),
+        // Each build its own, so that two builds of one file at once do not share a crate.
+        work: dir.join(format!("work-{}", std::process::id())),
+        shared: source.home.shared(),
+        output: output.clone(),
+        verbose: invocation.verbose,
+    })?;
+    if invocation.verbose {
+        eprintln!("danger: header {}, {} exports{}", built.header.display(), built.exports.len(), if built.protected { ", BTI and PAC" } else { "" });
+    }
+    println!("{}", output.display());
+    Ok(ExitCode::SUCCESS)
+}
+
 fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String> {
     if let Some(git_ref) = &invocation.protect_specs {
         let check = protect_specs::check_file(file, git_ref)?;
@@ -3205,6 +3280,9 @@ fn drive_loaded_model_with_claims(
             format!("experimental unwind program. The local frontend cannot lower this source.\n{message}")
         } else { message }
     };
+    if invocation.functions && invocation.command == "build" {
+        return build_functions(invocation, &source);
+    }
     if invocation.functions || invocation.records.is_some() {
         let records = &source.program.records;
         if invocation.records.is_some() && !invocation.abi && records.is_empty() && source.program.codes.is_empty() {

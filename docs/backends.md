@@ -9,6 +9,8 @@ Run `danger help backends` for setup and `danger build --help` for compiler flag
 | `rattle-o3` | Rattle with `-O3` | x86-64 Linux, or ARM64 macOS / Linux with a `--target`-capable Rattle binary |
 | `llvm` | Rattle MIR, `mir-llvm`, Clang and lld | x86-64 Linux, or `--target aarch64` or `riscv64` Linux ([new-target.md](new-target.md)) |
 
+`danger build FILE.dg --functions`, a `.dg` file's functions as a freestanding C object, always compiles with rustc as a `no_std` crate, for `--target x86_64` or `aarch64` Linux from any host with that rustc target: see [Functions that C calls](cli.md#functions-that-c-calls).
+
 ## Native AArch64 Linux
 
 On Linux AArch64, build the native compiler once with
