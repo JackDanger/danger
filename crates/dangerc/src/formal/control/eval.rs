@@ -2006,19 +2006,21 @@ impl<'w> Eval<'w> {
             if !signed {
                 let u_max = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
                 if let Some(k) = self.terms.as_bv(b) {
-                    return if k == 0 {
-                        self.terms.bool(false)
-                    } else {
-                        let most = self.terms.bv(w, u_max / k);
-                        self.terms.cmp("bvult", most, a)
+                    return match u_max.checked_div(k) {
+                        None => self.terms.bool(false),
+                        Some(limit) => {
+                            let most = self.terms.bv(w, limit);
+                            self.terms.cmp("bvult", most, a)
+                        }
                     };
                 }
                 if let Some(k) = self.terms.as_bv(a) {
-                    return if k == 0 {
-                        self.terms.bool(false)
-                    } else {
-                        let most = self.terms.bv(w, u_max / k);
-                        self.terms.cmp("bvult", most, b)
+                    return match u_max.checked_div(k) {
+                        None => self.terms.bool(false),
+                        Some(limit) => {
+                            let most = self.terms.bv(w, limit);
+                            self.terms.cmp("bvult", most, b)
+                        }
                     };
                 }
                 let zero = self.terms.bv(w, 0);
