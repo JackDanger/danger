@@ -21,6 +21,15 @@ fn is_little(free: Free) -> bool {
     free.bytes < free.of / 8
 }
 
+/// Whether at least half of the memory is free. `false` where the system does not say.
+pub fn is_plentiful() -> bool {
+    free().is_some_and(is_plenty)
+}
+
+fn is_plenty(free: Free) -> bool {
+    free.bytes >= free.of.div_ceil(2)
+}
+
 /// Has the allocator give blocks larger than this back as soon as they are freed. The tables of the tree are made
 /// anew as they grow, by any thread, and glibc would keep the old ones for the thread that made them.
 #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(unused_variables))]
@@ -169,6 +178,12 @@ mod tests {
     fn less_than_an_eighth_is_short() {
         assert!(is_little(Free { bytes: 2 * GIB - 1, of: 16 * GIB }));
         assert!(!is_little(Free { bytes: 2 * GIB, of: 16 * GIB }));
+    }
+
+    #[test]
+    fn half_is_plenty() {
+        assert!(is_plenty(Free { bytes: 8 * GIB, of: 16 * GIB }));
+        assert!(!is_plenty(Free { bytes: 8 * GIB - 1, of: 16 * GIB }));
     }
 
     #[test]

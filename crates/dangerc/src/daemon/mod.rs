@@ -32,6 +32,11 @@ pub(crate) use self::stdlib::{
 use self::stdlib::STDLIB_LIST;
 
 const DEFAULT_IDLE_SECS: u64 = 300;
+/// How long it stays while at least half of the machine's memory is free. A new one compiles everything again,
+/// which takes a hundred times as long as an edit.
+const LONGEST_IDLE_SECS: u64 = 1800;
+/// How often an idle daemon asks how much memory is free. That starts two programs on a Mac.
+const MEMORY_CHECK_SECS: u64 = 15;
 /// How long a daemon stays idle before it ends for a machine that is short of memory. It may hold a gigabyte.
 const SHORT_IDLE_SECS: u64 = 120;
 const EPHEMERAL_IDLE_SECS: u64 = 60;
@@ -40,8 +45,22 @@ const DEFAULT_MAX_DAEMONS: usize = 3;
 const DEFAULT_MAX_DAEMON_MB: u64 = 2048;
 const DEFAULT_DAEMON_THREADS: usize = 4;
 
-fn has_idled_enough(idle: u64, limit: u64, is_memory_short: impl FnOnce() -> bool) -> bool {
-    idle >= limit || (idle >= SHORT_IDLE_SECS && is_memory_short())
+/// How long a daemon may be idle: `usual` seconds, or `longest` while memory is plentiful.
+#[derive(Clone, Copy)]
+struct IdleLimit {
+    usual: u64,
+    longest: u64,
+}
+
+impl IdleLimit {
+    /// Below `usual` only a lack of memory ends it, and from there on only plenty of it keeps it.
+    fn is_reached(self, idle: u64, is_memory_short: impl FnOnce() -> bool, is_memory_plentiful: impl FnOnce() -> bool) -> bool {
+        if idle >= self.usual {
+            idle >= self.longest || !is_memory_plentiful()
+        } else {
+            idle >= SHORT_IDLE_SECS && is_memory_short()
+        }
+    }
 }
 
 fn now_secs() -> u64 {
@@ -921,6 +940,8 @@ fn spawn_daemon(
         spec.work_dir.as_deref(),
         env_idle.as_deref(),
     );
+    // A limit that someone chose, and that of a folder that won't last, is exact.
+    let longest = if env_idle.is_none() && idle_secs == DEFAULT_IDLE_SECS { LONGEST_IDLE_SECS } else { idle_secs };
     let trim_secs = trim_idle_secs();
     let mut cmd = Command::new(exe);
     cmd.arg("__rattle-daemon")
@@ -938,6 +959,8 @@ fn spawn_daemon(
         .arg(&spec.output)
         .arg("--idle-secs")
         .arg(idle_secs.to_string())
+        .arg("--longest-idle-secs")
+        .arg(longest.to_string())
         .arg("--trim-secs")
         .arg(trim_secs.to_string());
     if let Some(wd) = &spec.work_dir {
@@ -1009,7 +1032,8 @@ pub(crate) fn dispatch(raw: &[OsString]) -> Result<Option<ExitCode>, String> {
                     "Usage: danger daemon <status|stop [--all]>\n\n\
                      Manage persistent local incremental Rattle build daemons.\n\
                      Env: DANGER_NO_DAEMON=1, DANGER_MAX_DAEMONS=3, DANGER_DAEMON_MAX_MB=2048,\n\
-                          DANGER_DAEMON_IDLE_SECS=300 (60 for /tmp), DANGER_DAEMON_TRIM_SECS=10,\n\
+                          DANGER_DAEMON_IDLE_SECS=300 (1800 while half the memory is free, 60 for /tmp),\n\
+                          DANGER_DAEMON_TRIM_SECS=10,\n\
                           DANGER_RATTLE_THREADS=4 (0 = all cores)."
                 );
                 return Ok(Some(ExitCode::SUCCESS));
@@ -1172,6 +1196,7 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
     let mut output_path = String::new();
     let mut cwd: Option<PathBuf> = None;
     let mut idle_secs = DEFAULT_IDLE_SECS;
+    let mut longest = None;
     let mut trim_secs = trim_idle_secs();
     let mut rattle_cmd: Vec<OsString> = Vec::new();
 
@@ -1196,6 +1221,7 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
             "--idle-secs" => {
                 idle_secs = val.to_string_lossy().parse().unwrap_or(DEFAULT_IDLE_SECS);
             }
+            "--longest-idle-secs" => longest = val.to_string_lossy().parse().ok(),
             "--trim-secs" => {
                 trim_secs = val
                     .to_string_lossy()
@@ -1292,6 +1318,8 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
     let watchdog_reg = reg_entry.clone();
     std::thread::spawn(move || {
         let check_interval = Duration::from_secs(idle_secs.clamp(1, 2));
+        let limit = IdleLimit { usual: idle_secs, longest: longest.unwrap_or(idle_secs) };
+        let mut memory_checked: Option<Instant> = None;
         while !watchdog_stop.load(Ordering::Relaxed) {
             std::thread::sleep(check_interval);
             if watchdog_stop.load(Ordering::Relaxed) {
@@ -1335,7 +1363,12 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
                 std::process::exit(0);
             }
             let elapsed = now_secs().saturating_sub(watchdog_activity.load(Ordering::Relaxed));
-            if has_idled_enough(elapsed, idle_secs, danger_rt::check::memory_is_short) {
+            // Between two checks of the memory it stays.
+            let asks = elapsed >= SHORT_IDLE_SECS && memory_checked.is_none_or(|at| at.elapsed().as_secs() >= MEMORY_CHECK_SECS);
+            if asks {
+                memory_checked = Some(Instant::now());
+            }
+            if limit.is_reached(elapsed, || asks && danger_rt::check::memory_is_short(), || !asks || danger_rt::check::memory_is_plentiful()) {
                 if bound_id.is_some() && sock_identity(&watchdog_sock) == bound_id {
                     if let Ok(mut s) = socket::connect(&watchdog_sock) {
                         let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
@@ -1534,15 +1567,22 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_rattle_stderr, has_idled_enough, FileStamp};
+    use super::{filter_rattle_stderr, FileStamp, IdleLimit};
 
     #[test]
-    fn an_idle_daemon_ends_sooner_when_memory_is_short() {
-        assert!(!has_idled_enough(119, 1800, || true));
-        assert!(has_idled_enough(120, 1800, || true));
-        assert!(!has_idled_enough(1799, 1800, || false));
-        assert!(has_idled_enough(1800, 1800, || false));
-        assert!(has_idled_enough(5, 5, || false));
+    fn an_idle_daemon_stays_as_long_as_memory_allows() {
+        let usual = IdleLimit { usual: 300, longest: 1800 };
+        let (short, some, plenty) = ((true, false), (false, false), (false, true));
+        let ends = |limit: IdleLimit, idle, (is_short, is_plentiful)| limit.is_reached(idle, || is_short, || is_plentiful);
+        assert!(!ends(usual, 119, short));
+        assert!(ends(usual, 120, short));
+        assert!(!ends(usual, 299, some));
+        assert!(ends(usual, 300, some));
+        assert!(!ends(usual, 1799, plenty));
+        assert!(ends(usual, 1800, plenty));
+        let exact = IdleLimit { usual: 5, longest: 5 };
+        assert!(!ends(exact, 4, short));
+        assert!(ends(exact, 5, plenty));
     }
 
     #[test]

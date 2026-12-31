@@ -17,7 +17,7 @@ pub mod audit;
 mod graph;
 mod history;
 mod memory;
-pub use memory::{give_back_blocks_over, is_short as memory_is_short};
+pub use memory::{give_back_blocks_over, is_plentiful as memory_is_plentiful, is_short as memory_is_short};
 mod order;
 mod symmetry;
 pub mod within;
