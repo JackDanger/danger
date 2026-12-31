@@ -1665,7 +1665,7 @@ fn ran<M: Model>(
             words.clear();
             rows.encode(&next, words);
             match tree.and_then(|tree| tree.add(words, from)) {
-                Some(tree::Added { root, known }) => (Some(root), known, None),
+                Some(tree::Added { root, known, exact }) => (Some(root), known, (!exact && known.is_none()).then(|| tree::prints(words))),
                 None => (None, None, Some(tree::prints(words))),
             }
         }
@@ -1779,6 +1779,7 @@ impl<M: Model> Explorer<M> {
             persistent_at_rest: vec![true; persistence.len()],
             fair: (0..processes).filter(|&p| M::is_fair(p)).fold(0, |mask, p| mask | 1 << p),
         });
+        let spill_budget = history.spill_budget();
         Explorer {
             name: name.to_string(),
             processes,
@@ -1814,14 +1815,17 @@ impl<M: Model> Explorer<M> {
                 // A budget of its own bounds the tree too: half of it, so that the tree and the
                 // discovery log that takes over once the tree is full stay within one and a half
                 // budgets. Without the tree, states are replayed in this thread alone.
-                let may_take: fn(u64) -> bool = match tree_budget() {
-                    None => memory::has_room_for,
+                let (may_take, give_back_fn) = match tree_budget() {
+                    None => (memory::has_room_for as fn(u64) -> bool, (|_| {}) as fn(u64)),
                     Some(bytes) => {
                         memory::budget_tree(bytes / 2);
-                        memory::tree_may_take
+                        (memory::tree_may_take as fn(u64) -> bool, memory::tree_gave_back as fn(u64))
                     }
                 };
-                let tree = tree::Tree::new(width, may_take);
+                let tree = match spill_budget {
+                    Some(budget) => tree::Tree::with_spill(width, may_take, give_back_fn, budget),
+                    None => tree::Tree::new(width, may_take),
+                };
                 Kept { rows, tree: Arc::new(tree::Shared::new(tree)) }
             }),
         }
@@ -1855,7 +1859,12 @@ impl<M: Model> Explorer<M> {
 
     /// Keeps the packed row of the state just admitted, or else the state itself among the recent ones.
     fn keep(&mut self, mut state: Option<Box<M::State>>, mut root: Option<tree::Root>, step: (usize, usize, usize), prints: (u64, u64), cursor: usize) -> io::Result<()> {
-        if root.is_none() && self.rows.as_ref().is_some_and(|kept| kept.tree.is_full() && self.tried_replacing_full != Some(kept.tree.age())) {
+        if root.is_none()
+            && self.rows.as_ref().is_some_and(|kept| {
+                let tree = kept.tree.read();
+                kept.tree.is_full() && !tree.has_spilled() && tree.is_exact() && self.tried_replacing_full != Some(kept.tree.age())
+            })
+        {
             self.tried_replacing_full = self.rows.as_ref().map(|kept| kept.tree.age());
             // The tree ran out of room: a fresh one of the same rows in the same order has room
             // again, and every state keeps its number, so nothing else of the search changes.
@@ -1872,6 +1881,9 @@ impl<M: Model> Explorer<M> {
             if id + 1 == self.history.len() && u32::try_from(id).ok().is_some_and(|id| kept.tree.admit_root(id, root)) {
                 return Ok(());
             }
+        }
+        if let Some(err) = self.rows.as_ref().and_then(|kept| kept.tree.read().spill_error()) {
+            return Err(io::Error::other(err));
         }
         // From here on the log finds states by their fingerprints.
         let prints = root.and_then(|root| self.prints_of(root)).unwrap_or(prints);
@@ -1891,7 +1903,14 @@ impl<M: Model> Explorer<M> {
     /// keep their numbers, so nothing else of the search changes. True if there is a new tree.
     fn reorder(&mut self, learning: &mut Learning, threads: usize) -> bool {
         let Some(kept) = self.rows.as_mut() else { return false };
-        let count = kept.tree.read().root_count();
+        let (count, stopped) = {
+            let tree = kept.tree.read();
+            (tree.root_count(), tree.has_spilled() || !tree.is_exact())
+        };
+        if stopped {
+            *learning = Learning::Over;
+            return false;
+        }
         if count != self.history.len() {
             return false;
         }
@@ -2436,7 +2455,7 @@ impl<M: Model> Explorer<M> {
                 }
             };
             let mut room = tree::Room::default();
-            memory::give_back_blocks_over(256 << 10);
+            memory::give_back_blocks_over(128 << 10);
             self.decide(options, threads, &flow, &start, &mut |share| common.expand::<M>(claims.as_ref(), &mut room, share))
         })
     }
@@ -2640,9 +2659,17 @@ impl<M: Model> Explorer<M> {
                         if root.is_none() && next.is_none() {
                             next = Some(self.stepped(current, pid, choice));
                         }
-                        // While every state has a root, the roots alone say which state this is, and the
-                        // discovery log, which may be on disk, is not read.
-                        if root.is_none() {
+                        // While every state has a root in an exact tree, the roots alone say which state
+                        // this is, and the discovery log, which may be on disk, is not read.
+                        let exact_whole = root.is_some()
+                            && self.rows.as_ref().is_some_and(|kept| {
+                                let tree = kept.tree.read();
+                                tree.is_exact() && tree.root_count() == self.history.len()
+                            });
+                        if !exact_whole {
+                            if let Some(err) = self.rows.as_ref().and_then(|kept| kept.tree.read().spill_error()) {
+                                return Err(io::Error::other(err));
+                            }
                             self.fatten(None)?;
                         }
                         // A lean log keeps no fingerprints.
@@ -2651,11 +2678,10 @@ impl<M: Model> Explorer<M> {
                             (None, Some(root)) if known.is_none() && !self.history.is_lean() => self.prints_of(root).unwrap_or_default(),
                             _ => (0, 0),
                         };
-                        let whole = self.rows.as_ref().filter(|kept| kept.tree.read().root_count() == self.history.len());
                         let known = if let Some(known) = known {
                             Some(known as usize)
-                        } else if let (Some(kept), Some(root)) = (whole, root) {
-                            kept.tree.read().find_root(root).map(|id| id as usize)
+                        } else if exact_whole {
+                            self.rows.as_ref().and_then(|kept| kept.tree.read().find_root(root.expect("exact_whole"))).map(|id| id as usize)
                         } else { self.history.find(fp, fp2, |id| {
                             if let (Some(root), Some(kept)) = (root, self.rows.as_ref().filter(|kept| kept.tree.read().has_state(id))) {
                                 return Ok(kept.tree.read().matches_state(id, root));

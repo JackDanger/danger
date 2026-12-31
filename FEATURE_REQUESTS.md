@@ -182,12 +182,6 @@ Where one does not hold yet, the gap is a request below.
   hands over its report, so `check` names only the elapsed time on stderr every 30 s and the verdict
   comes at the end or at `-- --max-states N` (INCOMPLETE). Done when the explorer streams its own
   state counts, and the bounds it runs under, on a fixed cadence of its own.
-- **Spill the tree to disk.** `DANGER_STATE_MEMORY_MB` gives the tree half of its budget. When that is
-  spent, or the machine runs short (`memory::has_room_for`: a quarter of it or of the control group must
-  stay free), the tree stops growing; the log is then made whole again from the tree, and the search goes
-  back to finding states by fingerprints and replaying them from the root, in one thread, which on
-  newengine drop went from about 20,000 states a second to under 1,000. Done when the tree spills to disk
-  as the log does, and the threads go on reading it.
 - **Finish pl.dg's insert scenario.** `--model insert --no-liveness` is past 37M states, at about 90 B a
   state, unfinished. Done when it finishes in minutes on 8 cores, with reduction or a smaller model.
 - **Check liveness of shape-mod pl.dg.** `lc/pl.dg` (the default scenario) with its `settles` claims

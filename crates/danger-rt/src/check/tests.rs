@@ -1009,3 +1009,70 @@ fn a_step_that_ends_otherwise_the_second_time_gives_no_verdict() {
         assert!(matches!(verdict::<4>(), Verdict::Hidden));
     });
 }
+
+struct WideCounter;
+
+impl Model for WideCounter {
+    type State = [u64; 12];
+    fn init() -> Self::State { [0; 12] }
+    fn processes(_: &Self::State) -> usize { 1 }
+    fn process_name(pid: usize) -> String { format!("w{pid}") }
+    fn is_daemon(_: usize) -> bool { false }
+    fn is_fair(_: usize) -> bool { false }
+    fn is_done(s: &Self::State, _: usize) -> bool { s[0] >= 25_000 }
+    fn step(state: &mut Self::State, _: usize, _: &mut Oracle) -> Status {
+        if state[0] >= 25_000 {
+            return Status::Blocked;
+        }
+        let n = state[0] + 1;
+        *state = [n, n * 3, n * 5, n * 7, n * 11, n * 13, n * 17, n * 19, n * 23, n * 29, n * 31, n * 37];
+        Status::Ran
+    }
+    fn location(s: &Self::State, _: usize) -> String { format!("n={}", s[0]) }
+    fn describe(s: &Self::State) -> Vec<(String, String)> { vec![("n".into(), s[0].to_string())] }
+    fn invariants() -> Vec<Invariant<Self::State>> { Vec::new() }
+    fn properties() -> Vec<LeadsTo<Self::State>> { Vec::new() }
+    fn refinements() -> Vec<Box<dyn Refinement<Self::State>>> { Vec::new() }
+    fn rows() -> Option<rows::Rows<Self::State>> { Some(rows::Rows::of()) }
+}
+
+#[test]
+fn explorer_spills_tree_into_non_exact_mode_and_keeps_every_row() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TAKEN: AtomicU64 = AtomicU64::new(0);
+    const CAP: u64 = 512 * 1024;
+    fn take(more: u64) -> bool {
+        let cur = TAKEN.load(Ordering::Relaxed);
+        if cur.saturating_add(more) > CAP {
+            return false;
+        }
+        TAKEN.store(cur + more, Ordering::Relaxed);
+        true
+    }
+    fn give_back(less: u64) {
+        let mut cur = TAKEN.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(less);
+            match TAKEN.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => cur = now,
+            }
+        }
+    }
+    TAKEN.store(0, Ordering::Relaxed);
+    let options = Options { max_states: 30_000, check_liveness: false, allow_slow_storage: true, ..Default::default() };
+    let history = History::with_test_disk(1024, 64 * 1024 * 1024);
+    let budget = history.spill_budget().expect("test disk has budget");
+    let mut ex = Explorer::<WideCounter>::new("wide_counter", &options, history);
+    let rows = WideCounter::rows().expect("rows");
+    let tree = tree::Tree::with_spill(12, take, give_back, budget);
+    ex.rows = Some(Kept { rows, tree: Arc::new(tree::Shared::new(tree)) });
+    let verdict = ex.run(&options).expect("explorer finishes");
+    assert!(matches!(verdict, Verdict::Pass), "{verdict:?}");
+    assert_eq!(ex.history.len(), 25_001);
+    let kept = ex.rows.as_ref().expect("kept");
+    let tree = kept.tree.read();
+    assert!(tree.has_spilled(), "expected tree to spill to disk");
+    assert!(!tree.is_exact(), "expected tree to switch to non-exact mode");
+    assert_eq!(tree.root_count(), ex.history.len());
+}

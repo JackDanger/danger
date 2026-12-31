@@ -18,12 +18,15 @@
 //! order.
 
 use super::bits::Near;
+use super::history::{self, SpillBudget};
 use super::memory;
 use super::order::{Order, Sample, FEW, LEAF_BYTES, NODE_BYTES, PAIR_BYTES};
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{RwLock, RwLockReadGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 /// The words of a leaf.
 pub(super) const LEAF: usize = 4;
@@ -51,15 +54,15 @@ const CHILD_MASK: u32 = (1 << 30) - 1;
 /// The most leaves a tree has, as the height field holds 4 bits (`0..=15`).
 const MOST_LEAVES: usize = 1 << 15;
 
-/// How many words a chunk of [`Chunks`] holds: 1 MiB, a whole number of leaves.
-const CHUNK: usize = 1 << 17;
+/// How many words a chunk of [`Chunks`] holds: 128 KiB, a whole number of leaves.
+const CHUNK: usize = 1 << 14;
 
 /// How many numbers a thread takes at a time for the blocks or the nodes that it adds: a chunk holds a
 /// whole number of times as many.
 const TAKE: usize = 64;
 
 /// How many admitted root pairs a sealed chunk of [`Roots`] holds.
-const ROOT_CHUNK: usize = 1 << 14;
+const ROOT_CHUNK: usize = 1 << 13;
 
 /// How many parts a table is cut into, by the low bits of the hash. Each part grows on its own, so
 /// a table never asks for twice its size at once.
@@ -89,16 +92,115 @@ pub(super) enum Root {
     Pair(u64),
 }
 
+/// Anonymous unlinked file holding spilled immutable tree chunks under the shared disk budget.
+struct TreeSpill {
+    budget: Arc<SpillBudget>,
+    file: Option<File>,
+    #[cfg(not(unix))]
+    lock: std::sync::Mutex<()>,
+    len: u64,
+    error: Option<String>,
+}
+
+impl TreeSpill {
+    fn new(budget: Arc<SpillBudget>) -> Self {
+        TreeSpill {
+            budget,
+            file: None,
+            #[cfg(not(unix))]
+            lock: std::sync::Mutex::new(()),
+            len: 0,
+            error: None,
+        }
+    }
+
+    fn write_words(&mut self, words: &[u64]) -> Option<u64> {
+        if self.error.is_some() {
+            return None;
+        }
+        let bytes = (words.len() as u64).checked_mul(8)?;
+        if let Err(err) = self.budget.reserve_tree(bytes) {
+            self.error.get_or_insert_with(|| err.to_string());
+            return None;
+        }
+        if self.file.is_none() {
+            match history::scratch(self.budget.dir()) {
+                Ok(file) => {
+                    eprintln!("danger: storing older state rows in a temporary file in {}", self.budget.dir().display());
+                    self.file = Some(file);
+                }
+                Err(err) => {
+                    self.budget.release_tree(bytes);
+                    self.error.get_or_insert_with(|| err.to_string());
+                    return None;
+                }
+            }
+        }
+        let file = self.file.as_mut().expect("opened above");
+        let mut write_all = || -> std::io::Result<()> {
+            file.seek(SeekFrom::End(0))?;
+            let mut buf = [0u8; 4096];
+            for chunk in words.chunks(512) {
+                let out = &mut buf[..chunk.len() * 8];
+                for (dst, &w) in out.as_chunks_mut::<8>().0.iter_mut().zip(chunk) {
+                    dst.copy_from_slice(&w.to_le_bytes());
+                }
+                file.write_all(out)?;
+            }
+            Ok(())
+        };
+        if let Err(err) = write_all() {
+            self.budget.release_tree(bytes);
+            self.error.get_or_insert_with(|| err.to_string());
+            return None;
+        }
+        let offset = self.len;
+        self.len += bytes;
+        Some(offset)
+    }
+
+    #[inline]
+    fn read_words<const N: usize>(&self, offset: u64) -> Option<[u64; N]> {
+        debug_assert!(N <= 4);
+        let mut buf = [0u8; 32];
+        let slice = &mut buf[..N * 8];
+        let file = self.file.as_ref()?;
+        #[cfg(unix)]
+        std::os::unix::fs::FileExt::read_exact_at(file, slice, offset).ok()?;
+        #[cfg(not(unix))]
+        {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut reader = file;
+            reader.seek(SeekFrom::Start(offset)).ok()?;
+            std::io::Read::read_exact(&mut reader, slice).ok()?;
+        }
+        Some(std::array::from_fn(|k| u64::from_le_bytes(slice[k * 8..(k + 1) * 8].try_into().unwrap())))
+    }
+}
+
+impl Drop for TreeSpill {
+    fn drop(&mut self) {
+        self.budget.release_tree(self.len);
+    }
+}
+
+enum Chunk {
+    Mem(Vec<AtomicU64>),
+    Disk(u64),
+}
+
 /// Words kept in chunks that never move, so that adding to them never copies what is there or asks
-/// for as much room again.
+/// for as much room again. Full chunks may spill to [`TreeSpill`].
 struct Chunks {
-    chunks: Vec<Vec<AtomicU64>>,
+    chunks: Vec<Chunk>,
     len: AtomicUsize,
+    ram_chunks: usize,
+    next_spill: usize,
 }
 
 impl Chunks {
     fn new() -> Self {
-        Chunks { chunks: Vec::new(), len: AtomicUsize::new(0) }
+        Chunks { chunks: Vec::new(), len: AtomicUsize::new(0), ram_chunks: 0, next_spill: 0 }
     }
 
     fn len(&self) -> usize {
@@ -107,9 +209,14 @@ impl Chunks {
 
     /// The `N` words from `at`, where `N` divides `CHUNK` and `at` is a multiple of it.
     #[inline]
-    fn get<const N: usize>(&self, at: usize) -> Option<[u64; N]> {
-        let words: &[AtomicU64; N] = self.chunks.get(at / CHUNK)?.get(at % CHUNK..at % CHUNK + N)?.try_into().ok()?;
-        Some(std::array::from_fn(|k| words[k].load(Ordering::Relaxed)))
+    fn get<const N: usize>(&self, at: usize, spill: Option<&TreeSpill>) -> Option<[u64; N]> {
+        match self.chunks.get(at / CHUNK)? {
+            Chunk::Mem(mem) => {
+                let words: &[AtomicU64; N] = mem.get(at % CHUNK..at % CHUNK + N)?.try_into().ok()?;
+                Some(std::array::from_fn(|k| words[k].load(Ordering::Relaxed)))
+            }
+            Chunk::Disk(off) => spill?.read_words::<N>(off + (at % CHUNK) as u64 * 8),
+        }
     }
 
     fn is_full(&self) -> bool {
@@ -133,7 +240,10 @@ impl Chunks {
     /// Sets the words from `at`, whose number the caller has taken and no table names yet.
     #[inline]
     fn set<const N: usize>(&self, at: usize, words: &[u64; N]) {
-        let kept = &self.chunks[at / CHUNK][at % CHUNK..][..N];
+        let Chunk::Mem(mem) = &self.chunks[at / CHUNK] else {
+            unreachable!("writing to spilled chunk");
+        };
+        let kept = &mem[at % CHUNK..][..N];
         kept.iter().zip(words).for_each(|(kept, word)| kept.store(*word, Ordering::Relaxed));
     }
 
@@ -147,12 +257,58 @@ impl Chunks {
             return false;
         }
         chunk.resize_with(CHUNK, || AtomicU64::new(0));
-        self.chunks.push(chunk);
+        self.chunks.push(Chunk::Mem(chunk));
+        self.ram_chunks += 1;
+        true
+    }
+
+    fn spill_oldest(&mut self, spill: &mut TreeSpill) -> Option<u64> {
+        while let Some(Chunk::Disk(_)) = self.chunks.get(self.next_spill) {
+            self.next_spill += 1;
+        }
+        let idx = self.next_spill;
+        if idx >= self.chunks.len() || (idx + 1) * CHUNK > self.len() {
+            return None;
+        }
+        let Chunk::Mem(mem) = &self.chunks[idx] else {
+            return None;
+        };
+        let words: Vec<u64> = mem.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+        let off = spill.write_words(&words)?;
+        self.chunks[idx] = Chunk::Disk(off);
+        self.ram_chunks -= 1;
+        self.next_spill = idx + 1;
+        Some(CHUNK as u64 * 8)
+    }
+
+    fn spill_and_recycle(&mut self, spill: &mut TreeSpill) -> bool {
+        while let Some(Chunk::Disk(_)) = self.chunks.get(self.next_spill) {
+            self.next_spill += 1;
+        }
+        let idx = self.next_spill;
+        if idx >= self.chunks.len() || (idx + 1) * CHUNK > self.len() || self.chunks.try_reserve(1).is_err() {
+            return false;
+        }
+        let Chunk::Mem(mem) = &self.chunks[idx] else {
+            return false;
+        };
+        let words: Vec<u64> = mem.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+        let Some(off) = spill.write_words(&words) else {
+            return false;
+        };
+        let Chunk::Mem(mut buf) = std::mem::replace(&mut self.chunks[idx], Chunk::Disk(off)) else {
+            unreachable!("checked Mem above");
+        };
+        for w in &mut buf {
+            *w.get_mut() = 0;
+        }
+        self.chunks.push(Chunk::Mem(buf));
+        self.next_spill = idx + 1;
         true
     }
 
     fn bytes(&self) -> usize {
-        self.chunks.len() * CHUNK * 8
+        self.ram_chunks * CHUNK * 8
     }
 }
 
@@ -340,7 +496,7 @@ impl Slim {
     fn grow(&mut self, may_take: fn(u64) -> bool, most: usize, len: usize, hash: impl Fn(u32) -> Option<u64> + Sync) -> bool {
         if self.shards.is_empty() {
             let bits = most.max(2).ilog2().min(30) + 1;
-            if !self.init_shards(1024, may_take) {
+            if !self.init_shards(256, may_take) {
                 return false;
             }
             self.bits = bits;
@@ -359,8 +515,8 @@ impl Slim {
             sizes = self.shards.iter().map(Vec::len).collect();
         }
         let has_room = sizes.iter().zip(&taken).all(|(&size, &taken)| !is_full(size, taken, self.dense));
-        // Numbers that need more bits need no more room.
-        if fits && (more == 0 || !grown) {
+        // Numbers that need more bits need no more room, unless the table is already full.
+        if (!fits && !has_room) || (fits && (more == 0 || !grown)) {
             return has_room;
         }
         self.shards.iter_mut().for_each(|slots| *slots = Vec::new());
@@ -400,7 +556,7 @@ impl Slim {
             return true;
         }
         let target_total = count.saturating_mul(13).div_ceil(10);
-        let per_shard = target_total.div_ceil(SHARDS).max(1024);
+        let per_shard = target_total.div_ceil(SHARDS).max(256);
         if !self.init_shards(per_shard, may_take) {
             return false;
         }
@@ -501,6 +657,37 @@ impl Slim {
         *slots[at].get_mut() = tag | (number + 1);
     }
 
+    fn growth_bytes(&self) -> u64 {
+        if self.shards.is_empty() {
+            return (SHARDS * 256 * 4) as u64;
+        }
+        let more: usize = self
+            .shards
+            .iter()
+            .zip(&self.taken)
+            .map(|(slots, taken)| match slots.len() {
+                had if !is_nearly_full(had, taken.0.load(Ordering::Relaxed), self.dense) => 0,
+                had if had < 4096 => had,
+                had => had / 4,
+            })
+            .sum();
+        (more as u64) * 4
+    }
+
+    fn clear_and_widen(&mut self, most: usize) {
+        for slots in &mut self.shards {
+            for slot in slots.iter_mut() {
+                *slot.get_mut() = 0;
+            }
+        }
+        for taken in &mut self.taken {
+            *taken.0.get_mut() = 0;
+        }
+        if most >= 1 << self.bits {
+            self.bits = (most * 2).max(2).ilog2().min(30) + 1;
+        }
+    }
+
     fn bytes(&self) -> usize {
         self.shards.iter().map(|slots| slots.capacity() * 4).sum()
     }
@@ -561,20 +748,27 @@ impl PackedPairs {
     }
 }
 
+enum RootChunk {
+    Packed(PackedPairs),
+    Disk(u64),
+}
+
 /// Admitted root pairs indexed directly by sequential state ID. Sealed chunks are immutable and
-/// bit-packed; the active tail `last` is pre-allocated to `ROOT_CHUNK` on first admission so its
-/// buffer never moves while workers read it after an `Acquire` load from `root_table`.
+/// bit-packed (or spilled to [`TreeSpill`]); the active tail `last` is pre-allocated to `ROOT_CHUNK`
+/// on first admission so its buffer never moves while workers read it after an `Acquire` load from
+/// `root_table`.
 struct Roots {
     base_height: u8,
-    chunks: Vec<PackedPairs>,
+    chunks: Vec<RootChunk>,
     last: Vec<AtomicU64>,
     len: AtomicUsize,
     chunk_bytes: usize,
+    next_spill: usize,
 }
 
 impl Roots {
     fn new(base_height: u8) -> Self {
-        Roots { base_height, chunks: Vec::new(), last: Vec::new(), len: AtomicUsize::new(0), chunk_bytes: 0 }
+        Roots { base_height, chunks: Vec::new(), last: Vec::new(), len: AtomicUsize::new(0), chunk_bytes: 0, next_spill: 0 }
     }
 
     #[inline]
@@ -590,11 +784,14 @@ impl Roots {
     /// Reads the root pair at `id` for callers that already synchronized with admission (either via
     /// an `Acquire` load from `root_table` or after checking `id < self.len()` with `Acquire`).
     #[inline]
-    fn get_unchecked(&self, id: u32) -> Option<u64> {
+    fn get_unchecked(&self, id: u32, spill: Option<&TreeSpill>) -> Option<u64> {
         let id = id as usize;
         let sealed = self.sealed();
         if id < sealed {
-            Some(self.chunks[id / ROOT_CHUNK].get(id % ROOT_CHUNK))
+            match &self.chunks[id / ROOT_CHUNK] {
+                RootChunk::Packed(packed) => Some(packed.get(id % ROOT_CHUNK)),
+                RootChunk::Disk(off) => spill?.read_words::<1>(off + (id % ROOT_CHUNK) as u64 * 8).map(|[pair]| pair),
+            }
         } else {
             let at = id - sealed;
             self.last.get(at).map(|slot| slot.load(Ordering::Relaxed))
@@ -602,8 +799,8 @@ impl Roots {
     }
 
     #[inline]
-    fn get(&self, id: u32) -> Option<u64> {
-        ((id as usize) < self.len.load(Ordering::Acquire)).then(|| self.get_unchecked(id)).flatten()
+    fn get(&self, id: u32, spill: Option<&TreeSpill>) -> Option<u64> {
+        ((id as usize) < self.len.load(Ordering::Acquire)).then(|| self.get_unchecked(id, spill)).flatten()
     }
 
     #[inline]
@@ -636,8 +833,42 @@ impl Roots {
             return false;
         }
         self.chunk_bytes += bytes;
-        self.chunks.push(packed);
+        self.chunks.push(RootChunk::Packed(packed));
         true
+    }
+
+    fn seal_to_disk(&mut self, spill: &mut TreeSpill) -> bool {
+        let len = self.len.load(Ordering::Relaxed);
+        let sealed = self.sealed();
+        if len - sealed < ROOT_CHUNK {
+            return true;
+        }
+        if self.chunks.try_reserve(1).is_err() {
+            return false;
+        }
+        let pairs: Vec<u64> = self.last[..ROOT_CHUNK].iter().map(|p| p.load(Ordering::Relaxed)).collect();
+        let Some(off) = spill.write_words(&pairs) else {
+            return false;
+        };
+        self.chunks.push(RootChunk::Disk(off));
+        true
+    }
+
+    fn spill_oldest(&mut self, spill: &mut TreeSpill) -> Option<u64> {
+        while let Some(RootChunk::Disk(_)) = self.chunks.get(self.next_spill) {
+            self.next_spill += 1;
+        }
+        let idx = self.next_spill;
+        let Some(RootChunk::Packed(packed)) = self.chunks.get(idx) else {
+            return None;
+        };
+        let pairs: Vec<u64> = (0..ROOT_CHUNK).map(|i| packed.get(i)).collect();
+        let freed = packed.bytes();
+        let off = spill.write_words(&pairs)?;
+        self.chunks[idx] = RootChunk::Disk(off);
+        self.chunk_bytes = self.chunk_bytes.saturating_sub(freed);
+        self.next_spill = idx + 1;
+        Some(freed as u64)
     }
 
     fn fill_from(&mut self, parts: &[Vec<u64>], may_take: fn(u64) -> bool) -> bool {
@@ -652,7 +883,7 @@ impl Roots {
                         return false;
                     }
                     self.chunk_bytes += bytes;
-                    self.chunks.push(packed);
+                    self.chunks.push(RootChunk::Packed(packed));
                     tail.clear();
                 }
             }
@@ -829,6 +1060,8 @@ pub(super) struct Room {
     recent_roots: Recent,
     /// The tree that the numbers are of.
     age: u32,
+    /// Bumped whenever a chunk spills so workers drop stale reserved ranges.
+    epoch: u32,
 }
 
 /// Direct-mapped cache of pairs that a thread looked up last, with their numbers.
@@ -900,7 +1133,9 @@ impl Shared {
         if room.age != self.age {
             *room = Room { age: self.age, ..Room::default() };
         }
-        Reading { tree: Some(self.read()), shared: self, room }
+        let tree = self.read();
+        sync_room(room, &tree);
+        Reading { tree: Some(tree), shared: self, room }
     }
 
     /// Adds a row's leaves and internal nodes, returning its root. None if there is no room.
@@ -921,12 +1156,12 @@ impl Shared {
             let tree = self.read();
             if id as usize == tree.roots.len()
                 && tree.roots.tail_has_room(id as usize)
-                && tree.root_table.can_put(hash, id)
+                && (!tree.exact || tree.root_table.can_put(hash, id))
             {
                 let at = id as usize - tree.roots.sealed();
                 tree.roots.last[at].store(pair, Ordering::Relaxed);
                 tree.roots.len.store(id as usize + 1, Ordering::Release);
-                return tree.root_table.put_atomic(hash, id);
+                return !tree.exact || tree.root_table.put_atomic(hash, id);
             }
         }
         let mut tree = self.tree.write().unwrap_or_else(|e| e.into_inner());
@@ -934,31 +1169,91 @@ impl Shared {
         if id as usize != tree.roots.len() {
             return false;
         }
-        if !tree.roots.seal(may_take) || !tree.roots.ensure_last(may_take) {
-            self.full.store(true, Ordering::Relaxed);
-            return false;
-        }
-        let len = tree.roots.len();
-        let need_table = tree.root_table.shards.is_empty()
-            || !tree.root_table.holds(id)
-            || tree.root_table.shards.iter().zip(&tree.root_table.taken).any(|(s, t)| is_nearly_full(s.len(), t.0.load(Ordering::Relaxed), true));
-        if need_table {
-            let tree = &mut *tree;
-            let roots = &tree.roots;
-            let most = (len + 1).max((roots.chunks.len() + 1) * ROOT_CHUNK);
-            if !tree.root_table.grow(may_take, most, len, |state| roots.get_unchecked(state).map(|p| hash_block(&[p]))) {
-                self.full.store(true, Ordering::Relaxed);
-                return false;
+        let sealed = if tree.roots.seal(may_take) {
+            true
+        } else if tree.spill.is_some() {
+            let need = tree.roots.last.len() as u64 * 8;
+            tree.reclaim(need);
+            if tree.roots.seal(may_take) {
+                true
+            } else {
+                let tree = &mut *tree;
+                let spill = tree.spill.as_mut().expect("checked Some above");
+                tree.roots.seal_to_disk(spill)
             }
-        }
-        if !tree.root_table.can_put(hash, id) {
+        } else {
+            false
+        };
+        if !sealed {
             self.full.store(true, Ordering::Relaxed);
             return false;
+        }
+        let tail_ready = if tree.roots.ensure_last(may_take) {
+            true
+        } else if tree.spill.is_some() {
+            tree.reclaim(ROOT_CHUNK as u64 * 8);
+            if tree.roots.ensure_last(may_take) {
+                true
+            } else {
+                if tree.exact {
+                    tree.freeze_dedup();
+                }
+                if tree.roots.ensure_last(may_take) {
+                    true
+                } else {
+                    tree.drop_aux_tables();
+                    tree.roots.ensure_last(may_take)
+                }
+            }
+        } else {
+            false
+        };
+        if !tail_ready {
+            self.full.store(true, Ordering::Relaxed);
+            return false;
+        }
+        if tree.exact {
+            let len = tree.roots.len();
+            let need_table = tree.root_table.shards.is_empty()
+                || !tree.root_table.holds(id)
+                || tree.root_table.shards.iter().zip(&tree.root_table.taken).any(|(s, t)| is_nearly_full(s.len(), t.0.load(Ordering::Relaxed), true));
+            if need_table {
+                let grow_root = |tree: &mut Tree| {
+                    let roots = &tree.roots;
+                    let spill = tree.spill.as_ref();
+                    let most = (len + 1).max((roots.chunks.len() + 1) * ROOT_CHUNK);
+                    tree.root_table.grow(tree.may_take, most, len, |state| roots.get_unchecked(state, spill).map(|p| hash_block(&[p])))
+                };
+                if !grow_root(&mut tree) {
+                    if tree.spill.is_some() {
+                        let need = tree.root_table.growth_bytes();
+                        tree.reclaim(need);
+                        if tree.spill.as_ref().is_some_and(|s| s.error.is_some()) {
+                            self.full.store(true, Ordering::Relaxed);
+                            return false;
+                        }
+                        if !grow_root(&mut tree) {
+                            tree.freeze_dedup();
+                        }
+                    } else {
+                        self.full.store(true, Ordering::Relaxed);
+                        return false;
+                    }
+                }
+            }
+            if tree.exact && !tree.root_table.can_put(hash, id) {
+                if tree.spill.is_some() {
+                    tree.freeze_dedup();
+                } else {
+                    self.full.store(true, Ordering::Relaxed);
+                    return false;
+                }
+            }
         }
         let at = id as usize - tree.roots.sealed();
         tree.roots.last[at].store(pair, Ordering::Relaxed);
         tree.roots.len.store(id as usize + 1, Ordering::Release);
-        tree.root_table.put_atomic(hash, id)
+        !tree.exact || tree.root_table.put_atomic(hash, id)
     }
 
     /// An order of the words, or of the bytes of a short row, in which the rows of states `0..count`
@@ -1096,7 +1391,8 @@ impl Shared {
             let packed = tree.roots.fill_from(&parts, may_take);
             if packed {
                 let roots = &tree.roots;
-                tree.root_table.fill_for(count, may_take, |id| roots.get_unchecked(id).map(|p| hash_block(&[p])))
+                let spill = tree.spill.as_ref();
+                tree.root_table.fill_for(count, may_take, |id| roots.get_unchecked(id, spill).map(|p| hash_block(&[p])))
             } else {
                 false
             }
@@ -1124,10 +1420,22 @@ pub(super) struct Reading<'a> {
     room: &'a mut Room,
 }
 
-/// A row that the tree has: its root, and its state ID if already admitted.
+/// A row that the tree has: its root, its state ID if already admitted, and whether the tree still
+/// deduplicates roots in memory.
 pub(super) struct Added {
     pub root: Root,
     pub known: Option<u32>,
+    pub exact: bool,
+}
+
+#[inline]
+fn sync_room(room: &mut Room, tree: &Tree) {
+    if room.epoch != tree.epoch {
+        room.blocks = 0..0;
+        room.nodes = 0..0;
+        room.pairs = 0..0;
+        room.epoch = tree.epoch;
+    }
 }
 
 impl Reading<'_> {
@@ -1149,7 +1457,9 @@ impl Reading<'_> {
                 Err(need) => {
                     self.tree = None;
                     let grown = self.shared.grow(need);
-                    self.tree = Some(self.shared.read());
+                    let tree = self.shared.read();
+                    sync_room(self.room, &tree);
+                    self.tree = Some(tree);
                     grown.then_some(())?;
                 }
             }
@@ -1169,7 +1479,9 @@ impl Reading<'_> {
                 Err(need) => {
                     self.tree = None;
                     let grown = self.shared.grow(need);
-                    self.tree = Some(self.shared.read());
+                    let tree = self.shared.read();
+                    sync_room(self.room, &tree);
+                    self.tree = Some(tree);
                     grown.then_some(())?;
                 }
             }
@@ -1192,6 +1504,10 @@ pub(super) struct Tree {
     root_table: Slim,
     order: Order,
     may_take: fn(u64) -> bool,
+    give_back_fn: fn(u64),
+    spill: Option<TreeSpill>,
+    exact: bool,
+    epoch: u32,
 }
 
 impl Tree {
@@ -1211,12 +1527,37 @@ impl Tree {
             root_table: Slim::new_dense(),
             order: Order::AsItIs,
             may_take,
+            give_back_fn: memory::tree_gave_back,
+            spill: None,
+            exact: true,
+            epoch: 0,
         }
+    }
+
+    pub(super) fn with_spill(width: usize, may_take: fn(u64) -> bool, give_back_fn: fn(u64), budget: Arc<SpillBudget>) -> Self {
+        Tree { give_back_fn, spill: Some(TreeSpill::new(budget)), ..Tree::new(width, may_take) }
     }
 
     fn ordered(order: Order, may_take: fn(u64) -> bool) -> Self {
         let least = order.len() / LEAF;
         Tree { least, order, roots: Roots::new(least.ilog2() as u8), ..Tree::new(0, may_take) }
+    }
+
+    pub fn is_exact(&self) -> bool {
+        self.exact
+    }
+
+    pub fn has_spilled(&self) -> bool {
+        self.spill.as_ref().is_some_and(|s| s.len > 0)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn spill_bytes(&self) -> u64 {
+        self.spill.as_ref().map_or(0, |s| s.len)
+    }
+
+    pub fn spill_error(&self) -> Option<String> {
+        self.spill.as_ref().and_then(|s| s.error.clone())
     }
 
     /// Number of admitted states stored in `roots`.
@@ -1241,7 +1582,65 @@ impl Tree {
 
     /// Says that this tree goes, for the budget of the next.
     pub fn give_back(&self) {
-        memory::tree_gave_back((self.bytes() + self.root_bytes()) as u64);
+        (self.give_back_fn)((self.bytes() + self.root_bytes()) as u64);
+    }
+
+    fn reclaim(&mut self, target: u64) -> u64 {
+        let Some(spill) = self.spill.as_mut() else { return 0 };
+        let mut freed = 0u64;
+        let mut bumped = false;
+        while freed < target && spill.error.is_none() {
+            let one = if let Some(b) = self.roots.spill_oldest(spill) {
+                b
+            } else if let Some(b) = self.pairs.spill_oldest(spill) {
+                bumped = true;
+                b
+            } else if let Some(b) = self.blocks.spill_oldest(spill) {
+                bumped = true;
+                b
+            } else if let Some(b) = self.nodes.spill_oldest(spill) {
+                bumped = true;
+                b
+            } else {
+                break;
+            };
+            freed += one;
+        }
+        if bumped {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+        if freed > 0 {
+            (self.give_back_fn)(freed);
+            if !memory::tree_budgeted() {
+                memory::give_back_freed();
+            }
+        }
+        freed
+    }
+
+    fn freeze_dedup(&mut self) {
+        let freed = self.root_table.bytes() as u64;
+        self.exact = false;
+        self.root_table = Slim::new_dense();
+        if freed > 0 {
+            (self.give_back_fn)(freed);
+            if !memory::tree_budgeted() {
+                memory::give_back_freed();
+            }
+        }
+    }
+
+    fn drop_aux_tables(&mut self) {
+        let freed = (self.block_table.bytes() + self.node_table.bytes() + self.pair_table.bytes()) as u64;
+        self.block_table = Slim::new();
+        self.node_table = Slim::new();
+        self.pair_table = Slim::new();
+        if freed > 0 {
+            (self.give_back_fn)(freed);
+            if !memory::tree_budgeted() {
+                memory::give_back_freed();
+            }
+        }
     }
 
     /// Looks up a root's admitted state ID.
@@ -1255,7 +1654,7 @@ impl Tree {
 
     #[inline]
     fn find_pair(&self, pair: u64) -> Option<u32> {
-        self.root_table.find(hash_block(&[pair]), |id| self.roots.get_unchecked(id) == Some(pair))
+        self.root_table.find(hash_block(&[pair]), |id| self.roots.get_unchecked(id, self.spill.as_ref()) == Some(pair))
     }
 
     /// Whether admitted state `id` equals `root`.
@@ -1263,7 +1662,18 @@ impl Tree {
     pub fn matches_state(&self, id: usize, root: Root) -> bool {
         match root {
             Root::Known(known) => known as usize == id,
-            Root::Pair(pair) => u32::try_from(id).ok().and_then(|id| self.roots.get(id)) == Some(pair),
+            Root::Pair(pair) => {
+                if u32::try_from(id).ok().and_then(|id| self.roots.get(id, self.spill.as_ref())) == Some(pair) {
+                    return true;
+                }
+                if self.exact {
+                    return false;
+                }
+                let (Some(a), Some(b)) = (u32::try_from(id).ok().and_then(|id| self.read_state(id)), self.read_root(root)) else {
+                    return false;
+                };
+                a.words() == b.words()
+            }
         }
     }
 
@@ -1278,18 +1688,18 @@ impl Tree {
         if number == ZERO_BLOCK {
             Some([0; LEAF])
         } else {
-            self.blocks.get((number - 1) as usize * LEAF)
+            self.blocks.get((number - 1) as usize * LEAF, self.spill.as_ref())
         }
     }
 
     #[inline]
     fn node(&self, number: u32) -> Option<[u64; NODE]> {
-        self.nodes.get(number as usize * NODE).map(kept_node)
+        self.nodes.get(number as usize * NODE, self.spill.as_ref()).map(kept_node)
     }
 
     #[inline]
     fn pair(&self, number: u32) -> Option<u64> {
-        self.pairs.get(number as usize).map(kept_pair).map(|[both]| both)
+        self.pairs.get(number as usize, self.spill.as_ref()).map(kept_pair).map(|[both]| both)
     }
 
     #[inline]
@@ -1297,23 +1707,39 @@ impl Tree {
         if block[0] | block[1] | block[2] | block[3] == 0 {
             return Ok(ZERO_BLOCK);
         }
-        let idx = Self::add_small(&self.blocks, &self.block_table, *block, hash_block(block), room, Need::Block)?;
+        let idx = Self::add_small(&self.blocks, self.spill.as_ref(), &self.block_table, self.exact, *block, hash_block(block), room, Need::Block)?;
         Ok(idx + 1)
     }
 
     #[inline]
     fn add_node(&self, node: [u64; NODE], room: &mut Range<u32>) -> Result<u32, Need> {
-        Self::add_small(&self.nodes, &self.node_table, kept_node(node), hash_block(&node), room, Need::Node)
+        Self::add_small(&self.nodes, self.spill.as_ref(), &self.node_table, self.exact, kept_node(node), hash_block(&node), room, Need::Node)
     }
 
     #[inline]
     fn add_pair(&self, pair: [u64; 1], room: &mut Range<u32>) -> Result<u32, Need> {
-        Self::add_small(&self.pairs, &self.pair_table, kept_pair(pair), hash_block(&pair), room, Need::Pair)
+        Self::add_small(&self.pairs, self.spill.as_ref(), &self.pair_table, self.exact, kept_pair(pair), hash_block(&pair), room, Need::Pair)
     }
 
     /// Adds non-zero words (at least one word non-zero, as the table grows from all live entries).
     #[inline]
-    fn add_small<const N: usize>(chunks: &Chunks, table: &Slim, words: [u64; N], hash: u64, room: &mut Range<u32>, need: Need) -> Result<u32, Need> {
+    #[allow(clippy::too_many_arguments)]
+    fn add_small<const N: usize>(
+        chunks: &Chunks,
+        spill: Option<&TreeSpill>,
+        table: &Slim,
+        exact: bool,
+        words: [u64; N],
+        hash: u64,
+        room: &mut Range<u32>,
+        need: Need,
+    ) -> Result<u32, Need> {
+        if !exact && table.shards.is_empty() {
+            let number = next_of(room, chunks, N).ok_or(need)?;
+            chunks.set(number as usize * N, &words);
+            room.start += 1;
+            return Ok(number);
+        }
         let mut set = None;
         let next = || {
             let number = next_of(room, chunks, N).filter(|&number| table.holds(number))?;
@@ -1321,7 +1747,7 @@ impl Tree {
             set = Some(number);
             set
         };
-        let (number, new) = table.find_or_add(hash, |n| chunks.get::<N>(n as usize * N) == Some(words), next, need)?;
+        let (number, new) = table.find_or_add(hash, |n| chunks.get::<N>(n as usize * N, spill) == Some(words), next, need)?;
         if new {
             room.start += 1;
         } else if let Some(unused) = set {
@@ -1331,32 +1757,138 @@ impl Tree {
         Ok(number)
     }
 
-    /// Makes room only in the chunk store and table named by `need`.
-    fn grow(&mut self, need: Need) -> bool {
-        let numbered = |chunks: &Chunks, each: usize, limit: usize| !chunks.is_full() || (chunks.len() + CHUNK) / each <= limit;
-        match need {
-            Need::Block => {
-                numbered(&self.blocks, LEAF, NUMBERS as usize - 1)
-                    && self.blocks.grow(self.may_take)
-                    && Self::grow_small(&self.blocks, &mut self.block_table, self.may_take, |words: [u64; LEAF]| hash_block(&words))
+    fn ensure_chunk(&mut self, need: Need) -> bool {
+        let (each, limit) = match need {
+            Need::Block => (LEAF, NUMBERS as usize - 1),
+            Need::Node => (NODE, NUMBERS as usize),
+            Need::Pair => (1, NUMBERS as usize),
+        };
+        let may_take = self.may_take;
+        let fits = {
+            let chunks = match need {
+                Need::Block => &self.blocks,
+                Need::Node => &self.nodes,
+                Need::Pair => &self.pairs,
+            };
+            !chunks.is_full() || (chunks.len() + CHUNK) / each <= limit
+        };
+        if !fits {
+            return false;
+        }
+        let grew = match need {
+            Need::Block => self.blocks.grow(may_take),
+            Need::Node => self.nodes.grow(may_take),
+            Need::Pair => self.pairs.grow(may_take),
+        };
+        if grew {
+            return true;
+        }
+        if self.spill.is_none() {
+            return false;
+        }
+        let recycled = {
+            let spill = self.spill.as_mut().expect("checked Some above");
+            match need {
+                Need::Block => self.blocks.spill_and_recycle(spill),
+                Need::Node => self.nodes.spill_and_recycle(spill),
+                Need::Pair => self.pairs.spill_and_recycle(spill),
             }
-            Need::Node => {
-                numbered(&self.nodes, NODE, NUMBERS as usize)
-                    && self.nodes.grow(self.may_take)
-                    && Self::grow_small(&self.nodes, &mut self.node_table, self.may_take, |kept| hash_block(&kept_node(kept)))
-            }
-            Need::Pair => {
-                numbered(&self.pairs, 1, NUMBERS as usize)
-                    && self.pairs.grow(self.may_take)
-                    && Self::grow_small(&self.pairs, &mut self.pair_table, self.may_take, |kept: [u64; 1]| hash_block(&kept_pair(kept)))
+        };
+        if recycled {
+            self.epoch = self.epoch.wrapping_add(1);
+            return true;
+        }
+        if self.spill.as_ref().is_some_and(|s| s.error.is_some()) {
+            return false;
+        }
+        self.reclaim(CHUNK as u64 * 8);
+        if self.spill.as_ref().is_some_and(|s| s.error.is_some()) {
+            return false;
+        }
+        let try_grow = |tree: &mut Tree| match need {
+            Need::Block => tree.blocks.grow(tree.may_take),
+            Need::Node => tree.nodes.grow(tree.may_take),
+            Need::Pair => tree.pairs.grow(tree.may_take),
+        };
+        if try_grow(self) {
+            return true;
+        }
+        if self.exact {
+            self.freeze_dedup();
+            if try_grow(self) {
+                return true;
             }
         }
+        self.drop_aux_tables();
+        try_grow(self)
     }
 
-    fn grow_small<const N: usize>(chunks: &Chunks, table: &mut Slim, may_take: fn(u64) -> bool, hash: impl Fn([u64; N]) -> u64 + Sync) -> bool {
+    fn ensure_table(&mut self, need: Need) -> bool {
+        if !self.exact {
+            let (table, most) = match need {
+                Need::Block => (&mut self.block_table, self.blocks.chunks.len() * CHUNK / LEAF),
+                Need::Node => (&mut self.node_table, self.nodes.chunks.len() * CHUNK / NODE),
+                Need::Pair => (&mut self.pair_table, self.pairs.chunks.len() * CHUNK),
+            };
+            if !table.shards.is_empty() {
+                table.clear_and_widen(most);
+            }
+            return true;
+        }
+        let grow_once = |tree: &mut Tree| {
+            let spill = tree.spill.as_ref();
+            let may_take = tree.may_take;
+            match need {
+                Need::Block => Self::grow_small(&tree.blocks, spill, &mut tree.block_table, may_take, |words: [u64; LEAF]| hash_block(&words)),
+                Need::Node => Self::grow_small(&tree.nodes, spill, &mut tree.node_table, may_take, |kept| hash_block(&kept_node(kept))),
+                Need::Pair => Self::grow_small(&tree.pairs, spill, &mut tree.pair_table, may_take, |kept: [u64; 1]| hash_block(&kept_pair(kept))),
+            }
+        };
+        if grow_once(self) {
+            return true;
+        }
+        if self.spill.is_none() || self.spill.as_ref().is_some_and(|s| s.error.is_some()) {
+            return false;
+        }
+        let needed = match need {
+            Need::Block => self.block_table.growth_bytes(),
+            Need::Node => self.node_table.growth_bytes(),
+            Need::Pair => self.pair_table.growth_bytes(),
+        };
+        self.reclaim(needed);
+        if self.spill.as_ref().is_some_and(|s| s.error.is_some()) {
+            return false;
+        }
+        if grow_once(self) {
+            return true;
+        }
+        self.freeze_dedup();
+        let (table, most) = match need {
+            Need::Block => (&mut self.block_table, self.blocks.chunks.len() * CHUNK / LEAF),
+            Need::Node => (&mut self.node_table, self.nodes.chunks.len() * CHUNK / NODE),
+            Need::Pair => (&mut self.pair_table, self.pairs.chunks.len() * CHUNK),
+        };
+        if !table.shards.is_empty() {
+            table.clear_and_widen(most);
+        }
+        true
+    }
+
+    /// Makes room only in the chunk store and table named by `need`.
+    fn grow(&mut self, need: Need) -> bool {
+        self.ensure_chunk(need) && self.ensure_table(need)
+    }
+
+    fn grow_small<const N: usize>(
+        chunks: &Chunks,
+        spill: Option<&TreeSpill>,
+        table: &mut Slim,
+        may_take: fn(u64) -> bool,
+        hash: impl Fn([u64; N]) -> u64 + Sync,
+    ) -> bool {
         let most = chunks.chunks.len() * CHUNK / N;
         table.grow(may_take, most, chunks.len() / N, |number| {
-            chunks.get::<N>(number as usize * N).filter(|words| words.iter().any(|&w| w != 0)).map(&hash)
+            chunks.get::<N>(number as usize * N, spill).filter(|words| words.iter().any(|&w| w != 0)).map(&hash)
         })
     }
 
@@ -1426,11 +1958,14 @@ impl Tree {
     fn add(&self, row: &[u64], old: Option<&Read>, room: &mut Room) -> Result<Added, Need> {
         let (pair, unchanged) = self.build_pair(row, old, room)?;
         if let Some(id) = unchanged {
-            return Ok(Added { root: Root::Known(id), known: Some(id) });
+            return Ok(Added { root: Root::Known(id), known: Some(id), exact: self.exact });
+        }
+        if !self.exact {
+            return Ok(Added { root: Root::Pair(pair), known: None, exact: false });
         }
         match room.recent_roots.find_or(pair, || self.find_pair(pair)) {
-            Some(id) => Ok(Added { root: Root::Known(id), known: Some(id) }),
-            None => Ok(Added { root: Root::Pair(pair), known: None }),
+            Some(id) => Ok(Added { root: Root::Known(id), known: Some(id), exact: true }),
+            None => Ok(Added { root: Root::Pair(pair), known: None, exact: true }),
         }
     }
 
@@ -1443,7 +1978,7 @@ impl Tree {
 
     /// Reads an admitted state into `read`, recording `read.state = Some(id)`.
     pub fn read_state_over(&self, id: u32, read: &mut Read) -> Option<()> {
-        let pair = self.roots.get(id)?;
+        let pair = self.roots.get(id, self.spill.as_ref())?;
         self.read_pair_over(pair, Some(id), read)
     }
 
@@ -1631,13 +2166,13 @@ mod tests {
         let tree = shared(100, |_| true);
         let rows: Vec<_> = (0..50).map(|seed| row(seed, 100 - (seed as usize % 3))).collect();
         for (id, r) in rows.iter().enumerate() {
-            let Added { root, known } = add(&tree, r);
+            let Added { root, known, .. } = add(&tree, r);
             assert_eq!((known, tree.read().find_root(root)), (None, None));
             assert_eq!(tree.read().read_root(root).unwrap().words(), r);
             assert!(tree.admit_root(id as u32, root));
         }
         for (id, r) in rows.iter().enumerate() {
-            let Added { root, known } = add(&tree, r);
+            let Added { root, known, .. } = add(&tree, r);
             assert_eq!((root, known), (Root::Known(id as u32), Some(id as u32)));
             assert_eq!(tree.read().read_state(id as u32).unwrap().words(), r);
         }
@@ -1948,5 +2483,164 @@ mod tests {
             assert_eq!(new.read().read_state((more + n) as u32).unwrap().words(), row(more + n));
         }
         assert_eq!(new.read().root_count(), more as usize + 50_000);
+    }
+
+    #[test]
+    fn a_tree_spills_cold_chunks_to_disk_and_reads_every_state_back() {
+        static TAKEN: AtomicU64 = AtomicU64::new(0);
+        const CAP: u64 = 1024 * 1024;
+        fn take(more: u64) -> bool {
+            let cur = TAKEN.load(Ordering::Relaxed);
+            if cur.saturating_add(more) > CAP {
+                return false;
+            }
+            TAKEN.store(cur + more, Ordering::Relaxed);
+            true
+        }
+        fn give_back(less: u64) {
+            let mut cur = TAKEN.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_sub(less);
+                match TAKEN.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => break,
+                    Err(now) => cur = now,
+                }
+            }
+        }
+        TAKEN.store(0, Ordering::Relaxed);
+        let budget = Arc::new(SpillBudget::new(std::env::temp_dir(), 64 * 1024 * 1024, 1 << 20));
+        let tree = Shared::new(Tree::with_spill(14, take, give_back, Arc::clone(&budget)));
+        let total = 30_000usize;
+        let row_at = |n: usize| -> Vec<u64> {
+            let n = n as u64;
+            vec![n, n.wrapping_mul(3), n.wrapping_mul(7), n ^ 0x55, n + 11, n + 19, n + 23, n + 29, n + 31, n + 37, n + 41, n + 43, n + 47, n + 53]
+        };
+        let mut room = Room::default();
+        for id in 0..total {
+            let r = row_at(id);
+            let added = tree.reading(&mut room).add(&r, None).unwrap_or_else(|| {
+                let t = tree.read();
+                panic!(
+                    "id={id} taken={} exact={} spill_bytes={} spill_err={:?} blocks={} nodes={} pairs={} roots={}",
+                    TAKEN.load(Ordering::Relaxed),
+                    t.is_exact(),
+                    t.spill_bytes(),
+                    t.spill_error(),
+                    t.blocks.bytes() + t.block_table.bytes(),
+                    t.nodes.bytes() + t.node_table.bytes(),
+                    t.pairs.bytes() + t.pair_table.bytes(),
+                    t.roots.bytes() + t.root_table.bytes(),
+                );
+            });
+            assert!(tree.admit_root(id as u32, added.root), "admit {id}");
+        }
+        assert!(TAKEN.load(Ordering::Relaxed) <= CAP);
+        assert!(tree.read().has_spilled(), "expected chunks spilled to disk");
+        assert!(tree.read().spill_bytes() > 0);
+        assert_eq!(tree.read().root_count(), total);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|t| {
+                    let tree = &tree;
+                    scope.spawn(move || {
+                        for id in (t..total).step_by(4 * 13) {
+                            let got = tree.read().read_state(id as u32).unwrap();
+                            assert_eq!(got.words(), row_at(id));
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        drop(tree);
+        assert_eq!(budget.tree_bytes(), 0);
+    }
+
+    #[test]
+    fn a_spilled_tree_falls_back_from_exact_tables_without_dropping_rows() {
+        static TAKEN: AtomicU64 = AtomicU64::new(0);
+        const CAP: u64 = 384 * 1024;
+        fn take(more: u64) -> bool {
+            let cur = TAKEN.load(Ordering::Relaxed);
+            if cur.saturating_add(more) > CAP {
+                return false;
+            }
+            TAKEN.store(cur + more, Ordering::Relaxed);
+            true
+        }
+        fn give_back(less: u64) {
+            let mut cur = TAKEN.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_sub(less);
+                match TAKEN.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => break,
+                    Err(now) => cur = now,
+                }
+            }
+        }
+        TAKEN.store(0, Ordering::Relaxed);
+        let budget = Arc::new(SpillBudget::new(std::env::temp_dir(), 64 * 1024 * 1024, 1 << 20));
+        let tree = Shared::new(Tree::with_spill(4, take, give_back, Arc::clone(&budget)));
+        let total = 25_000usize;
+        let row_at = |n: usize| -> Vec<u64> { vec![n as u64, (n as u64).wrapping_mul(17), n as u64 ^ 0xa5, (n as u64) + 3] };
+        let mut saw_non_exact = false;
+        let mut room = Room::default();
+        for id in 0..total {
+            let added = tree.reading(&mut room).add(&row_at(id), None).expect("row keeps fitting");
+            saw_non_exact |= !added.exact;
+            assert!(tree.admit_root(id as u32, added.root), "admit {id}");
+        }
+        assert!(saw_non_exact && !tree.read().is_exact());
+        assert_eq!(tree.read().root_count(), total);
+        let dup = tree.reading(&mut Room::default()).add(&row_at(123), None).unwrap();
+        let other = tree.reading(&mut Room::default()).add(&row_at(456), None).unwrap();
+        assert!(tree.read().matches_state(123, dup.root));
+        assert!(!tree.read().matches_state(123, other.root));
+        assert_eq!(tree.read().read_state(123).unwrap().words(), row_at(123));
+        assert_eq!(tree.read().read_state((total - 1) as u32).unwrap().words(), row_at(total - 1));
+    }
+
+    #[test]
+    fn a_spilled_tree_respects_disk_limit() {
+        static TAKEN: AtomicU64 = AtomicU64::new(0);
+        const CAP: u64 = 512 * 1024;
+        fn take(more: u64) -> bool {
+            let cur = TAKEN.load(Ordering::Relaxed);
+            if cur.saturating_add(more) > CAP {
+                return false;
+            }
+            TAKEN.store(cur + more, Ordering::Relaxed);
+            true
+        }
+        fn give_back(less: u64) {
+            let mut cur = TAKEN.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_sub(less);
+                match TAKEN.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => break,
+                    Err(now) => cur = now,
+                }
+            }
+        }
+        TAKEN.store(0, Ordering::Relaxed);
+        let budget = Arc::new(SpillBudget::new(std::env::temp_dir(), 256 * 1024, 1 << 20));
+        let tree = Shared::new(Tree::with_spill(4, take, give_back, Arc::clone(&budget)));
+        let mut err = None;
+        let mut room = Room::default();
+        for id in 0..40_000usize {
+            let r = vec![id as u64, (id as u64).wrapping_mul(31), (id as u64) ^ 0x99, (id as u64) + 5];
+            let added = tree.reading(&mut room).add(&r, None);
+            match added {
+                Some(added) if tree.admit_root(id as u32, added.root) => {}
+                _ => {
+                    err = tree.read().spill_error();
+                    break;
+                }
+            }
+        }
+        let msg = err.expect("expected disk limit error");
+        assert!(msg.contains("DANGER_STATE_DISK_MB"), "{msg}");
     }
 }

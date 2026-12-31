@@ -10,6 +10,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MIB: usize = 1 << 20;
@@ -137,8 +139,60 @@ pub(super) struct History {
     directory: PathBuf,
     limit: u64,
     reserve: u64,
+    budget: Arc<SpillBudget>,
     /// The records of a search that finds its states by their trees, see `History::lean`.
     lean: Option<Slims>,
+}
+
+/// Shared disk-usage accounting across the discovery log, liveness edge graph, and spilled tree.
+pub(super) struct SpillBudget {
+    dir: PathBuf,
+    limit: u64,
+    reserve: u64,
+    tree_bytes: AtomicU64,
+    other_bytes: AtomicU64,
+}
+
+impl SpillBudget {
+    pub(super) fn new(dir: PathBuf, limit: u64, reserve: u64) -> Self {
+        SpillBudget { dir, limit, reserve, tree_bytes: AtomicU64::new(0), other_bytes: AtomicU64::new(0) }
+    }
+
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(super) fn tree_bytes(&self) -> u64 {
+        self.tree_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_other(&self, bytes: u64) {
+        self.other_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn reserve_tree(&self, bytes: u64) -> io::Result<()> {
+        let _ = self
+            .tree_bytes
+            .load(Ordering::Relaxed)
+            .checked_add(self.other_bytes.load(Ordering::Relaxed))
+            .and_then(|n| n.checked_add(bytes))
+            .filter(|&n| n <= self.limit)
+            .ok_or_else(|| io::Error::other("the state index reached DANGER_STATE_DISK_MB"))?;
+        check_space(&self.dir, bytes, self.reserve)?;
+        self.tree_bytes.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(super) fn release_tree(&self, bytes: u64) {
+        let mut cur = self.tree_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.tree_bytes.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => cur = now,
+            }
+        }
+    }
 }
 
 /// A record without fingerprints or a link: the process in the top byte of the parent's number,
@@ -278,19 +332,26 @@ impl History {
     }
 
     pub(super) fn with_settings(block: usize, directory: PathBuf, limit: u64) -> Self {
+        Self::with_settings_reserve(block, directory, limit, 4096 * MIB as u64)
+    }
+
+    fn with_settings_reserve(block: usize, directory: PathBuf, limit: u64, reserve: u64) -> Self {
+        let budget = Arc::new(SpillBudget::new(directory.clone(), limit, reserve));
         Self {
             heads: vec![Bucket::EMPTY; block.min(1024)],
             previous: Vec::new(), current: Vec::new(), spilled: 0, block, buckets: block * 8, snapshot_bytes: block * 32, may_take: |_| false, reading: Cell::default(),
-            disk: None, graph_bytes: 0, rows: None, rows_disabled: limit == 0, directory, limit, reserve: 4096 * MIB as u64,
+            disk: None, graph_bytes: 0, rows: None, rows_disabled: limit == 0, directory, limit, reserve, budget,
             lean: None,
         }
     }
 
+    pub(super) fn spill_budget(&self) -> Option<Arc<SpillBudget>> {
+        (!self.directory.as_os_str().is_empty()).then(|| Arc::clone(&self.budget))
+    }
+
     #[cfg(test)]
     pub fn with_test_disk(block: usize, limit: u64) -> Self {
-        let mut history = Self::with_settings(block, std::env::temp_dir(), limit);
-        history.reserve = MIB as u64;
-        history
+        Self::with_settings_reserve(block, std::env::temp_dir(), limit, MIB as u64)
     }
 
     pub fn snapshot_bytes(&self) -> usize {
@@ -481,7 +542,7 @@ impl History {
         let prior = self.rows.as_ref().map_or(0, |r| r.bytes);
         let through = prior.checked_add(bytes as u64)?;
         let log_bytes = (self.spilled as u64).checked_mul(RECORD_BYTES as u64)?;
-        if count == 0 || through.checked_add(log_bytes)?.checked_add(self.graph_bytes)? > self.limit {
+        if count == 0 || through.checked_add(log_bytes)?.checked_add(self.graph_bytes)?.checked_add(self.budget.tree_bytes())? > self.limit {
             return None;
         }
         check_space(&self.directory, bytes as u64, self.reserve).ok()?;
@@ -522,6 +583,7 @@ impl History {
     fn require_space(&mut self, bytes: u64) -> io::Result<()> {
         let through = (self.spilled as u64).checked_mul(RECORD_BYTES as u64)
             .and_then(|n| n.checked_add(self.graph_bytes))
+            .and_then(|n| n.checked_add(self.budget.tree_bytes()))
             .and_then(|n| n.checked_add(bytes))
             .filter(|&n| n <= self.limit)
             .ok_or_else(|| io::Error::other("the state index reached DANGER_STATE_DISK_MB"))?;
@@ -548,6 +610,7 @@ impl History {
         let start = self.graph_bytes;
         file.write_all(data)?;
         self.graph_bytes += data.len() as u64;
+        self.budget.set_other((self.spilled as u64).saturating_mul(RECORD_BYTES as u64).saturating_add(self.graph_bytes));
         Ok(start)
     }
 
@@ -586,6 +649,7 @@ impl History {
         }
         writer.flush()?;
         self.spilled += self.previous.len();
+        self.budget.set_other((self.spilled as u64).saturating_mul(RECORD_BYTES as u64).saturating_add(self.graph_bytes));
         self.previous.clear();
         Ok(())
     }
@@ -593,7 +657,7 @@ impl History {
 
 // Keep the file private and anonymous for the whole search, including
 // Ctrl-C and child-process exit. Do not reuse data from an earlier run.
-fn scratch(dir: &Path) -> io::Result<File> {
+pub(super) fn scratch(dir: &Path) -> io::Result<File> {
     let mut open = OpenOptions::new();
     open.read(true).write(true).create_new(true);
     #[cfg(unix)]
@@ -615,7 +679,7 @@ fn scratch(dir: &Path) -> io::Result<File> {
     Err(io::Error::other("cannot create a unique temporary state file"))
 }
 
-fn check_space(dir: &Path, next: u64, reserve: u64) -> io::Result<()> {
+pub(super) fn check_space(dir: &Path, next: u64, reserve: u64) -> io::Result<()> {
     let free = available(dir).map_err(|e| io::Error::other(format!(
         "cannot check free space in {} ({e})", dir.display()
     )))?;
