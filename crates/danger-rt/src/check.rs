@@ -1019,7 +1019,7 @@ impl<'a, M: Model + 'a> Iterator for Successors<'a, M> {
 /// how many for each thread are expanded ahead of the one that the search decides. The search asks
 /// for more once half of those are left.
 const SHARE: usize = 64;
-const MOST: usize = 256;
+const MOST: usize = 128;
 const AHEAD: usize = 1024;
 
 /// How many states the search has when it learns an order of a row's words, and from how many of the first.
@@ -1040,7 +1040,7 @@ fn tree_budget() -> Option<u64> {
 }
 
 /// The threads that expand states: `DANGER_CHECK_THREADS`, or one for each core.
-fn threads() -> usize {
+pub(super) fn threads() -> usize {
     std::env::var("DANGER_CHECK_THREADS").ok().and_then(|n| n.parse().ok())
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
         .clamp(1, 256)
@@ -1164,15 +1164,16 @@ impl<S> Common<S> {
             let hand = Hand { rows: Some(rows), symmetry: &self.symmetry, por: self.por.as_ref(), processes: self.processes, raw: self.raw, states: self.states };
             let mut read = tree::Read::default();
             for id in share.first..share.first + share.root_count {
+                tree.yield_if_writer_waiting();
                 tree.tree().read_state_over(id as u32, &mut read).unwrap_or_else(|| replay_diverged());
-                let state = Box::new(rows.decode(read.words()).unwrap_or_else(|| replay_diverged()));
+                let state = rows.decode(read.words()).unwrap_or_else(|| replay_diverged());
                 let within = claims.and_then(|all| first_broken("constraint", &all.constraints, &state).ok()).map(|broken| broken.is_none());
                 if within == Some(false) && id != 0 {
                     share.states.push(Expansion { state: None, within, rest: None, reduced: 0, events: share.steps.events.len(), saw: share.steps.saw.len() });
                     continue;
                 }
                 let (rest, reduced) = expand::<M>(&state, Some(&read), &hand, (ask, Some(&mut tree)), None, u64::MAX, &mut share.steps);
-                let state = (self.here || rest.is_some() || reduced != 0).then_some(state);
+                let state = (self.here || rest.is_some() || reduced != 0).then(|| Box::new(state));
                 share.states.push(Expansion { state, within, rest, reduced, events: share.steps.events.len(), saw: share.steps.saw.len() });
             }
             drop(tree);
@@ -1402,9 +1403,8 @@ impl Judged {
     }
 }
 
-fn judge<M: Model>(claims: Ask<'_, M::State>, symmetry: &Symmetry, from: &M::State, raw: Option<&M::State>, state: &M::State, may_be_new: bool) -> Judged {
-    let to = raw.unwrap_or(state);
-    let allowed = claims.refinements.iter().all(|r| {
+fn check_refinements<M: Model>(refinements: &[Box<dyn Refinement<M::State>>], symmetry: &Symmetry, from: &M::State, to: &M::State) -> bool {
+    refinements.iter().all(|r| {
         if symmetry.is_none() || !M::tells_apart(r.name()) {
             matches!(ask(r.noun(), r.name(), || r.check_step(from, to)), Ok(Ok(())))
         } else {
@@ -1415,7 +1415,10 @@ fn judge<M: Model>(claims: Ask<'_, M::State>, symmetry: &Symmetry, from: &M::Sta
                 })
                 .unwrap_or(true)
         }
-    });
+    })
+}
+
+fn judge<M: Model>(claims: Ask<'_, M::State>, symmetry: &Symmetry, state: &M::State, may_be_new: bool, allowed: bool) -> Judged {
     let sides = if may_be_new { sides(claims.properties, claims.persistence, state) } else { None };
     let mut judged = Judged { allowed, sides, holds: 0, answered: 0 };
     for (k, invariant) in claims.invariants.iter().enumerate() {
@@ -1696,7 +1699,14 @@ fn ran<M: Model>(
     state: &M::State, next: Stepped<'_, M::State>, (sender, spurious): (u16, bool), from: Option<&tree::Read>, hand: &Hand<'_, M::State>,
     claims: Option<Ask<'_, M::State>>, (words, tree, saw): (&mut Vec<u64>, Option<&mut tree::Reading<'_>>, &mut Vec<usize>),
 ) -> (Ran<M::State>, Option<Box<M::State>>) {
-    let raw = hand.raw.then(|| Box::new((*next).clone()));
+    let (allowed, raw) = match claims {
+        Some(claims) => {
+            let allowed = check_refinements::<M>(claims.refinements, hand.symmetry, state, &*next);
+            let raw = (hand.raw && !allowed).then(|| Box::new((*next).clone()));
+            (Some(allowed), raw)
+        }
+        None => (None, hand.raw.then(|| Box::new((*next).clone()))),
+    };
     let next = if M::has_normal() {
         Stepped::Own(Box::new(M::normalize(*next.into_box())))
     } else {
@@ -1717,7 +1727,7 @@ fn ran<M: Model>(
     let judged = claims.map(|claims| {
         claims.witnessed.ask_sym::<M>(claims.antecedents, &*next, hand.symmetry, saw);
         claims.witnessed.ask_transition(claims.antecedents.len(), claims.transition_antecedents, state, &*next, saw);
-        judge::<M>(claims, hand.symmetry, state, raw.as_deref(), &next, known.is_none())
+        judge::<M>(claims, hand.symmetry, &next, known.is_none(), allowed.unwrap())
     });
     let (next, done) = match next {
         next if hand.states && known.is_none() || judged.is_none() || root.is_none() => (Some(next.into_box()), None),
@@ -1912,6 +1922,10 @@ impl<M: Model> Explorer<M> {
                 return Ok(());
             }
         }
+        self.keep_fallback(state, root, step, prints, cursor)
+    }
+
+    fn keep_fallback(&mut self, state: Option<Box<M::State>>, root: Option<tree::Root>, step: (usize, usize, usize), prints: (u64, u64), cursor: usize) -> io::Result<()> {
         if let Some(err) = self.rows.as_ref().and_then(|kept| kept.tree.read().spill_error()) {
             return Err(io::Error::other(err));
         }
@@ -2472,7 +2486,7 @@ impl<M: Model> Explorer<M> {
                 }
             };
             let mut room = tree::Room::default();
-            memory::give_back_blocks_over(128 << 10);
+            memory::give_back_blocks_over(1 << 20);
             self.decide(options, threads, &flow, &start, &mut |share| common.expand::<M>(claims.as_ref(), &mut room, share))
         })
     }
@@ -2550,6 +2564,8 @@ impl<M: Model> Explorer<M> {
         let (mut ready, mut spare) = (Share { first: cursor, ..Share::default() }, Vec::new());
         let (mut asked, mut started) = (cursor, threads == 1);
         let mut learning = Learning::Waits;
+        let mut tree_arc = self.rows.as_ref().map(|k| Arc::clone(&k.tree));
+        let mut tree_read: Option<std::sync::RwLockReadGuard<'_, tree::Tree>> = None;
         while cursor < self.history.len() {
             let current = cursor;
             progress.cursor = current;
@@ -2561,16 +2577,18 @@ impl<M: Model> Explorer<M> {
             self.widths.expand(current, self.history.len());
             cursor += 1;
             if current == ready.first + ready.states.len() {
+                tree_read = None;
                 if self.reorder(&mut learning, threads) {
                     // The old tree goes with the last share that has it.
                     spare.iter_mut().for_each(|share: &mut Share<M::State>| share.tree = None);
+                    tree_arc = self.rows.as_ref().map(|k| Arc::clone(&k.tree));
                 }
                 asked = asked.max(current);
                 // The shares of one round go to the threads a few at a time: each hand-off pays
                 // one lock and one wake a fed thread where one `ask` a share paid four lock ops,
                 // and the threads still start on the first shares while the search makes the rest.
                 let mut batch = Vec::new();
-                while asked - current <= AHEAD * threads / 2 {
+                while asked - current <= AHEAD * threads * 3 / 4 {
                     let mut share: Share<M::State> = spare.pop().unwrap_or_default();
                     if !self.share(asked, current, threads, &mut share)? {
                         spare.push(share);
@@ -2604,6 +2622,8 @@ impl<M: Model> Explorer<M> {
                     let (rest, reduced) = self.expand_here(&state, None, &mut ready.steps);
                     ready.states.push(Expansion { state: Some(Box::new((*state).clone())), within: None, rest, reduced, events: ready.steps.events.len(), saw: 0 });
                 }
+            } else if tree_arc.as_ref().is_some_and(|t| t.writer_waiting()) {
+                tree_read = None;
             }
             let at = current.checked_sub(ready.first).expect("states are decided in the order of their numbers");
             let begun_at = at.checked_sub(1).map_or((0, 0), |before| (ready.states[before].events, ready.states[before].saw));
@@ -2618,6 +2638,7 @@ impl<M: Model> Explorer<M> {
             macro_rules! here {
                 () => {{
                     if here.is_none() {
+                        drop(tree_read.take());
                         here = Some(self.state(current)?);
                     }
                     &**here.as_ref().unwrap()
@@ -2629,6 +2650,7 @@ impl<M: Model> Explorer<M> {
                 None => match first_broken("constraint", &self.constraints, here!()) {
                     Ok(broken) => broken.is_none(),
                     Err(why) => {
+                        drop(tree_read.take());
                         self.unanswered(&why, current, None)?;
                         return Ok(Verdict::Fail);
                     }
@@ -2680,6 +2702,7 @@ impl<M: Model> Explorer<M> {
                                 }
                                 let who = self.shown_name(current, None, pid, &|_, _| true)?;
                                 let at = M::location(here!(), pid);
+                                tree_read = None;
                                 words::panic(overflow, &who, &at, &message, &choices);
                                 self.print_trace(current, None)?;
                                 words::panic_end(&who, &at);
@@ -2693,6 +2716,7 @@ impl<M: Model> Explorer<M> {
                         enabled |= 1 << pid;
                         transitions += 1;
                         if root.is_none() && next.is_none() {
+                            tree_read = None;
                             next = Some(self.stepped(current, pid, choice));
                         }
                         // While every state has a root in an exact tree, the roots alone say which state
@@ -2701,12 +2725,13 @@ impl<M: Model> Explorer<M> {
                         // that runs out of room empties the table of roots. A state that is known asks for neither.
                         let found = match known {
                             Some(_) => Some(known),
-                            None => root.zip(self.rows.as_ref()).and_then(|(root, kept)| {
-                                let tree = kept.tree.read();
+                            None => root.zip(tree_arc.as_ref()).and_then(|(root, arc)| {
+                                let tree = tree_read.get_or_insert_with(|| arc.read());
                                 (tree.is_exact() && tree.root_count() == self.history.len()).then(|| tree.find_root(root))
                             }),
                         };
                         if found.is_none() {
+                            tree_read = None;
                             if let Some(err) = self.rows.as_ref().and_then(|kept| kept.tree.read().spill_error()) {
                                 return Err(io::Error::other(err));
                             }
@@ -2715,12 +2740,17 @@ impl<M: Model> Explorer<M> {
                         // A lean log keeps no fingerprints.
                         let (fp, fp2) = match (prints, root) {
                             (Some(prints), _) => prints,
-                            (None, Some(root)) if known.is_none() && !self.history.is_lean() => self.prints_of(root).unwrap_or_default(),
+                            (None, Some(root)) if known.is_none() && !self.history.is_lean() => {
+                                tree_read = None;
+                                self.prints_of(root).unwrap_or_default()
+                            }
                             _ => (0, 0),
                         };
                         let known = if let Some(found) = found {
                             found.map(|id| id as usize)
-                        } else { self.history.find(fp, fp2, |id| {
+                        } else {
+                            tree_read = None;
+                            self.history.find(fp, fp2, |id| {
                             if let (Some(root), Some(kept)) = (root, self.rows.as_ref().filter(|kept| kept.tree.read().has_state(id))) {
                                 return Ok(kept.tree.read().matches_state(id, root));
                             }
@@ -2748,29 +2778,34 @@ impl<M: Model> Explorer<M> {
                                 let clean = judged.is_some_and(|judged| judged.clean(&self.asked_invariants));
                                 let sides = judged.and_then(|judged| judged.sides).filter(|_| self.liveness.is_some());
                                 if next.is_none() && (self.liveness.is_some() && sides.is_none() || !clean) {
+                                    tree_read = None;
                                     next = Some(self.stepped(current, pid, choice));
                                 }
                                 if let Some(sides) = sides {
                                     self.record_sides(sides);
                                 } else if let Some(next) = &next {
                                     if let Err(why) = self.record_properties(next) {
+                                        drop(tree_read.take());
                                         self.unanswered(&why, id, None)?;
                                         return Ok(Verdict::Fail);
                                     }
                                 }
                                 if !clean {
+                                    tree_read = None;
                                     self.ask_invariants(next.as_deref().expect("read from its row"), id, transitions)?;
                                 }
                                 if self.found_enough() {
                                     return Ok(Verdict::Fail);
                                 }
                                 if self.history.len().is_multiple_of(1_000_000) {
+                                    tree_read = None;
                                     words::progress(&self.name, self.history.len(), self.history.len() - cursor, self.kept_bytes(), show_progress);
                                 }
                                 id
                             }
                         };
                         if !self.refinements.is_empty() && !judged.is_some_and(|judged| judged.allowed) {
+                            tree_read = None;
                             if next.is_none() {
                                 next = Some(self.stepped(current, pid, choice));
                             }
@@ -2781,7 +2816,22 @@ impl<M: Model> Explorer<M> {
                             }
                         }
                         if known.is_none() {
-                            self.keep(next, root, (current, pid, choice), (fp, fp2), cursor)?;
+                            let admitted = match (root, tree_arc.as_ref(), u32::try_from(self.history.len() - 1).ok()) {
+                                (Some(root), Some(arc), Some(id)) if !arc.is_stopped() => {
+                                    let tree = tree_read.get_or_insert_with(|| arc.read());
+                                    if tree.try_admit_root(id, root) {
+                                        true
+                                    } else {
+                                        tree_read = None;
+                                        arc.admit_root_slow(id, root)
+                                    }
+                                }
+                                _ => false,
+                            };
+                            if !admitted {
+                                tree_read = None;
+                                self.keep_fallback(next, root, (current, pid, choice), (fp, fp2), cursor)?;
+                            }
                             if !options.allow_slow_storage
                                 && self.history.spilled_records() > 0
                                 && (options.slow_storage)(self.history.reading(), begun)
@@ -2798,6 +2848,7 @@ impl<M: Model> Explorer<M> {
                     }
                 }
                 if let Some(more) = rest.take() {
+                    tree_read = None;
                     let _ = here!();
                     let state = Rc::clone(here.as_ref().expect("a wide state goes with its steps"));
                     ready.steps.events.truncate(end);
@@ -2806,6 +2857,7 @@ impl<M: Model> Explorer<M> {
                     continue;
                 }
                 if reduced != 0 && reopen && !self.found_enough() {
+                    tree_read = None;
                     let skip = reduced;
                     reduced = 0;
                     reopen = false;
@@ -2831,6 +2883,7 @@ impl<M: Model> Explorer<M> {
             }
             // A process whose step panicked could move, though not to a state.
             if enabled == 0 && !crashed {
+                tree_read = None;
                 let state = here!();
                 let unfinished: Vec<usize> =
                     (0..self.processes).filter(|&pid| !M::is_daemon(pid) && !M::is_done(state, pid)).collect();
@@ -2861,6 +2914,7 @@ impl<M: Model> Explorer<M> {
             progress.cuts = None;
             progress.in_row = false;
         }
+        drop(tree_read);
         let failed = self.failed();
         words::covered(self.history.len(), transitions, failed, cut as u64);
         // A constraint may read what the process changes, and a weak access of its may race.

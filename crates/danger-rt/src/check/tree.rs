@@ -76,6 +76,8 @@ const BATCH: usize = 64;
 
 /// How many pairs a thread keeps in its direct-mapped cache: a power of two.
 const RECENT: usize = 1 << 12;
+const RECENT_BLOCKS: usize = 1 << 10;
+const RECENT_NODES: usize = 1 << 11;
 
 /// Which chunk store and table ran short of room.
 #[derive(Clone, Copy, Debug)]
@@ -499,7 +501,7 @@ impl Slim {
 
     /// Makes room where there is none, or soon none, for numbers less than `most`. `hash` gives the
     /// hash of each number less than `len` that is in use. The old slots go before the new ones come.
-    fn grow(&mut self, may_take: fn(u64) -> bool, most: usize, len: usize, hash: impl Fn(u32) -> Option<u64> + Sync) -> bool {
+    fn grow(&mut self, may_take: fn(u64) -> bool, ample: bool, most: usize, len: usize, hash: impl Fn(u32) -> Option<u64> + Sync) -> bool {
         if self.shards.is_empty() {
             let bits = most.max(2).ilog2().min(30) + 1;
             if !self.init_shards(256, may_take) {
@@ -509,9 +511,10 @@ impl Slim {
             return true;
         }
         let taken: Vec<usize> = self.taken.iter().map(|taken| taken.0.load(Ordering::Relaxed)).collect();
+        let double_below = if ample { 65536 } else { 4096 };
         let mut sizes: Vec<usize> = self.shards.iter().zip(&taken).map(|(slots, &taken)| match slots.len() {
             had if !is_nearly_full(had, taken, self.dense) => had,
-            had if had < 4096 => had * 2,
+            had if had < double_below => had * 2,
             had => had + had / 2,
         }).collect();
         let more = sizes.iter().sum::<usize>() - self.shards.iter().map(Vec::len).sum::<usize>();
@@ -538,7 +541,7 @@ impl Slim {
             shards.push(slots);
         }
         self.shards = shards;
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(SHARDS);
+        let threads = super::threads().min(SHARDS);
         if len < 1 << 16 || threads < 2 {
             let mut batch = Vec::with_capacity(BATCH);
             for first in (0..len as u32).step_by(BATCH) {
@@ -567,7 +570,7 @@ impl Slim {
             return false;
         }
         self.bits = count.max(2).ilog2().min(30) + 1;
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(SHARDS);
+        let threads = super::threads().min(SHARDS);
         if count < 1 << 16 || threads < 2 {
             for number in 0..count as u32 {
                 if let Some(h) = hash(number) {
@@ -1073,10 +1076,52 @@ pub(super) struct Room {
     ordered: Vec<u64>,
     recent: Recent,
     recent_roots: Recent,
+    recent_blocks: RecentBlocks,
+    recent_nodes: RecentNodes,
     /// The tree that the numbers are of.
     age: u32,
     /// Bumped whenever a chunk spills so workers drop stale reserved ranges.
     epoch: u32,
+}
+
+#[derive(Default)]
+struct RecentBlocks(Vec<([u64; LEAF], u32)>);
+
+impl RecentBlocks {
+    #[inline]
+    fn or_add(&mut self, block: [u64; LEAF], hash: u64, add: impl FnOnce() -> Result<u32, Need>) -> Result<u32, Need> {
+        if self.0.is_empty() {
+            self.0.resize(RECENT_BLOCKS, ([0; LEAF], NONE));
+        }
+        let at = (hash as usize) & (RECENT_BLOCKS - 1);
+        let kept = &mut self.0[at];
+        if kept.0 == block && kept.1 != NONE {
+            return Ok(kept.1);
+        }
+        let id = add()?;
+        *kept = (block, id);
+        Ok(id)
+    }
+}
+
+#[derive(Default)]
+struct RecentNodes(Vec<([u64; NODE], u32)>);
+
+impl RecentNodes {
+    #[inline]
+    fn or_add(&mut self, node: [u64; NODE], hash: u64, add: impl FnOnce() -> Result<u32, Need>) -> Result<u32, Need> {
+        if self.0.is_empty() {
+            self.0.resize(RECENT_NODES, ([u64::MAX; NODE], NONE));
+        }
+        let at = (hash as usize) & (RECENT_NODES - 1);
+        let kept = &mut self.0[at];
+        if kept.0 == node && kept.1 != NONE {
+            return Ok(kept.1);
+        }
+        let id = add()?;
+        *kept = (node, id);
+        Ok(id)
+    }
 }
 
 /// Direct-mapped cache of pairs that a thread looked up last, with their numbers.
@@ -1123,23 +1168,48 @@ pub(super) struct Shared {
     full: AtomicBool,
     /// Whether nothing is added any more.
     over: AtomicBool,
+    /// Number of threads waiting on or holding the write lock.
+    writer_waiting: AtomicUsize,
     /// How many trees the search had before this one.
     age: u32,
 }
 
 impl Shared {
     pub fn new(tree: Tree) -> Self {
-        Shared { tree: RwLock::new(tree), full: AtomicBool::new(false), over: AtomicBool::new(false), age: 0 }
+        Shared {
+            tree: RwLock::new(tree),
+            full: AtomicBool::new(false),
+            over: AtomicBool::new(false),
+            writer_waiting: AtomicUsize::new(0),
+            age: 0,
+        }
     }
 
     pub fn read(&self) -> RwLockReadGuard<'_, Tree> {
         self.tree.read().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn write_tree(&self) -> std::sync::RwLockWriteGuard<'_, Tree> {
+        self.writer_waiting.fetch_add(1, Ordering::Relaxed);
+        let guard = self.tree.write().unwrap_or_else(|e| e.into_inner());
+        self.writer_waiting.fetch_sub(1, Ordering::Relaxed);
+        guard
+    }
+
+    #[inline]
+    pub fn writer_waiting(&self) -> bool {
+        self.writer_waiting.load(Ordering::Relaxed) != 0
+    }
+
+    #[inline]
+    pub fn is_stopped(&self) -> bool {
+        self.full.load(Ordering::Relaxed) || self.over.load(Ordering::Relaxed)
+    }
+
     /// Forgets all lookup tables once the search is over. Rows are still read back by state ID.
     pub fn finish(&self) {
         self.over.store(true, Ordering::Relaxed);
-        let mut tree = self.tree.write().unwrap_or_else(|e| e.into_inner());
+        let mut tree = self.write_tree();
         (tree.block_table, tree.node_table, tree.pair_table, tree.root_table) = (Slim::new(), Slim::new(), Slim::new(), Slim::new_dense());
     }
 
@@ -1163,29 +1233,29 @@ impl Shared {
     /// Returns `false` if the tree ran out of room, leaving `roots` and `root_table` unchanged.
     pub fn admit_root(&self, id: u32, root: Root) -> bool {
         let Root::Pair(pair) = root else { return false };
-        if self.full.load(Ordering::Relaxed) || self.over.load(Ordering::Relaxed) {
+        if self.is_stopped() {
+            return false;
+        }
+        if self.read().try_admit_root(id, Root::Pair(pair)) {
+            return true;
+        }
+        self.admit_root_slow(id, Root::Pair(pair))
+    }
+
+    pub fn admit_root_slow(&self, id: u32, root: Root) -> bool {
+        let Root::Pair(pair) = root else { return false };
+        if self.is_stopped() {
             return false;
         }
         let hash = hash_block(&[pair]);
-        {
-            let tree = self.read();
-            if id as usize != tree.roots.len() {
-                return false;
-            }
-            if tree.roots.tail_has_room(id as usize)
-                && (!tree.exact || tree.root_table.can_put(hash, id))
-            {
-                let at = id as usize - tree.roots.sealed();
-                tree.roots.last[at].store(pair, Ordering::Relaxed);
-                tree.roots.len.0.store(id as usize + 1, Ordering::Release);
-                return !tree.exact || tree.root_table.put_atomic(hash, id);
-            }
-        }
-        let mut tree = self.tree.write().unwrap_or_else(|e| e.into_inner());
-        let may_take = tree.may_take;
-        if id as usize != tree.roots.len() {
+        let mut tree = self.write_tree();
+        if self.is_stopped() || id as usize != tree.roots.len() {
             return false;
         }
+        if tree.try_admit_root(id, Root::Pair(pair)) {
+            return true;
+        }
+        let may_take = tree.may_take;
         let sealed = if tree.roots.seal(may_take) {
             true
         } else if tree.spill.is_some() {
@@ -1237,10 +1307,11 @@ impl Shared {
                 || tree.root_table.shards.iter().zip(&tree.root_table.taken).any(|(s, t)| is_nearly_full(s.len(), t.0.load(Ordering::Relaxed), true));
             if need_table {
                 let grow_root = |tree: &mut Tree| {
+                    let ample = tree.has_ample_memory();
                     let roots = &tree.roots;
                     let spill = tree.spill.as_ref();
                     let most = (len + 1).max(roots.sealed() + roots.last.len());
-                    tree.root_table.grow(tree.may_take, most, len, |state| roots.get_unchecked(state, spill).map(|p| hash_block(&[p])))
+                    tree.root_table.grow(tree.may_take, ample, most, len, |state| roots.get_unchecked(state, spill).map(|p| hash_block(&[p])))
                 };
                 if !grow_root(&mut tree) {
                     if tree.spill.is_some() {
@@ -1394,7 +1465,7 @@ impl Shared {
     }
 
     fn grow(&self, need: Need) -> bool {
-        let grown = !self.full.load(Ordering::Relaxed) && self.tree.write().unwrap_or_else(|e| e.into_inner()).grow(need);
+        let grown = !self.full.load(Ordering::Relaxed) && self.write_tree().grow(need);
         if !grown {
             self.full.store(true, Ordering::Relaxed);
         }
@@ -1430,6 +1501,16 @@ fn sync_room(room: &mut Room, tree: &Tree) {
 impl Reading<'_> {
     pub fn tree(&self) -> &Tree {
         self.tree.as_ref().expect("the tree is read again once it has grown")
+    }
+
+    #[inline]
+    pub fn yield_if_writer_waiting(&mut self) {
+        if self.shared.writer_waiting() {
+            self.tree = None;
+            let tree = self.shared.read();
+            sync_room(self.room, &tree);
+            self.tree = Some(tree);
+        }
     }
 
     /// Adds a row. With `from`, the tree of the state the step left, only changed blocks and nodes
@@ -1639,6 +1720,25 @@ impl Tree {
         }
     }
 
+    /// Fast-path root admission without taking the write lock (single writer: search thread only).
+    #[inline]
+    pub fn try_admit_root(&self, id: u32, root: Root) -> bool {
+        let Root::Pair(pair) = root else { return false };
+        if id as usize != self.roots.len() {
+            return false;
+        }
+        let hash = hash_block(&[pair]);
+        if self.roots.tail_has_room(id as usize)
+            && (!self.exact || self.root_table.can_put(hash, id))
+        {
+            let at = id as usize - self.roots.sealed();
+            self.roots.last[at].store(pair, Ordering::Relaxed);
+            self.roots.len.0.store(id as usize + 1, Ordering::Release);
+            return !self.exact || self.root_table.put_atomic(hash, id);
+        }
+        false
+    }
+
     /// Looks up a root's admitted state ID.
     #[inline]
     pub fn find_root(&self, root: Root) -> Option<u32> {
@@ -1699,17 +1799,21 @@ impl Tree {
     }
 
     #[inline]
-    fn add_block(&self, block: &[u64; LEAF], room: &mut Range<u32>) -> Result<u32, Need> {
+    fn add_block(&self, block: &[u64; LEAF], room: &mut Range<u32>, recent: &mut RecentBlocks) -> Result<u32, Need> {
         if block[0] | block[1] | block[2] | block[3] == 0 {
             return Ok(ZERO_BLOCK);
         }
-        let idx = Self::add_small(&self.blocks, self.spill.as_ref(), &self.block_table, self.exact, *block, hash_block(block), room, Need::Block)?;
-        Ok(idx + 1)
+        let h = hash_block(block);
+        recent.or_add(*block, h, || {
+            let idx = Self::add_small(&self.blocks, self.spill.as_ref(), &self.block_table, self.exact, *block, h, room, Need::Block)?;
+            Ok(idx + 1)
+        })
     }
 
     #[inline]
-    fn add_node(&self, node: [u64; NODE], room: &mut Range<u32>) -> Result<u32, Need> {
-        Self::add_small(&self.nodes, self.spill.as_ref(), &self.node_table, self.exact, kept_node(node), hash_block(&node), room, Need::Node)
+    fn add_node(&self, node: [u64; NODE], room: &mut Range<u32>, recent: &mut RecentNodes) -> Result<u32, Need> {
+        let h = hash_block(&node);
+        recent.or_add(node, h, || Self::add_small(&self.nodes, self.spill.as_ref(), &self.node_table, self.exact, kept_node(node), h, room, Need::Node))
     }
 
     #[inline]
@@ -1782,7 +1886,7 @@ impl Tree {
         }
         if chunks.add_chunk(may_take) {
             // All threads wait for each other when there are more chunks, so a large tree gets some at once.
-            let more = if ample { chunks.chunks.len() / 8 } else { 0 };
+            let more = if ample { chunks.chunks.len() / 4 } else { 0 };
             for _ in 0..more {
                 if (chunks.chunks.len() + 1) * CHUNK / each > limit || !chunks.add_chunk(may_take) {
                     break;
@@ -1843,12 +1947,13 @@ impl Tree {
             return true;
         }
         let grow_once = |tree: &mut Tree| {
+            let ample = tree.has_ample_memory();
             let spill = tree.spill.as_ref();
             let may_take = tree.may_take;
             match need {
-                Need::Block => Self::grow_small(&tree.blocks, spill, &mut tree.block_table, may_take, |words: [u64; LEAF]| hash_block(&words)),
-                Need::Node => Self::grow_small(&tree.nodes, spill, &mut tree.node_table, may_take, |kept| hash_block(&kept_node(kept))),
-                Need::Pair => Self::grow_small(&tree.pairs, spill, &mut tree.pair_table, may_take, |kept: [u64; 1]| hash_block(&kept_pair(kept))),
+                Need::Block => Self::grow_small(&tree.blocks, spill, &mut tree.block_table, may_take, ample, |words: [u64; LEAF]| hash_block(&words)),
+                Need::Node => Self::grow_small(&tree.nodes, spill, &mut tree.node_table, may_take, ample, |kept| hash_block(&kept_node(kept))),
+                Need::Pair => Self::grow_small(&tree.pairs, spill, &mut tree.pair_table, may_take, ample, |kept: [u64; 1]| hash_block(&kept_pair(kept))),
             }
         };
         if grow_once(self) {
@@ -1891,17 +1996,18 @@ impl Tree {
         spill: Option<&TreeSpill>,
         table: &mut Slim,
         may_take: fn(u64) -> bool,
+        ample: bool,
         hash: impl Fn([u64; N]) -> u64 + Sync,
     ) -> bool {
         let most = chunks.chunks.len() * CHUNK / N;
-        table.grow(may_take, most, chunks.len() / N, |number| {
+        table.grow(may_take, ample, most, chunks.len() / N, |number| {
             chunks.get::<N>(number as usize * N, spill).filter(|words| words.iter().any(|&w| w != 0)).map(&hash)
         })
     }
 
     /// Builds leaves and internal nodes of `row` and returns `(root_pair, unchanged_from_old_state)`.
     fn build_pair(&self, row: &[u64], old: Option<&Read>, room: &mut Room) -> Result<(u64, Option<u32>), Need> {
-        let Room { blocks, nodes, pairs, numbers, ordered, recent, .. } = room;
+        let Room { blocks, nodes, pairs, numbers, ordered, recent, recent_blocks, recent_nodes, .. } = room;
         numbers.clear();
         let mut edge = [0u64; LEAF];
         let leaves = self.leaves(row.len());
@@ -1930,7 +2036,7 @@ impl Tree {
             let same = old.zip(before).filter(|(_, before)| before.get(at * LEAF..(at + 1) * LEAF).is_some_and(|words| same_leaf(words, block)));
             numbers.push(match same {
                 Some((old, _)) => old.numbers[at],
-                None => self.add_block(block, blocks)?,
+                None => self.add_block(block, blocks, recent_blocks)?,
             });
         }
         let old = old.filter(|old| old.padded.len() == leaves * LEAF);
@@ -1953,7 +2059,7 @@ impl Tree {
                         let [first, _] = node_of(children);
                         recent.or_add(first, || self.add_pair([first], pairs))?
                     }
-                    None => self.add_node(node_of(children), nodes)?,
+                    None => self.add_node(node_of(children), nodes, recent_nodes)?,
                 };
                 numbers.push(number);
             }
@@ -2404,13 +2510,13 @@ mod tests {
     #[test]
     fn numbers_get_more_bits_even_when_there_is_no_room_for_more_slots() {
         let mut table = Slim::new();
-        assert!(table.grow(|_| true, 1000, 0, |_| None));
+        assert!(table.grow(|_| true, true, 1000, 0, |_| None));
         let hash = |number: u32| mix(u64::from(number) + 1);
         let most = 1 << table.bits;
         let add = |table: &Slim, number: u32| table.find_or_add(hash(number), |n| n == number, || Some(number), Need::Pair).unwrap();
         (0..1_000).for_each(|number| assert_eq!(add(&table, number), (number, true)));
         assert!(table.holds(most - 2) && !table.holds(most - 1));
-        assert!(table.grow(|_| false, most as usize, 1_000, |number| Some(hash(number))));
+        assert!(table.grow(|_| false, false, most as usize, 1_000, |number| Some(hash(number))));
         assert!(table.holds(most - 1));
         assert_eq!(add(&table, most - 1), (most - 1, true));
         assert_eq!(add(&table, most - 1), (most - 1, false));
