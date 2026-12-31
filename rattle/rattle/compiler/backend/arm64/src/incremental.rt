@@ -15,6 +15,7 @@
 //! or removal of a `Type`/`Impl` declaration triggers a full clean invalidation, so that layouts
 //! are a fresh build's. The program behaves like a fresh build's, but its bytes can differ.
 
+mod compiling;
 mod forgetting;
 mod patching;
 
@@ -32,12 +33,15 @@ use crate::{
     Arm64Cpu, Arm64Os, align_up, dedup_non_empty, extract_crossing, is_all_zero, push_u64_le,
     split_darwin_dylibs,
 };
-use base::ItemId;
 use crate::parts::Parts;
+use base::ItemId;
+use codegen::{Named, Unit};
+use compiling::{Compiling, Workers};
 use foreign::{Crossing, Role};
 use layout::{Concrete, ItemMap, Types, View};
 use limits::CompilationConfig;
 pub use patching::Patch;
+use pool::Pool;
 use mir::{Declaration, Generics, List, PackedDeclaration, PackedFunction, Static, Term, TermBuf, Ty};
 use std::collections::{HashMap, HashSet};
 use forgetting::Changes;
@@ -335,7 +339,6 @@ struct CachedCode {
 struct CachedFunc {
     crate_idx: usize,
     crate_gen: u64,
-    pf: PackedFunction,
     code: CachedCode,
 }
 
@@ -375,9 +378,20 @@ struct CachedLocal {
 #[derive(Drop)]
 struct FuncEntry {
     crate_idx: usize,
+    /// The round that brought its MIR.
     crate_gen: u64,
-    name: String,
-    pf: PackedFunction,
+    unit: Arc<Unit>,
+    position: usize,
+}
+
+impl FuncEntry {
+    fn named(&self) -> &Named<PackedFunction> {
+        &self.unit.functions()[self.position]
+    }
+
+    fn pf(&self) -> &PackedFunction {
+        self.named().item()
+    }
 }
 
 #[derive(Drop)]
@@ -996,81 +1010,6 @@ fn is_armv80(cpu: Arm64Cpu) -> bool {
     matches!(cpu, Arm64Cpu::Armv80A)
 }
 
-/// What compiling a function takes.
-#[derive(Drop)]
-struct Compiling<'a, 't> {
-    types: &'a mut Types<'t>,
-    canon_to_c: &'a mut HashMap<u32, Concrete>,
-    c_to_canon: &'a mut HashMap<Concrete, u32>,
-    canon_types: &'a mut CanonTypes,
-    canon_callees: &'a mut CanonCallees,
-    canon_syscalls: &'a mut CanonSyscalls,
-    foreign_adapter_ids: &'a HashSet<u64>,
-    armv80_atomics: bool,
-    short_branches: bool,
-}
-
-impl Compiling<'_, '_> {
-    /// Compiles the function, unless the slot has the code of the same MIR.
-    #[partial]
-    fn bring_up_to_date(
-        &mut self,
-        slot: &mut Option<CachedFunc>,
-        callee: &CanonCalleeKey,
-        entry: &FuncEntry,
-        fn_facts: Option<&crate::pfacts::FnProofFacts>,
-        all_facts: Option<&crate::pfacts::ProofFacts>,
-    ) -> Result<(), String> {
-        if let Some(cached) = slot
-            && cached.crate_idx == entry.crate_idx
-            && (cached.crate_gen == entry.crate_gen || cached.pf.is_same(&entry.pf))
-        {
-            cached.crate_gen = entry.crate_gen;
-            return Ok(());
-        }
-
-        let mut arguments = Vec::with_capacity(callee.args.len());
-        for &it in &callee.args {
-            arguments.push(self.canon_types.to_concrete(
-                it,
-                self.types,
-                self.canon_to_c,
-                self.c_to_canon,
-            )?);
-        }
-        let mut tmp = Interner::new();
-        let buf = emit::compile_function(
-            self.types,
-            &entry.pf.get(),
-            &arguments,
-            &mut tmp,
-            self.foreign_adapter_ids,
-            self.armv80_atomics,
-            self.short_branches,
-            false,
-            fn_facts,
-            all_facts,
-        )
-        .map_err(|message| emit::in_function(message, entry.name.as_str()))?;
-        let code = translate_code_buf(
-            &buf,
-            &tmp,
-            self.types,
-            self.canon_types,
-            self.canon_callees,
-            self.canon_syscalls,
-            self.c_to_canon,
-        )?;
-        *slot = Some(CachedFunc {
-            crate_idx: entry.crate_idx,
-            crate_gen: entry.crate_gen,
-            pf: entry.pf.clone(),
-            code,
-        });
-        Ok(())
-    }
-}
-
 impl Arm64Incremental {
     pub fn new(os: Arm64Os, cpu: Arm64Cpu, limits: CompilationConfig) -> Self {
         Arm64Incremental {
@@ -1156,22 +1095,26 @@ impl Arm64Incremental {
         for function in gone.functions() {
             left.insert(function.id().to_bits());
         }
-        for function in new.functions() {
-            let id = function.id().to_bits();
-            left.remove(&id);
-            if matches!(self.funcs.get(&id), Some(it) if it.crate_idx == idx && it.pf.is_same(function.item())) {
-                continue;
+        for unit in new.units() {
+            for (position, function) in unit.functions().iter().enumerate() {
+                let id = function.id().to_bits();
+                left.remove(&id);
+                let old = self.funcs.get(&id).filter(|it| it.crate_idx == idx);
+                let same_since =
+                    old.filter(|it| it.pf().is_same(function.item())).map(|it| it.crate_gen);
+                if same_since.is_none() {
+                    changes.functions.insert(id);
+                }
+                self.funcs.insert(
+                    id,
+                    FuncEntry {
+                        crate_idx: idx,
+                        crate_gen: same_since.unwrap_or(self.generation),
+                        unit: Arc::clone(unit),
+                        position,
+                    },
+                );
             }
-            changes.functions.insert(id);
-            self.funcs.insert(
-                id,
-                FuncEntry {
-                    crate_idx: idx,
-                    crate_gen: self.generation,
-                    name: String::from(function.name().as_str()),
-                    pf: function.item().clone(),
-                },
-            );
         }
         for id in left {
             if matches!(self.funcs.get(&id), Some(it) if it.crate_idx == idx) {
@@ -1289,17 +1232,18 @@ impl Arm64Incremental {
         let mut idx: usize = 0;
         while idx < units.len() {
             if let Some(unit) = units.get(idx) {
-                for f in unit.functions() {
-                    let fid = f.id().to_bits();
-                    self.funcs.insert(
-                        fid,
-                        FuncEntry {
-                            crate_idx: idx,
-                            crate_gen: cur_gen,
-                            name: String::from(f.name().as_str()),
-                            pf: f.item().clone(),
-                        },
-                    );
+                for part in unit.units() {
+                    for (position, f) in part.functions().iter().enumerate() {
+                        self.funcs.insert(
+                            f.id().to_bits(),
+                            FuncEntry {
+                                crate_idx: idx,
+                                crate_gen: cur_gen,
+                                unit: Arc::clone(part),
+                                position,
+                            },
+                        );
+                    }
                 }
 
                 for d in unit.declarations() {
@@ -1393,6 +1337,7 @@ impl Arm64Incremental {
         foreign_dylibs: &[&str],
         dynamic_linker: Option<&str>,
         may_patch: bool,
+        pool: &Pool,
     ) -> Result<Output<'_>, String> {
         let edits = self.sync_crates(units);
         let keeps_file = matches!(self.os, Arm64Os::Macos);
@@ -1410,14 +1355,14 @@ impl Arm64Incremental {
         }
         self.linked = None;
 
-        let mut linked = self.link_round(main_crate, foreign_dylibs, dynamic_linker)?;
+        let mut linked = self.link_round(main_crate, foreign_dylibs, dynamic_linker, pool)?;
         if linked.is_none() {
             // Text exceeded +/-128 MiB with short branches: recompile with full-width calls.
             self.short_branches = false;
             self.func_cache.clear();
             self.syscall_cache.clear();
             self.adapter_cache.clear();
-            linked = self.link_round(main_crate, foreign_dylibs, dynamic_linker)?;
+            linked = self.link_round(main_crate, foreign_dylibs, dynamic_linker, pool)?;
         }
         let Some(bytes) = linked else {
             return Err(String::from("arm64: text image exceeds branch range"));
@@ -1438,6 +1383,7 @@ impl Arm64Incremental {
         main_crate: &str,
         foreign_dylibs: &[&str],
         dynamic_linker: Option<&str>,
+        pool: &Pool,
     ) -> Result<Option<Vec<u8>>, String> {
         let is_linux = matches!(self.os, Arm64Os::Linux);
         let armv80_atomics = is_armv80(self.cpu);
@@ -1533,6 +1479,7 @@ impl Arm64Incremental {
         let proof_facts = crate::pfacts::ProofFacts::from_env()?;
 
         // 4. BFS reachability & cached emission loop
+        let mut workers = Workers::new(&self.type_impl_map, pool);
         let mut wi: usize = 0;
         while wi < work.queue.len() {
             let Some(target) = work.queue.get(wi).copied() else {
@@ -1542,6 +1489,25 @@ impl Arm64Incremental {
 
             match target {
                 CanonTarget::Function(ccid) => {
+                    if proof_facts.is_empty() {
+                        workers.compile_ahead(
+                            &work.queue,
+                            wi.wrapping_sub(1),
+                            &self.funcs,
+                            &mut self.func_cache,
+                            &mut Compiling {
+                                types: &mut types,
+                                canon_to_c: &mut canon_to_c,
+                                c_to_canon: &mut c_to_canon,
+                                canon_types: &mut self.canon_types,
+                                canon_callees: &mut self.canon_callees,
+                                canon_syscalls: &mut self.canon_syscalls,
+                                foreign_adapter_ids: &self.foreign_adapter_ids,
+                                armv80_atomics,
+                                short_branches,
+                            },
+                        )?;
+                    }
                     let Some(callee_key) = self.canon_callees.items.get(ccid as usize).cloned() else {
                         return Err(String::from("arm64: missing canonical callee"));
                     };
@@ -1554,8 +1520,8 @@ impl Arm64Incremental {
 
                     let fn_facts = proof_facts.verify_function(
                         callee_key.id,
-                        entry.name.as_str(),
-                        &entry.pf,
+                        entry.named().name().as_str(),
+                        entry.pf(),
                     )?;
                     ensure_opt_slot(&mut self.func_cache, ccid as usize);
                     if let Some(slot) = self.func_cache.get_mut(ccid as usize) {
@@ -1614,7 +1580,7 @@ impl Arm64Incremental {
                         let mut tmp = Interner::new();
                         let enc = data::encode_table(&mut types, concrete, &mut tmp, |id| {
                             let entry = self.funcs.get(&id.to_bits())?;
-                            Some(entry.pf.get().generics.parameter_count as usize)
+                            Some(entry.pf().get().generics.parameter_count as usize)
                         })?;
                         let cdata = translate_encoded_data(
                             enc,

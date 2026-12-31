@@ -1,0 +1,294 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Compiling functions, many at once when many are missing.
+//!
+//! Each worker lays out types by itself. What a function uses gets its number afterwards, in the order in
+//! which the link met the functions, so the executable doesn't depend on the number of threads.
+
+use super::{
+    CachedFunc, CanonCalleeKey, CanonCallees, CanonSyscalls, CanonTarget, CanonTypes, FuncEntry,
+    ensure_opt_slot, translate_code_buf,
+};
+use crate::buf::CodeBuf;
+use crate::data::Interner;
+use crate::emit;
+use crate::pfacts::{FnProofFacts, ProofFacts};
+use layout::{Concrete, ItemMap, Types};
+use pool::Pool;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// How many functions wait to get their numbers at most, since each of them takes memory until then.
+const AT_ONCE: usize = 8192;
+
+/// Fewer aren't worth it to start threads.
+const FEWEST: usize = 64;
+
+/// What compiling a function takes.
+#[derive(Drop)]
+pub(super) struct Compiling<'a, 't> {
+    pub types: &'a mut Types<'t>,
+    pub canon_to_c: &'a mut HashMap<u32, Concrete>,
+    pub c_to_canon: &'a mut HashMap<Concrete, u32>,
+    pub canon_types: &'a mut CanonTypes,
+    pub canon_callees: &'a mut CanonCallees,
+    pub canon_syscalls: &'a mut CanonSyscalls,
+    pub foreign_adapter_ids: &'a HashSet<u64>,
+    pub armv80_atomics: bool,
+    pub short_branches: bool,
+}
+
+/// How to compile it, whoever does.
+#[derive(Clone, Copy)]
+struct Settings<'a> {
+    canon_types: &'a CanonTypes,
+    foreign_adapter_ids: &'a HashSet<u64>,
+    armv80_atomics: bool,
+    short_branches: bool,
+}
+
+fn is_current(slot: Option<&Option<CachedFunc>>, entry: &FuncEntry) -> bool {
+    matches!(
+        slot,
+        Some(Some(cached))
+            if cached.crate_idx == entry.crate_idx && cached.crate_gen == entry.crate_gen
+    )
+}
+
+#[partial]
+fn compile_one(
+    settings: Settings<'_>,
+    types: &mut Types<'_>,
+    canon_to_c: &mut HashMap<u32, Concrete>,
+    c_to_canon: &mut HashMap<Concrete, u32>,
+    callee: &CanonCalleeKey,
+    entry: &FuncEntry,
+    facts: (Option<&FnProofFacts>, Option<&ProofFacts>),
+) -> Result<(CodeBuf, Interner), String> {
+    let mut arguments = Vec::with_capacity(callee.args.len());
+    for &it in &callee.args {
+        arguments.push(settings.canon_types.to_concrete(it, types, canon_to_c, c_to_canon)?);
+    }
+    let mut used = Interner::new();
+    let code = emit::compile_function(
+        types,
+        &entry.pf().get(),
+        &arguments,
+        &mut used,
+        settings.foreign_adapter_ids,
+        settings.armv80_atomics,
+        settings.short_branches,
+        false,
+        facts.0,
+        facts.1,
+    )
+    .map_err(|message| emit::in_function(message, entry.named().name().as_str()))?;
+    Ok((code, used))
+}
+
+impl Compiling<'_, '_> {
+    /// Compiles the function, unless the slot has the code of the same MIR.
+    #[partial]
+    pub fn bring_up_to_date(
+        &mut self,
+        slot: &mut Option<CachedFunc>,
+        callee: &CanonCalleeKey,
+        entry: &FuncEntry,
+        fn_facts: Option<&FnProofFacts>,
+        all_facts: Option<&ProofFacts>,
+    ) -> Result<(), String> {
+        if is_current(Some(&*slot), entry) {
+            return Ok(());
+        }
+        let settings = Settings {
+            canon_types: &*self.canon_types,
+            foreign_adapter_ids: self.foreign_adapter_ids,
+            armv80_atomics: self.armv80_atomics,
+            short_branches: self.short_branches,
+        };
+        let (code, used) = compile_one(
+            settings,
+            self.types,
+            self.canon_to_c,
+            self.c_to_canon,
+            callee,
+            entry,
+            (fn_facts, all_facts),
+        )?;
+        let code = translate_code_buf(
+            &code,
+            &used,
+            self.types,
+            self.canon_types,
+            self.canon_callees,
+            self.canon_syscalls,
+            self.c_to_canon,
+        )?;
+        *slot = Some(CachedFunc {
+            crate_idx: entry.crate_idx,
+            crate_gen: entry.crate_gen,
+            code,
+        });
+        Ok(())
+    }
+}
+
+#[derive(Drop)]
+struct Worker<'t> {
+    types: Types<'t>,
+    canon_to_c: HashMap<u32, Concrete>,
+    c_to_canon: HashMap<Concrete, u32>,
+    /// What it has compiled, by the place among those that were wanted.
+    done: Vec<(usize, CodeBuf, Interner)>,
+}
+
+#[derive(Drop)]
+pub(super) struct Workers<'t, 'p> {
+    items: &'t ItemMap,
+    pool: &'p Pool,
+    all: Vec<Mutex<Worker<'t>>>,
+    /// How much of the link's queue has been looked at.
+    seen: usize,
+}
+
+impl<'t, 'p> Workers<'t, 'p> {
+    pub fn new(items: &'t ItemMap, pool: &'p Pool) -> Self {
+        Workers {
+            items,
+            pool,
+            all: Vec::new(),
+            seen: 0,
+        }
+    }
+
+    /// Compiles the functions that the queue has from `from` on, if there are many without code. One that
+    /// can't be compiled is left out, so that compiling it alone gives the error.
+    #[partial]
+    pub fn compile_ahead(
+        &mut self,
+        queue: &[CanonTarget],
+        from: usize,
+        functions: &HashMap<u64, FuncEntry>,
+        cache: &mut Vec<Option<CachedFunc>>,
+        compiling: &mut Compiling<'_, '_>,
+    ) -> Result<(), String> {
+        if from < self.seen || self.pool.threads() < 2 {
+            return Ok(());
+        }
+        let mut wanted: Vec<(u32, &CanonCalleeKey, &FuncEntry)> = Vec::new();
+        let mut at = from;
+        while wanted.len() < AT_ONCE
+            && let Some(&target) = queue.get(at)
+        {
+            at = at.wrapping_add(1);
+            if let CanonTarget::Function(ccid) = target
+                && let Some(callee) = compiling.canon_callees.items.get(ccid as usize)
+                && let Some(entry) = functions.get(&callee.id.to_bits())
+                && !is_current(cache.get(ccid as usize), entry)
+            {
+                wanted.push((ccid, callee, entry));
+            }
+        }
+        self.seen = at;
+        if wanted.len() < FEWEST {
+            return Ok(());
+        }
+
+        while self.all.len() < self.pool.threads() {
+            self.all.push(Mutex::new(Worker {
+                types: Types::new(self.items),
+                canon_to_c: HashMap::new(),
+                c_to_canon: HashMap::new(),
+                done: Vec::new(),
+            }));
+        }
+        let settings = Settings {
+            canon_types: &*compiling.canon_types,
+            foreign_adapter_ids: compiling.foreign_adapter_ids,
+            armv80_atomics: compiling.armv80_atomics,
+            short_branches: compiling.short_branches,
+        };
+        let (next, shared) = (AtomicUsize::new(0), wanted.as_slice());
+        let _ = self.pool.map_aside(&self.all, |worker| {
+            let mut worker = worker.lock();
+            let worker = &mut *worker;
+            loop {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&(_, callee, entry)) = shared.get(at) else {
+                    return;
+                };
+                if let Ok((code, used)) = compile_one(
+                    settings,
+                    &mut worker.types,
+                    &mut worker.canon_to_c,
+                    &mut worker.c_to_canon,
+                    callee,
+                    entry,
+                    (None, None),
+                ) {
+                    worker.done.push((at, code, used));
+                }
+            }
+        });
+
+        let mut found: Vec<(u32, usize, u64)> = Vec::with_capacity(wanted.len());
+        for &(ccid, _, entry) in &wanted {
+            found.push((ccid, entry.crate_idx, entry.crate_gen));
+        }
+        drop(wanted);
+        self.number(&found, cache, compiling)
+    }
+
+    /// Takes what the workers have done, in order.
+    #[partial]
+    fn number(
+        &mut self,
+        wanted: &[(u32, usize, u64)],
+        cache: &mut Vec<Option<CachedFunc>>,
+        compiling: &mut Compiling<'_, '_>,
+    ) -> Result<(), String> {
+        let mut by_place: Vec<Option<(usize, CodeBuf, Interner)>> = Vec::with_capacity(wanted.len());
+        for _ in wanted {
+            by_place.push(None);
+        }
+        let mut workers = Vec::with_capacity(self.all.len());
+        for (at, worker) in self.all.iter_mut().enumerate() {
+            let worker = worker.get_mut();
+            for (place, code, used) in std::mem::take(&mut worker.done) {
+                if let Some(slot) = by_place.get_mut(place) {
+                    *slot = Some((at, code, used));
+                }
+            }
+            workers.push(worker);
+        }
+
+        for (&(ccid, crate_idx, crate_gen), it) in wanted.iter().zip(by_place) {
+            let Some((at, code, used)) = it else {
+                continue;
+            };
+            let Some(worker) = workers.get_mut(at) else {
+                continue;
+            };
+            let code = translate_code_buf(
+                &code,
+                &used,
+                &worker.types,
+                compiling.canon_types,
+                compiling.canon_callees,
+                compiling.canon_syscalls,
+                &mut worker.c_to_canon,
+            )?;
+            ensure_opt_slot(cache, ccid as usize);
+            if let Some(slot) = cache.get_mut(ccid as usize) {
+                *slot = Some(CachedFunc {
+                    crate_idx,
+                    crate_gen,
+                    code,
+                });
+            }
+        }
+        Ok(())
+    }
+}
