@@ -543,7 +543,9 @@ impl Search<'_, '_> {
                 let agrees = used.iter().chain(case).all(&mut holds) && !holds(&claim);
                 return Ok(if agrees { Verdict::Sat } else { Verdict::Unknown });
             }
-            if rounds > ROUNDS || (self.integral && skolems.is_none() && z3.work - work >= AT_ONCE) {
+            // What a file names for a question is all that it needs, or the entry is about another one.
+            let most = if z3.expected { 0 } else { ROUNDS };
+            if rounds > most || (self.integral && skolems.is_none() && z3.work - work >= AT_ONCE) {
                 return Ok(Verdict::Unknown);
             }
             left.retain(|t| !gained.contains(t));
