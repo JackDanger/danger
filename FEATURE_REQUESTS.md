@@ -400,11 +400,6 @@ Where one does not hold yet, the gap is a request below.
 - **Cover goals of the MIR explorer.** `cover` goals are asked by `danger check`, `danger audit`, and
   `danger prove` (which reports unreachable goals); only `--explorer mir` does not yet ask them. Done
   when the MIR explorer answers for goals as it does for claims.
-- **Fresh handles without naming each place.** `fresh Key: u64 in objs, snap except 0;` and
-  `fresh!(Key, v)` check a new handle against the places the pool names, in a spec or a program's
-  plain variables. The places are the author's to list: one left out (a snapshot) hides the bug. Done
-  when a pool can be a type, `Handle<Key>`, that the checker finds in every variable and message of
-  the state on its own, and a `shared` atomic can be a place, read without a `load`.
 - **Partial and failing storage flushes.** `examples/redo_log.dg` checks interrupted recovery
   between `step` blocks across bounded crash epochs. Each `fsync();` still succeeds and flushes
   all words. Done when the model can expose a failed flush and separately flush data and metadata.

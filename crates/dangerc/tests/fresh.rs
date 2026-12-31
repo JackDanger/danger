@@ -76,3 +76,89 @@ fn a_pool_that_names_no_place_is_refused() {
         assert!(text.contains(says), "{name}: {text}");
     }
 }
+
+#[test]
+fn handle_type_discovers_snapshot_without_naming_places() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fresh");
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("handle_snap_bad.dg");
+    let src = r#"
+fresh Obj: u64 except 0;
+spec S {
+    var objs: [Handle<Obj>; 2] = [0; 2];
+    var snap: Option<Handle<Obj>> = None;
+    action run() when objs[0] == 0 && snap.is_none() {
+        objs[0] = fresh!(Obj, 1);
+        snap = Some(objs[0]);
+        objs[0] = 0;
+        objs[1] = fresh!(Obj, 1);
+    }
+    invariant ok: true;
+}
+"#;
+    std::fs::write(&bad, src).unwrap();
+    let (code, text) = run(&["check", bad.to_str().unwrap(), "--spec", "S", "--json"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("`Obj` handle is still live or held"), "{text}");
+
+    let good = dir.join("handle_snap_good.dg");
+    std::fs::write(&good, src.replace("fresh!(Obj, 1);\n    }", "fresh!(Obj, 2);\n    }")).unwrap();
+    let (code, text) = run(&["check", good.to_str().unwrap(), "--spec", "S", "--json"]);
+    assert_eq!(code, 0, "{text}");
+}
+
+#[test]
+fn shared_atomic_place_needs_no_load() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fresh");
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("shared_bad.dg");
+    let src = r#"
+shared cur: u64 = 0;
+fresh Key: u64 in cur except 0;
+proc p {
+    let a: u64 = fresh!(Key, 1);
+    store cur = a;
+    let b: u64 = fresh!(Key, 1);
+    store cur = b;
+}
+invariant ok: cur <= 2;
+"#;
+    std::fs::write(&bad, src).unwrap();
+    let (code, text) = run(&["check", bad.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("`Key` handle is still live or held"), "{text}");
+
+    let good = dir.join("shared_good.dg");
+    std::fs::write(&good, src.replace("let b: u64 = fresh!(Key, 1);", "let b: u64 = fresh!(Key, 2);")).unwrap();
+    let (code, text) = run(&["check", good.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "{text}");
+}
+
+#[test]
+fn handle_type_tracks_in_flight_mailbox_messages() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fresh");
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("msg_bad.dg");
+    let src = r#"
+fresh Key: u64 except 0;
+enum Msg { Put { k: Handle<Key> } }
+proc sender {
+    send to worker: Msg::Put { k: fresh!(Key, 1) };
+    send to worker: Msg::Put { k: fresh!(Key, 1) };
+}
+proc worker mailbox<Msg> {
+    receive { Msg::Put { k } => { let _ = k; } }
+    receive { Msg::Put { k } => { let _ = k; } }
+}
+invariant ok: true;
+"#;
+    std::fs::write(&bad, src).unwrap();
+    let (code, text) = run(&["check", bad.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("`Key` handle is still live or held"), "{text}");
+
+    let good = dir.join("msg_good.dg");
+    std::fs::write(&good, src.replace(";\n    send to worker: Msg::Put { k: fresh!(Key, 1) };", ";\n    send to worker: Msg::Put { k: fresh!(Key, 2) };")).unwrap();
+    let (code, text) = run(&["check", good.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "{text}");
+}
