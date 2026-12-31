@@ -196,18 +196,18 @@ enum Chunk {
 /// for as much room again. Full chunks may spill to [`TreeSpill`].
 struct Chunks {
     chunks: Vec<Chunk>,
-    len: AtomicUsize,
+    len: Taken,
     ram_chunks: usize,
     next_spill: usize,
 }
 
 impl Chunks {
     fn new() -> Self {
-        Chunks { chunks: Vec::new(), len: AtomicUsize::new(0), ram_chunks: 0, next_spill: 0 }
+        Chunks { chunks: Vec::new(), len: Taken(AtomicUsize::new(0)), ram_chunks: 0, next_spill: 0 }
     }
 
     fn len(&self) -> usize {
-        self.len.load(Ordering::Relaxed)
+        self.len.0.load(Ordering::Relaxed)
     }
 
     /// The `N` words from `at`, where `N` divides `CHUNK` and `at` is a multiple of it.
@@ -232,7 +232,7 @@ impl Chunks {
         let room = self.chunks.len() * CHUNK;
         let mut len = self.len();
         while len < room {
-            match self.len.compare_exchange_weak(len, len + TAKE * each, Ordering::Relaxed, Ordering::Relaxed) {
+            match self.len.0.compare_exchange_weak(len, len + TAKE * each, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => return Some((len / each) as u32..(len / each + TAKE) as u32),
                 Err(now) => len = now,
             }
@@ -316,6 +316,8 @@ impl Chunks {
     }
 }
 
+/// A count that threads write often, in a cache line of its own, so that they do not take what is next to it from
+/// the threads that read that.
 #[repr(align(64))]
 struct Taken(AtomicUsize);
 
@@ -765,19 +767,19 @@ struct Roots {
     base_height: u8,
     chunks: Vec<RootChunk>,
     last: Vec<AtomicU64>,
-    len: AtomicUsize,
+    len: Taken,
     chunk_bytes: usize,
     next_spill: usize,
 }
 
 impl Roots {
     fn new(base_height: u8) -> Self {
-        Roots { base_height, chunks: Vec::new(), last: Vec::new(), len: AtomicUsize::new(0), chunk_bytes: 0, next_spill: 0 }
+        Roots { base_height, chunks: Vec::new(), last: Vec::new(), len: Taken(AtomicUsize::new(0)), chunk_bytes: 0, next_spill: 0 }
     }
 
     #[inline]
     fn len(&self) -> usize {
-        self.len.load(Ordering::Relaxed)
+        self.len.0.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -804,7 +806,7 @@ impl Roots {
 
     #[inline]
     fn get(&self, id: u32, spill: Option<&TreeSpill>) -> Option<u64> {
-        ((id as usize) < self.len.load(Ordering::Acquire)).then(|| self.get_unchecked(id, spill)).flatten()
+        ((id as usize) < self.len.0.load(Ordering::Acquire)).then(|| self.get_unchecked(id, spill)).flatten()
     }
 
     #[inline]
@@ -910,7 +912,7 @@ impl Roots {
                 slot.store(pair, Ordering::Relaxed);
             }
         }
-        self.len.store(total, Ordering::Release);
+        self.len.0.store(total, Ordering::Release);
         true
     }
 
@@ -1175,7 +1177,7 @@ impl Shared {
             {
                 let at = id as usize - tree.roots.sealed();
                 tree.roots.last[at].store(pair, Ordering::Relaxed);
-                tree.roots.len.store(id as usize + 1, Ordering::Release);
+                tree.roots.len.0.store(id as usize + 1, Ordering::Release);
                 return !tree.exact || tree.root_table.put_atomic(hash, id);
             }
         }
@@ -1268,7 +1270,7 @@ impl Shared {
         }
         let at = id as usize - tree.roots.sealed();
         tree.roots.last[at].store(pair, Ordering::Relaxed);
-        tree.roots.len.store(id as usize + 1, Ordering::Release);
+        tree.roots.len.0.store(id as usize + 1, Ordering::Release);
         !tree.exact || tree.root_table.put_atomic(hash, id)
     }
 
@@ -1476,6 +1478,8 @@ impl Reading<'_> {
     }
 }
 
+/// Not in the cache line of the lock that it is in: the search thread writes that for each new state.
+#[repr(align(64))]
 pub(super) struct Tree {
     /// The fewest leaves a tree has: a power of two.
     least: usize,
