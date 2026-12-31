@@ -159,6 +159,44 @@ def render_hub(ports: list[dict[str, Any]]) -> str:
 """
 
 
+def render_methodology(port: dict[str, Any]) -> str:
+    meth = port.get("methodology")
+    if not meth:
+        return ""
+    heading = html.escape(meth.get("heading", "How we ran it & full details"))
+    intro = meth.get("intro", "")
+    intro_html = f'\n      <p class="section-sub">\n        {intro}\n      </p>' if intro else ""
+    cards: list[str] = []
+    for group in meth.get("groups", []):
+        title = html.escape(group["title"])
+        items_html: list[str] = []
+        for item in group.get("items", []):
+            items_html.append(
+                f"""          <div class="method-item">
+            <dt>{item['label']}</dt>
+            <dd>{item['text']}</dd>
+          </div>"""
+            )
+        dl_body = "\n".join(items_html)
+        cards.append(
+            f"""        <div class="method-card">
+          <h3>{title}</h3>
+          <dl class="method-list">
+{dl_body}
+          </dl>
+        </div>"""
+        )
+    cards_html = "\n".join(cards)
+    return f"""
+    <section id="methodology" class="methodology">
+      <h2>{heading}</h2>{intro_html}
+      <div class="method-cards">
+{cards_html}
+      </div>
+    </section>
+"""
+
+
 def render_race_card(port: dict[str, Any]) -> str:
     race = port["featured_race"]
     unit = race.get("unit", "s")
@@ -223,7 +261,9 @@ def render_port(port: dict[str, Any], all_ports: list[dict[str, Any]]) -> str:
             if w.get("c") is not None:
                 pills.append(f'<span class="delta-pill">{fmt_pct(pct_delta(dg, w["c"]))} vs C</span>')
             if w.get("rust") is not None:
-                pills.append(f'<span class="delta-pill rust">{fmt_pct(pct_delta(dg, w["rust"]))} vs Rust</span>')
+                d_rust = pct_delta(dg, w["rust"])
+                pill_cls = "delta-pill rust" if d_rust <= 0 else "delta-pill slower"
+                pills.append(f'<span class="{pill_cls}">{fmt_pct(d_rust)} vs Rust</span>')
             rattle_cell = (
                 '<td class="num tie">—</td>'
                 if w.get("rattle") is None
@@ -272,6 +312,8 @@ def render_port(port: dict[str, Any], all_ports: list[dict[str, Any]]) -> str:
             </tr>"""
         )
     ev_html = "\n".join(ev_rows)
+
+    methodology_html = render_methodology(port)
 
     race_html = render_race_card(port)
     models_label = port.get("models_proved", "")
@@ -350,7 +392,7 @@ def render_port(port: dict[str, Any], all_ports: list[dict[str, Any]]) -> str:
         </table>
       </div>
     </section>
-
+{methodology_html}
     <footer>
       <span><a href="../">← All Ports</a></span>
       <span><a href="https://github.com/JackDanger/danger">JackDanger/danger</a></span>
