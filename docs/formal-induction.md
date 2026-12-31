@@ -279,13 +279,16 @@ counterexample. The weaker guarantee would let an implementation return the
 right number without changing the clock. If the trait promises to preserve
 another field, the implementation contract must also imply that promise.
 
-This check covers explicit, top-level implementations of local traits.
-Arguments, return values and named struct fields must be `bool` or fixed-width
-integers through 64 bits. Use a scalar expression as the result. Mutable
-methods may first update receiver fields directly with `=`, `+=`, `-=` or
-`*=`. Contract predicates must be defined for every input in their domain.
-Aliases in the receiver layout, generics, calls and default bodies remain
-outside this check. The proof supplies no dynamic dispatch summary.
+This check covers explicit and default trait methods, including across inline
+or file modules. Arguments, return values and named struct fields must be `bool`
+or fixed-width integers through 64 bits. Use a scalar expression or sibling
+method call on `self` as the result. Mutable methods may update receiver fields
+directly with `=`, `+=`, `-=` or `*=` and call sibling methods on `self`.
+Contract predicates must be defined for every input in their domain. Once every
+implementation of a trait is verified with consistent receiver field types,
+bounded generic callers (`fn f<T: api::Tick>(c: &mut T)` or `where T: Trait`)
+can use the trait's summary for both method and associated-function calls,
+including `&mut T` receiver updates. Unverified traits are refused.
 
 ## Fresh handle parameters
 

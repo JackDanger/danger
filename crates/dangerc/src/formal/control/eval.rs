@@ -208,6 +208,7 @@ pub struct Function {
     pub module: Option<String>,
     pub contract: crate::ast::FnContract,
     pub proved_summary: bool,
+    pub type_params: BTreeMap<String, String>,
 }
 
 /// Active function contract being verified (for recursive `#[decreases]` checks and inductive
@@ -274,6 +275,10 @@ pub struct World {
     pub mail: super::mail::Mail,
     pub sets: super::sets::Sets,
     pub functions: BTreeMap<String, Function>,
+    /// Verified trait method summaries keyed by `(canonical_trait, method)`.
+    pub trait_methods: BTreeMap<(String, String), Function>,
+    /// Verified impl method summaries keyed by `(canonical_type, method)`.
+    pub impl_methods: BTreeMap<(String, String), Function>,
     /// Monitors lowered from `monitor NAME observes TYPE { .. }`, keyed by `__<Name>Monitor`.
     pub monitors: BTreeMap<String, MonitorDef>,
     /// Imported type aliases mapping short or re-exported names to their canonical qualified name.
@@ -429,6 +434,8 @@ pub struct Eval<'w> {
     pub(super) call_obligations: Vec<CallObligation>,
     /// Active function contract being verified, if any.
     pub(super) active_contract: Option<ActiveContract>,
+    /// Active generic type parameter trait bounds (e.g. `"T" -> "api::Tick"`).
+    pub(super) type_params: BTreeMap<String, String>,
     /// Fresh handle parameter terms mapped to their declared names.
     pub(super) fresh_handles: BTreeMap<T, String>,
     /// Entry parameter scope for `old(...)` in `#[ensures]` and loop `#[invariant]`.
@@ -644,6 +651,7 @@ impl<'w> Eval<'w> {
             sites: Vec::new(),
             call_obligations: Vec::new(),
             active_contract: None,
+            type_params: BTreeMap::new(),
             fresh_handles: BTreeMap::new(),
             old_scope: None,
             assumed: yes,
@@ -3931,6 +3939,15 @@ impl<'w> Eval<'w> {
         if let Some(f) = self.lookup_function(name) {
             return self.invoke(f, None, args, &format!("the call `{name}(..)`"), line);
         }
+        if let Some((ty_param, method)) = name.rsplit_once("::") {
+            if let Some(trait_name) = self.type_params.get(ty_param).cloned() {
+                let world = self.world;
+                if let Some(f) = world.trait_methods.get(&(trait_name.clone(), method.to_owned())) {
+                    return self.invoke(f, None, args, &format!("the call `{trait_name}::{method}(..)`"), line);
+                }
+                return refuse(line, format!("trait `{trait_name}` has no verified contract summary for `{method}`"));
+            }
+        }
         if args.is_empty() {
             if let Some(ty_name) = name.strip_suffix("::default") {
                 let ty = self.resolve_ty(&parse_ty(ty_name));
@@ -4559,6 +4576,23 @@ impl<'w> Eval<'w> {
                     if let [arg] = args {
                         return self.observe_monitor(base, struct_name, fields, mon, arg, line);
                     }
+                }
+            }
+            if let Some(trait_name) = struct_name.strip_prefix("__trait::") {
+                if let Some(f) = world.trait_methods.get(&(trait_name.to_owned(), name.to_owned())) {
+                    return self.invoke(
+                        f,
+                        Some((base, Val::Struct(struct_name.clone(), fields))),
+                        args,
+                        &format!("the call `{trait_name}::{name}(..)`"),
+                        line,
+                    );
+                }
+                return refuse(line, format!("trait `{trait_name}` has no verified contract summary for `{name}`"));
+            }
+            if let Some(f) = world.impl_methods.get(&(struct_name.clone(), name.to_owned())) {
+                if f.params.first().is_some_and(|(p, ..)| p == "self") {
+                    return self.invoke(f, Some((base, Val::Struct(struct_name, fields))), args, &format!("the method `{name}`"), line);
                 }
             }
             if let Some(f) = self.lookup_method_fn(&struct_name, name) {

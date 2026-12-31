@@ -1,4 +1,5 @@
-//! Behavioral subtyping for local, monomorphic methods and associated functions.
+//! Behavioral subtyping for local and cross-module traits, default methods, and verified
+//! trait summaries usable by generic callers.
 //! Never register a trait proof as a summary of a free function.
 use super::super::eval::parse_ty;
 use super::super::syntax::{expression, statements, Expr, ExprKind, Item};
@@ -6,8 +7,60 @@ use super::*;
 use crate::ast::RustItem;
 use crate::lexer::Token;
 
+#[derive(Default, Clone)]
+pub(super) struct VerifiedTraits {
+    pub trait_methods: BTreeMap<(String, String), Function>,
+    pub trait_fields: BTreeMap<String, Vec<(String, Ty)>>,
+    pub impl_methods: BTreeMap<(String, String), Function>,
+    pub aliases: BTreeMap<String, String>,
+}
+
+fn qualify(prefix: Option<&str>, name: &str) -> String {
+    match prefix {
+        Some(p) => format!("{p}::{name}"),
+        None => name.to_owned(),
+    }
+}
+
+fn is_cfg_test(attrs: &[Token]) -> bool {
+    attrs.windows(4).any(|w| w[0].is("cfg") && w[1].is("(") && w[2].is("test") && w[3].is(")"))
+}
+
+fn mod_children(item: &RustItem) -> Vec<RustItem> {
+    let tokens = if let Some(src) = &item.module_source {
+        match crate::lexer::lex(src) {
+            Ok(t) => t,
+            Err(_) => return Vec::new(),
+        }
+    } else {
+        let Some(open) = item.body.iter().position(|t| t.is("{")) else { return Vec::new() };
+        let Some(close) = item.body.iter().rposition(|t| t.is("}")) else { return Vec::new() };
+        item.body[open + 1..close].to_vec()
+    };
+    crate::parser::parse(tokens).map(|p| p.rust_items).unwrap_or_default()
+}
+
+fn collect_items(items: &[RustItem], prefix: Option<&str>, out: &mut Vec<(Option<String>, RustItem)>) {
+    for item in items {
+        if is_cfg_test(&item.attrs) || item.only == Some(crate::ast::Only::Native) {
+            continue;
+        }
+        if item.keyword == "mod" {
+            if let Some(name) = item.name.as_deref() {
+                let next = qualify(prefix, name);
+                let children = mod_children(item);
+                collect_items(&children, Some(&next), out);
+            }
+            continue;
+        }
+        out.push((prefix.map(str::to_owned), item.clone()));
+    }
+}
+
 pub(super) fn present(program: &Program) -> bool {
-    program.rust_items.iter().any(marked)
+    let mut all = Vec::new();
+    collect_items(&program.rust_items, None, &mut all);
+    all.iter().any(|(_, item)| marked(item))
 }
 
 fn marked(item: &RustItem) -> bool {
@@ -37,11 +90,67 @@ fn undecided(reason: &str) -> ContractVerdict {
     ContractVerdict::Undecided { reason: reason.into(), cause: None }
 }
 
-pub(super) fn check(module: &str, program: &Program, selected: &[String], report: &mut ContractReport) {
+fn resolve_path<'a, V>(
+    raw: &str,
+    prefix: Option<&str>,
+    map: &'a BTreeMap<String, V>,
+) -> Option<&'a String> {
+    let clean = raw.strip_prefix("crate::").or_else(|| raw.strip_prefix("self::")).unwrap_or(raw);
+    if clean.contains("::") {
+        return map.get_key_value(clean).map(|(k, _)| k);
+    }
+    if let Some(p) = prefix {
+        let local = format!("{p}::{clean}");
+        if let Some((k, _)) = map.get_key_value(&local) {
+            return Some(k);
+        }
+    }
+    if let Some((k, _)) = map.get_key_value(clean) {
+        return Some(k);
+    }
+    let suffix = format!("::{clean}");
+    let mut hits = map.keys().filter(|k| k.ends_with(&suffix));
+    let first = hits.next()?;
+    if hits.next().is_some() { None } else { Some(first) }
+}
+
+fn contract_field_names(item: &RustItem) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    fn walk(e: &Expr, out: &mut BTreeSet<String>) {
+        match &*e.kind {
+            ExprKind::Field(base, f) if matches!(&*base.kind, ExprKind::Name(n) if n == "self") => {
+                out.insert(f.clone());
+            }
+            ExprKind::Unary(_, a) => walk(a, out),
+            ExprKind::Binary(_, a, b) => {
+                walk(a, out);
+                walk(b, out);
+            }
+            ExprKind::Call(_, args) => args.iter().for_each(|a| walk(a, out)),
+            _ => {}
+        }
+    }
+    for r in &item.contract.requires {
+        if let Ok(e) = expression(&r.expr, r.line) {
+            walk(&e, &mut out);
+        }
+    }
+    for ens in &item.contract.ensures {
+        if let Ok(e) = expression(&ens.expr, ens.line) {
+            walk(&e, &mut out);
+        }
+    }
+    out
+}
+
+pub(super) fn check(module: &str, program: &Program, selected: &[String], report: &mut ContractReport) -> VerifiedTraits {
+    let mut verified = VerifiedTraits::default();
     let mut record = |id, line, verdict| record_verdict(report, module, program, selected, id, line, verdict);
+    let mut all_items = Vec::new();
+    collect_items(&program.rust_items, None, &mut all_items);
     // The local encoder treats primitive names as built-ins. Never use a
     // primitive interpretation if a declaration or import can shadow it.
-    for item in &program.rust_items {
+    for (_, item) in &all_items {
         let shadow = match item.keyword.as_str() {
             "struct" | "type" | "enum" | "mod" | "trait" => item.name.as_deref().is_some_and(primitive),
             "use" => item.body.iter().any(|t| t.is("*") || primitive(&t.text)),
@@ -49,62 +158,208 @@ pub(super) fn check(module: &str, program: &Program, selected: &[String], report
         };
         if shadow {
             record("trait signatures".into(), item.body[0].line, undecided("a declaration or import may shadow a primitive type"));
-            return;
+            return verified;
         }
     }
+    let mut traits: BTreeMap<String, RustItem> = BTreeMap::new();
+    let mut structs: BTreeMap<String, Vec<RustItem>> = BTreeMap::new();
+    for (prefix, item) in &all_items {
+        if let Some(name) = item.name.as_deref() {
+            let canon = qualify(prefix.as_deref(), name);
+            match item.keyword.as_str() {
+                "trait" => {
+                    traits.insert(canon, item.clone());
+                }
+                "struct" => {
+                    structs.entry(canon).or_default().push(item.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut matched = BTreeSet::new();
+    let mut trait_ok: BTreeMap<String, bool> = BTreeMap::new();
+    let mut trait_fields_seen: BTreeMap<String, Option<Vec<(String, Ty)>>> = BTreeMap::new();
+    let mut trait_reqs: BTreeMap<String, BTreeMap<String, RustItem>> = BTreeMap::new();
+
     let guard = Instant::now() + solver::hang_guard();
     let mut solver = Solver::start(guard);
-    for item in program.rust_items.iter().filter(|i| i.keyword == "impl") {
+    for (impl_prefix, item) in all_items.iter().filter(|(_, i)| i.keyword == "impl") {
         let header: Vec<_> = item.body.iter().take_while(|t| !t.is("{")).map(|t| t.text.as_str()).collect();
         let line = item.body[0].line;
         let unsupported = || undecided("expected a local impl Trait for Type with scalar inputs and results");
-        let decls: Vec<_> =
-            program.rust_items.iter().filter(|t| t.keyword == "trait" && t.name.as_deref().is_some_and(|n| header.contains(&n))).collect();
-        if !marked(item) && !decls.iter().any(|t| marked(t)) {
+        let Some(for_pos) = header.iter().position(|t| *t == "for") else {
+            if marked(item) {
+                record(format!("impl@{line}"), line, unsupported());
+            }
+            continue;
+        };
+        let raw_trait = header[1..for_pos].join("");
+        let raw_ty = header[for_pos + 1..].join("");
+        let canon_trait = resolve_path(&raw_trait, impl_prefix.as_deref(), &traits).cloned();
+        let decl = canon_trait.as_ref().and_then(|k| traits.get(k));
+        if !marked(item) && !decl.is_some_and(marked) {
             continue;
         }
-        let (["impl", name, "for", ty], [decl]) = (header.as_slice(), decls.as_slice()) else {
+        let (Some(canon_trait), Some(decl)) = (canon_trait, decl) else {
             record(format!("impl@{line}"), line, unsupported());
             continue;
         };
         let head: Vec<_> = decl.body.iter().take_while(|t| !t.is("{")).map(|t| t.text.as_str()).collect();
-        if head != ["trait", *name] && head != ["pub", "trait", *name] {
+        let short_name = decl.name.as_deref().unwrap_or("");
+        if head != ["trait", short_name] && head != ["pub", "trait", short_name] {
             record(format!("impl@{line}"), line, unsupported());
+            trait_ok.insert(canon_trait, false);
             continue;
         }
-        matched.insert(*name);
+        let canon_ty = resolve_path(&raw_ty, impl_prefix.as_deref(), &structs).cloned().unwrap_or_else(|| raw_ty.clone());
+        matched.insert(canon_trait.clone());
+        let ok_entry = trait_ok.entry(canon_trait.clone()).or_insert(true);
         let (Some(required), Some(mut offered)) = (methods(decl), methods(item)) else {
-            record(format!("{name} for {ty}"), line, unsupported());
+            record(format!("{canon_trait} for {canon_ty}"), line, unsupported());
+            *ok_entry = false;
             continue;
         };
-        for (method, req) in required {
-            let id = format!("<{ty} as {name}>::{method}");
-            let Some(got) = offered.remove(&method) else {
-                record(id, line, undecided("missing explicit implementation of a trait method"));
+        trait_reqs.entry(canon_trait.clone()).or_insert_with(|| required.clone());
+        let sibling_names: BTreeSet<String> = required.keys().cloned().collect();
+        let mut needed_fields = BTreeSet::new();
+        for req in required.values() {
+            needed_fields.extend(contract_field_names(req));
+        }
+        let impl_struct_fields = structs
+            .get(&canon_ty)
+            .and_then(|list| receiver_fields_from(list));
+        if !needed_fields.is_empty() {
+            if let Some(all_f) = &impl_struct_fields {
+                let subset: Option<Vec<(String, Ty)>> = needed_fields
+                    .iter()
+                    .map(|fname| all_f.iter().find(|(n, _)| n == fname).cloned())
+                    .collect();
+                if let Some(subset) = subset {
+                    match trait_fields_seen.entry(canon_trait.clone()) {
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(Some(subset));
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut e) => {
+                            if e.get().as_ref() != Some(&subset) {
+                                e.insert(None);
+                            }
+                        }
+                    }
+                } else {
+                    trait_fields_seen.insert(canon_trait.clone(), None);
+                }
+            } else {
+                trait_fields_seen.insert(canon_trait.clone(), None);
+            }
+        } else {
+            trait_fields_seen.entry(canon_trait.clone()).or_insert_with(|| Some(Vec::new()));
+        }
+
+        let mut proved_siblings: BTreeMap<String, Function> = BTreeMap::new();
+        let mut defaults = Vec::new();
+        for (method, req) in &required {
+            let id = format!("<{canon_ty} as {canon_trait}>::{method}");
+            let Some(got) = offered.remove(method) else {
+                if req.body.last().is_some_and(|t| t.is("}")) {
+                    defaults.push((method.clone(), req.clone()));
+                } else {
+                    record(id, line, undecided("missing explicit implementation of a trait method"));
+                    *ok_entry = false;
+                }
                 continue;
             };
             if req.contract.is_empty() && got.contract.is_empty() {
                 continue;
             }
-            let verdict = match &mut solver {
-                Ok(z3) => pair(program, ty, &req, &got, z3, guard).unwrap_or_else(|| {
+            let verdict = match (&mut solver, &impl_struct_fields) {
+                (Ok(z3), Some(fields)) => pair_with_fields(fields, &canon_ty, req, &got, z3, guard).unwrap_or_else(|| {
                     undecided("subtyping needs matching receivers, local scalar fields and arguments, and a scalar result expression")
                 }),
-                Err(halt) => undecided(&halt.to_string()),
+                (Ok(z3), None) => pair_with_fields(&[], &canon_ty, req, &got, z3, guard).unwrap_or_else(|| {
+                    undecided("subtyping needs matching receivers, local scalar fields and arguments, and a scalar result expression")
+                }),
+                (Err(halt), _) => undecided(&halt.to_string()),
             };
+            let passed = matches!(verdict, ContractVerdict::Proved { .. });
+            if passed {
+                if let Some(mut summary) = function(req, true, &canon_ty, &sibling_names) {
+                    summary.proved_summary = true;
+                    proved_siblings.insert(method.clone(), summary.clone());
+                    verified.impl_methods.insert((canon_ty.clone(), method.clone()), summary);
+                }
+            } else {
+                *ok_entry = false;
+            }
             record(id, got.body[0].line, verdict);
         }
+        for (method, req) in defaults {
+            let id = format!("<{canon_ty} as {canon_trait}>::{method}");
+            if req.contract.is_empty() {
+                continue;
+            }
+            let verdict = match (&mut solver, &impl_struct_fields) {
+                (Ok(z3), Some(fields)) => verify_default(fields, &canon_ty, &method, &req, &sibling_names, &proved_siblings, z3, guard)
+                    .unwrap_or_else(|| undecided("default trait method uses unsupported receiver or call syntax")),
+                (Ok(z3), None) => verify_default(&[], &canon_ty, &method, &req, &sibling_names, &proved_siblings, z3, guard)
+                    .unwrap_or_else(|| undecided("default trait method uses unsupported receiver or call syntax")),
+                (Err(halt), _) => undecided(&halt.to_string()),
+            };
+            if matches!(verdict, ContractVerdict::Proved { .. }) {
+                if let Some(mut summary) = function(&req, true, &canon_ty, &sibling_names) {
+                    summary.proved_summary = true;
+                    verified.impl_methods.insert((canon_ty.clone(), method.clone()), summary);
+                }
+            } else {
+                *ok_entry = false;
+            }
+            record(id, req.body[0].line, verdict);
+        }
         if !offered.is_empty() {
-            record(format!("{name} for {ty}"), line, unsupported());
+            record(format!("{canon_trait} for {canon_ty}"), line, unsupported());
+            *ok_entry = false;
         }
     }
-    for item in program.rust_items.iter().filter(|i| i.keyword == "trait" && marked(i)) {
-        let name = item.name.as_deref().unwrap_or("trait");
-        if !matched.contains(name) {
+    for (canon_trait, item) in &traits {
+        if marked(item) && !matched.contains(canon_trait) {
+            let name = item.name.as_deref().unwrap_or("trait");
             record(format!("trait {name}"), item.body[0].line, undecided("no matching local implementation to verify"));
         }
     }
+
+    let mut short_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (canon_trait, ok) in &trait_ok {
+        if !*ok {
+            continue;
+        }
+        let Some(Some(fields)) = trait_fields_seen.get(canon_trait) else {
+            continue;
+        };
+        let Some(reqs) = trait_reqs.get(canon_trait) else {
+            continue;
+        };
+        let siblings: BTreeSet<String> = reqs.keys().cloned().collect();
+        let trait_receiver = format!("__trait::{canon_trait}");
+        verified.trait_fields.insert(canon_trait.clone(), fields.clone());
+        for (method, req) in reqs {
+            if let Some(mut summary) = function(req, true, &trait_receiver, &siblings) {
+                summary.proved_summary = true;
+                verified.trait_methods.insert((canon_trait.clone(), method.clone()), summary);
+            }
+        }
+        let short = canon_trait.rsplit("::").next().unwrap_or(canon_trait).to_owned();
+        *short_counts.entry(short).or_default() += 1;
+    }
+    for (canon_trait, ok) in &trait_ok {
+        if *ok && verified.trait_fields.contains_key(canon_trait) {
+            let short = canon_trait.rsplit("::").next().unwrap_or(canon_trait);
+            if short_counts.get(short) == Some(&1) && short != canon_trait {
+                verified.aliases.insert(short.to_owned(), canon_trait.clone());
+            }
+        }
+    }
+    verified
 }
 
 fn primitive(name: &str) -> bool {
@@ -117,12 +372,12 @@ fn scalar(t: &Token) -> Option<Ty> {
 
 // The entire receiver state must be visible. No aliases, deref coercions,
 // interior mutability, conditional fields or attributes that can add fields.
-fn receiver_fields(program: &Program, ty: &str) -> Option<Vec<(String, Ty)>> {
-    let mut found = program.rust_items.iter().filter(|i| i.keyword == "struct" && i.name.as_deref() == Some(ty));
-    let item = found.next()?;
-    if found.next().is_some() || !item.attrs.is_empty() || item.only.is_some() {
+fn receiver_fields_from(items: &[RustItem]) -> Option<Vec<(String, Ty)>> {
+    let [item] = items else { return None };
+    if !item.attrs.is_empty() || item.only.is_some() {
         return None;
     }
+    let ty = item.name.as_deref()?;
     let bare = |tokens: &[Token]| usize::from(tokens.first().is_some_and(|t| t.is("pub")));
     let [keyword, name, tail @ ..] = &item.body[bare(&item.body)..] else { return None };
     if !keyword.is("struct") || !name.is(ty) {
@@ -164,19 +419,29 @@ fn pure(e: &Expr, post: bool) -> bool {
     }
 }
 
-fn supported_body(tokens: &[Token], line: u32, mutable: bool) -> Option<()> {
+fn is_sibling_call(e: &Expr, siblings: &BTreeSet<String>) -> bool {
+    matches!(&*e.kind, ExprKind::Method(base, m, args) if matches!(&*base.kind, ExprKind::Name(n) if n == "self") && siblings.contains(m) && args.iter().all(|a| pure(a, false)))
+}
+
+fn supported_body(tokens: &[Token], line: u32, mutable: bool, siblings: &BTreeSet<String>) -> Option<()> {
     let body = statements(tokens, line).ok()?;
     for stmt in &body.stmts {
         let Item::Expr(e) = stmt else { return None };
-        let ExprKind::Assign(op, target, rhs) = &*e.kind else { return None };
-        if !mutable || !matches!(op.as_str(), "" | "+" | "-" | "*") || !receiver_field(target) || !pure(rhs, false) {
-            return None;
+        match &*e.kind {
+            ExprKind::Assign(op, target, rhs) => {
+                if !mutable || !matches!(op.as_str(), "" | "+" | "-" | "*") || !receiver_field(target) || !pure(rhs, false) {
+                    return None;
+                }
+            }
+            _ if mutable && is_sibling_call(e, siblings) => {}
+            _ => return None,
         }
     }
-    pure(body.value.as_ref()?, false).then_some(())
+    let val = body.value.as_ref()?;
+    (pure(val, false) || is_sibling_call(val, siblings)).then_some(())
 }
 
-fn function(item: &RustItem, declaration: bool, receiver: &str) -> Option<Function> {
+fn function(item: &RustItem, declaration: bool, receiver: &str, siblings: &BTreeSet<String>) -> Option<Function> {
     if !item.attrs.is_empty() || item.only.is_some() || !item.contract.decreases.is_empty() || item.contract.antt_proof.is_some() {
         return None;
     }
@@ -210,8 +475,8 @@ fn function(item: &RustItem, declaration: bool, receiver: &str) -> Option<Functi
     }
     let body = match tail {
         [end] if declaration && end.is(";") => Vec::new(),
-        [open, body @ .., end] if !declaration && open.is("{") && end.is("}") => {
-            supported_body(body, open.line, mutable)?;
+        [open, body @ .., end] if open.is("{") && end.is("}") => {
+            supported_body(body, open.line, mutable, siblings)?;
             body.to_vec()
         }
         _ => return None,
@@ -226,13 +491,56 @@ fn function(item: &RustItem, declaration: bool, receiver: &str) -> Option<Functi
             return None;
         }
     }
-    Some(Function { params, result: scalar(ret)?, body, module: None, contract: item.contract.clone(), proved_summary: false })
+    Some(Function {
+        params,
+        result: scalar(ret)?,
+        body,
+        module: None,
+        contract: item.contract.clone(),
+        proved_summary: false,
+        type_params: BTreeMap::new(),
+    })
 }
 
-fn pair(
-    program: &Program, receiver: &str, req: &RustItem, got: &RustItem, z3: &mut Solver, guard: Instant,
+#[allow(clippy::too_many_arguments)]
+fn verify_default(
+    fields: &[(String, Ty)],
+    receiver: &str,
+    method: &str,
+    req: &RustItem,
+    siblings: &BTreeSet<String>,
+    proved_siblings: &BTreeMap<String, Function>,
+    z3: &mut Solver,
+    guard: Instant,
 ) -> Option<ContractVerdict> {
-    let (a, b) = (function(req, true, receiver)?, function(got, false, receiver)?);
+    let f = function(req, true, receiver, siblings)?;
+    if f.body.is_empty() {
+        return None;
+    }
+    let line = req.body[0].line;
+    let mut terms = Terms::default();
+    let mut world = populate_world(&Program::default(), &[], &BTreeSet::new(), &mut terms);
+    if f.params.first().is_some_and(|p| p.0 == "self") {
+        world.structs.insert(receiver.into(), fields.to_vec());
+    }
+    for (m, sib) in proved_siblings {
+        if m != method {
+            world.impl_methods.insert((receiver.into(), m.clone()), sib.clone());
+        }
+    }
+    Some(verify_fn(&world, &f, method, line, &mut terms, z3, guard))
+}
+
+fn pair_with_fields(
+    fields: &[(String, Ty)],
+    receiver: &str,
+    req: &RustItem,
+    got: &RustItem,
+    z3: &mut Solver,
+    guard: Instant,
+) -> Option<ContractVerdict> {
+    let no_siblings = BTreeSet::new();
+    let (a, b) = (function(req, true, receiver, &no_siblings)?, function(got, false, receiver, &no_siblings)?);
     let signature = |p: &(String, bool, Ty)| (p.1, p.2.clone());
     if a.result != b.result || !a.params.iter().map(signature).eq(b.params.iter().map(signature)) {
         return None;
@@ -241,7 +549,10 @@ fn pair(
     let mut terms = Terms::default();
     let mut world = populate_world(&Program::default(), &[], &BTreeSet::new(), &mut terms);
     if a.params.first().is_some_and(|p| p.0 == "self") {
-        world.structs.insert(receiver.into(), receiver_fields(program, receiver)?);
+        if fields.is_empty() && (!contract_field_names(req).is_empty() || !contract_field_names(got).is_empty()) {
+            return None;
+        }
+        world.structs.insert(receiver.into(), fields.to_vec());
     }
     let mut eval = Eval::new(&world, &mut terms, State::default());
     let mut leaves = Vec::new();
@@ -256,9 +567,6 @@ fn pair(
         .collect();
     let result = eval.fresh(&a.result, "result");
     collect_leaves("result", &result, eval.terms, &mut leaves);
-    // A mutable method returns both a scalar and the new receiver. Quantify
-    // over the same arbitrary post-state in both guarantees, independently of
-    // the input and of what this particular implementation happens to do.
     let after = if let Some((_, true, ty)) = a.params.first() {
         let v = eval.fresh(ty, "after_self");
         collect_leaves("after: self", &v, eval.terms, &mut leaves);
@@ -291,7 +599,6 @@ fn pair(
     let (pre, post) = clauses(&a)?;
     let (accepts, provides) = clauses(&b)?;
     let meter = Meter::new(solver::scale(FN_WORK), guard);
-    // Reject partial predicates rather than proving implications using wrapped values.
     for site in &eval.sites {
         if !matches!(ask_sat(eval.terms, z3, &[], Some(site.when), &leaves, &[], &meter), Ok(Verdict::Unsat)) {
             return Some(undecided("a trait or impl predicate may panic or overflow"));
@@ -358,6 +665,112 @@ impl Step for Counter {
     fn step(&mut self) -> u8 { self.value += 1; self.value }
 }
 "#;
+
+    #[test]
+    fn generic_caller_uses_verified_trait_summary_and_tracks_receiver_updates() {
+        let text = r#"
+mod api {
+    pub trait Tick {
+        #[requires(self.count < 100)]
+        #[ensures(|r| self.count == old(self.count) + 1 && r == self.count)]
+        fn tick(&mut self) -> u8;
+
+        #[requires(self.count < 99)]
+        #[ensures(|r| self.count == old(self.count) + 2 && r == self.count)]
+        fn tick_twice(&mut self) -> u8 {
+            self.tick();
+            self.tick()
+        }
+    }
+
+    pub struct Clock {
+        pub count: u8,
+    }
+
+    impl Tick for Clock {
+        #[requires(self.count < 255)]
+        #[ensures(|r| r == old(self.count) + 1 && self.count == r)]
+        fn tick(&mut self) -> u8 {
+            self.count += 1;
+            self.count
+        }
+    }
+}
+
+#[requires(c.count < 99)]
+#[ensures(|r| c.count == old(c.count) + 2 && r == c.count)]
+fn advance_two<T: api::Tick>(c: &mut T) -> u8 {
+    c.tick();
+    c.tick()
+}
+
+#[requires(c.count < 99)]
+#[ensures(|r| c.count == old(c.count) + 2 && r == c.count)]
+fn advance_default<T: api::Tick>(c: &mut T) -> u8 {
+    c.tick_twice()
+}
+
+#[requires(c.count < 100)]
+fn advance_too_far<T: api::Tick>(c: &mut T) -> u8 {
+    c.tick();
+    c.tick()
+}
+"#;
+        let program = crate::parser::parse(crate::lexer::lex(text).unwrap()).unwrap();
+        let report = verify("generic_traits", &program, &[]);
+        assert!(report.proved.contains("<api::Clock as api::Tick>::tick"), "{:?}", report.results);
+        assert!(report.proved.contains("<api::Clock as api::Tick>::tick_twice"), "{:?}", report.results);
+        assert!(report.proved.contains("advance_two"), "{:?}", report.results);
+        assert!(report.proved.contains("advance_default"), "{:?}", report.results);
+        let bad = report.results.iter().find(|r| r.name == "advance_too_far").unwrap();
+        assert!(
+            matches!(&bad.verdict, ContractVerdict::Broken { kind: "precondition", counterexample, .. } if counterexample.contains("c.count = 99")),
+            "{bad:?}"
+        );
+
+        let assoc = r#"
+trait Limit {
+    #[requires(x <= 100)]
+    #[ensures(|r| r >= x)]
+    fn apply(x: u8) -> u8;
+}
+struct Fast;
+impl Limit for Fast {
+    #[ensures(|r| r == x)]
+    fn apply(x: u8) -> u8 { x }
+}
+#[requires(x <= 100)]
+#[ensures(|r| r >= x)]
+fn ok_limit<T: Limit>(x: u8) -> u8 { T::apply(x) }
+#[requires(x <= 150)]
+fn bad_limit<T: Limit>(x: u8) -> u8 { T::apply(x) }
+"#;
+        let report = verify("assoc", &crate::parser::parse(crate::lexer::lex(assoc).unwrap()).unwrap(), &[]);
+        assert!(report.proved.contains("ok_limit"), "{:?}", report.results);
+        let bad = report.results.iter().find(|r| r.name == "bad_limit").unwrap();
+        assert!(matches!(bad.verdict, ContractVerdict::Broken { kind: "precondition", .. }), "{bad:?}");
+
+        let broken_trait = r#"
+trait Bad {
+    #[requires(x < 10)]
+    #[ensures(|r| r == x + 1)]
+    fn f(x: u8) -> u8;
+}
+struct Wrong;
+impl Bad for Wrong {
+    #[requires(x < 10)]
+    #[ensures(|r| r == x + 1)]
+    fn f(x: u8) -> u8 { x }
+}
+#[requires(x < 10)]
+#[ensures(|r| r == x + 1)]
+fn caller<T: Bad>(x: u8) -> u8 { T::f(x) }
+"#;
+        let report = verify("broken", &crate::parser::parse(crate::lexer::lex(broken_trait).unwrap()).unwrap(), &[]);
+        assert!(!report.proved.contains("caller"), "{:?}", report.results);
+        let caller = report.results.iter().find(|r| r.name == "caller").unwrap();
+        assert!(matches!(caller.verdict, ContractVerdict::Undecided { .. }), "{caller:?}");
+    }
 
     #[test]
     fn receiver_fields_and_renamed_parameters_share_the_same_inputs() {

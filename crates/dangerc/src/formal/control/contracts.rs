@@ -129,9 +129,11 @@ pub fn verify_at(
     selected: &[String],
 ) -> ContractReport {
     let mut report = ContractReport::default();
-    if subtyping::present(program) {
-        subtyping::check(module, program, selected, &mut report);
-    }
+    let verified_traits = if subtyping::present(program) {
+        subtyping::check(module, program, selected, &mut report)
+    } else {
+        subtyping::VerifiedTraits::default()
+    };
     let contracted: Vec<(String, u32)> = ordered_contracted_fns(program);
     if contracted.is_empty() {
         return report;
@@ -186,6 +188,7 @@ pub fn verify_at(
                 &name,
                 line,
                 &report.proved,
+                &verified_traits,
                 z3.as_mut().expect("z3 started"),
                 guard,
             )
@@ -528,13 +531,54 @@ fn verify_one(
     name: &str,
     fn_line: u32,
     proved: &BTreeSet<String>,
+    verified_traits: &subtyping::VerifiedTraits,
     z3: &mut Solver,
     guard: Instant,
 ) -> ContractVerdict {
     let mut terms = Terms::default();
-    let world = populate_world(program, selected, proved, &mut terms);
-    let smt_verdict = match world.functions.get(name) {
-        Some(f) => verify_fn(&world, f, name, fn_line, &mut terms, z3, guard),
+    let mut world = populate_world(program, selected, proved, &mut terms);
+    world.trait_methods = verified_traits.trait_methods.clone();
+    world.impl_methods = verified_traits.impl_methods.clone();
+    for (tname, fields) in &verified_traits.trait_fields {
+        world.structs.insert(format!("__trait::{tname}"), fields.clone());
+    }
+    let smt_verdict = match world.functions.get(name).cloned() {
+        Some(mut f) => {
+            if !f.type_params.is_empty() {
+                let mut resolved = BTreeMap::new();
+                for (tp, raw_bound) in &f.type_params {
+                    let clean = raw_bound.strip_prefix("crate::").or_else(|| raw_bound.strip_prefix("self::")).unwrap_or(raw_bound);
+                    let canon = if verified_traits.trait_fields.contains_key(clean) {
+                        clean.to_owned()
+                    } else if let Some(a) = verified_traits.aliases.get(clean) {
+                        a.clone()
+                    } else {
+                        return ContractVerdict::Undecided {
+                            reason: format!("trait `{raw_bound}` has no verified contract summary"),
+                            cause: None,
+                        };
+                    };
+                    resolved.insert(tp.clone(), canon);
+                }
+                for (_, _, ty) in &mut f.params {
+                    if let Ty::Struct(s) = ty {
+                        if let Some(raw_bound) = s.strip_prefix("__trait::") {
+                            let clean = raw_bound.strip_prefix("crate::").or_else(|| raw_bound.strip_prefix("self::")).unwrap_or(raw_bound);
+                            let canon = if verified_traits.trait_fields.contains_key(clean) {
+                                clean.to_owned()
+                            } else if let Some(a) = verified_traits.aliases.get(clean) {
+                                a.clone()
+                            } else {
+                                clean.to_owned()
+                            };
+                            *s = format!("__trait::{canon}");
+                        }
+                    }
+                }
+                f.type_params = resolved;
+            }
+            verify_fn(&world, &f, name, fn_line, &mut terms, z3, guard)
+        }
         None => ContractVerdict::Undecided {
             reason: format!("function `{name}` uses unsupported signature syntax (e.g. generics)"),
             cause: None,
@@ -631,6 +675,7 @@ fn verify_attempt(
         fresh_names.insert(fname.clone());
     }
     let mut eval = Eval::new(world, terms, State::default());
+    eval.type_params = f.type_params.clone();
     let mut param_scope = Vals::new();
     let mut param_leaves = Vec::new();
     for (param_name, _by_ref, ty) in &f.params {

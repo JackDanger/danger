@@ -252,11 +252,6 @@ Where one does not hold yet, the gap is a request below.
   one call. Done when a client can reuse a checked sequential interface over many calls per
   process with separately recorded input arguments and responses.
 
-- **Use verified trait summaries at call sites.** The [trait checks](docs/formal-induction.md#trait-contracts)
-  in `danger check tick.rs --prove` cover `&self` and `&mut self` on local scalar
-  records. Done when a generic caller can rely on the summary of a default or
-  implemented method across modules, including its receiver updates.
-
 - **Read a long output array at a symbolic index.** A claim that reads `out[J]` of a `[u64; 529]` step
   result for a param `J` ends in z3 "gave up" (SharedMergeTree step functions), so the claim is unrolled
   over literal `j` by hand. Every literal index proves since `BIT_BLAST` expands selects of stores. Done

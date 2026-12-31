@@ -1832,8 +1832,21 @@ fn parameters(tokens: &[Token]) -> Option<Vec<&[Token]>> {
 fn method_fn(body: &[Token], self_ty: Option<&str>, module: Option<String>) -> Option<Function> {
     let fn_pos = body.iter().position(|t| t.is("fn"))?;
     let open = fn_pos + body[fn_pos..].iter().position(|t| t.is("("))?;
-    if body[fn_pos..open].iter().any(|t| t.is("<")) {
-        return None;
+    let mut type_params = std::collections::BTreeMap::new();
+    let generics = &body[fn_pos + 1..open];
+    if let Some(lt) = generics.iter().position(|t| t.is("<")) {
+        let Some(gt) = generics.iter().rposition(|t| t.is(">")) else { return None };
+        let inner = &generics[lt + 1..gt];
+        for part in crate::sugar::split_top(inner, ",").iter().filter(|p| !p.is_empty()) {
+            let [tname, colon, bound @ ..] = part.as_slice() else { return None };
+            if !tname.is_ident() || !colon.is(":") || bound.is_empty() || bound.iter().any(|t| t.is("+") || t.is("<") || t.kind == crate::lexer::Kind::Lifetime) {
+                return None;
+            }
+            type_params.insert(tname.text.clone(), bound.iter().map(|t| t.text.as_str()).collect::<String>());
+        }
+        if type_params.is_empty() {
+            return None;
+        }
     }
     let mut depth = 0;
     let close = open
@@ -1842,6 +1855,19 @@ fn method_fn(body: &[Token], self_ty: Option<&str>, module: Option<String>) -> O
             depth == 0
         })?;
     let brace = close + body[close..].iter().position(|t| t.is("{"))?;
+    let between = &body[close + 1..brace];
+    let ret_slice = if let Some(where_pos) = between.iter().position(|t| t.is("where")) {
+        for clause in crate::sugar::split_top(&between[where_pos + 1..], ",").iter().filter(|p| !p.is_empty()) {
+            let [tname, colon, bound @ ..] = clause.as_slice() else { return None };
+            if !tname.is_ident() || !colon.is(":") || bound.is_empty() || bound.iter().any(|t| t.is("+") || t.is("<") || t.kind == crate::lexer::Kind::Lifetime) {
+                return None;
+            }
+            type_params.insert(tname.text.clone(), bound.iter().map(|t| t.text.as_str()).collect::<String>());
+        }
+        &between[..where_pos]
+    } else {
+        between
+    };
     let mut params = Vec::new();
     for p in parameters(&body[open + 1..close])?.into_iter().filter(|p| !p.is_empty()) {
         if let Some(colon) = p.iter().position(|t| t.is(":")) {
@@ -1866,24 +1892,29 @@ fn method_fn(body: &[Token], self_ty: Option<&str>, module: Option<String>) -> O
                     break;
                 }
             }
+            let rendered_ty = render(ty);
             // A shared or mutable primitive slice parameter introduces a fresh length.
             // Do not treat an unsized value or an array as one.
-            let parsed = match &p[colon + 1..] {
-                [amp, open, item, close] if amp.is("&") && open.is("[") && close.is("]") => {
-                    match parse_ty(&item.text) {
-                        elem @ (Ty::Int(..) | Ty::Bool) => Ty::Slice(Box::new(elem)),
-                        _ => Ty::Unknown(render(ty)),
+            let parsed = if let Some(bound) = type_params.get(rendered_ty.trim()) {
+                Ty::Struct(format!("__trait::{bound}"))
+            } else {
+                match &p[colon + 1..] {
+                    [amp, open, item, close] if amp.is("&") && open.is("[") && close.is("]") => {
+                        match parse_ty(&item.text) {
+                            elem @ (Ty::Int(..) | Ty::Bool) => Ty::Slice(Box::new(elem)),
+                            _ => Ty::Unknown(rendered_ty),
+                        }
                     }
-                }
-                [amp, mut_kw, open, item, close]
-                    if amp.is("&") && mut_kw.is("mut") && open.is("[") && close.is("]") =>
-                {
-                    match parse_ty(&item.text) {
-                        elem @ (Ty::Int(..) | Ty::Bool) => Ty::Slice(Box::new(elem)),
-                        _ => Ty::Unknown(render(ty)),
+                    [amp, mut_kw, open, item, close]
+                        if amp.is("&") && mut_kw.is("mut") && open.is("[") && close.is("]") =>
+                    {
+                        match parse_ty(&item.text) {
+                            elem @ (Ty::Int(..) | Ty::Bool) => Ty::Slice(Box::new(elem)),
+                            _ => Ty::Unknown(rendered_ty),
+                        }
                     }
+                    _ => parse_ty(&rendered_ty),
                 }
-                _ => parse_ty(&render(ty)),
             };
             params.push((p[colon - 1].text.clone(), by_ref, parsed));
         } else {
@@ -1898,11 +1929,26 @@ fn method_fn(body: &[Token], self_ty: Option<&str>, module: Option<String>) -> O
             }
         }
     }
-    let result = match body[close + 1..brace].split_first() {
-        Some((arrow, ty)) if arrow.is("->") => parse_ty(&render(ty)),
+    let result = match ret_slice.split_first() {
+        Some((arrow, ty)) if arrow.is("->") => {
+            let rendered = render(ty);
+            if let Some(bound) = type_params.get(rendered.trim()) {
+                Ty::Struct(format!("__trait::{bound}"))
+            } else {
+                parse_ty(&rendered)
+            }
+        }
         _ => Ty::Unit,
     };
-    Some(Function { params, result, body: body[brace + 1..body.len() - 1].to_vec(), module, contract: crate::ast::FnContract::default(), proved_summary: false })
+    Some(Function {
+        params,
+        result,
+        body: body[brace + 1..body.len() - 1].to_vec(),
+        module,
+        contract: crate::ast::FnContract::default(),
+        proved_summary: false,
+        type_params,
+    })
 }
 
 fn constants(

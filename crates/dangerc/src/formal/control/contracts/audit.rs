@@ -62,6 +62,11 @@ pub fn audit(program: &Program, selected: &[String]) -> Vec<ContractAudit> {
     };
 
     let baseline = verify("audit", program, selected);
+    let verified_traits = if super::subtyping::present(program) {
+        super::subtyping::check("audit", program, selected, &mut super::ContractReport::default())
+    } else {
+        super::subtyping::VerifiedTraits::default()
+    };
     let mut results = Vec::new();
 
     for (fn_name, fn_line) in contracted {
@@ -82,7 +87,7 @@ pub fn audit(program: &Program, selected: &[String]) -> Vec<ContractAudit> {
             let mut ablated = program.clone();
             ablated.rust_items[item_idx].contract.requires.remove(req_idx);
             let expr_text = render(&req.expr);
-            let without = verify_one(Path::new(""), &ablated, selected, &fn_name, fn_line, &baseline.proved, &mut z3, guard);
+            let without = verify_one(Path::new(""), &ablated, selected, &fn_name, fn_line, &baseline.proved, &verified_traits, &mut z3, guard);
             match without {
                 ContractVerdict::Proved { .. } => {
                     results.push(ContractAudit {
