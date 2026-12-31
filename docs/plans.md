@@ -311,6 +311,24 @@ rustc --edition=2021 -O --crate-type=staticlib runtime.rs
 This mode emits source instead of JSON; use an all-listing executor, without
 `--bind` or `--trace`. Pin the source and manifest alongside the `.dg` files.
 Link the Rust library and use [danger_plan.h](listing-example/danger_plan.h).
+To skip the Rust step, let danger compile it:
+
+```sh
+danger plan executor.dg --emit-runtime --emit staticlib -o libplan.a   # or --emit obj -o plan.o
+cc host.c libplan.a -o host
+```
+
+This writes a freestanding object (as `danger build --functions` does, see
+[Functions that C calls](cli.md#functions-that-c-calls)), `libplan.a.h` with
+the same five calls for C and C++, and `libplan.a.exports`. Its only global
+symbols are the five calls. It has no std: the host defines
+`void *danger_plan_alloc(size_t size, size_t align)` and
+`void danger_plan_free(void *ptr, size_t size, size_t align)`, through which
+alone it allocates, and it needs nothing else but `memcpy`, `memmove`,
+`memset`, `memcmp`, `bcmp` and `strlen`. A broken invariant inside the machine, or an
+allocation that returns NULL, traps (`brk` or `ud2`) instead of unwinding.
+`--target x86_64` or `aarch64` picks the Linux target; aarch64 objects carry
+BTI and PAC.
 Open one handle per statement by value name (null means unknown). Serialize
 handle calls on the coordinator. Drain `danger_plan_next` to `wait`, issuing
 each returned request asynchronously; copy the returned string before the

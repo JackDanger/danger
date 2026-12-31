@@ -3,6 +3,12 @@ use std::fmt::Write;
 use std::process::ExitCode;
 
 pub(super) fn runtime(m: &Module) -> Result<ExitCode, String> {
+    print!("{}", runtime_source(m)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The Rust that `--emit-runtime` prints: the checker's machine, the plan values, and the C ABI.
+pub(super) fn runtime_source(m: &Module) -> Result<String, String> {
     let mut source = include_str!("runtime.rs").to_owned();
     source.push_str("\nfn open(value:&str)->Option<Machine> { match value {\n");
     for (value, (name, args)) in &m.values {
@@ -56,6 +62,5 @@ pub(super) fn runtime(m: &Module) -> Result<ExitCode, String> {
         }
         source.push_str(" }\n");
     }
-    print!("{source}");
-    Ok(ExitCode::SUCCESS)
+    Ok(source)
 }

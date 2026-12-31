@@ -24,6 +24,7 @@ pub(crate) const HELP: &str = "Check a closed executor and print its concrete ef
 
 Usage: danger plan FILE.dg [--json] [--prove] [--all-n] [--bind VALUE ARGS] [--trace VALUE FILE [--statement ID]]
        danger plan FILE.dg --emit-runtime
+       danger plan FILE.dg --emit-runtime --emit obj|staticlib -o OUT [--target ARCH]
 
 Each gate checks exact work by resource, critical depth and utilization.
 --prove proves work, critical depth, edge validity, paired dependencies, and
@@ -34,6 +35,9 @@ materializing any DAG.
 --statement ID requires exactly this listing statement with --trace.
 --all-n requires structural proofs (automatic for listing plans).
 --emit-runtime prints standalone Rust with a C ABI for listing executors.
+--emit obj|staticlib with -o OUT compiles that runtime into a freestanding
+object or archive for Linux (--target x86_64 or aarch64, which carries BTI
+and PAC), with OUT.h; the host gives it danger_plan_alloc and danger_plan_free.
 See docs/plans.md for event and runtime formats.";
 
 fn inventory(root: &Path) -> Result<BTreeSet<String>, String> {
@@ -293,6 +297,34 @@ fn nodes(dag: &Dag) -> String {
     out
 }
 
+/// `--emit-runtime --emit obj|staticlib`: the runtime as a freestanding object ([`crate::cabi`]).
+fn native_runtime(m: &Module, file: &str, kind: crate::cabi::Emit, output: &Path, target: Option<crate::backend::Target>, verbose: bool) -> Result<ExitCode, String> {
+    use crate::backend::Target;
+    let source = emit::runtime_source(m)?;
+    let home = crate::home::Home::find()?;
+    let target = target.unwrap_or(match std::env::consts::ARCH {
+        "x86_64" => Target::X86_64,
+        "riscv64" => Target::Riscv64,
+        _ => Target::Aarch64,
+    });
+    let digest = crate::cli::toolchain::sha256_bytes(source.as_bytes());
+    let native = crate::cabi::Native {
+        display: file,
+        target,
+        variants: &[],
+        release: false,
+        refuse_panics: false,
+        target_cpu: None,
+        work: home.work.join("danger-build/plan-runtime").join(format!("{}-{}-{}", &digest[..16], target.name(), std::process::id())),
+        shared: home.shared(),
+        verbose,
+    };
+    let stamp = format!("Danger {} ; runtime source sha256 {digest}", env!("CARGO_PKG_VERSION"));
+    crate::cabi::plan_runtime(&native, &source, kind, output, &stamp)?;
+    println!("{}", output.display());
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     let mut args = options
         .iter()
@@ -304,6 +336,10 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     let mut trace = None;
     let mut statement = None;
     let mut emit = false;
+    let mut native: Option<crate::cabi::Emit> = None;
+    let mut output: Option<std::path::PathBuf> = None;
+    let mut target: Option<crate::backend::Target> = None;
+    let mut verbose = false;
     let mut all_n = false;
     let mut prove = false;
     while let Some(flag) = args.next() {
@@ -313,6 +349,10 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
             "--all-n" if !all_n => all_n = true,
             "--statement" if statement.is_none() => statement = Some(args.next().ok_or(HELP)?),
             "--emit-runtime" if !emit => emit = true,
+            "--emit" if native.is_none() => native = Some(crate::cabi::Emit::parse(args.next().ok_or(HELP)?)?),
+            "-o" | "--output" if output.is_none() => output = Some(args.next().ok_or(HELP)?.into()),
+            "--target" if target.is_none() => target = Some(crate::backend::Target::parse(args.next().ok_or(HELP)?)?),
+            "--verbose" | "-v" => verbose = true,
             "--bind" if bind.is_none() => {
                 let key = args.next().ok_or(HELP)?;
                 let values = args
@@ -331,6 +371,9 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
             }
             _ => return Err(HELP.into()),
         }
+    }
+    if (native.is_some() || output.is_some() || target.is_some()) && !(emit && native.is_some() && output.is_some()) {
+        return Err("--emit, -o and --target go together with --emit-runtime: danger plan FILE.dg --emit-runtime --emit obj|staticlib -o OUT".into());
     }
     let m = Module::load(Path::new(file))?;
     let proof_state = if prove {
@@ -392,6 +435,9 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     if emit {
         if !pass {
             return Err("cannot emit failing executor".into());
+        }
+        if let (Some(kind), Some(output)) = (native, output) {
+            return native_runtime(&m, file, kind, &output, target, verbose);
         }
         return emit::runtime(&m);
     }

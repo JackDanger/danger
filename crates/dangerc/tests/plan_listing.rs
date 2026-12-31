@@ -947,3 +947,83 @@ int main() {
         r#""parameters":{"n":4,"p":2,"w":2}"#,
     );
 }
+
+/// `--emit-runtime --emit staticlib`: the same runtime as a freestanding object, which a C host links
+/// with `cc` alone, giving it an allocator; its run passes the checker as the Rust build's does.
+#[test]
+#[cfg(target_os = "linux")]
+fn c_runtime_object_to_checker() {
+    if cfg!(target_arch = "aarch64") && !Command::new("rustup").args(["run", "nightly", "rustc", "-V"]).output().is_ok_and(|o| o.status.success()) {
+        eprintln!("no nightly rustc for the aarch64 object's BTI: the plan object is not built");
+        return;
+    }
+    let t = Test::new("cobject");
+    t.run(&["--emit-runtime", "--emit", "staticlib", "-o", "libplan.a"], 0, "libplan.a");
+    let header = fs::read_to_string(t.0.join("libplan.a.h")).unwrap();
+    assert!(header.contains("void *danger_plan_alloc(size_t size, size_t align);"), "{header}");
+    let exports = fs::read_to_string(t.0.join("libplan.a.exports")).unwrap();
+    let mut exports: Vec<&str> = exports.lines().collect();
+    exports.sort();
+    assert_eq!(exports, ["danger_plan_close", "danger_plan_done", "danger_plan_next", "danger_plan_open", "danger_plan_release"]);
+    t.write(
+        "driver.c",
+        r#"
+#include "libplan.a.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static size_t live;
+void *danger_plan_alloc(size_t size, size_t align) {
+    void *p = NULL;
+    if (posix_memalign(&p, align < sizeof(void *) ? sizeof(void *) : align, size ? size : 1)) return NULL;
+    live++;
+    return p;
+}
+void danger_plan_free(void *p, size_t size, size_t align) { (void)size; (void)align; live--; free(p); }
+int main(void) {
+    assert(!danger_plan_open("absent"));
+    DangerPlan *h = danger_plan_open("install");
+    assert(h);
+    size_t outstanding[64], head = 0, tail = 0;
+    printf("begin install test\n");
+    for (;;) {
+        const char *s = danger_plan_next(h);
+        assert(s);
+        if (!strcmp(s, "end")) break;
+        if (!strncmp(s, "install ", 8)) {
+            size_t id = strtoul(s + 8, NULL, 10);
+            printf("test installed %zu\n", id);
+            assert(!danger_plan_release(h, id));
+            printf("test release %zu\n", id);
+            continue;
+        }
+        if (strcmp(s, "wait")) {
+            size_t id = strtoul(s, NULL, 10);
+            if (id == 1 || id == 2) printf("test acquire %zu\n", id);
+            printf("test start %s\n", s);
+            outstanding[tail++ % 64] = id;
+            continue;
+        }
+        size_t id = outstanding[head++ % 64];
+        const char *reply = id == 0 ? "q,p" : id == 1 ? "a,b,c" : id == 2 ? "d" : "-";
+        printf("test done %zu %s\n", id, reply);
+        assert(!danger_plan_done(h, id, reply));
+    }
+    printf("end test\n");
+    danger_plan_close(h);
+    assert(live == 0);
+    return 0;
+}
+"#,
+    );
+    let out = Command::new("cc").current_dir(&t.0).args(["-std=c11", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Werror", "driver.c", "libplan.a", "-o", "driver"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let undefined = Command::new("nm").args(["-u", "--format=just-symbols", "libplan.a"]).current_dir(&t.0).output().unwrap();
+    let undefined = String::from_utf8_lossy(&undefined.stdout).into_owned();
+    let allowed = ["memcpy", "memmove", "memset", "memcmp", "bcmp", "strlen", "danger_plan_alloc", "danger_plan_free"];
+    assert!(undefined.lines().filter(|l| !l.is_empty() && !l.ends_with(':')).all(|s| allowed.contains(&s)), "{undefined}");
+    let out = Command::new(t.0.join("driver")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    t.trace("install", &String::from_utf8(out.stdout).unwrap(), 0, r#""parameters":{"n":4,"p":2,"w":2}"#);
+}

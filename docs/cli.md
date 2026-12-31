@@ -561,6 +561,10 @@ stable rustc. On x86-64 there is no CET (IBT or shadow stack) note. Building for
 (`tests/fixtures/cabi/host.c`) and a program with no libc and no C runtime (`freestanding.c`), and
 runs the x86-64 one under `qemu-x86_64` on other machines.
 
+`danger plan FILE.dg --emit-runtime --emit obj|staticlib -o OUT` builds a plan's runtime machine the
+same way, with a header for its five calls and an allocator that the host gives it
+([docs/plans.md](plans.md#generated-runtime-for-c)).
+
 ### A runtime that a host links
 
 `danger build FILE.dg --lib [-o librt.a]` writes the native program as a static library, with the
