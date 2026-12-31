@@ -1698,12 +1698,12 @@ impl Parser {
         let expr = quantify(&self.until(&[";"])?)?;
         self.expect(";")?;
         Ok(match over {
-            None => vec![Invariant { name, expr, when: Vec::new(), by: None }],
+            None => vec![Invariant { name, expr, when: Vec::new(), by: None, pre: PreScope::Declared }],
             Some((var, values)) => values
                 .into_iter()
                 .map(|k| {
                     let expr = expr.iter().map(|t| if t.is_ident() && t.text == var { Token { kind: Kind::Literal, text: k.to_string(), line: t.line } } else { t.clone() }).collect();
-                    Invariant { name: format!("{name}[{k}]"), expr, when: Vec::new(), by: None }
+                    Invariant { name: format!("{name}[{k}]"), expr, when: Vec::new(), by: None, pre: PreScope::Declared }
                 })
                 .collect(),
         })
@@ -1717,11 +1717,33 @@ impl Parser {
                 format!("put variant guards before the name (`invariant [VARIANT] {name}: ...;`), or use `forall i in 0..N {{ ... }}` for indexed claims"),
             ));
         }
+        // `lemma NAME self: pre all: ..;`: the pre-state of the claim's consecution carries the
+        // whole invariant set, said explicitly (F6.10).
+        let mut pre = PreScope::Declared;
+        if self.peek_is("self") && self.peek_at_is(1, ":") {
+            self.bump();
+            self.bump();
+            self.expect("pre")?;
+            let line = self.line();
+            if !self.eat("all") {
+                return Err(Error::at(line, "the only pre-state scope is `all`: `lemma NAME self: pre all: EXPR;`"));
+            }
+            pre = PreScope::All;
+        }
         let by = if self.eat("by") { Some(self.supports(&name)?) } else { None };
+        if pre == PreScope::All && by.is_some() {
+            return Err(Error::at(
+                self.line(),
+                format!("`{name}` says `by` and `self: pre all`: the first names the whole pre-state its proof may use, the second asks for every claim; say one"),
+            ));
+        }
+        if pre == PreScope::All && self.peek_is(";") {
+            return Err(Error::at(self.line(), format!("the claim's predicate follows the scope: `lemma {name} self: pre all: EXPR;`")));
+        }
         self.expect(":")?;
         let expr = quantify(&self.until(&[";"])?)?;
         self.expect(";")?;
-        Ok(Invariant { name, expr, when: Vec::new(), by })
+        Ok(Invariant { name, expr, when: Vec::new(), by, pre })
     }
 
     /// The claims after `by`, or `()` for none.
@@ -1775,7 +1797,7 @@ impl Parser {
             expr.extend(crate::lexer::lex(")")?);
             let line = expr.iter().map(|t| t.line).max().unwrap_or(line);
             expr.iter_mut().filter(|t| t.line <= 1).for_each(|t| t.line = line);
-            claim = Invariant { name: claim.name, expr, when, by: claim.by };
+            claim = Invariant { name: claim.name, expr, when, by: claim.by, pre: claim.pre };
         }
         Ok(claim)
     }

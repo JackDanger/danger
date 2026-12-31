@@ -84,8 +84,6 @@ pub(crate) struct Cti {
 /// Why a claim of the file was not assumed in a proof.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Left {
-    /// `--only` left it out.
-    Out,
     /// It is not proved: a step breaks it.
     Broken,
 }
@@ -110,7 +108,6 @@ impl Cti {
             .rescued
             .iter()
             .map(|(name, why)| match why {
-                Left::Out => format!("\n{indent}`{name}` rules this step's counterexamples out, and --only left it out: add `--assume {name}` once it is proved"),
                 Left::Broken => format!("\n{indent}`{name}` rules this step's counterexamples out, and is not proved, so it was not assumed: settle `{name}` first"),
             })
             .collect();
@@ -176,7 +173,9 @@ struct Answers {
 /// step panics, and with `overflows` that none overflows either.
 pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &str, overflows: bool) -> Result<Outcome, String> {
     crate::slice::record_ran();
-    let given = super::saved::ASSUMED.get().cloned().unwrap_or_default();
+    // The claims that `--only` leaves out of the proof are assumed here, never proved (F6.10).
+    let mut given = super::saved::ASSUMED.get().cloned().unwrap_or_default();
+    given.extend(super::saved::ONLY_GIVEN.get().cloned().unwrap_or_default());
     let (extra, goals): (Vec<Goal<'_>>, Vec<Goal<'_>>) = super::stated(program).into_iter().partition(|g| given.iter().any(|n| n == g.name));
     let _ = EXTRA.set(extra.iter().map(|g| (g.name.to_owned(), g.line, g.expr.clone())).collect());
     if goals.iter().any(|g| g.step) {
@@ -252,7 +251,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
             }
             for cover in &plan.covers {
                 let tokens = predicate(&cover.outside);
-                let goal = Goal { name: "cover", line: cover.line, expr: &tokens, step: false, lemma: false, helper: true, given: false, by: None };
+                let goal = Goal { name: "cover", line: cover.line, expr: &tokens, step: false, lemma: false, helper: true, given: false, by: None, pre_all: false };
                 let outside = infer::claim(&base_system, &mut cover_terms, (&base_system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
                 let inside = cover_terms.not(outside.holds);
                 let extra: Vec<T> = outside.overflows.iter().map(|s| cover_terms.not(s.when)).collect();
@@ -616,9 +615,6 @@ fn built<'p>(program: &'p Program, selected: &'p [String], terms: &mut Terms) ->
 /// The lemmas that `--assume` names, which an earlier run proved: assumed, never proved here.
 static EXTRA: std::sync::OnceLock<Vec<(String, u32, crate::ast::Tokens)>> = std::sync::OnceLock::new();
 
-/// The invariants and lemmas of the file that `--only` left out of the proof.
-pub(crate) static LEFT: std::sync::OnceLock<Vec<(String, u32, crate::ast::Tokens)>> = std::sync::OnceLock::new();
-
 /// At most this many claims that were not assumed are tried on a counterexample, to name the one
 /// that rules it out.
 const RESCUERS: usize = 16;
@@ -626,10 +622,9 @@ const RESCUERS: usize = 16;
 /// The claims that a proof did not assume, each as it reads in `state`, with why it was left out.
 fn unassumed(system: &System<'_>, terms: &mut Terms, state: &State, goals: &[Goal<'_>], alive: &[bool]) -> Result<Vec<(String, Left, Vec<T>)>, String> {
     let mut out = Vec::new();
-    let left = LEFT.get().into_iter().flatten().map(|(name, line, expr)| (name.as_str(), *line, expr, Left::Out));
     let broken = goals.iter().zip(alive).filter(|(_, a)| !**a).map(|(g, _)| (g.name, g.line, g.expr, Left::Broken));
-    for (name, line, expr, why) in left.chain(broken).take(RESCUERS) {
-        let goal = Goal { name, line, expr, step: false, lemma: true, helper: false, given: false, by: None };
+    for (name, line, expr, why) in broken.take(RESCUERS) {
+        let goal = Goal { name, line, expr, step: false, lemma: true, helper: false, given: false, by: None, pre_all: false };
         let c = infer::claim(system, terms, (state, None), &goal, Reading::Assume(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
         let mut holds = vec![c.holds];
         holds.extend(c.overflows.iter().map(|s| terms.not(s.when)));
@@ -641,7 +636,7 @@ fn unassumed(system: &System<'_>, terms: &mut Terms, state: &State, goals: &[Goa
 fn assumed(system: &System<'_>, terms: &mut Terms, state: &State, goals: &[Goal<'_>], alive: &[bool]) -> Result<Vec<T>, String> {
     let mut out = system.shape.clone();
     for (name, line, expr) in EXTRA.get().into_iter().flatten() {
-        let goal = Goal { name, line: *line, expr, step: false, lemma: true, helper: false, given: false, by: None };
+        let goal = Goal { name, line: *line, expr, step: false, lemma: true, helper: false, given: false, by: None, pre_all: false };
         let c = infer::claim(system, terms, (state, None), &goal, Reading::Assume(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
         out.push(c.holds);
     }
@@ -764,7 +759,7 @@ fn build_batch(
         }
         if let Some(state_pred) = &sel.state {
             let tokens = predicate(state_pred);
-            let goal = Goal { name: "in", line: tokens.first().map_or(1, |tok| tok.line), expr: &tokens, step: false, lemma: false, helper: true, given: false, by: None };
+            let goal = Goal { name: "in", line: tokens.first().map_or(1, |tok| tok.line), expr: &tokens, step: false, lemma: false, helper: true, given: false, by: None, pre_all: false };
             let c = infer::claim(&system, &mut terms, (&system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).ok()?;
             if !c.overflows.is_empty() || !c.panics.is_empty() {
                 return None;
@@ -813,7 +808,7 @@ fn run_batched_case(
     }
     if let Some(tokens) = enabled {
         let mut terms = base_terms.clone();
-        let goal = Goal { name: "enabled", line: tokens.first().map_or(1, |t| t.line), expr: &tokens.to_vec(), step: false, lemma: false, helper: true, given: false, by: None };
+        let goal = Goal { name: "enabled", line: tokens.first().map_or(1, |t| t.line), expr: &tokens.to_vec(), step: false, lemma: false, helper: true, given: false, by: None, pre_all: false };
         let c = infer::claim(base_system, &mut terms, (&base_system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
         let extra: Vec<T> = c.overflows.iter().map(|s| terms.not(s.when)).collect();
         let off = terms.not(c.holds);
@@ -945,7 +940,7 @@ fn case(
     }
     if let Some(tokens) = enabled {
         let mut terms = base_terms.clone();
-        let goal = Goal { name: "enabled", line: tokens.first().map_or(1, |t| t.line), expr: &tokens.to_vec(), step: false, lemma: false, helper: true, given: false, by: None };
+        let goal = Goal { name: "enabled", line: tokens.first().map_or(1, |t| t.line), expr: &tokens.to_vec(), step: false, lemma: false, helper: true, given: false, by: None, pre_all: false };
         let c = infer::claim(base_system, &mut terms, (&base_system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
         let extra: Vec<T> = c.overflows.iter().map(|s| terms.not(s.when)).collect();
         let off = terms.not(c.holds);

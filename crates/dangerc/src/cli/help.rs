@@ -143,7 +143,11 @@ a saved proof. With --check it means every saved proof.
   --cases          Prove a spec case by case, as `split on` in an action asks.
                    A case that z3 gives up on is split by the words its branches test
   --no-split       With --cases, leave the cases that z3 gives up on unsplit
-  --only CLAIM     Prove only this claim, or a built-in one such as panic
+  --only CLAIM     Prove only this claim, or a built-in one such as panic.
+                   The file's other claims are still assumed at both ends of
+                   every step: the flag limits what is reported, not what is
+                   assumed. A claim so proved is not recorded for --assume;
+                   the record fills from the whole file's proof
   --timeout SECS   Give up after SECS seconds with an undecided verdict (exit 2)
                    that names the claims still open. DANGER_PROVE_TIMEOUT sets
                    it too. A proof still at work says so on stderr every 30 s

@@ -424,6 +424,21 @@ pub struct Invariant {
     /// `lemma NAME by a, b: ..;`: the only claims that its proof may use beside itself, and none for
     /// `by ()`. The claim says the same without them.
     pub by: Option<Vec<String>>,
+    /// `lemma NAME self: pre all: ..;`: how much of the invariant set the pre-state of the claim's
+    /// consecution carries, said explicitly.
+    pub pre: PreScope,
+}
+
+/// The pre-state scope of a claim's consecution. `Declared` (the default): the claim's own
+/// conjuncts and the claims its proof declares (the lemmas above it, or those its `by` names).
+/// `All` (`self: pre all`): the whole invariant and lemma set, which `--only` assumes at both
+/// endpoints in any case (F6.10); the pragma says so in the source, for a lemma that may not
+/// silently rest on the lemmas declared after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreScope {
+    #[default]
+    Declared,
+    All,
 }
 
 impl Invariant {

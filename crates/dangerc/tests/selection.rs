@@ -162,12 +162,16 @@ fn prove_and_check_keep_the_variant_of_processes() {
 #[test]
 fn a_lemma_proved_without_the_variant_is_not_assumed_with_it() {
     let dir = Dir::new("assume");
+    // F6.10: a proof under --only rests on the claims it assumed, so it is not recorded on its
+    // own; the record of proved claims fills from the whole file's proof.
     let (code, text) = dir.run("prove", "s.dg", &["--spec", "Life", "--only", "pos", "--fresh"]);
+    assert_eq!(code, 0, "{text}");
+    let (code, text) = dir.run("prove", "s.dg", &["--spec", "Life", "--fresh"]);
     assert_eq!(code, 0, "{text}");
     for cases in [&[][..], &["--cases"]] {
         let (code, text) = dir.run("prove", "s.dg", &[&["--spec", "Life", "--variant", "bad", "--only", "small", "--assume", "pos"], cases].concat());
         assert_eq!(code, 4, "{text}");
-        assert!(text.contains("--variant bad --only pos` first"), "{text}");
+        assert!(text.contains("--variant bad` first"), "{text}");
         let (code, text) = dir.run("prove", "s.dg", &[&["--spec", "Life", "--only", "small", "--assume", "pos"], cases].concat());
         assert_eq!(code, 0, "{text}");
     }

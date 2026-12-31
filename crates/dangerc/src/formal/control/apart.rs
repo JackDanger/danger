@@ -181,7 +181,7 @@ fn grouped(all: &Attempts<'_, '_>, pinned: &[String]) -> Option<Vec<Group>> {
     }
     groups.sort_by_key(|(.., group)| group.goals[0]);
     for fact in seeds.iter().flat_map(|s| &s.facts) {
-        let goal = Goal { name: &fact.text, line: fact.line, expr: &fact.expr, step: false, lemma: false, helper: true, given: false, by: None };
+        let goal = Goal { name: &fact.text, line: fact.line, expr: &fact.expr, step: false, lemma: false, helper: true, given: false, by: None, pre_all: false };
         let about = parts.about(&system, &mut terms, &goal);
         let met: Vec<usize> = (0..groups.len()).filter(|k| about.as_ref().is_none_or(|a| !a.is_disjoint(&groups[*k].0))).collect();
         for k in if met.is_empty() { vec![0] } else { met } {

@@ -367,26 +367,60 @@ fn only_one_claim_is_proved_with_the_lemmas_it_assumes() {
     let dir = Dir::new("only", &format!("{SPLIT}// {fresh}\n"));
     let (code, text) = dir.run("prove", &["--only", "le", "--assume", "same"]);
     assert_eq!(code, 4, "a lemma is assumed only once a run has proved it: {text}");
+    // F6.10: --only limits what is reported, not what is assumed. `le` proves with `same`
+    // assumed at both ends of every step, and the run says so.
+    let text = dir.prove(&["--only", "le"], 0);
+    assert!(text.contains("`le` is proved"), "{text}");
+    assert!(text.contains("the file's other 1 claim is assumed at both ends of every step: --only limits what is reported, not what is assumed"), "{text}");
     let text = dir.prove(&["--only", "same"], 0);
     assert!(text.contains("`same` is proved"), "{text}");
+    // A claim proved under --only rests on claims the run assumed but did not prove, so it is not
+    // recorded as proved on its own: the record fills from the whole file's proof.
+    let (code, text) = dir.run("prove", &["--only", "le", "--assume", "same"]);
+    assert_eq!(code, 4, "a claim proved with the others assumed joins the record only with the whole file's proof: {text}");
+    dir.prove(&[], 0);
     let text = dir.prove(&["--only", "le", "--assume", "same"], 0);
-    assert!(text.contains("`le` is proved"), "{text}");
-    let text = dir.prove(&["--only", "le"], 2);
-    assert!(text.contains("invariant `le` is not proved: it is not inductive"), "without `same`: {text}");
-    assert!(text.contains("`same` rules this step's counterexamples out, and --only left it out: add `--assume same`"), "names the lemma it needs: {text}");
+    assert!(text.contains("assumed `same`, which an earlier run of this file proved") && !text.contains("lemma `same`: proved"), "{text}");
+    assert!(text.contains("invariant `le`: proved"), "{text}");
     let fresh = format!("{fresh}-alone");
     let alone = Dir::new("only-alone", &format!("{}// {fresh}\n", TWO.replace("invariant le: y <= N;", "invariant le: y <= N;\n    lemma same: x == y;")));
-    alone.prove(&["--only", "same"], 0);
+    alone.prove(&[], 0);
+    // F6.10, the induction tier: `le` proves alone with `same` assumed at both ends of every step.
+    let text = alone.prove(&["--only", "le"], 0);
+    assert!(text.contains("`le` is proved"), "{text}");
     let text = alone.prove(&["--only", "le", "--assume", "same"], 0);
     assert!(text.contains("assumed `same`, which an earlier run of this file proved") && !text.contains("lemma `same`: proved"), "{text}");
     assert!(text.contains("invariant `le`: proved"), "{text}");
-    let text = dir.prove(&["--only", "overflow"], 2);
-    assert!(text.contains("`overflow` is not proved: a step may overflow") && !text.contains("__dg_only"), "a built-in claim alone, from any state: {text}");
+    // A built-in claim alone is judged from the states the file's claims allow, not from any state.
+    let text = dir.prove(&["--only", "overflow"], 0);
+    assert!(text.contains("`overflow`: no step overflows") && !text.contains("__dg_only"), "a built-in claim, from the states the claims allow: {text}");
     let text = dir.prove(&["--only", "overflow", "--assume", "le", "--assume", "same"], 0);
     assert!(text.contains("`overflow`: no step overflows") && text.contains("`overflow` is proved"), "a built-in claim from the lemmas: {text}");
     let (code, text) = dir.run("prove", &["--only", "nope"]);
     assert_eq!(code, 4, "{text}");
     assert!(text.contains("no claim of m.dg has that name"), "{text}");
+}
+
+/// `lemma NAME self: pre all: EXPR;` says the pre-state of the lemma's consecution carries the
+/// whole invariant set, which the induction tier otherwise scopes to the claims declared above it.
+#[test]
+fn a_lemma_may_say_its_pre_state_is_the_whole_invariant_set() {
+    // `early` proves only with `base`, which is declared after it: `self: pre all` says so.
+    let model = "shared x: u8 = 0;\nshared y: u8 = 0;\nproc bump { if load x < 4 { fetch x += 1; } }\nproc follow { if load y < load x { fetch y += 1; } }\nlemma early self: pre all: y <= 4;\nlemma base: x <= 4;\n";
+    let dir = Dir::new("pre-all", model);
+    let text = dir.prove(&[], 0);
+    assert!(text.contains("lemma `early`: proved") && text.contains("lemma `base`: proved"), "{text}");
+    // The scope names its predicate, and does not fight a `by` list.
+    let bare = "shared x: u8 = 0;\nproc p { if load x < 4 { fetch x += 1; } }\n";
+    let dir = Dir::new("pre-all-errors", &format!("{bare}lemma a self: pre all;\n"));
+    let (_, text) = dir.run("prove", &[]);
+    assert!(text.contains("the claim's predicate follows the scope"), "{text}");
+    let dir = Dir::new("pre-all-scope", &format!("{bare}lemma a self: pre own: x >= 0;\n"));
+    let (_, text) = dir.run("prove", &[]);
+    assert!(text.contains("the only pre-state scope is `all`"), "{text}");
+    let dir = Dir::new("pre-all-by", &format!("{bare}lemma a: x >= 0;\nlemma b self: pre all by a: x >= 0;\n"));
+    let (_, text) = dir.run("prove", &[]);
+    assert!(text.contains("says `by` and `self: pre all`"), "{text}");
 }
 
 #[test]
@@ -658,11 +692,19 @@ spec ScopedCases {
 }
 "#;
     let dir = Dir::new("scoped-cases", model);
-    let text = dir.prove(&["--cases", "--only", "small"], 2);
+    // F6.10: --only limits what is reported, not what is assumed. With `low_mode` assumed at both
+    // ends of every step, the mode == 2 case has no state, and `small` proves.
+    let text = dir.prove(&["--cases", "--only", "small"], 0);
+    assert!(text.contains("`small` is proved"), "{text}");
+    assert!(text.contains("the file's other 1 claim is assumed at both ends of every step"), "names what it rests on: {text}");
+
+    // Without the lemma the same claim fails by cases, with the smallest counterexample: x = 5,
+    // the unrelated noise word minimized to 0.
+    let bare = Dir::new("scoped-cases-bare", &model.replace("    lemma low_mode: mode <= 1;\n", ""));
+    let text = bare.prove(&["--cases", "--only", "small"], 2);
     assert!(text.contains("not inductive"), "{text}");
     assert!(text.contains("x = 5"), "expected minimal x = 5 in CTI: {text}");
     assert!(!text.contains("noise ="), "unrelated noise word should minimize to 0: {text}");
-    assert!(text.contains("low_mode"), "expected rescuer lemma note: {text}");
 
     let proved = dir.prove(&["--cases"], 0);
     assert!(proved.contains("invariant `small`: proved"), "{proved}");

@@ -611,7 +611,7 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         let proved = ledger.read();
         if let Some(missing) = request.assume.iter().find(|a| !proved.contains(*a)) {
             return Err(format!(
-                "--assume {missing}: no run of {} as it is now proved `{missing}`. Run `{} --only {missing}` first: a lemma is assumed only once it is proved",
+                "--assume {missing}: no run of {} as it is now proved `{missing}`. Run `{}` first: a lemma is assumed only once it is proved, and a proof under --only rests on the claims it assumed, so it is not recorded on its own",
                 request.file.display(),
                 try_line(&request.file, &request.variants, request.model.as_deref(), &[]),
             ));
@@ -1802,7 +1802,10 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
 /// alone, since a proof needs one.
 const ONLY_TRUE: &str = "__dg_only";
 
-/// `program` with only the claims that `--only` and `--assume` name.
+/// `program` with only the claims that `--only` and `--assume` name **as obligations**. F6.10:
+/// `--only` limits what is reported, not what is assumed — every other declared claim stays in the
+/// program and is assumed at both endpoints of each consecution this run asks (recorded in
+/// [`super::ONLY_GIVEN`]), the standard rule for a claim of a conjunction proved claim by claim.
 fn only(request: &Request, program: Program) -> Result<Program, String> {
     let declared: Vec<&str> = program.invariants.iter().chain(&program.lemmas).chain(&program.transitions).map(|c| c.name.as_str()).collect();
     for name in request.only.iter().chain(&request.assume) {
@@ -1814,23 +1817,18 @@ fn only(request: &Request, program: Program) -> Result<Program, String> {
         return Err(format!("--assume {name}: assume an invariant or a lemma"));
     }
     let kept = |name: &str| request.only.iter().chain(&request.assume).any(|n| n == name);
-    let left = program.invariants.iter().chain(&program.lemmas).filter(|c| !kept(&c.name)).map(|c| (c.name.clone(), c.expr.first().map_or(1, |t| t.line), c.expr.clone()));
-    let _ = super::super::cases::LEFT.set(left.collect());
+    // The claims the flag leaves out of the proof stay hypotheses at both endpoints of every step.
+    let given = program.invariants.iter().chain(&program.lemmas).chain(&program.transitions).filter(|c| !kept(&c.name)).map(|c| c.name.clone());
+    let _ = super::ONLY_GIVEN.set(given.collect());
     let mut out = program;
     let first = out.invariants.first().or(out.lemmas.first()).cloned();
-    out.invariants.retain(|c| kept(&c.name));
-    out.lemmas.retain(|c| kept(&c.name));
-    out.transitions.retain(|c| kept(&c.name));
-    for claim in out.invariants.iter_mut().chain(&mut out.lemmas).chain(&mut out.transitions) {
-        if let Some(by) = &mut claim.by {
-            by.retain(|n| kept(n));
-        }
-    }
     out.acceptances.retain(|a| kept(&a.claim) || BUILT_IN.contains(&a.claim.as_str()));
-    if out.invariants.is_empty() && out.lemmas.is_empty() && out.transitions.is_empty() {
+    let obligation = |c: &crate::ast::Invariant| request.only.iter().any(|n| *n == c.name);
+    if !out.invariants.iter().chain(&out.lemmas).chain(&out.transitions).any(obligation) {
         let Some(mut stand_in) = first else { return Ok(out) };
         stand_in.name = ONLY_TRUE.to_owned();
-        stand_in.expr = crate::lexer::lex("true").unwrap_or_default().into_iter().map(|t| crate::lexer::Token { line: stand_in.expr.first().map_or(1, |f| f.line), ..t }).collect();
+        let line = stand_in.expr.first().map_or(1, |f| f.line);
+        stand_in.expr = crate::lexer::lex("true").unwrap_or_default().into_iter().map(|t| crate::lexer::Token { line, ..t }).collect();
         out.invariants.push(stand_in);
     }
     Ok(out)
@@ -1855,6 +1853,10 @@ fn narrowed(request: &Request, mut out: Answer) -> Answer {
     out.untriggered.retain(|(claim, _)| request.only.contains(claim));
     if !request.assume.is_empty() {
         out.notes.push(format!("assumed {}, which an earlier run of this file proved", request.assume.iter().map(|a| format!("`{a}`")).collect::<Vec<_>>().join(" and ")));
+    }
+    if let Some(given) = super::ONLY_GIVEN.get().filter(|g| !g.is_empty()) {
+        let word = if given.len() == 1 { "claim is" } else { "claims are" };
+        out.notes.push(format!("the file's other {} {word} assumed at both ends of every step: --only limits what is reported, not what is assumed", given.len()));
     }
     out.facts.retain(|(claim, _)| claim != ONLY_TRUE);
     let failing = out.findings.iter().any(|f| matches!(f.severity, Severity::Error | Severity::Warning));
@@ -1906,6 +1908,16 @@ impl Ledger {
         if request.check || !request.tries.is_empty() {
             return;
         }
+        let mut all = self.read();
+        // A claim proved with `--only` rests on the claims the flag assumed but this run did not
+        // prove (F6.10); it joins the ledger only once they are there, so a later `--assume` never
+        // takes an unproved assumption's word.
+        if !request.only.is_empty() {
+            let given = super::ONLY_GIVEN.get().cloned().unwrap_or_default();
+            if given.iter().any(|g| !all.iter().any(|n| n == g)) {
+                return;
+            }
+        }
         let declared = program.invariants.iter().chain(&program.lemmas).map(|c| c.name.as_str()).filter(|n| *n != ONLY_TRUE);
         let proved: Vec<&str> = declared
             .filter(|n| proves(&out.findings, n))
@@ -1914,7 +1926,6 @@ impl Ledger {
         if proved.is_empty() {
             return;
         }
-        let mut all = self.read();
         all.extend(proved.into_iter().map(str::to_owned).filter(|n| request.assume.iter().all(|a| a != n)));
         all.sort();
         all.dedup();

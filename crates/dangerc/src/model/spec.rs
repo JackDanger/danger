@@ -1436,6 +1436,7 @@ invariant second_load: Proc[0].at(\"load cancelled\", 2) || !Proc[0].at(\"load c
             expr: lex("Proc[0].at(\"load cancelled\", 2)").unwrap(),
             when: Vec::new(),
             by: None,
+            pre: crate::ast::PreScope::Declared,
         });
         let _ = crate::positions::Points::take(&mut with_transition);
         let rendered = crate::lexer::render(&with_transition.transitions[0].expr);
