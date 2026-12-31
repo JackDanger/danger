@@ -539,6 +539,12 @@ fn an_edit_of_a_large_package_is_quick() {
             ["pub trait Every@ {\n    fn every(&self) -> u64;\n}\n\nimpl<T> Every@ for T {\n    fn every(&self) -> u64 {\n        @\n    }\n}\n\npub fn uses_every() -> u64 {\n    Shape::Empty.every()\n}\n\nimpl<T: Measure + Clone> Store<T> {", made],
         ),
         (
+            "another name for a static",
+            "m338.rs",
+            [store, made],
+            ["pub static COUNT_@: u64 = 5 + @;\n\npub fn uses_static() -> u64 {\n    COUNT_@\n}\n\nimpl<T: Measure + Clone> Store<T> {", made],
+        ),
+        (
             "a comment on a type, and a lint",
             "m335.rs",
             [store, "pub enum Shape {"],
