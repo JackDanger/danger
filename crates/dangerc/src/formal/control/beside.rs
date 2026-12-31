@@ -294,7 +294,7 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
     if partial {
         all.left = budget / WIDE;
     }
-    let pumped = if partial { Ok(None) } else { infer::pumped(&system, terms, &meter) };
+    let pumped = infer::pumped(&system, terms, &meter);
     match pumped {
         Ok(Some(gap)) => found.add(vec![Answer { about: About::Every(Id::Overflow), proof: Err(gap), elsewhere: false }]),
         Ok(None) | Err(Halt::Work) => {}

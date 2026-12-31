@@ -3702,3 +3702,92 @@ spec S {{
     let db = stdout(p.run(&["digest", "b.dg", "--claim", "ok", "--spec", "S"]));
     assert_eq!(da, db, "editing unreachable dead() branch should not change slice digest");
 }
+
+#[test]
+fn pumped_overflow_works_beside_weak_orderings_mailboxes_and_long_rounds() {
+    let p = Project::new("pump-weak-mail");
+    p.file(
+        "weak_overflow.dg",
+        r#"
+shared flag: u64 = 0;
+shared count: u64 = 0;
+proc a {
+    store@relaxed flag = 1;
+}
+proc b {
+    loop {
+        fetch count += 1;
+    }
+}
+invariant ok: count >= 0;
+"#,
+    );
+    let weak_out = stdout(p.run(&["prove", "weak_overflow.dg", "--fresh"]));
+    assert!(weak_out.contains("overflows here"), "{weak_out}");
+    assert!(weak_out.contains("18446744073709551614"), "{weak_out}");
+
+    p.file(
+        "mail_overflow.dg",
+        r#"
+shared ticks: u64 = 0;
+proc rx mailbox<u64> {
+    receive {
+        _v from _ => {}
+    }
+}
+proc ticker {
+    loop {
+        fetch ticks += 1;
+    }
+}
+invariant ok: ticks >= 0;
+"#,
+    );
+    let mail_out = stdout(p.run(&["prove", "mail_overflow.dg", "--fresh"]));
+    assert!(mail_out.contains("overflows here"), "{mail_out}");
+
+    p.file(
+        "weak_safe.dg",
+        r#"
+shared flag: u64 = 0;
+shared count: u64 = 0;
+proc a {
+    let _ = load@relaxed flag;
+}
+proc b {
+    loop {
+        let v = load count;
+        if v < 10 {
+            store count = v + 1;
+        }
+    }
+}
+invariant ok: count <= 10;
+"#,
+    );
+    let safe = stdout(p.run(&["prove", "weak_safe.dg", "--fresh"]));
+    assert!(!safe.contains("overflows here"), "must not falsely pump safe loop:\n{safe}");
+    assert!(safe.contains("overflow") && safe.contains("proved"), "{safe}");
+
+    p.file(
+        "long_round_overflow.dg",
+        r#"
+shared phase: u64 = 0;
+shared total: u64 = 0;
+proc p {
+    loop {
+        let v = load phase;
+        if v < 104 {
+            store phase = v + 1;
+        } else {
+            store phase = 0;
+            fetch total += 1;
+        }
+    }
+}
+invariant ok: total >= 0;
+"#,
+    );
+    let long_out = stdout(p.run(&["prove", "long_round_overflow.dg", "--fresh"]));
+    assert!(long_out.contains("overflows here"), "{long_out}");
+}

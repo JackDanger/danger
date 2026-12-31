@@ -4,7 +4,7 @@
 //! adds the same amounts to the same words, so round `k` starts from a state that is linear in `k`. The
 //! solver confirms that every round leads to the next one unless it overflows, and that some round does.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::super::eval::{Kind, State};
@@ -13,14 +13,14 @@ use super::super::solver::{Halt, Verdict};
 use super::super::term::{Env, Scalar, Set, Sort, Value, BOOL, T};
 use super::{Gap, Search};
 
-const STEPS: usize = 60;
+const STEPS: usize = 700;
 /// The steps of a run in which processes take turns.
-const TOGETHER: usize = 200;
+const TOGETHER: usize = 900;
 /// Constants to try for the values a step draws.
 const DRAWS: u64 = 3;
 
 /// How many rounds are put to the solver.
-const TRIES: usize = 12;
+const TRIES: usize = 24;
 
 /// Which processes move.
 #[derive(Clone, Copy, PartialEq)]
@@ -79,12 +79,10 @@ fn still(by: &Value) -> bool {
 }
 
 impl Search<'_, '_> {
-    /// The words and arrays of a state, or nothing if it holds a map, which this does not follow.
+    /// The words and arrays of a state. Mailboxes are tracked separately so pumping skips any
+    /// transition that reads or modifies a mailbox.
     fn followed(&self, state: &State) -> Option<Vec<T>> {
         let seen = view(&self.terms, state);
-        if !seen.maps.is_empty() {
-            return None;
-        }
         let mut out: Vec<T> = seen.whole().values().map(|l| l.0).collect();
         out.extend(seen.globals.values().map(|l| l.0));
         for (slot, shown) in state.slots.iter().zip(&seen.slots) {
@@ -95,9 +93,13 @@ impl Search<'_, '_> {
         Some(out)
     }
 
+    fn is_weak_const(&self, c: T) -> bool {
+        self.terms.name_of(c).is_some_and(|n| n.starts_with("some value of ") || n == "the cas succeeds")
+    }
+
     pub(super) fn pumped(&mut self) -> Result<Option<Gap>, Halt> {
         let system = self.system;
-        if !system.world.weak.is_empty() || system.start_drawn || system.start_sites.iter().any(|s| s.kind.ends()) || system.transitions.iter().any(|t| t.drawn) || !system.transitions.iter().any(|t| t.sites.iter().any(|s| s.kind == Kind::Overflow)) {
+        if system.start_drawn || system.start_sites.iter().any(|s| s.kind.ends()) || !system.transitions.iter().any(|t| !t.drawn && t.sites.iter().any(|s| s.kind == Kind::Overflow)) {
             return Ok(None);
         }
         let mut firsts: BTreeMap<usize, usize> = BTreeMap::new();
@@ -116,12 +118,36 @@ impl Search<'_, '_> {
     fn pump(&mut self, movers: Movers) -> Result<Option<Gap>, Halt> {
         let system = self.system;
         let (Some(vars), Some(first)) = (self.followed(&system.state), self.followed(&system.init)) else { return Ok(None) };
+        let now_maps = view(&self.terms, &system.state).maps;
+        let map_consts: Set = now_maps.values().copied().collect();
+        let has_weak = !system.world.weak.is_empty();
         let mut nexts: BTreeMap<usize, Vec<T>> = BTreeMap::new();
         for (k, t) in system.transitions.iter().enumerate().filter(|(_, t)| matches!(movers, Movers::Turns) || movers == Movers::One(t.slot)) {
-            match self.followed(&t.next) {
-                Some(next) if next.len() == vars.len() => drop(nexts.insert(k, next)),
-                _ => return Ok(None),
+            if t.drawn {
+                continue;
             }
+            if !map_consts.is_empty() && view(&self.terms, &t.next).maps != now_maps {
+                continue;
+            }
+            let Some(next) = self.followed(&t.next) else { return Ok(None) };
+            if next.len() != vars.len() {
+                return Ok(None);
+            }
+            if !map_consts.is_empty() || has_weak {
+                let mut roots = t.when.clone();
+                roots.extend(t.sites.iter().map(|s| s.when));
+                roots.extend(&next);
+                let consts = self.terms.constants(&roots);
+                if (!map_consts.is_empty() && consts.iter().any(|c| map_consts.contains(c)))
+                    || (has_weak && consts.iter().any(|&c| self.is_weak_const(c)))
+                {
+                    continue;
+                }
+            }
+            nexts.insert(k, next);
+        }
+        if nexts.is_empty() {
+            return Ok(None);
         }
         let mut fixed = Env::default();
         for (_, t, given) in &system.params {
@@ -149,6 +175,7 @@ impl Search<'_, '_> {
             Movers::Turns => (TOGETHER, 0),
         };
         let mut tries = TRIES;
+        let mut failed: HashSet<Vec<(usize, Vec<(T, u64)>)>> = HashSet::new();
         while run.len() < most {
             let mut env = fixed.clone();
             env.extend(vars.iter().zip(&now).map(|(t, v)| (*t, v.clone())));
@@ -187,10 +214,21 @@ impl Search<'_, '_> {
                 let same = (0..length).all(|k| run[start + k].step == run[start - length + k].step && run[start + k].drew == run[start - length + k].drew);
                 // Part of a round can look like one, such as the turns of a loop inside it.
                 if tries > 0 && same && self.steady(&run[start - length..], length, &now, &vars) {
+                    let sig: Vec<(usize, Vec<(T, u64)>)> = run[start..].iter().map(|t| (t.step, t.drew.clone())).collect();
+                    let seen = failed.contains(&sig)
+                        || (1..=length / 2).any(|d| {
+                            length % d == 0
+                                && (d..length).all(|k| sig[k] == sig[k - d])
+                                && failed.contains(&sig[..d])
+                        });
+                    if seen {
+                        continue;
+                    }
                     tries -= 1;
                     if let Some(gap) = self.confirm(start, &run[start..], &run[start - length..start], &vars, &nexts, &fixed)? {
                         return Ok(Some(gap));
                     }
+                    failed.insert(sig);
                 }
             }
         }
