@@ -746,8 +746,9 @@ spec BatchedMany {{
     assert!(text.contains("invariant `mode_ok`: proved"), "{text}");
 
     let bad = Dir::new("batched-bad", &make("k == 23 && mode == 2"));
-    let text = bad.prove(&["--fresh", "--cases"], 1);
+    let text = bad.prove(&["--fresh", "--cases"], 2);
     assert!(text.contains("`ok`"), "{text}");
     assert!(text.contains("step(23) with mode == 2"), "expected exact broken case name:\n{text}");
-    assert!(text.contains("BatchedMany.bad && BatchedMany.mode == 2"), "expected broken state:\n{text}");
+    assert!(text.contains("mode = 2"), "expected minimal pre-state:\n{text}");
+    assert!(text.contains("bad: 0 -> 1"), "expected state change:\n{text}");
 }
