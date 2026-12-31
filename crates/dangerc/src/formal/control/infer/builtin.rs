@@ -669,6 +669,8 @@ struct Shown {
 
 /// How many steps are asked about at once, whatever the machine.
 const ABREAST: usize = 8;
+/// How many go before them. A line that is open mostly is so at one of these, and then the others need not ask of it.
+const BEFORE: usize = 2;
 
 /// Whether something of the kind of `site` is known to be open. The claim is open then, whatever else is
 /// shown, and a report names the first place only. The line of `site` counts as open too.
@@ -1232,9 +1234,10 @@ impl Search<'_, '_> {
             }
         }
         // Once one line is open the others need no asking, so where the file says that one is, each waits for those before.
-        let abreast = if trail::grants() { 1 } else { ABREAST };
+        let (before, abreast) = if trail::grants() { (1, 1) } else { (BEFORE, ABREAST) };
         let mut lines = |all: &mut Self| {
-            for some in ready.chunks(abreast) {
+            let (first, others) = ready.split_at(before.min(ready.len()));
+            for some in std::iter::once(first).chain(others.chunks(abreast)) {
                 all.abreast(some, overflow, &mut gaps)?;
             }
             match all.predicates(start, cases, &groups, &known, overflow, &mut gaps) {

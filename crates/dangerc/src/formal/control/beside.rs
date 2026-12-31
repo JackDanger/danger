@@ -503,7 +503,9 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
             Ok(whole)
         } else if ahead.is_none() && all.job.reduce.is_some() && (!mailboxes || turn + 1 == turns) {
             let mut then = found.clone();
-            super::meanwhile(all, |all| assuming(all, pinned, &plan, overflow, seeds, &meter), |mut own| {
+            // Then nothing is left but to work facts back, from what is known now.
+            let is_last = |tried: &Result<super::Tried, Halt>| turn + 1 == turns && others == 1 && matches!(tried, Err(Halt::Work));
+            super::unless(all, |all| assuming(all, pinned, &plan, overflow, seeds, &meter), is_last, |mut own| {
                 own.left >>= others;
                 drop(deeper(&mut own, &mut then, most, seeds, &sifted, &witnessed));
             })
@@ -799,14 +801,35 @@ fn unlimited(all: &mut Attempts<'_, '_>, pinned: &[String], overflow: Overflow, 
 pub(super) fn settle(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> (Vec<Finding>, BTreeSet<String>) {
     let Job { module, program, selected, .. } = *all.job;
     all.refuted.clear();
-    let (found, halt) = match beside(all, seeds, None) {
+    let may_order = all.job.search != super::Effort::None && !all.ordered && super::mail::in_order(all.job.program);
+    let decided = all.decided.clone();
+    let wants_order = |found: &Answers| {
+        let mut found = found.clone();
+        found.lacks(&decided);
+        let wanting = found.wanting();
+        may_order && (wanting.contains(&Id::Panic) || wanting.contains(&Id::Overflow))
+    };
+    let gaps = all.whole.as_ref().is_some_and(|whole| {
+        let mut found = Answers::default();
+        found.add(whole.1.answers.clone());
+        wants_order(&found)
+    });
+    // What one attempt left open of all claims mostly stays so. Then no guesses are sifted before messages keep their
+    // order, so what is asked after that is known already.
+    let first = if gaps && all.job.reduce.is_some() {
+        let comes = |first: &Result<(Answers, Sifted), Halt>| first.as_ref().is_ok_and(|(found, _)| wants_order(found));
+        super::unless(all, |all| beside(all, seeds, None), comes, |mut own| {
+            own.ordered = true;
+            drop(beside(&mut own, seeds, Some(&Sifted::default())));
+        })
+    } else {
+        beside(all, seeds, None)
+    };
+    let (found, halt) = match first {
         Ok((mut found, sifted)) => {
+            let again = wants_order(&found);
             found.lacks(&all.decided);
-            let wants_order = all.job.search != super::Effort::None
-                && !all.ordered
-                && (found.wanting().contains(&Id::Panic) || found.wanting().contains(&Id::Overflow))
-                && super::mail::in_order(all.job.program);
-            if wants_order {
+            if again {
                 all.ordered = true;
                 match beside(all, seeds, Some(&sifted)) {
                     Ok((mut second, _)) => {
