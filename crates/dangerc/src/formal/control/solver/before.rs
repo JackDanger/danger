@@ -27,7 +27,7 @@ impl Before {
         if script.len() < SHORTEST || answers::wanted() == Use::Off {
             return None;
         }
-        Some(Before(answers::key(&format!("own {} {most}", solver()), script)))
+        Some(Before(answers::key(&format!("own2 {} {most}", solver()), script)))
     }
 
     /// The same question, and `what` is asked about the answer.

@@ -331,12 +331,11 @@ Where one does not hold yet, the gap is a request below.
 - **Prove a spec whose action runs a whole protocol step.** A spec over the SharedMergeTree world
   (`[u64; 1320]`, PartLifecycleS6 of `lc/ind/pi.dg`) has an action `world = turn(world, s)`, which
   runs six step functions. With the world symbolic, one step built 5.1M terms in 6-11 s, 4.9M of them
-  in the `for k in 0..WORLD` copy that reads through every store of the step. `split on` the slot's
-  status, procedure, part and replica makes the words that the step reads literal, so a case builds
-  79K terms in 3 s. But the spec then has 4747 cases. On a busy box with two jobs they go at 2-16 a
-  minute, and a case with a counterexample takes 30-85 s of minimization on top of that, so round 1
-  takes hours. Done when such a round finishes in minutes, for example by building one step for
-  all values of a split and asking the solver once per case.
+  in the `for k in 0..WORLD` copy that reads through every store of the step. `cases.rs` now shares
+  the settled base `Terms`/assumed claims per round, reuses persistent Z3 scopes (`push`/`pop` with
+  `Solver::pop()` resetting `own` and depth-0 fallback on `Unknown`), and minimizes CTIs with a fast
+  `MINIMIZE_WORK` + `check_once` budget. Remaining: batching a split into one symbolic step and
+  asking the solver once per case so thousands of split cases finish in minutes.
 ### Records and lints
 
 - **Ask the guards of the MIR explorer.** `danger check` reports an invariant `!G || C`, a

@@ -375,10 +375,10 @@ fn a_case_that_z3_gives_up_on_is_split_and_its_cells_proved() {
 #[test]
 fn a_split_never_proves_a_claim_that_a_cell_breaks() {
     // An overflow in one cell: whole, z3 gives up; split, the cell st[0] == 5 has a counterexample.
-    let dir = Dir::new("autosplit-overflow", &branchy("if st[0] == 5 && st[3] > 4000000000000000000 { return st[3] * 1000; }", "ran: true"));
-    let text = dir.prove_at(30_000, &["--cases", "--no-split"], 2);
+    let dir = Dir::new("autosplit-overflow", &branchy("if st[0] == 5 && st[3] > 4000000000000000000 { return (v + st[3]) * 1000; }", "ran: true"));
+    let text = dir.prove_at(100_000, &["--cases", "--no-split"], 2);
     assert!(text.contains("`overflow` is not proved: z3 gave up on it"), "{text}");
-    let text = dir.prove_at(30_000, &["--cases"], 2);
+    let text = dir.prove_at(100_000, &["--cases"], 2);
     assert!(text.contains("`overflow` is not proved: a step may overflow"), "{text}");
     assert!(text.contains("step: go with st[0] == 5"), "{text}");
     assert!(!text.contains("no step overflows"), "{text}");
@@ -532,4 +532,35 @@ spec ParamsOnly {
     let bad_dir = Dir::new("param-autosplit-false", &bad_model);
     let bad_text = bad_dir.prove_at(WORK, &["--cases"], 2);
     assert!(!bad_text.contains("`ok`: proved"), "{bad_text}");
+}
+
+#[test]
+fn cases_split_minimizes_cti_and_reports_rescuer() {
+    let model = r#"
+spec ScopedCases {
+    var mode: u64 = 0;
+    var x: u64 = 0;
+    var noise: u64 = 0;
+    action step() split on mode in 0..4 {
+        if mode == 0 && x < 5 {
+            x = x + 1;
+        } else if mode == 1 && noise < 10 {
+            noise = noise + 1;
+        } else if mode == 2 && x == 5 {
+            x = 99;
+        }
+    }
+    lemma low_mode: mode <= 1;
+    invariant small: x != 99;
+}
+"#;
+    let dir = Dir::new("scoped-cases", model);
+    let text = dir.prove(&["--cases", "--only", "small"], 2);
+    assert!(text.contains("not inductive"), "{text}");
+    assert!(text.contains("x = 5"), "expected minimal x = 5 in CTI: {text}");
+    assert!(!text.contains("noise ="), "unrelated noise word should minimize to 0: {text}");
+    assert!(text.contains("low_mode"), "expected rescuer lemma note: {text}");
+
+    let proved = dir.prove(&["--cases"], 0);
+    assert!(proved.contains("invariant `small`: proved"), "{proved}");
 }

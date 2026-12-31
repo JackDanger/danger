@@ -628,6 +628,7 @@ impl Solver {
     /// Forgets everything asserted and learned, so the next answers do not depend on earlier ones.
     pub fn reset(&mut self) -> Result<(), Halt> {
         self.fixed = false;
+        self.written = 0;
         self.talk.reset();
         self.own.forget();
         self.script.clear();
@@ -675,9 +676,22 @@ impl Solver {
             return Ok(());
         };
         self.script.truncate(mark);
+        self.own.forget();
+        self.unread = false;
+        self.before = None;
         self.whole = None;
         self.flat.clear();
         self.write("(pop)\n")
+    }
+
+    pub fn in_fixed_model(&self) -> bool {
+        self.fixed
+    }
+
+    /// Declares terms needed to read values from an already-found model without popping `self.fixed`.
+    pub fn declare_for_model(&mut self, text: &str) -> Result<(), Halt> {
+        self.script.push_str(text);
+        self.write(text)
     }
 
     pub fn send(&mut self, text: &str) -> Result<(), Halt> {
@@ -1341,6 +1355,25 @@ mod tests {
         assert_eq!(solver.by_itself(&meter).unwrap(), None);
         solver.alone = Alone::Any;
         assert_eq!(solver.by_itself(&meter).unwrap(), Some(Verdict::Unsat));
+    }
+
+    #[test]
+    fn push_and_pop_keep_own_solver_in_sync() {
+        let meter = Meter::new(1_000_000, Instant::now() + GUARD);
+        let Ok(mut solver) = Solver::start(meter.guard()) else { return };
+        solver.off = false;
+        solver.send("(declare-const x (_ BitVec 8))\n").unwrap();
+        solver.push().unwrap();
+        solver.send("(assert (= x #x01))\n").unwrap();
+        assert_eq!(solver.by_itself(&meter).unwrap(), Some(Verdict::Sat));
+        solver.pop().unwrap();
+        solver.push().unwrap();
+        solver.send("(assert (and (= x #x02) (= x #x03)))\n").unwrap();
+        solver.alone = Alone::Any;
+        assert_eq!(solver.by_itself(&meter).unwrap(), Some(Verdict::Unsat));
+        solver.pop().unwrap();
+        solver.send("(assert (= x #x02))\n").unwrap();
+        assert_eq!(solver.by_itself(&meter).unwrap(), Some(Verdict::Sat));
     }
 
     /// Each word is at most the one before it, and no other solver sees that the last is at most the first in as

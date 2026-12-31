@@ -44,6 +44,8 @@ fn zero(terms: &Terms, t: T) -> String {
 
 /// What one query may spend, before [`solver::scale`].
 const QUERY_WORK: u64 = 50_000_000;
+/// Fast per-step budget for shrinking an already-found counterexample.
+const MINIMIZE_WORK: u64 = 1_000_000;
 
 /// The most words of an array that a counterexample shows, and the most it lists.
 const SHOWN_WORDS: u64 = 4096;
@@ -231,23 +233,40 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
     loop {
         rounds += 1;
         covers.clear();
+        let mut base_terms = Terms::default();
+        let base_system = built(&base, selected, &mut base_terms)?;
+        let base_assumed = assumed(&base_system, &mut base_terms, &base_system.state, &goals, &alive)?;
+        base_terms.settle();
         {
-            let mut terms = Terms::default();
-            let system = built(&base, selected, &mut terms)?;
+            let mut cover_terms = base_terms.clone();
             let mut z3 = Solver::start(deadline()).map_err(|h| h.to_string())?;
-            let given = assumed(&system, &mut terms, &system.state, &goals, &alive)?;
+            let mut cover_declared = Set::default();
+            let mut text = String::new();
+            declare_assert(&cover_terms, &base_assumed, &mut cover_declared, &mut text);
+            if !text.is_empty() {
+                z3.send(&text).map_err(|h| h.to_string())?;
+            }
             for cover in &plan.covers {
                 let tokens = predicate(&cover.outside);
                 let goal = Goal { name: "cover", line: cover.line, expr: &tokens, step: false, lemma: false, helper: true, given: false, by: None };
-                let outside = infer::claim(&system, &mut terms, (&system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
-                let inside = terms.not(outside.holds);
-                let mut all = given.clone();
-                all.extend(outside.overflows.iter().map(|s| terms.not(s.when)));
-                let words = shown(&system, &mut terms, &system.state, spec);
-                match witness(&mut z3, &terms, &all, inside, &words, words.len())? {
+                let outside = infer::claim(&base_system, &mut cover_terms, (&base_system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
+                let inside = cover_terms.not(outside.holds);
+                let extra: Vec<T> = outside.overflows.iter().map(|s| cover_terms.not(s.when)).collect();
+                let words = shown(&base_system, &mut cover_terms, &base_system.state, spec);
+                match witness_in_scope(&mut z3, &cover_terms, &base_assumed, &mut cover_declared, &extra, inside, &words, words.len())? {
                     None => {}
                     Some(Ok(values)) => covers.push((cover.shown.clone(), cover.split.clone(), Ok(nonzero(&words, &values)))),
-                    Some(Err(())) => covers.push((cover.shown.clone(), cover.split.clone(), Err("z3 gave up on it".into()))),
+                    Some(Err(())) => {
+                        let mut cover_given = base_assumed.clone();
+                        cover_given.extend_from_slice(&extra);
+                        let fallback = witness_fresh(&mut z3, &cover_terms, &cover_given, inside, &words, words.len())?;
+                        recover_scope(&mut z3, &cover_terms, &base_assumed, &mut cover_declared)?;
+                        match fallback {
+                            None => {}
+                            Some(Ok(values)) => covers.push((cover.shown.clone(), cover.split.clone(), Ok(nonzero(&words, &values)))),
+                            Some(Err(())) => covers.push((cover.shown.clone(), cover.split.clone(), Err("z3 gave up on it".into()))),
+                        }
+                    }
                 }
             }
         }
@@ -260,7 +279,23 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
         let jobs = jobs().min(plan.cases.len()).max(1);
         std::thread::scope(|scope| {
             for _ in 0..jobs {
-                scope.spawn(|| {
+                let (base_system, base_terms, base_assumed, goals, alive, enabled, order, action_of, found, panicked, overflowed, next, results, failed) = (
+                    &base_system,
+                    &base_terms,
+                    &base_assumed,
+                    &goals,
+                    &alive,
+                    &enabled,
+                    &order,
+                    &action_of,
+                    &found,
+                    &panicked,
+                    &overflowed,
+                    &next,
+                    &results,
+                    &failed,
+                );
+                scope.spawn(move || {
                     let mut z3 = match Solver::start(deadline()) {
                         Ok(z3) => z3,
                         Err(h) => {
@@ -268,6 +303,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
                             return;
                         }
                     };
+                    let mut enabled_z3: Option<(Solver, Set)> = None;
                     loop {
                         let k = next.fetch_add(1, Ordering::Relaxed);
                         if k >= plan.cases.len() || failed.lock().unwrap().is_some() {
@@ -276,7 +312,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
                         let k = order[k];
                         let a = action_of[k];
                         let caps = (&found[a * goals.len()..(a + 1) * goals.len()], &panicked[a], &overflowed[a]);
-                        match case(program, selected, &base, plan, k, enabled[k].as_deref(), &goals, &alive, caps, spec, &mut z3) {
+                        match case(program, selected, base_system, base_terms, base_assumed, plan, k, enabled[k].as_deref(), goals, alive, caps, spec, &mut z3, &mut enabled_z3) {
                             Ok(answers) => {
                                 if solver::tracing() {
                                     eprintln!(
@@ -488,7 +524,22 @@ enum Want {
 
 /// One case in one round.
 #[allow(clippy::too_many_arguments)]
-fn case(program: &Program, selected: &[String], base: &Program, plan: &Plan, k: usize, enabled: Option<&[Token]>, goals: &[Goal<'_>], alive: &[bool], (found, panicked, overflowed): (&[AtomicUsize], &AtomicUsize, &AtomicUsize), spec: &str, z3: &mut Solver) -> Result<Answers, String> {
+fn case(
+    program: &Program,
+    selected: &[String],
+    base_system: &System<'_>,
+    base_terms: &Terms,
+    base_assumed: &[T],
+    plan: &Plan,
+    k: usize,
+    enabled: Option<&[Token]>,
+    goals: &[Goal<'_>],
+    alive: &[bool],
+    (found, panicked, overflowed): (&[AtomicUsize], &AtomicUsize, &AtomicUsize),
+    spec: &str,
+    z3: &mut Solver,
+    enabled_z3: &mut Option<(Solver, Set)>,
+) -> Result<Answers, String> {
     let started = Instant::now();
     let mut out = Answers::default();
     let label = format!("case {}", plan.cases[k].shown);
@@ -497,15 +548,25 @@ fn case(program: &Program, selected: &[String], base: &Program, plan: &Plan, k: 
         return Ok(out);
     }
     if let Some(tokens) = enabled {
-        let mut terms = Terms::default();
-        let system = built(base, selected, &mut terms)?;
-        let given = assumed(&system, &mut terms, &system.state, goals, alive)?;
+        let mut terms = base_terms.clone();
         let goal = Goal { name: "enabled", line: tokens.first().map_or(1, |t| t.line), expr: &tokens.to_vec(), step: false, lemma: false, helper: true, given: false, by: None };
-        let c = infer::claim(&system, &mut terms, (&system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
-        let mut all = given;
-        all.extend(c.overflows.iter().map(|s| terms.not(s.when)));
+        let c = infer::claim(base_system, &mut terms, (&base_system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
+        let extra: Vec<T> = c.overflows.iter().map(|s| terms.not(s.when)).collect();
         let off = terms.not(c.holds);
-        if solver::labelled(&label, || refuted(z3, &terms, &all, off))? == Verdict::Unsat {
+        let (ez3, edeclared) = match enabled_z3 {
+            Some(pair) => pair,
+            None => {
+                let mut ez3 = Solver::start(deadline()).map_err(|h| h.to_string())?;
+                let mut edeclared = Set::default();
+                let mut text = String::new();
+                declare_assert(base_terms, base_assumed, &mut edeclared, &mut text);
+                if !text.is_empty() {
+                    ez3.send(&text).map_err(|h| h.to_string())?;
+                }
+                enabled_z3.insert((ez3, edeclared))
+            }
+        };
+        if solver::labelled(&label, || refuted_in_scope(ez3, &terms, base_assumed, edeclared, &extra, off))? == Verdict::Unsat {
             out.vacuous = true;
             out.millis = started.elapsed().as_millis();
             return Ok(out);
@@ -567,8 +628,22 @@ fn case(program: &Program, selected: &[String], base: &Program, plan: &Plan, k: 
         let every = terms.and(&all);
         // What the invariant of a loop gives may not show that it holds.
         let bare: Option<Vec<T>> = t.bare.as_ref().map(|bare| given.iter().filter(|g| !t.when.contains(g)).chain(bare).copied().collect());
-        if bare.is_none() && solver::labelled(&label, || refuted(z3, &terms, &given, every))? == Verdict::Unsat {
-            continue;
+        let mut scope_declared = Set::default();
+        let mut scope_is_bare = false;
+        let mut scope_loaded = false;
+        if bare.is_none() {
+            recover_scope(z3, &terms, &given, &mut scope_declared)?;
+            scope_loaded = true;
+            match solver::labelled(&label, || refuted_in_scope(z3, &terms, &given, &mut scope_declared, &[], every))? {
+                Verdict::Unsat => continue,
+                Verdict::Unknown => {
+                    if solver::labelled(&label, || refuted(z3, &terms, &given, every))? == Verdict::Unsat {
+                        continue;
+                    }
+                    scope_loaded = false;
+                }
+                Verdict::Sat => {}
+            }
         }
         let before = shown(&system, &mut terms, &system.state, spec);
         let mut after = shown(&system, &mut terms, &t.next, spec);
@@ -577,12 +652,25 @@ fn case(program: &Program, selected: &[String], base: &Program, plan: &Plan, k: 
         let words: Vec<(String, T)> = before.iter().chain(&after).cloned().collect();
         let mut others: Option<Vec<(String, Left, Vec<T>)>> = None;
         for (g, w) in wanted {
-            let given = if matches!(g, Want::Claim(_)) { &given } else { bare.as_ref().unwrap_or(&given) };
-            let answer = solver::labelled(&label, || witness(z3, &terms, given, w, &words, before.len()))?;
+            let want_bare = !matches!(g, Want::Claim(_)) && bare.is_some();
+            let scope_given = if want_bare { bare.as_deref().unwrap() } else { &given };
+            if !scope_loaded || scope_is_bare != want_bare {
+                recover_scope(z3, &terms, scope_given, &mut scope_declared)?;
+                scope_is_bare = want_bare;
+                scope_loaded = true;
+            }
+            let answer = match solver::labelled(&label, || witness_in_scope(z3, &terms, scope_given, &mut scope_declared, &[], w, &words, before.len()))? {
+                Some(Err(())) => {
+                    let fallback = solver::labelled(&label, || witness_fresh(z3, &terms, scope_given, w, &words, before.len()))?;
+                    recover_scope(z3, &terms, scope_given, &mut scope_declared)?;
+                    fallback
+                }
+                other => other,
+            };
             // Where z3 gives up on every site of a kind at once, it is asked of fewer at a time.
             let answer = match (answer, g) {
-                (Some(Err(())), Want::NoPanic) if panics.len() > 1 => solver::labelled(&label, || parted(z3, &mut terms, given, &panics, &words, before.len()))?,
-                (Some(Err(())), Want::NoOverflow) if overflows.len() > 1 => solver::labelled(&label, || parted(z3, &mut terms, given, &overflows, &words, before.len()))?,
+                (Some(Err(())), Want::NoPanic) if panics.len() > 1 => solver::labelled(&label, || parted_in_scope(z3, &mut terms, scope_given, &mut scope_declared, &panics, &words, before.len()))?,
+                (Some(Err(())), Want::NoOverflow) if overflows.len() > 1 => solver::labelled(&label, || parted_in_scope(z3, &mut terms, scope_given, &mut scope_declared, &overflows, &words, before.len()))?,
                 (answer, _) => answer,
             };
             if matches!(answer, Some(Err(()))) && out.words.is_none() {
@@ -606,9 +694,7 @@ fn case(program: &Program, selected: &[String], base: &Program, plan: &Plan, k: 
                     };
                     let mut rescued = Vec::new();
                     for (name, why, holds) in rescuers {
-                        let mut with = given.clone();
-                        with.extend(holds);
-                        if solver::labelled(&label, || refuted(z3, &terms, &with, w))? == Verdict::Unsat {
+                        if solver::labelled(&label, || refuted_in_scope(z3, &terms, scope_given, &mut scope_declared, holds, w))? == Verdict::Unsat {
                             rescued.push((name.clone(), *why));
                         }
                     }
@@ -698,18 +784,76 @@ fn deciding(system: &System<'_>, terms: &mut Terms, t: &steps::Transition, spec:
     out
 }
 
+fn declare_assert(terms: &Terms, all: &[T], declared: &mut Set, out: &mut String) {
+    for &t in all {
+        terms.declare(t, declared, out);
+    }
+    for &t in all {
+        out.push_str(&format!("(assert {})\n", terms.text(t)));
+    }
+}
+
+fn recover_scope(z3: &mut Solver, terms: &Terms, base_asserted: &[T], base_declared: &mut Set) -> Result<(), String> {
+    z3.reset().map_err(|h| h.to_string())?;
+    z3.wait_until(deadline());
+    base_declared.clear();
+    let mut text = String::new();
+    declare_assert(terms, base_asserted, base_declared, &mut text);
+    if !text.is_empty() {
+        z3.send(&text).map_err(|h| h.to_string())?;
+    }
+    Ok(())
+}
+
+/// Whether `base_asserted && extra_asserted` imply `holds`, checked in a pushed scope against
+/// `base_declared`.
+fn refuted_in_scope(
+    z3: &mut Solver,
+    terms: &Terms,
+    base_asserted: &[T],
+    base_declared: &mut Set,
+    extra_asserted: &[T],
+    holds: T,
+) -> Result<Verdict, String> {
+    let mut declared = base_declared.clone();
+    let mut text = String::new();
+    declare_assert(terms, extra_asserted, &mut declared, &mut text);
+    terms.declare(holds, &mut declared, &mut text);
+    text.push_str(&format!("(assert (not {}))\n", terms.text(holds)));
+    z3.push().map_err(|h| h.to_string())?;
+    z3.wait_until(deadline());
+    let asked = z3.send(&text).and_then(|()| {
+        let meter = Meter::new(solver::scale(QUERY_WORK), deadline());
+        z3.check_case(&meter)
+    });
+    match asked {
+        Ok(v) => {
+            z3.pop().map_err(|h| h.to_string())?;
+            Ok(v)
+        }
+        Err(Halt::Work) => {
+            z3.pop().map_err(|h| h.to_string())?;
+            Ok(Verdict::Unknown)
+        }
+        Err(Halt::Failed(why)) if why.starts_with("z3 stopped") || why.contains("out of memory") => {
+            recover_scope(z3, terms, base_asserted, base_declared)?;
+            Ok(Verdict::Unknown)
+        }
+        Err(h) => {
+            let _ = z3.pop();
+            Err(h.to_string())
+        }
+    }
+}
+
 /// Whether `given` imply `holds`.
 fn refuted(z3: &mut Solver, terms: &Terms, given: &[T], holds: T) -> Result<Verdict, String> {
     z3.reset().map_err(|h| h.to_string())?;
     z3.wait_until(deadline());
-    let mut text = String::new();
     let mut declared = Set::default();
-    for t in given.iter().chain([&holds]) {
-        terms.declare(*t, &mut declared, &mut text);
-    }
-    for t in given {
-        text.push_str(&format!("(assert {})\n", terms.text(*t)));
-    }
+    let mut text = String::new();
+    declare_assert(terms, given, &mut declared, &mut text);
+    terms.declare(holds, &mut declared, &mut text);
     text.push_str(&format!("(assert (not {}))\n", terms.text(holds)));
     z3.send(&text).map_err(|h| h.to_string())?;
     let meter = Meter::new(solver::scale(QUERY_WORK), deadline());
@@ -724,28 +868,110 @@ fn refuted(z3: &mut Solver, terms: &Terms, given: &[T], holds: T) -> Result<Verd
     }
 }
 
-/// None if `given` imply `holds`; otherwise the values of `words` in a state where it fails, or
-/// `Err` if z3 gave up.
-fn witness(z3: &mut Solver, terms: &Terms, given: &[T], holds: T, words: &[(String, T)], zeroable: usize) -> Result<Option<Result<Vec<u64>, ()>>, String> {
+fn read_words(z3: &mut Solver, names: &[String]) -> Result<Vec<u64>, String> {
+    let mut values = Vec::with_capacity(names.len());
+    for chunk in names.chunks(512) {
+        let got = z3.values(chunk).map_err(|h| h.to_string())?;
+        values.extend(got.iter().map(|v| solver::number(v).unwrap_or(0)));
+    }
+    Ok(values)
+}
+
+/// Shrinks a satisfying model by setting as many `zeroable` words to 0 as z3 allows quickly.
+/// Returns `(values, pushed_min, recovered)` where `pushed_min` is the number of live pushed scopes
+/// created here (0 when `recovered` is true).
+fn minimize_model(
+    z3: &mut Solver,
+    terms: &Terms,
+    words: &[(String, T)],
+    names: &[String],
+    zeroable: usize,
+    mut values: Vec<u64>,
+    recover: impl FnOnce(&mut Solver) -> Result<(), String>,
+) -> (Vec<u64>, usize, bool) {
+    let first: Vec<usize> = (0..zeroable.min(words.len())).filter(|k| values[*k] != 0).collect();
+    let mut groups = vec![first];
+    let mut tries = 0;
+    let mut pushed_min = 0usize;
+    let mut recover = Some(recover);
+    while let Some(group) = groups.pop() {
+        if group.is_empty() || tries >= MINIMIZING {
+            continue;
+        }
+        tries += 1;
+        let zeros: String = group.iter().map(|k| format!("(= {} {})", names[*k], zero(terms, words[*k].1))).collect::<Vec<_>>().join(" ");
+        if z3.push().is_err() {
+            if let Some(f) = recover.take() {
+                let _ = f(z3);
+            }
+            return (values, 0, true);
+        }
+        let meter = Meter::new(solver::scale(MINIMIZE_WORK), deadline());
+        match z3.send(&format!("(assert (and true {zeros}))\n")).and_then(|()| z3.check_once(&meter)) {
+            Ok(Verdict::Sat) => match read_words(z3, names) {
+                Ok(v) => {
+                    values = v;
+                    pushed_min += 1;
+                }
+                Err(_) => {
+                    pushed_min += 1;
+                    break;
+                }
+            },
+            Ok(_) | Err(Halt::Work) => {
+                if z3.pop().is_err() {
+                    if let Some(f) = recover.take() {
+                        let _ = f(z3);
+                    }
+                    return (values, 0, true);
+                }
+                if group.len() > 1 {
+                    let (a, b) = group.split_at(group.len() / 2);
+                    groups.push(b.to_vec());
+                    groups.push(a.to_vec());
+                }
+            }
+            Err(Halt::Failed(why)) if why.starts_with("z3 stopped") || why.contains("out of memory") => {
+                if let Some(f) = recover.take() {
+                    let _ = f(z3);
+                }
+                return (values, 0, true);
+            }
+            Err(_) => {
+                pushed_min += 1;
+                break;
+            }
+        }
+    }
+    (values, pushed_min, false)
+}
+
+/// Depth-0 non-incremental witness query used when an incremental scope returns `Unknown`.
+/// Callers that reuse `z3` with a base scope must call `recover_scope` afterwards.
+fn witness_fresh(
+    z3: &mut Solver,
+    terms: &Terms,
+    given: &[T],
+    holds: T,
+    words: &[(String, T)],
+    zeroable: usize,
+) -> Result<Option<Result<Vec<u64>, ()>>, String> {
     z3.reset().map_err(|h| h.to_string())?;
     z3.wait_until(deadline());
-    let mut text = String::new();
     let mut declared = Set::default();
-    for t in given.iter().chain([&holds]).chain(words.iter().map(|(_, t)| t)) {
-        terms.declare(*t, &mut declared, &mut text);
-    }
-    for t in given {
-        text.push_str(&format!("(assert {})\n", terms.text(*t)));
-    }
+    let mut text = String::new();
+    declare_assert(terms, given, &mut declared, &mut text);
+    terms.declare(holds, &mut declared, &mut text);
     text.push_str(&format!("(assert (not {}))\n", terms.text(holds)));
-    z3.send(&text).map_err(|h| h.to_string())?;
-    let meter = Meter::new(solver::scale(QUERY_WORK), deadline());
-    let verdict = match z3.check_case(&meter) {
+    let verdict = match z3.send(&text).and_then(|()| {
+        let meter = Meter::new(solver::scale(QUERY_WORK), deadline());
+        z3.check_case(&meter)
+    }) {
         Ok(v) => v,
         Err(Halt::Work) => Verdict::Unknown,
         Err(Halt::Failed(why)) if why.starts_with("z3 stopped") || why.contains("out of memory") => {
             z3.reset().map_err(|h| h.to_string())?;
-            Verdict::Unknown
+            return Ok(Some(Err(())));
         }
         Err(h) => return Err(h.to_string()),
     };
@@ -753,40 +979,122 @@ fn witness(z3: &mut Solver, terms: &Terms, given: &[T], holds: T, words: &[(Stri
         Verdict::Unsat => Ok(None),
         Verdict::Unknown => Ok(Some(Err(()))),
         Verdict::Sat => {
+            let mut word_text = String::new();
+            for (_, t) in words {
+                terms.declare(*t, &mut declared, &mut word_text);
+            }
             let names: Vec<String> = words.iter().map(|(_, t)| terms.text(*t)).collect();
-            let read = |z3: &mut Solver| -> Result<Vec<u64>, String> {
-                let mut values = Vec::with_capacity(names.len());
-                for chunk in names.chunks(512) {
-                    let got = z3.values(chunk).map_err(|h| h.to_string())?;
-                    values.extend(got.iter().map(|v| solver::number(v).unwrap_or(0)));
+            let values = if z3.in_fixed_model() {
+                if !word_text.is_empty() {
+                    z3.declare_for_model(&word_text).map_err(|h| h.to_string())?;
                 }
-                Ok(values)
+                let values = read_words(z3, &names)?;
+                if !word_text.is_empty() {
+                    z3.send(&word_text).map_err(|h| h.to_string())?;
+                }
+                values
+            } else {
+                if !word_text.is_empty() {
+                    z3.send(&word_text).map_err(|h| h.to_string())?;
+                }
+                read_words(z3, &names)?
             };
-            let mut values = read(z3)?;
-            // A smaller counterexample: as many words of the state before at 0 as z3 allows, a
-            // group at a time.
-            let first: Vec<usize> = (0..zeroable.min(words.len())).filter(|k| values[*k] != 0).collect();
-            let mut groups = vec![first];
-            let mut tries = 0;
-            while let Some(group) = groups.pop() {
-                if group.is_empty() || tries >= MINIMIZING {
-                    continue;
-                }
-                tries += 1;
-                let zeros: String = group.iter().map(|k| format!("(= {} {})", names[*k], zero(terms, words[*k].1))).collect::<Vec<_>>().join(" ");
-                z3.send(&format!("(push)\n(assert (and true {zeros}))\n")).map_err(|h| h.to_string())?;
-                let meter = Meter::new(solver::scale(QUERY_WORK), deadline());
-                match z3.check_case(&meter) {
-                    Ok(Verdict::Sat) => values = read(z3)?,
-                    Ok(_) | Err(Halt::Work) => {
-                        z3.send("(pop)\n").map_err(|h| h.to_string())?;
-                        if group.len() > 1 {
-                            let (a, b) = group.split_at(group.len() / 2);
-                            groups.push(b.to_vec());
-                            groups.push(a.to_vec());
-                        }
+            let (values, _, _) = minimize_model(z3, terms, words, &names, zeroable, values, |_| Ok(()));
+            Ok(Some(Ok(values)))
+        }
+    }
+}
+
+/// None if `base_asserted && extra_asserted` imply `holds`; otherwise the values of `words` in a
+/// state where it fails, or `Err` if z3 gave up. Runs inside a pushed scope over `base_declared`.
+#[allow(clippy::too_many_arguments)]
+fn witness_in_scope(
+    z3: &mut Solver,
+    terms: &Terms,
+    base_asserted: &[T],
+    base_declared: &mut Set,
+    extra_asserted: &[T],
+    holds: T,
+    words: &[(String, T)],
+    zeroable: usize,
+) -> Result<Option<Result<Vec<u64>, ()>>, String> {
+    let mut declared = base_declared.clone();
+    let mut text = String::new();
+    declare_assert(terms, extra_asserted, &mut declared, &mut text);
+    terms.declare(holds, &mut declared, &mut text);
+    text.push_str(&format!("(assert (not {}))\n", terms.text(holds)));
+    z3.push().map_err(|h| h.to_string())?;
+    z3.wait_until(deadline());
+    let verdict = match z3.send(&text).and_then(|()| {
+        let meter = Meter::new(solver::scale(QUERY_WORK), deadline());
+        z3.check_case(&meter)
+    }) {
+        Ok(v) => v,
+        Err(Halt::Work) => Verdict::Unknown,
+        Err(Halt::Failed(why)) if why.starts_with("z3 stopped") || why.contains("out of memory") => {
+            recover_scope(z3, terms, base_asserted, base_declared)?;
+            return Ok(Some(Err(())));
+        }
+        Err(h) => {
+            let _ = z3.pop();
+            return Err(h.to_string());
+        }
+    };
+    match verdict {
+        Verdict::Unsat => {
+            z3.pop().map_err(|h| h.to_string())?;
+            Ok(None)
+        }
+        Verdict::Unknown => {
+            z3.pop().map_err(|h| h.to_string())?;
+            Ok(Some(Err(())))
+        }
+        Verdict::Sat => {
+            let mut word_text = String::new();
+            for (_, t) in words {
+                terms.declare(*t, &mut declared, &mut word_text);
+            }
+            let names: Vec<String> = words.iter().map(|(_, t)| terms.text(*t)).collect();
+            let values = if z3.in_fixed_model() {
+                if !word_text.is_empty() {
+                    if let Err(e) = z3.declare_for_model(&word_text) {
+                        let _ = z3.pop();
+                        return Err(e.to_string());
                     }
-                    Err(_) => break,
+                }
+                let values = match read_words(z3, &names) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = z3.pop();
+                        return Err(e);
+                    }
+                };
+                if !word_text.is_empty() {
+                    if let Err(e) = z3.send(&word_text) {
+                        let _ = z3.pop();
+                        return Err(e.to_string());
+                    }
+                }
+                values
+            } else {
+                if !word_text.is_empty() {
+                    if let Err(e) = z3.send(&word_text) {
+                        let _ = z3.pop();
+                        return Err(e.to_string());
+                    }
+                }
+                match read_words(z3, &names) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = z3.pop();
+                        return Err(e);
+                    }
+                }
+            };
+            let (values, pushed_min, recovered) = minimize_model(z3, terms, words, &names, zeroable, values, |z3| recover_scope(z3, terms, base_asserted, base_declared));
+            if !recovered {
+                for _ in 0..=pushed_min {
+                    z3.pop().map_err(|h| h.to_string())?;
                 }
             }
             Ok(Some(Ok(values)))
@@ -794,13 +1102,21 @@ fn witness(z3: &mut Solver, terms: &Terms, given: &[T], holds: T, words: &[(Stri
     }
 }
 
-/// The most queries that [`parted`] asks of one step.
+/// The most queries that [`parted_in_scope`] asks of one step.
 const PARTS: usize = 256;
 
-/// [`witness`] of no site of `sites`, asked of a group of them at a time, each group halved where z3
-/// gives up on it: None if no site can happen, a state where one does, or `Err` if z3 gave up on a
-/// site by itself or the queries ran out.
-fn parted(z3: &mut Solver, terms: &mut Terms, given: &[T], sites: &[T], words: &[(String, T)], zeroable: usize) -> Result<Option<Result<Vec<u64>, ()>>, String> {
+/// [`witness_in_scope`] of no site of `sites`, asked of a group of them at a time, each group halved
+/// where z3 gives up on it: None if no site can happen, a state where one does, or `Err` if z3 gave
+/// up on a site by itself or the queries ran out.
+fn parted_in_scope(
+    z3: &mut Solver,
+    terms: &mut Terms,
+    base_asserted: &[T],
+    base_declared: &mut Set,
+    sites: &[T],
+    words: &[(String, T)],
+    zeroable: usize,
+) -> Result<Option<Result<Vec<u64>, ()>>, String> {
     let mut groups: Vec<&[T]> = sites.chunks(32).rev().collect();
     let (mut asked, mut gave_up) = (0, false);
     while let Some(group) = groups.pop() {
@@ -810,7 +1126,7 @@ fn parted(z3: &mut Solver, terms: &mut Terms, given: &[T], sites: &[T], words: &
         asked += 1;
         let any = terms.or(group);
         let none = terms.not(any);
-        match witness(z3, terms, given, none, words, zeroable)? {
+        match witness_in_scope(z3, terms, base_asserted, base_declared, &[], none, words, zeroable)? {
             None => {}
             Some(Ok(values)) => return Ok(Some(Ok(values))),
             Some(Err(())) if group.len() > 1 => {
@@ -818,7 +1134,15 @@ fn parted(z3: &mut Solver, terms: &mut Terms, given: &[T], sites: &[T], words: &
                 groups.push(b);
                 groups.push(a);
             }
-            Some(Err(())) => gave_up = true,
+            Some(Err(())) => {
+                let fallback = witness_fresh(z3, terms, base_asserted, none, words, zeroable)?;
+                recover_scope(z3, terms, base_asserted, base_declared)?;
+                match fallback {
+                    None => {}
+                    Some(Ok(values)) => return Ok(Some(Ok(values))),
+                    Some(Err(())) => gave_up = true,
+                }
+            }
         }
     }
     Ok(gave_up.then_some(Err(())))
