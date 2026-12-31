@@ -48,8 +48,11 @@ pub struct WorkerSession {
     base_declared: term::Set,
     depth1_declared: term::Set,
     claims_pushed: bool,
+    #[cfg(test)]
     solver_starts: usize,
+    #[cfg(test)]
     resets: usize,
+    #[cfg(test)]
     fast_decisions: usize,
 }
 
@@ -948,26 +951,35 @@ impl WorkerSession {
             depth1_declared: base_declared.clone(),
             base_declared,
             claims_pushed: false,
+            #[cfg(test)]
             solver_starts: 1,
+            #[cfg(test)]
             resets: 0,
+            #[cfg(test)]
             fast_decisions: 0,
         })
     }
 
+    #[cfg(test)]
     pub fn solver_starts(&self) -> usize {
         self.solver_starts
     }
 
+    #[cfg(test)]
     pub fn resets(&self) -> usize {
         self.resets
     }
 
+    #[cfg(test)]
     pub fn fast_decisions(&self) -> usize {
         self.fast_decisions
     }
 
     fn recover(&mut self, base: &BaseContext<'_>) {
-        self.resets += 1;
+        #[cfg(test)]
+        {
+            self.resets += 1;
+        }
         self.claims_pushed = false;
         let _ = self.solver.reset();
         self.base_declared.clear();
@@ -1043,9 +1055,7 @@ impl WorkerSession {
         if affected_invs.is_empty() && !lemma_hit {
             if init_hit {
                 self.pop_base_claims(base);
-                let Some((init, sites, drawn)) = steps::rebuild_init(mutated, &world, &base.system, &mut terms).ok()? else {
-                    return None;
-                };
+                let (init, sites, drawn) = steps::rebuild_init(mutated, &world, &base.system, &mut terms).ok()??;
                 if drawn {
                     return None;
                 }
@@ -1065,7 +1075,10 @@ impl WorkerSession {
                     self.guard,
                 ) {
                     CheckOutcome::Killed(claim, reason) => {
-                        self.fast_decisions += 1;
+                        #[cfg(test)]
+                        {
+                            self.fast_decisions += 1;
+                        }
                         return Some(FastVerdict::Killed { claim, reason });
                     }
                     CheckOutcome::AllUnsat => {}
@@ -1141,11 +1154,17 @@ impl WorkerSession {
             );
             return match outcome {
                 CheckOutcome::Killed(claim, reason) => {
-                    self.fast_decisions += 1;
+                    #[cfg(test)]
+                    {
+                        self.fast_decisions += 1;
+                    }
                     Some(FastVerdict::Killed { claim, reason })
                 }
                 CheckOutcome::AllUnsat if !deadlock_uncertain => {
-                    self.fast_decisions += 1;
+                    #[cfg(test)]
+                    {
+                        self.fast_decisions += 1;
+                    }
                     Some(FastVerdict::Survived)
                 }
                 CheckOutcome::AllUnsat | CheckOutcome::Fallback => None,
@@ -1174,7 +1193,10 @@ impl WorkerSession {
                 self.guard,
             ) {
                 CheckOutcome::Killed(claim, reason) => {
-                    self.fast_decisions += 1;
+                    #[cfg(test)]
+                    {
+                        self.fast_decisions += 1;
+                    }
                     return Some(FastVerdict::Killed { claim, reason });
                 }
                 CheckOutcome::AllUnsat => {}
@@ -1235,11 +1257,17 @@ impl WorkerSession {
             }
             return match outcome {
                 CheckOutcome::Killed(claim, reason) => {
-                    self.fast_decisions += 1;
+                    #[cfg(test)]
+                    {
+                        self.fast_decisions += 1;
+                    }
                     Some(FastVerdict::Killed { claim, reason })
                 }
                 CheckOutcome::AllUnsat => {
-                    self.fast_decisions += 1;
+                    #[cfg(test)]
+                    {
+                        self.fast_decisions += 1;
+                    }
                     Some(FastVerdict::Survived)
                 }
                 CheckOutcome::Fallback => None,

@@ -435,6 +435,7 @@ pub fn claim(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>
     claim_in(&system.world, &system.state, terms, on, goal, reading, overflow, at)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn claim_in(
     world: &super::eval::World,
     state: &State,
