@@ -35,12 +35,7 @@ const LADDER: [(&str, u64); 5] = [
 /// The rungs of [`Solver::check_aside`].
 const ASIDE: [(&str, u64); 2] = [("(check-sat)", 300_000), (FREED, 500_000)];
 /// The rungs of [`Solver::check_case`].
-const CASES: [(&str, u64); 4] = [
-    ("(check-sat)", 1_000_000),
-    (INTEGERS, 2_000_000),
-    ("(check-sat)", 20_000_000),
-    (BIT_BLAST, 20_000_000),
-];
+const CASES: [(&str, u64); 3] = [("(check-sat)", 20_000_000), (INTEGERS, 2_000_000), (BIT_BLAST, 20_000_000)];
 /// The same for a division of long words by one that is not a number, which has too many bits to
 /// blast.
 ///
@@ -286,17 +281,19 @@ const STEP: [(&str, u64); 15] = [
 ];
 const BRIEF: usize = 7;
 /// Like [`STEP`] for a large pure bit-vector question, where bit-blasting settles in a fraction of
-/// the time that the general SMT rungs take to give up.
+/// the time that the general SMT rungs take to give up. A saved proof names a way by its place here,
+/// so a new one goes to the end. [`ORDER_BV`] says when each is tried.
 const STEP_BV: [(&str, u64); 8] = [
     (FREED, 100_000),
     (BV_BLAST, 3_000_000),
-    (INTEGERS, 1_000_000),
     ("(check-sat)", 3_000_000),
     (BV_BLAST, 12_000_000),
     ("(check-sat)", 12_000_000),
+    (INTEGERS, 1_000_000),
     (BV_BLAST, 250_000_000),
     (BV_BLAST, REST),
 ];
+const ORDER_BV: [usize; 8] = [0, 1, 5, 2, 3, 4, 6, 7];
 const BRIEF_BV: usize = 5;
 /// The same for a question that the process has just answered with fewer hypotheses. The plain command
 /// goes on from what it learned then, and any other starts over.
@@ -889,28 +886,28 @@ impl Solver {
     /// tried first, since what gave up on that one mostly gives up on this one too.
     pub fn check_step(&mut self, effort: Ask, from: &mut usize, meter: &Meter) -> Result<Verdict, Halt> {
         let bv = self.script.len() >= LARGE_SCRIPT && pure_bv(&self.script);
+        let in_order = ORDER_BV.map(|way| STEP_BV[way]);
         let ladder: &[(&'static str, u64)] = match effort {
             Ask::Glance => &STEP[..1],
-            Ask::Short if bv => &STEP_BV[..BRIEF_BV],
+            Ask::Short if bv => &in_order[..BRIEF_BV],
             Ask::Short => &STEP[..BRIEF],
-            Ask::Full if bv => &STEP_BV,
+            Ask::Full if bv => &in_order,
             Ask::Full => &STEP,
             Ask::Many => &MANY,
             Ask::Most => &MANY[..1],
         };
         // What a file says of a question may be a way that others of its effort do not take. No file may ask for more.
         let every: &[(&'static str, u64)] = if bv { &STEP_BV } else { &STEP };
-        if let Some(way) = every.get(*from).filter(|(_, most)| *from >= ladder.len() && *most <= HINTED) {
-            let verdict = self.climb(&[&[*way], ladder].concat(), meter)?;
-            if verdict != Verdict::Unknown && self.answered != OWN && self.rung > 0 {
-                *from = self.rung - 1;
-            }
-            return Ok(verdict);
-        }
-        let first = if *from < ladder.len() { *from } else { 0 };
-        let verdict = self.climb(&[&ladder[first..], &ladder[..first]].concat(), meter)?;
+        let told = every.get(*from).copied();
+        let place = told.and_then(|way| ladder.iter().position(|rung| *rung == way));
+        let ways = match (place, told) {
+            (Some(first), _) => [&ladder[first..], &ladder[..first]].concat(),
+            (None, Some(way)) if *from > 0 && way.1 <= HINTED => [&[way], ladder].concat(),
+            _ => ladder.to_vec(),
+        };
+        let verdict = self.climb(&ways, meter)?;
         if verdict != Verdict::Unknown && self.answered != OWN {
-            *from = (self.rung + first) % ladder.len();
+            *from = every.iter().position(|way| *way == ways[self.rung]).unwrap_or(0);
         }
         Ok(verdict)
     }
