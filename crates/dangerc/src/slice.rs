@@ -1498,14 +1498,13 @@ fn widen_all_in_tokens(
         if fn_sigs.contains_key(&t.text) {
             reachable_fns.insert(t.text.clone());
             if let Some(params) = fn_params.get_mut(&t.text) {
-                for p in params {
-                    *p = Dom::Top;
-                }
+                params.fill(Dom::Top);
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_code_effects(
     tokens: &[Token],
     consts: &Consts,
@@ -1576,9 +1575,7 @@ fn scan_code_effects(
             }
             if !handled {
                 if let Some(params) = fn_params.get_mut(&t.text) {
-                    for p in params {
-                        *p = Dom::Top;
-                    }
+                    params.fill(Dom::Top);
                 }
             }
         }
@@ -1737,9 +1734,7 @@ fn fold_spec_pieces(pieces: &[Piece], sel: &Selection) -> Vec<Piece> {
                     if t.is_ident() && fn_sigs.contains_key(&t.text) {
                         next_reach.insert(t.text.clone());
                         if let Some(params) = next_fn.get_mut(&t.text) {
-                            for param in params {
-                                *param = Dom::Top;
-                            }
+                            params.fill(Dom::Top);
                         }
                     }
                 }
