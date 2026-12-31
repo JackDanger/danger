@@ -23,7 +23,6 @@ use limits::{
     WATCH_GLANCE_FILES, WATCH_GLANCE_MILLISECONDS, WATCH_LONGEST_LOOK_MILLISECONDS,
     WATCH_PAUSE_MILLISECONDS, WATCH_PAUSE_PER_LOOK,
 };
-use mir::PackedFunction;
 use pool::Pool;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -65,16 +64,24 @@ pub fn run(arguments: &Arguments<'_>, listed: &[Crate<'_>], pool: &Pool) -> Resu
     outcome.and(cleaned)
 }
 
+/// The functions of one id. They are all the same.
+#[derive(Drop)]
+struct Holders {
+    count: usize,
+    /// Where one of them is.
+    unit: Arc<Unit>,
+    position: usize,
+}
+
 /// Persistent ARM64 incremental backend + incremental ID collision checker.
 #[derive(Drop)]
 struct Arm64State {
     backend: arm64_macos::Arm64Incremental,
     checked_units: Vec<Arc<Parts>>,
     checked_foreign: Vec<Name>,
-    id_names: HashMap<ItemId, (usize, Name)>,
-    id_funcs: HashMap<ItemId, (usize, PackedFunction)>,
-    crate_name_ids: Vec<Vec<ItemId>>,
-    crate_func_ids: Vec<Vec<ItemId>>,
+    /// How many items have each id, and their name.
+    id_names: HashMap<ItemId, (Name, usize)>,
+    id_funcs: HashMap<ItemId, Holders>,
     ids_dirty: bool,
     last_output: Option<(Vec<Arc<Parts>>, Stamp)>,
 }
@@ -89,8 +96,6 @@ impl Arm64State {
             checked_foreign: Vec::new(),
             id_names: HashMap::new(),
             id_funcs: HashMap::new(),
-            crate_name_ids: Vec::new(),
-            crate_func_ids: Vec::new(),
             ids_dirty: true,
             last_output: None,
         }
@@ -108,153 +113,122 @@ impl Arm64State {
             foreign.extend(names.iter().cloned());
         }
 
-        // If any non-leaf crate changed or we need a full sync, validate all crates cleanly.
-        let non_leaf_changed = !self.ids_dirty
-            && units.len() == self.checked_units.len()
-            && units.len() > 1
-            && (0..units.len().saturating_sub(1)).any(|idx| {
-                !matches!(
-                    (self.checked_units.get(idx), units.get(idx)),
-                    (Some(old), Some(new)) if Arc::ptr_eq(old, new)
-                )
-            });
-
-        if self.ids_dirty || units.len() != self.checked_units.len() || non_leaf_changed {
-            self.ids_dirty = true;
+        if self.ids_dirty || units.len() != self.checked_units.len() {
             self.id_names.clear();
             self.id_funcs.clear();
-            self.crate_name_ids.clear();
-            self.crate_func_ids.clear();
             self.checked_units.clear();
             let main_id = ItemId::root(main_crate).child("main");
-            self.id_names.insert(
-                main_id,
-                (usize::MAX, Name::from_string(format!("{main_crate}::main"))),
-            );
-            for (idx, unit) in units.iter().enumerate() {
-                crate::foreign::check_ids(&units_of(unit), &foreign)?;
-                let (mut owned_names, mut owned_funcs) = (Vec::new(), Vec::new());
-                self.check_and_add_unit(idx, unit, &mut owned_names, &mut owned_funcs)?;
-                self.crate_name_ids.push(owned_names);
-                self.crate_func_ids.push(owned_funcs);
-                self.checked_units.push(Arc::clone(unit));
+            let main_name = Name::from_string(format!("{main_crate}::main"));
+            self.id_names.insert(main_id, (main_name, 1));
+            for _ in units {
+                self.checked_units.push(Arc::new(Parts::new(Vec::new())));
             }
-            self.checked_foreign = foreign;
-            self.ids_dirty = false;
-            return Ok(());
         }
+        // An error leaves some of them out.
+        self.ids_dirty = true;
 
-        let foreign_changed = foreign != self.checked_foreign;
-        for (idx, unit) in units.iter().enumerate() {
-            if !foreign_changed && self.takes_bodies(idx, unit) {
+        let has_other_foreign = foreign != self.checked_foreign;
+        let mut added = Vec::new();
+        for (unit, checked) in units.iter().zip(self.checked_units.iter_mut()) {
+            if Arc::ptr_eq(unit, checked) {
                 continue;
             }
-            let is_same = matches!(self.checked_units.get(idx), Some(old) if Arc::ptr_eq(old, unit));
-            if !is_same {
-                if let Some(old_names) = self.crate_name_ids.get(idx) {
-                    for &id in old_names {
-                        if matches!(self.id_names.get(&id), Some((owner, _)) if *owner == idx) {
-                            self.id_names.remove(&id);
-                        }
-                    }
-                }
-                if let Some(old_funcs) = self.crate_func_ids.get(idx) {
-                    for &id in old_funcs {
-                        if matches!(self.id_funcs.get(&id), Some((owner, _)) if *owner == idx) {
-                            self.id_funcs.remove(&id);
-                        }
-                    }
-                }
-                if let Err(err) = crate::foreign::check_ids(&units_of(unit), &foreign) {
-                    self.ids_dirty = true;
-                    return Err(err);
-                }
-                let (mut owned_names, mut owned_funcs) = (Vec::new(), Vec::new());
-                if let Err(err) = self.check_and_add_unit(idx, unit, &mut owned_names, &mut owned_funcs) {
-                    self.ids_dirty = true;
-                    return Err(err);
-                }
-                if let Some(slot) = self.crate_name_ids.get_mut(idx) {
-                    *slot = owned_names;
-                }
-                if let Some(slot) = self.crate_func_ids.get_mut(idx) {
-                    *slot = owned_funcs;
-                }
-                if let Some(slot) = self.checked_units.get_mut(idx) {
-                    *slot = Arc::clone(unit);
-                }
-            } else if foreign_changed {
-                if let Err(err) = crate::foreign::check_ids(&units_of(unit), &foreign) {
-                    self.ids_dirty = true;
-                    return Err(err);
-                }
+            let (gone, new) = unit.changes_since(checked);
+            *checked = Arc::clone(unit);
+            for part in gone.units() {
+                remove_ids(part, &mut self.id_names, &mut self.id_funcs);
+            }
+            added.push(new);
+        }
+        for new in &added {
+            if !has_other_foreign {
+                crate::foreign::check_ids(&units_of(new), &foreign)?;
+            }
+            for part in new.units() {
+                self.add_ids(part)?;
+            }
+        }
+        if has_other_foreign {
+            for unit in units {
+                crate::foreign::check_ids(&units_of(unit), &foreign)?;
             }
         }
         self.checked_foreign = foreign;
+        self.ids_dirty = false;
         Ok(())
     }
 
-    /// Takes a crate whose ids and names are as they were. Only functions that are its own may differ.
     #[never_panics]
-    fn takes_bodies(&mut self, idx: usize, unit: &Arc<Parts>) -> bool {
-        let Some(old) = self.checked_units.get_mut(idx) else {
-            return false;
-        };
-        let Some(edited) = unit.edited_since(old) else {
-            return false;
-        };
-        if !edited
-            .iter()
-            .all(|it| matches!(self.id_funcs.get(&it.id()), Some((owner, _)) if *owner == idx))
-        {
-            return false;
-        }
-        for function in edited {
-            self.id_funcs.insert(function.id(), (idx, function.item().clone()));
-        }
-        *old = Arc::clone(unit);
-        true
-    }
-
-    #[never_panics]
-    fn check_and_add_unit(
-        &mut self,
-        idx: usize,
-        unit: &Parts,
-        owned_names: &mut Vec<ItemId>,
-        owned_funcs: &mut Vec<ItemId>,
-    ) -> Result<(), String> {
-        for it in unit.functions() {
-            let id = it.id();
-            if let Some((_, other_name)) = self.id_names.get(&id) {
-                if other_name != it.name() {
-                    return Err(format!("error: {}", messages::collision(other_name, it.name())));
+    fn add_ids(&mut self, unit: &Arc<Unit>) -> Result<(), String> {
+        for (position, it) in unit.functions().iter().enumerate() {
+            add_name(&mut self.id_names, it.id(), it.name())?;
+            match self.id_funcs.get_mut(&it.id()) {
+                Some(holders) => {
+                    let other = holders.unit.functions().get(holders.position);
+                    if !matches!(other, Some(other) if other.item().is_same(it.item())) {
+                        return Err(format!("error: `{}` is defined twice", it.name().as_str()));
+                    }
+                    holders.count = holders.count.saturating_add(1);
                 }
-            } else {
-                self.id_names.insert(id, (idx, it.name().clone()));
-                owned_names.push(id);
-            }
-            if let Some((_, other_pf)) = self.id_funcs.get(&id) {
-                if !other_pf.is_same(it.item()) {
-                    return Err(format!("error: `{}` is defined twice", it.name().as_str()));
+                None => {
+                    let holders = Holders {
+                        count: 1,
+                        unit: Arc::clone(unit),
+                        position,
+                    };
+                    self.id_funcs.insert(it.id(), holders);
                 }
-            } else {
-                self.id_funcs.insert(id, (idx, it.item().clone()));
-                owned_funcs.push(id);
             }
         }
         for it in unit.declarations() {
-            let id = it.id();
-            if let Some((_, other_name)) = self.id_names.get(&id) {
-                if other_name != it.name() {
-                    return Err(format!("error: {}", messages::collision(other_name, it.name())));
-                }
-            } else {
-                self.id_names.insert(id, (idx, it.name().clone()));
-                owned_names.push(id);
-            }
+            add_name(&mut self.id_names, it.id(), it.name())?;
         }
         Ok(())
+    }
+}
+
+#[never_panics]
+fn add_name(
+    names: &mut HashMap<ItemId, (Name, usize)>,
+    id: ItemId,
+    name: &Name,
+) -> Result<(), String> {
+    match names.get_mut(&id) {
+        Some((other, _)) if &*other != name => {
+            Err(format!("error: {}", messages::collision(other, name)))
+        }
+        Some((_, count)) => {
+            *count = count.saturating_add(1);
+            Ok(())
+        }
+        None => {
+            names.insert(id, (name.clone(), 1));
+            Ok(())
+        }
+    }
+}
+
+#[never_panics]
+fn remove_ids(
+    unit: &Unit,
+    names: &mut HashMap<ItemId, (Name, usize)>,
+    functions: &mut HashMap<ItemId, Holders>,
+) {
+    for id in unit.ids() {
+        if let Some((_, count)) = names.get_mut(&id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                names.remove(&id);
+            }
+        }
+    }
+    for it in unit.functions() {
+        if let Some(holders) = functions.get_mut(&it.id()) {
+            holders.count = holders.count.saturating_sub(1);
+            if holders.count == 0 {
+                functions.remove(&it.id());
+            }
+        }
     }
 }
 

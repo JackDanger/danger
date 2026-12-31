@@ -1,0 +1,188 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! What an edit makes out of date. A function's code and a constant's bytes follow from their own MIR and
+//! from the types and impls that it leads to, so those that lead to none that changed are kept.
+
+use super::{Arm64Incremental, CanonNode, CanonTarget, CanonTypes};
+use mir::{Declaration, List, PackedDeclaration, Term};
+use std::collections::{HashMap, HashSet};
+
+/// The items that a round's edits changed, added or took out.
+#[derive(Drop)]
+pub(super) struct Changes {
+    pub functions: HashSet<u64>,
+    pub statics: HashSet<u64>,
+    /// Types and impls that aren't as they were. Nothing was made of a new one yet.
+    pub types: HashSet<u64>,
+    pub gone_types: HashSet<u64>,
+    pub has_local: bool,
+    pub has_crossing: bool,
+}
+
+impl Changes {
+    pub fn new() -> Self {
+        Changes {
+            functions: HashSet::new(),
+            statics: HashSet::new(),
+            types: HashSet::new(),
+            gone_types: HashSet::new(),
+            has_local: false,
+            has_crossing: false,
+        }
+    }
+}
+
+#[partial]
+fn names_any<'b>(mut terms: List<'b, Term<'b>>, ids: &HashSet<u64>) -> bool {
+    while let Some(term) = terms.next() {
+        let (Term::Named(id, _) | Term::Impl(id, _)) = term else {
+            continue;
+        };
+        if ids.contains(&id.to_bits()) {
+            return true;
+        }
+    }
+    false
+}
+
+#[partial]
+fn declaration_names_any(packed: &PackedDeclaration, ids: &HashSet<u64>) -> bool {
+    match packed.get() {
+        Declaration::Type(it) => names_any(it.generics.terms.clone(), ids),
+        Declaration::Impl(it) => names_any(it.generics.terms.clone(), ids),
+        Declaration::Static(it) => names_any(it.terms.clone(), ids),
+        Declaration::ThreadLocal(it) => names_any(it.terms.clone(), ids),
+    }
+}
+
+/// Which of the types are made of any of these.
+#[partial]
+fn made_of(types: &CanonTypes, ids: &HashSet<u64>) -> Vec<bool> {
+    let mut found: Vec<bool> = Vec::with_capacity(types.nodes.len());
+    for node in &types.nodes {
+        // The parts of a type have an earlier place.
+        let has = |it: u32| found.get(it as usize).copied().unwrap_or(true);
+        let is_found = match node {
+            CanonNode::Scalar(_) | CanonNode::Const(_) => false,
+            CanonNode::Array(it, _) | CanonNode::Simd(it, _) | CanonNode::MaybeUninit(it) => has(*it),
+            CanonNode::Instance(id, arguments) | CanonNode::Witness(id, arguments) => {
+                ids.contains(&id.to_bits()) || arguments.iter().any(|&it| has(it))
+            }
+        };
+        found.push(is_found);
+    }
+    found
+}
+
+impl Arm64Incremental {
+    /// Forgets the code and data that types led to if those have changed, and gives what has to be made
+    /// again. What a type was part of that is gone loses its place too, as nothing uses it any more.
+    #[partial]
+    pub(super) fn forget_users(&mut self, changes: &Changes) -> Vec<CanonTarget> {
+        let mut stale = Vec::new();
+        if changes.types.is_empty() && changes.gone_types.is_empty() {
+            return stale;
+        }
+        let affected = self.users_of(changes);
+        let types = made_of(&self.canon_types, &affected);
+        let gone = made_of(&self.canon_types, &changes.gone_types);
+        let is_in = |all: &[bool], at: u32| all.get(at as usize).copied().unwrap_or(true);
+
+        let mut named: HashMap<u64, (bool, bool)> = HashMap::new();
+        for (ccid, callee) in self.canon_callees.items.iter().enumerate() {
+            let id = callee.id.to_bits();
+            let (names_affected, names_gone) = match named.get(&id) {
+                Some(it) => *it,
+                None => {
+                    let it = match self.funcs.get(&id) {
+                        Some(entry) => {
+                            let terms = entry.pf.get().generics.terms.clone();
+                            (names_any(terms.clone(), &affected), names_any(terms, &changes.gone_types))
+                        }
+                        None => (true, true),
+                    };
+                    named.insert(id, it);
+                    it
+                }
+            };
+            if !names_affected && !callee.args.iter().any(|&it| is_in(&types, it)) {
+                continue;
+            }
+            if let Some(slot) = self.func_cache.get_mut(ccid) {
+                *slot = None;
+            }
+            let ccid = ccid as u32;
+            if names_gone || callee.args.iter().any(|&it| is_in(&gone, it)) {
+                if let Some(linked) = &mut self.linked {
+                    linked.offsets.forget(CanonTarget::Function(ccid));
+                    linked.offsets.forget(CanonTarget::Descriptor(ccid));
+                }
+            } else {
+                stale.push(CanonTarget::Function(ccid));
+            }
+        }
+
+        for (ctid, slot) in self.table_cache.iter_mut().enumerate() {
+            let ctid = ctid as u32;
+            if slot.is_none() || !is_in(&types, ctid) {
+                continue;
+            }
+            *slot = None;
+            if !is_in(&gone, ctid) {
+                stale.push(CanonTarget::Table(ctid));
+            } else if let Some(linked) = &mut self.linked {
+                linked.offsets.forget(CanonTarget::Table(ctid));
+            }
+        }
+
+        for (&id, entry) in &self.statics {
+            if self.static_cache.contains_key(&id) && declaration_names_any(&entry.pd, &affected) {
+                self.static_cache.remove(&id);
+                stale.push(CanonTarget::Static(id));
+            }
+        }
+        for (&id, entry) in &self.locals {
+            if self.local_cache.contains_key(&id) && declaration_names_any(&entry.pd, &affected) {
+                self.local_cache.remove(&id);
+                stale.push(CanonTarget::Local(id));
+            }
+        }
+        stale
+    }
+
+    /// The types and impls that have changed, and those that lead to them.
+    #[partial]
+    fn users_of(&self, changes: &Changes) -> HashSet<u64> {
+        let mut found: HashSet<u64> = HashSet::new();
+        for &id in changes.types.iter().chain(changes.gone_types.iter()) {
+            found.insert(id);
+        }
+
+        let mut users: HashMap<u64, Vec<u64>> = HashMap::new();
+        for crate_ in &self.crates {
+            for it in crate_.unit.declarations() {
+                let mut terms = match it.item().get() {
+                    Declaration::Type(it) => it.generics.terms.clone(),
+                    Declaration::Impl(it) => it.generics.terms.clone(),
+                    _ => continue,
+                };
+                while let Some(term) = terms.next() {
+                    if let Term::Named(id, _) | Term::Impl(id, _) = term {
+                        users.entry(id.to_bits()).or_insert_with(Vec::new).push(it.id().to_bits());
+                    }
+                }
+            }
+        }
+
+        let mut queue: Vec<u64> = found.iter().copied().collect();
+        while let Some(id) = queue.pop() {
+            for &user in users.get(&id).map_or(&[][..], |it| it.as_slice()) {
+                if found.insert(user) {
+                    queue.push(user);
+                }
+            }
+        }
+        found
+    }
+}

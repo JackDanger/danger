@@ -15,6 +15,7 @@
 //! or removal of a `Type`/`Impl` declaration triggers a full clean invalidation, so that layouts
 //! are a fresh build's. The program behaves like a fresh build's, but its bytes can differ.
 
+mod forgetting;
 mod patching;
 
 use crate::arm64::{b_rel, bl_rel, movk, movz};
@@ -37,8 +38,9 @@ use foreign::{Crossing, Role};
 use layout::{Concrete, ItemMap, Types, View};
 use limits::CompilationConfig;
 pub use patching::Patch;
-use mir::{Declaration, Generics, List, PackedDeclaration, PackedFunction, Term, TermBuf, Ty};
+use mir::{Declaration, Generics, List, PackedDeclaration, PackedFunction, Static, Term, TermBuf, Ty};
 use std::collections::{HashMap, HashSet};
+use forgetting::Changes;
 use patching::{Edits, Linked, Mark, spare_room};
 use std::sync::Arc;
 
@@ -388,12 +390,6 @@ struct DeclEntry {
 #[derive(Drop)]
 struct CrateSnapshot {
     unit: Arc<Parts>,
-    crate_gen: u64,
-    func_ids: Vec<u64>,
-    static_ids: Vec<u64>,
-    local_ids: Vec<u64>,
-    crossing_pds: Vec<(u64, PackedDeclaration)>,
-    type_impl_pds: HashMap<u64, PackedDeclaration>,
 }
 
 #[derive(Clone, Copy)]
@@ -499,6 +495,16 @@ impl OffsetTable {
         }
     }
 
+    fn forget(&mut self, target: CanonTarget) {
+        if let CanonTarget::Static(_) | CanonTarget::Local(_) | CanonTarget::Runtime(_)
+        | CanonTarget::ForeignAdapter(_) = target
+        {
+            self.other.remove(&target);
+        } else if self.get(target).is_some() {
+            self.insert(target, UNSET_OFF);
+        }
+    }
+
     fn insert(&mut self, target: CanonTarget, off: u64) {
         match target {
             CanonTarget::Function(id) => {
@@ -550,6 +556,8 @@ pub struct Arm64Incremental {
     needs_full_sync: bool,
     crates: Vec<CrateSnapshot>,
     type_impl_map: ItemMap,
+    /// The types and impls that `type_impl_map` has and no crate has any more.
+    gone_types: HashSet<u64>,
     funcs: HashMap<u64, FuncEntry>,
     statics: HashMap<u64, DeclEntry>,
     locals: HashMap<u64, DeclEntry>,
@@ -939,7 +947,22 @@ fn has_adapter(crossing: &Crossing) -> bool {
     matches!(crossing.role(), Role::Import | Role::ShimImport | Role::Entry)
 }
 
-/// Compare two `crossing_pds` lists (ignoring order) for exact equality.
+#[partial]
+fn add_crossing(
+    id: ItemId,
+    decl: &Static<'_>,
+    packed: &PackedDeclaration,
+    out: &mut Vec<(u64, PackedDeclaration)>,
+) {
+    if let Some(crossing) = extract_crossing(id, decl)
+        && has_adapter(&crossing)
+    {
+        let adapter = foreign::adapter_name(crossing.name().as_str());
+        out.push((object::foreign_id(adapter.as_str()).to_bits(), packed.clone()));
+    }
+}
+
+/// Compare two crossing lists (ignoring order) for exact equality.
 #[partial]
 fn same_crossings(a: &[(u64, PackedDeclaration)], b: &[(u64, PackedDeclaration)]) -> bool {
     if a.len() != b.len() {
@@ -1059,6 +1082,7 @@ impl Arm64Incremental {
             needs_full_sync: true,
             crates: Vec::new(),
             type_impl_map: ItemMap::new(limits),
+            gone_types: HashSet::new(),
             funcs: HashMap::new(),
             statics: HashMap::new(),
             locals: HashMap::new(),
@@ -1088,8 +1112,7 @@ impl Arm64Incremental {
         self.adapter_cache.clear();
     }
 
-    /// Synchronize crate units with incremental state, updating only edited crates
-    /// and automatically invalidating caches on any `Type`/`Impl` modification or removal.
+    /// Takes the crates' edits, and forgets what was made of what they changed.
     #[partial]
     fn sync_crates(&mut self, units: &[Arc<Parts>]) -> Edits {
         if self.needs_full_sync || units.len() != self.crates.len() {
@@ -1097,229 +1120,155 @@ impl Arm64Incremental {
             return Edits::Many;
         }
 
-        let (mut functions, mut statics) = (HashSet::new(), HashSet::new());
-        let mut others_changed = false;
-        let mut structural_invalidated = false;
-        let mut crossings_changed = false;
-        let mut changed_indices: Vec<usize> = Vec::new();
-        let mut i: usize = 0;
-        while i < units.len() {
-            if let (Some(new_u), Some(old_snap)) = (units.get(i), self.crates.get(i)) {
-                if !Arc::ptr_eq(&old_snap.unit, new_u) {
-                    changed_indices.push(i);
-                }
-            }
-            i = i.wrapping_add(1);
-        }
-
-        if changed_indices.is_empty() {
-            return Edits::Of { functions, statics };
-        }
-
         self.generation = self.generation.wrapping_add(1);
-        let cur_gen = self.generation;
-        changed_indices.retain(|&idx| !self.sync_bodies(units, idx, &mut functions));
-
-        // First inspect changed crates to classify structural (`Type`/`Impl`) and crossing deltas.
-        let mut new_type_impls_to_insert: Vec<(ItemId, PackedDeclaration)> = Vec::new();
-        let mut ci: usize = 0;
-        while ci < changed_indices.len() {
-            let idx = *changed_indices.get(ci).unwrap_or(&0);
-            let Some(new_unit) = units.get(idx) else {
-                ci = ci.wrapping_add(1);
+        let mut changes = Changes::new();
+        for (idx, unit) in units.iter().enumerate() {
+            let Some(snapshot) = self.crates.get_mut(idx) else {
                 continue;
             };
-            let mut new_ti: HashMap<u64, PackedDeclaration> = HashMap::new();
-            let mut new_crossings: Vec<(u64, PackedDeclaration)> = Vec::new();
-            let mut new_func_ids = Vec::with_capacity(new_unit.functions().len());
-            let mut new_static_ids = Vec::new();
-            let mut new_local_ids = Vec::new();
-
-            for d in new_unit.declarations() {
-                let id_bits = d.id().to_bits();
-                let decl = d.item().get();
-                match &decl {
-                    Declaration::Type(_) | Declaration::Impl(_) => {
-                        new_ti.insert(id_bits, d.item().clone());
-                    }
-                    Declaration::Static(st) => {
-                        new_static_ids.push(id_bits);
-                        if let Some(crossing) = extract_crossing(d.id(), st) {
-                            if has_adapter(&crossing) {
-                                let adapter = foreign::adapter_name(crossing.name().as_str());
-                                let adapter_bits = object::foreign_id(adapter.as_str()).to_bits();
-                                new_crossings.push((adapter_bits, d.item().clone()));
-                            }
-                        }
-                    }
-                    Declaration::ThreadLocal(_) => {
-                        new_local_ids.push(id_bits);
-                    }
-                }
-            }
-
-            if let Some(old_snap) = self.crates.get(idx) {
-                // Check whether every old Type/Impl still exists with byte-identical MIR.
-                // Pure additions of brand-new Type/Impl IDs (e.g., closures in a new helper fn)
-                // can be inserted incrementally without invalidating existing compiled functions!
-                if !structural_invalidated {
-                    for (old_id, old_pd) in &old_snap.type_impl_pds {
-                        match new_ti.get(old_id) {
-                            Some(new_pd) if old_pd.is_same(new_pd) => {}
-                            _ => {
-                                structural_invalidated = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if !structural_invalidated {
-                    for (new_id, new_pd) in &new_ti {
-                        if !old_snap.type_impl_pds.contains_key(new_id) {
-                            new_type_impls_to_insert.push((ItemId::from_bits(*new_id), new_pd.clone()));
-                        }
-                    }
-                }
-                if !same_crossings(&old_snap.crossing_pds, &new_crossings) {
-                    crossings_changed = true;
-                }
-
-            }
-
-            for f in new_unit.functions() {
-                let fid = f.id().to_bits();
-                new_func_ids.push(fid);
-                if let Some(entry) = self.funcs.get_mut(&fid)
-                    && entry.crate_idx == idx
-                {
-                    entry.crate_gen = cur_gen;
-                    if !entry.pf.is_same(f.item()) {
-                        functions.insert(fid);
-                        entry.pf = f.item().clone();
-                    }
-                    continue;
-                }
-                functions.insert(fid);
-                self.funcs.insert(
-                    fid,
-                    FuncEntry {
-                        crate_idx: idx,
-                        crate_gen: cur_gen,
-                        name: String::from(f.name().as_str()),
-                        pf: f.item().clone(),
-                    },
-                );
-            }
-            for d in new_unit.declarations() {
-                let id_bits = d.id().to_bits();
-                let is_static = match d.item().get() {
-                    Declaration::Static(_) => true,
-                    Declaration::ThreadLocal(_) => false,
-                    _ => continue,
-                };
-                let entries = if is_static { &mut self.statics } else { &mut self.locals };
-                let entry = DeclEntry {
-                    crate_idx: idx,
-                    crate_gen: cur_gen,
-                    pd: d.item().clone(),
-                };
-                let old = entries.insert(id_bits, entry);
-                if !old.is_some_and(|old| old.crate_idx == idx && old.pd.is_same(d.item())) {
-                    if is_static {
-                        statics.insert(id_bits);
-                    } else {
-                        others_changed = true;
-                    }
-                }
-            }
-
-            // What this crate had, and has no more.
-            if let Some(old_snap) = self.crates.get(idx) {
-                for &fid in &old_snap.func_ids {
-                    if matches!(self.funcs.get(&fid), Some(e) if e.crate_idx == idx && e.crate_gen != cur_gen) {
-                        self.funcs.remove(&fid);
-                        functions.insert(fid);
-                    }
-                }
-                for &sid in &old_snap.static_ids {
-                    if matches!(self.statics.get(&sid), Some(e) if e.crate_idx == idx && e.crate_gen != cur_gen) {
-                        self.statics.remove(&sid);
-                        statics.insert(sid);
-                    }
-                }
-                for &lid in &old_snap.local_ids {
-                    if matches!(self.locals.get(&lid), Some(e) if e.crate_idx == idx && e.crate_gen != cur_gen) {
-                        self.locals.remove(&lid);
-                        others_changed = true;
-                    }
-                }
-            }
-
-            if let Some(slot) = self.crates.get_mut(idx) {
-                *slot = CrateSnapshot {
-                    unit: Arc::clone(new_unit),
-                    crate_gen: cur_gen,
-                    func_ids: new_func_ids,
-                    static_ids: new_static_ids,
-                    local_ids: new_local_ids,
-                    crossing_pds: new_crossings,
-                    type_impl_pds: new_ti,
-                };
-            }
-            ci = ci.wrapping_add(1);
-        }
-
-        if structural_invalidated {
-            self.rebuild_type_impl_map();
-            self.clear_structural_caches();
-        } else {
-            for (item_id, pd) in &new_type_impls_to_insert {
-                let decl = pd.get();
-                self.type_impl_map.insert(*item_id, &decl);
+            if !Arc::ptr_eq(&snapshot.unit, unit) {
+                let (gone, new) = unit.changes_since(&snapshot.unit);
+                snapshot.unit = Arc::clone(unit);
+                self.take_functions(idx, &gone, &new, &mut changes);
+                self.take_declarations(idx, &gone, &new, &mut changes);
             }
         }
 
-        if crossings_changed {
+        if changes.has_crossing {
             self.rebuild_crossings();
             self.func_cache.clear();
             self.adapter_cache.clear();
         }
-        if structural_invalidated || crossings_changed || others_changed {
+        let stale = self.forget_users(&changes);
+        if changes.has_crossing || changes.has_local {
             return Edits::Many;
         }
-        Edits::Of { functions, statics }
+        Edits::Of {
+            functions: changes.functions,
+            statics: changes.statics,
+            stale,
+        }
     }
 
-    /// Takes a crate's edits if they are only to functions' bodies.
     #[partial]
-    fn sync_bodies(
-        &mut self,
-        units: &[Arc<Parts>],
-        idx: usize,
-        functions: &mut HashSet<u64>,
-    ) -> bool {
-        let (Some(snapshot), Some(unit)) = (self.crates.get_mut(idx), units.get(idx)) else {
-            return false;
-        };
-        let Some(edited) = unit.edited_since(&snapshot.unit) else {
-            return false;
-        };
-        // Another crate may have the same function.
-        if !edited.iter().all(|it| {
-            matches!(self.funcs.get(&it.id().to_bits()), Some(entry) if entry.crate_idx == idx)
-        }) {
-            return false;
+    fn take_functions(&mut self, idx: usize, gone: &Parts, new: &Parts, changes: &mut Changes) {
+        let mut left: HashSet<u64> = HashSet::new();
+        for function in gone.functions() {
+            left.insert(function.id().to_bits());
         }
-        for function in edited {
+        for function in new.functions() {
             let id = function.id().to_bits();
-            if let Some(entry) = self.funcs.get_mut(&id) {
-                entry.crate_gen = self.generation;
-                entry.pf = function.item().clone();
-                functions.insert(id);
+            left.remove(&id);
+            if matches!(self.funcs.get(&id), Some(it) if it.crate_idx == idx && it.pf.is_same(function.item())) {
+                continue;
+            }
+            changes.functions.insert(id);
+            self.funcs.insert(
+                id,
+                FuncEntry {
+                    crate_idx: idx,
+                    crate_gen: self.generation,
+                    name: String::from(function.name().as_str()),
+                    pf: function.item().clone(),
+                },
+            );
+        }
+        for id in left {
+            if matches!(self.funcs.get(&id), Some(it) if it.crate_idx == idx) {
+                self.funcs.remove(&id);
+                changes.functions.insert(id);
             }
         }
-        snapshot.unit = Arc::clone(unit);
-        true
+    }
+
+    #[partial]
+    fn take_declarations(&mut self, idx: usize, gone: &Parts, new: &Parts, changes: &mut Changes) {
+        let mut types: HashMap<u64, &PackedDeclaration> = HashMap::new();
+        let (mut statics, mut locals) = (HashSet::new(), HashSet::new());
+        let (mut old_crossings, mut crossings) = (Vec::new(), Vec::new());
+        for it in gone.declarations() {
+            let id = it.id().to_bits();
+            match it.item().get() {
+                Declaration::Type(_) | Declaration::Impl(_) => {
+                    types.insert(id, it.item());
+                }
+                Declaration::Static(decl) => {
+                    statics.insert(id);
+                    add_crossing(it.id(), &decl, it.item(), &mut old_crossings);
+                }
+                Declaration::ThreadLocal(_) => {
+                    locals.insert(id);
+                }
+            }
+        }
+
+        for it in new.declarations() {
+            let id = it.id().to_bits();
+            let decl = it.item().get();
+            let entries = match &decl {
+                Declaration::Type(_) | Declaration::Impl(_) => {
+                    match types.remove(&id) {
+                        Some(old) if old.is_same(it.item()) => continue,
+                        Some(_) => {
+                            changes.types.insert(id);
+                        }
+                        // One that comes back may not be as it was.
+                        None => {
+                            if self.gone_types.remove(&id) {
+                                changes.types.insert(id);
+                            }
+                        }
+                    }
+                    self.type_impl_map.insert(it.id(), &decl);
+                    continue;
+                }
+                Declaration::Static(decl) => {
+                    statics.remove(&id);
+                    add_crossing(it.id(), decl, it.item(), &mut crossings);
+                    &mut self.statics
+                }
+                Declaration::ThreadLocal(_) => {
+                    locals.remove(&id);
+                    &mut self.locals
+                }
+            };
+            if matches!(entries.get(&id), Some(old) if old.crate_idx == idx && old.pd.is_same(it.item())) {
+                continue;
+            }
+            entries.insert(
+                id,
+                DeclEntry {
+                    crate_idx: idx,
+                    crate_gen: self.generation,
+                    pd: it.item().clone(),
+                },
+            );
+            match decl {
+                Declaration::Static(_) => {
+                    changes.statics.insert(id);
+                }
+                _ => changes.has_local = true,
+            }
+        }
+
+        // The map keeps a type that is gone, but nothing leads there any more.
+        for &id in types.keys() {
+            self.gone_types.insert(id);
+            changes.gone_types.insert(id);
+        }
+        for id in statics {
+            if matches!(self.statics.get(&id), Some(it) if it.crate_idx == idx) {
+                self.statics.remove(&id);
+                changes.statics.insert(id);
+            }
+        }
+        for id in locals {
+            if matches!(self.locals.get(&id), Some(it) if it.crate_idx == idx) {
+                self.locals.remove(&id);
+                changes.has_local = true;
+            }
+        }
+        changes.has_crossing |= !same_crossings(&old_crossings, &crossings);
     }
 
     #[partial]
@@ -1328,6 +1277,7 @@ impl Arm64Incremental {
         let cur_gen = self.generation;
         self.crates.clear();
         self.type_impl_map = ItemMap::new(self.limits);
+        self.gone_types.clear();
         self.funcs.clear();
         self.statics.clear();
         self.locals.clear();
@@ -1339,15 +1289,8 @@ impl Arm64Incremental {
         let mut idx: usize = 0;
         while idx < units.len() {
             if let Some(unit) = units.get(idx) {
-                let mut func_ids = Vec::with_capacity(unit.functions().len());
-                let mut static_ids = Vec::new();
-                let mut local_ids = Vec::new();
-                let mut crossing_pds = Vec::new();
-                let mut type_impl_pds = HashMap::new();
-
                 for f in unit.functions() {
                     let fid = f.id().to_bits();
-                    func_ids.push(fid);
                     self.funcs.insert(
                         fid,
                         FuncEntry {
@@ -1365,10 +1308,8 @@ impl Arm64Incremental {
                     match &decl {
                         Declaration::Type(_) | Declaration::Impl(_) => {
                             self.type_impl_map.insert(d.id(), &decl);
-                            type_impl_pds.insert(id_bits, d.item().clone());
                         }
                         Declaration::Static(st) => {
-                            static_ids.push(id_bits);
                             self.statics.insert(
                                 id_bits,
                                 DeclEntry {
@@ -1382,7 +1323,6 @@ impl Arm64Incremental {
                                     let adapter = foreign::adapter_name(crossing.name().as_str());
                                     let adapter_bits =
                                         object::foreign_id(adapter.as_str()).to_bits();
-                                    crossing_pds.push((adapter_bits, d.item().clone()));
                                     if matches!(crossing.role(), Role::Entry) {
                                         self.entry_adapters
                                             .insert(crossing.function().to_bits(), adapter_bits);
@@ -1393,7 +1333,6 @@ impl Arm64Incremental {
                             }
                         }
                         Declaration::ThreadLocal(_) => {
-                            local_ids.push(id_bits);
                             self.locals.insert(
                                 id_bits,
                                 DeclEntry {
@@ -1408,32 +1347,11 @@ impl Arm64Incremental {
 
                 self.crates.push(CrateSnapshot {
                     unit: Arc::clone(unit),
-                    crate_gen: cur_gen,
-                    func_ids,
-                    static_ids,
-                    local_ids,
-                    crossing_pds,
-                    type_impl_pds,
                 });
             }
             idx = idx.wrapping_add(1);
         }
         self.needs_full_sync = false;
-    }
-
-    #[partial]
-    fn rebuild_type_impl_map(&mut self) {
-        self.type_impl_map = ItemMap::new(self.limits);
-        let mut i: usize = 0;
-        while i < self.crates.len() {
-            if let Some(snap) = self.crates.get(i) {
-                for (&id_bits, pd) in &snap.type_impl_pds {
-                    let decl = pd.get();
-                    self.type_impl_map.insert(ItemId::from_bits(id_bits), &decl);
-                }
-            }
-            i = i.wrapping_add(1);
-        }
     }
 
     #[partial]
@@ -1479,8 +1397,9 @@ impl Arm64Incremental {
         let edits = self.sync_crates(units);
         let keeps_file = matches!(self.os, Arm64Os::Macos);
         if may_patch || keeps_file {
-            if let Some((linked, patches)) =
-                self.patches(&edits, main_crate, foreign_dylibs, dynamic_linker)?
+            // A whole link says what is wrong, if it needs what can't be compiled.
+            if let Ok(Some((linked, patches))) =
+                self.patches(&edits, main_crate, foreign_dylibs, dynamic_linker)
             {
                 let linked = self.linked.insert(linked);
                 return Ok(match &linked.mark {
