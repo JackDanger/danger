@@ -282,6 +282,11 @@ Where one does not hold yet, the gap is a request below.
   fact to a question after 3, 6 or 10 rounds; and a lower limit for each try to drop a fact, a half to a tenth, which makes
   the file of `termination.dg` up to 5% longer.
   Done when finding takes under 10 s and checking under 1 s on an idle machine.
+- **Have every attempt end alike each time.** An attempt that spent its work limit is skipped the next time, as it would
+  end the same way. One cause of another end is gone since `16877dca5`: how much was counted depended on which worker was
+  faster. On that commit the online `soundness` run (53041623730) still had one: `with given facts`, overflow excluded, of
+  `a_budget_with_a_product_is_proved_for_every_price` ended with 0 of 4000000 units left, though it had spent its limit
+  before. That can lose a proof and never make one. Done when the cause is known and gone.
 - **Prove liveness of `termination.dg`, `gzippy_ring.dg`, and `mpmc_queue.dg`.** `eventual.rs` now
   propagates `!Q` and stable `P` into waiting states, instantiates non-empty symbolic process sets in
   `helped()`, prioritizes boolean/literal atoms within `PAIRED`, and `response::eventually` keeps normal
