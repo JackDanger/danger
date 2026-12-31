@@ -22,7 +22,7 @@ pub(crate) fn strip(text: &str) -> Result<String, String> {
             && tokens.spelling(i + 1) == "["
             && matches!(
                 tokens.spelling(i + 2),
-                "requires" | "ensures" | "decreases" | "invariant"
+                "requires" | "ensures" | "decreases" | "invariant" | "fresh"
             )
             && tokens.spelling(i + 3) == "("
         {
@@ -97,7 +97,11 @@ fn snapshot(linked: &Linked) -> Result<BTreeMap<PathBuf, String>, String> {
                 .iter()
                 .position(|p| Path::new(p.get("manifest_path").text()) == dependency)
                 .ok_or("missing workspace dependency")?;
-            manifest += &format!("{}={{path='../p{other}'}}\n", name(dep.get("name").text())?);
+            if let Some(rename) = dep.get("rename").str() {
+                manifest += &format!("{}={{package='{}',path='../p{other}'}}\n", name(rename)?, name(dep.get("name").text())?);
+            } else {
+                manifest += &format!("{}={{path='../p{other}'}}\n", name(dep.get("name").text())?);
+            }
         }
         for (path, text) in &linked.sources {
             let Ok(rel) = path.strip_prefix(root) else {

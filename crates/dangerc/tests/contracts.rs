@@ -351,6 +351,43 @@ fn cargo_contracts_link_external_modules_and_workspace_members() {
 }
 
 #[test]
+fn cargo_contracts_support_imports_reexports_and_renamed_deps() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("contracts-imports");
+    let _ = std::fs::remove_dir_all(&root);
+    let write = |name: &str, text: &str| {
+        let file = root.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("Cargo.toml", "[workspace]\nmembers=['base','mid','app']\nresolver='2'\n");
+    write("base/Cargo.toml", "[package]\nname='base'\nversion='0.1.0'\nedition='2021'\n");
+    write("mid/Cargo.toml", "[package]\nname='mid'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nb={package='base',path='../base'}\n");
+    write("app/Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlayer={package='mid',path='../mid'}\n");
+    write("base/src/lib.rs", "pub mod math;\npub mod ops;\npub use self::math::inc;\n");
+    write("base/src/math.rs", "#[requires(x < 255)] #[ensures(|r| r == x + 1)] pub fn inc(x: u8) -> u8 { x + 1 }");
+    write("base/src/ops.rs", "#[requires(x < 254)] #[ensures(|r| r == x + 2)] pub fn inc2(x: u8) -> u8 { crate::math::inc(crate::math::inc(x)) }");
+    write("mid/src/lib.rs", "pub use b::{inc as step, ops::{self, inc2 as step2}};\n#[requires(x < 255)] #[ensures(|r| r == x + 1)] pub fn via_mid(x: u8) -> u8 { step(x) }\n");
+    write("app/src/lib.rs", "use layer::{step, step2, ops, via_mid};\n#[requires(x < 254)] #[ensures(|r| r == x + 2)] pub fn run_all(x: u8) -> u8 { step2(x) }\n#[requires(x < 255)] #[ensures(|r| r == x + 1)] pub fn run_one(x: u8) -> u8 { step(x) }\n#[requires(x < 254)] #[ensures(|r| r == x + 2)] pub fn run_mod(x: u8) -> u8 { ops::inc2(x) }\n#[requires(x < 255)] #[ensures(|r| r == x + 1)] pub fn run_mid(x: u8) -> u8 { via_mid(x) }\n");
+    let path = root.to_str().unwrap();
+    let (code, out, err) = run(&["check", path, "--prove", "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("\"outcome\":\"settled\""), "{out}");
+    let (code, out, err) = run(&["build", path, "--release", "--contracts"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    write("base/src/math.rs", "#[requires(x < 100)] #[ensures(|r| r == x + 1)] pub fn inc(x: u8) -> u8 { x + 1 }");
+    let (code, out, err) = run(&["check", path, "--prove", "--json"]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    let (code, out, err) = run(&["build", path, "--release", "--contracts"]);
+    assert_ne!(code, 0, "{out}\n{err}");
+    write("base/src/math.rs", "#[requires(x < 255)] #[ensures(|r| r == x + 1)] pub fn inc(x: u8) -> u8 { x + 1 }");
+    write("app/src/lib.rs", "use layer::*;\n#[ensures(|r| r == x)] pub fn id(x: u8) -> u8 { x }\n");
+    let (code, out, err) = run(&["check", path, "--prove"]);
+    assert_eq!(code, 4, "{out}\n{err}");
+    assert!(format!("{out}{err}").contains("glob"), "{out}\n{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn certified_dependency_release_replays_the_locked_source_without_smt() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("certified-{}", std::process::id()));
     for member in ["gate", "client"] {

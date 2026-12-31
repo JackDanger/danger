@@ -238,9 +238,10 @@ Where one does not hold yet, the gap is a request below.
   produce the justified attributes.
 
 - **Extend [Cargo contracts](docs/formal-induction.md#rust-contracts-in-a-cargo-workspace) to imports.**
-  Path-only workspaces now support proof, audit and a checked `build --release --contracts`.
-  Done when renamed imports, selected features, receivers and mixed Rust/model packages
-  preserve the same proof identities and a change to the callee invalidates every caller.
+  Path-only workspaces now support proof, audit, a checked `build --release --contracts`,
+  `use`/`pub use` imports (plain, `as`, grouped, nested, `self`), renamed workspace path
+  dependencies, and `#[fresh(...)]` stripping. Done when selected features, receivers/traits,
+  and mixed Rust/model packages preserve the same proof identities and invalidate callers on callee edits.
 
 - **Linearize repeated calls.** `examples/linear_queue.dg` selects internal labels, binds
   a process index to a sequential action and checks result slots. Each instance represents

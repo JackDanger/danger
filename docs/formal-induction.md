@@ -196,14 +196,17 @@ to `x <= 255` to see the failing call. The JSON report gives each function's
 source file. The audit first requires every function contract to have a proof.
 
 The linker uses offline Cargo metadata and visits all member library and
-binary roots. It understands external modules (`mod m;`), local calls,
-`self`, `super`, `crate` and unrenamed workspace dependency paths. Keep
+binary roots. It understands external modules (`mod m;`), `use` and `pub use`
+imports (plain, aliased with `as`, grouped, nested, and `self`), local calls,
+`self`, `super`, `crate`, and workspace path dependencies including renamed
+dependencies (`alias = { package = "base", path = "../base" }`). Keep
 contracts on plain functions, including callers of functions with
 preconditions. Only contracted bodies are verified. Private visibility,
 Rust typing and borrow checking remain the compiler's job. The linker
-refuses imports, conditional declarations, build scripts, macro items,
-other target kinds and dependencies outside this subset. For a package
-with models under `src/`, check the models separately.
+refuses glob imports (`*`), conflicting duplicate imports, conditional
+declarations, build scripts, macro items, other target kinds and
+dependencies outside this subset. For a package with models under `src/`,
+check the models separately.
 
 The explicit `--contracts` release build takes the same checked snapshot,
 removes contract attributes, and builds an isolated workspace with Cargo's
