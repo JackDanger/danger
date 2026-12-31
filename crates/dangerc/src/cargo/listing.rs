@@ -190,7 +190,8 @@ mod tests {
         earlier = Listing::of_resources(&both_roots, &dir.join("work"), &earlier).unwrap();
         assert!(earlier.folders.values().all(Option::is_some));
 
-        make("crates/sub/assets/sub.txt", "s2");
+        // Another size, as both writes may share a tick of the file system's clock.
+        make("crates/sub/assets/sub.txt", "s10");
         let after = Listing::of_resources(&both_roots, &dir.join("work"), &earlier).unwrap();
         assert_ne!(after.files, earlier.files);
         fs::remove_dir_all(&dir).unwrap();
