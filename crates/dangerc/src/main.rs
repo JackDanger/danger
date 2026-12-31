@@ -2273,13 +2273,15 @@ mod verified_codegen {
         if lines.next() != Some("format 1") {
             return Err("unsupported proof facts".into());
         }
+        let mut seen_extra = BTreeSet::new();
         for line in lines {
             let mut fields = line.split_whitespace();
             let kind = fields.next().ok_or("missing fact")?;
             let name = fields.next().ok_or("missing fact name")?;
+            let is_extra = matches!(kind, "ret_range" | "inbounds_proj" | "param_noalias");
             if !names.contains(name)
-                || (kind == "ret_range" && !eligible.contains(name))
-                || (kind != "ret_range" && !expected.remove(line))
+                || (is_extra && (!eligible.contains(name) || !seen_extra.insert(line)))
+                || (!is_extra && !expected.remove(line))
             {
                 return Err(format!("unexpected or repeated codegen fact `{line}`"));
             }
