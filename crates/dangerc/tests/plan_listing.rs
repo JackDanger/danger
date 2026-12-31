@@ -120,14 +120,19 @@ fn ragged_batches_and_actual_merge_outputs() {
 #[test]
 fn universal_gate_refuses_sample_only_claims() {
     let t = Test::new("symbolic");
-    for (from, to) in [
-        ("== n;", "== 6;"),
-        ("2 + levels", "5"),
-        ("== pages;", "== n;"),
-        ("packed(2)", "packed(1)"),
+    for (from, to, expected_ce) in [
+        ("== n;", "== 6;", "n=0"),
+        ("2 + levels", "5", "levels=4"),
+        ("== pages;", "== n;", "n=2, p=1, pages=1"),
+        ("packed(2)", "packed(1)", "fan-in"),
     ] {
         t.write("executor.dg", &EXECUTOR.replace(from, to));
-        t.run(&[], 4, if to == "packed(1)" { "fan-in" } else { "all_n" });
+        let msg = t.run(
+            &[],
+            4,
+            if to == "packed(1)" { "fan-in" } else { "all_n" },
+        );
+        assert!(msg.contains(expected_ce), "expected {expected_ce}: {msg}");
     }
     t.write(
         "executor.dg",
@@ -138,7 +143,100 @@ fn universal_gate_refuses_sample_only_claims() {
     t.run(&["--all-n"], 0, r#""all_n":true"#);
     t.write("cost.dg", &cost.replace("== n;", "== min(n,3);"));
     t.run(&[], 0, "pass");
-    t.run(&["--all-n"], 4, "all_n");
+    t.run(&["--all-n"], 4, "n=4, w=1");
+}
+
+#[test]
+fn universal_gate_handles_shared_resources_and_affine_bounds() {
+    let t = Test::new("shared-affine");
+    t.write(
+        "executor.dg",
+        "plan shared_listing(w: Width) {\n\
+             listing s3.list, s3.list;\n\
+             items s3.list, s3.load;\n\
+             schedule work_conserving(w);\n\
+         }\n\
+         claim shared_listing_cost over shared_listing {\n\
+             work[s3.list] == 1 + p + n;\n\
+             work[s3.load] == n;\n\
+             depth <= 4;\n\
+             depth[s3.list] <= 3;\n\
+             whenever ready > 0 { active == min(w, ready) }\n\
+         }\n\
+         plan affine_static(a: u64, b: u64, w: Width) {\n\
+             let p1[a] = effect s3.io;\n\
+             let p2[2 * b + 1] = effect s3.io;\n\
+             let done[a] = effect s3.io after p1[i], p2[0];\n\
+             let tail[1] = effect s3.meta after done[*];\n\
+             schedule work_conserving(2 * w);\n\
+         }\n\
+         claim affine_static_cost over affine_static {\n\
+             work[s3.io] == 2 * a + 2 * b + 1;\n\
+             work[s3.meta] == 1;\n\
+             depth <= 3;\n\
+             depth[s3.io] <= 2;\n\
+             whenever ready > 0 { active == min(2 * w, ready) }\n\
+         }\n\
+         executor Store {\n\
+             let sl = shared_listing(2);\n\
+             let af = affine_static(2, 1, 2);\n\
+             gate sl checks shared_listing_cost;\n\
+             gate af checks affine_static_cost;\n\
+             expect [serial] sl => violates shared_listing_cost.active;\n\
+             expect [serial] af => violates affine_static_cost.active;\n\
+         }\n",
+    );
+    t.run(&["--all-n"], 0, r#""all_n":true"#);
+    t.write(
+        "executor.dg",
+        &fs::read_to_string(t.0.join("executor.dg"))
+            .unwrap()
+            .replace("depth[s3.list] <= 3;", "depth[s3.list] <= 2;"),
+    );
+    t.run(&["--all-n"], 4, "depth[s3.list]");
+
+    t.write(
+        "executor.dg",
+        "plan bad_sub(n: u64, w: Width) {\n\
+             let a[(n - 1) + 1] = effect s3.list;\n\
+             schedule work_conserving(w);\n\
+         }\n\
+         claim bad_sub_cost over bad_sub {\n\
+             work[s3.list] == n;\n\
+             depth <= 1;\n\
+             whenever ready > 0 { active == min(w, ready) }\n\
+         }\n\
+         executor Store {\n\
+             let s = bad_sub(2, 2);\n\
+             gate s checks bad_sub_cost;\n\
+             expect [serial] s => violates bad_sub_cost.active;\n\
+         }\n",
+    );
+    t.run(&["--all-n"], 4, "underflow");
+
+    t.write(
+        "executor.dg",
+        "plan dup(n: u64, w: Width) {\n\
+             let x[2] = effect s3.meta;\n\
+             let a[n] = effect s3.list;\n\
+             let b[n] = effect s3.load after a[i], a[*];\n\
+             schedule work_conserving(w);\n\
+         }\n\
+         claim dup_cost over dup {\n\
+             work[s3.meta] == 2;\n\
+             work[s3.list] == n;\n\
+             work[s3.load] == n;\n\
+             depth <= 2;\n\
+             whenever ready > 0 { active == min(w, ready) }\n\
+         }\n\
+         executor Store {\n\
+             let d = dup(0, 2);\n\
+             gate d checks dup_cost;\n\
+             expect [serial] d => violates dup_cost.active;\n\
+         }\n",
+    );
+    let msg = t.run(&["--all-n"], 4, "duplicate dependency");
+    assert!(msg.contains("n=1, w=1"), "{msg}");
 }
 
 #[test]

@@ -230,7 +230,10 @@ fn parametric_plan_families_prove_and_refute_without_materializing() {
 
     f.write("executor.dg", &ROOT.replace(" after list[i]", ""));
     let missing = f.run(&["--prove"], 1, "\"status\":\"broken\"");
-    assert!(missing.contains("cost.paired") && missing.contains("\"counterexample\":{"), "{missing}");
+    assert!(
+        missing.contains("cost.paired") && missing.contains(r#""counterexample":{"n":2,"w":1}"#),
+        "{missing}"
+    );
 
     f.write("executor.dg", &ROOT.replace("load[n]", "load[n + 1]"));
     let card = f.run(&["--prove"], 1, "\"status\":\"broken\"");
@@ -239,19 +242,39 @@ fn parametric_plan_families_prove_and_refute_without_materializing() {
     f.write("cost.dg", &COST.replace("paired load after list;\n", ""));
     f.write("executor.dg", &ROOT.replace("after list[i]", "after list[0]"));
     let oob = f.run(&["--prove"], 1, "\"status\":\"broken\"");
-    assert!(oob.contains("index out of range") && oob.contains("\"n\":0"), "{oob}");
+    assert!(oob.contains("index out of range") && oob.contains(r#""counterexample":{"n":0,"w":1}"#), "{oob}");
 
     f.write("executor.dg", ROOT);
     f.write("cost.dg", &COST.replace("s3.load] == n", "s3.load] == n + 1"));
     let bad_work = f.run(&["--prove"], 1, "\"status\":\"broken\"");
-    assert!(bad_work.contains("cost.work[s3.load]"), "{bad_work}");
+    assert!(
+        bad_work.contains("cost.work[s3.load]")
+            && bad_work.contains(r#""counterexample":{"n":0,"w":1}"#),
+        "{bad_work}"
+    );
+
+    f.write("cost.dg", &COST.replace("s3.load] == n", "s3.load] == min(n, 3)"));
+    let bad_min = f.run(&["--prove"], 1, "\"status\":\"broken\"");
+    assert!(
+        bad_min.contains("cost.work[s3.load]")
+            && bad_min.contains(r#""counterexample":{"n":4,"w":1}"#),
+        "{bad_min}"
+    );
 
     f.write("cost.dg", &COST.replace("depth <= 2", "depth <= 1"));
     let bad_depth = f.run(&["--prove"], 1, "\"status\":\"broken\"");
-    assert!(bad_depth.contains("cost.depth") && bad_depth.contains("\"n\":1"), "{bad_depth}");
+    assert!(
+        bad_depth.contains("cost.depth")
+            && bad_depth.contains(r#""counterexample":{"n":1,"w":1}"#),
+        "{bad_depth}"
+    );
 
     f.write("cost.dg", COST);
     f.write("executor.dg", &ROOT.replace("work_conserving(w)", "work_conserving(w + 1)"));
     let bad_width = f.run(&["--prove"], 1, "\"status\":\"broken\"");
-    assert!(bad_width.contains("cost.width"), "{bad_width}");
+    assert!(
+        bad_width.contains("cost.width")
+            && bad_width.contains(r#""counterexample":{"n":0,"w":1}"#),
+        "{bad_width}"
+    );
 }

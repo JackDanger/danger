@@ -111,41 +111,125 @@ impl Z3 {
     }
 
     fn witness(&mut self, params: &[(String, bool)], prefer: Option<&str>) -> Result<BTreeMap<String, u64>, String> {
-        if !params.is_empty() {
+        if params.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut pushed_prefer = false;
+        if let Some(extra) = prefer {
+            self.send("(push 1)")?;
+            self.send(&format!("(assert {extra})"))?;
+            if matches!(self.check_sat()?, Verdict::Sat) {
+                pushed_prefer = true;
+            } else {
+                self.send("(pop 1)")?;
+                let _ = self.check_sat()?;
+            }
+        }
+        let mut best = self.model_values(params)?;
+        if best.len() < params.len() {
             let small: String = params
                 .iter()
                 .map(|(n, _)| format!("(<= p_{n} 32)"))
                 .collect::<Vec<_>>()
                 .join(" ");
-            if let Some(extra) = prefer {
-                self.send("(push 1)")?;
-                self.send(&format!("(assert {extra})"))?;
-                self.send(&format!("(assert (and {small}))"))?;
-                if matches!(self.check_sat()?, Verdict::Sat) {
-                    let vals = self.model_values(params)?;
-                    self.send("(pop 1)")?;
-                    return Ok(vals);
-                }
-                self.send("(pop 1)")?;
-                self.send("(push 1)")?;
-                self.send(&format!("(assert {extra})"))?;
-                if matches!(self.check_sat()?, Verdict::Sat) {
-                    let vals = self.model_values(params)?;
-                    self.send("(pop 1)")?;
-                    return Ok(vals);
-                }
-                self.send("(pop 1)")?;
-            }
             self.send("(push 1)")?;
             self.send(&format!("(assert (and {small}))"))?;
             if matches!(self.check_sat()?, Verdict::Sat) {
-                let vals = self.model_values(params)?;
-                self.send("(pop 1)")?;
-                return Ok(vals);
+                let candidate = self.model_values(params)?;
+                if candidate.len() == params.len() {
+                    best = candidate;
+                }
             }
             self.send("(pop 1)")?;
         }
-        self.model_values(params)
+        let current_sum = params.iter().try_fold(0u128, |acc, (n, _)| {
+            acc.checked_add(u128::from(*best.get(n)?))
+        });
+        if let Some(mut hi) = current_sum {
+            let min_sum: u128 = params.iter().map(|(_, pos)| u128::from(*pos)).sum();
+            let sum_terms: Vec<String> = params.iter().map(|(n, _)| format!("p_{n}")).collect();
+            let sum_expr = smt_add(&sum_terms);
+            let mut lo = min_sum;
+            let mut exact = true;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                self.send("(push 1)")?;
+                self.send(&format!("(assert (<= {sum_expr} {mid}))"))?;
+                match self.check_sat()? {
+                    Verdict::Sat => {
+                        let candidate = self.model_values(params)?;
+                        self.send("(pop 1)")?;
+                        let cand_sum = params.iter().try_fold(0u128, |acc, (n, _)| {
+                            acc.checked_add(u128::from(*candidate.get(n)?))
+                        });
+                        if let Some(s) = cand_sum {
+                            best = candidate;
+                            hi = s.min(mid);
+                        } else {
+                            exact = false;
+                            break;
+                        }
+                    }
+                    Verdict::Unsat => {
+                        self.send("(pop 1)")?;
+                        lo = mid + 1;
+                    }
+                    Verdict::Unknown(_) => {
+                        self.send("(pop 1)")?;
+                        exact = false;
+                        break;
+                    }
+                }
+            }
+            if exact && params.len() > 1 {
+                self.send("(push 1)")?;
+                self.send(&format!("(assert (= {sum_expr} {hi}))"))?;
+                for (name, pos) in &params[..params.len() - 1] {
+                    let Some(&cur) = best.get(name) else {
+                        break;
+                    };
+                    let mut p_lo = u64::from(*pos);
+                    let mut p_hi = cur;
+                    let mut param_exact = true;
+                    while p_lo < p_hi {
+                        let mid = p_lo + (p_hi - p_lo) / 2;
+                        self.send("(push 1)")?;
+                        self.send(&format!("(assert (<= p_{name} {mid}))"))?;
+                        match self.check_sat()? {
+                            Verdict::Sat => {
+                                let candidate = self.model_values(params)?;
+                                self.send("(pop 1)")?;
+                                if let Some(&v) = candidate.get(name) {
+                                    best = candidate;
+                                    p_hi = v.min(mid);
+                                } else {
+                                    param_exact = false;
+                                    break;
+                                }
+                            }
+                            Verdict::Unsat => {
+                                self.send("(pop 1)")?;
+                                p_lo = mid + 1;
+                            }
+                            Verdict::Unknown(_) => {
+                                self.send("(pop 1)")?;
+                                param_exact = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !param_exact {
+                        break;
+                    }
+                    self.send(&format!("(assert (= p_{name} {p_hi}))"))?;
+                }
+                self.send("(pop 1)")?;
+            }
+        }
+        if pushed_prefer {
+            self.send("(pop 1)")?;
+        }
+        Ok(best)
     }
 }
 
