@@ -351,3 +351,164 @@ fn write_fills_missing_outputs_and_leaves_target_untouched_on_divergence() {
     assert!(text.contains("takes one --trace file"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn spec_vars_and_action_params_of_structs_and_enums_replay_and_check_history() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("replay-typed-spec");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dg = dir.join("typed.dg");
+    std::fs::write(&dg, r#"
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum Mode { Idle, Active(u64) }
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Entry { key: u64, mode: Mode }
+
+spec State {
+    var entry: Entry = Entry { key: 0, mode: Mode::Idle };
+    action set(e: Entry in [Entry { key: 1, mode: Mode::Active(2) }, Entry { key: 2, mode: Mode::Idle }]) {
+        entry = e;
+    }
+    action switch(m in [Mode::Idle, Mode::Active(2)]) when entry.key > 0 {
+        entry.mode = m;
+    }
+    invariant key_small: entry.key <= 2;
+}
+"#).unwrap();
+    let run = |args: &[&str]| {
+        let Output { status, stdout, stderr } = start::danger().args(args).output().expect("danger runs");
+        (status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)))
+    };
+    let ok = dir.join("ok.jsonl");
+    std::fs::write(&ok, concat!(
+        r#"{"action": "set", "args": [{"key": 1, "mode": {"Active": 2}}], "after": {"entry": {"key": 1, "mode": {"Active": 2}}}}"#, "\n",
+        r#"{"action": "switch", "args": ["Idle"], "after": {"entry": {"key": 1, "mode": "Idle"}}}"#, "\n",
+    )).unwrap();
+    let (code, text) = run(&["replay", dg.to_str().unwrap(), "--spec", "State", "--trace", ok.to_str().unwrap()]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("REPLAYED: 2 steps, no divergence"), "{text}");
+
+    let bad_dom = dir.join("bad_dom.jsonl");
+    std::fs::write(&bad_dom, r#"{"action": "set", "args": [{"key": 9, "mode": "Idle"}]}"#).unwrap();
+    let (code, text) = run(&["replay", dg.to_str().unwrap(), "--spec", "State", "--trace", bad_dom.to_str().unwrap()]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("outside its domain"), "{text}");
+
+    let bad_after = dir.join("bad_after.jsonl");
+    std::fs::write(&bad_after, r#"{"action": "set", "args": [{"key": 1, "mode": {"Active": 2}}], "after": {"entry": {"key": 1, "mode": "Idle"}}}"#).unwrap();
+    let (code, text) = run(&["replay", dg.to_str().unwrap(), "--spec", "State", "--trace", bad_after.to_str().unwrap()]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("DIVERGED: line 1: action set: after.entry.mode"), "{text}");
+
+    let hist = dir.join("hist.jsonl");
+    std::fs::write(&hist, concat!(
+        r#"{"id": 1, "action": "set", "args": [{"key": 1, "mode": {"Active": 2}}], "invoke": 1, "complete": 2, "after": {"entry": {"key": 1, "mode": {"Active": 2}}}}"#, "\n",
+        r#"{"id": 2, "action": "switch", "args": ["Idle"], "invoke": 3, "complete": 4, "after": {"entry": {"key": 1, "mode": "Idle"}}}"#, "\n",
+    )).unwrap();
+    let (code, text) = run(&["replay", dg.to_str().unwrap(), "--spec", "State", "--history", hist.to_str().unwrap()]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("LINEARIZABLE"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dg_abstract_mapping_and_cli_override_translate_concrete_states() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("replay-abstract");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dg = dir.join("abs.dg");
+    std::fs::write(&dg, r#"
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct ConcreteSnap { raw_count: u64, flag: bool }
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct ModelView { count: u64, armed: bool }
+
+fn snap_to_model(s: &ConcreteSnap) -> ModelView {
+    ModelView { count: s.raw_count / 2, armed: s.flag }
+}
+
+spec Counter {
+    var count: u64 = 0;
+    var armed: bool = false;
+    action arm() { armed = true; }
+    action tick() when armed && count < 5 { count += 1; }
+    invariant bounded: count <= 5;
+}
+
+abstract Counter(raw: ConcreteSnap) {
+    count: raw.raw_count / 2,
+    armed: raw.flag,
+}
+"#).unwrap();
+    let run = |args: &[&str]| {
+        let Output { status, stdout, stderr } = start::danger().args(args).output().expect("danger runs");
+        (status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)))
+    };
+    let (code, text) = run(&["check", dg.to_str().unwrap(), "--spec", "Counter"]);
+    assert_eq!(code, 0, "{text}");
+
+    let raw_trace = dir.join("raw.jsonl");
+    std::fs::write(&raw_trace, concat!(
+        r#"{"action": "arm", "concrete_before": {"raw_count": 4, "flag": false}, "concrete_after": {"raw_count": 4, "flag": true}}"#, "\n",
+        r#"{"action": "tick", "before": {"raw_count": 4, "flag": true}, "after": {"raw_count": 6, "flag": true}}"#, "\n",
+        r#"{"action": "tick", "after": {"count": 4, "armed": true}}"#, "\n",
+    )).unwrap();
+    let (code, text) = run(&["replay", dg.to_str().unwrap(), "--spec", "Counter", "--trace", raw_trace.to_str().unwrap()]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("REPLAYED: 3 steps, no divergence"), "{text}");
+
+    let bad_trace = dir.join("bad.jsonl");
+    std::fs::write(&bad_trace, r#"{"action": "arm", "concrete_before": {"raw_count": 4, "flag": false}, "concrete_after": {"raw_count": 6, "flag": true}}"#).unwrap();
+    let (code, text) = run(&["replay", dg.to_str().unwrap(), "--spec", "Counter", "--trace", bad_trace.to_str().unwrap()]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("after.count: trace 3, model 2"), "{text}");
+
+    let bad_typo = dir.join("typo.jsonl");
+    std::fs::write(&bad_typo, r#"{"action": "arm", "before": {"raw_typo": 1}}"#).unwrap();
+    let (code, text) = run(&["replay", dg.to_str().unwrap(), "--spec", "Counter", "--trace", bad_typo.to_str().unwrap()]);
+    assert_eq!(code, 4, "{text}");
+
+    let cli_trace = dir.join("cli.jsonl");
+    std::fs::write(&cli_trace, r#"{"action": "arm", "before": {"raw_count": 2, "flag": false}, "after": {"raw_count": 2, "flag": true}}"#).unwrap();
+    let (code, text) = run(&["replay", dg.to_str().unwrap(), "--spec", "Counter", "--abstract", "snap_to_model", "--trace", cli_trace.to_str().unwrap()]);
+    assert_eq!(code, 0, "{text}");
+
+    let hist = dir.join("hist.jsonl");
+    std::fs::write(&hist, concat!(
+        r#"{"id": 1, "action": "arm", "invoke": 1, "complete": 2, "concrete_after": {"raw_count": 0, "flag": true}}"#, "\n",
+        r#"{"id": 2, "action": "tick", "invoke": 3, "complete": 4, "concrete_after": {"raw_count": 2, "flag": true}}"#, "\n",
+    )).unwrap();
+    let (code, text) = run(&["replay", dg.to_str().unwrap(), "--spec", "Counter", "--history", hist.to_str().unwrap()]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("LINEARIZABLE"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invalid_abstract_declarations_are_rejected() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("replay-abstract-bad");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (decl, reason) in [
+        ("abstract Missing(s: Snap) { x: s.v }", "no spec of that name"),
+        ("abstract S(s: Snap) { nope: s.v }", "has no variable `nope`"),
+        ("abstract S(s: Snap) { x: s.v }\nabstract S(s: Snap) { x: s.v }", "two `abstract` mappings"),
+    ] {
+        let dg = dir.join("bad.dg");
+        std::fs::write(&dg, format!(r#"
+struct Snap {{ v: u64 }}
+spec S {{
+    var x: u64 = 0;
+    action inc() {{ x += 1; }}
+}}
+{decl}
+"#)).unwrap();
+        let Output { status, stderr, stdout } = start::danger().args(["check", dg.to_str().unwrap(), "--spec", "S"]).output().expect("danger runs");
+        let text = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
+        assert_ne!(status.code(), Some(0), "{decl}: {text}");
+        assert!(text.contains(reason), "{decl}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

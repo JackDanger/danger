@@ -372,6 +372,22 @@ fn check_predicates(program: &Program) -> Result<()> {
             return Err(Error::at(r.line, format!("spec `{}` has no variable `{extra}`", r.spec)));
         }
     }
+    let mut abs_specs = BTreeSet::new();
+    for abs in &program.abstractions {
+        let Some(spec) = program.specs.iter().find(|s| s.name == abs.spec) else {
+            return Err(Error::at(abs.line, format!("`abstract {}`: no spec of that name", abs.spec)));
+        };
+        if !abs_specs.insert(&abs.spec) {
+            return Err(Error::at(abs.line, format!("two `abstract` mappings for `{}`", abs.spec)));
+        }
+        if abs.fields.is_empty() {
+            return Err(Error::at(abs.line, format!("`abstract {}` must map at least one variable", abs.spec)));
+        }
+        let vars: Vec<&str> = spec.vars.iter().map(|v| v.name.as_str()).collect();
+        if let Some((extra, _)) = abs.fields.iter().find(|(f, _)| !vars.contains(&f.as_str())) {
+            return Err(Error::at(abs.line, format!("`abstract {}`: spec `{}` has no variable `{extra}`", abs.spec, abs.spec)));
+        }
+    }
     for r in &program.spec_refinements {
         let source = r.from.as_deref().unwrap_or_default();
         let Some(spec) = program.specs.iter().find(|s| s.name == r.spec) else {

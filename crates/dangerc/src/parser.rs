@@ -288,6 +288,11 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
                 p.bump();
                 program.specs.push(p.spec(line)?);
             }
+            "abstract" if next_is_ident => {
+                p.expect_attrs_empty(&attrs, "abstract")?;
+                p.bump();
+                program.abstractions.push(p.abstraction(line)?);
+            }
             "refines" if next_is_ident => {
                 p.bump();
                 let mut mapping = p.refines(line)?;
@@ -496,11 +501,22 @@ fn check_expected_verdicts(program: &Program) -> Result<()> {
 const RUST_RESERVED: [&str; 13] = ["abstract", "become", "box", "do", "final", "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield"];
 
 fn reject_reserved_and_v2(tokens: &[Token]) -> Result<()> {
+    let mut depth = 0i32;
     for (i, t) in tokens.iter().enumerate() {
+        if t.is("{") {
+            depth += 1;
+        } else if t.is("}") {
+            depth -= 1;
+        }
         if t.is_ident() && t.text.starts_with("__") {
             return Err(Error::at(t.line, format!("`{}`: names starting with `__` are reserved for the compiler", t.text)));
         }
-        if t.is_ident() && RUST_RESERVED.contains(&t.text.as_str()) {
+        let is_abstract_decl = t.is("abstract")
+            && depth == 0
+            && (i == 0 || matches!(tokens[i - 1].text.as_str(), ";" | "}" | "]"))
+            && tokens.get(i + 1).is_some_and(|n| n.is_ident())
+            && tokens.get(i + 2).is_some_and(|n| n.is("("));
+        if !is_abstract_decl && t.is_ident() && RUST_RESERVED.contains(&t.text.as_str()) {
             return Err(Error::at(
                 t.line,
                 format!("`{0}` is a reserved word of Rust, which the checker and the build compile this file to, so it cannot name a variable or an item. Rename it", t.text),
@@ -1792,6 +1808,27 @@ impl Parser {
             return Err(Error::at(line, format!("spec `{}` has no actions", spec.name)));
         }
         Ok(spec)
+    }
+
+    fn abstraction(&mut self, line: u32) -> Result<Abstraction> {
+        let spec = self.ident()?;
+        self.expect("(")?;
+        let param = self.ident()?;
+        self.expect(":")?;
+        let input_ty = self.until(&[")"])?;
+        if input_ty.is_empty() {
+            return Err(Error::at(line, "expected a type in `abstract SPEC(param: Type) { .. }`"));
+        }
+        self.expect(")")?;
+        self.expect("{")?;
+        let mut fields = Vec::new();
+        while !self.eat("}") {
+            let field = self.ident()?;
+            self.expect(":")?;
+            fields.push((field, self.until(&[",", "}"])?));
+            self.eat(",");
+        }
+        Ok(Abstraction { spec, param, input_ty, fields, line })
     }
 
     fn refines(&mut self, line: u32) -> Result<Refines> {

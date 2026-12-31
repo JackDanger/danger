@@ -33,6 +33,8 @@ pub struct Program {
     pub refinements: Vec<Refines>,
     /// `refines TARGET from SOURCE { .. }`: a spec that refines another spec, checked with `--spec SOURCE`.
     pub spec_refinements: Vec<Refines>,
+    /// `abstract SPEC(param: Type) { var: expr, .. }`: concrete-to-model mapping for `danger replay`.
+    pub abstractions: Vec<Abstraction>,
     pub monitors: Vec<Monitor>,
     pub models: Vec<ModelConfig>,
     pub expectations: Vec<Expectation>,
@@ -555,6 +557,16 @@ pub struct LinearizationPoint {
     pub response: Option<LinearResponse>,
     /// `each`: the process may visit `label` any number of times across a loop.
     pub repeated: bool,
+}
+
+/// `abstract SPEC(param: Type) { var: EXPR, .. }`: maps a concrete snapshot to the spec's variables.
+#[derive(Debug, Clone)]
+pub struct Abstraction {
+    pub spec: String,
+    pub param: String,
+    pub input_ty: Tokens,
+    pub fields: Vec<(String, Tokens)>,
+    pub line: u32,
 }
 
 /// `refines SPEC { var: EXPR, .. }`: maps the program's state to each of the spec's variables.

@@ -112,7 +112,7 @@ fn read_history(file: &str, by: Option<&str>, unbounded: &[String]) -> Vec<(Stri
                 params.iter().zip(domains).map(|(p, domain)| {
                     let look = |obj: Option<&Json>| obj.and_then(|o| o.get(p).or_else(|| o.get(&plain(p)))).cloned();
                     look(j.get("args"))
-                        .or_else(|| look(Some(&j)).filter(|_| !["id", "action", "effect", "args", "invoke", "complete", "outcome", "result", "after", "follows", "pending"].contains(&plain(p).as_str())))
+                        .or_else(|| look(Some(&j)).filter(|_| !["id", "action", "effect", "args", "invoke", "complete", "outcome", "result", "after", "concrete_after", "follows", "pending"].contains(&plain(p).as_str())))
                         .or_else(|| { let r = look(j.get("result")); from_result |= r.is_some(); r })
                         .or_else(|| if !effect && domain { None } else { bad(format!("no value for `{p}` of `{name}`: neither `args`, the op nor its result names it")) })
                 }).collect()
@@ -139,7 +139,10 @@ fn read_history(file: &str, by: Option<&str>, unbounded: &[String]) -> Vec<(Stri
         let group = match by { Some(field) => j.get(field).map(key).unwrap_or_default(), None => String::new() };
         // A result of null says nothing.
         let result = j.get("result").filter(|r| **r != Json::Null).cloned();
-        let after = j.get("after").cloned();
+        let after = match j.get("concrete_after") {
+            Some(v) => Some(abstract_json(v, true).unwrap_or_else(|e| bad(format!("after: {e}")))),
+            None => j.get("after").map(|v| abstract_json(v, false).unwrap_or_else(|e| bad(format!("after: {e}")))),
+        };
         if !effect && result.is_some() && !from_result { bad(format!("`{name}` is an action, which gives no result: bind an `effect` to it that `returns` one, and name the effect")); }
         ops.push((group, HOp { line: n, at: at.clone(), raw, id, effect, name, args, result, after, invoke, complete, pending, follows: Vec::new() }, follows));
     }
@@ -495,7 +498,7 @@ pub(crate) fn effect_states(program: &Program, spec: &Spec, ty: &str) -> String 
 
 /// `hist_action`: the states after an action line of `spec`, one for each value of each parameter the
 /// line leaves out (from its domain), where the guard holds.
-pub(crate) fn action_states(program: &Program, spec: &Spec, ty: &str) -> Result<String, String> {
+pub(crate) fn action_states(program: &Program, spec: &Spec, ty: &str, known: &std::collections::BTreeSet<String>) -> Result<String, String> {
     let lower = spec.name.to_lowercase();
     let mut out = format!("#[allow(unused_variables, unused_mut, unused_parens, unreachable_code)]\nfn hist_action(danger_name: &str, danger_s: &{ty}, danger_args: &[Option<Json>]) -> Result<Vec<{ty}>, String> {{\n    match danger_name {{\n");
     for a in &spec.actions {
@@ -503,7 +506,7 @@ pub(crate) fn action_states(program: &Program, spec: &Spec, ty: &str) -> Result<
         let mut body = String::new();
         let lets: String = spec.vars.iter().map(|v| format!("let {0}: {1} = danger_s.{0}.clone(); ", v.name, render(&v.ty))).collect();
         for (k, (p, domain)) in a.params.iter().enumerate() {
-            let t = crate::spec_proof::param_type(program, spec, a, k, domain).ok_or_else(|| format!("line {}: nothing says the type of the parameter `{p}` of `{}`", a.line, a.name))?;
+            let t = crate::trace_replay::replay_param_type(program, spec, a, k, domain, known).ok_or_else(|| format!("line {}: nothing says the type of the parameter `{p}` of `{}`", a.line, a.name))?;
             let some = format!("J::from_j(j).map_err(|e| format!(\"argument `{p}` of `{0}`: {{e}}\"))?", a.name);
             if domain.is_empty() || crate::parser::effects::given_only(domain) {
                 write!(body, "let danger_v{k}: Vec<{t}> = match &danger_args[{k}] {{ Some(j) => vec![{some}], None => return Err(\"`{p}` of `{0}` has no domain, so the op names it\".into()) }}; ", a.name).unwrap();

@@ -344,10 +344,6 @@ Where one does not hold yet, the gap is a request below.
 - **A fault adversary library.** Done when a fault mode (a lost reply, a late apply with N pending
   slots, a partial S3 DeleteObjects, a session lost mid-step) is declared once and the checker
   builds its queue, where an env now hand-rolls one late slot in fixed words.
-- **Replay traces of every type.** `danger replay` reads integers, bools, arrays, `Vec`, `Option` and
-  tuples from a trace. Done when a spec variable or a parameter of a struct or enum type of the
-  program can be read and compared too (a derived reader for each type), and the abstraction from
-  concrete state to the model's words, now the adapter's own code, can be written in the .dg file.
 - **Resumable and distributed checking.** Done when the state store can spill to more disk or to S3
   and a search resumes after a stop, so that one-fault models are not capped by local disk, and,
   later, when a search can be sharded across machines.

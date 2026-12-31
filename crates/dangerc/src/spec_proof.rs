@@ -400,6 +400,7 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
     out.fairness.clear();
     out.specs.clear();
     out.refinements.clear();
+    out.abstractions.clear();
     out.monitors.clear();
     out.expectations.clear();
     out.contracts.clear();
@@ -426,13 +427,22 @@ pub(crate) fn inits(spec: &Spec) -> String {
 
 /// The state after the action `a`, or the same one where its guard is false.
 pub(crate) fn applied(program: &Program, spec: &Spec, a: &Action, copy: bool) -> Result<(u32, String), String> {
-    let (ty, lower) = (format!("{}State", spec.name), spec.name.to_lowercase());
-    let mut f = format!("#[allow(unused_mut, unused_variables)] fn spec_{lower}_{}({STATE}: {ty}", a.name);
+    let mut types = Vec::with_capacity(a.params.len());
     for (k, (param, domain)) in a.params.iter().enumerate() {
         let Some(ty) = param_type(program, spec, a, k, domain) else {
             return Err(format!("line {}: nothing says the integer type of `{param}` in `{}`: write it, as in `{param}: u64 in {}`", a.line, a.name, render(domain)));
         };
-        write!(f, ", {param}: {ty}").unwrap();
+        types.push(ty);
+    }
+    Ok(applied_with_types(spec, a, copy, &types))
+}
+
+/// [`applied`] using caller-resolved parameter types (including structs, enums, and `bool`).
+pub(crate) fn applied_with_types(spec: &Spec, a: &Action, copy: bool, types: &[String]) -> (u32, String) {
+    let (ty, lower) = (format!("{}State", spec.name), spec.name.to_lowercase());
+    let mut f = format!("#[allow(unused_mut, unused_variables)] fn spec_{lower}_{}({STATE}: {ty}", a.name);
+    for ((param, _), pty) in a.params.iter().zip(types) {
+        write!(f, ", {param}: {pty}").unwrap();
     }
     f.push_str(&format!(") -> {ty} {{ "));
     for v in &spec.vars {
@@ -442,7 +452,7 @@ pub(crate) fn applied(program: &Program, spec: &Spec, a: &Action, copy: bool) ->
     let guard = a.guard.as_ref().map_or_else(|| "true".to_owned(), |g| render(g));
     let vars: Vec<&str> = spec.vars.iter().map(|v| v.name.as_str()).collect();
     write!(f, "if {guard} {{ {} }} {ty} {{ {} }} }}", render(&a.body), vars.join(", ")).unwrap();
-    Ok((a.line, f))
+    (a.line, f)
 }
 
 fn parsed(name: &str, items: &[(u32, String)]) -> Result<Program, String> {

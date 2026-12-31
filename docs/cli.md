@@ -399,17 +399,22 @@ native transports, unbounded queues, and multi-round consensus outside the model
 
 ### Trace replay
 
-`danger replay FILE.dg --trace TRACE.jsonl [--spec S] [--variant V].. [--json]` checks a trace that
-an adapter recorded from the real system, already in the model's words, against the program. Each
+`danger replay FILE.dg --trace TRACE.jsonl [--spec S] [--abstract FN] [--variant V].. [--json]`
+checks a trace that an adapter recorded from the real system against the program. Each
 line is one JSON object. `{"call": "ex_multi", "args": [W, OUT, 3], "result": [..]}` runs a function
 of the program on the arguments and compares what it returns. `{"action": "put", "args": [2],
 "before": {..}, "after": {..}}` takes a step of the spec: it sets the variables `before` names (the
 others keep their values from the steps before, from the spec's first state), checks that each
 argument is in the action's domain and that its guard holds, runs it, and compares the variables
 `after` names. An object compares only the fields it names, and a number may be a `"0x.."` string.
+The concrete-to-model mapping can live in the `.dg` file as
+`abstract S(raw: ConcreteSnap) { var: expr, .. }` (which handles both `"before"`/`"after"` and
+explicit `"concrete_before"`/`"concrete_after"`, as well as `"concrete_after"` in `--history`), or
+be overridden on the command line with `--abstract FN`.
 A value is JSON by its type: an integer, a bool, a `String` or `char` as a string, a `Vec`, array or
 tuple as an array, an `Option` as the value or `null`, a `Result` as `{"Ok": ..}` or `{"Err": ..}`,
-and the program's own structs and enums without generics as a struct's object of its fields (an
+and the program's own structs and enums without generics (including spec variables and action
+parameters) as a struct's object of its fields (an
 array for a tuple struct) and an enum's variant by name (`"Wide"`) or as an object of its name and
 what it holds (`{"Packed": 3}`, `{"Ranged": {"lo": 1, "hi": 2}}`). A parameter may borrow: `&str`,
 `&[T]` and `&T` are read as `String`, `Vec<T>` and `T` (`fixtures/replay/codec.dg`). A function that

@@ -412,15 +412,23 @@ fn replay() {
         let invalid = |why: String| -> ! { println!("INVALID: {at}: {why}"); std::process::exit(4) };
         let args = match j.get("args") { Some(Json::Arr(a)) => a.clone(), None => Vec::new(), Some(_) => invalid("`args` is an array".into()) };
         let (kind, what, done, expected) = if let Some(Json::Str(name)) = j.get("call") {
-            ("call", format!("call {name}"), call(name, &args), j.get("result"))
+            ("call", format!("call {name}"), call(name, &args), j.get("result").cloned())
         } else if let Some(Json::Str(name)) = j.get("action") {
-            if let Some(before) = j.get("before") {
-                set(&mut state, before).unwrap_or_else(|e| invalid(format!("before: {e}")));
+            let (before_j, before_strict) = match j.get("concrete_before") { Some(v) => (Some(v), true), None => (j.get("before"), false) };
+            if let Some(before) = before_j {
+                let before = abstract_json(before, before_strict).unwrap_or_else(|e| invalid(format!("before: {e}")));
+                set(&mut state, &before).unwrap_or_else(|e| invalid(format!("before: {e}")));
             }
             let done = step(&mut state, name, &args).map(|d| match d { Done::Value(_) => Done::Value(view(&state)), refused => refused });
-            ("action", format!("action {name}"), done, j.get("after"))
+            let (after_j, after_strict) = match j.get("concrete_after") { Some(v) => (Some(v), true), None => (j.get("after"), false) };
+            let expected = after_j.map(|a| abstract_json(a, after_strict).unwrap_or_else(|e| invalid(format!("after: {e}"))));
+            ("action", format!("action {name}"), done, expected)
         } else if let Some(Json::Str(name)) = j.get("effect") {
-            ("effect", format!("effect {name}"), effects.step(name, &args, j.get("result"), j.get("before"), j.get("after")), None)
+            let (before_j, before_strict) = match j.get("concrete_before") { Some(v) => (Some(v), true), None => (j.get("before"), false) };
+            let before_v = before_j.map(|b| abstract_json(b, before_strict).unwrap_or_else(|e| invalid(format!("before: {e}"))));
+            let (after_j, after_strict) = match j.get("concrete_after") { Some(v) => (Some(v), true), None => (j.get("after"), false) };
+            let after_v = after_j.map(|a| abstract_json(a, after_strict).unwrap_or_else(|e| invalid(format!("after: {e}"))));
+            ("effect", format!("effect {name}"), effects.step(name, &args, j.get("result"), before_v.as_ref(), after_v.as_ref()), None)
         } else {
             invalid("each line has a string `call`, `action` or `effect`".into())
         };
@@ -430,7 +438,7 @@ fn replay() {
             Err(why) => invalid(why),
             Ok(Done::Refused(why)) => { println!("DIVERGED: {at}: {what}: {why}"); verdict_fail(place, steps) }
             Ok(Done::Value(got)) => {
-                if let Some(d) = expected.and_then(|e| differ(if kind == "call" { "result" } else { "after" }, e, &got)) {
+                if let Some(d) = expected.as_ref().and_then(|e| differ(if kind == "call" { "result" } else { "after" }, e, &got)) {
                     println!("DIVERGED: {at}: {what}: {d}");
                     verdict_fail(place, steps)
                 }
@@ -438,7 +446,7 @@ fn replay() {
                     let Json::Obj(mut fields) = j.clone() else { invalid("each line is a JSON object".into()) };
                     match kind {
                         "call" => if j.get("result").is_none() { fields.push(("result".into(), got)); },
-                        "action" => if j.get("after").is_none() { fields.push(("after".into(), got)); },
+                        "action" => if j.get("after").is_none() && j.get("concrete_after").is_none() { fields.push(("after".into(), got)); },
                         _ => if let Json::Obj(extra) = got {
                             for (k, v) in extra {
                                 if j.get(&k).is_none() { fields.push((k, v)); }
@@ -802,9 +810,93 @@ fn program_types(program: &Program) -> (BTreeSet<String>, String) {
     (known, out)
 }
 
+pub(crate) fn replay_param_type(
+    program: &Program,
+    spec: &Spec,
+    a: &crate::ast::Action,
+    k: usize,
+    domain: &crate::ast::Tokens,
+    known: &BTreeSet<String>,
+) -> Option<String> {
+    if let Some(Some(ty)) = a.types.get(k) {
+        return Some(render(ty));
+    }
+    if let Some(ty) = crate::spec_proof::param_type(program, spec, a, k, domain) {
+        return Some(ty);
+    }
+    for (i, t) in domain.iter().enumerate() {
+        if known.contains(&t.text)
+            && domain.get(i + 1).is_some_and(|next| next.is("::") || next.is("{") || next.is("("))
+        {
+            return Some(t.text.clone());
+        }
+    }
+    if domain.iter().any(|t| t.is("true") || t.is("false")) {
+        return Some("bool".to_string());
+    }
+    let name = a.params[k].0.as_str();
+    let var_type = |id: &str| {
+        spec.vars
+            .iter()
+            .find(|v| v.name == id)
+            .map(|v| render(&v.ty))
+            .filter(|ty| ty == "bool" || known.contains(ty.as_str()))
+    };
+    const OPS: [&str; 4] = ["==", "!=", "=", "+="];
+    for code in a.guard.iter().chain([&a.body]) {
+        for (i, t) in code.iter().enumerate() {
+            if t.text != name {
+                continue;
+            }
+            if i >= 2 && OPS.iter().any(|op| code[i - 1].is(op)) {
+                if let Some(ty) = var_type(&code[i - 2].text) {
+                    return Some(ty);
+                }
+            }
+            if let (Some(op), Some(rhs)) = (code.get(i + 1), code.get(i + 2)) {
+                if OPS.iter().any(|w| op.is(w)) {
+                    if let Some(ty) = var_type(&rhs.text) {
+                        return Some(ty);
+                    }
+                }
+            }
+            if let Some(ty) = fn_arg_known_type(program, code, i, known) {
+                return Some(ty);
+            }
+        }
+    }
+    None
+}
+
+fn fn_arg_known_type(program: &Program, code: &[Token], i: usize, known: &BTreeSet<String>) -> Option<String> {
+    if !code.get(i + 1)?.is(",") && !code[i + 1].is(")") {
+        return None;
+    }
+    let (mut depth, mut place) = (0i32, 0usize);
+    let open = (0..i).rev().find(|&j| {
+        let t = &code[j];
+        depth += i32::from([")", "]", "}"].iter().any(|w| t.is(w))) - i32::from(["(", "[", "{"].iter().any(|w| t.is(w)));
+        place += usize::from(depth == 0 && t.is(","));
+        depth < 0
+    })?;
+    let before = if place == 0 { open + 1 == i } else { code[i - 1].is(",") };
+    let called = code.get(open.checked_sub(1)?).filter(|_t| code[open].is("(") && before)?;
+    let free = open < 2 || (!code[open - 2].is(".") && !code[open - 2].is("::"));
+    let item = program.rust_items.iter().find(|item| free && item.keyword == "fn" && item.name.as_deref() == Some(called.text.as_str()))?;
+    let from = item.body.iter().position(|t| t.is("("))? + 1;
+    let mut depth = 0i32;
+    let to = from + item.body[from..].iter().position(|t| {
+        depth += i32::from(t.is("(")) - i32::from(t.is(")"));
+        depth < 0
+    })?;
+    let param = crate::sugar::split_top(&item.body[from..to], ",").into_iter().nth(place)?;
+    let ty = render(&param[param.iter().position(|t| t.is(":"))? + 1..]);
+    (ty == "bool" || known.contains(&ty)).then_some(ty)
+}
+
 /// The replayer's Rust: the program's functions, the spec as a state and a function per action,
 /// and the dispatch from a trace line to them.
-fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
+fn replayer(program: &Program, spec: Option<&Spec>, abstract_fn: Option<&str>) -> Result<String, String> {
     let mut out = String::from("#![allow(warnings)]\n");
     out.push_str(&crate::gen::functions(program)?);
     // The replayer's own names live in modules of their own, so that none hides one of the program's.
@@ -837,7 +929,13 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
     writeln!(out, "        other => Err(format!(\"the program has no function `{{other}}` that a trace can call (it can: {})\")),\n    }}\n}}", callable.join(", ")).unwrap();
     let state = crate::spec_proof::STATE;
     match spec {
-        None => out.push_str("fn history_main(_: &str, _: &str, _: Option<&str>, _: &[String], _: usize, _: usize) { println!(\"INVALID: a history needs --spec\"); std::process::exit(4) }\nstruct NoSpec;\nfn initial() -> NoSpec { NoSpec }\nfn view(_: &NoSpec) -> Json { Json::Null }\nfn set(_: &mut NoSpec, _: &Json) -> Result<(), String> { Err(\"`before` needs --spec\".into()) }\nfn step(_: &mut NoSpec, name: &str, _: &[Json]) -> Result<Done, String> { Err(format!(\"`action {name}` needs --spec\")) }\n"),
+        None => {
+            if abstract_fn.is_some() {
+                return Err("--abstract requires --spec".into());
+            }
+            out.push_str("fn abstract_json(j: &Json, strict: bool) -> Result<Json, String> { if strict { return Err(\"concrete state requires `abstract SPEC(x: Type) { .. }` in the .dg file or `--abstract FN`\".into()); } Ok(j.clone()) }\n");
+            out.push_str("fn history_main(_: &str, _: &str, _: Option<&str>, _: &[String], _: usize, _: usize) { println!(\"INVALID: a history needs --spec\"); std::process::exit(4) }\nstruct NoSpec;\nfn initial() -> NoSpec { NoSpec }\nfn view(_: &NoSpec) -> Json { Json::Null }\nfn set(_: &mut NoSpec, _: &Json) -> Result<(), String> { Err(\"`before` needs --spec\".into()) }\nfn step(_: &mut NoSpec, name: &str, _: &[Json]) -> Result<Done, String> { Err(format!(\"`action {name}` needs --spec\")) }\n");
+        }
         Some(spec) => {
             let ty = format!("{}State", spec.name);
             let lower = spec.name.to_lowercase();
@@ -845,6 +943,83 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
             spec_mod.push_str(&crate::spec_proof::state(spec, &ty, copy).1.replacen(" struct ", " pub(crate) struct ", 1));
             // Not `initial`, which would hide a function of the program that the spec's first state calls.
             writeln!(spec_mod, "\npub(crate) fn danger_initial() -> {ty} {{ {ty} {{ {} }} }}", crate::spec_proof::inits(spec)).unwrap();
+            if let Some(fname) = abstract_fn {
+                let item = program
+                    .rust_items
+                    .iter()
+                    .find(|i| i.keyword == "fn" && i.name.as_deref() == Some(fname))
+                    .ok_or_else(|| format!("--abstract: the program has no function `{fname}`"))?;
+                let (_, params, _) = signature(&item.body, &known)
+                    .ok_or_else(|| format!("--abstract `{fname}`: parameters and return type must be JSON-readable"))?;
+                let [(in_ty, borrowed)] = params.as_slice() else {
+                    return Err(format!("--abstract `{fname}` must take exactly one parameter, found {}", params.len()));
+                };
+                let pass = if *borrowed { "&danger_in" } else { "danger_in" };
+                let wrap = if spec.vars.len() == 1 {
+                    format!("Ok(Json::Obj(vec![(\"{}\".to_string(), other)]))", spec.vars[0].name)
+                } else {
+                    format!("Err(\"--abstract `{fname}` must return an object/struct for `spec {}`\".into())", spec.name)
+                };
+                writeln!(
+                    out,
+                    "fn abstract_json(j: &Json, _strict: bool) -> Result<Json, String> {{ let danger_in: {in_ty} = J::from_j(j)?; let danger_out = caught(move || super::{fname}({pass})).map_err(|p| format!(\"PANIC {{p}}\"))?; let danger_j = danger_out.to_j(); match danger_j {{ Json::Obj(_) => Ok(danger_j), other => {wrap}, }} }}"
+                )
+                .unwrap();
+            } else if let Some(abs) = program.abstractions.iter().find(|a| a.spec == spec.name) {
+                if !j_type(&abs.input_ty, &known) {
+                    return Err(format!(
+                        "line {}: `abstract {}`: input type `{}` is not JSON-readable",
+                        abs.line,
+                        abs.spec,
+                        render(&abs.input_ty)
+                    ));
+                }
+                let in_ty = render(&abs.input_ty);
+                let struct_fields: Vec<String> = abs
+                    .fields
+                    .iter()
+                    .map(|(f, _)| {
+                        let v = spec
+                            .vars
+                            .iter()
+                            .find(|v| &v.name == f)
+                            .ok_or_else(|| format!("line {}: `abstract {}`: spec `{}` has no variable `{f}`", abs.line, abs.spec, spec.name))?;
+                        Ok(format!("pub {f}: {}", render(&v.ty)))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let assign_fields: Vec<String> = abs
+                    .fields
+                    .iter()
+                    .map(|(f, expr)| format!("{f}: ({})", render(expr)))
+                    .collect();
+                let json_fields: Vec<String> = abs
+                    .fields
+                    .iter()
+                    .map(|(f, _)| format!("(\"{f}\".to_string(), danger_abs.{f}.to_j())"))
+                    .collect();
+                let var_pats: Vec<String> = spec.vars.iter().map(|v| format!("\"{}\"", v.name)).collect();
+                let is_model_key = if var_pats.is_empty() {
+                    "false".to_string()
+                } else {
+                    format!("matches!(k.as_str(), {})", var_pats.join(" | "))
+                };
+                writeln!(
+                    spec_mod,
+                    "pub(crate) struct DangerAbstracted {{ {} }}\n#[allow(unused_variables, unused_parens, clippy::all)]\npub(crate) fn danger_abstract_{lower}({}: &{in_ty}) -> DangerAbstracted {{ DangerAbstracted {{ {} }} }}",
+                    struct_fields.join(", "),
+                    abs.param,
+                    assign_fields.join(", ")
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "fn abstract_json(j: &Json, strict: bool) -> Result<Json, String> {{ match <{in_ty}>::from_j(j) {{ Ok(danger_raw) => {{ let danger_abs = caught(move || super::danger_spec::danger_abstract_{lower}(&danger_raw)).map_err(|p| format!(\"PANIC {{p}}\"))?; Ok(Json::Obj(vec![{}])) }} Err(concrete_err) => {{ if !strict {{ if let Json::Obj(fields) = j {{ if fields.iter().all(|(k, _)| {is_model_key}) {{ return Ok(j.clone()); }} }} }} Err(concrete_err) }} }} }}",
+                    json_fields.join(", ")
+                )
+                .unwrap();
+            } else {
+                out.push_str("fn abstract_json(j: &Json, strict: bool) -> Result<Json, String> { if strict { return Err(\"concrete state requires `abstract SPEC(x: Type) { .. }` in the .dg file or `--abstract FN`\".into()); } Ok(j.clone()) }\n");
+            }
             writeln!(out, "use super::danger_spec::{ty};\nfn initial() -> {ty} {{ super::danger_spec::danger_initial() }}").unwrap();
             let fields: Vec<String> = spec.vars.iter().map(|v| format!("(\"{0}\".to_string(), s.{0}.to_j())", v.name)).collect();
             writeln!(out, "fn view(s: &{ty}) -> Json {{ Json::Obj(vec![{}]) }}", fields.join(", ")).unwrap();
@@ -853,12 +1028,12 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
             // Its own names are prefixed, since an action's parameter may be called `s`, `args` or `now`.
             writeln!(out, "fn step(danger_s: &mut {ty}, danger_name: &str, danger_args: &[Json]) -> Result<Done, String> {{\n    match danger_name {{").unwrap();
             for a in &spec.actions {
-                spec_mod.push_str(&crate::spec_proof::applied(program, spec, a, copy)?.1.replacen("] fn ", "] pub(crate) fn ", 1));
-                spec_mod.push('\n');
                 let mut types = Vec::new();
-                for (k, (_, domain)) in a.params.iter().enumerate() {
-                    types.push(crate::spec_proof::param_type(program, spec, a, k, domain).ok_or_else(|| format!("line {}: nothing says the integer type of a parameter of `{}`", a.line, a.name))?);
+                for (k, (p, domain)) in a.params.iter().enumerate() {
+                    types.push(replay_param_type(program, spec, a, k, domain, &known).ok_or_else(|| format!("line {}: nothing says the type of parameter `{p}` of `{}`: write it, as in `{p}: T in {}`", a.line, a.name, render(domain)))?);
                 }
+                spec_mod.push_str(&crate::spec_proof::applied_with_types(spec, a, copy, &types).1.replacen("] fn ", "] pub(crate) fn ", 1));
+                spec_mod.push('\n');
                 let lets: String = spec.vars.iter().map(|v| format!("let {0}: {1} = {state}.{0}.clone(); ", v.name, render(&v.ty))).collect();
                 let params: String = a.params.iter().zip(&types).map(|((p, _), t)| format!(", {p}: {t}")).collect();
                 let guard = a.guard.as_ref().map_or_else(|| "true".to_string(), |g| render(g));
@@ -868,7 +1043,7 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
                     .params
                     .iter()
                     .filter(|(_, domain)| !domain.is_empty() && !crate::parser::effects::given_only(domain))
-                    .map(|(p, domain)| format!("if !({}).contains(&{p}) {{ return Ok(Done::Refused(format!(\"`{p}` = {{}} is outside its domain `{}`\", {p}))); }} ", render(domain), render(domain).replace('{', "{{").replace('}', "}}")))
+                    .map(|(p, domain)| format!("if !({}).contains(&{p}) {{ return Ok(Done::Refused(format!(\"`{p}` = {{:?}} is outside its domain `{}`\", {p}))); }} ", render(domain), render(domain).replace('{', "{{").replace('}', "}}")))
                     .collect();
                 // A domain may read the spec's variables (`want in f(v)..f(v) + 1`).
                 let read_by: Vec<Token> = a.params.iter().flat_map(|(_, d)| d.iter()).cloned().collect();
@@ -887,7 +1062,7 @@ fn replayer(program: &Program, spec: Option<&Spec>) -> Result<String, String> {
             let names: Vec<&str> = spec.actions.iter().map(|a| a.name.as_str()).collect();
             writeln!(out, "        other => Err(format!(\"`spec {}` has no action `{{other}}` (it has: {})\")),\n    }}\n}}", spec.name, names.join(", ")).unwrap();
             out.push_str(&crate::trace_history::effect_states(program, spec, &ty));
-            out.push_str(&crate::trace_history::action_states(program, spec, &ty)?);
+            out.push_str(&crate::trace_history::action_states(program, spec, &ty, &known)?);
             out.push_str(crate::trace_history::HISTORY);
         }
     }
@@ -982,7 +1157,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
     let args: Vec<String> = options.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     enum WriteMode { InPlace, To(PathBuf) }
     let (mut file, mut traces, mut spec, mut model, mut variants, mut json, mut order, mut write) = (None, Vec::<PathBuf>::new(), None, None, Vec::new(), false, None, None::<WriteMode>);
-    let (mut history, mut searched) = (None::<PathBuf>, Vec::<String>::new());
+    let (mut history, mut searched, mut abstract_fn) = (None::<PathBuf>, Vec::<String>::new(), None::<String>);
     let mut it = args.iter().peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -1008,6 +1183,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
                 searched.extend([arg.clone(), value.clone()]);
             }
             "--spec" => spec = Some(it.next().ok_or("--spec takes the name of a spec")?.clone()),
+            "--abstract" => abstract_fn = Some(it.next().ok_or("--abstract takes the name of a function")?.clone()),
             "--variant" => variants.push(it.next().ok_or("--variant takes a name")?.clone()),
             "--model" => model = Some(it.next().ok_or("--model takes the name of a `model` block")?.clone()),
             "--json" | "--brief" => json = true,
@@ -1019,7 +1195,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
             }
         }
     }
-    let usage = "usage: danger replay FILE.dg --trace TRACE.jsonl [--trace MORE.jsonl].. [--order KEY,..] [--write [OUT.jsonl]] [--spec S] [--model M] [--variant V].. [--json]\n       danger replay FILE.dg --spec S --history HISTORY.jsonl [--by KEY] [--unbounded NAME,..] [--budget N] [--core-tries N] [--model M] [--variant V].. [--json]";
+    let usage = "usage: danger replay FILE.dg --trace TRACE.jsonl [--trace MORE.jsonl].. [--order KEY,..] [--write [OUT.jsonl]] [--spec S] [--abstract FN] [--model M] [--variant V].. [--json]\n       danger replay FILE.dg --spec S --history HISTORY.jsonl [--abstract FN] [--by KEY] [--unbounded NAME,..] [--budget N] [--core-tries N] [--model M] [--variant V].. [--json]";
     let file = file.ok_or(usage)?;
     if traces.is_empty() == history.is_none() {
         return Err(usage.into());
@@ -1056,7 +1232,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> Result<ExitCode, String> {
         Some(name) => Some(program.specs.iter().find(|s| &s.name == name).ok_or_else(|| format!("{file} has no `spec {name}`"))?),
         None => None,
     };
-    let text = replayer(program, chosen).map_err(|why| format!("{file}: {why}"))?;
+    let text = replayer(program, chosen, abstract_fn.as_deref()).map_err(|why| format!("{file}: {why}"))?;
     let dir = source.crate_dir.join("replay");
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     // A history's search runs many steps: it is worth an optimized build.

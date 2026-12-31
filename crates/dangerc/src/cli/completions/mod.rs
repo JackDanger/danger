@@ -82,7 +82,7 @@ fn flags(cmd: &str) -> String {
         "validate-arm64" => "--relink --mir-expectations --strict-symbol --expect-text-sha256 --require-dmb-ish --require-svc --weak --allow-traps --allow-indirect-br --receipt --json".into(),
         "validate-win64" => "--allow-traps --require-mfence-or-lock --expect-text-sha256 --json".into(),
         "sim" => "--seed --seeds --steps --fine --model --spec --variant --fault --write-trace".into(),
-        "replay" => "--trace --spec --variant --json --brief".into(),
+        "replay" => "--trace --spec --abstract --variant --json --brief".into(),
         "new" | "init" => "--rattle --model --go --lib --bin --edition --name --vcs --offline".into(),
         "audit" => "--variant --model --max-states --memory-mb --json --brief --verbose".into(),
         "demo" => "--source --trace".into(),
