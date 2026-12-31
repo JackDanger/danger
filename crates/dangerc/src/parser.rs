@@ -1778,8 +1778,18 @@ impl Parser {
                     self.bump();
                     faults.parse(&self.tokens, &mut self.at, at)?;
                 }
+                "network" => {
+                    self.bump();
+                    network.parse(&self.tokens, &mut self.at, at)?;
+                }
                 "mailbox" => {
                     self.bump();
+                    self.deprecations.push(Deprecation {
+                        line: at,
+                        old: "mailbox".into(),
+                        replacement: "network".into(),
+                        message: "`mailbox` inside a `spec` is deprecated (it collides with `proc ... mailbox<M>`); write `network NAME(msg: Type, peers N, capacity C) ... { .. }`".into(),
+                    });
                     network.parse(&self.tokens, &mut self.at, at)?;
                 }
                 "canonicalize" => {
@@ -1874,8 +1884,8 @@ impl Parser {
             }
         }
         storage.lower(&mut spec)?;
-        faults.lower(&mut spec)?;
-        network.lower(&mut spec)?;
+        faults.lower(&mut spec, &mut self.deprecations)?;
+        network.lower(&mut spec, &mut self.deprecations)?;
         if spec.actions.is_empty() {
             return Err(Error::at(line, format!("spec `{}` has no actions", spec.name)));
         }

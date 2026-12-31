@@ -3448,19 +3448,19 @@ fn fault_adversary_library_handles_multi_pending_late_drop_session_and_partial_d
             fault partial_delete gc(k: u64, capacity 1) {
                 items[k as usize] = 0;
             }
-            action emit(k: u64 in 0..2u64) when can_defer_op() {
-                defer_op(k);
-                if op_pending.len() == 2 && op_pending[0] == 0 && op_pending[1] == 1 {
+            action emit(k: u64 in 0..2u64) when op.can_defer() {
+                op.defer(k);
+                if op.pending.len() == 2 && op.pending[0] == 0 && op.pending[1] == 1 {
                     both_lost = true;
                 }
             }
-            action start_gc() when can_defer_gc() && items[0] == 1 && items[1] == 1 {
-                defer_gc(vec![0u64, 1u64]);
+            action start_gc() when gc.can_defer() && items[0] == 1 && items[1] == 1 {
+                gc.defer(vec![0u64, 1u64]);
             }
             invariant two_pending_safe: !buggy || !both_lost;
             invariant session_bounded: session <= 1;
             invariant partial_delete_ok: !buggy || !(items[0] == 0 && items[1] == 1);
-            cover two_pending: op_pending.len() == 2;
+            cover two_pending: op.pending.len() == 2;
             cover partial_state: items[0] == 0 && items[1] == 1;
         }
         expect [] spec Queue => pass;
@@ -3474,10 +3474,10 @@ fn fault_adversary_library_handles_multi_pending_late_drop_session_and_partial_d
             fault late op(k: u64, capacity 2) budget 2 {
                 let _ = k;
             }
-            action emit(k: u64 in 0..2u64) when can_defer_op() {
-                defer_op(k);
+            action emit(k: u64 in 0..2u64) when op.can_defer() {
+                op.defer(k);
             }
-            invariant ordered: op_pending.len() < 2 || op_pending[0] <= op_pending[1];
+            invariant ordered: op.pending.len() < 2 || op.pending[0] <= op.pending[1];
         }
         expect [] spec Canon => pass;
     "#);
@@ -3623,13 +3623,13 @@ fn declarative_mailbox_disciplines_check_sim_and_replay() {
             r#"
 spec AuthCheck {{
     var bad_from: u64 = 0;
-    mailbox ch(v: bool, peers 2, capacity 1) {flag} byzantine 1 forge in [false, true] {{
+    network ch(v: bool, peers 2, capacity 1) {flag} byzantine 1 forge in [false, true] {{
         if !v {{
             bad_from |= 1u64 << from;
         }}
     }}
     action noop() {{}}
-    invariant authenticated: bad_from & !ch_faulty == 0;
+    invariant authenticated: bad_from & !ch.faulty == 0;
 }}
 "#
         )
@@ -3644,14 +3644,14 @@ spec AuthCheck {{
     assert!(auth_out.contains("pass") || auth_out.contains("ok"), "{auth_out}");
 
     for (decl, reason) in [
-        ("mailbox m(v: bool, peers 0, capacity 1) {}", "positive integer"),
-        ("mailbox m(v: bool, peers 65, capacity 1) {}", "1..=64"),
-        ("mailbox m(v: bool, peers 2, capacity 0) {}", "positive integer"),
-        ("mailbox m(v: bool, peers 2, capacity 1) lossy_before_gst {}", "`lossy_before_gst` requires `partial_sync`"),
-        ("mailbox m(v: bool, peers 2, capacity 1) forge in [false, true] {}", "`forge` requires `byzantine`"),
-        ("mailbox m(v: bool, peers 2, capacity 1) {}\nmailbox m(v: bool, peers 2, capacity 1) {}", "duplicate mailbox"),
-        ("mailbox m(from: bool, peers 2, capacity 1) {}", "reserved"),
-        ("mailbox m(v: bool, peers 2, capacity 1) {}\ninvariant bad: is_faulty_m(0);", "requires `byzantine`"),
+        ("network m(v: bool, peers 0, capacity 1) {}", "positive integer"),
+        ("network m(v: bool, peers 65, capacity 1) {}", "1..=64"),
+        ("network m(v: bool, peers 2, capacity 0) {}", "positive integer"),
+        ("network m(v: bool, peers 2, capacity 1) lossy_before_gst {}", "`lossy_before_gst` requires `partial_sync`"),
+        ("network m(v: bool, peers 2, capacity 1) forge in [false, true] {}", "`forge` requires `byzantine`"),
+        ("network m(v: bool, peers 2, capacity 1) {}\nnetwork m(v: bool, peers 2, capacity 1) {}", "duplicate network"),
+        ("network m(from: bool, peers 2, capacity 1) {}", "reserved"),
+        ("network m(v: bool, peers 2, capacity 1) {}\ninvariant bad: m.is_faulty(0);", "requires `byzantine`"),
     ] {
         p.file("bad_mb.dg", &format!("spec S {{ {decl}\naction tick() {{}} }}"));
         let err = error(p.run(&["check", "bad_mb.dg", "--spec", "S"]));

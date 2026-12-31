@@ -233,17 +233,20 @@ edge where its effect first becomes visible.
   automatically when actions are independent; pass `-- --no-por` to disable it.
 - `fault` declarations inside a `spec` build reusable adversary queues:
   `fault late NAME(elem: Type, capacity N) [budget B] [droppable] { .. }`
-  (canonical sorted queue with `defer_NAME(val)` / `can_defer_NAME()`, generated
-  `apply_NAME` and optional `drop_NAME`),
+  (canonical sorted queue with `NAME.defer(val)`, `NAME.can_defer()`, `NAME.pending`,
+  `NAME.faults`, generated `apply_NAME` and optional `drop_NAME`),
   `fault session NAME [budget B] { .. }` (`NAME_session_lost`), and
   `fault partial_delete NAME(elem: Type, capacity N) [budget B] { .. }`
-  (per-element `partial_NAME` from sorted batches). See
-  [fault_queue.dg](../examples/fault_queue.dg).
-- `mailbox` declarations inside a `spec` generate canonical sorted packet queues
-  and network discipline actions:
-  `mailbox NAME(msg: Type, peers N, capacity C) [rounds R] [partial_sync DELTA] [lossy_before_gst] [authenticated] [byzantine F [forge in DOMAIN]] { .. }`.
-  Use `send_NAME(..)`, `can_send_NAME()`, `has_pending_NAME()`, `max_age_NAME()`,
-  `is_faulty_NAME(id)`, and `faulty_count_NAME()` across actions and claims;
+  (per-element `partial_NAME` from sorted batches). Older flat helpers
+  (`defer_NAME`, `can_defer_NAME`, `NAME_pending`, `NAME_faults`) still work with
+  deprecation warnings. See [fault_queue.dg](../examples/fault_queue.dg).
+- `network` declarations inside a `spec` (deprecating `mailbox` inside `spec`)
+  generate canonical sorted packet queues and network discipline actions:
+  `network NAME(msg: Type, peers N, capacity C) [rounds R] [partial_sync DELTA] [lossy_before_gst] [authenticated] [byzantine F [forge in DOMAIN]] { .. }`.
+  Use `NAME.send(..)`, `NAME.can_send()`, `NAME.has_pending()`, `NAME.max_age()`,
+  `NAME.is_faulty(id)`, `NAME.faulty_count()`, `NAME.pending`, `NAME.stable`,
+  `NAME.faulty`, and `NAME.dropped` across actions and claims (older `verb_NAME`
+  and `NAME_field` spellings still work with deprecation warnings);
   generated actions (`NAME_gst`, `NAME_tick`, `NAME_drop`, `NAME_corrupt`,
   `NAME_forge`, `NAME_deliver`) share the same traces in `danger sim --spec` and
   `danger check --spec --trace`. See

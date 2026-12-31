@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::ast::{Action, Spec, Tokens, Var};
+use crate::ast::{Action, Deprecation, Spec, Tokens, Var};
 use crate::diag::{Error, Result};
 use crate::lexer::{render, Token};
 use crate::sugar::toks;
@@ -79,75 +79,180 @@ fn closing(tokens: &[Token], open: usize, left: &str, right: &str) -> Option<usi
     None
 }
 
-fn rewrite_calls(tokens: &[Token], faults: &[FaultKind]) -> Result<Tokens> {
+fn expand_can_defer(fault: &FaultKind) -> Result<String> {
+    match fault {
+        FaultKind::Late { name, capacity, budget: Some(b), .. }
+        | FaultKind::PartialDelete { name, capacity, budget: Some(b), .. } => {
+            Ok(format!("({name}_pending.len() < {capacity} && {name}_faults < {b})"))
+        }
+        FaultKind::Late { name, capacity, budget: None, .. }
+        | FaultKind::PartialDelete { name, capacity, budget: None, .. } => {
+            Ok(format!("({name}_pending.len() < {capacity})"))
+        }
+        FaultKind::Session { name, .. } => Err(Error::at(
+            fault.line(),
+            format!("`{name}.can_defer()` applies only to `fault late` or `fault partial_delete`"),
+        )),
+    }
+}
+
+fn expand_defer(fault: &FaultKind, arg: &str, line: u32) -> Result<String> {
+    match fault {
+        FaultKind::Late { name, ty, capacity, budget, .. } => {
+            let ty_s = render(ty);
+            let (cond, bump) = match budget {
+                Some(b) => (
+                    format!("{name}_pending.len() < {capacity} && {name}_faults < {b}"),
+                    format!("{name}_faults += 1; "),
+                ),
+                None => (format!("{name}_pending.len() < {capacity}"), String::new()),
+            };
+            Ok(format!(
+                "{{ if {cond} {{ let __ev: {ty_s} = ({arg}); let __pos = {name}_pending.partition_point(|__x| *__x < __ev); {name}_pending.insert(__pos, __ev); {bump}}} }}"
+            ))
+        }
+        FaultKind::PartialDelete { name, ty, capacity, budget, .. } => {
+            let ty_s = render(ty);
+            let (cond, bump) = match budget {
+                Some(b) => (
+                    format!("!__batch.is_empty() && {name}_pending.len() < {capacity} && {name}_faults < {b}"),
+                    format!("{name}_faults += 1; "),
+                ),
+                None => (
+                    format!("!__batch.is_empty() && {name}_pending.len() < {capacity}"),
+                    String::new(),
+                ),
+            };
+            Ok(format!(
+                "{{ let mut __batch: Vec<{ty_s}> = ({arg}); if {cond} {{ __batch.sort(); let __pos = {name}_pending.partition_point(|__x| *__x < __batch); {name}_pending.insert(__pos, __batch); {bump}}} }}"
+            ))
+        }
+        FaultKind::Session { name, .. } => Err(Error::at(
+            line,
+            format!("`{name}.defer(..)` applies only to `fault late` or `fault partial_delete`"),
+        )),
+    }
+}
+
+fn rewrite_calls(tokens: &[Token], faults: &[FaultKind], deprecations: &mut Vec<Deprecation>) -> Result<Tokens> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0;
     while i < tokens.len() {
         let t = &tokens[i];
-        if t.is_ident() && tokens.get(i + 1).is_some_and(|n| n.is("(")) {
+        let qualified = i > 0 && (tokens[i - 1].is(".") || tokens[i - 1].is("::"));
+        if !qualified && t.is_ident() && tokens.get(i + 1).is_some_and(|n| n.is(".")) && tokens.get(i + 2).is_some_and(Token::is_ident) {
+            if let Some(fault) = faults.iter().find(|f| f.name() == t.text) {
+                let name = fault.name();
+                let member = tokens[i + 2].text.as_str();
+                if tokens.get(i + 3).is_some_and(|n| n.is("(")) {
+                    let close = closing(tokens, i + 3, "(", ")").ok_or_else(|| Error::at(t.line, "unclosed `(`"))?;
+                    let expanded = match member {
+                        "can_defer" => {
+                            if close != i + 4 {
+                                return Err(Error::at(t.line, format!("`{name}.can_defer()` takes no arguments")));
+                            }
+                            expand_can_defer(fault)?
+                        }
+                        "defer" => {
+                            let inner = rewrite_calls(&tokens[i + 4..close], faults, deprecations)?;
+                            expand_defer(fault, &render(&inner), t.line)?
+                        }
+                        other => {
+                            return Err(Error::at(
+                                t.line,
+                                format!("unknown fault method `{name}.{other}()`: expected can_defer or defer"),
+                            ));
+                        }
+                    };
+                    out.extend(toks(&expanded, t.line));
+                    i = close + 1;
+                    continue;
+                }
+                let field = match member {
+                    "pending" => match fault {
+                        FaultKind::Late { .. } | FaultKind::PartialDelete { .. } => format!("{name}_pending"),
+                        FaultKind::Session { .. } => {
+                            return Err(Error::at(t.line, format!("`{name}.pending` applies only to `fault late` or `fault partial_delete`")));
+                        }
+                    },
+                    "faults" => {
+                        let has_budget = match fault {
+                            FaultKind::Late { budget, .. }
+                            | FaultKind::Session { budget, .. }
+                            | FaultKind::PartialDelete { budget, .. } => budget.is_some(),
+                        };
+                        if !has_budget {
+                            return Err(Error::at(t.line, format!("`{name}.faults` requires `budget` on fault `{name}`")));
+                        }
+                        format!("{name}_faults")
+                    }
+                    other => {
+                        return Err(Error::at(
+                            t.line,
+                            format!("unknown fault member `{name}.{other}`: expected can_defer, defer, pending, or faults"),
+                        ));
+                    }
+                };
+                out.extend(toks(&field, t.line));
+                i += 3;
+                continue;
+            }
+        }
+        if !qualified && t.is_ident() && tokens.get(i + 1).is_some_and(|n| n.is("(")) {
             if let Some(fault) = faults.iter().find(|f| t.text == format!("can_defer_{}", f.name())) {
                 let close = closing(tokens, i + 1, "(", ")").ok_or_else(|| Error::at(t.line, "unclosed `(`"))?;
                 if close != i + 2 {
                     return Err(Error::at(t.line, format!("`can_defer_{}()` takes no arguments", fault.name())));
                 }
-                let expr = match fault {
-                    FaultKind::Late { name, capacity, budget: Some(b), .. }
-                    | FaultKind::PartialDelete { name, capacity, budget: Some(b), .. } => {
-                        format!("({name}_pending.len() < {capacity} && {name}_faults < {b})")
-                    }
-                    FaultKind::Late { name, capacity, budget: None, .. }
-                    | FaultKind::PartialDelete { name, capacity, budget: None, .. } => {
-                        format!("({name}_pending.len() < {capacity})")
-                    }
-                    FaultKind::Session { name, .. } => {
-                        return Err(Error::at(t.line, format!("`can_defer_{name}()` applies only to `fault late` or `fault partial_delete`")));
-                    }
-                };
+                deprecations.push(Deprecation {
+                    line: t.line,
+                    old: format!("can_defer_{}()", fault.name()),
+                    replacement: format!("{}.can_defer()", fault.name()),
+                    message: format!("`can_defer_{}()` is deprecated; write `{}.can_defer()`", fault.name(), fault.name()),
+                });
+                let expr = expand_can_defer(fault)?;
                 out.extend(toks(&expr, t.line));
                 i = close + 1;
                 continue;
             }
             if let Some(fault) = faults.iter().find(|f| t.text == format!("defer_{}", f.name())) {
                 let close = closing(tokens, i + 1, "(", ")").ok_or_else(|| Error::at(t.line, "unclosed `(`"))?;
-                let inner = rewrite_calls(&tokens[i + 2..close], faults)?;
-                let arg = render(&inner);
-                let stmt = match fault {
-                    FaultKind::Late { name, ty, capacity, budget, .. } => {
-                        let ty_s = render(ty);
-                        let (cond, bump) = match budget {
-                            Some(b) => (
-                                format!("{name}_pending.len() < {capacity} && {name}_faults < {b}"),
-                                format!("{name}_faults += 1; "),
-                            ),
-                            None => (format!("{name}_pending.len() < {capacity}"), String::new()),
-                        };
-                        format!(
-                            "{{ if {cond} {{ let __ev: {ty_s} = ({arg}); let __pos = {name}_pending.partition_point(|__x| *__x < __ev); {name}_pending.insert(__pos, __ev); {bump}}} }}"
-                        )
-                    }
-                    FaultKind::PartialDelete { name, ty, capacity, budget, .. } => {
-                        let ty_s = render(ty);
-                        let (cond, bump) = match budget {
-                            Some(b) => (
-                                format!("!__batch.is_empty() && {name}_pending.len() < {capacity} && {name}_faults < {b}"),
-                                format!("{name}_faults += 1; "),
-                            ),
-                            None => (
-                                format!("!__batch.is_empty() && {name}_pending.len() < {capacity}"),
-                                String::new(),
-                            ),
-                        };
-                        format!(
-                            "{{ let mut __batch: Vec<{ty_s}> = ({arg}); if {cond} {{ __batch.sort(); let __pos = {name}_pending.partition_point(|__x| *__x < __batch); {name}_pending.insert(__pos, __batch); {bump}}} }}"
-                        )
-                    }
-                    FaultKind::Session { name, .. } => {
-                        return Err(Error::at(t.line, format!("`defer_{name}(..)` applies only to `fault late` or `fault partial_delete`")));
-                    }
-                };
+                deprecations.push(Deprecation {
+                    line: t.line,
+                    old: format!("defer_{}(..)", fault.name()),
+                    replacement: format!("{}.defer(..)", fault.name()),
+                    message: format!("`defer_{}(..)` is deprecated; write `{}.defer(..)`", fault.name(), fault.name()),
+                });
+                let inner = rewrite_calls(&tokens[i + 2..close], faults, deprecations)?;
+                let stmt = expand_defer(fault, &render(&inner), t.line)?;
                 out.extend(toks(&stmt, t.line));
                 i = close + 1;
                 continue;
+            }
+        }
+        if !qualified && t.is_ident() {
+            for fault in faults {
+                let name = fault.name();
+                let (has_pending, has_budget) = match fault {
+                    FaultKind::Late { budget, .. } | FaultKind::PartialDelete { budget, .. } => (true, budget.is_some()),
+                    FaultKind::Session { budget, .. } => (false, budget.is_some()),
+                };
+                let replacement = if has_pending && t.text == format!("{name}_pending") {
+                    Some(format!("{name}.pending"))
+                } else if has_budget && t.text == format!("{name}_faults") {
+                    Some(format!("{name}.faults"))
+                } else {
+                    None
+                };
+                if let Some(rep) = replacement {
+                    deprecations.push(Deprecation {
+                        line: t.line,
+                        old: t.text.clone(),
+                        replacement: rep.clone(),
+                        message: format!("`{}` is deprecated; write `{rep}`", t.text),
+                    });
+                    break;
+                }
             }
         }
         out.push(t.clone());
@@ -259,7 +364,7 @@ impl Faults {
         Ok(())
     }
 
-    pub(super) fn lower(&self, spec: &mut Spec) -> Result<()> {
+    pub(super) fn lower(&self, spec: &mut Spec, deprecations: &mut Vec<Deprecation>) -> Result<()> {
         if self.items.is_empty() {
             return Ok(());
         }
@@ -273,12 +378,20 @@ impl Faults {
         }
         for action in &mut spec.actions {
             for (_, dom) in &mut action.params {
-                *dom = rewrite_calls(dom, &self.items)?;
+                *dom = rewrite_calls(dom, &self.items, deprecations)?;
             }
             if let Some(guard) = &mut action.guard {
-                *guard = rewrite_calls(guard, &self.items)?;
+                *guard = rewrite_calls(guard, &self.items, deprecations)?;
             }
-            action.body = rewrite_calls(&action.body, &self.items)?;
+            action.body = rewrite_calls(&action.body, &self.items, deprecations)?;
+        }
+        for inv in spec.invariants.iter_mut().chain(&mut spec.lemmas).chain(&mut spec.covers) {
+            inv.expr = rewrite_calls(&inv.expr, &self.items, deprecations)?;
+        }
+        for prop in &mut spec.properties {
+            for part in prop.formula.parts_mut() {
+                *part = rewrite_calls(part, &self.items, deprecations)?;
+            }
         }
         let ensure_var = |name: &str, line: u32| -> Result<()> {
             if existing_vars.contains(name) {
@@ -316,7 +429,7 @@ impl Faults {
                     }
                     let apply_name = format!("apply_{name}");
                     ensure_action(&apply_name, *line)?;
-                    let apply_body = format!("let {elem}: {ty_s} = {pending_var}.remove(idx); {{ {} }}", render(body));
+                    let apply_body = format!("let {elem}: {ty_s} = {pending_var}.remove(idx); {{ {} }}", render(&rewrite_calls(body, &self.items, deprecations)?));
                     spec.actions.push(Action {
                         name: apply_name,
                         fair: None,
@@ -356,10 +469,10 @@ impl Faults {
                             });
                             (
                                 Some(toks(&format!("{fv} < {b}"), *line)),
-                                format!("{fv} += 1; {{ {} }}", render(body)),
+                                format!("{fv} += 1; {{ {} }}", render(&rewrite_calls(body, &self.items, deprecations)?)),
                             )
                         }
-                        None => (None, render(body)),
+                        None => (None, render(&rewrite_calls(body, &self.items, deprecations)?)),
                     };
                     spec.actions.push(Action {
                         name: action_name,
@@ -394,7 +507,7 @@ impl Faults {
                     ensure_action(&partial_name, *line)?;
                     let partial_body = format!(
                         "let {elem}: {ty_s} = {pending_var}[idx].remove(take); if {pending_var}[idx].is_empty() {{ {pending_var}.remove(idx); }} {{ {} }}",
-                        render(body)
+                        render(&rewrite_calls(body, &self.items, deprecations)?)
                     );
                     spec.actions.push(Action {
                         name: partial_name,
