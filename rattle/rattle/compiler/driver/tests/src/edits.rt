@@ -5,7 +5,8 @@
 //! Edits after which a session once differed from a clean build.
 
 use codegen::Unit;
-use driver::{Session, Tests};
+use base::ItemId;
+use driver::{Key, Session, Tests};
 use engine::Mode;
 use files::Memory;
 use limits::{CompilationConfig, EffortConfig};
@@ -1567,6 +1568,56 @@ fn a_rust_traits_associated_types_and_constants_update_in_place() {
             }
             let shown = |it: &mut Session| it.interface(&pool).expect("it resolves").to_bytes();
             assert!(shown(&mut session) == shown(&mut fresh), "the interface of {text}");
+        }
+    }
+}
+
+/// Such a module has settings and globs of its own, which say nothing about those that were there before.
+#[test]
+fn a_module_that_comes_or_goes_leaves_the_other_bodies() {
+    let pool = Pool::new(1);
+    let kept = "pub fn kept(x: u32) -> u32 { let y = x; y } pub struct Own(pub u32); impl Own { pub fn get(&self) -> u32 { self.0 } }";
+    let far = "use super::*; pub fn far(own: &inner::Own) -> u32 { own.get() }";
+    let (alone, with_far) = (
+        "#![dialect(Rust)] pub mod inner; pub fn top(x: u32) -> u32 { inner::kept(x) }",
+        "#![dialect(Rust)] pub mod inner; pub mod far; pub fn top(x: u32) -> u32 { inner::kept(x) }",
+    );
+    let inline = "#![dialect(Rust)] pub mod inner; pub mod near { pub use super::inner::*; pub fn near(x: u32) -> u32 { kept(x) } } pub fn top(x: u32) -> u32 { inner::kept(x) }";
+    let mut session = open(Mode::Incremental);
+    for (index, root) in [alone, with_far, alone, inline, with_far, inline, alone].iter().enumerate() {
+        let mut files = Memory::new();
+        files.insert(ROOT, root.as_bytes().to_vec());
+        files.insert("src/inner.rs", kept.as_bytes().to_vec());
+        files.insert("src/far.rs", far.as_bytes().to_vec());
+        let clean = build(&mut open(Mode::OneShot), &files);
+        assert_eq!(build(&mut session, &files), clean, "{root}");
+        clean.expect("it compiles");
+        let kept = ItemId::root("std").child("inner").child("kept");
+        let is_again = session.executed().contains(&Key::Mir(kept));
+        assert_eq!(is_again, index == 0, "{root}");
+    }
+}
+
+/// A glob of an enum then brings what the module's own glob does.
+#[test]
+fn an_enum_becomes_a_module_that_a_glob_opens() {
+    let user = "use crate::inner::Names::*; fn first() -> u32 { 1 } pub fn asks() -> u32 { first() }";
+    let mut session = open(Mode::Incremental);
+    for (inner, does_compile) in [
+        ("pub enum Names { Second } pub mod others { pub fn third() -> u32 { 3 } }", true),
+        ("pub mod Names { pub use super::others::*; } pub mod others { pub fn third() -> u32 { 3 } }", true),
+        ("pub enum Names { Second } pub mod others { pub fn third() -> u32 { 3 } }", true),
+        ("pub mod Names { pub use super::others::*; } pub mod others { pub fn first() -> u32 { 3 } }", true),
+        ("pub enum Names { Second } pub mod others { pub fn first() -> u32 { 3 } }", true),
+    ] {
+        for user in [user, "use crate::inner::Names::*; pub fn asks() -> u32 { first() }", user] {
+            let mut files = Memory::new();
+            files.insert(ROOT, b"#![dialect(Rust)] pub mod inner; pub mod user;".to_vec());
+            files.insert("src/inner.rs", inner.as_bytes().to_vec());
+            files.insert("src/user.rs", user.as_bytes().to_vec());
+            let clean = build(&mut open(Mode::OneShot), &files);
+            assert_eq!(build(&mut session, &files), clean, "{inner} {user}");
+            assert!(clean.is_ok() == does_compile || user.len() < 65, "{inner} {user}");
         }
     }
 }
