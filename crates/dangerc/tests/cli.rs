@@ -3086,6 +3086,34 @@ fn a_recorded_check_carries_through_a_scenario_it_never_runs() {
 }
 
 #[test]
+fn a_recorded_proof_carries_through_a_function_the_prover_never_read() {
+    let p = Project::new("record-calls-prove");
+    let program = "variant bug;\nfn step_a(x: u64) -> u64 { x + 1 }\nfn step_b(x: u64) -> u64 { x + 2 }\n\
+                   fn step_of(x: u64) -> u64 { if bug { step_b(x) } else { step_a(x) } }\n\
+                   spec S {\n    var x: u64 = 0;\n    action go() when x < 3 { x = step_of(x); }\n    invariant small: x <= 3;\n}\n";
+    p.file("t.dg", program);
+    let out = p.run(&["prove", "t.dg", "--spec", "S", "--cases", "--record-calls", "a.calls"]);
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let sidecar = fs::read_to_string(p.0.join("a.calls")).unwrap();
+    assert!(sidecar.contains("\nmode prove\n") && sidecar.contains("called step_a ") && !sidecar.contains("called step_b "), "{sidecar}");
+    let carries = |sidecar: &str, text: &str| {
+        p.file("e.dg", text);
+        let out = p.run(&["digest", "--carry", sidecar, "e.dg"]);
+        assert!(matches!(out.status.code(), Some(0 | 1)), "{}", String::from_utf8_lossy(&out.stderr));
+        out.status.success()
+    };
+    assert!(carries("a.calls", &program.replace("x + 2 }", "x + 9 }")), "prover never read step_b");
+    assert!(!carries("a.calls", &program.replace("x + 1 }", "x + 9 }")), "prover read step_a");
+
+    let check_prove = p.run(&["check", "t.dg", "--spec", "S", "--prove", "--record-calls", "c.calls"]);
+    assert!(check_prove.status.success(), "{}{}", String::from_utf8_lossy(&check_prove.stdout), String::from_utf8_lossy(&check_prove.stderr));
+    let sidecar2 = fs::read_to_string(p.0.join("c.calls")).unwrap();
+    assert!(sidecar2.contains("\nmode prove\n") && sidecar2.contains("called step_a ") && !sidecar2.contains("called step_b "), "{sidecar2}");
+    assert!(carries("c.calls", &program.replace("x + 2 }", "x + 9 }")));
+    assert!(!carries("c.calls", &program.replace("x + 1 }", "x + 9 }")));
+}
+
+#[test]
 fn linearization_matches_the_worker_identity_and_result_at_the_label() {
     let p = Project::new("linear_queue");
     p.file("queue.dg", include_str!("../../../examples/linear_queue.dg"));

@@ -66,6 +66,7 @@ pub(super) fn analyze_with_smt(
             })
             .collect();
     };
+    crate::slice::record_ran();
     if program.invariants.is_empty() {
         return vec![Finding::error(module, "unbounded", None, "--prove requires a state invariant")];
     }

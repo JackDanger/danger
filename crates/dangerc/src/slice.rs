@@ -68,6 +68,37 @@ pub fn recording() -> bool {
     std::env::var_os(CALLS_ENV).is_some_and(|v| !v.is_empty())
 }
 
+fn record_line(line: &str) {
+    use std::io::Write;
+    static RECORDED: std::sync::Mutex<Option<(std::ffi::OsString, BTreeSet<String>)>> = std::sync::Mutex::new(None);
+    let Some(path) = std::env::var_os(CALLS_ENV).filter(|v| !v.is_empty()) else { return };
+    let mut guard = RECORDED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = match guard.as_mut() {
+        Some((p, set)) if *p == path => set,
+        _ => {
+            *guard = Some((path.clone(), BTreeSet::new()));
+            &mut guard.as_mut().unwrap().1
+        }
+    };
+    if !state.insert(line.to_owned()) {
+        return;
+    }
+    let _ = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| writeln!(f, "{line}"));
+}
+
+pub fn record_ran() {
+    record_line("@ran");
+}
+
+pub fn record_call(name: &str) {
+    record_line(name);
+    if let Some((_, tail)) = name.rsplit_once("::") {
+        if !tail.is_empty() {
+            record_line(tail);
+        }
+    }
+}
+
 /// The code that records calls, for a checker of `count` functions.
 pub fn recorder(count: usize) -> String {
     format!(
@@ -380,7 +411,7 @@ pub fn slice(pieces: &[Piece], claim: &str, sel: &Selection) -> Result<Slice, St
     let folds = sel.fold && sel.mode == Mode::Check && sel.spec.is_some() && !pieces.iter().any(|p| matches!(p.kind.as_str(), "proc" | "machine"));
     let folded_pieces;
     let pieces = if folds {
-        folded_pieces = fold_pieces(pieces, &consts_of(pieces, sel));
+        folded_pieces = fold_spec_pieces(pieces, sel);
         &folded_pieces[..]
     } else {
         pieces
@@ -564,14 +595,47 @@ pub fn slice(pieces: &[Piece], claim: &str, sel: &Selection) -> Result<Slice, St
 // ---------------------------------------------------------------------------------------------
 
 /// A value the fold knows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Val {
     Int(u128),
     Bool(bool),
 }
 
+const MAX_DOM: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Dom {
+    Empty,
+    Finite(BTreeSet<Val>),
+    Top,
+}
+
+impl Dom {
+    fn join(&mut self, other: &Self) {
+        match (&mut *self, other) {
+            (_, Self::Empty) | (Self::Top, _) => {}
+            (_, Self::Top) => *self = Self::Top,
+            (Self::Empty, Self::Finite(s)) => *self = Self::Finite(s.clone()),
+            (Self::Finite(a), Self::Finite(b)) => {
+                a.extend(b.iter().copied());
+                if a.len() > MAX_DOM {
+                    *self = Self::Top;
+                }
+            }
+        }
+    }
+
+    fn as_finite(&self) -> Option<&BTreeSet<Val>> {
+        match self {
+            Self::Finite(s) if !s.is_empty() => Some(s),
+            _ => None,
+        }
+    }
+}
+
 /// The names a fold may replace by their value.
 type Consts = HashMap<String, Val>;
+type Doms = HashMap<String, BTreeSet<Val>>;
 
 fn int_literal(text: &str) -> Option<u128> {
     let t: String = text.chars().filter(|c| *c != '_').collect();
@@ -782,8 +846,98 @@ fn evaluate(tokens: &[Token], consts: &Consts) -> Option<Val> {
     (p.at == tokens.len()).then_some(v)
 }
 
+fn strip_parens(mut tokens: &[Token]) -> &[Token] {
+    while tokens.len() >= 2 && tokens[0].is("(") && past_group(tokens, 0) == tokens.len() {
+        tokens = &tokens[1..tokens.len() - 1];
+    }
+    tokens
+}
+
+fn eval_over_doms(tokens: &[Token], consts: &Consts, doms: &Doms) -> Option<BTreeSet<Val>> {
+    if let Some(v) = evaluate(tokens, consts) {
+        return Some(BTreeSet::from([v]));
+    }
+    if doms.is_empty() {
+        return None;
+    }
+    let stripped = strip_parens(tokens);
+    if let [t] = stripped {
+        if t.is_ident() {
+            return doms.get(&t.text).filter(|s| !s.is_empty()).cloned();
+        }
+    }
+    let mut vars: Vec<String> = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if t.is_ident() && !matches!(t.text.as_str(), "true" | "false") && doms.contains_key(&t.text) && !consts.contains_key(&t.text) {
+            let before = i.checked_sub(1).map(|j| &tokens[j]);
+            if before.is_some_and(|b| b.is(".") || b.is("::")) {
+                return None;
+            }
+            if !vars.contains(&t.text) {
+                vars.push(t.text.clone());
+            }
+        }
+    }
+    if vars.is_empty() || vars.len() > 2 {
+        return None;
+    }
+    let product: usize = vars.iter().try_fold(1usize, |acc, v| acc.checked_mul(doms[v].len()))?;
+    if product == 0 || product > MAX_DOM {
+        return None;
+    }
+    let mut out = BTreeSet::new();
+    let mut env = consts.clone();
+    match vars.as_slice() {
+        [v0] => {
+            for &val0 in &doms[v0] {
+                env.insert(v0.clone(), val0);
+                out.insert(evaluate(tokens, &env)?);
+            }
+        }
+        [v0, v1] => {
+            for &val0 in &doms[v0] {
+                env.insert(v0.clone(), val0);
+                for &val1 in &doms[v1] {
+                    env.insert(v1.clone(), val1);
+                    out.insert(evaluate(tokens, &env)?);
+                }
+            }
+        }
+        _ => return None,
+    }
+    (out.len() <= MAX_DOM).then_some(out)
+}
+
+fn eval_dom(tokens: &[Token], consts: &Consts, doms: &Doms) -> Dom {
+    match eval_over_doms(tokens, consts, doms) {
+        Some(s) if !s.is_empty() && s.len() <= MAX_DOM => Dom::Finite(s),
+        _ => Dom::Top,
+    }
+}
+
+fn doms_in(tokens: &[Token], doms: &Doms) -> Doms {
+    const BEFORE: &[&str] = &[".", "::", "let", "mut", "ref", "const", "static", "fn", "for", "|", "var", "struct", "enum", "union", "type", "trait", "mod", "macro_rules", "action", "@", "$"];
+    const AFTER: &[&str] = &[":", "@", "in", "|", "(", "!", "::"];
+    let mut out = Doms::new();
+    let mut blocked = BTreeSet::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if !t.is_ident() || !doms.contains_key(&t.text) {
+            continue;
+        }
+        let before = i.checked_sub(1).map(|j| &tokens[j]);
+        let after = tokens.get(i + 1);
+        if before.is_some_and(|b| b.kind != Kind::Literal && BEFORE.contains(&b.text.as_str())) || after.is_some_and(|a| a.kind != Kind::Literal && AFTER.contains(&a.text.as_str())) {
+            blocked.insert(t.text.clone());
+        } else {
+            out.insert(t.text.clone(), doms[&t.text].clone());
+        }
+    }
+    out.retain(|k, _| !blocked.contains(k));
+    out
+}
+
 /// A condition (or a bracketed part of one) folded: see above.
-fn fold_condition(tokens: &[Token], consts: &Consts) -> Folded {
+fn fold_condition(tokens: &[Token], consts: &Consts, doms: &Doms) -> Folded {
     let untouched = || Folded::Expr(tokens.to_vec());
     let Some(disjuncts) = split_top(tokens, "||") else { return untouched() };
     let mut kept: Vec<Vec<Token>> = Vec::new();
@@ -792,14 +946,15 @@ fn fold_condition(tokens: &[Token], consts: &Consts) -> Folded {
         let mut all: Vec<Vec<Token>> = Vec::new();
         let mut value = None;
         for c in conjuncts {
-            let folded = match evaluate(c, consts) {
-                Some(Val::Bool(b)) => Folded::Const(b),
-                Some(Val::Int(_)) => return untouched(),
-                None if c.len() >= 2 && c[0].is("(") && past_group(c, 0) == c.len() => match fold_condition(&c[1..c.len() - 1], consts) {
+            let folded = match eval_over_doms(c, consts, doms) {
+                Some(vals) if vals.iter().all(|v| matches!(v, Val::Bool(true))) => Folded::Const(true),
+                Some(vals) if vals.iter().all(|v| matches!(v, Val::Bool(false))) => Folded::Const(false),
+                Some(vals) if vals.iter().all(|v| matches!(v, Val::Int(_))) => return untouched(),
+                _ if c.len() >= 2 && c[0].is("(") && past_group(c, 0) == c.len() => match fold_condition(&c[1..c.len() - 1], consts, doms) {
                     Folded::Const(b) => Folded::Const(b),
                     Folded::Expr(inner) => Folded::Expr([vec![punct("(")], inner, vec![punct(")")]].concat()),
                 },
-                None => Folded::Expr(c.to_vec()),
+                _ => Folded::Expr(c.to_vec()),
             };
             match folded {
                 Folded::Const(true) => {}
@@ -831,9 +986,279 @@ fn fold_condition(tokens: &[Token], consts: &Consts) -> Folded {
     }
 }
 
-/// `tokens` with each `if` that `consts` decide folded: see above.
-fn fold_tokens(tokens: &[Token], consts: &Consts) -> Vec<Token> {
-    if consts.is_empty() {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatMatch {
+    Always,
+    Matches,
+    NoMatch,
+    Unknown,
+}
+
+fn pat_single(pat: &[Token], v: Val) -> PatMatch {
+    let pat = strip_parens(pat);
+    match pat {
+        [t] if t.is("_") => PatMatch::Always,
+        [t] if t.is("true") => if v == Val::Bool(true) { PatMatch::Matches } else { PatMatch::NoMatch },
+        [t] if t.is("false") => if v == Val::Bool(false) { PatMatch::Matches } else { PatMatch::NoMatch },
+        [t] if t.kind == Kind::Literal => match (int_literal(&t.text), v) {
+            (Some(n), Val::Int(m)) if n == m => PatMatch::Matches,
+            (Some(_), Val::Int(_)) => PatMatch::NoMatch,
+            _ => PatMatch::Unknown,
+        },
+        [lo, op, hi] if op.is("..=") || op.is("..") => match (int_literal(&lo.text), int_literal(&hi.text), v) {
+            (Some(a), Some(b), Val::Int(m)) => {
+                let hit = if op.is("..=") { m >= a && m <= b } else { m >= a && m < b };
+                if hit { PatMatch::Matches } else { PatMatch::NoMatch }
+            }
+            _ => PatMatch::Unknown,
+        },
+        [lo, op] if op.is("..") => match (int_literal(&lo.text), v) {
+            (Some(a), Val::Int(m)) if m >= a => PatMatch::Matches,
+            (Some(_), Val::Int(_)) => PatMatch::NoMatch,
+            _ => PatMatch::Unknown,
+        },
+        [op, hi] if op.is("..=") || op.is("..") => match (int_literal(&hi.text), v) {
+            (Some(b), Val::Int(m)) => {
+                let hit = if op.is("..=") { m <= b } else { m < b };
+                if hit { PatMatch::Matches } else { PatMatch::NoMatch }
+            }
+            _ => PatMatch::Unknown,
+        },
+        _ => PatMatch::Unknown,
+    }
+}
+
+fn pat_match(pat: &[Token], v: Val) -> PatMatch {
+    let pat = strip_parens(pat);
+    let pat = if pat.first().is_some_and(|t| t.is("|")) { &pat[1..] } else { pat };
+    let Some(alts) = split_top(pat, "|") else { return PatMatch::Unknown };
+    let mut best = PatMatch::NoMatch;
+    for alt in alts {
+        match pat_single(alt, v) {
+            PatMatch::Always => return PatMatch::Always,
+            PatMatch::Matches => best = PatMatch::Matches,
+            PatMatch::Unknown if best == PatMatch::NoMatch => best = PatMatch::Unknown,
+            PatMatch::NoMatch | PatMatch::Unknown => {}
+        }
+    }
+    best
+}
+
+struct MatchArm<'a> {
+    pat: &'a [Token],
+    guard: Option<&'a [Token]>,
+    body: &'a [Token],
+}
+
+fn is_expr_continuation(t: &Token) -> bool {
+    t.kind != Kind::Literal
+        && matches!(
+            t.text.as_str(),
+            "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "." | "?" | "as" | "else" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" | "=" | "(" | "["
+        )
+}
+
+fn has_top_arrow_before_sep(tokens: &[Token]) -> bool {
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if is_open(t) {
+            i = past_group(tokens, i);
+            continue;
+        }
+        if t.is("=>") {
+            return true;
+        }
+        if t.is(";") || t.is(",") {
+            return false;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_match_arms(body: &[Token]) -> Option<Vec<MatchArm<'_>>> {
+    let mut arms = Vec::new();
+    let mut i = 0;
+    while i < body.len() {
+        if body[i].is("#") {
+            return None;
+        }
+        let mut arrow = None;
+        let mut j = i;
+        while j < body.len() {
+            if is_open(&body[j]) {
+                j = past_group(body, j);
+                continue;
+            }
+            if is_close(&body[j]) {
+                return None;
+            }
+            if body[j].is("=>") {
+                arrow = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        let arrow = arrow?;
+        let pat_and_guard = &body[i..arrow];
+        if pat_and_guard.is_empty() {
+            return None;
+        }
+        let mut if_at = None;
+        let mut k = 0;
+        while k < pat_and_guard.len() {
+            if is_open(&pat_and_guard[k]) {
+                k = past_group(pat_and_guard, k);
+                continue;
+            }
+            if pat_and_guard[k].is("if") {
+                if_at = Some(k);
+                break;
+            }
+            k += 1;
+        }
+        let (pat, guard) = match if_at {
+            Some(at) => (&pat_and_guard[..at], Some(&pat_and_guard[at + 1..])),
+            None => (pat_and_guard, None),
+        };
+        if pat.is_empty() || guard.is_some_and(<[Token]>::is_empty) {
+            return None;
+        }
+        let start = arrow + 1;
+        let end;
+        let next;
+        let mut m = start;
+        loop {
+            if m >= body.len() {
+                end = body.len();
+                next = body.len();
+                break;
+            }
+            if body[m].is("(") || body[m].is("[") {
+                m = past_group(body, m);
+                continue;
+            }
+            if body[m].is("{") {
+                m = past_group(body, m);
+                if m == body.len() {
+                    end = m;
+                    next = m;
+                    break;
+                }
+                if body[m].is(",") {
+                    end = m;
+                    next = m + 1;
+                    break;
+                }
+                if !is_expr_continuation(&body[m]) && has_top_arrow_before_sep(&body[m..]) {
+                    end = m;
+                    next = m;
+                    break;
+                }
+                continue;
+            }
+            if is_close(&body[m]) {
+                return None;
+            }
+            if body[m].is(",") {
+                end = m;
+                next = m + 1;
+                break;
+            }
+            m += 1;
+        }
+        if end == start {
+            return None;
+        }
+        arms.push(MatchArm { pat, guard, body: &body[start..end] });
+        i = next;
+    }
+    (!arms.is_empty()).then_some(arms)
+}
+
+fn fold_match(tokens: &[Token], at: usize, consts: &Consts, doms: &Doms) -> Option<(Vec<Token>, usize)> {
+    if at > 0 && (tokens[at - 1].is(".") || tokens[at - 1].is("::")) {
+        return None;
+    }
+    let mut b = at + 1;
+    loop {
+        let t = tokens.get(b)?;
+        if t.is(";") {
+            return None;
+        }
+        if t.is("{") {
+            break;
+        }
+        if t.is("(") || t.is("[") {
+            b = past_group(tokens, b);
+        } else if is_close(t) {
+            return None;
+        } else {
+            b += 1;
+        }
+    }
+    let scrutinee = &tokens[at + 1..b];
+    if scrutinee.is_empty() {
+        return None;
+    }
+    let body_end = past_group(tokens, b);
+    if !tokens.get(body_end - 1).is_some_and(|t| t.is("}")) {
+        return None;
+    }
+    let pure_ident = matches!(strip_parens(scrutinee), [t] if t.is_ident() && doms.contains_key(&t.text));
+    if evaluate(scrutinee, consts).is_none() && !pure_ident {
+        return None;
+    }
+    let scrut_dom = eval_dom(scrutinee, consts, doms).as_finite()?.clone();
+    let arms = parse_match_arms(&tokens[b + 1..body_end - 1])?;
+    let mut remaining = scrut_dom;
+    let mut kept: Vec<(MatchArm<'_>, Vec<Token>)> = Vec::new();
+    for arm in arms {
+        if remaining.is_empty() {
+            continue;
+        }
+        if !remaining.iter().any(|&v| pat_match(arm.pat, v) != PatMatch::NoMatch) {
+            continue;
+        }
+        if arm.guard.is_none() {
+            remaining.retain(|&v| matches!(pat_match(arm.pat, v), PatMatch::NoMatch | PatMatch::Unknown));
+        }
+        let folded_body = fold_tokens(arm.body, consts, doms);
+        kept.push((arm, folded_body));
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    if kept.len() == 1 && remaining.is_empty() && kept[0].0.guard.is_none() {
+        let body = kept.pop().unwrap().1;
+        let out = if body.first().is_some_and(|t| t.is("{")) && past_group(&body, 0) == body.len() {
+            body
+        } else {
+            [vec![punct("{")], body, vec![punct("}")]].concat()
+        };
+        return Some((out, body_end));
+    }
+    let mut out = vec![ident("match")];
+    out.extend_from_slice(scrutinee);
+    out.push(punct("{"));
+    for (arm, folded_body) in kept {
+        out.extend_from_slice(arm.pat);
+        if let Some(guard) = arm.guard {
+            out.push(ident("if"));
+            out.extend_from_slice(guard);
+        }
+        out.push(punct("=>"));
+        out.extend(folded_body);
+        out.push(punct(","));
+    }
+    out.push(punct("}"));
+    Some((out, body_end))
+}
+
+/// `tokens` with each `if` and `match` that `consts` and `doms` decide folded: see above.
+fn fold_tokens(tokens: &[Token], consts: &Consts, doms: &Doms) -> Vec<Token> {
+    if consts.is_empty() && doms.is_empty() {
         return tokens.to_vec();
     }
     let mut out = Vec::with_capacity(tokens.len());
@@ -847,7 +1272,14 @@ fn fold_tokens(tokens: &[Token], consts: &Consts) -> Vec<Token> {
             continue;
         }
         if tokens[i].is("if") {
-            if let Some((folded, end)) = fold_if(tokens, i, consts) {
+            if let Some((folded, end)) = fold_if(tokens, i, consts, doms) {
+                out.extend(folded);
+                i = end;
+                continue;
+            }
+        }
+        if tokens[i].is("match") {
+            if let Some((folded, end)) = fold_match(tokens, i, consts, doms) {
                 out.extend(folded);
                 i = end;
                 continue;
@@ -860,7 +1292,7 @@ fn fold_tokens(tokens: &[Token], consts: &Consts) -> Vec<Token> {
 }
 
 /// The `if` (and its `else` chain) at `at`, folded, and the index past it; `None` to leave it.
-fn fold_if(tokens: &[Token], at: usize, consts: &Consts) -> Option<(Vec<Token>, usize)> {
+fn fold_if(tokens: &[Token], at: usize, consts: &Consts, doms: &Doms) -> Option<(Vec<Token>, usize)> {
     const NOT_IN_CONDITION: &[&str] = &["let", "if", "match", "loop", "while", "for", "move", "return", "break", "continue", "async", "unsafe", "|", "=", "=>", "..", "..=", "...", ";"];
     let mut b = at + 1;
     loop {
@@ -886,24 +1318,24 @@ fn fold_if(tokens: &[Token], at: usize, consts: &Consts) -> Option<(Vec<Token>, 
     if !tokens.get(block_end - 1).is_some_and(|t| t.is("}")) {
         return None;
     }
-    let then = [vec![punct("{")], fold_tokens(&tokens[b + 1..block_end - 1], consts), vec![punct("}")]].concat();
+    let then = [vec![punct("{")], fold_tokens(&tokens[b + 1..block_end - 1], consts, doms), vec![punct("}")]].concat();
     let (otherwise, end) = if tokens.get(block_end).is_some_and(|t| t.is("else")) {
         let e = block_end + 1;
         if tokens.get(e).is_some_and(|t| t.is("if")) {
-            fold_if(tokens, e, consts)?
+            fold_if(tokens, e, consts, doms)?
         } else if tokens.get(e).is_some_and(|t| t.is("{")) {
             let g = past_group(tokens, e);
             if !tokens.get(g - 1).is_some_and(|t| t.is("}")) {
                 return None;
             }
-            ([vec![punct("{")], fold_tokens(&tokens[e + 1..g - 1], consts), vec![punct("}")]].concat(), g)
+            ([vec![punct("{")], fold_tokens(&tokens[e + 1..g - 1], consts, doms), vec![punct("}")]].concat(), g)
         } else {
             return None;
         }
     } else {
         (Vec::new(), block_end)
     };
-    let folded = match fold_condition(&tokens[at + 1..b], consts) {
+    let folded = match fold_condition(&tokens[at + 1..b], consts, doms) {
         Folded::Const(true) => then,
         // A statement that does nothing: gone, as if it had never been written.
         Folded::Const(false) if otherwise.is_empty() && (at == 0 || [";", "{", "}"].iter().any(|t| tokens[at - 1].is(t))) => Vec::new(),
@@ -925,16 +1357,456 @@ fn fold_if(tokens: &[Token], at: usize, consts: &Consts) -> Option<(Vec<Token>, 
     Some((folded, end))
 }
 
-/// `pieces` with what `consts` decide folded in each that runs as code.
-fn fold_pieces(pieces: &[Piece], consts: &Consts) -> Vec<Piece> {
+const PRIMITIVES: &[&str] = &["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool"];
+const COMPOUND_ASSIGN: &[&str] = &["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
+const NOT_VAR_BEFORE: &[&str] = &[".", "::", "let", "mut", "ref", "const", "static", "var", "fn", "for", "action"];
+
+struct FnSig {
+    idx: usize,
+    params: Vec<Option<String>>,
+    pinned_top: Vec<bool>,
+    body_start: usize,
+}
+
+fn parse_fn_sig(idx: usize, piece: &Piece) -> Option<FnSig> {
+    if piece.kind != "fn" {
+        return None;
+    }
+    let tokens = &piece.tokens;
+    let fn_kw = tokens.iter().position(|t| t.is("fn"))?;
+    let head = &tokens[..fn_kw];
+    if head.iter().any(|t| t.is("async") || t.is("unsafe") || t.is("extern")) {
+        return None;
+    }
+    let name_at = fn_kw + 1;
+    if !tokens.get(name_at).is_some_and(Token::is_ident) {
+        return None;
+    }
+    let open = name_at + 1;
+    if !tokens.get(open).is_some_and(|t| t.is("(")) {
+        return None;
+    }
+    let close = past_group(tokens, open);
+    let body_start = tokens[close..].iter().position(|t| t.is("{")).map(|p| close + p)?;
+    let inner = &tokens[open + 1..close - 1];
+    let mut params = Vec::new();
+    let mut pinned_top = Vec::new();
+    if !inner.is_empty() {
+        let parts = split_top(inner, ",")?;
+        for part in parts {
+            if part.is_empty() {
+                continue;
+            }
+            if let [name, colon, ty] = part {
+                if name.is_ident() && colon.is(":") && ty.is_ident() && PRIMITIVES.contains(&ty.text.as_str()) {
+                    params.push(Some(name.text.clone()));
+                    pinned_top.push(false);
+                    continue;
+                }
+            }
+            params.push(None);
+            pinned_top.push(true);
+        }
+    }
+    let body = &tokens[body_start..];
+    for (j, pname) in params.iter().enumerate() {
+        let Some(pname) = pname else { continue };
+        let allowed = doms_in(body, &Doms::from([(pname.clone(), BTreeSet::new())]));
+        if !allowed.contains_key(pname) {
+            pinned_top[j] = true;
+            continue;
+        }
+        for (k, t) in body.iter().enumerate() {
+            if t.is_ident() && t.text == *pname {
+                let next = body.get(k + 1);
+                let prev = k.checked_sub(1).map(|p| &body[p]);
+                if next.is_some_and(|n| n.is("=") || COMPOUND_ASSIGN.contains(&n.text.as_str()))
+                    || prev.is_some_and(|p| p.is("&") || p.is("mut"))
+                {
+                    pinned_top[j] = true;
+                    break;
+                }
+            }
+        }
+    }
+    Some(FnSig { idx, params, pinned_top, body_start })
+}
+
+fn parse_action_param_doms(tokens: &[Token], consts: &Consts) -> (Doms, usize) {
+    let mut out = Doms::new();
+    let Some(open) = tokens.iter().position(|t| t.is("(")) else { return (out, 0) };
+    let close = past_group(tokens, open);
+    let inner = &tokens[open + 1..close - 1];
+    if let Some(parts) = split_top(inner, ",") {
+        for part in parts {
+            let Some(in_pos) = part.iter().position(|t| t.is("in")) else { continue };
+            let name = match part[..in_pos].first() {
+                Some(t) if t.is_ident() => t.text.clone(),
+                _ => continue,
+            };
+            let range = &part[in_pos + 1..];
+            let vals = match range {
+                [lo, op, hi] if op.is("..") || op.is("..=") => {
+                    let (Some(Val::Int(a)), Some(Val::Int(b))) = (evaluate(std::slice::from_ref(lo), consts), evaluate(std::slice::from_ref(hi), consts)) else {
+                        continue;
+                    };
+                    let end = if op.is("..=") { b.checked_add(1) } else { Some(b) };
+                    match end.and_then(|e| e.checked_sub(a)) {
+                        Some(len) if len > 0 && len as usize <= MAX_DOM => (a..a + len).map(Val::Int).collect::<BTreeSet<_>>(),
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            out.insert(name, vals);
+        }
+    }
+    let start = tokens[close..].iter().position(|t| t.is("when") || t.is("{")).map_or(close, |p| close + p);
+    (out, start)
+}
+
+fn scan_rhs_end(tokens: &[Token], from: usize) -> usize {
+    let mut j = from;
+    while j < tokens.len() {
+        let t = &tokens[j];
+        if is_open(t) {
+            j = past_group(tokens, j);
+            continue;
+        }
+        if is_close(t) || t.is(";") || t.is(",") {
+            break;
+        }
+        j += 1;
+    }
+    j
+}
+
+fn widen_all_in_tokens(
+    tokens: &[Token],
+    spec_vars: &mut HashMap<String, Dom>,
+    fn_sigs: &HashMap<String, FnSig>,
+    fn_params: &mut HashMap<String, Vec<Dom>>,
+    reachable_fns: &mut BTreeSet<String>,
+) {
+    for t in tokens {
+        if !t.is_ident() {
+            continue;
+        }
+        if let Some(d) = spec_vars.get_mut(&t.text) {
+            *d = Dom::Top;
+        }
+        if fn_sigs.contains_key(&t.text) {
+            reachable_fns.insert(t.text.clone());
+            if let Some(params) = fn_params.get_mut(&t.text) {
+                for p in params {
+                    *p = Dom::Top;
+                }
+            }
+        }
+    }
+}
+
+fn scan_code_effects(
+    tokens: &[Token],
+    consts: &Consts,
+    env: &Doms,
+    scan_writes: bool,
+    spec_vars: &mut HashMap<String, Dom>,
+    fn_sigs: &HashMap<String, FnSig>,
+    fn_params: &mut HashMap<String, Vec<Dom>>,
+    reachable_fns: &mut BTreeSet<String>,
+) {
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if t.is_ident() && tokens.get(i + 1).is_some_and(|n| n.is("!")) && tokens.get(i + 2).is_some_and(is_open) {
+            let end = past_group(tokens, i + 2);
+            widen_all_in_tokens(&tokens[i + 2..end], spec_vars, fn_sigs, fn_params, reachable_fns);
+            i = end;
+            continue;
+        }
+        if !t.is_ident() {
+            i += 1;
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|j| &tokens[j]);
+        if scan_writes && spec_vars.contains_key(&t.text) {
+            let blocked_prev = prev.is_some_and(|p| p.kind != Kind::Literal && NOT_VAR_BEFORE.contains(&p.text.as_str()));
+            if !blocked_prev {
+                let ref_taken = prev.is_some_and(|p| p.is("&")) || (i >= 2 && tokens[i - 2].is("&") && tokens[i - 1].is("mut"));
+                if ref_taken || tokens.get(i + 1).is_some_and(|n| n.kind != Kind::Literal && COMPOUND_ASSIGN.contains(&n.text.as_str())) {
+                    spec_vars.insert(t.text.clone(), Dom::Top);
+                } else if tokens.get(i + 1).is_some_and(|n| n.is("=")) {
+                    let rhs_end = scan_rhs_end(tokens, i + 2);
+                    let d = eval_dom(&tokens[i + 2..rhs_end], consts, env);
+                    spec_vars.get_mut(&t.text).unwrap().join(&d);
+                }
+            }
+        }
+        if let Some(sig) = fn_sigs.get(&t.text) {
+            let not_direct_prev = prev.is_some_and(|p| p.is(".") || p.is("::"));
+            let direct_call = !not_direct_prev && tokens.get(i + 1).is_some_and(|n| n.is("("));
+            reachable_fns.insert(t.text.clone());
+            let mut handled = false;
+            if direct_call {
+                let close = past_group(tokens, i + 1);
+                let inner = &tokens[i + 2..close - 1];
+                let args: Option<Vec<&[Token]>> = if inner.is_empty() {
+                    Some(Vec::new())
+                } else {
+                    split_top(inner, ",").map(|mut parts| {
+                        if parts.last().is_some_and(|p| p.is_empty()) {
+                            parts.pop();
+                        }
+                        parts
+                    })
+                };
+                if let Some(args) = args {
+                    if args.len() == sig.params.len() {
+                        handled = true;
+                        let target = fn_params.get_mut(&t.text).unwrap();
+                        for (j, arg) in args.iter().enumerate() {
+                            if !sig.pinned_top[j] {
+                                let d = eval_dom(arg, consts, env);
+                                target[j].join(&d);
+                            }
+                        }
+                    }
+                }
+            }
+            if !handled {
+                if let Some(params) = fn_params.get_mut(&t.text) {
+                    for p in params {
+                        *p = Dom::Top;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn fold_spec_pieces(pieces: &[Piece], sel: &Selection) -> Vec<Piece> {
+    let consts = consts_of(pieces, sel);
+    let base = fold_pieces(pieces, &consts, &HashMap::new(), &HashMap::new());
+    let Some(spec_name) = sel.spec else { return base };
+    let Some(spec_piece) = base.iter().find(|p| p.kind == "spec" && p.name.as_deref() == Some(spec_name)) else {
+        return base;
+    };
+    let mut top_counts: HashMap<String, usize> = HashMap::new();
+    for p in &base {
+        for name in defines(p) {
+            *top_counts.entry(name).or_default() += 1;
+        }
+    }
+    let mut member_counts: HashMap<String, usize> = HashMap::new();
+    let mut shadowed_storage: BTreeSet<String> = BTreeSet::new();
+    for m in &spec_piece.members {
+        if m.kind == "crash" {
+            shadowed_storage.insert("epoch".into());
+            shadowed_storage.insert("recovering".into());
+        }
+        if m.kind == "fsync" {
+            shadowed_storage.insert("fsync_failures".into());
+        }
+        if m.kind == "recovery" {
+            shadowed_storage.insert("recovery_step".into());
+        }
+        if m.kind == "durable" {
+            if let Some(n) = &m.name {
+                shadowed_storage.insert(format!("disk_{n}"));
+            }
+        }
+        if let Some(n) = &m.name {
+            *member_counts.entry(n.clone()).or_default() += 1;
+        }
+    }
+    let empty_doms = Doms::new();
+    let mut spec_vars: HashMap<String, Dom> = HashMap::new();
+    for m in &spec_piece.members {
+        if m.kind != "var" {
+            continue;
+        }
+        let Some(name) = m.name.as_deref() else { continue };
+        if top_counts.get(name).copied().unwrap_or(0) != 0 || member_counts.get(name).copied().unwrap_or(0) != 1 || shadowed_storage.contains(name) {
+            continue;
+        }
+        let Some(eq) = m.tokens.iter().position(|t| t.is("=")) else { continue };
+        let Some(colon) = m.tokens[..eq].iter().position(|t| t.is(":")) else { continue };
+        let ty = &m.tokens[colon + 1..eq];
+        if !matches!(ty, [t] if t.is_ident() && PRIMITIVES.contains(&t.text.as_str())) {
+            continue;
+        }
+        let end = m.tokens[eq + 1..].iter().position(|t| t.is(";")).map_or(m.tokens.len(), |p| eq + 1 + p);
+        spec_vars.insert(name.to_owned(), eval_dom(&m.tokens[eq + 1..end], &consts, &empty_doms));
+    }
+    let mut fn_counts: HashMap<String, usize> = HashMap::new();
+    for p in &base {
+        if p.kind == "fn" {
+            if let Some(name) = &p.name {
+                *fn_counts.entry(name.clone()).or_default() += 1;
+            }
+        }
+    }
+    let mut fn_sigs: HashMap<String, FnSig> = HashMap::new();
+    let mut fn_params: HashMap<String, Vec<Dom>> = HashMap::new();
+    for (idx, p) in base.iter().enumerate() {
+        if let Some(name) = p.name.as_deref() {
+            if fn_counts.get(name).copied().unwrap_or(0) != 1 || top_counts.get(name).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            if let Some(sig) = parse_fn_sig(idx, p) {
+                let init = sig.pinned_top.iter().map(|&top| if top { Dom::Top } else { Dom::Empty }).collect();
+                fn_params.insert(name.to_owned(), init);
+                fn_sigs.insert(name.to_owned(), sig);
+            }
+        }
+    }
+    let mut non_fn_by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, p) in base.iter().enumerate() {
+        if DEFINITIONS.contains(&p.kind.as_str()) && p.kind != "fn" {
+            for name in defines(p) {
+                non_fn_by_name.entry(name).or_default().push(idx);
+            }
+        }
+    }
+    let mut reachable_fns: BTreeSet<String> = BTreeSet::new();
+    let mut converged = false;
+    for _ in 0..64 {
+        let cur_spec_doms: Doms = spec_vars.iter().filter_map(|(k, d)| d.as_finite().map(|s| (k.clone(), s.clone()))).collect();
+        let mut cur_fn_doms: HashMap<String, Doms> = HashMap::new();
+        for fname in &reachable_fns {
+            let sig = &fn_sigs[fname];
+            let params = &fn_params[fname];
+            let mut env = Doms::new();
+            for (j, pname) in sig.params.iter().enumerate() {
+                if let (Some(pname), Some(set)) = (pname, params[j].as_finite()) {
+                    env.insert(pname.clone(), set.clone());
+                }
+            }
+            if !env.is_empty() {
+                cur_fn_doms.insert(fname.clone(), env);
+            }
+        }
+        let mut next_spec = spec_vars.clone();
+        let mut next_fn = fn_params.clone();
+        let mut next_reach = reachable_fns.clone();
+        let mut seen_non_fn: BTreeSet<usize> = BTreeSet::new();
+        let mut non_fn_queue: Vec<String> = Vec::new();
+        for constraint in &sel.constraints {
+            scan_code_effects(constraint, &consts, &empty_doms, false, &mut next_spec, &fn_sigs, &mut next_fn, &mut next_reach);
+            non_fn_queue.extend(referenced(constraint));
+        }
+        for m in &spec_piece.members {
+            if m.kind == "var" {
+                continue;
+            }
+            let c_in = consts_in(&m.tokens, &consts);
+            let mut d_in = doms_in(&m.tokens, &cur_spec_doms);
+            let body_tokens;
+            let scan_slice = if m.kind == "action" {
+                let (p_doms, start) = parse_action_param_doms(&m.tokens, &consts);
+                for (pk, pv) in p_doms {
+                    d_in.insert(pk, pv);
+                }
+                body_tokens = fold_tokens(&m.tokens[start..], &c_in, &d_in);
+                &body_tokens[..]
+            } else {
+                body_tokens = fold_tokens(&m.tokens, &c_in, &d_in);
+                &body_tokens[..]
+            };
+            scan_code_effects(scan_slice, &consts, &d_in, m.kind == "action", &mut next_spec, &fn_sigs, &mut next_fn, &mut next_reach);
+            non_fn_queue.extend(referenced(scan_slice));
+        }
+        for fname in &reachable_fns {
+            let sig = &fn_sigs[fname];
+            let p = &base[sig.idx];
+            let c_in = consts_in(&p.tokens[sig.body_start..], &consts);
+            let d_in = cur_fn_doms.get(fname).map(|env| doms_in(&p.tokens[sig.body_start..], env)).unwrap_or_default();
+            let folded_body = fold_tokens(&p.tokens[sig.body_start..], &c_in, &d_in);
+            scan_code_effects(&folded_body, &consts, &d_in, false, &mut next_spec, &fn_sigs, &mut next_fn, &mut next_reach);
+            non_fn_queue.extend(referenced(&folded_body));
+        }
+        while let Some(name) = non_fn_queue.pop() {
+            for &idx in non_fn_by_name.get(&name).map(Vec::as_slice).unwrap_or(&[]) {
+                if !seen_non_fn.insert(idx) {
+                    continue;
+                }
+                let p = &base[idx];
+                for t in &p.tokens {
+                    if t.is_ident() && fn_sigs.contains_key(&t.text) {
+                        next_reach.insert(t.text.clone());
+                        if let Some(params) = next_fn.get_mut(&t.text) {
+                            for param in params {
+                                *param = Dom::Top;
+                            }
+                        }
+                    }
+                }
+                non_fn_queue.extend(referenced(&p.tokens));
+            }
+        }
+        if next_spec == spec_vars && next_fn == fn_params && next_reach == reachable_fns {
+            converged = true;
+            break;
+        }
+        spec_vars = next_spec;
+        fn_params = next_fn;
+        reachable_fns = next_reach;
+    }
+    if !converged {
+        return base;
+    }
+    let final_spec_doms: Doms = spec_vars.iter().filter_map(|(k, d)| d.as_finite().map(|s| (k.clone(), s.clone()))).collect();
+    let mut final_fn_doms: HashMap<String, Doms> = HashMap::new();
+    for fname in &reachable_fns {
+        let sig = &fn_sigs[fname];
+        let params = &fn_params[fname];
+        let mut env = Doms::new();
+        for (j, pname) in sig.params.iter().enumerate() {
+            if let (Some(pname), Some(set)) = (pname, params[j].as_finite()) {
+                env.insert(pname.clone(), set.clone());
+            }
+        }
+        if !env.is_empty() {
+            final_fn_doms.insert(fname.clone(), env);
+        }
+    }
+    fold_pieces(&base, &consts, &final_spec_doms, &final_fn_doms)
+}
+
+/// `pieces` with what `consts` and `doms` decide folded in each that runs as code.
+fn fold_pieces(pieces: &[Piece], consts: &Consts, spec_doms: &Doms, fn_doms: &HashMap<String, Doms>) -> Vec<Piece> {
     pieces
         .iter()
         .map(|p| {
             if matches!(p.kind.as_str(), "macro_rules" | "param" | "variant" | "model" | "use" | "#!" | "?" | "mod") {
                 return p.clone();
             }
-            let members = fold_pieces(&p.members, consts);
-            let tokens = if p.kind == "spec" { p.tokens.clone() } else { fold_tokens(&p.tokens, &consts_in(&p.tokens, consts)) };
+            let members = fold_pieces(&p.members, consts, spec_doms, fn_doms);
+            let tokens = if p.kind == "spec" {
+                p.tokens.clone()
+            } else if p.kind == "fn" {
+                if let Some(d_src) = p.name.as_deref().and_then(|n| fn_doms.get(n)) {
+                    if let Some(sig) = parse_fn_sig(0, p) {
+                        let c_in = consts_in(&p.tokens[sig.body_start..], consts);
+                        let d_in = doms_in(&p.tokens[sig.body_start..], d_src);
+                        let mut out = p.tokens[..sig.body_start].to_vec();
+                        out.extend(fold_tokens(&p.tokens[sig.body_start..], &c_in, &d_in));
+                        out
+                    } else {
+                        let c_in = consts_in(&p.tokens, consts);
+                        fold_tokens(&p.tokens, &c_in, &HashMap::new())
+                    }
+                } else {
+                    let c_in = consts_in(&p.tokens, consts);
+                    fold_tokens(&p.tokens, &c_in, &HashMap::new())
+                }
+            } else {
+                let c_in = consts_in(&p.tokens, consts);
+                let d_in = doms_in(&p.tokens, spec_doms);
+                fold_tokens(&p.tokens, &c_in, &d_in)
+            };
             Piece { kind: p.kind.clone(), name: p.name.clone(), tokens, members }
         })
         .collect()

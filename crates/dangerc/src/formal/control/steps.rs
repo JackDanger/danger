@@ -528,6 +528,7 @@ fn at<X>(line: u32) -> impl FnOnce(crate::diag::Error) -> Result<X> {
 }
 
 pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
+    crate::slice::record_ran();
     if !setup.program.fine && !setup.program.fair {
         return Ok(assemble(setup, terms, None, true)?.0);
     }

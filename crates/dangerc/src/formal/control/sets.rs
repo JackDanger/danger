@@ -537,7 +537,10 @@ impl<'w> Eval<'w> {
             },
             ("map", [f]) => match (closure(f), bare(f)) {
                 (Some((p, body)), _) => seq(Seq::Map(on, p, body, self.captured())),
-                (_, Some(name)) if self.world.functions.contains_key(name) => seq(Seq::MapBy(on, name.to_owned())),
+                (_, Some(name)) if self.world.functions.contains_key(name) => {
+                    crate::slice::record_call(name);
+                    seq(Seq::MapBy(on, name.to_owned()))
+                }
                 _ => refuse(line, "`.map(..)` without a closure"),
             },
             ("collect", []) => seq(Seq::Collected(on)),

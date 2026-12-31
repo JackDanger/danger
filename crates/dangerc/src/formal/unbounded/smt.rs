@@ -529,6 +529,7 @@ pub(super) fn pure_tokens(tokens: &[Token], resolve: &Resolve<'_>, depth: u8) ->
     }
     if tokens.len() >= 3 && tokens[0].is_ident() && tokens[1].is("(") && tokens[tokens.len() - 1].is(")") {
         if let Some(view) = resolve.pure_fns.get(tokens[0].text.as_str()) {
+            crate::slice::record_call(&tokens[0].text);
             let arg = pure_tokens(unparen(&tokens[2..tokens.len() - 1]), resolve, depth + 1)?;
             return Ok(substitute(&view_term(view, resolve.bits)?, &arg));
         }

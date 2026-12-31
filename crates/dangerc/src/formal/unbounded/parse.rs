@@ -78,6 +78,7 @@ fn parse_side<'a>(
             return Ok(Side::Word { name, word, mask, view: None });
         }
         if let Some(view_entry) = pure_fns.get(t.text.as_str()) {
+            crate::slice::record_call(&t.text);
             // A pure-scalar view's own body shape rides in the map entry:
             // both the invariant-side parse and the render read the same
             // skeleton, and the render passes the parameter through.

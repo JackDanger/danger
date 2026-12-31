@@ -3510,12 +3510,15 @@ impl<'w> Eval<'w> {
         let world = self.world;
         for cand in self.resolve_candidates(name) {
             if let Some(f) = world.functions.get(&cand) {
+                crate::slice::record_call(&cand);
                 return Some(f);
             }
             if let Some((ty, method)) = cand.rsplit_once("::") {
                 let canon = world.canonical(ty);
                 if canon != ty {
-                    if let Some(f) = world.functions.get(&format!("{canon}::{method}")) {
+                    let key = format!("{canon}::{method}");
+                    if let Some(f) = world.functions.get(&key) {
+                        crate::slice::record_call(&key);
                         return Some(f);
                     }
                 }

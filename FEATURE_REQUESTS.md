@@ -371,17 +371,13 @@ Where one does not hold yet, the gap is a request below.
   pending effects with canonical order, so models stop re-implementing it.
 ## Per-claim slice digest: finer than a name (newengine Track C, 2026-12-29)
 - **Shipped.** `danger digest FILE --claim C | --claims [--spec S] [--model M] [--variant V..] [--prove] [-- OPTS]`
-  (docs/cli.md, Digests). The slice is the closure by name of the claim, the spec's init and actions, the model's
-  constraints and bound params, and the variants.
-- **More powerful.** A spec whose actions dispatch on a state word (newengine's `step_of(proc, ..)`) reaches every
-  step function from every action, so a protocol edit re-runs every model-check result. Two refinements would cut
-  that, both needing a sound value analysis rather than names:
-  - fold the bound params (`SCEN == 12`) and the variants, and drop the branches they rule out;
-  - bound the values a dispatch word can take from the literals the reachable code stores in it (`begin(w, s, 21, ..)`),
-    and keep only the arms of `step_of` they select.
-- **Shipped too:** a slice by what ran (`danger check --record-calls SIDECAR`, `danger digest --carry SIDECAR`).
-- **Still to do.** `--prove` has only the static slice: the prover would have to record which definitions its
-  encoding read. A program with processes is not cut (its front end reads functions to lay out the steps).
+  (docs/cli.md, Digests). The slice closes by name over the claim, spec state/init/actions, model constraints/params,
+  and variants; folds bound `param`/`variant` `if` and `match` branches; propagates finite scalar dispatch-word
+  domains across spec `var`s and direct-called top-level `fn` parameters (widening soundly on mutation, `&mut`,
+  shadowing, macros, or non-call uses); and cuts unread functions via `--record-calls SIDECAR` / `--carry SIDECAR`
+  for both `danger check --explorer local` and `danger prove` / `danger check --prove`.
+- **Still to do.** Array-slot dispatch words (e.g. `w[slot]`) are not yet tracked by the static domain analysis, and
+  a program with processes is not cut (its front end reads functions to lay out the steps).
 
 ### Proof lockfile, bisect & adversarial contract audit
 

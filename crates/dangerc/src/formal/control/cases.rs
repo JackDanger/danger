@@ -172,6 +172,7 @@ struct Answers {
 /// Proves the claims of `program` with the variants `selected` on by the cases of `plan`, and that no
 /// step panics, and with `overflows` that none overflows either.
 pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &str, overflows: bool) -> Result<Outcome, String> {
+    crate::slice::record_ran();
     let given = super::saved::ASSUMED.get().cloned().unwrap_or_default();
     let (extra, goals): (Vec<Goal<'_>>, Vec<Goal<'_>>) = super::stated(program).into_iter().partition(|g| given.iter().any(|n| n == g.name));
     let _ = EXTRA.set(extra.iter().map(|g| (g.name.to_owned(), g.line, g.expr.clone())).collect());
