@@ -163,6 +163,10 @@ static ROWS: &[Row] = &[
     x86("_pdep_u64", "qq", &["bmi2"]),
     x86("_pext_u32", "ww", &["bmi2"]),
     x86("_pext_u64", "qq", &["bmi2"]),
+    arm("vld1_u8", "p", &[]),
+    arm("vst1_u8", "pv", &[]),
+    arm("vld1_u16", "p", &[]),
+    arm("vst1_u16", "pv", &[]),
     arm("vld1q_u8", "p", &[]),
     arm("vld1q_u16", "p", &[]),
     arm("vld1q_u32", "p", &[]),
@@ -171,6 +175,12 @@ static ROWS: &[Row] = &[
     arm("vst1q_u16", "pv", &[]),
     arm("vst1q_u32", "pv", &[]),
     arm("vst1q_u64", "pv", &[]),
+    arm("vld1q_dup_u8", "p", &[]),
+    arm("vld1q_dup_u16", "p", &[]),
+    arm("vld1q_dup_u32", "p", &[]),
+    arm("vld1q_dup_u64", "p", &[]),
+    arm("vld1q_u8_x2", "p", &[]),
+    arm("vst1q_u8_x2", "pv", &[]),
     arm("vld1_f32", "p", &[]),
     arm("vst1_f32", "pv", &[]),
     arm("vld1q_f64", "p", &[]),
@@ -181,37 +191,119 @@ static ROWS: &[Row] = &[
     arm("vaddq_f64", "vv", &[]),
     arm("vcltq_f64", "vv", &[]),
     arm("vminq_f64", "vv", &[]),
+    arm("vmaxq_f32", "vv", &[]),
+    arm("vminq_f32", "vv", &[]),
+    arm("vdup_n_u8", "b", &[]),
     arm("vdupq_n_u8", "b", &[]),
+    arm("vdupq_n_s8", "b", &[]),
     arm("vdupq_n_u16", "h", &[]),
     arm("vdupq_n_u32", "w", &[]),
     arm("vdupq_n_u64", "q", &[]),
+    arm("vceq_u8", "vv", &[]),
     arm("vceqq_u8", "vv", &[]),
+    arm("vceqq_u16", "vv", &[]),
+    arm("vceqq_u32", "vv", &[]),
+    arm("vceqq_u64", "vv", &[]),
     arm("vceqzq_u8", "v", &[]),
+    arm("vcltz_s8", "v", &[]),
+    arm("vcgez_s8", "v", &[]),
+    arm("vcgtzq_s8", "v", &[]),
     arm("vcgtq_u8", "vv", &[]),
     arm("vcgtq_u16", "vv", &[]),
     arm("vcgtq_u64", "vv", &[]),
+    arm("vcleq_u8", "vv", &[]),
     arm("vcltq_u8", "vv", &[]),
+    arm("vcltq_u16", "vv", &[]),
+    arm("vcltq_u32", "vv", &[]),
+    arm("vcltq_u64", "vv", &[]),
+    arm("vcltq_s8", "vv", &[]),
+    arm("vcltq_s16", "vv", &[]),
+    arm("vcltq_s32", "vv", &[]),
+    arm("vcltq_s64", "vv", &[]),
     arm("vandq_u8", "vv", &[]),
+    arm("vorr_u8", "vv", &[]),
+    arm("vorr_u32", "vv", &[]),
     arm("vorrq_u8", "vv", &[]),
     arm("veorq_u8", "vv", &[]),
     arm("vbicq_u8", "vv", &[]),
+    arm("vmvnq_u8", "v", &[]),
+    arm("vtst_u8", "vv", &[]),
+    arm("vbslq_u8", "vvv", &[]),
     arm("vbslq_u32", "vvv", &[]),
     arm("vandq_u64", "vv", &[]),
     arm("vorrq_u64", "vv", &[]),
     arm("veorq_u64", "vv", &[]),
     arm("vaddq_u8", "vv", &[]),
+    arm("vaddq_u16", "vv", &[]),
     arm("vsubq_u8", "vv", &[]),
+    arm("vsubq_u16", "vv", &[]),
+    arm("vsubq_u32", "vv", &[]),
+    arm("vsubq_u64", "vv", &[]),
     arm("vaddq_u32", "vv", &[]),
     arm("vaddq_u64", "vv", &[]),
+    arm("vmulq_s16", "vv", &[]),
+    arm("vmulq_s32", "vv", &[]),
+    arm("vmaxq_u8", "vv", &[]),
+    arm("vmaxq_u16", "vv", &[]),
+    arm("vmaxq_u32", "vv", &[]),
+    arm("vminq_u8", "vv", &[]),
+    arm("vminq_u16", "vv", &[]),
+    arm("vminq_u32", "vv", &[]),
+    arm("vmaxq_s8", "vv", &[]),
+    arm("vmaxq_s16", "vv", &[]),
+    arm("vmaxq_s32", "vv", &[]),
+    arm("vminq_s8", "vv", &[]),
+    arm("vminq_s16", "vv", &[]),
+    arm("vminq_s32", "vv", &[]),
+    arm("vqaddq_u8", "vv", &[]),
+    arm("vqaddq_u16", "vv", &[]),
+    arm("vqaddq_u32", "vv", &[]),
+    arm("vqsubq_u8", "vv", &[]),
+    arm("vqsubq_u16", "vv", &[]),
+    arm("vqsubq_u32", "vv", &[]),
+    arm("vqaddq_s8", "vv", &[]),
+    arm("vqaddq_s16", "vv", &[]),
+    arm("vqaddq_s32", "vv", &[]),
+    arm("vqsubq_s8", "vv", &[]),
+    arm("vqsubq_s16", "vv", &[]),
+    arm("vqsubq_s32", "vv", &[]),
+    arm("vaddw_u8", "vv", &[]),
+    arm("vmovl_u8", "v", &[]),
+    arm("vmlal_u16", "vvv", &[]),
+    arm("vmla_n_s32", "vvw", &[]),
+    arm("vmlaq_n_s32", "vvw", &[]),
+    arm("vmlaq_n_s16", "vvh", &[]),
+    arm("vqdmulh_n_s32", "vw", &["neon"]),
+    arm("vqdmulhq_n_s32", "vw", &["neon"]),
+    arm("vqdmulhq_n_s16", "vh", &["neon"]),
     arm("vaddlv_u8", "v", &[]),
+    arm("vaddvq_u32", "v", &[]),
     arm("vmaxvq_u8", "v", &[]),
     arm("vmaxvq_u16", "v", &[]),
     arm("vminvq_u8", "v", &[]),
+    arm("vpaddlq_u8", "v", &["neon"]),
+    arm("vpadalq_u8", "vv", &["neon"]),
+    arm("vpadalq_u16", "vv", &["neon"]),
+    arm("vpadd_u32", "vv", &["neon"]),
+    arm("vpmax_u32", "vv", &["neon"]),
+    arm("vpmin_u8", "vv", &["neon"]),
     arm("vpmaxq_u8", "vv", &["neon"]),
+    arm("vrhaddq_u8", "vv", &["neon"]),
+    arm("vrev16q_u8", "v", &[]),
+    arm("vrev32q_u8", "v", &[]),
+    arm("vrev64q_u8", "v", &[]),
     arm("vqtbl1q_u8", "vv", &["neon"]),
+    arm("vtbl2_u8", "vv", &["neon"]),
+    arm("vqtbl2q_u8", "vv", &["neon"]),
     arm("vshrn_n_u16", "vI", &[]),
+    arm("vshll_n_u16", "vI", &[]),
+    arm("vshr_n_u32", "vI", &[]),
     arm("vshrq_n_u8", "vI", &[]),
     arm("vshlq_n_u8", "vI", &[]),
+    arm("vshrq_n_u16", "vI", &[]),
+    arm("vshlq_n_u16", "vI", &[]),
+    arm("vshrq_n_u32", "vI", &[]),
+    arm("vshlq_n_u32", "vI", &[]),
     arm("vshrq_n_u64", "vI", &[]),
     arm("vshlq_n_u64", "vI", &[]),
     arm("vreinterpretq_u8_u16", "v", &[]),
@@ -223,16 +315,50 @@ static ROWS: &[Row] = &[
     arm("vreinterpretq_u32_u64", "v", &[]),
     arm("vreinterpretq_u64_u32", "v", &[]),
     arm("vreinterpretq_u8_p128", "v", &[]),
+    arm("vreinterpretq_s32_u32", "v", &[]),
+    arm("vreinterpretq_s16_s32", "v", &[]),
+    arm("vreinterpretq_u8_s16", "v", &[]),
+    arm("vreinterpretq_u16_s8", "v", &[]),
+    arm("vreinterpretq_s8_u8", "v", &[]),
+    arm("vreinterpretq_u8_s8", "v", &[]),
+    arm("vreinterpretq_s32_u8", "v", &[]),
+    arm("vreinterpretq_u8_s32", "v", &[]),
+    arm("vreinterpretq_s16_u8", "v", &[]),
+    arm("vreinterpretq_s16_u16", "v", &[]),
+    arm("vreinterpretq_u16_s16", "v", &[]),
     arm("vreinterpret_u64_u8", "v", &[]),
+    arm("vreinterpret_s8_u8", "v", &[]),
+    arm("vreinterpret_s32_u64", "v", &[]),
+    arm("vreinterpret_u32_s32", "v", &[]),
+    arm("vreinterpret_s32_u32", "v", &[]),
+    arm("vreinterpret_u16_s32", "v", &[]),
     arm("vgetq_lane_u8", "vI", &[]),
     arm("vgetq_lane_u16", "vI", &[]),
     arm("vgetq_lane_u32", "vI", &[]),
     arm("vgetq_lane_u64", "vI", &[]),
+    arm("vget_lane_u32", "vw", &[]),
     arm("vget_lane_u64", "vI", &[]),
+    arm("vsetq_lane_u32", "wvI", &[]),
     arm("vget_low_u8", "v", &[]),
+    arm("vget_high_u8", "v", &[]),
+    arm("vget_low_u16", "v", &[]),
+    arm("vget_high_u16", "v", &[]),
+    arm("vget_low_u32", "v", &[]),
+    arm("vget_high_u32", "v", &[]),
+    arm("vuzp1_u8", "vv", &[]),
+    arm("vuzp_u8", "vv", &[]),
+    arm("vuzp1q_u8", "vv", &[]),
+    arm("vuzp2q_u8", "vv", &[]),
+    arm("vuzpq_u8", "vv", &[]),
+    arm("vzip1q_u8", "vv", &[]),
+    arm("vzip2q_u8", "vv", &[]),
+    arm("vzipq_u8", "vv", &[]),
+    arm("vzip1q_u16", "vv", &[]),
+    arm("vzip2q_u16", "vv", &[]),
+    arm("vzipq_u16", "vv", &[]),
     arm("vzip1q_u32", "vv", &[]),
     arm("vzip2q_u32", "vv", &[]),
-    arm("vget_high_u8", "v", &[]),
+    arm("vzipq_u32", "vv", &[]),
     arm("vextq_u8", "vvI", &[]),
     arm("vpaddq_u8", "vv", &["neon"]),
     arm("vmull_p64", "qq", &["aes"]),
@@ -330,6 +456,7 @@ fn count_writes(body: &[Statement], writes: &mut crate::fx::FxHashMap<Local, u32
 enum Out {
     Nothing,
     Vector(String, String),
+    Pair(String, String, String, u64),
     Scalar(Ty, String),
 }
 
@@ -389,6 +516,22 @@ impl Code {
     fn load(&mut self, index: usize, ty: &str) -> String {
         let pointer = self.args[index].clone();
         self.op(format!("load {ty}, ptr {pointer}, align 1"))
+    }
+
+    fn load_at(&mut self, index: usize, offset: u64, ty: &str) -> String {
+        let base = self.args[index].clone();
+        let pointer = if offset == 0 {
+            base
+        } else {
+            self.op(format!("getelementptr inbounds i8, ptr {base}, i64 {offset}"))
+        };
+        self.op(format!("load {ty}, ptr {pointer}, align 1"))
+    }
+
+    fn splat_val(&mut self, ty: &str, scalar: &str) -> String {
+        let (count, element) = element_of(ty);
+        let one = self.op(format!("insertelement {ty} poison, {element} {scalar}, i64 0"));
+        self.op(format!("shufflevector {ty} {one}, {ty} poison, <{count} x i32> zeroinitializer"))
     }
 
     fn store(&mut self, index: usize, ty: &str, value: &str, align: u32) {
@@ -784,15 +927,54 @@ fn x86_body(name: &str, c: &mut Code) -> Result<Out> {
 }
 
 fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
+    const V8: &str = "<8 x i8>";
+    const W4: &str = "<4 x i16>";
+    const D2: &str = "<2 x i32>";
     const F32X2: &str = "<2 x float>";
     const F64X2: &str = "<2 x double>";
     Ok(match name {
+        "vld1_u8" | "vld1_u16" => Out::Vector(V8.into(), c.load(0, V8)),
+        "vst1_u8" | "vst1_u16" => {
+            let a = c.load(1, V8);
+            c.store(0, V8, &a, 1);
+            Out::Nothing
+        }
         "vld1_f32" => Out::Vector(F32X2.into(), c.load(0, F32X2)),
         "vld1q_f64" => Out::Vector(F64X2.into(), c.load(0, F64X2)),
         "vst1_f32" | "vst1q_f64" => {
             let ty = if name == "vst1_f32" { F32X2 } else { F64X2 };
             let a = c.load(1, ty);
             c.store(0, ty, &a, 1);
+            Out::Nothing
+        }
+        "vld1q_dup_u8" => {
+            let s = c.load(0, "i8");
+            c.splat(V16, &s)
+        }
+        "vld1q_dup_u16" => {
+            let s = c.load(0, "i16");
+            c.splat(W8, &s)
+        }
+        "vld1q_dup_u32" => {
+            let s = c.load(0, "i32");
+            c.splat(D4, &s)
+        }
+        "vld1q_dup_u64" => {
+            let s = c.load(0, "i64");
+            c.splat(Q2, &s)
+        }
+        "vld1q_u8_x2" => {
+            let lo = c.load_at(0, 0, V16);
+            let hi = c.load_at(0, 16, V16);
+            Out::Pair(V16.into(), lo, hi, 16)
+        }
+        "vst1q_u8_x2" => {
+            let lo = c.load_at(1, 0, V16);
+            let hi = c.load_at(1, 16, V16);
+            let dst = c.args[0].clone();
+            c.lines.push(format!("store {V16} {lo}, ptr {dst}, align 1"));
+            let dst_hi = c.op(format!("getelementptr inbounds i8, ptr {dst}, i64 16"));
+            c.lines.push(format!("store {V16} {hi}, ptr {dst_hi}, align 1"));
             Out::Nothing
         }
         "vdupq_n_f64" => c.splat(F64X2, &c.args[0].clone()),
@@ -811,27 +993,59 @@ fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
             Out::Vector(Q2.into(), c.op(format!("sext <2 x i1> {lt} to {Q2}")))
         }
         "vminq_f64" => c.intrinsic("llvm.minimum.v2f64", F64X2, F64X2, 2),
+        "vmaxq_f32" => c.intrinsic("llvm.maximum.v4f32", PS4, PS4, 2),
+        "vminq_f32" => c.intrinsic("llvm.minimum.v4f32", PS4, PS4, 2),
         "vld1q_u8" | "vld1q_u16" | "vld1q_u32" | "vld1q_u64" => Out::Vector(V16.into(), c.load(0, V16)),
         "vst1q_u8" | "vst1q_u16" | "vst1q_u32" | "vst1q_u64" => {
             let a = c.load(1, V16);
             c.store(0, V16, &a, 1);
             Out::Nothing
         }
-        "vdupq_n_u8" => c.splat(V16, &c.args[0].clone()),
+        "vdup_n_u8" => c.splat(V8, &c.args[0].clone()),
+        "vdupq_n_u8" | "vdupq_n_s8" => c.splat(V16, &c.args[0].clone()),
         "vdupq_n_u16" => c.splat(W8, &c.args[0].clone()),
         "vdupq_n_u32" => c.splat(D4, &c.args[0].clone()),
         "vdupq_n_u64" => c.splat(Q2, &c.args[0].clone()),
+        "vceq_u8" => c.compare("eq", V8),
         "vceqq_u8" => c.compare("eq", V16),
+        "vceqq_u16" => c.compare("eq", W8),
+        "vceqq_u32" => c.compare("eq", D4),
+        "vceqq_u64" => c.compare("eq", Q2),
         "vceqzq_u8" => {
             let a = c.load(0, V16);
             let eq = c.op(format!("icmp eq {V16} {a}, zeroinitializer"));
             Out::Vector(V16.into(), c.op(format!("sext <16 x i1> {eq} to {V16}")))
         }
+        "vcltz_s8" => {
+            let a = c.load(0, V8);
+            let lt = c.op(format!("icmp slt {V8} {a}, zeroinitializer"));
+            Out::Vector(V8.into(), c.op(format!("sext <8 x i1> {lt} to {V8}")))
+        }
+        "vcgez_s8" => {
+            let a = c.load(0, V8);
+            let ge = c.op(format!("icmp sge {V8} {a}, zeroinitializer"));
+            Out::Vector(V8.into(), c.op(format!("sext <8 x i1> {ge} to {V8}")))
+        }
+        "vcgtzq_s8" => {
+            let a = c.load(0, V16);
+            let gt = c.op(format!("icmp sgt {V16} {a}, zeroinitializer"));
+            Out::Vector(V16.into(), c.op(format!("sext <16 x i1> {gt} to {V16}")))
+        }
         "vcgtq_u8" => c.compare("ugt", V16),
         "vcgtq_u16" => c.compare("ugt", W8),
         "vcgtq_u64" => c.compare("ugt", Q2),
+        "vcleq_u8" => c.compare("ule", V16),
         "vcltq_u8" => c.compare("ult", V16),
+        "vcltq_u16" => c.compare("ult", W8),
+        "vcltq_u32" => c.compare("ult", D4),
+        "vcltq_u64" => c.compare("ult", Q2),
+        "vcltq_s8" => c.compare("slt", V16),
+        "vcltq_s16" => c.compare("slt", W8),
+        "vcltq_s32" => c.compare("slt", D4),
+        "vcltq_s64" => c.compare("slt", Q2),
         "vandq_u8" => c.binary("and", V16),
+        "vorr_u8" => c.binary("or", V8),
+        "vorr_u32" => c.binary("or", D2),
         "vorrq_u8" => c.binary("or", V16),
         "veorq_u8" => c.binary("xor", V16),
         "vandq_u64" => c.binary("and", Q2),
@@ -842,6 +1056,22 @@ fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
             let inverted = c.op(format!("xor {V16} {b}, {}", same_lanes(V16, "-1")));
             Out::Vector(V16.into(), c.op(format!("and {V16} {a}, {inverted}")))
         }
+        "vmvnq_u8" => {
+            let a = c.load(0, V16);
+            Out::Vector(V16.into(), c.op(format!("xor {V16} {a}, {}", same_lanes(V16, "-1"))))
+        }
+        "vtst_u8" => {
+            let (a, b) = (c.load(0, V16), c.load(1, V16));
+            let and = c.op(format!("and {V16} {a}, {b}"));
+            let nz = c.op(format!("icmp ne {V16} {and}, zeroinitializer"));
+            Out::Vector(V16.into(), c.op(format!("sext <16 x i1> {nz} to {V16}")))
+        }
+        "vbslq_u8" => {
+            let (mask, a, b) = (c.load(0, V16), c.load(1, V16), c.load(2, V16));
+            let diff = c.op(format!("xor {V16} {a}, {b}"));
+            let selected = c.op(format!("and {V16} {mask}, {diff}"));
+            Out::Vector(V16.into(), c.op(format!("xor {V16} {b}, {selected}")))
+        }
         "vbslq_u32" => {
             let (mask, a, b) = (c.load(0, D4), c.load(1, D4), c.load(2, D4));
             let diff = c.op(format!("xor {D4} {a}, {b}"));
@@ -849,13 +1079,90 @@ fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
             Out::Vector(D4.into(), c.op(format!("xor {D4} {b}, {selected}")))
         }
         "vaddq_u8" => c.binary("add", V16),
+        "vaddq_u16" => c.binary("add", W8),
         "vsubq_u8" => c.binary("sub", V16),
+        "vsubq_u16" => c.binary("sub", W8),
+        "vsubq_u32" => c.binary("sub", D4),
+        "vsubq_u64" => c.binary("sub", Q2),
         "vaddq_u32" => c.binary("add", D4),
         "vaddq_u64" => c.binary("add", Q2),
+        "vmulq_s16" => c.binary("mul", W8),
+        "vmulq_s32" => c.binary("mul", D4),
+        "vmaxq_u8" => c.lane_intrinsic("llvm.umax", V16),
+        "vmaxq_u16" => c.lane_intrinsic("llvm.umax", W8),
+        "vmaxq_u32" => c.lane_intrinsic("llvm.umax", D4),
+        "vminq_u8" => c.lane_intrinsic("llvm.umin", V16),
+        "vminq_u16" => c.lane_intrinsic("llvm.umin", W8),
+        "vminq_u32" => c.lane_intrinsic("llvm.umin", D4),
+        "vmaxq_s8" => c.lane_intrinsic("llvm.smax", V16),
+        "vmaxq_s16" => c.lane_intrinsic("llvm.smax", W8),
+        "vmaxq_s32" => c.lane_intrinsic("llvm.smax", D4),
+        "vminq_s8" => c.lane_intrinsic("llvm.smin", V16),
+        "vminq_s16" => c.lane_intrinsic("llvm.smin", W8),
+        "vminq_s32" => c.lane_intrinsic("llvm.smin", D4),
+        "vqaddq_u8" => c.lane_intrinsic("llvm.uadd.sat", V16),
+        "vqaddq_u16" => c.lane_intrinsic("llvm.uadd.sat", W8),
+        "vqaddq_u32" => c.lane_intrinsic("llvm.uadd.sat", D4),
+        "vqsubq_u8" => c.lane_intrinsic("llvm.usub.sat", V16),
+        "vqsubq_u16" => c.lane_intrinsic("llvm.usub.sat", W8),
+        "vqsubq_u32" => c.lane_intrinsic("llvm.usub.sat", D4),
+        "vqaddq_s8" => c.lane_intrinsic("llvm.sadd.sat", V16),
+        "vqaddq_s16" => c.lane_intrinsic("llvm.sadd.sat", W8),
+        "vqaddq_s32" => c.lane_intrinsic("llvm.sadd.sat", D4),
+        "vqsubq_s8" => c.lane_intrinsic("llvm.ssub.sat", V16),
+        "vqsubq_s16" => c.lane_intrinsic("llvm.ssub.sat", W8),
+        "vqsubq_s32" => c.lane_intrinsic("llvm.ssub.sat", D4),
+        "vaddw_u8" => {
+            let a = c.load(0, W8);
+            let b = c.load(1, V8);
+            let wide = c.op(format!("zext {V8} {b} to {W8}"));
+            Out::Vector(W8.into(), c.op(format!("add {W8} {a}, {wide}")))
+        }
+        "vmovl_u8" => {
+            let b = c.load(0, V8);
+            Out::Vector(W8.into(), c.op(format!("zext {V8} {b} to {W8}")))
+        }
+        "vmlal_u16" => {
+            let a = c.load(0, D4);
+            let b = c.load(1, W4);
+            let rhs = c.load(2, W4);
+            let wb = c.op(format!("zext {W4} {b} to {D4}"));
+            let wc = c.op(format!("zext {W4} {rhs} to {D4}"));
+            let prod = c.op(format!("mul {D4} {wb}, {wc}"));
+            Out::Vector(D4.into(), c.op(format!("add {D4} {a}, {prod}")))
+        }
+        "vmla_n_s32" | "vmlaq_n_s32" | "vmlaq_n_s16" => {
+            let ty = match name {
+                "vmla_n_s32" => D2,
+                "vmlaq_n_s32" => D4,
+                _ => W8,
+            };
+            let a = c.load(0, ty);
+            let b = c.load(1, ty);
+            let scalar = c.args[2].clone();
+            let rhs = c.splat_val(ty, &scalar);
+            let prod = c.op(format!("mul {ty} {b}, {rhs}"));
+            Out::Vector(ty.into(), c.op(format!("add {ty} {a}, {prod}")))
+        }
+        "vqdmulh_n_s32" | "vqdmulhq_n_s32" | "vqdmulhq_n_s16" => {
+            let (ty, intr) = match name {
+                "vqdmulh_n_s32" => (D2, "llvm.aarch64.neon.sqdmulh.v2i32"),
+                "vqdmulhq_n_s32" => (D4, "llvm.aarch64.neon.sqdmulh.v4i32"),
+                _ => (W8, "llvm.aarch64.neon.sqdmulh.v8i16"),
+            };
+            let a = c.load(0, ty);
+            let scalar = c.args[1].clone();
+            let b = c.splat_val(ty, &scalar);
+            Out::Vector(ty.into(), c.call(ty, intr, &[(ty, &a), (ty, &b)]))
+        }
         "vaddlv_u8" => {
-            let a = c.load(0, "<8 x i8>");
-            let wide = c.op(format!("zext <8 x i8> {a} to {W8}"));
+            let a = c.load(0, V8);
+            let wide = c.op(format!("zext {V8} {a} to {W8}"));
             Out::Scalar(Ty::Int(IntTy::U16), c.call("i16", "llvm.vector.reduce.add.v8i16", &[(W8, &wide)]))
+        }
+        "vaddvq_u32" => {
+            let a = c.load(0, D4);
+            Out::Scalar(Ty::Int(IntTy::U32), c.call("i32", "llvm.vector.reduce.add.v4i32", &[(D4, &a)]))
         }
         "vmaxvq_u8" | "vminvq_u8" => {
             let a = c.load(0, V16);
@@ -866,9 +1173,41 @@ fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
             let a = c.load(0, W8);
             Out::Scalar(Ty::Int(IntTy::U16), c.call("i16", "llvm.vector.reduce.umax.v8i16", &[(W8, &a)]))
         }
+        "vpaddlq_u8" => c.intrinsic("llvm.aarch64.neon.uaddlp.v8i16.v16i8", W8, V16, 1),
+        "vpadalq_u8" => {
+            let a = c.load(0, W8);
+            let b = c.load(1, V16);
+            let wide = c.call(W8, "llvm.aarch64.neon.uaddlp.v8i16.v16i8", &[(V16, &b)]);
+            Out::Vector(W8.into(), c.op(format!("add {W8} {a}, {wide}")))
+        }
+        "vpadalq_u16" => {
+            let a = c.load(0, D4);
+            let b = c.load(1, W8);
+            let wide = c.call(D4, "llvm.aarch64.neon.uaddlp.v4i32.v8i16", &[(W8, &b)]);
+            Out::Vector(D4.into(), c.op(format!("add {D4} {a}, {wide}")))
+        }
+        "vpadd_u32" => c.intrinsic("llvm.aarch64.neon.addp.v2i32", D2, D2, 2),
+        "vpmax_u32" => c.intrinsic("llvm.aarch64.neon.umaxp.v2i32", D2, D2, 2),
+        "vpmin_u8" => c.intrinsic("llvm.aarch64.neon.uminp.v8i8", V8, V8, 2),
         "vpmaxq_u8" => c.intrinsic("llvm.aarch64.neon.umaxp.v16i8", V16, V16, 2),
         "vpaddq_u8" => c.intrinsic("llvm.aarch64.neon.addp.v16i8", V16, V16, 2),
+        "vrhaddq_u8" => c.intrinsic("llvm.aarch64.neon.urhadd.v16i8", V16, V16, 2),
+        "vrev16q_u8" => c.shuffle(V16, V16, None, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14].into_iter()),
+        "vrev32q_u8" => c.shuffle(V16, V16, None, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12].into_iter()),
+        "vrev64q_u8" => c.shuffle(V16, V16, None, [7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8].into_iter()),
         "vqtbl1q_u8" => c.intrinsic("llvm.aarch64.neon.tbl1.v16i8", V16, V16, 2),
+        "vtbl2_u8" => {
+            // `uint8x8x2_t` is 16 contiguous bytes (t.0 ++ t.1), matching a 16-byte TBL1 table.
+            let table = c.load(0, V16);
+            let idx = c.load(1, V8);
+            Out::Vector(V8.into(), c.call(V8, "llvm.aarch64.neon.tbl1.v8i8", &[(V16, &table), (V8, &idx)]))
+        }
+        "vqtbl2q_u8" => {
+            let t0 = c.load_at(0, 0, V16);
+            let t1 = c.load_at(0, 16, V16);
+            let idx = c.load(1, V16);
+            Out::Vector(V16.into(), c.call(V16, "llvm.aarch64.neon.tbl2.v16i8", &[(V16, &t0), (V16, &t1), (V16, &idx)]))
+        }
         "vshrn_n_u16" => {
             let amount = c.imm;
             if !(1..=8).contains(&amount) {
@@ -876,11 +1215,38 @@ fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
             }
             let a = c.load(0, W8);
             let shifted = c.op(format!("lshr {W8} {a}, {}", same_lanes(W8, &amount.to_string())));
-            Out::Vector("<8 x i8>".into(), c.op(format!("trunc {W8} {shifted} to <8 x i8>")))
+            Out::Vector(V8.into(), c.op(format!("trunc {W8} {shifted} to {V8}")))
         }
-        "vshrq_n_u8" | "vshlq_n_u8" | "vshrq_n_u64" | "vshlq_n_u64" => {
-            let ty = if name.ends_with("u8") { V16 } else { Q2 };
-            let width = if ty == V16 { 8 } else { 64 };
+        "vshll_n_u16" => {
+            let a = c.load(0, W4);
+            let wide = c.op(format!("zext {W4} {a} to {D4}"));
+            let shift = c.imm.clamp(0, 31);
+            if shift == 0 {
+                Out::Vector(D4.into(), wide)
+            } else {
+                Out::Vector(D4.into(), c.op(format!("shl {D4} {wide}, {}", same_lanes(D4, &shift.to_string()))))
+            }
+        }
+        "vshr_n_u32" => {
+            let a = c.load(0, D2);
+            if c.imm <= 0 {
+                Out::Vector(D2.into(), a)
+            } else if c.imm >= 32 {
+                Out::Vector(D2.into(), "zeroinitializer".into())
+            } else {
+                Out::Vector(D2.into(), c.op(format!("lshr {D2} {a}, {}", same_lanes(D2, &c.imm.to_string()))))
+            }
+        }
+        "vshrq_n_u8" | "vshlq_n_u8" | "vshrq_n_u16" | "vshlq_n_u16" | "vshrq_n_u32" | "vshlq_n_u32" | "vshrq_n_u64" | "vshlq_n_u64" => {
+            let (ty, width) = if name.ends_with("u8") {
+                (V16, 8)
+            } else if name.ends_with("u16") {
+                (W8, 16)
+            } else if name.ends_with("u32") {
+                (D4, 32)
+            } else {
+                (Q2, 64)
+            };
             let right = name.starts_with("vshr");
             let amount = c.imm;
             let allowed = if right { 1..=width } else { 0..=width - 1 };
@@ -894,19 +1260,96 @@ fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
             let instruction = if right { "lshr" } else { "shl" };
             Out::Vector(ty.into(), c.op(format!("{instruction} {ty} {a}, {}", same_lanes(ty, &amount.to_string()))))
         }
-        "vreinterpret_u64_u8" => Out::Vector("<8 x i8>".into(), c.load(0, "<8 x i8>")),
         name if name.starts_with("vreinterpretq_") => Out::Vector(V16.into(), c.load(0, V16)),
+        name if name.starts_with("vreinterpret_") => Out::Vector(V8.into(), c.load(0, V8)),
         "vgetq_lane_u8" => c.extract(V16, c.imm & 15, Ty::Int(IntTy::U8)),
         "vgetq_lane_u16" => c.extract(W8, c.imm & 7, Ty::Int(IntTy::U16)),
         "vgetq_lane_u32" => c.extract(D4, c.imm & 3, Ty::Int(IntTy::U32)),
         "vgetq_lane_u64" => c.extract(Q2, c.imm & 1, Ty::Int(IntTy::U64)),
+        "vget_lane_u32" => {
+            let v = c.load(0, D2);
+            let lane = c.args[1].clone();
+            let idx = c.op(format!("and i32 {lane}, 1"));
+            Out::Scalar(Ty::Int(IntTy::U32), c.op(format!("extractelement {D2} {v}, i32 {idx}")))
+        }
         "vget_lane_u64" => c.extract("<1 x i64>", 0, Ty::Int(IntTy::U64)),
-        "vget_low_u8" => c.shuffle(V16, "<8 x i8>", None, 0..8),
-        "vget_high_u8" => c.shuffle(V16, "<8 x i8>", None, 8..16),
+        "vsetq_lane_u32" => {
+            let val = c.args[0].clone();
+            let v = c.load(1, D4);
+            if (0..4).contains(&c.imm) {
+                Out::Vector(D4.into(), c.op(format!("insertelement {D4} {v}, i32 {val}, i64 {}", c.imm)))
+            } else {
+                Out::Vector(D4.into(), v)
+            }
+        }
+        "vget_low_u8" => c.shuffle(V16, V8, None, 0..8),
+        "vget_high_u8" => c.shuffle(V16, V8, None, 8..16),
+        "vget_low_u16" => c.shuffle(W8, W4, None, 0..4),
+        "vget_high_u16" => c.shuffle(W8, W4, None, 4..8),
+        "vget_low_u32" => c.shuffle(D4, D2, None, 0..2),
+        "vget_high_u32" => c.shuffle(D4, D2, None, 2..4),
+        "vuzp1_u8" => {
+            let b = c.load(1, V8);
+            c.shuffle(V8, V8, Some(&b), [0, 2, 4, 6, 8, 10, 12, 14].into_iter())
+        }
+        "vuzp_u8" => {
+            let (a, b) = (c.load(0, V8), c.load(1, V8));
+            let even = c.op(format!("shufflevector {V8} {a}, {V8} {b}, {}", shuffle_mask([0, 2, 4, 6, 8, 10, 12, 14].into_iter())));
+            let odd = c.op(format!("shufflevector {V8} {a}, {V8} {b}, {}", shuffle_mask([1, 3, 5, 7, 9, 11, 13, 15].into_iter())));
+            Out::Pair(V8.into(), even, odd, 8)
+        }
+        "vuzp1q_u8" => {
+            let b = c.load(1, V16);
+            c.shuffle(V16, V16, Some(&b), (0..16).map(|i| i * 2))
+        }
+        "vuzp2q_u8" => {
+            let b = c.load(1, V16);
+            c.shuffle(V16, V16, Some(&b), (0..16).map(|i| i * 2 + 1))
+        }
+        "vuzpq_u8" => {
+            let (a, b) = (c.load(0, V16), c.load(1, V16));
+            let even = c.op(format!("shufflevector {V16} {a}, {V16} {b}, {}", shuffle_mask((0..16).map(|i| i * 2))));
+            let odd = c.op(format!("shufflevector {V16} {a}, {V16} {b}, {}", shuffle_mask((0..16).map(|i| i * 2 + 1))));
+            Out::Pair(V16.into(), even, odd, 16)
+        }
+        "vzip1q_u8" => {
+            let b = c.load(1, V16);
+            c.shuffle(V16, V16, Some(&b), [0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23].into_iter())
+        }
+        "vzip2q_u8" => {
+            let b = c.load(1, V16);
+            c.shuffle(V16, V16, Some(&b), [8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31].into_iter())
+        }
+        "vzipq_u8" => {
+            let (a, b) = (c.load(0, V16), c.load(1, V16));
+            let lo = c.op(format!("shufflevector {V16} {a}, {V16} {b}, {}", shuffle_mask([0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23].into_iter())));
+            let hi = c.op(format!("shufflevector {V16} {a}, {V16} {b}, {}", shuffle_mask([8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31].into_iter())));
+            Out::Pair(V16.into(), lo, hi, 16)
+        }
+        "vzip1q_u16" => {
+            let b = c.load(1, W8);
+            c.shuffle(W8, W8, Some(&b), [0, 8, 1, 9, 2, 10, 3, 11].into_iter())
+        }
+        "vzip2q_u16" => {
+            let b = c.load(1, W8);
+            c.shuffle(W8, W8, Some(&b), [4, 12, 5, 13, 6, 14, 7, 15].into_iter())
+        }
+        "vzipq_u16" => {
+            let (a, b) = (c.load(0, W8), c.load(1, W8));
+            let lo = c.op(format!("shufflevector {W8} {a}, {W8} {b}, {}", shuffle_mask([0, 8, 1, 9, 2, 10, 3, 11].into_iter())));
+            let hi = c.op(format!("shufflevector {W8} {a}, {W8} {b}, {}", shuffle_mask([4, 12, 5, 13, 6, 14, 7, 15].into_iter())));
+            Out::Pair(W8.into(), lo, hi, 16)
+        }
         "vzip1q_u32" | "vzip2q_u32" => {
             let start = if name == "vzip1q_u32" { 0 } else { 2 };
             let b = c.load(1, D4);
             c.shuffle(D4, D4, Some(&b), [0, 4, 1, 5].into_iter().map(|i| i + start))
+        }
+        "vzipq_u32" => {
+            let (a, b) = (c.load(0, D4), c.load(1, D4));
+            let lo = c.op(format!("shufflevector {D4} {a}, {D4} {b}, {}", shuffle_mask([0, 4, 1, 5].into_iter())));
+            let hi = c.op(format!("shufflevector {D4} {a}, {D4} {b}, {}", shuffle_mask([2, 6, 3, 7].into_iter())));
+            Out::Pair(D4.into(), lo, hi, 16)
         }
         "vextq_u8" => {
             let start = c.imm & 15;
@@ -1090,6 +1533,14 @@ impl FunctionEmitter<'_, '_, '_> {
                     self.line(&format!("store {ty} {value}, ptr {slot}, align 1"));
                 }
             }
+            Out::Pair(ty, first, second, stride) => {
+                if let Some(slot) = self.locals[target as usize].slot.clone() {
+                    self.line(&format!("store {ty} {first}, ptr {slot}, align 1"));
+                    let hi = self.fresh();
+                    self.line(&format!("{hi} = getelementptr inbounds i8, ptr {slot}, i64 {stride}"));
+                    self.line(&format!("store {ty} {second}, ptr {hi}, align 1"));
+                }
+            }
             Out::Scalar(ty, value) => self.write_local(target, Value::Scalar(ty, value))?,
         }
         Ok(true)
@@ -1109,6 +1560,18 @@ impl FunctionEmitter<'_, '_, '_> {
                 let slot = match self.locals[target as usize].slot.clone() {
                     Some(slot) => slot,
                     None => self.alloca(32, 32),
+                };
+                passed.push(format!("ptr {slot}"));
+                "void".to_string()
+            }
+            Out::Pair(ty, first, second, stride) => {
+                code.lines.push(format!("store {ty} {first}, ptr %out, align 1"));
+                code.lines.push(format!("%out.hi = getelementptr inbounds i8, ptr %out, i64 {stride}"));
+                code.lines.push(format!("store {ty} {second}, ptr %out.hi, align 1"));
+                parameters.push("ptr %out".to_string());
+                let slot = match self.locals[target as usize].slot.clone() {
+                    Some(slot) => slot,
+                    None => self.alloca((stride * 2).max(32), 32),
                 };
                 passed.push(format!("ptr {slot}"));
                 "void".to_string()
@@ -1452,5 +1915,41 @@ use super::*;
         let ir = featured.instance_text(inst, caller_id, &[], "@demo_avx2_shuffle").unwrap();
         assert!(ir.contains("@llvm.x86.avx2.pshuf.b"), "expected AVX2 intrinsic, got:\n{ir}");
         assert!(featured.intrinsic_fallbacks.is_empty());
+    }
+
+    #[test]
+    fn neon_families_emit_native_llvm_intrinsics_and_pairs() {
+        let check = |name: &str, needle: &str| {
+            let index = ROWS.iter().position(|row| row.name == name).unwrap_or_else(|| panic!("missing row {name}"));
+            let args = ROWS[index].params.chars().enumerate().map(|(at, _)| format!("%p{at}")).collect();
+            let mut code = Code { prefix: "t".into(), next: 0, lines: Vec::new(), declares: Vec::new(), args, imm: 1 };
+            let out = body(&ROWS[index], &mut code).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let combined = format!("{}\n{}", code.declares.join("\n"), code.lines.join("\n"));
+            assert!(combined.contains(needle), "{name}: expected `{needle}` in:\n{combined}");
+            out
+        };
+
+        check("vqaddq_u8", "@llvm.uadd.sat.v16i8");
+        check("vqsubq_s16", "@llvm.ssub.sat.v8i16");
+        check("vmaxq_u32", "@llvm.umax.v4i32");
+        check("vminq_s8", "@llvm.smin.v16i8");
+        check("vpaddlq_u8", "@llvm.aarch64.neon.uaddlp.v8i16.v16i8");
+        check("vpadalq_u16", "@llvm.aarch64.neon.uaddlp.v4i32.v8i16");
+        check("vpadd_u32", "@llvm.aarch64.neon.addp.v2i32");
+        check("vpmax_u32", "@llvm.aarch64.neon.umaxp.v2i32");
+        check("vpmin_u8", "@llvm.aarch64.neon.uminp.v8i8");
+        check("vrhaddq_u8", "@llvm.aarch64.neon.urhadd.v16i8");
+        check("vtbl2_u8", "@llvm.aarch64.neon.tbl1.v8i8");
+        check("vqtbl2q_u8", "@llvm.aarch64.neon.tbl2.v16i8");
+        check("vqdmulhq_n_s32", "@llvm.aarch64.neon.sqdmulh.v4i32");
+        check("vaddvq_u32", "@llvm.vector.reduce.add.v4i32");
+
+        // Pair-returning NEON ops produce `Out::Pair` with exact stride.
+        assert!(matches!(check("vld1q_u8_x2", "getelementptr inbounds i8, ptr %p0, i64 16"), Out::Pair(_, _, _, 16)));
+        assert!(matches!(check("vuzp_u8", "shufflevector <8 x i8>"), Out::Pair(_, _, _, 8)));
+        assert!(matches!(check("vuzpq_u8", "shufflevector <16 x i8>"), Out::Pair(_, _, _, 16)));
+        assert!(matches!(check("vzipq_u8", "shufflevector <16 x i8>"), Out::Pair(_, _, _, 16)));
+        assert!(matches!(check("vzipq_u16", "shufflevector <8 x i16>"), Out::Pair(_, _, _, 16)));
+        assert!(matches!(check("vzipq_u32", "shufflevector <4 x i32>"), Out::Pair(_, _, _, 16)));
     }
 }
