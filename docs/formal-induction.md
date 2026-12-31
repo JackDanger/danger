@@ -22,6 +22,9 @@ unpack it, and run `cmake ../z3 -DCMAKE_BUILD_TYPE=Release && make -j4`
 with `../z3` the unpacked source, then point `DANGER_Z3` at a z3 5.5.0
 binary, and rerun.
 
+Where no pinned Z3 can be had, a run says so and uses Danger's built-in solver, which may not finish
+large models. `DANGER_Z3=builtin` always uses that one, and `DANGER_Z3=external` never does.
+
 ```rust
 shared seq: u8 = 0;
 proc worker[i in 0..2] { fetch seq += 2; }

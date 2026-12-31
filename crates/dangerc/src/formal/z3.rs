@@ -16,8 +16,9 @@
 //! tarball and a two-line cmake/make) and point `DANGER_Z3` at it.
 //!
 //! A run without a matching solver never ends in a panic and never falls
-//! back to a different Z3: refusing leaves the proof undone with the pin,
-//! every found version and `DANGER_Z3` named.
+//! back to a different Z3. With `DANGER_Z3` unset it says that it has none and
+//! uses Danger's built-in solver; with it set, refusing leaves the proof undone
+//! with the pin, every found version and `DANGER_Z3` named.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,8 +54,8 @@ pub(crate) fn program() -> Option<PathBuf> {
 /// Whether Danger's pure-`.dg` built-in Z3 solver is active:
 /// - `DANGER_Z3=builtin` forces the built-in solver.
 /// - `DANGER_Z3=external` or `DANGER_Z3=/path/to/z3` forces an external solver.
-/// - When `DANGER_Z3` is unset and no matching pinned `z3` is installed, `resolve()`
-///   automatically activates the zero-dependency built-in pure-`.dg` solver.
+/// - When `DANGER_Z3` is unset and the pinned `z3` is neither installed nor can be fetched, `resolve()`
+///   activates the built-in solver.
 pub(crate) fn is_builtin() -> bool {
     if let Some(v) = std::env::var_os("DANGER_Z3") {
         if v == "builtin" {
@@ -98,21 +99,22 @@ fn resolve() -> Result<PathBuf, String> {
     if std::env::var_os("DANGER_Z3").is_some_and(|v| !v.is_empty()) {
         return find(override_path(), managed_copy, on_path, fetch);
     }
-    // When `DANGER_Z3` is unset, prefer an already-installed pinned Z3 if present; otherwise
-    // fall back cleanly to Danger's zero-dependency pure-`.dg` built-in Z3 engine.
-    if let Some(path) = managed_copy() {
-        if examine(&path).is_ok_and(|found| says_pin(&found)) {
-            return Ok(path);
-        }
-    }
-    if let Some(path) = on_path() {
-        if examine(&path).is_ok_and(|found| says_pin(&found)) {
-            return Ok(path);
-        }
-    }
-    USE_BUILTIN.store(true, Ordering::Relaxed);
-    std::env::current_exe()
-        .map_err(|e| format!("cannot locate current danger binary for built-in z3_dg: {e}"))
+    let (path, builtin) = or_builtin(find(None, managed_copy, on_path, fetch))?;
+    USE_BUILTIN.store(builtin, Ordering::Relaxed);
+    Ok(path)
+}
+
+/// What `find` came to, or the built-in solver where there is no pinned Z3 and none can be fetched, and whether it is
+/// that one. A proof then trusts a different solver, which takes much longer on a large model, so the run says so.
+fn or_builtin(found: Result<PathBuf, String>) -> Result<(PathBuf, bool), String> {
+    found.map(|z3| (z3, false)).or_else(|_| {
+        eprintln!(
+            "danger: no Z3 {Z3_REQUIRED_VERSION} here, and none could be fetched: using the built-in solver, which may not \
+             finish large models. DANGER_Z3=external says why there is none."
+        );
+        let exe = std::env::current_exe().map_err(|e| format!("cannot locate the danger binary, which holds the built-in solver: {e}"))?;
+        Ok((exe, true))
+    })
 }
 
 /// The precedence that every solver question walks, spelled out so tests can
@@ -469,6 +471,13 @@ mod tests {
             err.contains("https://github.com/Z3Prover/z3/archive/refs/tags/") && err.contains("cmake"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn the_built_in_solver_only_stands_in_where_no_z3_can_be_had() {
+        let z3 = PathBuf::from("/a/fetched/z3");
+        assert_eq!(or_builtin(find(None, || None, || None, || Ok(z3.clone()))).unwrap(), (z3, false));
+        assert_eq!(or_builtin(find(None, || None, || None, || Err("offline".into()))).unwrap(), (std::env::current_exe().unwrap(), true));
     }
 
     #[test]
