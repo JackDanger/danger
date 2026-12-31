@@ -403,7 +403,9 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
             // Another turn proves what the file says to hold only there.
             let there = |unless: &Vec<String>, c: &[String]| unless.iter().all(|p| c.contains(p));
             let later = seeds.filter(|_| all.job.reduce.is_none()).and_then(|s| s.open.get(kind(Id::Deadlock).slug())).is_some_and(|u| !there(u, pinned) && contexts.iter().any(|c| there(u, c)));
-            let asked = EVERY.into_iter().filter(|id| !((later || all.job.spec) && *id == Id::Deadlock)).collect();
+            // The lock ranks of S6 settle `deadlock` for every size, so no attempt asks it again.
+            let ranked = crate::discipline::ranked(all.job.program).is_ok();
+            let asked = EVERY.into_iter().filter(|id| !((later || all.job.spec || ranked) && *id == Id::Deadlock)).collect();
             let source = Source::Checked(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), asked);
             let tried = assuming(all, pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, seeds, &meter);
             all.left -= meter.spent();
@@ -413,7 +415,7 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
                         lost.remove(&fact.text);
                     }
                     found.add(tried.answers);
-                    if all.job.spec && found.of(Id::Deadlock).is_empty() {
+                    if (all.job.spec || ranked) && found.of(Id::Deadlock).is_empty() {
                         found.add(vec![Answer {
                             about: About::Every(Id::Deadlock),
                             proof: Ok(Covers { held: Vec::new(), assumed: Vec::new(), bounds: Vec::new(), given: Vec::new() }),
@@ -922,10 +924,22 @@ fn any_weak(program: &Program) -> bool {
 /// What to say of each built-in claim. `halt` says why one that no attempt answered is open.
 pub(super) fn every(module: &str, program: &Program, variants: &[String], found: &Answers, halt: &Halt) -> Vec<Finding> {
     let mut out = Vec::new();
+    let ranks = crate::discipline::ranked(program);
     for id in EVERY {
         let slug = kind(id).slug();
+        if id == Id::Deadlock && !found.of(id).iter().any(|a| a.proof.as_ref().is_err_and(|gap| gap.real)) {
+            if let Ok(needs) = &ranks {
+                out.push(ranked(module, program, variants, needs));
+                continue;
+            }
+        }
+        let obstacle = match (&ranks, id) {
+            (Err((line, why)), Id::Deadlock) if *line > 0 => format!("; the lock ranks of S6 do not settle it, since line {line}: {why}"),
+            _ => String::new(),
+        };
         let open = |gap: &Gap, elsewhere: bool, next: String| {
-            let Gap { line, reason, example: stuck, .. } = gap.clone();
+            let Gap { line, mut reason, example: stuck, .. } = gap.clone();
+            reason.push_str(&obstacle);
             let run = (gap.real && !gap.pumped).then(|| gap.values.clone());
             Finding::warn(module, "induction", line, format!("`{slug}` is not proved: {reason}")).about(Subject { kind: kind(id), id: slug.into(), reason, stuck, elsewhere, run, movers: Vec::new(), taken: false, declined: false, cause: None, trace: None, next })
         };
@@ -946,6 +960,17 @@ pub(super) fn every(module: &str, program: &Program, variants: &[String], found:
         out.push(proof(module, program, variants, claims::Kind::Leak, claims::Kind::Leak.slug(), None, &covers));
     }
     out
+}
+
+/// `deadlock` settled by the lock ranks of S6, for every value of every param.
+fn ranked(module: &str, program: &Program, variants: &[String], needs: &[String]) -> Finding {
+    let covers = Covers { held: Vec::new(), assumed: needs.to_vec(), bounds: Vec::new(), given: Vec::new() };
+    let mut finding = proof(module, program, variants, claims::Kind::Deadlock, claims::Kind::Deadlock.slug(), None, &covers);
+    let place = if needs.is_empty() { String::new() } else { format!(" where {}", needs.join(" and ")) };
+    finding.message = format!(
+        "`deadlock`: no set of processes waits for one another, for any number of processes, elements and units{place}: every wait is for a leveled lock or a semaphore's units, so the lock ranks of S6 rule it out (proofs/src/LockRanks.antt, `no_stuck_set`)"
+    );
+    finding
 }
 
 fn next(id: Id, gap: &Gap) -> String {

@@ -97,6 +97,8 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     program.shapes = shapes;
     program.coverages = coverages;
     see_from_modules(&mut program);
+    let conserved = crate::discipline::conservation(&program);
+    program.lemmas.extend(conserved);
     Ok(program)
 }
 

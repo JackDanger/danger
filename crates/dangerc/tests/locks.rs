@@ -260,3 +260,60 @@ fn the_header_orders_mutexes_of_two_classes_and_hides_the_compilers_own_lock() {
         assert!(text.contains(said), "{said} in {text}");
     }
 }
+
+/// Partition locks in ascending order, a semaphore of lanes under them, and a state mutex below.
+const RANKED: &str = r#"
+param NP: usize = 2;
+param LANES: u64 = 2;
+param NS: usize = 2;
+model { constraint LANES >= 1; constraint NP >= 2; }
+shared parts: [Mutex<u64>; NP] level 50 ascending = [0; NP];
+shared lanes: Semaphore level 40 = LANES;
+shared state_mutex: Mutex<bool> level 20 = false;
+
+proc merger {
+    lock a = parts[0] {
+        lock b = parts[0 + 1] {
+            acquire lanes { *a = 1; }
+            *b = 1;
+        }
+    }
+    lock s = state_mutex { *s = true; }
+}
+
+proc sync[p in 0..NS] {
+    lock part = parts[p % NP] {
+        acquire lanes { *part = 2; }
+    }
+    lock s = state_mutex { *s = true; }
+}
+
+invariant capacity: *lanes <= LANES;
+"#;
+
+#[test]
+fn prove_settles_deadlock_by_the_lock_ranks_and_a_semaphores_capacity_without_a_lemma() {
+    let file = scratch("ranked.dg", RANKED);
+    let (code, out, err) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+    assert_eq!(code, 0, "{out}{err}");
+    for said in [
+        "lemma `lanes_conserved`: proved for runs of every length and every NP, LANES, NS where LANES >= 1 and NP >= 2",
+        "invariant `capacity`: proved for runs of every length and every NP, LANES, NS",
+        "`deadlock`: no set of processes waits for one another, for any number of processes, elements and units where LANES >= 1",
+        "proofs/src/LockRanks.antt, `no_stuck_set`",
+    ] {
+        assert!(out.contains(said), "{said} in {out}");
+    }
+}
+
+#[test]
+fn the_lock_ranks_name_what_keeps_them_from_settling_deadlock() {
+    // No constraint keeps a lane free to take.
+    let file = scratch("unbounded.dg", &RANKED.replace("constraint LANES >= 1; ", ""));
+    let (_, out, err) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+    assert!(out.contains("the lock ranks of S6 do not settle it") && out.contains("state `constraint LANES >= 1;` in the model"), "{out}{err}");
+    // A lock with no level is outside the ranks.
+    let file = scratch("unleveled.dg", &RANKED.replace("Mutex<bool> level 20", "Mutex<bool>").replace("acquire lanes { *part = 2; }", "*part = 2;").replace("acquire lanes { *a = 1; }", "*a = 1;"));
+    let (_, out, err) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+    assert!(!out.contains("no_stuck_set"), "{out}{err}");
+}

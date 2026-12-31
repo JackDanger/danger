@@ -851,7 +851,8 @@ order or calls the blocking function under the lock.
 
 What is proved and what is checked: the order rules are checked at compile time, and with them no
 set of threads waits for one another on locks or semaphores, for any number of threads, elements or
-units (S6). That a semaphore's waiters are served fairly is not: write a `property` with fairness
+units (S6, `proofs/src/LockRanks.antt`), which `danger prove` reports as its `deadlock` verdict
+when every wait of the model is for a lock or units. That a semaphore's waiters are served fairly is not: write a `property` with fairness
 for that. A trace replay checks one run of the host; it says nothing of the runs it did not record.
 
 ### Model modules in a Rust package

@@ -33,6 +33,9 @@ pub const ACQUIRE: &str = "__dg_acquire_";
 pub const RELEASE: &str = "__dg_release_";
 /// The local that holds how many units an `acquire` takes.
 const UNITS: &str = "__dg_units_";
+/// The local that says whether the process holds the units of that `acquire`: true from the step
+/// that takes them to the step that gives them back. [`conservation`] counts them.
+const HOLDS: &str = "__dg_holds_";
 
 /// `held across E, .. "WHY"`: the blocking effects a lock may be held across, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,21 +226,22 @@ pub fn acquire(pool: &str, units: Tokens, body: Vec<Stmt>, n: usize, line: u32, 
     if units.is_empty() {
         return Err(Error::at(line, format!("`acquire {pool}()` takes no units: write `acquire {pool} {{ .. }}` for one")));
     }
-    let (take, give, count) = (format!("{ACQUIRE}{n}"), format!("{RELEASE}{n}"), format!("{UNITS}{n}"));
+    let (take, give, count, holds) = (format!("{ACQUIRE}{n}"), format!("{RELEASE}{n}"), format!("{UNITS}{n}"), format!("{HOLDS}{n}"));
     let mut cast = toks("(", line);
     cast.extend(units);
     cast.extend(toks(") as u64", line));
     let count_let = plain(line, "", StmtKind::Let { name: count.clone(), ty: Some(toks("u64", line)), mutable: false, aux: false, rhs: Rhs::Expr(cast) });
     let rust = |text: &str| plain(line, "", StmtKind::Rust(toks(text, line)));
     let positive = rust(&format!("assert!({count} > 0, \"`acquire {pool}` takes no units\");"));
-    let (until, took) = if taken { ("true".to_string(), Vec::new()) } else { (format!("*{take} >= {count}"), vec![rust(&format!("*{take} -= {count};"))]) };
+    let holds_let = plain(line, "", StmtKind::Let { name: holds.clone(), ty: Some(toks("bool", line)), mutable: true, aux: false, rhs: Rhs::Expr(toks("false", line)) });
+    let (until, took) = if taken { ("true".to_string(), vec![rust(&format!("{holds} = true;"))]) } else { (format!("*{take} >= {count}"), vec![rust(&format!("*{take} -= {count}; {holds} = true;"))]) };
     let taking = plain(line, &format!("acquire {pool}"), StmtKind::Lock { guard: take.clone(), lock: pool.into(), index: None, until: Some(toks(&until, line)), body: took });
-    let mut back = vec![rust(&format!("*{give} += {count};"))];
+    let mut back = vec![rust(&format!("*{give} += {count}; {holds} = false;"))];
     if let Some(hook) = hook {
         back.push(plain(line, "", StmtKind::Lock { guard: "__h".into(), lock: "__host".into(), index: None, until: None, body: vec![rust(&format!("{hook}(&mut *__h);"))] }));
     }
     let given = plain(line, &format!("release {pool}"), StmtKind::Lock { guard: give.clone(), lock: pool.into(), index: None, until: None, body: back });
-    Ok(vec![count_let, positive, plain(line, "", StmtKind::Block(vec![taking, plain(line, "", StmtKind::Block(body)), given]))])
+    Ok(vec![count_let, positive, holds_let, plain(line, "", StmtKind::Block(vec![taking, plain(line, "", StmtKind::Block(body)), given]))])
 }
 
 /// The pool and the units of a block that `acquire` wrote, with its body.
@@ -245,6 +249,191 @@ pub fn acquired(body: &[Stmt]) -> Option<(&str, &str, &[Stmt])> {
     let [Stmt { kind: StmtKind::Lock { guard, lock, until: Some(_), .. }, .. }, Stmt { kind: StmtKind::Block(held), .. }, Stmt { kind: StmtKind::Lock { guard: back, .. }, .. }] = body else { return None };
     let n = guard.strip_prefix(ACQUIRE)?;
     (back.strip_prefix(RELEASE) == Some(n)).then_some((lock.as_str(), n, held.as_slice()))
+}
+
+/// Each `acquire` of a semaphore in `body` and in the blocks inside it: its number and its units.
+fn sites<'b>(body: &'b [Stmt], pool: &str, out: &mut Vec<(String, &'b Tokens)>) {
+    for s in body {
+        if let StmtKind::Block(inner) = &s.kind {
+            if let Some((taken, n, hold)) = acquired(inner) {
+                if taken == pool {
+                    let units = body.iter().find_map(|u| match &u.kind {
+                        StmtKind::Let { name, rhs: Rhs::Expr(e), .. } if *name == units_local(n) => Some(e),
+                        _ => None,
+                    });
+                    if let Some(units) = units {
+                        out.push((n.to_owned(), units));
+                    }
+                }
+                sites(hold, pool, out);
+                continue;
+            }
+        }
+        for child in s.children() {
+            sites(child, pool, out);
+        }
+    }
+}
+
+/// Whether `tokens` name nothing but literals and params: a value the same in every state.
+fn constant(program: &Program, tokens: &[Token]) -> bool {
+    const TYPES: [&str; 6] = ["u8", "u16", "u32", "u64", "usize", "as"];
+    tokens.iter().all(|t| !t.is_ident() || TYPES.contains(&t.text.as_str()) || program.params.iter().any(|p| p.name == t.text))
+}
+
+/// `lemma POOL_conserved`, for each semaphore whose every `acquire` takes a constant number of units:
+/// the free units and those that each process holds make the capacity. `acquire` takes and gives back
+/// its units in the steps that set and clear its `__dg_holds_` local, and nothing else writes the
+/// semaphore (sema), so the lemma is inductive, and `danger prove` proves `*POOL <= CAP` from it for
+/// every number of processes. The rank argument of S6 (`proofs/src/LockRanks.antt`,
+/// `short_means_held`) rests on the same sum.
+pub fn conservation(program: &Program) -> Vec<crate::ast::Invariant> {
+    let mut out = Vec::new();
+    for (pool, capacity) in &program.discipline.semaphores {
+        let name = format!("{pool}_conserved");
+        let taken = program.invariants.iter().chain(&program.lemmas).any(|c| c.name == name);
+        // A timed acquire takes its units before the lock that sets `__dg_holds_`, so the sum does
+        // not hold between the two: no lemma for a semaphore that one waits on.
+        let timed = format!("{ACQUIRE}t");
+        let mut waited = false;
+        for proc in &program.procs {
+            crate::ast::walk(&proc.body, &mut |st| {
+                if let StmtKind::Lock { guard, lock, .. } = &st.kind {
+                    waited |= lock == pool && guard.starts_with(&timed);
+                }
+            });
+        }
+        if taken || waited || !constant(program, capacity) {
+            continue;
+        }
+        let line = program.shared.iter().find(|s| &s.name == pool).map_or(0, |s| s.line);
+        let mut sum = format!("(*{pool} as u64)");
+        let mut fits = true;
+        for proc in &program.procs {
+            let mut found = Vec::new();
+            sites(&proc.body, pool, &mut found);
+            for (n, units) in found {
+                if !constant(program, units) {
+                    fits = false;
+                }
+                let (units, holds) = (render(units), format!("{HOLDS}{n}"));
+                let term = match &proc.index {
+                    Some((_, lo, hi)) => format!("(({}..{}).filter(|i| {}[*i].{holds}).count() as u64) * ({units})", render(lo), render(hi), proc.name),
+                    None => format!("(if {}[0].{holds} {{ {units} }} else {{ 0 }})", proc.name),
+                };
+                write!(sum, " + {term}").unwrap();
+            }
+        }
+        if fits {
+            let expr = toks(&format!("{sum} == (({}) as u64)", render(capacity)), line);
+            out.push(crate::ast::Invariant { name, expr, when: Vec::new(), by: None, pre: Default::default() });
+        }
+    }
+    out
+}
+
+/// Why the rank argument of S6 settles `deadlock` for a program, or the first thing in the way.
+///
+/// `proofs/src/LockRanks.antt` proves `no_stuck_set`: when what each waiter holds is above the key
+/// `(level, -index)` it waits for, and each waiter is blocked by a thread of the set (the holder of
+/// its lock, or for a semaphore some holder of units, `short_means_held`), the set is empty. That
+/// covers a state in which nothing can step when every wait is for a leveled lock or for the units of
+/// a semaphore: a thread that holds something and does not wait could step, a finished thread holds
+/// nothing, sema makes the keys a thread holds decrease and the one it waits for lie below them, and
+/// [`acquire`] keeps free plus held units at the capacity. So `Ok` carries the conditions on the
+/// params that the argument needs, if any, and `Err` the line and what breaks it.
+pub fn ranked(program: &Program) -> std::result::Result<Vec<String>, (u32, String)> {
+    let spec = |lock: &str| program.effects.iter().any(|e| e.spec == lock);
+    let mut leveled = false;
+    for s in &program.shared {
+        if let SharedKind::Mutex { .. } = s.kind {
+            if spec(&s.name) {
+                continue;
+            }
+            match s.level {
+                Some(_) => leveled = true,
+                None => return Err((s.line, format!("`{}` has no level, so no rank orders it", s.name))),
+            }
+        }
+    }
+    if !leveled {
+        return Err((0, "the program has no leveled lock".into()));
+    }
+    let constraints: Vec<String> = program.models.iter().flat_map(|m| &m.constraints).map(|c| render(c)).collect();
+    let mut needs = Vec::new();
+    for proc in &program.procs {
+        if proc.dormant {
+            return Err((proc.line, format!("`{}` is dormant: it waits to be started, which is no lock", proc.name)));
+        }
+        if proc.mailbox.is_some() {
+            return Err((proc.line, format!("`{}` has a mailbox: a `receive` waits for a message, which is no lock", proc.name)));
+        }
+        let mut found: std::result::Result<(), (u32, String)> = Ok(());
+        let mut walk_all = |body: &[Stmt]| {
+            crate::ast::walk(body, &mut |st| {
+                if found.is_err() {
+                    return;
+                }
+                match &st.kind {
+                    StmtKind::Receive { .. } => found = Err((st.line, "a `receive` waits for a message, which is no lock".into())),
+                    StmtKind::OpStmt(crate::ast::Op::Load { until: Some(_), .. }) | StmtKind::Assign { op: crate::ast::Op::Load { until: Some(_), .. }, .. } => {
+                        found = Err((st.line, "a `load .. until` waits for a value, which is no lock".into()))
+                    }
+                    StmtKind::Let { rhs: Rhs::Op(crate::ast::Op::Load { until: Some(_), .. }), .. } => found = Err((st.line, "a `load .. until` waits for a value, which is no lock".into())),
+                    StmtKind::Lock { guard, lock, until: Some(_), .. } if !guard.starts_with(ACQUIRE) => {
+                        let what = if spec(lock) { "an effect that `waits`" } else { "a `lock .. until`" };
+                        found = Err((st.line, format!("{what} waits for a condition on `{lock}`, which no rank orders")));
+                    }
+                    _ => {}
+                }
+            });
+        };
+        walk_all(&proc.body);
+        found?;
+        // Each lock that takes a semaphore's units, with the units its local holds. Found by name, since
+        // the prover's copy of the program has split the block that `acquire` wrote.
+        let mut units_of: BTreeMap<String, Tokens> = BTreeMap::new();
+        let mut taking: Vec<(String, String, u32)> = Vec::new();
+        crate::ast::walk(&proc.body, &mut |st| match &st.kind {
+            StmtKind::Let { name, rhs: Rhs::Expr(e), .. } if name.starts_with(UNITS) => {
+                units_of.insert(name[UNITS.len()..].to_owned(), uncast(e));
+            }
+            StmtKind::Lock { guard, lock, .. } if guard.starts_with(ACQUIRE) => taking.push((lock.clone(), guard[ACQUIRE.len()..].to_owned(), st.line)),
+            _ => {}
+        });
+        let mut acquires = Vec::new();
+        for (pool, n, line) in taking {
+            let units = units_of.get(&n).cloned().ok_or_else(|| (line, format!("`acquire {pool}`: its units are not known")))?;
+            acquires.push((pool, units));
+        }
+        for (pool, units) in acquires {
+            let Some(capacity) = program.discipline.semaphores.get(&pool) else { continue };
+            let line = program.shared.iter().find(|s| s.name == pool).map_or(0, |s| s.line);
+            if same(&units, capacity) {
+                continue;
+            }
+            let (Some(k), cap) = (literal(&units), literal(capacity)) else {
+                return Err((line, format!("an `acquire {pool}({})` takes units that are not a literal: the ranks need them at most the capacity in every state", render(&units))));
+            };
+            if cap.is_some_and(|c| k <= c) {
+                continue;
+            }
+            let name = render(capacity);
+            let enough = constraints.iter().find(|c| {
+                let c = c.replace(' ', "");
+                (1..=k).any(|m| c == format!("{name}>={m}") && m >= k) || (0..k).any(|m| c == format!("{name}>{m}") && m + 1 >= k)
+            });
+            match enough {
+                Some(c) => needs.push(c.clone()),
+                None => {
+                    return Err((line, format!("`acquire {pool}({k})` and nothing keeps `{name}` at {k} or more: state `constraint {name} >= {k};` in the model")));
+                }
+            }
+        }
+    }
+    needs.sort();
+    needs.dedup();
+    Ok(needs)
 }
 
 /// The units local of the `acquire` numbered `n`.

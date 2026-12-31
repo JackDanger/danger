@@ -489,6 +489,9 @@ all that were proved.
   number of them may take the locks of an array of any length, all from its first on or all from its last.
   A wait on a
   word that some access reaches with an ordering weaker than `seqcst` is never taken to end.
+  When every lock has a level and every wait is for a lock or a semaphore's units, `deadlock` is
+  settled by the lock ranks of S6 (`proofs/src/LockRanks.antt`), for any number of processes,
+  elements and units, without the solver ([syntax-v3.md](syntax-v3.md#safety-rules)).
 - `leak` concerns linear messages, so a program without mailboxes proves it at once.
 
 State the missing fact as a `lemma` when one of these stays open. A deadlock report shows the state

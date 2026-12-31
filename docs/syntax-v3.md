@@ -515,7 +515,21 @@ below all it holds; a held key is never waited for again by its holder. Suppose 
 stuck, each waiting for a lock or for units. Take the waiter whose wanted key `w` is least. What
 it wants is held by threads of the set (for a semaphore: enough units are out, since `k` is at most
 the capacity), and each holds `w`, so each is waiting for a key below `w`: a contradiction. The
-argument uses no bound on threads, elements or units. A blocking effect is a step that always ends
+argument uses no bound on threads, elements or units. `proofs/src/LockRanks.antt` proves it:
+`no_stuck_set` for the stuck set, and `short_means_held` for the step from "fewer than `k` units are
+free" to "some thread holds units", given that free plus held units make the capacity.
+
+`danger prove` uses that theorem. When every lock of a model has a level and every wait is for a
+lock or for a semaphore's units (no `receive`, `lock .. until`, `load .. until`, `waits` effect or
+dormant process), it reports `deadlock` as settled for any number of processes, elements and units,
+citing `no_stuck_set`, and asks the solver nothing about it. A semaphore's units must fit its
+capacity at every size: a literal at most a literal capacity, the capacity itself, or a capacity
+param that a `constraint CAP >= K;` of the model bounds, which the verdict then names. Otherwise the
+open `deadlock` says which line keeps the ranks from settling it. The free units of a semaphore and
+the units each process holds make its capacity: `acquire` keeps a `__dg_holds_N` local of the
+process true while it holds them, and the compiler adds `lemma LANES_conserved`, which says so, for
+each semaphore whose units are constant. `danger prove` proves it and, from it, `*lanes <= CAP`,
+with no lemma of the user's. A blocking effect is a step that always ends
 in the model, so it adds no wait to the argument; its exception says only that the host may stall
 behind it. A join under a lock (above) is a wait for a key below the held ones whose holders, the
 jobs, wait only for lower keys or the clock, so the least waiter of a stuck set is still waiting for
@@ -579,7 +593,7 @@ What holds for every size, and by what means:
 | No data race on plain memory, no use after free | Borrow checker, `Send`/`Sync` | proved |
 | No overflow, bad index or lossy cast aborts | Rattle proof, or else the check stays | proved, else checked at run time |
 | Handler and function contracts, machine laws | Rattle clauses | proved |
-| No deadlock among leveled locks | Levels | proved |
+| No deadlock among leveled locks, `ascending` arrays and semaphores | Levels, `LockRanks.antt`, `danger prove` | proved |
 | Steps terminate, no panic | `#[total]` | proved |
 | A global invariant | `#[inductive] invariant` | checked, and proved when its goals are answered |
 | Everything else: temporal properties, refinement, monitors | `danger check` | checked within the model |

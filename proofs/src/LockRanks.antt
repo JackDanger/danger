@@ -1,0 +1,146 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+
+-- S6 for a host's locks (docs/syntax-v3.md): leveled locks, `ascending` arrays and semaphores
+-- leave no stuck set of waiters, for any number of threads, elements or units.
+--
+-- Each acquisition has the key (level, index), index 0 for a lock that is not an element and
+-- for a semaphore. Key (l, i) is below (m, j) when l < m, or l = m and j < i: a lower level, or
+-- a later element of the same ascending array. The compile-time rules make every key a thread
+-- waits for below every key it holds.
+
+pub data Below : ℕ → ℕ → ℕ → ℕ → Type 0 where
+  lower : {l i m j : ℕ} → l < m → Below l i m j
+  later : {l i m j : ℕ} → l ≤ m → m ≤ l → j < i → Below l i m j
+
+pub below_irreflexive : (l i : ℕ) → Below l i l i → ⊥
+below_irreflexive l i (lower lt) = omega
+below_irreflexive l i (later le ge lt) = omega
+
+pub below_transitive : (a i b j c k : ℕ) → Below a i b j → Below b j c k → Below a i c k
+below_transitive a i b j c k (lower p) (lower q) = lower omega
+below_transitive a i b j c k (lower p) (later q1 q2 q3) = lower omega
+below_transitive a i b j c k (later p1 p2 p3) (lower q) = lower omega
+below_transitive a i b j c k (later p1 p2 p3) (later q1 q2 q3) = later omega omega omega
+
+lt_or_ge : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+lt_or_ge zero zero = inr omega
+lt_or_ge zero (suc b) = inl omega
+lt_or_ge (suc a) zero = inr omega
+lt_or_ge (suc a) (suc b) = elim (lt_or_ge a b) [
+  | inl lt ↦ inl omega
+  | inr ge ↦ inr omega
+]
+
+pub below_decides : (l i m j : ℕ) → Below l i m j ⊎ (Below l i m j → ⊥)
+below_decides l i m j = by_level (lt_or_ge l m) (lt_or_ge m l) (lt_or_ge j i)
+  where
+    by_level : (l < m) ⊎ (m ≤ l) → (m < l) ⊎ (l ≤ m) → (j < i) ⊎ (i ≤ j) → Below l i m j ⊎ (Below l i m j → ⊥)
+    by_level (inl lt) other index = inl (lower lt)
+    by_level (inr ge) (inl gt) index = inr (λ b. elim b [ | lower p ↦ omega | later p1 p2 p3 ↦ omega ])
+    by_level (inr ge) (inr le) (inl lt) = inl (later le ge lt)
+    by_level (inr ge) (inr le) (inr none) = inr (λ b. elim b [ | lower p ↦ omega | later p1 p2 p3 ↦ omega ])
+
+pub data In : ℕ → List ℕ → Type 0 where
+  here : {x : ℕ} {xs : List ℕ} → In x (x ∷ xs)
+  there : {x y : ℕ} {xs : List ℕ} → In x xs → In x (y ∷ xs)
+
+-- What a thread waits for, and what it holds, in one state.
+pub record Waits : Type 1 where
+  level : ℕ → ℕ
+  index : ℕ → ℕ
+  holds : ℕ → ℕ → ℕ → Type 0
+
+mod _ (w : Waits) where
+
+  abbrev pub Under : ℕ → ℕ → Type 0
+  Under t u = Below (w.level t) (w.index t) (w.level u) (w.index u)
+
+  abbrev pub Least : List ℕ → ℕ → Type 0
+  Least s m = (u : ℕ) → In u s → Under u m → ⊥
+
+  pick : (x y : ℕ) (ys : List ℕ) (found : (m : ℕ) × (In m (y ∷ ys) × Least (y ∷ ys) m)) →
+      Under x found.0 ⊎ (Under x found.0 → ⊥) → (n : ℕ) × (In n (x ∷ y ∷ ys) × Least (x ∷ y ∷ ys) n)
+  pick x y ys found (inl under) = (x, (here, smaller))
+    where
+      smaller : Least (x ∷ y ∷ ys) x
+      smaller u here again = below_irreflexive (w.level x) (w.index x) again
+      smaller u (there inside) again =
+        (found.1).1 u inside (below_transitive (w.level u) (w.index u) (w.level x) (w.index x)
+          (w.level found.0) (w.index found.0) again under)
+  pick x y ys found (inr not_under) = (found.0, (there (found.1).0, kept))
+    where
+      kept : Least (x ∷ y ∷ ys) found.0
+      kept u here again = not_under again
+      kept u (there inside) again = (found.1).1 u inside again
+
+  -- Of a nonempty set of waiters, one whose wanted key no other's is below.
+  pub least : (x : ℕ) (xs : List ℕ) → (m : ℕ) × (In m (x ∷ xs) × Least (x ∷ xs) m)
+  least x [] = (x, (here, only))
+    where
+      only : Least (x ∷ []) x
+      only u here under = below_irreflexive (w.level x) (w.index x) under
+      only u (there none) under = elim none [ ]
+  least x (y ∷ ys) =
+    let found = least y ys in
+    pick x y ys found (below_decides (w.level x) (w.index x) (w.level found.0) (w.index found.0))
+
+  pub total : (ℕ → ℕ) → List ℕ → ℕ
+  total units [] = zero
+  total units (u ∷ us) = units u + total units us
+
+  -- A semaphore's units are conserved: free plus the units each holder took is the capacity.
+  -- A waiter for k units, k at most the capacity, that finds fewer than k free, finds some
+  -- holder with units.
+  pub short_means_held : (free cap k : ℕ) (units : ℕ → ℕ) (hs : List ℕ) →
+      free < k → k ≤ cap → cap ≤ free + total units hs → (u : ℕ) × (In u hs × (zero < units u))
+  unfolding total
+  short_means_held free cap k units [] short fits conserved = absurd omega
+  short_means_held free cap k units (h ∷ hs) short fits conserved =
+    by_units (lt_or_ge zero (units h)) (λ none. short_means_held free cap k units hs short fits omega)
+    where
+      by_units : (zero < units h) ⊎ (units h ≤ zero) →
+          (units h ≤ zero → (u : ℕ) × (In u hs × (zero < units u))) →
+          (u : ℕ) × (In u (h ∷ hs) × (zero < units u))
+      by_units (inl some) rest = (h, (here, some))
+      by_units (inr none) rest = ((rest none).0, (there ((rest none).1).0, ((rest none).1).1))
+
+  -- Why the thread t of a stuck set does not move: its lock is held by a thread of the set, or
+  -- fewer units than it asks for are free and every holder of units of its semaphore is in the
+  -- set and holds the semaphore's key.
+  pub data Blocked (s : List ℕ) (t : ℕ) : Type 0 where
+    by_lock : (u : ℕ) → In u s → w.holds u (w.level t) (w.index t) → Blocked s t
+    by_units : (free cap k : ℕ) (units : ℕ → ℕ) (hs : List ℕ) →
+        free < k → k ≤ cap → cap ≤ free + total units hs →
+        ((u : ℕ) → In u hs → zero < units u → In u s × w.holds u (w.level t) (w.index t)) →
+        Blocked s t
+
+  pub holder_of : (s : List ℕ) (t : ℕ) → Blocked s t → (u : ℕ) × (In u s × w.holds u (w.level t) (w.index t))
+  holder_of s t (by_lock u inside held) = (u, (inside, held))
+  holder_of s t (by_units free cap k units hs short fits conserved stuck) =
+    let found = short_means_held free cap k units hs short fits conserved in
+    let it = stuck found.0 (found.1).0 (found.1).1 in
+    (found.0, (it.0, it.1))
+
+  -- The discipline: what a thread of the set holds is above what it waits for.
+  abbrev pub Ordered : List ℕ → Type 0
+  Ordered s = (t : ℕ) → In t s → (l i : ℕ) → w.holds t l i → Below (w.level t) (w.index t) l i
+
+  -- No set of waiters is stuck: take the one whose wanted key is least. A thread of the set
+  -- holds that key, so it waits for a key below it.
+  pub no_stuck_set : (s : List ℕ) → Ordered s → ((t : ℕ) → In t s → Blocked s t) → (t : ℕ) → In t s → ⊥
+  no_stuck_set [] ordered blocked t none = elim none [ ]
+  no_stuck_set (x ∷ xs) ordered blocked t inside =
+    let m = least x xs in
+    let h = holder_of (x ∷ xs) m.0 (blocked m.0 (m.1).0) in
+    (m.1).1 h.0 (h.1).0 (ordered h.0 (h.1).0 (w.level m.0) (w.index m.0) (h.1).1)
+
+-- The rules give the order: a lock nested in a lock takes a strictly lower level, an element of
+-- an ascending array nested in one of the same array a higher index, and the units of a
+-- semaphore count as its key for what the block takes.
+pub nested_lower_level : (l i m j : ℕ) → l < m → Below l i m j
+nested_lower_level l i m j lt = lower lt
+
+pub nested_higher_element : (l i j : ℕ) → j < i → Below l i l j
+nested_higher_element l i j lt = later omega omega lt

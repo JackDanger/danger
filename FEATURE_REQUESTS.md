@@ -224,13 +224,6 @@ Where one does not hold yet, the gap is a request below.
 - **CET for x86-64 C objects.** A `--functions` object for x86-64 has no IBT or shadow-stack note.
   Done when `-Zcf-protection=full` (nightly) builds it and the core it links, and the build checks the note.
 
-- **Host locks: mechanize the rank argument.** S6's "no deadlock for any size" with `ascending`
-  arrays and semaphores is argued in `docs/syntax-v3.md`, not proved in `proofs/`. Done when an AnTT
-  file proves that strictly decreasing `(level, -index)` keys leave no stuck set of waiters, units
-  included.
-- **Host locks: a semaphore's conservation for `danger prove`.** `*lanes <= CAP` is checked, and
-  proving it needs a lemma over every holder's units. Done when `acquire` gives the prover
-  `*lanes + held units == capacity` itself.
 - **Host locks: order by a key, and plans as users.** `ascending` orders an array by index only, and a
   plan's `hold lane(L) .. capacity(C)` is not counted in a semaphore's `demand`. Done when a plan can
   name the model's semaphore and `danger locks` sums it with the other users.
