@@ -81,13 +81,17 @@ pub(crate) fn route(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String
     let help = flags().any(|v| v == "-h" || v == "--help");
     if cmd == "fast" && !help {
         let has_backend = flags().any(|v| {
-            v.to_str()
-                .is_some_and(|s| s == "--backend" || s.starts_with("--backend="))
+            v.to_str().is_some_and(|s| {
+                s == "--backend"
+                    || s.starts_with("--backend=")
+                    || s == "--codegen"
+                    || s.starts_with("--codegen=")
+                    || s == "--fast"
+            })
         });
         args[0] = "build".into();
         if !has_backend {
-            args.insert(1, "--backend".into());
-            args.insert(2, "rattle".into());
+            args.insert(1, "--fast".into());
         }
         return Ok(None);
     }

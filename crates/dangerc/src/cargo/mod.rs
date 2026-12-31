@@ -984,21 +984,26 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
         });
     }
     let host = backend::BuildHost::choose()?;
+    let macos_arm64_llvm = request.backend == Backend::Llvm
+        && backend::BuildHost::is_local()
+        && cfg!(target_os = "macos")
+        && request.target == backend::Target::Aarch64;
     if request.backend == Backend::Llvm
         && backend::BuildHost::is_local()
         && cfg!(target_os = "macos")
+        && !macos_arm64_llvm
         && !tool_on_path("ld.lld")
     {
         return Err(
-            "`--backend llvm` currently emits Linux ELF executables and requires `ld.lld` (and Linux cross-C toolchains) on PATH, \
+            "`--backend llvm` for non-ARM64 targets emits Linux ELF executables and requires `ld.lld` (and Linux cross-C toolchains) on PATH, \
              which was not found on this macOS host.\n  \
-             For native macOS arm64 binaries, use `--backend rattle-o3` or `--backend rustc`.\n  \
+             For native macOS arm64 binaries, use `danger build --release` (or `--target aarch64`).\n  \
              For Linux LLVM builds, set `DANGER_BUILD_HOST` to a Linux build host."
                 .to_string(),
         );
     }
-    // mir-llvm emits Linux ELF even when clang is running on a Mac.
-    let native_local = request.backend != Backend::Llvm && backend::BuildHost::is_local();
+    let native_local = backend::BuildHost::is_local()
+        && (request.backend != Backend::Llvm || macos_arm64_llvm);
     let platform = TargetPlatform::for_build(request.target, native_local);
     let started = Instant::now();
     let (work, _lock) = crate::home::project_cache(&request.manifest)?;

@@ -171,7 +171,7 @@ fn danger_options(
             return Err(format!("pass {flag} only once"));
         }
         match flag {
-            "--manifest-path" | "--package" | "--backend" | "--bin" | "--target"
+            "--manifest-path" | "--package" | "--backend" | "--codegen" | "--bin" | "--target"
             | "--target-cpu" | "--machine" | "--libc" | "--output" | "--features" | "--variant" | "--model" | "--module"
             | "--spec" | "--explorer" | "--trace" | "--max-states" | "--checkpoint" | "--resume" | "--shards" | "--shard" | "--shard-dir" | "--edition" | "--arch"
             | "--memory-model" | "--only" | "--records" | "--namespace" | "--abi" | "--prod" | "--enum" | "--check" | "--protect-specs" | "--receipt" | "--refuse" => {
@@ -232,6 +232,8 @@ fn danger_options(
             "--no-liveness" if inline.is_none() => extra.push(flag.into()),
             "--allow-slow-storage" | "--no-symmetry" | "--every-failure" | "--strict-vacuity" if inline.is_none() => extra.push(flag.into()),
             "--release"
+            | "--fast"
+            | "--native"
             | "--lib"
             | "--verdict"
             | "--unproved"
@@ -389,19 +391,26 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
         let text = arg.to_str().unwrap_or("");
         let (flag, inline) = option_parts(text);
         match flag {
-            "--backend" => {
+            "--backend" | "--codegen" => {
                 if checking {
-                    return Err("--backend selects a compiler for build or run. Use --explorer mir to explore schedules.".into());
+                    return Err("--backend/--codegen selects a compiler for build or run. Use --explorer mir to explore schedules.".into());
                 }
                 if backend {
-                    return Err("choose only one --backend".into());
+                    return Err("choose only one --backend/--codegen".into());
                 }
                 backend = true;
                 let value = inline
                     .or_else(|| iter.next()?.to_str())
-                    .ok_or("--backend needs rustc, rattle, rattle-o3 or llvm")?;
+                    .ok_or("--backend/--codegen needs native, native-o3, llvm, rustc or go")?;
                 danger |= Backend::parse(value)? != Backend::Rustc;
                 continue;
+            }
+            "--fast" | "--native" if inline.is_none() => {
+                if checking {
+                    return Err(format!("{flag} applies to build or run, not {cmd}."));
+                }
+                danger = true;
+                break;
             }
             // A report format alone must not select a different checker.
             // Leave args intact so a source or model still sees --json.

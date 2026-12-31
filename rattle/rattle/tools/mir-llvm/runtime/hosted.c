@@ -13,6 +13,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -199,12 +200,49 @@ static int rattle_map_at_fd(i64 dfd) {
     return (int)dfd == -100 ? AT_FDCWD : (int)dfd;
 }
 
+static i64 rattle_linux_errno(int e) {
+    switch (e) {
+    case EAGAIN: return 11;
+    case ENOSYS: return 38;
+    default: return (i64)e;
+    }
+}
+
 static i64 rattle_ret_errno(i64 r) {
-    return r < 0 ? -(i64)errno : r;
+    return r < 0 ? -rattle_linux_errno(errno) : r;
 }
 
 i64 rattle_last_os_error(void) {
-    return (i64)errno;
+    return rattle_linux_errno(errno);
+}
+
+i64 rattle_aarch64_fcntl_getfl(i64 fd, i64 command, i64 c, i64 d, i64 e, i64 f) {
+    (void)command; (void)c; (void)d; (void)e; (void)f;
+    return rattle_ret_errno(fcntl((int)fd, F_GETFL));
+}
+
+void *rattle_map_file(u64 descriptor, u64 offset, u64 size) {
+    if (size == 0) return NULL;
+    void *p = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, (int)descriptor, (off_t)offset);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+void rattle_advise_file(void *pointer, u64 size, u64 advice) {
+    if (!pointer || size == 0) return;
+    int m = MADV_NORMAL;
+    if (advice == 1) m = MADV_RANDOM;
+    else if (advice == 2) m = MADV_SEQUENTIAL;
+    else if (advice == 3) m = MADV_WILLNEED;
+    else if (advice == 4) m = MADV_DONTNEED;
+    (void)madvise(pointer, (size_t)size, m);
+}
+
+u64 rattle_getauxval(u64 kind) {
+    /* Linux AT_HWCAP == 16: report Apple Silicon baseline FP|ASIMD|PMULL|CRC32|LSE. */
+    if (kind == 16) {
+        return (1ULL << 0) | (1ULL << 1) | (1ULL << 4) | (1ULL << 7) | (1ULL << 8);
+    }
+    return 0;
 }
 
 i64 rattle_aarch64_openat(i64 dfd, const char *path, i64 flags, i64 mode) {
@@ -252,7 +290,7 @@ i64 rattle_system_call(i64 nr, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
         if (cmd == 3) return rattle_ret_errno(fcntl((int)a, F_GETFL));
         if (cmd == 4) return rattle_ret_errno(fcntl((int)a, F_SETFL, (int)c));
         if (cmd == 1030) return rattle_ret_errno(fcntl((int)a, F_DUPFD_CLOEXEC, (int)c));
-        return -ENOSYS;
+        return -38;
     }
     case 34: return rattle_ret_errno(mkdirat(rattle_map_at_fd(a), (const char *)b, (mode_t)c));
     case 35: return rattle_ret_errno(unlinkat(rattle_map_at_fd(a), (const char *)b, (c & 0x200) ? AT_REMOVEDIR : 0));
@@ -264,6 +302,8 @@ i64 rattle_system_call(i64 nr, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
     case 62: return rattle_ret_errno(lseek((int)a, (off_t)b, (int)c));
     case 63: return rattle_ret_errno(read((int)a, (void *)b, (size_t)c));
     case 64: return rattle_ret_errno(write((int)a, (const void *)b, (size_t)c));
+    case 65: return rattle_ret_errno(readv((int)a, (const struct iovec *)b, (int)c));
+    case 66: return rattle_ret_errno(writev((int)a, (const struct iovec *)b, (int)c));
     case 67: return rattle_ret_errno(pread((int)a, (void *)b, (size_t)c, (off_t)d));
     case 68: return rattle_ret_errno(pwrite((int)a, (const void *)b, (size_t)c, (off_t)d));
     case 78: return rattle_ret_errno(readlinkat(rattle_map_at_fd(a), (const char *)b, (char *)c, (size_t)d));
@@ -271,9 +311,27 @@ i64 rattle_system_call(i64 nr, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
     case 80: return rattle_aarch64_fstat(a, (void *)b);
     case 82: return rattle_ret_errno(fsync((int)a));
     case 93: case 94: exit((int)(a & 0xff));
+    case 101: return rattle_ret_errno(nanosleep((const struct timespec *)a, (struct timespec *)b));
     case 113: {
         clockid_t clk = (a == 1) ? CLOCK_MONOTONIC : CLOCK_REALTIME;
         return rattle_ret_errno(clock_gettime(clk, (struct timespec *)b));
+    }
+    case 115: return rattle_ret_errno(nanosleep((const struct timespec *)c, (struct timespec *)d));
+    case 122: return 0; /* sched_setaffinity: macOS has no CPU pinning syscall; succeed cleanly */
+    case 123: {
+        /* Linux sched_getaffinity(pid, cpusetsize, mask): expose online CPUs. */
+        size_t sz = (size_t)b;
+        u8 *mask = (u8 *)c;
+        if (!mask || sz == 0) return -22;
+        memset(mask, 0, sz);
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+        if (n < 1) n = 1;
+        size_t bits = sz * 8;
+        if ((size_t)n > bits) n = (long)bits;
+        for (long i = 0; i < n; i++) {
+            mask[i >> 3] |= (u8)(1u << (i & 7));
+        }
+        return (i64)sz;
     }
     case 124: return (i64)sched_yield();
     case 172: return (i64)getpid();
@@ -283,16 +341,16 @@ i64 rattle_system_call(i64 nr, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
         int prot = (int)c;
         int flags = MAP_PRIVATE | ((d & 0x20) ? MAP_ANON : 0);
         void *p = mmap((void *)a, (size_t)b, prot, flags, (int)e, (off_t)f);
-        return p == MAP_FAILED ? -(i64)errno : (i64)(uintptr_t)p;
+        return p == MAP_FAILED ? -rattle_linux_errno(errno) : (i64)(uintptr_t)p;
     }
     case 226: return rattle_ret_errno(mprotect((void *)a, (size_t)b, (int)c));
     case 233: return rattle_ret_errno(madvise((void *)a, (size_t)b, (int)c));
     case 278: {
         size_t want = (size_t)(b > 256 ? 256 : b);
-        return getentropy((void *)a, want) == 0 ? (i64)want : -(i64)errno;
+        return getentropy((void *)a, want) == 0 ? (i64)want : -rattle_linux_errno(errno);
     }
-    case 291: return -ENOSYS; /* statx -> caller falls back to newfstatat */
-    default: return -ENOSYS;
+    case 291: return -38; /* statx -> caller falls back to newfstatat */
+    default: return -38;
     }
 }
 

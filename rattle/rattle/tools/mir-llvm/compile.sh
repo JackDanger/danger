@@ -88,6 +88,36 @@ else
     fi
   done
 fi
+if [ "$(uname -s)" = Darwin ] && [ "$target" = aarch64 ] && [ -z "$verdict" ]; then
+  mac_cpu=${target_cpu:-${CPU:-apple-m1}}
+  case "$mac_cpu" in
+    ""|armv*|arm64*|native) mac_cpu=apple-m1 ;;
+  esac
+  mac_features=+crc,+crypto,+neon
+  [ -z "$target_features" ] || mac_features="$mac_features,$target_features"
+  mac_emit_opts=(--target aarch64 --target-triple arm64-apple-macosx15.0.0 --target-cpu "$mac_cpu" --target-feature "$mac_features")
+  if [ "$hosted" = false ]; then
+    mac_emit_opts+=(--hosted)
+  fi
+  "$tool" emit "${program[@]}" "${mac_emit_opts[@]}" ${emit_options[@]+"${emit_options[@]}"} --output "$output.ll"
+  "$clang" -O"$opt" -mcpu="$mac_cpu" -fPIC -Wno-override-module -c "$output.ll" -o "$output.program.o"
+  hosted_flags=(-mcpu="$mac_cpu" -O2 -fPIC -fno-stack-protector)
+  [ "$unwind" = false ] || hosted_flags+=(-DRATTLE_UNWINDS -funwind-tables)
+  [ "$library" = false ] || hosted_flags+=(-DRATTLE_LIBRARY)
+  "$clang" "${hosted_flags[@]}" -c "$here/runtime/hosted.c" -o "$output.hosted.o"
+  if [ "$library" = true ]; then
+    ld -r "$output.program.o" "$output.hosted.o" -o "$output"
+  elif [ "$hosted" = true ]; then
+    if [ -n "$response_file" ]; then
+      printf '%s\n' "$output.program.o" "$output.hosted.o" > "$response_file"
+    else
+      ld -r "$output.program.o" "$output.hosted.o" -o "$output"
+    fi
+  else
+    "$clang" -O"$opt" -mcpu="$mac_cpu" "$output.program.o" "$output.hosted.o" -lpthread -o "$output"
+  fi
+  exit 0
+fi
 case $target in
   x86_64) triple=x86_64-unknown-linux-gnu cpu=${CPU:-x86-64-v3} ;;
   aarch64)

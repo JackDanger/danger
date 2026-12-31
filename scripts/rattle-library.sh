@@ -38,12 +38,12 @@ else
 fi
 rattle_help=$("$rattle" --help 2>&1 || true)
 # Application expansion, interfaces and MIR all need the target at the
-# point where cfg removes source. mir-llvm emits Linux ELF on every host.
+# point where cfg removes source.
 target_flags=()
 if [[ ${target:-x86_64} == aarch64 ]]; then
   if [[ $rattle_help == *"--target TARGET"* ]]; then
     target_flags=(--target aarch64-linux)
-    if [[ ${backend:-} != llvm && $(uname -s) == Darwin ]]; then
+    if [[ $(uname -s) == Darwin ]]; then
       target_flags=(--target arm64-macos)
     fi
   elif [[ ${backend:-} == rattle* ]]; then

@@ -72,7 +72,12 @@ if [ "$backend" = llvm ] && [ -z "$check" ]; then
   for cand in ld.lld ld.lld-19 ld.lld-20 ld.lld-18; do
     if [ -z "$lld" ] && command -v "$cand" > /dev/null 2>&1; then lld=$cand; fi
   done
-  if ! command -v "$clang" > /dev/null || [ -z "$lld" ]; then
+  if [ "$(uname -s)" = Darwin ] && [ "$target" = aarch64 ]; then
+    if ! command -v "$clang" > /dev/null; then
+      echo "the llvm back end on macOS ARM64 needs clang on PATH (install Xcode Command Line Tools or set CLANG)." >&2
+      exit 1
+    fi
+  elif ! command -v "$clang" > /dev/null || [ -z "$lld" ]; then
     echo "the llvm back end needs clang-19 and ld.lld on PATH. On Debian or Ubuntu run: sudo apt install clang-19 lld-19 llvm-19 (an older release gets them from https://apt.llvm.org). Or set CLANG and LLD." >&2
     exit 1
   fi
@@ -767,7 +772,17 @@ if [ -s "$dir/native-links.txt" ]; then
   fi
   MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --hosted ${unwind_options[@]+"${unwind_options[@]}"} ${lto_args[@]+"${lto_args[@]}"} --crate "$program" --target "$target" \
     --response-file "$out/$program.hosted.rsp" --output "$out/$program.hosted.o" "${library_mir[@]}" "${mirs[@]}"
-  if [ -s "$out/$program.hosted.rsp" ]; then
+  if [ "$(uname -s)" = Darwin ] && [ "$target" = aarch64 ]; then
+    mac_cpu=${target_cpu:-${CPU:-apple-m1}}
+    case "$mac_cpu" in
+      ""|armv*|arm64*|native) mac_cpu=apple-m1 ;;
+    esac
+    if [ -s "$out/$program.hosted.rsp" ]; then
+      "$clang" -O3 -mcpu="$mac_cpu" @"$out/$program.hosted.rsp" ${native_args[@]+"${native_args[@]}"} -lpthread -lm -o "$output"
+    else
+      "$clang" -O3 -mcpu="$mac_cpu" "$out/$program.hosted.o" ${native_args[@]+"${native_args[@]}"} -lpthread -lm -o "$output"
+    fi
+  elif [ -s "$out/$program.hosted.rsp" ]; then
     link_lto_args=()
     if [ "${DANGER_NO_LTO:-0}" != 1 ]; then
       thinlto_cache=${DANGER_THINLTO_CACHE:-$HOME/.cache/danger/thinlto-cache}

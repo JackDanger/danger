@@ -1080,6 +1080,8 @@ fn make_model_invocation(
         on_host: false,
         rattle_deps: false,
         backend: Some(Backend::Rustc),
+        fast: false,
+        native: false,
         target: None,
         release: false,
         edition: None,

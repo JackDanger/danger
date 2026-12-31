@@ -112,6 +112,8 @@ struct Invocation {
     on_host: bool,
     rattle_deps: bool,
     backend: Option<Backend>,
+    fast: bool,
+    native: bool,
     target: Option<Target>,
     release: bool,
     edition: Option<String>,
@@ -240,6 +242,8 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         on_host: false,
         rattle_deps: false,
         backend: None,
+        fast: false,
+        native: false,
         target: None,
         release: false,
         edition: None,
@@ -313,7 +317,11 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--watch" => invocation.watch = true,
             "--json" | "--brief" | "--sarif" => invocation.json = true,
             "--on-host" => invocation.on_host = true,
-            "--backend" => invocation.backend = Some(Backend::parse(&args.next().ok_or("--backend takes a name")?)?),
+            "--backend" | "--codegen" => {
+                invocation.backend = Some(Backend::parse(&args.next().ok_or("--backend/--codegen takes a name")?)?);
+            }
+            "--fast" => invocation.fast = true,
+            "--native" => invocation.native = true,
             "--target" => invocation.target = Some(Target::parse(&args.next().ok_or("--target takes a name")?)?),
             "--release" => invocation.release = true,
             "--edition" => {
@@ -1125,8 +1133,10 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
         "build" | "run" => {}
         other => return Err(format!("danger {other} reads a .dg file; a Cargo package takes build, run, check or test")),
     }
-    let backend = invocation.backend.unwrap_or(if invocation.watch {
+    let backend = invocation.backend.unwrap_or(if invocation.fast || invocation.watch {
         Backend::Rattle
+    } else if invocation.native {
+        if invocation.release { Backend::RattleO3 } else { Backend::Rattle }
     } else {
         Backend::Rustc
     });
@@ -1359,7 +1369,10 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     }
     let backend = match invocation.backend {
         Some(b) => b,
-        None if invocation.watch => Backend::Rattle,
+        None if invocation.fast || invocation.watch => Backend::Rattle,
+        None if invocation.native => {
+            if invocation.release && !library { Backend::RattleO3 } else { Backend::Rattle }
+        }
         None if direct.is_rattle => {
             let foreign = invocation.target == Some(Target::Aarch64) && !backend::BuildHost::is_local();
             if foreign || invocation.target == Some(Target::Riscv64) {

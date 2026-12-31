@@ -31,10 +31,12 @@ impl Backend {
         match name {
             "rustc" => Ok(Backend::Rustc),
             "go" => Ok(Backend::Go),
-            "rattle" => Ok(Backend::Rattle),
-            "rattle-o3" => Ok(Backend::RattleO3),
+            "native" | "fast" | "rattle" => Ok(Backend::Rattle),
+            "native-o3" | "rattle-o3" => Ok(Backend::RattleO3),
             "llvm" => Ok(Backend::Llvm),
-            other => Err(format!("no back end {other}: use rustc, go, rattle, rattle-o3 or llvm")),
+            other => Err(format!(
+                "no codegen back end {other}: use native, native-o3, llvm, rustc or go (legacy aliases: rattle, rattle-o3)"
+            )),
         }
     }
 

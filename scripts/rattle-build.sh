@@ -101,7 +101,12 @@ if [[ $backend == llvm && -z $check ]]; then
   for cand in ld.lld ld.lld-19 ld.lld-20 ld.lld-18; do
     if [ -z "$lld" ] && command -v "$cand" > /dev/null 2>&1; then lld=$cand; fi
   done
-  if ! command -v "$clang" > /dev/null || [ -z "$lld" ]; then
+  if [ "$(uname -s)" = Darwin ] && [ "$target" = aarch64 ]; then
+    if ! command -v "$clang" > /dev/null; then
+      echo "the llvm back end on macOS ARM64 needs clang on PATH (install Xcode Command Line Tools or set CLANG)." >&2
+      exit 1
+    fi
+  elif ! command -v "$clang" > /dev/null || [ -z "$lld" ]; then
     echo "the llvm back end needs clang-19 and ld.lld on PATH. On Debian or Ubuntu run: sudo apt install clang-19 lld-19 llvm-19 (an older release gets them from https://apt.llvm.org). Or set CLANG and LLD." >&2
     exit 1
   fi

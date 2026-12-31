@@ -193,11 +193,18 @@ Pass the project directory to include Cargo dependencies. A Rattle
 directory uses src/main.rt first, then src/lib.rt. Use --lib to select
 the library. Rattle library builds check the crate without linking.
 
-Backends  --backend NAME
-  llvm        Rattle MIR through LLVM (default for Cargo builds)
-  rattle      Fast incremental Rattle dev compiler (default for `danger fast` and .rt)
-  rattle-o3   Optimized Rattle code (default for .rt --release)
-  rustc       Local Rust compiler (fallback via `--backend rustc`)
+Compilation modes
+  --fast                 Fast incremental native dev build (~2 s; alias: `danger fast`)
+  --release --codegen llvm
+                         Super-optimized Danger MIR -> LLVM -O3 shipping build
+                         (native on Apple Silicon macOS and Linux x86-64/ARM64)
+  --release --native     Self-contained native Danger -O3 build (no LLVM required)
+
+Codegen backends  --codegen NAME  (alias: --backend NAME)
+  native      Fast incremental Danger dev compiler (legacy alias: `rattle`)
+  native-o3   Optimized Danger native compiler (legacy alias: `rattle-o3`)
+  llvm        Danger MIR through LLVM -O3 + LTO (shipping speed)
+  rustc       Local Rust compiler (default Cargo fallback)
   go          Local Go compiler (default for go.mod and .go; compiles .dg via -overlay)
 
 A bare danger build of one Cargo package uses llvm. A virtual workspace,
@@ -545,7 +552,7 @@ Common Cargo commands also work directly, including add, bench,
 clean, clippy, doc, fetch, fix, fmt, init, metadata, new, remove,
 rustc, tree and update. Use danger help build for compiler selection.",
         "build" => BUILD,
-        "fast" => "Compile incrementally using the fast Rattle development backend.\n\nUsage: danger fast [PATH] [OPTIONS]\n\nEquivalent to `danger build --backend rattle [PATH] [OPTIONS]`.\nSupports the same options as `danger build`, including --watch, --lib, and --bin.\nUse `danger build` for the aggressively optimized Danger-native LLVM backend.",
+        "fast" => "Compile incrementally using Danger's fast native development compiler.\n\nUsage: danger fast [PATH] [OPTIONS]\n\nEquivalent to `danger build --fast [PATH] [OPTIONS]` (alias for `--codegen native`).\nSupports the same options as `danger build`, including --watch, --lib, and --bin.\nUse `danger build --release --codegen llvm` for maximum shipping speed.",
         "run" => RUN,
         "check" => CHECK,
         "prove" => PROVE,
