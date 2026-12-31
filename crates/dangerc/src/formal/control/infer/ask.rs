@@ -23,8 +23,6 @@ const LARGE: usize = 4;
 const SMALL: usize = 24;
 /// The work of a first look at a question, past which it is asked over integers.
 const AT_ONCE: u64 = 150_000;
-/// How many times the work of a question that rests on all facts it may take to find the few that it needs.
-const WHOLE: u64 = 4;
 /// Added to the way that settled a question by its cases.
 const BY_CASES: u32 = 32;
 /// The most work for finding which hypotheses prove one part of a claim.
@@ -422,18 +420,24 @@ impl Search<'_, '_> {
         if costly.is_empty() || !self.meter.notes_whole() {
             return Ok(());
         }
-        let costly: Vec<_> = costly.into_iter().map(|(asked, work)| (self.excluding(given, &asked), work)).collect();
         self.terms.settle();
         let now: &Self = self;
-        let few = super::super::side_by_side(&costly, |((all, _, no), work)| now.trimmed(&mut now.solver()?, all, *no, WHOLE * work));
-        for (((all, name, _), work), few) in costly.into_iter().zip(few) {
-            if let Some((way, few)) = few? {
-                let few: Set = few.into_iter().collect();
-                let places = (0..).zip(&all).filter(|(_, t)| few.contains(*t)).map(|(k, _)| k).collect();
-                self.meter.note((name, trail::Needed { parts: vec![trail::Part { way, places }] }, work));
+        let few = super::super::side_by_side(&costly, |(asked, _)| now.apart(now.meter).noted(given, asked));
+        for ((_, work), few) in costly.into_iter().zip(few) {
+            if let Some((name, needed)) = few? {
+                self.meter.note((name, needed, work));
             }
         }
         Ok(())
+    }
+
+    /// A few of `given` and `asked` from which z3 shows that not all are true, as a file names them.
+    pub(super) fn noted(&mut self, given: &[T], asked: &[T]) -> Result<Option<(trail::Name, trail::Needed)>, Halt> {
+        let (all, name, no) = self.excluding(given, asked);
+        let Some((way, few)) = self.trimmed(&mut self.solver()?, &all, no, CORE)? else { return Ok(None) };
+        let few: Set = few.into_iter().collect();
+        let places = (0..).zip(&all).filter(|(_, t)| few.contains(*t)).map(|(k, _)| k).collect();
+        Ok(Some((name, trail::Needed { parts: vec![trail::Part { way, places }] })))
     }
 
     /// Notes for each part of a claim what proved it, and by which way, if that is worth an entry.

@@ -3,10 +3,11 @@
 //! They are read off the finished induction, so each is proved together with the facts it uses:
 //! if every fact holds at a state, no step from it goes wrong, and so every fact holds after it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
+use super::super::both;
 use super::super::eval::{Eval, Kind, Reading, Site, State, Val};
 use super::super::mail::{group, Seen};
 use super::super::saved::{stuck::shrink, trail};
@@ -648,6 +649,27 @@ pub(super) fn shown(terms: &mut Terms, system: &System<'_>, state: &State, point
     out
 }
 
+/// A step whose sites are to be asked about, and what is known there.
+struct Ready<'s> {
+    given: Vec<T>,
+    base: Vec<T>,
+    /// Which fact each hypothesis comes from.
+    of: HashMap<T, usize>,
+    sites: &'s [Site],
+    label: String,
+}
+
+/// Whether some process can step while one waits.
+struct Shown {
+    /// Which way to say that none can was ruled out, and the work of that.
+    by: Option<(usize, u64)>,
+    /// A state in which none seems to.
+    example: Option<String>,
+}
+
+/// How many steps are asked about at once, whatever the machine.
+const ABREAST: usize = 8;
+
 /// Whether something of the kind of `site` is known to be open. The claim is open then, whatever else is
 /// shown, and a report names the first place only. The line of `site` counts as open too.
 fn told(gaps: &mut Vec<Gap>, site: &Site) -> bool {
@@ -917,6 +939,58 @@ impl Search<'_, '_> {
         Ok(())
     }
 
+    /// The same for each of `steps` at once. Each knows of the gaps found before them all and not of each other's, so
+    /// what is found and what it costs do not depend on time.
+    fn abreast(&mut self, steps: &[Ready<'_>], overflow: Overflow, gaps: &mut Vec<Gap>) -> Result<(), Halt> {
+        let mut left = Vec::with_capacity(steps.len());
+        for step in steps {
+            if !step.sites.iter().all(|s| self.terms.as_bool(s.when) == Some(false) || told(gaps, s)) {
+                left.push(step);
+            }
+        }
+        let steps = left;
+        self.terms.settle();
+        let (now, before): (&Self, &Vec<Gap>) = (self, gaps);
+        let done = super::super::side_by_side(&steps, |step| {
+            let meter = now.meter.apart(now.meter.left());
+            let mut own = now.apart(&meter);
+            own.names.clone_from(&now.names);
+            own.leans = now.leans.is_some().then(|| Leans { of: step.of.clone(), on: BTreeSet::new() });
+            let mut gaps = before.clone();
+            let ended = own.passes(step.given.clone(), &step.base, step.sites, true, overflow, &mut gaps, &step.label);
+            let on = own.leans.take().map(|l| l.on);
+            drop(own);
+            ended.map(|()| (gaps.split_off(before.len()), on, meter))
+        });
+        for (step, done) in steps.iter().zip(done) {
+            let (found, on, meter) = done?;
+            self.meter.absorb(&meter);
+            match self.meter.charge(meter.spent()) {
+                Ok(()) => {}
+                Err(Halt::Work) => {
+                    for site in step.sites {
+                        if !told(gaps, site) {
+                            gaps.push(work_gap(site, &step.label));
+                        }
+                    }
+                    continue;
+                }
+                Err(halt) => return Err(halt),
+            }
+            if let (Some(leans), Some(on)) = (&mut self.leans, on) {
+                leans.on.extend(on);
+            }
+            for gap in found {
+                if gaps.iter().all(|g| g.kind != gap.kind) {
+                    gaps.push(gap);
+                } else if let Some(site) = step.sites.iter().find(|s| (Some(s.line), Some(s.kind)) == (gap.line, gap.kind)) {
+                    told(gaps, site);
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn passes_independent(&mut self, given: &[T], base: &[T], sites: &[Site], shown: bool, gaps: &mut Vec<Gap>, where_at: &str) -> Result<(), Halt> {
         if sites.is_empty() {
@@ -1040,6 +1114,7 @@ impl Search<'_, '_> {
             work_stops.push((stop, stop_sites));
         }
         let runs: Vec<&[(&Stop, Vec<Site>)]> = work_stops.chunk_by(|a, b| (a.0.slot, a.0.from) == (b.0.slot, b.0.from)).collect();
+        let mut ready: Vec<Ready<'_>> = Vec::new();
         let workers = std::thread::available_parallelism().map_or(1, usize::from).min(8).min(runs.len());
         if workers >= 2 {
             self.terms.settle();
@@ -1120,13 +1195,11 @@ impl Search<'_, '_> {
                             for t in &mut given {
                                 *t = renamed.of(*t);
                             }
-                            if let Some(leans) = self.leans.as_mut() {
-                                leans.of = lean_of.into_iter().map(|(t, k)| (renamed.of(t), k)).collect();
-                            }
+                            let of = lean_of.into_iter().map(|(t, k)| (renamed.of(t), k)).collect();
                             let mut base = system.shape.clone();
                             base.extend(stop.here.iter().chain(&stop.facts));
                             given.extend(stop.here.iter().chain(&stop.facts));
-                            self.passes(given, &base, stop_sites, true, overflow, &mut gaps, &label)?;
+                            ready.push(Ready { given, base, of, sites: stop_sites, label });
                         }
                     }
                 }
@@ -1158,10 +1231,41 @@ impl Search<'_, '_> {
                 self.passes(given, &base, stop_sites, true, overflow, &mut gaps, &label)?;
             }
         }
-        let evaluated = match self.predicates(start, cases, &groups, &known, overflow, &mut gaps) {
-            Ok(eval) => eval,
-            Err(Halt::Work) => BTreeSet::new(),
-            Err(halt) => return Err(halt),
+        // Once one line is open the others need no asking, so where the file says that one is, each waits for those before.
+        let abreast = if trail::grants() { 1 } else { ABREAST };
+        let mut lines = |all: &mut Self| {
+            for some in ready.chunks(abreast) {
+                all.abreast(some, overflow, &mut gaps)?;
+            }
+            match all.predicates(start, cases, &groups, &known, overflow, &mut gaps) {
+                Err(Halt::Work) => Ok(BTreeSet::new()),
+                evaluated => evaluated,
+            }
+        };
+        let (evaluated, stuck) = if deadlock && !reached.contains_key(&Id::Deadlock) {
+            // Neither rests on the other. The terms of the steps are all made by now, and their order is part of what a
+            // file calls a question.
+            self.terms.settle();
+            let meter = self.meter.apart(self.meter.left());
+            let mut own = self.apart(&meter);
+            own.names.clone_from(&self.names);
+            own.unknown.clone_from(&self.unknown);
+            own.generic.clone_from(&self.generic);
+            own.leans = self.leans.is_some().then(Leans::default);
+            let (evaluated, (stuck, seeks)) = both(
+                || lines(self),
+                || {
+                    let stuck = own.stuck(&groups, &known, overflow);
+                    (stuck, own.seeks)
+                },
+            );
+            self.seeks |= seeks;
+            self.meter.absorb(&meter);
+            // It has the work that the lines leave.
+            let paid = self.meter.charge(meter.spent());
+            (evaluated?, Some(stuck.and_then(|gaps| paid.map(|()| gaps))))
+        } else {
+            (lines(self)?, None)
         };
         let mut out = Vec::new();
         for id in [Id::Panic, Id::Overflow] {
@@ -1183,7 +1287,7 @@ impl Search<'_, '_> {
         }
         let stuck = match reached.get(&Id::Deadlock) {
             Some(gap) => vec![gap.clone()],
-            None => match self.stuck(&groups, &known, overflow) {
+            None => match stuck.unwrap_or(Err(Halt::Work)) {
                 Ok(gaps) => gaps,
                 Err(Halt::Work) => vec![Gap { line: None, kind: None, real: false, pumped: false, sure: false, reason: "could not check deadlock before the work limit".into(), example: None, values: Vec::new() }],
                 Err(halt) => return Err(halt),
@@ -1335,51 +1439,81 @@ impl Search<'_, '_> {
         }
         let mut turn = known.iter();
         asked.retain(|_| turn.next() == Some(&false));
-        if z3.missed() {
-            let no = self.terms.bool(false);
-            self.each_ahead(&given, &asked.iter().filter_map(|(_, ways)| Some((ways.first()?.clone(), no))).collect::<Vec<_>>());
-        }
-        let mut shown = Vec::new();
-        for (set, ways) in asked {
-            let victim = ways.first().and_then(|way| way.last()).copied().unwrap_or_else(|| self.terms.bool(false));
-            let mut example = None;
-            let mut free = false;
-            for extra in ways {
-                z3.reset()?;
-                let mut declared = Set::default();
-                let mut all = given.clone();
-                all.extend(&extra);
-                self.assume(&mut z3, &all, &mut declared)?;
-                let no = self.terms.bool(false);
-                let work = z3.work;
-                match self.refute(&mut z3, &[no], &mut declared) {
-                    Ok(Verdict::Unsat) => {
-                        shown.push((extra, z3.work - work));
-                        free = true;
-                        break;
+        let no = self.terms.bool(false);
+        self.terms.settle();
+        let now: &Self = self;
+        let done = super::super::side_by_side(&asked, |(_, ways)| {
+            let meter = now.meter.apart(now.meter.left());
+            let mut own = now.apart(&meter);
+            own.names.clone_from(&now.names);
+            let Some((aside, unwanted)) = now.meter.aside() else {
+                let (ended, _) = (own.unstuck(&given, ways, no), drop(own));
+                return (ended, None, meter);
+            };
+            // What the file needs to know of the first way is asked meanwhile.
+            let few = || ways.first().map(|way| now.apart(&aside).noted(&given, way)).transpose();
+            let (ended, few) = both(
+                || {
+                    let ended = own.unstuck(&given, ways, no);
+                    let costly = |shown: &Shown| shown.by.is_some_and(|(k, work)| k == 0 && trail::is_costly(work));
+                    if !ended.as_ref().is_ok_and(costly) {
+                        unwanted.raise();
                     }
-                    Ok(Verdict::Sat) => example = self.example(&mut z3, &declared).ok().flatten(),
-                    Ok(Verdict::Unknown) | Err(Halt::Work) => {}
-                    Err(Halt::Failed(why)) if died(&why) => z3 = self.solver()?,
-                    Err(halt) => return Err(halt),
+                    ended
+                },
+                few,
+            );
+            drop(own);
+            (ended, few.ok().flatten().flatten(), meter)
+        });
+        let mut shown = Vec::new();
+        for ((set, mut ways), (ended, few, meter)) in asked.into_iter().zip(done) {
+            let ended = ended?;
+            self.meter.absorb(&meter);
+            self.meter.charge(meter.spent())?;
+            if let Some((k, work)) = ended.by {
+                match few.filter(|_| k == 0 && trail::is_costly(work)) {
+                    Some((name, needed)) => self.meter.note((name, needed, work)),
+                    None => shown.push((ways.swap_remove(k), work)),
                 }
+                continue;
             }
-            if !free {
-                if unordered.is_none() {
-                    unordered = Some(self.ordered(&mut z3, &given)?);
-                }
-                let mut rest = unordered.clone().unwrap_or_default();
-                rest.push(victim);
-                free = rest.len() > 1 && self.impossible(&mut z3, &given, &rest)?;
+            let victim = ways.first().and_then(|way| way.last()).copied().unwrap_or(no);
+            if unordered.is_none() {
+                unordered = Some(self.ordered(&mut z3, &given)?);
             }
-            if !free {
-                let reason = format!("nothing shows that some process can step while a `{}` waits", system.world.procs[set].name);
-                gaps.push(Gap { line: None, kind: None, real: false, pumped: false, sure: false, reason, example, values: Vec::new() });
+            let mut rest = unordered.clone().unwrap_or_default();
+            rest.push(victim);
+            if rest.len() > 1 && self.impossible(&mut z3, &given, &rest)? {
+                continue;
             }
+            let reason = format!("nothing shows that some process can step while a `{}` waits", system.world.procs[set].name);
+            gaps.push(Gap { line: None, kind: None, real: false, pumped: false, sure: false, reason, example: ended.example, values: Vec::new() });
         }
         self.solvers.lock().unwrap().push(z3);
         self.note_excluded(&given, shown)?;
         Ok(gaps)
+    }
+
+    /// Which of `ways` the solver shows to be impossible beside `given`, the first that it does.
+    fn unstuck(&mut self, given: &[T], ways: &[Vec<T>], no: T) -> Result<Shown, Halt> {
+        let mut z3 = self.solver()?;
+        let mut example = None;
+        for (k, extra) in ways.iter().enumerate() {
+            z3.reset()?;
+            let mut declared = Set::default();
+            let all: Vec<T> = given.iter().chain(extra).copied().collect();
+            self.assume(&mut z3, &all, &mut declared)?;
+            let work = z3.work;
+            match self.refute(&mut z3, &[no], &mut declared) {
+                Ok(Verdict::Unsat) => return Ok(Shown { by: Some((k, z3.work - work)), example }),
+                Ok(Verdict::Sat) => example = self.example(&mut z3, &declared).ok().flatten(),
+                Ok(Verdict::Unknown) | Err(Halt::Work) => {}
+                Err(Halt::Failed(why)) if died(&why) => z3 = self.solver()?,
+                Err(halt) => return Err(halt),
+            }
+        }
+        Ok(Shown { by: None, example })
     }
 
     /// What is left of a stuck state once the solver shows that nobody waits for a lock in it, or nothing.

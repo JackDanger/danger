@@ -70,7 +70,7 @@ struct Spot<'r> {
     safe: super::T,
 }
 
-impl Search<'_, '_> {
+impl<'s> Search<'s, '_> {
     /// In which order the claims of `case` are asked: first those that share hypotheses.
     pub(super) fn order(&self, case: &Case) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.goals.len()).collect();
@@ -305,7 +305,10 @@ impl Search<'_, '_> {
     }
 
     /// A search for the same claims that shares nothing that changes.
-    pub(super) fn apart<'m>(&'m self, meter: &'m Meter) -> Search<'m, 'm> {
+    pub(super) fn apart<'m>(&self, meter: &'m Meter) -> Search<'m, 'm>
+    where
+        's: 'm,
+    {
         Search {
             system: self.system,
             terms: self.terms.clone(),

@@ -511,6 +511,13 @@ impl Meter {
         Meter::new(limit, self.guard)
     }
 
+    /// One for what a file that is about to be written needs to know, which ends once the flag is set too. Nothing if
+    /// none is.
+    pub fn aside(&self) -> Option<(Self, &'static Unwanted)> {
+        let (guard, unwanted) = self.guard.filed.then(|| self.guard.unless())?;
+        Some((Meter::new(self.limit, guard), unwanted))
+    }
+
     pub fn charge(&self, work: u64) -> Result<(), Halt> {
         if self.guard.unwanted.is_some_and(Unwanted::is_raised) {
             return Err(Halt::Clock);

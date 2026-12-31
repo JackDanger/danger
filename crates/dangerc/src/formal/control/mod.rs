@@ -189,6 +189,11 @@ fn settle_as(
     })
 }
 
+/// Says of an attempt which params it holds.
+fn which_held(pinned: &[String]) -> String {
+    if pinned.is_empty() { String::new() } else { format!(" with {} held", pinned.join(" and ")) }
+}
+
 /// Runs both at once, on what this thread holds to be proved.
 fn both<A, B: Send>(here: impl FnOnce() -> A, there: impl FnOnce() -> B + Send) -> (A, B) {
     let proved = contracts::proved();
@@ -823,7 +828,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 ended.notes.iter().cloned().for_each(|note| meter.note(note));
                 meter.settle(true);
                 if solver::tracing() {
-                    eprintln!("danger prove: attempt {}, overflow {overflow:?}: as before", plan.source.name());
+                    eprintln!("danger prove: attempt {}{}, overflow {overflow:?}: as before", plan.source.name(), which_held(pinned));
                 }
                 return Ok(ended.tried.clone());
             }
@@ -842,7 +847,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             ended.notes.iter().cloned().for_each(|note| meter.note(note));
             meter.settle(true);
             if solver::tracing() {
-                eprintln!("danger prove: attempt {}, overflow {overflow:?}: proved before", plan.source.name());
+                eprintln!("danger prove: attempt {}{}, overflow {overflow:?}: proved before", plan.source.name(), which_held(pinned));
             }
             return Ok(ended.tried.clone());
         }
@@ -859,7 +864,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 Ok(tried) => format!("{} of {} claims open", tried.missed, self.goals.len()),
                 Err(halt) => format!("ends early: {halt}"),
             };
-            let held = if pinned.is_empty() { String::new() } else { format!(" with {} held", pinned.join(" and ")) };
+            let held = which_held(pinned);
             eprintln!("danger prove: attempt {}{held}, overflow {overflow:?}: {end}, {} of {} units, {} ms", plan.source.name(), meter.spent(), meter.spent() + meter.left(), started.elapsed().as_millis());
         }
         if let Some((vain, name)) = vain.filter(|_| matches!(tried, Err(Halt::Work))) {
