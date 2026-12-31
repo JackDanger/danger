@@ -170,6 +170,16 @@ checker finds a lock-order deadlock between the callback and the rest of the pro
 (`callback.dg`), and the level rules check it like any other code. A callback that fires itself
 inline is refused at 16 levels deep.
 
+## A Keeper leader lock, from these parts
+
+`keeper.dg` in the fixtures puts the forms together. A client takes a leader lock as an ephemeral
+node. Keeper expires its session `TIMEOUT` ticks after the last heartbeat, deletes the node and
+fires the other client's watch on `keeper_events`. The create's reply can be lost, so its outcome
+is unknown and the client reads the node back. The claims: never two leaders, and after expiry
+the other client leads with no time passing (`within 0 ticks`). The variants break each part: a
+lease as long as the session timeout, an unknown outcome taken for success, and a watch that
+never fires. `danger audit` finds every one of its 31 breaks noticed.
+
 ## How it is built, and what that costs
 
 All the host state is one `shared __host: Mutex<[u64; N]> level 0`: a word per thread, task,

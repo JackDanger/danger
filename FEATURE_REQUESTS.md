@@ -149,6 +149,16 @@ Where one does not hold yet, the gap is a request below.
   runs of `bench/` under the Rattle ARM64 backend against the LLVM backend.
 ### Checker
 
+- **Run the host forms in the interpreter.** `clock`, `condvar` and the other forms of
+  [docs/host.md](docs/host.md) call `danger_rt::quiet()`, which the interpreter does not
+  know, so a model with them waits for rustc. Done when the interpreter answers them and
+  agrees with the compiled checker on every fixture in `tests/fixtures/host_exec`.
+
+- **Admit across plan handles in the runtime itself.** `danger_plan_share` lets the host
+  say what other statements hold, but the host still sums the lanes and refills waiting
+  handles. Done when one shared-lane object, opened from the executor's `share lane`,
+  admits for every handle and a compiled driver replays two statements with `--shared`.
+
 - **Distinguish queued work in cancellation snapshots.** Let pool hosts tell which
   issued requests are still buffered by `danger_plan_dispatch` without tracking
   every submission themselves. Keep the existing snapshot format available.
@@ -216,6 +226,11 @@ Where one does not hold yet, the gap is a request below.
   name the model's semaphore and `danger locks` sums it with the other users.
 
 ### Prover
+
+- **Prove the host forms.** `danger prove` refuses a model with `clock`, `condvar`, `task`,
+  `pool` or `callback`, because their expansion indexes one array by `me` and writes it
+  through `&mut`. Done when the prover takes the expansion, treats the idle `clock` as it
+  treats any unfair proc, and proves `lost_wakeup.dg` and `backstop.dg`.
 
 - **Prove pointer attributes at each lowering site.** A verified Rust contract can now
   emit a fresh file with `danger check FILE.rs --prove --output NEW.rs`. LLVM still needs

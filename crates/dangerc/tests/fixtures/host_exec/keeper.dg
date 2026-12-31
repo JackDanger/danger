@@ -1,0 +1,62 @@
+// A leader lock on an ephemeral Keeper node. Keeper deletes the node TIMEOUT ticks after the
+// session's last heartbeat and fires the watch of the other client on its event thread. The
+// holder, cut off from Keeper, must stop acting as leader before that, so its lease is shorter
+// than the session timeout. The create's reply can be lost: the outcome is unknown, and the
+// client must read the node back before it acts.
+param TIMEOUT: u64 = 3;
+param LEASE: u64 = 2;
+variant long_lease;
+variant trust_unknown;
+variant no_watch;
+clock;
+events keeper_events capacity 1;
+shared node: Mutex<u64> level 1 = 0;      // 0: absent, else the owner's id
+shared a_leads: bool = false;
+shared b_leads: bool = false;
+shared expired: bool = false;
+callback node_deleted on keeper_events {
+    let mut won: bool = false;
+    lock g = node { if *g == 0 { *g = 2; won = true; } }
+    if won { store b_leads = true; }
+}
+proc a {
+    let committed: bool = choose(0..2usize) == 1;
+    let lost: bool = choose(0..2usize) == 1;
+    if committed { lock g = node { if *g == 0 { *g = 1; } } }
+    let mut mine: bool = false;
+    if lost && trust_unknown {
+        mine = true;                      // the bug: an unknown outcome taken for success
+    } else {
+        lock g = node { mine = *g == 1; } // read the node back
+    }
+    if mine {
+        store a_leads = true;
+        label acting;
+        if long_lease { sleep for TIMEOUT; } else { sleep for LEASE; }
+        store a_leads = false;
+    }
+}
+// The session of `a` stops sending heartbeats at once; Keeper expires it.
+proc keeper {
+    sleep for TIMEOUT;
+    store expired = true;
+    let mut deleted: bool = false;
+    lock g = node { if *g == 1 { *g = 0; deleted = true; } }
+    if deleted {
+        if !no_watch { fire node_deleted(); }
+    }
+}
+proc b {
+    let mut won: bool = false;
+    lock g = node { if *g == 0 { *g = 2; won = true; } }
+    if won { store b_leads = true; }
+}
+invariant one_leader: !(a_leads && b_leads);
+invariant announced: !a.at(acting) || a_leads;
+invariant b_keeps_its_node: !b_leads || *node == 2;
+property handed_over: expired leads_to b_leads within 0 ticks;
+cover by_watch: expired && b_leads;
+expect [] => pass;
+expect [long_lease] => violates one_leader;
+expect [trust_unknown] => violates one_leader;
+expect [no_watch] => violates handed_over;

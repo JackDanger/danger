@@ -77,6 +77,14 @@ fn a_callback_inline_runs_under_the_callers_locks() {
 }
 
 #[test]
+fn a_keeper_leader_lock_hands_over_at_expiry_through_the_watch() {
+    expectations_hold("keeper.dg");
+    let (code, text) = run(&["audit", fixture("keeper.dg").to_str().unwrap(), "--brief"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains(r#""outcome":"strong""#), "{text}");
+}
+
+#[test]
 fn the_host_statements_say_where_they_go_wrong() {
     let cases = [
         ("nested.dg", "shared m: Mutex<bool> = false; condvar c; proc p { lock g = m { if *g { wait c until *g; } } }", "not nested in an `if`"),
