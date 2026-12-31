@@ -1466,8 +1466,10 @@ fn expand<M: Model>(
     let wide = events.len() + WIDE;
     let n = hand.processes;
     let all_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-    let mut memo: Vec<Option<Result<Vec<M::State>, Option<What<M::State>>>>> = Vec::new();
-    let compute_steps = |pid: usize| -> Result<Option<Vec<M::State>>, Option<What<M::State>>> {
+    type CachedStep<S> = Result<Vec<S>, Option<What<S>>>;
+    type StepList<S> = Result<Option<Vec<S>>, Option<What<S>>>;
+    let mut memo: Vec<Option<CachedStep<M::State>>> = Vec::new();
+    let compute_steps = |pid: usize| -> StepList<M::State> {
         match catch_unwind(AssertUnwindSafe(|| M::steps(state, pid))) {
             Ok(Some(all)) => Ok(Some(all)),
             Ok(None) => Ok(None),
@@ -1480,7 +1482,7 @@ fn expand<M: Model>(
     };
     let mut selected = mask & all_mask;
     let mut reduced = 0u64;
-    if start.is_none() && mask == u64::MAX && n >= 2 && n <= 64 {
+    if start.is_none() && mask == u64::MAX && (2..=64).contains(&n) {
         if let Some(por) = hand.por {
             memo.resize_with(n, || None);
             let mut best: Option<u64> = None;
@@ -1558,7 +1560,7 @@ fn expand<M: Model>(
         let (mut choice, prefix) = start.take().unwrap_or((0, Vec::new()));
         // A spec makes every step of an action at once. They are read where they lie, as a step
         // whose tree the tree already has, and whose invariants hold, needs no state of its own.
-        let all = if let Some(Some(cached)) = memo.get_mut(pid).and_then(|slot| Some(slot.take())) {
+        let all = if let Some(cached) = memo.get_mut(pid).and_then(Option::take) {
             cached
         } else {
             match compute_steps(pid) {

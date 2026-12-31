@@ -439,7 +439,7 @@ impl Model for SymAsymModel {
     }
     fn properties() -> Vec<LeadsTo<Self::State>> { Vec::new() }
     fn refinements() -> Vec<Box<dyn Refinement<Self::State>>> { Vec::new() }
-    fn interchangeable(_: &Self::State) -> Vec<std::ops::Range<usize>> { vec![0..3] }
+    fn interchangeable(_: &Self::State) -> Vec<std::ops::Range<usize>> { std::iter::once(0..3).collect() }
     fn permute(s: &Self::State, to: &[usize]) -> Self::State {
         let mut out = [0u8; 3];
         for (old, &new) in to.iter().enumerate() { out[new] = s[old]; }
