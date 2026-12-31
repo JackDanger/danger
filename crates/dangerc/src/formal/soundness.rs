@@ -552,8 +552,16 @@ fn settled_builtin_claims_hold_in_every_run() {
 #[test]
 fn a_claim_that_panics_where_another_overflows_is_past_what_a_proof_covers() {
     let placed = placing::Placed::random(&mut Rng::new(2_200_190));
-    assert!(placed.reached(false, true).broken[0]);
-    assert!(!placed.reached(false, false).broken[0]);
+    assert!(placed.reached(false, true, false).broken[0]);
+    assert!(!placed.reached(false, false, false).broken[0]);
+}
+
+/// Here the claim that shifts by too much has a quantifier. Only a proof up to the first overflow ends there.
+#[test]
+fn a_claim_with_a_quantifier_that_overflows_ends_only_a_proof_up_to_there() {
+    let placed = placing::Placed::random(&mut Rng::new(3_200_111));
+    assert!(placed.reached(false, false, false).panic);
+    assert!(!placed.reached(false, false, true).panic);
 }
 
 /// The same programs, with every claim that a program makes by itself.
@@ -571,11 +579,10 @@ fn builtin_claims_mean_the_same_in_every_place() {
         let source = placed.source();
         let mut parsed = parse(&source);
         parsed.apply_model(None).unwrap();
-        let (here, anywhere) = (placed.reached(true, false), placed.reached(false, false));
         for finding in control::findings(&parsed, 20_000_000) {
             if let Some(proof) = &finding.certificate {
                 let pinned = proof.params.iter().any(|(_, scope)| *scope != ParamScope::Every);
-                let runs = if pinned { &here } else { &anywhere };
+                let runs = placed.reached(pinned, false, proof.arithmetic == Arithmetic::UntilOverflow);
                 let (slot, broken) = match proof.kind {
                     Kind::Panic => (0, runs.panic),
                     Kind::Overflow => (1, runs.overflow),
@@ -586,7 +593,7 @@ fn builtin_claims_mean_the_same_in_every_place() {
                 assert!(!broken, "seed {seed}: {proof:?} is proved, and a run breaks it\n{source}");
             }
             if let Some(about) = finding.subject.as_ref().filter(|s| control::breaks(s)) {
-                let runs = placed.reached(!about.elsewhere, true);
+                let runs = placed.reached(!about.elsewhere, true, false);
                 let shown = match about.kind {
                     Kind::Panic => runs.panic,
                     Kind::Overflow => runs.overflow,

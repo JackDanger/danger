@@ -466,7 +466,7 @@ impl Placed {
             let mut left = VecDeque::from([start]);
             while let Some(state) = left.pop_front() {
                 let mut state = state;
-                state.ended[1] |= self.spills(&state, m);
+                state.ended[1] |= self.spills(&state, m, false);
                 let state = state;
                 for (claim, broken) in self.claims.iter().zip(&mut broken) {
                     match claim.holds(&Env { state: &state, v: 0, h: 0, m, j: 0 }) {
@@ -500,16 +500,16 @@ impl Placed {
     }
 
     /// Whether evaluating a claim overflows, which ends what "up to the first overflow" covers. A claim
-    /// with a quantifier does not count, as no proof of another one relies on it.
-    fn spills(&self, state: &State, m: u64) -> bool {
-        let mut plain = self.claims.iter().filter(|c| !c.quantifies());
-        plain.any(|c| c.holds(&Env { state, v: 0, h: 0, m, j: 0 }) == Err(Ended::Overflow))
+    /// with a quantifier counts only for a proof that is `given` the absence of overflows.
+    fn spills(&self, state: &State, m: u64, given: bool) -> bool {
+        let mut counted = self.claims.iter().filter(|c| given || !c.quantifies());
+        counted.any(|c| c.holds(&Env { state, v: 0, h: 0, m, j: 0 }) == Err(Ended::Overflow))
     }
 
     /// What some run does, with the params at the model's values or at any small ones. A run ends
     /// where a step overflows or panics, and unless it `goes_on`, where a claim does. A claim that
-    /// panics is broken.
-    pub fn reached(&self, pinned: bool, goes_on: bool) -> Reached {
+    /// panics is broken. `given` says whether the proof holds only up to the first overflow.
+    pub fn reached(&self, pinned: bool, goes_on: bool, given: bool) -> Reached {
         let mut reached = Reached { broken: vec![false; self.claims.len()], ..Reached::default() };
         for (n, m) in (1..=3).flat_map(|n| (0..=4).map(move |m| (n, m))) {
             if !self.allows(n, m) || pinned && (n, m) != (2, 1) {
@@ -520,7 +520,7 @@ impl Placed {
             let mut left = VecDeque::from([start]);
             while let Some(state) = left.pop_front() {
                 let mut ends = false;
-                let spilled = !goes_on && self.spills(&state, m);
+                let spilled = !goes_on && self.spills(&state, m, given);
                 for (k, claim) in self.claims.iter().enumerate() {
                     match claim.holds(&Env { state: &state, v: 0, h: 0, m, j: 0 }) {
                         Ok(holds) => reached.broken[k] |= !holds && !spilled,
