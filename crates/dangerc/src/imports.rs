@@ -686,6 +686,7 @@ fn items(this: &Use, line: u32, importer: &Path, state: &mut ResolveState) -> Re
     let tokens = within(lex(&whole).map_err(inside)?, &this.file, state).map_err(inside)?;
     state.around.pop();
     let program = crate::parser::parse(tokens.clone()).map_err(inside)?;
+    crate::deprecations::record(&this.file.display().to_string(), &program.deprecations);
 
     // The Danger items of the file, as written.
     let tops = top_items(&tokens);

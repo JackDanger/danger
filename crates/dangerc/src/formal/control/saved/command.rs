@@ -724,6 +724,7 @@ fn answer_contracts_file(request: &Request) -> Result<Answer, String> {
     let locate = |e| crate::located(&display, &text, e);
     let tokens = crate::lexer::lex(&text).map_err(locate)?;
     let program = crate::parser::parse(tokens).map_err(locate)?;
+    crate::deprecations::record(&display, &program.deprecations);
     let stem = request
         .file
         .file_stem()

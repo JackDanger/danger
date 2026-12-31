@@ -13,6 +13,7 @@ mod cli;
 mod compiler;
 mod cone;
 mod daemon;
+mod deprecations;
 mod diag;
 mod win64_validate;
 mod diagnose;
@@ -661,6 +662,7 @@ impl Source {
         let stem = sanitize_crate_name(file.file_stem().and_then(|s| s.to_str()).unwrap_or("model"));
         let display = file.display().to_string();
         let mut program = parsed(&text, file).map_err(|e| located(&display, &text, e))?;
+        deprecations::record(&display, &program.deprecations);
         if let Some(only) = ONLY.get() {
             keep_only(&mut program, only).map_err(|why| format!("{display}: {why}"))?;
         }
@@ -1539,6 +1541,7 @@ fn prove_direct_contracts(invocation: &Invocation, file: &Path, text: &str) -> R
     let locate = |e| located(&display, text, e);
     let tokens = lexer::lex(text).map_err(locate)?;
     let program = parser::parse(tokens).map_err(locate)?;
+    deprecations::record(&display, &program.deprecations);
     prove_program_contracts(invocation, file, &program, None, Some(text))
 }
 
@@ -2658,6 +2661,7 @@ mod verified_codegen {
         let locate = |e| located(&display, &text, e);
         let tokens = lexer::lex(&text).map_err(locate)?;
         let program = parser::parse(tokens).map_err(locate)?;
+        deprecations::record(&display, &program.deprecations);
         let invocation = Invocation {
             command: "build".into(),
             file: source.clone(),

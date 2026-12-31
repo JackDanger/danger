@@ -51,6 +51,7 @@ pub(crate) fn render(report: &str) -> String {
         ("danger/cheat-accepted", "Weak contract accepts trivial cheat body", "A trivial constant or identity return body satisfies the function's #[requires] => #[ensures] contract."),
         ("danger/spec-drift", "Protected specification weakened", "A protected claim, lemma, expect, or accept was weakened or removed relative to the git baseline."),
         ("danger/model-warning", "Model warning", "A model-level soundness or vacuity warning."),
+        ("danger/deprecated-syntax", "Deprecated syntax", "Deprecated Danger syntax or flag; update to the replacement."),
         ("danger/proof-error", "Proof or audit error", "A proof obligation or static AnTT proof audit failed."),
     ];
     let rules_json: Vec<String> = rules
@@ -160,6 +161,19 @@ fn collect(node: &Json, fallback_file: Option<&str>, out: &mut Summary) {
                 message: text.to_owned(),
                 file: file.map(str::to_owned),
                 line: line_of(warning.get("line")),
+            });
+        }
+    }
+
+    for dep in node.get("deprecations").array() {
+        if let Some(message) = dep.get("message").str() {
+            let dep_file = dep.get("file").str().filter(|f| !f.is_empty()).or(file).map(str::to_owned);
+            out.results.push(ResultItem {
+                rule: "danger/deprecated-syntax",
+                level: "warning",
+                message: message.to_owned(),
+                file: dep_file,
+                line: line_of(dep.get("line")),
             });
         }
     }

@@ -19,11 +19,12 @@ fn own_args() -> impl Iterator<Item = String> {
 
 /// Prints the report of a command, whole, in brief, or as SARIF 2.1.0.
 pub(crate) fn emit(report: &str) {
+    let report = crate::deprecations::inject_json(report);
     if own_args().any(|a| a == "--sarif") {
-        println!("{}", super::sarif::render(report));
+        println!("{}", super::sarif::render(&report));
     } else if own_args().any(|a| a == "--brief") {
         let full: Vec<String> = own_args().skip(1).map(|a| if a == "--brief" { "--json".to_owned() } else { a }).collect();
-        println!("{}", reduced(report, &crate::cli::report::command_text(&[vec!["danger".to_owned()], full].concat())));
+        println!("{}", reduced(&report, &crate::cli::report::command_text(&[vec!["danger".to_owned()], full].concat())));
     } else {
         println!("{report}");
     }
@@ -60,7 +61,7 @@ fn reduced(report: &str, full: &str) -> String {
     if let Some(closed) = left.closed {
         out.put("closed", closed.to_string());
     }
-    out.copy(&all, &["error", "message", "wrote", "limits", "vacuous", "untriggered", "unreachable_covers", "suggested_by", "contradicted_lemmas", "covered", "uncovered", "compatible", "mismatches", "not_checked", "notes", "stale_acceptances", "protect_specs", "score", "totals", "suggested", "audit", "coverage", "checks", "suppressed", "warnings", "files", "carry", "sidecar", "moved", "mode", "binary", "trace", "detail", "core", "cause"]);
+    out.copy(&all, &["error", "message", "wrote", "limits", "vacuous", "untriggered", "unreachable_covers", "suggested_by", "contradicted_lemmas", "covered", "uncovered", "compatible", "mismatches", "not_checked", "notes", "stale_acceptances", "protect_specs", "score", "totals", "suggested", "audit", "coverage", "checks", "suppressed", "warnings", "deprecations", "files", "carry", "sidecar", "moved", "mode", "binary", "trace", "detail", "core", "cause"]);
     out.some("models", all.get("models").array().iter().map(|m| pick(m, &["input", "file", "outcome", "exit_code"])).collect());
     out.some("tries", all.get("tries").array().iter().map(whole).collect());
     out.some("accepted", left.accepted);

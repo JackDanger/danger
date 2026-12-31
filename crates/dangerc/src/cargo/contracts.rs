@@ -199,6 +199,7 @@ impl Sources {
         }
         let program = crate::parser::parse(tokens)
             .map_err(|e| crate::located(&path.display().to_string(), &text, e))?;
+        crate::deprecations::record(&path.display().to_string(), &program.deprecations);
         // Compare the complete stripped token stream with the items we
         // collected. A second surface declaration must never disappear.
         let stripped = release::strip(&text)?;

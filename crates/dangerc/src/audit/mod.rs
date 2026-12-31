@@ -292,6 +292,7 @@ fn of_file(request: &Request) -> Result<Audit, String> {
         let locate = |e| crate::located(&display, &text, e);
         let tokens = crate::lexer::lex(&text).map_err(locate)?;
         let program = crate::parser::parse(tokens).map_err(locate)?;
+        crate::deprecations::record(&display, &program.deprecations);
         return contract_audit(request, &program, &display);
     }
     let mut source = Source::load(&request.file)?;

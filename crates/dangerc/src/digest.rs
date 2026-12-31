@@ -75,6 +75,7 @@ pub(crate) fn slices(text: &str, path: &Path, request: &Request, wanted: Option<
     let at = |e: crate::diag::Error| format!("{f}:{}: {}", e.line, e.message);
     let resolved = crate::imports::resolve(crate::lexer::lex(text).map_err(at)?, path).map_err(at)?;
     let program = crate::parser::parse(resolved.clone()).map_err(at)?;
+    crate::deprecations::record(&f, &program.deprecations);
     if let Some(s) = &spec {
         if !program.specs.iter().any(|p| p.name == *s) {
             return Err(format!("{f}: no `spec {s}`"));

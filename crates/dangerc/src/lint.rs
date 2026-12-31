@@ -1446,6 +1446,7 @@ fn scope_fn_names(main_path: &Path, only_files: &[String]) -> std::result::Resul
         let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {raw}: {e}"))?;
         let tokens = crate::lexer::lex(&text).map_err(|e| crate::located(&path.display().to_string(), &text, e))?;
         let program = crate::parser::parse(tokens).map_err(|e| crate::located(&path.display().to_string(), &text, e))?;
+        crate::deprecations::record(&path.display().to_string(), &program.deprecations);
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         for item in &program.rust_items {
             if item.keyword == "fn" {
@@ -1487,6 +1488,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
     let at = |e: Error| crate::located(&file, &text, e);
     let tokens = crate::imports::resolve(crate::lexer::lex(&text).map_err(at)?, path).map_err(at)?;
     let program = crate::parser::parse(tokens.clone()).map_err(at)?;
+    crate::deprecations::record(&file, &program.deprecations);
     let (tokens, _) = crate::fresh::expand(tokens).map_err(at)?;
     let (tokens, codes) = crate::codes::expand(tokens).map_err(at)?;
     let (tokens, _) = crate::names::expand(tokens).map_err(at)?;

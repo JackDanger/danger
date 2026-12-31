@@ -10,6 +10,14 @@ pub enum Only {
     Native,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deprecation {
+    pub line: u32,
+    pub old: String,
+    pub replacement: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Program {
     pub rust_items: Vec<RustItem>,
@@ -74,6 +82,8 @@ pub struct Program {
     pub covers: Vec<Invariant>,
     /// `coverage NAME for p in A..B { .. }`: which `cover` goals each kind of model must reach.
     pub coverages: Vec<crate::coverage::Matrix>,
+    /// Deprecated constructs encountered while parsing this file.
+    pub deprecations: Vec<Deprecation>,
 }
 
 impl Program {
