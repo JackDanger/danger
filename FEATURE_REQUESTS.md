@@ -172,10 +172,6 @@ Where one does not hold yet, the gap is a request below.
   liveness property. One word with `seqcst` and weaker operations has runs in C++ that the explorer does
   not make. Done when `examples/two_phase_commit.dg` and `examples/termination.dg` pass with `--explorer mir`,
   and 2,000 random programs with all that they contain end without a wrong pass.
-- **Measure how the explorer scales on a quiet machine.** Every thread expands states and adds them to
-  the tree, and one decides each step in order, which takes 0.35 s of paxos's 22 s of work. With a load
-  of 12 to 15 on 8 cores, paxos takes 22.0 s on 1 thread and 5.0 on 8. Done when 8 threads are measured
-  to run 6x faster than one with nothing else running, or what stops them is known.
 - **Tell what a long MIR exploration has run before it ends.** On dz-port's deltazippy.dg
   `danger check --explorer mir` printed nothing for its first 12 minutes (peterson.dg: 130,000 states
   in 5 minutes, and past 12 minutes with no result), and the explorer says nothing on stdout until it
@@ -264,8 +260,14 @@ Where one does not hold yet, the gap is a request below.
   check of the facts to save with numbers that wrap where the search already failed at that: over five pairs of runs
   neither `termination.dg` nor `two_phase_commit.dg` got faster. The largest single cost in Danger's own code is
   `Sat::propagate`, 22% of it for `termination.dg` and 7% for `two_phase_commit.dg`, so a faster one saves at most
-  about 7% and 4% of all CPU time. Done when finding takes under 10 s and
-  checking under 1 s on an idle machine.
+  about 7% and 4% of all CPU time. On an idle EPYC 7282 (`solvency`, fresh prog/`DANGER_SHARED_DIR`/`DANGER_TARGET_DIR`,
+  Z3 5.5.0), `prove --fresh` takes 18.89s/65.7u (`paxos`), 37.30s/169.9u (`termination`, rc=2), 28.36s/83.3u
+  (`two_phase_commit`), 17.56s/78.7u (`gzippy_ring`, rc=2) and 22.04s/58.9u (`mpmc_queue`, rc=2) on 8 cores
+  (18.33, 33.13, 27.47, 16.03, 21.55s on 16 cores); `prove --check` takes 2.41s, 1.83s, 1.31s, 0.47s and 3.68s
+  on 8 cores (2.06, 1.37, 1.18, 0.48, 3.40s on 16 cores). Key idle `--check` bottlenecks: `focus()` spends 434 ms
+  (`paxos`) and 497 ms (`two_phase_commit`), `mpmc_queue` hits a serial 2.44 s `Unknown` pair (`1059+1380 ms`),
+  `termination` spends 1.12 s retrying open `overflow Wraps`, and `z3`'s `ast_manager` setup takes 7.5% of
+  `two_phase_commit --check` CPU. Done when finding takes under 10 s and checking under 1 s on an idle machine.
 - **Have every attempt end alike each time.** An attempt that spent its work limit is skipped the next time, as it would
   end the same way. Once, on `e30d0fa0a`, the online `soundness` run had one end that had spent its limit before (`evens` in
   `following_the_suggestions_ends`). That can lose a proof and never make one. It passed on `4e1bcb204`, and twice here with
