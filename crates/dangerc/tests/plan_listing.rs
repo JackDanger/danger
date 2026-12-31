@@ -117,6 +117,57 @@ fn ragged_batches_and_actual_merge_outputs() {
     }
 }
 
+const RECLAIM: &str = include_str!("../../../docs/reclaim-example/executor.dg");
+
+#[test]
+fn full_fold_and_local_page_join() {
+    let t = Test::new("reclaim");
+    t.write("executor.dg", RECLAIM);
+    let drop = include_str!("../../../docs/reclaim-example/drop.trace");
+    let gc = include_str!("../../../docs/reclaim-example/gc.trace");
+    let out = t.trace("drop", drop, 0, r#""mode":"fold","size":0"#);
+    assert!(out.contains(r#""parameters":{"n":3,"p":2,"w":2}"#));
+    t.trace("drop", &drop.replace("a,b,c", "a,b"), 4, "identity");
+    t.trace(
+        "drop",
+        &drop.replace("3 keeper.commit p a,b,c", "1 keeper.parts p -"),
+        4,
+        "repeated",
+    );
+    let out = t.trace(
+        "gc",
+        gc,
+        0,
+        r#""mode":"item_pages","size":2,"item_stages":2"#,
+    );
+    assert!(out.contains(r#""parameters":{"n":3,"p":1,"pages":2,"w":2}"#));
+    for (from, to, reason) in [
+        ("g start 4 s3.list p b\n", "", "active"),
+        ("7 s3.list p c", "6 keeper.remove p a,b", "not ready"),
+        ("6 keeper.remove p a,b", "6 keeper.remove p a,c", "identity"),
+    ] {
+        t.trace("gc", &gc.replace(from, to), 4, reason);
+    }
+}
+
+#[test]
+fn reclaim_induction_checks_both_sides_of_join() {
+    let t = Test::new("reclaim-proof");
+    t.write("executor.dg", RECLAIM);
+    t.run(&["--all-n"], 0, r#""all_n":true"#);
+    for (from, to) in [
+        ("commit] == p", "commit] == n"),
+        ("delete] == n", "delete] == pages"),
+        ("remove] == pages", "remove] == n"),
+        ("depth <= 5", "depth <= 4"),
+    ] {
+        t.write("executor.dg", &RECLAIM.replace(from, to));
+        t.run(&[], 4, "all_n");
+    }
+    t.write("executor.dg", &RECLAIM.replace("pages(2)", "pages(0)"));
+    t.run(&[], 4, "invalid page size");
+}
+
 #[test]
 fn universal_gate_refuses_sample_only_claims() {
     let t = Test::new("symbolic");

@@ -402,8 +402,8 @@ fn listing_env(
     env.insert("p".into(), p);
     env.insert("n".into(), n);
     match mode {
-        Mode::Items => {}
-        Mode::Pages(_) => {
+        Mode::Items | Mode::Fold => {}
+        Mode::Pages(_) | Mode::ItemPages(_, _) => {
             env.insert("pages".into(), unit);
         }
         Mode::Packed(_) => {
@@ -442,7 +442,7 @@ fn search_smallest_listing(
     }
 
     match listing.mode {
-        Mode::Items => {
+        Mode::Items | Mode::Fold => {
             for total in 1..=MAX_SEARCH_SUM {
                 for p in 1..=total {
                     let n = total - p;
@@ -461,7 +461,7 @@ fn search_smallest_listing(
                 }
             }
         }
-        Mode::Pages(k) => {
+        Mode::Pages(k) | Mode::ItemPages(k, _) => {
             let k = k as u64;
             for n in 0..=MAX_SEARCH_SUM {
                 for p in 1..=3u64 {
@@ -545,7 +545,7 @@ fn search_smallest_listing(
         if pred(&env) {
             return Some(env);
         }
-        let unit = u64::from(matches!(listing.mode, Mode::Items | Mode::Pages(_)));
+        let unit = u64::from(!matches!(listing.mode, Mode::Packed(_)));
         let lv = matches!(listing.mode, Mode::Packed(_)).then_some(0);
         let env = listing_env(ps, listing.mode, 1, 1, unit, lv);
         if pred(&env) {
@@ -621,14 +621,21 @@ fn check_static_depth(
     static_depths(plan, &counts, resource) > bound
 }
 
+fn stage_unit(mode: Mode, i: usize) -> &'static str {
+    match mode {
+        Mode::Fold => "p",
+        Mode::Items => "n",
+        Mode::ItemPages(_, split) if i < split => "n",
+        Mode::Pages(_) | Mode::ItemPages(_, _) => "pages",
+        Mode::Packed(_) => "groups",
+    }
+}
+
 fn listing_depth(listing: &Listing, env: &BTreeMap<String, u64>, resource: Option<&str>) -> u64 {
     let p = env.get("p").copied().unwrap_or(0);
-    let unit_key = match listing.mode {
-        Mode::Items => "n",
-        Mode::Pages(_) => "pages",
-        Mode::Packed(_) => "groups",
-    };
-    let unit = env.get(unit_key).copied().unwrap_or(0);
+    // A fold exists even for an empty partition. Item and page stages are
+    // nonempty together; a path crosses only one item chain before its join.
+    let unit = env.get(stage_unit(listing.mode, 0)).copied().unwrap_or(0);
     let levels = env.get("levels").copied().unwrap_or(0);
     match resource {
         None => {
@@ -666,13 +673,7 @@ fn check_listing_work(
     resource: &str,
     env: &BTreeMap<String, u64>,
 ) -> bool {
-    let unit_key = match listing.mode {
-        Mode::Items => "n",
-        Mode::Pages(_) => "pages",
-        Mode::Packed(_) => "groups",
-    };
     let p = env.get("p").copied().unwrap_or(0);
-    let unit = env.get(unit_key).copied().unwrap_or(0);
     let mut actual = 0u128;
     if listing.root == resource {
         actual += 1;
@@ -680,9 +681,9 @@ fn check_listing_work(
     if listing.partition == resource {
         actual += u128::from(p);
     }
-    for s in &listing.stages {
+    for (i, s) in listing.stages.iter().enumerate() {
         if s == resource {
-            actual += u128::from(unit);
+            actual += u128::from(env[stage_unit(listing.mode, i)]);
         }
     }
     let Ok(expected) = claim.work[resource].eval(env) else {
@@ -816,11 +817,6 @@ fn prove_listing(plan: &Plan, claim: &Claim, l: &Listing, param_vars: &BTreeMap<
     if plan.params.iter().any(|(_, w)| !*w) {
         return Err("listing cardinalities must come from replies".into());
     }
-    let unit = match l.mode {
-        Mode::Items => "n",
-        Mode::Pages(_) => "pages",
-        Mode::Packed(_) => "groups",
-    };
     let mut resources: BTreeSet<&str> = BTreeSet::new();
     let mut expected_work: BTreeMap<&str, Affine> = BTreeMap::new();
     for (r, term) in [
@@ -828,7 +824,9 @@ fn prove_listing(plan: &Plan, claim: &Claim, l: &Listing, param_vars: &BTreeMap<
         (l.partition.as_str(), Affine::var("p")),
     ]
     .into_iter()
-    .chain(l.stages.iter().map(|s| (s.as_str(), Affine::var(unit))))
+    .chain(l.stages.iter().enumerate().map(|(i, s)| {
+        (s.as_str(), Affine::var(stage_unit(l.mode, i)))
+    }))
     {
         resources.insert(r);
         let entry = expected_work.entry(r).or_insert_with(Affine::zero);
@@ -850,7 +848,9 @@ fn prove_listing(plan: &Plan, claim: &Claim, l: &Listing, param_vars: &BTreeMap<
     let mut work_vars = param_vars.clone();
     work_vars.insert("p".into(), 0);
     work_vars.insert("n".into(), 0);
-    work_vars.insert(unit.into(), 0);
+    for i in 0..l.stages.len() {
+        work_vars.insert(stage_unit(l.mode, i).into(), 0);
+    }
     if matches!(l.mode, Mode::Packed(_)) {
         work_vars.insert("levels".into(), 0);
     }

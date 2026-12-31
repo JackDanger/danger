@@ -156,6 +156,8 @@ Where one does not hold yet, the gap is a request below.
   `qemu-aarch64` runs of `bench/` and the same program through the LLVM backend.
 ### Checker
 
+- **Ragged plan joins.** Support joins by reply-defined segment in listing plans.
+
 - **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
   (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
   on Windows kills a `danger` and sees its checker end within a second.

@@ -116,6 +116,8 @@ pub(super) fn expand<'a>(
     };
     let (mode, size, unit) = match spec.mode {
         Mode::Items => ("items", 1, "n"),
+        Mode::Fold => ("fold", 0, "p"),
+        Mode::ItemPages(k, _) => ("item_pages", k, "pages"),
         Mode::Pages(k) => ("pages", k, "pages"),
         Mode::Packed(k) => ("packed", k, "groups"),
     };
@@ -133,6 +135,8 @@ pub(super) fn expand<'a>(
                 depth += 1;
             }
             levels = levels.max(depth);
+        } else if mode == "fold" {
+            units += 1;
         } else {
             units += count.div_ceil(size);
         }
@@ -155,8 +159,12 @@ pub(super) fn expand<'a>(
         .map(|(p, s)| format!("{}:{}", q(p), q(s)))
         .collect::<Vec<_>>()
         .join(",");
+    let split = match spec.mode {
+        Mode::ItemPages(_, n) => format!(r#","item_stages":{n}"#),
+        _ => String::new(),
+    };
     let extra = format!(
-        r#""statement":{},"contract":{{"schema":"danger.listing.v1","root":{},"partition":{},"mode":"{mode}","size":{size},"stages":[{}]}},"survivors":{{{survivors}}},"#,
+        r#""statement":{},"contract":{{"schema":"danger.listing.v1","root":{},"partition":{},"mode":"{mode}","size":{size}{split},"stages":[{}]}},"survivors":{{{survivors}}},"#,
         trace.map_or("null".into(), |(s, _)| q(s)),
         q(&spec.root),
         q(&spec.partition),

@@ -142,7 +142,22 @@ schedule work_conserving(w);
 The first request lists partitions. Each returned partition gets one request
 for its own complete logical listing. Each of those replies independently
 releases chains, one request per stage in written order on the same inputs.
-No global partition, page or level barrier. The three chain constructors are:
+No global partition, page or level barrier. See the [reclamation example](reclaim-example/executor.dg)
+for a [fold](reclaim-example/drop.trace) and [page joins](reclaim-example/gc.trace).
+
+- `fold R, S;` one chain per partition, passing its entire sorted listing to
+  every stage, even when empty. Each stage does `p` requests, not `n`.
+  This is not a cross-partition transaction or a proof of fencing.
+  The contract uses mode `fold`, size 0.
+- `items A, B; pages(K) C, D;` joins each consecutive page of up to K names
+  after its own item chains. In each page, allocate IDs for A then B for
+  each sorted name, then C and D with the whole page as inputs. C waits
+  for every B in that page and no others. The chunks partition the reply:
+  work is `n` per item stage and `pages` per page stage. A path crosses at
+  most one item chain and one page chain, so depth here is at most 6
+  including both listings. Empty listings release no chains. Contract mode
+  `item_pages` has size K and adds `item_stages`, the number of initial
+  per-item entries in `stages`.
 
 - `items R, S;` one chain per identity. `p` counts partitions (including
   empty), `n` sums their listing sizes. Identity is `(partition, name)`.

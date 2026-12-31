@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, Debug)]
 pub enum Mode {
     Items,
+    Fold,
+    // Page size, number of per-item stages before the page join.
+    ItemPages(usize, usize),
     Pages(usize),
     Packed(usize),
 }
@@ -107,11 +110,36 @@ impl Machine {
         Ok(id)
     }
 
+    fn prefix(
+        &mut self,
+        mut parent: usize,
+        partition: &str,
+        inputs: &[Input],
+        stages: usize,
+    ) -> Result<usize> {
+        for i in 0..stages {
+            parent = self.add(
+                self.spec.stages[i].clone(),
+                partition,
+                vec![parent],
+                inputs.to_vec(),
+                1,
+                false,
+            )?;
+        }
+        Ok(parent)
+    }
+
     fn expand(&mut self, listing: usize, partition: &str, names: &[String]) -> Result<()> {
         let mut row: Vec<_> = names.iter().cloned().map(Input::Name).collect();
-        let size = match self.spec.mode {
-            Mode::Items => 1,
-            Mode::Pages(k) | Mode::Packed(k) => k,
+        let (size, split) = match self.spec.mode {
+            Mode::Fold => {
+                self.prefix(listing, partition, &row, self.spec.stages.len())?;
+                return Ok(());
+            }
+            Mode::Items => (1, 0),
+            Mode::ItemPages(k, split) => (k, split),
+            Mode::Pages(k) | Mode::Packed(k) => (k, 0),
         };
         let packed = matches!(self.spec.mode, Mode::Packed(_));
         let mut level = 1;
@@ -133,10 +161,15 @@ impl Machine {
                         _ => None,
                     })
                     .collect();
+                if split > 0 {
+                    for item in group.chunks(1) {
+                        after.push(self.prefix(listing, partition, item, split)?);
+                    }
+                }
                 if after.is_empty() {
                     after.push(listing);
                 }
-                for i in 0..self.spec.stages.len() {
+                for i in split..self.spec.stages.len() {
                     let last = i + 1 == self.spec.stages.len();
                     let id = self.add(
                         self.spec.stages[i].clone(),
