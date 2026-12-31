@@ -2861,7 +2861,7 @@ impl<'w> Eval<'w> {
                 let before = self.terms.len();
                 if !spec.invariants.is_empty() || !spec.decreases.is_empty() {
                     self.verify_for_loop(var, range, body, spec, line)?;
-                } else {
+                } else if !self.try_array_copy_loop(var, &range, body, line)? {
                     self.for_loop(var, range, line, &mut |s| s.block(body, None).map(|_| ()))?;
                 }
                 self.note_subterm(|| format!("`for {var}` loop"), line, before);
@@ -3222,6 +3222,76 @@ impl<'w> Eval<'w> {
             }
         }
         refuse(line, ENDLESS)
+    }
+
+    fn try_array_copy_loop(&mut self, var: &str, range: &Val, body: &Block, line: u32) -> Result<bool> {
+        if body.value.is_some() || body.stmts.len() != 1 {
+            return Ok(false);
+        }
+        let Item::Expr(stmt) = &body.stmts[0] else { return Ok(false) };
+        let ExprKind::Assign(op, target, rhs) = &*stmt.kind else { return Ok(false) };
+        if !op.is_empty() {
+            return Ok(false);
+        }
+        let ExprKind::Index(dst_expr, dst_idx) = &*target.kind else { return Ok(false) };
+        let ExprKind::Index(src_expr, src_idx) = &*rhs.kind else { return Ok(false) };
+        let is_var_index = |e: &Expr| match &*e.kind {
+            ExprKind::Name(n) => n == var,
+            ExprKind::Cast(inner, ty) if ty == "usize" => matches!(&*inner.kind, ExprKind::Name(n) if n == var),
+            _ => false,
+        };
+        if !is_var_index(dst_idx) || !is_var_index(src_idx) {
+            return Ok(false);
+        }
+        fn is_pure_place(e: &Expr, var: &str) -> bool {
+            match &*e.kind {
+                ExprKind::Name(n) => n != var,
+                ExprKind::Field(base, _) => is_pure_place(base, var),
+                _ => false,
+            }
+        }
+        if !is_pure_place(dst_expr, var) || !is_pure_place(src_expr, var) {
+            return Ok(false);
+        }
+        let Val::Range(lo, hi, inclusive) = range else { return Ok(false) };
+        let (lo_val, hi_val) = match (&**lo, &**hi) {
+            (Val::Lit(a, _), Val::Lit(b, _)) => (*a, *b),
+            (a, b) => {
+                let (ty, a, b) = self.range(a.clone(), b.clone(), line)?;
+                let Ty::Int(_, signed) = ty else { return Ok(false) };
+                let (Some(a), Some(b)) = (self.constant(a, signed), self.constant(b, signed)) else {
+                    return Ok(false);
+                };
+                (a, b)
+            }
+        };
+        let hi_excl = hi_val + i128::from(*inclusive);
+        if lo_val != 0 || hi_excl <= 0 || hi_excl > FOR_UNROLL {
+            return Ok(false);
+        }
+        let (saved_state, saved_sites) = (self.state.clone(), self.sites.len());
+        let (Ok(dst_val), Ok(src_val)) = (self.used(dst_expr), self.used(src_expr)) else {
+            self.state = saved_state;
+            self.sites.truncate(saved_sites);
+            return Ok(false);
+        };
+        let (
+            Val::Words { elem: dst_elem, len: dst_len, .. },
+            Val::Words { elem: src_elem, len: src_len, .. },
+        ) = (&dst_val, &src_val)
+        else {
+            self.state = saved_state;
+            self.sites.truncate(saved_sites);
+            return Ok(false);
+        };
+        let want_len = hi_excl as u64;
+        if dst_elem != src_elem || self.terms.as_bv(*dst_len) != Some(want_len) || self.terms.as_bv(*src_len) != Some(want_len) {
+            self.state = saved_state;
+            self.sites.truncate(saved_sites);
+            return Ok(false);
+        }
+        self.when_active(line, &mut |s| s.assign(dst_expr, src_val.clone()))?;
+        Ok(true)
     }
 
     fn for_loop(&mut self, var: &str, range: Val, line: u32, body: &mut dyn FnMut(&mut Self) -> Result<()>) -> Result<()> {

@@ -631,8 +631,21 @@ impl Terms {
     }
 
     pub fn store(&mut self, array: T, index: T, value: T) -> T {
-        let sort = self.sort(array);
-        self.app("store", &[array, index, value], sort)
+        let mut base = array;
+        while let Node::App(op, args) = &self.nodes[base as usize].0 {
+            if op == "store" && args.len() == 3 && args[1] == index {
+                base = args[0];
+            } else {
+                break;
+            }
+        }
+        if let Node::App(op, args) = &self.nodes[value as usize].0 {
+            if op == "select" && args.len() == 2 && args[0] == base && args[1] == index {
+                return base;
+            }
+        }
+        let sort = self.sort(base);
+        self.app("store", &[base, index, value], sort)
     }
 
     /// The operation at `t` and what it applies to.

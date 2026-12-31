@@ -107,6 +107,16 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
     for a in &spec.actions {
         items.push(applied(program, spec, a, copy)?);
         let now = if copy { format!("*{STATE}") } else { format!("(*{STATE}).clone()") };
+        let first_case = plan.cases.len();
+        let param_names: Vec<&str> = a.params.iter().map(|(p, _)| p.as_str()).collect();
+        let emit_state_in = |items: &mut Vec<(u32, String)>, case: &str, lets: &str, state_lets: &str, holds: &str| -> Option<String> {
+            if holds.is_empty() || holds == "true" {
+                return None;
+            }
+            let pred = format!("spec_{lower}_{case}_in");
+            items.push((a.line, format!("#[allow(unused_mut, unused_variables)] fn {pred}({STATE}: {ty}) -> bool {{ {lets}{state_lets}{holds} }}")));
+            Some(format!("{pred}(*{n})"))
+        };
         // Parameters of a few literal values each give one process per combination: each step then
         // has its parameters as literals, so the words it reads are known and its query is small.
         let types: Vec<String> = (0..a.params.len()).map(|k| param_type(program, spec, a, k, &a.params[k].1).unwrap_or_default()).collect();
@@ -129,8 +139,9 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
             let state_lets: String = spec.vars.iter().map(|v| format!("let mut {}: {} = {}; ", v.name, render(&v.ty), take(&v.name))).collect();
             let guard = a.guard.as_ref().map_or_else(|| "true".to_owned(), |g| render(g));
             // A case in cells: one process for each, and the cover that they are all of the case's steps.
-            let cellular = |items: &mut Vec<(u32, String)>, plan: &mut Plan, unit: &str, unit_shown: &str, unit_holds: &[String], unit_fixed: &str, lets: &str, cells: &[Vec<Cond>]| {
+            let cellular = |items: &mut Vec<(u32, String)>, plan: &mut Plan, unit: &str, unit_shown: &str, unit_holds: &[String], unit_fixed: &str, values: &[u64], lets: &str, cells: &[Vec<Cond>]| {
                 let mut each: Vec<String> = Vec::new();
+                let param_conds: Vec<(usize, ParamCond)> = values.iter().enumerate().map(|(i, v)| (i, ParamCond::Is(*v))).collect();
                 for (c, cell) in cells.iter().enumerate() {
                     let case = format!("{unit}_s{c}");
                     let mine: Vec<String> = cell.iter().map(Cond::holds).collect();
@@ -151,10 +162,21 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
                     items.push((a.line, f));
                     let enabled = format!("spec_{lower}_{case}_enabled");
                     items.push((a.line, format!("#[allow(unused_mut, unused_variables)] fn {enabled}({STATE}: {ty}) -> bool {{ {lets}{state_lets}if {holds} {{ {fixed}{guard} }} else {{ false }} }}")));
+                    let state_in = emit_state_in(items, &case, lets, &state_lets, &holds);
                     SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case.clone(), shown.clone()));
                     let now = if copy { format!("*{STATE}") } else { format!("(*{STATE}).clone()") };
                     items.push((a.line, format!("proc {case} {{ loop {{ lock {STATE} = {n} {{ *{STATE} = spec_{lower}_{case}({now}); }} }} }}")));
-                    plan.cases.push(Case { process: case, shown, enabled: Some(format!("{enabled}(*{n})")), action: a.name.clone(), unit: unit.to_owned(), of: unit_shown.to_owned(), cell: cell.clone(), symbolic_params: Vec::new() });
+                    plan.cases.push(Case {
+                        process: case,
+                        shown,
+                        enabled: Some(format!("{enabled}(*{n})")),
+                        action: a.name.clone(),
+                        unit: unit.to_owned(),
+                        of: unit_shown.to_owned(),
+                        cell: cell.clone(),
+                        symbolic_params: Vec::new(),
+                        batch: Some(BatchSelector { params: param_conds.clone(), state: state_in }),
+                    });
                 }
                 // That the cells are all of the case: no step of it is in none of them.
                 let outside = format!("spec_{lower}_{unit}_cells");
@@ -169,13 +191,24 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
                 let shown = if values.is_empty() { a.name.clone() } else { format!("{}({})", a.name, values.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")) };
                 if splits.is_empty() {
                     if let Some(cells) = auto.get(&name).or(hinted.as_ref()) {
-                        cellular(&mut items, &mut plan, &name, &shown, &[], "", &lets(&values), cells);
+                        cellular(&mut items, &mut plan, &name, &shown, &[], "", &values, &lets(&values), cells);
                         continue;
                     }
                     SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((name.clone(), shown.clone()));
                     let apply = format!("*{STATE} = spec_{lower}_{}({now}{args});", a.name);
                     items.push((a.line, format!("proc {name} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}")));
-                    plan.cases.push(Case { process: name.clone(), shown: shown.clone(), enabled: None, action: a.name.clone(), unit: name, of: shown, cell: Vec::new(), symbolic_params: Vec::new() });
+                    let params = values.iter().enumerate().map(|(i, v)| (i, ParamCond::Is(*v))).collect();
+                    plan.cases.push(Case {
+                        process: name.clone(),
+                        shown: shown.clone(),
+                        enabled: None,
+                        action: a.name.clone(),
+                        unit: name,
+                        of: shown,
+                        cell: Vec::new(),
+                        symbolic_params: Vec::new(),
+                        batch: Some(BatchSelector { params, state: None }),
+                    });
                     continue;
                 }
                 // That the guard keeps every split word in its domain.
@@ -197,25 +230,35 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
                     // reads it reads a literal.
                     let fixed: String = splits.iter().zip(chosen).filter(|((on, _), _)| is_place(on, &vars)).map(|((on, _), v)| format!("{} = {v}; ", render(on))).collect();
                     if let Some(cells) = auto.get(&case).or(hinted.as_ref()) {
-                        cellular(&mut items, &mut plan, &case, &shown, &holds, &fixed, &lets(&values), cells);
+                        cellular(&mut items, &mut plan, &case, &shown, &holds, &fixed, &values, &lets(&values), cells);
                         continue;
                     }
-                    let body = format!("if {} {{ {fixed}if {guard} {{ {} }} }}", holds.join(" && "), render(&a.body));
+                    let holds_str = holds.join(" && ");
+                    let body = format!("if {holds_str} {{ {fixed}if {guard} {{ {} }} }}", render(&a.body));
                     let mut f = format!("#[allow(unused_mut, unused_variables)] fn spec_{lower}_{case}({STATE}: {ty}) -> {ty} {{ {}{state_lets}", lets(&values));
                     write!(f, "{body} {ty} {{ {} }} }}", vars.join(", ")).unwrap();
                     items.push((a.line, f));
                     let enabled = format!("spec_{lower}_{case}_enabled");
-                    items.push((a.line, format!("#[allow(unused_mut, unused_variables)] fn {enabled}({STATE}: {ty}) -> bool {{ {}{state_lets}if {} {{ {fixed}{guard} }} else {{ false }} }}", lets(&values), holds.join(" && "))));
+                    items.push((a.line, format!("#[allow(unused_mut, unused_variables)] fn {enabled}({STATE}: {ty}) -> bool {{ {}{state_lets}if {holds_str} {{ {fixed}{guard} }} else {{ false }} }}", lets(&values))));
+                    let state_in = emit_state_in(&mut items, &case, &lets(&values), &state_lets, &holds_str);
                     SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case.clone(), shown.clone()));
                     let apply = format!("*{STATE} = spec_{lower}_{case}({now});");
                     items.push((a.line, format!("proc {case} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}")));
-                    plan.cases.push(Case { process: case.clone(), shown: shown.clone(), enabled: Some(format!("{enabled}(*{n})")), action: a.name.clone(), unit: case, of: shown, cell: Vec::new(), symbolic_params: Vec::new() });
+                    let params = values.iter().enumerate().map(|(i, v)| (i, ParamCond::Is(*v))).collect();
+                    plan.cases.push(Case {
+                        process: case.clone(),
+                        shown: shown.clone(),
+                        enabled: Some(format!("{enabled}(*{n})")),
+                        action: a.name.clone(),
+                        unit: case,
+                        of: shown,
+                        cell: Vec::new(),
+                        symbolic_params: Vec::new(),
+                        batch: Some(BatchSelector { params, state: state_in }),
+                    });
                 }
             }
-            continue;
-        }
-        if auto.contains_key(&a.name) || !a.split.is_empty() {
-            let param_names: Vec<&str> = a.params.iter().map(|(p, _)| p.as_str()).collect();
+        } else if auto.contains_key(&a.name) || !a.split.is_empty() {
             let (open, closed): (Vec<_>, Vec<_>) = a.split.iter().partition(|(_, d)| open_domain(d).is_some());
             let mut split_factors: Vec<Vec<Cond>> = Vec::new();
             let mut closed_state: Vec<(&Tokens, Vec<u64>)> = Vec::new();
@@ -268,6 +311,8 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
                 let mut sym_params = Vec::new();
                 let mut holds_parts = Vec::new();
                 let mut state_fixed = String::new();
+                let mut batch_params = Vec::new();
+                let mut unfixed_params = Vec::new();
                 for ((p, domain), ty_str) in a.params.iter().zip(&types) {
                     if let Some(Cond::Is(_, v)) = cell.iter().find(|cond| matches!(cond, Cond::Is(w, _) if w == p)) {
                         write!(fixed_lets, "let {p}: {ty_str} = {v}; ").unwrap();
@@ -292,13 +337,26 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
                             some_checks.push(check);
                         }
                         sym_params.push((p.clone(), split_values(domain).filter(|v| v.len() <= 64)));
+                        unfixed_params.push(p.as_str());
                         for cond in cell.iter().filter(|cond| cond.word() == p) {
                             holds_parts.push(cond.holds());
                         }
                     }
                 }
+                for cond in cell.iter() {
+                    if let Some(pos) = param_names.iter().position(|p| *p == cond.word()) {
+                        let pcond = match cond {
+                            Cond::Is(_, v) => ParamCond::Is(*v),
+                            Cond::Outside(_, vs) => ParamCond::Outside(vs.clone()),
+                        };
+                        batch_params.push((pos, pcond));
+                    }
+                }
+                let mut state_holds = Vec::new();
                 for cond in cell.iter().filter(|cond| !param_names.contains(&cond.word())) {
-                    holds_parts.push(cond.holds());
+                    let h = cond.holds();
+                    holds_parts.push(h.clone());
+                    state_holds.push(h);
                     if let Some(f) = cond.fixed(&vars) {
                         state_fixed.push_str(&f);
                     }
@@ -321,11 +379,36 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
                 } else {
                     None
                 };
+                let state_mentions_param = state_holds.iter().any(|h| {
+                    lex(h).ok().is_some_and(|ts| {
+                        ts.iter().enumerate().any(|(i, t)| {
+                            t.kind == Kind::Ident
+                                && unfixed_params.contains(&t.text.as_str())
+                                && (i == 0 || (!ts[i - 1].is(".") && !ts[i - 1].is("::")))
+                        })
+                    })
+                });
+                let batch = if state_mentions_param {
+                    None
+                } else {
+                    let state_in = emit_state_in(&mut items, &case, "", &state_lets, &state_holds.join(" && "));
+                    Some(BatchSelector { params: batch_params, state: state_in })
+                };
                 SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case.clone(), shown.clone()));
                 let apply = format!("*{STATE} = spec_{lower}_{case}({now}{call_picks});");
                 let apply = if some_checks.is_empty() { apply } else { format!("if {} {{ {apply} }}", some_checks.join(" && ")) };
                 items.push((a.line, format!("proc {case} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}")));
-                plan.cases.push(Case { process: case, shown, enabled, action: a.name.clone(), unit: a.name.clone(), of: a.name.clone(), cell: cell.clone(), symbolic_params: sym_params });
+                plan.cases.push(Case {
+                    process: case,
+                    shown,
+                    enabled,
+                    action: a.name.clone(),
+                    unit: a.name.clone(),
+                    of: a.name.clone(),
+                    cell: cell.clone(),
+                    symbolic_params: sym_params,
+                    batch,
+                });
             }
             if !closed_param_missing.is_empty() {
                 let outside = format!("spec_{lower}_{}_param_outside", a.name);
@@ -362,16 +445,29 @@ fn lowered(program: &Program, spec: &Spec, splitting: bool, auto: &Cells) -> Res
                 items.push((a.line, format!("#[allow(unused_mut, unused_variables)] fn {outside}({STATE}: {ty}) -> bool {{ {state_lets}{body} }}")));
                 plan.covers.push(Cover { shown: a.name.clone(), split: hint(&cells), outside: format!("{outside}(*{n})"), line: a.line, unit: a.name.clone(), cells: true });
             }
-            continue;
+        } else {
+            let picks: String = a.params.iter().map(|(_, domain)| format!(", choose({})", render(&reading(domain, &vars)))).collect();
+            // An empty range of a parameter leaves the action disabled, as the explorer has it.
+            let some: Vec<String> = a.params.iter().filter_map(|(_, domain)| nonempty(&reading(domain, &vars))).collect();
+            let apply = format!("*{STATE} = spec_{lower}_{}({now}{picks});", a.name);
+            let apply = if some.is_empty() { apply } else { format!("if {} {{ {apply} }}", some.join(" && ")) };
+            items.push((a.line, format!("proc {} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}", a.name)));
+            let symbolic_params = a.params.iter().map(|(p, d)| (p.clone(), split_values(d).filter(|v| v.len() <= 64))).collect();
+            plan.cases.push(Case { process: a.name.clone(), shown: a.name.clone(), enabled: None, action: a.name.clone(), unit: a.name.clone(), of: a.name.clone(), cell: Vec::new(), symbolic_params, batch: None });
         }
-        let picks: String = a.params.iter().map(|(_, domain)| format!(", choose({})", render(&reading(domain, &vars)))).collect();
-        // An empty range of a parameter leaves the action disabled, as the explorer has it.
-        let some: Vec<String> = a.params.iter().filter_map(|(_, domain)| nonempty(&reading(domain, &vars))).collect();
-        let apply = format!("*{STATE} = spec_{lower}_{}({now}{picks});", a.name);
-        let apply = if some.is_empty() { apply } else { format!("if {} {{ {apply} }}", some.join(" && ")) };
-        items.push((a.line, format!("proc {} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}", a.name)));
-        let symbolic_params = a.params.iter().map(|(p, d)| (p.clone(), split_values(d).filter(|v| v.len() <= 64))).collect();
-        plan.cases.push(Case { process: a.name.clone(), shown: a.name.clone(), enabled: None, action: a.name.clone(), unit: a.name.clone(), of: a.name.clone(), cell: Vec::new(), symbolic_params });
+        let batch_indices: Vec<usize> = (first_case..plan.cases.len()).filter(|&idx| plan.cases[idx].batch.is_some()).collect();
+        if batch_indices.len() >= 2 {
+            let picks: String = a.params.iter().map(|(_, domain)| format!(", choose({})", render(&reading(domain, &vars)))).collect();
+            let some: Vec<String> = a.params.iter().filter_map(|(_, domain)| nonempty(&reading(domain, &vars))).collect();
+            let apply = format!("*{STATE} = spec_{lower}_{}({now}{picks});", a.name);
+            let apply = if some.is_empty() { apply } else { format!("if {} {{ {apply} }}", some.join(" && ")) };
+            let proc_src = format!("proc {} {{ loop {{ lock {STATE} = {n} {{ {apply} }} }} }}", a.name);
+            if let Ok(mut batch_prog) = parsed(n, &[(a.line, proc_src)]) {
+                if let Some(proc) = batch_prog.procs.pop() {
+                    plan.batches.push(Batch { proc, cases: batch_indices });
+                }
+            }
+        }
     }
     let claims = spec.invariants.iter().map(|i| ("invariant", i)).chain(spec.lemmas.iter().map(|l| ("lemma", l)));
     for (keyword, claim) in claims {
@@ -504,6 +600,44 @@ pub(crate) fn evaluated(program: &Program, r: &Refines) -> Result<(Vec<RustItem>
 pub(crate) struct Plan {
     pub cases: Vec<Case>,
     pub covers: Vec<Cover>,
+    pub batches: Vec<Batch>,
+}
+
+impl Plan {
+    pub(crate) fn retain_cases(&mut self, keep: impl Fn(&Case) -> bool) {
+        let mut remap = vec![None; self.cases.len()];
+        let mut kept = Vec::new();
+        for (old, case) in self.cases.drain(..).enumerate() {
+            if keep(&case) {
+                remap[old] = Some(kept.len());
+                kept.push(case);
+            }
+        }
+        self.cases = kept;
+        self.batches.retain_mut(|b| {
+            b.cases = b.cases.iter().filter_map(|&idx| remap.get(idx).copied().flatten()).collect();
+            b.cases.len() >= 2
+        });
+    }
+}
+
+/// An unsplit action process shared by multiple split/parameter cases in one symbolic step.
+#[derive(Debug, Clone)]
+pub(crate) struct Batch {
+    pub proc: crate::ast::Proc,
+    pub cases: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ParamCond {
+    Is(u64),
+    Outside(Vec<u64>),
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BatchSelector {
+    pub params: Vec<(usize, ParamCond)>,
+    pub state: Option<String>,
 }
 
 /// One process of the lowered program: an action, its literal parameters and split values.
@@ -522,6 +656,8 @@ pub(crate) struct Case {
     pub cell: Vec<Cond>,
     /// Unfixed action parameters chosen by this process, with literal domain values when finite and small.
     pub symbolic_params: Vec<(String, Option<Vec<u64>>)>,
+    /// Selector inside this action's shared unsplit `Batch`, when eligible.
+    pub batch: Option<BatchSelector>,
 }
 
 /// That a split action's guard keeps each split word in its domain.

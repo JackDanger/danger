@@ -25,7 +25,7 @@ use super::steps::{self, Setup, System};
 use super::term::{Set, Terms, T};
 use crate::ast::Program;
 use crate::lexer::{lex, render, Token};
-use crate::spec_proof::{Cells, Cond, Plan};
+use crate::spec_proof::{Cells, Cond, ParamCond, Plan};
 
 /// How many queries may go into making a counterexample smaller.
 const MINIMIZING: usize = 32;
@@ -46,6 +46,9 @@ fn zero(terms: &Terms, t: T) -> String {
 const QUERY_WORK: u64 = 50_000_000;
 /// Fast per-step budget for shrinking an already-found counterexample.
 const MINIMIZE_WORK: u64 = 1_000_000;
+
+/// Maximum term count allowed for a shared unsplit batch step before falling back to per-case builds.
+const BATCH_MAX_TERMS: usize = 500_000;
 
 /// The most words of an array that a counterexample shows, and the most it lists.
 const SHOWN_WORDS: u64 = 4096;
@@ -275,72 +278,206 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
         let found: Vec<AtomicUsize> = (0..goals.len() * actions.len()).map(|_| AtomicUsize::new(0)).collect();
         let panicked: Vec<AtomicUsize> = (0..actions.len()).map(|_| AtomicUsize::new(0)).collect();
         let overflowed: Vec<AtomicUsize> = (0..actions.len()).map(|_| AtomicUsize::new(if overflows { 0 } else { CTIS })).collect();
+        let jobs = jobs().min(plan.cases.len()).max(1);
+        let mut batched_case = vec![false; plan.cases.len()];
+        let mut batches = Vec::new();
+        for batch in &plan.batches {
+            if let Some(step) = build_batch(
+                &base,
+                selected,
+                batch,
+                plan,
+                &action_of,
+                &order,
+                &goals,
+                &alive,
+                panicked[action_of[batch.cases[0]]].load(Ordering::Relaxed) < CTIS,
+                overflowed[action_of[batch.cases[0]]].load(Ordering::Relaxed) < CTIS,
+                spec,
+            ) {
+                for &(k, _) in &step.conds {
+                    batched_case[k] = true;
+                }
+                batches.push(step);
+            }
+        }
+        let unbatched_order: Vec<usize> = order.iter().copied().filter(|&k| !batched_case[k]).collect();
         let results: Mutex<Vec<(usize, Answers)>> = Mutex::new(Vec::new());
         let failed: Mutex<Option<String>> = Mutex::new(None);
-        let jobs = jobs().min(plan.cases.len()).max(1);
-        std::thread::scope(|scope| {
-            for _ in 0..jobs {
-                let (base_system, base_terms, base_assumed, goals, alive, enabled, order, action_of, found, panicked, overflowed, next, results, failed) = (
-                    &base_system,
-                    &base_terms,
-                    &base_assumed,
-                    &goals,
-                    &alive,
-                    &enabled,
-                    &order,
-                    &action_of,
-                    &found,
-                    &panicked,
-                    &overflowed,
-                    &next,
-                    &results,
-                    &failed,
-                );
-                scope.spawn(move || {
-                    let mut z3 = match Solver::start(deadline()) {
-                        Ok(z3) => z3,
-                        Err(h) => {
-                            *failed.lock().unwrap() = Some(h.to_string());
-                            return;
-                        }
-                    };
-                    let mut enabled_z3: Option<(Solver, Set)> = None;
-                    loop {
-                        let k = next.fetch_add(1, Ordering::Relaxed);
-                        if k >= plan.cases.len() || failed.lock().unwrap().is_some() {
-                            return;
-                        }
-                        let k = order[k];
-                        let a = action_of[k];
-                        let caps = (&found[a * goals.len()..(a + 1) * goals.len()], &panicked[a], &overflowed[a]);
-                        match case(program, selected, base_system, base_terms, base_assumed, plan, k, enabled[k].as_deref(), goals, alive, caps, spec, &mut z3, &mut enabled_z3) {
-                            Ok(answers) => {
-                                if solver::tracing() {
-                                    eprintln!(
-                                        "danger prove: case {} of {}: `{}`: {}, {} terms, {} ms",
-                                        k + 1,
-                                        plan.cases.len(),
-                                        plan.cases[k].shown,
-                                        if answers.vacuous {
-                                            "ruled out by the claims".to_owned()
-                                        } else {
-                                            format!("{} broken, {} unknown, {} panics, {} overflows", answers.broken.len(), answers.unknown.len(), answers.panics.len(), answers.overflows.len())
-                                        },
-                                        answers.terms,
-                                        answers.millis
-                                    );
-                                }
-                                results.lock().unwrap().push((k, answers));
+        for batch in &batches {
+            let batch_next = AtomicUsize::new(0);
+            let bjobs = jobs.min(batch.conds.len()).max(1);
+            std::thread::scope(|scope| {
+                for _ in 0..bjobs {
+                    let (base_system, base_terms, base_assumed, goals, alive, enabled, found, panicked, overflowed, batch_next, results, failed) = (
+                        &base_system,
+                        &base_terms,
+                        &base_assumed,
+                        &goals,
+                        &alive,
+                        &enabled,
+                        &found,
+                        &panicked,
+                        &overflowed,
+                        &batch_next,
+                        &results,
+                        &failed,
+                    );
+                    scope.spawn(move || {
+                        let mut batch_z3 = match Solver::start(deadline()) {
+                            Ok(z3) => z3,
+                            Err(h) => {
+                                *failed.lock().unwrap() = Some(h.to_string());
+                                return;
                             }
-                            Err(why) => {
-                                *failed.lock().unwrap() = Some(format!("`{}`: {why}", plan.cases[k].shown));
+                        };
+                        let mut scope_declared = Set::default();
+                        if let Err(why) = recover_scope(&mut batch_z3, &batch.terms, &batch.given, &mut scope_declared) {
+                            *failed.lock().unwrap() = Some(why);
+                            return;
+                        }
+                        let mut preload = String::new();
+                        batch.terms.declare(batch.every, &mut scope_declared, &mut preload);
+                        for (_, w) in &batch.wanted {
+                            batch.terms.declare(*w, &mut scope_declared, &mut preload);
+                        }
+                        for (_, t) in batch.before.iter().chain(&batch.after) {
+                            batch.terms.declare(*t, &mut scope_declared, &mut preload);
+                        }
+                        if !preload.is_empty() {
+                            if let Err(h) = batch_z3.send(&preload) {
+                                *failed.lock().unwrap() = Some(h.to_string());
                                 return;
                             }
                         }
-                    }
-                });
+                        let mut enabled_z3: Option<(Solver, Set)> = None;
+                        let mut fallback_z3: Option<Solver> = None;
+                        let a = batch.action;
+                        let caps = (&found[a * goals.len()..(a + 1) * goals.len()], &panicked[a], &overflowed[a]);
+                        loop {
+                            let idx = batch_next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= batch.conds.len() || failed.lock().unwrap().is_some() {
+                                return;
+                            }
+                            let (k, cond_k) = batch.conds[idx];
+                            let res = run_batched_case(
+                                program,
+                                selected,
+                                base_system,
+                                base_terms,
+                                base_assumed,
+                                batch,
+                                plan,
+                                k,
+                                cond_k,
+                                enabled[k].as_deref(),
+                                goals,
+                                alive,
+                                caps,
+                                spec,
+                                &mut batch_z3,
+                                &mut scope_declared,
+                                &mut enabled_z3,
+                                &mut fallback_z3,
+                            );
+                            match res {
+                                Ok(answers) => {
+                                    if solver::tracing() {
+                                        eprintln!(
+                                            "danger prove: case {} of {}: `{}`: {}, {} terms (batched), {} ms",
+                                            k + 1,
+                                            plan.cases.len(),
+                                            plan.cases[k].shown,
+                                            if answers.vacuous {
+                                                "ruled out by the claims".to_owned()
+                                            } else {
+                                                format!("{} broken, {} unknown, {} panics, {} overflows", answers.broken.len(), answers.unknown.len(), answers.panics.len(), answers.overflows.len())
+                                            },
+                                            answers.terms,
+                                            answers.millis
+                                        );
+                                    }
+                                    results.lock().unwrap().push((k, answers));
+                                }
+                                Err(why) => {
+                                    *failed.lock().unwrap() = Some(format!("`{}`: {why}", plan.cases[k].shown));
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(why) = failed.lock().unwrap().take() {
+                return Err(why);
             }
-        });
+        }
+        let ujobs = jobs.min(unbatched_order.len()).max(1);
+        if !unbatched_order.is_empty() {
+            std::thread::scope(|scope| {
+                for _ in 0..ujobs {
+                    let (base_system, base_terms, base_assumed, goals, alive, enabled, unbatched_order, action_of, found, panicked, overflowed, next, results, failed) = (
+                        &base_system,
+                        &base_terms,
+                        &base_assumed,
+                        &goals,
+                        &alive,
+                        &enabled,
+                        &unbatched_order,
+                        &action_of,
+                        &found,
+                        &panicked,
+                        &overflowed,
+                        &next,
+                        &results,
+                        &failed,
+                    );
+                    scope.spawn(move || {
+                        let mut z3 = match Solver::start(deadline()) {
+                            Ok(z3) => z3,
+                            Err(h) => {
+                                *failed.lock().unwrap() = Some(h.to_string());
+                                return;
+                            }
+                        };
+                        let mut enabled_z3: Option<(Solver, Set)> = None;
+                        loop {
+                            let k = next.fetch_add(1, Ordering::Relaxed);
+                            if k >= unbatched_order.len() || failed.lock().unwrap().is_some() {
+                                return;
+                            }
+                            let k = unbatched_order[k];
+                            let a = action_of[k];
+                            let caps = (&found[a * goals.len()..(a + 1) * goals.len()], &panicked[a], &overflowed[a]);
+                            match case(program, selected, base_system, base_terms, base_assumed, plan, k, enabled[k].as_deref(), goals, alive, caps, spec, &mut z3, &mut enabled_z3) {
+                                Ok(answers) => {
+                                    if solver::tracing() {
+                                        eprintln!(
+                                            "danger prove: case {} of {}: `{}`: {}, {} terms, {} ms",
+                                            k + 1,
+                                            plan.cases.len(),
+                                            plan.cases[k].shown,
+                                            if answers.vacuous {
+                                                "ruled out by the claims".to_owned()
+                                            } else {
+                                                format!("{} broken, {} unknown, {} panics, {} overflows", answers.broken.len(), answers.unknown.len(), answers.panics.len(), answers.overflows.len())
+                                            },
+                                            answers.terms,
+                                            answers.millis
+                                        );
+                                    }
+                                    results.lock().unwrap().push((k, answers));
+                                }
+                                Err(why) => {
+                                    *failed.lock().unwrap() = Some(format!("`{}`: {why}", plan.cases[k].shown));
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
         if let Some(why) = failed.into_inner().unwrap() {
             return Err(why);
         }
@@ -521,6 +658,263 @@ enum Want {
     Claim(usize),
     NoPanic,
     NoOverflow,
+}
+
+struct BatchStep {
+    terms: Terms,
+    given: Vec<T>,
+    wanted: Vec<(Want, T)>,
+    every: T,
+    before: Vec<(String, T)>,
+    after: Vec<(String, T)>,
+    unassumed: Vec<(String, Left, Vec<T>)>,
+    conds: Vec<(usize, T)>,
+    action: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_batch(
+    base: &Program,
+    selected: &[String],
+    batch: &crate::spec_proof::Batch,
+    plan: &Plan,
+    action_of: &[usize],
+    order: &[usize],
+    goals: &[Goal<'_>],
+    alive: &[bool],
+    check_panics: bool,
+    check_overflows: bool,
+    spec: &str,
+) -> Option<BatchStep> {
+    if batch.cases.len() < 2 {
+        return None;
+    }
+    let mut one = base.clone();
+    one.procs = vec![batch.proc.clone()];
+    let mut terms = Terms::default();
+    let system = built(&one, selected, &mut terms).ok()?;
+    if terms.len() > BATCH_MAX_TERMS || system.transitions.len() != 1 {
+        return None;
+    }
+    let t = &system.transitions[0];
+    if t.bare.is_some() {
+        return None;
+    }
+    let mut given = assumed(&system, &mut terms, &system.state, goals, alive).ok()?;
+    given.extend(&t.when);
+    let wrapping = std::env::var_os("DANGER_PROVE_NO_OVERFLOW").is_none();
+    for site in t.sites.iter().filter(|s| s.kind == Kind::Overflow && !wrapping) {
+        given.push(terms.not(site.when));
+    }
+    let mut wanted: Vec<(Want, T)> = Vec::new();
+    for (g, goal) in goals.iter().enumerate().filter(|(g, _)| alive[*g]) {
+        let c = infer::claim(&system, &mut terms, (&t.next, Some(&system.state)), goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).ok()?;
+        given.extend(c.overflows.iter().map(|s| terms.not(s.when)));
+        wanted.push((Want::Claim(g), c.holds));
+    }
+    let panics: Vec<T> = t.sites.iter().filter(|s| s.kind == Kind::Panic).map(|s| s.when).collect();
+    if !panics.is_empty() && check_panics {
+        let any = terms.or(&panics);
+        let safe = terms.not(any);
+        wanted.push((Want::NoPanic, safe));
+    }
+    let overflows: Vec<T> = t.sites.iter().filter(|s| s.kind == Kind::Overflow).map(|s| s.when).collect();
+    if !overflows.is_empty() && check_overflows {
+        let any = terms.or(&overflows);
+        let fits = terms.not(any);
+        wanted.push((Want::NoOverflow, fits));
+    }
+    if wanted.is_empty() {
+        return None;
+    }
+    let all: Vec<T> = wanted.iter().map(|(_, w)| *w).collect();
+    let every = terms.and(&all);
+    let before = shown(&system, &mut terms, &system.state, spec);
+    let mut after = shown(&system, &mut terms, &t.next, spec);
+    let overflow = terms.or(&overflows);
+    after.push((OVERFLOWS.to_owned(), overflow));
+    let unassumed = unassumed(&system, &mut terms, &system.state, goals, alive).ok()?;
+    let mut conds = Vec::with_capacity(batch.cases.len());
+    for &k in &batch.cases {
+        let sel = plan.cases[k].batch.as_ref()?;
+        let mut parts = Vec::new();
+        for (idx, pcond) in &sel.params {
+            let &choice_t = t.choices.get(*idx)?;
+            if !terms.is_word(choice_t) {
+                return None;
+            }
+            let w = terms.width(choice_t);
+            let eq_val = |terms: &mut Terms, v: u64| {
+                if w < 64 && v >= (1u64 << w) {
+                    terms.bool(false)
+                } else {
+                    let lit = terms.bv(w, v);
+                    terms.eq(choice_t, lit)
+                }
+            };
+            match pcond {
+                ParamCond::Is(v) => parts.push(eq_val(&mut terms, *v)),
+                ParamCond::Outside(vs) => {
+                    let any: Vec<T> = vs.iter().map(|v| eq_val(&mut terms, *v)).collect();
+                    let in_any = terms.or(&any);
+                    parts.push(terms.not(in_any));
+                }
+            }
+        }
+        if let Some(state_pred) = &sel.state {
+            let tokens = predicate(state_pred);
+            let goal = Goal { name: "in", line: tokens.first().map_or(1, |tok| tok.line), expr: &tokens, step: false, lemma: false, helper: true, given: false, by: None };
+            let c = infer::claim(&system, &mut terms, (&system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).ok()?;
+            if !c.overflows.is_empty() || !c.panics.is_empty() {
+                return None;
+            }
+            parts.push(c.holds);
+        }
+        conds.push((k, terms.and(&parts)));
+    }
+    if terms.len() > BATCH_MAX_TERMS {
+        return None;
+    }
+    let pos: std::collections::HashMap<usize, usize> = order.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+    conds.sort_by_key(|(k, _)| pos.get(k).copied().unwrap_or(usize::MAX));
+    let action = action_of[batch.cases[0]];
+    terms.settle();
+    Some(BatchStep { terms, given, wanted, every, before, after, unassumed, conds, action })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_batched_case(
+    program: &Program,
+    selected: &[String],
+    base_system: &System<'_>,
+    base_terms: &Terms,
+    base_assumed: &[T],
+    batch: &BatchStep,
+    plan: &Plan,
+    k: usize,
+    cond_k: T,
+    enabled: Option<&[Token]>,
+    goals: &[Goal<'_>],
+    alive: &[bool],
+    (found, panicked, overflowed): (&[AtomicUsize], &AtomicUsize, &AtomicUsize),
+    spec: &str,
+    batch_z3: &mut Solver,
+    scope_declared: &mut Set,
+    enabled_z3: &mut Option<(Solver, Set)>,
+    fallback_z3: &mut Option<Solver>,
+) -> Result<Answers, String> {
+    let started = Instant::now();
+    let mut out = Answers::default();
+    let label = format!("case {}", plan.cases[k].shown);
+    if (0..goals.len()).all(|g| !alive[g] || found[g].load(Ordering::Relaxed) >= CTIS) && panicked.load(Ordering::Relaxed) >= CTIS && overflowed.load(Ordering::Relaxed) >= CTIS {
+        out.skipped = true;
+        return Ok(out);
+    }
+    if let Some(tokens) = enabled {
+        let mut terms = base_terms.clone();
+        let goal = Goal { name: "enabled", line: tokens.first().map_or(1, |t| t.line), expr: &tokens.to_vec(), step: false, lemma: false, helper: true, given: false, by: None };
+        let c = infer::claim(base_system, &mut terms, (&base_system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
+        let extra: Vec<T> = c.overflows.iter().map(|s| terms.not(s.when)).collect();
+        let off = terms.not(c.holds);
+        let (ez3, edeclared) = match enabled_z3 {
+            Some(pair) => pair,
+            None => {
+                let mut ez3 = Solver::start(deadline()).map_err(|h| h.to_string())?;
+                let mut edeclared = Set::default();
+                let mut text = String::new();
+                declare_assert(base_terms, base_assumed, &mut edeclared, &mut text);
+                if !text.is_empty() {
+                    ez3.send(&text).map_err(|h| h.to_string())?;
+                }
+                enabled_z3.insert((ez3, edeclared))
+            }
+        };
+        if solver::labelled(&label, || refuted_in_scope(ez3, &terms, base_assumed, edeclared, &extra, off))? == Verdict::Unsat {
+            out.vacuous = true;
+            out.millis = started.elapsed().as_millis();
+            return Ok(out);
+        }
+    }
+    let fallback = |fallback_z3: &mut Option<Solver>, enabled_z3: &mut Option<(Solver, Set)>| {
+        let z3 = match fallback_z3 {
+            Some(z3) => z3,
+            None => fallback_z3.insert(Solver::start(deadline()).map_err(|h| h.to_string())?),
+        };
+        case(program, selected, base_system, base_terms, base_assumed, plan, k, enabled, goals, alive, (found, panicked, overflowed), spec, z3, enabled_z3)
+    };
+    match solver::labelled(&label, || refuted_in_scope(batch_z3, &batch.terms, &batch.given, scope_declared, &[cond_k], batch.every))? {
+        Verdict::Unsat => {
+            out.terms = batch.terms.len();
+            out.millis = started.elapsed().as_millis();
+            return Ok(out);
+        }
+        Verdict::Unknown => return fallback(fallback_z3, enabled_z3),
+        Verdict::Sat => {}
+    }
+    let words: Vec<(String, T)> = batch.before.iter().chain(&batch.after).cloned().collect();
+    let shown_case = &plan.cases[k].shown;
+    let mut local_broken = Vec::new();
+    let mut local_panics = Vec::new();
+    let mut local_overflows = Vec::new();
+    for &(g, w) in &batch.wanted {
+        match g {
+            Want::Claim(idx) if !alive[idx] || found[idx].load(Ordering::Relaxed) >= CTIS => continue,
+            Want::NoPanic if panicked.load(Ordering::Relaxed) >= CTIS => continue,
+            Want::NoOverflow if overflowed.load(Ordering::Relaxed) >= CTIS => continue,
+            _ => {}
+        }
+        let answer = solver::labelled(&label, || {
+            witness_in_scope(batch_z3, &batch.terms, &batch.given, scope_declared, &[cond_k], w, &words, batch.before.len())
+        })?;
+        match answer {
+            None => {}
+            Some(Err(())) => return fallback(fallback_z3, enabled_z3),
+            Some(Ok(values)) => {
+                let (pre, post) = values.split_at(batch.before.len());
+                let wraps = post.last().is_some_and(|v| *v != 0);
+                let post = &post[..post.len() - 1];
+                let mut rescued = Vec::new();
+                for (name, why, holds) in &batch.unassumed {
+                    let mut extra = Vec::with_capacity(1 + holds.len());
+                    extra.push(cond_k);
+                    extra.extend_from_slice(holds);
+                    if solver::labelled(&label, || refuted_in_scope(batch_z3, &batch.terms, &batch.given, scope_declared, &extra, w))? == Verdict::Unsat {
+                        rescued.push((name.clone(), *why));
+                    }
+                }
+                let cti = Cti { step: shown_case.clone(), before: nonzero(&batch.before, pre), changed: changes(&batch.before, pre, post), wraps, rescued };
+                match g {
+                    Want::Claim(idx) => local_broken.push((idx, cti)),
+                    Want::NoPanic => local_panics.push(cti),
+                    Want::NoOverflow => local_overflows.push(cti),
+                }
+            }
+        }
+    }
+    for (idx, cti) in local_broken {
+        if solver::tracing() {
+            eprintln!("danger prove: counterexample to `{}`:\n{}", goals[idx].name, cti.text("    "));
+        }
+        found[idx].fetch_add(1, Ordering::Relaxed);
+        out.broken.push((idx, cti));
+    }
+    for cti in local_panics {
+        if solver::tracing() {
+            eprintln!("danger prove: counterexample to a panic:\n{}", cti.text("    "));
+        }
+        panicked.fetch_add(1, Ordering::Relaxed);
+        out.panics.push(cti);
+    }
+    for cti in local_overflows {
+        if solver::tracing() {
+            eprintln!("danger prove: counterexample to an overflow:\n{}", cti.text("    "));
+        }
+        overflowed.fetch_add(1, Ordering::Relaxed);
+        out.overflows.push(cti);
+    }
+    out.terms = batch.terms.len();
+    out.millis = started.elapsed().as_millis();
+    Ok(out)
 }
 
 /// One case in one round.
@@ -1262,7 +1656,7 @@ pub(crate) fn prove_split(program: &Program, selected: &[String], plan: &Plan, s
             break;
         }
         let (relowered, mut next) = relower(&cells)?;
-        next.cases.retain(|c| fresh.contains(&(c.unit.clone(), c.cell.clone())));
+        next.retain_cases(|c| fresh.contains(&(c.unit.clone(), c.cell.clone())));
         next.covers.retain(|c| c.cells && cells.contains_key(&c.unit));
         let outcome = prove(&relowered, selected, &next, spec, overflows)?;
         levels.push((next, outcome));

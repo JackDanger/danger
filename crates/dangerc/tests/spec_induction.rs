@@ -615,3 +615,64 @@ spec ScopedCases {
     let proved = dir.prove(&["--cases"], 0);
     assert!(proved.contains("invariant `small`: proved"), "{proved}");
 }
+
+#[test]
+fn full_array_copy_loop_builds_few_terms_and_proves() {
+    let model = r#"
+fn step_world(w: [u64; 1320], s: u64) -> [u64; 1320] {
+    let mut v: [u64; 1320] = w;
+    let idx: usize = (s % 16) as usize;
+    v[idx] = v[idx] % 10;
+    let mut out: [u64; 1320] = [0; 1320];
+    for k in 0..1320usize {
+        out[k] = v[k];
+    }
+    out
+}
+spec BigWorld {
+    var world: [u64; 1320] = [0; 1320];
+    action turn(s: u64 in 0..64) {
+        world = step_world(world, s);
+    }
+    invariant untouched: world[1000] == 0;
+    invariant bounded_slot: world[0] < 10;
+}
+"#;
+    let dir = Dir::new("big-world-copy", model);
+    let text = dir.prove(&["--fresh", "--cases"], 0);
+    assert!(text.contains("invariant `untouched`: proved"), "{text}");
+    assert!(text.contains("invariant `bounded_slot`: proved"), "{text}");
+    assert!(text.contains("`overflow`: no step overflows"), "{text}");
+    assert!(text.contains("`panic`: no step panics"), "{text}");
+}
+
+#[test]
+fn batched_split_proves_many_cases_and_catches_single_case_bug() {
+    let make = |cond: &str| {
+        format!(
+            r#"
+spec BatchedMany {{
+    var mode: u64 = 0;
+    var bad: bool = false;
+    action set_mode(m: u64 in 0..4) {{ mode = m; }}
+    action step(k: u64 in 0..32) split on mode in 0..4 {{
+        if {cond} {{ bad = true; }}
+    }}
+    invariant ok: !bad;
+    invariant mode_ok: mode < 4;
+}}
+"#
+        )
+    };
+    let good = Dir::new("batched-good", &make("k == 99 && mode == 2"));
+    let text = good.prove(&["--fresh", "--cases"], 0);
+    assert!(text.contains("invariant `ok`: proved"), "{text}");
+    assert!(text.contains("invariant `mode_ok`: proved"), "{text}");
+
+    let bad = Dir::new("batched-bad", &make("k == 23 && mode == 2"));
+    let text = bad.prove(&["--fresh", "--cases"], 2);
+    assert!(text.contains("`ok`"), "{text}");
+    assert!(text.contains("step(23) with mode == 2"), "expected exact broken case name:\n{text}");
+    assert!(text.contains("mode = 2"), "expected minimal pre-state:\n{text}");
+    assert!(text.contains("bad: 0 -> 1"), "expected state change:\n{text}");
+}
