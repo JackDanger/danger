@@ -302,6 +302,7 @@ fn goal_of(inv: &Invariant, lemma: bool) -> Goal<'_> {
         lemma,
         given: false,
         by: None,
+        pre_all: inv.pre == crate::ast::PreScope::All,
     }
 }
 
