@@ -3114,6 +3114,7 @@ mod send_expand_tests {
             vec![("tag".into(), s.tag.clone())]
         }
 
+        #[allow(clippy::needless_borrow)]
         fn send_state() -> Option<SendState<Self::State>> {
             (&&MaybeSend::<Self::State>::new()).token()
         }
@@ -3147,6 +3148,7 @@ mod send_expand_tests {
     }
 
     #[test]
+    #[allow(clippy::needless_borrow)]
     fn tree_less_parallel_expansion_matches_single_threaded_state_numbers() {
         assert!((&&MaybeSend::<std::rc::Rc<u64>>::new()).token().is_none());
         assert!((&&MaybeSend::<String>::new()).token().is_some());
