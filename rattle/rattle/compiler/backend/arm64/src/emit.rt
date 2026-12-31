@@ -15,8 +15,8 @@ use base::ItemId;
 use layout::{Concrete, Environment, Types, View};
 use mir::{
     AbortKind, AllStatements, BinaryOp, Body, BulkOp, Declaration, Entry, Format, Function,
-    FunctionRef, GenericArg, ImplConstant, IntTy, Intrinsic, Local, Mask, Operand, Place, Projection,
-    Rvalue, Statement, Ty, UnaryOp, VectorOp,
+    FunctionRef, GenericArg, Generics, ImplConstant, IntTy, Intrinsic, Local, Mask, Operand, Place,
+    Projection, Rvalue, Statement, Term, Ty, UnaryOp, VectorOp,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -487,11 +487,61 @@ fn align_up(v: u64, align: u64) -> u64 {
     }
 }
 
+/// Collect all interned witness tables implementing `trait_id`.
+#[partial]
+fn witness_tables_for(
+    types: &Types<'_>,
+    interner: &Interner,
+    trait_id: ItemId,
+) -> Vec<(u64, Concrete)> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < interner.tables.len() {
+        if let Some(&c) = interner.tables.get(i) {
+            if let View::Witness(impl_id) = types.view(c) {
+                if let Some(Declaration::Impl(imp)) = types.declaration(impl_id) {
+                    if imp.trait_id == trait_id {
+                        out.push((i as u64, c));
+                    }
+                }
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    out
+}
+
+/// Extend `outer` with `witness` and evaluate `terms` in the extended environment.
+#[partial]
+fn open_witness_env(
+    types: &mut Types<'_>,
+    outer: &Environment,
+    witness: Concrete,
+    terms: mir::List<'_, Term<'_>>,
+) -> Result<Environment, String> {
+    let n = outer.len();
+    let mut args: Vec<Concrete> = Vec::with_capacity((n as usize).wrapping_add(1));
+    let mut i: u32 = 0;
+    while i < n {
+        args.push(outer.lookup(i).unwrap_or(Concrete::scalar(Ty::Unit)));
+        i = i.wrapping_add(1);
+    }
+    args.push(witness);
+    let generics = Generics {
+        parameter_count: args.len() as u32,
+        terms,
+    };
+    types
+        .instantiate(&generics, &args)
+        .map_err(|_| String::from("arm64: WithWitness instantiate failed"))
+}
+
 /// Measure peak `WithStorage` stack usage and maximum outgoing call stack args in a MIR body.
 #[partial]
 fn measure_body(
     types: &mut Types<'_>,
     env: &Environment,
+    interner: &Interner,
     body: &Body<'_>,
     cur_depth: u64,
     max_depth: &mut u64,
@@ -513,7 +563,42 @@ fn measure_body(
                 if next_depth > *max_depth {
                     *max_depth = next_depth;
                 }
-                measure_body(types, env, &inner, next_depth, max_depth, max_call_extra);
+                measure_body(types, env, interner, &inner, next_depth, max_depth, max_call_extra);
+            }
+            Statement::WithWitness(_, trait_id, terms, variables, inner) => {
+                let candidates = witness_tables_for(types, interner, trait_id);
+                for (_, witness) in candidates {
+                    if let Ok(inner_env) = open_witness_env(types, env, witness, terms.clone()) {
+                        let mut branch_depth = cur_depth;
+                        for vty in variables.clone() {
+                            let (sz, al) = match inner_env
+                                .resolve(vty)
+                                .ok()
+                                .and_then(|c| types.layout(c).ok())
+                            {
+                                Some(l) => (l.size(), l.align().max(8)),
+                                None => (8, 8),
+                            };
+                            branch_depth =
+                                align_up(branch_depth.wrapping_add(sz.max(8)), al.min(16));
+                            if al > 16 {
+                                branch_depth = branch_depth.wrapping_add(al);
+                            }
+                        }
+                        if branch_depth > *max_depth {
+                            *max_depth = branch_depth;
+                        }
+                        measure_body(
+                            types,
+                            &inner_env,
+                            interner,
+                            &inner,
+                            branch_depth,
+                            max_depth,
+                            max_call_extra,
+                        );
+                    }
+                }
             }
             Statement::Call(_, _, args) => {
                 let n = args.len() as u64;
@@ -541,17 +626,25 @@ fn measure_body(
                 }
             }
             Statement::Cond(_, t, f) => {
-                measure_body(types, env, &t, cur_depth, max_depth, max_call_extra);
-                measure_body(types, env, &f, cur_depth, max_depth, max_call_extra);
+                measure_body(types, env, interner, &t, cur_depth, max_depth, max_call_extra);
+                measure_body(types, env, interner, &f, cur_depth, max_depth, max_call_extra);
             }
             Statement::Switch(_, arms, otherwise) => {
                 for arm in arms.clone() {
-                    measure_body(types, env, &arm.body, cur_depth, max_depth, max_call_extra);
+                    measure_body(
+                        types,
+                        env,
+                        interner,
+                        &arm.body,
+                        cur_depth,
+                        max_depth,
+                        max_call_extra,
+                    );
                 }
-                measure_body(types, env, &otherwise, cur_depth, max_depth, max_call_extra);
+                measure_body(types, env, interner, &otherwise, cur_depth, max_depth, max_call_extra);
             }
             Statement::Block(inner) | Statement::Loop(inner) => {
-                measure_body(types, env, &inner, cur_depth, max_depth, max_call_extra);
+                measure_body(types, env, interner, &inner, cur_depth, max_depth, max_call_extra);
             }
             _ => {}
         }
@@ -3337,8 +3430,92 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     self.store_word(ptr_local, X9);
                     self.emit_body(&inner, next_depth)?;
                 }
-                Statement::WithWitness(..) => {
+                Statement::WithWitness(table_op, trait_id, terms, variables, inner) => {
+                    self.interner.opened_witness = true;
+                    let candidates = witness_tables_for(self.types, self.interner, trait_id);
+                    let l_join = self.b.new_label();
+                    for (tid, witness) in candidates {
+                        let Ok(inner_env) =
+                            open_witness_env(self.types, &self.env, witness, terms.clone())
+                        else {
+                            continue;
+                        };
+                        let mark = self.b.mark();
+                        let saved_exits = self.exits.len();
+                        let l_next = self.b.new_label();
+                        self.load_word(table_op, X9);
+                        self.b.load_item_addr(
+                            X10,
+                            ItemKey {
+                                kind: KIND_TABLE,
+                                id: tid,
+                                extra: 0,
+                            },
+                            0,
+                        );
+                        self.b.emit(cmp_reg(X9, X10));
+                        self.b.b_cond(Cond::Ne, l_next);
+
+                        let outer_env = std::mem::replace(&mut self.env, inner_env);
+                        let old_homes_len = self.homes.len();
+                        let mut branch_depth = cur_depth;
+                        let mut vars_ok = true;
+                        for vty in variables.clone() {
+                            let Ok(c) = self.resolve_ty(vty) else {
+                                vars_ok = false;
+                                break;
+                            };
+                            let (sz, al) = match self.types.layout(c) {
+                                Ok(l) => (l.size(), l.align().max(8)),
+                                Err(_) => (8, 8),
+                            };
+                            branch_depth =
+                                align_up(branch_depth.wrapping_add(sz.max(8)), al.min(16));
+                            if al > 16 {
+                                branch_depth = branch_depth.wrapping_add(al);
+                            }
+                            let is_word = is_word_type(self.types, c);
+                            self.homes.push(Home {
+                                depth: branch_depth,
+                                size: sz,
+                                align: al,
+                                ty: c,
+                                is_word,
+                            });
+                        }
+                        if !vars_ok {
+                            self.homes.truncate(old_homes_len);
+                            self.env = outer_env;
+                            self.exits.truncate(saved_exits);
+                            self.b.rewind(mark);
+                            continue;
+                        }
+                        let saved_ranges = std::mem::take(&mut self.local_ranges);
+                        let saved_bools = std::mem::take(&mut self.known_bools);
+                        let res = self.emit_body(&inner, branch_depth);
+                        self.local_ranges = saved_ranges;
+                        self.known_bools = saved_bools;
+                        self.homes.truncate(old_homes_len);
+                        self.env = outer_env;
+                        if let Err(err) = res {
+                            if err.as_str().contains("types.method failed")
+                                || err.as_str().contains("lookup failed")
+                                || err.as_str().contains("ReadConstant")
+                                || err.as_str().contains("missing field in shape")
+                            {
+                                self.exits.truncate(saved_exits);
+                                self.b.rewind(mark);
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                        self.b.b(l_join);
+                        self.b.bind(l_next);
+                    }
                     self.b.jump_item(rt_key(RT_OVERFLOW));
+                    self.b.bind(l_join);
+                    self.local_ranges.clear();
+                    self.known_bools.clear();
                 }
                 Statement::Cond(test, t_body, f_body) => {
                     self.emit_cond_stmt(test, &t_body, &f_body, cur_depth)?;
@@ -3589,7 +3766,7 @@ pub fn compile_function(
     let scratch_depth = cursor;
     let mut max_depth = cursor;
     let mut max_call_extra: u64 = 0;
-    measure_body(types, &env, &func.body, cursor, &mut max_depth, &mut max_call_extra);
+    measure_body(types, &env, interner, &func.body, cursor, &mut max_depth, &mut max_call_extra);
 
     let frame_total = align_up(
         max_depth

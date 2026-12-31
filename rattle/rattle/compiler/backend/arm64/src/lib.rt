@@ -827,7 +827,9 @@ fn emit_program(
     let mut lib_init_idx: Option<usize> = None;
 
     let mut wi: usize = 0;
-    while wi < interner.worklist.len() {
+    let mut openers: Vec<(ItemKey, usize, usize)> = Vec::new();
+    loop {
+        while wi < interner.worklist.len() {
         let Some(key) = interner.worklist.get(wi).copied() else {
             break;
         };
@@ -858,6 +860,8 @@ fn emit_program(
                 .map(|s| s.as_str())
                 .unwrap_or("");
             let fn_facts = proof_facts.lookup(callee.id, fn_name);
+            interner.opened_witness = false;
+            let tables_before = interner.tables.len();
             let buf = emit::compile_function(
                 &mut types,
                 &func,
@@ -873,7 +877,11 @@ fn emit_program(
             if is_library {
                 enqueue_runtime_from_fixups(&mut interner, &buf);
             }
+            let cidx = code_items.len();
             code_items.push((key, buf));
+            if interner.opened_witness {
+                openers.push((key, cidx, tables_before));
+            }
         } else if key.kind == KIND_EXPORT_TRAMPOLINE {
             let Some(&crossing) = sorted_exports.get(key.id as usize) else {
                 return Err(String::from("arm64: internal missing export crossing"));
@@ -1180,6 +1188,55 @@ fn emit_program(
                 relocatable,
             )?;
             code_items.push((key, buf));
+        }
+        }
+
+        // Re-emit any `WithWitness` opener that saw fewer tables than now exist.
+        let mut reemitted = false;
+        let mut oi: usize = 0;
+        while oi < openers.len() {
+            let Some(&(okey, cidx, seen)) = openers.get(oi) else {
+                break;
+            };
+            if seen < interner.tables.len() {
+                let now_tables = interner.tables.len();
+                if let Some(callee) = interner.callees.get(okey.id as usize).cloned() {
+                    if let Some(&pf) = funcs.get(&callee.id.to_bits()) {
+                        let func = pf.get();
+                        let fn_name = func_names
+                            .get(&callee.id.to_bits())
+                            .map(|s| s.as_str())
+                            .unwrap_or("");
+                        let fn_facts = proof_facts.lookup(callee.id, fn_name);
+                        let buf = emit::compile_function(
+                            &mut types,
+                            &func,
+                            &callee.args,
+                            &mut interner,
+                            &foreign_adapter_ids,
+                            armv80_atomics,
+                            short_branches,
+                            relocatable,
+                            fn_facts,
+                            if proof_facts.is_empty() { None } else { Some(&proof_facts) },
+                        ).map_err(|message| emit::in_function(message, fn_name))?;
+                        if is_library {
+                            enqueue_runtime_from_fixups(&mut interner, &buf);
+                        }
+                        if let Some(slot) = code_items.get_mut(cidx) {
+                            slot.1 = buf;
+                        }
+                        if let Some(entry) = openers.get_mut(oi) {
+                            entry.2 = now_tables;
+                        }
+                        reemitted = true;
+                    }
+                }
+            }
+            oi = oi.wrapping_add(1);
+        }
+        if !reemitted && wi >= interner.worklist.len() {
+            break;
         }
     }
 
