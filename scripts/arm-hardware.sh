@@ -17,7 +17,7 @@ records what the x86-64 build prints. run starts each build ROUNDS times (defaul
 
 tests=rattle/rattle/tools/mir-llvm/tests
 programs=(
-  "$tests"/programs/{atomic_parity,many_threads,mpmc,mpsc_rearm,seq_cst_local_fence,store_buffering,threads}.rs
+  "$tests"/programs/{atomic_parity,dyn_iterators,many_threads,mpmc,mpsc_rearm,seq_cst_local_fence,store_buffering,threads}.rs
   "$tests"/litmus/peterson_counter.dg
   bench/agent/handoff/handoff.dg
   bench/native/{inbox,ordinary_lock,stream}.dg
