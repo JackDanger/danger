@@ -156,6 +156,10 @@ Where one does not hold yet, the gap is a request below.
   `qemu-aarch64` runs of `bench/` and the same program through the LLVM backend.
 ### Checker
 
+- **Locate listing trace failures.** `danger plan --trace` names the statement but not
+  the line in `crates/dangerc/src/plan/replay.rs`. Done when a missing `installed`
+  marker points to the premature release's file and line even in a multi-statement trace.
+
 - **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
   (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
   on Windows kills a `danger` and sees its checker end within a second.

@@ -41,7 +41,8 @@ pub(super) fn statements<'a>(
     Ok(result)
 }
 
-fn replay(m: &mut Machine, sid: &str, body: &str) -> Result<()> {
+fn replay(m: &mut Machine, sid: &str, body: &str, held: bool) -> Result<()> {
+    let mut acquired = None;
     for line in body.lines() {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
         if fields.first() != Some(&sid) {
@@ -52,19 +53,43 @@ fn replay(m: &mut Machine, sid: &str, body: &str) -> Result<()> {
         if &id.to_string() != raw {
             return Err("noncanonical id".into());
         }
+        if let Some(partition) = acquired {
+            if id != partition || fields[1] != "start" {
+                return Err(format!("acquire {partition} must immediately precede start {partition}"));
+            }
+        }
+        let partition = held && id != 0 && id <= m.tasks[0].reply.len();
         match fields[..] {
-            [_, "start", _, resource, partition, inputs] => {
+            [_, "acquire", _] => {
+                if !partition {
+                    return Err(format!("unexpected acquire {id}"));
+                }
+                acquired = Some(id);
+            }
+            [_, "start", _, resource, partition_name, inputs] => {
+                if partition && acquired.take().is_none() {
+                    return Err(format!("missing acquire {id}"));
+                }
                 let request = m.start(id)?;
-                if request != format!("{id} {resource} {partition} {inputs}") {
+                if request != format!("{id} {resource} {partition_name} {inputs}") {
                     return Err(format!("wrong resource or identity: expected {request}"));
                 }
             }
             [_, "done", _, reply] => m.complete(id, reply)?,
+            // Completion queues an install only after the last dependency.
+            [_, "installed", _] => {
+                if !m.installs.remove(&id) {
+                    return Err(format!("unexpected installed {id}"));
+                }
+            }
+            [_, "release", _] if m.installs.contains(&id) => {
+                return Err(format!("early release {id}: missing installed {id}"));
+            }
             [_, "release", _] => m.release(id)?,
             _ => return Err(format!("invalid event: {line}")),
         }
     }
-    if !m.finished() {
+    if acquired.is_some() || !m.finished() {
         return Err("incomplete statement".into());
     }
     Ok(())
@@ -108,7 +133,8 @@ pub(super) fn expand<'a>(
 ) -> Result<(Machine, String, Option<String>)> {
     let mut m = Machine::new(spec.clone(), dag.width);
     if let Some((sid, body)) = trace {
-        replay(&mut m, sid, body).map_err(|e| format!("statement {sid}: {e}"))?;
+        replay(&mut m, sid, body, spec.hold.is_some())
+            .map_err(|e| format!("statement {sid}: {e}"))?;
     } else {
         sample(&mut m, false)?;
     }

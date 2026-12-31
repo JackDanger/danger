@@ -192,12 +192,19 @@ The four constants are the lane
 limit L, available lanes, blocked threads per held partition and reserved
 pool size. The contract gains `"hold":{"resource":"lane","until":"install","limit":8,"capacity":16,"blocked":1,"pool":8}` only in this case.
 
-Partition start takes one lane. The listing reply frees a request slot, **not**
-the lane. After that partition's listing and all item and segment stages finish,
-complete its local install and record `SID release PARTITION_ID` exactly once
-before `end`, even for an empty partition. Use the decimal listing node ID, not
-its name. Install and release do not consume request slots or add DAG effects.
-Release can be delayed and does not require unrelated partitions to finish.
+For held plans only, record these events exactly once per partition, using
+its decimal listing node ID, not its name:
+
+1. Record `SID acquire ID` immediately before the matching partition `start`,
+   never for the root or a child. The listing reply frees a request slot, **not**
+   the lane.
+2. After the listing and all its item and segment stages finish, complete the
+   local install and record `SID installed ID`. Even an empty partition needs
+   this marker after its `done ID -`.
+3. Record `SID release ID` after `installed` and before `end`. Release can be
+   delayed and does not require unrelated partitions to finish.
+
+These markers do not consume request slots or add DAG effects.
 
 Start ready item and segment stages before new partitions. At each completion,
 `ready` counts active requests, runnable children and at most `L - held`
@@ -209,7 +216,8 @@ For all finite replies, admission alone increases held, only below L; release
 removes a held ID. The gate checks `0 < L <= capacity` and `L * blocked <= pool`
 using an exact double-width product. To see progress, fix the eventual replies.
 There are `1 + p + n * item_stages + segments * segment_stages` requests
-(count absent stages as zero), each started and completed once, plus `p` releases.
+(count absent stages as zero), each started and completed once, plus `p` each
+of `acquire`, `installed` and `release` in held traces.
 Each event reduces the remaining event count, including events not yet revealed.
 The root can start at positive width. Thereafter each held partition has an
 active listing, an enabled install, or a minimal unfinished stage that is active

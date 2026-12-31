@@ -58,7 +58,7 @@ fn asynchronous_refill_and_conformance() {
         ("s done 1", "other done 1", "wrong statement"),
         ("q,p", "p,p", "duplicate"),
         ("b,a", "a,a", "duplicate"),
-        ("s start 2 keeper.parts q -\n", "", "active"),
+        ("s acquire 2\ns start 2 keeper.parts q -\n", "", "active"),
         ("s start 3 s3.list p a", "s done 2 a", "active"),
         ("3 s3.list p a", "4 s3.load p a", "not ready"),
         ("3 s3.list p a", "3 s3.load p a", "wrong resource"),
@@ -70,7 +70,7 @@ fn asynchronous_refill_and_conformance() {
             "s done 8 -\ns done 8 -",
             "unexpected completion",
         ),
-        ("s done 6 -\n", "", "incomplete"),
+        ("s done 6 -\n", "", "unexpected installed"),
         ("end s", "end s\nextra", "expected begin VALUE STATEMENT"),
         ("s done 1 b,a", "s done 1 b,a 2", "invalid event"),
     ] {
@@ -104,19 +104,38 @@ fn partition_lifetime_and_admission() {
     ] {
         t.trace("install", &INSTALL.replace(from, to), 4, reason);
     }
-    let legacy = INSTALL.replace("s release 2\ns release 1\n", "");
+    for (from, to, reason) in [
+        ("s acquire 1\n", "", "missing acquire"),
+        ("s acquire 1", "s acquire 2", "immediately"),
+        ("s acquire 1", "s acquire 1\ns acquire 1", "immediately"),
+        ("s acquire 2", "s acquire 2\ns done 1 b,a", "immediately"),
+        ("s start 0", "s acquire 0\ns start 0", "unexpected acquire"),
+        ("s start 3", "s acquire 3\ns start 3", "unexpected acquire"),
+        ("s installed 2\n", "", "early release"),
+        ("s installed 2", "s installed 1", "unexpected installed"),
+        ("s installed 2", "s installed 2\ns installed 2", "unexpected installed"),
+    ] {
+        t.trace("install", &INSTALL.replace(from, to), 4, reason);
+    }
+    let legacy = INSTALL.replace("s acquire 1\n", "").replace("s acquire 2\n", "")
+        .replace("s installed 2\n", "").replace("s installed 1\n", "")
+        .replace("s release 2\ns release 1\n", "");
     t.write("executor.dg", &EXECUTOR.replace(HOLD, ""));
     assert!(!t.trace("install", &legacy, 0, "pass").contains("\"hold\""));
-    t.trace("install", INSTALL, 4, "unexpected release");
+    for marker in ["acquire", "installed", "release"] {
+        t.trace("install", &legacy.replace("end s", &format!("s {marker} 1\nend s")), 4, "unexpected");
+    }
 
     let run = "begin install s\ns start 0 keeper.partitions - -\ns done 0 p,q\n\
-               s start 1 keeper.parts p -\ns done 1 a\ns start 3 s3.list p a\n\
-               s done 3 -\ns start 4 s3.load p a\ns done 4 -\ns release 1\n\
-               s start 2 keeper.parts q -\ns done 2 -\ns release 2\nend s\n";
+               s acquire 1\ns start 1 keeper.parts p -\ns done 1 a\ns start 3 s3.list p a\n\
+               s done 3 -\ns start 4 s3.load p a\ns done 4 -\ns installed 1\ns release 1\n\
+               s acquire 2\ns start 2 keeper.parts q -\ns done 2 -\ns installed 2\ns release 2\nend s\n";
     t.write("executor.dg", &EXECUTOR.replace("lane(8)", "lane(1)"));
     t.trace("install", run, 0, "pass");
-    for event in ["s done 1 a", "s done 4 -"] {
-        let bad = run.replace(event, &format!("{event}\ns start 2 keeper.parts q -"));
+    t.trace("install", &run.replace("s installed 2\n", ""), 4, "early release");
+    t.trace("install", &run.replace("s done 2 -", "s installed 2"), 4, "unexpected installed");
+    for event in ["s done 1 a", "s done 4 -", "s installed 1"] {
+        let bad = run.replace(event, &format!("{event}\ns acquire 2\ns start 2 keeper.parts q -"));
         t.trace("install", &bad, 4, "statement s: held:");
     }
     t.trace(
@@ -129,7 +148,7 @@ fn partition_lifetime_and_admission() {
     t.trace("install", run, 4, "active:");
     let bypass = INSTALL
         .replace("q,p", "q,p,r")
-        .replace("3 s3.list p a", "3 keeper.parts r -");
+        .replace("s start 3 s3.list p a", "s acquire 3\ns start 3 keeper.parts r -");
     t.trace("install", &bypass, 4, "child priority");
 }
 
@@ -480,10 +499,11 @@ end g
 
     let held = spec.replace("schedule work_conserving", &format!("{HOLD}\n    schedule work_conserving"));
     t.write("executor.dg", &held);
-    let joined = iseg_trace.replace("end g", "g release 1\nend g");
+    let joined = iseg_trace.replace("g start 1 ", "g acquire 1\ng start 1 ")
+        .replace("end g", "g installed 1\ng release 1\nend g");
     t.trace("iseg", &joined, 0, r#""hold":{"resource":"lane""#);
-    t.trace("iseg", &iseg_trace.replace("g done 9 -", "g release 1"), 4, "early release");
-    let direct = "begin seg s\ns start 0 keeper.partitions - -\ns done 0 p\ns start 1 keeper.dead p -\ns done 1 a:x,a:y\ns start 2 s3.delete_seg p a:x,a:y\ns done 2 -\ns start 3 keeper.remove p a:x,a:y\ns done 3 -\ns release 1\nend s\n";
+    t.trace("iseg", &joined.replace("g done 9 -", "g release 1"), 4, "early release");
+    let direct = "begin seg s\ns start 0 keeper.partitions - -\ns done 0 p\ns acquire 1\ns start 1 keeper.dead p -\ns done 1 a:x,a:y\ns start 2 s3.delete_seg p a:x,a:y\ns done 2 -\ns start 3 keeper.remove p a:x,a:y\ns done 3 -\ns installed 1\ns release 1\nend s\n";
     t.trace("seg", direct, 0, r#""mode":"segments""#);
     t.trace("seg", &direct.replace("s done 3 -", "s release 1"), 4, "early release");
 }
@@ -665,13 +685,16 @@ int main() {
         if (s=="end") break;
         if (s.rfind("install ",0)==0) {
             auto id=std::stoul(s.substr(8));
+            std::cout << "test installed " << id << '\n';
             assert(!danger_plan_release(h,id));
             std::cout << "test release " << id << '\n';
             continue;
         }
         if (s!="wait") {
+            auto id=std::stoul(s);
+            if (id==1 || id==2) std::cout << "test acquire " << id << '\n';
             std::cout << "test start " << s << '\n';
-            outstanding.push_back(std::stoul(s));
+            outstanding.push_back(id);
             continue;
         }
         auto id=outstanding.front(); outstanding.pop_front();
