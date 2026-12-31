@@ -72,6 +72,7 @@ fn replay(m: &mut Machine, sid: &str, body: &str) -> Result<()> {
 // Exercise gates and the actual async underfill check, without weakening the
 // claim for tiny external listings with no parallel work.
 fn sample(m: &mut Machine, serial: bool) -> Result<()> {
+    let segmented = m.is_segmented();
     while !m.finished() {
         while let Some(id) = m.next_ready() {
             m.start(id)?;
@@ -83,7 +84,9 @@ fn sample(m: &mut Machine, serial: bool) -> Result<()> {
         let t = &m.tasks[id];
         let reply = match (id, t.level, t.produces) {
             (0, _, _) => "p,q,r".into(),
+            (1, _, _) if segmented => "s1:a,s1:b,s2:c,s3:d,s3:e".into(),
             (1, _, _) => "a,b,c,d,e".into(),
+            (2, _, _) if segmented => "s1:a".into(),
             (2, _, _) => "a".into(),
             (_, _, true) => format!("out{id}"),
             _ => "-".into(),
@@ -119,6 +122,8 @@ pub(super) fn expand<'a>(
         Mode::Fold => ("fold", 0, "p"),
         Mode::ItemPages(k, _) => ("item_pages", k, "pages"),
         Mode::Pages(k) => ("pages", k, "pages"),
+        Mode::Segments => ("segments", 0, "segments"),
+        Mode::ItemSegments(_) => ("item_segments", 0, "segments"),
         Mode::Packed(k) => ("packed", k, "groups"),
     };
     let p = m.tasks[0].reply.len();
@@ -137,6 +142,13 @@ pub(super) fn expand<'a>(
             levels = levels.max(depth);
         } else if mode == "fold" {
             units += 1;
+        } else if matches!(spec.mode, Mode::Segments | Mode::ItemSegments(_)) {
+            let segs: BTreeSet<&str> = listing
+                .reply
+                .iter()
+                .filter_map(|e| e.split_once(':').map(|(s, _)| s))
+                .collect();
+            units += segs.len();
         } else {
             units += count.div_ceil(size);
         }
@@ -160,7 +172,7 @@ pub(super) fn expand<'a>(
         .collect::<Vec<_>>()
         .join(",");
     let split = match spec.mode {
-        Mode::ItemPages(_, n) => format!(r#","item_stages":{n}"#),
+        Mode::ItemPages(_, n) | Mode::ItemSegments(n) => format!(r#","item_stages":{n}"#),
         _ => String::new(),
     };
     let extra = format!(

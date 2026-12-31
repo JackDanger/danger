@@ -406,6 +406,9 @@ fn listing_env(
         Mode::Pages(_) | Mode::ItemPages(_, _) => {
             env.insert("pages".into(), unit);
         }
+        Mode::Segments | Mode::ItemSegments(_) => {
+            env.insert("segments".into(), unit);
+        }
         Mode::Packed(_) => {
             env.insert("groups".into(), unit);
             env.insert("levels".into(), levels.unwrap_or(0));
@@ -481,6 +484,29 @@ fn search_smallest_listing(
             for &v in extra_vals {
                 let pages = v.div_ceil(k);
                 for (p, n, u) in [(1, v, pages), (v.max(1), v, v), (v, 0, 0)] {
+                    let env = listing_env(&base_params, listing.mode, p, n, u, None);
+                    if pred(&env) {
+                        return Some(env);
+                    }
+                }
+            }
+        }
+        Mode::Segments | Mode::ItemSegments(_) => {
+            for total in 1..=MAX_SEARCH_SUM {
+                for p in 1..=total {
+                    let n = total - p;
+                    let min_segs = u64::from(n > 0);
+                    for segs in min_segs..=n {
+                        let env = listing_env(&base_params, listing.mode, p, n, segs, None);
+                        if pred(&env) {
+                            return Some(env);
+                        }
+                    }
+                }
+            }
+            for &v in extra_vals {
+                let one_seg = u64::from(v > 0);
+                for (p, n, u) in [(1, v, one_seg), (1, v, v), (v.max(1), v, v), (v, 0, 0)] {
                     let env = listing_env(&base_params, listing.mode, p, n, u, None);
                     if pred(&env) {
                         return Some(env);
@@ -627,6 +653,8 @@ fn stage_unit(mode: Mode, i: usize) -> &'static str {
         Mode::Items => "n",
         Mode::ItemPages(_, split) if i < split => "n",
         Mode::Pages(_) | Mode::ItemPages(_, _) => "pages",
+        Mode::ItemSegments(split) if i < split => "n",
+        Mode::Segments | Mode::ItemSegments(_) => "segments",
         Mode::Packed(_) => "groups",
     }
 }

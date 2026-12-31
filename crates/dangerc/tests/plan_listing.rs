@@ -291,6 +291,272 @@ fn universal_gate_handles_shared_resources_and_affine_bounds() {
 }
 
 #[test]
+fn ragged_segment_joins_and_conformance() {
+    let t = Test::new("segments");
+    let spec = "\
+plan seg_only(w: Width) {
+    listing keeper.partitions, keeper.dead;
+    segments s3.delete_seg, keeper.remove;
+    schedule work_conserving(w);
+}
+claim seg_only_cost over seg_only {
+    work[keeper.partitions] == 1;
+    work[keeper.dead] == p;
+    work[s3.delete_seg] == segments;
+    work[keeper.remove] == segments;
+    depth <= 4;
+    depth[keeper.remove] <= 1;
+    whenever ready > 0 { active == min(w, ready) }
+}
+plan item_seg(w: Width) {
+    listing keeper.partitions, keeper.dead;
+    items s3.list, s3.delete;
+    segments keeper.remove;
+    schedule work_conserving(w);
+}
+claim item_seg_cost over item_seg {
+    work[keeper.partitions] == 1;
+    work[keeper.dead] == p;
+    work[s3.list] == n;
+    work[s3.delete] == n;
+    work[keeper.remove] == segments;
+    depth <= 5;
+    depth[keeper.remove] <= 1;
+    whenever ready > 0 { active == min(w, ready) }
+}
+executor Store {
+    let seg = seg_only(2);
+    let iseg = item_seg(2);
+    gate seg checks seg_only_cost;
+    gate iseg checks item_seg_cost;
+    expect [serial] seg => violates seg_only_cost.active;
+    expect [serial] iseg => violates item_seg_cost.active;
+}
+";
+    t.write("executor.dg", spec);
+    let seg_trace = "\
+begin seg s
+s start 0 keeper.partitions - -
+s done 0 q,r,p
+s start 1 keeper.dead p -
+s start 2 keeper.dead q -
+s done 1 a-b:x,a:y,a-b:z
+s start 3 keeper.dead r -
+s done 3 -
+s start 4 s3.delete_seg p a:y
+s done 2 s1:x
+s start 6 s3.delete_seg p a-b:x,a-b:z
+s done 4 -
+s start 5 keeper.remove p a:y
+s done 5 -
+s start 8 s3.delete_seg q s1:x
+s done 6 -
+s start 7 keeper.remove p a-b:x,a-b:z
+s done 8 -
+s start 9 keeper.remove q s1:x
+s done 7 -
+s done 9 -
+end s
+";
+    let out = t.trace("seg", seg_trace, 0, r#""mode":"segments","size":0"#);
+    assert!(out.contains(r#""parameters":{"n":4,"p":3,"segments":3,"w":2}"#), "{out}");
+
+    let iseg_trace = "\
+begin iseg g
+g start 0 keeper.partitions - -
+g done 0 p
+g start 1 keeper.dead p -
+g done 1 s2:c,s1:b,s1:a
+g start 2 s3.list p s1:a
+g start 4 s3.list p s1:b
+g done 2 -
+g start 3 s3.delete p s1:a
+g done 4 -
+g start 5 s3.delete p s1:b
+g done 3 -
+g start 7 s3.list p s2:c
+g done 5 -
+g start 6 keeper.remove p s1:a,s1:b
+g done 6 -
+g done 7 -
+g start 8 s3.delete p s2:c
+g done 8 -
+g start 9 keeper.remove p s2:c
+g done 9 -
+end g
+";
+    let out = t.trace(
+        "iseg",
+        iseg_trace,
+        0,
+        r#""mode":"item_segments","size":0,"item_stages":2"#,
+    );
+    assert!(out.contains(r#""parameters":{"n":3,"p":1,"segments":2,"w":2}"#), "{out}");
+
+    for (from, to, reason) in [
+        ("s2:c", "s2c", "segment:item"),
+        ("s2:c", ":c", "invalid segment"),
+        ("s2:c", "s2:", "invalid segment"),
+        ("s2:c", "s2:c:d", "invalid segment"),
+        ("s2:c", "-:c", "invalid segment"),
+        ("s2:c", "s2:-", "invalid segment"),
+        ("s1:b", "s1:a", "duplicate"),
+        ("s2:c", "s2:a", "duplicate"),
+        ("6 keeper.remove p s1:a,s1:b", "6 keeper.remove p s1:a,s2:c", "wrong resource or identity"),
+        ("7 s3.list p s2:c", "6 keeper.remove p s1:a,s1:b", "not ready"),
+        ("g start 4 s3.list p s1:b\n", "", "active"),
+    ] {
+        t.trace("iseg", &iseg_trace.replace(from, to), 4, reason);
+    }
+}
+
+#[test]
+fn ragged_segment_induction_and_shared_resources() {
+    let t = Test::new("segments-proof");
+    let spec = "\
+plan shared_seg(w: Width) {
+    listing keeper.partitions, keeper.dead;
+    items s3.io;
+    segments s3.io, keeper.remove;
+    schedule work_conserving(w);
+}
+claim shared_seg_cost over shared_seg {
+    work[keeper.partitions] == 1;
+    work[keeper.dead] == p;
+    work[s3.io] == n + segments;
+    work[keeper.remove] == segments;
+    depth <= 5;
+    depth[s3.io] <= 2;
+    depth[keeper.remove] <= 1;
+    whenever ready > 0 { active == min(w, ready) }
+}
+executor Store {
+    let ss = shared_seg(2);
+    gate ss checks shared_seg_cost;
+    expect [serial] ss => violates shared_seg_cost.active;
+}
+";
+    t.write("executor.dg", spec);
+    t.run(&["--all-n"], 0, r#""all_n":true"#);
+    for (from, to, expected) in [
+        ("remove] == segments", "remove] == n", "n=2, p=1, segments=1"),
+        ("remove] == segments", "remove] == p", "n=0, p=1, segments=0"),
+        ("n + segments", "2 * segments", "n=2, p=1, segments=1"),
+        ("depth <= 5", "depth <= 4", "depth"),
+        ("depth[s3.io] <= 2", "depth[s3.io] <= 1", "depth[s3.io]"),
+    ] {
+        t.write("executor.dg", &spec.replace(from, to));
+        let msg = t.run(&["--all-n"], 4, "all_n");
+        assert!(msg.contains(expected), "expected {expected}: {msg}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn cpp_runtime_segments_to_checker() {
+    let t = Test::new("abi-segments");
+    t.write(
+        "executor.dg",
+        "\
+plan item_seg(w: Width) {
+    listing keeper.partitions, keeper.dead;
+    items s3.list, s3.delete;
+    segments keeper.remove;
+    schedule work_conserving(w);
+}
+claim item_seg_cost over item_seg {
+    work[keeper.partitions] == 1;
+    work[keeper.dead] == p;
+    work[s3.list] == n;
+    work[s3.delete] == n;
+    work[keeper.remove] == segments;
+    depth <= 5;
+    depth[keeper.remove] <= 1;
+    whenever ready > 0 { active == min(w, ready) }
+}
+executor Store {
+    let seg = item_seg(2);
+    gate seg checks item_seg_cost;
+    expect [serial] seg => violates item_seg_cost.active;
+}
+",
+    );
+    t.write(
+        "runtime.rs",
+        &t.run(&["--emit-runtime"], 0, "danger_plan_next"),
+    );
+    t.write(
+        "danger_plan.h",
+        include_str!("../../../docs/listing-example/danger_plan.h"),
+    );
+    t.write(
+        "driver.cpp",
+        r#"
+#include "danger_plan.h"
+#include <iostream>
+#include <deque>
+#include <string>
+#include <cassert>
+int main() {
+    auto *h=danger_plan_open("seg");
+    assert(h);
+    std::deque<size_t> outstanding;
+    std::cout << "begin seg test\n";
+    for (;;) {
+        std::string s=danger_plan_next(h);
+        if (s=="end") break;
+        if (s!="wait") {
+            std::cout << "test start " << s << '\n';
+            outstanding.push_back(std::stoul(s));
+            continue;
+        }
+        auto id=outstanding.front(); outstanding.pop_front();
+        auto reply=id==0 ? "q,p" : id==1 ? "s2:c,s1:b,s1:a" : id==2 ? "x:d" : "-";
+        std::cout << "test done " << id << ' ' << reply << '\n';
+        assert(!danger_plan_done(h,id,reply));
+    }
+    std::cout << "end test\n";
+    danger_plan_close(h);
+}
+"#,
+    );
+    for (bin, args) in [
+        (
+            "rustc",
+            vec!["--edition=2021", "--crate-type=cdylib", "runtime.rs"],
+        ),
+        (
+            "c++",
+            vec![
+                "-std=c++17",
+                "driver.cpp",
+                "-L.",
+                "-lruntime",
+                "-Wl,-rpath,$ORIGIN",
+                "-o",
+                "driver",
+            ],
+        ),
+    ] {
+        assert!(Command::new(bin)
+            .args(args)
+            .current_dir(&t.0)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let out = Command::new(t.0.join("driver")).output().unwrap();
+    assert!(out.status.success());
+    let msg = t.trace(
+        "seg",
+        &String::from_utf8(out.stdout).unwrap(),
+        0,
+        r#""parameters":{"n":4,"p":2,"segments":3,"w":2}"#,
+    );
+    assert!(msg.contains(r#""mode":"item_segments","size":0,"item_stages":2"#), "{msg}");
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn cpp_runtime_to_checker() {
     let t = Test::new("abi");

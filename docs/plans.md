@@ -158,6 +158,16 @@ for a [fold](reclaim-example/drop.trace) and [page joins](reclaim-example/gc.tra
   including both listings. Empty listings release no chains. Contract mode
   `item_pages` has size K and adds `item_stages`, the number of initial
   per-item entries in `stages`.
+- `segments C, D;` and `items A, B; segments C, D;` join reply-defined
+  ragged segments instead of fixed-size pages. Each partition listing reply
+  contains `segment:item` entries where both `segment` and `item` satisfy
+  the valid name rules (`:` is forbidden inside either part). Entries are
+  sorted lexicographically by `(segment, item)`, and `(partition, item)`
+  must be unique across all segments of that partition. Each segment is
+  joined independently with no cross-segment barrier: work is `n` per item
+  stage and `segments` per segment stage, and depth is `2 + stages`
+  (empty listings release no chains). Contract modes are `segments` and
+  `item_segments` with `size: 0` (and `item_stages` for `item_segments`).
 
 - `items R, S;` one chain per identity. `p` counts partitions (including
   empty), `n` sums their listing sizes. Identity is `(partition, name)`.

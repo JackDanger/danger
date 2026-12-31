@@ -8,7 +8,16 @@ pub enum Mode {
     // Page size, number of per-item stages before the page join.
     ItemPages(usize, usize),
     Pages(usize),
+    Segments,
+    // Number of per-item stages before each reply-defined segment join.
+    ItemSegments(usize),
     Packed(usize),
+}
+
+impl Mode {
+    pub fn is_segmented(self) -> bool {
+        matches!(self, Mode::Segments | Mode::ItemSegments(_))
+    }
 }
 
 #[derive(Clone)]
@@ -56,6 +65,14 @@ pub fn valid(s: &str) -> bool {
         && s != "-"
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+}
+
+pub fn parse_segment_item(s: &str) -> Result<(&str, &str)> {
+    let (seg, item) = s.split_once(':').ok_or("expected segment:item entry")?;
+    if !valid(seg) || !valid(item) {
+        return Err("invalid segment or item identity".into());
+    }
+    Ok((seg, item))
 }
 
 impl Machine {
@@ -140,6 +157,7 @@ impl Machine {
             Mode::Items => (1, 0),
             Mode::ItemPages(k, split) => (k, split),
             Mode::Pages(k) | Mode::Packed(k) => (k, 0),
+            Mode::Segments | Mode::ItemSegments(_) => return Ok(()),
         };
         let packed = matches!(self.spec.mode, Mode::Packed(_));
         let mut level = 1;
@@ -189,6 +207,52 @@ impl Machine {
             level += 1;
         }
         Ok(())
+    }
+
+    fn expand_segments(
+        &mut self,
+        listing: usize,
+        partition: &str,
+        pairs: &[(String, String)],
+    ) -> Result<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let split = match self.spec.mode {
+            Mode::ItemSegments(n) => n,
+            Mode::Segments => 0,
+            _ => return Ok(()),
+        };
+        for group in pairs.chunk_by(|a, b| a.0 == b.0) {
+            let inputs: Vec<Input> = group
+                .iter()
+                .map(|(s, it)| Input::Name(format!("{s}:{it}")))
+                .collect();
+            let mut after = Vec::new();
+            if split > 0 {
+                for item in inputs.chunks(1) {
+                    after.push(self.prefix(listing, partition, item, split)?);
+                }
+            } else {
+                after.push(listing);
+            }
+            for i in split..self.spec.stages.len() {
+                let id = self.add(
+                    self.spec.stages[i].clone(),
+                    partition,
+                    after,
+                    inputs.clone(),
+                    1,
+                    false,
+                )?;
+                after = vec![id];
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_segmented(&self) -> bool {
+        self.spec.mode.is_segmented()
     }
 
     fn resolve<'a>(&'a self, x: &'a Input) -> &'a str {
@@ -257,25 +321,40 @@ impl Machine {
         if t.level != 0 && names.len() != usize::from(t.produces) {
             return Err("wrong reply kind".into());
         }
-        for name in &names {
-            if !valid(name) || !self.seen.insert((p.clone(), name.clone())) {
-                return Err("invalid or duplicate identity".into());
+        let segmented_listing = id != 0 && t.level == 0 && self.spec.mode.is_segmented();
+        if segmented_listing {
+            let mut pairs = Vec::with_capacity(names.len());
+            for entry in &names {
+                let (seg, item) = parse_segment_item(entry)?;
+                if !self.seen.insert((p.clone(), item.to_owned())) {
+                    return Err("invalid or duplicate identity".into());
+                }
+                pairs.push((seg.to_owned(), item.to_owned()));
             }
-        }
-        names.sort_unstable();
-        if id == 0 {
-            for partition in &names {
-                self.add(
-                    self.spec.partition.clone(),
-                    partition,
-                    vec![0],
-                    vec![],
-                    0,
-                    false,
-                )?;
+            pairs.sort_unstable();
+            names = pairs.iter().map(|(s, it)| format!("{s}:{it}")).collect();
+            self.expand_segments(id, &p, &pairs)?;
+        } else {
+            for name in &names {
+                if !valid(name) || !self.seen.insert((p.clone(), name.clone())) {
+                    return Err("invalid or duplicate identity".into());
+                }
             }
-        } else if t.level == 0 {
-            self.expand(id, &p, &names)?;
+            names.sort_unstable();
+            if id == 0 {
+                for partition in &names {
+                    self.add(
+                        self.spec.partition.clone(),
+                        partition,
+                        vec![0],
+                        vec![],
+                        0,
+                        false,
+                    )?;
+                }
+            } else if t.level == 0 {
+                self.expand(id, &p, &names)?;
+            }
         }
         self.tasks[id].reply = names;
         for child in std::mem::take(&mut self.tasks[id].children) {

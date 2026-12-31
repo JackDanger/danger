@@ -185,6 +185,8 @@ impl<'a> Parser<'a> {
                 Mode::Items
             } else if self.take("fold") {
                 Mode::Fold
+            } else if self.take("segments") {
+                Mode::Segments
             } else {
                 let packed = self.take("packed");
                 if !packed {
@@ -207,19 +209,28 @@ impl<'a> Parser<'a> {
                 stages.push(self.resource()?);
             }
             self.need(";")?;
-            if matches!(mode, Mode::Items) && self.take("pages") {
-                self.need("(")?;
-                let size = self.constant()?;
-                self.need(")")?;
-                if size == 0 || size > u32::MAX as u64 {
-                    return self.fail("invalid page size");
-                }
-                mode = Mode::ItemPages(size as usize, stages.len());
-                stages.push(self.resource()?);
-                while self.take(",") {
+            if matches!(mode, Mode::Items) {
+                if self.take("pages") {
+                    self.need("(")?;
+                    let size = self.constant()?;
+                    self.need(")")?;
+                    if size == 0 || size > u32::MAX as u64 {
+                        return self.fail("invalid page size");
+                    }
+                    mode = Mode::ItemPages(size as usize, stages.len());
                     stages.push(self.resource()?);
+                    while self.take(",") {
+                        stages.push(self.resource()?);
+                    }
+                    self.need(";")?;
+                } else if self.take("segments") {
+                    mode = Mode::ItemSegments(stages.len());
+                    stages.push(self.resource()?);
+                    while self.take(",") {
+                        stages.push(self.resource()?);
+                    }
+                    self.need(";")?;
                 }
-                self.need(";")?;
             }
             Some(Listing {
                 root,
