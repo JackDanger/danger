@@ -368,6 +368,21 @@ fn a_host_calls_a_process_and_waits_for_its_reply_until_a_cancel() {
     }
 }
 
+#[test]
+fn a_host_calls_a_process_and_receives_a_wire_form_reply() {
+    let test = start::danger().args(["test"]).arg(fixture("calls_wire.dg")).arg("--brief").output().unwrap();
+    assert!(test.status.success(), "{}", String::from_utf8_lossy(&test.stdout));
+    if !have_cxx() {
+        return;
+    }
+    let dir = scratch().join("calls_wire");
+    std::fs::create_dir_all(&dir).unwrap();
+    let host = host_of("calls_wire.dg", "calls_wire.cpp", &dir);
+    let ran = Command::new("timeout").arg("120").arg(&host).output().unwrap();
+    assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    assert!(String::from_utf8_lossy(&ran.stdout).contains("calls_wire ok"));
+}
+
 /// A library whose shared fn `cost` is checked at the model's bounds, and maybe tells the builds apart.
 fn bounded_library(cost: &str) -> String {
     format!(

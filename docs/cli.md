@@ -507,6 +507,7 @@ rustc backend. It prints nothing while it runs. Its C entries, for `rt.dg` with 
 | `int rt_cancelled(void)` | | 1 once a shutdown has cancelled |
 | `int rt_post(uint32_t pid, const uint8_t *msg, size_t len)` | puts a message in a process's mailbox, as from the host | 0, -1 no such mailbox, -2 malformed message, -3 not running |
 | `int rt_call(uint32_t pid, const uint8_t *msg, size_t len, uint64_t *reply)` | posts as `rt_post` does, from a pid of the call's own, and waits until the process sends to that sender (`mailbox<M, reply R>`, and `X from caller => { send to caller: r; }`), for a process whose `R` is an integer or a `bool` | 0 with `*reply` set (a signed `R` sign-extended), -1 no such mailbox or none that replies a word, -2 malformed message, -3 not running, or a shutdown's cancel came first: it wakes every waiting call at once |
+| `int rt_call_bytes(uint32_t pid, const uint8_t *msg, size_t len, danger_put put, void *slot)` | posts as `rt_call` does for any process whose reply `R` has a wire form, and hands the encoded reply bytes to `put(slot, bytes, len)` before returning | 0 with `put` called once, -1 no such mailbox or none with a wire-form reply, -2 malformed message, -3 not running or cancelled |
 | `uint32_t rt_pid_PROC(uint32_t index)` | the pid of `PROC[index]` | the pid, or `UINT32_MAX` |
 | `int rt_danger_start(void)` | `rt_start` then `rt_join`, which the native program's `main` also calls | as `rt_join` |
 

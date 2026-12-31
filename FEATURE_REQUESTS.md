@@ -204,8 +204,6 @@ Where one does not hold yet, the gap is a request below.
   the standard library with a nightly `cargo -Zbuild-std` (`crates/dangerc/src/protect.rs`), once a
   compiler, about a minute. Done when it needs no nightly toolchain (a stable `-Zbranch-protection`, or a
   protected std that Danger ships), and when the llvm backend sets `branch-target-enforcement` too.
-- **A reply to the host of any type.** `STEM_call` gives a reply that is an integer or a `bool`, as a
-  `uint64_t`. Done when a reply of any type with a wire form comes back as bytes (`danger_put`).
 - **Seal `--lib` archives on every platform, and see every export.** `danger build --lib` makes every
   symbol but the Danger C ABI local (`crates/dangerc/src/staticlib.rs`, `tests/lib_symbols.rs`), for
   ELF and Mach-O (via `ld -r -exported_symbols_list` + `libtool -static`), tested by hosts linking
