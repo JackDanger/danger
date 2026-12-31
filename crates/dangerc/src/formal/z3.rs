@@ -47,14 +47,11 @@ pub(crate) fn program() -> Option<PathBuf> {
     danger_rt::engines::smt_induction::z3_path().cloned().or_else(on_path)
 }
 
-/// Whether to use Danger's pure-`.dg` built-in Z3 solver (default when `DANGER_Z3` is unset,
-/// empty, or `"builtin"`). Set `DANGER_Z3=/path/to/z3` or `DANGER_Z3=external` to use an
-/// external Z3 binary instead.
+/// Whether the user asked for Danger's pure-`.dg` built-in solver (`DANGER_Z3=builtin`). It is not
+/// what runs by default: a proof trusts its answers unchecked, where every other proof trusts the
+/// pinned Z3, and it does not finish `paxos.dg` or `mpmc_queue.dg` in a minute.
 pub(crate) fn is_builtin() -> bool {
-    match std::env::var_os("DANGER_Z3") {
-        None => true,
-        Some(v) => v.is_empty() || v == "builtin",
-    }
+    std::env::var_os("DANGER_Z3").is_some_and(|v| v == "builtin")
 }
 
 /// The command that spawns the solver at the version the run proved with.

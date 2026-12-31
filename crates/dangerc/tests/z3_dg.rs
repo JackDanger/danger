@@ -773,7 +773,7 @@ fn euf_persists_nodes_across_dpll_rounds() {
 }
 
 #[test]
-fn cdcl_t_incremental_push_pop_and_zero_dep_default_prover() {
+fn cdcl_t_incremental_push_pop_and_zero_dep_prover() {
     // 1. Incremental CdclTCache across multiple push/pop frames in QF_LIA + EUF.
     let script = r#"
 (declare-const x Int)
@@ -807,24 +807,24 @@ fn cdcl_t_incremental_push_pop_and_zero_dep_default_prover() {
     assert_eq!(lines[2], "sat", "push 3:\n{out}");
     assert!(lines[3].contains("(x 4)") && lines[3].contains("(y 6)"), "model:\n{out}");
 
-    // 2. Default zero-dependency prover: `danger prove` with NO `DANGER_Z3` and empty `PATH`
-    // settles `examples/crash_epochs.dg --spec Journal` using pure-.dg Z3 automatically.
+    // 2. Zero-dependency prover: `danger prove` with `DANGER_Z3=builtin` and an empty `PATH`
+    // settles `examples/crash_epochs.dg --spec Journal`.
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let shared = std::env::temp_dir().join(format!("danger-z3dg-default-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&shared);
     let res = Command::new(danger_bin())
         .current_dir(&root)
-        .env_remove("DANGER_Z3")
+        .env("DANGER_Z3", "builtin")
         .env("PATH", "")
         .env("DANGER_PROVE_ANSWERS", "off")
         .env("DANGER_SHARED_DIR", &shared)
         .args(["prove", "examples/crash_epochs.dg", "--spec", "Journal", "--check", "--brief"])
         .output()
-        .expect("run danger prove with default pure-.dg Z3");
+        .expect("run danger prove with the built-in solver");
     let _ = std::fs::remove_dir_all(&shared);
     assert!(
         res.status.success(),
-        "default zero-dep danger prove failed:\nstdout:\n{}\nstderr:\n{}",
+        "zero-dep danger prove failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&res.stdout),
         String::from_utf8_lossy(&res.stderr)
     );
