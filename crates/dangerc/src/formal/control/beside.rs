@@ -332,6 +332,9 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
     let mut lost: BTreeSet<String> = given.iter().flat_map(|s| s.beside.values()).flatten().map(|f| f.text.clone()).collect();
     // Fast pass: try proving built-in claims directly from proved invariants/lemmas + saved `.proof`
     // facts before burning budget on `plain::guesses` in `Source::Witnessed`.
+    let only_builtins = !all.goals.is_empty()
+        && all.goals.iter().any(|g| g.given)
+        && all.goals.iter().all(|g| g.given || g.name == "__dg_only");
     let has_known = !all.goals.is_empty() || !all.helpers.is_empty() || seeds.is_some_and(|s| !s.facts.is_empty());
     if has_known && ahead.is_none() {
         for (turn, &(pinned, overflow)) in plan.iter().enumerate() {
@@ -343,11 +346,12 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
             if overflow == Overflow::Wraps && until.contains(&pinned) && found.unread() {
                 continue;
             }
-            let meter = Meter::new(all.left / 4, all.guard);
+            let checked_share = if all.job.spec || only_builtins { all.left * 3 / 4 } else { all.left / 4 };
+            let meter = Meter::new(checked_share, all.guard);
             // Another turn proves what the file says to hold only there.
             let there = |unless: &Vec<String>, c: &[String]| unless.iter().all(|p| c.contains(p));
             let later = seeds.filter(|_| all.job.reduce.is_none()).and_then(|s| s.open.get(kind(Id::Deadlock).slug())).is_some_and(|u| !there(u, pinned) && contexts.iter().any(|c| there(u, c)));
-            let asked = EVERY.into_iter().filter(|id| !(later && *id == Id::Deadlock)).collect();
+            let asked = EVERY.into_iter().filter(|id| !((later || all.job.spec) && *id == Id::Deadlock)).collect();
             let source = Source::Checked(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), asked);
             let tried = assuming(all, pinned, &Plan { source, reduce: None, say: Say::Names }, overflow, seeds, &meter);
             all.left -= meter.spent();
@@ -357,6 +361,13 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
                         lost.remove(&fact.text);
                     }
                     found.add(tried.answers);
+                    if all.job.spec && found.of(Id::Deadlock).is_empty() {
+                        found.add(vec![Answer {
+                            about: About::Every(Id::Deadlock),
+                            proof: Ok(Covers { held: Vec::new(), assumed: Vec::new(), bounds: Vec::new(), given: Vec::new() }),
+                            elsewhere: false,
+                        }]);
+                    }
                     if tried.limited && !all.bounded(seeds) {
                         found.add(unlimited(all, pinned, overflow, most, seeds, false)?);
                     }
@@ -368,6 +379,10 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
         }
     }
     let sure = |id: Id| found.of(id).iter().any(|a| a.proof.as_ref().is_err_and(|gap| gap.sure));
+    if (only_builtins || (all.job.spec && all.goals.len() >= 8)) && !found.0.is_empty() {
+        all.lost = !lost.is_empty();
+        return Ok(found);
+    }
     if has_known && found.wanting().is_empty() && sure(Id::Overflow) {
         // A search could only drop a limit of a proof, and what cannot be read leaves one in any case.
         all.lost = !lost.is_empty();

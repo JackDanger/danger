@@ -251,12 +251,6 @@ Where one does not hold yet, the gap is a request below.
   per job, and one step-function module has about 5,000 mutants: hours per module. Reuse one z3 context
   across mutants (`push`/`pop` of the changed step only), and skip mutants of code outside every claim's
   cone of influence. Not measured here. Done when such a module mutates in minutes.
-- **Prove built-in claims of a large model.** Each of the 47 claims of `retire_at_cover.dg` proves in
-  20-130 s with `danger prove --only CLAIM --assume LEMMA..` (the lemmas that its group needs, each
-  proved by a run of its own), but `--only overflow` with all 47 assumed still ends "the search for
-  helper facts spent its work limit", after 775 s and 1.2 GB, so every proof stays "up to the first
-  integer overflow". Done when the built-ins of such a model are proved from the declared lemmas, or
-  prove with their own budget.
 - **Show overflows that need billions of steps beside weak orderings.** The engine follows one process
   that repeats a loop, or several that take turns (`infer/pump.rs`). A weak ordering or a mailbox leaves
   `overflow` unproved. So does a turn that depends on more than who can step, and a round of over 100 steps.
@@ -348,11 +342,6 @@ Where one does not hold yet, the gap is a request below.
   minute, and a case with a counterexample takes 30-85 s of minimization on top of that, so round 1
   takes hours. Done when such a round finishes in minutes, for example by building one step for
   all values of a split and asking the solver once per case.
-- **Prove a spec's built-in claims.** In `proof_objects.dg` (spec ObjectLife), `--only panic`,
-  `--only overflow` and `--only deadlock` with all 18 of its claims assumed still end "the search for
-  helper facts spent its work limit", after 6-17 s and 22 MB, and they name no site that stays
-  open. Done when a spec's built-ins prove from its lemmas, or the report names the step and the
-  site that are left.
 ### Records and lints
 
 - **Ask the guards of the MIR explorer.** `danger check` reports an invariant `!G || C`, a

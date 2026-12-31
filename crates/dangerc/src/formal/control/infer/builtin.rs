@@ -544,7 +544,26 @@ fn gap(site: &Site, example: Option<String>) -> Gap {
     Gap { line: Some(site.line), kind: Some(site.kind), real: false, pumped: false, sure: false, reason: what(site.kind).into(), example, values: Vec::new() }
 }
 
+fn work_gap(site: &Site, where_at: &str) -> Gap {
+    Gap {
+        line: Some(site.line),
+        kind: Some(site.kind),
+        real: false,
+        pumped: false,
+        sure: false,
+        reason: format!("{}{where_at} (work limit reached before checking this site)", what(site.kind)),
+        example: None,
+        values: Vec::new(),
+    }
+}
+
 impl Search<'_, '_> {
+    fn step_label(&self, stop: &Stop) -> String {
+        let set = self.system.state.slots[stop.slot].set;
+        let at = &self.system.locations[set][stop.from];
+        format!(" across the step of `{}` at line {}", self.system.world.procs[set].name, at.line)
+    }
+
     /// Like [`Self::holds`] where only some messages and members of sets are looked at: those that
     /// `roots` or the message that `mover` takes name, and those that what is known of them names. It
     /// says less than what is true, never more. Those messages are left in `keys`.
@@ -651,7 +670,7 @@ impl Search<'_, '_> {
 
     /// The sites that some state satisfying `given` can reach, each assuming that the earlier
     /// ones, which would have ended the run, were passed.
-    fn passes(&mut self, given: Vec<T>, sites: &[Site], shown: bool, overflow: Overflow, gaps: &mut Vec<Gap>) -> Result<(), Halt> {
+    fn passes(&mut self, given: Vec<T>, sites: &[Site], shown: bool, overflow: Overflow, gaps: &mut Vec<Gap>, where_at: &str) -> Result<(), Halt> {
         if sites.is_empty() {
             return Ok(());
         }
@@ -677,19 +696,48 @@ impl Search<'_, '_> {
         }
         z3.reset()?;
         let mut declared = Set::default();
-        self.assume(&mut z3, &given, &mut declared)?;
-        for site in sites {
+        match self.assume(&mut z3, &given, &mut declared) {
+            Ok(()) => {}
+            Err(Halt::Work) => {
+                for site in sites {
+                    if !told(gaps, site) {
+                        gaps.push(work_gap(site, where_at));
+                    }
+                }
+                self.solvers.lock().unwrap().push(z3);
+                return Ok(());
+            }
+            Err(halt) => return Err(halt),
+        }
+        for (idx, site) in sites.iter().enumerate() {
             let safe = self.terms.not(site.when);
             if told(gaps, site) {
                 if site.kind == Kind::Panic || (site.kind == Kind::Overflow && overflow == Overflow::Excluded) {
-                    self.assume(&mut z3, &[safe], &mut declared)?;
+                    match self.assume(&mut z3, &[safe], &mut declared) {
+                        Ok(()) => {}
+                        Err(Halt::Work) => {
+                            for rem in &sites[idx + 1..] {
+                                if !told(gaps, rem) {
+                                    gaps.push(work_gap(rem, where_at));
+                                }
+                            }
+                            self.solvers.lock().unwrap().push(z3);
+                            return Ok(());
+                        }
+                        Err(halt) => return Err(halt),
+                    }
                 }
                 continue;
             }
+            let mut hit_work = false;
             let example = match self.refute(&mut z3, &[safe], &mut declared) {
                 Ok(Verdict::Unsat) => None,
                 Ok(Verdict::Sat) if shown => Some(self.example(&mut z3, &declared).ok().flatten()),
-                Ok(_) | Err(Halt::Work) => Some(None),
+                Err(Halt::Work) => {
+                    hit_work = true;
+                    Some(None)
+                }
+                Ok(_) => Some(None),
                 Err(Halt::Failed(why)) if died(&why) => {
                     // A new process knows only what the sites share, so it can show less but nothing wrong.
                     z3 = self.solver()?;
@@ -703,10 +751,22 @@ impl Search<'_, '_> {
             };
             z3.send("(pop)\n")?;
             if let Some(example) = example {
-                gaps.push(gap(site, example));
+                gaps.push(if hit_work { work_gap(site, where_at) } else { gap(site, example) });
             }
             if site.kind == Kind::Panic || (site.kind == Kind::Overflow && overflow == Overflow::Excluded) {
-                self.assume(&mut z3, &[safe], &mut declared)?;
+                match self.assume(&mut z3, &[safe], &mut declared) {
+                    Ok(()) => {}
+                    Err(Halt::Work) => {
+                        for rem in &sites[idx + 1..] {
+                            if !told(gaps, rem) {
+                                gaps.push(work_gap(rem, where_at));
+                            }
+                        }
+                        self.solvers.lock().unwrap().push(z3);
+                        return Ok(());
+                    }
+                    Err(halt) => return Err(halt),
+                }
             }
         }
         self.solvers.lock().unwrap().push(z3);
@@ -733,7 +793,7 @@ impl Search<'_, '_> {
         let asked = |sites: &[Site]| -> Vec<Site> { sites.iter().filter(|s| unread.is_empty() || s.kind != Kind::Ghost).cloned().collect() };
         let mut opening = system.shape.clone();
         opening.extend(&system.starts);
-        self.passes(opening, &asked(&system.start_sites), false, overflow, &mut gaps)?;
+        self.passes(opening, &asked(&system.start_sites), false, overflow, &mut gaps, " at program start")?;
         for stop in &system.stops {
             let set = system.state.slots[stop.slot].set;
             let first = system.state.slots.iter().position(|s| s.set == set) == Some(stop.slot);
@@ -744,11 +804,28 @@ impl Search<'_, '_> {
             here.slots[stop.slot].pc = self.terms.bv(16, stop.from as u64);
             let mut roots: Vec<T> = stop.sites.iter().map(|s| s.when).collect();
             roots.extend(&stop.facts);
-            let mut given = self.around(&here, Some(stop), &known, &roots, overflow, &mut Keys::new())?;
+            let label = self.step_label(stop);
+            let stop_sites = asked(&stop.sites);
+            let mut given = match self.around(&here, Some(stop), &known, &roots, overflow, &mut Keys::new()) {
+                Ok(given) => given,
+                Err(Halt::Work) => {
+                    for site in &stop_sites {
+                        if !told(&mut gaps, site) {
+                            gaps.push(work_gap(site, &label));
+                        }
+                    }
+                    continue;
+                }
+                Err(halt) => return Err(halt),
+            };
             given.extend(stop.here.iter().chain(&stop.facts));
-            self.passes(given, &asked(&stop.sites), true, overflow, &mut gaps)?;
+            self.passes(given, &stop_sites, true, overflow, &mut gaps, &label)?;
         }
-        let evaluated = self.predicates(start, cases, &known, overflow, &mut gaps)?;
+        let evaluated = match self.predicates(start, cases, &known, overflow, &mut gaps) {
+            Ok(eval) => eval,
+            Err(Halt::Work) => BTreeSet::new(),
+            Err(halt) => return Err(halt),
+        };
         let mut out = Vec::new();
         for id in [Id::Panic, Id::Overflow] {
             let mut mine: Vec<Gap> = reached.get(&id).cloned().into_iter().collect();
@@ -769,7 +846,11 @@ impl Search<'_, '_> {
         }
         let stuck = match reached.get(&Id::Deadlock) {
             Some(gap) => vec![gap.clone()],
-            None => self.stuck(&known, overflow)?,
+            None => match self.stuck(&known, overflow) {
+                Ok(gaps) => gaps,
+                Err(Halt::Work) => vec![Gap { line: None, kind: None, real: false, pumped: false, sure: false, reason: "could not check deadlock before the work limit".into(), example: None, values: Vec::new() }],
+                Err(halt) => return Err(halt),
+            },
         };
         out.push(Builtin { id: Id::Deadlock, gaps: stuck, trivial: false });
         Ok(out)
@@ -810,9 +891,20 @@ impl Search<'_, '_> {
         evaluated.extend(sites.iter().map(|s| s.kind));
         if !sites.is_empty() {
             let roots: Vec<T> = sites.iter().map(|s| s.when).collect();
-            let given = self.around(&state, None, known, &roots, overflow, &mut Keys::new())?;
-            for site in sites {
-                self.passes(given.clone(), &[site], true, overflow, gaps)?;
+            match self.around(&state, None, known, &roots, overflow, &mut Keys::new()) {
+                Ok(given) => {
+                    for site in sites {
+                        self.passes(given.clone(), &[site], true, overflow, gaps, " in a predicate")?;
+                    }
+                }
+                Err(Halt::Work) => {
+                    for site in &sites {
+                        if !told(gaps, site) {
+                            gaps.push(work_gap(site, " in a predicate"));
+                        }
+                    }
+                }
+                Err(halt) => return Err(halt),
             }
         }
         for site in cases.iter().flat_map(|c| &c.presumed) {
@@ -832,7 +924,7 @@ impl Search<'_, '_> {
             if !risky.is_empty() {
                 let given = self.hypotheses(case, when.iter().chain(&system.shape).copied().collect(), known.alive, known.proving);
                 for site in risky {
-                    self.passes(given.clone(), &[site], true, overflow, gaps)?;
+                    self.passes(given.clone(), &[site], true, overflow, gaps, " in a predicate")?;
                 }
             }
         }
