@@ -195,14 +195,15 @@ fn without(
     let mut left = few.clone();
     left.remove(&item);
     let mut changed: BTreeMap<usize, BTreeSet<Item>> = BTreeMap::new();
+    let own = meter.apart(DROPPING.min(meter.left()));
     loop {
         let shaken = needs.iter().enumerate().find(|(n, need)| {
             need.owner.is_none_or(|o| !gone.contains(&o)) && !changed.get(n).unwrap_or(&need.used).is_disjoint(&gone)
         });
         let Some((n, need)) = shaken else { return Ok(Some(changed)) };
-        let own = meter.apart(DROPPING.min(meter.left()));
+        let before = own.spent();
         let shown = support(search, z3, &own, need, &left, &Cost { needed: &left, text });
-        meter.charge(own.spent())?;
+        meter.charge(own.spent() - before)?;
         if shown.is_ok() {
             meter.absorb(&own);
         }
@@ -251,7 +252,7 @@ fn grown<'k>(search: &Search<'_, '_>, kept: &'k Kept<'k>, from: &BTreeSet<Item>,
             let cost = Cost { needed, text };
             let used = abreast(search, &now, |z3, need| rests(search, z3, kept.meter, need, from, &cost), Option::is_none)?;
             for (mut need, used) in now.into_iter().zip(used) {
-                let Some(used) = used.flatten() else {
+                let Some((used, base)) = used.flatten() else {
                     let whole: BTreeSet<Item> = (0..kept.pool.len()).filter(|k| kept.alive[*k]).map(Item::Fact).chain(from.iter().copied()).collect();
                     let used = support(search, &mut search.guide()?, kept.meter, &need, &whole, &Cost { needed, text })?.unwrap_or_default();
                     let about = used.iter().find_map(|i| if let Item::Fact(k) = i { (!text.contains_key(i)).then_some(&kept.pool[*k]) } else { None });
@@ -263,6 +264,7 @@ fn grown<'k>(search: &Search<'_, '_>, kept: &'k Kept<'k>, from: &BTreeSet<Item>,
                     return Err(Halt::Failed("z3 did not repeat a step of the proof".into()));
                 };
                 need.used = used;
+                need.base = base.unwrap_or(need.base);
                 needed.extend(need.used.iter().copied());
                 needs.push(need);
             }
@@ -363,8 +365,8 @@ fn assumed(search: &Search<'_, '_>, need: &Need<'_>, from: &BTreeSet<Item>) -> V
     out
 }
 
-/// The items that the search itself found enough for `need`, if it says so.
-fn known(search: &Search<'_, '_>, need: &Need<'_>, from: &BTreeSet<Item>, cost: &Cost<'_>) -> Option<BTreeSet<Item>> {
+/// The items that the search itself found enough for `need`, if it says so, and as much of the step as it used.
+fn known(search: &Search<'_, '_>, need: &Need<'_>, from: &BTreeSet<Item>, cost: &Cost<'_>) -> Option<(BTreeSet<Item>, Vec<T>)> {
     let Some(Item::Goal(g)) = need.owner else { return None };
     let given: Set = parts(&search.terms, &need.base).into_iter().collect();
     let mut holders: BTreeMap<T, Vec<Item>> = BTreeMap::new();
@@ -373,25 +375,37 @@ fn known(search: &Search<'_, '_>, need: &Need<'_>, from: &BTreeSet<Item>, cost: 
             holders.entry(part).or_default().push(item);
         }
     }
+    let rested = search.rested.get(&(need.place, g))?;
+    let base = rested.iter().filter(|t| given.contains(t)).copied().collect();
     let mut out = BTreeSet::new();
-    for t in search.rested.get(&(need.place, g))?.iter().filter(|t| !given.contains(t)) {
+    for t in rested.iter().filter(|t| !given.contains(t)) {
         let holders = holders.get(t)?;
         if !holders.iter().any(|i| out.contains(i)) {
             out.extend(holders.iter().copied().min_by_key(|i| cost.of(*i)));
         }
     }
-    Some(out)
+    Some((out, base))
 }
 
+/// What a step rests on, and the part of it that is enough with that, if less than all of it is known to be.
+type Rests = (BTreeSet<Item>, Option<Vec<T>>);
+
 /// What `need` rests on, or nothing if `from` does not prove it.
-fn rests(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, from: &BTreeSet<Item>, cost: &Cost<'_>) -> Result<Option<BTreeSet<Item>>, Halt> {
+fn rests(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, from: &BTreeSet<Item>, cost: &Cost<'_>) -> Result<Option<Rests>, Halt> {
     // Most steps keep a fact by the fact itself, which others need already.
     let itself: BTreeSet<Item> = need.owner.into_iter().filter(|o| from.contains(o)).collect();
     if !itself.is_empty() && shown(search, z3, meter, need, &itself)? {
-        return Ok(Some(itself));
+        return Ok(Some((itself, None)));
     }
-    let Some(used) = known(search, need, from, cost) else { return support(search, z3, meter, need, from, cost) };
-    Ok(Some(if let Core::Of(core) = core(search, z3, meter, need, &used, cost)? { core } else { used }))
+    let Some((used, base)) = known(search, need, from, cost) else {
+        return Ok(support(search, z3, meter, need, from, cost)?.map(|used| (used, None)));
+    };
+    let bare = Need { base, shown: need.shown.clone(), used: BTreeSet::new(), ..*need };
+    if let Core::Of(core) = core(search, z3, meter, &bare, &used, cost)? {
+        return Ok(Some((core, Some(bare.base))));
+    }
+    let few = if let Core::Of(core) = core(search, z3, meter, need, &used, cost)? { core } else { used };
+    Ok(Some((few, None)))
 }
 
 /// What `each` says of all of `jobs`, several at a time. Those after one whose answer is the `last`
@@ -426,7 +440,7 @@ fn abreast<J: Sync, O: Send>(search: &Search<'_, '_>, jobs: &[J], each: impl Fn(
     Ok(out)
 }
 
-/// What it may cost to show one step without a fact. Steps that hold take little, and a fact too many in a file
+/// What it may cost to show every step without one fact. Steps that hold take little, and a fact too many in a file
 /// costs less than a long search for whether it can go.
 const DROPPING: u64 = 2_000_000;
 /// How many steps are asked about at a time.

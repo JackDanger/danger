@@ -165,15 +165,17 @@ impl Answers {
     /// Whether every built-in claim already has a proof covering at least `pinned` (or a real
     /// counterexample).
     fn covered(&self, pinned: &[String], limited: bool) -> bool {
-        EVERY.iter().all(|id| {
-            self.of(*id).iter().any(|a| match &a.proof {
-                Ok(covers) => {
-                    covers.held.iter().all(|p| pinned.contains(p))
-                        && covers.given.is_empty()
-                        && (limited || (covers.assumed.is_empty() && covers.bounds.is_empty()))
-                }
-                Err(gap) => gap.real || gap.sure,
-            })
+        EVERY.into_iter().all(|id| self.covers(id, pinned, limited))
+    }
+
+    fn covers(&self, id: Id, pinned: &[String], limited: bool) -> bool {
+        self.of(id).iter().any(|a| match &a.proof {
+            Ok(covers) => {
+                covers.held.iter().all(|p| pinned.contains(p))
+                    && covers.given.is_empty()
+                    && (limited || (covers.assumed.is_empty() && covers.bounds.is_empty()))
+            }
+            Err(gap) => gap.real || gap.sure,
         })
     }
 
@@ -219,17 +221,21 @@ pub(super) fn answers(program: &Program, goals: usize, system: &steps::System<'_
     goals.chain(every).collect()
 }
 
-/// The same as [`turns`]. With `again` the claims are asked once more, now that messages keep their order. That only
-/// counts if it rules out more, and what rules out an overflow need not go on past one.
+/// The plain guesses that a [`Source::Sifted`] attempt proved, by the params held. None if it ended early.
+type Sifted = BTreeMap<Vec<String>, Option<Vec<super::facts::Fact>>>;
+
+/// The same as [`turns`]. With `before` the claims are asked once more, now that messages keep their order, and
+/// what held without that holds still. That only counts if it rules out more, and what rules out an overflow need
+/// not go on past one.
 /// In a program without mailboxes an attempt keeps about one core busy, so a search looks at the
 /// sizes of the model meanwhile, which are up next if the claims hold for no others.
-fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, again: bool) -> Result<Answers, Halt> {
+fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, before: Option<&Sifted>) -> Result<(Answers, Sifted), Halt> {
     let mailboxes = all.job.program.procs.iter().any(|p| p.mailbox.is_some());
     if all.job.reduce.is_none() || mailboxes || all.pins.params.is_empty() || seeds.is_some_and(|s| !s.held.is_empty()) {
-        return turns(all, seeds, None, again);
+        return turns(all, seeds, None, before);
     }
     let pins = all.pins.params.clone();
-    super::meanwhile(all, |all| turns(all, seeds, None, again), |mut own| drop(turns(&mut own, seeds, Some(&pins), again)))
+    super::meanwhile(all, |all| turns(all, seeds, None, before), |mut own| drop(turns(&mut own, seeds, Some(&pins), before)))
 }
 
 /// Proves the built-in claims, with witnesses that say which process another waits for.
@@ -239,7 +245,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, again: bool) -> Res
 /// reachable, a proof up to it could never be settled, so none is tried.
 ///
 /// With `ahead` only the attempts with guesses that hold these params are made.
-fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[String]>, again: bool) -> Result<Answers, Halt> {
+fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[String]>, before: Option<&Sifted>) -> Result<(Answers, Sifted), Halt> {
     let mut found = Answers::default();
     let Job { program, selected, budget, .. } = *all.job;
     all.left = budget / SHARE;
@@ -321,11 +327,11 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
     // Where the declared claims hold only up to an overflow, they need no proof in an attempt that ends there too.
     let until: Vec<&[String]> = contexts.iter().copied().filter(|c| all.only_until(c)).collect();
     let overflows = |c: &[String]| if narrow.is_some() || until.contains(&c) { [Overflow::Excluded, Overflow::Wraps] } else { [Overflow::Wraps, Overflow::Excluded] };
-    let plan: Vec<(&[String], Overflow)> = contexts.iter().flat_map(|c| overflows(c).into_iter().map(move |o| (*c, o))).filter(|(_, o)| !again || found.overflows() || *o == Overflow::Excluded).collect();
+    let plan: Vec<(&[String], Overflow)> = contexts.iter().flat_map(|c| overflows(c).into_iter().map(move |o| (*c, o))).filter(|(_, o)| before.is_none() || found.overflows() || *o == Overflow::Excluded).collect();
     // Where the attempt up to an overflow comes first, it is often the only one.
     let shared = narrow.is_none() && until.is_empty() && program.procs.iter().any(|p| p.mailbox.is_some());
     let mut spent = false;
-    let mut sifted: BTreeMap<Vec<String>, Option<Vec<super::facts::Fact>>> = BTreeMap::new();
+    let mut sifted: Sifted = before.cloned().unwrap_or_default();
     let mut witnessed: BTreeMap<(Vec<String>, bool), Vec<super::facts::Fact>> = BTreeMap::new();
     let mut last = Err(Halt::Failed(SPENT.into()));
     // A proof that is to be saved first shows whether it needs them.
@@ -383,14 +389,14 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
     let sure = |id: Id| found.of(id).iter().any(|a| a.proof.as_ref().is_err_and(|gap| gap.sure));
     if (only_builtins || (all.job.spec && all.goals.len() >= 8)) && !found.0.is_empty() {
         all.lost = !lost.is_empty();
-        return Ok(found);
+        return Ok((found, sifted));
     }
     if has_known && found.wanting().is_empty() && sure(Id::Overflow) {
         // A search could only drop a limit of a proof, and what cannot be read leaves one in any case.
         all.lost = !lost.is_empty();
-        return Ok(found);
+        return Ok((found, sifted));
     }
-    let before = all.left;
+    let budgeted = all.left;
     // What the facts of a file give, once they are all there. A search that gave no more left the rest open,
     // and the file says so.
     let mut quick = found.clone();
@@ -398,7 +404,7 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
     let told = |(id, held): &(Id, Vec<String>)| seeds.and_then(|s| s.open.get(kind(*id).slug())).is_some_and(|unless| held == unless);
     if all.job.reduce.is_none() && !left.is_empty() && left.iter().all(told) {
         all.lost = !lost.is_empty();
-        return Ok(found);
+        return Ok((found, sifted));
     }
     // The sizes held where even the attempt that ends at an overflow ran out of work. One that goes on asks for more.
     let mut tired: Vec<&[String]> = Vec::new();
@@ -409,10 +415,15 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
     let turns = plan.len();
     let mailboxes = program.procs.iter().any(|p| p.mailbox.is_some());
     for (turn, (pinned, overflow)) in plan.into_iter().enumerate().filter(|(_, (pinned, _))| ahead.is_none_or(|only| only == *pinned)) {
+        // One that goes on past an overflow rules out no more of them than one that ends there.
+        let settled = overflow == Overflow::Wraps
+            && witnessed.contains_key(&(pinned.to_vec(), true))
+            && [Id::Panic, Id::Deadlock].into_iter().all(|id| found.covers(id, pinned, narrow.is_some()));
         let skip_excluded = overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned) && !found.wanting().contains(&Id::Panic)));
         if found.covered(pinned, narrow.is_some() && turn > 1)
             || found.finished(narrow.is_some() && turn > 1)
             || skip_excluded
+            || settled
             || (overflow == Overflow::Wraps && tired.contains(&pinned))
         {
             continue;
@@ -437,7 +448,7 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
             continue;
         }
         let known = sifted.get(pinned).and_then(|known| known.clone());
-        let meter = Meter::new(all.left / 2, all.guard);
+        let meter = Meter::new(if before.is_some() { (all.left / 2).min(AGAIN) } else { all.left / 2 }, all.guard);
         let source = Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps), known);
         // Facts are chosen for the panics and the overflows, not for a deadlock.
         let reduce = all.job.reduce.filter(|_| has_known && !quick.wanting().is_empty() && !quick.wanting().contains(&Id::Deadlock));
@@ -478,15 +489,15 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
         }
     }
     if ahead.is_some() {
-        return Ok(found);
+        return Ok((found, sifted));
     }
     all.lost = !lost.is_empty();
     let same = quick.same(&found);
     deeper(all, &mut found, most, seeds, &sifted, &witnessed)?;
-    if all.job.reduce.is_some() && same && before - all.left > scale(COSTLY) {
+    if all.job.reduce.is_some() && same && budgeted - all.left > scale(COSTLY) {
         all.unproved = found.short(contexts[0]).into_iter().map(|(id, held)| (kind(id).slug().to_owned(), held)).collect();
     }
-    if found.0.is_empty() { last } else { Ok(found) }
+    if found.0.is_empty() { last } else { Ok((found, sifted)) }
 }
 
 /// Keeps `facts` for a file if they give a proof of `news` without the guesses that found it.
@@ -531,7 +542,7 @@ fn deeper(
     found: &mut Answers,
     most: Option<u64>,
     seeds: Option<&Seeds>,
-    sifted: &BTreeMap<Vec<String>, Option<Vec<super::facts::Fact>>>,
+    sifted: &Sifted,
     witnessed: &BTreeMap<(Vec<String>, bool), Vec<super::facts::Fact>>,
 ) -> Result<(), Halt> {
     let pins = all.pins.params.clone();
@@ -575,6 +586,8 @@ fn deeper(
 /// The most work for finding facts back from where a built-in claim may fail. Of the examples, those that find some
 /// take 5 million at most.
 const BACK: u64 = 30_000_000;
+/// The most work for the guesses of a second round, almost all of which failed in the first.
+const AGAIN: u64 = 30_000_000;
 
 /// Facts that rule out each state in which one of `ids` may fail, if the search ends.
 fn demanded(
@@ -720,8 +733,8 @@ fn unlimited(all: &mut Attempts<'_, '_>, pinned: &[String], overflow: Overflow, 
 pub(super) fn settle(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> (Vec<Finding>, BTreeSet<String>) {
     let Job { module, program, selected, .. } = *all.job;
     all.refuted.clear();
-    let (found, halt) = match beside(all, seeds, false) {
-        Ok(mut found) => {
+    let (found, halt) = match beside(all, seeds, None) {
+        Ok((mut found, sifted)) => {
             found.lacks(&all.decided);
             let wants_order = all.job.search != super::Effort::None
                 && !all.ordered
@@ -729,8 +742,8 @@ pub(super) fn settle(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> (Vec<
                 && super::mail::in_order(all.job.program);
             if wants_order {
                 all.ordered = true;
-                match beside(all, seeds, true) {
-                    Ok(mut second) => {
+                match beside(all, seeds, Some(&sifted)) {
+                    Ok((mut second, _)) => {
                         second.lacks(&all.decided);
                         if second.wanting().len() < found.wanting().len() {
                             (second, Halt::Failed(SPENT.into()))

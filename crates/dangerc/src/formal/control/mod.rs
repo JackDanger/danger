@@ -994,9 +994,9 @@ impl<'t, 'j> Attempts<'t, 'j> {
     }
 
     /// The claims, `given` where an earlier attempt proved them all with no more than `pinned` held, and
-    /// the facts that such attempts proved.
+    /// the facts that such attempts proved. What holds in whichever order messages come holds where they keep it.
     fn known(&self, pinned: &[String], overflow: Overflow) -> (Vec<Goal<'j>>, BTreeSet<String>) {
-        let covers = |o: &&Outright| !self.unlimited && o.ordered == self.ordered && o.held.iter().all(|h| pinned.contains(h)) && (!o.until || overflow == Overflow::Excluded);
+        let covers = |o: &&Outright| !self.unlimited && (self.ordered || !o.ordered) && o.held.iter().all(|h| pinned.contains(h)) && (!o.until || overflow == Overflow::Excluded);
         let all: Vec<&Outright> = self.outright.iter().filter(covers).collect();
         let claims = self.goals.iter().map(|g| Goal { given: g.given || !all.is_empty(), ..*g }).collect();
         (claims, all.iter().flat_map(|o| o.facts.iter().cloned()).collect())
