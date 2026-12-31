@@ -323,7 +323,7 @@ impl Vocab {
             }
         }
         let locals = view.slots.iter().flat_map(|s| s.locals.keys().cloned()).filter(|n| names.contains(n)).collect();
-        let globals = view.globals.keys().cloned().filter(|n| names.contains(n)).collect();
+        let globals = view.globals.keys().filter(|n| names.contains(*n)).cloned().collect();
         let arrays = view
             .arrays
             .keys()

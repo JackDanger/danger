@@ -1986,13 +1986,16 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
             attempts.push((&pins, plan(Source::Search)));
         }
     }
+    // The pointwise facts take several times the work, so they come once it is known that something is missing.
+    let bare = || [Source::Given(Vec::new()), Source::Pointwise(Vec::new())];
     // Claims that name what they rest on have small questions, and seldom need a fact beyond.
     if mailboxes && job.search == Effort::Full && all.goals.iter().any(|g| g.by.is_some()) {
-        attempts.insert(0, (if needed { &pins } else { no_pins }, plan(Source::Pointwise(Vec::new()))));
+        let held = if needed { &pins } else { no_pins };
+        attempts.splice(0..0, bare().map(|source| (held, plan(source))));
     }
     // The lemmas often say all that a proof needs.
     if !program.lemmas.is_empty() && job.search == Effort::Full && !mailboxes {
-        attempts.insert(0, (no_pins, plan(Source::Pointwise(Vec::new()))));
+        attempts.splice(0..0, bare().map(|source| (no_pins, plan(source))));
     }
     let alone = !mailboxes && goals_alone(job, &all.goals);
     if alone {
