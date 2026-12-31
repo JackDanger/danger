@@ -3428,3 +3428,68 @@ fn spec_normal_form_and_stubborn_por_reduce_states_and_keep_violations() {
     let err = error(p.run(&["check", "bad_normal.dg", "--spec", "S"]));
     assert!(err.contains("no function `missing_fn`"), "{err}");
 }
+
+#[test]
+fn fault_adversary_library_handles_multi_pending_late_drop_session_and_partial_delete() {
+    let p = Project::new("fault_lib");
+    p.file("multi.dg", r#"
+        variant buggy;
+        spec Queue {
+            var seen: [bool; 2] = [false, false];
+            var both_lost: bool = false;
+            var session: u64 = 0;
+            var items: [u64; 2] = [1, 1];
+            fault late op(k: u64, capacity 2) budget 2 droppable {
+                seen[k as usize] = true;
+            }
+            fault session conn budget 1 {
+                session += 1;
+            }
+            fault partial_delete gc(k: u64, capacity 1) {
+                items[k as usize] = 0;
+            }
+            action emit(k: u64 in 0..2u64) when can_defer_op() {
+                defer_op(k);
+                if op_pending.len() == 2 && op_pending[0] == 0 && op_pending[1] == 1 {
+                    both_lost = true;
+                }
+            }
+            action start_gc() when can_defer_gc() && items[0] == 1 && items[1] == 1 {
+                defer_gc(vec![0u64, 1u64]);
+            }
+            invariant two_pending_safe: !buggy || !both_lost;
+            invariant session_bounded: session <= 1;
+            invariant partial_delete_ok: !buggy || !(items[0] == 0 && items[1] == 1);
+            cover two_pending: op_pending.len() == 2;
+            cover partial_state: items[0] == 0 && items[1] == 1;
+        }
+        expect [] spec Queue => pass;
+        expect [buggy] spec Queue => violates two_pending_safe, partial_delete_ok;
+    "#);
+    let out = stdout(p.run(&["test", "multi.dg"]));
+    assert!(out.contains("pass") && out.contains("violates"), "{out}");
+
+    p.file("canon.dg", r#"
+        spec Canon {
+            fault late op(k: u64, capacity 2) budget 2 {
+                let _ = k;
+            }
+            action emit(k: u64 in 0..2u64) when can_defer_op() {
+                defer_op(k);
+            }
+            invariant ordered: op_pending.len() < 2 || op_pending[0] <= op_pending[1];
+        }
+        expect [] spec Canon => pass;
+    "#);
+    stdout(p.run(&["test", "canon.dg"]));
+
+    for (decl, reason) in [
+        ("fault late op(k: u64, capacity 0) { let _ = k; }", "positive integer"),
+        ("fault late op(k: u64, capacity 1) { let _ = k; }\nfault late op(k: u64, capacity 1) { let _ = k; }", "duplicate fault"),
+        ("fault bogus op {}", "unknown fault kind"),
+    ] {
+        p.file("bad.dg", &format!("spec S {{ var x: u64 = 0; {decl} action step() {{ x = 1; }} }}"));
+        let err = error(p.run(&["check", "bad.dg", "--spec", "S"]));
+        assert!(err.contains(reason), "{decl}: {err}");
+    }
+}

@@ -230,6 +230,14 @@ edge where its effect first becomes visible.
   comparing states (and kept apart from the actions so read/write analysis stays
   clear). The checker enables stubborn-set partial order reduction on specs
   automatically when actions are independent; pass `-- --no-por` to disable it.
+- `fault` declarations inside a `spec` build reusable adversary queues:
+  `fault late NAME(elem: Type, capacity N) [budget B] [droppable] { .. }`
+  (canonical sorted queue with `defer_NAME(val)` / `can_defer_NAME()`, generated
+  `apply_NAME` and optional `drop_NAME`),
+  `fault session NAME [budget B] { .. }` (`NAME_session_lost`), and
+  `fault partial_delete NAME(elem: Type, capacity N) [budget B] { .. }`
+  (per-element `partial_NAME` from sorted batches). See
+  [fault_queue.dg](../examples/fault_queue.dg).
 - `#[linearizable(worker => increment)]` requires `worker` to perform the
   enabled `increment()` action at completion: the step in which its code
   returns. Under `--fine` a lock is released by a later step of its own, so

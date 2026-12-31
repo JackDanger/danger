@@ -200,10 +200,6 @@ Where one does not hold yet, the gap is a request below.
   `#[model]`, `#[native]`, `param` and `model {}`, so no hosted library has a checked MIR to compare
   with. Done when the explorer takes them and `danger build --lib` refuses a shared function whose
   explorer MIR digest differs from its native one.
-- **Crashes in the model of a linked runtime.** `STEM_shutdown` and a panicking process end the
-  program, but the checker explores no run that crashes and starts again. Done when `restarts N;` lets
-  the checker reset processes, shared state and the network at any step, up to N times, while spec
-  state that effects bind (the host's) persists.
 - **Branch protection without nightly.** A `--lib` archive for aarch64 carries BTI and PAC by building
   the standard library with a nightly `cargo -Zbuild-std` (`crates/dangerc/src/protect.rs`), once a
   compiler, about a minute. Done when it needs no nightly toolchain (a stable `-Zbranch-protection`, or a
@@ -332,9 +328,6 @@ Where one does not hold yet, the gap is a request below.
   share guards for partial synchrony and a bounded set of corrupt identities. Done when a mailbox
   declaration can generate the pending packets, deadlines and authenticated delivery actions across
   multiple rounds, with the same traces in simulation and exhaustive checking.
-- **A fault adversary library.** Done when a fault mode (a lost reply, a late apply with N pending
-  slots, a partial S3 DeleteObjects, a session lost mid-step) is declared once and the checker
-  builds its queue, where an env now hand-rolls one late slot in fixed words.
 - **Resumable and distributed checking.** Done when the state store can spill to more disk or to S3
   and a search resumes after a stop, so that one-fault models are not capped by local disk, and,
   later, when a search can be sharded across machines.
@@ -343,10 +336,6 @@ Where one does not hold yet, the gap is a request below.
 - **Spill-to-disk without a hard stop (Track C, 2026-12-29).** `check` with DANGER_STATE_DISK_MB stops at the cap
   ("INCOMPLETE, 27,262,976 states", tdrop_data) and loses the run. Done when a run can be resumed from its spill
   on a larger box, or the cap pauses rather than ends (see "resumable checking").
-- **A fault adversary with more than one pending late multi (Track C, 2026-12-29).** newengine env.dg keeps one
-  late-multi record (words 147..171); a second lost multi overwrites the first, so FAULTS = 2 models cannot hold
-  two pending late copies (review B4). Hand-rolled per model. Done when a fault library gives a bounded queue of
-  pending effects with canonical order, so models stop re-implementing it.
 ## Per-claim slice digest: finer than a name (newengine Track C, 2026-12-29)
 - **Shipped.** `danger digest FILE --claim C | --claims [--spec S] [--model M] [--variant V..] [--prove] [-- OPTS]`
   (docs/cli.md, Digests). The slice closes by name over the claim, spec state/init/actions, model constraints/params,
