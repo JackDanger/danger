@@ -122,6 +122,7 @@ fn describe(name: &str) -> Option<&'static str> {
         "lemma_decomposition" => "A claim that needs a helper lemma",
         "linear_counter" => "A shared counter that behaves like a sequential one",
         "linear_queue" => "A two-slot queue whose calls take effect one at a time",
+        "linear_repeated" => "Repeated calls that act as if they came one at a time",
         "mpmc_queue" => "A queue with multiple producers and consumers",
         "paxos" => "Agreement in single-decree Paxos",
         "peterson" => "Mutual exclusion and starvation",
