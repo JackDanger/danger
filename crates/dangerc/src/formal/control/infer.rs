@@ -256,6 +256,9 @@ pub struct Goal<'a> {
     pub given: bool,
     /// The only claims that its proof may use beside itself and the helper facts, if it says so.
     pub by: Option<&'a [String]>,
+    /// `lemma NAME self: pre all: ..;`: its pre-state is the whole invariant set, not only the
+    /// claims declared above it.
+    pub pre_all: bool,
 }
 
 impl Goal<'_> {
@@ -1264,7 +1267,7 @@ impl Search<'_, '_> {
     /// Whether the fact that `text` writes has a meaning and is true in every state of `reached`.
     fn outlives(&mut self, text: &str, reached: &States) -> Result<bool, Halt> {
         let Ok(fact) = saved::Fact::parse(text) else { return Ok(false) };
-        let goal = Goal { name: text, line: 1, expr: &fact.expr, step: false, lemma: false, helper: true, given: false, by: None };
+        let goal = Goal { name: text, line: 1, expr: &fact.expr, step: false, lemma: false, helper: true, given: false, by: None, pre_all: false };
         let system = self.system;
         let Ok(says) = claim(system, &mut self.terms, (&system.state, None), &goal, Reading::Seen, Overflow::Wraps, (&Keys::new(), &[])) else { return Ok(false) };
         if says.partial {
@@ -1767,7 +1770,7 @@ impl Search<'_, '_> {
             let (mut extra_given, mut extra_spilled, mut extra_presumed) = (Vec::new(), Vec::new(), Vec::new());
             let mut lenses = Vec::with_capacity(goals.len());
             for (g, goal) in goals.iter().enumerate() {
-                let mut among = if goal.lemma && goal.by.is_none() { Among::Upto(g) } else { Among::Of(g) };
+                let mut among = if goal.lemma && goal.by.is_none() && !goal.pre_all { Among::Upto(g) } else if goal.lemma && goal.pre_all { Among::All } else { Among::Of(g) };
                 if let (true, Among::Upto(_), Some(claim)) = (proving[g], among, case.claims[g]) {
                     let name = own.wants_all(step, claim);
                     if trail::is_vain(name) {
