@@ -128,6 +128,7 @@ fn describe(name: &str) -> Option<&'static str> {
         "epoch_reclamation" => "Concurrent memory reclamation",
         "even" => "The smallest proof: a byte that stays even",
         "fairness_probe" => "A process that starves at a lock held only briefly",
+        "fault_queue" => "Fault adversaries: late writes, a session loss and partial deletes",
         "gst_link" => "Retry before stabilization and bounded delivery afterward",
         "gzippy_ring" => "A bounded ring for parallel compression",
         "lemma_decomposition" => "A claim that needs a helper lemma",
