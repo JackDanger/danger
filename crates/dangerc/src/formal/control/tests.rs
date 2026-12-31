@@ -3907,3 +3907,78 @@ fn euf_persists_preinterned_nodes_across_scopes() {
     assert!(!euf.are_equal(fb, fc));
     assert_eq!(euf.node_count(), nodes);
 }
+/// The pointwise guesses of a model say what holds at the places its claims' words pass through,
+/// what one element of a small array holds, and what a local read from an array still holds —
+/// never one element against another.
+#[test]
+fn pointwise_guesses_cover_the_claims_places_and_elements() {
+    let source = "const RING: u64 = 4;
+struct G { next: u64 }
+shared gen: Mutex<G> level 1 = G { next: 0 };
+shared slot: [u64; 4] = [0; 4];
+aux created: [bool; 4] = [false; 4];
+aux start_at: [u64; 4] = [0; 4];
+proc creator[q in 0..2] {
+    let mut inflight: bool = false;
+    let mut my_m: u64 = 0;
+    let mut my_off: u64 = 0;
+    loop {
+        inflight = false;
+        lock g = gen {
+            my_m = g.next;
+            g.next = (g.next + 1) % RING;
+            inflight = true;
+            aux { created[my_m as usize] = true; start_at[my_m as usize] = my_off; }
+        }
+        let cur: u64 = load slot[my_m as usize];
+        if cur != my_off {
+            store slot[my_m as usize] = my_off;
+        }
+        inflight = false;
+    }
+}
+lemma slot_live: forall m in 0..RING { slot[m as usize] == 0 || created[m as usize] || creator[0].my_m == m };
+lemma read_back: slot[0] == 0 || start_at[0] == 0 || creator[0].my_off == 0 || creator[0].cur == 0 || creator[0].inflight == false;";
+    let program = model(source);
+    let variants: Vec<String> = vec![];
+    let setup = super::steps::Setup { program: &program, selected: &variants, unlimited: false, pinned: &[], offsets: &[], witnesses: false, promise: None, asked: &[], facts: Vec::new(), most: None, ordered: false };
+    let mut terms = super::term::Terms::default();
+    let system = super::steps::build(&setup, &mut terms).unwrap_or_else(|e| panic!("{}", e.what));
+    let goals = super::stated(&program);
+    let guesses = super::infer::plain::pointwise(&mut terms, &system, &goals);
+    let region = guesses.iter().any(|f| {
+        f.any.iter().any(|a| matches!(a, super::facts::Atom::Here(..)))
+            && f.any.iter().any(|a| matches!(a, super::facts::Atom::Is(super::facts::Word::Local(_, n), true) if n == "inflight"))
+    });
+    assert!(region, "no region fact for inflight: {guesses:?}");
+    let element = (0..4).any(|k| {
+        guesses.iter().any(|f| {
+            f.any.iter().any(|a| matches!(a, super::facts::Atom::Is(super::facts::Word::Global(n), false) if n == &format!("created[{k}]")))
+                && f.any.iter().any(|a| matches!(a, super::facts::Atom::Compare(super::facts::Order::Ge, super::facts::Word::Global(n), super::facts::Word::Number(1)) if n == &format!("start_at[{k}]")))
+        })
+    });
+    assert!(element, "no per-element fact for created/start_at: {guesses:?}");
+    let read = guesses.iter().any(|f| f.any.iter().any(|a| matches!(a, super::facts::Atom::Compare(_, _, super::facts::Word::At(..)))));
+    assert!(read, "no read-back fact: {guesses:?}");
+    // No fact relates one element of an array to a different element of another.
+    let index = |n: &str| n.rsplit('[').next().and_then(|r| r.strip_suffix(']')).map(str::to_owned);
+    let cross = guesses.iter().any(|f| {
+        let cells: Vec<String> = f
+            .any
+            .iter()
+            .flat_map(|a| match a {
+                super::facts::Atom::Is(w, _) => vec![w],
+                super::facts::Atom::Compare(_, a, b) => vec![a, b],
+                _ => vec![],
+            })
+            .filter_map(|w| match w {
+                super::facts::Word::Global(n) if n.contains('[') => index(n),
+                _ => None,
+            })
+            .collect();
+        cells.iter().any(|c| *c != cells[0])
+    });
+    assert!(!cross, "a fact couples different elements: {guesses:?}");
+}
+
+

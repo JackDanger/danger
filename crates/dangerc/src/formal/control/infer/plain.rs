@@ -1,13 +1,18 @@
 //! The plainest facts about a program, guessed all at once: equalities with zero, one and the
 //! params, orders between variables, and pairs of positions that exclude each other.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
-use super::super::facts::{view, watched, Arith, Atom, Fact, Order, Shape, View, Who, Word, ORDERS};
+use super::super::facts::{view, watched, Arith, Atom, Cells, Fact, Order, Shape, View, Who, Word, ORDERS};
 use super::super::steps::witness::ghostly;
 use super::super::steps::System;
 use super::super::term::{Terms, T};
-use super::{messages, PAIRED};
+use super::{messages, Goal, PAIRED};
+
+/// The most pointwise facts an attempt from given facts guesses.
+const POINTWISE: usize = 24_000;
+/// The most elements an array may have for its content to get per-element facts.
+const ELEMENTS: usize = 32;
 
 const MOST: usize = 60_000;
 /// The greatest bound guessed for a counter at each place.
@@ -289,4 +294,257 @@ pub fn spans(terms: &Terms, system: &System<'_>) -> Vec<Word> {
     let free = system.params.iter().filter(|(_, t, _)| offset(t)).map(|(name, ..)| Word::Param(name.clone()));
     let held = system.pinned.iter().filter(|t| offset(t)).filter_map(|t| terms.as_bv(*t)).filter(|n| *n > 0);
     free.chain(held.map(Word::Number)).collect()
+}
+
+/// The names the claims name: the locals, globals and arrays whose facts an attempt from given
+/// facts guesses. Anything else is a fact the claims cannot use.
+pub struct Vocab {
+    locals: BTreeSet<String>,
+    globals: BTreeSet<String>,
+    arrays: BTreeSet<String>,
+}
+
+impl Vocab {
+    fn of(goals: &[Goal<'_>], view: &View) -> Self {
+        let mut names = BTreeSet::new();
+        for goal in goals.iter().filter(|g| !g.helper) {
+            for token in goal.expr.iter() {
+                let mut word = String::new();
+                for ch in token.text.trim_matches('"').chars() {
+                    if ch.is_alphanumeric() || ch == '_' || ch == '.' {
+                        word.push(ch);
+                    } else if !word.is_empty() {
+                        names.insert(std::mem::take(&mut word));
+                    }
+                }
+                if !word.is_empty() {
+                    names.insert(word);
+                }
+            }
+        }
+        let locals = view.slots.iter().flat_map(|s| s.locals.keys().cloned()).filter(|n| names.contains(n)).collect();
+        let globals = view.globals.keys().cloned().filter(|n| names.contains(n)).collect();
+        let arrays = view
+            .arrays
+            .keys()
+            .filter_map(|path| path.strip_suffix("[]"))
+            .filter(|base| !base.contains('.') && names.contains(*base))
+            .map(str::to_owned)
+            .collect();
+        Vocab { locals, globals, arrays }
+    }
+}
+
+/// Pointwise facts for an attempt from given facts, beside the plain guesses the pool is too big
+/// to settle: region facts for the locals the claims name (what holds at each place), per-element
+/// facts for the small arrays they name, and what a local read from an array still holds at each
+/// place. Every element is related only to scalars and to the same place of the other arrays,
+/// never to another element: what relates one element to another is for the linear facts read
+/// off runs.
+pub fn pointwise(terms: &mut Terms, system: &System<'_>, goals: &[Goal<'_>]) -> Vec<Fact> {
+    let view = watched(terms, system, &system.state);
+    let vocab = Vocab::of(goals, &view);
+    if vocab.locals.is_empty() && vocab.arrays.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut add = |fact: Fact| {
+        if out.len() < POINTWISE {
+            out.push(fact);
+        }
+    };
+    let globals: Words = vocab.globals.iter().filter_map(|n| view.globals.get(n).map(|l| (Word::Global(n.clone()), l.1))).collect();
+    let scalar = |w: &Word, shape: &Shape, out: &mut Vec<Atom>| {
+        match shape {
+            Shape::Bool => out.extend([true, false].map(|wanted| Atom::Is(w.clone(), wanted))),
+            Shape::Int(..) => {
+                for n in [0, 1] {
+                    out.extend([Order::Eq, Order::Ne].map(|op| Atom::Compare(op, w.clone(), Word::Number(n))));
+                }
+            }
+            Shape::MathInt => {}
+        }
+    };
+    let mut seen = BTreeSet::new();
+    let mut whos: Vec<(Who, usize)> = Vec::new();
+    for (k, slot) in system.state.slots.iter().enumerate() {
+        let who = if system.world.procs[slot.set].symbolic { Who::Any(slot.set) } else { Who::Slot(k) };
+        if seen.insert(who) {
+            whos.push((who, k));
+        }
+    }
+    for (who, slot) in &whos {
+        let mine: Words = view.slots[*slot].locals.iter().filter(|(n, _)| vocab.locals.contains(*n)).map(|(n, l)| (Word::Local(0, n.clone()), l.1)).collect();
+        let mut atoms = Vec::new();
+        for (w, shape) in &mine {
+            scalar(w, shape, &mut atoms);
+        }
+        for atom in &atoms {
+            add(Fact::new(vec![*who], Vec::new(), vec![atom.clone()]));
+        }
+        // At each place, every local may say what the step that got there did: a flag it set, or a
+        // count it started. A flag says it of any claim; a count only of the claims that name it.
+        let mut own = Vec::new();
+        for (n, l) in view.slots[*slot].locals.iter().filter(|(n, _)| !ghostly(n)) {
+            match l.1 {
+                Shape::Bool => own.extend([true, false].map(|wanted| Atom::Is(Word::Local(0, n.clone()), wanted))),
+                Shape::Int(..) if vocab.locals.contains(n) => scalar(&Word::Local(0, n.clone()), &l.1, &mut own),
+                _ => {}
+            }
+        }
+        let places = system.locations[system.state.slots[*slot].set].iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64);
+        for at in places.chain([system.world.procs[system.state.slots[*slot].set].done]) {
+            for atom in atoms.iter().filter(|a| a.reads(0)).chain(&own) {
+                add(Fact::new(vec![*who], Vec::new(), vec![Atom::Here(0, at, false), atom.clone()]));
+            }
+        }
+        read_back(terms, system, &view, &vocab, *who, *slot, &mut add);
+        // A flag the claims name may keep a ghost array at the index a local holds: the multi a
+        // record is for is created, or it is still the frontier. The index names one element only.
+        let bools: Vec<&String> = view.slots[*slot].locals.keys().filter(|n| vocab.locals.contains(*n) && matches!(view.slots[*slot].locals[*n].1, Shape::Bool)).collect();
+        let indexes: Vec<&String> = view.slots[*slot].locals.keys().filter(|n| vocab.locals.contains(*n) && matches!(view.slots[*slot].locals[*n].1, Shape::Int(..))).collect();
+        let ghosts: Vec<&String> = vocab
+            .arrays
+            .iter()
+            .filter(|base| matches!(view.arrays.get(&format!("{base}[]")).map(|r| r.shape), Some(Shape::Bool)))
+            .collect();
+        for b in &bools {
+            for idx in &indexes {
+                for ghost in &ghosts {
+                    let at_index = Atom::Is(Word::At(format!("{ghost}[]"), Box::new(Word::Local(0, (*idx).clone()))), true);
+                    for (g, _) in globals.iter().filter(|(g, other)| matches!(other, Shape::Int(..)) && messages::comparable(system, &Word::Local(0, (*idx).clone()), g)) {
+                        let same = Atom::Compare(Order::Eq, Word::Local(0, (*idx).clone()), g.clone());
+                        add(Fact::new(vec![*who], Vec::new(), vec![Atom::Is(Word::Local(0, (*b).clone()), false), at_index.clone(), same]));
+                    }
+                }
+            }
+        }
+    }
+    // Per element of each small array the claims name: its content against zero and one, against
+    // the globals, and against the same place of the other arrays. Never one element against
+    // another: those couplings stay with the linear backstop.
+    let tuples: Vec<(&String, usize, Shape)> = vocab
+        .arrays
+        .iter()
+        .filter_map(|base| {
+            let row = view.arrays.get(&format!("{base}[]"))?;
+            if let Cells::Parts(parts) = &row.cells {
+                (2..=ELEMENTS).contains(&parts.len()).then_some((base, parts.len(), row.shape))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for k in 0..tuples.iter().map(|t| t.1).max().unwrap_or(0) {
+        let elements: Words = tuples
+            .iter()
+            .filter(|(_, len, _)| k < *len)
+            .map(|(base, _, shape)| (Word::Global(format!("{base}[{k}]")), *shape))
+            .collect();
+        let mut atoms = Vec::new();
+        for (w, shape) in &elements {
+            scalar(w, shape, &mut atoms);
+        }
+        for atom in &atoms {
+            add(Fact::new(Vec::new(), Vec::new(), vec![atom.clone()]));
+        }
+        for (x, (a, ashape)) in elements.iter().enumerate() {
+            for (b, bshape) in elements[x + 1..].iter() {
+                if let (Shape::Bool, Shape::Int(..)) | (Shape::Int(..), Shape::Bool) = (ashape, bshape) {
+                    let (boole, int) = if matches!(ashape, Shape::Bool) { (a, b) } else { (b, a) };
+                    for n in [0, 1] {
+                        for wanted in [false, true] {
+                            for op in [Order::Eq, Order::Ne] {
+                                add(Fact::new(Vec::new(), Vec::new(), vec![Atom::Is(boole.clone(), wanted), Atom::Compare(op, int.clone(), Word::Number(n))]));
+                            }
+                        }
+                    }
+                    add(Fact::new(Vec::new(), Vec::new(), vec![Atom::Is(boole.clone(), false), Atom::Compare(Order::Ge, int.clone(), Word::Number(1))]));
+                }
+            }
+        }
+        // An unwritten or created slot holds its own recorded value, and nothing else's.
+        let ints: Vec<&(Word, Shape)> = elements.iter().filter(|(_, s)| matches!(s, Shape::Int(..))).collect();
+        for (boole, _) in elements.iter().filter(|(_, s)| matches!(s, Shape::Bool)) {
+            for (x, (a, _)) in ints.iter().enumerate() {
+                for (b, _) in ints[x + 1..].iter() {
+                    let any = vec![Atom::Is(boole.clone(), false), Atom::Compare(Order::Eq, (*a).clone(), Word::Number(0)), Atom::Compare(Order::Eq, (*a).clone(), (*b).clone())];
+                    add(Fact::new(Vec::new(), Vec::new(), any));
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Facts of the shape "at this place, what a local read from an array still holds", for each
+/// local a step of the process assigns from an array element, at each place of the process.
+/// The wrong places fall to the small runs; the rest is for the solver to discharge.
+fn read_back(terms: &mut Terms, system: &System<'_>, view: &View, vocab: &Vocab, who: Who, slot: usize, add: &mut impl FnMut(Fact)) {
+    let mut bases: HashMap<T, String> = HashMap::new();
+    for (name, (t, _)) in &view.globals {
+        if let Some((base, rest)) = name.split_once('[') {
+            if rest.ends_with(']') && rest[..rest.len() - 1].parse::<u64>().is_ok() && vocab.arrays.contains(base) {
+                bases.insert(*t, base.to_owned());
+            }
+        }
+    }
+    if bases.is_empty() {
+        return;
+    }
+    let places: Vec<u64> = system.locations[system.state.slots[slot].set].iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64).collect();
+    for step in system.transitions.iter().filter(|t| t.slot == slot) {
+        let mut pre = system.state.clone();
+        pre.slots[slot].pc = terms.bv(16, step.from as u64);
+        let before = super::super::facts::watched(terms, system, &pre);
+        let after = super::super::facts::watched(terms, system, &step.next);
+        for (name, (t, _)) in &after.slots[slot].locals {
+            if before.slots[slot].locals.get(name).is_some_and(|(b, _)| b == t) || !vocab.locals.contains(name) {
+                continue;
+            }
+            let (mut base, mut index) = (None, None);
+            if !read_from(terms, &bases, *t, &mut base, &mut index) {
+                continue;
+            }
+            let (Some(base), Some(index)) = (base, index) else { continue };
+            let Some((index, _)) = before.slots[slot].locals.iter().find(|(_, (t, _))| *t == index) else { continue };
+            let index = Word::Local(0, index.clone());
+            let local = Word::Local(0, name.clone());
+            for at in &places {
+                let eq = Atom::Compare(Order::Eq, local.clone(), Word::At(format!("{base}[]"), Box::new(index.clone())));
+                add(Fact::new(vec![who], Vec::new(), vec![Atom::Here(0, *at, false), eq]));
+            }
+        }
+    }
+}
+
+/// Whether `t` is an if-then-else chain that reads one array at one index: every condition is
+/// `index == k`, every leaf an element of the array.
+fn read_from(terms: &Terms, bases: &HashMap<T, String>, t: T, base: &mut Option<String>, index: &mut Option<T>) -> bool {
+    if let Some(leaf) = bases.get(&t) {
+        return match base {
+            None => {
+                *base = Some(leaf.clone());
+                true
+            }
+            Some(have) => have == leaf,
+        };
+    }
+    let Some(("ite", [c, a, b])) = terms.applied(t) else { return false };
+    let at = match terms.applied(*c) {
+        Some(("=", [x, y])) => match (terms.as_bv(*x), terms.as_bv(*y)) {
+            (Some(_), None) => *y,
+            (None, Some(_)) => *x,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    match index {
+        None => *index = Some(at),
+        Some(have) if *have == at => {}
+        _ => return false,
+    }
+    read_from(terms, bases, *a, base, index) && read_from(terms, bases, *b, base, index)
 }

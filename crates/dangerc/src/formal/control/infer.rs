@@ -15,7 +15,7 @@ mod eventual;
 mod measured;
 mod messages;
 mod numbers;
-mod plain;
+pub(crate) mod plain;
 mod pump;
 mod relevance;
 mod rows;
@@ -747,6 +747,12 @@ pub enum Source {
     Measured { all: bool },
     /// These.
     Given(Vec<Fact>),
+    /// These, and the pointwise guesses the claims' own words ask for: what holds at each place a
+    /// record passes through, and what one element of a small array holds. An attempt from given
+    /// facts alone is small enough to settle; the plain pool that would say these is not. Every
+    /// guess relates an element only to scalars and to the same place of the other arrays — what
+    /// relates one element to another is for the linear facts read off runs.
+    Pointwise(Vec<Fact>),
     /// These, plain ones, and how late every place is, for a claim that counts steps. It also needs that
     /// some process can step while the count runs.
     Timed(Vec<Fact>),
@@ -776,6 +782,7 @@ impl Source {
             Source::Doubted { looks: true, .. } => "with an outline at a few claims",
             Source::Doubted { .. } => "at a few claims with facts taken for granted",
             Source::Given(_) => "with given facts",
+            Source::Pointwise(_) => "with given and pointwise facts",
             Source::Timed(_) => "with a deadline",
             Source::Sifted => "at the guesses alone",
             Source::Witnessed(..) => "at the built-in claims",
@@ -828,7 +835,7 @@ pub fn run(
     meter: &Meter,
 ) -> Result<(Outcome, Terms), Halt> {
     let mut search = Search::new(system, terms, goals, meter);
-    search.integral = plan.reduce.is_none() || matches!(plan.source, Source::Given(_) | Source::Checked(..));
+    search.integral = plan.reduce.is_none() || matches!(plan.source, Source::Given(_) | Source::Pointwise(_) | Source::Checked(..));
     search.only = if let Source::Doubted { few, .. } = &plan.source { Some(few.iter().copied().collect()) } else { None };
     search.trims = plan.reduce.is_some() && matches!(plan.source, Source::Given(_));
     let outcome = search.go(overflow, plan, refuted.clone())?;
@@ -1006,6 +1013,25 @@ impl Search<'_, '_> {
                     || (matches!(&plan.source, Source::Given(_)) && system.ensured_olds.iter().any(|m| !m.is_empty()));
                 if want_olds {
                     pool.extend(builtin::old_clauses(&self.terms, system));
+                }
+                pool
+            }
+            Source::Pointwise(facts) => {
+                let mut pool: Vec<Fact> = facts.iter().filter(|f| builtin::fits(system, f)).cloned().collect();
+                saved_pool = Some(pool.len());
+                // An attempt from given facts has a pool small enough to settle. What the claims
+                // need beyond the given facts — the place a record is made in, or what one element
+                // of an array holds — the plain pool knows, at a size the steps cannot pay for.
+                // The pointwise guesses say just those, and small runs refute most of them.
+                let mut more = plain::pointwise(&mut self.terms, system, self.goals);
+                if !more.is_empty() {
+                    self.walk(FEW, &mut failures)?;
+                    #[cfg(test)]
+                    if super::is_blind() {
+                        failures.clear();
+                    }
+                    self.unrefuted(&mut more)?;
+                    pool.append(&mut more);
                 }
                 pool
             }

@@ -1327,6 +1327,9 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let share = match plan.source {
             Source::Plain if !self.job.program.procs.iter().any(|p| p.mailbox.is_some()) => GUESSING.min(self.left / 12),
             Source::Given(_) => self.left / 4,
+            // The attempt at the author's lemmas beside the pointwise facts is the one that proves
+            // a model with lemmas at all: the searches after it are fallbacks, not its peers.
+            Source::Pointwise(_) => self.left / 2,
             Source::Outline { helped: true } => self.left / 4 * 3,
             Source::Outline { .. } if pinned.is_empty() && self.pins.needed => UNHELD.min(self.left / 4),
             _ if n + 1 == attempts.len() => self.left,
@@ -1343,7 +1346,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let mut ahead = None;
         for (n, (pinned, plan)) in attempts.iter().enumerate() {
             let share = self.share(attempts, n);
-            let bare = matches!(&plan.source, Source::Given(facts) if facts.is_empty());
+            let bare = matches!(&plan.source, Source::Given(facts) | Source::Pointwise(facts) if facts.is_empty());
             let tried = if let Some((own, tried)) = ahead.take() {
                 *self = Attempts { tired: self.tired, ..own };
                 tried
@@ -1512,7 +1515,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             few.values().for_each(|facts| known.add(facts));
             let held = attempts.iter().map(|(pinned, _)| *pinned).find(|pinned| *holds != pinned.is_empty()).unwrap_or(&[]);
             let helpers = if few.values().all(Vec::is_empty) { tried.helpers.clone() } else { Vec::new() };
-            let given = Plan { source: Source::Given(helpers), reduce: self.job.reduce, say: Say::Steps };
+            let given = Plan { source: Source::Pointwise(helpers), reduce: self.job.reduce, say: Say::Steps };
             let mut own = Attempts { goals: beside, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), counts: self.counts.clone(), promise: None, whole: None, waiting: None, ..*self };
             own.left = self.left / (open.len() as u64 + 1);
             let before = own.left;
@@ -1985,11 +1988,11 @@ fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     }
     // Claims that name what they rest on have small questions, and seldom need a fact beyond.
     if mailboxes && job.search == Effort::Full && all.goals.iter().any(|g| g.by.is_some()) {
-        attempts.insert(0, (if needed { &pins } else { no_pins }, plan(Source::Given(Vec::new()))));
+        attempts.insert(0, (if needed { &pins } else { no_pins }, plan(Source::Pointwise(Vec::new()))));
     }
     // The lemmas often say all that a proof needs.
     if !program.lemmas.is_empty() && job.search == Effort::Full && !mailboxes {
-        attempts.insert(0, (no_pins, plan(Source::Given(Vec::new()))));
+        attempts.insert(0, (no_pins, plan(Source::Pointwise(Vec::new()))));
     }
     let alone = !mailboxes && goals_alone(job, &all.goals);
     if alone {
