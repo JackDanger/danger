@@ -1367,3 +1367,91 @@ fn lia_query_respects_rlimit_budget() {
         );
     }
 }
+
+#[test]
+fn a_comparison_of_three_says_it_of_each_two() {
+    let out = run_z3_dg(
+        "(declare-const a Int)\n(declare-const b Int)\n(declare-const c Int)
+(push)\n(assert (<= 0 a 3))\n(assert (= a 5))\n(check-sat)\n(pop)
+(push)\n(assert (< 3 a 2))\n(check-sat)\n(pop)
+(push)\n(assert (> 3 a 1))\n(check-sat)\n(get-value (a))\n(pop)
+(push)\n(assert (= a b c))\n(assert (distinct a c))\n(check-sat)\n(pop)
+(push)\n(assert (not (<= a b c)))\n(assert (<= a b))\n(assert (<= b c))\n(check-sat)\n(pop)\n",
+    );
+    assert_eq!(out.lines().collect::<Vec<_>>(), ["unsat", "unsat", "sat", "((a 2))", "unsat", "unsat"]);
+}
+
+/// A sum of some of four numbers, and what it is compared with.
+struct Compared {
+    sum: Vec<(usize, i64)>,
+    by: &'static str,
+    with: i64,
+}
+
+impl Compared {
+    fn random(rng: &mut Asked, most: i64) -> Compared {
+        let (mut sum, mut middle) = (Vec::new(), 0);
+        for v in 0..4 {
+            if rng.roll(3) > 0 {
+                let by = [-7, -5, -4, -3, -2, 2, 3, 4, 5, 6, 7, 9][rng.roll(12) as usize];
+                sum.push((v, by));
+                middle += by * rng.roll(most as u64 + 1) as i64;
+            }
+        }
+        Compared { sum, by: ["<=", ">=", "="][rng.roll(3) as usize], with: middle + rng.roll(7) as i64 - 3 }
+    }
+
+    fn holds(&self, of: &[i64; 4]) -> bool {
+        let sum: i64 = self.sum.iter().map(|(v, by)| by * of[*v]).sum();
+        match self.by {
+            "<=" => sum <= self.with,
+            ">=" => sum >= self.with,
+            _ => sum == self.with,
+        }
+    }
+
+    fn text(&self) -> String {
+        let number = |n: i64| if n < 0 { format!("(- {})", -n) } else { n.to_string() };
+        let sum: String = self.sum.iter().map(|(v, by)| format!(" (* {} v{v})", number(*by))).collect();
+        format!("({} (+ 0{sum}) {})", self.by, number(self.with))
+    }
+}
+
+/// Small integer questions, where trying every value tells the answer. Most need several branches.
+#[test]
+fn integers_are_what_trying_them_all_says() {
+    let setting = |name: &str, default: u64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+    let (count, seed) = (setting("DANGER_SOUNDNESS_INTEGERS", 600), setting("DANGER_SOUNDNESS_SEED", 4000));
+    let mut rng = Asked((seed << 20) | 0x5eed);
+    let mut script: String = (0..4).map(|v| format!("(declare-const v{v} Int)\n")).collect();
+    let (mut expected, mut questions) = (Vec::new(), Vec::new());
+    for _ in 0..count {
+        let most = [3, 5, 7][rng.roll(3) as usize];
+        let clauses: Vec<Vec<Compared>> = (0..2 + rng.roll(5))
+            .map(|_| (0..[1, 1, 1, 2, 3][rng.roll(5) as usize]).map(|_| Compared::random(&mut rng, most)).collect())
+            .collect();
+        let side = most + 1;
+        let holds = (0..side.pow(4)).any(|n| {
+            let of = [n % side, n / side % side, n / side.pow(2) % side, n / side.pow(3)];
+            clauses.iter().all(|any| any.iter().any(|one| one.holds(&of)))
+        });
+        let mut text = String::from("(push)\n");
+        for v in 0..4 {
+            text += &format!("(assert (<= 0 v{v} {most}))\n");
+        }
+        for any in &clauses {
+            text += &format!("(assert (or false{}))\n", any.iter().map(|one| format!(" {}", one.text())).collect::<String>());
+        }
+        text += "(check-sat)\n(pop)\n";
+        script += &text;
+        expected.push(if holds { "sat" } else { "unsat" });
+        questions.push(text);
+    }
+    let out = run_z3_dg(&script);
+    let said: Vec<&str> = out.lines().collect();
+    assert_eq!(said.len(), expected.len(), "{out}");
+    let wrong: Vec<usize> = (0..said.len()).filter(|k| said[*k] != expected[*k] && said[*k] != "unknown").collect();
+    assert!(wrong.is_empty(), "{} of {count} are wrong, and the first is `{}`:\n{}", wrong.len(), said[wrong[0]], questions[wrong[0]]);
+    let (sat, unknown) = (expected.iter().filter(|e| **e == "sat").count(), said.iter().filter(|s| **s == "unknown").count());
+    assert!(sat * 5 > said.len() && sat * 5 < said.len() * 4 && unknown * 20 < said.len(), "too few to mean anything: {sat} sat, {unknown} unknown of {count}");
+}
