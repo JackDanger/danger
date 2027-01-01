@@ -845,6 +845,26 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         }
         shape.push(terms.or(&real));
     }
+    // A lock that no process holds where it can pause is free wherever the prover looks: it is taken and let go in one
+    // step, as each action of a spec's is (src/spec_proof.rs). Without this a stuck state may have everyone waiting for
+    // a lock that nobody holds. Only with coarse steps: `fine` and `fair` put a release in a later step of its own.
+    if !(program.fine || program.fair) {
+        let mut locks: BTreeSet<&str> = BTreeSet::new();
+        let mut paused: BTreeSet<&str> = BTreeSet::new();
+        for location in locations.iter().flatten() {
+            locks.extend(location.guards.iter().map(|g| g.lock.as_str()));
+            if location.boundary || location.cut {
+                paused.extend(location.holds().iter().map(|g| g.lock.as_str()));
+            }
+        }
+        for lock in locks.difference(&paused) {
+            match Locks::of(&state, lock) {
+                Some(Locks::One(t)) => shape.push(terms.not(t)),
+                Some(Locks::Each(each)) => shape.extend(each.iter().map(|t| terms.not(*t))),
+                _ => {}
+            }
+        }
+    }
     // Where a process pauses inside a `for` over literals, its variable is in the loop's range.
     for slot in &state.slots {
         for (at, location) in locations[slot.set].iter().enumerate().filter(|(_, l)| l.boundary && !l.within.is_empty()) {
