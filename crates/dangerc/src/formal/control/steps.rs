@@ -621,7 +621,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
     let (mut locations, mut lates) = (Vec::new(), Vec::new());
     for proc in &program.procs {
         if proc.dormant {
-            return refuse(proc.line, format!("the dormant process `{}`", proc.name));
+            return refuse(proc.line, format!("the dormant process `{}`: the prover follows a `start` of a single process only in a process that is not dormant, under `if`s on params and literals, in no loop", proc.name));
         }
         if proc.may_panic {
             return refuse(proc.line, format!("`#[may_panic]` on `{}`", proc.name));
@@ -663,6 +663,17 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
             }
         };
         let places = positions(&b.at, &labels);
+        // Where the process holds each lock, and where it waits out the ticks of a `blocking for D`
+        // call (the host's `__hb_E` wait, src/parser/host.rs): what the holder forms read.
+        let (mut holding, mut inside): (BTreeMap<String, Vec<(u64, Option<String>)>>, BTreeMap<String, Vec<u64>>) = Default::default();
+        for (k, l) in b.at.iter().enumerate() {
+            for g in l.holds() {
+                holding.entry(g.lock.clone()).or_default().push((k as u64, g.at.clone()));
+            }
+            if let Some(effect) = l.awaits().and_then(|g| g.name.strip_prefix("__hb_")) {
+                inside.entry(effect.to_owned()).or_default().push(k as u64);
+            }
+        }
         let count = terms.as_bv(lo).zip(terms.as_bv(hi)).map(|(lo, hi)| hi.saturating_sub(lo));
         world.procs.push(ProcShape {
             name: proc.name.clone(),
@@ -673,6 +684,8 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
             domain: proc.index.as_ref().map(|(_, lo, hi)| format!("{}..{}", crate::lexer::pretty(lo), crate::lexer::pretty(hi))),
             labels: labels.into_iter().map(|(name, at)| (name, at.iter().flat_map(|k| b.late.before(*k).chain([*k])).collect())).collect(),
             done: b.at.len() as u64,
+            holding,
+            inside,
         });
         locations.push(b.at);
         lates.push(b.late);
@@ -2353,7 +2366,7 @@ fn constants(
         let ty = parse_ty(&render(&p.ty));
         let mut e = Eval::new(world, terms, State::default());
         let given = e.typed_tokens(&p.value, &ty, p.line);
-        let pinned = setup.pinned.contains(&p.name) || !matches!(ty, Ty::Int(..));
+        let pinned = setup.pinned.contains(&p.name) || program.held.contains(&p.name) || !matches!(ty, Ty::Int(..));
         let known = match &given {
             Ok(Val::Int { t, .. }) => e.terms.as_bv(*t),
             _ => None,

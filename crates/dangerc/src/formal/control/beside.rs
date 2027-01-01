@@ -967,8 +967,10 @@ fn ranked(module: &str, program: &Program, variants: &[String], needs: &[String]
     let covers = Covers { held: Vec::new(), assumed: needs.to_vec(), bounds: Vec::new(), given: Vec::new() };
     let mut finding = proof(module, program, variants, claims::Kind::Deadlock, claims::Kind::Deadlock.slug(), None, &covers);
     let place = if needs.is_empty() { String::new() } else { format!(" where {}", needs.join(" and ")) };
+    // A wait for the clock ends when the clock ticks, which it does whenever no other thread can step.
+    let clock = if program.procs.iter().any(|p| p.name == "clock") { " or for the clock, which ticks whenever no other thread can step" } else { "" };
     finding.message = format!(
-        "`deadlock`: no set of processes waits for one another, for any number of processes, elements and units{place}: every wait is for a leveled lock or a semaphore's units, so the lock ranks of S6 rule it out (proofs/src/LockRanks.antt, `no_stuck_set`)"
+        "`deadlock`: no set of processes waits for one another, for any number of processes, elements and units{place}: every wait is for a leveled lock or a semaphore's units{clock}, so the lock ranks of S6 rule it out (proofs/src/LockRanks.antt, `no_stuck_set`)"
     );
     finding
 }

@@ -751,7 +751,9 @@ impl<'a> Parser<'a> {
             return Ok(self.make(line, ExprKind::Call(name, args)));
         }
         let last = name.rsplit("::").next().unwrap_or(&name);
+        // The struct of a spec's variables (src/parser/effects.rs) is a type too.
         let is_type = last.chars().next().is_some_and(char::is_uppercase)
+            || last.starts_with("__dg_spec_")
             || last
                 .strip_prefix("__dg_contract_")
                 .and_then(|s| s.rsplit("__").next())

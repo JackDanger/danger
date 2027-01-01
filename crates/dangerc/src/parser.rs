@@ -2475,12 +2475,12 @@ impl Parser {
                 };
                 // A timed acquire took the units already (src/parser/host.rs); a semaphore that one
                 // waits on wakes it at every release.
-                let taken = self.eat("__dg_taken");
+                let taken = if self.eat("__dg_taken") { Some(self.ident()?) } else { None };
                 let hook = format!("__host_released_{pool}");
                 let hook = self.names.contains(&hook).then_some(hook);
                 let body = self.block()?;
                 self.fresh += 1;
-                crate::discipline::acquire(&pool, units, body, self.fresh, line, taken, hook.as_deref())
+                crate::discipline::acquire(&pool, units, body, self.fresh, line, taken.as_deref(), hook.as_deref())
             }
             "lock" if self.tokens.get(self.at + 1).is_some_and(Token::is_ident) => {
                 self.bump();

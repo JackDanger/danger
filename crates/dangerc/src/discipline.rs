@@ -220,23 +220,31 @@ fn plain(line: u32, source: &str, kind: StmtKind) -> Stmt {
 /// until the units are free and takes them, the body, and a lock that gives them back. `sema` knows
 /// the pair by its guards' names.
 ///
-/// `taken`: a timed acquire took the units already, so the first lock only marks where they are held.
+/// `taken`: a timed acquire took the units already, in the step that set this local of it to `true`, so
+/// the first lock only marks where they are held, and the release clears the local in the step that
+/// gives the units back: the local says when the units are out, which [`conservation`] counts.
 /// `hook`: the function that wakes the semaphore's timed acquirers, called at the release.
-pub fn acquire(pool: &str, units: Tokens, body: Vec<Stmt>, n: usize, line: u32, taken: bool, hook: Option<&str>) -> Result<Vec<Stmt>> {
+pub fn acquire(pool: &str, units: Tokens, body: Vec<Stmt>, n: usize, line: u32, taken: Option<&str>, hook: Option<&str>) -> Result<Vec<Stmt>> {
     if units.is_empty() {
         return Err(Error::at(line, format!("`acquire {pool}()` takes no units: write `acquire {pool} {{ .. }}` for one")));
     }
     let (take, give, count, holds) = (format!("{ACQUIRE}{n}"), format!("{RELEASE}{n}"), format!("{UNITS}{n}"), format!("{HOLDS}{n}"));
+    // Units of literals and names alone (a param, or a local, which no other thread writes) are the
+    // same when the lock takes them as at the `let`: the lock reads them as they are written, so that
+    // a proof knows them there without a fact about the local.
+    let plain_units = units.iter().all(|t| t.kind == Kind::Literal || (t.is_ident() && !matches!(t.text.as_str(), "load" | "fetch" | "cas" | "swap")) || matches!(t.text.as_str(), "(" | ")" | "+" | "-"));
     let mut cast = toks("(", line);
     cast.extend(units);
     cast.extend(toks(") as u64", line));
+    let amount = if plain_units { render(&cast) } else { count.clone() };
     let count_let = plain(line, "", StmtKind::Let { name: count.clone(), ty: Some(toks("u64", line)), mutable: false, aux: false, rhs: Rhs::Expr(cast) });
     let rust = |text: &str| plain(line, "", StmtKind::Rust(toks(text, line)));
     let positive = rust(&format!("assert!({count} > 0, \"`acquire {pool}` takes no units\");"));
     let holds_let = plain(line, "", StmtKind::Let { name: holds.clone(), ty: Some(toks("bool", line)), mutable: true, aux: false, rhs: Rhs::Expr(toks("false", line)) });
-    let (until, took) = if taken { ("true".to_string(), vec![rust(&format!("{holds} = true;"))]) } else { (format!("*{take} >= {count}"), vec![rust(&format!("*{take} -= {count}; {holds} = true;"))]) };
+    let (until, took) = if taken.is_some() { ("true".to_string(), vec![rust(&format!("{holds} = true;"))]) } else { (format!("*{take} >= ({amount})"), vec![rust(&format!("*{take} -= {amount}; {holds} = true;"))]) };
     let taking = plain(line, &format!("acquire {pool}"), StmtKind::Lock { guard: take.clone(), lock: pool.into(), index: None, until: Some(toks(&until, line)), body: took });
-    let mut back = vec![rust(&format!("*{give} += {count}; {holds} = false;"))];
+    let out = taken.map(|flag| format!(" {flag} = false;")).unwrap_or_default();
+    let mut back = vec![rust(&format!("*{give} += {amount}; {holds} = false;{out}"))];
     if let Some(hook) = hook {
         back.push(plain(line, "", StmtKind::Lock { guard: "__h".into(), lock: "__host".into(), index: None, until: None, body: vec![rust(&format!("{hook}(&mut *__h);"))] }));
     }
@@ -251,8 +259,18 @@ pub fn acquired(body: &[Stmt]) -> Option<(&str, &str, &[Stmt])> {
     (back.strip_prefix(RELEASE) == Some(n)).then_some((lock.as_str(), n, held.as_slice()))
 }
 
-/// Each `acquire` of a semaphore in `body` and in the blocks inside it: its number and its units.
-fn sites<'b>(body: &'b [Stmt], pool: &str, out: &mut Vec<(String, &'b Tokens)>) {
+/// The local of a timed acquire that its release clears (see [`acquire`]), read from the release.
+fn taken_flag(inner: &[Stmt]) -> Option<String> {
+    let Some(Stmt { kind: StmtKind::Lock { body, .. }, .. }) = inner.last() else { return None };
+    body.iter().find_map(|s| match &s.kind {
+        StmtKind::Rust(t) => t.windows(3).find(|w| w[0].text.starts_with("__ta") && w[1].is("=") && w[2].is("false")).map(|w| w[0].text.clone()),
+        _ => None,
+    })
+}
+
+/// Each `acquire` of a semaphore in `body` and in the blocks inside it: its number, its units, and
+/// the local of a timed acquire that says when the units are out.
+fn sites<'b>(body: &'b [Stmt], pool: &str, out: &mut Vec<(String, &'b Tokens, Option<String>)>) {
     for s in body {
         if let StmtKind::Block(inner) = &s.kind {
             if let Some((taken, n, hold)) = acquired(inner) {
@@ -262,7 +280,7 @@ fn sites<'b>(body: &'b [Stmt], pool: &str, out: &mut Vec<(String, &'b Tokens)>) 
                         _ => None,
                     });
                     if let Some(units) = units {
-                        out.push((n.to_owned(), units));
+                        out.push((n.to_owned(), units, taken_flag(inner)));
                     }
                 }
                 sites(hold, pool, out);
@@ -292,18 +310,9 @@ pub fn conservation(program: &Program) -> Vec<crate::ast::Invariant> {
     for (pool, capacity) in &program.discipline.semaphores {
         let name = format!("{pool}_conserved");
         let taken = program.invariants.iter().chain(&program.lemmas).any(|c| c.name == name);
-        // A timed acquire takes its units before the lock that sets `__dg_holds_`, so the sum does
-        // not hold between the two: no lemma for a semaphore that one waits on.
-        let timed = format!("{ACQUIRE}t");
-        let mut waited = false;
-        for proc in &program.procs {
-            crate::ast::walk(&proc.body, &mut |st| {
-                if let StmtKind::Lock { guard, lock, .. } = &st.kind {
-                    waited |= lock == pool && guard.starts_with(&timed);
-                }
-            });
-        }
-        if taken || waited || !constant(program, capacity) {
+        // A timed acquire takes its units in its wait, before the lock that sets `__dg_holds_`: its
+        // own local, set in the wait's step and cleared in the release's, counts them (see [`acquire`]).
+        if taken || !constant(program, capacity) {
             continue;
         }
         let line = program.shared.iter().find(|s| &s.name == pool).map_or(0, |s| s.line);
@@ -312,11 +321,11 @@ pub fn conservation(program: &Program) -> Vec<crate::ast::Invariant> {
         for proc in &program.procs {
             let mut found = Vec::new();
             sites(&proc.body, pool, &mut found);
-            for (n, units) in found {
+            for (n, units, flag) in found {
                 if !constant(program, units) {
                     fits = false;
                 }
-                let (units, holds) = (render(units), format!("{HOLDS}{n}"));
+                let (units, holds) = (render(units), flag.unwrap_or_else(|| format!("{HOLDS}{n}")));
                 let term = match &proc.index {
                     Some((_, lo, hi)) => format!("(({}..{}).filter(|i| {}[*i].{holds}).count() as u64) * ({units})", render(lo), render(hi), proc.name),
                     None => format!("(if {}[0].{holds} {{ {units} }} else {{ 0 }})", proc.name),
@@ -377,7 +386,9 @@ pub fn ranked(program: &Program) -> std::result::Result<Vec<String>, (u32, Strin
             StmtKind::Let { name, rhs: Rhs::Expr(e), .. } if name.starts_with(UNITS) => {
                 units_of.insert(name[UNITS.len()..].to_owned(), uncast(e));
             }
-            StmtKind::Lock { guard, lock, .. } if guard.starts_with(ACQUIRE) => taking.push((lock.clone(), guard[ACQUIRE.len()..].to_owned(), st.line)),
+            // A timed acquire's wait (src/parser/host.rs) ends with the clock; the units it takes are
+            // those of the `acquire` it then marks as held.
+            StmtKind::Lock { guard, lock, .. } if guard.starts_with(ACQUIRE) && !guard[ACQUIRE.len()..].starts_with('t') => taking.push((lock.clone(), guard[ACQUIRE.len()..].to_owned(), st.line)),
             _ => {}
         });
         let mut acquires = Vec::new();
@@ -427,6 +438,11 @@ fn waits(program: &Program, proc: &crate::ast::Proc, body: &[Stmt], mut held: us
             StmtKind::OpStmt(Op::Load { until: Some(_), .. }) | StmtKind::Assign { op: Op::Load { until: Some(_), .. }, .. } | StmtKind::Let { rhs: Rhs::Op(Op::Load { until: Some(_), .. }), .. } => {
                 return Err((st.line, "a `load .. until` waits for a value, which is no lock".into()))
             }
+            // The host's waits for the clock (src/parser/host.rs): a `sleep`, a `blocking for D` call's
+            // ticks, a timed condition wait, a semaphore's timed acquire. Each thread there has a timer
+            // armed or has been woken, and the clock, an idle daemon that holds nothing but the host's
+            // leaf, ticks whenever no other thread can step: such a thread is never in a stuck set.
+            StmtKind::Lock { guard, lock, until: Some(_), .. } if lock == "__host" && (guard.starts_with("__hb_") || guard == "__hs" || guard == "__hq") => {}
             StmtKind::Lock { guard, lock, until: Some(_), .. } if !guard.starts_with(ACQUIRE) => {
                 let what = if spec(lock) { "an effect that `waits`" } else { "a `lock .. until`" };
                 if !proc.daemon {

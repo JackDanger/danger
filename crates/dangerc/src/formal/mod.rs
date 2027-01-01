@@ -20,6 +20,7 @@ pub(crate) mod control;
 pub mod contracts;
 pub mod csl;
 pub mod distributed;
+pub mod dormant;
 pub mod dpor;
 pub mod durability;
 pub(crate) mod limits;
@@ -449,6 +450,7 @@ impl Analysis {
             }
             program.apply_model(inv.model.as_deref()).map_err(locate)?;
             if inv.prove {
+                dormant::settle(&mut program).map_err(locate)?;
                 crate::sema::analyze(&program).map_err(locate)?;
                 source.shows_its_state()?;
                 inputs.push((source.file.clone(), source.text.clone()));

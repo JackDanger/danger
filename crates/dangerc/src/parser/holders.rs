@@ -125,6 +125,8 @@ pub fn expand(tokens: Vec<Token>, effects: &[Effect]) -> Result<Vec<Token>> {
         out.push(t.clone());
         i += 1;
     }
+    let line = out.last().map_or(1, |t| t.line);
+    out.extend(toks(HOLDER, line));
     Ok(out)
 }
 
@@ -138,6 +140,15 @@ fn indexed(tokens: &[Token], at: usize) -> Option<(Option<String>, usize)> {
         _ => Some((None, at + 1)),
     }
 }
+
+/// The process or set of processes that a holder names: a task, events thread or pool is its workers'.
+fn thread_set(name: &str, procs: &BTreeMap<String, bool>) -> String {
+    if procs.contains_key(name) { name.to_string() } else { format!("{name}_worker") }
+}
+
+/// What a holder form is, for the explorer and for the prover: the explorer's reading is the last
+/// argument, from its own state; the prover reads the others (src/formal/control/eval.rs, `holder`).
+const HOLDER: &str = "#[allow(dead_code, clippy::too_many_arguments)] fn __dg_holder(_kind: u64, _lock: &str, _at: u64, _proc: &str, _member: u64, _effect: &str, explored: bool) -> bool { explored }";
 
 /// The threads a process names, as the pid of the first and how many: `p`, `p[k]`, or a set `p`.
 fn threads(
@@ -209,6 +220,7 @@ fn form(
             if kind == Lock::Semaphore {
                 return Err(Error::at(line, format!("`{name}` is a `Semaphore`: its units have no holder; `*{name}` is how many are free")));
             }
+            let at = index.as_ref().map_or("u64::MAX".to_owned(), |k| format!("(({k}) as u64)"));
             let owner = match (kind, &index) {
                 (Lock::Array, Some(k)) => format!("{name}__owner[({k}) as usize]"),
                 (Lock::Array, None) => return Err(Error::at(
@@ -230,7 +242,7 @@ fn form(
                         ),
                     ));
                 }
-                format!("({owner}.is_some())")
+                format!("__dg_holder(0, \"{name}\", {at}, \"\", u64::MAX, \"\", ({owner}.is_some()))")
             } else {
                 let [who, rest @ ..] = args else {
                     return Err(Error::at(
@@ -249,7 +261,8 @@ fn form(
                     }
                 };
                 let (base, count) = threads(&who.text, member.as_deref(), procs, line)?;
-                format!("({owner}.unwrap_or(usize::MAX).wrapping_sub({base}) < {count})")
+                let (proc, member) = (thread_set(&who.text, procs), member.map_or("u64::MAX".to_owned(), |m| format!("(({m}) as u64)")));
+                format!("__dg_holder(1, \"{name}\", {at}, \"{proc}\", {member}, \"\", ({owner}.unwrap_or(usize::MAX).wrapping_sub({base}) < {count}))")
             };
             Ok(Some((code, close + 1)))
         }
@@ -276,8 +289,9 @@ fn form(
                 ));
             }
             let (base, count) = threads(name, index.as_deref(), procs, line)?;
+            let (proc, member) = (thread_set(name, procs), index.as_ref().map_or("u64::MAX".to_owned(), |m| format!("(({m}) as u64)")));
             Ok(Some((
-                format!("__host_in_effect(&__host[..], {base}, {count}, {})", k + 1),
+                format!("__dg_holder(2, \"\", u64::MAX, \"{proc}\", {member}, \"{}\", __host_in_effect(__host.as_slice(), {base}, {count}, {}))", e.text, k + 1),
                 close + 1,
             )))
         }

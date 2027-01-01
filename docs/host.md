@@ -33,6 +33,7 @@ Every form here is sugar. The parser rewrites it into ordinary Danger (`shared`,
 | `fire CB(e);` | Queue `CB` on its events thread |
 | `fire CB(e) inline;` | Run `CB` now, on this thread, under whatever it holds: synchronous delivery |
 | `effect E(..) by S.a blocking for D;` | A request that takes up to `D` ticks: a Keeper multi, an S3 PUT |
+| `effect E(..) by S.a blocking faults;` | A request that may lose its session, or take effect and lose its reply: `E(..)` is whether the reply came |
 | `acquire S(K) for D { .. } else { .. }` | A semaphore's acquire with a deadline: `LaneLease` with a timeout |
 
 In claims: `T.scheduled()`, `T.running()`, `T.active()`, `T.delayed()`, `CV.waiters()`,
@@ -108,6 +109,37 @@ leveled lock: it may never end. A wait for the clock always ends, since the cloc
 the host's leaf, so none of these adds a deadlock to the level argument (S6). In a native build a
 `blocking for D` call takes no model ticks: it is the host's call.
 
+## Requests that fail
+
+A Keeper or S3 request can fail in two ways the caller cannot tell apart: the session is lost before
+the request takes effect, or the request takes effect and its reply is lost. `faults` says so:
+
+```
+effect keeper_multi(op: u64, id: u64) by Keeper.multi blocking for REQ faults;
+effect keeper_connect() by Keeper.connect blocking for REQ faults(lost);
+```
+
+A call of an effect with `faults` is a `bool`, whether its reply came, and the explorer tries every
+outcome at every call: the reply came, the request was lost (`lost`: the spec's action does not run),
+or it took effect and the reply was lost (`unknown`: the action runs and the call is `false`).
+`faults(lost)` and `faults(unknown)` allow one of the two; `faults` is both. Such an effect gives no
+`-> R` or `returns VAR` of its own and does not `wait`. `faults` goes after `blocking` or
+`blocking for D`, and the call takes its ticks whatever its outcome.
+
+What a failure must not break is then a claim about the state, and the faults are the runs that put it to
+the test:
+
+- **A retry keeps its identity.** Make the identity data: the spec's action takes it and
+  deduplicates by it, and a claim compares the identity each attempt sends with the first one's.
+  `faults.dg` creates a row once with a retry that keeps its id, and its variant that draws a fresh
+  id for the retry creates it twice and breaks both claims.
+- **The loss path releases everything.** A label on the path, `lock` and holder claims:
+  `invariant released: !client.at(backoff) || !lane.held_by(client);`.
+- **No reconnect under a lock.** `!(p.in_effect(keeper_connect) && m.held_by(p))`; the compiler already
+  refuses a leveled lock held across a blocking effect that it does not list in `held across`.
+
+A native build calls the host's function and reads its answer as the reply, as for any effect.
+
 ## A semaphore's acquire with a deadline
 
 ```
@@ -121,6 +153,8 @@ notifies, so a release wakes it at once. The wait is the semaphore's leveled acq
 under higher locks, and the units it gets are held for the block as `acquire`'s are. A holder that
 lets go at the tick the deadline falls races the timeout, as in C++. `timed_acquire.dg` checks
 both outcomes. A semaphore at level 0 is refused, for its release takes the host's lock, which is at level 0.
+The semaphore's `NAME_conserved` lemma counts the units of a timed acquire that got them, so
+`danger prove` proves it with timed acquires as with plain ones.
 
 ## A join under a lock
 
@@ -149,7 +183,9 @@ A semaphore's units have no holder: `*lanes` is how many are free. `in_effect` o
 `for D` is refused, since such a call is one step and nothing is ever inside it. A lock held only
 within one step is never seen held: in the coarse atomicity mode a lock block with no interleaving
 point inside is one step. "No convoy" is then generic: `invariant no_convoy: !(b.at(wants) &&
-m.held_by(a) && a.in_effect(keeper_multi));`. `danger prove` refuses these forms.
+m.held_by(a) && a.in_effect(keeper_multi));`. `danger prove` reads them from where each thread
+stands: a lock is held by a thread whose position is inside its block, and a thread is in `E` while
+it waits out the ticks of a call of `E`. It refuses them over a process set sized by a param.
 
 ## Scenarios
 
@@ -171,6 +207,13 @@ expect [] model lanes => pass;
 
 A dormant proc that is never started takes no step, so it adds no interleavings. A claim of one
 scenario names it on both sides (`SCEN != 1 || ..`), or it would be judged, vacuously, in the others.
+
+`danger prove --model lanes` proves the scenario that the model selects. A `start` in a process that
+is not dormant, in no loop and under `if`s that read params and literals only, is settled before the
+proof: a process it starts at the model's values runs from the first step (that adds runs and removes
+none, so what is proved holds for the explorer's runs), one it does not start never steps, and the
+params those `if`s read are held at the model's values. The other params stay symbolic, and only
+the unnamed `model { constraint .. }` bounds them. Any other `start` is refused.
 
 ## Condition variables
 
@@ -290,8 +333,8 @@ interleavings of its own. A model without any host form is not changed at all.
 - **Explored.** Every host form is checked by `danger check` and `danger test`, over every schedule
   of the model's values. `danger audit` skips the code the host forms generate, and breaks only
   the program's own decisions.
-- **Holder claims.** `m.held_by(p)` and `p.in_effect(E)` read the checker's state: checked, not
-  proved.
+- **Holder claims.** `m.held_by(p)` and `p.in_effect(E)` read the checker's state in a check, and
+  the threads' positions in a proof.
 - **Proved, with lemmas.** `danger prove` reads the host forms. Each thread's word is named by
   where its process set stands, not by `me`; the host array has a constant length; an `idle` step
   carries that no fair process that is not idle can step, and `danger_rt::quiet()` is a choice that is
@@ -315,6 +358,12 @@ interleavings of its own. A model without any host form is not changed at all.
   its `NAME_lost_wakeup` is not yet inductive: the facts about the packed host word that it needs are
   not ones the prover finds, so it is checked over the model's values only. A clock in a model whose
   process sets are sized by params is refused, since the clock's helpers loop over every thread.
+- **Not yet proved.** A semaphore's `NAME_conserved` counts each acquire's units by a flag of the
+  acquiring thread. The flag is false wherever the thread is outside the acquire, but the prover has to
+  find that fact itself, and in a model of many processes (the host model of a storage engine, a
+  dozen scenarios in one file) it does not: the lemma, and the claims that need it, stay open, and
+  are checked over the model's values only. So does a claim that only time makes true, such as a
+  wait that ends before its deadline because the holder's work is shorter.
 - **Native builds.** The clock is `#[model]`: in a native build timers never fire, and `sleep` and
   timed waits wait for a notify alone. The other forms build natively as the locks and loops they
   expand to, which is a model of the C++, not a replacement for it.

@@ -160,6 +160,10 @@ Where one does not hold yet, the gap is a request below.
   procs and `SCEN != k ||` on both sides of each claim ([docs/host.md](docs/host.md#scenarios)). A
   `model NAME { run p, q; }` that starts only the procs named, and claims scoped to a model, would drop
   the guards and the idle procs. Done when host_fixed.dg's nine scenarios need no `SCEN` guard.
+- **A cheaper `faults`.** Each call of an effect with `faults` branches three ways, so a model with
+  faults on every Keeper and S3 request has about three times the states per request (host_fixed.dg's
+  `lanes` scenario: about 100 million). Done when a scenario can turn off the faults it does not test,
+  or a reduction merges a lost request with the same state reached by the request never sent.
 - - **Admit across plan handles in the runtime itself.** `danger_plan_share` lets the host
   say what other statements hold, but the host still sums the lanes and refills waiting
   handles. Done when one shared-lane object, opened from the executor's `share lane`,
@@ -218,6 +222,15 @@ Where one does not hold yet, the gap is a request below.
 
 ### Prover
 
+- **Semaphore flags in a large model.** A semaphore's `NAME_conserved` counts each acquire's units by
+  a flag of the acquiring thread (`__dg_holds_N`, a timed acquire's `__taN`). The prover must find
+  that the flag is false wherever the thread stands outside the acquire, and in a model of thirty
+  processes it does not (host_fixed.dg's `lanes`, `leases`, `drop`, `shutdown`, `merge`). Done when
+  the lemma reads where the thread stands, as the holder forms do, and those models prove it.
+- **The model's values for the params a scenario pins.** `danger prove --model M` holds the params
+  that the `start`s read and leaves the rest symbolic under the unnamed constraints, so a claim that
+  depends on a value M sets (host_fixed.dg's `merge` sets `LOCK_TIMEOUT = 5`) is not proved. Done when
+  a model can say which of its values a proof keeps.
 - **Read the shapes a codec-class model carries.** Densed port hot paths keep the prover out
   where its engine already speaks the rest of the file. The rules are measured one to one on
   a v0.3.1 build (2026-12-31) against the dz-port ecosystem; each was verified with a

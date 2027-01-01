@@ -581,6 +581,7 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
     let with_sources = crate::helpers::with_sources(&source.program, &source.file).map_err(locate)?;
     let mut program = with_sources.for_build(Only::Model);
     program.apply_model(request.model.as_deref()).map_err(locate)?;
+    crate::formal::dormant::settle(&mut program).map_err(locate)?;
     crate::sema::analyze(&program).map_err(locate)?;
     source.shows_its_state()?;
     let mut findings = Vec::new();
@@ -594,6 +595,7 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
     } else {
         let mut shown = with_sources.told(request.tries.iter().map(|f| &f.expr)).for_build(Only::Model);
         shown.apply_model(request.model.as_deref()).map_err(locate)?;
+        crate::formal::dormant::settle(&mut shown).map_err(locate)?;
         let shown = translation_val::discharge(&source.stem, &shown, &mut Vec::new()).into_owned();
         let shown = if request.only.is_empty() { shown } else { only(request, shown)? };
         Some(shown).filter(|shown| !crate::moments::alike(shown, &program))
@@ -628,6 +630,7 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
             let plan = crate::spec_proof::PLAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default();
             let mut program = lowered.for_build(Only::Model);
             program.apply_model(request.model.as_deref()).map_err(locate)?;
+            crate::formal::dormant::settle(&mut program).map_err(locate)?;
             crate::sema::analyze(&program).map_err(locate)?;
             let mut findings = Vec::new();
             let program = translation_val::discharge(&source.stem, &program, &mut findings).into_owned();

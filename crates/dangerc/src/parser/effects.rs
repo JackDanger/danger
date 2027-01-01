@@ -236,7 +236,7 @@ fn declaration(tokens: &[Token], at: usize) -> Result<(Effect, usize)> {
                 start += 1;
             }
             let mut end = start;
-            while end < tokens.len() && !tokens[end].is(";") && !tokens[end].is("waits") {
+            while end < tokens.len() && !tokens[end].is(";") && !tokens[end].is("waits") && !tokens[end].is("faults") {
                 end += 1;
             }
             if end == start {
@@ -246,10 +246,33 @@ fn declaration(tokens: &[Token], at: usize) -> Result<(Effect, usize)> {
             k = end;
         }
     }
-    if !tokens.get(k).is_some_and(|t| t.is(";")) {
-        return Err(bad("`;` at the end"));
+    // `faults`, `faults(lost)`, `faults(unknown)`, `faults(lost, unknown)`: how a call may fail.
+    let mut faults = crate::ast::Faults::default();
+    if tokens.get(k).is_some_and(|t| t.is("faults")) {
+        k += 1;
+        if tokens.get(k).is_some_and(|t| t.is("(")) {
+            let end = close_of(tokens, k).ok_or_else(|| bad("`faults(..)` without its `)`"))?;
+            for part in split_top(&tokens[k + 1..end], ",") {
+                match part.as_slice() {
+                    [w] if w.is("lost") => faults.lost = true,
+                    [w] if w.is("unknown") => faults.unknown = true,
+                    _ => return Err(Error::at(line, format!("effect `{name}`: `faults(..)` names `lost` (the request never took effect) and `unknown` (it took effect, and its reply was lost)"))),
+                }
+            }
+            k = end + 1;
+        } else {
+            faults = crate::ast::Faults { lost: true, unknown: true };
+        }
+        if ret.is_some() || returns.is_some() || waits {
+            return Err(Error::at(line, format!("effect `{name}` has `faults`: its result is the `bool` that says whether the reply came, so it gives no `-> R` or `returns VAR` of its own, and does not `wait`")));
+        }
     }
-    let effect = Effect { name, params, ret, spec: spec.text.clone(), action: action.text.clone(), returns, action_params: Vec::new(), choices: Vec::new(), checked: Vec::new(), waits, blocking, ticks, exact_ticks, line };
+    if !tokens.get(k).is_some_and(|t| t.is(";")) {
+        return Err(bad("`;` at the end (after `faults`, if the call may fail)"));
+    }
+    // A call that may fail gives whether its reply came: the host's function answers that `bool`.
+    let ret = if faults.any() { Some(toks("bool", line)) } else { ret };
+    let effect = Effect { name, params, ret, spec: spec.text.clone(), action: action.text.clone(), returns, action_params: Vec::new(), choices: Vec::new(), checked: Vec::new(), waits, blocking, ticks, exact_ticks, faults, line };
     Ok((effect, k))
 }
 
@@ -538,6 +561,8 @@ fn settle(effect: &mut Effect, spec: &Spec) -> Result<()> {
         choices.push((p.clone(), domain.clone(), action.types.get(k).cloned().flatten()));
     }
     match (&effect.returns, &effect.ret) {
+        // The `bool` of a call that may fail is whether the reply came, not the action's choices.
+        _ if effect.faults.any() => {}
         (Some(var), ret) => {
             let Some(v) = spec.vars.iter().find(|v| &v.name == var) else {
                 return Err(Error::at(line, format!("effect `{name}` returns `{var}`, which is no variable of spec `{}`", spec.name)));
@@ -594,6 +619,7 @@ fn environment(out: &mut String, spec: &Spec, bound: &BTreeSet<(String, String)>
             blocking: false,
             ticks: None,
             exact_ticks: false,
+            faults: Default::default(),
             line: action.line,
         };
         if let Some(e) = effects.iter().find(|e| e.name == effect.name) {
@@ -1161,6 +1187,8 @@ fn helpers(out: &mut String, effect: &Effect, spec: &Spec) {
     let picked: Vec<&str> = effect.choices.iter().map(|c| c.0.as_str()).collect();
     let tuple = format!("({})", picked.iter().map(|p| format!("{p},")).collect::<String>());
     let result = match (&effect.returns, picked.as_slice()) {
+        // The reply came: a call that fails does not take the answer (see `calls`).
+        _ if effect.faults.any() => "true".to_string(),
         (Some(var), _) => format!("__dg_s.{var}.clone()"),
         (None, _) if effect.ret.is_none() => "()".to_string(),
         (None, [one]) => one.to_string(),
@@ -1172,6 +1200,17 @@ fn helpers(out: &mut String, effect: &Effect, spec: &Spec) {
         choice_loops(effect, &pins, &format!("if {guard} {{ __dg_n += 1; }}"))
     )
     .unwrap();
+    // With no choices there is one answer, which the caller has counted: the action's body as it is, in a
+    // form the prover reads (src/formal/control), with no search for the k-th answer.
+    if effect.choices.is_empty() {
+        writeln!(
+            out,
+            "#[allow(unused_variables, unused_mut, unused_parens, non_snake_case, clippy::all)]\npub fn __dg_eff_{name}_take(__dg_s: &mut __dg_spec_{s}{params}, __dg_k: usize) -> {ret} {{ {writes}{{ {} }} {back}{result} }}",
+            render(&action.body)
+        )
+        .unwrap();
+        return;
+    }
     let search = choice_loops(effect, &pins, &format!("if {guard} {{ if __dg_n == __dg_k {{ __dg_found = Some({tuple}); break 'dg_search; }} __dg_n += 1; }}"));
     // A labelled block, so that a `break` finds its label whichever choices are looped over.
     let search = format!("'dg_search: {{ {search} }}");
@@ -1558,6 +1597,15 @@ fn calls(tokens: &[Token], effects: &[Effect]) -> Result<(Vec<Token>, BTreeSet<S
         let mut code = String::new();
         let mut names = Vec::new();
         for (k, (arg, (_, ty))) in args.iter().zip(&effect.params).enumerate() {
+            // A literal, a param or a local of the caller is passed as it is, with no local of its own: only
+            // the caller writes its locals, so the value is the same after the call's ticks, and a proof
+            // needs no fact about a copy.
+            if let [t] = arg.as_slice() {
+                if abi(ty).is_some() && matches!(t.kind, crate::lexer::Kind::Ident | crate::lexer::Kind::Literal) {
+                    names.push(format!("({} as {})", t.text, render(ty)));
+                    continue;
+                }
+            }
             // A value in the wire form is copied, so that the local it came from stays whole in every step.
             let copy = if abi(ty).is_some() { "" } else { ".clone()" };
             writeln!(code, "let __dg_a{fresh}_{k}: {} = ({}){copy};", render(ty), render(arg)).unwrap();
@@ -1592,12 +1640,31 @@ fn calls(tokens: &[Token], effects: &[Effect]) -> Result<(Vec<Token>, BTreeSet<S
             Some(d) => format!("let __dg_t{fresh}: u64 = choose(0..(({}) as u64) + 1); __dg_busy {n} {} for __dg_t{fresh}; ", render(d), effects.iter().position(|e| e.name == *n).unwrap_or(0) + 1),
             None => String::new(),
         };
-        writeln!(
-            code,
-            "if __DG_HOSTED {{ {} }} else {{ {busy}lock __dg_s{fresh} = {s}{wait} {{ let __dg_n{fresh}: usize = __dg_eff_{n}_count(&*__dg_s{fresh}{with}); assert!(__dg_n{fresh} > 0, \"effect {n}: `{s}.{}` allows no answer here (with `waits` the call would wait for one)\"); let __dg_k{fresh}: usize = choose(0..__dg_n{fresh}); {} }} }}",
-            assign(&format!("__dg_eff_{n}({})", again.join(", "))),
+        let answer = format!(
+            "let __dg_n{fresh}: usize = __dg_eff_{n}_count(&*__dg_s{fresh}{with}); assert!(__dg_n{fresh} > 0, \"effect {n}: `{s}.{}` allows no answer here (with `waits` the call would wait for one)\"); let __dg_k{fresh}: usize = choose(0..__dg_n{fresh}); {}",
             effect.action,
             assign(&format!("__dg_eff_{n}_take(&mut *__dg_s{fresh}{with}, __dg_k{fresh})"))
+        );
+        // `faults`: the explorer tries each outcome: the reply came (0), the request was lost before it
+        // took effect (1), or it took effect and its reply was lost (2). The action runs for 0 and 2.
+        let answer = match effect.faults {
+            f if !f.any() => answer,
+            f => {
+                let mut outcomes = vec!["0u64"];
+                if f.lost {
+                    outcomes.push("1u64");
+                }
+                if f.unknown {
+                    outcomes.push("2u64");
+                }
+                let pick = if outcomes.len() == 2 { format!("if choose(0..2usize) == 0 {{ 0u64 }} else {{ {} }}", outcomes[1]) } else { "choose(0..3u64)".to_string() };
+                format!("let __dg_f{fresh}: u64 = {pick}; if __dg_f{fresh} == 1 {{ {} }} else {{ {answer} if __dg_f{fresh} == 2 {{ {} }} }}", assign("false"), assign("false"))
+            }
+        };
+        writeln!(
+            code,
+            "if __DG_HOSTED {{ {} }} else {{ {busy}lock __dg_s{fresh} = {s}{wait} {{ {answer} }} }}",
+            assign(&format!("__dg_eff_{n}({})", again.join(", "))),
         )
         .unwrap();
         code.push_str(&tail);

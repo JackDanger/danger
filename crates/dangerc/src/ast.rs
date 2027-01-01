@@ -26,6 +26,9 @@ pub struct Program {
     pub shared: Vec<Shared>,
     pub auxes: Vec<AuxGlobal>,
     pub params: Vec<Param>,
+    /// Params that a proof holds at the model's value, since they choose which dormant processes
+    /// start (src/formal/dormant.rs). Empty but for a proof.
+    pub held: Vec<String>,
     pub variants: Vec<Variant>,
     pub procs: Vec<Proc>,
     pub invariants: Vec<Invariant>,
@@ -559,7 +562,24 @@ pub struct Effect {
     /// explorer, before its action; `blocking for exactly D` takes `D` ticks without branching.
     pub ticks: Option<Tokens>,
     pub exact_ticks: bool,
+    /// `faults`: a call may fail, which its `bool` result says (`true` when the reply came). `lost`: the
+    /// request never took effect (a session lost before it committed); `unknown`: it took effect and
+    /// its reply was lost. The caller cannot tell the two apart, as a client of Keeper or S3 cannot.
+    pub faults: Faults,
     pub line: u32,
+}
+
+/// Which failures a `faults` effect may have (see [`Effect::faults`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Faults {
+    pub lost: bool,
+    pub unknown: bool,
+}
+
+impl Faults {
+    pub fn any(self) -> bool {
+        self.lost || self.unknown
+    }
 }
 
 /// `spec NAME { .. }`: an abstract transition system, TLA+-style.

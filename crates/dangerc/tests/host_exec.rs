@@ -302,4 +302,71 @@ fn host_forms_run_in_the_interpreter_and_agree_with_compiled() {
         assert!(!built_interp, "{name}: fell back to compiled checker instead of interpreting");
         let _ = std::fs::remove_dir_all(&base);
     }
+
+fn a_request_that_may_fail_is_retried_with_its_identity() {
+    expectations_hold("faults.dg");
+    let file = scratch("faults.dg", &std::fs::read_to_string(fixture("faults.dg")).unwrap());
+    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+    assert_eq!(code, 0, "{text}");
+    for claim in ["created_once", "same_identity", "released"] {
+        assert!(text.contains(&format!("invariant `{claim}`: proved for runs of every length and every TRIES")), "{claim}: {text}");
+    }
+    // A retry with a fresh identity after a reply that was lost creates the row a second time.
+    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh", "--variant", "fresh_id"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("`created_once` is not proved: a run reaches a state that violates it"), "{text}");
+    // `faults` is the call's result: no `-> R` of its own.
+    let bad = scratch("faults_ret.dg", "spec K { var z: u64 = 0; action multi() { z = z + 1; } } effect e() -> u64 by K.multi faults; proc p { let x: bool = e(); }");
+    let (code, text) = run(&["check", bad.to_str().unwrap(), "--brief"]);
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("gives no `-> R` or `returns VAR` of its own"), "{text}");
+    // With a clock, a call that may fail takes its ticks whatever its outcome, and a lost reply is still a run.
+    let timed = scratch("faults_timed.dg", "clock;\nspec K { var z: u64 = 0; action multi() { z = z + 1; } }\n\
+        effect e() by K.multi blocking for 2 faults(unknown);\nshared ok: bool = false;\n\
+        proc p { let got: bool = e(); store ok = got; }\n\
+        invariant effect_taken: !p.done() || K.z == 1;\ncover reply_lost: p.done() && !ok;\n");
+    let (code, text) = run(&["check", timed.to_str().unwrap(), "--brief"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("\"outcome\":\"pass\"") && text.contains("\"covered\":[\"reply_lost\"]"), "{text}");
+}
+
+#[test]
+fn prove_follows_the_starts_of_the_scenario_a_model_selects() {
+    let source = "param SCEN: u64 = 0;\nmodel one { SCEN = 1; }\nmodel two { SCEN = 2; }\nshared m: Mutex<u64> level 5 = 0;\n\
+                  proc a dormant { lock g = m { *g += 1; } }\nproc b dormant { label bumped; lock g = m { *g += 5; } }\n\
+                  proc main { if SCEN == 1 { start a; } if SCEN == 2 { start b; } }\n\
+                  invariant small: SCEN != 1 || *m <= 1;\nproperty settles: SCEN != 1 || true leads_to SCEN != 1 || a.done();\n";
+    let file = scratch("scenarios.dg", source);
+    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh", "--model", "one"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("invariant `small`: proved for runs of every length, only with SCEN = 1"), "{text}");
+    // `b`, which no `start` of this scenario runs, never reaches its label, and a claim may not count on it.
+    let more = format!("{source}property never: SCEN != 1 || true leads_to SCEN != 1 || b.at(bumped);\n");
+    let file = scratch("scenarios_b.dg", &more);
+    let (_, text) = run(&["prove", file.to_str().unwrap(), "--fresh", "--model", "one"]);
+    assert!(text.contains("`settles`: proved for runs of every length, only with SCEN = 1") && !text.contains("`never`: proved"), "{text}");
+    // A start that the state decides is not the model's to settle.
+    let file = scratch("scenarios_state.dg", "shared go: bool = false;\nproc a dormant { }\nproc main { if load go { start a; } }\ninvariant i: true;\n");
+    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+    assert_eq!(code, 3, "{text}");
+    assert!(text.contains("the dormant process `a`: the prover follows a `start`"), "{text}");
+}
+
+#[test]
+fn prove_reads_who_holds_a_lock_and_who_is_inside_a_request() {
+    let source = std::fs::read_to_string(fixture("convoy.dg")).unwrap().replace("param REQUEST: u64 = 2;", "param REQUEST: u64 = 2;\nmodel { constraint REQUEST < 1000; }");
+    let file = scratch("convoy_proved.dg", &source);
+    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("invariant `request_under_lock`: proved for runs of every length and every REQUEST"), "{text}");
+    assert!(text.contains("invariant `reader_never_holds_in_request`: proved for runs of every length and every REQUEST"), "{text}");
+    // The request's ticks are a wait for the clock, which the lock ranks allow.
+    assert!(text.contains("`deadlock`: no set of processes waits for one another") && text.contains("or for the clock"), "{text}");
+}
+
+#[test]
+fn a_timed_acquire_keeps_the_units_of_its_semaphore() {
+    let file = scratch("timed_acquire.dg", &std::fs::read_to_string(fixture("timed_acquire.dg")).unwrap());
+    let (_, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+    assert!(text.contains("lemma `lanes_conserved`: proved for runs of every length and every WAIT"), "{text}");
 }

@@ -852,7 +852,7 @@ impl Host {
         let (k, g, ok, got) = (format!("(({}) as u64)", text(&units)), format!("__dg_acquire_t{n}"), format!("__tw{n}"), format!("__ta{n}"));
         let mut code = toks(&format!("{{ let mut {got}: bool = false; lock {g} = {sem} {{ let {ok}: bool = wait __sem_{sem} until *{g} >= {k} for ("), line);
         code.extend(d.iter().cloned());
-        code.extend(toks(&format!("); if {ok} {{ *{g} -= {k}; {got} = true; }} }} if {got} {{ acquire {sem}({}) __dg_taken {{", text(&units)), line));
+        code.extend(toks(&format!("); if {ok} {{ *{g} -= {k}; {got} = true; }} }} if {got} {{ acquire {sem}({}) __dg_taken {got} {{", text(&units)), line));
         code.extend(held.iter().cloned());
         code.extend(toks("} } else {", line));
         code.extend(timeout.iter().cloned());

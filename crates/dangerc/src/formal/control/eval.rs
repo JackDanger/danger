@@ -246,6 +246,12 @@ pub struct ProcShape {
     /// The bounds of the index as the source writes them. None for a single process.
     pub domain: Option<String>,
     pub done: u64,
+    /// For each lock, the positions where the process holds it, with the local that keeps which one
+    /// of an array it is: what `m.held_by(p)` reads (src/parser/holders.rs).
+    pub holding: BTreeMap<String, Vec<(u64, Option<String>)>>,
+    /// For each `blocking for D` effect, the positions where the process waits out a call's ticks:
+    /// what `p.in_effect(E)` reads.
+    pub inside: BTreeMap<String, Vec<u64>>,
 }
 
 #[derive(Clone)]
@@ -4176,6 +4182,9 @@ impl<'w> Eval<'w> {
     }
 
     fn call(&mut self, name: &str, args: &[Expr], line: u32) -> Result<Val> {
+        if name == "__dg_holder" {
+            return self.holder(args, line);
+        }
         if let Some((ty, k)) = self.variant(name) {
             let world = self.world;
             let fields = &world.enums[&ty][k].1;
@@ -5162,6 +5171,86 @@ impl<'w> Eval<'w> {
                 self.terms.eq(pc, n)
             })
             .collect();
+        Ok(Val::Bool(self.terms.or(&parts)))
+    }
+
+    /// `__dg_holder(KIND, "LOCK", AT, "PROC", MEMBER, "EFFECT", EXPLORED)`, which src/parser/holders.rs
+    /// writes for `m.held()` (KIND 0), `m.held_by(p)` (1) and `p.in_effect(E)` (2): the processes
+    /// that stand where they hold the lock, or where they wait out the effect's ticks. `AT` and
+    /// `MEMBER` are `u64::MAX` when no index is named. `EXPLORED` is the explorer's reading of the
+    /// same, from its own state, which a proof has no word for.
+    fn holder(&mut self, args: &[Expr], line: u32) -> Result<Val> {
+        let text = |e: &Expr| match &*e.kind {
+            ExprKind::Text(t) => Some(t.clone()),
+            _ => None,
+        };
+        let kind = match args.first().map(|e| &*e.kind) {
+            Some(ExprKind::Int(n, _)) => *n,
+            _ => return refuse(line, "`__dg_holder` is the compiler's"),
+        };
+        let (Some(lock), Some(who), Some(effect)) = (args.get(1).and_then(text), args.get(3).and_then(text), args.get(5).and_then(text)) else {
+            return refuse(line, "`__dg_holder` is the compiler's");
+        };
+        let none = |e: &Expr| matches!(&*e.kind, ExprKind::Name(n) if n == "u64::MAX");
+        let at = match args.get(2) {
+            Some(e) if !none(e) => Some(self.expr(e)?),
+            _ => None,
+        };
+        let member = match args.get(4) {
+            Some(e) if !none(e) => Some(self.expr(e)?),
+            _ => None,
+        };
+        let int = |v: &Val| match v {
+            Val::Int { t, .. } => Some(*t),
+            _ => None,
+        };
+        let at = match &at {
+            Some(v) => match int(v) {
+                Some(t) => Some(t),
+                None => return refuse(line, "a lock's index that is not an integer"),
+            },
+            None => None,
+        };
+        let member = match &member {
+            Some(v) => match int(v) {
+                Some(t) => Some(t),
+                None => return refuse(line, "a process's index that is not an integer"),
+            },
+            None => None,
+        };
+        let mut parts = Vec::new();
+        for k in 0..self.state.slots.len() {
+            let set = self.state.slots[k].set;
+            let shape = &self.world.procs[set];
+            if kind != 0 && shape.name != who {
+                continue;
+            }
+            if shape.symbolic {
+                return refuse(line, format!("who holds a lock or is inside an effect, asked of the set `{}` of symbolic size", shape.name));
+            }
+            let places: Vec<(u64, Option<String>)> = if kind == 2 {
+                shape.inside.get(&effect).map(|at| at.iter().map(|n| (*n, None)).collect()).unwrap_or_default()
+            } else {
+                shape.holding.get(&lock).cloned().unwrap_or_default()
+            };
+            let (pc, exists, index) = (self.state.slots[k].pc, self.state.slots[k].exists, self.state.slots[k].index);
+            for (n, local) in places {
+                let n = self.terms.bv(16, n);
+                let mut all = vec![exists, self.terms.eq(pc, n)];
+                if let (Some(at), Some(local)) = (at, &local) {
+                    let Some(Val::Int { t, .. }) = self.state.slots[k].locals.get(local).cloned() else {
+                        return refuse(line, format!("the index of `{lock}` that `{}` holds", shape.name));
+                    };
+                    let (t, a) = (self.terms.resize(t, 64, false), self.terms.resize(at, 64, false));
+                    all.push(self.terms.eq(t, a));
+                }
+                if let Some(m) = member {
+                    let (i, m) = (self.terms.resize(index, 64, false), self.terms.resize(m, 64, false));
+                    all.push(self.terms.eq(i, m));
+                }
+                parts.push(self.terms.and(&all));
+            }
+        }
         Ok(Val::Bool(self.terms.or(&parts)))
     }
 
