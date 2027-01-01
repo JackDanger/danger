@@ -1,0 +1,58 @@
+// A slice of a server, proved for every size: statements and a background merge share a semaphore
+// of executor lanes, each statement takes its partition's lock from an ascending array, and the
+// commit callback runs inline, under that partition's lock.
+//
+//   danger check examples/server_slice.dg     every schedule with NS = 2, NP = 2, LANES = 1
+//   danger prove examples/server_slice.dg     every claim for runs of every length and every
+//                                             NS, NP and LANES (LANES >= 1, NP >= 2)
+//
+// No lemma states the semaphore's accounting or the lock order. `danger prove` adds
+// `lanes_conserved` (free units plus the units each process holds is LANES) from the semaphore's
+// declaration, proves `capacity` from it, and settles `deadlock` for any number of processes,
+// partitions and lanes by the lock ranks of S6 (proofs/src/LockRanks.antt, `no_stuck_set`): every
+// wait here is for a leveled lock or for lanes. The merge is a daemon that loops for ever, so the
+// claims hold however often it runs.
+//
+// Try: take `parts[0 + 1]` before `parts[0]` in the merge (a compile error that names the order),
+// or `acquire lanes` around `lock part` (the level order refuses it).
+variant lost_install;
+
+param NS: usize = 2;
+param NP: usize = 2;
+param LANES: u64 = 1;
+model { constraint LANES >= 1; constraint NP >= 2; }
+
+shared parts: [Mutex<u64>; NP] level 50 ascending = [0; NP];
+shared lanes: Semaphore level 40 = LANES;
+shared installed: Mutex<u64> level 20 = 0;
+
+events keeper capacity 2;
+callback on_commit on keeper {
+    lock n = installed { *n += 1; }
+}
+
+proc statement[i in 0..NS] {
+    lock part = parts[i % NP] {
+        acquire lanes { *part = 1; }
+        if !(lost_install && i == 0) {
+            fire on_commit inline;
+        }
+    }
+}
+
+proc merge daemon {
+    loop {
+        lock a = parts[0] {
+            lock b = parts[0 + 1] {
+                acquire lanes { *a = 2; *b = 2; }
+            }
+        }
+    }
+}
+
+invariant counted: (0..NS).filter(|i| statement[*i].done()).count() as u64 <= *installed as u64;
+invariant capacity: *lanes <= LANES;
+invariant installs: *installed as u64 <= NS as u64;
+
+expect [] => pass;
+expect [lost_install] => violates counted;

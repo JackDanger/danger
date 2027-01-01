@@ -149,6 +149,7 @@ fn describe(name: &str) -> Option<&'static str> {
         "redo_log" => "A redo record that keeps a credit through a power failure",
         "s3_cleanup" => "A sweep that goes on after a failure",
         "schedule" => "Depth and work of a bounded fanout, with a serial variant",
+        "server_slice" => "Lanes, partition locks and an inline callback, proved for every size",
         "stale_generation" => "A late release of a lock, replayed from a log",
         "termination" => "Distributed termination detection",
         "three_counters" => "A search too large for memory (16 million states)",

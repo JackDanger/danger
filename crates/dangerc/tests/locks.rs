@@ -317,3 +317,19 @@ fn the_lock_ranks_name_what_keeps_them_from_settling_deadlock() {
     let (_, out, err) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
     assert!(!out.contains("no_stuck_set"), "{out}{err}");
 }
+
+#[test]
+fn the_server_slice_is_proved_for_every_size_from_its_saved_proof() {
+    let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let file = scratch("server_slice.dg", &std::fs::read_to_string(home.join("server_slice.dg")).unwrap());
+    std::fs::copy(home.join("server_slice.proof"), file.with_extension("proof")).unwrap();
+    let (code, out, err) = run(&["prove", file.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    for said in [
+        "invariant `counted`: proved for runs of every length and every NS, NP, LANES",
+        "invariant `capacity`: proved for runs of every length and every NS, NP, LANES where LANES >= 1 and NP >= 2",
+        "`deadlock`: no set of processes waits for one another, for any number of processes, elements and units where LANES >= 1",
+    ] {
+        assert!(out.contains(said), "{said} in {out}");
+    }
+}

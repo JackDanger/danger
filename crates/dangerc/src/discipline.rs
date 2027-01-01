@@ -368,28 +368,7 @@ pub fn ranked(program: &Program) -> std::result::Result<Vec<String>, (u32, Strin
         if proc.mailbox.is_some() {
             return Err((proc.line, format!("`{}` has a mailbox: a `receive` waits for a message, which is no lock", proc.name)));
         }
-        let mut found: std::result::Result<(), (u32, String)> = Ok(());
-        let mut walk_all = |body: &[Stmt]| {
-            crate::ast::walk(body, &mut |st| {
-                if found.is_err() {
-                    return;
-                }
-                match &st.kind {
-                    StmtKind::Receive { .. } => found = Err((st.line, "a `receive` waits for a message, which is no lock".into())),
-                    StmtKind::OpStmt(crate::ast::Op::Load { until: Some(_), .. }) | StmtKind::Assign { op: crate::ast::Op::Load { until: Some(_), .. }, .. } => {
-                        found = Err((st.line, "a `load .. until` waits for a value, which is no lock".into()))
-                    }
-                    StmtKind::Let { rhs: Rhs::Op(crate::ast::Op::Load { until: Some(_), .. }), .. } => found = Err((st.line, "a `load .. until` waits for a value, which is no lock".into())),
-                    StmtKind::Lock { guard, lock, until: Some(_), .. } if !guard.starts_with(ACQUIRE) => {
-                        let what = if spec(lock) { "an effect that `waits`" } else { "a `lock .. until`" };
-                        found = Err((st.line, format!("{what} waits for a condition on `{lock}`, which no rank orders")));
-                    }
-                    _ => {}
-                }
-            });
-        };
-        walk_all(&proc.body);
-        found?;
+        waits(program, proc, &proc.body, 0)?;
         // Each lock that takes a semaphore's units, with the units its local holds. Found by name, since
         // the prover's copy of the program has split the block that `acquire` wrote.
         let mut units_of: BTreeMap<String, Tokens> = BTreeMap::new();
@@ -434,6 +413,48 @@ pub fn ranked(program: &Program) -> std::result::Result<Vec<String>, (u32, Strin
     needs.sort();
     needs.dedup();
     Ok(needs)
+}
+
+/// The waits of `body` that are not for a lock or for units, where `held` locks and semaphores are
+/// held around it. A `daemon` may wait for a condition while it holds nothing, as the host's own
+/// threads wait for work or a tick: it blocks nobody, and a daemon that waits for ever is no deadlock.
+fn waits(program: &Program, proc: &crate::ast::Proc, body: &[Stmt], mut held: usize) -> std::result::Result<(), (u32, String)> {
+    use crate::ast::Op;
+    let spec = |lock: &str| program.effects.iter().any(|e| e.spec == lock);
+    for st in body {
+        match &st.kind {
+            StmtKind::Receive { .. } => return Err((st.line, "a `receive` waits for a message, which is no lock".into())),
+            StmtKind::OpStmt(Op::Load { until: Some(_), .. }) | StmtKind::Assign { op: Op::Load { until: Some(_), .. }, .. } | StmtKind::Let { rhs: Rhs::Op(Op::Load { until: Some(_), .. }), .. } => {
+                return Err((st.line, "a `load .. until` waits for a value, which is no lock".into()))
+            }
+            StmtKind::Lock { guard, lock, until: Some(_), .. } if !guard.starts_with(ACQUIRE) => {
+                let what = if spec(lock) { "an effect that `waits`" } else { "a `lock .. until`" };
+                if !proc.daemon {
+                    return Err((st.line, format!("{what} waits for a condition on `{lock}`, which no rank orders, in `{}`, which is no daemon", proc.name)));
+                }
+                if held > 0 {
+                    return Err((st.line, format!("{what} waits for a condition on `{lock}` while `{}` holds a lock or units", proc.name)));
+                }
+            }
+            _ => {}
+        }
+        // The units an `acquire` takes are held until the lock that gives them back.
+        if let StmtKind::Lock { guard, .. } = &st.kind {
+            if guard.starts_with(ACQUIRE) {
+                held += 1;
+            } else if guard.starts_with(RELEASE) {
+                held = held.saturating_sub(1);
+            }
+        }
+        let inner = match &st.kind {
+            StmtKind::Lock { guard, .. } if !guard.starts_with(ACQUIRE) && !guard.starts_with(RELEASE) => held + 1,
+            _ => held,
+        };
+        for child in st.children() {
+            waits(program, proc, child, inner)?;
+        }
+    }
+    Ok(())
 }
 
 /// The units local of the `acquire` numbered `n`.

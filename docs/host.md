@@ -307,6 +307,14 @@ interleavings of its own. A model without any host form is not changed at all.
   machine's handlers still name their thread with `me`, which the prover refuses. Timers are packed
   in 32 bits of a word, so a proof over every value of a `D` in `for D` needs `constraint D < 4294967296;`
   or smaller.
+- **Proved for every size.** `examples/server_slice.dg` has statements and a looping merge daemon
+  that share a semaphore of lanes, an ascending array of partition locks and a callback fired inline
+  under a partition's lock. `danger prove` proves its invariants and the semaphore's
+  `lanes_conserved` for every `NS`, `NP` and `LANES`, and `deadlock` by the lock ranks, with no lemma.
+  A condition wait with a backstop timer is proved to stay timed with a lemma over `CV.timed(P)`, but
+  its `NAME_lost_wakeup` is not yet inductive: the facts about the packed host word that it needs are
+  not ones the prover finds, so it is checked over the model's values only. A clock in a model whose
+  process sets are sized by params is refused, since the clock's helpers loop over every thread.
 - **Native builds.** The clock is `#[model]`: in a native build timers never fire, and `sleep` and
   timed waits wait for a notify alone. The other forms build natively as the locks and loops they
   expand to, which is a model of the C++, not a replacement for it.

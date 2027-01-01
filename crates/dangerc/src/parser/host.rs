@@ -255,8 +255,13 @@ impl Host {
         self.clock.is_some() || !self.cvs.is_empty()
     }
 
-    /// The number of threads, as an expression: every user thread, then the host's own.
+    /// The number of threads, as an expression: every user thread, then the host's own. Their words
+    /// are for `sleep` and `wait`, which need the clock: without it there are none, and the array's
+    /// length is the same for every number of threads.
     fn threads(&self) -> String {
+        if !self.needs_clock() {
+            return "(0)".into();
+        }
         let mut parts: Vec<String> = self.sizes.clone();
         parts.push(format!("{}", usize::from(self.needs_clock()) + self.tasks.len() + self.events.len()));
         for (k, pool) in self.pools.iter().enumerate() {
@@ -337,6 +342,11 @@ impl Host {
             }
             _ => None,
         }
+    }
+
+    /// Whether the host array's length is a sum of literals, which a `const` may hold.
+    fn literal_len(&self) -> bool {
+        crate::lexer::lex(&self.len()).is_ok_and(|all| all.iter().all(|t| !t.is_ident()))
     }
 
     fn me(&self) -> String {
@@ -795,7 +805,7 @@ impl Host {
             };
         }
         if let Some(c) = self.cv(name) {
-            return (what == "waiters").then(|| format!("__host_waiters(&__host, {}, {c})", self.threads()));
+            return (what == "waiters").then(|| format!("__host_waiters(&__host{}, {}, {c})", if self.literal_len() { "" } else { "[..]" }, self.threads()));
         }
         if let Some(p) = self.pool(name) {
             let w = self.pool_word(p);
@@ -1005,8 +1015,15 @@ impl Host {
         let len = self.len();
         let ntasks = self.tasks.len();
         let mut s = String::new();
-        writeln!(s, "const __HOST_LEN: usize = {len};\nshared __host: Mutex<[u64; __HOST_LEN]> level 0 = [0; __HOST_LEN];").unwrap();
-        s.push_str(HELPERS);
+        // With sizes that are literals the helpers take the array by its type, which the prover reads.
+        // A param differs between builds, so no `const` may read one: then they take a slice.
+        if self.literal_len() {
+            writeln!(s, "const __HOST_LEN: usize = {len};\nshared __host: Mutex<[u64; __HOST_LEN]> level 0 = [0; __HOST_LEN];").unwrap();
+            s.push_str(HELPERS);
+        } else {
+            writeln!(s, "shared __host: Mutex<[u64; {len}]> level 0 = [0; {len}];").unwrap();
+            s.push_str(&HELPERS.replace("[u64; __HOST_LEN]", "[u64]"));
+        }
         if self.needs_clock() {
             writeln!(
                 s,
