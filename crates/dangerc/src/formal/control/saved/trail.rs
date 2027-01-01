@@ -14,7 +14,7 @@ use super::super::eval::Kind;
 /// The work of a question that is worth an entry. What a question needs is found by one counterexample after
 /// another, each of which is asked for again by every check that has no entry. Less than this makes files longer
 /// and checks no faster.
-const COSTLY: u64 = 3_000;
+pub const COSTLY: u64 = 3_000;
 /// The only way of a question that nothing settled.
 const OPEN: u32 = 64;
 /// The most entries of a file.

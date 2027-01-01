@@ -979,6 +979,7 @@ Run `danger prove lock.dg --fresh` to write the file again after an upgrade of `
 finds facts that are quicker to check. `trail { .. }` at the end says, in letters that only `danger` reads, which
 hypotheses each question needed, but for the smallest. A check starts from those and asks the solver all the same, so a wrong
 trail costs time and proves nothing. After an edit it still serves the questions that the edit does not reach.
+It also names the measure that proves a `leads_to` or an `eventually`, which a check then proves without looking for one.
 `solver "z3 5.5.0";` names the solver that checked the
 proofs below it, and `--check` warns when it runs another one.
 

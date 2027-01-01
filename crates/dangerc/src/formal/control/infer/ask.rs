@@ -182,7 +182,7 @@ impl Search<'_, '_> {
         found
     }
 
-    fn traced(&self, name: trail::Name, like: Option<usize>, work: u64, (how, verdict): (&str, Verdict)) {
+    pub(super) fn traced(&self, name: trail::Name, like: Option<usize>, work: u64, (how, verdict): (&str, Verdict)) {
         if trail::is_costly(work) && super::super::solver::tracing() {
             eprintln!("danger prove: question {:08x} of `{}`, {how}: {verdict:?}, {work} units", name.short(), like.map_or("a line", |g| self.goals[g].name));
         }

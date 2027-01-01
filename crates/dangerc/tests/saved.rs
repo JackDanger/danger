@@ -643,6 +643,29 @@ fn a_search_gives_the_integers_little_time_for_a_division() {
     assert!(code == Some(0) && quick == 0, "{code:?}, {quick} quick questions");
 }
 
+/// A file says which measure proves that an answer comes, so a check does not look for one. It is only a hint: once
+/// nobody has to let the process go on that brings the answer, the same file proves nothing of the kind.
+#[test]
+fn a_check_takes_the_measure_from_its_file_and_proves_it_again() {
+    let source = "shared asked: u64 = 0;\nshared done: u64 = 0;\nproc asks { store asked = 1; label out; }\n\
+        proc serves daemon { loop { load asked until |a| a == 1; store done = 1; } }\n\
+        invariant small: done <= 1;\nproperty answered: asked == 1 leads_to done == 1;\n";
+    let dir = Dir::new("measure", source);
+    let run = |how: &str, place: &str| {
+        let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", how]).env("DANGER_SHARED_DIR", dir.0.join(place)).env("DANGER_TARGET_DIR", dir.0.join(format!("{place}-target"))).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let (said, trace) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+        (said.contains("`answered`: proved for runs of every length"), trace.contains("of `a line`, as the file says: Unsat"), said)
+    };
+    let (proved, _, said) = run("--fresh", "first");
+    assert!(proved, "{said}");
+    let (proved, told, said) = run("--check", "second");
+    assert!(proved && told, "{told} {said}");
+    dir.write("m.dg", &source.replace("serves daemon", "serves daemon unfair"));
+    let (proved, told, said) = run("--check", "third");
+    assert!(!proved && !told, "{told} {said}");
+}
+
 /// The search for a long run that contradicts a fact took four fifths of the work here, for facts that a later attempt
 /// proves.
 #[test]

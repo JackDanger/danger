@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use super::super::facts::{view, Shape, View};
 use super::super::saved::run::leaves;
+use super::super::saved::trail::{self, Needed, Part};
 use super::super::saved::written::hidden;
 use super::super::solver::{Halt, Verdict};
 use super::super::steps::{Stop, Transition, LATE};
@@ -44,6 +45,7 @@ const AT_ONCE: usize = 16;
 const NUMBERS: usize = 6;
 
 /// The slots that a table treats alike.
+#[derive(Clone)]
 struct Group {
     set: usize,
     slots: Vec<usize>,
@@ -336,10 +338,26 @@ impl Search<'_, '_> {
         let able = self.able();
         let cleans = self.clean_specs();
         let (mut groups, words) = self.compared();
+        let name = self.measured_by(&groups, &words, &able, overflow);
+        let every = groups.clone();
+        if let Some(needed) = trail::ask(name) {
+            let channels = self.channels();
+            let there = |h: &ReceiveHelper| channels.contains(&(h.receiver, h.sender, h.family));
+            if let Some((levels, helpers, recv_helpers)) = read(&needed, &every, &words, cleans.len()).filter(|read| read.2.iter().all(there)) {
+                let waits_facts = self.waits_facts(known, overflow)?;
+                let work = self.meter.spent();
+                if matches!(self.falls(known, overflow, &every, &able, (&levels, &helpers, &recv_helpers), &cleans, &waits_facts, AT_ONCE)?, Falls::Always) {
+                    let work = (self.meter.spent() - work).max(trail::COSTLY);
+                    self.traced(name, None, work, ("as the file says", Verdict::Unsat));
+                    self.meter.note((name, needed, work));
+                    return Ok(None);
+                }
+            }
+        }
         let Some(sample) = self.sample(&mut groups, &able, &words, &cleans)? else { return Ok(Some("no small instance shows how the answer comes".to_owned())) };
         let waits_facts = self.waits_facts(known, overflow)?;
         if sample.at.is_empty() {
-            let never = matches!(self.falls(known, overflow, &groups, &able, (&[], &[], &[]), &cleans, &waits_facts)?, Falls::Always);
+            let never = matches!(self.falls(known, overflow, &groups, &able, (&[], &[], &[]), &cleans, &waits_facts, FIRST)?, Falls::Always);
             return Ok((!never).then(|| "no small run asks for an answer".to_owned()));
         }
         let mut last = "in small instances no simple measure falls until the answer comes".to_owned();
@@ -381,9 +399,14 @@ impl Search<'_, '_> {
                     }
                     break;
                 }
-                let answer = self.falls(known, overflow, &groups, &able, (&levels, &helpers, &recv_helpers), &cleans, &waits_facts)?;
+                let answer = self.falls(known, overflow, &groups, &able, (&levels, &helpers, &recv_helpers), &cleans, &waits_facts, FIRST)?;
                 match answer {
-                    Falls::Always => return Ok(None),
+                    Falls::Always => {
+                        if let Some(needed) = written(&levels, &helpers, &recv_helpers, &groups, &every, &words) {
+                            self.meter.note((name, needed, u64::MAX));
+                        }
+                        return Ok(None);
+                    }
                     Falls::NoHelper => {
                         last = "nothing shows that some process can go on that brings the answer nearer".to_owned();
                         if sizes.0 > 0 && levels.len() < LEVELS && drain_retries < 4 {
@@ -429,6 +452,15 @@ impl Search<'_, '_> {
             }
         }
         Ok(Some(last))
+    }
+
+    /// What a file calls the question which measure proves that the answer comes.
+    fn measured_by(&mut self, groups: &[Group], words: &[Counter], able: &[T], overflow: Overflow) -> trail::Name {
+        let steps = self.system.transitions.iter().flat_map(|t| t.when.iter().copied().chain([t.next.slots[t.slot].pc]));
+        let atoms = groups.iter().flat_map(|g| g.atoms.iter().flatten().copied());
+        let all: Vec<T> = steps.chain(atoms).chain(words.iter().map(|c| c.word)).chain(able.iter().copied()).chain(self.system.promise_answers).chain(self.system.promise_asks).collect();
+        let prints: Vec<u64> = all.iter().map(|t| self.prints.of(&self.terms, *t)).collect();
+        prints.into_iter().fold(trail::Name::of(all.len()).and(u64::from(overflow == Overflow::Excluded)), trail::Name::and)
     }
 
     /// For each slot, whether its process can step.
@@ -1646,6 +1678,37 @@ impl Search<'_, '_> {
         out
     }
 
+    /// Each process that may help by receiving, with who sends to it and what. Both are one process each.
+    fn channels(&self) -> Vec<(usize, usize, usize)> {
+        let system = self.system;
+        let mut ch = Vec::new();
+        for (r, rs) in system.state.slots.iter().enumerate() {
+            if system.world.procs[rs.set].symbolic || !system.fair[rs.set] {
+                continue;
+            }
+            for (f, fam) in system.world.mail.families.iter().enumerate() {
+                if !fam.signed || fam.to != rs.set {
+                    continue;
+                }
+                let has_trk = system
+                    .world
+                    .mail
+                    .tracked
+                    .iter()
+                    .any(|t| (t.family, t.seen, t.keep.as_slice()) == (f, super::super::mail::Seen::Waiting, &[0, 1, 2]));
+                if !has_trk {
+                    continue;
+                }
+                for (s, ss) in system.state.slots.iter().enumerate() {
+                    if !system.world.procs[ss.set].symbolic && fam.senders.contains(&ss.set) {
+                        ch.push((r, s, f));
+                    }
+                }
+            }
+        }
+        ch
+    }
+
     /// Every state of small instances in which an answer is due.
     fn sample(&mut self, groups: &mut [Group], able: &[T], words: &[Counter], cleans: &[CleanSpec]) -> Result<Option<Sample>, Halt> {
         let system = self.system;
@@ -1671,34 +1734,7 @@ impl Search<'_, '_> {
                 Some((ht, st, fam, key))
             })
             .collect();
-        let channels: Vec<(usize, usize, usize)> = {
-            let mut ch = Vec::new();
-            for (r, rs) in system.state.slots.iter().enumerate() {
-                if system.world.procs[rs.set].symbolic || !system.fair[rs.set] {
-                    continue;
-                }
-                for (f, fam) in system.world.mail.families.iter().enumerate() {
-                    if !fam.signed || fam.to != rs.set {
-                        continue;
-                    }
-                    let has_trk = system
-                        .world
-                        .mail
-                        .tracked
-                        .iter()
-                        .any(|t| (t.family, t.seen, t.keep.as_slice()) == (f, super::super::mail::Seen::Waiting, &[0, 1, 2]));
-                    if !has_trk {
-                        continue;
-                    }
-                    for (s, ss) in system.state.slots.iter().enumerate() {
-                        if !system.world.procs[ss.set].symbolic && fam.senders.contains(&ss.set) {
-                            ch.push((r, s, f));
-                        }
-                    }
-                }
-            }
-            ch
-        };
+        let channels = self.channels();
         let channel_maps: Vec<(T, T, u64, T)> = channels
             .iter()
             .filter_map(|&(r, s, f)| {
@@ -2248,8 +2284,13 @@ impl Search<'_, '_> {
         (levels, helpers, recv_helpers): (&[Level], &[Helpers], &[ReceiveHelper]),
         cleans: &[CleanSpec],
         waits_facts: &[T],
+        mut at_once: usize,
     ) -> Result<Falls, Halt> {
         let system = self.system;
+        // Nobody has to let any other process go on.
+        if helpers.iter().any(|h| !system.fair[groups[h.group].set]) {
+            return Ok(Falls::NoHelper);
+        }
         let state = view(&self.terms, &system.state);
         let vars = leaves(&state, &state, &system.state);
         let due = state.globals[LATE].0;
@@ -2415,7 +2456,7 @@ impl Search<'_, '_> {
             .collect();
         let mine = |t: &&Transition| system.world.me.as_ref().is_some_and(|(me, _)| slots[t.slot].index == *me);
         let steps: Vec<&Transition> = system.transitions.iter().chain(system.mirrored.iter().filter(mine)).collect();
-        let (mut asks, mut at_once): (Vec<Ask>, usize) = (Vec::new(), FIRST);
+        let mut asks: Vec<Ask> = Vec::new();
         for (nth, &step) in steps.iter().enumerate() {
             let after = leaves(&state, &view(&self.terms, &step.next), &step.next);
             let mut into: HashMap<T, T> = HashMap::new();
@@ -2754,6 +2795,100 @@ impl Search<'_, '_> {
         self.solvers.lock().unwrap().push(z3);
         Ok(free)
     }
+}
+
+/// A measure as a file keeps it: one number after another, which the places of a part add up. `every` has the
+/// comparisons of `groups` and more, since those that count are not known before small instances are looked at.
+fn written(levels: &[Level], helpers: &[Helpers], recv_helpers: &[ReceiveHelper], groups: &[Group], every: &[Group], words: &[Counter]) -> Option<Needed> {
+    let atoms = |group: usize, atoms: &[usize]| -> Option<Vec<u64>> {
+        let place = |a: &usize| every[group].atoms.iter().position(|t| *t == groups[group].atoms[*a]).map(|a| a as u64);
+        std::iter::once(Some(atoms.len() as u64)).chain(atoms.iter().map(place)).collect()
+    };
+    let mut out = vec![levels.len() as u64];
+    for level in levels {
+        match level {
+            Level::Word(t, counts) => {
+                let word = words.iter().position(|c| c.word == *t && c.slot == counts.as_ref().map(|c| c.0))?;
+                out.extend([0, word as u64]);
+                if let Some((_, places)) = counts {
+                    out.push(places.len() as u64);
+                    out.extend(places);
+                }
+            }
+            Level::Table(table) => {
+                out.extend([1, table.group as u64]);
+                out.extend(atoms(table.group, &table.atoms)?);
+                out.push(table.ranks.len() as u64);
+                out.extend(table.ranks.iter().flat_map(|(at, rank)| [at.0, at.1, *rank]));
+            }
+            Level::Clean(spec) => out.extend([2, *spec as u64]),
+        }
+    }
+    out.push(helpers.len() as u64);
+    for h in helpers {
+        out.push(h.group as u64);
+        out.extend(atoms(h.group, &h.atoms)?);
+        out.push(h.places.len() as u64);
+        out.extend(h.places.iter().flat_map(|at| [at.0, at.1]));
+    }
+    out.push(recv_helpers.len() as u64);
+    for h in recv_helpers {
+        out.extend([h.receiver, h.sender, h.family, h.return_ranks.len()].map(|n| n as u64));
+        out.extend(h.return_ranks.iter().flat_map(|(at, rank)| [*at, *rank]));
+    }
+    let mut next = 0u32;
+    let places = out.into_iter().map(|n| {
+        let place = next.checked_add(u32::try_from(n).ok()?)?;
+        next = place.checked_add(1)?;
+        Some(place)
+    });
+    Some(Needed { parts: vec![Part { way: 0, places: places.collect::<Option<_>>()? }] })
+}
+
+/// What [`written`] wrote. Nothing if it names what is not there, as a file may. Whether the measure proves anything is
+/// for the solver to say.
+#[allow(clippy::type_complexity)]
+fn read(needed: &Needed, groups: &[Group], words: &[Counter], cleans: usize) -> Option<(Vec<Level>, Vec<Helpers>, Vec<ReceiveHelper>)> {
+    let [Part { way: 0, places }] = &needed.parts[..] else { return None };
+    let mut next = 0;
+    let mut left = places.iter().map(|place| {
+        let n = place - next;
+        next = place + 1;
+        u64::from(n)
+    });
+    let mut number = || left.next();
+    let below = |n: u64, most: usize| usize::try_from(n).ok().filter(|n| *n < most);
+    let atoms = |number: &mut dyn FnMut() -> Option<u64>, group: usize| -> Option<Vec<usize>> { (0..below(number()?, 3)?).map(|_| below(number()?, groups[group].atoms.len())).collect() };
+    // No location and no rank is larger.
+    let short = |n: u64| Some(n).filter(|n| *n <= u64::from(u16::MAX));
+    let mut levels = Vec::new();
+    for _ in 0..number()? {
+        levels.push(match number()? {
+            0 => {
+                let counter = words[below(number()?, words.len())?];
+                let places = counter.slot.map(|slot| Some((slot, (0..number()?).map(|_| short(number()?)).collect::<Option<_>>()?)));
+                Level::Word(counter.word, if counter.slot.is_some() { Some(places??) } else { None })
+            }
+            1 => {
+                let group = below(number()?, groups.len())?;
+                let atoms = atoms(&mut number, group)?;
+                Level::Table(Table { group, atoms, ranks: (0..number()?).map(|_| Some(((short(number()?)?, number()?), short(number()?)?))).collect::<Option<_>>()? })
+            }
+            2 => Level::Clean(below(number()?, cleans)?),
+            _ => return None,
+        });
+    }
+    let mut helpers = Vec::new();
+    for _ in 0..number()? {
+        let group = below(number()?, groups.len())?;
+        helpers.push(Helpers { group, atoms: atoms(&mut number, group)?, places: (0..number()?).map(|_| Some((short(number()?)?, number()?))).collect::<Option<_>>()? });
+    }
+    let mut recv_helpers = Vec::new();
+    for _ in 0..number()? {
+        let (receiver, sender, family) = (number()? as usize, number()? as usize, number()? as usize);
+        recv_helpers.push(ReceiveHelper { receiver, sender, family, return_ranks: (0..number()?).map(|_| Some((short(number()?)?, short(number()?)?))).collect::<Option<_>>()? });
+    }
+    number().is_none().then_some((levels, helpers, recv_helpers))
 }
 
 /// Leaves one of the comparisons that say the same in every state, and none that never changes.
@@ -3358,7 +3493,37 @@ impl Goes {
 
 #[cfg(test)]
 mod tests {
-    use super::heights;
+    use super::*;
+
+    #[test]
+    fn a_measure_reads_back_as_it_was_written_and_nothing_else_does() {
+        let group = |atoms: &[T]| Group { set: 0, slots: vec![0], atoms: atoms.iter().map(|t| vec![*t]).collect(), priority: 0 };
+        // The comparisons that count are the last two of three.
+        let (every, groups) = ([group(&[5, 6, 7]), group(&[8])], [group(&[6, 7]), group(&[8])]);
+        let words = [Counter { word: 3, slot: None, tier: 0 }, Counter { word: 4, slot: Some(0), tier: 0 }];
+        let levels = [
+            Level::Word(4, Some((0, BTreeSet::from([2, 9])))),
+            Level::Table(Table { group: 0, atoms: vec![0, 1], ranks: BTreeMap::from([((1, 0), 4), ((1, 3), 0)]) }),
+            Level::Word(3, None),
+            Level::Clean(1),
+        ];
+        let helpers = [Helpers { group: 1, atoms: vec![0], places: BTreeSet::from([(0, 1), (7, 0)]) }];
+        let receives = [ReceiveHelper { receiver: 1, sender: 0, family: 2, return_ranks: BTreeMap::from([(3, 0), (4, 1)]) }];
+        let needed = written(&levels, &helpers, &receives, &groups, &every, &words).unwrap();
+        let (l, h, r) = read(&needed, &every, &words, 2).unwrap();
+        let said = format!("{levels:?}{helpers:?}{receives:?}").replacen("atoms: [0, 1]", "atoms: [1, 2]", 1);
+        assert_eq!(format!("{l:?}{h:?}{r:?}"), said);
+        assert!(read(&needed, &every, &words, 1).is_none() && read(&needed, &every, &words[..1], 2).is_none() && read(&needed, &groups[..1], &words, 2).is_none());
+        let places = &needed.parts[0].places;
+        let of = |places: Vec<u32>| Needed { parts: vec![Part { way: 0, places }] };
+        for k in 0..places.len() {
+            assert!(read(&of(places[..k].to_vec()), &every, &words, 2).is_none(), "{k}");
+            let far: Vec<u32> = places.iter().enumerate().map(|(n, p)| if n < k { *p } else { p + 70_000 }).collect();
+            let _ = read(&of(far), &every, &words, 2);
+        }
+        assert!(read(&of([places.clone(), vec![places[places.len() - 1] + 1]].concat()), &every, &words, 2).is_none());
+        assert!(read(&Needed::default(), &every, &words, 2).is_none());
+    }
 
     #[test]
     fn a_cycle_counts_as_one_place() {
