@@ -379,6 +379,12 @@ Where one does not hold yet, the gap is a request below.
   took 3.6 to 13 times as long as with Z3 at `472e03ef9` (in CPU seconds, 729 where Z3 took 56.8, 515 (118.9) and 108 (29.9)) take
   74.2, 24.5 and 18.2 at `1727026b7`, and 36.9, 15.6 and 17.6 since `942d007e2` divides numbers of more than 128 bits a limb at
   a time and reduces sums and products of fractions as GMP does. What is left of their time is mostly pivots in `check_real`.
+- **Prove `deadlock` for a large spec whose actions are always enabled, or say the limit was spent.** In a 380 KB spec (`stage_refine_full.dg`,
+  `--spec StageRefine`) the lone action `round` has no `when`, yet `prove` warns "`deadlock` is not proved: nothing shows that some process can
+  step while a `round(1, 1, 0, 0)` waits"; with `round` deleted, every claim proves (`stage_refine_without_round.dg`; `staged_copy_full.dg` is alike).
+  I guess a work limit is spent silently. `accept deadlock: "..."` is refused in a `spec` ("expected `var`, `action`, ..."), and a lemma that `round` is
+  always enabled does not help. Not minimized: arrays of 64 and 120 chained step calls in one action prove `deadlock`. Files: `tmp/astra-concurrency/bm-work/upstream-repro/` of the SMT repo. Done when `deadlock` proves, or names the limit, and a spec may `accept deadlock`.
+
 ### Records and lints
 
 - **Ask the guards of the MIR explorer.** `danger check` reports an invariant `!G || C`, a
