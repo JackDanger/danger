@@ -780,7 +780,7 @@ fn collect_proofs(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(),
 }
 
 /// How often a run that says nothing of itself names its elapsed time.
-const BEAT: Duration = Duration::from_secs(30);
+const BEAT: Duration = Duration::from_secs(10);
 
 /// One line every `cadence`, until the surrounding run ends, naming what is
 /// still going: a run that says nothing on stdout is easy to read as lost,
@@ -1034,12 +1034,27 @@ impl Explore<'_> {
         // The explorer says nothing on stdout until it hands over its report,
         // and a large model keeps it there for minutes (dz-port's deltazippy.dg
         // was silent after 90 s and still going). A beat every so often keeps
-        // a caller with a merged log from reading the run as lost, and points
-        // at the bound that would end it with a verdict of its own.
-        let beat = Heartbeat::started("mir explorer", BEAT, self.stream, Box::new(|line| eprintln!("{line}")));
+        // a caller with a merged log from reading the run as lost, names the
+        // elapsed time, and carries the bound that would end it with a
+        // verdict of its own: the run's `--max-states`, or none.
+        let what = match self.cap() {
+            Some(n) => format!("mir explorer, capped at {n} states,"),
+            None => "mir explorer, with no state cap,".to_owned(),
+        };
+        let beat = Heartbeat::started(&what, BEAT, self.stream, Box::new(|line| eprintln!("{line}")));
         let output = host.run(self.build_script()?, if self.stream { Capture::Stdout } else { Capture::Both })?;
         drop(beat);
         Ok(output.into())
+    }
+
+    /// The `--max-states` bound of the run, from the options the caller passed through.
+    fn cap(&self) -> Option<&str> {
+        self.passthrough
+            .iter()
+            .position(|a| a == "--max-states")
+            .and_then(|at| self.passthrough.get(at + 1))
+            .map(String::as_str)
+            .or_else(|| self.passthrough.iter().find_map(|a| a.strip_prefix("--max-states=")))
     }
 
     pub(crate) fn run_cases(&self, cases: &[crate::cli::report::Case]) -> Result<CheckResults, String> {
@@ -1261,7 +1276,7 @@ mod tests {
         {
             let said = Arc::clone(&said);
             let beat = Heartbeat::started(
-                "mir explorer",
+                "mir explorer, with no state cap,",
                 Duration::from_millis(20),
                 true,
                 Box::new(move |line| {
@@ -1274,7 +1289,7 @@ mod tests {
         let lines = said.lock().unwrap();
         assert!(lines.len() >= 2 && lines.len() <= 4, "{lines:?}");
         assert!(
-            lines[0].contains("mir explorer still running")
+            lines[0].contains("mir explorer, with no state cap, still running")
                 && lines[0].contains("its report arrives only when it ends"),
             "{lines:?}"
         );
@@ -1292,6 +1307,33 @@ mod tests {
         let begun = Instant::now();
         drop(Heartbeat::started("mir explorer", Duration::from_secs(600), true, Box::new(|_| {})));
         assert!(begun.elapsed() < Duration::from_secs(60), "{:?}", begun.elapsed());
+    }
+
+    /// The beat names the bound the run is under: the `--max-states` the caller passed
+    /// through, as two words or with `=`, or none.
+    #[test]
+    fn the_beat_carries_the_bound_the_run_is_under() {
+        fn cap_of(passthrough: &[&str]) -> Option<String> {
+            let owned: Vec<String> = passthrough.iter().map(|s| s.to_string()).collect();
+            let explored = Explore {
+                source: Path::new("model.dg"),
+                project_root: None,
+                crate_name: "model",
+                danger_model: true,
+                unwinds: false,
+                edition: "2021",
+                variants: &[],
+                model: None,
+                spec: None,
+                fine: false,
+                passthrough: &owned,
+                stream: true,
+            };
+            explored.cap().map(str::to_owned)
+        }
+        assert_eq!(cap_of(&["--max-states", "50000"]).as_deref(), Some("50000"));
+        assert_eq!(cap_of(&["--max-states=30000"]).as_deref(), Some("30000"));
+        assert_eq!(cap_of(&["--replay", "0"]), None);
     }
 
     /// A captured or JSON run keeps its wait silent.

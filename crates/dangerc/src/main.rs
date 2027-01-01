@@ -109,6 +109,8 @@ struct Invocation {
     quick: bool,
     list: bool,
     json: bool,
+    /// `--quiet-mir`: the MIR explorer's stderr beats are not wanted this run.
+    quiet_mir: bool,
     verbose: bool,
     watch: bool,
     on_host: bool,
@@ -247,6 +249,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         quick: false,
         list: false,
         json: false,
+        quiet_mir: false,
         verbose: false,
         watch: false,
         on_host: false,
@@ -341,6 +344,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--quick" => invocation.quick = true,
             "--list" => invocation.list = true,
             "--verbose" => invocation.verbose = true,
+            "--quiet-mir" => invocation.quiet_mir = true,
             "--watch" => invocation.watch = true,
             "--json" | "--brief" | "--sarif" => invocation.json = true,
             "--on-host" => invocation.on_host = true,
@@ -1400,7 +1404,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
             spec: None,
             fine: invocation.fine,
             passthrough: &invocation.passthrough,
-            stream: !invocation.json,
+            stream: !invocation.json && !invocation.quiet_mir,
         }
         .run()?;
         if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
@@ -3259,7 +3263,7 @@ fn drive_loaded_model_with_claims(
             spec: invocation.spec.as_deref(),
             fine: invocation.fine,
             passthrough: &invocation.passthrough,
-            stream: !invocation.json,
+            stream: !invocation.json && !invocation.quiet_mir,
         }
         .run()?;
         if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }

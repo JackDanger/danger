@@ -821,10 +821,11 @@ A model that draws many states keeps both explorers there for minutes
 without a word on stdout (`peterson.dg` with the MIR explorer was past
 130,000 states after 5 minutes), because the explorer prints its report
 only once the run has ended. `danger check` names the wait on its own:
-every 30 s it prints `mir explorer still running (Ns)` on stderr until
-the run ends. To end in a verdict instead of waiting the model out, bound
+every 10 s it prints `mir explorer still running (Ns)` on stderr until
+the run ends, with the state cap the run is under (`-- --max-states N`
+or none). To end in a verdict instead of waiting the model out, bound
 the search after `--`: `-- --max-states N` reaches the bound and answers
-`RESULT: INCOMPLETE, N states`.
+`RESULT: INCOMPLETE, N states`. `--quiet-mir` stills the beats.
 
 ```sh
 # Explore a .dg file with the MIR explorer instead of the prototype interpreter

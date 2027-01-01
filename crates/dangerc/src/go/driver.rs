@@ -1075,6 +1075,7 @@ fn make_model_invocation(
         quick,
         list,
         json,
+        quiet_mir: false,
         verbose,
         watch: false,
         on_host: false,

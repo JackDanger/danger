@@ -190,9 +190,11 @@ Where one does not hold yet, the gap is a request below.
 - **Tell what a long MIR exploration has run before it ends.** On dz-port's deltazippy.dg
   `danger check --explorer mir` printed nothing for its first 12 minutes (peterson.dg: 130,000 states
   in 5 minutes, and past 12 minutes with no result), and the explorer says nothing on stdout until it
-  hands over its report, so `check` names only the elapsed time on stderr every 30 s and the verdict
-  comes at the end or at `-- --max-states N` (INCOMPLETE). Done when the explorer streams its own
-  state counts, and the bounds it runs under, on a fixed cadence of its own.
+  hands over its report, so `check` names the elapsed time and the bound on stderr every 10 s
+  (`mir explorer, capped at N states, still running (Ns)`, or `no state cap`), with `--quiet-mir` to
+  still it, and the verdict comes at the end or at `-- --max-states N` (INCOMPLETE). The state counts
+  are the explorer's to stream. Done when the explorer prints its own count in the same line, so it
+  reads `mir: 43,211 states in 130s (cap none)`.
 - **Finish pl.dg's insert scenario.** `--model insert --no-liveness` is past 37M states, at about 90 B a
   state, unfinished. Done when it finishes in minutes on 8 cores, with reduction or a smaller model.
 - **Check liveness of shape-mod pl.dg.** `lc/pl.dg` (the default scenario) with its `settles` claims

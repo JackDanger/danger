@@ -253,6 +253,7 @@ fn danger_options(
             | "--brief"
             | "--sarif"
             | "--fine"
+            | "--quiet-mir"
             | "--optimize"
             | "--synthesize-orderings"
             | "--prove"

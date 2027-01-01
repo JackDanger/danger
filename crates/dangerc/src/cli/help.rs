@@ -349,6 +349,8 @@ Model options
   --fine            Explore smaller steps
   --max-states N    Optional state limit. By default explore until the search finishes.
                     A cutoff returns INCOMPLETE with no verdict.
+  --quiet-mir       The MIR explorer's stderr beats (the elapsed time and the run's
+                    state cap, every 10 s) are not wanted this run
   --no-liveness     Skip liveness checks for a model
   --no-symmetry     Explore every relabeling of interchangeable processes (local)
   --every-failure   Go on past the first broken claim, to --max-states or the
@@ -401,8 +403,10 @@ DANGER_STATE_DISK_MB limits scratch space. Use 0 to stop before spilling.
 The MIR explorer prints its report only when a run ends: a model that
 draws many states keeps it minutes without a word on stdout (peterson.dg
 went past 130,000 states in 5 minutes), so check names the wait on its
-own on stderr every 30 s. `-- --max-states N` ends a run like that at the
-bound with INCOMPLETE, instead of waiting it out.
+own on stderr every 10 s, with the run's state cap (`-- --max-states N`,
+or none). `-- --max-states N` ends a run like that at the
+bound with INCOMPLETE, instead of waiting it out. `--quiet-mir` stills
+the beats.
 
 Examples
   danger check --workspace --all-targets --json
