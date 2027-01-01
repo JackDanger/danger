@@ -232,6 +232,18 @@ Where one does not hold yet, the gap is a request below.
   see the units they hold: model them as a proc that acquires up to the capacity when that matters.
 
 ### Prover
+
+- **Chain plans: a family as its own predecessor.** The plan grammar's `after`
+  selectors (`list[i]`, `marker[0]`, `whole=[*]`) cannot name a same-family
+  predecessor, so a serial chain for symbolic `n` is not a plan:
+  `let tail[n - 1] = effect xz.tail after head[0], tail[i - 1];` refuses with
+  "expected earlier effect, found `tail`". The xzippy.dg persistent route
+  (every continuation chunk rides the dict state the previous chunk built) wants
+  exactly that DAG; without it the model over-approximates (`tail[i]` depends on
+  `head[0]` only) and a `depth == n` claim can only be argued, not proved. Done
+  when `after head[0], tail[i - 1]` (or a `chain` directive over matching counts)
+  names the previous member of the same family, checked with plan trees that
+  carry depth == n for the chain and its SIMD-friendly work_conserving width.
 - **Read the shapes a codec-class model carries.** Densed port hot paths keep the prover out
   where its engine already speaks the rest of the file. The rules are measured one to one on
   a v0.3.1 build (2026-12-31) against the dz-port ecosystem; each was verified with a
