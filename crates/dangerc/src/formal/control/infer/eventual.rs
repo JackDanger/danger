@@ -16,7 +16,7 @@ use super::super::facts::{view, Shape, View};
 use super::super::saved::run::leaves;
 use super::super::saved::written::hidden;
 use super::super::solver::{Halt, Verdict};
-use super::super::steps::{Transition, LATE};
+use super::super::steps::{Stop, Transition, LATE};
 use super::super::term::{Env, Known as _, Memo, Scalar, Set, Sort, Value, T};
 use super::builtin::Known;
 use super::{Keys, Overflow, Search};
@@ -37,6 +37,9 @@ const LEVELS: usize = 40;
 /// How often a measure is learned again without what the solver refuted.
 const TRIES: usize = 24;
 const COUNTERS: usize = 1200;
+/// How many steps are asked about at once at first, when one often refutes a measure, and at most.
+const FIRST: usize = 4;
+const AT_ONCE: usize = 16;
 /// The numbers of the program that a word is compared with or measured from.
 const NUMBERS: usize = 6;
 
@@ -77,6 +80,24 @@ enum Level {
     Word(T, Option<(usize, BTreeSet<u64>)>),
     Table(Table),
     Clean(usize),
+}
+
+/// What to ask of one step of the program.
+struct Ask<'s> {
+    step: &'s Transition,
+    mover: Option<&'s Stop>,
+    given: Vec<T>,
+    /// What is given of the step itself, and the messages that it names.
+    base: (Vec<T>, Keys),
+    roots: Vec<T>,
+    /// What has to hold after it, and whether that may rest on the room in a mailbox.
+    wanted: Vec<(About, bool, T)>,
+}
+
+impl Ask<'_> {
+    fn queries(&self) -> Vec<(usize, T)> {
+        self.wanted.iter().enumerate().map(|(k, (.., t))| (k, *t)).collect()
+    }
 }
 
 /// What identifies a level to one that the solver has refuted: a table by what it tells apart.
@@ -2393,7 +2414,9 @@ impl Search<'_, '_> {
             })
             .collect();
         let mine = |t: &&Transition| system.world.me.as_ref().is_some_and(|(me, _)| slots[t.slot].index == *me);
-        for step in system.transitions.iter().chain(system.mirrored.iter().filter(mine)) {
+        let steps: Vec<&Transition> = system.transitions.iter().chain(system.mirrored.iter().filter(mine)).collect();
+        let (mut asks, mut at_once): (Vec<Ask>, usize) = (Vec::new(), FIRST);
+        for (nth, &step) in steps.iter().enumerate() {
             let after = leaves(&state, &view(&self.terms, &step.next), &step.next);
             let mut into: HashMap<T, T> = HashMap::new();
             for (var, t) in vars.iter().zip(&after) {
@@ -2570,36 +2593,43 @@ impl Search<'_, '_> {
             self.mail_wraps = false;
             given.extend(g1);
             given.extend(g2?);
-            let mut about = Vec::with_capacity(wanted.len());
-            let mut allow_room = Vec::with_capacity(wanted.len());
-            let mut queries = Vec::with_capacity(wanted.len());
-            for (k, (a, allow, t)) in wanted.into_iter().enumerate() {
-                about.push(a);
-                allow_room.push(allow);
-                queries.push((k, t));
+            asks.push(Ask { step, mover, given, base: (base_given, base_keys), roots, wanted });
+            if asks.len() < at_once && nth + 1 < steps.len() {
+                continue;
             }
-            let mut z3 = self.solver()?;
-            let lost = (|| -> Result<BTreeSet<usize>, Halt> {
-                let mut lost = self.unproved(&mut z3, &given, &queries, 0)?;
-                if !step.room.is_empty() && lost.iter().any(|&k| allow_room[k]) {
-                    let retry: Vec<(usize, T)> = lost.iter().copied().filter(|&k| allow_room[k]).map(|k| (k, queries[k].1)).collect();
-                    let mut given_room = base_given;
-                    given_room.extend(&step.room);
-                    let mut keys_room = base_keys;
-                    given_room.extend(self.around(&system.state, mover, known, &roots, overflow, &mut keys_room)?);
-                    given_room.extend(self.around(&step.next, None, known, &roots, overflow, &mut keys_room)?);
-                    let still = self.unproved(&mut z3, &given_room, &retry, 0)?;
-                    lost.retain(|k| !allow_room[*k] || still.contains(k));
+            at_once = (at_once * 2).min(AT_ONCE);
+            let found = {
+                let this = &*self;
+                super::super::side_by_side(&asks, |ask| {
+                    let mut z3 = this.solver()?;
+                    let lost = this.unproved(&mut z3, &ask.given, &ask.queries(), 0);
+                    this.solvers.lock().unwrap().push(z3);
+                    lost
+                })
+            };
+            // What one of them may still spend depends on the others, so if the work ran out for one, it did for all.
+            let found = found.into_iter().collect::<Result<Vec<BTreeSet<usize>>, Halt>>()?;
+            for (ask, mut lost) in asks.drain(..).zip(found) {
+                let step = ask.step;
+                if !step.room.is_empty() && lost.iter().any(|&k| ask.wanted[k].1) {
+                    let retry: Vec<(usize, T)> = ask.queries().into_iter().filter(|&(k, _)| lost.contains(&k) && ask.wanted[k].1).collect();
+                    let (mut given, mut keys) = ask.base;
+                    given.extend(&step.room);
+                    given.extend(self.around(&system.state, ask.mover, known, &ask.roots, overflow, &mut keys)?);
+                    given.extend(self.around(&step.next, None, known, &ask.roots, overflow, &mut keys)?);
+                    let mut z3 = self.solver()?;
+                    let still = self.unproved(&mut z3, &given, &retry, 0);
+                    self.solvers.lock().unwrap().push(z3);
+                    let still = still?;
+                    lost.retain(|k| !ask.wanted[*k].1 || still.contains(k));
                 }
-                Ok(lost)
-            })();
-            self.solvers.lock().unwrap().push(z3);
-            let lost = lost?;
-            if !lost.is_empty() {
+                if lost.is_empty() {
+                    continue;
+                }
                 let set = slots[step.slot].set;
                 let l = &system.locations[set][step.from];
                 let why = format!("nothing shows that the step of `{}` at line {} (`{}`) does not put the answer off", system.world.procs[set].name, l.line, l.text);
-                let of = |f: &dyn Fn(About) -> Option<usize>| lost.iter().filter_map(|k| f(about[*k])).collect::<BTreeSet<usize>>().into_iter().collect();
+                let of = |f: &dyn Fn(About) -> Option<usize>| lost.iter().filter_map(|k| f(ask.wanted[*k].0)).collect::<BTreeSet<usize>>().into_iter().collect();
                 let levels = of(&|a| if let About::Level(n) = a { Some(n) } else { None });
                 let helpers = of(&|a| if let About::Helper(n) = a { Some(n) } else { None });
                 let recv_helpers = of(&|a| if let About::RecvHelper(n) = a { Some(n) } else { None });
