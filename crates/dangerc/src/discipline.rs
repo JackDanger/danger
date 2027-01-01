@@ -1152,6 +1152,16 @@ public:
         "
     static std::size_t depth() noexcept { return stack().size; }
 
+    /// Whether this thread holds the lock at `identity` through this header.
+    static bool holds(const void * identity) noexcept
+    {
+        const Stack & s = stack();
+        for (std::size_t i = 0; i < s.size; ++i)
+            if (s.entries[i].identity == identity)
+                return true;
+        return false;
+    }
+
     /// After the lock is held. More than `capacity` at once is no order the model has: abort.
     static void enter(Lock lock, const void * identity) noexcept
     {

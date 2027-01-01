@@ -33,38 +33,46 @@ cell drop_state {
 
 - A `var` is `bool` or an unsigned integer (`u8` .. `u64`). Its initial value is a literal or a param.
 - A `transition NAME(ARGS) [when GUARD] { BODY }` is one atomic step. `GUARD` and the right sides of `BODY` read the
-  cell's vars, the arguments, params and literals, with `!`, `&&`, `||`, comparisons, `+`, `-`, `*`, `/`, `%`
-  (anything else is refused). `BODY` is assignments `VAR = EXPR;` and `if COND { .. } [else { .. }]`. Every
-  right side is read in the state before the step, as in a `spec` action.
-- In a proc: `drop_state.tomb();` takes the transition. Its guard false is a failed assertion,
-  `drop_state_tomb_refused`, so `danger check` reports the run that would refuse and `danger prove` proves none does.
-  `let ok: bool = drop_state.try_tomb();` is the same step when the guard holds and no change when it does not: a
-  compare-and-swap, and `ok` says which. A read is `drop_state.tombed`, one atomic load, in a proc or a claim.
-- **Lowering.** Each var is `shared __cell_drop_state_tombed: T`, read with `load`. Each transition is a `lock` of a
-  leaf mutex of the cell, `__cell_drop_state: Mutex<bool> level 0`, that reads every var, checks the guard, and
-  stores the new values, with no interleaving point inside: one step of the explorer, as a spec action is. A read
-  outside a transition is one `load`, also one step. So every run of the C++ below is a run of the model.
-- A var may be written only by its cell's transitions; a `store` to one, or a read without the cell's name, is
-  refused.
+  cell's vars, the arguments (`bool` or `uN`), params and literals, with `!` (of a `bool`), `&&`, `||`, comparisons,
+  `+`, `-`, `*`, `/`, `%`, and no conversion between widths: anything else is refused. `BODY` is assignments
+  `VAR = EXPR;` and `if COND { .. } [else { .. }]`. Every right side is read in the state before the step, as in a
+  `spec` action.
+- In a proc, task, job or callback: `drop_state.tomb();` takes the transition. A false guard sets a flag of the
+  model, and `invariant drop_state_tomb_refused` says it is never set, so `danger check` reports the run that would
+  refuse and `danger prove` proves that none does (`tests/fixtures/host_emit/proved.dg`). `let ok: bool =
+  drop_state.try_tomb();` is the same step when the guard holds and no change when it does not, and `ok` says which.
+  A read is `drop_state.tombed`: one atomic load in code, the state itself in a claim.
+- **Lowering.** The vars are packed in 64-bit words as the C++ packs them (a `bool` is a bit, a `uN` is `N` bits, and
+  no var straddles two words): `shared __cell_drop_state: u64`, or `[u64; K]`. A transition is a `lock` of the cell's
+  leaf mutex `__cell_drop_state_lock: Mutex<bool> level 0` that loads the word, checks the guard and stores the new
+  word: writers are serialized, readers load the word once, and the change is the one store, as the C++ change is
+  the one compare-and-swap. So every run of the C++ below is a run of the model.
+- A var is written only by its cell's transitions: `store`, `=`, `&` of `CELL.VAR` is refused, and the storage has a
+  reserved name.
 
 ### The C++ of a cell
 
 `danger host FILE.dg --header OUT.h` writes, for each cell, `danger::host::cell::NAME<Host>`:
 
-- When the vars fit in 64 bits (a `bool` is a bit, a `uN` is `N` bits), one `std::atomic<std::uint64_t>`. A reader is
-  one `load`; a transition is a compare-and-swap loop that reads the word, checks the guard, computes the new word and
-  swaps it in. Otherwise the vars are a struct under a `Backing` leaf mutex (`std::mutex`), and reads take it too.
-  All accesses are sequentially consistent, as the model's are.
+- When the vars fit in 64 bits, one `std::atomic<std::uint64_t>`. A getter is one `load`; a transition is a
+  compare-and-swap loop that decodes the word, checks the guard, computes the new word and swaps it in. Otherwise the
+  vars are a struct under a `std::mutex`, and the getters take it too. Every access is sequentially consistent.
 - `bool tombed() const`, one per var; `Snapshot snapshot() const`, every var at once.
 - `void tomb()` refuses when the guard is false: `Host::refused(danger::host::Transition::drop_state_tomb)`, which may
   throw (a host makes it a `LOGICAL_ERROR`), and the thread aborts if it returns. Nothing is changed.
   `bool try_tomb()` returns `false` instead.
-- No other member changes the state: the storage is private, and the class has no setter, no `operator=` and no
-  reference to its word. `DANGER_CELL_drop_state(Host)` declares the member the `#[host]` attribute names.
-- `danger::host::Transition` and `danger::host::Cell` name every transition and cell, and `transition_names` the
-  strings a trace writes.
+- No other member changes the state: the storage is private, and copy and assignment are deleted.
+  `DANGER_CELL_drop_state(Host)` declares the member the `#[host]` attribute names.
+- `danger::host::Cell` and `danger::host::Transition` name every cell and transition; `cell_names` and
+  `transition_names` (`"drop_state.tomb"`) are the strings a trace writes. A param a cell reads is
+  `danger::host::param::NAME`, at the value the model declares.
 
 A hand-written store to a cell's state does not compile: that is the plant.
+
+**Cost** (clang 19 `-O2`, aarch64 Neoverse V2, uncontended, one thread): a transition (`leave()`, a load and a
+compare-and-swap through the outlined atomics) takes 7.5 ns, against 5.1 ns for `std::atomic<bool>::exchange` and
+0.36 ns for a `store`; a getter takes 0.37 ns, the same as `std::atomic<bool>::load`. A transition is a read-modify-write
+that checks its guard, so use one where the protocol changes, not on a hot path that only sets a flag.
 
 ## 2. Bound waits
 
@@ -80,19 +88,28 @@ cell sync_state guarded by state_mutex {
 }
 ```
 
-- `guarded by M` names a scalar leveled mutex of the model. A transition or a wait of the cell is legal only in a
-  `lock .. = M { .. }` block, which the compiler checks as it checks every lock.
+- `guarded by M` names a scalar mutex of the model. A transition of the cell, a read of its vars and a wait are legal
+  only inside a `lock .. = M { .. }` block; a wait is a statement of that block itself, which it releases while it
+  waits. Its storage is `shared __cell_sync_state: u64`, changed only under `M`.
 - `notifies all` (or `notifies one`) is part of the transition: its step changes the vars and notifies the cell's
-  condition variable. A transition can't change the vars and forget the notify.
+  condition variable, `condvar sync_state`. A transition can't change the vars and forget the notify.
 - `wait NAME(ARGS) until PRED [for D];` declares a predicate the cell waits for. In a proc,
   `sync_state.wait_progressed(seen);` or `let woke: bool = sync_state.wait_progressed(seen) for D;` is the `wait`
-  statement of host.md on the cell's condition variable with `PRED` as its condition, so the lost-wakeup verdict,
-  backstops and spurious wakeups apply unchanged. `PRED` may also read a var of an atomic cell (`watch.generation`).
-- **C++.** `danger::host::cell::sync_state<Host, Mutex>` holds the vars, a `std::condition_variable_any` and nothing
-  else. Each transition and wait is `DANGER_TSA_REQUIRES(mutex)`, so Clang's `-Wthread-safety` refuses a call without
-  the model's lock at compile time, and it checks at run time, through `danger::locks::Held`, that the lock the thread
-  holds is that one. `wait_progressed(lock, seen)` and `wait_progressed_until(lock, deadline, seen)` call the condition
-  variable with the model's predicate, emitted from `PRED`; the caller writes no predicate.
+  statement of host.md on the cell's condition variable with `PRED` as its condition, so the lost-wakeup verdict
+  (`sync_state_lost_wakeup`), backstops and spurious wakeups apply unchanged. An argument is a local or a literal,
+  since the predicate reads it at each wakeup; a `for D` at the call overrides the declaration's. `PRED` may also read
+  a var of an atomic cell (`watch.generation`).
+- **C++.** `danger::host::cell::sync_state<Host, Mutex>` holds the vars, a `std::condition_variable_any`, and the
+  address of its mutex, given to its constructor; `Mutex` is the model's lock from `danger locks --header --guards`
+  (a `static_assert` checks which), so the header needs `--locks-include PATH`. Every member takes the mutex the
+  caller holds, `Mutex & held`, and is `DANGER_HOST_REQUIRES(held)`, so Clang's `-Wthread-safety` refuses a call
+  without the model's lock at compile time (hold it with `danger::locks::Guard`, which Clang sees). At run time it
+  checks that `held` is its own mutex and that this thread holds it through `danger::locks::Held`, and else calls
+  `Host::unguarded(Cell::sync_state)` and aborts. `wait_progressed(held, seen)` and
+  `wait_progressed_until(held, deadline, seen) -> bool` call the condition variable with the model's predicate,
+  emitted from `PRED`; the caller writes no predicate. A read of an atomic cell adds a parameter
+  `const watch<Host> & watch_cell`. `DANGER_CELL_sync_state(Host, Mutex)` declares the member, bound to the mutex
+  member when both are of one class (declare the mutex first).
 
 ## 3. Task and job lifetimes
 
@@ -109,15 +126,19 @@ proc shutdown { deactivate merge_task; join fetch_pool; release parts; }
 - `captures A, B` on a `task` or `job` says the body uses them.
 - For each task `T` that captures `A`, the compiler adds `invariant T_within_A: !A.released() || (!T.active() &&
   !T.running())`, and for each job `J` on `POOL`, `invariant J_within_A: !A.released() || (POOL.queued() == 0 &&
-  POOL.busy() == 0)`. `A.released()` reads in claims. So "no task outlives what it captures" is checked on every
-  schedule and proved like any invariant.
-- **C++.** `danger::host::Anchor<A, Host>` is a member declared with the resource. `danger::host::Task<T, Host,
-  Holder>` wraps a task holder (the ClickHouse `BackgroundSchedulePoolTaskHolder`): `activate`,
-  `activate_and_schedule`, `schedule`, `schedule_after`, `deactivate`. While it is active it counts as a user of each
-  anchor it captures. `danger::host::Job<J, Host>` is a token a job's closure captures by value; it counts as a user
-  until the closure is destroyed. An anchor destroyed, or `release`d, while any user remains calls
-  `Host::outlived(Anchor, user)` and aborts: the check fires at the first destruction in the wrong order, on every
-  run, not only when a race lands. A task wrapper destroyed while active does too.
+  POOL.busy() == 0)`. `A.released()` reads in claims and code. So "no task outlives what it captures" is checked on
+  every schedule and proved like any invariant.
+- **C++.** `danger::host::Anchored<Anchor::parts, Host>` is the resource's member (`DANGER_ANCHOR_parts(Host)`).
+  `danger::host::Task<Work::merge_task, Host, Holder>` wraps a task holder (ClickHouse's
+  `BackgroundSchedulePoolTaskHolder`) and is constructed with the anchors the model says it captures, in order (a
+  `static_assert`): `task->activate()`, `->activateAndSchedule()`, `->schedule()`, `->scheduleAfter(ms)` and
+  `->deactivate()` forward to the holder, so code written for the holder keeps working. It is active from its
+  construction, as the model's task is, and while active it counts as a user of each anchor; its destructor
+  deactivates it. `danger::host::Job<Work::fetch, Host>` is a token a job's closure captures by value; each copy
+  counts as a user until it is destroyed. An anchor destroyed, or `release()`d, while any user remains calls
+  `Host::outlived(Anchor, user)` with the name of a task or job that still uses it and aborts; so does activating a
+  task, or making a job, on an anchor already released. The check fires at the first destruction in the wrong order,
+  on every run, not only when a race lands. Declare the anchors before the tasks, so the tasks go first.
 
 ## 4. Progress, for every length of run
 
@@ -141,8 +162,8 @@ explored over the model's values only. What the prover needs for them:
 | Property | Model | C++ |
 |---|---|---|
 | Only the model's transitions change a cell | The vars are written only by its transitions | Private storage: a hand-written store does not compile |
-| A transition's guard holds when it is taken | `NAME_T_refused` is an assertion, checked and proved | `Host::refused` (`LOGICAL_ERROR`), then abort |
-| A guarded cell is used under its lock | The compiler checks the `lock` block | `-Wthread-safety` at compile time; `Held` at run time |
+| A transition's guard holds when it is taken | `NAME_T_refused` is an invariant, checked and proved | `Host::refused` (`LOGICAL_ERROR`), then abort |
+| A guarded cell is used under its lock | The compiler checks the `lock` block | `-Wthread-safety` at compile time; `Held` at run time (`Host::unguarded`) |
 | A wait's predicate is the model's | The wait statement is the cell's | The predicate is emitted; the caller passes none |
 | A change notifies | `notifies` is part of the transition | The emitted transition notifies |
 | No task or job outlives what it captures | `T_within_A` invariants | `Anchor` refuses a destruction with users left |
@@ -152,8 +173,13 @@ explored over the model's values only. What the prover needs for them:
 
 - A cell's transitions are straight-line code over its own vars: no loops, no effects, no other cell's vars. A
   protocol that needs two cells to change together gets one cell.
+- A cell wider than 64 bits is several words in the model, stored one after another by a transition; a claim, or a
+  reader of two vars in different words, can see some of the words changed, which the C++ (one struct under a mutex)
+  never shows. That adds runs and removes none, so what is proved holds; keep a cell within 64 bits where you can.
 - The emitted predicate of a wait reads only the cell's vars, its arguments and atomic cells. Data that a lock
   protects but no cell holds stays hand-written, and so does the predicate that reads it.
+- A transition or wait of a guarded cell in a `callback` body is refused even when the callback is fired inline
+  under the mutex: the check reads the callback's own text.
 - Timestamps and counters kept for display (`last_synced_at`, a metric) are not protocol state and stay hand-written.
-- The task wrapper checks lifetimes at activation and destruction. It can't see a hand-written lambda that captures
-  by reference something that no anchor names; the lint and TSan stay for those.
+- The task wrapper checks lifetimes at activation, deactivation and destruction. It can't see a hand-written lambda
+  that captures by reference something that no anchor names; the lint and TSan stay for those.

@@ -175,6 +175,20 @@ Where one does not hold yet, the gap is a request below.
   guard cannot refuse a lock taken under it (docs/host.md, "The locks as C++ types"). Done when the
   header emits `Mutex` arrays in `ascending` order and a counted semaphore, and a hand-written mutex can
   enter `Held`.
+- **Cells: traces in the model's words.** A trace of a cell shows its lowering (`lock __cg3 =
+  __cell_drop_state_lock { let __w3_0 ..`, `dropper.__v_tombed` in a proof's facts), not
+  `drop_state.tomb()` (`danger prove tests/fixtures/host_emit/proved.dg`). Done when a step and a fact name
+  the transition, and the var by `CELL.VAR`.
+- **Cells: one step per transition, and atomic wide cells.** A transition is a lock, a load and a store (3
+  steps of the explorer) where the C++ is one compare-and-swap, and a cell wider than 64 bits stores its
+  words one by one, so a claim can see half a change the C++ never shows (docs/host-emit.md, Limits). Done
+  when a transition is one step and a wide cell's words change together.
+- **Cells: prove a whole host model.** `danger prove tests/fixtures/host_emit/cells.dg` (two pools, a clock,
+  a guarded wait) is still at work after 10 minutes; `proved.dg`, the cell alone, proves in seconds. Done
+  when the fixture's `_refused` and `_within_` claims are proved or listed with a reason.
+- **Cells in inline callbacks, and param overrides in C++.** A guarded transition in a `callback` fired
+  inline under the mutex is refused (the check reads the callback's own text), and a param a cell reads is
+  emitted at its declared value, not a `model { }` override. Done when both follow the model.
 - **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
   (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
   on Windows kills a `danger` and sees its checker end within a second.

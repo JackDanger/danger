@@ -243,6 +243,7 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
         "prove" => return crate::formal::control::prove_command(options).map(Some),
         "lint" => return crate::lint::run(options).map(Some),
         "locks" => return crate::discipline::run(options).map(Some),
+        "host" => return crate::host_emit::run(options).map(Some),
         "coverage" => return crate::coverage::run(options).map(Some),
         "digest" => return crate::digest::run(options).map(Some),
         "certificate" => return alethe::run(options).map(Some),

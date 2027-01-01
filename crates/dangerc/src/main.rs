@@ -18,6 +18,7 @@ mod diag;
 mod win64_validate;
 mod diagnose;
 mod discipline;
+mod host_emit;
 mod endless;
 mod demo;
 mod formal;

@@ -881,6 +881,14 @@ forms' `__host`) are in no table, header or trace. `tests/locks.rs` compiles a h
 one of two with Clang, when one is installed, and shows the warnings fire on code that breaks the
 order or calls the blocking function under the lock.
 
+`danger host FILE.dg --header OUT.h [--locks-include "PATH/HostLocks.h"]` writes the model's cells,
+anchors, tasks and jobs as C++ types in `namespace danger::host`: `cell::NAME<Host>` (one atomic word
+with compare-and-swap transitions, or a struct under a mutex past 64 bits), `cell::NAME<Host, Mutex>`
+for a cell `guarded by` a mutex (its members take the held mutex and are `requires_capability` of it,
+so the locks header of `--guards` is included by `--locks-include`), `Anchored`, `Task` and `Job`, and
+the `DANGER_CELL_<cell>` and `DANGER_ANCHOR_<anchor>` member macros. See
+[host-emit.md](host-emit.md); `tests/host_emit.rs` compiles one with Clang under ClickHouse's warnings.
+
 What is proved and what is checked: the order rules are checked at compile time, and with them no
 set of threads waits for one another on locks or semaphores, for any number of threads, elements or
 units (S6, `proofs/src/LockRanks.antt`), which `danger prove` reports as its `deadlock` verdict
