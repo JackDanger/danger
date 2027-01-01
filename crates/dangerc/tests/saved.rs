@@ -765,8 +765,9 @@ fn a_group_of_claims_asks_nothing_that_is_asked_of_all() {
     assert!((1..=4).contains(&asked), "{asked}\n{trace}");
 }
 
-/// Guesses about messages are asked about over integers, all at once. Over words the queries of this search took 248
-/// million units of work, and 43 of them gave up.
+/// Guesses about messages are asked about over integers first, all at once. With words alone the queries of this search
+/// take 342 million units of work, and 504 of them give up. With integers for as long as they take it is 80 million, but
+/// that takes the built-in solver longer.
 #[test]
 fn guesses_about_messages_are_settled_over_integers() {
     let source = r"param N: usize = 3;
@@ -796,7 +797,7 @@ invariant one: forall a in 0..N { forall b in 0..N { a == b || !client[a].won ||
     let trace = String::from_utf8_lossy(&out.stderr);
     let spent = |line: &str| line.strip_prefix("danger prove: query [")?.split_once(" units, ")?.0.rsplit(' ').next()?.parse::<u64>().ok();
     let work: u64 = trace.lines().filter_map(spent).sum();
-    assert!(work > 1_000_000 && work < 140_000_000, "{work}");
+    assert!(work > 1_000_000 && work < 310_000_000, "{work}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("invariant `one` is not proved") || trace.contains("invariant `one` is not proved"), "{trace}");
 }
 

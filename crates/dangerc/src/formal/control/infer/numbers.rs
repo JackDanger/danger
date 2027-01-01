@@ -10,9 +10,12 @@ use super::super::term::{Set, Value, T};
 use super::ask::parts;
 use super::Search;
 
-/// The most work for a question about hypotheses that proved something alike, and for one about all.
+/// The most work for a question about hypotheses that proved something alike, and for one about all. The few questions
+/// that take more are told in less time from the words.
 const LIKELY: u64 = 100_000;
-const ALL: u64 = 8_000_000;
+const ALL: u64 = 1_000_000;
+/// The most work for a question about many guesses at once. What it does not tell is asked about fewer.
+const GUESSES: u64 = 100_000;
 
 /// A verdict, and with `Unsat` what it rests on.
 pub(super) type Shown = (Verdict, Option<Vec<T>>);
@@ -89,7 +92,7 @@ impl Search<'_, '_> {
         let doubts: Vec<String> = claims.iter().map(|t| format!("(not {})", self.terms.text(*t))).collect();
         z3.reset()?;
         z3.send(&format!("{text}(assert (or false {}))\n", doubts.join(" ")))?;
-        Ok(match z3.check_integers(ALL, self.meter)? {
+        Ok(match z3.check_integers(GUESSES, self.meter)? {
             Verdict::Unsat => {
                 second::note(&format!("{text}(assert (or false {}))\n", doubts.join(" ")));
                 Some(Vec::new())
