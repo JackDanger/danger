@@ -135,4 +135,45 @@ mod big_tests {
             }
         }
     }
+
+    #[test]
+    fn smt_core_minimize_drops_redundant_named_assertions() {
+        use super::solver::Session;
+        // Redundant chain + direct contradiction: with `:smt.core.minimize true`,
+        // only a minimal unsatisfiable subset is returned for both LIA and BV.
+        let lia_script = r#"
+(set-option :produce-unsat-cores true)
+(set-option :smt.core.minimize true)
+(declare-const x Int)
+(declare-const y Int)
+(assert (! (> x 10) :named a_hi))
+(assert (! (< x 5) :named a_lo))
+(assert (! (= y (+ x 1)) :named a_extra1))
+(assert (! (> y 0) :named a_extra2))
+(assert (! (< (+ x y) 100) :named a_extra3))
+(check-sat)
+(get-unsat-core)
+"#;
+        let mut s = Session::new();
+        let out = s.eval_script(lia_script).unwrap();
+        assert_eq!(out[0], "unsat");
+        assert_eq!(out[1], "(a_hi a_lo)", "expected minimal LIA core, got {}", out[1]);
+
+        let bv_script = r#"
+(set-option :produce-unsat-cores true)
+(set-option :smt.core.minimize true)
+(declare-const a (_ BitVec 8))
+(declare-const b (_ BitVec 8))
+(assert (! (= a #x01) :named b_one))
+(assert (! (= a #x02) :named b_two))
+(assert (! (= b (bvadd a #x03)) :named b_noise1))
+(assert (! (bvugt b #x00) :named b_noise2))
+(check-sat)
+(get-unsat-core)
+"#;
+        let mut s2 = Session::new();
+        let out2 = s2.eval_script(bv_script).unwrap();
+        assert_eq!(out2[0], "unsat");
+        assert_eq!(out2[1], "(b_one b_two)", "expected minimal BV core, got {}", out2[1]);
+    }
 }

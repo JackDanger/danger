@@ -1680,7 +1680,17 @@ impl Session {
                         self.last_proof = "(proof (unsat))".to_owned();
                     }
                 } else {
-                    for l in &core {
+                    let minimize = self
+                        .options
+                        .get(":smt.core.minimize")
+                        .is_some_and(|v| v.as_atom() == Some("true"));
+                    let final_core = if minimize {
+                        let budget = if self.rlimit > 0 { limit.min(250_000) } else { 250_000 };
+                        minimize_unsat_core(&mut bv.sat, core, &assumed_lits, &lit_to_name, &lit_to_assump, budget)
+                    } else {
+                        core
+                    };
+                    for l in &final_core {
                         if let Some(n) = lit_to_name.get(l) {
                             self.last_core.push(n.clone());
                         }
@@ -2347,7 +2357,17 @@ impl Session {
                     if assumed_lits.is_empty() {
                         self.last_proof = sat.proof_text();
                     } else {
-                        for l in &core {
+                        let minimize = self
+                            .options
+                            .get(":smt.core.minimize")
+                            .is_some_and(|v| v.as_atom() == Some("true"));
+                        let final_core = if minimize {
+                            let budget = if self.rlimit > 0 { limit.min(250_000) } else { 250_000 };
+                            minimize_unsat_core(sat, core, assumed_lits, lit_to_name, lit_to_assump, budget)
+                        } else {
+                            core
+                        };
+                        for l in &final_core {
                             if let Some(n) = lit_to_name.get(l) {
                                 self.last_core.push(n.clone());
                             }
@@ -4036,4 +4056,71 @@ fn contains_bv_op(t: &Term) -> bool {
         }
         _ => false,
     }
+}
+
+/// Shrinks an assumption-literal UNSAT core by deletion using the already-learned clauses in `sat`.
+/// Every reduction is RUP-verified via `sat.verify_unsat_under(&trial)` before being accepted.
+fn minimize_unsat_core(
+    sat: &mut Sat,
+    core: Vec<Lit>,
+    assumed_lits: &[Lit],
+    lit_to_name: &HashMap<Lit, String>,
+    lit_to_assump: &HashMap<Lit, Term>,
+    probe_budget: u64,
+) -> Vec<Lit> {
+    if core.len() <= 1 || probe_budget == 0 {
+        return core;
+    }
+    let mut fixed: Vec<Lit> = Vec::new();
+    for &l in assumed_lits {
+        if !lit_to_name.contains_key(&l) && !lit_to_assump.contains_key(&l) && !fixed.contains(&l) {
+            fixed.push(l);
+        }
+    }
+    let mut minimal: Vec<Lit> = Vec::new();
+    for l in core {
+        if (lit_to_name.contains_key(&l) || lit_to_assump.contains_key(&l)) && !minimal.contains(&l) {
+            minimal.push(l);
+        }
+    }
+    if minimal.len() <= 1 {
+        return minimal;
+    }
+    let mut remaining = probe_budget;
+    let mut i = 0;
+    while i < minimal.len() && remaining > 0 {
+        let candidate = minimal[i];
+        let mut trial: Vec<Lit> = Vec::with_capacity(fixed.len() + minimal.len() - 1);
+        trial.extend_from_slice(&fixed);
+        for (j, &l) in minimal.iter().enumerate() {
+            if j != i {
+                trial.push(l);
+            }
+        }
+        let w0 = sat.work;
+        let per_probe = remaining.min(100_000);
+        let res = sat.solve(&trial, per_probe);
+        let used = sat.work.saturating_sub(w0).max(1);
+        remaining = remaining.saturating_sub(used);
+        if let Some(Err(sub_core)) = res {
+            if sat.verify_unsat_under(&trial) {
+                let mut next: Vec<Lit> = Vec::new();
+                for l in sub_core {
+                    if (lit_to_name.contains_key(&l) || lit_to_assump.contains_key(&l))
+                        && l != candidate
+                        && !next.contains(&l)
+                    {
+                        next.push(l);
+                    }
+                }
+                minimal = next;
+                if i > minimal.len() {
+                    i = minimal.len();
+                }
+                continue;
+            }
+        }
+        i += 1;
+    }
+    minimal
 }
