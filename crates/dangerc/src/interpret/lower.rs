@@ -1112,6 +1112,8 @@ impl<'p> Lower<'p> {
                 let (Node::Closure(lambda, _), ty) = self.closure(e, &[], &NUMBERS)? else { return Err("a box of no closure".into()) };
                 return Ok((Node::Closure(lambda, true), ty));
             }
+            // An operator sees through a reference anyway.
+            "ops::val" => return self.expr(args.first().ok_or("an operand")?, want),
             "ops::add" | "ops::sub" | "ops::mul" | "ops::div" | "ops::rem" | "ops::shl" | "ops::shr" => {
                 let op = match name.as_str() {
                     "ops::add" => Op::Add,

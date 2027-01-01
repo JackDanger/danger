@@ -1823,7 +1823,7 @@ fn a_function_with_operations_is_inlined_into_each_process_that_calls_it() {
         assert!(!rs.contains("fn add") && rs.contains("fn pure"), "{rs}");
     }
     assert!(native_rs.contains("add_old + add_by"), "its locals are its own:\n{native_rs}");
-    assert!(model_rs.contains("ops::add(add_old, add_by)"), "its locals are its own, checked in the model:\n{model_rs}");
+    assert!(model_rs.contains("ops::add(::danger_rt::check::ops::val(add_old), ::danger_rt::check::ops::val(add_by))"), "its locals are its own, checked in the model:\n{model_rs}");
     assert!(!native_rs.contains("__dg_ret"), "one value at the end needs no slot:\n{native_rs}");
 }
 

@@ -219,7 +219,7 @@ fn the_interpreter_writes_through_a_reference_to_a_whole_list() {
 fn arithmetic_on_references_is_checked_as_on_numbers() {
     let source = |last: &str| {
         format!(
-            "fn total(all: &[u8; 3]) -> u8 {{ let mut sum = 0; for x in all.iter() {{ sum += x; }} sum }}\nshared m: Mutex<[u8; 3]> = [1, 2, {last}];\nshared t: u8 = 0;\nproc a {{ lock g = m {{ let found: Option<usize> = g.iter().position(|&x| x + 1 == 3); let most: Option<u8> = g.iter().map(|x| x - 1).max(); assert!(found == Some(1) && most == Some({last} - 1)); store t = total(&g); }} }}\ninvariant ok: !a.done() || t == 7;\n"
+            "fn total(all: &[u8; 3]) -> u8 {{ let mut sum = 0; for x in all.iter() {{ sum += x; }} sum }}\nshared m: Mutex<[u8; 3]> = [1, 2, {last}];\nshared t: u8 = 0;\nproc a {{ lock g = m {{ let found: Option<usize> = g.iter().position(|&x| x + 1 == 3); let sorted: bool = (0..3).all(|l| (0..1).all(|k| g[(l * 1 + k) as usize] >= (-k + 1) as u8)); assert!(sorted); let most: Option<u8> = g.iter().map(|x| x - 1).max(); assert!(found == Some(1) && most == Some({last} - 1)); store t = total(&g); }} }}\ninvariant ok: !a.done() || t == 7;\ninvariant counted: (0..3).filter(|k| k % 2 == 0).all(|k| k + 1 <= t + 3) && (if t > 0 {{ 1 }} else {{ 0 }}) + (if t > 1 {{ 1 }} else {{ 0 }}) <= t;\n"
         )
     };
     let (code, text) = run(&["check", scratch("references.dg", &source("4")).to_str().unwrap()]);

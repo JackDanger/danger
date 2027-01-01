@@ -16,7 +16,7 @@ pub fn checked(tokens: &[Token], line: u32) -> Option<String> {
     }
     let expr = crate::formal::control::syntax::expression(tokens, line).ok()?;
     let mut out = String::new();
-    (emit(&expr, &mut out) && keeps(tokens, &out)).then_some(out)
+    (scoped(|| emit(&expr, &mut out)) && keeps(tokens, &out)).then_some(out)
 }
 
 /// The same for several statements, with checked arithmetic, bare where a block of them would
@@ -27,7 +27,7 @@ pub fn checked_block(tokens: &[Token], line: u32) -> Option<String> {
     }
     let block = crate::formal::control::syntax::statements(tokens, line).ok()?;
     let mut out = String::new();
-    if !emit_block(&block, &mut out, true) || !keeps(tokens, &out) {
+    if !scoped(|| emit_block(&block, &mut out, true)) || !keeps(tokens, &out) {
         return None;
     }
     Some(out.strip_prefix("{ ").and_then(|s| s.strip_suffix('}')).map(str::to_owned).unwrap_or(out))
@@ -88,14 +88,60 @@ fn mark(line: u32, out: &mut String) {
     });
 }
 
-/// Whether nothing in `e` has a type of its own.
-fn untyped(e: &Expr) -> bool {
+thread_local! {
+    /// The names bound around what is being written, innermost last, and whether each is surely a number.
+    static BOUND: std::cell::RefCell<Vec<(String, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn bind(name: &str, number: bool) {
+    BOUND.with_borrow_mut(|all| all.push((name.to_owned(), number)));
+}
+
+/// What `f` binds is forgotten after it.
+fn scoped(f: impl FnOnce() -> bool) -> bool {
+    let depth = BOUND.with_borrow(Vec::len);
+    let ok = f();
+    BOUND.with_borrow_mut(|all| all.truncate(depth));
+    ok
+}
+
+/// Whether `e` is surely a number and no reference to one: a literal, a cast, what an operator gives, a name bound to
+/// one, or a choice where one branch is, as they are all of one type.
+fn is_number(e: &Expr) -> bool {
+    /// `outside`: whether a name still means what it does around `e`.
+    fn number(e: &Expr, outside: bool) -> bool {
+        let block = |b: &Block| b.value.as_ref().is_some_and(|e| number(e, outside && b.stmts.is_empty()));
+        match &*e.kind {
+            ExprKind::Int(..) | ExprKind::Cast(..) | ExprKind::Unary('-', _) => true,
+            ExprKind::Binary(op, ..) => matches!(op.as_str(), "+" | "-" | "*" | "/" | "%" | "<<" | ">>"),
+            ExprKind::Name(name) => outside && BOUND.with_borrow(|all| all.iter().rev().find(|(n, _)| n == name).is_some_and(|(_, number)| *number)),
+            ExprKind::If(_, then, otherwise) => block(then) || otherwise.as_ref().is_some_and(|e| number(e, outside)),
+            ExprKind::Match(_, arms) => arms.iter().any(|(_, _, body)| number(body, false)),
+            ExprKind::Block(b) => block(b),
+            _ => false,
+        }
+    }
+    number(e, true)
+}
+
+/// Whether going through `e` gives numbers: a range, or what keeps the items of one.
+fn counts(e: &Expr) -> bool {
     match &*e.kind {
-        ExprKind::Int(_, suffix) => suffix.is_none(),
-        ExprKind::Unary('-', e) => untyped(e),
-        ExprKind::Binary(op, a, b) => matches!(op.as_str(), "+" | "-" | "*" | "/" | "%") && untyped(a) && untyped(b),
+        ExprKind::Range(..) => true,
+        ExprKind::Method(of, name, _) => matches!(name.as_str(), "rev" | "filter" | "skip" | "take" | "step_by" | "into_iter") && counts(of),
         _ => false,
     }
+}
+
+/// One side of an operator. What may be a reference is read through it.
+fn operand(e: &Expr, out: &mut String) {
+    if is_number(e) {
+        emit(e, out);
+        return;
+    }
+    out.push_str("::danger_rt::check::ops::val(");
+    emit(e, out);
+    out.push(')');
 }
 
 fn emit(e: &Expr, out: &mut String) -> bool {
@@ -120,7 +166,7 @@ fn emit(e: &Expr, out: &mut String) -> bool {
             }
             _ => {
                 out.push_str("::danger_rt::check::ops::neg(");
-                emit(e, out);
+                operand(e, out);
                 out.push(')');
             }
         },
@@ -156,14 +202,6 @@ fn emit(e: &Expr, out: &mut String) -> bool {
                 emit(b, out);
                 out.push(')');
             }
-            // So does what is all literals: nothing that it is given to says its type through a call.
-            "+" | "-" | "*" | "/" | "%" if untyped(a) && untyped(b) => {
-                out.push('(');
-                emit(a, out);
-                write!(out, " {op} ").unwrap();
-                emit(b, out);
-                out.push(')');
-            }
             "+" | "-" | "*" | "/" | "%" | "<<" | ">>" => {
                 let f = match op.as_str() {
                     "+" => "add",
@@ -175,9 +213,9 @@ fn emit(e: &Expr, out: &mut String) -> bool {
                     _ => "shr",
                 };
                 write!(out, "::danger_rt::check::ops::{f}(").unwrap();
-                emit(a, out);
+                operand(a, out);
                 out.push_str(", ");
-                emit(b, out);
+                operand(b, out);
                 out.push(')');
             }
             _ => {
@@ -210,7 +248,20 @@ fn emit(e: &Expr, out: &mut String) -> bool {
             } else {
                 write!(out, ".{name}").unwrap();
             }
-            list('(', args, ')', out);
+            // These give each item itself to their closure; the others that a range has give a reference to it.
+            let each = matches!(name.as_str(), "all" | "any" | "map" | "flat_map" | "filter_map" | "find_map" | "position" | "for_each");
+            match &args[..] {
+                [Expr { kind, .. }] if each && counts(recv) && matches!(&**kind, ExprKind::Closure(..)) => {
+                    let ExprKind::Closure(name, body) = &**kind else { return false };
+                    write!(out, "(|{name}| ").unwrap();
+                    scoped(|| {
+                        bind(name, true);
+                        emit(body, out)
+                    });
+                    out.push(')');
+                }
+                _ => list('(', args, ')', out),
+            }
         }
         ExprKind::Field(recv, name) => {
             postfix(recv, out);
@@ -234,13 +285,15 @@ fn emit(e: &Expr, out: &mut String) -> bool {
             emit(on, out);
             out.push_str(" { ");
             for (pat, guard, body) in arms {
-                pattern(pat, out);
-                if let Some(guard) = guard {
-                    out.push_str(" if ");
-                    emit(guard, out);
-                }
-                out.push_str(" => ");
-                emit(body, out);
+                scoped(|| {
+                    pattern(pat, out);
+                    if let Some(guard) = guard {
+                        out.push_str(" if ");
+                        emit(guard, out);
+                    }
+                    out.push_str(" => ");
+                    emit(body, out)
+                });
                 out.push_str(", ");
             }
             out.push_str("})");
@@ -293,19 +346,27 @@ fn emit(e: &Expr, out: &mut String) -> bool {
         }
         ExprKind::Closure(name, body) => {
             write!(out, "|{name}| ").unwrap();
-            emit(body, out);
+            scoped(|| {
+                bind(name, false);
+                emit(body, out)
+            });
         }
         ExprKind::Lambda(pat, body) => {
             out.push('|');
-            pattern(pat, out);
-            out.push_str("| ");
-            emit(body, out);
+            scoped(|| {
+                pattern(pat, out);
+                out.push_str("| ");
+                emit(body, out)
+            });
         }
         ExprKind::For(var, range, body, spec) if plain(spec) => {
             write!(out, "for {var} in ").unwrap();
             emit(range, out);
             out.push(' ');
-            return emit_block(body, out, true);
+            return scoped(|| {
+                bind(var, counts(range));
+                emit_block(body, out, true)
+            });
         }
         ExprKind::While(cond, body, spec) if plain(spec) => {
             out.push_str("while ");
@@ -389,7 +450,8 @@ fn emit_assign(op: &str, a: &Expr, b: &Expr, out: &mut String) {
         emit(b, out);
         out.push_str("; let __dg_place = &mut (");
         emit(a, out);
-        write!(out, "); *__dg_place = ::danger_rt::check::ops::{f}(*__dg_place, __dg_value); }}").unwrap();
+        let value = if is_number(b) { "__dg_value" } else { "::danger_rt::check::ops::val(__dg_value)" };
+        write!(out, "); *__dg_place = ::danger_rt::check::ops::{f}(*__dg_place, {value}); }}").unwrap();
         return;
     }
     emit(a, out);
@@ -409,9 +471,9 @@ fn emit_assign(op: &str, a: &Expr, b: &Expr, out: &mut String) {
                 _ => "shr",
             };
             write!(out, " = ::danger_rt::check::ops::{f}(").unwrap();
-            emit(a, out);
+            operand(a, out);
             out.push_str(", ");
-            emit(b, out);
+            operand(b, out);
             out.push(')');
         }
         bit => {
@@ -447,6 +509,10 @@ fn plain(spec: &LoopSpec) -> bool {
 }
 
 fn emit_block(b: &Block, out: &mut String, stmt: bool) -> bool {
+    scoped(|| emit_items(b, out, stmt))
+}
+
+fn emit_items(b: &Block, out: &mut String, stmt: bool) -> bool {
     out.push_str("{ ");
     for item in &b.stmts {
         match item {
@@ -463,6 +529,7 @@ fn emit_block(b: &Block, out: &mut String, stmt: bool) -> bool {
                     out.push_str(" = ");
                     emit(value, out);
                 }
+                bind(name, value.as_ref().is_some_and(is_number));
                 out.push_str("; ");
             }
             Item::Unpack { pattern: pat, ty, value, .. } => {
@@ -567,7 +634,10 @@ fn list(open: char, items: &[Expr], close: char, out: &mut String) {
 fn pattern(p: &Pattern, out: &mut String) {
     match p {
         Pattern::Any => out.push('_'),
-        Pattern::Bind(name) => out.push_str(name),
+        Pattern::Bind(name) => {
+            bind(name, false);
+            out.push_str(name);
+        }
         Pattern::Int(value) => write!(out, "{value}").unwrap(),
         Pattern::Bool(b) => write!(out, "{b}").unwrap(),
         Pattern::Variant(name, None) => out.push_str(name),
@@ -617,24 +687,31 @@ mod tests {
             let tokens = crate::lexer::lex(text).unwrap();
             super::checked_or_raw(&tokens)
         };
-        assert_eq!(run("n = n * 2 / (2 - n)"), "(n = ::danger_rt::check::ops::div(::danger_rt::check::ops::mul(n, 2), ::danger_rt::check::ops::sub(2, n)))");
-        assert_eq!(run("x + 29"), "::danger_rt::check::ops::add(x, 29)");
-        assert_eq!(run("5 >> (x + 29)"), "(5 >> ::danger_rt::check::ops::add(x, 29))");
+        assert_eq!(run("n = n * 2 / (2 - n)"), "(n = ::danger_rt::check::ops::div(::danger_rt::check::ops::mul(::danger_rt::check::ops::val(n), 2), ::danger_rt::check::ops::sub(2, ::danger_rt::check::ops::val(n))))");
+        assert_eq!(run("x + 29"), "::danger_rt::check::ops::add(::danger_rt::check::ops::val(x), 29)");
+        assert_eq!(run("5 >> (x + 29)"), "(5 >> ::danger_rt::check::ops::add(::danger_rt::check::ops::val(x), 29))");
         assert_eq!(run("x == 0 || sent(M::A)"), "((x == 0) || sent(M::A))");
         assert_eq!(run("v"), "v");
-        assert_eq!(run("q[(w0 * 3 + k) as usize]"), "q[(::danger_rt::check::ops::add(::danger_rt::check::ops::mul(w0, 3), k) as usize)]");
+        assert_eq!(run("q[(w0 * 3 + k) as usize]"), "q[(::danger_rt::check::ops::add(::danger_rt::check::ops::mul(::danger_rt::check::ops::val(w0), 3), ::danger_rt::check::ops::val(k)) as usize)]");
         // What the parser leaves out stays as it is written.
         for text in ["in_queue.iter().position(|&x| x + 1 == v)", "all.map(|(mut a, b)| a + b)", "match m { M::A { x, .. } => x + 1 }", "b\"ab\"[i + 1]", "{ #[cfg(none)] f(a + 1); b }"] {
             assert!(!run(text).contains("ops::"), "{text}: {}", run(text));
         }
         assert_eq!(run("&mut g[..]"), "&mut (g[(..)])");
-        assert_eq!(run("&g[a + 1..]"), "&(g[(::danger_rt::check::ops::add(a, 1)..)])");
-        assert_eq!(run("0xff - 1_0 * 2"), "(255 - (10 * 2))");
+        assert_eq!(run("&g[a + 1..]"), "&(g[(::danger_rt::check::ops::add(::danger_rt::check::ops::val(a), 1)..)])");
+        assert_eq!(run("0xff - 1_0 * 2"), "::danger_rt::check::ops::sub(255, ::danger_rt::check::ops::mul(10, 2))");
+        // A number is not read through a reference, for its type may come only from what it is compared with.
+        for text in ["(0..3).all(|k| k + 1 <= x)", "{ let k = 1; k + 1 <= x }", "(if c { 1 } else { 0 }) + 1 <= x", "{ for k in 0..3 { f(k * 2) } }", "(match c { M::A => 1, _ => 0 }) + 1 <= x"] {
+            assert!(run(text).contains("ops::") && !run(text).contains("val"), "{text}: {}", run(text));
+        }
+        for text in ["(0..3).filter(|k| k % 2 == 0).count()", "{ let k = 1; all.any(|k| k + 1 <= x) }", "{ let k = 1; (match o { Some(k) => k, None => p }) + 1 }"] {
+            assert!(run(text).contains("val"), "{text}: {}", run(text));
+        }
         let block = |text: &str| {
             let tokens = crate::lexer::lex(text).unwrap();
             super::checked_block_or_raw(&tokens)
         };
-        assert_eq!(block("n = n + 1;"), "n = ::danger_rt::check::ops::add(n, 1); ");
+        assert_eq!(block("n = n + 1;"), "n = ::danger_rt::check::ops::add(::danger_rt::check::ops::val(n), 1); ");
         assert_eq!(block("panic!(\"stop\");"), "::danger_rt::check::fault(format_args!(\"stop\")); ");
     }
 }

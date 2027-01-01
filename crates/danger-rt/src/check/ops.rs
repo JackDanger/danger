@@ -15,44 +15,36 @@ pub trait Checked: Sized {
     fn crem(self, rhs: Self) -> Self;
 }
 
-/// What may stand on the left of an operator: a number or a reference to one, as in Rust's own.
-pub trait Operand<Rhs> {
-    type Out: Checked;
-    fn both(self, rhs: Rhs) -> (Self::Out, Self::Out);
+/// A number, or a reference to one, as Rust's own operators take. What an operator gives is always a number, so only what
+/// comes from elsewhere goes through [`val`], and the type of a literal is found through any number of operators.
+pub trait Val<T> {
+    fn val(self) -> T;
 }
 
-macro_rules! operands {
+#[inline(always)]
+pub fn val<A: Val<T>, T>(a: A) -> T {
+    a.val()
+}
+
+macro_rules! vals {
     ($($t:ty),*) => {$(
-        impl Operand<$t> for $t {
-            type Out = $t;
+        impl Val<$t> for $t {
             #[inline(always)]
-            fn both(self, rhs: $t) -> ($t, $t) { (self, rhs) }
+            fn val(self) -> $t { self }
         }
-        impl Operand<&$t> for $t {
-            type Out = $t;
+        impl Val<$t> for &$t {
             #[inline(always)]
-            fn both(self, rhs: &$t) -> ($t, $t) { (self, rhs.clone()) }
-        }
-        impl Operand<$t> for &$t {
-            type Out = $t;
-            #[inline(always)]
-            fn both(self, rhs: $t) -> ($t, $t) { (self.clone(), rhs) }
-        }
-        impl Operand<&$t> for &$t {
-            type Out = $t;
-            #[inline(always)]
-            fn both(self, rhs: &$t) -> ($t, $t) { (self.clone(), rhs.clone()) }
+            fn val(self) -> $t { self.clone() }
         }
     )*};
 }
 
-operands!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64, crate::Int);
+vals!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64, crate::Int);
 
 /// A negation that faults on overflow, as an overflow check panics. Only the signed numbers have
 /// one: rustc refuses a `-` of an unsigned number, and then so does this.
 pub trait CheckedNeg {
-    type Out;
-    fn cneg(self) -> Self::Out;
+    fn cneg(self) -> Self;
 }
 
 /// A left shift that faults when the shift is past the type's width, as an overflow check panics.
@@ -67,37 +59,32 @@ pub trait CheckedShr<Rhs> {
 }
 
 #[inline(always)]
-pub fn add<A: Operand<B>, B>(a: A, b: B) -> A::Out {
-    let (a, b) = a.both(b);
+pub fn add<T: Checked>(a: T, b: T) -> T {
     a.cadd(b)
 }
 
 #[inline(always)]
-pub fn sub<A: Operand<B>, B>(a: A, b: B) -> A::Out {
-    let (a, b) = a.both(b);
+pub fn sub<T: Checked>(a: T, b: T) -> T {
     a.csub(b)
 }
 
 #[inline(always)]
-pub fn mul<A: Operand<B>, B>(a: A, b: B) -> A::Out {
-    let (a, b) = a.both(b);
+pub fn mul<T: Checked>(a: T, b: T) -> T {
     a.cmul(b)
 }
 
 #[inline(always)]
-pub fn div<A: Operand<B>, B>(a: A, b: B) -> A::Out {
-    let (a, b) = a.both(b);
+pub fn div<T: Checked>(a: T, b: T) -> T {
     a.cdiv(b)
 }
 
 #[inline(always)]
-pub fn rem<A: Operand<B>, B>(a: A, b: B) -> A::Out {
-    let (a, b) = a.both(b);
+pub fn rem<T: Checked>(a: T, b: T) -> T {
     a.crem(b)
 }
 
 #[inline(always)]
-pub fn neg<A: CheckedNeg>(a: A) -> A::Out {
+pub fn neg<T: CheckedNeg>(a: T) -> T {
     a.cneg()
 }
 
@@ -182,12 +169,11 @@ macro_rules! checked_ops {
 }
 
 macro_rules! checked_negs {
-    ($t:ty, $self:ty, $se:expr) => {
-        impl CheckedNeg for $self {
-            type Out = $t;
+    ($t:ty) => {
+        impl CheckedNeg for $t {
             #[inline(always)]
             fn cneg(self) -> $t {
-                let a = $se(self);
+                let a = self;
                 match a.checked_neg() {
                     Some(v) => v,
                     None => {
@@ -210,8 +196,7 @@ checked_for!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
 
 macro_rules! negs_for {
     ($($t:ty),*) => {$(
-        checked_negs!($t, $t, |s| s);
-        checked_negs!($t, &$t, |s: &$t| *s);
+        checked_negs!($t);
     )*};
 }
 
@@ -233,14 +218,8 @@ macro_rules! plain_float {
             fn crem(self, rhs: Self) -> Self { self % rhs }
         }
         impl CheckedNeg for $t {
-            type Out = $t;
             #[inline(always)]
             fn cneg(self) -> $t { -self }
-        }
-        impl CheckedNeg for &$t {
-            type Out = $t;
-            #[inline(always)]
-            fn cneg(self) -> $t { -*self }
         }
     )*};
 }
@@ -326,15 +305,6 @@ impl Checked for crate::Int {
 }
 
 impl CheckedNeg for crate::Int {
-    type Out = crate::Int;
-    #[inline(always)]
-    fn cneg(self) -> crate::Int {
-        -self
-    }
-}
-
-impl CheckedNeg for &crate::Int {
-    type Out = crate::Int;
     #[inline(always)]
     fn cneg(self) -> crate::Int {
         -self
