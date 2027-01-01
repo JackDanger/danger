@@ -110,6 +110,36 @@ enum Falls {
     Lost { why: String, from: Option<u64>, levels: Vec<usize>, helpers: Vec<usize>, recv_helpers: Vec<usize> },
 }
 
+/// The level chosen after others, and which of the steps that they leave it lowers. What is refuted
+/// only grows, so a choice stays the best one until it is refuted itself.
+#[derive(Clone)]
+struct Choice {
+    /// The most comparisons that a table could use.
+    most: usize,
+    /// No table of any size was of use, so a larger one may be.
+    late: bool,
+    best: Option<(Level, Vec<bool>)>,
+}
+
+/// What the search for one measure leaves for the next one on the same sample.
+struct Chosen {
+    /// The choices made after each row of levels.
+    after: HashMap<Vec<Name>, Vec<Choice>>,
+    /// For each counter, the edges on which what it says or the place of its owner changes.
+    moves: Vec<Vec<usize>>,
+}
+
+impl Chosen {
+    fn new(sample: &Sample, words: &[Counter]) -> Chosen {
+        let moves = |(word, counter): (usize, &Counter)| {
+            let (says, at) = (&sample.words[word], counter.slot.map(|s| &sample.spots[s].1));
+            let still = |e: &Edge| says[e.from] == says[e.to] && at.is_none_or(|at| at[e.from] == at[e.to]);
+            sample.edges.iter().filter(|e| !still(e)).map(|e| e.id).collect()
+        };
+        Chosen { after: HashMap::new(), moves: words.iter().enumerate().map(moves).collect() }
+    }
+}
+
 /// What a condition on a step is about.
 #[derive(Clone, Copy)]
 enum About {
@@ -137,6 +167,8 @@ struct ReceiveHelper {
 }
 
 struct Edge {
+    /// Its place among the edges of the sample.
+    id: usize,
     from: usize,
     to: usize,
     slot: usize,
@@ -151,8 +183,11 @@ struct Sample {
     at: Vec<Vec<Option<u64>>>,
     able: Vec<Vec<bool>>,
     edges: Vec<Edge>,
-    /// What each counter says.
+    /// What each counter says in every state.
     words: Vec<Vec<u64>>,
+    /// Where each slot is in every state, as a number among its locations. The number after them is for
+    /// no process.
+    spots: Vec<(Vec<u64>, Vec<u32>)>,
     /// Value (`1` = dirty, `0` = clean) of each extracted `CleanSpec` per sampled state.
     cleans: Vec<Vec<u64>>,
     /// Waiting message count for each `(receiver, sender, family)` candidate channel per sampled state.
@@ -167,8 +202,10 @@ struct Sample {
 struct Stand {
     /// The locations at which some process is.
     spots: Vec<u64>,
-    /// The number of its location and the comparisons that hold there, for each slot.
-    here: Vec<Option<(u32, u128)>>,
+    /// The number of a location and the comparisons that hold there, for all that a process is ever at.
+    kinds: Vec<(u32, u128)>,
+    /// The number of its kind for each slot, or [`NOBODY`].
+    here: Vec<u32>,
 }
 
 /// No process.
@@ -179,18 +216,33 @@ impl Stand {
         let spots: BTreeSet<u64> = at.iter().flat_map(|at| slots.iter().filter_map(|s| at[*s])).collect();
         let spots: Vec<u64> = spots.into_iter().collect();
         let said = |all: &Vec<bool>| all.iter().enumerate().map(|(a, holds)| u128::from(*holds) << a).sum();
-        let here = |(at, says): (&Vec<Option<u64>>, &Vec<Vec<bool>>)| -> Vec<_> {
-            slots.iter().zip(says).map(|(s, says)| Some((spots.binary_search(&at[*s]?).ok()? as u32, said(says)))).collect()
-        };
-        let here = at.iter().zip(says).flat_map(here).collect();
-        Stand { spots, here }
+        let (mut kinds, mut known) = (Vec::new(), HashMap::new());
+        let mut here = Vec::with_capacity(at.len() * slots.len());
+        for (at, says) in at.iter().zip(says) {
+            for (s, says) in slots.iter().zip(says) {
+                let kind = at[*s].and_then(|at| spots.binary_search(&at).ok()).map(|at| (at as u32, said(says)));
+                here.push(kind.map_or(NOBODY, |kind| {
+                    *known.entry(kind).or_insert_with(|| {
+                        kinds.push(kind);
+                        kinds.len() as u32 - 1
+                    })
+                }));
+            }
+        }
+        Stand { spots, kinds, here }
     }
 
-    /// The number of each process's place as far as `atoms` tell places apart. It is below
+    /// The number of each kind's place as far as `atoms` tell places apart. It is below
     /// [`Stand::places`].
+    fn kinds(&self, atoms: &[usize]) -> Vec<u32> {
+        let place = |(at, says): &(u32, u128)| (at << atoms.len()) + atoms.iter().enumerate().map(|(n, a)| ((says >> a & 1) as u32) << n).sum::<u32>();
+        self.kinds.iter().map(place).collect()
+    }
+
+    /// The number of each process's place in every state.
     fn numbers(&self, atoms: &[usize]) -> Vec<u32> {
-        let place = |(at, says): (u32, u128)| (at << atoms.len()) + atoms.iter().enumerate().map(|(n, a)| ((says >> a & 1) as u32) << n).sum::<u32>();
-        self.here.iter().map(|h| h.map_or(NOBODY, place)).collect()
+        let of = self.kinds(atoms);
+        self.here.iter().map(|h| of.get(*h as usize).copied().unwrap_or(NOBODY)).collect()
     }
 
     fn places(&self, atoms: &[usize]) -> usize {
@@ -272,6 +324,7 @@ impl Search<'_, '_> {
         let mut last = "in small instances no simple measure falls until the answer comes".to_owned();
         let mut tried: HashSet<String> = HashSet::new();
         let mut refuted = Refuted::default();
+        let mut chosen = Chosen::new(&sample, &words);
         let mut recv_accepts: BTreeMap<(usize, usize), BTreeSet<u64>> = BTreeMap::new();
         for &(r, _, f) in &sample.channels {
             let set = self.system.state.slots[r].set;
@@ -291,7 +344,7 @@ impl Search<'_, '_> {
             let mut min_levels = 0usize;
             let mut drain_retries = 0usize;
             for _ in 0..TRIES {
-                let Some((levels, helpers, recv_helpers)) = measure(&groups, &sample, &words, &fair, sizes, &refuted, &recv_accepts, min_levels) else {
+                let Some((levels, helpers, recv_helpers)) = measure(&groups, &sample, &words, &fair, sizes, &refuted, &recv_accepts, min_levels, &mut chosen) else {
                     if min_levels > 0 {
                         min_levels = 0;
                         drain_retries = 4;
@@ -1666,7 +1719,8 @@ impl Search<'_, '_> {
             at: Vec::new(),
             able: Vec::new(),
             edges: Vec::new(),
-            words: Vec::new(),
+            words: vec![Vec::new(); words.len()],
+            spots: Vec::new(),
             cleans: Vec::new(),
             channels,
             channel_counts: Vec::new(),
@@ -1823,7 +1877,7 @@ impl Search<'_, '_> {
                 let slot = |s: &super::super::eval::Slot, memo: &mut Memo, pick: &mut dyn FnMut(Sort) -> Value| (terms.word(s.exists, memo, pick) == 1).then(|| terms.word(s.pc, memo, pick));
                 out.at.push(system.state.slots.iter().map(|s| slot(s, memo, pick)).collect());
                 out.able.push(able.iter().map(|t| terms.word(*t, memo, pick) == 1).collect());
-                out.words.push(words.iter().map(|c| terms.word(c.word, memo, pick)).collect());
+                out.words.iter_mut().zip(words).for_each(|(said, c)| said.push(terms.word(c.word, memo, pick)));
                 let mut clean_vals = Vec::with_capacity(terms_snapshot_cleans.len());
                 for c in &terms_snapshot_cleans {
                     let dirty = match c {
@@ -1972,7 +2026,7 @@ impl Search<'_, '_> {
                                 };
                                 if record_edges {
                                     if let (Some(from), Some(to)) = (from, to) {
-                                        out.edges.push(Edge { from, to, slot: step.slot, recv_from });
+                                        out.edges.push(Edge { id: out.edges.len(), from, to, slot: step.slot, recv_from });
                                     }
                                 }
                                 succs.push(next);
@@ -2008,7 +2062,7 @@ impl Search<'_, '_> {
                             };
                             if record_edges {
                                 if let (Some(from), Some(to)) = (from, to) {
-                                    out.edges.push(Edge { from, to, slot: step.slot, recv_from: None });
+                                    out.edges.push(Edge { id: out.edges.len(), from, to, slot: step.slot, recv_from: None });
                                 }
                             }
                             succs.push(next);
@@ -2086,6 +2140,14 @@ impl Search<'_, '_> {
             distinct(says, group);
             out.stand.push(Stand::new(&group.slots, &out.at, says));
         }
+        out.spots = (0..system.state.slots.len())
+            .map(|s| {
+                let all: BTreeSet<u64> = out.at.iter().filter_map(|at| at[s]).collect();
+                let all: Vec<u64> = all.into_iter().collect();
+                let here = out.at.iter().map(|at| at[s].and_then(|at| all.binary_search(&at).ok()).unwrap_or(all.len()) as u32).collect();
+                (all, here)
+            })
+            .collect();
         Ok(Some(out))
     }
 
@@ -2695,10 +2757,10 @@ fn measure(
     refuted: &Refuted,
     recv_accepts: &BTreeMap<(usize, usize), BTreeSet<u64>>,
     min_levels: usize,
+    chosen: &mut Chosen,
 ) -> Option<(Vec<Level>, Vec<Helpers>, Vec<ReceiveHelper>)> {
     let mut left: Vec<&Edge> = sample.edges.iter().collect();
-    let mut levels = Vec::new();
-    let clean_count = sample.cleans.first().map_or(0, Vec::len);
+    let mut levels: Vec<Level> = Vec::new();
     loop {
         if levels.len() >= min_levels {
             if let Some((helpers, recv_helpers)) = helpers(groups, sample, fair, &left, sizes.1, refuted, recv_accepts) {
@@ -2708,173 +2770,219 @@ fn measure(
         if levels.len() == LEVELS {
             return None;
         }
-        let mut best: Option<(usize, Level, Vec<bool>)> = None;
-        for size in 0..=sizes.0 {
-            if size == 0 {
-                // Pass A: tier 0 global Word counters.
-                for (w, counter) in words
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.slot.is_none() && c.tier == 0 && !refuted.levels.contains(&(Some(c.word), 0, Vec::new())))
-                {
-                    let Some((_, falls)) = counted(sample, &left, w, None) else { continue };
-                    let count = falls.iter().filter(|f| **f).count();
-                    if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
-                        best = Some((count, Level::Word(counter.word, None), falls));
-                    }
-                }
-                if best.is_some() {
-                    break;
-                }
-                // Pass B: Clean predicates in order (Clean(0) above Clean(1)), then tier 1 global Word counters.
-                for idx in 0..clean_count {
-                    let name = (None, usize::MAX - idx, Vec::new());
-                    if refuted.levels.contains(&name) {
-                        continue;
-                    }
-                    if left.iter().any(|e| sample.cleans[e.to][idx] > sample.cleans[e.from][idx]) {
-                        continue;
-                    }
-                    let falls: Vec<bool> = left.iter().map(|e| sample.cleans[e.to][idx] < sample.cleans[e.from][idx]).collect();
-                    let count = falls.iter().filter(|f| **f).count();
-                    if count > 0 {
-                        best = Some((count, Level::Clean(idx), falls));
-                        break;
-                    }
-                }
-                if best.is_some() {
-                    break;
-                }
-                for (w, counter) in words
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.slot.is_none() && c.tier == 1 && !refuted.levels.contains(&(Some(c.word), 0, Vec::new())))
-                {
-                    let Some((_, falls)) = counted(sample, &left, w, None) else { continue };
-                    let count = falls.iter().filter(|f| **f).count();
-                    if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
-                        best = Some((count, Level::Word(counter.word, None), falls));
-                    }
-                }
-                if best.is_some() {
-                    break;
-                }
-                // Pass C: tier 2 gated global counters.
-                for (w, counter) in words
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.slot.is_none() && c.tier == 2 && !refuted.levels.contains(&(Some(c.word), 0, Vec::new())))
-                {
-                    let Some((_, falls)) = counted(sample, &left, w, None) else { continue };
-                    let count = falls.iter().filter(|f| **f).count();
-                    if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
-                        best = Some((count, Level::Word(counter.word, None), falls));
-                    }
-                }
-                if best.is_some() {
-                    break;
-                }
-                // Pass D: tier 3 global Word counters.
-                for (w, counter) in words
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.slot.is_none() && c.tier == 3 && !refuted.levels.contains(&(Some(c.word), 0, Vec::new())))
-                {
-                    let Some((_, falls)) = counted(sample, &left, w, None) else { continue };
-                    let count = falls.iter().filter(|f| **f).count();
-                    if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
-                        best = Some((count, Level::Word(counter.word, None), falls));
-                    }
-                }
-                if best.is_some() {
-                    break;
-                }
-                // Pass E: size-0 Tables.
-                for (g, group) in groups.iter().enumerate() {
-                    for atoms in choices(group.atoms.len(), 0).into_iter().filter(|a| !refuted.levels.contains(&(None, g, a.clone()))) {
-                        let Some((table, falls)) = table(groups, sample, &left, g, atoms) else { continue };
-                        let count = falls.iter().filter(|f| **f).count();
-                        if best.as_ref().is_none_or(|b| b.0 < count) {
-                            best = Some((count, Level::Table(table), falls));
-                        }
-                    }
-                }
-                if best.is_some() {
-                    break;
-                }
-                continue;
+        let known = chosen.after.entry(levels.iter().map(Level::name).collect()).or_default();
+        let still = |c: &&Choice| (c.most == sizes.0 || c.most < sizes.0 && !c.late) && c.best.as_ref().is_none_or(|(level, _)| !refuted.levels.contains(&level.name()));
+        let choice = match known.iter().find(still) {
+            Some(choice) => choice.clone(),
+            None => {
+                let (best, late) = choose(groups, sample, words, (&left, &chosen.moves), sizes.0, refuted);
+                known.push(Choice { most: sizes.0, late, best });
+                known.last()?.clone()
             }
-            for (g, group) in groups.iter().enumerate() {
-                for atoms in choices(group.priority, size).into_iter().filter(|a| !refuted.levels.contains(&(None, g, a.clone()))) {
-                    let Some((table, falls)) = table(groups, sample, &left, g, atoms) else { continue };
-                    let count = falls.iter().filter(|f| **f).count();
-                    if best.as_ref().is_none_or(|b| b.0 < count) {
-                        best = Some((count, Level::Table(table), falls));
-                    }
-                }
-            }
-            if best.is_none() {
-                for (g, group) in groups.iter().enumerate() {
-                    for atoms in choices(group.atoms.len().min(20), size).into_iter().filter(|a| !refuted.levels.contains(&(None, g, a.clone()))) {
-                        let Some((table, falls)) = table(groups, sample, &left, g, atoms) else { continue };
-                        let count = falls.iter().filter(|f| **f).count();
-                        if best.as_ref().is_none_or(|b| b.0 < count) {
-                            best = Some((count, Level::Table(table), falls));
-                        }
-                    }
-                }
-            }
-            if best.is_none() {
-                for (g, group) in groups.iter().enumerate() {
-                    for atoms in choices(group.atoms.len(), size).into_iter().filter(|a| !refuted.levels.contains(&(None, g, a.clone()))) {
-                        let Some((table, falls)) = table(groups, sample, &left, g, atoms) else { continue };
-                        let count = falls.iter().filter(|f| **f).count();
-                        if best.as_ref().is_none_or(|b| b.0 < count) {
-                            best = Some((count, Level::Table(table), falls));
-                        }
-                    }
-                }
-            }
-            if best.is_some() {
-                break;
-            }
-        }
-        if best.is_none() {
-            // Pass F: slot-owned Word counters after all Table sizes.
-            for (w, counter) in words
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.slot.is_some() && !refuted.levels.contains(&(Some(c.word), 0, Vec::new())))
-            {
-                let Some((places, falls)) = counted(sample, &left, w, counter.slot) else { continue };
-                let count = falls.iter().filter(|f| **f).count();
-                if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
-                    best = Some((count, Level::Word(counter.word, counter.slot.map(|s| (s, places))), falls));
-                }
-            }
-        }
-        let (_, level, falls) = best?;
+        };
+        let (level, falls) = choice.best?;
         let mut falls = falls.into_iter();
         left.retain(|_| falls.next() == Some(false));
         levels.push(level);
     }
 }
 
-/// The places of its owner at which a counter never grows, coming from another place counting as from
-/// nothing, and which of the steps in `left` lower it.
-fn counted(sample: &Sample, left: &[&Edge], word: usize, slot: Option<usize>) -> Option<(BTreeSet<u64>, Vec<bool>)> {
-    let at = |n: usize| slot.map_or(Some(0), |s| sample.at[n][s]);
-    let mut places: BTreeSet<u64> = left.iter().flat_map(|e| [at(e.from), at(e.to)]).flatten().collect();
-    let says = |places: &BTreeSet<u64>, n: usize| if at(n).is_some_and(|at| places.contains(&at)) { sample.words[n][word] } else { 0 };
-    loop {
-        let grows = left.iter().find(|e| says(&places, e.to) > says(&places, e.from));
-        let Some(edge) = grows else { break };
-        if slot.is_none() || !at(edge.to).is_some_and(|at| places.remove(&at)) {
-            return None;
+/// The level that lowers the most of the steps in `left` and raises none, the simplest kinds first, and
+/// whether no table did.
+#[allow(clippy::type_complexity)]
+fn choose(groups: &[Group], sample: &Sample, words: &[Counter], (left, moves): (&[&Edge], &[Vec<usize>]), most: usize, refuted: &Refuted) -> (Option<(Level, Vec<bool>)>, bool) {
+    let clean_count = sample.cleans.first().map_or(0, Vec::len);
+    let mut is_left = vec![false; sample.edges.len()];
+    left.iter().for_each(|e| is_left[e.id] = true);
+    let moved = |word: usize| moves[word].iter().filter(|e| is_left[**e]).map(|e| &sample.edges[*e]).collect::<Vec<&Edge>>();
+    let mut best: Option<(usize, Level, Vec<bool>)> = None;
+    for size in 0..=most {
+        if size == 0 {
+            // Pass A: tier 0 global Word counters.
+            for (w, counter) in words
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.slot.is_none() && c.tier == 0 && !refuted.levels.contains(&(Some(c.word), 0, Vec::new())))
+            {
+                let Some((_, count)) = counted(sample, &moved(w), w, None) else { continue };
+                if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
+                    best = Some((count, Level::Word(counter.word, None), falls(sample, left, w, None)));
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+            // Pass B: Clean predicates in order (Clean(0) above Clean(1)), then tier 1 global Word counters.
+            for idx in 0..clean_count {
+                let name = (None, usize::MAX - idx, Vec::new());
+                if refuted.levels.contains(&name) {
+                    continue;
+                }
+                if left.iter().any(|e| sample.cleans[e.to][idx] > sample.cleans[e.from][idx]) {
+                    continue;
+                }
+                let falls: Vec<bool> = left.iter().map(|e| sample.cleans[e.to][idx] < sample.cleans[e.from][idx]).collect();
+                let count = falls.iter().filter(|f| **f).count();
+                if count > 0 {
+                    best = Some((count, Level::Clean(idx), falls));
+                    break;
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+            for (w, counter) in words
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.slot.is_none() && c.tier == 1 && !refuted.levels.contains(&(Some(c.word), 0, Vec::new())))
+            {
+                let Some((_, count)) = counted(sample, &moved(w), w, None) else { continue };
+                if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
+                    best = Some((count, Level::Word(counter.word, None), falls(sample, left, w, None)));
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+            // Pass C: tier 2 gated global counters.
+            for (w, counter) in words
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.slot.is_none() && c.tier == 2 && !refuted.levels.contains(&(Some(c.word), 0, Vec::new())))
+            {
+                let Some((_, count)) = counted(sample, &moved(w), w, None) else { continue };
+                if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
+                    best = Some((count, Level::Word(counter.word, None), falls(sample, left, w, None)));
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+            // Pass D: tier 3 global Word counters.
+            for (w, counter) in words
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.slot.is_none() && c.tier == 3 && !refuted.levels.contains(&(Some(c.word), 0, Vec::new())))
+            {
+                let Some((_, count)) = counted(sample, &moved(w), w, None) else { continue };
+                if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
+                    best = Some((count, Level::Word(counter.word, None), falls(sample, left, w, None)));
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+            // Pass E: size-0 Tables.
+            for (g, group) in groups.iter().enumerate() {
+                for atoms in choices(group.atoms.len(), 0).into_iter().filter(|a| !refuted.levels.contains(&(None, g, a.clone()))) {
+                    let Some((table, falls)) = table(groups, sample, left, g, atoms) else { continue };
+                    let count = falls.iter().filter(|f| **f).count();
+                    if best.as_ref().is_none_or(|b| b.0 < count) {
+                        best = Some((count, Level::Table(table), falls));
+                    }
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+            continue;
+        }
+        for (g, group) in groups.iter().enumerate() {
+            for atoms in choices(group.priority, size).into_iter().filter(|a| !refuted.levels.contains(&(None, g, a.clone()))) {
+                let Some((table, falls)) = table(groups, sample, left, g, atoms) else { continue };
+                let count = falls.iter().filter(|f| **f).count();
+                if best.as_ref().is_none_or(|b| b.0 < count) {
+                    best = Some((count, Level::Table(table), falls));
+                }
+            }
+        }
+        if best.is_none() {
+            for (g, group) in groups.iter().enumerate() {
+                for atoms in choices(group.atoms.len().min(20), size).into_iter().filter(|a| !refuted.levels.contains(&(None, g, a.clone()))) {
+                    let Some((table, falls)) = table(groups, sample, left, g, atoms) else { continue };
+                    let count = falls.iter().filter(|f| **f).count();
+                    if best.as_ref().is_none_or(|b| b.0 < count) {
+                        best = Some((count, Level::Table(table), falls));
+                    }
+                }
+            }
+        }
+        if best.is_none() {
+            for (g, group) in groups.iter().enumerate() {
+                for atoms in choices(group.atoms.len(), size).into_iter().filter(|a| !refuted.levels.contains(&(None, g, a.clone()))) {
+                    let Some((table, falls)) = table(groups, sample, left, g, atoms) else { continue };
+                    let count = falls.iter().filter(|f| **f).count();
+                    if best.as_ref().is_none_or(|b| b.0 < count) {
+                        best = Some((count, Level::Table(table), falls));
+                    }
+                }
+            }
+        }
+        if best.is_some() {
+            break;
         }
     }
-    let falls = left.iter().map(|e| says(&places, e.to) < says(&places, e.from)).collect();
-    Some((places, falls))
+    let late = best.is_none();
+    if late {
+        // Pass F: slot-owned Word counters after all Table sizes.
+        for (w, counter) in words
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.slot.is_some() && !refuted.levels.contains(&(Some(c.word), 0, Vec::new())))
+        {
+            let Some((counts, count)) = counted(sample, &moved(w), w, counter.slot) else { continue };
+            if count > 0 && best.as_ref().is_none_or(|b| b.0 < count) {
+                let places = counter.slot.map(|s| {
+                    let (locations, at) = &sample.spots[s];
+                    let met: BTreeSet<u32> = left.iter().flat_map(|e| [at[e.from], at[e.to]]).filter(|at| counts[*at as usize]).collect();
+                    (s, met.into_iter().map(|at| locations[at as usize]).collect())
+                });
+                best = Some((count, Level::Word(counter.word, places), falls(sample, left, w, counter.slot.map(|s| (s, &counts[..])))));
+            }
+        }
+    }
+    (best.map(|(_, level, falls)| (level, falls)), late)
+}
+
+/// What a counter says in a state, which is nothing where its owner is at a place that does not count.
+fn said(sample: &Sample, word: usize, counts: Option<(usize, &[bool])>, n: usize) -> u64 {
+    if counts.is_none_or(|(slot, counts)| counts[sample.spots[slot].1[n] as usize]) {
+        sample.words[word][n]
+    } else {
+        0
+    }
+}
+
+/// Which of the places of its owner count, so that a counter never grows, coming from another place
+/// counting as from nothing, and how many of the steps in `left` lower it. Of these it needs only those
+/// on which something changes.
+fn counted(sample: &Sample, left: &[&Edge], word: usize, slot: Option<usize>) -> Option<(Vec<bool>, usize)> {
+    let mut counts = Vec::new();
+    if let Some(slot) = slot {
+        let (locations, at) = &sample.spots[slot];
+        counts = vec![true; locations.len() + 1];
+        counts[locations.len()] = false;
+        // A step that grows does so until the place it leads to is gone, so their order does not matter.
+        let mut same = false;
+        while !same {
+            same = true;
+            for e in left {
+                if said(sample, word, Some((slot, &counts)), e.to) > said(sample, word, Some((slot, &counts)), e.from) {
+                    counts[at[e.to] as usize] = false;
+                    same = false;
+                }
+            }
+        }
+    } else if left.iter().any(|e| sample.words[word][e.to] > sample.words[word][e.from]) {
+        return None;
+    }
+    let count = falls(sample, left, word, slot.map(|s| (s, &counts[..]))).into_iter().filter(|f| *f).count();
+    Some((counts, count))
+}
+
+/// Which of the steps in `left` lower a counter.
+fn falls(sample: &Sample, left: &[&Edge], word: usize, counts: Option<(usize, &[bool])>) -> Vec<bool> {
+    left.iter().map(|e| said(sample, word, counts, e.to) < said(sample, word, counts, e.from)).collect()
 }
 
 /// The table that ranks the processes of a group by how far the steps in `left` let them go on, and
@@ -2919,7 +3027,9 @@ fn helpers(
     let mut recv_out = Vec::new();
     let mut moves: Vec<Vec<bool>> = sample.able.iter().map(|a| vec![false; a.len()]).collect();
     left.iter().for_each(|e| moves[e.from][e.slot] = true);
-    let mut weak_ok = helpable(groups, sample, fair, left, &moves);
+    let able = helpable(sample, left, &moves);
+    let helped = |n: usize| groups.iter().filter(|g| fair[g.set]).flat_map(|g| &g.slots).any(|k| able[n][*k]);
+    let mut weak_ok = (0..able.len()).all(|n| !sample.whole[n] || helped(n));
     let mut recv_candidates: Vec<(ReceiveHelper, Vec<usize>)> = Vec::new();
     let mut valid_recv: Vec<ReceiveHelper> = Vec::new();
     let mut rf_ranks: BTreeMap<(usize, usize), BTreeMap<u64, u64>> = BTreeMap::new();
@@ -3013,32 +3123,30 @@ fn helpers(
     if !weak_ok {
         return None;
     }
+    let goes: Vec<Option<Goes>> = groups.iter().zip(&sample.stand).map(|(g, stand)| fair[g.set].then(|| Goes::new(&g.slots, stand, sample, left, &moves, &able))).collect();
     'sizes: for size in 0..=size {
         // Those of each choice, with the states that have one. More helpers change neither.
-        let mut all: Vec<(Helpers, Vec<usize>)> = Vec::new();
-        for (g, group) in groups.iter().enumerate().filter(|(_, g)| fair[g.set]) {
+        let mut all: Vec<(Helpers, Vec<u64>)> = Vec::new();
+        for (g, group) in groups.iter().enumerate() {
+            let Some(goes) = &goes[g] else { continue };
             for atoms in choices(group.atoms.len(), size).into_iter().filter(|a| !refuted.helpers.contains(&(g, a.clone()))) {
                 let (stand, slots) = (&sample.stand[g], group.slots.len());
-                let mut at = stand.numbers(&atoms);
-                for (n, able) in sample.able.iter().enumerate() {
-                    group.slots.iter().zip(&mut at[n * slots..]).filter(|(s, _)| !able[**s]).for_each(|(_, at)| *at = NOBODY);
+                let banned: Vec<u64> = refuted.bad_places.iter().filter(|(bg, ba, _)| *bg == g && *ba == atoms).map(|(_, _, pc)| *pc).collect();
+                let good = goes.steady(stand, &atoms, &banned);
+                if !good.contains(&true) {
+                    continue;
                 }
-                let banned_pcs: BTreeSet<u64> = refuted
-                    .bad_places
-                    .iter()
-                    .filter(|(bg, ba, _)| *bg == g && *ba == atoms)
-                    .map(|(_, _, pc)| *pc)
-                    .collect();
-                let good = steady(&group.slots, sample, left, &moves, &at, stand.places(&atoms), &banned_pcs, stand, &atoms);
-                let helped = |n: &usize| bare[*n] && at[n * slots..][..slots].iter().any(|at| *at != NOBODY && good[*at as usize]);
-                let states: Vec<usize> = (0..bare.len()).filter(helped).collect();
-                if !states.is_empty() {
+                let kinds: Vec<bool> = stand.kinds(&atoms).iter().map(|at| good[*at as usize]).collect();
+                let helped = |n: &usize| bare[*n] && goes.at[n * slots..][..slots].iter().any(|kind| *kind != NOBODY && kinds[*kind as usize]);
+                let mut states = vec![0u64; bare.len().div_ceil(64)];
+                (0..bare.len()).filter(helped).for_each(|n| states[n / 64] |= 1 << (n % 64));
+                if states.iter().any(|s| *s != 0) {
                     let places = (0..good.len()).filter(|n| good[*n]).map(|n| stand.place(&atoms, n)).collect();
                     all.push((Helpers { group: g, atoms, places }, states));
                 }
             }
         }
-        let complete_siblings = |out: &mut Vec<Helpers>, all: &[(Helpers, Vec<usize>)]| {
+        let complete_siblings = |out: &mut Vec<Helpers>, all: &[(Helpers, Vec<u64>)]| {
             if size > 0 {
                 let mut present: BTreeSet<usize> = out.iter().filter(|h| h.atoms.len() == size).map(|h| h.group).collect();
                 let snapshot: Vec<(usize, Vec<usize>)> = out
@@ -3065,19 +3173,20 @@ fn helpers(
             }
         };
         while bare.contains(&true) {
-            all.iter_mut().for_each(|(_, states)| states.retain(|n| bare[*n]));
+            let counts: Vec<usize> = all.iter().map(|(_, states)| states.iter().map(|s| s.count_ones() as usize).sum()).collect();
             let prio_most = if size > 0 {
                 all.iter()
-                    .filter(|(h, _)| h.atoms.iter().all(|&a| a < groups[h.group].priority))
-                    .map(|a| a.1.len())
+                    .zip(&counts)
+                    .filter(|((h, _), _)| h.atoms.iter().all(|&a| a < groups[h.group].priority))
+                    .map(|(_, count)| *count)
                     .max()
                     .unwrap_or(0)
             } else {
                 0
             };
             let best = if prio_most > 0 {
-                all.iter().position(|(h, states)| {
-                    states.len() == prio_most && h.atoms.iter().all(|&a| a < groups[h.group].priority)
+                all.iter().zip(&counts).position(|((h, _), count)| {
+                    *count == prio_most && h.atoms.iter().all(|&a| a < groups[h.group].priority)
                 })
             } else {
                 if size > 0 && !recv_candidates.is_empty() {
@@ -3091,11 +3200,13 @@ fn helpers(
                         break 'sizes;
                     }
                 }
-                let Some(most) = all.iter().map(|a| a.1.len()).max().filter(|most| *most > 0) else { break };
-                all.iter().position(|a| a.1.len() == most)
+                let Some(most) = counts.iter().copied().max().filter(|most| *most > 0) else { break };
+                counts.iter().position(|count| *count == most)
             };
             let Some(best) = best else { break };
-            all[best].1.iter().for_each(|n| bare[*n] = false);
+            let now = all[best].1.clone();
+            (0..bare.len()).filter(|n| now[n / 64] >> (n % 64) & 1 == 1).for_each(|n| bare[n] = false);
+            all.iter_mut().for_each(|(_, states)| states.iter_mut().zip(&now).for_each(|(s, now)| *s &= !now));
             out.push(all[best].0.clone());
             if !bare.contains(&true) {
                 complete_siblings(&mut out, &all);
@@ -3122,9 +3233,9 @@ fn helpers(
     None
 }
 
-/// Whether each state would have a helper if each process at each state were a place of its own. Places
-/// that many share ask for more, so otherwise there are no helpers of any size.
-fn helpable(groups: &[Group], sample: &Sample, fair: &[bool], left: &[&Edge], moves: &[Vec<bool>]) -> bool {
+/// The slots that would be helpers in each state if each process at each state were a place of its own.
+/// Places that many share ask for more, so no others are helpers of any size.
+fn helpable(sample: &Sample, left: &[&Edge], moves: &[Vec<bool>]) -> Vec<Vec<bool>> {
     let mut good: Vec<Vec<bool>> = sample.able.iter().zip(moves).zip(&sample.whole).map(|((able, moves), whole)| able.iter().zip(moves).map(|(able, moves)| *able && !(*whole && *moves)).collect()).collect();
     #[cfg(test)]
     let mut same = super::super::is_blind();
@@ -3132,7 +3243,8 @@ fn helpable(groups: &[Group], sample: &Sample, fair: &[bool], left: &[&Edge], mo
     let mut same = false;
     while !same {
         same = true;
-        for e in left {
+        // What fails at a state fails before it, and most steps lead to a later state.
+        for e in left.iter().rev() {
             for k in (0..good[e.from].len()).filter(|k| *k != e.slot) {
                 if good[e.from][k] && !good[e.to][k] {
                     good[e.from][k] = false;
@@ -3141,56 +3253,76 @@ fn helpable(groups: &[Group], sample: &Sample, fair: &[bool], left: &[&Edge], mo
             }
         }
     }
-    let helped = |n: usize| groups.iter().filter(|g| fair[g.set]).flat_map(|g| &g.slots).any(|k| good[n][*k]);
-    (0..good.len()).all(|n| !sample.whole[n] || helped(n))
+    good
 }
 
-/// The places at which every able process of the group lowers the measure by its next step, and stays at
-/// such a place and able until something lowers it. `at` has the place of each process that is able.
-#[allow(clippy::too_many_arguments)]
-fn steady(
-    slots: &[usize],
-    sample: &Sample,
-    left: &[&Edge],
-    moves: &[Vec<bool>],
-    at: &[u32],
-    places: usize,
-    banned_pcs: &BTreeSet<u64>,
-    stand: &Stand,
-    atoms: &[usize],
-) -> Vec<bool> {
-    let (mut good, mut bad) = (vec![false; places], vec![false; places]);
-    for (p, is_bad) in bad.iter_mut().enumerate() {
-        if banned_pcs.contains(&stand.place(atoms, p).0) {
-            *is_bad = true;
+/// What the able processes of a group do while they wait for their turn, by the kinds of [`Stand`].
+struct Goes {
+    /// The kind of each process that is able, in every state.
+    at: Vec<u32>,
+    /// Whether every process of a kind would be a helper by itself, see [`helpable`].
+    able: Vec<bool>,
+    /// Whether every step of some process of a kind lowers the measure.
+    lowers: Vec<bool>,
+    /// The kinds that a step of another process leads from and to.
+    leads: Vec<(u32, u32)>,
+}
+
+impl Goes {
+    fn new(slots: &[usize], stand: &Stand, sample: &Sample, left: &[&Edge], moves: &[Vec<bool>], able: &[Vec<bool>]) -> Goes {
+        let count = slots.len();
+        let mut goes = Goes { at: stand.here.clone(), able: vec![true; stand.kinds.len()], lowers: vec![false; stand.kinds.len()], leads: Vec::new() };
+        for n in 0..able.len() {
+            for (slot, kind) in slots.iter().zip(&mut goes.at[n * count..]).filter(|(_, kind)| **kind != NOBODY) {
+                if !sample.able[n][*slot] {
+                    *kind = NOBODY;
+                    continue;
+                }
+                goes.able[*kind as usize] &= able[n][*slot];
+                goes.lowers[*kind as usize] |= sample.whole[n] && !moves[n][*slot];
+            }
         }
-    }
-    for (n, moves) in moves.iter().enumerate().filter(|(n, _)| sample.whole[*n]) {
-        for (slot, at) in slots.iter().zip(&at[n * slots.len()..]).filter(|(_, at)| **at != NOBODY) {
-            if moves[*slot] { bad[*at as usize] = true } else { good[*at as usize] = true };
-        }
-    }
-    good.iter_mut().zip(&bad).for_each(|(good, bad)| *good &= !bad);
-    // The solver alone then tells a helper that does not stay one.
-    #[cfg(test)]
-    if super::super::is_blind() {
-        return good;
-    }
-    let is = |good: &[bool], at: u32| at != NOBODY && good[at as usize];
-    loop {
-        let mut same = true;
+        let mut leads = HashSet::new();
         for e in left {
             for (k, _) in slots.iter().enumerate().filter(|(_, slot)| **slot != e.slot) {
-                let (here, there) = (at[e.from * slots.len() + k], at[e.to * slots.len() + k]);
-                if is(&good, here) && !is(&good, there) {
-                    good[here as usize] = false;
+                let (here, there) = (goes.at[e.from * count + k], goes.at[e.to * count + k]);
+                // Where a process is able to help, it still is after the step.
+                if here != there && here != NOBODY && there != NOBODY && goes.able[here as usize] {
+                    leads.insert((here, there));
+                }
+            }
+        }
+        goes.leads = leads.into_iter().collect();
+        goes
+    }
+
+    /// The places at which every able process of the group lowers the measure by its next step, and
+    /// stays at such a place and able until something lowers it. At those in `banned` none does.
+    fn steady(&self, stand: &Stand, atoms: &[usize], banned: &[u64]) -> Vec<bool> {
+        let (places, at) = (stand.places(atoms), stand.kinds(atoms));
+        let (mut good, mut bad) = (vec![false; places], vec![false; places]);
+        bad.iter_mut().enumerate().for_each(|(p, bad)| *bad = banned.contains(&stand.place(atoms, p).0));
+        for (kind, at) in at.iter().enumerate() {
+            good[*at as usize] |= self.lowers[kind];
+            bad[*at as usize] |= !self.able[kind];
+        }
+        good.iter_mut().zip(&bad).for_each(|(good, bad)| *good &= !bad);
+        // The solver alone then tells a helper that does not stay one.
+        #[cfg(test)]
+        let mut same = super::super::is_blind();
+        #[cfg(not(test))]
+        let mut same = false;
+        while !same {
+            same = true;
+            for (here, there) in &self.leads {
+                let (here, there) = (at[*here as usize] as usize, at[*there as usize] as usize);
+                if good[here] && !good[there] {
+                    good[here] = false;
                     same = false;
                 }
             }
         }
-        if same {
-            return good;
-        }
+        good
     }
 }
 
