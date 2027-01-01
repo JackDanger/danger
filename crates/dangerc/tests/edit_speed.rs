@@ -635,6 +635,13 @@ fn an_edit_of_a_large_package_is_quick() {
     if taken > PROMISED {
         slow.push(format!("a new `const fn`, and its use: {taken:.1?}"));
     }
+    let taken = rust.edit("m304.rs", run, |n| {
+        format!("macro_rules! mixed {{\n    ($e:expr) => {{\n        $e ^ {n}\n    }};\n}}\n\n{run}\n    let seed = mixed!(seed);")
+    });
+    println!("  a macro's rules: {taken:.1?}");
+    if taken > PROMISED {
+        slow.push(format!("a macro's rules: {taken:.1?}"));
+    }
     // Such a script has to run after each edit.
     fs::write(rust.dir.join("build.rs"), "fn main() { println!(\"cargo:rustc-cfg=told\"); }\n").unwrap();
     let taken = rust.edit("m302.rs", run, |n| format!("{run}\n    let seed = seed ^ {n};"));

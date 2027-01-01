@@ -25,20 +25,23 @@ ghost { from Rattle.resolve.specs.Terms use HasItem };
 ghost { from RattleLemmas.Options use IfSome };
 
 use crate::collect::blocks::{body_with_items, moved_items};
-use crate::collect::{Declared, FileId, Kind, Source, check_attributes, visibility};
+use crate::collect::{Declared, FileId, Kind, Source, check_attributes, defined, visibility};
 use crate::definitions::Home;
 use crate::definitions::crowded::impl_around;
 use crate::inferred::with_implied_lifetimes;
+use crate::macros::known::KnownMacro;
 use crate::names::{Binding, Namespace, Target};
 use crate::resolver::interfaces::is_in_doubt;
 use crate::constant::constant_bits;
 use crate::{Changes, Definitions, Error, Expansion, Location, Rounds, attributes, headers};
 use base::{ItemId, Name, Span};
 use changes::MovedInside;
+use expansion::Macro;
 pub use added::Added;
 pub use gone::{NamesGone, has_name, imported_names, public_imported_names};
 use pool::Pool;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use syntax::ItemKind as Written;
 use types::proved::Inference;
 use types::{FullName, Head, Initializer, Item, ItemKind};
@@ -145,6 +148,12 @@ impl Definitions {
         for item in edit.impls {
             self.items_mut().insert(item);
         }
+        for (id, name, rules) in edit.rules {
+            changes.add(id);
+            changes.show_with(id);
+            self.writers.add(&name, &rules.save());
+            self.macros.insert(id, Arc::new(KnownMacro::Own(rules)));
+        }
         for item in edit.valued {
             changes.has_new_values = true;
             changes.keeps_layouts = true;
@@ -192,6 +201,8 @@ struct Edit<'s> {
     impls: Vec<Item>,
     /// Those with another value or a `const fn`'s other body, before anything is computed for them.
     valued: Vec<Item>,
+    /// The macros with other rules, each with its name.
+    rules: Vec<(ItemId, String, Macro)>,
     locations: Vec<Location<'s>>,
     moved_inside: Vec<MovedInside>,
 }
@@ -227,8 +238,20 @@ impl<'s> Edit<'s> {
             defined: Vec::new(),
             impls: Vec::new(),
             valued: Vec::new(),
+            rules: Vec::new(),
             locations: Vec::new(),
         };
+        for &index in &valued {
+            let (was, is) = (before.others.get(index)?, after.others.get(index)?);
+            if let Written::MacroRules { name, .. } = is.item.kind() {
+                // Two of a name can have the same rules, and so look like each other.
+                if before.count_macros(is.module, name.as_str()) != 1 {
+                    return None;
+                }
+                let (id, rules) = with_other_rules(definitions, old.module(), was, is)?;
+                edit.rules.push((id, String::from(name.bare()), rules));
+            }
+        }
 
         let (mut old_functions, mut ids) = (HashSet::new(), HashMap::new());
         let (mut impls, mut seen, mut twinned) = (HashMap::new(), HashSet::new(), HashSet::new());
@@ -371,6 +394,36 @@ impl<'s> Edit<'s> {
     }
 }
 
+/// The macro's id and new rules, if only functions' bodies and values ever looked it up, and all calls
+/// would write an item, or ask for a line, as they do now.
+fn with_other_rules(
+    definitions: &Definitions,
+    source: ItemId,
+    old: &Entry<'_>,
+    new: &Entry<'_>,
+) -> Option<(ItemId, Macro)> {
+    let (root, mut versions) = (definitions.names().root(), Vec::new());
+    for entry in [old, new] {
+        let Written::MacroRules { name, rules } = entry.item.kind() else {
+            return None;
+        };
+        versions.push(defined(root, source, entry.item, name, rules.input()).ok()?);
+    }
+    let (after, before) = (versions.pop()?, versions.pop()?);
+    let Written::MacroRules { name, .. } = new.item.kind() else {
+        return None;
+    };
+
+    let id = new.module.child(&format!("{}!", name.bare()));
+    let known = definitions.macros.get(&id)?.rules()?;
+    let is_apart = known.is_same(&before)
+        && !definitions.header_reads.may_have(id)
+        && definitions
+            .writers
+            .stay_with(name.bare(), &before.save(), &after.save());
+    is_apart.then_some((id, after))
+}
+
 fn with_members(header: &Item, members: Vec<ItemId>) -> Item {
     let mut item = header.clone();
     item.set_members(members);
@@ -491,6 +544,7 @@ struct Entry<'s> {
     /// Its text, up to its body or its first member.
     header: &'s str,
     /// For a constant, a static or a `const fn`, the text up to its value or its body, if that may change.
+    /// For a macro, the text up to its rules.
     before_value: Option<&'s str>,
 }
 
@@ -587,6 +641,11 @@ impl<'s> Contents<'s> {
                 entry.before_value = Some(text_before(source.text(), item.span(), Some(value))?);
             }
 
+            if let Written::MacroRules { name, .. } = item.kind() {
+                let end = Span::new(name.span().start().saturating_add(name.span().len()), 0);
+                entry.before_value = Some(text_before(source.text(), item.span(), Some(end))?);
+            }
+
             let position = self.others.len();
             if body.is_some() && body_with_items(item).is_some() {
                 self.hoisting.push(Hoisting::Other(position));
@@ -646,6 +705,16 @@ impl<'s> Contents<'s> {
             }
         }
         Some(all)
+    }
+
+    fn count_macros(&self, module: ItemId, name: &str) -> usize {
+        self.others
+            .iter()
+            .filter(|it| {
+                it.module == module
+                    && matches!(it.item.kind(), Written::MacroRules { name: own, .. } if own.as_str() == name)
+            })
+            .count()
     }
 
     fn hoisted_from(&self, at: Hoisting) -> Option<Entry<'s>> {
