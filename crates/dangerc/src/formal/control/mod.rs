@@ -1332,8 +1332,10 @@ impl<'t, 'j> Attempts<'t, 'j> {
             Source::Plain if !self.job.program.procs.iter().any(|p| p.mailbox.is_some()) => GUESSING.min(self.left / 12),
             Source::Given(_) => self.left / 4,
             // The attempt at the author's lemmas beside the pointwise facts is the one that proves
-            // a model with lemmas at all: the searches after it are fallbacks, not its peers.
-            Source::Pointwise(_) => self.left / 2,
+            // a model with lemmas at all: the searches after it are fallbacks, not its peers. Its
+            // first pass over the pool pays for the whole of it; what it learns of the proofs makes
+            // every pass after that cheap, so it earns most of what is left.
+            Source::Pointwise(_) => self.left / 4 * 3,
             Source::Outline { helped: true } => self.left / 4 * 3,
             Source::Outline { .. } if pinned.is_empty() && self.pins.needed => UNHELD.min(self.left / 4),
             _ if n + 1 == attempts.len() => self.left,

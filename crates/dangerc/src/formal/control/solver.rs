@@ -893,6 +893,14 @@ impl Solver {
         self.climb(&ASIDE, meter)
     }
 
+    /// Like [`Self::check`], but it never bit-blasts: what only the longest rungs would settle
+    /// gives up here, so that settling a large pool of guesses keeps the attempt's share. A guess
+    /// so dropped weakens the proof that carried it; it never proves what is false.
+    pub fn check_shallow(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
+        let ladder = if self.divides() { &DIVIDING[..3] } else { &LADDER[..3] };
+        self.climb(ladder, meter)
+    }
+
     /// For a proof by cases, whose queries are large and plain: z3's own search first, with room to
     /// finish, then bit-blasting.
     pub fn check_case(&mut self, meter: &Meter) -> Result<Verdict, Halt> {

@@ -2205,7 +2205,7 @@ impl Search<'_, '_> {
             given.extend(self.around(&system.state, mover, known, &roots, overflow, &mut keys)?);
             given.extend(self.around(&step.next, None, known, &roots, overflow, &mut keys)?);
             let mut z3 = self.solver()?;
-            let lost = self.unproved(&mut z3, &given, &[(0, p_next)]);
+            let lost = self.unproved(&mut z3, &given, &[(0, p_next)], 0);
             self.solvers.lock().unwrap().push(z3);
             match lost {
                 Ok(lost) if lost.is_empty() => {}
@@ -2580,7 +2580,7 @@ impl Search<'_, '_> {
             }
             let mut z3 = self.solver()?;
             let lost = (|| -> Result<BTreeSet<usize>, Halt> {
-                let mut lost = self.unproved(&mut z3, &given, &queries)?;
+                let mut lost = self.unproved(&mut z3, &given, &queries, 0)?;
                 if !step.room.is_empty() && lost.iter().any(|&k| allow_room[k]) {
                     let retry: Vec<(usize, T)> = lost.iter().copied().filter(|&k| allow_room[k]).map(|k| (k, queries[k].1)).collect();
                     let mut given_room = base_given;
@@ -2588,7 +2588,7 @@ impl Search<'_, '_> {
                     let mut keys_room = base_keys;
                     given_room.extend(self.around(&system.state, mover, known, &roots, overflow, &mut keys_room)?);
                     given_room.extend(self.around(&step.next, None, known, &roots, overflow, &mut keys_room)?);
-                    let still = self.unproved(&mut z3, &given_room, &retry)?;
+                    let still = self.unproved(&mut z3, &given_room, &retry, 0)?;
                     lost.retain(|k| !allow_room[*k] || still.contains(k));
                 }
                 Ok(lost)

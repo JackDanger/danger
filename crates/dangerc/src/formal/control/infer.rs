@@ -27,7 +27,7 @@ mod walk;
 pub use ask::parts;
 use states::States;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
 pub use self::builtin::{breaks, Builtin, Gap, Id};
@@ -1157,11 +1157,15 @@ impl Search<'_, '_> {
             self.asides(&mut cases, &pool, overflow)?;
         }
         if alone && !matches!(plan.source, Source::Doubted { looks: false, .. }) {
-            self.settle(&start, &mut cases, &mut alive, &covers, &vec![false; self.goals.len()], firm)?;
+            self.settle(&start, &mut cases, &mut alive, &covers, &vec![false; self.goals.len()], firm, 0, false)?;
         }
+        // The pointwise pool is large enough that settling it can take the attempt's whole share.
+        // Its questions never bit-blast, and the settle keeps a fourth of what is left for the claims.
+        let shallow = matches!(plan.source, Source::Pointwise(..));
         loop {
             if !alone {
-                self.settle(&start, &mut cases, &mut alive, &covers, &proving, firm)?;
+                let floor = if shallow { self.meter.left() / 4 } else { 0 };
+                self.settle(&start, &mut cases, &mut alive, &covers, &proving, firm, floor, shallow)?;
             }
             phase.ends("settling the guesses");
             let alive = standing(&alive, &covers);
@@ -1270,7 +1274,7 @@ impl Search<'_, '_> {
         let (mut cases, start) = (self.cases(pool, overflow, true)?, self.start(pool, overflow)?);
         let covers = messages::covers(pool);
         let mut alive = vec![true; pool.len()];
-        self.settle(&start, &mut cases, &mut alive, &covers, &vec![false; self.goals.len()], firm)?;
+        self.settle(&start, &mut cases, &mut alive, &covers, &vec![false; self.goals.len()], firm, 0, false)?;
         let mut alive = alive.into_iter();
         pool.retain(|_| alive.next() == Some(true));
         Ok(())
@@ -2179,9 +2183,54 @@ impl Search<'_, '_> {
         out
     }
 
-    fn hypotheses(&self, case: &Case, mut given: Vec<T>, alive: &[bool], proving: &[bool]) -> Vec<T> {
+    fn hypotheses(&self, case: &Case, given: Vec<T>, alive: &[bool], proving: &[bool]) -> Vec<T> {
+        self.hypotheses_sourced(case, given, alive, proving, None).0
+    }
+
+    /// The same as [`Self::hypotheses`], and for each term the guesses whose before-instances it
+    /// came from: a term of several is gone only when every one of them has fallen. With `only`,
+    /// the before-instances of guesses outside it are left out: what follows from fewer follows
+    /// from all, and what does not only costs a guess.
+    fn hypotheses_sourced(&self, case: &Case, mut given: Vec<T>, alive: &[bool], proving: &[bool], only: Option<&BTreeSet<usize>>) -> (Vec<T>, Vec<Vec<usize>>) {
         given.extend(case.settled.iter().map(|s| s.gives));
-        self.hypotheses_base(case, given, alive, proving)
+        let mut src: Vec<(T, Option<usize>)> = given.into_iter().map(|t| (t, None)).collect();
+        src.extend(case.network.iter().map(|t| (*t, None)));
+        for (k, before) in case.before.iter().enumerate() {
+            if let (true, Some(before)) = (alive[k], before) {
+                if only.is_some_and(|only| !only.contains(&k)) {
+                    continue;
+                }
+                src.extend(before.iter().map(|t| (*t, Some(k))));
+            }
+        }
+        for (g, known) in case.known.iter().enumerate() {
+            if let (true, Some(known)) = (proving[g], known) {
+                src.push((*known, None));
+            }
+        }
+        src.sort_unstable();
+        let (mut terms, mut srcs): (Vec<T>, Vec<Vec<usize>>) = (Vec::new(), Vec::new());
+        for (t, s) in src {
+            if terms.last() == Some(&t) {
+                if let Some(k) = s {
+                    let last = srcs.last_mut().unwrap();
+                    if !last.contains(&k) {
+                        last.push(k);
+                    }
+                }
+            } else {
+                terms.push(t);
+                srcs.push(s.into_iter().collect());
+            }
+        }
+        let mut kept = (Vec::new(), Vec::new());
+        for (t, s) in terms.into_iter().zip(srcs) {
+            if self.terms.as_bool(t) != Some(true) {
+                kept.0.push(t);
+                kept.1.push(s);
+            }
+        }
+        kept
     }
 
     /// Settles for each step what holds of its counts under the claims and guesses that are left, and
@@ -2291,8 +2340,9 @@ impl Search<'_, '_> {
         Ok(if verdict == Verdict::Unsat { held.into_iter().map(|h| h.0).collect() } else { BTreeSet::new() })
     }
 
-    /// The facts among `wanted` that `hypotheses` do not imply.
-    fn unproved(&self, z3: &mut Solver, hypotheses: &[T], wanted: &[(usize, T)]) -> Result<BTreeSet<usize>, Halt> {
+    /// The facts among `wanted` that `hypotheses` do not imply. A meter with less than `floor`
+    /// left ends the asking early, as the work limit does, so the attempt keeps a share.
+    fn unproved(&self, z3: &mut Solver, hypotheses: &[T], wanted: &[(usize, T)], floor: u64) -> Result<BTreeSet<usize>, Halt> {
         let mut lost = BTreeSet::new();
         let alone = !self.system.world.mail.families.is_empty();
         z3.reset()?;
@@ -2305,6 +2355,9 @@ impl Search<'_, '_> {
             batch.retain(|(k, _)| !lost.contains(k));
             if batch.is_empty() {
                 continue;
+            }
+            if floor > 0 && self.meter.left() < floor {
+                return Err(Halt::Work);
             }
             let terms: Vec<T> = batch.iter().map(|(_, t)| *t).collect();
             if alone {
@@ -2349,6 +2402,63 @@ impl Search<'_, '_> {
         Ok(lost)
     }
 
+    /// The same as [`Self::unproved`], but no question bit-blasts, and the hypotheses are named,
+    /// so that an answer says which of them it rests on. Also returns the guesses whose
+    /// before-instances any answer used: a guess not among them may fall without asking again.
+    fn unproved_shallow(&self, z3: &mut Solver, hyps: &[T], srcs: &[Vec<usize>], wanted: &[(usize, T)], floor: u64) -> Result<(BTreeSet<usize>, BTreeSet<usize>), Halt> {
+        let mut lost = BTreeSet::new();
+        let mut used = BTreeSet::new();
+        z3.reset()?;
+        let mut declared = Set::default();
+        let mut text = String::from("(set-option :produce-unsat-cores true)\n");
+        for t in hyps {
+            self.terms.declare(*t, &mut declared, &mut text);
+        }
+        for (n, t) in hyps.iter().enumerate() {
+            text.push_str(&format!("(assert (! {} :named h{n}))\n", self.terms.text(*t)));
+        }
+        z3.send(&text)?;
+        let mut pending: VecDeque<Vec<(usize, T)>> = wanted.chunks(400).map(<[_]>::to_vec).collect();
+        while let Some(mut batch) = pending.pop_front() {
+            batch.retain(|(k, _)| !lost.contains(k));
+            if batch.is_empty() {
+                continue;
+            }
+            if floor > 0 && self.meter.left() < floor {
+                return Err(Halt::Work);
+            }
+            let terms: Vec<T> = batch.iter().map(|(_, t)| *t).collect();
+            self.doubt(z3, &terms, &mut declared)?;
+            match z3.check_shallow(self.meter)? {
+                Verdict::Unsat => match z3.core()? {
+                    Some(core) => used.extend(core.into_iter().flat_map(|n| srcs.get(n).into_iter().flatten().copied())),
+                    // Without a core, a proof keeps every fact.
+                    None => used.extend(srcs.iter().flatten().copied()),
+                },
+                Verdict::Sat => {
+                    let names: Vec<String> = terms.iter().map(|t| self.terms.text(*t)).collect();
+                    let values = z3.values(&names)?;
+                    let before = lost.len();
+                    lost.extend(batch.iter().zip(&values).filter(|(_, v)| *v == "false").map(|((k, _), _)| *k));
+                    if lost.len() == before {
+                        lost.extend(batch.iter().map(|(k, _)| *k));
+                    }
+                    pending.push_front(batch);
+                }
+                Verdict::Unknown if batch.len() == 1 => {
+                    lost.insert(batch[0].0);
+                }
+                Verdict::Unknown => {
+                    let half = batch.split_off(batch.len() / 2);
+                    pending.push_back(batch);
+                    pending.push_back(half);
+                }
+            }
+            z3.send("(pop)\n")?;
+        }
+        Ok((lost, used))
+    }
+
     fn wanted(&self, case: &Case, alive: &[bool]) -> Vec<(usize, T)> {
         let mut out = Vec::new();
         for (k, after) in case.after.iter().enumerate() {
@@ -2367,8 +2477,10 @@ impl Search<'_, '_> {
 
     /// Drops guesses until those left hold at the start and across every step. Nothing needs to
     /// prove a guess while one of those that `covers` lists for it stands, nor any of the first `firm`,
-    /// which hold with no other's help.
-    fn settle(&mut self, start: &Case, cases: &mut [Case], alive: &mut [bool], covers: &[Vec<usize>], proving: &[bool], firm: usize) -> Result<(), Halt> {
+    /// which hold with no other's help. A meter with less than `floor` left ends the asking early:
+    /// the guesses not proved by then fall, and every guess whose proof named one of those falls
+    /// with them, so what stands still holds. With `shallow` no question bit-blasts.
+    fn settle(&mut self, start: &Case, cases: &mut [Case], alive: &mut [bool], covers: &[Vec<usize>], proving: &[bool], firm: usize, floor: u64, shallow: bool) -> Result<(), Halt> {
         for case in cases.iter().chain([start]) {
             for (k, after) in case.after.iter().enumerate() {
                 alive[k] &= after.is_some();
@@ -2380,15 +2492,26 @@ impl Search<'_, '_> {
         let mut active = standing(alive, covers);
         self.discharge(cases, &active, proving)?;
         let mut check: Vec<Option<usize>> = std::iter::once(None).chain((0..cases.len()).map(Some)).collect();
-        // Once nothing more falls, z3 has to agree about every step.
-        let mut guided = true;
+        // Once nothing more falls, z3 has to agree about every step. A shallow settle asks a
+        // solver it may trust from the start: the cheap one peels no guess whose proof it cannot
+        // show, and only shown proofs tell a later fall what not to ask again.
+        let mut guided = !shallow;
+        // The steps whose wanted guesses a solver that may be trusted has agreed to since they were
+        // last asked. Only such a verdict may keep a guess; one that chose what to look at may not.
+        let mut verified = vec![false; cases.len() + 1];
+        // The guesses that each step's trusted answers rested on. One of them falling asks the step
+        // again; any other fall leaves it agreed to.
+        let mut relied_on: Vec<Option<BTreeSet<usize>>> = vec![None; cases.len() + 1];
         loop {
             let next = AtomicUsize::new(0);
             let shared: &[bool] = &active;
             let this: &Self = self;
             let cases_ref: &[Case] = &*cases;
+            let depleted = AtomicBool::new(false);
+            let finished: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+            let relied: Mutex<Vec<(usize, BTreeSet<usize>)>> = Mutex::new(Vec::new());
             let found: Vec<Result<BTreeSet<usize>, Halt>> = std::thread::scope(|scope| {
-                let (check, next) = (&check, &next);
+                let (check, next, depleted, finished, relied, relied_on) = (&check, &next, &depleted, &finished, &relied, &relied_on);
                 let workers: Vec<_> = (0..WORKERS.min(check.len()))
                     .map(|_| {
                         scope.spawn(|| {
@@ -2398,27 +2521,65 @@ impl Search<'_, '_> {
                                 let case = slot.map_or(start, |i| &cases_ref[i]);
                                 let mut wanted = this.wanted(case, shared);
                                 wanted.retain(|(k, _)| *k >= firm);
-                                if !wanted.is_empty() {
-                                    if slot.is_some() && proving.contains(&true) && !this.system.world.mail.families.is_empty() {
-                                        let mut bare = case.given[..case.own].to_vec();
-                                        for (k, before) in case.before.iter().enumerate() {
-                                            if let (true, Some(before)) = (shared[k], before) {
-                                                bare.extend(before);
-                                            }
-                                        }
-                                        bare.sort_unstable();
-                                        bare.dedup();
-                                        bare.retain(|t| this.terms.as_bool(*t) != Some(true));
-                                        let terms: Vec<T> = wanted.iter().map(|(_, t)| *t).collect();
-                                        if matches!(this.refuted_by_numbers(&mut z3, &bare, &terms)?, Some(ref broken) if broken.is_empty())
-                                            || this.follow(&mut z3, &bare, &terms, Ask::Glance)? == Verdict::Unsat
-                                        {
-                                            continue;
+                                if wanted.is_empty() {
+                                    finished.lock().unwrap().insert(slot.unwrap_or(cases_ref.len()));
+                                    continue;
+                                }
+                                if depleted.load(Relaxed) || (floor > 0 && this.meter.left() < floor) {
+                                    // What was never asked did not stand. The attempt keeps a share.
+                                    depleted.store(true, Relaxed);
+                                    lost.extend(wanted.iter().map(|(k, _)| *k));
+                                    continue;
+                                }
+                                if slot.is_some() && proving.contains(&true) && !this.system.world.mail.families.is_empty() {
+                                    let mut bare = case.given[..case.own].to_vec();
+                                    for (k, before) in case.before.iter().enumerate() {
+                                        if let (true, Some(before)) = (shared[k], before) {
+                                            bare.extend(before);
                                         }
                                     }
-                                    let own = if proving.contains(&true) { case.given.len() } else { case.own };
+                                    bare.sort_unstable();
+                                    bare.dedup();
+                                    bare.retain(|t| this.terms.as_bool(*t) != Some(true));
+                                    let terms: Vec<T> = wanted.iter().map(|(_, t)| *t).collect();
+                                    if matches!(this.refuted_by_numbers(&mut z3, &bare, &terms)?, Some(ref broken) if broken.is_empty())
+                                        || this.follow(&mut z3, &bare, &terms, Ask::Glance)? == Verdict::Unsat
+                                    {
+                                        finished.lock().unwrap().insert(slot.unwrap_or(cases_ref.len()));
+                                        continue;
+                                    }
+                                }
+                                let own = if proving.contains(&true) { case.given.len() } else { case.own };
+                                if shallow {
+                                    // After the first sweep, what a step's proofs used is all they
+                                    // may use again: the script a check pays for shrinks to it.
+                                    let only = relied_on.get(slot.unwrap_or(cases_ref.len())).and_then(|r| r.as_ref());
+                                    let (hyps, srcs) = this.hypotheses_sourced(case, case.given[..own].to_vec(), shared, proving, only);
+                                    match this.unproved_shallow(&mut z3, &hyps, &srcs, &wanted, floor) {
+                                        Ok((l, u)) => {
+                                            lost.extend(l);
+                                            relied.lock().unwrap().push((slot.unwrap_or(cases_ref.len()), u));
+                                            finished.lock().unwrap().insert(slot.unwrap_or(cases_ref.len()));
+                                        }
+                                        Err(Halt::Work) if floor > 0 => {
+                                            depleted.store(true, Relaxed);
+                                            lost.extend(wanted.iter().map(|(k, _)| *k));
+                                        }
+                                        Err(halt) => return Err(halt),
+                                    }
+                                } else {
                                     let hypotheses = this.hypotheses(case, case.given[..own].to_vec(), shared, proving);
-                                    lost.extend(this.unproved(&mut z3, &hypotheses, &wanted)?);
+                                    match this.unproved(&mut z3, &hypotheses, &wanted, floor) {
+                                        Ok(l) => {
+                                            lost.extend(l);
+                                            finished.lock().unwrap().insert(slot.unwrap_or(cases_ref.len()));
+                                        }
+                                        Err(Halt::Work) if floor > 0 => {
+                                            depleted.store(true, Relaxed);
+                                            lost.extend(wanted.iter().map(|(k, _)| *k));
+                                        }
+                                        Err(halt) => return Err(halt),
+                                    }
                                 }
                             }
                             this.solvers.lock().unwrap().push(z3);
@@ -2431,6 +2592,56 @@ impl Search<'_, '_> {
             let mut lost = BTreeSet::new();
             for part in found {
                 lost.extend(part?);
+            }
+            {
+                let done = finished.lock().unwrap();
+                for slot in &check {
+                    verified[slot.unwrap_or(cases.len())] = done.contains(&slot.unwrap_or(cases.len())) && !guided;
+                }
+                if !guided {
+                    for (slot, used) in relied.lock().unwrap().drain(..) {
+                        relied_on[slot] = Some(used);
+                    }
+                }
+            }
+
+            if depleted.load(Relaxed) {
+                // The asking ended early. Every guess a step still wanted but no trusted solver
+                // agreed to falls, and every guess whose own standing named one of those falls
+                // with it, since its proof may have rested on the one that fell.
+                let all: Vec<&Case> = [start].into_iter().chain(cases.iter()).collect();
+                let mut dropped: BTreeSet<usize> = lost.iter().copied().collect();
+                for (idx, case) in all.iter().enumerate() {
+                    if !verified[idx] {
+                        dropped.extend(self.wanted(case, &active).into_iter().map(|(k, _)| k).filter(|k| *k >= firm));
+                    }
+                }
+                loop {
+                    let mut grew = false;
+                    for (idx, case) in all.iter().enumerate() {
+                        if verified[idx] && dropped.iter().any(|&d| self.takes(&relied_on, idx, case, d)) {
+                            verified[idx] = false;
+                            dropped.extend(self.wanted(case, &active).into_iter().map(|(k, _)| k).filter(|k| *k >= firm));
+                            grew = true;
+                        }
+                    }
+                    if !grew {
+                        break;
+                    }
+                }
+                // What a step's counts were shown to do may have rested on a guess that fell.
+                for (idx, case) in cases.iter_mut().enumerate() {
+                    if dropped.iter().any(|&d| self.takes(&relied_on, idx, case, d)) {
+                        case.settled = Vec::new();
+                    }
+                }
+                if super::solver::tracing() {
+                    eprintln!("danger prove: the guesses' share ran out; {} of {} stand", alive.iter().zip(0..).filter(|(a, k)| **a && !dropped.contains(k)).count(), alive.len());
+                }
+                for &k in &dropped {
+                    alive[k] = false;
+                }
+                return Ok(());
             }
             if lost.is_empty() && !std::mem::take(&mut guided) {
                 return Ok(());
@@ -2451,7 +2662,7 @@ impl Search<'_, '_> {
             check = cases
                 .iter()
                 .enumerate()
-                .filter(|(idx, case)| shrunk.contains(idx) || lost.iter().any(|k| self.matters(case, *k)))
+                .filter(|(idx, case)| shrunk.contains(idx) || lost.iter().any(|k| self.takes(&relied_on, *idx, case, *k)))
                 .map(|(idx, _)| Some(idx))
                 .collect();
         }
@@ -2460,6 +2671,15 @@ impl Search<'_, '_> {
     /// Whether the steps of `case` were checked with the help of guess `k`.
     fn matters(&self, case: &Case, k: usize) -> bool {
         case.before[k].iter().flatten().any(|t| self.terms.as_bool(*t) != Some(true))
+    }
+
+    /// What a fall of guess `k` takes from the step `idx`: with cores, whether one of its answers
+    /// rested on the guess; without, whether it may have.
+    fn takes(&self, relied_on: &[Option<BTreeSet<usize>>], idx: usize, case: &Case, k: usize) -> bool {
+        match relied_on.get(idx).and_then(|r| r.as_ref()) {
+            Some(used) => used.contains(&k),
+            None => self.matters(case, k),
+        }
     }
 
     /// The goals that do not follow. With `names`, each says at which step, unless the attempt ends at
