@@ -332,6 +332,14 @@ Where one does not hold yet, the gap is a request below.
   35 to 39 threads share the 24 for three of those seconds; building terms from smaller nodes; adding every broken
   fact to a question after 3, 6 or 10 rounds; and a lower limit for each try to drop a fact, a half to a tenth, which makes
   the file of `termination.dg` up to 5% longer.
+  All of the
+  above is with Z3. On `e6189f005`, where the built-in solver answers everything, back to back on a busy machine with the last
+  build that had Z3 (`2bf92f87f`), finding takes 25.9 s for `paxos.dg` where it took 9.9, 32.2 for `two_phase_commit.dg` (14.5),
+  24.7 for `termination.dg` (19.8), 37.6 for `gzippy_ring.dg` (10.7), and over 125 for `mpmc_queue.dg` (5.2). Checking takes
+  1.3 s (2.9), 0.7 (0.9), 0.6 (1.0), 0.24 (0.27) and 2.9 (1.1). Most of the time of `mpmc_queue.dg` is in `lia.dg`, in
+  `check_real` and arithmetic on `BigRat`. To ask about panics and overflows beside the claims also where facts are to be saved
+  gained 0.3 to 0.5 s for `two_phase_commit.dg` with Z3, and nothing that can be told from noise without, so try that again
+  once the solver is faster.
   Done when finding takes under 10 s and checking under 1 s on an idle machine.
 - **Prove liveness of `termination.dg`, `gzippy_ring.dg`, and `mpmc_queue.dg`.** `eventual.rs` now
   propagates `!Q` and stable `P` into waiting states, instantiates non-empty symbolic process sets in
