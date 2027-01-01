@@ -66,6 +66,15 @@ impl Parser<'_> {
 }
 
 impl Expr {
+    /// Shape of the expression for diagnostics: `min(n, 2)`.
+    pub(super) fn text(&self) -> String {
+        match self {
+            Self::Num(n) => n.to_string(),
+            Self::Name(n) => n.clone(),
+            Self::Binary(op, a, b) => format!("{op}({},{})", a.text(), b.text()),
+        }
+    }
+
     pub(super) fn eval(&self, env: &Env) -> std::result::Result<u64, String> {
         match self {
             Self::Num(n) => Ok(*n),

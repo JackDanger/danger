@@ -35,6 +35,24 @@ executor Store {
 }
 ```
 
+A serial route is the same shape at width 1, with the same-family chain
+selector and the `accept uniform` gap its width-1 clause needs:
+
+```rust
+plan persistent(n: u64, w: Width) {
+    let head[1] = effect enc.head;
+    let tail[n - 1] = effect enc.cont after head[0], tail[i - 1];
+    schedule work_conserving(1);
+}
+claim serial over persistent {
+    work[enc.head] == 1;
+    work[enc.cont] == n - 1;
+    depth <= n;
+    accept uniform: "the route runs one worker over a serial chain";
+    whenever ready > 0 { active == 1 }
+}
+```
+
 ## Values and edges
 
 A `plan` is a constructor. Bind its immutable result with `let`, pass that
@@ -78,8 +96,11 @@ The checker cannot infer necessary data dependencies from resource names.
 - The final `whenever` clause above is required. Each round starts with all
   unfinished nodes whose parents finished in earlier rounds. Check that the
   policy and claimed widths agree, and dispatch exactly the smaller of that
-  width and the ready count. The reference run takes lowest IDs first. All
-  selected requests complete at the end of the round. No family-local queues.
+  width and the ready count — or with the constant-width form, exactly the
+  smaller of that constant and the ready count (`min(E, ready)` and `E` are
+  the same check, so `active == min(1, ready)` means `active == 1`). The
+  reference run takes lowest IDs first. All selected requests complete at the
+  end of the round. No family-local queues.
 - One `executor` in the root file. `include "subdir/file.dg";` inside it names
   each other `.dg` file exactly once, relative to the root's directory, using `/`.
   That **whole directory tree** is the manifest boundary. Use a dedicated tree;
@@ -91,6 +112,16 @@ The checker cannot infer necessary data dependencies from resource names.
   same checker. It must actually violate the named utilization clause. Include
   at least one binding per claim with two ready nodes and two lanes. Other
   bindings can cover zero work or width one without their own plant.
+- The one exception is the serial clause: `accept uniform: "REASON";` before
+  the `whenever` line marks a claim whose utilization width is the constant 1
+  (`active == 1` or its `min(1, ready)` twin). No serial run violates width 1
+  — the plant is then the honest dispatch itself — so the claim lives with
+  that missing plant for the quoted reason, and is still run, checked and
+  proved exactly like any other. The accept refuses a parametric clause (a
+  `min(w, ready)` selects its own violating widths through the bindings), a
+  constant width above 1 (which carries a firing plant), a listing plan, and
+  any `expect [serial]` row beside it. A parallel schedule that breaks the
+  width-1 clause is still caught: the honest run reports the round.
 
 ## Trace and output contract
 

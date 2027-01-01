@@ -340,3 +340,146 @@ claim chain_cost over persistent {
     );
     f.run(&[], 4, "duplicate dependency");
 }
+
+#[test]
+fn serial_width_claims_with_the_uniform_gap() {
+    let f = Fixture::new("serial");
+    let executor = r#"
+plan fan(n: u64, w: Width) {
+    let encode[n] = effect xz.encode_frag;
+    let splice[1] = effect xz.splice after encode[*];
+    schedule work_conserving(1);
+}
+
+executor Xz {
+    include "cost.dg";
+    let a = fan(4, 1);
+    let b = fan(1, 1);
+    gate a checks serial_cost;
+    gate b checks serial_cost;
+}
+"#;
+    let parallel = executor.replace("work_conserving(1)", "work_conserving(2)");
+    let cost = r#"
+claim serial_cost over fan {
+    work[xz.encode_frag] == n;
+    work[xz.splice] == 1;
+    depth <= 2;
+    accept uniform: "the route is one worker over a serial chain";
+    whenever ready > 0 { active == 1 }
+}
+"#;
+    f.write("executor.dg", executor);
+    f.write("cost.dg", cost);
+    // The constant width 1 clause checks at the honest dispatch, and proves.
+    f.run(&[], 0, "\"pass\":true");
+    f.run(&["--prove"], 0, "\"status\":\"proved\"");
+
+    // The min(1, ready) twin of the clause is the same constant-1 claim.
+    f.write("cost.dg", &cost.replace("active == 1", "active == min(1, ready)"));
+    f.run(&["--prove"], 0, "\"status\":\"proved\"");
+
+    // A parallel schedule violates `active == 1` on its own honest run — no
+    // plant needed to catch it.
+    f.write("cost.dg", cost);
+    f.write("executor.dg", &parallel);
+    let caught = f.run(&[], 1, "serial_cost.active");
+    assert!(caught.contains("active=2"), "{caught}");
+
+    // The width-1 claim rides no firing serial plant, so an `expect [serial]`
+    // row is refused beside the accepted gap, and survives the plant without it.
+    let with_serial = executor.replace(
+        "gate b checks serial_cost;",
+        "gate b checks serial_cost;\n    expect [serial] a => violates serial_cost.active;",
+    );
+    f.write("executor.dg", &with_serial);
+    f.run(&[], 4, "accepted its uniform gap");
+    f.write(
+        "cost.dg",
+        &cost.replace("    accept uniform: \"the route is one worker over a serial chain\";\n", ""),
+    );
+    f.run(&[], 1, "serial plant survived");
+
+    // With no accept line the missing plant is refused, naming the remedy.
+    f.write("executor.dg", executor);
+    f.run(&[], 4, "needs a gate and serial plant");
+    f.run(&[], 4, "accept uniform");
+}
+
+#[test]
+fn the_uniform_gap_refuses_parametric_or_wide_clauses() {
+    let f = Fixture::new("gap");
+    let base = r#"
+plan fan(n: u64, w: Width) {
+    let encode[n] = effect xz.encode_frag;
+    let splice[1] = effect xz.splice after encode[*];
+    schedule WORK;
+}
+
+executor Xz {
+    include "cost.dg";
+    let a = fan(4, 2);
+    gate a checks serial_cost;
+}
+"#;
+    // A parametric clause can select its own violating widths, so no accept.
+    f.write("executor.dg", &base.replace("WORK", "work_conserving(w)"));
+    f.write(
+        "cost.dg",
+        r#"
+claim serial_cost over fan {
+    work[xz.encode_frag] == n;
+    work[xz.splice] == 1;
+    depth <= ceil_div(n, w) + 1;
+    accept uniform: "no";
+    whenever ready > 0 { active == min(w, ready) }
+}
+"#,
+    );
+    f.run(&[], 4, "needs the constant width 1");
+    // Any other constant width carries a firing serial plant (`expect [serial]`).
+    f.write("executor.dg", &base.replace("WORK", "work_conserving(2)"));
+    f.write(
+        "cost.dg",
+        r#"
+claim serial_cost over fan {
+    work[xz.encode_frag] == n;
+    work[xz.splice] == 1;
+    depth <= 3;
+    accept uniform: "no";
+    whenever ready > 0 { active == 2 }
+}
+"#,
+    );
+    f.run(&[], 4, "carries a firing serial plant");
+    // And a listing keeps its plant; `accept uniform` is for static serial routes.
+    f.write("executor.dg", r#"
+plan drain(w: Width) {
+    listing keeper.partitions, keeper.parts;
+    items s3.list, s3.load;
+    schedule work_conserving(w);
+}
+
+executor Xz {
+    include "cost.dg";
+    let a = drain(2);
+    gate a checks serial_cost;
+}
+"#);
+    f.write(
+        "cost.dg",
+        r#"
+claim serial_cost over drain {
+    work[keeper.partitions] == 1;
+    work[keeper.parts] == p;
+    work[s3.list] == n;
+    work[s3.load] == n;
+    depth <= 4;
+    accept uniform: "no";
+    whenever ready > 0 { active == min(w, ready) }
+}
+"#,
+    );
+    f.run(&[], 4, "`accept uniform` is for static serial routes");
+}
+

@@ -32,6 +32,10 @@ pub(super) struct Claim {
     pub depth: Expr,
     pub resource_depth: BTreeMap<String, Expr>,
     pub width: Expr,
+    /// `accept uniform: "REASON";`: the utilization clause pins the constant width 1,
+    /// whose schedule the serial dispatch is itself, so no serial run can violate it
+    /// and the claim lives with the missing plant, for a reason.
+    pub accept: Option<String>,
 }
 
 pub(super) enum Policy {
@@ -335,6 +339,20 @@ impl<'a> Parser<'a> {
             width,
         })
     }
+    /// The quoted reason of `accept uniform: "REASON";` — the same discipline as the
+    /// model language's `accept CLAIM: "REASON";`, in quotes and without escapes.
+    fn reason(&mut self) -> Result<String> {
+        let token = &self.next()?.text;
+        let Some(reason) = token.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+            return self.fail(
+                "say why the gap is acceptable, in quotes and without escapes: `accept uniform: \"REASON\";`",
+            );
+        };
+        if reason.is_empty() || reason.contains('\\') {
+            return self.fail("say why the gap is acceptable, in quotes and without escapes: `accept uniform: \"REASON\";`");
+        }
+        Ok(reason.to_owned())
+    }
     fn claim(&mut self) -> Result<Claim> {
         self.need("over")?;
         let plan = self.name()?;
@@ -350,7 +368,18 @@ impl<'a> Parser<'a> {
         let mut work = BTreeMap::new();
         let mut resource_depth = BTreeMap::new();
         let mut depth = None;
-        while matches!(self.peek(), "work" | "depth") {
+        let mut accept = None;
+        while matches!(self.peek(), "work" | "depth" | "accept") {
+            if self.take("accept") {
+                if accept.is_some() {
+                    return self.fail("duplicate accept");
+                }
+                self.need("uniform")?;
+                self.need(":")?;
+                accept = Some(self.reason()?);
+                self.need(";")?;
+                continue;
+            }
             let exact = self.next()?.is("work");
             if !exact && self.take("<=") {
                 if depth.is_some() {
@@ -378,26 +407,23 @@ impl<'a> Parser<'a> {
         let Some(depth) = depth else {
             return self.fail("missing depth <= bound");
         };
-        for t in [
-            "whenever", "ready", ">", "0", "{", "active", "==", "min", "(",
-        ] {
+        for t in ["whenever", "ready", ">", "0", "{", "active", "=="] {
             self.need(t)?;
         }
-        let width = self.expr()?;
-        for t in [",", "ready", ")"] {
-            self.need(t)?;
-        }
+        let width = if self.take("min") {
+            self.need("(")?;
+            let width = self.expr()?;
+            for t in [",", "ready", ")"] {
+                self.need(t)?;
+            }
+            width
+        } else {
+            self.expr()?
+        };
         self.take(";");
         self.need("}")?;
         self.need("}")?;
-        Ok(Claim {
-            plan,
-            paired,
-            work,
-            depth,
-            resource_depth,
-            width,
-        })
+        Ok(Claim { plan, paired, work, depth, resource_depth, width, accept })
     }
     fn policy(&mut self) -> Result<Policy> {
         if self.take("=") {

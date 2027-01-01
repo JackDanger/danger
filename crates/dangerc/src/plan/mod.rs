@@ -158,6 +158,11 @@ impl Module {
             if self.gates.get(key) != Some(claim) {
                 return Err(format!("serial plant must target the gate for `{key}`"));
             }
+            if self.claims[claim].accept.is_some() {
+                return Err(format!(
+                    "claim `{claim}` accepted its uniform gap: the constant width 1 clause is violated by no serial run, so drop the `expect [serial]` row for `{key}`"
+                ));
+            }
             planted.insert(claim);
         }
         for plan in self.plans.keys() {
@@ -167,7 +172,36 @@ impl Module {
         }
         for claim in self.claims.keys() {
             if !planted.contains(claim) {
+                if self.claims[claim].accept.is_some() {
+                    continue;
+                }
+                if self.claims[claim].width.eval(&Env::new()).is_ok_and(|w| w == 1) {
+                    return Err(format!(
+                        "claim `{claim}` needs a gate and serial plant; a constant width 1 clause is violated by no serial run, so write `accept uniform: \"REASON\";` instead"
+                    ));
+                }
                 return Err(format!("claim `{claim}` needs a gate and serial plant"));
+            }
+        }
+        for (name, claim) in &self.claims {
+            if claim.accept.is_none() {
+                continue;
+            }
+            if self.plans[&claim.plan].listing.is_some() {
+                return Err(format!(
+                    "claim `{name}` is over a listing: `accept uniform` is for static serial routes, and its gate keeps the firing plant"
+                ));
+            }
+            match claim.width.eval(&Env::new()) {
+                Ok(0) => return Err(format!("claim `{name}`: accept width must be positive")),
+                Ok(1) => {}
+                Ok(w) => return Err(format!(
+                    "claim `{name}`: a width {w} clause carries a firing serial plant (`expect [serial]`), so it cannot accept a uniform gap"
+                )),
+                _ => return Err(format!(
+                    "claim `{name}`: `accept uniform` needs the constant width 1; the clause's width `{}` comes from the plan's parameters, so it keeps the firing plant",
+                    claim.width.text()
+                )),
             }
         }
         let Some(share) = self.share else {
