@@ -3447,7 +3447,7 @@ fn verdict_of(output: &str) -> Option<Verdict> {
         if line.contains("panicked at") && lines.peek().is_some_and(|said| said.trim_start().starts_with("attempt to ") && said.contains("overflow")) {
             return Some(Verdict::Overflow);
         }
-        if line.starts_with("ASSERTION FAILED") || line.contains("panicked at") || line.starts_with("Panic") {
+        if line.starts_with("ASSERTION FAILED") || line.contains("panicked at") || line.starts_with("panicked: ") || line.starts_with("Panic") {
             return Some(Verdict::Assertion);
         }
         if line.starts_with("DEADLOCK") || line.starts_with("BLOCKED FOREVER") || line.contains("deadlocked") {

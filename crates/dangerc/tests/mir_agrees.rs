@@ -87,6 +87,26 @@ struct Tally {
     invented: AtomicU64,
 }
 
+/// Every state of such a model is larger than the one before, so that no bound on their number ends the search soon.
+#[test]
+#[ignore = "needs a Rattle toolchain"]
+fn a_model_that_sends_for_ever_is_unbounded_to_both_explorers() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mir_unbounded");
+    std::fs::create_dir_all(&folder).unwrap();
+    let source = |sends: &str| format!("enum Msg {{ A }}\nproc p0 daemon mailbox<Msg> {{\n    label idle;\n}}\nproc p1 {{\n    {sends} {{ send to p0: Msg::A; }}\n}}\n");
+    for (name, sends, is_bounded) in [("at_most", "for i in 0..32", true), ("past", "for i in 0..33", false), ("forever", "loop", false)] {
+        let file = folder.join(format!("{name}.dg"));
+        std::fs::write(&file, source(sends)).unwrap();
+        for (explorer, mode) in [("local", &[][..]), ("mir", &[]), ("mir", &["--fine"])] {
+            let (code, text) = checked(&file, &folder.join("cache"), explorer, mode);
+            let is_said = text.contains("grew past 32 messages: the model is unbounded");
+            assert_eq!(is_said, !is_bounded, "{name} {explorer} {mode:?}: {text}");
+            let is_broken = code == Some(1) && text.lines().any(|l| l.contains("BROKEN") && l.contains("panic"));
+            assert_eq!(is_broken, !is_bounded, "{name} {explorer} {mode:?}: {text}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs a Rattle toolchain"]
 fn the_mir_explorer_sees_every_moment_that_a_claim_speaks_of() {
