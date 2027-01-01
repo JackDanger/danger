@@ -34,6 +34,64 @@ The script writes `build/aarch64/rattle` with `libantt_facade.so` beside it
 to the host's AArch64 target. `danger build` with the `llvm` backend also
 needs clang-19 and lld-19 (`apt install clang-19 lld-19`).
 
+### What a fresh host needs to prove (none of it z3)
+
+`danger prove` and `--prove` run Danger's built-in pure-`.dg` SMT solver
+(`z3_dg`) in the `danger` process itself: live RUP, Farkas and EUF with model
+self-checking, no external Z3 binary, no download and no pinned tarball. The
+package-z3 release lane that used to stage a pinned z3 for
+`aarch64-unknown-linux-gnu` is gone; a fresh AArch64 host that 404s on z3 is
+the sign of a `danger` older than that change. Check the solver the binary
+carries with `danger doctor` (the Prover row says z3_dg when it is the
+built-in one) and prove a small model to see it answer on this host alone:
+
+```sh
+danger prove examples/even.dg --brief
+```
+
+### Keeping an AArch64 toolchain current
+
+A `toolchain item` ages the same way the CLI does. The always-fresh flow is:
+pull this checkout, rebuild the native compiler over a seed
+(`dev/aarch64-native.sh [--library SEED]`, above), then package and install
+what the result produces, which
+[scripts/package-rattle-toolchain.sh](../scripts/package-rattle-toolchain.sh)
+stages and `danger toolchain install` accepts:
+
+```sh
+danger toolchain install --target aarch64-unknown-linux-gnu --archive DANGER_RATTLE_TOOLCHAIN.tar.gz
+danger toolchain status --target aarch64-unknown-linux-gnu
+```
+
+`--version VER` takes the archive from GitHub Releases instead of a local
+file. `danger toolchain status` names the installed version; the toolchain's
+`manifest.txt` carries the `git_rev` it was built from, so "current" is a
+diff of that hash against this checkout. `scripts/release.sh` runs the same
+route for the published archives, and `scripts/aarch64-smoke.sh` is the
+smoke test it gates the archive with
+([aarch64-host.md](aarch64-host.md#checks)).
+
+### When a `--verdict` on AArch64 is a decision behind
+
+An AArch64 archive carries the fork's compiler, and its checking MIR is
+pinned byte for byte against the x86-64 kit compiler's by
+[scripts/aarch64-verdicts.sh](../scripts/aarch64-verdicts.sh): same sources,
+two compilers, and the lowered models must agree before the fixture even
+explores. With that transport (and FormalInduction.antt's chain mod, named
+in [BUILD-INFO](publishing.md) of the archive), a model check — `danger
+check --explorer mir`, PASS/FAIL/INCOMPLETE alike — is expected to hold
+across the architectures, and the recorded standing run says every channel
+agreed for all five entries. What is **not** carried across is a compiled
+*proof kit*: Bazel's library proofs, and with them `--backend rattle
+--verdict`'s library theorems, still run against the x86-64 kit compiler, so
+an AArch64 `--verdict` build needs a reachable x86-64 kit and stays a
+decision ([publishing.md](publishing.md), "Verdicts on the AArch64
+artifacts"), not a download. The fixture is what accepts the next step of
+that decision — it needs the two compilers, both standard-library interface
+sets (the x86-64 kit's, and the archive's own `stdlib-built`) and one of
+`peterson.dg`'s feature variants to end inside the preemption bound; it
+exits nonzero, never a silent pass, when they mismatch.
+
 For a standalone `.dg`, the CLI generates one native Rust file with its runtime embedded. Both local rustc and Rattle compile that file. A mixed Cargo package with `.dg` modules uses the fork's own lowering with a Rattle backend. A `.rt` file or project chooses `rattle` by default, `rattle-o3` for `--release` or `llvm` for `--target aarch64` or `riscv64`. Choose `--explorer` separately when checking a model.
 
 ### ARM64 data prefetch
