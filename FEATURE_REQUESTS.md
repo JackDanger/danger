@@ -361,7 +361,10 @@ Where one does not hold yet, the gap is a request below.
   419 KB. No two answers contradict each other. On the machine where most agents work, the six slowest of each are in
   `/mnt/bixby-cache/danger-agents/slow-questions`, to run with `danger z3 FILE`. `mpmc_queue.dg` no longer ends within
   125 s for this. The solver also reads `:smt.core.minimize` and does nothing with it, so what it says that a proof rests on may be
-  more than it needs. Done when none of the three takes longer than with Z3.
+  more than it needs. Done when none of the three takes longer than with Z3. The proofs of a storage engine that
+  took 3.6 to 13 times as long as with Z3 at `472e03ef9` (in CPU seconds, 729 where Z3 took 56.8, 515 (118.9) and 108 (29.9)) take
+  74.2, 24.5 and 18.2 at `1727026b7`, and 36.9, 15.6 and 17.6 since `e3edfe6c6` divides numbers of more than 128 bits a limb at
+  a time and reduces sums and products of fractions as GMP does. What is left of their time is mostly pivots in `check_real`.
 ### Records and lints
 
 - **Ask the guards of the MIR explorer.** `danger check` reports an invariant `!G || C`, a
