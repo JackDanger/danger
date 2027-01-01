@@ -201,3 +201,62 @@ fn prove_counts_ticks_only_when_every_fair_process_waits() {
     let (_, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
     assert!(text.contains("invariant `zero_time`: proved for runs of every length and every SLEEP where SLEEP >= 1"), "{text}");
 }
+
+#[test]
+fn host_forms_run_in_the_interpreter_and_agree_with_compiled() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/host_exec");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            if p.extension()? == "dg" {
+                Some(p.file_name()?.to_str()?.to_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    assert!(!names.is_empty());
+    let strip_timing = |s: &str| {
+        s.lines()
+            .map(|l| match l.split_once(" (") {
+                Some((head, tail)) if head.starts_with("RESULT:") && tail.ends_with("s)") => head.to_owned(),
+                _ => l.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for name in names {
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("host-interp-{}-{}", name.trim_end_matches(".dg"), std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src = format!(
+            "{}\nconst HOST_INTERP_RUN: u64 = {};\n",
+            std::fs::read_to_string(dir.join(&name)).unwrap(),
+            std::process::id()
+        );
+        let file = base.join(&name);
+        std::fs::write(&file, src).unwrap();
+        let run_with = |target: &str, checker: &str| {
+            let out = start::danger()
+                .args(["check", file.to_str().unwrap()])
+                .env("DANGER_TARGET_DIR", base.join(target))
+                .env("DANGER_CHECKER", checker)
+                .output()
+                .unwrap();
+            (out.status.code(), strip_timing(&String::from_utf8_lossy(&out.stdout)))
+        };
+        let interpreted = run_with("interp", "");
+        let compiled = run_with("compiled", "compiled");
+        assert_eq!(interpreted, compiled, "{name}: interpreter disagreed with compiled checker");
+        // Confirm the interpreter actually ran it (did not fall back to building a checker crate).
+        let built_interp = base.join("interp").join("quick").exists()
+            && std::fs::read_dir(base.join("interp").join("quick"))
+                .map(|mut d| d.next().is_some())
+                .unwrap_or(false);
+        assert!(!built_interp, "{name}: fell back to compiled checker instead of interpreting");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

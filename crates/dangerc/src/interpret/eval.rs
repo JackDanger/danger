@@ -993,6 +993,7 @@ impl<'p, 'o> Machine<'p, 'o> {
             ("check::key_hasher", _) => Value::Outside,
             ("danger_rt::fine", _) => Value::Bool(danger_rt::fine()),
             ("danger_rt::splits_locks", _) => Value::Bool(danger_rt::splits_locks()),
+            ("danger_rt::quiet", _) => Value::Bool(danger_rt::quiet()),
             ("audit::broken", [Value::Int(n, _)]) => Value::Bool(danger_rt::audit::broken(*n as u32)),
             ("audit::turned", [Value::Int(n, _)]) => Value::Bool(danger_rt::audit::turned(*n as u32)),
             ("audit::touch", [place, Value::Bool(writes), Value::Int(site, _)]) => {

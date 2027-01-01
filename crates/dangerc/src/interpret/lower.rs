@@ -1139,7 +1139,7 @@ impl<'p> Lower<'p> {
             "Sender::new" => named("Sender"),
             "String::new" | "String::from" => named("String"),
             "Net::new" | "Net::remembering" => named("Net"),
-            "danger_rt::fine" | "danger_rt::splits_locks" | "audit::broken" | "audit::turned" => named("bool"),
+            "danger_rt::fine" | "danger_rt::splits_locks" | "danger_rt::quiet" | "audit::broken" | "audit::turned" => named("bool"),
             "audit::touch" => {
                 let types = [named("usize"), named("bool"), named("u64")];
                 return Ok((Node::Known(name, Vec::new(), self.arguments(args, &types)?, Type::Unknown), Type::Tuple(Vec::new())));

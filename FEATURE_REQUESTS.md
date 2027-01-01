@@ -150,11 +150,6 @@ Where one does not hold yet, the gap is a request below.
   runs of `bench/` under the Rattle ARM64 backend against the LLVM backend.
 ### Checker
 
-- **Run the host forms in the interpreter.** `clock`, `condvar` and the other forms of
-  [docs/host.md](docs/host.md) call `danger_rt::quiet()`, which the interpreter does not
-  know, so a model with them waits for rustc. Done when the interpreter answers them and
-  agrees with the compiled checker on every fixture in `tests/fixtures/host_exec`.
-
 - **Scenarios as a construct.** A model of several mechanisms selects one with `param SCEN`, `dormant`
   procs and `SCEN != k ||` on both sides of each claim ([docs/host.md](docs/host.md#scenarios)). A
   `model NAME { run p, q; }` that starts only the procs named, and claims scoped to a model, would drop
