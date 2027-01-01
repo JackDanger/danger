@@ -372,6 +372,11 @@ thread-local walk of the held locks at each acquire: an uncontended lock and unl
 aarch64, the 56 locks of a storage engine's host model), so it stays on in release builds. `tests/locks.rs` compiles a host with Clang and
 shows both refusals at run time and both warnings at compile time.
 
+## The rest of the host as C++ types
+
+Cells (a component's atomics and the only transitions that change them), waits bound to their predicates, and
+task and job lifetimes are emitted the same way: see [host-emit.md](host-emit.md).
+
 ## How it is built, and what that costs
 
 All the host state is one `shared __host: Mutex<[u64; N]> level 0`: a word per thread, task,
