@@ -53,9 +53,16 @@ exactly. Append `after` and a comma-separated list of selectors before `;`:
 - `list[i]` consumes just the corresponding predecessor, with equal counts.
 - `marker[0]` waits for one fixed in-range index (constant expression).
 - `load[*]` joins the whole family, including the empty family.
+- `tail[i - 1]` consumes the same family's previous member, so `tail[i]` has
+  the edge `tail[i] -> tail[i - 1]`; at `i = 0` the term drops. Only the
+  family's own name may take this form, with exactly the offset `- 1` after
+  `i`; deeper strides (`[i - 2]`) are refused. The DAG survives the
+  self-reference: every other selector still names an earlier family, and
+  this one names an earlier index of the family itself.
 
-Only earlier families can be predecessors. Duplicate edges, forward references
-and `parallel` assertions are invalid. Declaration order alone adds **no edge**.
+Only earlier families can be predecessors (and a family may follow itself at
+exactly `[i - 1]`, as above). Duplicate edges, forward references and
+`parallel` assertions are invalid. Declaration order alone adds **no edge**.
 Use `paired child after parent;` at the beginning of the claim to require exactly
 one indexed input from that parent, rejecting a missing edge, a constant index or
 an unnecessary barrier even if sampled work and depth would not distinguish them.
@@ -324,7 +331,7 @@ end SID
 ### All-size bounds
 
 Listing gates require structural proofs. `--all-n` also requires them for
-static plans with `n: u64`, `w: Width`, `[n]` families and `[i]` or `[*]`
+static plans with `n: u64`, `w: Width`, `[n]` families and `[i]`, `[i - 1]` or `[*]`
 edges (at most once per parent). Both require distinct resources and policy
 and claim width `w`. Work claims must literally use the derived cardinality
 (`1`, `p`, `n`, `pages`, `groups` as applicable). Depth bounds are constants
