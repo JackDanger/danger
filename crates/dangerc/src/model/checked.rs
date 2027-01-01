@@ -310,7 +310,7 @@ fn assert_macro(name: &str, body: &[Token], out: &mut String) -> bool {
     }
     let (cond_tokens, message) = match split {
         Some(at) => (&body[..at], Some(&body[at + 1..])),
-        None => (&body[..], None),
+        None => (body, None),
     };
     let Some(cond) = checked(cond_tokens, line) else { return false };
     let fault = match message {
@@ -429,11 +429,9 @@ fn emit_block(b: &Block, out: &mut String, stmt: bool) -> bool {
                 // A `panic!` or `unreachable!` statement faults the step, as the panic would be
                 // reported, on every backend. In an expression it is left to panic for real.
                 if let ExprKind::Macro(name, body) = &*e.kind {
-                    if name == "panic" || name == "unreachable" {
-                        if statement_fault(name, body, out) {
-                            out.push_str("; ");
-                            continue;
-                        }
+                    if (name == "panic" || name == "unreachable") && statement_fault(name, body, out) {
+                        out.push_str("; ");
+                        continue;
                     }
                 }
                 // A statement that assigns keeps its name first, for the liveness that reads it.

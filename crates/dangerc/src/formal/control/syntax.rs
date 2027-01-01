@@ -394,12 +394,9 @@ impl<'a> Parser<'a> {
                 // A `#[cfg(..)]` above a statement folds here: the condition is fixed by the
                 // build the proof reads the file for, so the statement either stands for the
                 // proof or is not part of the model at all.
-                match self.statement_cfg()? {
-                    Some(false) => {
-                        self.skip_the_statement()?;
-                        continue;
-                    }
-                    _ => {}
+                if let Some(false) = self.statement_cfg()? {
+                    self.skip_the_statement()?;
+                    continue;
                 }
             }
             let blockish = matches!(self.peek(), "if" | "match" | "for" | "while" | "loop" | "unsafe" | "{" | "#");

@@ -5060,7 +5060,6 @@ impl<'w> Eval<'w> {
             Ty::Array(cell, _) => match scalar_of(cell) {
                 Some(Scalar::Bv(w)) => self.terms.bv(w, 0),
                 _ => return refuse(line, "a `Vec` of rows of compound values"),
-                None => return refuse(line, "a `Vec` of rows of compound values"),
             },
             _ => return refuse(line, "a `Vec` of compound values"),
         };
@@ -5162,14 +5161,14 @@ impl<'w> Eval<'w> {
         };
         match (name, args) {
             ("push", [item]) => {
-                if let Ty::Array(cell, width) = &elem {
+                if let Ty::Array(_, width) = &elem {
                     // A row append: the row's own words stand where the Vec's length said, and
                     // what the Vec reads past that length is what the row carries from its first.
                     let row = self.typed(item, &elem)?;
                     let Val::Words { words: row_words, .. } = row else {
                         return refuse(line, "a row that is not a whole row");
                     };
-                    let count = self.row_width(&width, line)?;
+                    let count = self.row_width(width, line)?;
                     let one_row = self.terms.bv(64, count);
                     let added = self.terms.bin("bvadd", len, one_row);
                     let overflow = self.terms.cmp("bvule", added, len);
