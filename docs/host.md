@@ -89,6 +89,42 @@ counted.
 
 `within K` without `ticks` keeps its old meaning: a bound on steps, not on time.
 
+### Progress for every length of run
+
+`danger check` judges a `leads_to` over the model's values. `danger prove` proves it for runs of every
+length by a measure of what is left to do: while the answer is due no step raises it, and some fair process
+can always step and lower it. The prover looks for the measure itself; a claim may give one:
+
+```
+property served: statement.at(wants_lane) leads_to statement.at(got_lane) decreases 3 - work, (!go) as u64;
+```
+
+`decreases E1, E2, ..` is a lexicographic measure: each `E` an unsigned integer over the state, the first
+the most significant. It is checked by the same conditions as one the prover finds, and tried first. An
+entry may wrap (`3 - work`): it is still a number of the state, which is all the conditions ask of it. The
+helpers that lower it are still found by the prover. A measure that the conditions refute is said, beside
+the reason the prover's own search gave.
+
+A promise is proved given that no step panics: a step's panic is a failed assertion, which ends the run and
+is the `panic` claim's counterexample, so the runs that matter to the promise are those with none, and the
+verdict says "up to the first panic" until `panic` is proved. A claim that the prover does not prove, or
+does not attempt, is listed in `unproved` with the reason. A promise that holds in every state of the model
+(the guard `SCEN != k ||` of another scenario) is proved at once.
+
+A bypass bound says how often a waiter may be overtaken:
+
+```
+property bg_yields: statement.at(wants_lane) overtaken by background.at(enter) at most 2 until statement.at(got_lane);
+```
+
+`W overtaken by E at most Y until D`: from a state where `W` holds until one where `D` does, `E` becomes
+true at most `Y` times. It is a safety claim. Every step keeps the count in two `aux` words
+(`__dg_over_NAME`, and `__dg_over_NAME_on` that says the waiter waits), so a trace shows it, and the claim is
+`invariant NAME: __dg_over_NAME <= Y`: `danger check` judges it on every state and `danger prove` proves it
+by induction, with lemmas that may read the count. A step counts when the waiter waited before it, `E` was
+false before it and true after; the count goes back to 0 when `D` holds. It stops at `Y + 1`, which is
+already a violation, so a search of a model that overtakes for ever ends.
+
 ## Time under a lock
 
 A lock held across a slow request is a convoy: every thread that wants the lock waits as long as
@@ -421,6 +457,9 @@ interleavings of its own. A model without any host form is not changed at all.
   its `NAME_lost_wakeup` is not yet inductive: the facts about the packed host word that it needs are
   not ones the prover finds, so it is checked over the model's values only. A clock in a model whose
   process sets are sized by params is refused, since the clock's helpers loop over every thread.
+- **Progress.** `leads_to` is proved for runs of every length, up to the first panic, with the
+  measures of [Progress for every length of run](#progress-for-every-length-of-run); a bypass bound is an
+  invariant. Those the prover does not prove are listed in `unproved`, with the reason.
 - **Not yet proved.** A semaphore's `NAME_conserved` counts each acquire's units by a flag of the
   acquiring thread. The flag is false wherever the thread is outside the acquire, but the prover has to
   find that fact itself, and in a model of many processes (the host model of a storage engine, a

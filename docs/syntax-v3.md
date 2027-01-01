@@ -118,7 +118,8 @@ timeout     := "else" ["after" expr] "=>" block
 
 invariant   := "invariant" IDENT ":" expr ";"
 transition  := "transition" IDENT ":" expr ";"
-property    := "property" IDENT ["for" IDENT "in" expr] ":" temporal ";"
+property    := "property" IDENT ["for" IDENT "in" expr] ":" temporal ["decreases" expr {"," expr}] ";"
+             | "property" IDENT ":" expr "overtaken" "by" expr "at" "most" expr "until" expr ";"
 temporal    := promise ["within" expr ["ticks"]]
              | "eventually" "always" expr
 promise     := expr "leads_to" expr
@@ -542,7 +543,7 @@ in the model, so it adds no wait to the argument; its exception says only that t
 behind it. A join under a lock (above) is a wait for a key below the held ones whose holders, the
 jobs, wait only for lower keys or the clock, so the least waiter of a stuck set is still waiting for
 something held by threads that wait for less. Not covered: starvation (a waiter overtaken forever; state it as a `property` with
-fairness), an unleveled lock (outside the rules), and what the host does that the model does not
+fairness, or bound it with `W overtaken by E at most Y until D`, [host.md](host.md#progress-for-every-length-of-run)), an unleveled lock (outside the rules), and what the host does that the model does not
 say (the trace replay checks a run of it).
 
 **S7. `aux` code.**
