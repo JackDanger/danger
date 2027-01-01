@@ -44,11 +44,14 @@ pub struct Promise {
     pub line: u32,
     /// The sets of which [`ME`] is a member.
     pub mine: Vec<String>,
+    /// `within K ticks`: only the steps of an `idle` process, the clock's ticks, count.
+    pub ticks: bool,
 }
 
 impl Promise {
     /// The count after a step, given that of the state before it, or the first count.
-    pub fn late(&self, world: &World, terms: &mut Terms, state: &State, before: Option<T>) -> Parsed<T> {
+    /// `tick` says whether the step is one of an `idle` process.
+    pub fn late(&self, world: &World, terms: &mut Terms, state: &State, before: Option<T>, tick: bool) -> Parsed<T> {
         let answered = self.holds(world, terms, state, &self.answers)?;
         let asked = match &self.asks {
             _ if self.once && before.is_some() => terms.bool(false),
@@ -61,7 +64,11 @@ impl Promise {
             None => fresh,
             Some(before) => {
                 let idle = terms.eq(before, zero);
-                let more = if self.limit.is_some() { terms.bin("bvadd", before, one) } else { one };
+                let more = match self.limit {
+                    Some(_) if self.ticks && !tick => before,
+                    Some(_) => terms.bin("bvadd", before, one),
+                    None => one,
+                };
                 terms.ite(idle, fresh, more)
             }
         };
@@ -95,18 +102,25 @@ fn promise(formula: &Temporal, limit: Option<Tokens>, line: u32) -> Option<Promi
         Temporal::Eventually { p } => (None, p.clone(), true),
         _ => return None,
     };
-    Some(Promise { asks, answers, once, limit, line, mine: Vec::new() })
+    Some(Promise { asks, answers, once, limit, line, mine: Vec::new(), ticks: false })
 }
 
 /// What `property` counts, and the claim that the count stays within its limit and never wraps.
 fn counted(property: &Property) -> Option<(Promise, Tokens)> {
-    let Temporal::Within { formula, steps } = &property.formula else { return None };
+    let (formula, steps, ticks) = match &property.formula {
+        Temporal::Within { formula, steps } => (formula, steps, false),
+        Temporal::WithinTicks { formula, ticks } => (formula, ticks, true),
+        _ => return None,
+    };
     if property.forall.is_some() {
         return None;
     }
     let line = property.formula.parts().first().and_then(|p| p.first()).map_or(1, |t| t.line);
-    let promise = promise(formula, Some(steps.clone()), line)?;
-    let mut claim = lex(&format!("{LATE} <= ({}) as u64 && {LATE} < {}", render(steps), u64::MAX)).ok()?;
+    let mut promise = promise(formula, Some(steps.clone()), line)?;
+    promise.ticks = ticks;
+    // The count is 1 in the state that asks, and each tick adds one: K ticks may pass unanswered.
+    let most = if ticks { format!("({}) as u64 + 1", render(steps)) } else { format!("({}) as u64", render(steps)) };
+    let mut claim = lex(&format!("{LATE} <= {most} && {LATE} < {}", u64::MAX)).ok()?;
     claim.iter_mut().for_each(|t| t.line = line);
     Some((promise, claim))
 }
@@ -125,7 +139,29 @@ pub(super) fn settle(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outrig
     let job = Job { program: &fine, seeds: None, reduce: None, ..*job };
     let Ok(all) = Attempts::new(&job) else { return (out, open) };
     let proved = |name: &str| findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.invariant == name);
-    out.extend(promises.iter().filter_map(|(property, (promise, claim))| one(&all, property, promise, claim, &proved)));
+    for (property, (promise, claim)) in &promises {
+        let bound = one(&all, property, promise, claim, &proved);
+        if !promise.ticks {
+            out.extend(bound);
+            continue;
+        }
+        // A bound on ticks says nothing of the steps between them: the answer must come at last as
+        // well, which `eventually` proved or did not.
+        let inner = out.iter().position(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == property.name));
+        match (inner, bound) {
+            (Some(k), Some(bound)) => {
+                let ticks = match &property.formula {
+                    Temporal::WithinTicks { ticks, .. } => render(ticks),
+                    _ => String::new(),
+                };
+                let at_last = out[k].message.split_once(": ").map_or(String::new(), |(_, m)| m.to_owned());
+                let within = bound.message.split_once(": ").map_or(String::new(), |(_, m)| m.to_owned());
+                out[k].message = format!("`{}`: it comes at last, {at_last}; and within {ticks} ticks, {within}", property.name);
+            }
+            (Some(k), None) => drop(out.remove(k)),
+            _ => {}
+        }
+    }
     (out, open)
 }
 
@@ -137,7 +173,11 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[O
     let open = |p: &&Property| check && seeds.is_some_and(|s| s.open.get(&p.name).is_some_and(Vec::is_empty));
     let unless_of = |p: &Property| check.then(|| seeds.and_then(|s| s.open.get(&p.name)).map(Vec::as_slice).filter(|u| !u.is_empty())).flatten();
     let line = |p: &Property| p.formula.parts().first().and_then(|p| p.first()).map_or(1, |t| t.line);
-    let promises: Vec<_> = job.program.properties.iter().filter(|p| !open(p)).filter_map(|p| Some((p, promise(&p.formula, None, line(p))?))).collect();
+    let inner = |p: &Property| match &p.formula {
+        Temporal::WithinTicks { formula, .. } => promise(formula, None, line(p)),
+        other => promise(other, None, line(p)),
+    };
+    let promises: Vec<_> = job.program.properties.iter().filter(|p| !open(p)).filter_map(|p| Some((p, inner(p)?))).collect();
     if promises.is_empty() || job.program.procs.iter().any(|p| p.may_panic) {
         return (Vec::new(), super::saved::Open::new());
     }

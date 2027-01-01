@@ -456,6 +456,9 @@ pub struct Eval<'w> {
     bounds: BTreeMap<T, u64>,
     /// Fresh terms introduced by `choose(...)`, in evaluation order.
     pub choices: Vec<T>,
+    /// What each `danger_rt::quiet()` of an `idle` process's step read: a choice that the system
+    /// makes true only where no other process can step (`steps::build`).
+    pub quiet: Vec<T>,
     /// Largest term-count delta recorded for a call or loop during evaluation: `(label, line, terms)`.
     pub largest_subterm: Option<(String, u32, usize)>,
     pub reading: Reading,
@@ -671,6 +674,7 @@ impl<'w> Eval<'w> {
             room: Vec::new(),
             bounds: BTreeMap::new(),
             choices: Vec::new(),
+            quiet: Vec::new(),
             largest_subterm: None,
             reading: Reading::Claim(Vec::new()),
             known: Offered::default(),
@@ -4180,6 +4184,12 @@ impl<'w> Eval<'w> {
             ("Int::new" | "danger_rt::Int::new" | "Int::from" | "danger_rt::Int::from", [e]) => {
                 let v = self.expr(e)?;
                 return Ok(Val::MathInt(self.math_int_of(v, line)?));
+            }
+            ("danger_rt::quiet", []) => {
+                let t = self.terms.fresh("quiet", super::term::BOOL);
+                self.choices.push(t);
+                self.quiet.push(t);
+                return Ok(Val::Bool(t));
             }
             ("__dg_choose", [e]) => {
                 let range = self.expr(e)?;

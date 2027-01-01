@@ -258,10 +258,16 @@ Where one does not hold yet, the gap is a request below.
   constructor fills, per-chunk guard folds) are what keep the whole-model provability
   walk honest.
 
-- **Prove the host forms.** `danger prove` refuses a model with `clock`, `condvar`, `task`,
-  `pool` or `callback`, because their expansion indexes one array by `me` and writes it
-  through `&mut`. Done when the prover takes the expansion, treats the idle `clock` as it
-  treats any unfair proc, and proves `lost_wakeup.dg` and `backstop.dg`.
+- **Prove the host forms without lemmas.** `danger prove` reads the host forms, follows the idle
+  clock and `danger_rt::quiet()` soundly, and proves `P leads_to Q within K ticks` (docs/host.md).
+  `proved.dg` proves `ready_cv_lost_wakeup` with one lemma over `CV.sleeping(P)`, and `clock.dg`
+  proves `zero_time` with none. Left: the plain facts do not find why a notify cannot be lost, and
+  `backstop.dg`'s claims stay open: the timer, the wake reasons and the registration are bits of one
+  word, and the facts about them that the search tries are not inductive. Done when the host state is
+  words the facts can name one by one (a flag per reason, a counter per timer), `lost_wakeup.dg` and
+  `backstop.dg` prove with no lemma, and a `machine` needs no `me`. The lock ranks refuse a model with
+  host waits, whose `lock __host until` is no lock wait; an argument that a condition variable's wait
+  ends (a notify or a timer to come) would let them settle `deadlock` there too.
 
 - **Prove pointer attributes at each lowering site.** A verified Rust contract can now
   emit a fresh file with `danger check FILE.rs --prove --output NEW.rs`. LLVM still needs

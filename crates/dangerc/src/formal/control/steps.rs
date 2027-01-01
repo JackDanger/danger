@@ -422,6 +422,8 @@ pub struct Transition {
     pub tallied: witness::Tallied,
     /// Fresh terms produced by `choose(...)` during this transition, in evaluation order.
     pub choices: Vec<T>,
+    /// The `danger_rt::quiet()` that the step reads, each true only where nothing else can step.
+    pub quiet: Vec<T>,
     /// Largest term-count delta recorded for a call or loop during this transition.
     pub largest_subterm: Option<(String, u32, usize)>,
 }
@@ -808,7 +810,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
             return refuse(promise.line, "a bound on steps, except between single processes and sets of a fixed size");
         }
         limit = promise.limit(&world, terms, &init)?;
-        let late = promise.late(&world, terms, &init, None)?;
+        let late = promise.late(&world, terms, &init, None, false)?;
         init.globals.insert(LATE.to_owned(), Val::Int { signed: false, t: late });
     }
     let state = arbitrary(program, &world, terms, &types, &tallied, &witnesses.quotas, &init)?;
@@ -916,6 +918,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
                     promise: setup.promise,
                     liveness,
                     slot,
+                    idle: program.idle.contains(&program.procs[mover.set].name),
                 };
                 let (started, before) = (super::solver::tracing().then(std::time::Instant::now), terms.len());
                 let (step, stop) = run.transition(terms, &state, from)?;
@@ -934,13 +937,17 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
             }
         }
     }
+    calm(program, &locations, terms, &mut transitions, &stops, &state);
+    calm(program, &locations, terms, &mut mirrored, &stops, &state);
     let mut starts = Vec::new();
     for (a, b) in init.slots.iter().zip(&state.slots) {
         starts.extend([terms.eq(a.index, b.index), terms.eq(a.exists, b.exists)]);
     }
     let indexes = program.procs.iter().filter_map(|p| p.index.as_ref()).map(|(var, _, _)| var.clone()).collect();
     let daemons = program.procs.iter().map(|p| p.daemon).collect();
-    let fair = program.procs.iter().map(|p| !p.unfair && !program.idle.contains(&p.name)).collect();
+    // An idle process is fair, as in the explorer: its steps carry that no fair process that is not
+    // idle can step (`calm`), so it moves once the rest wait.
+    let fair = program.procs.iter().map(|p| !p.unfair).collect();
     let system = System {
         world,
         locations,
@@ -976,6 +983,44 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         types,
     };
     Ok((system, lates))
+}
+
+/// An `idle` process, such as the model clock, steps only where no fair process that is not idle
+/// can, and its `danger_rt::quiet()` is true only where no other process can step at all (danger-rt's
+/// `others_move`). Here each step of an idle process carries the first, and each `quiet()` it reads is
+/// a choice that the second bounds. Both read `enabled` of the steps that the system follows: a
+/// process of a set that no slot stands for, or a wait that a step's `enabled` does not see, lets the
+/// idle process step more often than the explorer does, so the steps cover every run of the explorer.
+fn calm(program: &Program, locations: &[Vec<Location<'_>>], terms: &mut Terms, transitions: &mut [Transition], stops: &[Stop], state: &State) {
+    let set = |slot: usize| &program.procs[state.slots[slot].set];
+    let idle = |slot: usize| program.idle.contains(&set(slot).name);
+    // Its first step only comes to its first statement, and the explorer takes it before anyone
+    // moves, so it is no tick and waits for nobody.
+    let first = |t: &Transition| locations[state.slots[t.slot].set].get(t.from).is_some_and(|l| l.text == "start");
+    for t in transitions.iter_mut().filter(|t| idle(t.slot) && !first(t)) {
+        let (mut fair, mut all) = (Vec::new(), Vec::new());
+        for stop in stops.iter().filter(|s| s.slot != t.slot && !idle(s.slot)) {
+            let mut here = stop.here.clone();
+            here.push(stop.enabled);
+            let moves = terms.and(&here);
+            let still = terms.not(moves);
+            all.push(still);
+            if !set(stop.slot).unfair {
+                fair.push(still);
+            }
+        }
+        let mut more = vec![terms.and(&fair)];
+        let nobody = terms.and(&all);
+        for q in t.quiet.clone() {
+            more.push(terms.implies(q, nobody));
+        }
+        for only in more {
+            t.when.push(only);
+            if let Some(bare) = &mut t.bare {
+                bare.push(only);
+            }
+        }
+    }
 }
 
 pub(super) fn refresh_functions(program: &Program, base: &World) -> World {
@@ -1038,6 +1083,7 @@ pub(super) fn restep_proc(
                 promise: None,
                 liveness: false,
                 slot,
+                idle: program.idle.contains(&program.procs[proc_idx].name),
             };
             let (step, stop) = run.transition(terms, &system.state, from)?;
             transitions.extend(step);
@@ -2741,6 +2787,8 @@ struct Run<'r, 'a> {
     promise: Option<&'r super::response::Promise>,
     liveness: bool,
     slot: usize,
+    /// The process is `idle`: each of its steps is a tick of the model clock.
+    idle: bool,
 }
 
 struct Path {
@@ -2886,7 +2934,7 @@ impl Run<'_, '_> {
         let Some((guard, mut next)) = merged else { return Ok((None, stop)) };
         let tallied = self.witnesses.step(self.world, e.terms, state, &mut next, self.slot, from, self.takes(from).as_deref());
         if let (Some(promise), Val::Int { t: before, .. }) = (self.promise, state.globals.get(LATE).unwrap_or(&Val::Unit)) {
-            let late = promise.late(self.world, e.terms, &next, Some(*before))?;
+            let late = promise.late(self.world, e.terms, &next, Some(*before), self.idle && self.locations[from].text != "start")?;
             next.globals.insert(LATE.to_owned(), Val::Int { signed: false, t: late });
         }
         let moved = next.slots.iter().zip(&state.slots).any(|(a, b)| self.fixed(a) != self.fixed(b));
@@ -2903,7 +2951,7 @@ impl Run<'_, '_> {
         let mut when = base;
         when.push(guard);
         when.append(&mut e.facts);
-        Ok((Some(Transition { slot: self.slot, from, when, room: e.room, bare, next, sites: e.sites, drawn: e.drawn, arrival, tallied, choices: e.choices, largest_subterm: e.largest_subterm }), stop))
+        Ok((Some(Transition { slot: self.slot, from, when, room: e.room, bare, next, sites: e.sites, drawn: e.drawn, arrival, tallied, choices: e.choices, quiet: e.quiet, largest_subterm: e.largest_subterm }), stop))
     }
 
     /// A wait for a value that the engine does not track.

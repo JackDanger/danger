@@ -93,10 +93,18 @@ struct Host {
     callbacks: Vec<Callback>,
     /// How many threads each user `proc` or `machine` set has.
     sizes: Vec<String>,
+    /// The name of each of those sets, and the low end of its range if it has one.
+    users: Vec<(String, Option<String>)>,
     /// The condition variables that some wait with a timeout waits on.
     timed: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// Fresh names for the locals of each `wait`.
     fresh: std::cell::Cell<usize>,
+    /// The word of the thread whose code is being written: its number among all threads, from its
+    /// process set's place and its index, so that no statement needs `me`, which the prover does
+    /// not read. A `machine`'s handlers keep `me.index()`.
+    me: std::cell::RefCell<String>,
+    /// How many user `proc` and `machine` items the writing has passed.
+    passed: std::cell::Cell<usize>,
 }
 
 fn deeper(t: &Token) -> i32 {
@@ -149,10 +157,10 @@ fn text(tokens: &[Token]) -> String {
 /// A thread's wait for `ticks` of the clock on its own word, under the guard `guard`, which says to
 /// `sema` what the wait is. `effect`, when not 0, marks the word as inside that effect (`p.in_effect(E)`)
 /// until the wait ends.
-fn timer(guard: &str, ticks: &str, effect: u64) -> String {
-    let mark = if effect == 0 { String::new() } else { format!(" {guard}[me.index()] |= {effect}u64 << 17;") };
+fn timer(guard: &str, ticks: &str, effect: u64, me: &str) -> String {
+    let mark = if effect == 0 { String::new() } else { format!(" {guard}[{me}] |= {effect}u64 << 17;") };
     format!(
-        "{{ lock {guard} = __host {{ __host_sleep(&mut *{guard}, me.index(), ({ticks}) as u64);{mark} }} lock {guard} = __host until ({guard}[me.index()] & 255) != 0 {{ {guard}[me.index()] = 0; }} }}"
+        "{{ lock {guard} = __host {{ __host_sleep(&mut *{guard}, {me}, ({ticks}) as u64);{mark} }} lock {guard} = __host until ({guard}[{me}] & 255) != 0 {{ {guard}[{me}] = 0; }} }}"
     )
 }
 
@@ -296,6 +304,45 @@ impl Host {
         self.events_word(self.events.len())
     }
 
+    /// The word of the user thread `proc NAME[i in LO..HI]` (the `passed`-th set) at index `i`.
+    fn user_word(&self, index: Option<(String, String)>) -> String {
+        let k = self.passed.get();
+        let before = if k == 0 { "0".to_string() } else { self.sizes[..k].join(" + ") };
+        match index {
+            Some((var, lo)) => format!("(({before}) + (({var}) - ({lo})))"),
+            None => format!("({before})"),
+        }
+    }
+
+    /// The word of the host thread that runs the host's own proc numbered `k`: the clock, then
+    /// each task, then each events thread, then the workers of each pool.
+    fn host_word(&self, k: &str) -> String {
+        let users = if self.sizes.is_empty() { "0".to_string() } else { self.sizes.join(" + ") };
+        format!("(({users}) + {k})")
+    }
+
+    /// `P` or `P[i]`, a user process: where its set's words begin, and its index less the low end of
+    /// the range (no tokens for a lone process).
+    fn thread_of(&self, who: &[Token]) -> Option<(String, Tokens)> {
+        let name = who.first().filter(|t| t.is_ident())?;
+        let k = self.users.iter().position(|(n, _)| *n == name.text)?;
+        let at = if k == 0 { "0".to_string() } else { self.sizes[..k].join(" + ") };
+        match (&who[1..], &self.users[k].1) {
+            ([], _) => Some((at, Vec::new())),
+            ([open, inner @ .., close], low) if open.is("[") && close.is("]") => {
+                let mut index = toks("(", name.line);
+                index.extend(inner.iter().cloned());
+                index.extend(toks(&format!(") - ({})", low.as_deref().unwrap_or("0")), name.line));
+                Some((at, index))
+            }
+            _ => None,
+        }
+    }
+
+    fn me(&self) -> String {
+        self.me.borrow().clone()
+    }
+
     fn fresh(&self) -> usize {
         let n = self.fresh.get();
         self.fresh.set(n + 1);
@@ -323,12 +370,14 @@ fn declarations(tokens: &[Token]) -> Result<(Host, Tokens)> {
         let top = depth == 0 && is_item_start(tokens, i);
         let line = t.line;
         if top && (t.is("proc") || t.is("machine")) && named {
+            let mut low = None;
             let size = match tokens.get(i + 2) {
                 Some(open) if open.is("[") => {
                     let close = close_of(tokens, i + 2).ok_or_else(|| Error::at(line, "a process set's `[` without its `]`"))?;
                     let inner = &tokens[i + 3..close];
                     let range = inner.iter().position(|t| t.is("in")).map(|k| &inner[k + 1..]).unwrap_or_default();
                     let dots = range.iter().position(|t| t.is("..") || t.is("..="));
+                    low = dots.map(|k| text(&range[..k]));
                     match dots {
                         Some(k) if range[k].is("..=") => format!("(({}) - ({}) + 1)", text(&range[k + 1..]), text(&range[..k])),
                         Some(k) => format!("(({}) - ({}))", text(&range[k + 1..]), text(&range[..k])),
@@ -338,6 +387,7 @@ fn declarations(tokens: &[Token]) -> Result<(Host, Tokens)> {
                 _ => "1".into(),
             };
             host.sizes.push(size);
+            host.users.push((tokens[i + 1].text.clone(), low));
         }
         if top && t.is("clock") && next.is_some_and(|n| n.is(";")) {
             if host.clock.is_some() {
@@ -475,6 +525,7 @@ pub fn expand(tokens: Vec<Token>) -> Result<Vec<Token>> {
         }
         return Ok(rest);
     }
+    host.me.replace("me.index()".into());
     let mut out = host.rewrite(&rest, 0)?;
     out.extend(host.items()?);
     Ok(out)
@@ -489,10 +540,28 @@ impl Host {
         }
         let mut out = Vec::new();
         let mut i = 0;
+        let mut depth = 0i32;
         while i < tokens.len() {
             let t = &tokens[i];
             let line = t.line;
             let start = is_stmt_start(tokens, i);
+            // A user thread's code: its word is known from where it stands among the sets.
+            if nested == 0 && depth == 0 && is_item_start(tokens, i) && (t.is("proc") || t.is("machine")) && tokens.get(i + 1).is_some_and(Token::is_ident) {
+                let index = match tokens.get(i + 2) {
+                    Some(open) if open.is("[") && t.is("proc") => {
+                        let close = close_of(tokens, i + 2).unwrap_or(i + 2);
+                        let inner = &tokens[i + 3..close];
+                        match (inner.first(), inner.iter().position(|t| t.is("in")), inner.iter().position(|t| t.is("..") || t.is("..="))) {
+                            (Some(var), Some(at), Some(dots)) if var.is_ident() && at < dots => Some((var.text.clone(), text(&inner[at + 1..dots]))),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let word = if t.is("machine") { "me.index()".to_string() } else { self.user_word(index) };
+                self.me.replace(word);
+                self.passed.set(self.passed.get() + 1);
+            }
             let name_at = |k: usize| tokens.get(k).filter(|n| n.is_ident()).map(|n| n.text.as_str());
             let semi = || next_at_depth(tokens, i, &[";"]).ok_or_else(|| Error::at(line, format!("`{}` ends with `;`", t.text)));
             // `lock g = m { .. wait cv until c; .. }`
@@ -511,7 +580,7 @@ impl Host {
                 self.need_clock(line, "`sleep for D;`")?;
                 let end = semi()?;
                 let d = self.rewrite(&tokens[i + 2..end], nested)?;
-                out.extend(toks(&timer("__hs", &text(&d), 0), line));
+                out.extend(toks(&timer("__hs", &text(&d), 0, &self.me()), line));
                 i = end + 1;
                 continue;
             }
@@ -522,7 +591,7 @@ impl Host {
                 self.need_clock(line, &format!("effect `{effect}` is `blocking for D`, and its ticks"))?;
                 let d = text(&tokens[i + 4..end]);
                 let id: u64 = id.text.parse().map_err(|_| Error::at(line, "`__dg_busy` is the compiler's"))?;
-                out.extend(toks(&timer(&format!("__hb_{effect}"), &d, id), line));
+                out.extend(toks(&timer(&format!("__hb_{effect}"), &d, id, &self.me()), line));
                 i = end + 1;
                 continue;
             }
@@ -675,6 +744,24 @@ impl Host {
                     continue;
                 }
             }
+            // `CV.sleeping(P)`, `CV.sleeping(P[i])`: the thread sleeps on `CV`, registered and not woken.
+            // `CV.timed(P)`: it waits on `CV` with its timeout still to run out.
+            if t.is_ident() && tokens.get(i + 1).is_some_and(|n| n.is(".")) && tokens.get(i + 2).is_some_and(|n| n.is("sleeping") || n.is("timed")) && tokens.get(i + 3).is_some_and(|n| n.is("(")) && (i == 0 || !tokens[i - 1].is(".")) {
+                if let Some(c) = self.cv(&t.text) {
+                    let close = close_of(tokens, i + 3).ok_or_else(|| Error::at(line, "`CV.sleeping(P)` without its `)`"))?;
+                    let who = &tokens[i + 4..close];
+                    let word = self.thread_of(who).ok_or_else(|| Error::at(line, format!("`{}.sleeping(P)` names a user process, `P` or `P[i]`", t.text)))?;
+                    let index = self.rewrite(&word.1, nested)?;
+                    let w = match (&word.0, index.is_empty()) {
+                        (at, true) => format!("({at})"),
+                        (at, false) => format!("(({at}) + ({}))", text(&index)),
+                    };
+                    let what = if tokens[i + 2].is("timed") { "((__host[{w}] & 65536) != 0)" } else { "((__host[{w}] & 255) == 0)" }.replace("{w}", &w);
+                    out.extend(toks(&format!("((((__host[{w}] >> 8) & 255) == {}) && {what})", c + 1), line));
+                    i = close + 1;
+                    continue;
+                }
+            }
             // A claim's view of a host object: `T.running()`.
             if t.is_ident() && tokens.get(i + 1).is_some_and(|n| n.is(".")) && tokens.get(i + 3).is_some_and(|n| n.is("(")) && tokens.get(i + 4).is_some_and(|n| n.is(")")) && (i == 0 || !tokens[i - 1].is(".")) {
                 if let Some(code) = self.accessor(&t.text, &tokens[i + 2].text) {
@@ -689,6 +776,7 @@ impl Host {
                     "`wait CV ..;` is a statement of the body of the `lock` it releases, not nested in an `if`, a loop or a block, and the only `wait` there",
                 ));
             }
+            depth += deeper(t);
             out.push(t.clone());
             i += 1;
         }
@@ -707,7 +795,7 @@ impl Host {
             };
         }
         if let Some(c) = self.cv(name) {
-            return (what == "waiters").then(|| format!("__host_waiters(&__host[..], {}, {c})", self.threads()));
+            return (what == "waiters").then(|| format!("__host_waiters(&__host, {}, {c})", self.threads()));
         }
         if let Some(p) = self.pool(name) {
             let w = self.pool_word(p);
@@ -859,7 +947,7 @@ impl Host {
         let spurious = match &self.cvs[cv].spurious {
             Some(budget) => {
                 let sw = self.spurious_word(cv);
-                format!(" if __h[{sw}] < ({}) as u64 {{ if choose(0..2usize) == 1 {{ __h[{sw}] += 1; __h[me.index()] |= 8; }} }}", text(budget))
+                format!(" if __h[{sw}] < ({}) as u64 {{ if choose(0..2usize) == 1 {{ __h[{sw}] += 1; __h[{me}] |= 8; }} }}", text(budget), me = self.me())
             }
             None => String::new(),
         };
@@ -872,7 +960,8 @@ impl Host {
             write!(s, "let mut {ok}: bool = false; ").unwrap();
         }
         write!(s, "{{ let mut {w}: u64 = 0; let mut {r}: u64 = 0; loop {{ ").unwrap();
-        write!(s, "if {w} == 1 {{ lock {g} = __host until ({g}[me.index()] & 255) != 0 {{ {r} = {g}[me.index()] & 255; {g}[me.index()] &= !65535u64; }} }} ").unwrap();
+        let me = self.me();
+        write!(s, "if {w} == 1 {{ lock {g} = __host until ({g}[{me}] & 255) != 0 {{ {r} = {g}[{me}] & 255; {g}[{me}] &= !65535u64; }} }} ").unwrap();
         let mut out = toks(&s, line);
         out.extend(guard_head.iter().cloned());
         if let Some(until) = until {
@@ -888,8 +977,8 @@ impl Host {
         let s = format!(
             "; if {w} == 1 && ({r} & 4) != 0 {{ {lost}{w} = 3; }} \
              else if {c} || ({w} == 1 && ({once} || ({r} & 2) != 0)) {{ \
-               {backstop}{ok}if {w} == 1 || {timed} {{ lock __h = __host {{ __h[me.index()] = 0; }} }} {w} = 2; }} \
-             else {{ lock __h = __host {{ __host_wait(&mut *__h, me.index(), {cv}, {w} == 0, {timed}, {ticks});{spurious} }} {w} = 1; }} \
+               {backstop}{ok}if {w} == 1 || {timed} {{ lock __h = __host {{ __h[{me}] = 0; }} }} {w} = 2; }} \
+             else {{ lock __h = __host {{ __host_wait(&mut *__h, {me}, {cv}, {w} == 0, {timed}, {ticks});{spurious} }} {w} = 1; }} \
              if {w} == 2 {{",
             lost = if self.cvs[cv].hidden { String::new() } else { format!("aux {{ if {c} {{ __lw_{cv_name} = true; }} }} ") },
             backstop = if timed && !self.cvs[cv].hidden { format!("if {w} == 1 && {c} && ({r} & 2) != 0 && ({r} & 1) == 0 {{ aux {{ __bs_{cv_name} = true; }} }} ") } else { String::new() },
@@ -916,7 +1005,7 @@ impl Host {
         let len = self.len();
         let ntasks = self.tasks.len();
         let mut s = String::new();
-        writeln!(s, "shared __host: Mutex<[u64; {len}]> level 0 = [0; {len}];").unwrap();
+        writeln!(s, "const __HOST_LEN: usize = {len};\nshared __host: Mutex<[u64; __HOST_LEN]> level 0 = [0; __HOST_LEN];").unwrap();
         s.push_str(HELPERS);
         if self.needs_clock() {
             writeln!(
@@ -928,7 +1017,7 @@ impl Host {
         for (c, cv) in self.cvs.iter().enumerate() {
             if let Some(sem) = cv.name.strip_prefix("__sem_").filter(|_| cv.hidden) {
                 // Every release of the semaphore wakes its timed acquirers (src/discipline.rs).
-                writeln!(s, "fn __host_released_{sem}(h: &mut [u64]) {{ __host_notify(h, {nt}, {c}, true, 0); }}").unwrap();
+                writeln!(s, "fn __host_released_{sem}(h: &mut [u64; __HOST_LEN]) {{ __host_notify(h, {nt}, {c}, true, 0); }}").unwrap();
                 continue;
             }
             writeln!(s, "aux __lw_{0}: bool = false;\ninvariant {0}_lost_wakeup: !__lw_{0};", cv.name).unwrap();
@@ -937,8 +1026,10 @@ impl Host {
             }
         }
         let mut out = toks(&s, line);
+        let clock = usize::from(self.needs_clock());
         for (k, task) in self.tasks.iter().enumerate() {
             let w = self.task_word(k);
+            self.me.replace(self.host_word(&format!("{}", clock + k)));
             let free = match &task.pool {
                 Some(p) => {
                     let p = self.pool(p).expect("checked");
@@ -961,6 +1052,13 @@ impl Host {
                 continue;
             }
             let (w, q) = (self.pool_word(p), self.queue_len(p));
+            let mut before = format!("{}", clock + self.tasks.len() + self.events.len());
+            for (o, other) in self.pools.iter().enumerate().take(p) {
+                if self.has_workers(o) {
+                    before = format!("{before} + ({})", text(&other.threads));
+                }
+            }
+            self.me.replace(self.host_word(&format!("({before}) + __i")));
             out.extend(toks(
                 &format!(
                     "proc {0}_worker[__i in 0..({1})] daemon {{ loop {{ let mut __job: u64 = 0; lock __hw = __host until __host_job_ready(&*__hw, {w}, ({1}) as u64) {{ __job = __host_job_take(&mut *__hw, {w}, {q}); }} let __arg: u64 = __job >> 8;",
@@ -984,6 +1082,7 @@ impl Host {
         }
         for (e, events) in self.events.iter().enumerate() {
             let w = self.events_word(e);
+            self.me.replace(self.host_word(&format!("{}", clock + self.tasks.len() + e)));
             let cap = text(&events.capacity);
             out.extend(toks(
                 &format!(
@@ -1015,19 +1114,19 @@ const __HOST_WAKE: u64 = 255;
 const __HOST_TIMED: u64 = 1 << 16;
 const __HOST_LOW: u64 = 4294967295;
 fn __host_waiting(w: u64) -> bool { ((w >> 8) & 255) != 0 && (w & __HOST_WAKE) == 0 }
-fn __host_timers(h: &[u64], threads: usize, tasks: usize) -> bool {
+fn __host_timers(h: &[u64; __HOST_LEN], threads: usize, tasks: usize) -> bool {
     let mut any = false;
     for k in 0..threads { if (h[k] & __HOST_TIMED) != 0 { any = true; } }
     for i in 0..tasks { if (h[threads + i] & 8) != 0 { any = true; } }
     any
 }
-fn __host_ready(h: &[u64], threads: usize, tasks: usize, quiet: bool) -> bool {
+fn __host_ready(h: &[u64; __HOST_LEN], threads: usize, tasks: usize, quiet: bool) -> bool {
     if __host_timers(h, threads, tasks) { return true; }
     let mut stalled = false;
     for k in 0..threads { if __host_waiting(h[k]) && (h[k] & __HOST_TIMED) == 0 { stalled = true; } }
     quiet && stalled
 }
-fn __host_tick(h: &mut [u64], threads: usize, tasks: usize) {
+fn __host_tick(h: &mut [u64; __HOST_LEN], threads: usize, tasks: usize) {
     if !__host_timers(h, threads, tasks) {
         for k in 0..threads { if __host_waiting(h[k]) && (h[k] & __HOST_TIMED) == 0 { h[k] |= 4; } }
         return;
@@ -1053,27 +1152,29 @@ fn __host_tick(h: &mut [u64], threads: usize, tasks: usize) {
         }
     }
 }
-fn __host_sleep(h: &mut [u64], k: usize, ticks: u64) {
+fn __host_sleep(h: &mut [u64; __HOST_LEN], k: usize, ticks: u64) {
     h[k] = if ticks == 0 { 2 } else { __HOST_TIMED | (ticks << 32) };
 }
-fn __host_in_effect(h: &[u64], base: usize, count: usize, effect: u64) -> bool {
+fn __host_in_effect(h: &[u64; __HOST_LEN], base: usize, count: usize, effect: u64) -> bool {
     let mut any = false;
     for k in base..base + count { if ((h[k] >> 17) & 32767) == effect { any = true; } }
     any
 }
-fn __host_wait(h: &mut [u64], k: usize, cv: usize, first: bool, timed: bool, ticks: u64) {
-    let mut w = (h[k] & !(__HOST_WAKE | (255u64 << 8))) | (((cv as u64) + 1) << 8);
+fn __host_wait(h: &mut [u64; __HOST_LEN], k: usize, cv: usize, first: bool, timed: bool, ticks: u64) {
+    // A timeout that ran out while the thread was awake, as it took the lock again, stays: the
+    // wait it goes back to ends at once with it, as `wait_for`'s deadline does.
+    let mut w = (h[k] & !((__HOST_WAKE & !2u64) | (255u64 << 8))) | (((cv as u64) + 1) << 8);
     if first && timed {
         if ticks == 0 { w |= 2; } else { w = (w & __HOST_LOW) | __HOST_TIMED | (ticks << 32); }
     }
     h[k] = w;
 }
-fn __host_waiters(h: &[u64], threads: usize, cv: usize) -> u64 {
+fn __host_waiters(h: &[u64; __HOST_LEN], threads: usize, cv: usize) -> u64 {
     let mut n = 0u64;
     for k in 0..threads { if __host_waiting(h[k]) && ((h[k] >> 8) & 255) == (cv as u64) + 1 { n += 1; } }
     n
 }
-fn __host_notify(h: &mut [u64], threads: usize, cv: usize, all: bool, pick: u64) {
+fn __host_notify(h: &mut [u64; __HOST_LEN], threads: usize, cv: usize, all: bool, pick: u64) {
     let mut seen = 0u64;
     for k in 0..threads {
         if __host_waiting(h[k]) && ((h[k] >> 8) & 255) == (cv as u64) + 1 {
@@ -1082,54 +1183,54 @@ fn __host_notify(h: &mut [u64], threads: usize, cv: usize, all: bool, pick: u64)
         }
     }
 }
-fn __host_schedule(h: &mut [u64], t: usize) {
+fn __host_schedule(h: &mut [u64; __HOST_LEN], t: usize) {
     if (h[t] & 3) == 0 { h[t] = (h[t] & !8u64 & __HOST_LOW) | 1; }
 }
-fn __host_schedule_after(h: &mut [u64], t: usize, ticks: u64) {
+fn __host_schedule_after(h: &mut [u64; __HOST_LEN], t: usize, ticks: u64) {
     if (h[t] & 11) == 0 {
         if ticks == 0 { h[t] |= 1; } else { h[t] = (h[t] & __HOST_LOW) | 8 | (ticks << 32); }
     }
 }
-fn __host_deactivate(h: &mut [u64], t: usize) {
+fn __host_deactivate(h: &mut [u64; __HOST_LEN], t: usize) {
     h[t] = (h[t] & 4) | 2;
 }
-fn __host_task_ready(h: &[u64], t: usize, pool: usize, threads: u64) -> bool {
+fn __host_task_ready(h: &[u64; __HOST_LEN], t: usize, pool: usize, threads: u64) -> bool {
     (h[t] & 7) == 1 && (pool == usize::MAX || h[pool] < threads)
 }
-fn __host_task_start(h: &mut [u64], t: usize, pool: usize, _threads: u64) {
+fn __host_task_start(h: &mut [u64; __HOST_LEN], t: usize, pool: usize, _threads: u64) {
     h[t] = (h[t] & !1u64) | 4;
     if pool != usize::MAX { h[pool] += 1; }
 }
-fn __host_task_end(h: &mut [u64], t: usize, pool: usize, _threads: u64) {
+fn __host_task_end(h: &mut [u64; __HOST_LEN], t: usize, pool: usize, _threads: u64) {
     h[t] &= !4u64;
     if pool != usize::MAX { h[pool] -= 1; }
 }
-fn __host_push(h: &mut [u64], at: usize, capacity: u64, entry: u64) -> bool {
+fn __host_push(h: &mut [u64; __HOST_LEN], at: usize, capacity: u64, entry: u64) -> bool {
     let (head, len) = (h[at] >> 32, h[at] & __HOST_LOW);
     if len >= capacity { return false; }
     h[at + 1 + ((head + len) % capacity) as usize] = entry;
     h[at] = (head << 32) | (len + 1);
     true
 }
-fn __host_pop(h: &mut [u64], at: usize, capacity: u64) -> u64 {
+fn __host_pop(h: &mut [u64; __HOST_LEN], at: usize, capacity: u64) -> u64 {
     let (head, len) = (h[at] >> 32, h[at] & __HOST_LOW);
     let entry = h[at + 1 + head as usize];
     h[at + 1 + head as usize] = 0;
     h[at] = (((head + 1) % capacity) << 32) | (len - 1);
     entry
 }
-fn __host_submit(h: &mut [u64], pool: usize, queue: u64, entry: u64) -> bool {
+fn __host_submit(h: &mut [u64; __HOST_LEN], pool: usize, queue: u64, entry: u64) -> bool {
     __host_push(h, pool + 2, queue, entry)
 }
-fn __host_job_ready(h: &[u64], pool: usize, threads: u64) -> bool {
+fn __host_job_ready(h: &[u64; __HOST_LEN], pool: usize, threads: u64) -> bool {
     (h[pool + 2] & __HOST_LOW) != 0 && h[pool] < threads
 }
-fn __host_job_take(h: &mut [u64], pool: usize, queue: u64) -> u64 {
+fn __host_job_take(h: &mut [u64; __HOST_LEN], pool: usize, queue: u64) -> u64 {
     h[pool] += 1;
     h[pool + 1] += 1;
     __host_pop(h, pool + 2, queue)
 }
-fn __host_job_end(h: &mut [u64], pool: usize) {
+fn __host_job_end(h: &mut [u64; __HOST_LEN], pool: usize) {
     h[pool] -= 1;
     h[pool + 1] -= 1;
 }

@@ -38,7 +38,9 @@ Every form here is sugar. The parser rewrites it into ordinary Danger (`shared`,
 In claims: `T.scheduled()`, `T.running()`, `T.active()`, `T.delayed()`, `CV.waiters()`,
 `POOL.free()`, `POOL.queued()`, `POOL.busy()`, `EVENTS.queued()`, and who holds a lock and who is
 inside a request: `m.held()`, `m.held_by(p)`, `m.held_by(p[k])`, `ms[i].held_by(p)`,
-`p.in_effect(E)`, `p[k].in_effect(E)` ([below](#who-holds-a-lock)).
+`p.in_effect(E)`, `p[k].in_effect(E)` ([below](#who-holds-a-lock)), and of a user thread `P` (or `P[i]`):
+`CV.sleeping(P)`, it sleeps on `CV`, registered and not yet woken, and `CV.timed(P)`, it waits on `CV`
+with its timeout still to run out. The last two are for the lemmas of a proof (see below).
 
 The examples are the fixtures in `crates/dangerc/tests/fixtures/host_exec/`. Each states its
 verdicts in `expect` lines, and `danger test` runs them.
@@ -218,7 +220,8 @@ lock g = changes { wait changed until *g > 0 for BACKSTOP; }
 ```
 
 `wait .. for D` wakes after `D` ticks if nothing else woke it, as `wait_for` does, and then checks
-`COND` once. When a timeout finds `COND` true with no notify, the notify was lost and the backstop
+`COND` once. A deadline that runs out while the waiter is awake (notified, and waiting to take
+the lock again) is kept: the wait it goes back to ends at once with the timeout (`deadline.dg`). When a timeout finds `COND` true with no notify, the notify was lost and the backstop
 recovered it. Such a condition variable gets `cover NAME_backstop`, which prints `COVERED` when
 some run reaches it. "A lost notify is recovered within the backstop period" is then a claim like
 `true leads_to seen within BACKSTOP ticks`, which `backstop.dg` checks, and which breaks with a
@@ -289,9 +292,21 @@ interleavings of its own. A model without any host form is not changed at all.
   the program's own decisions.
 - **Holder claims.** `m.held_by(p)` and `p.in_effect(E)` read the checker's state: checked, not
   proved.
-- **Not proved.** `danger prove` refuses a model with host forms, because the generated code uses
-  `me` and array writes the prover does not translate. The prover treats an `idle` proc as unfair,
-  which is sound, but in practice it does not get that far.
+- **Proved, with lemmas.** `danger prove` reads the host forms. Each thread's word is named by
+  where its process set stands, not by `me`; the host array has a constant length; an `idle` step
+  carries that no fair process that is not idle can step, and `danger_rt::quiet()` is a choice that is
+  true only where no other process can step. Both read the `enabled` of the steps the prover
+  follows, so an idle process may step more often there than in the explorer and never less: every
+  run of the explorer is one of the proof's. An idle process is fair, as in the explorer.
+  `P leads_to Q within K ticks` is proved as two claims: `P leads_to Q`, under fairness, and a count
+  of the clock's steps since the oldest unanswered `P` that stays at `K + 1` or below (the asking
+  state counts one, and the clock's first step, to its first statement, none). The plain facts rarely
+  say why a notify cannot be lost, so say it: in `proved.dg`,
+  `lemma told: !(ready_cv.sleeping(waiter) && m) || !setter.done();` is all that
+  `ready_cv_lost_wakeup` needs. `clock.dg` proves `zero_time` for every `SLEEP >= 1` with no lemma. A
+  machine's handlers still name their thread with `me`, which the prover refuses. Timers are packed
+  in 32 bits of a word, so a proof over every value of a `D` in `for D` needs `constraint D < 4294967296;`
+  or smaller.
 - **Native builds.** The clock is `#[model]`: in a native build timers never fire, and `sleep` and
   timed waits wait for a notify alone. The other forms build natively as the locks and loops they
   expand to, which is a model of the C++, not a replacement for it.

@@ -171,3 +171,33 @@ fn the_interpreter_writes_through_a_reference_to_a_whole_list() {
     let (code, text) = run(&["check", file.to_str().unwrap()]);
     assert_eq!(code, 0, "{text}");
 }
+
+#[test]
+fn a_deadline_that_passes_while_the_waiter_is_awake_ends_its_next_wait() {
+    // Before the fix the waiter went back to sleep without its timer: a deadlock.
+    expectations_hold("deadline.dg");
+}
+
+#[test]
+fn prove_reads_the_host_forms_and_proves_a_lost_wakeup_away() {
+    expectations_hold("proved.dg");
+    // A copy, so that the proof the run saves stays out of the fixtures.
+    let file = scratch("proved.dg", &std::fs::read_to_string(fixture("proved.dg")).unwrap());
+    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("invariant `ready_cv_lost_wakeup`: proved for runs of every length"), "{text}");
+    // The notify that comes first breaks it in a real run.
+    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh", "--variant", "notify_early"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("`ready_cv_lost_wakeup`") && text.contains("a run reaches a state that violates it"), "{text}");
+}
+
+#[test]
+fn prove_counts_ticks_only_when_every_fair_process_waits() {
+    // Time passes only when the rest wait, so the busy process's three steps come first, for every
+    // SLEEP of at least one tick.
+    let source = std::fs::read_to_string(fixture("clock.dg")).unwrap().replace("param SLEEP: u64 = 2;", "param SLEEP: u64 = 2;\nmodel { constraint SLEEP >= 1; }");
+    let file = scratch("clock_proved.dg", &source);
+    let (_, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+    assert!(text.contains("invariant `zero_time`: proved for runs of every length and every SLEEP where SLEEP >= 1"), "{text}");
+}
