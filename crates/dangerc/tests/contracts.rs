@@ -1014,3 +1014,37 @@ fn cargo_contracts_work_in_mixed_rust_and_model_packages() {
     assert!(!plain_out.contains("contract::"), "{plain_out}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// A spec that calls contracted functions is not a contracts-only file: `prove --spec` proves the contracts, then
+// the spec's claims with the proved `#[ensures]` as summaries, and a variant the contract names still breaks them.
+#[test]
+fn a_spec_calling_contracted_functions_proves_its_claims_too() {
+    let path = write_temp(
+        "spec_calls.dg",
+        r#"
+variant early;
+fn ready(c: u64, lo: u64) -> bool { (c < lo || early) && c != 0 }
+#[ensures(|r| r == ((c < lo || early) && c != 0))]
+fn decide(c: u64, lo: u64) -> bool { ready(c, lo) }
+
+spec Gate {
+    var c: u64 = 1;
+    var lo: u64 = 0;
+    var freed: bool = false;
+    var held: bool = true;
+    action raise() when lo < 1000 { lo += 1; }
+    action release() { held = false; }
+    action free() when freed == false && decide(c, if held { 0 } else { lo }) { freed = true; }
+    invariant safe: freed == false || held == false;
+}
+"#,
+    );
+    let p = path.to_str().unwrap();
+    let (code, out, err) = run(&["prove", p, "--spec", "Gate"]);
+    assert_eq!(code, 0, "prove failed:\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("contract `decide`: proved"), "the contract is proved first:\n{out}");
+    assert!(out.contains("invariant `safe`: proved"), "then the spec's claim:\n{out}");
+    let (code, out, err) = run(&["prove", p, "--spec", "Gate", "--variant", "early"]);
+    assert_ne!(code, 0, "the variant must break `safe`:\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(!out.contains("invariant `safe`: proved"), "{out}");
+}

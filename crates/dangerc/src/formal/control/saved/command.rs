@@ -559,9 +559,13 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
             ..Answer::default()
         });
     }
+    // A spec is lowered into processes and invariants only below, so a file whose spec calls contracted functions
+    // still has none here: it is not a contracts-only file. Its contracts are proved first, then the spec's claims
+    // with them as summaries (contracts::with_proved).
     if source.program.procs.is_empty()
         && source.program.invariants.is_empty()
         && source.program.transitions.is_empty()
+        && source.program.specs.is_empty()
         && super::super::contracts::has_contracts(&source.program)
     {
         return answer_contracts_program(request, &source.stem, &source.program);
