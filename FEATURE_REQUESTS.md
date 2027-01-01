@@ -363,7 +363,7 @@ Where one does not hold yet, the gap is a request below.
   125 s for this. The solver also reads `:smt.core.minimize` and does nothing with it, so what it says that a proof rests on may be
   more than it needs. Done when none of the three takes longer than with Z3. The proofs of a storage engine that
   took 3.6 to 13 times as long as with Z3 at `472e03ef9` (in CPU seconds, 729 where Z3 took 56.8, 515 (118.9) and 108 (29.9)) take
-  74.2, 24.5 and 18.2 at `1727026b7`, and 36.9, 15.6 and 17.6 since `e3edfe6c6` divides numbers of more than 128 bits a limb at
+  74.2, 24.5 and 18.2 at `1727026b7`, and 36.9, 15.6 and 17.6 since `942d007e2` divides numbers of more than 128 bits a limb at
   a time and reduces sums and products of fractions as GMP does. What is left of their time is mostly pivots in `check_real`.
 ### Records and lints
 
