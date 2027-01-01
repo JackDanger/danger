@@ -122,9 +122,13 @@ struct ScopeFrame {
     sort_aliases: HashMap<String, (Vec<String>, Sort)>,
 }
 
+/// How many variables of earlier questions a solver keeps, beside as many as it began with.
+const BV_SPARE_VARS: usize = 20_000;
+
 struct BvCache {
     bv: BvSolver,
     base_asserts: Vec<Term>,
+    base_vars: usize,
     sorts: HashMap<String, Sort>,
 }
 
@@ -183,6 +187,8 @@ pub struct Session {
     fun_def_log: Vec<(String, Option<FunDef>)>,
     assertions: Vec<Term>,
     simp_assertions: Vec<Term>,
+    /// How many of the formulas that are being solved come from before the first `(push)`.
+    base_asserts: usize,
     named_assertions: Vec<(String, Term)>,
     /// The name of each formula that is being solved, if it has one.
     names: Vec<Option<String>>,
@@ -227,6 +233,7 @@ impl Session {
             fun_def_log: Vec::new(),
             assertions: Vec::new(),
             simp_assertions: Vec::new(),
+            base_asserts: 0,
             named_assertions: Vec::new(),
             names: Vec::new(),
             soft_assertions: Vec::new(),
@@ -1082,6 +1089,8 @@ impl Session {
                 .map(|(at, t)| (name(at), t.clone()))
                 .unzip();
             self.names = names;
+            let before = self.scopes.first().map_or(0, |scope| scope.assertions_len).min(raw_asserts.len());
+            self.base_asserts = raw_asserts[..before].iter().filter(|t| !matches!(t, Term::Bool(true))).count();
             let used_cdcl_t;
             let v = if non_trivial.is_empty() && raw_assumps.iter().all(|t| matches!(t, Term::Bool(true))) {
                 used_cdcl_t = false;
@@ -1260,56 +1269,125 @@ impl Session {
         asserts.iter().chain(assumps).all(is_bv_term)
     }
 
+    /// Only the names in `sorts` mean what the solver took them for: it may know others from earlier
+    /// questions. A constant that no formula mentions can have any value.
+    fn take_bv_model(&mut self, model: super::bv::BvModel, sorts: &HashMap<String, Sort>) {
+        for (name, (sort, val)) in model {
+            match sort {
+                _ if !sorts.contains_key(&name) => {}
+                Sort::Bool => {
+                    self.last_model.insert(name, ModelVal::Bool(val != 0));
+                }
+                Sort::BitVec(width) => {
+                    self.last_model.insert(name, ModelVal::BitVec { val, width });
+                }
+                _ => {}
+            }
+        }
+        for (name, sort) in &self.const_sorts {
+            let value = match sort {
+                Sort::Bool => ModelVal::Bool(false),
+                Sort::BitVec(width) => ModelVal::BitVec { val: 0, width: *width },
+                _ => continue,
+            };
+            self.last_model.entry(name.clone()).or_insert(value);
+        }
+    }
+
+    /// Which of `asserts` say what a zero-arg `define-fun` stands for, so that its bits need no variables
+    /// of their own.
+    fn bv_definitions(&self, asserts: &[Term], sorts: &HashMap<String, Sort>) -> std::collections::HashSet<usize> {
+        let mut found = std::collections::HashSet::new();
+        let mut names: std::collections::HashSet<&String> = std::collections::HashSet::new();
+        for (idx, a) in asserts.iter().enumerate() {
+            if self.names.get(idx).is_some_and(Option::is_some) {
+                continue;
+            }
+            if let Term::App { op, args, .. } = a {
+                if op == "=" && args.len() == 2 {
+                    if let Term::Var(name) = &args[0] {
+                        if self.fun_defs.get(name).is_some_and(|d| {
+                            d.params.is_empty() && d.simp_body.as_ref() == Some(&args[1])
+                        })
+                            && !self.const_sorts.contains_key(name)
+                            && matches!(sorts.get(name), Some(Sort::Bool | Sort::BitVec(_) | Sort::Array(_, _)))
+                            && names.insert(name)
+                        {
+                            found.insert(idx);
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
     fn solve_bv(&mut self, asserts: &[Term], assumps: &[Term], sorts: &HashMap<String, Sort>, limit: u64) -> Option<Verdict> {
         // Incremental assumption-scoped BV-SAT reuse across `(push)`/`(pop)` frames:
         // When no named assertions are active and we are inside a scope frame, cache the base
         // prefix's bit-blasted `BvSolver` + learned SAT clauses and guard delta assertions with a
         // fresh activation literal `act` that is permanently disabled (`[act ^ 1]`) after solving.
         if self.named_assertions.is_empty() && !self.scopes.is_empty() {
-            let base_n = self.scopes[0].assertions_len.min(asserts.len());
+            let all = asserts;
+            let defs = self.bv_definitions(asserts, sorts);
+            let asserts: Vec<&Term> =
+                asserts.iter().enumerate().filter(|(at, _)| !defs.contains(at)).map(|(_, a)| a).collect();
+            let defs: Vec<(&String, &Term)> = defs
+                .iter()
+                .filter_map(|at| match &all[*at] {
+                    Term::App { args, .. } => match &args[0] {
+                        Term::Var(name) => Some((name, &args[1])),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            let base_n = self.base_asserts.min(asserts.len());
+            // What earlier questions defined, declared and asserted has to mean the same still, but for
+            // the names that this one does not have. The base may have grown.
             let can_reuse = self.bv_cache.as_ref().is_some_and(|c| {
-                c.base_asserts.len() == base_n
-                    && asserts.len() >= base_n
-                    && c.base_asserts.iter().zip(asserts.iter()).all(|(a, b)| a == b)
-                    && c.sorts.iter().all(|(k, v)| sorts.get(k) == Some(v))
+                c.base_asserts.len() <= base_n
+                    && c.bv.sat.vars() <= c.base_vars.saturating_mul(2).saturating_add(BV_SPARE_VARS)
+                    && c.base_asserts.iter().zip(&asserts).all(|(a, b)| a == *b)
+                    && c.sorts.iter().all(|(k, v)| sorts.get(k).is_none_or(|s| s == v))
+                    && defs.iter().all(|(name, body)| c.bv.may_define(name, body))
+                    && self.const_sorts.keys().all(|name| !c.bv.has_def(name))
             });
-            if !can_reuse && base_n > 0 {
-                let mut base_bv = BvSolver::new_with_proofs();
-                let mut sorted_names: Vec<&String> = sorts.keys().collect();
-                sorted_names.sort();
-                for name in sorted_names {
-                    base_bv.declare(name, &sorts[name]);
-                }
-                let mut ok = true;
-                for a in &asserts[..base_n] {
-                    if base_bv.assert_term(a, sorts).is_err() {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    self.bv_cache = Some(BvCache {
-                        bv: base_bv,
-                        base_asserts: asserts[..base_n].to_vec(),
-                        sorts: sorts.clone(),
-                    });
-                }
+            if !can_reuse {
+                self.bv_cache = (base_n > 0).then(|| BvCache {
+                    bv: BvSolver::new_with_proofs(),
+                    base_asserts: Vec::new(),
+                    base_vars: 0,
+                    sorts: HashMap::new(),
+                });
             }
-            if let Some(mut cache) = self.bv_cache.take() {
-                let mut sorted_names: Vec<&String> = sorts.keys().collect();
-                sorted_names.sort();
-                for name in sorted_names {
+            if let Some(cache) = &mut self.bv_cache {
+                for (name, sort) in sorts {
                     if !cache.sorts.contains_key(name) {
-                        let sort = &sorts[name];
-                        cache.bv.declare(name, sort);
                         cache.sorts.insert(name.clone(), sort.clone());
                     }
                 }
+                for (name, body) in &defs {
+                    if !cache.bv.has_def(name) {
+                        cache.bv.register_def((*name).clone(), (*body).clone());
+                    }
+                }
+                let grown = cache.base_asserts.len()..base_n;
+                let is_ok = asserts[grown.clone()].iter().all(|a| cache.bv.assert_term(a, sorts).is_ok());
+                if !grown.is_empty() {
+                    cache.base_asserts.extend(asserts[grown].iter().map(|a| (*a).clone()));
+                    cache.base_vars = cache.bv.sat.vars();
+                }
+                if !is_ok {
+                    self.bv_cache = None;
+                }
+            }
+            if let Some(mut cache) = self.bv_cache.take() {
                 let act = cache.bv.sat.var();
                 let mut assumed_lits = vec![act];
                 let mut lit_to_assump: HashMap<Lit, Term> = HashMap::new();
                 let mut ok = true;
-                for a in &asserts[cache.base_asserts.len()..] {
+                for a in &asserts[cache.base_asserts.len().min(asserts.len())..] {
                     if cache.bv.assert_guarded(a, Some(act), sorts).is_err() {
                         ok = false;
                         break;
@@ -1348,17 +1426,7 @@ impl Session {
                             Some(Verdict::Unknown)
                         }
                         Some(Ok(model)) => {
-                            for (name, (sort, val)) in model {
-                                match sort {
-                                    Sort::Bool => {
-                                        self.last_model.insert(name, ModelVal::Bool(val != 0));
-                                    }
-                                    Sort::BitVec(width) => {
-                                        self.last_model.insert(name, ModelVal::BitVec { val, width });
-                                    }
-                                    _ => {}
-                                }
-                            }
+                            self.take_bv_model(model, sorts);
                             Some(Verdict::Sat)
                         }
                         Some(Err(core)) => {
@@ -1388,38 +1456,16 @@ impl Session {
         let mut bv = BvSolver::new_with_proofs();
         // Register 0-arg `define-fun` DAG nodes as direct AIG definitions instead of allocating
         // separate SAT variables and equality gates (collapses identical sub-circuits like BV mul).
-        let mut dag_def_indices: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let dag_def_indices = self.bv_definitions(asserts, sorts);
         for (idx, a) in asserts.iter().enumerate() {
-            let is_named = self.names.get(idx).is_some_and(Option::is_some);
-            if is_named {
-                continue;
-            }
-            if let Term::App { op, args, .. } = a {
-                if op == "=" && args.len() == 2 {
-                    if let Term::Var(name) = &args[0] {
-                        if self.fun_defs.get(name).is_some_and(|d| {
-                            d.params.is_empty() && d.simp_body.as_ref() == Some(&args[1])
-                        })
-                            && !self.const_sorts.contains_key(name)
-                            && matches!(sorts.get(name), Some(Sort::Bool | Sort::BitVec(_)))
-                            && !bv.has_def(name)
-                        {
-                            bv.register_def(name.clone(), args[1].clone());
-                            dag_def_indices.insert(idx);
-                        }
-                    }
+            if let (true, Term::App { args, .. }) = (dag_def_indices.contains(&idx), a) {
+                if let Term::Var(name) = &args[0] {
+                    bv.register_def(name.clone(), args[1].clone());
                 }
             }
         }
         if assumps.is_empty() && self.named_assertions.is_empty() {
             bv.learn_bounds(asserts, sorts);
-        }
-        let mut sorted_names: Vec<&String> = sorts.keys().collect();
-        sorted_names.sort();
-        for name in sorted_names {
-            if !bv.has_def(name) {
-                bv.declare(name, &sorts[name]);
-            }
         }
         let mut assumed_lits: Vec<Lit> = Vec::new();
         let mut lit_to_name: HashMap<Lit, String> = HashMap::new();
@@ -1466,17 +1512,7 @@ impl Session {
                 Some(Verdict::Unknown)
             }
             Some(Ok(model)) => {
-                for (name, (sort, val)) in model {
-                    match sort {
-                        Sort::Bool => {
-                            self.last_model.insert(name, ModelVal::Bool(val != 0));
-                        }
-                        Sort::BitVec(width) => {
-                            self.last_model.insert(name, ModelVal::BitVec { val, width });
-                        }
-                        _ => {}
-                    }
-                }
+                self.take_bv_model(model, sorts);
                 Some(Verdict::Sat)
             }
             Some(Err(core)) => {
@@ -2349,41 +2385,60 @@ impl Session {
     }
 
     fn format_values(&self, terms: &[Term]) -> String {
+        let mut known = HashMap::new();
         let mut parts = Vec::with_capacity(terms.len());
         for t in terms {
-            let v = self.eval_in_model(t);
+            let v = self.eval_with(t, &mut known).format_smt2();
             parts.push(format!("({} {v})", t.format_smt2()));
         }
         format!("({})", parts.join(" "))
     }
 
     fn eval_term_in_model(&self, term: &Term) -> Term {
-        if let Term::Var(name) = term {
-            if let Some(val) = self.last_model.get(name) {
-                return match val {
-                    ModelVal::Bool(b) => Term::Bool(*b),
-                    ModelVal::Int(n) => Term::Int(n.clone()),
-                    ModelVal::Real(r) => Term::Real(r.clone()),
-                    ModelVal::BitVec { val, width } => Term::BitVec { val: *val, width: *width },
-                    ModelVal::Str(s) => Term::Str(s.clone()),
-                    ModelVal::Uninterp(id) => Term::Var(format!("@uc_{id}")),
-                };
+        self.eval_with(term, &mut HashMap::new())
+    }
+
+    /// What the model makes of a name, unless a definition says it.
+    fn value_in_model(&self, name: &str) -> Option<Term> {
+        self.last_model.get(name).map(|val| match val {
+            ModelVal::Bool(b) => Term::Bool(*b),
+            ModelVal::Int(n) => Term::Int(n.clone()),
+            ModelVal::Real(r) => Term::Real(r.clone()),
+            ModelVal::BitVec { val, width } => Term::BitVec { val: *val, width: *width },
+            ModelVal::Str(s) => Term::Str(s.clone()),
+            ModelVal::Uninterp(id) => Term::Var(format!("@uc_{id}")),
+        })
+    }
+
+    /// `known` has the values of the names so far, so that each definition is computed once.
+    fn eval_with(&self, term: &Term, known: &mut HashMap<String, Term>) -> Term {
+        let mut pending: Vec<(String, bool)> = Vec::new();
+        let mut names = Vec::new();
+        let term = self.inline_defs(term, 0, false);
+        collect_var_names(&term, &mut names);
+        pending.extend(names.drain(..).map(|name| (name, false)));
+        while let Some((name, is_ready)) = pending.pop() {
+            if known.contains_key(&name) {
+                continue;
+            }
+            if let Some(value) = self.value_in_model(&name) {
+                known.insert(name, value);
+                continue;
+            }
+            let Some(def) = self.fun_defs.get(&name).filter(|def| def.params.is_empty()) else { continue };
+            let body = match &def.simp_body {
+                Some(body) => body.clone(),
+                None => simplify_term(&self.inline_defs(&def.body, 0, false), &self.datatypes),
+            };
+            if is_ready {
+                known.insert(name, simplify_term(&body.expand_lets(known), &self.datatypes));
+            } else {
+                pending.push((name, true));
+                collect_var_names(&body, &mut names);
+                pending.extend(names.drain(..).filter(|it| !known.contains_key(it)).map(|it| (it, false)));
             }
         }
-        let mut env = HashMap::new();
-        for (name, val) in &self.last_model {
-            let t = match val {
-                ModelVal::Bool(b) => Term::Bool(*b),
-                ModelVal::Int(n) => Term::Int(n.clone()),
-                ModelVal::Real(r) => Term::Real(r.clone()),
-                ModelVal::BitVec { val, width } => Term::BitVec { val: *val, width: *width },
-                ModelVal::Str(s) => Term::Str(s.clone()),
-                ModelVal::Uninterp(id) => Term::Var(format!("@uc_{id}")),
-            };
-            env.insert(name.clone(), t);
-        }
-        let inlined = self.inline_defs(term, 0, true).expand_lets(&env);
-        simplify_term(&inlined, &self.datatypes)
+        simplify_term(&term.expand_lets(known), &self.datatypes)
     }
 
     fn eval_in_model(&self, term: &Term) -> String {

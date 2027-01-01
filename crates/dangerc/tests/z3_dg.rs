@@ -1216,3 +1216,67 @@ fn symbolic_ieee754_arithmetic_differential_fuzz_and_certificate() {
     let r2 = run_z3_dg(det_script);
     assert_eq!(r1, r2, "z3_dg must be bit-for-bit deterministic across separate processes");
 }
+
+/// The solver keeps its bits from one question of a conversation to the next.
+#[test]
+fn a_kept_solver_takes_each_name_for_what_it_means_now() {
+    let script = "
+(declare-const x (_ BitVec 8))
+(declare-const unused (_ BitVec 8))
+(define-fun low () Bool (bvult x #x10))
+(assert low)
+(push)
+(define-fun d () (_ BitVec 8) (bvadd x #x01))
+(assert (= d #x05))
+(check-sat)
+(get-value (x d unused))
+(pop)
+(push)
+(define-fun d () (_ BitVec 8) (bvadd x #x02))
+(assert (= x #x07))
+(check-sat)
+(get-value (d))
+(pop)
+(push)
+(define-fun d () (_ BitVec 8) (bvadd x #x02))
+(assert (= d #x05))
+(check-sat)
+(get-value (x d))
+(pop)
+(push)
+(declare-const d (_ BitVec 8))
+(assert (= d #xff))
+(check-sat)
+(pop)
+(assert (bvugt x #x03))
+(push)
+(assert (= x #x03))
+(check-sat)
+(pop)
+(push)
+(assert (= x #x04))
+(check-sat)
+(pop)
+(push)
+(assert (bvugt x #x20))
+(check-sat)
+(pop)
+";
+    let said = run_z3_dg(script);
+    let said: Vec<&str> = said.lines().map(str::trim).collect();
+    assert_eq!(
+        said,
+        [
+            "sat",
+            "((x #x04) (d #x05) (unused #x00))",
+            "sat",
+            "((d #x09))",
+            "sat",
+            "((x #x03) (d #x05))",
+            "sat",
+            "unsat",
+            "sat",
+            "unsat",
+        ]
+    );
+}
