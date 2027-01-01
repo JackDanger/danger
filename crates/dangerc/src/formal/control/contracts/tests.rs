@@ -426,7 +426,7 @@ fn antt_proof_fallback_rejects_axiom_hole_unproved_and_missing_theorem() {
         r#"
 #[ensures(|r| r == x)]
 #[antt_proof("WithAxiom.antt::ok_thm")]
-fn f_axiom(x: u64) -> u64 { unsafe { x } }
+fn f_axiom(x: u64) -> u64 { x.leading_ones() }
 "#,
     );
     let r_axiom = verify_at("bad", &rs_path, &prog_axiom, &[]);
@@ -446,7 +446,7 @@ fn f_axiom(x: u64) -> u64 { unsafe { x } }
         r#"
 #[ensures(|r| r == x)]
 #[antt_proof("WithHole.antt::hole_thm")]
-fn f_hole(x: u64) -> u64 { unsafe { x } }
+fn f_hole(x: u64) -> u64 { x.leading_ones() }
 "#,
     );
     let r_hole = verify_at("bad", &rs_path, &prog_hole, &[]);
@@ -466,7 +466,7 @@ fn f_hole(x: u64) -> u64 { unsafe { x } }
         r#"
 #[ensures(|r| r == x)]
 #[antt_proof("WithUnproved.antt::unproved_thm")]
-fn f_unproved(x: u64) -> u64 { unsafe { x } }
+fn f_unproved(x: u64) -> u64 { x.leading_ones() }
 "#,
     );
     let r_unproved = verify_at("bad", &rs_path, &prog_unproved, &[]);
@@ -486,7 +486,7 @@ fn f_unproved(x: u64) -> u64 { unsafe { x } }
         r#"
 #[ensures(|r| r == x)]
 #[antt_proof("Clean.antt::nonexistent_thm")]
-fn f_missing(x: u64) -> u64 { unsafe { x } }
+fn f_missing(x: u64) -> u64 { x.leading_ones() }
 "#,
     );
     let r_missing = verify_at("bad", &rs_path, &prog_missing, &[]);

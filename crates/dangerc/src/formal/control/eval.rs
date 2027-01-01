@@ -77,6 +77,10 @@ pub enum Val {
     /// A second name for one of a few mutable references, each under a condition that excludes the
     /// others: a parameter of the function it is in, or the data of a lock that a step holds.
     Ref(Vec<(T, String)>),
+    /// A pointer the model itself made from a place it owns, as `v.as_ptr().add(k)`: the place it
+    /// reads at, how far it has moved, and what the word it points at is. A read through it is the
+    /// read of the place's words at the offset it stands at; a write through it is the same store.
+    Ptr { root: String, steps: Vec<Step>, offset: T, elem: Ty },
     Opaque(String),
 }
 
@@ -168,7 +172,7 @@ fn merges_with_itself(v: &Val) -> bool {
         Val::Option { inner, .. } => merges_with_itself(inner),
         Val::Result { good, bad, .. } => merges_with_itself(good) && merges_with_itself(bad),
         Val::Unit | Val::Never | Val::Bool(_) | Val::Int { .. } | Val::MathInt(_) | Val::Lit(..) | Val::Slice { .. } | Val::Words { .. } => true,
-        Val::Pid { .. } | Val::Map(_) | Val::Set { .. } | Val::Ref(_) | Val::Opaque(_) => true,
+        Val::Pid { .. } | Val::Map(_) | Val::Set { .. } | Val::Ref(_) | Val::Ptr { .. } | Val::Opaque(_) => true,
     }
 }
 
@@ -651,7 +655,8 @@ fn read_ty(text: &str) -> Ty {
     Ty::Unknown(text.into())
 }
 
-enum Step {
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
     Field(String),
     Index(Val),
 }
@@ -1304,6 +1309,11 @@ impl<'w> Eval<'w> {
                 Val::Ref(all)
             }
             (Val::Set { name, key, map }, Val::Set { map: other, .. }) => Val::Set { name, key, map: self.terms.ite(c, map, other) },
+            (Val::Ptr { root, steps, offset, elem }, Val::Ptr { root: its, steps: there, offset: other, elem: of })
+                if root == its && steps == there && elem == of =>
+            {
+                Val::Ptr { root, steps, offset: self.terms.ite(c, offset, other), elem }
+            }
             (Val::Array(a), Val::Array(b)) if a.len() == b.len() => {
                 Val::Array(a.into_iter().zip(b).map(|(a, b)| self.merge(c, a, b, line)).collect::<Result<_>>()?)
             }
@@ -1534,12 +1544,22 @@ impl<'w> Eval<'w> {
     fn place(&mut self, e: &Expr) -> Result<(String, Vec<Step>)> {
         match &*e.kind {
             ExprKind::Name(name) => Ok((name.clone(), Vec::new())),
-            ExprKind::Unary('*', e) => match &*e.kind {
-                ExprKind::Name(name) if !self.refers(name) && self.alias(name).is_none() => {
-                    refuse(e.line, format!("a write through `{name}`, which is neither a lock's data nor a `&mut` parameter"))
-                }
-                _ => self.place(e),
-            },
+            ExprKind::Unary('*', inner) => {
+                // What the deref writes through decides where the write lands: a name that names a
+                // `&mut` parameter or a lock's data places at its own binding, and a pointer the
+                // model made from a place keeps that place at the offset it stands on.
+                let Val::Ptr { root, steps, offset, .. } = self.expr(inner)? else {
+                    return match &*inner.kind {
+                        ExprKind::Name(name) if !self.refers(name) && self.alias(name).is_none() => {
+                            refuse(inner.line, format!("a write through `{name}`, which is neither a lock's data nor a `&mut` parameter"))
+                        }
+                        _ => self.place(inner),
+                    };
+                };
+                let mut steps = steps;
+                steps.push(Step::Index(Val::Int { signed: false, t: offset }));
+                Ok((root, steps))
+            }
             ExprKind::Unary('&' | MUTABLY, e) => self.place(e),
             ExprKind::Field(base, field) => {
                 let (name, mut steps) = self.place(base)?;
@@ -1859,6 +1879,36 @@ impl<'w> Eval<'w> {
         let where_it_lies = self.terms.select(words, here);
         let words = self.terms.lambda(at, where_it_lies);
         Ok(Val::Slice { elem, len: take, words })
+    }
+
+    /// The words of the place a pointer was made from, where its steps took the reader: a slice the
+    /// pointer reads words of at the offset it stands at, or the refusal it names outside this scope.
+    fn pointer_words(&mut self, root: &str, steps: &[Step], line: u32) -> Result<(T, T, Ty)> {
+        let mut base = self.lookup(root, line)?;
+        for step in steps {
+            let (Step::Field(f), Val::Struct(_, fields)) = (step, &base) else {
+                return refuse(line, format!("the place `{root}` a pointer was made from"));
+            };
+            let Some(in_field) = fields.get(f).cloned() else {
+                return refuse(line, format!("the field `{f}` of `{root}` a pointer was made from"));
+            };
+            base = in_field;
+        }
+        match base {
+            Val::Slice { elem, len, words } | Val::Words { elem, len, words } => Ok((len, words, elem)),
+            _ => return refuse(line, format!("the place `{root}` a pointer was made from")),
+        }
+    }
+
+    /// The word the pointer stands at: what the place's backing holds where it moved to.
+    fn pointer_read(&mut self, root: &str, steps: &[Step], offset: &T, _elem: &Ty, line: u32) -> Result<Val> {
+        let (_, words, elem) = self.pointer_words(root, steps, line)?;
+        let t = self.terms.select(words, *offset);
+        match &elem {
+            Ty::Int(_, signed) => Ok(Val::Int { signed: *signed, t }),
+            Ty::Bool => Ok(Val::Bool(t)),
+            _ => refuse(line, "a pointer to compound values"),
+        }
     }
 
     pub fn index(&mut self, base: Val, index: Val, line: u32) -> Result<Val> {
@@ -2877,7 +2927,11 @@ impl<'w> Eval<'w> {
                     },
                 },
             },
-            ExprKind::Unary('&' | '*', e) => self.used(e),
+            ExprKind::Unary('&', e) => self.used(e),
+            ExprKind::Unary('*', e) => match self.used(e)? {
+                Val::Ptr { root, steps, offset, elem } => self.pointer_read(&root, &steps, &offset, &elem, line),
+                v => Ok(v),
+            },
             ExprKind::Unary(MUTABLY, _) => refuse(line, "a `&mut` that is not an argument of a function in this file"),
             ExprKind::Unary('!', inner) => {
                 self.positive = self.positive.map(|p| !p);
@@ -3738,7 +3792,10 @@ impl<'w> Eval<'w> {
                         (Some(e), Some(ty)) => s.typed(e, ty)?,
                         (Some(e), None) => s.expr(e)?,
                         (None, Some(ty)) => s.fresh(ty, name),
-                        (None, None) => return refuse(line, format!("`let {name};` without a type")),
+                        // A value the model names now and fills where its branches say: nothing
+                        // reads it before the first assignment, and what an assignment gives is
+                        // what the branches of the model then hold.
+                        (None, None) => Val::Opaque(format!("the value `{name}` takes before its first assignment")),
                     };
                     s.scopes.last_mut().unwrap().insert(name.clone(), v);
                     Ok(())
@@ -5048,6 +5105,70 @@ impl<'w> Eval<'w> {
                 self.assign(base, Val::Slice { elem, len: next_len, words: next_words })?;
                 Ok(Val::Unit)
             }
+            ("extend", [src]) if zipped_pair(src).is_some() => {
+                // One pair of same-place elements from each of the two slices per place, so the
+                // chain that `extend` takes reads what both sources lay at the place the pair
+                // names, and the closure decides what the Vec keeps there. The chains this reads
+                // are the ones whose pairs are scalar values and whose closure writes nothing.
+                let Some((first, second, closure)) = zipped_pair(src) else { unreachable!() };
+                let a = self.unsigned(|s| s.used(first))?;
+                let b = self.unsigned(|s| s.used(second))?;
+                let (a_elem, a_len, a_words) = slice_words(a, line)?;
+                let (b_elem, b_len, b_words) = slice_words(b, line)?;
+                let fewer_side = self.terms.cmp("bvule", a_len, b_len);
+                let added = self.terms.ite(fewer_side, a_len, b_len);
+                let next_len = self.terms.bin("bvadd", len, added);
+                let overflow = self.terms.cmp("bvule", next_len, len);
+                self.site(overflow, line, Kind::Overflow);
+                let (pattern, body) = match &*closure.kind {
+                    // `closure` is the argument the `.map(..)` took, and the reader takes both
+                    // a single-name closure and one whose pattern borrows its pair.
+                    ExprKind::Closure(name, body) => (Pattern::Bind(name.clone()), body),
+                    ExprKind::Lambda(pattern, body) => (pattern.clone(), body),
+                    _ => return refuse(line, "a `.map(..)` without a closure"),
+                };
+                {
+                    let mut changed = BTreeSet::new();
+                    what_a_pair_writes(body, &mut changed);
+                    if !changed.is_empty() {
+                        return refuse(line, "a chain whose closure writes places takes one pair at a time");
+                    }
+                }
+                let at = self.terms.bound("pairs", Sort::Scalar(Scalar::Bv(64)));
+                let behind = self.terms.bin("bvsub", at, len);
+                let left = self.terms.select(a_words, behind);
+                let right = self.terms.select(b_words, behind);
+                let pair = match (&a_elem, &b_elem) {
+                    (Ty::Int(_, signed_a), Ty::Int(_, signed_b)) => Val::Tuple(vec![
+                        Val::Int { signed: *signed_a, t: left },
+                        Val::Int { signed: *signed_b, t: right },
+                    ]),
+                    (Ty::Bool, Ty::Bool) => Val::Tuple(vec![Val::Bool(left), Val::Bool(right)]),
+                    _ => return refuse(line, "a chain whose pairs are compound values"),
+                };
+                let mut scope = Vals::new();
+                self.fits(&pattern, &pair, &mut scope, line)?;
+                self.scopes.push(scope);
+                let made = self.expr(body);
+                self.scopes.pop();
+                let made = made?;
+                let fresh_elem = matches!(&elem, Ty::Unknown(s) if s.is_empty());
+                if fresh_elem {
+                    elem = match &made {
+                        Val::Int { signed, t } => Ty::Int(self.terms.width(*t), *signed),
+                        Val::Bool(_) => Ty::Bool,
+                        _ => return refuse(line, "a `Vec` of compound values"),
+                    };
+                }
+                let made = self.coerce(made, &elem, line)?;
+                let word = self.word(made, line)?;
+                let stays = self.terms.cmp("bvult", at, len);
+                let ahead = self.terms.select(words, at);
+                let joined = self.terms.ite(stays, ahead, word);
+                let next_words = self.terms.lambda(at, joined);
+                self.assign(base, Val::Slice { elem, len: next_len, words: next_words })?;
+                Ok(Val::Unit)
+            }
             ("pop", []) => {
                 let zero = self.terms.bv(64, 0);
                 let one = self.terms.bv(64, 1);
@@ -5120,6 +5241,42 @@ impl<'w> Eval<'w> {
                 let _ = self.int(count, 64, line)?;
                 Ok(Val::Unit)
             }
+            ("copy_within", [range, at]) => {
+                // A move the Vec does inside its own words: the span the range names lands at the
+                // place the count says, reading its source once, so places the span covers keep or
+                // take where the words stood when the call began.
+                let range_val = self.expr(range)?;
+                let Val::Range(lo, hi, inclusive) = range_val else {
+                    return refuse(line, "a range that ends a copy within");
+                };
+                let (lo_t, hi_t) = self.new_span(len, *lo, *hi, inclusive, line)?;
+                let at = self.typed(at, &Ty::Int(64, false))?;
+                let at = self.int(at, 64, line)?;
+                let span = self.terms.bin("bvsub", hi_t, lo_t);
+                let at_end = self.terms.bin("bvadd", at, span);
+                let inside = self.terms.cmp("bvule", at_end, len);
+                self.require(inside, line);
+                let placed = self.terms.bound("placed", Sort::Scalar(Scalar::Bv(64)));
+                let here = self.terms.bin("bvsub", placed, at);
+                let source = self.terms.bin("bvadd", here, lo_t);
+                let moved = self.terms.select(words, source);
+                let kept = self.terms.select(words, placed);
+                let from = self.terms.cmp("bvule", at, placed);
+                let until = self.terms.cmp("bvult", placed, at_end);
+                let in_the_span = self.terms.and(&[from, until]);
+                let both = self.terms.ite(in_the_span, moved, kept);
+                let next_words = self.terms.lambda(placed, both);
+                self.assign(base, Val::Slice { elem, len, words: next_words })?;
+                Ok(Val::Unit)
+            }
+            ("set_len", [count]) => {
+                // The length the model says its Vec holds; where rustc reads it as an unsafe
+                // unchecked set, the reader takes the count for the length it reads from now on.
+                let count = self.typed(count, &Ty::Int(64, false))?;
+                let count = self.int(count, 64, line)?;
+                self.assign(base, Val::Slice { elem, len: count, words })?;
+                Ok(Val::Unit)
+            }
             ("copy_from_slice", [src]) => {
                 let (src_len, src_words, _) = self.slice_of(src, &mut elem, words, line)?;
                 let same = self.terms.eq(len, src_len);
@@ -5144,9 +5301,23 @@ impl<'w> Eval<'w> {
         if matches!((&on, name, args), (Val::Slice { .. }, "push", [_]))
             || matches!(
                 (&on, name),
-                (Val::Slice { .. }, "pop" | "clear" | "resize" | "truncate" | "extend_from_slice" | "reserve" | "reserve_exact" | "copy_from_slice")
+                (Val::Slice { .. }, "pop" | "clear" | "resize" | "truncate" | "extend_from_slice" | "extend" | "reserve" | "reserve_exact" | "copy_from_slice" | "copy_within" | "set_len")
             ) {
             return self.mutate_slice(base, name, args, line);
+        }
+        if let (Val::Ptr { .. }, "add" | "offset", [by]) = (&on, name, args) {
+            // The pointer stands `by` places further on, where one place is as long as one element.
+            let got = self.typed(by, &Ty::Int(64, false))?;
+            let by = self.int(got, 64, line)?;
+            let Val::Ptr { root, steps, offset, elem } = on else { unreachable!() };
+            return Ok(Val::Ptr { root, steps, offset: self.terms.bin("bvadd", offset, by), elem });
+        }
+        if let (Val::Slice { elem, .. }, "as_ptr" | "as_mut_ptr", []) = (&on, name, args) {
+            // A pointer the model makes to what it owns stands where the words start, and reads
+            // there until it moves. What `.add(..)` and `*..` say is where and what it reads.
+            let (root, steps) = self.place(base)?;
+            let zero = self.terms.bv(64, 0);
+            return Ok(Val::Ptr { root, steps, offset: zero, elem: elem.clone() });
         }
         if let (Val::Procs(set), Some(label)) = (&on, name.strip_prefix("at_").or(matches!(name, "started" | "done").then_some(name))) {
             let _ = label;
@@ -6360,6 +6531,33 @@ pub(super) fn span(domain: &Val) -> Need {
     of(lo).max(of(hi))
 }
 
+/// The `.map(..)` of a `.zip(..)` of an `.iter()`, whose pairs are the same place in two slices:
+/// where the chain reads from, the second slice, and the closure that says what a pair keeps.
+fn zipped_pair(e: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
+    let ExprKind::Method(map_base, map_name, map_args) = &*e.kind else { return None };
+    if map_name != "map" || map_args.len() != 1 {
+        return None;
+    }
+    let ExprKind::Method(zip_base, zip_name, zip_args) = &*map_base.kind else { return None };
+    if zip_name != "zip" || zip_args.len() != 1 {
+        return None;
+    }
+    let ExprKind::Method(iter_base, iter_name, iter_args) = &*zip_base.kind else { return None };
+    if iter_name != "iter" || !iter_args.is_empty() {
+        return None;
+    }
+    Some((iter_base, &zip_args[0], &map_args[0]))
+}
+
+/// What a slice value reads its words from: the type it holds, the length it names and the
+/// backing that every read of its elements goes to.
+fn slice_words(v: Val, line: u32) -> Result<(Ty, T, T)> {
+    match v {
+        Val::Slice { elem, len, words } | Val::Words { elem, len, words } => Ok((elem, len, words)),
+        _ => refuse(line, "mismatched slice type"),
+    }
+}
+
 /// Whether `name` is a `Vec::new` or `Vec::with_capacity` constructor (optionally with a path
 /// prefix like `std::vec::` / `alloc::vec::` or turbofish `Vec::<T>::...`).
 /// Returns `(explicit_elem_ty, takes_capacity)`.
@@ -6430,6 +6628,58 @@ fn modified_vars_block(b: &Block, out: &mut BTreeSet<String>) {
 }
 
 /// Collects every variable name potentially modified by an expression.
+/// The places a pair of the chain closure writes what it holds to, where only an assignment or an
+/// argument that is borrowed mutably writes the run's own words.
+fn what_a_pair_writes(e: &Expr, out: &mut BTreeSet<String>) {
+    match &*e.kind {
+        ExprKind::Assign(_, target, rhs) => {
+            if let Some(name) = root_place_name(target) {
+                out.insert(name);
+            }
+            what_a_pair_writes(target, out);
+            what_a_pair_writes(rhs, out);
+        }
+        ExprKind::Unary(MUTABLY, inner) => {
+            if let Some(name) = root_place_name(inner) {
+                out.insert(name);
+            }
+            what_a_pair_writes(inner, out);
+        }
+        ExprKind::Unary(_, a) | ExprKind::Cast(a, _) | ExprKind::Field(a, _) | ExprKind::Closure(_, a) | ExprKind::Lambda(_, a) => what_a_pair_writes(a, out),
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) | ExprKind::Range(a, b, _) | ExprKind::Repeat(a, b) => {
+            what_a_pair_writes(a, out);
+            what_a_pair_writes(b, out);
+        }
+        ExprKind::Call(_, args) | ExprKind::Array(args) | ExprKind::Tuple(args) | ExprKind::Method(_, _, args) => {
+            for a in args {
+                what_a_pair_writes(a, out);
+            }
+        }
+        ExprKind::Struct(_, fields) => {
+            for (_, v) in fields {
+                what_a_pair_writes(v, out);
+            }
+        }
+        ExprKind::If(c, then, otherwise) => {
+            what_a_pair_writes(c, out);
+            modified_vars_block(then, out);
+            if let Some(otherwise) = otherwise {
+                what_a_pair_writes(otherwise, out);
+            }
+        }
+        ExprKind::Match(on, arms) => {
+            what_a_pair_writes(on, out);
+            for (_, guard, body) in arms {
+                if let Some(guard) = guard {
+                    what_a_pair_writes(guard, out);
+                }
+                what_a_pair_writes(body, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn modified_vars_expr(e: &Expr, out: &mut BTreeSet<String>) {
     match &*e.kind {
         ExprKind::Assign(_, target, rhs) => {

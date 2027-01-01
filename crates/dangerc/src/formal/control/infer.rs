@@ -111,6 +111,7 @@ pub(super) fn val_terms(v: &Val, out: &mut Vec<T>) {
         }
         Val::Lits(all, _) => out.extend(all.iter().map(|(t, _)| *t)),
         Val::Ref(all) => out.extend(all.iter().map(|(t, _)| *t)),
+        Val::Ptr { offset, .. } => out.push(*offset),
         Val::Unit | Val::Never | Val::Lit(..) | Val::Procs(_) | Val::Proc(_) | Val::Seq(_) | Val::Opaque(_) => {}
     }
 }

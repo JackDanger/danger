@@ -85,6 +85,7 @@ fn has_unsupported_val(v: &Val) -> bool {
         | Val::Pid { .. }
         | Val::Lits(..)
         | Val::Ref(_)
+        | Val::Ptr { .. }
         | Val::Unit
         | Val::Never
         | Val::Lit(..)

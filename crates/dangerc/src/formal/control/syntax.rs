@@ -390,7 +390,7 @@ impl<'a> Parser<'a> {
                 stmts.push(Item::Let { line, name, ty, value });
                 continue;
             }
-            let blockish = matches!(self.peek(), "if" | "match" | "for" | "while" | "loop" | "{" | "#");
+            let blockish = matches!(self.peek(), "if" | "match" | "for" | "while" | "loop" | "unsafe" | "{" | "#");
             let e = if blockish { self.primary(true)? } else { self.expr(true)? };
             let ends = self.at >= self.tokens.len() || self.peek() == "}";
             if ends {
@@ -712,7 +712,16 @@ impl<'a> Parser<'a> {
                 let body = self.block()?;
                 return Ok(self.make(line, ExprKind::For(var, range, body, LoopSpec::default())));
             }
-            "move" | "unsafe" | "async" | "let" => return refuse(line, format!("`{name}`")),
+            "move" | "async" | "let" => return refuse(line, format!("`{name}`")),
+            "unsafe" => {
+                // A block the model marks unsafe reads as the block it wraps: what the pointer
+                // reads through it lands on the array that made it, as the scoped reader says.
+                if self.peek() == "{" {
+                    let b = self.block()?;
+                    return Ok(self.make(line, ExprKind::Block(b)));
+                }
+                return refuse(line, format!("`{name}`"));
+            }
             _ => {}
         }
         while self.eat("::") {

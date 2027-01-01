@@ -3461,6 +3461,89 @@ fn prover_names_the_growable_slice_run_info_that_panics() {
 }
 
 #[test]
+fn prover_reads_pointers_a_model_makes_from_its_own_places() {
+    if !live_z3() {
+        return;
+    }
+    let proves_one = |name: &str, src: &str| {
+        assert!(proves(src, &[]), "{name}: expected the prover to settle without refusing");
+    };
+
+    // (a) A pointer to a `Vec` field of a struct stands where the words are: `add` moves it, a
+    // deref of it reads the word, and a deref of a mutable one writes it.
+    proves_one(
+        "ptr_reads_and_writes_a_field",
+        "shared x: u64 = 0;\
+         struct Arena { pub mem: Vec<u8>, pub n: usize }\
+         fn wr8(a: &mut Arena, off: u32, v: u32) {\
+             unsafe { *a.mem.as_mut_ptr().add(off as usize) = v as u8; }\
+         }\
+         fn rd(a: &Arena, off: u32) -> u32 { unsafe { *a.mem.as_ptr().add(off as usize) as u32 } }\
+         proc p {\
+             let mut a: Arena = Arena { mem: vec![0u8; 8], n: 8 };\
+             wr8(&mut a, 0, 0xaa);\
+             wr8(&mut a, 1, 0xbb);\
+             let low: u32 = rd(&a, 0);\
+             let high: u32 = rd(&a, 1);\
+             store x = (low | (high << 8)) as u64;\
+         }\
+         invariant ok: x == 0 || x == 0xbbaa;",
+    );
+
+    // (b) `set_len` inside an unsafe block takes the length for what the Vec reads from now on.
+    proves_one(
+        "set_len_in_unsafe",
+        "shared x: u64 = 0;\
+         fn trimmed() -> u64 {\
+             let mut v: Vec<u8> = vec![3u8; 8];\
+             v.clear();\
+             v.push(1u8);\
+             v.push(2u8);\
+             v.push(3u8);\
+             unsafe { v.set_len(2); }\
+             v.len() as u64 + v[1] as u64\
+         }\
+         proc p {\
+             store x = trimmed();\
+         }\
+         invariant ok: x == 0 || x == 4;",
+    );
+
+    // (c) `copy_within` moves a span of its own words, reading its source once, so the places the
+    // span covers keep what the words held when the call began.
+    proves_one(
+        "copy_within_overlap_safe",
+        "shared x: u64 = 0;\
+         proc p {\
+             let mut v: Vec<u8> = vec![1u8, 2, 3, 4, 5];\
+             v.copy_within(1..3, 0);\
+             store x = v[0] as u64 + v[2] as u64;\
+         }\
+         invariant ok: x == 0 || x == 6;",
+    );
+
+    // A value the model names ahead of its branches: the places that fill it say what it holds.
+    proves_one(
+        "declared_then_filled",
+        "shared x: u64 = 0;\
+         fn picked(n: u64) -> u64 {\
+             let mut sum;\
+             if n == 0 {\
+                 sum = 5u64;\
+             } else {\
+                 sum = 9u64;\
+             }\
+             sum\
+         }\
+         proc p {\
+             let n: u64 = load x;\
+             store x = picked(n);\
+         }\
+         invariant ok: x == 0 || x == 5 || x == 9;",
+    );
+}
+
+#[test]
 fn parameterized_reservation_width_proves_for_every_k() {
     if !live_z3() {
         return;
