@@ -466,7 +466,8 @@ impl Placed {
             let mut left = VecDeque::from([start]);
             while let Some(state) = left.pop_front() {
                 let mut state = state;
-                state.ended[1] |= self.spills(&state, m, false);
+                // Only a proof up to the first overflow looks at this.
+                state.ended[1] |= self.spills(&state, m, true);
                 let state = state;
                 for (claim, broken) in self.claims.iter().zip(&mut broken) {
                     match claim.holds(&Env { state: &state, v: 0, h: 0, m, j: 0 }) {
