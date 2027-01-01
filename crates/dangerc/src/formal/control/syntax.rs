@@ -433,7 +433,14 @@ impl<'a> Parser<'a> {
         }
         for (op, inclusive) in [("..", false), ("..=", true)] {
             if self.eat(op) {
-                let right = self.binary(0, structs)?;
+                // A range whose end is not written, as `data[d..]` names in an index: what is left
+                // after `..` says a value, so ending it there is what those tokens mean.
+                let ends = matches!(self.peek(), "]" | ")" | "," | ";");
+                let right = if ends {
+                    self.make(line, ExprKind::Tuple(Vec::new()))
+                } else {
+                    self.binary(0, structs)?
+                };
                 return Ok(self.make(line, ExprKind::Range(left, right, inclusive)));
             }
         }
@@ -532,6 +539,19 @@ impl<'a> Parser<'a> {
     fn primary(&mut self, structs: bool) -> Result<Expr> {
         let line = self.here();
         let Some(t) = self.tokens.get(self.at) else { return refuse(line, "an expression ends early") };
+        if self.peek() == ".." || self.peek() == "..=" {
+            // A range with no start, as `data[..d]` names in an index.
+            let inclusive = self.peek() == "..=";
+            self.at += 1;
+            let ends = matches!(self.peek(), "]" | ")" | "," | ";");
+            let right = if ends {
+                self.make(line, ExprKind::Tuple(Vec::new()))
+            } else {
+                self.binary(0, structs)?
+            };
+            let left = self.make(line, ExprKind::Tuple(Vec::new()));
+            return Ok(self.make(line, ExprKind::Range(left, right, inclusive)));
+        }
         if t.kind == Kind::Literal {
             self.at += 1;
             if let Some(text) = quoted(&t.text) {

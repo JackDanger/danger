@@ -573,6 +573,7 @@ fn read_ty(text: &str) -> Ty {
         "u16" => return int(16, false),
         "u32" => return int(32, false),
         "u64" | "usize" => return int(64, false),
+        "str" => return Ty::Slice(Box::new(Ty::Int(8, false))),
         "Int" | "danger_rt::Int" => return Ty::MathInt,
         "i8" => return int(8, true),
         "i16" => return int(16, true),
@@ -1714,6 +1715,28 @@ impl<'w> Eval<'w> {
                 }
                 Ok(Val::Array(parts))
             }
+            (Step::Index(Val::Range(lo, hi, inclusive)), Val::Slice { elem, len, words }) if steps.len() == 1 => {
+                // What the range covers keeps the length it had and takes the words of the value
+                // written over it, which rustc holds to the length of the range.
+                let (lo_t, hi_t) = self.new_span(len, (**lo).clone(), (**hi).clone(), *inclusive, line)?;
+                let written = self.coerce(v, &Ty::Slice(Box::new(elem.clone())), line)?;
+                let Val::Slice { len: written_len, words: written_words, .. } = written else {
+                    return refuse(line, "mismatched slice type");
+                };
+                let take = self.terms.bin("bvsub", hi_t, lo_t);
+                let same = self.terms.eq(written_len, take);
+                self.require(same, line);
+                let at = self.terms.bound("slice_spliced", Sort::Scalar(Scalar::Bv(64)));
+                let before = self.terms.cmp("bvule", lo_t, at);
+                let within = self.terms.cmp("bvult", at, hi_t);
+                let inside_span = self.terms.and(&[before, within]);
+                let ahead = self.terms.bin("bvsub", at, lo_t);
+                let kept = self.terms.select(words, at);
+                let given = self.terms.select(written_words, ahead);
+                let spliced = self.terms.ite(inside_span, given, kept);
+                let words = self.terms.lambda(at, spliced);
+                Ok(Val::Slice { elem, len, words })
+            }
             (Step::Index(index), Val::Words { elem, len, words }) if steps.len() == 1 => {
                 let index = self.int(index.clone(), 64, line)?;
                 let v = self.coerce(v, &elem, line)?;
@@ -1799,7 +1822,49 @@ impl<'w> Eval<'w> {
         self.write(name, v, line)
     }
 
+    /// The places that a slice index covers of a base whose length is `within`: one each way in
+    /// `lo..(=)hi`, where a bound that is not written takes the top or the length, as `&data[..d]`
+    /// does. Rust panics on a range whose end lies past the length or whose bounds are the wrong
+    /// way around, and a reader here stays on the runs that do not.
+    fn new_span(&mut self, within: T, lo: Val, hi: Val, inclusive: bool, line: u32) -> Result<(T, T)> {
+        let zero = self.terms.bv(64, 0);
+        let lo = match lo {
+            Val::Unit => zero,
+            other => self.int(other, 64, line)?,
+        };
+        let hi = match hi {
+            Val::Unit => within,
+            other => self.int(other, 64, line)?,
+        };
+        let one = self.terms.bv(64, 1);
+        let hi = if inclusive { self.terms.bin("bvadd", hi, one) } else { hi };
+        let inside = self.terms.cmp("bvule", hi, within);
+        self.require(inside, line);
+        let empty = self.terms.cmp("bvult", hi, lo);
+        self.require(empty, line);
+        Ok((lo, hi))
+    }
+
+    /// The slice that `lo..(=)hi` names of a base: what it reads at `i` is what the base reads at
+    /// `i + lo`, where the words stand as the source laid them and nothing moves.
+    fn in_range(&mut self, base: Val, lo: Val, hi: Val, inclusive: bool, line: u32) -> Result<Val> {
+        let (elem, len, words) = match base {
+            Val::Slice { elem, len, words } | Val::Words { elem, len, words } => (elem, len, words),
+            _ => return refuse(line, "a slice index on these values"),
+        };
+        let (lo, hi) = self.new_span(len, lo, hi, inclusive, line)?;
+        let take = self.terms.bin("bvsub", hi, lo);
+        let at = self.terms.bound("slice_ranged", Sort::Scalar(Scalar::Bv(64)));
+        let here = self.terms.bin("bvadd", at, lo);
+        let where_it_lies = self.terms.select(words, here);
+        let words = self.terms.lambda(at, where_it_lies);
+        Ok(Val::Slice { elem, len: take, words })
+    }
+
     pub fn index(&mut self, base: Val, index: Val, line: u32) -> Result<Val> {
+        if let Val::Range(lo, hi, inclusive) = index {
+            return self.in_range(base, *lo, *hi, inclusive, line);
+        }
         match base {
             Val::Array(parts) => {
                 let index = self.int(index, 64, line)?;
@@ -2411,6 +2476,7 @@ impl<'w> Eval<'w> {
             (Val::Slice { elem: ea, len: la, words: wa }, Val::Slice { elem: eb, len: lb, words: wb })
             | (Val::Slice { elem: ea, len: la, words: wa }, Val::Words { elem: eb, len: lb, words: wb })
             | (Val::Words { elem: ea, len: la, words: wa }, Val::Slice { elem: eb, len: lb, words: wb })
+            | (Val::Words { elem: ea, len: la, words: wa }, Val::Words { elem: eb, len: lb, words: wb })
                 if ea == eb =>
             {
                 let same_len = self.terms.eq(la, lb);
@@ -2962,6 +3028,10 @@ impl<'w> Eval<'w> {
             }
             ExprKind::Index(base, index) => {
                 let base = self.used(base)?;
+                if matches!(&*index.kind, ExprKind::Range(..)) {
+                    let range = self.expr(index)?;
+                    return self.index(base, range, line);
+                }
                 let index = self.unsigned(|s| s.typed(index, &Ty::Int(64, false)))?;
                 self.index(base, index, line)
             }
@@ -2979,7 +3049,18 @@ impl<'w> Eval<'w> {
                 let count = self.int(count, 64, line)?;
                 match self.terms.as_bv(count) {
                     Some(n) if n <= 64 => Ok(Val::Array(vec![item; n as usize])),
-                    _ => refuse(line, "a repeat array whose type is not written"),
+                    // A repeat whose element type the item tells, as rustc reads `[0u8; 240]`, is
+                    // the same words the whole way. A plain literal leaves that type to its use,
+                    // so without a written one nothing says where the element ends.
+                    _ => {
+                        let elem_ty = match &item {
+                            Val::Int { signed, t } => Ty::Int(self.terms.width(*t), *signed),
+                            Val::Bool(_) => Ty::Bool,
+                            _ => return refuse(line, "a repeat array whose type is not written"),
+                        };
+                        let fill = self.word(item, line)?;
+                        Ok(Val::Words { elem: elem_ty, len: count, words: self.terms.constant_array(fill) })
+                    }
                 }
             }
             ExprKind::Tuple(parts) if parts.is_empty() => Ok(Val::Unit),
@@ -3013,12 +3094,43 @@ impl<'w> Eval<'w> {
             }
             ExprKind::Closure(..) | ExprKind::Lambda(..) => refuse(line, "a closure here"),
             ExprKind::For(var, range, body, spec) => {
-                let range = self.expr(range)?;
+                let domain = self.expr(range)?;
                 let before = self.terms.len();
                 if !spec.invariants.is_empty() || !spec.decreases.is_empty() {
-                    self.verify_for_loop(var, range, body, spec, line)?;
-                } else if !self.try_array_copy_loop(var, &range, body, line)? {
-                    self.for_loop(var, range, line, &mut |s| s.block(body, None).map(|_| ()))?;
+                    self.verify_for_loop(var, domain, body, spec, line)?;
+                } else if !self.try_array_copy_loop(var, &domain, body, line)? {
+                    match domain {
+                        // A walk over a slice as rustc writes it: `for x in v.iter()` reads what
+                        // the slice holds at each place in turn, so long as the places it may run
+                        // stay within the unroll of the loop the reader reads them with.
+                        Val::Slice { elem, len, words } | Val::Words { elem, len, words } => {
+                            if !matches!(elem, Ty::Bool | Ty::Int(..)) {
+                                return refuse(line, "a `Vec` of compound values");
+                            }
+                            let Some(to) = self.most(len).filter(|to| to.saturating_sub(1) < UNROLL as u64) else { return refuse(line, ENDLESS) };
+                            let (stop, skip) = (self.stop, self.skip);
+                            for n in 0..to {
+                                let at = self.terms.bv(64, n);
+                                let inside = self.terms.cmp("bvult", at, len);
+                                let found = self.terms.select(words, at);
+                                let v = match &elem {
+                                    Ty::Int(_, signed) => Val::Int { signed: *signed, t: found },
+                                    _ => Val::Bool(found),
+                                };
+                                self.when_active(line, &mut |s: &mut Self| {
+                                    s.branch(inside, line, |s| {
+                                        s.scopes.push(Vals::from([(var.to_owned(), v.clone())]));
+                                        let out = s.block(body, None);
+                                        s.scopes.pop();
+                                        out
+                                    }, |_| Ok(Val::Unit)).map(|_| ())
+                                })?;
+                                self.skip = skip;
+                            }
+                            self.stop = stop;
+                        }
+                        domain => self.for_loop(var, domain, line, &mut |s| s.block(body, None).map(|_| ()))?,
+                    }
                 }
                 self.note_subterm(|| format!("`for {var}` loop"), line, before);
                 Ok(Val::Unit)
@@ -4185,6 +4297,29 @@ impl<'w> Eval<'w> {
         if name == "__dg_holder" {
             return self.holder(args, line);
         }
+        if args.len() == 1 && name.ends_with("::from") {
+            // `u64::from(u8)` and its width-widening family, which rustc reads as the cast that
+            // keeps every value: the same number, told in the type that asked.
+            let to = parse_ty(name.trim_end_matches("::from"));
+            match to {
+                Ty::MathInt => {
+                    let v = self.expr(&args[0])?;
+                    return Ok(Val::MathInt(self.math_int_of(v, line)?));
+                }
+                Ty::Int(..) => {
+                    let got = self.expr(&args[0])?;
+                    let v = self.number(got, line)?;
+                    match (v, &to) {
+                        (v @ (Val::Lit(..) | Val::Lits(..)), Ty::Int(..)) => return self.coerce(v, &to, line),
+                        (Val::Int { signed, t }, Ty::Int(w, s)) => {
+                            return Ok(Val::Int { signed: *s, t: self.terms.resize(t, *w, signed) });
+                        }
+                        _ => return refuse(line, format!("the call `{name}(..)`")),
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Some((ty, k)) = self.variant(name) {
             let world = self.world;
             let fields = &world.enums[&ty][k].1;
@@ -4836,32 +4971,74 @@ impl<'w> Eval<'w> {
         }
     }
 
+    /// The value pushed into a `Vec` whose element type no `let` named, with the words that value
+    /// gives the empty one; a typed element takes the value as it is.
+    fn pushed(&mut self, item: &Expr, elem: &mut Ty, words: T, line: u32) -> Result<(Val, T)> {
+        if !matches!(elem, Ty::Unknown(s) if s.is_empty()) {
+            let v = self.typed(item, elem)?;
+            return Ok((v, words));
+        }
+        let v = self.expr(item)?;
+        match v {
+            Val::Int { signed, t } => {
+                let w = self.terms.width(t);
+                *elem = Ty::Int(w, signed);
+                let zero = self.terms.bv(w, 0);
+                Ok((Val::Int { signed, t }, self.terms.constant_array(zero)))
+            }
+            v @ Val::Bool(_) => {
+                *elem = Ty::Bool;
+                let no = self.terms.bool(false);
+                Ok((v, self.terms.constant_array(no)))
+            }
+            _ => return refuse(line, "a `Vec` of compound values"),
+        }
+    }
+
+    /// The `src` of a slice method, as the slice of `elem` that rustc's coercion gives it: its
+    /// length and its words, each at the position the source names. A `Vec` that no `let` gave an
+    /// element type takes the one its first source holds, as the first `push` to it does, and its
+    /// empty words are retold in that element so a read past what it holds stays in the same sort.
+    fn slice_of(&mut self, src: &Expr, elem: &mut Ty, words: T, line: u32) -> Result<(T, T, T)> {
+        let val = self.expr(src)?;
+        let words = if matches!(elem, Ty::Unknown(s) if s.is_empty()) {
+            let of = match &val {
+                Val::Slice { elem, .. } | Val::Words { elem, .. } => elem.clone(),
+                Val::Array(parts) => match parts.first() {
+                    Some(Val::Int { signed, t }) => Ty::Int(self.terms.width(*t), *signed),
+                    Some(Val::Bool(_)) => Ty::Bool,
+                    _ => return refuse(line, "a `Vec` of compound values"),
+                },
+                _ => return refuse(line, "mismatched slice type"),
+            };
+            *elem = of;
+            let zero = match &*elem {
+                Ty::Int(w, _) => self.terms.bv(*w, 0),
+                Ty::Bool => self.terms.bool(false),
+                _ => return refuse(line, "a `Vec` of compound values"),
+            };
+            self.terms.constant_array(zero)
+        } else {
+            words
+        };
+        let src_ty = Ty::Slice(Box::new(elem.clone()));
+        let src = self.coerce(val, &src_ty, line)?;
+        let Val::Slice { len, words: src_words, .. } = src else {
+            return refuse(line, "mismatched slice type");
+        };
+        Ok((len, src_words, words))
+    }
+
+    /// The slice methods that change what the `Vec` holds. Each reads and writes the slice value
+    /// as it is: a length of its own beside the words it reads from, so `words[i]` says what the
+    /// element `i` is as long as `i` stays below `len`, without a constant anywhere.
     fn mutate_slice(&mut self, base: &Expr, name: &str, args: &[Expr], line: u32) -> Result<Val> {
-        let Val::Slice { mut elem, len, mut words } = self.used(base)? else {
+        let Val::Slice { mut elem, len, words } = self.used(base)? else {
             return refuse(line, format!("the method `{name}`"));
         };
         match (name, args) {
             ("push", [item]) => {
-                let v = if matches!(&elem, Ty::Unknown(s) if s.is_empty()) {
-                    let v = self.expr(item)?;
-                    match &v {
-                        Val::Int { signed, t } => {
-                            let w = self.terms.width(*t);
-                            elem = Ty::Int(w, *signed);
-                            let zero = self.terms.bv(w, 0);
-                            words = self.terms.constant_array(zero);
-                        }
-                        Val::Bool(_) => {
-                            elem = Ty::Bool;
-                            let no = self.terms.bool(false);
-                            words = self.terms.constant_array(no);
-                        }
-                        _ => return refuse(line, "a `Vec` of compound values"),
-                    }
-                    v
-                } else {
-                    self.typed(item, &elem)?
-                };
+                let (v, words) = self.pushed(item, &mut elem, words, line)?;
                 let word = self.word(v, line)?;
                 let one = self.terms.bv(64, 1);
                 let next_words = self.terms.store(words, len, word);
@@ -4891,6 +5068,65 @@ impl<'w> Eval<'w> {
                 self.assign(base, Val::Slice { elem, len: zero, words })?;
                 Ok(Val::Unit)
             }
+            ("resize", [count, fill]) => {
+                let count = self.typed(count, &Ty::Int(64, false))?;
+                let count = self.int(count, 64, line)?;
+                // The fill tells a `Vec` with no element type what it holds, as a push does; such
+                // a `Vec` was empty, so its words are the fill.
+                let below = matches!(&elem, Ty::Unknown(s) if s.is_empty());
+                let (fill, words) = self.pushed(fill, &mut elem, words, line)?;
+                let fill = self.word(fill, line)?;
+                let words = if below {
+                    words
+                } else {
+                    // What the words keep is what a read below either length saw before; what the
+                    // new length reaches past it is the fill, invisible past `len`.
+                    let at = self.terms.bound("slice_resized", Sort::Scalar(Scalar::Bv(64)));
+                    let keeps = self.terms.cmp("bvult", at, len);
+                    let stayed = self.terms.select(words, at);
+                    let made = self.terms.ite(keeps, stayed, fill);
+                    self.terms.lambda(at, made)
+                };
+                self.assign(base, Val::Slice { elem, len: count, words })?;
+                Ok(Val::Unit)
+            }
+            ("truncate", [count]) => {
+                let count = self.typed(count, &Ty::Int(64, false))?;
+                let count = self.int(count, 64, line)?;
+                let less = self.terms.cmp("bvult", count, len);
+                let next_len = self.terms.ite(less, count, len);
+                self.assign(base, Val::Slice { elem, len: next_len, words })?;
+                Ok(Val::Unit)
+            }
+            ("extend_from_slice", [src]) => {
+                let (added_len, added_words, words) = self.slice_of(src, &mut elem, words, line)?;
+                let next_len = self.terms.bin("bvadd", len, added_len);
+                let overflow = self.terms.cmp("bvule", next_len, len);
+                self.site(overflow, line, Kind::Overflow);
+                // The added words stand where the source laid them from its own first: what the
+                // slice reads at `i` from the length that held on is the source at `i - len`.
+                let at = self.terms.bound("slice_extended", Sort::Scalar(Scalar::Bv(64)));
+                let keeps = self.terms.cmp("bvult", at, len);
+                let behind = self.terms.bin("bvsub", at, len);
+                let stayed = self.terms.select(words, at);
+                let added = self.terms.select(added_words, behind);
+                let grown = self.terms.ite(keeps, stayed, added);
+                let next_words = self.terms.lambda(at, grown);
+                self.assign(base, Val::Slice { elem, len: next_len, words: next_words })?;
+                Ok(Val::Unit)
+            }
+            ("reserve" | "reserve_exact", [count]) => {
+                let count = self.typed(count, &Ty::Int(64, false))?;
+                let _ = self.int(count, 64, line)?;
+                Ok(Val::Unit)
+            }
+            ("copy_from_slice", [src]) => {
+                let (src_len, src_words, _) = self.slice_of(src, &mut elem, words, line)?;
+                let same = self.terms.eq(len, src_len);
+                self.require(same, line);
+                self.assign(base, Val::Slice { elem, len, words: src_words })?;
+                Ok(Val::Unit)
+            }
             _ => refuse(line, format!("the method `{name}`")),
         }
     }
@@ -4905,7 +5141,11 @@ impl<'w> Eval<'w> {
         if matches!((&on, name, args), (Val::Option { .. }, "take", []) | (Val::Set { .. } | Val::Seq(_), "insert", [_])) {
             return self.mutate(base, name, args, line);
         }
-        if matches!((&on, name, args), (Val::Slice { .. }, "push", [_]) | (Val::Slice { .. }, "pop" | "clear", [])) {
+        if matches!((&on, name, args), (Val::Slice { .. }, "push", [_]))
+            || matches!(
+                (&on, name),
+                (Val::Slice { .. }, "pop" | "clear" | "resize" | "truncate" | "extend_from_slice" | "reserve" | "reserve_exact" | "copy_from_slice")
+            ) {
             return self.mutate_slice(base, name, args, line);
         }
         if let (Val::Procs(set), Some(label)) = (&on, name.strip_prefix("at_").or(matches!(name, "started" | "done").then_some(name))) {
@@ -4979,7 +5219,7 @@ impl<'w> Eval<'w> {
         match (on, name, args) {
             (Val::Opaque(what), ..) => refuse(line, what),
             (Val::Proc(k), ..) => self.located(k, name, line),
-            (v, "into_iter" | "iter" | "clone" | "copied" | "to_owned" | "as_slice" | "as_bytes", []) => Ok(v),
+            (v, "into_iter" | "iter" | "clone" | "copied" | "to_owned" | "to_vec" | "as_slice" | "as_bytes", []) => Ok(v),
             (Val::Words { len, .. } | Val::Slice { len, .. }, "len", []) => Ok(Val::Int { signed: false, t: len }),
             (Val::Array(parts), "len", []) => Ok(Val::Int { signed: false, t: self.terms.bv(64, parts.len() as u64) }),
             (Val::Words { len, .. } | Val::Slice { len, .. }, "is_empty", []) => {
@@ -5004,6 +5244,80 @@ impl<'w> Eval<'w> {
                 self.merge(some, *inner, fallback, line)
             }
             (v @ Val::Int { .. }, "index", []) => Ok(v),
+            (Val::Int { t, .. }, "trailing_zeros", []) => {
+                let w = self.terms.width(t);
+                // The place of the least set bit, as rustc's `trailing_zeros` gives it (`0..=w`,
+                // and the width for zero).
+                if let Some(v) = self.terms.as_bv(t) {
+                    let at = if v == 0 { w } else { v.trailing_zeros() };
+                    return Ok(Val::Int { signed: false, t: self.terms.bv(32, at as u64) });
+                }
+                // A word the run keeps: a fresh number under the claim that no bit below it is set
+                // and the bit at it is, which names one word for every `t`.
+                let fresh = self.terms.fresh("tz", Sort::Scalar(Scalar::Bv(64)));
+                let one = self.terms.bv(64, 1);
+                let raised = self.terms.bin("bvshl", one, fresh);
+                let below = self.terms.bin("bvsub", raised, one);
+                let zero = self.terms.bv(64, 0);
+                let got = self.terms.bin("bvand", t, below);
+                let none = self.terms.eq(got, zero);
+                let reached = self.terms.bin("bvand", t, raised);
+                let bit = self.terms.eq(reached, zero);
+                let mine = self.terms.not(bit);
+                let is_zero = self.terms.eq(t, zero);
+                let sixty_four = self.terms.bv(64, 64);
+                let top = self.terms.eq(fresh, sixty_four);
+                let both = self.terms.and(&[none, mine]);
+                let either = self.terms.ite(is_zero, top, both);
+                self.facts.push(either);
+                let fresh = self.terms.resize(fresh, 32, false);
+                Ok(Val::Int { signed: false, t: fresh })
+            }
+            (Val::Int { t, .. }, "to_be_bytes" | "to_le_bytes", []) => {
+                // The value as its width's worth of bytes, least significant first or most, the
+                // way rustc lays them for a u8, u16, u32 or u64 value.
+                let w = self.terms.width(t);
+                let bytes = w / 8;
+                let be = name == "to_be_bytes";
+                let mut parts = Vec::new();
+                for k in 0..bytes {
+                    let at = if be { w - 8 - 8 * k } else { 8 * k };
+                    let at = self.terms.bv(w, at as u64);
+                    let shifted = self.terms.bin("bvlshr", t, at);
+                    let byte = self.terms.resize(shifted, 8, false);
+                    parts.push(Val::Int { signed: false, t: byte });
+                }
+                Ok(Val::Array(parts))
+            }
+            (Val::Int { signed, t }, "rotate_left" | "rotate_right", [amount]) => {
+                // A turn by `r` sets every bit from the side the turn says the other side left.
+                // rustc's own shift-by-width says nothing, so the turn goes by `r` mod the width.
+                let w = self.terms.width(t);
+                let got = self.typed(amount, &Ty::Int(w, false))?;
+                let b = self.int(got, w, line)?;
+                let wide = self.terms.bv(w, u64::from(w));
+                let r = self.terms.bin("bvurem", b, wide);
+                let left = name == "rotate_left";
+                let far = self.terms.bin("bvsub", wide, r);
+                let (front, back) = if left { (r, far) } else { (far, r) };
+                let turn = self.terms.bin("bvshl", t, front);
+                let rest = self.terms.bin("bvlshr", t, back);
+                Ok(Val::Int { signed, t: self.terms.bin("bvor", turn, rest) })
+            }
+            (Val::Int { signed, t }, "clamp", [lo, hi]) => {
+                let w = self.terms.width(t);
+                let lo = self.typed(lo, &Ty::Int(w, signed))?;
+                let lo = self.int(lo, w, line)?;
+                let hi = self.typed(hi, &Ty::Int(w, signed))?;
+                let hi = self.int(hi, w, line)?;
+                // The order of the edges is checked where rustc panics on it.
+                let swapped = self.terms.cmp("bvult", hi, lo);
+                self.site(swapped, line, Kind::Panic);
+                let under = self.terms.cmp("bvult", t, lo);
+                let over = self.terms.cmp("bvult", hi, t);
+                let below_hi = self.terms.ite(over, hi, t);
+                Ok(Val::Int { signed, t: self.terms.ite(under, lo, below_hi) })
+            }
             (Val::Option { some, inner }, "unwrap" | "expect", _) => {
                 self.require(some, line);
                 Ok(*inner)

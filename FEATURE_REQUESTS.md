@@ -237,31 +237,6 @@ Where one does not hold yet, the gap is a request below.
   that the `start`s read and leaves the rest symbolic under the unnamed constraints, so a claim that
   depends on a value M sets (host_fixed.dg's `merge` sets `LOCK_TIMEOUT = 5`) is not proved. Done when
   a model can say which of its values a proof keeps.
-- **Read the shapes a codec-class model carries.** Densed port hot paths keep the prover out
-  where its engine already speaks the rest of the file. The rules are measured one to one on
-  a v0.3.1 build (2026-12-31) against the dz-port ecosystem; each was verified with a
-  purpose-built probe, then re-checked after a cold-lane rewrite moved the wall deeper
-  (`Vec<[u16; N]>` compound types, `unsafe fn` bodies, intra-body `#[cfg]`, all three
-  slices-as-ranges forms, `2`-arg `clamp()`, arithmetic folded through an annotated `let`
-  into a constant, `for` over ranges, `.pop()` under the guarantee of a constant-len vec
-  (prover punishes the fold with a panic), and `&str`/byte-string params like `unhex(bs:
-  &[u8])` which work today only if the caller hands the literal's bytes upstream of the
-  call. The request: `Vec::with_capacity(..)`, `Vec::resize(..)` (both `reserve-growth`
-  and `keyed 64 KiB-table` shapes), `Vec::truncate(..)`, `push`-formed
-  `first_chunk_mut::<N>()`-equivalent exact-length row slices, struct constructors the
-  caller at the file's own `struct` (BitWriter::new(..) with veclit init), distance
-  `Vec::with_capacity(data.len())` one-way extend-from-slice pack shapes with `..`
-  ranges that wrap copying loops, and prover-visible trait bounds for codec-style
-  rewrites like `Zip<vec>` * `closure` shapes. Every one listed with a live refusal
-  text in the ecosystem's provability walk (`prove_round_20261231.md`).
-
-  Done when `danger prove` settles each claim of the seven ecosystem models the way
-  `danger check` already does, or — the reachable subset — the cold classes above prove,
-  since the hot paths keep the shapes their measured walls need: dz-port's cold-lane
-  rewrites moved every wall to a hot shape or a structural type today, and the walk's
-  landed rewrites (`resize` in BitWriter::reserve, one-shot `truncate`s, `vec![0u8; n]`
-  constructor fills, per-chunk guard folds) are what keep the whole-model provability
-  walk honest.
 
 - **Prove the host forms without lemmas.** `danger prove` reads the host forms, follows the idle
   clock and `danger_rt::quiet()` soundly, and proves `P leads_to Q within K ticks` (docs/host.md).

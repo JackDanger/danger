@@ -248,6 +248,13 @@ impl Terms {
         t
     }
 
+    /// A variable by its name, which the reader calls the same term at every derivation of it. A
+    /// lambda binds one, and the arrays that the sources of a slice read through say where an
+    /// element is with it.
+    pub fn bound(&mut self, name: &str, sort: Sort) -> T {
+        self.add(Node::Var(name.to_owned()), sort)
+    }
+
     pub fn name_of(&self, t: T) -> Option<&str> {
         self.names.binary_search_by_key(&t, |(n, _)| *n).ok().map(|k| self.names[k].1.as_str())
     }
@@ -563,8 +570,16 @@ impl Terms {
         self.app(op, &[a, b], Sort::Scalar(Scalar::Bv(w)))
     }
 
-    /// A comparison by its SMT-LIB name.
+    /// A comparison by its SMT-LIB name. A strict or loose comparison the other way around stands
+    /// on its own, so the fold below needs only the four that grow the reading up.
     pub fn cmp(&mut self, op: &str, a: T, b: T) -> T {
+        let (op, a, b) = match op {
+            "bvugt" => ("bvult", b, a),
+            "bvuge" => ("bvule", b, a),
+            "bvsgt" => ("bvslt", b, a),
+            "bvsge" => ("bvsle", b, a),
+            other => (other, a, b),
+        };
         let w = self.width(a);
         if a == b {
             return self.bool(op.ends_with('e'));

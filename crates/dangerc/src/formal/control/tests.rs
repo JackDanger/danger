@@ -3265,6 +3265,202 @@ fn prover_settles_vec_with_capacity_const_tables_strings_and_bitwise_not() {
 }
 
 #[test]
+fn prover_settles_growable_slices_ranges_str_literals_and_small_int_methods() {
+    if !live_z3() {
+        return;
+    }
+    let proves_one = |name: &str, src: &str| {
+        assert!(proves(src, &[]), "{name}: expected the prover to settle without refusing");
+    };
+    // For a shape whose runs the model checker reads clean but whose `panic` claim the
+    // unbounded reading leaves open at depth: every claim the file names has a proof.
+    let names_pass = |name: &str, src: &str| {
+        let report = attempt(src, &[]).unwrap_or_else(|reason| panic!("{name}: refused: {reason}"));
+        let broken: Vec<&String> = report
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Error)
+            .filter_map(|f| f.subject.as_ref())
+            .filter(|s| matches!(s.kind, danger_rt::claims::Kind::Invariant))
+            .map(|s| &s.id)
+            .collect();
+        assert!(broken.is_empty(), "{name}: a claim of the file breaks: {broken:?}");
+    };
+
+    // (a) A `Vec` whose length a step family keeps: with_capacity beside resize, truncate, push,
+    // pop and clear, with claims a run each way names.
+    proves_one(
+        "resize_truncate_push_pop",
+        "shared x: u64 = 0;\
+         proc p {\
+             let mut v: Vec<u64> = Vec::with_capacity(9);\
+             let mut i: u64 = 0;\
+             while i < 5 {\
+                 v.push(i * 3 + 1);\
+                 i += 1;\
+             }\
+             v.resize(7, 0);\
+             v.truncate(6);\
+             let last: Option<u64> = v.pop();\
+             if last.is_some() {\
+                 store x = last.unwrap() as u64;\
+                 v.clear();\
+             }\
+         }\
+         invariant ok: x == 0 || x == 1 || x == 4 || x == 7 || x == 10 || x == 13;",
+    );
+
+    // (b) `extend_from_slice` of a slice parameter, of a `Vec` the caller holds and of constant
+    // bytes, and a `Vec` whose element type only its first source names.
+    proves_one(
+        "extend_from_slice",
+        "shared x: u64 = 0;\
+         fn both(v: &[u8]) -> u64 {\
+             let mut outer: Vec<u8> = Vec::with_capacity(9);\
+             outer.extend_from_slice(v);\
+             outer.extend_from_slice(&[4u8, 5]);\
+             let mut d: Vec<u8> = vec![6u8, 7];\
+             outer.extend_from_slice(&d);\
+             outer[5] as u64 + outer[6] as u64\
+         }\
+         proc p {\
+             let src: Vec<u8> = vec![1u8, 2, 3];\
+             store x = both(&src) as u64;\
+         }\
+         invariant ok: x == 0 || x == 13;",
+    );
+
+    // (c) The three range forms: a `..` bound left out, an end left out between the others, and
+    // one that a copy_from_slice writes through.
+    names_pass(
+        "range_slices",
+        "shared x: u64 = 0;\
+         fn at(b: &[u8], i: usize) -> u8 { b[i] }\
+         proc p {\
+             let v: Vec<u8> = vec![9u8, 8, 7, 6, 5];\
+             let full: &[u8] = &v[..];\
+             let lead: u8 = at(&v[..2], 1);\
+             let tail: u8 = v[3..][0];\
+             let pick: u8 = v[1..4][2];\
+             let mut w: Vec<u8> = Vec::with_capacity(3);\
+             w.extend_from_slice(&v[0..2]);\
+             w[1..2].copy_from_slice(&[2u8]);\
+             let mut rest: Vec<u8> = vec![1u8, 2, 3, 4];\
+             rest.truncate(2);\
+             store x = (lead + tail + pick + full[0] + w[1] + rest[1]) as u64;\
+         }\
+         invariant ok: x == 0 || x == 14;",
+    );
+
+    // (d) `&str`: a literal and one a function returns cross an unhex-style reader.
+    proves_one(
+        "str_params_and_static_returns",
+        "shared x: u64 = 0;\
+         fn pin() -> &'static str { \"cafe\" }\
+         fn wide(s: &str) -> usize {\
+             let bs = s.as_bytes();\
+             let mut n: usize = 0;\
+             let mut i: usize = 0;\
+             while i < bs.len() {\
+                 n += bs[i] as usize;\
+                 i += 1;\
+             }\
+             n\
+         }\
+         proc p {\
+             store x = wide(\"ab\") as u64 + wide(pin()) as u64 + wide(\"\") as u64;\
+         }\
+         invariant ok: x == 0 || x == 594;",
+    );
+
+    // (e) The small integer forms a walker reads: a two-argument clamp, a rotate, trailing zeros,
+    // the bytes of a word, what `u64::from` carries, and a multiply a loop variable takes part in.
+    proves_one(
+        "int_methods",
+        "shared x: u64 = 0;\
+         fn m(off: u64) -> u64 { off * 0x1f + 8 }\
+         proc p {\
+             let c: u32 = 300u32.clamp(1, 16);\
+             let r: u64 = 12u64.rotate_left(4);\
+             let world: u32 = 0x10000u32.trailing_zeros();\
+             let word: u64 = u64::from(5u32);\
+             let g: u64 = m(16 * 14) + c as u64 + r + world as u64 + word;\
+             store x = g;\
+         }\
+         invariant ok: x == 0 || x == 7181;",
+    );
+
+    // (f) A repeat array past the scalar fold, whose element type only the item tells.
+    proves_one(
+        "repeat_word_array",
+        "shared x: u64 = 0;\
+         fn fill() -> u64 {\
+             let mut big = [0u8; 240];\
+             big[0] = 3u8;\
+             big[239] = 9u8;\
+             big[0] as u64 + big[239] as u64\
+         }\
+         proc p {\
+             store x = fill();\
+         }\
+         invariant ok: x == 0 || x == 12;",
+    );
+
+    // (g) Whole-array equality of a word array against its constant, as a check names one.
+    proves_one(
+        "word_array_equality",
+        "shared x: u64 = 0;\
+         const WANT: [u8; 200] = [1u8; 200];\
+         fn hit() -> u64 {\
+             let made = [1u8; 200];\
+             assert!(made == WANT);\
+             made[7] as u64\
+         }\
+         proc p {\
+             store x = hit();\
+         }\
+         invariant ok: x == 0 || x == 1;",
+    );
+
+    // A push family that grows where two ways of a step run keeps both of its lengths.
+    proves_one(
+        "grows_across_branches",
+        "shared x: u64 = 0;\
+         proc p {\
+             let mut v: Vec<u8> = Vec::with_capacity(5);\
+             let b: bool = load x == 0;\
+             if b {\
+                 v.push(1u8);\
+                 v.push(2u8);\
+             } else {\
+                 v.push(9u8);\
+             }\
+             store x = v.len() as u64;\
+         }\
+         invariant ok: x == 0 || x == 1 || x == 2;",
+    );
+}
+
+#[test]
+fn prover_names_the_growable_slice_run_info_that_panics() {
+    if !live_z3() {
+        return;
+    }
+    // A range whose end lies past what it reads stays out of every run that does not panic, as
+    // rustc does for it: the claim that no run reaches a panic does not hold for that shape.
+    assert!(!proves(
+        "shared x: u64 = 0;\n\
+         proc p {\n\
+             let v: Vec<u8> = vec![9u8, 8, 7];\n\
+             let at: u8 = v[1..9][0];\n\
+             store x = at as u64;\n\
+         }\n\
+         invariant ok: x == 8;\n",
+        &[],
+    ));
+}
+
+#[test]
 fn parameterized_reservation_width_proves_for_every_k() {
     if !live_z3() {
         return;
