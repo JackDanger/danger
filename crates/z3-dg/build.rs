@@ -1,0 +1,294 @@
+// Compiles the solver's .dg files, which are beside the prover that uses them.
+use std::fs;
+use std::path::Path;
+
+fn main() {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let from = Path::new(&manifest).join("../dangerc/src/formal/control/solver/z3_dg");
+    let to = std::env::var("OUT_DIR").expect("OUT_DIR");
+    println!("cargo:rerun-if-changed={}", from.display());
+    for entry in fs::read_dir(&from).expect("the solver's folder") {
+        let path = entry.expect("read the solver's folder").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("dg") {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", path.display());
+        let rs = strip_dg_verification_items(&fs::read_to_string(&path).expect("read .dg solver source"));
+        let stem = path.file_stem().and_then(|s| s.to_str()).expect("dg stem");
+        fs::write(Path::new(&to).join(format!("{stem}.rs")), rs).expect("write compiled .dg module");
+    }
+}
+
+/// Lowers a pure-Danger (.dg) library file to Rust by stripping top-level Danger verification
+/// items (`spec`, `invariant`, `lemma`, `transition`, `property`, `expect`, `accept`, `variant`,
+/// `param`, `cover`, `coverage`, `fair`, `model`, `monitor`, `refines`) while preserving exact
+/// line numbers (replacing stripped spans with newlines) so diagnostics map 1:1 back to `.dg`.
+fn strip_dg_verification_items(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut brace_depth: usize = 0;
+
+    while i < len {
+        // Handle whitespace / newlines directly.
+        if bytes[i].is_ascii_whitespace() {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        // Line comment.
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        // Block comment (nested).
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            i = skip_block_comment(bytes, i);
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        // String / char / raw string literal.
+        if let Some(end) = try_skip_literal(bytes, i) {
+            out.push_str(&src[i..end]);
+            i = end;
+            continue;
+        }
+        // Top-level Danger verification keyword check.
+        if brace_depth == 0 && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            let word_end = scan_ident_end(bytes, i);
+            let word = &src[i..word_end];
+            if is_dg_block_item(word) {
+                let end = skip_dg_block_item(bytes, word_end);
+                push_newlines_only(&src[i..end], &mut out);
+                i = end;
+                continue;
+            }
+            if is_dg_semi_item(word) {
+                let end = skip_dg_semi_item(bytes, word_end);
+                push_newlines_only(&src[i..end], &mut out);
+                i = end;
+                continue;
+            }
+            out.push_str(word);
+            i = word_end;
+            continue;
+        }
+        match bytes[i] {
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_dg_block_item(w: &str) -> bool {
+    matches!(w, "spec" | "coverage" | "model" | "monitor")
+}
+
+fn is_dg_semi_item(w: &str) -> bool {
+    matches!(
+        w,
+        "variant"
+            | "param"
+            | "invariant"
+            | "lemma"
+            | "transition"
+            | "property"
+            | "expect"
+            | "accept"
+            | "cover"
+            | "fair"
+            | "refines"
+    )
+}
+
+fn scan_ident_end(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    i
+}
+
+fn skip_block_comment(bytes: &[u8], mut i: usize) -> usize {
+    let mut depth = 1usize;
+    i += 2;
+    while i < bytes.len() && depth > 0 {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn try_skip_literal(bytes: &[u8], i: usize) -> Option<usize> {
+    let len = bytes.len();
+    // Raw string: r"...", r#"..."#, br"...", br#"..."#
+    let mut k = i;
+    if k < len && bytes[k] == b'b' {
+        k += 1;
+    }
+    if k < len && bytes[k] == b'r' && k + 1 < len && (bytes[k + 1] == b'"' || bytes[k + 1] == b'#') {
+        k += 1;
+        let mut hashes = 0usize;
+        while k < len && bytes[k] == b'#' {
+            hashes += 1;
+            k += 1;
+        }
+        if k < len && bytes[k] == b'"' {
+            k += 1;
+            while k < len {
+                if bytes[k] == b'"' {
+                    let mut h = 0usize;
+                    while h < hashes && k + 1 + h < len && bytes[k + 1 + h] == b'#' {
+                        h += 1;
+                    }
+                    if h == hashes {
+                        return Some(k + 1 + hashes);
+                    }
+                }
+                k += 1;
+            }
+            return Some(len);
+        }
+    }
+    // Byte string b"..." or normal string "..."
+    let s = if bytes[i] == b'b' && i + 1 < len && bytes[i + 1] == b'"' {
+        i + 2
+    } else if bytes[i] == b'"' {
+        i + 1
+    } else {
+        0
+    };
+    if s > 0 {
+        let mut j = s;
+        while j < len {
+            if bytes[j] == b'\\' {
+                j += 2;
+            } else if bytes[j] == b'"' {
+                return Some(j + 1);
+            } else {
+                j += 1;
+            }
+        }
+        return Some(len);
+    }
+    // Byte char b'...' or char literal '...' (avoid lifetime `'a`!)
+    let c = if bytes[i] == b'b' && i + 1 < len && bytes[i + 1] == b'\'' {
+        i + 2
+    } else if bytes[i] == b'\'' {
+        i + 1
+    } else {
+        0
+    };
+    if c > 0 && c < len {
+        if bytes[c] == b'\\' {
+            let mut j = c + 2;
+            while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+        } else if c + 1 < len && bytes[c + 1] == b'\'' {
+            return Some(c + 2);
+        } else {
+            // Multi-byte UTF-8 char literal
+            let rest = std::str::from_utf8(&bytes[c..]).ok()?;
+            let ch = rest.chars().next()?;
+            let after = c + ch.len_utf8();
+            if after < len && bytes[after] == b'\'' {
+                return Some(after + 1);
+            }
+        }
+    }
+    None
+}
+
+fn skip_dg_block_item(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    let mut depth = 0usize;
+    let mut entered = false;
+    while i < len {
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i = skip_block_comment(bytes, i);
+            continue;
+        }
+        if let Some(end) = try_skip_literal(bytes, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth += 1;
+            entered = true;
+        } else if bytes[i] == b'}' {
+            depth = depth.saturating_sub(1);
+            if entered && depth == 0 {
+                return i + 1;
+            }
+        } else if !entered && bytes[i] == b';' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    len
+}
+
+fn skip_dg_semi_item(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    let mut depth = 0usize;
+    while i < len {
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i = skip_block_comment(bytes, i);
+            continue;
+        }
+        if let Some(end) = try_skip_literal(bytes, i) {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => return i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    len
+}
+
+fn push_newlines_only(slice: &str, out: &mut String) {
+    for b in slice.bytes() {
+        if b == b'\n' {
+            out.push('\n');
+        }
+    }
+}

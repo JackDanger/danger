@@ -40,7 +40,7 @@ else
   echo "warning: go not found; staging without prebuilt danger-go-check" >&2
 fi
 cp -R crates/danger-rt "$lib/crates/"
-sed 's/"crates\/danger-rt", "crates\/dangerc"/"crates\/danger-rt"/' Cargo.toml > "$lib/Cargo.toml"
+sed -e 's/"crates\/danger-rt", "crates\/dangerc"/"crates\/danger-rt"/' -e '/package\.z3-dg\]/,/^$/d' Cargo.toml > "$lib/Cargo.toml"
 cp examples/*.dg bench/agent/counter/counter.dg "$lib/examples/"
 mkdir -p "$lib/examples/network"
 cp examples/network/adversary.rs "$lib/examples/network/"

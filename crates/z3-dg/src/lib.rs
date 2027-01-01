@@ -1,57 +1,62 @@
-//! Pure-Danger (`.dg`) Z3 SMT solver implementation compiled directly into `dangerc` via `build.rs`.
+//! Pure-Danger (`.dg`) Z3 SMT solver implementation. Its files are in
+//! `dangerc/src/formal/control/solver/z3_dg`, and `build.rs` compiles them. It is a crate of its own so that an
+//! edit of the prover does not build it again, and so that it is fast in every profile.
 //! 100% of the solver, theories, optimizer, and CLI REPL are written in pure Danger (`.dg`) with
 //! embedded formal `spec`/`invariant`/`expect` models verified by `danger test`.
 
+// `Term::not` makes a term, as `Term::and` does.
+#![allow(clippy::should_implement_trait)]
+
 pub mod big {
-    include!(concat!(env!("OUT_DIR"), "/z3_dg/big.rs"));
+    include!(concat!(env!("OUT_DIR"), "/big.rs"));
 }
 
 pub mod sat {
-    include!(concat!(env!("OUT_DIR"), "/z3_dg/sat.rs"));
+    include!(concat!(env!("OUT_DIR"), "/sat.rs"));
 }
 
 pub mod smt2 {
-    include!(concat!(env!("OUT_DIR"), "/z3_dg/smt2.rs"));
+    include!(concat!(env!("OUT_DIR"), "/smt2.rs"));
 }
 
 pub mod euf {
-    include!(concat!(env!("OUT_DIR"), "/z3_dg/euf.rs"));
+    include!(concat!(env!("OUT_DIR"), "/euf.rs"));
 }
 
 pub mod lia {
-    include!(concat!(env!("OUT_DIR"), "/z3_dg/lia.rs"));
+    include!(concat!(env!("OUT_DIR"), "/lia.rs"));
 }
 
 pub mod bv {
-    include!(concat!(env!("OUT_DIR"), "/z3_dg/bv.rs"));
+    include!(concat!(env!("OUT_DIR"), "/bv.rs"));
 }
 
 pub mod fp {
-    include!(concat!(env!("OUT_DIR"), "/z3_dg/fp.rs"));
+    include!(concat!(env!("OUT_DIR"), "/fp.rs"));
 }
 
 pub mod nia {
-    include!(concat!(env!("OUT_DIR"), "/z3_dg/nia.rs"));
+    include!(concat!(env!("OUT_DIR"), "/nia.rs"));
 }
 
 pub mod adt_str {
-    include!(concat!(env!("OUT_DIR"), "/z3_dg/adt_str.rs"));
+    include!(concat!(env!("OUT_DIR"), "/adt_str.rs"));
 }
 
 pub mod quant {
-    include!(concat!(env!("OUT_DIR"), "/z3_dg/quant.rs"));
+    include!(concat!(env!("OUT_DIR"), "/quant.rs"));
 }
 
 pub mod tactics {
-    include!(concat!(env!("OUT_DIR"), "/z3_dg/tactics.rs"));
+    include!(concat!(env!("OUT_DIR"), "/tactics.rs"));
 }
 
 pub mod solver {
-    include!(concat!(env!("OUT_DIR"), "/z3_dg/solver.rs"));
+    include!(concat!(env!("OUT_DIR"), "/solver.rs"));
 }
 
 pub mod cli {
-    include!(concat!(env!("OUT_DIR"), "/z3_dg/cli.rs"));
+    include!(concat!(env!("OUT_DIR"), "/cli.rs"));
 }
 
 pub use cli::cli_main;

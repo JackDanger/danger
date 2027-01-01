@@ -11,7 +11,7 @@ mod talk;
 mod tiring;
 mod whole;
 #[allow(dead_code)]
-pub mod z3_dg;
+pub use z3_dg;
 
 use super::saved::trail;
 use before::Before;
