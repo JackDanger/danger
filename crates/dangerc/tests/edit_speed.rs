@@ -658,6 +658,16 @@ fn an_edit_of_a_large_package_is_quick() {
     if taken > PROMISED {
         slow.push(format!("one more file, and its use: {taken:.1?}"));
     }
+    let derived = "#[derive(Debug)]\npub enum Failure";
+    let taken = rust.edit_all("m305.rs", &[derived, run], |index, n| match index {
+        0 if n % 2 == 1 => "#[derive(Debug, Clone, PartialEq)]\npub enum Failure".to_owned(),
+        0 => "#[derive(Debug, Clone)]\npub enum Failure".to_owned(),
+        _ => format!("{run}\n    let seed = seed ^ {n};"),
+    });
+    println!("  a derive that comes and goes: {taken:.1?}");
+    if taken > PROMISED {
+        slow.push(format!("a derive that comes and goes: {taken:.1?}"));
+    }
     let taken = rust.rename_file("m342.rs");
     println!("  another name for a file, and its use: {taken:.1?}");
     if taken > PROMISED {

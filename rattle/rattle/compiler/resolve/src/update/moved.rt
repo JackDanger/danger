@@ -16,6 +16,7 @@ use crate::update::changes::{
 use crate::update::dependents::Dependents;
 use base::{ItemId, KeyFilter};
 use std::collections::HashSet;
+use std::sync::Arc;
 use traits::Impls;
 use types::{Head, Item, ItemKind, Owner};
 
@@ -150,16 +151,72 @@ fn is_sized(item: &Item) -> bool {
         && item.generics().maybe_sized().is_empty()
 }
 
+/// What the headers that were resolved by updates have asked of the indexes of impls, with the items that did.
+/// An impl's own header may ask for it, and that mustn't keep the impl from going.
+#[derive(Clone, Drop)]
+pub(crate) struct LatelyAsked {
+    all: Vec<Asked>,
+}
+
+#[derive(Clone, Drop)]
+struct Asked {
+    /// Those that are still as they were then.
+    by: HashSet<ItemId>,
+    keys: Arc<HashSet<ItemId>>,
+}
+
+/// Each is read for each impl that an update adds or takes out.
+const MOST_ASKED: usize = 64;
+
+impl LatelyAsked {
+    pub(crate) fn new() -> Self {
+        LatelyAsked { all: Vec::new() }
+    }
+
+    /// For items that are gone, or that have been resolved again.
+    pub(super) fn forget(&mut self, items: &HashSet<ItemId>) {
+        for it in self.all.iter_mut() {
+            it.by.retain(|id| !items.contains(id));
+        }
+        self.all.retain(|it| !it.by.is_empty());
+    }
+
+    /// Gives the keys that it has no more room for.
+    pub(super) fn add(&mut self, by: HashSet<ItemId>, keys: Vec<ItemId>) -> Arc<HashSet<ItemId>> {
+        if !keys.is_empty() {
+            self.all.push(Asked { by, keys: Arc::new(keys.into_iter().collect()) });
+        }
+        if self.all.len() > MOST_ASKED {
+            return self.all.remove(0).keys;
+        }
+        Arc::new(HashSet::new())
+    }
+
+    fn has(&self, key: ItemId) -> bool {
+        self.all.iter().any(|it| it.keys.contains(&key))
+    }
+}
+
 /// Whether it is a trait's impl that no header looked for before this update. [`Moved`] is about the bodies that have.
 pub(super) fn is_new_to_headers(definitions: &Definitions, item: &Item) -> bool {
-    is_ordinary(item) && !may_be_asked(&definitions.index().asked().of_headers(), item)
+    let asked = definitions.index().asked().of_headers();
+    is_ordinary(item)
+        && !may_be_asked(&asked, item)
+        && !keys_of_impl(item).iter().any(|it| definitions.lately_asked.has(*it))
 }
 
 /// Whether a look-up may have found the impl, or would now.
 fn may_be_asked(asked: &KeyFilter, item: &Item) -> bool {
-    let entries = Impls::entries_of(std::slice::from_ref(item));
-    listing_of(item).iter().any(|it| asked.may_have(it.0))
-        || entries.iter().any(|it| asked.may_have(it.0))
+    keys_of_impl(item).iter().any(|it| asked.may_have(*it))
+}
+
+fn keys_of_impl(item: &Item) -> Vec<ItemId> {
+    let mut keys = Vec::new();
+    for it in Impls::entries_of(std::slice::from_ref(item)) {
+        keys.push(it.0);
+    }
+    keys.extend(listing_of(item).map(|it| it.0));
+    keys
 }
 
 /// All that may lead to a goal on these traits. It is `None` if the library has any of it, since the
