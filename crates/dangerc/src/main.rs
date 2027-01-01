@@ -1119,7 +1119,12 @@ impl Source {
                 cargo.arg("--features").arg(variants.join(","));
             }
             quick::output(&mut cargo).map_err(|e| {
-                format!("cannot run cargo ({e}). `danger check` and `danger test` build the checker with Cargo: install Rust from https://rustup.rs and put cargo on PATH")
+                let missing = e.kind() == std::io::ErrorKind::NotFound;
+                if missing {
+                    "cannot run cargo: cargo was not found on PATH. `danger check` and `danger test` build the checker with Cargo:\n  - if Rust is installed, add it to PATH (e.g. export PATH=$HOME/.cargo/bin:$PATH),\n  - otherwise install it from https://rustup.rs".to_string()
+                } else {
+                    format!("cannot run cargo ({e}). `danger check` and `danger test` build the checker with Cargo: install Rust from https://rustup.rs and put cargo on PATH")
+                }
             })
         };
         let output = build("--message-format=human")?;

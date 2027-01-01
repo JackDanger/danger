@@ -727,7 +727,14 @@ fn compiled(source: &Source, variants: &[String], checker: &str, build: Build) -
         cargo.arg("--features").arg(variants.join(","));
     }
     let built = quick::output(&mut cargo)
-        .map_err(|e| format!("cannot run cargo ({e}). `danger audit` builds its checker with Cargo: install Rust from https://rustup.rs and put cargo on PATH"))?;
+        .map_err(|e| {
+            let missing = e.kind() == std::io::ErrorKind::NotFound;
+            if missing {
+                "cannot run cargo: cargo was not found on PATH. `danger audit` builds its checker with Cargo:\n  - if Rust is installed, add it to PATH (e.g. export PATH=$HOME/.cargo/bin:$PATH),\n  - otherwise install it from https://rustup.rs".to_string()
+            } else {
+                format!("cannot run cargo ({e}). `danger audit` builds its checker with Cargo: install Rust from https://rustup.rs and put cargo on PATH")
+            }
+        })?;
     if !built.status.success() {
         let shown: Vec<String> = String::from_utf8_lossy(&built.stderr).lines().take(12).map(str::to_string).collect();
         return Err(format!(
