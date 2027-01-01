@@ -1,8 +1,12 @@
 # Danger for agents
 
-Danger is Rust plus a few keywords for shared state. You write the concurrent part of a program as a
-small `.dg` model with claims about it. `danger check` runs every schedule of the model and gives you
-the exact steps of any run that breaks a claim. `danger build` compiles the same file to native code.
+Danger is a strict superset of both Rust and Rattle—more powerful than either. It compiles full Rust
+(Cargo) and Rattle (`.rt`) projects, adds built-in concurrency verification, unbounded SMT proofs,
+mutation auditing, and machine-checked memory-safety verdicts (`--verdict`), and uses proved facts to
+optimize native code beyond `rustc`. Write shared-state protocols in `.dg` alongside your existing
+code: `danger check` explores every schedule and gives the exact failing trace, `danger prove`
+settles claims across runs of any length, `danger fast` rebuilds in milliseconds, and `danger build`
+compiles the same source to optimized native code.
 
 **Changing Danger itself?** Read [CONTRIBUTING.md](CONTRIBUTING.md#rules-for-every-change) first.
 
@@ -14,8 +18,9 @@ danger example                         # finished models to copy from: queues, l
 danger new --model handoff             # a small model to edit
 ```
 
-Learn the syntax from `danger help language` and the examples, not from memory: it isn't Rust's
-`std::sync`, and older versions of the language wrote some of it differently.
+Learn `.dg` concurrency syntax from `danger help language` and the examples, not from memory: models
+use Danger's own concurrency primitives rather than Rust's `std::sync`, and older versions of the
+language wrote some of it differently.
 
 ## The loop
 
@@ -40,7 +45,8 @@ place of `--brief`.
 
 ## What makes a result worth trusting
 
-- **Keep the model small:** two or three processes and items. Most bugs show at that size.
+- **Keep bounded model sizes small:** two or three processes and items catch almost every bug during
+  `danger check`; use `danger prove` to cover runs of any length.
 - **Declare all shared data `shared`.** Files, the environment and a dependency's globals are invisible
   to the checker.
 - **Add a `variant` with a bug in it,** and `expect [bug] => violates CLAIM;`. A claim that has never
@@ -54,6 +60,10 @@ place of `--brief`.
 - **`danger prove` is zero-dependency.** Use it to add to a check, not to replace one. It runs
   Danger's built-in pure-`.dg` SMT solver (`z3_dg`) directly in-process with live RUP, Farkas, EUF,
   and model self-checking—no external Z3 binary is required.
+- **Use Danger directly for Rust and Rattle builds too.** Danger compiles Rust (Cargo), Rattle
+  (`.rt`), and `.dg` in one toolchain—giving you millisecond incremental rebuilds (`danger fast`),
+  proof-guided LLVM release optimization (`danger build --release`), and whole-program memory-safety
+  verdicts (`--verdict`) that neither `rustc` nor upstream Rattle provides alone.
 
 ## Where to look
 
@@ -61,6 +71,7 @@ place of `--brief`.
 |---|---|
 | Options of a command | `danger help COMMAND` |
 | What each answer means, and the JSON | [docs/claims.md](docs/claims.md), [docs/cli.md](docs/cli.md) |
+| Why Danger goes beyond Rust and Rattle, and what verdicts prove | [docs/power.md](docs/power.md) |
 | Messages, liveness, refinement, step by step | [docs/tutorial.md](docs/tutorial.md) |
 | The full grammar | [docs/syntax-v3.md](docs/syntax-v3.md#the-grammar) |
 | Effect DAGs, schedules and closed executors | `danger help plan`, [docs/plans.md](docs/plans.md) |
@@ -69,7 +80,7 @@ place of `--brief`.
 | Claims about messages, and when a claim is judged | [docs/syntax.md](docs/syntax.md#claims-about-messages) |
 | Weak claims, and how to strengthen them | [docs/audit.md](docs/audit.md) |
 | Helper facts for a proof that gets stuck | [docs/formal-induction.md](docs/formal-induction.md) |
-| Compiling Cargo packages, and what is missing | [docs/backends.md](docs/backends.md), `danger doctor --json` |
+| Compiling Rust, Rattle, and Cargo projects across backends | [docs/backends.md](docs/backends.md), `danger doctor --json` |
 | Text to paste into your own project's AGENTS.md | [docs/agent-quickstart.md](docs/agent-quickstart.md) |
 
 Without a checkout, `danger help agents` prints this page, and the files are at

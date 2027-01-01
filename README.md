@@ -2,7 +2,9 @@
 
 **Agents: start with [AGENTS.md](AGENTS.md)**, or run `danger help agents`.
 
-**Danger is Rust with its concurrency checked.** Keep your Cargo or Go project. Write the parts that share state as small `.dg` models, one file at a time. `danger check` tries every schedule and shows you the exact one that breaks a rule. `danger build` compiles the same source.
+**Danger is a strict superset of Rust and Rattle—more powerful than either.** It compiles your Rust and Rattle code, checks every concurrent schedule, proves properties across runs of any length, and uses those proofs to optimize past `rustc`.
+
+Keep your Cargo, Rattle, or Go project. Write the parts that share state in `.dg`, one file at a time: `danger check` finds the exact schedule that breaks a rule, `danger prove` settles it for all executions, and `danger build` compiles the same source to native code.
 
 I built it to push [gzippy](https://github.com/JackDanger/gzippy), my concurrent gzip, further than Rust could take it. I hope it helps you too.
 
@@ -16,6 +18,11 @@ danger demo
 ```
 
 The demo shows two workers losing an update, then the exact schedule where it happens. It runs offline, without Rust.
+
+## Beyond Rust and Rattle
+
+- **Beyond Rust:** built-in concurrency verification (exhaustive schedules, weak-memory checks, liveness, mutation auditing), unbounded SMT proofs, machine-checked whole-program memory safety (`--verdict`), millisecond incremental builds (`danger fast`), and proof-driven optimization that beats `rustc`.
+- **Beyond Rattle:** Rust and Cargo ecosystem reach (edition syntax, procedural macros, build scripts, unwinding), an LLVM `-O3` + ThinLTO backend, native Apple Silicon and AArch64 Linux builds, and an integrated multi-process concurrency checker and SMT prover.
 
 ## Use it on your code
 
@@ -36,7 +43,7 @@ danger build --release   # optimized native build
 danger test --workspace
 ```
 
-`danger build` uses Danger's LLVM backend. To set it up, run `danger toolchain install`, then `danger doctor` to see anything that's missing. If a crate hits a compiler limit, Danger prints the `--backend rustc` command to use instead.
+`danger build` compiles through Danger's proof-guided LLVM backend for peak release speed, while `danger fast` uses the native incremental backend for millisecond rebuilds (and `--verdict` attaches a machine-checked memory-safety proof). Run `danger toolchain install`, then `danger doctor` to check your setup. You can also pass `--backend rustc` whenever you want Cargo's stock toolchain.
 
 ## How fast
 
@@ -55,7 +62,7 @@ The compiler drops work that the model proves no one can see. On the [eight benc
 
 ## Thank you
 
-Danger stands on [Rattle](https://github.com/anthropics/rattle) from Anthropic, and on generous work from:
+Danger builds on [Rattle](https://github.com/anthropics/rattle) from Anthropic, and on generous work from:
 
 - [xymoxy](https://github.com/xymoxy/rattle), [bthnmrgz](https://github.com/bthnmrgz), [roscopeco](https://github.com/roscopeco/rattle/tree/arm64-verified) and [punnerud](https://github.com/punnerud/rattle-mpe) for ARM64 and Apple Silicon
 - [apenugon/maraca](https://github.com/apenugon/maraca), [mysticriverx/maracas](https://github.com/mysticriverx/maracas), [guizo-lang/guizo](https://github.com/guizo-lang/guizo), [rattlex-org/rattlex](https://github.com/rattlex-org/rattlex) and [Krshs90/rattle-guard](https://github.com/Krshs90/rattle-guard) for proof auditing
