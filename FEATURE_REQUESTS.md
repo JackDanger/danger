@@ -354,7 +354,17 @@ Where one does not hold yet, the gap is a request below.
   once the solver is faster. Since `932d6d7cd` the search gives the solver less work for a question over integers, and
   `two_phase_commit.dg` takes 16.1 s where it took 28.4. `paxos.dg` gains nothing by that: its slow questions over integers hold, and
   words tell them no sooner. What is left is mostly the next request.
+  Since then the solver is faster, a search asks quick questions about divisions, and the steps before an answer are asked about side
+  by side, with the measure in the file. With a dozen of 24 threads taken, finding takes 13 s for `paxos.dg`, 14 for
+  `two_phase_commit.dg`, 20 for `mpmc_queue.dg`, 23 for `termination.dg` and 24 for `gzippy_ring.dg`, and checking 1.1 s, 0.6, 2.7, 3.3 and 0.65.
+  The last three prove a promise too, which they did not when the numbers above were taken. In a check of `termination.dg`, 2 s of
+  the 3.3 are questions about the steps before the answer: most are first asked over integers, which give up at 100,000 units
+  after 0.15 s, and the last waits for a second try with the room in a mailbox. Tried without gain: 5,000 to 30,000 units for the first try over
+  integers, which makes `termination.dg` slower.
   Done when finding takes under 10 s and checking under 1 s on an idle machine.
+- **Say the same of a failed proof on a busy machine.** `prove --fresh` of `postgres_deadlock.dg` mostly says that `grant_mask_mirror`
+  is not inductive across a step, and in one of six runs, beside two others, that a count could not be read. The verdict is the
+  same. Which attempt's reason is told must not depend on how long the attempts take.
 - **Answer questions over integers as fast as Z3.** Of the questions over integers that a search puts to the solver, every
   second to fourth one, each asked by itself, takes the built-in solver 23.1 s for `paxos.dg` where Z3 5.5.0 takes 5.9, 39.0 for
   `mpmc_queue.dg` (8.1) and 26.6 for `two_phase_commit.dg` (7.1). The worst take 10 to 45 times as long: 4.24 s and 0.09 for one of
