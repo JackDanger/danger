@@ -2481,6 +2481,7 @@ impl Search<'_, '_> {
     /// which hold with no other's help. A meter with less than `floor` left ends the asking early:
     /// the guesses not proved by then fall, and every guess whose proof named one of those falls
     /// with them, so what stands still holds. With `shallow` no question bit-blasts.
+    #[allow(clippy::too_many_arguments)]
     fn settle(&mut self, start: &Case, cases: &mut [Case], alive: &mut [bool], covers: &[Vec<usize>], proving: &[bool], firm: usize, floor: u64, shallow: bool) -> Result<(), Halt> {
         for case in cases.iter().chain([start]) {
             for (k, after) in case.after.iter().enumerate() {
