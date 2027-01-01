@@ -108,8 +108,7 @@ impl Machine {
             survivors: BTreeMap::new(),
             others: 0,
         };
-        m.add(m.spec.root.clone(), "-", vec![], vec![], 0, false)
-            .unwrap();
+        let _ = m.add(m.spec.root.clone(), "-", vec![], vec![], 0, false);
         m
     }
 
@@ -184,7 +183,9 @@ impl Machine {
         let mut level = 1;
         while !row.is_empty() {
             if packed && row.len() == 1 {
-                self.survivors.insert(partition.into(), row.pop().unwrap());
+                if let Some(survivor) = row.pop() {
+                    self.survivors.insert(partition.into(), survivor);
+                }
                 break;
             }
             let mut next = vec![];

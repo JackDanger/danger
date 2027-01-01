@@ -112,15 +112,33 @@ pub fn sole_object(path: &Path) -> Result<Vec<u8>, String> {
 /// which drops every section nothing reaches (`ld -shared --gc-sections`, whose roots are the global
 /// symbols) keeps. `rustc` is the compiler whose toolchain's linker is used.
 pub fn reached_symbols(object: &Path, rustc: &Path) -> Result<BTreeSet<String>, String> {
+    reached_from_symbol(object, None, rustc)
+}
+
+/// The symbols reachable from `entry` alone (or from every global symbol when `entry` is `None`).
+pub fn reached_from_symbol(object: &Path, entry: Option<&str>, rustc: &Path) -> Result<BTreeSet<String>, String> {
     let tools = Tools::find(rustc)?;
-    let linked = object.with_extension(format!("{}.gc.so", std::process::id()));
+    let pid = std::process::id();
+    let linked = object.with_extension(format!("{pid}.gc.so"));
+    let script = entry.map(|_| object.with_extension(format!("{pid}.gc.ver")));
+    if let (Some(sym), Some(path)) = (entry, &script) {
+        std::fs::write(path, format!("{{ global: {sym}; local: *; }};\n"))
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
     let mut ld = Command::new(&tools.ld.0);
-    ld.args(&tools.ld.1).args(["-shared", "--gc-sections", "-o"]).arg(&linked).arg(object);
+    ld.args(&tools.ld.1).args(["-shared", "--gc-sections"]);
+    if let Some(path) = &script {
+        ld.arg(format!("--version-script={}", path.display()));
+    }
+    ld.arg("-o").arg(&linked).arg(object);
     let result = run(ld, "reachability link").and_then(|_| {
         let bytes = std::fs::read(&linked).map_err(|e| format!("cannot read {}: {e}", linked.display()))?;
         Ok(elf::symbols(&bytes)?.symbols.into_iter().filter(|s| !s.name.is_empty()).map(|s| s.name).collect())
     });
     let _ = std::fs::remove_file(&linked);
+    if let Some(path) = script {
+        let _ = std::fs::remove_file(&path);
+    }
     result
 }
 

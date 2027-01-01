@@ -10,9 +10,16 @@ int danger_plan_status(const DangerPlan *);
 const char * danger_plan_last_error(const DangerPlan *);
 // Register once before next(). Copy each line during the non-reentrant callback.
 typedef void (*DangerPlanSink)(void * context, const char * line);
+typedef int (*DangerPlanFallibleSink)(void * context, const char * line);
 int danger_plan_trace(DangerPlan *, const char * sid, DangerPlanSink sink, void * context);
+// Like danger_plan_trace, but a nonzero return marks the handle failed without reentering
+// or invoking the sink again; danger_plan_cancel still returns all outstanding work.
+int danger_plan_trace_fallible(DangerPlan *, const char * sid, DangerPlanFallibleSink sink, void * context);
 // Stop dispatch. Borrowed snapshot: space-separated request:N, install:N, held:N.
 const char * danger_plan_cancel(DangerPlan *);
+// Like danger_plan_cancel, tagging work still buffered in danger_plan_dispatch as
+// queued:request:N or queued:install:N.
+const char * danger_plan_cancel_queued(DangerPlan *);
 // Dispatch a request ("id resource partition inputs"), "install id", "wait", "end", or
 // nullptr on error. Copy this borrowed string before the next handle call.
 const char * danger_plan_next(DangerPlan *);

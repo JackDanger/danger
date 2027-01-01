@@ -286,9 +286,12 @@ fn panic_refuse_fails_a_build_whose_functions_can_still_panic() {
     let header = std::fs::read_to_string(dir.join("clean.o.h")).unwrap();
     assert!(header.contains("steps_Mode steps_next_mode(steps_Mode m);") && header.contains("uint64_t steps_mix(uint64_t a, uint64_t b);"), "{header}");
     // `add` overflows on some inputs, so its check cannot be optimized away.
-    let out = build(&dir, "add.o", &["--panic", "refuse", "--export", "add"]);
+    let out = build(&dir, "add.o", &["--panic", "refuse", "--export", "mix,add"]);
     assert_eq!(out.status.code(), Some(4), "{}", said(&out));
-    assert!(said(&out).contains("a panic survives optimization"), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("a panic survives optimization"), "{text}");
+    assert!(text.contains("`add` (line "), "{text}");
+    assert!(!text.contains("`mix`"), "{text}");
 }
 
 #[test]

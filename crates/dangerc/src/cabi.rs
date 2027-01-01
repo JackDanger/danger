@@ -417,6 +417,8 @@ fn struct_fields(rest: &[Token]) -> Result<Fields, String> {
 
 struct Function {
     name: String,
+    /// Source line in the `.dg` file.
+    line: u32,
     /// The exported symbol: the prefix and the name, or what `--export NAME=SYMBOL` names.
     symbol: String,
     /// The name of the parameter that an array result is written to.
@@ -481,7 +483,8 @@ fn function(item: &RustItem, types: &Types) -> Option<Result<Function, String>> 
     while params.iter().any(|(p, _)| *p == out) {
         out.push('_');
     }
-    Some(Ok(Function { symbol: String::new(), name, params, result, out }))
+    let line = item.body.first().map_or(0, |t| t.line);
+    Some(Ok(Function { symbol: String::new(), name, line, params, result, out }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -944,7 +947,7 @@ struct Compiled {
 
 /// Compiles `source` as a `no_std`, `panic=abort` static library, seals it to `exports`, and checks
 /// that it needs no symbol but [`ALLOWED`] and `hooks`, and on aarch64 that it carries BTI and PAC.
-fn compile(n: &Native<'_>, source: &str, exports: &[String], hooks: &[&str]) -> Result<Compiled, String> {
+fn compile(n: &Native<'_>, source: &str, exports: &[String], hooks: &[&str], locations: &BTreeMap<String, (String, u32)>) -> Result<Compiled, String> {
     std::fs::create_dir_all(&n.work).map_err(|e| format!("cannot create {}: {e}", n.work.display()))?;
     let rs = n.work.join("cabi.rs");
     std::fs::write(&rs, source).map_err(|e| format!("cannot write {}: {e}", rs.display()))?;
@@ -994,8 +997,23 @@ fn compile(n: &Native<'_>, source: &str, exports: &[String], hooks: &[&str]) -> 
     let sealed = n.work.join("dg_cabi.o");
     std::fs::write(&sealed, &object).map_err(|e| format!("cannot write {}: {e}", sealed.display()))?;
     if n.refuse_panics && crate::staticlib::reached_symbols(&sealed, &rustc)?.contains(PANIC_SYMBOL) {
+        let mut culprits = Vec::new();
+        for sym in &exports {
+            if crate::staticlib::reached_from_symbol(&sealed, Some(sym), &rustc)?.contains(PANIC_SYMBOL) {
+                if let Some((name, line)) = locations.get(sym) {
+                    culprits.push(format!("`{name}` (line {line})"));
+                } else {
+                    culprits.push(format!("`{sym}`"));
+                }
+            }
+        }
+        let where_in = if culprits.is_empty() {
+            "the exported functions".to_string()
+        } else {
+            culprits.join(", ")
+        };
         return Err(format!(
-            "{}: --panic refuse: a panic survives optimization in the exported functions (an index out of bounds, an overflow, a division by zero or an assert! that rustc could not rule out). Guard it in the .dg file, or build with --panic trap",
+            "{}: --panic refuse: a panic survives optimization in {where_in} (an index out of bounds, an overflow, a division by zero or an assert! that rustc could not rule out). Guard it in the .dg file, or build with --panic trap",
             n.display
         ));
     }
@@ -1066,7 +1084,8 @@ pub fn build(req: &Request<'_>) -> Result<Built, String> {
     let mut asked: Vec<String> = wrappers.iter().chain(&own).cloned().collect();
     asked.sort();
     asked.dedup();
-    let compiled = compile(&native, &crate_source(&functions_text, &plan), &asked, &[])?;
+    let locations: BTreeMap<String, (String, u32)> = plan.functions.iter().map(|f| (f.symbol.clone(), (f.name.clone(), f.line))).collect();
+    let compiled = compile(&native, &crate_source(&functions_text, &plan), &asked, &[], &locations)?;
     if let Some(missing) = wrappers.iter().find(|w| !compiled.exports.contains(w)) {
         return Err(format!("{}: the object does not define {missing}", req.display));
     }
@@ -1124,7 +1143,7 @@ pub fn plan_runtime(n: &Native<'_>, runtime: &str, emit: Emit, output: &Path, st
     }
     let exports: Vec<String> = PLAN_EXPORTS.iter().map(|s| s.to_string()).collect();
     let needs: Vec<&str> = PLAN_HOOKS.iter().chain(&PLAN_LIBC).copied().collect();
-    let compiled = compile(n, &source, &exports, &needs)?;
+    let compiled = compile(n, &source, &exports, &needs, &BTreeMap::new())?;
     if compiled.exports.len() != PLAN_EXPORTS.len() {
         return Err(format!("{}: the plan runtime exports {:?}, not {PLAN_EXPORTS:?}", n.display, compiled.exports));
     }

@@ -170,14 +170,6 @@ Where one does not hold yet, the gap is a request below.
   handles. Done when one shared-lane object, opened from the executor's `share lane`,
   admits for every handle and a compiled driver replays two statements with `--shared`.
 
-- **Distinguish queued work in cancellation snapshots.** Let pool hosts tell which
-  issued requests are still buffered by `danger_plan_dispatch` without tracking
-  every submission themselves. Keep the existing snapshot format available.
-
-- **Report trace sink failures.** Let a fallible sink reject a listing event without
-  reentering the handle. Done when a failed write stops dispatch and the host can
-  still retrieve the outstanding work through `danger_plan_cancel`.
-
 - **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
   (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
   on Windows kills a `danger` and sees its checker end within a second.
@@ -217,11 +209,9 @@ Where one does not hold yet, the gap is a request below.
   tested by hosts linking two libraries; Windows COFF still refuses. Done when COFF seals with an
   equivalent and is tested by a host that links two libraries.
 - **The plan runtime with errors instead of traps.** `danger plan --emit-runtime --emit obj` makes the
-  machine a freestanding object (`crates/dangerc/src/cabi.rs`), but an `unwrap` inside the machine
-  (`danger_plan_next`'s `start(id).unwrap()`) or a NULL from `danger_plan_alloc` traps the process.
-  Done when each such path marks the handle failed and returns NULL or -1, as a bad reply does.
-- **Say which function keeps a panic.** `--panic refuse` fails a `--functions` build when any panic
-  survives optimization, without naming the function or line. Done when it names each.
+  machine a freestanding object (`crates/dangerc/src/cabi.rs`), but a NULL from `danger_plan_alloc`
+  still traps the process. Done when allocation failure marks the handle failed and returns NULL or
+  -1, as a bad reply does.
 - **CET for x86-64 C objects.** A `--functions` object for x86-64 has no IBT or shadow-stack note.
   Done when `-Zcf-protection=full` (nightly) builds it and the core it links, and the build checks the note.
 

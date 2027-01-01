@@ -857,12 +857,39 @@ void dispatch_tests() {
             assert(danger_plan_dispatch(p.h,0,callback,&p)==-1);
             assert(p.listings==1);
             assert(std::string(danger_plan_cancel(p.h))=="request:1 request:2 held:1 held:2");
+            assert(std::string(danger_plan_cancel_queued(p.h))=="request:1 queued:request:2 held:1 held:2");
             check_abort(trace);
         } else {
             assert(p.effects>0 && p.installs==2 && danger_plan_status(p.h)==1);
             assert(!danger_plan_dispatch(p.h,0,callback,&p));
         }
         danger_plan_close(p.h);
+    }
+    // Fallible trace sink: a failing write stops dispatch without reentering
+    // or calling the broken sink again, while cancel still returns outstanding work.
+    {
+        struct FailSink { int fail_after; int calls = 0; };
+        auto fsink = [](void *ctx, const char *) -> int {
+            auto &f = *static_cast<FailSink *>(ctx);
+            return (++f.calls > f.fail_after) ? 1 : 0;
+        };
+        auto *h = danger_plan_open("install");
+        FailSink f{3}; // allow begin + root start + root done, fail on partition 1 acquire
+        assert(h && !danger_plan_trace_fallible(h, "f1", fsink, &f));
+        auto fsub = [](void *ctx, const char *event, int) -> int {
+            auto *h = static_cast<DangerPlan *>(ctx);
+            auto id = std::stoul(event);
+            if (id == 0) return danger_plan_done(h, 0, "q,p");
+            return 0;
+        };
+        assert(danger_plan_dispatch(h, 0, fsub, h) == -1);
+        assert(danger_plan_status(h) == -1);
+        assert(std::string(danger_plan_last_error(h)) == "trace sink failed");
+        int calls_after_fail = f.calls;
+        assert(std::string(danger_plan_cancel(h)) == "request:1 held:1");
+        assert(f.calls == calls_after_fail);
+        danger_plan_close(h);
+        assert(f.calls == calls_after_fail);
     }
 }
 
@@ -1122,4 +1149,116 @@ fn a_plan_that_names_the_models_semaphore_is_one_of_its_users() {
     let (_, out) = locks(&model);
     assert!(out.contains("`semaphore(lanes)`, and the model has no `Semaphore` of that name"), "{out}");
     let _ = fs::remove_dir_all(&model_dir);
+}
+
+#[test]
+fn fallible_trace_sink_and_queued_cancellation_snapshot() {
+    let t = Test::new("fallible-queued");
+    t.write("executor.dg", EXECUTOR);
+    let runtime = t.run(&["--emit-runtime"], 0, "danger_plan_trace_fallible");
+    assert!(runtime.contains("danger_plan_cancel_queued"), "{runtime}");
+    let driver = format!(
+        r#"{runtime}
+
+fn cstr(p: *const std::ffi::c_char) -> String {{
+    assert!(!p.is_null());
+    unsafe {{ std::ffi::CStr::from_ptr(p).to_str().unwrap().to_owned() }}
+}}
+
+unsafe extern "C" fn fail_after_3(ctx: *mut core::ffi::c_void, _line: *const std::ffi::c_char) -> i32 {{
+    let calls = &mut *(ctx as *mut usize);
+    *calls += 1;
+    if *calls > 3 {{ 1 }} else {{ 0 }}
+}}
+
+unsafe extern "C" fn fail_immediately(ctx: *mut core::ffi::c_void, _line: *const std::ffi::c_char) -> i32 {{
+    let calls = &mut *(ctx as *mut usize);
+    *calls += 1;
+    1
+}}
+
+unsafe extern "C" fn submit_root_then_reject(
+    ctx: *mut core::ffi::c_void,
+    event: *const std::ffi::c_char,
+    _held: i32,
+) -> i32 {{
+    let h = ctx as *mut Handle;
+    let s = cstr(event);
+    let id: usize = s.split_whitespace().next().unwrap().parse().unwrap();
+    if id == 0 {{
+        let reply = std::ffi::CString::new("q,p").unwrap();
+        assert_eq!(danger_plan_done(h, 0, reply.as_ptr()), 0);
+        0
+    }} else {{
+        // Partition 1 is delivered to submit; partition 2 is still buffered in `pending`.
+        assert_eq!(id, 1);
+        1
+    }}
+}}
+
+unsafe extern "C" fn submit_root_only(
+    ctx: *mut core::ffi::c_void,
+    event: *const std::ffi::c_char,
+    _held: i32,
+) -> i32 {{
+    let h = ctx as *mut Handle;
+    let s = cstr(event);
+    let id: usize = s.split_whitespace().next().unwrap().parse().unwrap();
+    if id == 0 {{
+        let reply = std::ffi::CString::new("q,p").unwrap();
+        assert_eq!(danger_plan_done(h, 0, reply.as_ptr()), 0);
+    }}
+    0
+}}
+
+fn main() {{
+    unsafe {{
+        let plan = std::ffi::CString::new("install").unwrap();
+        let sid = std::ffi::CString::new("s1").unwrap();
+
+        // 1. Queued cancellation snapshot distinguishes buffered work while keeping danger_plan_cancel intact.
+        let h = danger_plan_open(plan.as_ptr());
+        assert!(!h.is_null());
+        assert_eq!(danger_plan_dispatch(h, 0, Some(submit_root_then_reject), h.cast()), -1);
+        assert_eq!(danger_plan_status(h), -1);
+        assert_eq!(cstr(danger_plan_cancel(h)), "request:1 request:2 held:1 held:2");
+        assert_eq!(cstr(danger_plan_cancel_queued(h)), "request:1 queued:request:2 held:1 held:2");
+        danger_plan_close(h);
+
+        // 2. Fallible trace sink failing mid-dispatch stops dispatch, does not re-invoke sink, and cancel works.
+        let h = danger_plan_open(plan.as_ptr());
+        let mut calls: usize = 0;
+        assert_eq!(danger_plan_trace_fallible(h, sid.as_ptr(), Some(fail_after_3), (&mut calls as *mut usize).cast()), 0);
+        assert_eq!(danger_plan_dispatch(h, 0, Some(submit_root_only), h.cast()), -1);
+        assert_eq!(danger_plan_status(h), -1);
+        assert_eq!(cstr(danger_plan_last_error(h)), "trace sink failed");
+        let after_fail = calls;
+        assert_eq!(after_fail, 4);
+        assert_eq!(cstr(danger_plan_cancel(h)), "request:1 held:1");
+        assert_eq!(calls, after_fail);
+        danger_plan_close(h);
+        assert_eq!(calls, after_fail);
+
+        // 3. Fallible trace sink failing on `begin` fails cleanly without calling sink again.
+        let h = danger_plan_open(plan.as_ptr());
+        let mut calls0: usize = 0;
+        assert_eq!(danger_plan_trace_fallible(h, sid.as_ptr(), Some(fail_immediately), (&mut calls0 as *mut usize).cast()), -1);
+        assert_eq!(danger_plan_status(h), -1);
+        assert_eq!(cstr(danger_plan_last_error(h)), "trace sink failed");
+        assert_eq!(calls0, 1);
+        danger_plan_close(h);
+        assert_eq!(calls0, 1);
+    }}
+}}
+"#
+    );
+    t.write("driver.rs", &driver);
+    let status = Command::new("rustc")
+        .args(["--edition=2021", "driver.rs", "-o", "driver"])
+        .current_dir(&t.0)
+        .status()
+        .unwrap();
+    assert!(status.success(), "rustc failed on emitted runtime");
+    let run = Command::new(t.0.join("driver")).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
 }
