@@ -594,17 +594,35 @@ fn static_depths(
         let d = if counts[k] == 0 {
             0
         } else {
-            let prev = f
+            let has_chain = f.after.iter().any(|(_, sel)| matches!(sel, Selection::Prev));
+            let prev: u64 = f
                 .after
                 .iter()
+                .filter(|(_, sel)| !matches!(sel, Selection::Prev))
                 .map(|(parent, _)| depths[index_by_name[parent.as_str()]])
                 .max()
                 .unwrap_or(0);
             let step = match resource {
-                None => 1,
-                Some(r) => u64::from(f.resource == r),
+                None => {
+                    if has_chain {
+                        counts[k]
+                    } else {
+                        1
+                    }
+                }
+                Some(r) => {
+                    if f.resource == r {
+                        if has_chain {
+                            counts[k]
+                        } else {
+                            1
+                        }
+                    } else {
+                        0
+                    }
+                }
             };
-            prev + step
+            prev.saturating_add(step)
         };
         depths.push(d);
         best = best.max(d);
@@ -806,36 +824,54 @@ fn check_static_zero_subsets(
                 vars_z.insert(name.to_owned(), 1);
             }
         }
-        let mut depths = Vec::with_capacity(plan.effects.len());
-        let mut max_d = 0i128;
+        let mut depths: Vec<Vec<Affine>> = Vec::with_capacity(plan.effects.len());
+        let bound_z = bound.restrict_zero(&zeros);
         for (k, f) in plan.effects.iter().enumerate() {
-            let is_zero = count_affines[k].min_value(&vars_z) == Some(0)
-                && count_affines[k]
-                    .coeffs
-                    .keys()
-                    .all(|v| param_vars[v] >= 1 || zeros.contains(v.as_str()));
-            let d = if is_zero {
-                0
+            let count_z = count_affines[k].restrict_zero(&zeros);
+            let is_zero = count_z.is_zero();
+            let paths = if is_zero {
+                vec![Affine::zero()]
             } else {
-                let prev = f
-                    .after
-                    .iter()
-                    .map(|(parent, _)| depths[index_by_name[parent.as_str()]])
-                    .max()
-                    .unwrap_or(0);
-                let step = match resource {
-                    None => 1,
-                    Some(r) => i128::from(f.resource == r),
+                let has_chain = f.after.iter().any(|(_, sel)| matches!(sel, Selection::Prev));
+                let mut prev_paths: Vec<Affine> = Vec::new();
+                for (parent, sel) in &f.after {
+                    if matches!(sel, Selection::Prev) {
+                        continue;
+                    }
+                    for p in &depths[index_by_name[parent.as_str()]] {
+                        if !prev_paths.contains(p) {
+                            prev_paths.push(p.clone());
+                        }
+                    }
+                }
+                if prev_paths.is_empty() {
+                    prev_paths.push(Affine::zero());
+                }
+                let counts_for_resource = resource.is_none_or(|r| f.resource == r);
+                let step = if !counts_for_resource {
+                    Affine::zero()
+                } else if has_chain {
+                    count_z
+                } else {
+                    Affine::constant(1)
                 };
-                prev + step
+                let mut next_paths = Vec::with_capacity(prev_paths.len());
+                for mut p in prev_paths {
+                    p.add_assign(&step, 1)?;
+                    if !next_paths.contains(&p) {
+                        next_paths.push(p);
+                    }
+                }
+                next_paths
             };
-            depths.push(d);
-            max_d = max_d.max(d);
-        }
-        let mut diff = bound.restrict_zero(&zeros);
-        diff.add_assign(&Affine::constant(max_d), -1)?;
-        if !diff.is_non_negative(&vars_z) {
-            return Ok(false);
+            for path in &paths {
+                let mut diff = bound_z.clone();
+                diff.add_assign(path, -1)?;
+                if !diff.is_non_negative(&vars_z) {
+                    return Ok(false);
+                }
+            }
+            depths.push(paths);
         }
     }
     Ok(true)
@@ -1092,7 +1128,7 @@ fn prove_static(plan: &Plan, claim: &Claim, param_vars: &BTreeMap<String, i128>,
                         ));
                     }
                 }
-                Selection::All => {}
+                Selection::All | Selection::Prev => {}
             }
         }
         for a in 0..f.after.len() {
@@ -1118,7 +1154,13 @@ fn prove_static(plan: &Plan, claim: &Claim, param_vars: &BTreeMap<String, i128>,
                             || count_affines[k].constant > i128::from(*idx),
                         2 + *idx,
                     ),
-                    (Selection::One(_), Selection::One(_)) => continue,
+                    (Selection::Prev, Selection::Prev) => (
+                        !count_affines[k].coeffs.is_empty() || count_affines[k].constant > 1,
+                        3,
+                    ),
+                    (Selection::One(_), Selection::One(_))
+                    | (Selection::Prev, _)
+                    | (_, Selection::Prev) => continue,
                 };
                 if violates {
                     let ce = search_smallest_static(&plan.params, extra_vals, &|env| {

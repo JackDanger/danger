@@ -21,6 +21,8 @@ pub(super) enum Selection {
     Same,
     All,
     One(u64),
+    /// Same-family serial predecessor (`family[i - 1]` for `i > 0`).
+    Prev,
 }
 
 pub(super) struct Claim {
@@ -178,18 +180,37 @@ impl<'a> Parser<'a> {
             if self.take("after") {
                 loop {
                     let parent = self.name()?;
-                    if !names.contains(&parent) {
+                    let is_self = parent == name;
+                    if !is_self && !names.contains(&parent) {
                         return self.fail(&format!("expected earlier effect, found `{parent}`"));
                     }
                     self.need("[")?;
                     let selection = if self.take("i") {
-                        Selection::Same
+                        if self.take("-") {
+                            let step = self.constant()?;
+                            if step != 1 {
+                                return self.fail("expected `i - 1`");
+                            }
+                            Selection::Prev
+                        } else {
+                            Selection::Same
+                        }
                     } else if self.take("*") {
                         Selection::All
                     } else {
                         Selection::One(self.constant()?)
                     };
                     self.need("]")?;
+                    if is_self && !matches!(selection, Selection::Prev) {
+                        return self.fail(&format!(
+                            "expected earlier effect (or same-family `[i - 1]`), found `{parent}`"
+                        ));
+                    }
+                    if !is_self && matches!(selection, Selection::Prev) {
+                        return self.fail(&format!(
+                            "`[i - 1]` may only name the same effect `{name}`"
+                        ));
+                    }
                     after.push((parent, selection));
                     if !self.take(",") {
                         break;

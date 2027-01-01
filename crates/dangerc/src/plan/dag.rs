@@ -47,11 +47,16 @@ impl Plan {
             let start = nodes.len();
             let mut inputs = Vec::new();
             for (name, selection) in &f.after {
+                if matches!(selection, Selection::Prev) {
+                    inputs.push((None, selection));
+                    continue;
+                }
                 let range = &ranges[name.as_str()];
                 let valid = match selection {
                     Selection::Same => count == range.len() as u64,
                     Selection::One(i) => *i < range.len() as u64,
                     Selection::All => true,
+                    Selection::Prev => true,
                 };
                 if !valid {
                     return Err(format!(
@@ -59,18 +64,29 @@ impl Plan {
                         f.name
                     ));
                 }
-                inputs.push((range, selection));
+                inputs.push((Some(range), selection));
             }
             for index in 0..count as usize {
                 let mut after = Vec::new();
                 for &(range, selection) in &inputs {
                     let span = match selection {
-                        Selection::Same => range.start + index..range.start + index + 1,
+                        Selection::Prev => {
+                            if index == 0 {
+                                continue;
+                            }
+                            let prev = start + index - 1;
+                            prev..prev + 1
+                        }
+                        Selection::Same => {
+                            let range = range.unwrap();
+                            range.start + index..range.start + index + 1
+                        }
                         Selection::One(i) => {
+                            let range = range.unwrap();
                             let k = range.start + *i as usize;
                             k..k + 1
                         }
-                        Selection::All => range.clone(),
+                        Selection::All => range.unwrap().clone(),
                     };
                     edges += span.len();
                     if edges > 4_000_000 {

@@ -278,3 +278,65 @@ fn parametric_plan_families_prove_and_refute_without_materializing() {
         "{bad_width}"
     );
 }
+
+#[test]
+fn chain_plan_same_family_predecessor_symbolic_and_proved() {
+    let f = Fixture::new("chain");
+    let executor = r#"
+plan persistent(n: Width, w: Width) {
+    let head[w] = effect xz.head;
+    let tail[n - 1] = effect xz.tail after head[*], tail[i - 1];
+    schedule work_conserving(w);
+}
+
+executor Xz {
+    include "cost.dg";
+    let stream = persistent(4, 2);
+    let single = persistent(1, 2);
+    gate stream checks chain_cost;
+    gate single checks chain_cost;
+    expect [serial] stream => violates chain_cost.active;
+}
+"#;
+    let cost = r#"
+claim chain_cost over persistent {
+    work[xz.head] == w;
+    work[xz.tail] == n - 1;
+    depth <= n;
+    depth[xz.tail] <= n - 1;
+    whenever ready > 0 { active == min(w, ready); }
+}
+"#;
+    f.write("executor.dg", executor);
+    f.write("cost.dg", cost);
+    // Concrete + symbolic all-n check passes.
+    let ok = f.run(&[], 0, "\"pass\":true");
+    assert!(ok.contains(r#""depth":4,"depth_limit":4"#), "{ok}");
+    assert!(ok.contains(r#""rounds":[[0, 1], [2], [3], [4]]"#), "{ok}");
+    // SMT --prove proves depth <= n and depth[xz.tail] <= n - 1 for all n >= 1.
+    f.run(&["--prove"], 0, "\"status\":\"proved\"");
+
+    // Tightening depth <= n - 1 must fail both concretely and with --prove (chain has depth n).
+    f.write("cost.dg", &cost.replace("depth <= n;", "depth <= n - 1;"));
+    f.run(&[], 1, "chain_cost.depth: 4 > 3");
+    let bad = f.run(&["--prove"], 1, "\"status\":\"broken\"");
+    assert!(bad.contains("chain_cost.depth"), "{bad}");
+
+    // Tightening depth[xz.tail] <= 3 passes concretely for n=4, but fails symbolically & with --prove (n=5).
+    f.write("cost.dg", &cost.replace("depth[xz.tail] <= n - 1;", "depth[xz.tail] <= 3;"));
+    f.run(&[], 0, "\"pass\":true");
+    let sym_bad = f.run(&["--prove"], 1, "\"status\":\"broken\"");
+    assert!(sym_bad.contains("chain_cost.depth[xz.tail]"), "{sym_bad}");
+
+    // Self-dependency without `[i - 1]` is rejected at parse time.
+    f.write("cost.dg", cost);
+    f.write("executor.dg", &executor.replace("tail[i - 1]", "tail[i]"));
+    f.run(&[], 4, "expected earlier effect (or same-family `[i - 1]`), found `tail`");
+
+    // Duplicate `tail[i - 1]` is rejected when tail has >= 2 members.
+    f.write(
+        "executor.dg",
+        &executor.replace("tail[i - 1]", "tail[i - 1], tail[i - 1]"),
+    );
+    f.run(&[], 4, "duplicate dependency");
+}

@@ -426,7 +426,7 @@ fn prove_claim(claim_name: &str, claim: &Claim, plan: &Plan) -> Result<(String, 
                     &mut counterexample,
                     &mut undecided,
                 )?,
-                Selection::All => {}
+                Selection::All | Selection::Prev => {}
             }
         }
         for a in 0..f.after.len() {
@@ -447,7 +447,10 @@ fn prove_claim(claim_name: &str, claim: &Claim, plan: &Plan) -> Result<(String, 
                     | (Selection::One(idx), Selection::Same) => {
                         format!("(and (> c_{k} 0) (> c_{k} {idx}))")
                     }
-                    (Selection::One(_), Selection::One(_)) => continue,
+                    (Selection::Prev, Selection::Prev) => format!("(> c_{k} 1)"),
+                    (Selection::One(_), Selection::One(_))
+                    | (Selection::Prev, _)
+                    | (_, Selection::Prev) => continue,
                 };
                 check_obligation(
                     &mut z3,
@@ -483,17 +486,20 @@ fn prove_claim(claim_name: &str, claim: &Claim, plan: &Plan) -> Result<(String, 
     }
 
     for (k, f) in plan.effects.iter().enumerate() {
+        let has_chain = f.after.iter().any(|(_, sel)| matches!(sel, Selection::Prev));
         let prevs: Vec<String> = f
             .after
             .iter()
+            .filter(|(_, sel)| !matches!(sel, Selection::Prev))
             .map(|(parent, _)| {
                 let j = index_by_name[parent.as_str()];
                 format!("(ite (> c_{j} 0) d_{j} 0)")
             })
             .collect();
+        let step_expr = if has_chain { format!("c_{k}") } else { "1".to_string() };
         z3.send(&format!("(declare-const d_{k} Int)"))?;
         z3.send(&format!(
-            "(assert (= d_{k} (ite (> c_{k} 0) (+ 1 {}) 0)))",
+            "(assert (= d_{k} (ite (> c_{k} 0) (+ {step_expr} {}) 0)))",
             smt_max(&prevs)
         ))?;
     }
@@ -510,18 +516,26 @@ fn prove_claim(claim_name: &str, claim: &Claim, plan: &Plan) -> Result<(String, 
 
     for (ri, (r, limit)) in resource_depth_limits.iter().enumerate() {
         for (k, f) in plan.effects.iter().enumerate() {
+            let has_chain = f.after.iter().any(|(_, sel)| matches!(sel, Selection::Prev));
             let prevs: Vec<String> = f
                 .after
                 .iter()
+                .filter(|(_, sel)| !matches!(sel, Selection::Prev))
                 .map(|(parent, _)| {
                     let j = index_by_name[parent.as_str()];
                     format!("(ite (> c_{j} 0) dr_{ri}_{j} 0)")
                 })
                 .collect();
-            let step = u64::from(f.resource == *r);
+            let step_expr = if f.resource != *r {
+                "0".to_string()
+            } else if has_chain {
+                format!("c_{k}")
+            } else {
+                "1".to_string()
+            };
             z3.send(&format!("(declare-const dr_{ri}_{k} Int)"))?;
             z3.send(&format!(
-                "(assert (= dr_{ri}_{k} (ite (> c_{k} 0) (+ {step} {}) 0)))",
+                "(assert (= dr_{ri}_{k} (ite (> c_{k} 0) (+ {step_expr} {}) 0)))",
                 smt_max(&prevs)
             ))?;
         }
