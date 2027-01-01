@@ -7,13 +7,46 @@ use super::fault;
 
 /// The same-type operations that fault on overflow or a zero divisor. Both sides are the one type,
 /// so an untyped literal takes the other side's, as it does in the operator the call stands for.
-pub trait Checked {
+pub trait Checked: Sized {
     fn cadd(self, rhs: Self) -> Self;
     fn csub(self, rhs: Self) -> Self;
     fn cmul(self, rhs: Self) -> Self;
     fn cdiv(self, rhs: Self) -> Self;
     fn crem(self, rhs: Self) -> Self;
 }
+
+/// What may stand on the left of an operator: a number or a reference to one, as in Rust's own.
+pub trait Operand<Rhs> {
+    type Out: Checked;
+    fn both(self, rhs: Rhs) -> (Self::Out, Self::Out);
+}
+
+macro_rules! operands {
+    ($($t:ty),*) => {$(
+        impl Operand<$t> for $t {
+            type Out = $t;
+            #[inline(always)]
+            fn both(self, rhs: $t) -> ($t, $t) { (self, rhs) }
+        }
+        impl Operand<&$t> for $t {
+            type Out = $t;
+            #[inline(always)]
+            fn both(self, rhs: &$t) -> ($t, $t) { (self, rhs.clone()) }
+        }
+        impl Operand<$t> for &$t {
+            type Out = $t;
+            #[inline(always)]
+            fn both(self, rhs: $t) -> ($t, $t) { (self.clone(), rhs) }
+        }
+        impl Operand<&$t> for &$t {
+            type Out = $t;
+            #[inline(always)]
+            fn both(self, rhs: &$t) -> ($t, $t) { (self.clone(), rhs.clone()) }
+        }
+    )*};
+}
+
+operands!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64, crate::Int);
 
 /// A negation that faults on overflow, as an overflow check panics. Only the signed numbers have
 /// one: rustc refuses a `-` of an unsigned number, and then so does this.
@@ -34,27 +67,32 @@ pub trait CheckedShr<Rhs> {
 }
 
 #[inline(always)]
-pub fn add<T: Checked>(a: T, b: T) -> T {
+pub fn add<A: Operand<B>, B>(a: A, b: B) -> A::Out {
+    let (a, b) = a.both(b);
     a.cadd(b)
 }
 
 #[inline(always)]
-pub fn sub<T: Checked>(a: T, b: T) -> T {
+pub fn sub<A: Operand<B>, B>(a: A, b: B) -> A::Out {
+    let (a, b) = a.both(b);
     a.csub(b)
 }
 
 #[inline(always)]
-pub fn mul<T: Checked>(a: T, b: T) -> T {
+pub fn mul<A: Operand<B>, B>(a: A, b: B) -> A::Out {
+    let (a, b) = a.both(b);
     a.cmul(b)
 }
 
 #[inline(always)]
-pub fn div<T: Checked>(a: T, b: T) -> T {
+pub fn div<A: Operand<B>, B>(a: A, b: B) -> A::Out {
+    let (a, b) = a.both(b);
     a.cdiv(b)
 }
 
 #[inline(always)]
-pub fn rem<T: Checked>(a: T, b: T) -> T {
+pub fn rem<A: Operand<B>, B>(a: A, b: B) -> A::Out {
+    let (a, b) = a.both(b);
     a.crem(b)
 }
 

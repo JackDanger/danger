@@ -216,6 +216,19 @@ fn the_interpreter_writes_through_a_reference_to_a_whole_list() {
 }
 
 #[test]
+fn arithmetic_on_references_is_checked_as_on_numbers() {
+    let source = |last: &str| {
+        format!(
+            "fn total(all: &[u8; 3]) -> u8 {{ let mut sum = 0; for x in all.iter() {{ sum += x; }} sum }}\nshared m: Mutex<[u8; 3]> = [1, 2, {last}];\nshared t: u8 = 0;\nproc a {{ lock g = m {{ let found: Option<usize> = g.iter().position(|&x| x + 1 == 3); let most: Option<u8> = g.iter().map(|x| x - 1).max(); assert!(found == Some(1) && most == Some({last} - 1)); store t = total(&g); }} }}\ninvariant ok: !a.done() || t == 7;\n"
+        )
+    };
+    let (code, text) = run(&["check", scratch("references.dg", &source("4")).to_str().unwrap()]);
+    assert_eq!(code, 0, "{text}");
+    let (code, text) = run(&["check", scratch("references_over.dg", &source("254")).to_str().unwrap()]);
+    assert!(code != 0 && text.contains("attempt to add with overflow"), "{code} {text}");
+}
+
+#[test]
 fn a_deadline_that_passes_while_the_waiter_is_awake_ends_its_next_wait() {
     // Before the fix the waiter went back to sleep without its timer: a deadlock.
     expectations_hold("deadline.dg");

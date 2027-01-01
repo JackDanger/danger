@@ -3,8 +3,9 @@
 //! compiled by Rattle. Anything the parser of `formal::control::syntax` does not take, or this
 //! printer does not give back, is rendered as it always was.
 
-use crate::formal::control::syntax::{Block, Expr, ExprKind, Item, LoopSpec, Pattern, MUTABLY};
-use crate::lexer::{render, Token};
+use crate::formal::control::syntax::{number, quoted, Block, Expr, ExprKind, Item, LoopSpec, Pattern, MUTABLY};
+use crate::lexer::{lex, render, Kind, Token};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 /// The expression `tokens` with checked arithmetic, or None where it is not understood, in which
@@ -15,7 +16,7 @@ pub fn checked(tokens: &[Token], line: u32) -> Option<String> {
     }
     let expr = crate::formal::control::syntax::expression(tokens, line).ok()?;
     let mut out = String::new();
-    emit(&expr, &mut out).then_some(out)
+    (emit(&expr, &mut out) && keeps(tokens, &out)).then_some(out)
 }
 
 /// The same for several statements, with checked arithmetic, bare where a block of them would
@@ -26,10 +27,35 @@ pub fn checked_block(tokens: &[Token], line: u32) -> Option<String> {
     }
     let block = crate::formal::control::syntax::statements(tokens, line).ok()?;
     let mut out = String::new();
-    if !emit_block(&block, &mut out, true) {
+    if !emit_block(&block, &mut out, true) || !keeps(tokens, &out) {
         return None;
     }
     Some(out.strip_prefix("{ ").and_then(|s| s.strip_suffix('}')).map(str::to_owned).unwrap_or(out))
+}
+
+/// Whether `out` has every name, literal, reference and range of `tokens`. The parser reads for a proof, which needs no
+/// `&` or `mut` in a pattern and leaves out a statement that is for another target; the checker needs them all.
+fn keeps(tokens: &[Token], out: &str) -> bool {
+    fn count(tokens: &[Token]) -> Option<BTreeMap<String, usize>> {
+        let mut all = BTreeMap::new();
+        for t in tokens {
+            let name = match t.kind {
+                // What stands for these says the same.
+                Kind::Ident if matches!(t.text.as_str(), "assert" | "panic" | "unreachable") => continue,
+                Kind::Literal if t.text.starts_with('"') => format!("{:?}", quoted(&t.text)?),
+                Kind::Literal => match number(&t.text) {
+                    Some((value, suffix)) => format!("{value}{}", suffix.unwrap_or_default()),
+                    None => t.text.clone(),
+                },
+                Kind::Punct if !matches!(t.text.as_str(), "&" | ".." | "..=" | "#" | "?") => continue,
+                _ => t.text.clone(),
+            };
+            *all.entry(name).or_insert(0) += 1;
+        }
+        Some(all)
+    }
+    let Some((wanted, given)) = lex(out).ok().and_then(|out| Some((count(tokens)?, count(&out)?))) else { return false };
+    wanted.iter().all(|(name, n)| given.get(name).is_some_and(|m| m >= n))
 }
 
 /// `tokens` with checked arithmetic where understood, else rendered as they are.
@@ -60,6 +86,16 @@ fn mark(line: u32, out: &mut String) {
             out.push_str(&crate::lexer::line_mark(line));
         }
     });
+}
+
+/// Whether nothing in `e` has a type of its own.
+fn untyped(e: &Expr) -> bool {
+    match &*e.kind {
+        ExprKind::Int(_, suffix) => suffix.is_none(),
+        ExprKind::Unary('-', e) => untyped(e),
+        ExprKind::Binary(op, a, b) => matches!(op.as_str(), "+" | "-" | "*" | "/" | "%") && untyped(a) && untyped(b),
+        _ => false,
+    }
 }
 
 fn emit(e: &Expr, out: &mut String) -> bool {
@@ -114,6 +150,14 @@ fn emit(e: &Expr, out: &mut String) -> bool {
             // right, and rustc will not pick one (`1 << m` would be ambiguous). Written out as it
             // is, the shift infers from where its value goes, as it always did.
             "<<" | ">>" if matches!(&*a.kind, ExprKind::Int(_, None)) => {
+                out.push('(');
+                emit(a, out);
+                write!(out, " {op} ").unwrap();
+                emit(b, out);
+                out.push(')');
+            }
+            // So does what is all literals: nothing that it is given to says its type through a call.
+            "+" | "-" | "*" | "/" | "%" if untyped(a) && untyped(b) => {
                 out.push('(');
                 emit(a, out);
                 write!(out, " {op} ").unwrap();
@@ -236,9 +280,15 @@ fn emit(e: &Expr, out: &mut String) -> bool {
         }
         ExprKind::Range(from, to, inclusive) => {
             out.push('(');
-            emit(from, out);
+            // An end that is not written reads as `()`, which no range has.
+            let is_open = |e: &Expr| matches!(&*e.kind, ExprKind::Tuple(items) if items.is_empty());
+            if !is_open(from) {
+                emit(from, out);
+            }
             out.push_str(if *inclusive { "..=" } else { ".." });
-            emit(to, out);
+            if !is_open(to) {
+                emit(to, out);
+            }
             out.push(')');
         }
         ExprKind::Closure(name, body) => {
@@ -289,8 +339,6 @@ fn emit(e: &Expr, out: &mut String) -> bool {
     true
 }
 
-/// An assignment. A compound one names its place once, as Rust evaluates it: first the place,
-/// then the value, then the store. A plain name is read twice instead, which is the same.
 /// An `assert!` with its condition checked, or false where its body is not one condition, so the
 /// caller emits it as it was. What it says is the message a failed assert carries.
 fn assert_macro(name: &str, body: &[Token], out: &mut String) -> bool {
@@ -323,6 +371,8 @@ fn assert_macro(name: &str, body: &[Token], out: &mut String) -> bool {
     true
 }
 
+/// An assignment. A compound one names its place once, as Rust evaluates it: first the place,
+/// then the value, then the store. A plain name is read twice instead, which is the same.
 fn emit_assign(op: &str, a: &Expr, b: &Expr, out: &mut String) {
     let checked = matches!(op, "+" | "-" | "*" | "/" | "%" | "<<" | ">>") && !matches!(&*a.kind, ExprKind::Name(_));
     if checked {
@@ -573,6 +623,13 @@ mod tests {
         assert_eq!(run("x == 0 || sent(M::A)"), "((x == 0) || sent(M::A))");
         assert_eq!(run("v"), "v");
         assert_eq!(run("q[(w0 * 3 + k) as usize]"), "q[(::danger_rt::check::ops::add(::danger_rt::check::ops::mul(w0, 3), k) as usize)]");
+        // What the parser leaves out stays as it is written.
+        for text in ["in_queue.iter().position(|&x| x + 1 == v)", "all.map(|(mut a, b)| a + b)", "match m { M::A { x, .. } => x + 1 }", "b\"ab\"[i + 1]", "{ #[cfg(none)] f(a + 1); b }"] {
+            assert!(!run(text).contains("ops::"), "{text}: {}", run(text));
+        }
+        assert_eq!(run("&mut g[..]"), "&mut (g[(..)])");
+        assert_eq!(run("&g[a + 1..]"), "&(g[(::danger_rt::check::ops::add(a, 1)..)])");
+        assert_eq!(run("0xff - 1_0 * 2"), "(255 - (10 * 2))");
         let block = |text: &str| {
             let tokens = crate::lexer::lex(text).unwrap();
             super::checked_block_or_raw(&tokens)
