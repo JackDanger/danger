@@ -324,7 +324,6 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
         }
     }
     let overflows = if unwrapped { [Overflow::Excluded, Overflow::Wraps] } else { [Overflow::Wraps, Overflow::Excluded] };
-    let mut tired = false;
     let mut turns: Vec<_> = turns.into_iter().filter_map(|(pinned, arbitrary)| Some((each(program, property, promise, &pinned, arbitrary)?, pinned))).collect();
     // The turn that holds the most sizes asks the least. It goes second, and what fails there fails in the others too.
     let most = turns.iter().map(|(_, pinned)| pinned.len()).max();
@@ -332,39 +331,58 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
         turns[1..=easiest].rotate_right(1);
     }
     let more = turns.len() > 2;
-    let mut kept = None;
-    'turns: for (n, (promises, pinned)) in turns.iter().enumerate() {
-        for (k, overflow) in overflows.into_iter().enumerate() {
-            // It rests on less than the one before, which failed.
-            if k == 1 && overflow == Overflow::Wraps {
-                continue;
-            }
-            let modes: &[bool] = if !all.helpers.is_empty() || seeds.is_some() || goals.len() > 1 { &[true, false] } else { &[false] };
-            for &lean in modes {
-                // One that spent all of it seldom leaves anything to those after it.
-                let turn_meter = Meter::new(super::solver::scale(if tired && !lean { MOST / TIRED } else { MOST }), all.guard);
-                let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (overflow, lean), seeds, &turn_meter)).collect();
-                match found {
-                    Ok(found) if n == 1 && more => {
-                        kept = Some(found);
-                        continue 'turns;
+    let modes: &[bool] = if !all.helpers.is_empty() || seeds.is_some() || goals.len() > 1 { &[true, false] } else { &[false] };
+    let now = |all: &mut Attempts<'_, '_>| {
+        let (mut kept, mut tired) = (None, false);
+        'turns: for (n, (promises, pinned)) in turns.iter().enumerate() {
+            for (k, overflow) in overflows.into_iter().enumerate() {
+                // It rests on less than the one before, which failed.
+                if k == 1 && overflow == Overflow::Wraps {
+                    continue;
+                }
+                for &lean in modes {
+                    // One that spent all of it seldom leaves anything to those after it.
+                    let turn_meter = Meter::new(super::solver::scale(if tired && !lean { MOST / TIRED } else { MOST }), all.guard);
+                    let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (overflow, lean), seeds, &turn_meter)).collect();
+                    match found {
+                        Ok(found) if n == 1 && more => {
+                            kept = Some(found);
+                            continue 'turns;
+                        }
+                        Ok(found) => return Ok(together(found, property, program)),
+                        Err(Halt::Failed(_)) => {}
+                        Err(Halt::Work) if kept.is_some() => break 'turns,
+                        Err(Halt::Work) => tired = true,
+                        Err(halt) => return Err(halt),
                     }
-                    Ok(found) => return Ok(together(found, property, program)),
-                    Err(Halt::Failed(_)) => {}
-                    Err(Halt::Work) if kept.is_some() => break 'turns,
-                    Err(Halt::Work) => tired = true,
-                    Err(halt) => return Err(halt),
                 }
             }
+            if n == 1 {
+                break;
+            }
         }
-        if n == 1 {
-            break;
+        if let Some(found) = kept {
+            return Ok(together(found, property, program));
         }
+        if tired { Err(Halt::Work) } else { Ok(None) }
+    };
+    // The first turn mostly takes long to fail, and what the others come to does not depend on it. The one that holds the
+    // most goes before any that holds less.
+    let ahead = |own: Attempts<'_, '_>| {
+        for (promises, pinned) in turns.iter().skip(1) {
+            let proved = overflows.into_iter().take(if unwrapped { 1 } else { 2 }).any(|overflow| {
+                let meter = Meter::new(super::solver::scale(MOST), own.guard);
+                promises.iter().all(|promise| shown(&own, &goals, promise, pinned, (overflow, modes[0]), seeds, &meter).is_ok())
+            });
+            if !proved {
+                return;
+            }
+        }
+    };
+    if turns.len() < 2 || all.job.shared.is_none() {
+        return now(&mut all.clone());
     }
-    if let Some(found) = kept {
-        return Ok(together(found, property, program));
-    }
-    if tired { Err(Halt::Work) } else { Ok(None) }
+    super::meanwhile(&mut all.clone(), now, ahead)
 }
 
 /// What proves the last of `goals`, a promise. A claim that does not hold on its own steps says
