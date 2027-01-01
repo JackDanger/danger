@@ -1,0 +1,141 @@
+ENGINE QUICK-WIN 4 — overlap claim-judging with expansion: share-side settlement
+Branch: main (~/danger), base 49a8672d8 (origin tip at task start). Date: 2027-01-01.
+Before worktree: /tmp/danger-qw4-base @ 49a8672d8 (identical-counts gate).
+
+NOTE (upstream): the five postgres models did not COMPILE at the task's first
+tip (e75e8bcd1): since a4d0700c3 (QW3) a model's arithmetic goes through
+check::ops generics, and `(if .. {1} else {0}) <= u64_place` no longer unified
+its literals ("can't compare `i32` with `u64`", fastpath/deadlock). origin
+landed the fix mid-task — 49a8672d8 "check: a model's arithmetic finds the
+type of its literals again" — found via termag-overlap; rebased onto it, no
+model edits needed.
+
+== Design (design-first, as tasked) ==
+
+Today a worker that expands a share already answers every claim about each
+successor it makes (`judge`, the `Judged` bitmap), and the deciding thread
+trusts it: an admitted state whose `judged.clean(asked)` is true is never
+re-asked. Three gaps kept claim-judging on the deciding thread's serial path:
+
+1. The 64-invariant ceiling. `Judged` was one word per bitmap, so
+   `Explorer::judges()` refused thread-side judging outright for a model with
+   more than 64 invariants (`claims()` returned None) — every invariant of
+   every admitted state was then re-asked serially in `decide`
+   (`ask_invariants`). The liveness sides bitmap had the same ceiling
+   (`sides_fit`: 2*|properties| + |persistence| <= 64), and past it every
+   admitted state kept its whole state box (`Hand::states`) and was re-asked
+   serially via `record_properties`.
+2. Decide-local expansions never judged. `expand_here` (search start, states
+   the flow cannot serve, wide-state `rest` continuations) and
+   `expand_remaining` (the POR cycle proviso's re-open) passed `claims: None`;
+   every state admitted from those events took the serial re-walk, and their
+   successors' antecedent witnesses were asked one admission at a time instead
+   of with the expansion.
+3. Witness noting for locally-expanded states (`Expansion.saw`) was hard-wired
+   to 0, which was only right because nothing was witnessed there.
+
+The change moves settlement wholly to the expansion side; `decide` keeps only
+what must be sequential: admission and storage, failure arbitration (a broken
+or panicking claim's trace and record), and the liveness graph.
+
+- `Bits`: a claim bitmap of one inline word, spilling to a boxed slice past
+  64 bits. `Judged.holds/answered` and the liveness `sides` use it; the
+  64-invariant ceiling (`judges()`) and the sides ceiling (`sides_fit`,
+  `Hand::states`, and the state-keeping it forced) are gone. `claims()` is
+  built for every model.
+- `Claims::ask(witnessed)` factors the `Ask` borrow; `expand_here` and
+  `expand_remaining` take `Option<Ask>`; `decide` passes its claims (built
+  once per search), the sharded search passes None (it arbitrates every claim
+  itself today; byte-identical behavior there).
+- `Expansion.saw` records the real end of the witness log for decide-local
+  expansions, and each `rest`/reduced re-expansion notes its new witness range
+  before its events are decided.
+- Symmetry: thread-side judging under `--symmetry` (relabelings answered by
+  the expanding thread, 2d1d5e517) is kept on every path — nothing about the
+  settlement keys on `Symmetry::is_none()`, and `Claims::ask` says so.
+
+Soundness. The bitmaps stay advisory: `decide` evaluates `clean` against its
+own authoritative `asked_invariants`, and any claim the thread did not settle
+(panic, a relabeling that refused) reads as not-clean and is re-asked in
+`decide` exactly as today. With no symmetry the set of witnessed antecedents
+over a full run is unchanged: every admitted state was already witnessed
+(share-side, or at admission when `judged` was None); now the same states are
+witnessed at expansion. Under symmetry the decide-local path now witnesses
+relabelings as the share path always has — a strict superset fix, never a
+regression (a guard seen more is never untriggered). State admission, order
+and storage are untouched, so state counts are unchanged.
+
+== Change (files) ==
+
+- crates/danger-rt/src/check.rs: `Bits` (+`Judged` on it), `judge`/`sides`/
+  `record_sides` widened past one word; `sides_fit` and `judges()` deleted;
+  `Claims::ask`; `Common::claims` always builds; `Common.states/here` and the
+  `Hand::states` of the local expansions no longer carry the sides ceiling;
+  `expand_here`/`expand_remaining` take the claims; `decide` takes the claims
+  and settles the locally-expanded states' `saw`; the `rest`/reduced
+  continuations judge and note their witnesses; the admit block destructures
+  `Judged` once (`clean`/`allowed`/`sides`).
+- crates/danger-rt/src/check/shard.rs: the sharded search passes None
+  (unchanged behavior).
+- crates/danger-rt/src/check/tests.rs: `WideClaimsModel` — 70 invariants
+  (claim 69 breaks in the second word of the bitmap) and 33 leads_to
+  properties (66 sides bits); PASS and FAIL verdicts.
+
+== Gates ==
+
+(1) cargo test --release -p dangerc -p danger-rt --no-fail-fast (pinned z3
+    on PATH), final tree: 57 suites, 1760 passed, 0 failed
+    (/tmp/qw4-tests.log). tests::lifeline ran 1539 s: its four `danger check
+    slow.dg` processes serialize on one build lock while the gate runs of (2)
+    saturated the box; the suite finished ok once the gates were done (a load
+    flake, not this change: the stuck parent answered SIGKILL and its checker
+    ended within the asserted second).
+
+(2) Five model gates, before (/tmp/danger-qw4-base @ 49a8672d8) vs after
+    (final tree), DANGER_STATE_MEMORY_MB=8192 DANGER_PROVE_WORK=1000000000:
+                             before                 after
+    fastpath    --prove      PASS 55,964 17/17     PASS 55,964 17/17
+    releaseprocess --prove   PASS 154,099 17/17    PASS 154,099 17/17
+    deadlock --allow-slow    PASS 600,328 21/21    PASS 600,328 21/21
+    group   --allow-slow     PASS 8,077,736 24/24  PASS 8,077,736 24/24
+    lmgr    --allow-slow     PASS 8,077,736 23/23  PASS 8,077,736 23/23
+    Identical counts on all five, and identical to the QW3 pushed tree's
+    counts (the upstream tip's compiler did not move them this time).
+
+(3) Prove tier on the small model unchanged: fastpath --prove PASS, 55,964
+    states, 17 of 17 claims settled, before and after.
+
+(4) Matched-cap tuplelock floor (DANGER_CHECK_THREADS=4, -- --max-states
+    666667, interleaved after/before, load-gated at <=8;
+    port/logs/engine-contention-qw4{after,base}.raw):
+    after  (branch): 583,771 / 565,931 / 617,856 states/s
+    before (base):   524,521 / 604,960 / 551,420 states/s
+    Floor 453,000 states/s: PASS on every run, at parity with base. (Runs
+    taken while the test suite ran read 21k-452k on both sides and were
+    discarded; engine-contention-qw4*.loaded.raw.)
+
+(5) Scaling evidence, postgres_group.dg (8,077,736 states > 1M),
+    DANGER_CHECK_THREADS=1/2/4, interleaved rounds on the shared box
+    (/tmp/qw4-scaling2.txt), wall seconds:
+    threads=1: after 28.28 / 27.95   base 31.68 / 28.16
+    threads=2: after 15.91 / 15.30   base 14.71 / 14.86
+    threads=4: after 12.02 / 12.68   base 12.19 / 12.77
+    user time is 26.3-28.0 s on every run of both trees — the branch does no
+    more work per state than the base, and thread scaling is intact
+    (t1->t2 1.79x, t1->t4 2.27x after; 2.15x/2.60x base). An earlier
+    non-interleaved round read after 46.8/29.4/23.7 vs base 38.5/15.8/14.4 —
+    pure fleet-load skew (user times were identical); the interleaved rounds
+    above are the record.
+
+== New regression coverage ==
+
+check::tests::claims_wider_than_a_word_are_judged_where_the_step_is_made:
+70 invariants (claim 69 breaks in the second word of the bitmap) and 33
+leads_to properties (66 sides bits) — PASS and FAIL verdicts, exercising
+Bits::Many on both bitmaps. The pre-existing
+worker_judging_under_symmetry_catches_asymmetric_violation keeps the
+--symmetry thread-side judging pinned (FAIL with and without symmetry).
+
+== Commits / push ==
+
+(pending)

@@ -213,6 +213,11 @@ Where one does not hold yet, the gap is a request below.
   state, unfinished. Done when it finishes in minutes on 8 cores, with reduction or a smaller model.
 - **Check liveness of shape-mod pl.dg.** `lc/pl.dg` (the default scenario) with its `settles` claims
   does not finish in 2M states. Done when it finishes in minutes: the liveness benchmark beside the safety ones.
+- **Shares re-ask claims the search has already settled.** Every expanding thread asks every
+  invariant of each successor it makes; a claim `decide` has retired (broken or panicking,
+  `asked_invariants`) is still asked and only its verdict use is skipped. Done when the shares read
+  the settled set (a stale read may only re-ask) and a model whose claim fails early stops paying
+  for it on every later state.
 
 - **The MIR explorer checks the MIR that `--lib --backend llvm` ships.** The archive names the MIR it
   was compiled from (`.danger.mir`), but the MIR explorer's `rattle mir --danger-model` refuses

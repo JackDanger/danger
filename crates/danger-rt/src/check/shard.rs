@@ -977,7 +977,8 @@ pub(super) fn run<M: Model>(ex: &mut Explorer<M>, options: &Options) -> io::Resu
                 loop {
                     steps.events.clear();
                     steps.saw.clear();
-                    rest = ex.expand_here(&here, rest.take(), &mut steps).0;
+                    // A shard asks every claim of the states it admits itself.
+                    rest = ex.expand_here(&here, rest.take(), &mut steps, None).0;
                     for event in steps.events.drain(..).flatten() {
                         let super::Event {
                             pid,

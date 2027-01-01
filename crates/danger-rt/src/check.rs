@@ -1229,7 +1229,6 @@ struct Common<S> {
     raw: bool,
     states: bool,
     here: bool,
-    judges: bool,
     live: bool,
     witnessed: Arc<Witnessed>,
     diverged: Diverged,
@@ -1246,10 +1245,27 @@ struct Claims<S> {
     constraints: Vec<Invariant<S>>,
 }
 
+impl<S> Claims<S> {
+    /// What a thread asks of each step, borrowed from these claims. Under `--symmetry` the asking
+    /// stays with the threads: a claim that a relabeling can break is asked of every relabeling.
+    fn ask<'a>(&'a self, witnessed: &'a Witnessed) -> Ask<'a, S> {
+        Ask {
+            invariants: &self.invariants,
+            refinements: &self.refinements,
+            properties: &self.properties,
+            persistence: &self.persistence,
+            antecedents: &self.antecedents,
+            transition_antecedents: &self.transition_antecedents,
+            witnessed,
+        }
+    }
+}
+
 impl<S> Common<S> {
+    /// The claims each expanding thread settles about the states it makes, however many there are.
     fn claims<M: Model<State = S>>(&self) -> Option<Claims<S>> {
         let (properties, persistence) = if self.live { (M::properties(), M::persistence()) } else { Default::default() };
-        self.judges.then(|| Claims {
+        Some(Claims {
             invariants: M::invariants(),
             refinements: M::refinements(),
             properties,
@@ -1261,15 +1277,7 @@ impl<S> Common<S> {
     }
 
     fn expand<M: Model<State = S>>(&self, claims: Option<&Claims<S>>, room: &mut tree::Room, Sent(mut share): Sent<Share<S>>) -> Sent<Share<S>> {
-        let ask = claims.map(|all| Ask {
-            invariants: &all.invariants,
-            refinements: &all.refinements,
-            properties: &all.properties,
-            persistence: &all.persistence,
-            antecedents: &all.antecedents,
-            transition_antecedents: &all.transition_antecedents,
-            witnessed: &self.witnessed,
-        });
+        let ask = claims.map(|all| all.ask(&self.witnessed));
         share.states.clear();
         share.steps.clear();
         if share.root_count > 0 {
@@ -1503,24 +1511,56 @@ impl<S> Clone for Ask<'_, S> {
 
 impl<S> Copy for Ask<'_, S> {}
 
+/// A bitmap of as many claims as a model makes: one word while they fit, more on the heap past
+/// sixty-four, so no number of invariants or property sides keeps a claim off the shares.
+#[derive(Clone)]
+pub(crate) enum Bits {
+    One(u64),
+    Many(Box<[u64]>),
+}
+
+impl Bits {
+    /// Zero bits, wide enough for the `count` of them.
+    fn zero(count: usize) -> Self {
+        if count <= 64 { Bits::One(0) } else { Bits::Many(vec![0; count.div_ceil(64)].into_boxed_slice()) }
+    }
+
+    /// Sets bit `k`, which the `count` given to `zero` covers.
+    #[inline]
+    fn set(&mut self, k: usize) {
+        match self {
+            Bits::One(word) => *word |= 1 << k,
+            Bits::Many(words) => words[k / 64] |= 1 << (k % 64),
+        }
+    }
+
+    #[inline]
+    fn get(&self, k: usize) -> bool {
+        match self {
+            Bits::One(word) => word >> k & 1 == 1,
+            Bits::Many(words) => words[k / 64] >> (k % 64) & 1 == 1,
+        }
+    }
+}
+
 /// What the invariants say of a state: which hold, and which answered instead of panicking. And
 /// whether every refinement and transition allows the step to it.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Judged {
     allowed: bool,
     /// What `sides` gives for a state that may be new.
-    sides: Option<u64>,
-    holds: u64,
-    answered: u64,
+    sides: Option<Bits>,
+    holds: Bits,
+    answered: Bits,
 }
 
 impl Judged {
     /// Whether asking the invariants again, as the search does, would find nothing.
-    fn clean(self, asked: &[Asked]) -> bool {
+    fn clean(&self, asked: &[Asked]) -> bool {
         asked.iter().enumerate().all(|(k, asked)| match asked {
             Asked::Nothing => true,
-            Asked::Panics => self.answered >> k & 1 == 1,
-            Asked::All => self.holds >> k & 1 == 1,
+            Asked::Panics => self.answered.get(k),
+            Asked::All => self.holds.get(k),
         })
     }
 }
@@ -1542,12 +1582,14 @@ fn check_refinements<M: Model>(refinements: &[Box<dyn Refinement<M::State>>], sy
 
 fn judge<M: Model>(claims: Ask<'_, M::State>, symmetry: &Symmetry, state: &M::State, may_be_new: bool, allowed: bool) -> Judged {
     let sides = if may_be_new { sides(claims.properties, claims.persistence, state) } else { None };
-    let mut judged = Judged { allowed, sides, holds: 0, answered: 0 };
+    let mut judged = Judged { allowed, sides, holds: Bits::zero(claims.invariants.len()), answered: Bits::zero(claims.invariants.len()) };
     for (k, invariant) in claims.invariants.iter().enumerate() {
         if symmetry.is_none() || !M::tells_apart(&invariant.name) {
             if let Ok(holds) = ask("invariant", &invariant.name, || (invariant.holds)(state)) {
-                judged.answered |= 1 << k;
-                judged.holds |= u64::from(holds) << k;
+                judged.answered.set(k);
+                if holds {
+                    judged.holds.set(k);
+                }
             }
         } else {
             let res = symmetry.relabelings::<M, _>(&[state], |perm| {
@@ -1560,11 +1602,11 @@ fn judge<M: Model>(claims: Ask<'_, M::State>, symmetry: &Symmetry, state: &M::St
             });
             match res {
                 None => {
-                    judged.answered |= 1 << k;
-                    judged.holds |= 1 << k;
+                    judged.answered.set(k);
+                    judged.holds.set(k);
                 }
                 Some(Ok(false)) => {
-                    judged.answered |= 1 << k;
+                    judged.answered.set(k);
                 }
                 Some(Err(_)) | Some(Ok(true)) => {}
             }
@@ -1573,20 +1615,18 @@ fn judge<M: Model>(claims: Ask<'_, M::State>, symmetry: &Symmetry, state: &M::St
     judged
 }
 
-/// Whether both sides of every property fit a word, as [`sides`] writes them.
-fn sides_fit(properties: usize, persistence: usize) -> bool {
-    2 * properties + persistence <= 64
-}
-
 /// Both sides of each property in a state, and then what is to hold for ever, from the low bit up.
-/// None if one of them panics, or if there are too many.
-fn sides<S>(properties: &[LeadsTo<S>], persistence: &[Invariant<S>], state: &S) -> Option<u64> {
-    if !sides_fit(properties.len(), persistence.len()) {
-        return None;
-    }
+/// None if one of them panics.
+fn sides<S>(properties: &[LeadsTo<S>], persistence: &[Invariant<S>], state: &S) -> Option<Bits> {
     let both = properties.iter().flat_map(|property| [(&property.name, &property.p), (&property.name, &property.q)]);
     let all = both.chain(persistence.iter().map(|property| (&property.name, &property.holds)));
-    all.enumerate().try_fold(0, |bits, (k, (name, holds))| Some(bits | u64::from(ask("property", name, || holds(state)).ok()?) << k))
+    let mut words = Bits::zero(2 * properties.len() + persistence.len());
+    for (k, (name, holds)) in all.enumerate() {
+        if ask("property", name, || holds(state)).ok()? {
+            words.set(k);
+        }
+    }
+    Some(words)
 }
 
 pub(crate) struct Event<S> {
@@ -2166,23 +2206,21 @@ impl<M: Model> Explorer<M> {
             por: self.por.clone(),
             processes: self.processes,
             raw: (!self.symmetry.is_none() || M::has_normal()) && !self.refinements.is_empty(),
-            states: !sides_fit(self.properties.len(), self.persistence.len()),
-            here: !(self.constraints.is_empty() && self.refinements.is_empty() || self.judges()),
-            judges: self.judges(),
+            // The sides of every property fit a bitmap of any width, so the shares need no states
+            // for them, and the states themselves stay where the tree and the log have them: the
+            // thread that decides reads one only where a claim of it needs one.
+            states: false,
+            here: false,
             live: self.liveness.is_some(),
             witnessed: Arc::clone(&self.witnessed),
             diverged: Arc::clone(&self.diverged),
         }
     }
 
-    /// Whether the threads that take the steps ask the claims of them (including under `--symmetry`).
-    fn judges(&self) -> bool {
-        self.invariants.len() <= 64
-    }
-
     /// The steps of a state without a tree, or the next steps of one wider than `WIDE`, taken in this
-    /// thread.
-    fn expand_here(&self, state: &M::State, from: Option<Rest>, steps: &mut Steps<M::State>) -> (Option<Rest>, u64) {
+    /// thread. The claims the shares settle are settled here too, so a state admitted from these
+    /// steps needs no claim asked again; the sharded search, which asks its claims itself, passes None.
+    fn expand_here(&self, state: &M::State, from: Option<Rest>, steps: &mut Steps<M::State>, claims: Option<Ask<'_, M::State>>) -> (Option<Rest>, u64) {
         let mut room = tree::Room::default();
         let mut tree = self.rows.as_ref().map(|kept| kept.tree.reading(&mut room));
         let hand = Hand {
@@ -2191,13 +2229,13 @@ impl<M: Model> Explorer<M> {
             por: self.por.as_ref(),
             processes: self.processes,
             raw: (!self.symmetry.is_none() || M::has_normal()) && !self.refinements.is_empty(),
-            states: !sides_fit(self.properties.len(), self.persistence.len()),
+            states: false,
         };
-        expand::<M>(state, None, &hand, (None, tree.as_mut()), from, u64::MAX, steps)
+        expand::<M>(state, None, &hand, (claims, tree.as_mut()), from, u64::MAX, steps)
     }
 
     /// Expands the processes omitted by a reduced stubborn set when the cycle proviso triggers.
-    fn expand_remaining(&self, state: &M::State, skip_mask: u64, steps: &mut Steps<M::State>) -> Option<Rest> {
+    fn expand_remaining(&self, state: &M::State, skip_mask: u64, steps: &mut Steps<M::State>, claims: Option<Ask<'_, M::State>>) -> Option<Rest> {
         let mut room = tree::Room::default();
         let mut tree = self.rows.as_ref().map(|kept| kept.tree.reading(&mut room));
         let hand = Hand {
@@ -2206,9 +2244,9 @@ impl<M: Model> Explorer<M> {
             por: None,
             processes: self.processes,
             raw: (!self.symmetry.is_none() || M::has_normal()) && !self.refinements.is_empty(),
-            states: !sides_fit(self.properties.len(), self.persistence.len()),
+            states: false,
         };
-        expand::<M>(state, None, &hand, (None, tree.as_mut()), None, !skip_mask, steps).0
+        expand::<M>(state, None, &hand, (claims, tree.as_mut()), None, !skip_mask, steps).0
     }
 
     /// The next states to hand out, from `first` on: from the row tree while available, or else as cloned
@@ -2337,16 +2375,15 @@ impl<M: Model> Explorer<M> {
     }
 
     /// The same, from what a thread found with [`sides`].
-    fn record_sides(&mut self, sides: u64) {
+    fn record_sides(&mut self, sides: &Bits) {
         let Some(live) = &mut self.liveness else { return };
         let n = live.p.len();
-        let bit = |k: usize| sides >> k & 1 == 1;
         for k in 0..n {
-            live.p[k].push(bit(2 * k));
-            live.q[k].push(bit(2 * k + 1));
+            live.p[k].push(sides.get(2 * k));
+            live.q[k].push(sides.get(2 * k + 1));
         }
         for (k, flags) in live.persistent.iter_mut().enumerate() {
-            flags.push(bit(2 * n + k));
+            flags.push(sides.get(2 * n + k));
         }
     }
 
@@ -2654,14 +2691,15 @@ impl<M: Model> Explorer<M> {
             };
             let mut room = tree::Room::default();
             memory::give_back_blocks_over(1 << 20);
-            self.decide(options, threads, &flow, &start, &mut |share| common.expand::<M>(claims.as_ref(), &mut room, share))
+            self.decide(options, threads, claims.as_ref(), &flow, &start, &mut |share| common.expand::<M>(claims.as_ref(), &mut room, share))
         })
     }
 
-    /// Decides every step in breadth-first order. `start` starts that many threads for `flow`, and
-    /// `expand` does what they do in this one.
+    /// Decides every step in breadth-first order: what the shares and the local expansions settled
+    /// is taken as settled, and this thread arbitrates only failures and the claims of whole runs.
+    /// `start` starts that many threads for `flow`, and `expand` does what they do in this one.
     fn decide(
-        &mut self, options: &Options, threads: usize, flow: &Shares<M::State>, start: &dyn Fn(usize), expand: &mut Expand<'_, M::State>,
+        &mut self, options: &Options, threads: usize, claims: Option<&Claims<M::State>>, flow: &Shares<M::State>, start: &dyn Fn(usize), expand: &mut Expand<'_, M::State>,
     ) -> io::Result<Verdict> {
         self.asked_invariants = vec![Asked::All; self.invariants.len()];
         self.asked_refinements = vec![Asked::All; self.refinements.len()];
@@ -2790,8 +2828,8 @@ impl<M: Model> Explorer<M> {
                     ready.first = current;
                     ready.states.clear();
                     ready.steps.clear();
-                    let (rest, reduced) = self.expand_here(&state, None, &mut ready.steps);
-                    ready.states.push(Expansion { state: Some(Box::new((*state).clone())), within: None, rest, reduced, events: ready.steps.events.len(), saw: 0 });
+                    let (rest, reduced) = self.expand_here(&state, None, &mut ready.steps, claims.map(|all| all.ask(&self.witnessed)));
+                    ready.states.push(Expansion { state: Some(Box::new((*state).clone())), within: None, rest, reduced, events: ready.steps.events.len(), saw: ready.steps.saw.len() });
                 }
             } else if tree_arc.as_ref().is_some_and(|t| t.writer_waiting()) {
                 tree_read = None;
@@ -2939,6 +2977,16 @@ impl<M: Model> Explorer<M> {
                             }
                             Ok(*self.state(id)? == *next)
                         })? };
+                        // What the expanding thread settled: whether asking the claims again would
+                        // find nothing, whether the step is allowed, and the property sides.
+                        let (clean, allowed, sides) = match judged {
+                            Some(judged) => {
+                                let clean = judged.clean(&self.asked_invariants);
+                                (clean, judged.allowed, judged.sides)
+                            }
+                            None => (false, false, None),
+                        };
+                        let sides = sides.filter(|_| self.liveness.is_some());
                         let target = match known {
                             Some(id) => {
                                 reopen = true;
@@ -2951,13 +2999,11 @@ impl<M: Model> Explorer<M> {
                                     return Ok(Verdict::Incomplete);
                                 }
                                 let id = self.admit(fp, fp2, current, pid, choice)?;
-                                let clean = judged.is_some_and(|judged| judged.clean(&self.asked_invariants));
-                                let sides = judged.and_then(|judged| judged.sides).filter(|_| self.liveness.is_some());
                                 if next.is_none() && (self.liveness.is_some() && sides.is_none() || !clean) {
                                     tree_read = None;
                                     next = Some(self.stepped(current, pid, choice)?);
                                 }
-                                if let Some(sides) = sides {
+                                if let Some(sides) = &sides {
                                     self.record_sides(sides);
                                 } else if let Some(next) = &next {
                                     if let Err(why) = self.record_properties(next) {
@@ -2980,7 +3026,7 @@ impl<M: Model> Explorer<M> {
                                 id
                             }
                         };
-                        if !self.refinements.is_empty() && !judged.is_some_and(|judged| judged.allowed) {
+                        if !self.refinements.is_empty() && !allowed {
                             tree_read = None;
                             if next.is_none() {
                                 next = Some(self.stepped(current, pid, choice)?);
@@ -3028,7 +3074,9 @@ impl<M: Model> Explorer<M> {
                     let _ = here!();
                     let state = Rc::clone(here.as_ref().expect("a wide state goes with its steps"));
                     ready.steps.events.truncate(end);
-                    rest = self.expand_here(&state, Some(more), &mut ready.steps).0;
+                    let saw_from = ready.steps.saw.len();
+                    rest = self.expand_here(&state, Some(more), &mut ready.steps, claims.map(|all| all.ask(&self.witnessed))).0;
+                    self.witnessed.note(&ready.steps.saw[saw_from..]);
                     turn = end..ready.steps.events.len();
                     continue;
                 }
@@ -3040,7 +3088,9 @@ impl<M: Model> Explorer<M> {
                     let _ = here!();
                     let state = Rc::clone(here.as_ref().expect("a reduced state goes with its steps"));
                     ready.steps.events.truncate(end);
-                    rest = self.expand_remaining(&state, skip, &mut ready.steps);
+                    let saw_from = ready.steps.saw.len();
+                    rest = self.expand_remaining(&state, skip, &mut ready.steps, claims.map(|all| all.ask(&self.witnessed)));
+                    self.witnessed.note(&ready.steps.saw[saw_from..]);
                     turn = end..ready.steps.events.len();
                     continue;
                 }

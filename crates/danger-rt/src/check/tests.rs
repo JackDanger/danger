@@ -463,6 +463,60 @@ fn worker_judging_under_symmetry_catches_asymmetric_violation() {
     assert!(matches!(run("nosym", false), Verdict::Fail));
 }
 
+/// More invariants than one word holds, and more property sides than one word holds: the shares
+/// judge them all, so a broken claim past the sixtieth is still caught where the step was made.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct WideClaimsModel<const BUG: bool>;
+
+impl<const BUG: bool> Model for WideClaimsModel<BUG> {
+    type State = u8;
+    fn init() -> Self::State { 0 }
+    fn processes(_: &Self::State) -> usize { 1 }
+    fn process_name(pid: usize) -> String { format!("p{pid}") }
+    fn is_daemon(_: usize) -> bool { false }
+    fn is_fair(_: usize) -> bool { true }
+    fn is_done(s: &Self::State, _: usize) -> bool { *s >= 3 }
+    fn step(s: &mut Self::State, _: usize, _: &mut Oracle) -> Status {
+        if *s >= 3 { return Status::Done; }
+        *s += 1;
+        Status::Ran
+    }
+    fn location(_: &Self::State, _: usize) -> String { String::new() }
+    fn describe(s: &Self::State) -> Vec<(String, String)> { vec![("s".into(), s.to_string())] }
+    fn invariants() -> Vec<Invariant<Self::State>> {
+        (0..70)
+            .map(|k| Invariant { name: format!("c{k}"), holds: Box::new(move |s: &u8| !BUG || k != 69 || *s < 3) as Box<dyn Fn(&u8) -> bool> })
+            .collect()
+    }
+    fn properties() -> Vec<LeadsTo<Self::State>> {
+        (0..33)
+            .map(|k| LeadsTo {
+                name: format!("g{k}"),
+                p: Box::new(|s: &u8| *s == 0) as Box<dyn Fn(&u8) -> bool>,
+                q: Box::new(|_: &u8| true) as Box<dyn Fn(&u8) -> bool>,
+                within: None,
+            })
+            .collect()
+    }
+    fn refinements() -> Vec<Box<dyn Refinement<Self::State>>> { Vec::new() }
+    fn rows() -> Option<rows::Rows<Self::State>> { Some(rows::Rows::of()) }
+}
+
+#[test]
+fn claims_wider_than_a_word_are_judged_where_the_step_is_made() {
+    let run = |name: &str, bug: bool| {
+        let options = Options::default();
+        if bug {
+            Explorer::<WideClaimsModel<true>>::new(name, &options, History::with_settings(16, std::path::PathBuf::new(), 0)).run(&options).unwrap()
+        } else {
+            Explorer::<WideClaimsModel<false>>::new(name, &options, History::with_settings(16, std::path::PathBuf::new(), 0)).run(&options).unwrap()
+        }
+    };
+    // The sixty-ninth invariant (the second word of the bitmap) breaks at state 3.
+    assert!(matches!(run("wide_bug", true), Verdict::Fail));
+    assert!(matches!(run("wide_ok", false), Verdict::Pass));
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct CyclicPorModel<const BUG: bool>;
 
