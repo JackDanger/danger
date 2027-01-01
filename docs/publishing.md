@@ -23,6 +23,13 @@ For end-user installation instructions, see [Install Danger](installation.md).
 - Ensure `cargo clippy --all-targets -- -D warnings` and `cargo test -p dangerc --bin danger` are green on `main`.
 - Ensure the intended version bump PR updates `version=` in `install.sh` and `-Version` in `install.ps1` (keeping the previous pinned `SHA256SUMS` guard intact for older `--version` installs).
 
+- Run every soundness check on the commit to release, and wait for it to pass. No release is made of a commit without that, or of one where any run failed: both workflows and `scripts/release.sh` ask [`scripts/require-soundness.sh`](../scripts/require-soundness.sh).
+  ```sh
+  gh workflow run soundness.yml --ref main
+  bash scripts/require-soundness.sh "$(git rev-parse origin/main)"
+  ```
+  For a commit that `main` has moved past, push the tag, run the checks with `--ref vX.Y.Z`, and then run the failed release run again.
+
 ### 2. Cut the release (one command)
 Push a version tag (or run `release.yml` via `workflow_dispatch`):
 ```sh

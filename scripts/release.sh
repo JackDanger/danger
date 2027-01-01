@@ -29,7 +29,8 @@ docs/aarch64-host.md describes, and the AArch64 archive has no proof kits: there
 programs and builds them with llvm, unproved. With --no-aarch64-rattle, the AArch64 archive has
 no toolchain at all, and there \`danger\` checks programs and builds them with rustc.
 
-Run it where the fork's trusted build and its proof kits are. Before it packs anything it checks
+Run it where the fork's trusted build and its proof kits are. It refuses a commit on which
+.github/workflows/soundness.yml hasn't passed. Before it packs anything it checks
 that both kits hold the same compiler, that the compiler has the model lowering and the explorer,
 and that Bazel's library is the one the debug kit proved. Unless --no-smoke, it then unpacks the
 x86-64 archive and checks that \`danger check\` fails examples/peterson.dg with the variant bug
@@ -60,7 +61,7 @@ done
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "error: --version takes a version such as 0.1.0, not \`$version\`" >&2; exit 2; }
 
 fail() { echo "release.sh: $*" >&2; exit 1; }
-for tool in cargo rustup sha256sum tar gzip; do
+for tool in cargo rustup sha256sum tar gzip gh; do
   command -v "$tool" > /dev/null || fail "needs $tool on PATH"
 done
 
@@ -77,6 +78,8 @@ crates=(core os access heap global alloc std)
 
 [ -z "$(git -C "$root" status --porcelain -- crates scripts examples Cargo.toml Cargo.lock)" ] \
   || fail "the Danger checkout has uncommitted changes under crates, scripts or examples; a release is built from a commit"
+"$root/scripts/require-soundness.sh" "$(git -C "$root" rev-parse HEAD)" >&2 \
+  || fail "a release is built only from a commit that has passed every soundness check"
 debug_kit=$(realpath "$proofs/current") release_kit=$(realpath "$proofs/current-release")
 for kit in "$debug_kit" "$release_kit"; do
   [ -s "$kit/linux_logic.list" ] && [ -x "$kit/rattle" ] || fail "no proof kit at $kit; make one with scripts/rattle-proof-kit.sh"
