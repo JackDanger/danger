@@ -351,6 +351,10 @@ Where one does not hold yet, the gap is a request below.
   the 3.3 are questions about the steps before the answer: most are first asked over integers, which give up at 100,000 units
   after 0.15 s, and the last waits for a second try with the room in a mailbox. Tried without gain: 5,000 to 30,000 units for the first try over
   integers, which makes `termination.dg` slower.
+  Since `6115759eb` what is likely to prove an answer is tried while the first try runs: `mpmc_queue.dg` 22 s to 16.6, and
+  `gzippy_ring.dg` 25 to 21. Since `1930b0351` a claim's questions wait for no other claim: `paxos.dg` 17 s to 10.8 on a busy machine.
+  What is left: in `two_phase_commit.dg` settling the guesses takes 6 s and what to save 2.5, one after the other, with 3 to 6
+  threads asking; in `termination.dg` the attempt at the built-in claims takes 13 s before the one at the answer starts its 8.
   Done when finding takes under 10 s and checking under 1 s on an idle machine.
 - **Say the same of a failed proof on a busy machine.** `prove --fresh` of `postgres_deadlock.dg` mostly says that `grant_mask_mirror`
   is not inductive across a step, and in one of six runs, beside two others, that a count could not be read. The verdict is the
