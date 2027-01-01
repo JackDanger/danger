@@ -302,7 +302,9 @@ fn host_forms_run_in_the_interpreter_and_agree_with_compiled() {
         assert!(!built_interp, "{name}: fell back to compiled checker instead of interpreting");
         let _ = std::fs::remove_dir_all(&base);
     }
+}
 
+#[test]
 fn a_request_that_may_fail_is_retried_with_its_identity() {
     expectations_hold("faults.dg");
     let file = scratch("faults.dg", &std::fs::read_to_string(fixture("faults.dg")).unwrap());
