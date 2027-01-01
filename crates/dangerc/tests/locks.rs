@@ -145,7 +145,7 @@ fn the_header_orders_the_mutexes_for_clang_and_excludes_them_from_blocking_calls
     let cpp = scratch("tsa.cpp", &source);
     let compile = |bad: bool| {
         let mut c = std::process::Command::new(clang);
-        c.args(["-std=c++20", "-fsyntax-only", "-Wthread-safety", "-Wthread-safety-beta", "-Werror"]).arg(&cpp);
+        c.args(["-std=c++20", "-fsyntax-only", "-Wthread-safety", "-Wthread-safety-beta", "-Wctad-maybe-unsupported", "-Werror"]).arg(&cpp);
         if bad {
             c.arg("-DBAD");
         }
@@ -291,7 +291,7 @@ fn the_guards_make_each_mutex_a_type_that_refuses_a_forbidden_order_or_effect_at
     let exe = cpp.with_extension("out");
     let compile = |bad: bool| {
         let mut c = std::process::Command::new(clang);
-        c.args(["-std=c++20", "-Wall", "-Wextra", "-Wthread-safety", "-Wthread-safety-beta", "-Werror"]).arg(&cpp);
+        c.args(["-std=c++20", "-Wall", "-Wextra", "-Wthread-safety", "-Wthread-safety-beta", "-Wctad-maybe-unsupported", "-Werror"]).arg(&cpp);
         if bad {
             c.args(["-DBAD", "-fsyntax-only"]);
         } else {
@@ -346,13 +346,13 @@ struct Table
     void good()
     {
         dl::Guard m(merge_mutex);
-        { std::lock_guard s(state_mutex); }
+        { std::lock_guard<decltype(state_mutex)> s(state_mutex); }
         s3_put();
-        { std::shared_lock s(state_mutex); }
+        { std::shared_lock<decltype(state_mutex)> s(state_mutex); }
     }
     void wait()
     {
-        std::unique_lock s(state_mutex);
+        std::unique_lock<decltype(state_mutex)> s(state_mutex);
         ready = true;
         cv.wait(s, [&] { return ready; });
     }
@@ -360,8 +360,8 @@ struct Table
     void order() { dl::Guard s(state_mutex); dl::Guard m(merge_mutex); }
     void put() { dl::Guard s(state_mutex); s3_put(); }
 #endif
-    void order_at_run_time() { std::lock_guard s(state_mutex); merge_mutex.lock(); merge_mutex.unlock(); }
-    void put_at_run_time() { std::lock_guard s(state_mutex); dl::blocking<Throwing>(dl::Effect::s3_put); }
+    void order_at_run_time() { std::lock_guard<decltype(state_mutex)> s(state_mutex); merge_mutex.lock(); merge_mutex.unlock(); }
+    void put_at_run_time() { std::lock_guard<decltype(state_mutex)> s(state_mutex); dl::blocking<Throwing>(dl::Effect::s3_put); }
 };
 static_assert(dl::mutex::state_mutex<Throwing>::level == 20);
 static_assert(!dl::may_hold_across(dl::Lock::state_mutex, dl::Effect::s3_put));

@@ -1314,6 +1314,10 @@ public:
 private:
     M & mutex;
 };
+
+/// `danger::locks::Guard lock(m);` deduces M; the guide says so, as `-Wctad-maybe-unsupported` asks.
+template <class M>
+Guard(M &) -> Guard<M>;
 ",
     );
     if !effects.is_empty() {
