@@ -514,8 +514,9 @@ documents `register_doc_ok.json` and `register_doc_lost.json`.
 
 ### Functions that C calls
 
-`danger build FILE.dg --functions [-o libSTEM.a | STEM.o]` compiles the file's functions, the same
-ones `danger emit --functions` writes, into a freestanding relocatable object with a C ABI, and writes
+`danger build FILE.dg --functions [-o libSTEM.a | STEM.o]` compiles the file's functions, the ones
+`danger emit --functions` writes limited to what the exports reach, into a freestanding relocatable
+object with a C ABI, and writes
 `OUT.h`, a C99/C++ header for it, and `OUT.exports` beside the output. The host needs no Rust: it
 links the object with `cc`. `-o x.o` or `--emit obj` writes the object; otherwise (`--emit staticlib`)
 an archive of that one object. Without `-o` the output goes under `target/danger-build/cabi/`, and the
@@ -539,10 +540,17 @@ those (and fails, naming the reason, for one with no C form); `--export f=SYMBOL
 | a `struct S` with named fields of these types | `PREFIX_S`, a C struct of the same fields in order |
 | `[T; N]` parameter | `const T name[N]`, a pointer to N items |
 | `[T; N]` result | a last parameter `T out[N]` (`out_` if a parameter is `out`), and the function returns `void` |
+| `&[T]` parameter of scalars | `const T* name`, and a `size_t name_len` |
+| `&mut [T]` parameter of scalars | `T* name`, and a `size_t name_len`; the function's writes reach the caller's items |
+| `&[T; N]` / `&mut [T; N]` parameter of scalars | `T name[N]` (`const` unless `mut`); the wrapper hands the caller's items over, and a `&mut`'s writes reach them |
 
-Tuples, slices, references, `Option`, generics, `String` and `Vec` have no C form. The header also
+Tuples, raw pointers (`*const T`), references to scalars (`&T`, `&mut T`), `Option`, generics,
+`String` and `Vec` have no C form. A slice's items must be scalars, whose C layout is their own, so
+the wrapper hands the pointer over with no copy. The header also
 defines every integer and `bool` `param`, `variant` and `pub const` as `#define PREFIX_NAME` (with
-the build's `--variant`s), so `PREFIX_SW` sizes the host's arrays. Every number in the header comes
+the build's `--variant`s), so `PREFIX_SW` sizes the host's arrays. The build compiles only what the
+exports reach (`crate::gen::reach`), since the freestanding crate has no allocator and an
+unreachable sibling that uses one would refuse it. Every number in the header comes
 from the compiled object (a `.danger.cabi` section of `u64`s that rustc computed), and each struct's
 size, alignment and field offsets are `_Static_assert`s (`static_assert` in C++), so a compiler that
 lays a struct out differently fails to compile the header.

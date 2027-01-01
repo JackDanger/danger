@@ -221,6 +221,14 @@ Where one does not hold yet, the gap is a request below.
   -1, as a bad reply does.
 - **CET for x86-64 C objects.** A `--functions` object for x86-64 has no IBT or shadow-stack note.
   Done when `-Zcf-protection=full` (nightly) builds it and the core it links, and the build checks the note.
+- **C-form slices convert struct items item by item.** Since the slices and array references cross
+  as the callers' own items, parameters of scalars pass with no copy (`cabi.rs`). A slice of
+  structs or enums would need a conversion into a copy the freestanding crate cannot allocate, so
+  such a parameter is refused by name, and a file whose export chain reaches a struct with a
+  `Vec` field is, too (the lane then refuses the whole crate: lzippy's `RangeEncoder`, xzippy's
+  `Rcw`, bzippy2's `BwtScratch`, lockzippy's `Sha256` keep their dz-port codec files out of the
+  freestanding lane today). Done when a `no_std`-safe item-wise conversion exists for the shapes
+  that need one, and those files export.
 
 - **Host locks: order by a key.** `ascending` orders an array by index only. Done when an array's
   elements can nest by a key the model computes (a partition id, a part name), with the same

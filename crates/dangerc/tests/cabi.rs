@@ -84,6 +84,65 @@ fn compile_host(lib: &Path, exe: &Path, extra: &[&str]) -> Output {
     Command::new("cc").args(["-std=c11", "-Wall", "-Wextra", "-Werror"]).args(extra).arg("-I").arg(dir).arg(fixture("host.c")).arg(lib).arg("-o").arg(exe).output().unwrap()
 }
 
+fn build_spans(dir: &Path, output: &str, args: &[&str]) -> Output {
+    start::danger().current_dir(dir).arg("build").arg(fixture("spans.dg")).arg("--functions").args(args).arg("-o").arg(dir.join(output)).output().unwrap()
+}
+
+fn compile_spans_host(dir: &Path) -> Output {
+    Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+        .arg("-I")
+        .arg(dir)
+        .arg(fixture("spans.c"))
+        .arg(dir.join("libspans.o"))
+        .arg("-o")
+        .arg(dir.join("spanshost"))
+        .output()
+        .unwrap()
+}
+
+/// The slice and the array-reference parameters cross the ABI as the items themselves: the C form
+/// of a `&[u8]` is the pointer and the length, and a `&mut`'s writes reach the caller's items.
+#[test]
+fn a_slice_parameter_passes_a_pointer_and_the_items() {
+    if !linux() || !have("cc") || !buildable(host()) {
+        eprintln!("not Linux with cc (and, on aarch64, a nightly rustc): the spans are not linked");
+        return;
+    }
+    let dir = scratch("spans");
+    let out = build_spans(&dir, "libspans.o", &[]);
+    assert!(out.status.success(), "{}", said(&out));
+    let header = std::fs::read_to_string(dir.join("libspans.o.h")).unwrap();
+    for lines in [
+        "uint64_t spans_fold(const uint8_t* xs, size_t xs_len);",
+        "uint64_t spans_bump(uint8_t* xs, size_t xs_len, uint16_t k);",
+        "uint64_t spans_turn(uint8_t block[4]);",
+        "uint8_t spans_lead(const uint8_t block[4]);",
+    ] {
+        assert!(header.contains(lines), "{header}");
+    }
+    let out = compile_spans_host(&dir);
+    assert!(out.status.success(), "cc: {}", said(&out));
+    let run = Command::new(dir.join("spanshost")).output().unwrap();
+    assert_eq!(run.status.code(), Some(0), "{}", said(&run));
+}
+
+/// A slice of non-scalar items, a tuple and a raw pointer are refused by name.
+#[test]
+fn the_reference_forms_without_a_c_form_are_refused_by_name() {
+    let dir = scratch("spans-refused");
+    let out = build_spans(&dir, "x.o", &["--export", "takes_modes"]);
+    assert_eq!(out.status.code(), Some(4), "{}", said(&out));
+    assert!(
+        said(&out).contains("its parameter `xs` is a slice of Mode, whose items a freestanding crate may not copy item by item"),
+        "{}",
+        said(&out)
+    );
+    let out = build_spans(&dir, "x.o", &["--export", "raw"]);
+    assert_eq!(out.status.code(), Some(4), "{}", said(&out));
+    assert!(said(&out).contains("its parameter `p` is `* const u64`, which has no C form"), "{}", said(&out));
+}
+
 #[test]
 fn a_c_program_links_the_object_and_gets_the_functions_results() {
     if !linux() || !have("cc") || !buildable(host()) {

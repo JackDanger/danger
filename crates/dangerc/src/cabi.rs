@@ -16,6 +16,9 @@
 //! | a fieldless `enum E` | `PREFIX_E`, a `uint32_t`, with a `#define PREFIX_E_V` per variant |
 //! | a `struct S` of named fields of these types | `PREFIX_S`, a C struct of the fields in order |
 //! | `[T; N]` | a parameter `const T name[N]`; a result is the last parameter, `T out[N]`, and the function returns `void` |
+//! | `&[T]` of scalars | a parameter `const T* name` and `size_t name_len` |
+//! | `&mut [T]` of scalars | the same without the `const`: its writes reach the caller's items |
+//! | `&[T; N]` / `&mut [T; N]` of scalars | a parameter `T name[N]` (`const` when not `mut`); the wrapper hands the caller's items over, and a `&mut`'s writes reach them |
 //!
 //! The header's numbers (array lengths, the discriminants, the integer constants, each struct's size,
 //! alignment and field offsets) are worked out by rustc: they are a `#[used]` array in the object's
@@ -423,8 +426,72 @@ struct Function {
     symbol: String,
     /// The name of the parameter that an array result is written to.
     out: String,
-    params: Vec<(String, Ty)>,
+    params: Vec<Param>,
     result: Ty,
+}
+
+/// The program parameter `name` crosses the C ABI as.
+struct Param {
+    /// The wrapper's parameter name: the program's, or `argN` where it is not legible.
+    name: String,
+    form: Form,
+    /// The wrapper's name for a slice's length, set once for the Rust and the C to agree.
+    len: Option<String>,
+}
+
+/// How the wrapper receives the program's parameter.
+enum Form {
+    /// The value of the C form of `ty`.
+    Direct(Ty),
+    /// `&[elem]`, or `&mut [elem]` when `mutable`: the items' pointer and their length. The items
+    /// are scalars, whose layout their C form shares, so the wrapper hands the pointer over.
+    Slice { elem: Ty, mutable: bool },
+    /// `&[T; N]`, or `&mut [T; N]` when `mutable`: the C array form passes a pointer anyway, so the
+    /// wrapper hands the caller's items themselves over, and a `&mut`'s writes reach the caller.
+    ArrayRef { ty: Ty, mutable: bool },
+}
+
+impl Param {
+    /// The type each item converts from or to.
+    fn crossed(&self) -> &Ty {
+        match &self.form {
+            Form::Direct(ty) => ty,
+            Form::Slice { elem, .. } => elem,
+            Form::ArrayRef { ty, .. } => ty,
+        }
+    }
+}
+
+/// The reference `tokens` writes, when it is one: a slice (`&[T]`) or an array (`&[T; N]`). Every
+/// other reference (`&T`, `&mut T`) has no C form, and the error says what to pass instead.
+enum Ref<'a> {
+    /// `&` `[` items `]`, with no `; N`.
+    Slice(&'a [Token]),
+    /// The `[` items `; N` `]` span, and the items between the brackets.
+    Array { bracketed: &'a [Token], items: &'a [Token] },
+}
+
+fn ref_of(tokens: &[Token]) -> Result<Option<(bool, Ref<'_>)>, String> {
+    let [amp, rest @ ..] = tokens else { return Ok(None) };
+    if !amp.is("&") {
+        return Ok(None);
+    }
+    let mut passthrough = rest;
+    let mut mutable = false;
+    if passthrough.first().is_some_and(|t| t.is("mut")) {
+        mutable = true;
+        passthrough = &passthrough[1..];
+    }
+    let shown = || format!("a reference `{}`", tidy(tokens));
+    match passthrough {
+        [open, inner @ .., close] if open.is("[") && close.is("]") => {
+            if split_top(inner, ";").len() > 1 {
+                return Ok(Some((mutable, Ref::Array { bracketed: passthrough, items: inner })));
+            }
+            Ok(Some((mutable, Ref::Slice(inner))))
+        }
+        _ => Err(format!("{}, which has no C form; pass the type by value", shown())),
+    }
 }
 
 /// The C form of the function `item`, or why it has none. `None` for an item that is not a plain fn.
@@ -460,9 +527,45 @@ fn function(item: &RustItem, types: &Types) -> Option<Result<Function, String>> 
             [one] if one.is_ident() && one.text != "_" => one.text.clone(),
             _ => format!("arg{i}"),
         };
-        match types.ty(ty) {
-            Ok(Ty::Unit) => return Some(Err(format!("its parameter `{pname}` is `()`"))),
-            Ok(t) => params.push((pname, t)),
+        match ref_of(ty) {
+            Ok(Some((mutable, Ref::Slice(items)))) => {
+                let elem = match types.ty(items) {
+                    Ok(t) => t,
+                    Err(why) => {
+                        return Some(Err(format!("its parameter `{pname}` is a slice whose items are {why}")))
+                    }
+                };
+                if !matches!(elem, Ty::Scalar(..)) {
+                    return Some(Err(format!(
+                        "its parameter `{pname}` is a slice of {}, whose items a freestanding crate may not copy item by item; pass a slice of scalars",
+                        render(items).trim()
+                    )));
+                }
+                params.push(Param { name: pname, form: Form::Slice { elem, mutable }, len: None });
+            }
+            Ok(Some((mutable, Ref::Array { bracketed, items }))) => {
+                // `&[T; N]` and `&mut [T; N]`: the C array form passes a pointer anyway, so the
+                // wrapper hands the caller's items themselves over, and a `&mut`'s writes reach them.
+                let whole = match types.ty(bracketed) {
+                    Ok(t @ Ty::Array(..)) => t,
+                    Ok(_) | Err(_) => {
+                        return Some(Err(format!("its parameter `{pname}` is `{}`, which has no C form", tidy(bracketed))))
+                    }
+                };
+                let Ty::Array(elem, _) = &whole else { unreachable!() };
+                if !matches!(elem.as_ref(), Ty::Scalar(..)) {
+                    return Some(Err(format!(
+                        "its parameter `{pname}` is a reference to an array of {}, whose items a freestanding crate may not copy item by item; pass an array of scalars",
+                        render(items).trim()
+                    )));
+                }
+                params.push(Param { name: pname, form: Form::ArrayRef { ty: whole, mutable }, len: None });
+            }
+            Ok(None) => match types.ty(ty) {
+                Ok(Ty::Unit) => return Some(Err(format!("its parameter `{pname}` is `()`"))),
+                Ok(t) => params.push(Param { name: pname, form: Form::Direct(t), len: None }),
+                Err(why) => return Some(Err(format!("its parameter `{pname}` is {why}"))),
+            },
             Err(why) => return Some(Err(format!("its parameter `{pname}` is {why}"))),
         }
     }
@@ -480,7 +583,7 @@ fn function(item: &RustItem, types: &Types) -> Option<Result<Function, String>> 
         Some(_) => return Some(Err("its signature is not one this build reads".into())),
     };
     let mut out = "out".to_string();
-    while params.iter().any(|(p, _)| *p == out) {
+    while params.iter().any(|p| p.name == out) {
         out.push('_');
     }
     let line = item.body.first().map_or(0, |t| t.line);
@@ -676,11 +779,26 @@ fn plan(program: &Program, chosen: Option<&[String]>, prefix: &str) -> Result<Pl
     if functions.is_empty() {
         return Err("no function to export: mark one `pub fn` whose parameters and result have a C form, or name it with --export".into());
     }
+    // A slice parameter's length gets its own name, which the Rust and the C agree on.
+    for f in &mut functions {
+        let mut taken: BTreeSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
+        taken.insert(f.out.clone());
+        for p in &mut f.params {
+            if matches!(p.form, Form::Slice { .. }) {
+                let mut len = format!("{}_len", p.name);
+                while taken.contains(&len) {
+                    len.push('_');
+                }
+                taken.insert(len.clone());
+                p.len = Some(len);
+            }
+        }
+    }
     let mut structs = Vec::new();
     let mut enums = BTreeSet::new();
     let mut numbers = Numbers::default();
     for f in &functions {
-        for (_, ty) in f.params.iter().chain(std::iter::once(&("".into(), f.result.clone()))) {
+        for ty in f.params.iter().map(Param::crossed).chain(std::iter::once(&f.result)) {
             reached(ty, &types, &mut structs, &mut enums);
             lengths(ty, &mut numbers);
         }
@@ -760,16 +878,33 @@ fn crate_source(functions_text: &str, plan: &Plan) -> String {
     for f in &plan.functions {
         let mut params: Vec<String> = Vec::new();
         let mut args: Vec<String> = Vec::new();
-        for (p, ty) in &f.params {
-            match ty {
-                Ty::Array(..) => {
-                    params.push(format!("{p}: &{}", c_rust(ty)));
-                    args.push(from_c(ty, &format!("*{p}")));
+        for p in &f.params {
+            match &p.form {
+                Form::Slice { elem, mutable } => {
+                    let len = p.len.as_deref().expect("a slice parameter says which name its length takes");
+                    params.push(format!("{}: {}{}", p.name, if *mutable { "*mut " } else { "*const " }, c_rust(elem)));
+                    params.push(format!("{len}: usize"));
+                    let parts = if *mutable { "_mut" } else { "" };
+                    args.push(format!("unsafe {{ core::slice::from_raw_parts{parts}({}, {len}) }}", p.name));
                 }
-                _ => {
-                    params.push(format!("{p}: {}", c_rust(ty)));
-                    args.push(from_c(ty, p));
+                Form::ArrayRef { ty, mutable } => {
+                    // The items are scalars, so their C layout is theirs: the wrapper hands the
+                    // caller's own items over, and a `&mut`'s writes reach them.
+                    let star = if *mutable { "*mut" } else { "*const" };
+                    params.push(format!("{}: {} {}", p.name, star, c_rust(ty)));
+                    let cast = if *mutable { "mut" } else { "" };
+                    args.push(format!("unsafe {{ &{cast} *({} as {} {}) }}", p.name, star, c_rust(ty)));
                 }
+                Form::Direct(ty) => match ty {
+                    Ty::Array(..) => {
+                        params.push(format!("{0}: &{1}", p.name, c_rust(ty)));
+                        args.push(from_c(ty, &format!("*{}", p.name)));
+                    }
+                    _ => {
+                        params.push(format!("{}: {}", p.name, c_rust(ty)));
+                        args.push(from_c(ty, &p.name));
+                    }
+                },
             }
         }
         let call = format!("super::{}({})", f.name, args.join(", "));
@@ -880,14 +1015,29 @@ fn header(plan: &Plan, values: &[u64], prefix: &str, display: &str, stamp: &str,
     }
     h.push_str("/* Functions. */\n");
     for f in &plan.functions {
-        let mut params: Vec<String> = f
-            .params
-            .iter()
-            .map(|(p, ty)| {
-                let d = declarator(ty, p, prefix, plan, values);
-                if matches!(ty, Ty::Array(..)) { format!("const {d}") } else { d }
-            })
-            .collect();
+        let mut params: Vec<String> = Vec::new();
+        for p in &f.params {
+            match &p.form {
+                Form::Slice { elem, mutable } => {
+                    let len = p.len.as_deref().expect("a slice parameter says which name its length takes");
+                    params.push(format!(
+                        "{}{}* {}",
+                        if *mutable { "" } else { "const " },
+                        c_name(elem, prefix),
+                        p.name
+                    ));
+                    params.push(format!("size_t {len}"));
+                }
+                Form::ArrayRef { ty, mutable } => {
+                    let d = declarator(ty, &p.name, prefix, plan, values);
+                    params.push(if *mutable { d } else { format!("const {d}") });
+                }
+                Form::Direct(ty) => {
+                    let d = declarator(ty, &p.name, prefix, plan, values);
+                    params.push(if matches!(ty, Ty::Array(..)) { format!("const {d}") } else { d });
+                }
+            }
+        }
         let ret = match &f.result {
             ty @ Ty::Array(..) => {
                 params.push(declarator(ty, &f.out, prefix, plan, values));
@@ -1065,8 +1215,20 @@ pub fn build(req: &Request<'_>) -> Result<Built, String> {
     if !req.prefix.is_empty() && !is_c_identifier(&req.prefix) {
         return Err(format!("--prefix {}: a C identifier's start, of letters, digits and `_`", req.prefix));
     }
-    let functions_text = crate::gen::functions(req.program).map_err(|why| format!("{}: {why}", req.display))?;
+    let whole_text = crate::gen::functions(req.program).map_err(|why| format!("{}: {why}", req.display))?;
     let plan = plan(req.program, req.exports.as_deref(), &req.prefix).map_err(|why| format!("{}: {why}", req.display))?;
+    // The freestanding crate compiles only what the exports reach: it has no allocator, and an
+    // unreachable sibling that uses one (a `Vec<u8>` decode beside the codec) would refuse it.
+    let own: Vec<String> =
+        crate::staticlib::exported_names(&whole_text).into_iter().filter(|n| n != "rust_eh_personality").collect();
+    let mut roots: BTreeSet<String> = plan.functions.iter().map(|f| f.name.clone()).collect();
+    roots.extend(own.iter().cloned());
+    let reached = crate::gen::reach(req.program, roots);
+    let functions_text = if reached.is_empty() {
+        whole_text.clone()
+    } else {
+        crate::gen::functions_reached(req.program, &reached).map_err(|why| format!("{}: {why}", req.display))?
+    };
     let native = Native {
         display: req.display,
         target: req.target,
@@ -1079,8 +1241,8 @@ pub fn build(req: &Request<'_>) -> Result<Built, String> {
         verbose: req.verbose,
     };
     let wrappers: Vec<String> = plan.functions.iter().map(|f| f.symbol.clone()).collect();
-    // The file's own `#[no_mangle]` items are the C ABI too, as they are of `--lib`.
-    let own: Vec<String> = crate::staticlib::exported_names(&functions_text).into_iter().filter(|n| n != "rust_eh_personality").collect();
+    // The file's own `#[no_mangle]` items are the C ABI too, as they are of `--lib`; `own` reads
+    // them from the whole text above, so one far from any C-form keep is exported anyway.
     let mut asked: Vec<String> = wrappers.iter().chain(&own).cloned().collect();
     asked.sort();
     asked.dedup();

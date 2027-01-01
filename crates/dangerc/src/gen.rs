@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use crate::ast::*;
@@ -121,6 +122,14 @@ fn recorded_body(item: &RustItem) -> Option<usize> {
 /// no runtime, no derives beyond the source's own and no process. A function that only a model may
 /// call (`choose`, `log!`, a process or a lock) is refused.
 pub fn functions(program: &Program) -> Result<String, String> {
+    functions_reached(program, &BTreeSet::new())
+}
+
+/// As [`functions`], with the `fn` and `mod` items limited to the ones named in `reach`: an empty
+/// `reach` writes every item; a non-empty one writes what its names reach (each kept body's own
+/// names), which a `build --functions` crate needs, since the freestanding crate has no allocator
+/// and an unreachable sibling that uses one would refuse the whole crate.
+pub fn functions_reached(program: &Program, reach: &BTreeSet<String>) -> Result<String, String> {
     if let Some(why) = impure_param(program) {
         return Err(why);
     }
@@ -134,6 +143,11 @@ pub fn functions(program: &Program) -> Result<String, String> {
     out.push('\n');
     for item in function_items(program) {
         let name = item.name.as_deref().unwrap_or("an item");
+        if let Some(given) = item.name.as_deref() {
+            if !reach.is_empty() && matches!(item.keyword.as_str(), "fn" | "mod") && !reach.contains(given) {
+                continue;
+            }
+        }
         let uses = |word: &str| item.body.iter().any(|t| t.is(word));
         if let Some(word) = ["choose", "log", "danger_rt", "Pid", "Mutex", "spawn"].into_iter().find(|w| uses(w)) {
             return Err(format!("`{name}` uses `{word}`, which only a model has; --functions writes what a build without Danger's runtime can compile"));
@@ -150,6 +164,43 @@ pub fn functions(program: &Program) -> Result<String, String> {
         writeln!(out, "{}\n", render(&body)).unwrap();
     }
     Ok(out)
+}
+
+/// The names of `fn` and `mod` items that `roots` reach: a kept item's body, and the bodies of
+/// the items it names, hand their own item names on. An item that carries no name of its own
+/// (`impl` blocks among them) is kept whole, and the names its body says are roots too, so a
+/// helper that only an `impl`-method calls stays with it. An empty result keeps everything.
+pub fn reach(program: &Program, roots: impl IntoIterator<Item = String>) -> BTreeSet<String> {
+    let named: std::collections::BTreeMap<&str, Vec<String>> = function_items(program)
+        .filter(|item| matches!(item.keyword.as_str(), "fn" | "mod") && item.name.is_some())
+        .filter_map(|item| {
+            item.name.as_deref().map(|name| {
+                (name, item.body.iter().filter(|t| t.is_ident()).map(|t| t.text.clone()).collect())
+            })
+        })
+        .collect();
+    let mut reach: BTreeSet<String> = BTreeSet::new();
+    let mut front: Vec<String> = roots.into_iter().filter(|name| named.contains_key(name.as_str())).collect();
+    for item in function_items(program).filter(|item| item.name.is_none()) {
+        front.extend(
+            item.body
+                .iter()
+                .filter(|t| t.is_ident())
+                .map(|t| t.text.clone())
+                .filter(|word| named.contains_key(word.as_str())),
+        );
+    }
+    while let Some(name) = front.pop() {
+        if !reach.insert(name.clone()) {
+            continue;
+        }
+        for word in &named[name.as_str()] {
+            if named.contains_key(word.as_str()) && reach.insert(word.clone()) {
+                front.push(word.clone());
+            }
+        }
+    }
+    reach
 }
 
 /// The items of the program that `--functions` writes: those a build without Danger's runtime keeps.
