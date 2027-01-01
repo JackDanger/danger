@@ -1,0 +1,58 @@
+// Cells, a guarded cell with a wait and a notify, a task and a job that capture an anchor, in the
+// order a shutdown must keep (docs/host-emit.md). `danger host cells.dg --header` writes the C++.
+variant tomb_twice;
+variant release_early;
+clock;
+pool schedule_pool threads 1;
+pool fetch_pool threads 1 queue 2;
+
+#[host(class = "StorageSharedMergeTree", name = "drop_state")]
+cell drop_state {
+    var replica_left: bool = false;
+    var tombed: bool = false;
+    transition leave() { replica_left = true; }
+    transition rejoin() when replica_left && !tombed { replica_left = false; }
+    transition tomb() when !tombed { tombed = true; }
+}
+
+#[host(class = "StorageSharedMergeTree", name = "state_mutex")]
+shared state_mutex: Mutex<bool> level 5 = false;
+
+#[host(class = "StorageSharedMergeTree", name = "sync_state")]
+cell sync_state guarded by state_mutex {
+    var sync_generation: u64 = 0;
+    transition synced() notifies all { sync_generation = sync_generation + 1; }
+    wait progressed(seen: u64) until sync_generation != seen;
+}
+
+anchor parts;
+task merge_task on schedule_pool captures parts {
+    let t: bool = drop_state.tombed;
+}
+job fetch(x: u64) on fetch_pool captures parts {
+    let ok: bool = drop_state.try_rejoin();
+}
+
+proc syncer {
+    lock g = state_mutex { sync_state.synced(); }
+}
+proc waiter {
+    let seen: u64 = 0;
+    lock g = state_mutex { sync_state.wait_progressed(seen); }
+}
+proc dropper {
+    drop_state.leave();
+    submit fetch(1);
+    drop_state.tomb();
+    if tomb_twice { drop_state.tomb(); }
+    schedule merge_task;
+    if release_early { release parts; }
+    deactivate merge_task;
+    join fetch_pool;
+    release parts;
+}
+invariant tombed_when_done: drop_state.tombed || !dropper.done();
+property woken: eventually waiter.done();
+expect [] => pass;
+expect [tomb_twice] => violates drop_state_tomb_refused;
+expect [release_early] => violates merge_task_within_parts;

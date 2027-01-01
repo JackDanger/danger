@@ -70,6 +70,8 @@ pub struct Program {
     pub bindings: Vec<RustBinding>,
     /// `restarts N [keeps NAME, ..];` (src/parser/restarts.rs).
     pub restarts: Option<Restarts>,
+    /// `cell`, `anchor` and `captures`, for `danger host --header` (src/parser/cells.rs).
+    pub emitted: crate::parser::cells::Emitted,
     /// The `idle` procs, such as the model clock: each moves only when no fair process that is not
     /// idle can (src/parser/host.rs, docs/host.md).
     pub idle: std::collections::BTreeSet<String>,

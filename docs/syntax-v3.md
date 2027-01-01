@@ -124,6 +124,11 @@ temporal    := promise ["within" expr ["ticks"]]
 promise     := expr "leads_to" expr
              | "eventually" expr
              | "always" "eventually" expr
+cell        := "cell" IDENT ["guarded" "by" IDENT] "{" {cvar | ctrans | cwait} "}"    (docs/host-emit.md)
+cvar        := "var" IDENT ":" ("bool" | "u8" | "u16" | "u32" | "u64") "=" (literal | IDENT) ";"
+ctrans      := "transition" IDENT "(" [binding {"," binding}] ")" ["when" expr] ["notifies" ("all" | "one")] block
+cwait       := "wait" IDENT "(" [binding {"," binding}] ")" "until" expr ["for" expr] ";"
+anchor      := "anchor" IDENT ";"                  (`captures A, B` after a task's or job's pool; `release A;`)
 fair        := "fair" ("weak" | "strong") action_path ";"
 action_path := IDENT ["[" expr "]"] ["." IDENT]
 
@@ -406,6 +411,8 @@ valid Rattle. "`.dg` only" means the sequence is a valid, if useless, Rattle exp
 | `until`, `leads_to`, `within`, `from`, `when`, `observes`, `level`, `reply`, `after` | word, at a point where an expression or type has just ended | inside a Danger form |
 | `invariant`, `measure` | word, then `{`, after a loop's head | loop clause, anywhere |
 | `clock`, `condvar`, `pool`, `task`, `job`, `events`, `callback` | word, then an identifier or `;` | item start, `.dg` only ([host.md](host.md)) |
+| `cell`, `anchor` | word, then an identifier | item start, `.dg` only ([host-emit.md](host-emit.md)) |
+| `release` | word, then a declared anchor | statement start, `.dg` only |
 | `sleep`, `wait`, `notify_one`, `notify_all`, `schedule`, `deactivate`, `activate`, `activate_and_schedule`, `submit`, `join`, `fire` | word, then `for` or a declared host object | statement start, `.dg` only |
 | `daemon`, `unfair`, `dormant`, `idle`, `mailbox`, `var`, `state`, `start`, `hot`, `entry`, `on`, `defer`, `action`, `always`, `eventually`, `constraint`, `weak`, `strong`, the orderings, the disciplines, the verdicts | word | inside a Danger form whose grammar is not Rattle's block grammar |
 

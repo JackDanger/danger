@@ -35,6 +35,9 @@ Every form here is sugar. The parser rewrites it into ordinary Danger (`shared`,
 | `effect E(..) by S.a blocking for D;` | A request that takes up to `D` ticks: a Keeper multi, an S3 PUT |
 | `effect E(..) by S.a blocking faults;` | A request that may lose its session, or take effect and lose its reply: `E(..)` is whether the reply came |
 | `acquire S(K) for D { .. } else { .. }` | A semaphore's acquire with a deadline: `LaneLease` with a timeout |
+| `cell NAME [guarded by M] { var ..; transition ..; wait ..; }` | A component's protocol state and the only transitions that change it, emitted as C++ by `danger host --header` ([host-emit.md](host-emit.md)) |
+| `NAME.T(..);`, `let ok = NAME.try_T(..);`, `NAME.wait_W(..);`, `NAME.V` | Take a transition (a false guard breaks `NAME_T_refused`), try it, wait for a predicate under the guard, read a var |
+| `anchor A;`, `task T .. captures A { .. }`, `release A;` | A resource tasks and jobs use; `T_within_A` says none outlives it |
 
 In claims: `T.scheduled()`, `T.running()`, `T.active()`, `T.delayed()`, `CV.waiters()`,
 `POOL.free()`, `POOL.queued()`, `POOL.busy()`, `EVENTS.queued()`, and who holds a lock and who is
