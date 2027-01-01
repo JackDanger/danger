@@ -73,9 +73,9 @@ pub(super) fn discover_models(package_dir: &Path, first_only: bool) -> Result<Ve
     Ok(models)
 }
 
-/// Whether the text of a .dg file declares something for a checker.
+/// Whether the text of a .dg file declares something for a checker. It may say `≤` or `∧`, which Rust has not.
 pub fn is_model(text: &str) -> Result<bool, String> {
-    let tokens = tokens::Tokens::lex(text).map_err(|e| e.to_string())?;
+    let tokens = tokens::Tokens::rattle(text)?;
     let mut i = 0;
     while i < tokens.len() {
         if matches!(tokens.kind(i), Some(tokens::Kind::Open(_))) {
@@ -201,3 +201,9 @@ pub fn manifest_of(path: &Path) -> Option<PathBuf> {
     (path.is_dir() && inside.is_file()).then_some(inside)
 }
 
+#[test]
+fn a_model_may_use_signs_that_rust_has_not() {
+    assert_eq!(is_model("invariant Low { x ≤ 3 ∧ y ≠ 2 }"), Ok(true));
+    assert_eq!(is_model("fn f() {}\nspec S { var x: u64 = 0; }"), Ok(true));
+    assert_eq!(is_model("fn model() -> bool { 1 <= 2 }"), Ok(false));
+}
