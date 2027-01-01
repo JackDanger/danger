@@ -349,8 +349,17 @@ Where one does not hold yet, the gap is a request below.
   1.3 s (2.9), 0.7 (0.9), 0.6 (1.0), 0.24 (0.27) and 2.9 (1.1). Most of the time of `mpmc_queue.dg` is in `lia.dg`, in
   `check_real` and arithmetic on `BigRat`. To ask about panics and overflows beside the claims also where facts are to be saved
   gained 0.3 to 0.5 s for `two_phase_commit.dg` with Z3, and nothing that can be told from noise without, so try that again
-  once the solver is faster.
+  once the solver is faster. Since `932d6d7cd` the search gives the solver less work for a question over integers, and
+  `two_phase_commit.dg` takes 16.1 s where it took 28.4. `paxos.dg` gains nothing by that: its slow questions over integers hold, and
+  words tell them no sooner. What is left is mostly the next request.
   Done when finding takes under 10 s and checking under 1 s on an idle machine.
+- **Answer questions over integers as fast as Z3.** Of the questions over integers that a search puts to the solver, every
+  second to fourth one, each asked by itself, takes the built-in solver 23.1 s for `paxos.dg` where Z3 5.5.0 takes 5.9, 39.0 for
+  `mpmc_queue.dg` (8.1) and 26.6 for `two_phase_commit.dg` (7.1). The worst take 10 to 45 times as long: 4.24 s and 0.09 for one of
+  419 KB. No two answers contradict each other. On the machine where most agents work, the six slowest of each are in
+  `/mnt/bixby-cache/danger-agents/slow-questions`, to run with `danger z3 FILE`. `mpmc_queue.dg` no longer ends within
+  125 s for this. The solver also reads `:smt.core.minimize` and does nothing with it, so what it says that a proof rests on may be
+  more than it needs. Done when none of the three takes longer than with Z3.
 - **Prove liveness of `termination.dg`, `gzippy_ring.dg`, and `mpmc_queue.dg`.** `eventual.rs` now
   propagates `!Q` and stable `P` into waiting states, instantiates non-empty symbolic process sets in
   `helped()`, prioritizes boolean/literal atoms within `PAIRED`, and `response::eventually` keeps normal
