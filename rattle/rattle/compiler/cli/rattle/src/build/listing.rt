@@ -1,0 +1,87 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! The disk, for a build that has read most of a crate's files already. It answers from one listing of a
+//! folder that a file isn't there, and gives the text of a file that is as it was without reading it.
+
+use driver::KeptText;
+use files::{Disk, Files};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io;
+
+/// A listing of a folder with more entries than this for each module in it costs more than it saves.
+const MOST_ENTRIES_PER_MODULE: usize = 16;
+
+#[derive(Drop)]
+pub struct Listed {
+    /// By a folder's path, its entries' names in lower case, since some disks don't tell case apart.
+    folders: HashMap<String, HashSet<String>>,
+    /// By path, what the session has of each file that hasn't changed.
+    texts: HashMap<String, KeptText>,
+}
+
+impl Listed {
+    /// Each folder comes with how many modules may be in it.
+    #[never_panics]
+    #[unconfined]
+    pub fn new(folders: &[(&str, usize)], texts: HashMap<String, KeptText>) -> Self {
+        let mut listed = Listed { folders: HashMap::new(), texts };
+        for &(path, modules) in folders {
+            if let Some(names) = names_in(path, modules.saturating_mul(MOST_ENTRIES_PER_MODULE)) {
+                listed.folders.insert(String::from(path), names);
+            }
+        }
+        listed
+    }
+
+    /// Whether nothing is at this path, as far as the listings tell.
+    #[never_panics]
+    fn lacks(&self, path: &str) -> bool {
+        let mut path = path;
+        while let Some((folder, name)) = path.rsplit_once('/') {
+            if let Some(names) = self.folders.get(folder) {
+                return name.is_ascii()
+                    && !matches!(name, "" | "." | "..")
+                    && !names.contains(name.to_ascii_lowercase().as_str());
+            }
+            path = folder;
+        }
+        false
+    }
+}
+
+impl Files for Listed {
+    ghost files = { λ _ _. None };
+
+    ghost is_complete = { λ _. ⊥ };
+
+    #[partial]
+    #[unconfined]
+    fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+        if let Some(text) = self.texts.get(path) {
+            return Ok(text.as_str().as_bytes().to_vec());
+        }
+        if self.lacks(path) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Disk.read(path)
+    }
+}
+
+/// It is `None` if the folder can't be read, or has more entries than `most`, or has a name that another
+/// spelling may lead to.
+#[never_panics]
+#[unconfined]
+fn names_in(path: &str, most: usize) -> Option<HashSet<String>> {
+    let mut names = HashSet::new();
+    for entry in fs::read_dir(path).ok()? {
+        let name = entry.ok()?.file_name();
+        let name = name.to_str()?;
+        if !name.is_ascii() || names.len() >= most {
+            return None;
+        }
+        names.insert(name.to_ascii_lowercase());
+    }
+    Some(names)
+}

@@ -402,6 +402,92 @@ fn files_come_and_go_without_staging_the_others() {
 }
 
 /// A build script that names no input runs once after each edit, and what it does then is used.
+/// An edit that changes which files there are reads the others from memory, once they are some seconds old.
+#[test]
+fn a_change_of_files_is_seen_beside_files_that_stay() {
+    if !cfg!(unix) || !has_local_rattle_toolchain() {
+        return;
+    }
+    let dir = temp_dir();
+    let (pkg, target) = (dir.join("pkg"), dir.join("t"));
+    let write = |file: &str, text: &str| {
+        let path = pkg.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    let value = |file: &str, n: u32| write(file, &format!("pub fn value() -> u32 {{ {n} }}\n"));
+    let main = |names: &[&str]| {
+        let mods: String = names.iter().map(|it| format!("mod {it};\n")).collect();
+        let sum: Vec<String> = names.iter().map(|it| format!("{it}::value()")).collect();
+        write("src/main.rs", &format!("{mods}fn main() {{ println!(\"{{}}\", {}); }}\n", sum.join(" + ")));
+    };
+    let gives = |expected: u32, what: &str| {
+        let out = run_danger(&["fast"], &pkg, &target, &[]);
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{what}: {stderr}");
+        let program = Command::new(stdout.trim()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&program.stdout).trim(), expected.to_string(), "{what}: {stderr}");
+    };
+    let fails = |said: &str, what: &str| {
+        let out = run_danger(&["fast"], &pkg, &target, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains(said), "{what}: {stderr}");
+    };
+    let settle = || std::thread::sleep(std::time::Duration::from_secs(5));
+
+    write("Cargo.toml", "[package]\nname = \"comes\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    value("src/a.rs", 1);
+    value("src/b.rs", 10);
+    write("src/c.rs", "pub mod inner;\npub fn value() -> u32 { inner::value() }\n");
+    value("src/c/inner.rs", 100);
+    write("src/d.rs", "pub fn value() -> u32 { include_str!(\"d.txt\").len() as u32 * 1000 }\n");
+    write("src/d.txt", "1");
+    main(&["a", "b", "c", "d"]);
+    gives(1111, "the first build");
+
+    for is_old in [false, true] {
+        let when = if is_old { "old files" } else { "new files" };
+        let pause = || if is_old { settle() };
+        pause();
+        value("src/a/mod.rs", 2);
+        fails("src/a", &format!("{when}: a second file for a module"));
+        fs::remove_file(pkg.join("src/a/mod.rs")).unwrap();
+        gives(1111, &format!("{when}: the second file is gone"));
+
+        pause();
+        fs::rename(pkg.join("src/a.rs"), pkg.join("src/a/mod.rs")).unwrap();
+        gives(1111, &format!("{when}: a module's file moves into its folder"));
+        value("src/a/mod.rs", 3);
+        gives(1113, &format!("{when}: an edit where it is now"));
+        fs::rename(pkg.join("src/a/mod.rs"), pkg.join("src/a.rs")).unwrap();
+        value("src/a.rs", 1);
+        gives(1111, &format!("{when}: and back"));
+
+        pause();
+        fs::remove_file(pkg.join("src/c/inner.rs")).unwrap();
+        fails("inner", &format!("{when}: a module's file goes away"));
+        value("src/c/inner.rs", 200);
+        gives(1211, &format!("{when}: it is back with another text"));
+
+        pause();
+        value("src/e.rs", 10_000);
+        value("src/b.rs", 20);
+        write("src/d.txt", "12");
+        main(&["a", "b", "c", "d", "e"]);
+        gives(12_221, &format!("{when}: a new file, an edit of another and of an included one"));
+
+        pause();
+        fs::remove_file(pkg.join("src/e.rs")).unwrap();
+        value("src/c/inner.rs", 100);
+        value("src/b.rs", 10);
+        write("src/d.txt", "1");
+        main(&["a", "b", "c", "d"]);
+        gives(1111, &format!("{when}: and all of that undone"));
+    }
+    let _ = run_danger(&["daemon", "stop"], &pkg, &target, &[]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_edit_runs_a_build_script_that_names_no_input() {
     if !cfg!(unix) || !has_local_rattle_toolchain() {

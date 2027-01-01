@@ -5,8 +5,9 @@
 
 use super::crates::Crate;
 use super::jobs;
+use super::listing::Listed;
 use super::stamp::Stamp;
-use driver::{Change, Module, Session};
+use driver::{Change, KeptText, Module, Session};
 use files::Disk;
 use limits::FILE_CLOCK_SECONDS;
 use pool::Pool;
@@ -190,17 +191,20 @@ impl Sources {
         long_ago: i64,
         pool: &Pool,
     ) -> bool {
-        let (earlier, error) = (self.error.take(), jobs::load(session, listed, pool).err());
+        let texts = self.trusted_texts(session);
+        let disk = Listed::new(&self.listable(|_| true), texts);
+        let (earlier, error) = (self.error.take(), jobs::load_from(session, &disk, listed, pool).err());
         if error.is_some() {
             self.files.clear();
             self.error = error;
             return self.error != earlier;
         }
 
-        self.files = files_of(session.modules());
+        let old = std::mem::replace(&mut self.files, Vec::new());
+        self.files = files_of(session.modules(), old);
         self.folders = folders_of(session.modules(), long_ago);
 
-        // A file's times count only if they were taken before it was read, so this reads each one again.
+        // A file's times count only if they were taken before it was read, so this reads each new one again.
         if self.read_changes(session, listed.path, long_ago) == Change::Structure {
             self.files.clear();
         }
@@ -259,16 +263,42 @@ impl Sources {
     #[unconfined]
     fn are_in_place(&mut self, session: &Session, long_ago: i64) -> bool {
         let suspects = self.in_suspect_folders();
+        if suspects.is_empty() {
+            return true;
+        }
+        let disk = Listed::new(&self.listable(|it| it.is_suspect()), self.trusted_texts(session));
         for position in &suspects {
-            if !session.is_in_place(&Disk, *position) {
+            if !session.is_in_place(&disk, *position) {
                 return false;
             }
         }
 
-        if !suspects.is_empty() {
-            self.folders = folders_of(session.modules(), long_ago);
-        }
+        self.folders = folders_of(session.modules(), long_ago);
         true
+    }
+
+    /// The folders that a listing helps with, each with how many modules may be in it.
+    #[never_panics]
+    fn listable<F: Fn(&Watched) -> bool + Drop>(&self, is_wanted: F) -> Vec<(&str, usize)> {
+        let mut all = Vec::new();
+        for (folder, members) in &self.folders {
+            if is_wanted(folder) {
+                all.push((folder.path.as_str(), members.len()));
+            }
+        }
+        all
+    }
+
+    /// What the session has of each file that no look has found to be changed.
+    #[never_panics]
+    fn trusted_texts(&self, session: &Session) -> HashMap<String, KeptText> {
+        let mut texts = HashMap::new();
+        for (module, file) in session.modules().iter().zip(self.files.iter()) {
+            if !file.is_suspect() && module.path() == file.path.as_str() {
+                texts.insert(file.path.clone(), module.kept_text());
+            }
+        }
+        texts
     }
 
     #[never_panics]
@@ -356,10 +386,22 @@ fn may_include_files(session: &Session, position: usize) -> bool {
     matches!(session.modules().get(position), Some(module) if module.may_include_files())
 }
 
+/// One that was not suspect was not read again, so its times still hold.
 #[never_panics]
-fn files_of(modules: &[Module]) -> Vec<Watched> {
+fn files_of(modules: &[Module], old: Vec<Watched>) -> Vec<Watched> {
+    let mut trusted = HashMap::new();
+    for file in old {
+        if !file.is_suspect() {
+            trusted.insert(file.path.clone(), file);
+        }
+    }
+
     let mut files = Vec::with_capacity(modules.len());
     for module in modules {
+        if let Some(file) = trusted.remove(module.path()) {
+            files.push(file);
+            continue;
+        }
         files.push(Watched {
             path: String::from(module.path()),
             seen: None,
