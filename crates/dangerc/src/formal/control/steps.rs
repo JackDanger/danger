@@ -665,7 +665,8 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         let places = positions(&b.at, &labels);
         // Where the process holds each lock, and where it waits out the ticks of a `blocking for D`
         // call (the host's `__hb_E` wait, src/parser/host.rs): what the holder forms read.
-        let (mut holding, mut inside): (BTreeMap<String, Vec<(u64, Option<String>)>>, BTreeMap<String, Vec<u64>>) = Default::default();
+        let mut holding: BTreeMap<String, Vec<(u64, Option<String>)>> = BTreeMap::new();
+        let mut inside: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for (k, l) in b.at.iter().enumerate() {
             for g in l.holds() {
                 holding.entry(g.lock.clone()).or_default().push((k as u64, g.at.clone()));

@@ -1896,7 +1896,7 @@ impl<'w> Eval<'w> {
         }
         match base {
             Val::Slice { elem, len, words } | Val::Words { elem, len, words } => Ok((len, words, elem)),
-            _ => return refuse(line, format!("the place `{root}` a pointer was made from")),
+            _ => refuse(line, format!("the place `{root}` a pointer was made from")),
         }
     }
 
@@ -5048,7 +5048,7 @@ impl<'w> Eval<'w> {
                 let no = self.terms.bool(false);
                 Ok((v, self.terms.constant_array(no)))
             }
-            _ => return refuse(line, "a `Vec` of compound values"),
+            _ => refuse(line, "a `Vec` of compound values"),
         }
     }
 

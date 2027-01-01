@@ -355,8 +355,8 @@ fn universal_gate_handles_shared_resources_and_affine_bounds() {
 
     t.write(
         "executor.dg",
-        "plan bad_sub(n: u64, w: Width) {\n\
-             let a[(n - 1) + 1] = effect s3.list;\n\
+        "plan bad_sub(n: u64, m: u64, w: Width) {\n\
+             let a[(n - m) + m] = effect s3.list;\n\
              schedule work_conserving(w);\n\
          }\n\
          claim bad_sub_cost over bad_sub {\n\
@@ -365,7 +365,7 @@ fn universal_gate_handles_shared_resources_and_affine_bounds() {
              whenever ready > 0 { active == min(w, ready) }\n\
          }\n\
          executor Store {\n\
-             let s = bad_sub(2, 2);\n\
+             let s = bad_sub(2, 1, 2);\n\
              gate s checks bad_sub_cost;\n\
              expect [serial] s => violates bad_sub_cost.active;\n\
          }\n",
