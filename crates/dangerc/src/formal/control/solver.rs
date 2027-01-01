@@ -45,6 +45,9 @@ const RUN: [(&str, u64); 3] = [("(check-sat)", 300_000), (INTEGERS, 1_000_000), 
 /// multiples of a free number. With a small number in its place the same is easy to find. They have twice the work
 /// that they have elsewhere, since what they settle here with a little more, the others give up on.
 const DIVIDING: [(&str, u64); 4] = [(INTEGERS, 2_000_000), (PINNED, 2_000_000), (FLAT, 1_000_000), (FLAT_SMT, 3_000_000)];
+/// The same where a proof is looked for. Most such questions have a counterexample, which the plain solver finds in the
+/// time that the integers take to say so, and what stays open is asked once more with twice the work of [`DIVIDING`].
+const BRISK: [(&str, u64); 3] = [(INTEGERS, 10_000), (PINNED, 10_000), (FLAT, 1_000_000)];
 /// Every work limit of a proof, times [`scale`]: `DANGER_PROVE_WORK` is the work of one claim that
 /// reads only params, [`DEFAULT_WORK`] unless it is set, and every other limit grows with it. Each
 /// limit counts z3's own units, so a verdict does not depend on how busy the machine is.
@@ -430,6 +433,8 @@ pub struct Guard {
     mute: bool,
     /// It is asked as a check of the file will ask it, so what it needs is noted at once.
     filed: bool,
+    /// A proof is looked for, where most questions are about what does not hold.
+    brisk: bool,
 }
 
 /// Raised once nobody wants an answer any more, or once nobody wants what it is for.
@@ -451,7 +456,7 @@ impl Unwanted {
 
 impl From<Instant> for Guard {
     fn from(until: Instant) -> Self {
-        Guard { until, unwanted: None, mute: false, filed: false }
+        Guard { until, unwanted: None, mute: false, filed: false, brisk: false }
     }
 }
 
@@ -464,6 +469,11 @@ impl Guard {
 
     pub fn mute(self) -> Self {
         Guard { mute: true, ..self }
+    }
+
+    /// For a search, which gains more by many quick answers than by every answer.
+    pub fn brisk(self) -> Self {
+        Guard { brisk: true, ..self }
     }
 
     /// For what is asked of the facts that a file will hold.
@@ -535,6 +545,11 @@ impl Meter {
         self.charge(self.left() + 1)
     }
 
+    /// Whether a question that the cheap ways leave open is better left open. A check has nothing else to try.
+    pub fn is_brisk(&self) -> bool {
+        self.guard.brisk
+    }
+
     pub fn guard(&self) -> Instant {
         self.guard.until
     }
@@ -589,6 +604,8 @@ pub struct Solver {
     pub off: bool,
     /// A file says that there is no counterexample, which only z3 can show.
     pub expected: bool,
+    /// Whether to leave open what the cheap ways do.
+    pub brisk: bool,
 }
 
 /// What counts without z3's word for it.
@@ -620,7 +637,7 @@ pub enum Ask {
 
 impl Solver {
     pub fn start(guard: Instant) -> Result<Self, Halt> {
-        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, work: 0, took: 0, written: 0, answered: "", rung: 0, script: String::new(), scopes: Vec::new(), whole: None, integers: None, plain: None, flat: String::new(), fixed: false, divisors: Vec::new(), own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted(), expected: false })
+        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, work: 0, took: 0, written: 0, answered: "", rung: 0, script: String::new(), scopes: Vec::new(), whole: None, integers: None, plain: None, flat: String::new(), fixed: false, divisors: Vec::new(), own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted(), expected: false, brisk: false })
     }
 
     /// Gives up at `guard` from here on.
@@ -876,7 +893,11 @@ impl Solver {
 
     pub fn check(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
         let divides = self.divides();
-        let ladder: &[(&'static str, u64)] = if divides { &DIVIDING } else { &LADDER };
+        let ladder: &[(&'static str, u64)] = match divides {
+            true if self.brisk => &BRISK,
+            true => &DIVIDING,
+            false => &LADDER,
+        };
         self.climb(ladder, meter)
     }
 

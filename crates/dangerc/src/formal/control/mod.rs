@@ -784,7 +784,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             place += 1;
             !decided.iter().any(|d| d.place + 1 == place)
         });
-        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard: job.guard.unwrap_or_else(|| guard.into()), left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, waiting: None, tired: false, entire: false, whole: None })
+        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard: job.guard.unwrap_or_else(|| if job.reduce.is_some() { solver::Guard::from(guard).brisk() } else { guard.into() }), left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, waiting: None, tired: false, entire: false, whole: None })
     }
 
     /// The same for some of the goals of `all`.

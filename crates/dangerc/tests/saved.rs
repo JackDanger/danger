@@ -625,6 +625,24 @@ fn a_search_does_not_ask_for_more_where_less_failed() {
     assert_eq!(further, None, "{trace}");
 }
 
+/// Most questions of a search that divide by a param have a counterexample. The integers took most of its time to find
+/// them, in hundreds of questions of up to two million units. A check has nothing but its file to go on, so it still asks so.
+#[test]
+fn a_search_gives_the_integers_little_time_for_a_division() {
+    let source = fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/gzippy_ring.dg")).unwrap();
+    let dir = Dir::new("little-time", &source);
+    let asked = |how: &str| {
+        let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", how]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_TARGET_DIR", dir.0.join("target")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        let with = |most: &str| trace.lines().filter(|l| l.contains(": query ") && l.contains(&format!("(check-sat-using smt).. rlimit {most}:"))).count();
+        (out.status.code(), with("10000"), with("2000000"))
+    };
+    let (_, quick, long) = asked("--fresh");
+    assert!(quick > 100 && long < 40, "{quick} quick questions and {long} long ones");
+    let (code, quick, _) = asked("--check");
+    assert!(code == Some(0) && quick == 0, "{code:?}, {quick} quick questions");
+}
+
 /// The search for a long run that contradicts a fact took four fifths of the work here, for facts that a later attempt
 /// proves.
 #[test]

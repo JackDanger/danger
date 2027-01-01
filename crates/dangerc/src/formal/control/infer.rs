@@ -2150,6 +2150,7 @@ impl Search<'_, '_> {
         let spare = self.solvers.lock().unwrap().pop();
         let mut z3 = spare.map_or_else(|| Solver::start(self.meter.guard()), Ok)?;
         z3.alone = Alone::Shown;
+        z3.brisk = self.meter.is_brisk();
         Ok(z3)
     }
 
