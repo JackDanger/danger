@@ -210,6 +210,21 @@ impl Own {
         holds.then_some(true)
     }
 
+    /// The same where `more` is asserted too, which is no part of the script.
+    pub fn check_with(&mut self, script: &str, more: &str, most: u64) -> Option<bool> {
+        self.listen(script);
+        let (len, lost) = (self.dag.len(), self.lost);
+        self.scopes.push(Vec::new());
+        self.read = 0;
+        self.listen(more);
+        self.read = script.len();
+        let found = self.check(script, most);
+        self.scopes.pop();
+        self.lost = lost;
+        self.dag.cut(len);
+        found
+    }
+
     fn search(&mut self, asked: &[N], most: u64) -> Option<Option<Model>> {
         let mut said = Vec::new();
         let left = settled(&mut self.dag, asked.to_vec(), &mut said);

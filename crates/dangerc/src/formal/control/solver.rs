@@ -589,6 +589,8 @@ pub struct Solver {
     /// The one that reads them in one scope, and what it read or will read of this one.
     plain: Option<Box<Solver>>,
     flat: String,
+    /// The model of the integers that satisfies the words too, if that was seen without z3.
+    tried: Option<Tried>,
     /// Whether the last model stands in a scope of its own.
     fixed: bool,
     /// What the question divides long words by that is not a number.
@@ -606,6 +608,16 @@ pub struct Solver {
     pub expected: bool,
     /// Whether to leave open what the cheap ways do.
     pub brisk: bool,
+}
+
+/// A value for every word of a question, tried without z3.
+struct Tried {
+    /// The assertion that gives them.
+    fixed: String,
+    /// The question with it, if what is said of that is kept.
+    before: Option<Before>,
+    /// Whether the answer was kept, so that there is no model yet.
+    unread: bool,
 }
 
 /// What counts without z3's word for it.
@@ -637,7 +649,7 @@ pub enum Ask {
 
 impl Solver {
     pub fn start(guard: Instant) -> Result<Self, Halt> {
-        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, work: 0, took: 0, written: 0, answered: "", rung: 0, script: String::new(), scopes: Vec::new(), whole: None, integers: None, plain: None, flat: String::new(), fixed: false, divisors: Vec::new(), own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted(), expected: false, brisk: false })
+        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, work: 0, took: 0, written: 0, answered: "", rung: 0, script: String::new(), scopes: Vec::new(), whole: None, integers: None, plain: None, flat: String::new(), tried: None, fixed: false, divisors: Vec::new(), own: own::Own::new(), unread: false, before: None, alone: Alone::Shown, off: !own::wanted(), expected: false, brisk: false })
     }
 
     /// Gives up at `guard` from here on.
@@ -667,6 +679,7 @@ impl Solver {
         self.scopes.clear();
         self.whole = None;
         self.flat.clear();
+        self.tried = None;
         self.counted = 0;
         Ok(())
     }
@@ -696,6 +709,7 @@ impl Solver {
         self.script.push_str("(push)\n");
         self.whole = None;
         self.flat.clear();
+        self.tried = None;
         self.write("(push)\n")
     }
 
@@ -713,6 +727,7 @@ impl Solver {
         self.before = None;
         self.whole = None;
         self.flat.clear();
+        self.tried = None;
         self.write("(pop)\n")
     }
 
@@ -733,6 +748,7 @@ impl Solver {
         self.script.push_str(text);
         self.whole = None;
         self.flat.clear();
+        self.tried = None;
         self.write(text)
     }
 
@@ -1187,6 +1203,7 @@ impl Solver {
 
     /// Asks a process that is told everything in one scope, and `more`.
     fn flatly(&mut self, meter: &Meter, command: &'static str, most: u64, more: &str) -> Result<Verdict, Halt> {
+        self.tried = None;
         let mut z3 = match self.plain.take() {
             Some(z3) => z3,
             None => Box::new(Solver::start(self.guard)?),
@@ -1236,7 +1253,11 @@ impl Solver {
         }
         let Some(all) = whole.words.iter().zip(&values).map(|(w, v)| w.is(v)).collect::<Option<Vec<String>>>() else { return Ok(Verdict::Unknown) };
         if !self.flat.is_empty() {
-            let verdict = self.flatly(meter, LADDER[0].0, TRIAL, &format!("(assert (and true {}))\n", all.join(" ")))?;
+            let fixed = format!("(assert (and true {}))\n", all.join(" "));
+            if let Some(holds) = self.try_out(&fixed, meter)? {
+                return Ok(if holds { Verdict::Sat } else { Verdict::Unknown });
+            }
+            let verdict = self.flatly(meter, LADDER[0].0, TRIAL, &fixed)?;
             return Ok(if verdict == Verdict::Sat { verdict } else { Verdict::Unknown });
         }
         self.write(&format!("(push)\n(assert (and true {}))\n", all.join(" ")))?;
@@ -1248,6 +1269,47 @@ impl Solver {
             return Ok(Verdict::Unknown);
         }
         Ok(verdict)
+    }
+
+    /// Whether the question holds for the values that `fixed` gives, if that is known without z3. It
+    /// costs as much as telling z3 the question does, so that a search comes as far either way.
+    fn try_out(&mut self, fixed: &str, meter: &Meter) -> Result<Option<bool>, Halt> {
+        self.tried = None;
+        if self.off {
+            return Ok(None);
+        }
+        let most = scale(MOST);
+        let before = Before::of(&format!("{}{fixed}", self.script), most);
+        let known = before.as_ref().and_then(Before::known);
+        let (found, work) = known.unwrap_or_else(|| {
+            let said = (self.own.check_with(&self.script, fixed, most), self.own.work());
+            before.iter().for_each(|b| b.learn(said));
+            said
+        });
+        if found.is_none() {
+            meter.charge(work / SCALE)?;
+            return Ok(None);
+        }
+        meter.charge((self.flat.len() + fixed.len()) as u64)?;
+        self.took = 0;
+        self.tried = (found == Some(true)).then(|| Tried { fixed: fixed.to_owned(), before, unread: known.is_some() });
+        Ok(found)
+    }
+
+    /// The values of `terms` in the model that was tried, or nothing if they cannot be read.
+    fn told_by(&mut self, tried: &Tried, terms: &[String]) -> Option<Vec<String>> {
+        let before = tried.before.as_ref().map(|b| b.and(&terms.join("\n")));
+        if let Some(told) = before.as_ref().and_then(Before::lines).filter(|told| told.len() == terms.len()) {
+            return Some(told);
+        }
+        if tried.unread {
+            // The work was charged with the answer.
+            self.own.check_with(&self.script, &tried.fixed, scale(MOST));
+            self.own.work();
+        }
+        let told = self.own.told(terms)?;
+        before.iter().for_each(|b| b.keep(&told));
+        Some(told)
     }
 
     /// The value of each term in the last model, as Z3 writes it.
@@ -1284,6 +1346,16 @@ impl Solver {
             }
         }
         if matches!(self.answered, FLAT | FLAT_SMT | PINNED) || self.answered == INTEGERS && !self.flat.is_empty() {
+            if let Some(tried) = self.tried.take() {
+                if let Some(told) = self.told_by(&tried, terms) {
+                    self.tried = Some(tried);
+                    return Ok(told);
+                }
+                let meter = Meter::new(REST, self.guard);
+                if self.flatly(&meter, LADDER[0].0, TRIAL, &tried.fixed)? != Verdict::Sat {
+                    return Err(Halt::Failed("z3 does not find the counterexample that there is".into()));
+                }
+            }
             return self.plain.as_mut().map_or_else(|| Err(Halt::Failed("no process has the model".into())), |z3| z3.values(terms));
         }
         self.write(&format!("(get-value ({}))\n(echo \"end\")\n", terms.join(" ")))?;
@@ -1871,6 +1943,51 @@ mod tests {
         println!("words: {count} formulas, {sat} with a model of the integers, {unsat} without one, as the words agree, {divided} that divide by a word");
         assert!(divided > 0, "no question that divides by a word was decided");
         assert!(sat * 10 > count && unsat * 20 > count, "too few to mean anything: {sat}, {unsat} of {count}");
+    }
+
+    /// Questions with a value for every word, which need no search, come to the same with z3 and without,
+    /// and so do the ones they were made from afterwards.
+    #[test]
+    fn values_for_every_word_are_tried_as_z3_does() {
+        let setting = |name: &str, default: u64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+        let meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
+        let Ok(mut z3) = Solver::start(meter.guard()) else { return };
+        let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+        let (mut holds, mut fails) = (0, 0);
+        let count = setting("DANGER_SOUNDNESS_WORDS", 400);
+        for seed in first..first + count {
+            let mut make = Maker { dice: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1, width: 0, named: false };
+            make.width = [4, 6, 8, 16, 64][make.roll(5) as usize];
+            let (w, half) = (make.width, make.width / 2);
+            let mut text: String = ["a", "b", "c", "d"].iter().map(|name| format!("(declare-const {name} (_ BitVec {w}))\n")).collect();
+            text.push_str(&format!("(declare-const e (_ BitVec {half}))\n(declare-const f (_ BitVec {half}))\n"));
+            for name in ["m", "k", "g"] {
+                text.push_str(&format!("(declare-const {name} (Array (_ BitVec {w}) (_ BitVec {w})))\n"));
+            }
+            let truth = make.truth(2);
+            text.push_str(&format!("(assert {truth})\n"));
+            let mut fixed = String::from("(assert (and true");
+            for name in ["a", "b", "c", "d"] {
+                fixed.push_str(&format!(" (= {name} (_ bv{} {w}))", make.roll(1 << w.min(5))));
+            }
+            for name in ["e", "f"] {
+                fixed.push_str(&format!(" (= {name} (_ bv{} {half}))", make.roll(1 << half.min(5))));
+            }
+            fixed.push_str("))\n");
+            z3.reset().unwrap();
+            z3.send(&text).unwrap();
+            let alone = z3.own.check(&text, 300_000);
+            let Some(tried) = z3.own.check_with(&text, &fixed, 300_000) else { continue };
+            let told = z3.own.told(&["a".to_owned()]);
+            assert_eq!(told.is_some(), tried, "seed {seed}");
+            let after = z3.own.check(&text, 300_000);
+            assert_eq!(alone, after, "seed {seed}: what was tried is still believed\n{text}{fixed}");
+            z3.send(&fixed).unwrap();
+            let said = z3.ask(&meter, LADDER[0].0, 2_000_000).unwrap();
+            assert_ne!(said, if tried { Verdict::Unsat } else { Verdict::Sat }, "seed {seed}: {tried} without z3\n{text}{fixed}");
+            (holds, fails) = (holds + u64::from(tried), fails + u64::from(!tried));
+        }
+        assert!(holds * 10 > count && fails * 10 > count, "too few to mean anything: {holds} hold and {fails} do not, of {count}");
     }
 
     #[test]
