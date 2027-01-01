@@ -87,9 +87,52 @@ fn a_keeper_leader_lock_hands_over_at_expiry_through_the_watch() {
 #[test]
 fn a_convoy_behind_a_lock_held_across_a_slow_request_is_bounded_in_ticks() {
     expectations_hold("convoy.dg");
-    let (code, text) = run(&["check", fixture("convoy.dg").to_str().unwrap()]);
+    let (code, text) = run(&["check", fixture("convoy.dg").to_str().unwrap(), "--json"]);
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("COVERED: convoy"), "{text}");
+    let parse_states = |json: &str| -> u64 {
+        let rest = json.split("\"states\":").nth(1).expect("states field");
+        rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap()
+    };
+    let branch_states = parse_states(&text);
+    // `blocking for exactly D` removes the D+1 duration branch and cuts convoy.dg's states by >2x.
+    let exact_src = std::fs::read_to_string(fixture("convoy.dg"))
+        .unwrap()
+        .replace("blocking for ", "blocking for exactly ");
+    let exact_file = scratch("convoy_exact.dg", &exact_src);
+    let (code, test_out) = run(&["test", exact_file.to_str().unwrap()]);
+    assert_eq!(code, 0, "{test_out}");
+    assert!(test_out.contains(" matched, 0 failed"), "{test_out}");
+    let (code, exact_json) = run(&["check", exact_file.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "{exact_json}");
+    let exact_states = parse_states(&exact_json);
+    assert!(
+        exact_states * 10 <= branch_states * 6,
+        "expected `blocking for exactly D` to cut convoy.dg states by >=40%: exact={exact_states}, branch={branch_states}"
+    );
+    // At REQUEST = 4, `blocking for exactly D` more than halves the state space.
+    let big_branch = scratch(
+        "convoy_big_branch.dg",
+        &std::fs::read_to_string(fixture("convoy.dg"))
+            .unwrap()
+            .replace("param REQUEST: u64 = 2;", "param REQUEST: u64 = 4;"),
+    );
+    let big_exact = scratch(
+        "convoy_big_exact.dg",
+        &std::fs::read_to_string(&big_branch)
+            .unwrap()
+            .replace("blocking for ", "blocking for exactly "),
+    );
+    let (code, b4) = run(&["check", big_branch.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "{b4}");
+    let (code, e4) = run(&["check", big_exact.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "{e4}");
+    assert!(
+        parse_states(&e4) * 2 <= parse_states(&b4),
+        "expected >2x reduction at REQUEST=4: exact={}, branch={}",
+        parse_states(&e4),
+        parse_states(&b4)
+    );
 }
 
 #[test]

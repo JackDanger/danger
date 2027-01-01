@@ -154,9 +154,6 @@ Where one does not hold yet, the gap is a request below.
   procs and `SCEN != k ||` on both sides of each claim ([docs/host.md](docs/host.md#scenarios)). A
   `model NAME { run p, q; }` that starts only the procs named, and claims scoped to a model, would drop
   the guards and the idle procs. Done when host_fixed.dg's nine scenarios need no `SCEN` guard.
-- **A cheaper `blocking for D`.** Each call branches D+1 ways on its ticks. A call whose ticks only
-  bound a wait (no claim reads a shorter one) could take exactly D. Done when a `for exactly D` form,
-  or a reduction that finds the shorter ticks dominated, halves convoy.dg's states.
 - - **Admit across plan handles in the runtime itself.** `danger_plan_share` lets the host
   say what other statements hold, but the host still sums the lanes and refills waiting
   handles. Done when one shared-lane object, opened from the executor's `share lane`,

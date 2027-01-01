@@ -556,8 +556,9 @@ pub struct Effect {
     /// leveled lock is not held across it unless the lock says `held across` it (src/discipline.rs).
     pub blocking: bool,
     /// `blocking for D`: in the model a call takes up to `D` ticks of the clock, chosen by the
-    /// explorer, before its action: what a lock held across it costs the threads that wait for it.
+    /// explorer, before its action; `blocking for exactly D` takes `D` ticks without branching.
     pub ticks: Option<Tokens>,
+    pub exact_ticks: bool,
     pub line: u32,
 }
 
