@@ -307,7 +307,7 @@ fn the_guards_make_each_mutex_a_type_that_refuses_a_forbidden_order_or_effect_at
     let o = std::process::Command::new(&exe).output().unwrap();
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{out}");
-    for said in ["refused: merge_mutex under state_mutex", "refused: s3_put under state_mutex", "+merge_mutex +state_mutex -state_mutex +state_mutex -state_mutex -merge_mutex", "depth 0 refused 2"] {
+    for said in ["refused: merge_mutex under state_mutex after 1", "refused: s3_put under state_mutex", "+merge_mutex +state_mutex -state_mutex +state_mutex -state_mutex -merge_mutex", "depth 0 refused 2"] {
         assert!(out.contains(said), "{said} in {out}");
     }
     // At compile time: Clang sees the emitted Guard, so the same two mistakes do not build.
@@ -333,7 +333,7 @@ struct Throwing : dl::Untraced
     inline static std::string log;
     template <dl::Lock L> static void acquired(State & s, const void *, bool tried) noexcept { ++s.acquires; log += std::string("+") + dl::lock_names[unsigned(L)] + (tried ? "?" : "") + " "; }
     template <dl::Lock L> static void released(State &, const void *) noexcept { log += std::string("-") + dl::lock_names[unsigned(L)] + " "; }
-    static void out_of_order(dl::Lock held, dl::Lock taken) { throw std::logic_error(std::string(dl::lock_names[unsigned(taken)]) + " under " + dl::lock_names[unsigned(held)]); }
+    template <dl::Lock L> static void out_of_order(State & s, const void *, dl::Lock held) { throw std::logic_error(std::string(dl::lock_names[unsigned(L)]) + " under " + dl::lock_names[unsigned(held)] + " after " + std::to_string(s.acquires)); }
     static void held_across(dl::Lock held, dl::Effect e) { throw std::logic_error(std::string(dl::effect_names[unsigned(e)]) + " under " + dl::lock_names[unsigned(held)]); }
 };
 struct Table

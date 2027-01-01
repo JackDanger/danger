@@ -1044,8 +1044,8 @@ pub fn guards(file: &str, program: &Program) -> String {
 // is a Clang capability, so std::lock_guard, std::unique_lock, std::shared_lock and
 // std::condition_variable_any work with it. Before it waits, lock() asks Held, the locks this thread
 // holds through a Mutex of this header, whether may_take allows L under each of them; if one forbids
-// it, Host::out_of_order(held, L) is called before anything is taken, and the thread aborts if it
-// returns. try_lock never waits, so it is in no order. danger::locks::mutex::<lock><Host> names each
+// it, Host::out_of_order<L>(state, identity, held) is called before anything is taken, and the thread
+// aborts if it returns. try_lock never waits, so it is in no order. danger::locks::mutex::<lock><Host> names each
 // scalar mutex, and DANGER_MUTEX_<lock>(Host[, Backing]) declares it as the member the model names,
 // with its DANGER_LOCK_ORDER_<lock>: `mutable DANGER_MUTEX_m(Host);`, then any AFTER/BEFORE macro.
 // danger::locks::Blocking<E, Host> (or blocking<Host>(E)) goes around a blocking effect: a held lock
@@ -1055,7 +1055,7 @@ pub fn guards(file: &str, program: &Program) -> String {
 //   struct State;                                              kept in each Mutex, from an acquire to its release
 //   template <Lock L> static void acquired(State &, const void * identity, bool tried) noexcept;   once held
 //   template <Lock L> static void released(State &, const void * identity) noexcept;   before it is let go
-//   static void out_of_order(Lock held, Lock taken);           may throw: nothing is taken yet
+//   template <Lock L> static void out_of_order(State &, const void * identity, Lock held);   may throw: L is not taken
 //   static void held_across(Lock held, Effect effect);         may throw: the effect has not begun
 //
 // danger::locks::Guard<M> holds one for a scope where Clang sees it with any standard library.
@@ -1208,7 +1208,8 @@ struct Untraced
     static void released(State &, const void *) noexcept
     {
     }
-    static void out_of_order(Lock, Lock) noexcept
+    template <Lock>
+    static void out_of_order(State &, const void *, Lock) noexcept
     {
     }
 ",
@@ -1274,11 +1275,11 @@ public:
     }
 
 private:
-    static void admit()
+    void admit()
     {
         if (const Held::Entry * outer = Held::forbids(L))
         {
-            Host::out_of_order(outer->lock, L);
+            Host::template out_of_order<L>(state, this, outer->lock);
             std::abort();
         }
     }
