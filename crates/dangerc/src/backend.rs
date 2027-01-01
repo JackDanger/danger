@@ -219,6 +219,18 @@ pub fn verdict_by_default(backend: Backend, target: Target, release: bool) -> bo
     release && target == Target::X86_64 && !matches!(backend, Backend::Rustc | Backend::Go)
 }
 
+/// Why a fast build ran on rustc rather than the rattle dev backend, said once on stderr when it
+/// happens: without a toolchain the backend is unreachable, and a standalone `.dg` file's fast
+/// build compiles Rust directly unless `--backend rattle` asks for the daemon lane. `danger
+/// doctor --backend rattle` says which of the two holds and what the toolchain reaches.
+pub fn fast_rustc_notice(has_toolchain: bool) -> String {
+    let reason = match has_toolchain {
+        true => "a standalone file's fast build compiles Rust directly; `--backend rattle` takes the Rattle daemon",
+        false => "no local Rattle toolchain; `danger toolchain install` installs one",
+    };
+    format!("fast: the Rattle dev backend is not used ({reason}) — used rustc; run danger doctor for setup")
+}
+
 /// Whether the back end can build for the target, with a verdict if one is asked for.
 pub fn supports(backend: Backend, target: Target, verdict: bool) -> Result<(), String> {
     if target == Target::Riscv64 {
@@ -1356,6 +1368,20 @@ mod tests {
         assert!(silent_end(trap, Backend::Rattle, Target::Aarch64).unwrap().starts_with("if the program printed no panic"));
         assert!(silent_end(illegal, Backend::Rattle, Target::X86_64).is_none());
         assert!(silent_end(trap, Backend::Rustc, Target::X86_64).is_none());
+    }
+
+    /// A fast build that ran on rustc says why, and names what points at the rattle dev backend.
+    #[test]
+    fn a_fast_build_on_rustc_names_the_reason_and_the_doctor() {
+        for (has_toolchain, reason) in [
+            (true, "a standalone file's fast build compiles Rust directly"),
+            (false, "no local Rattle toolchain; `danger toolchain install` installs one"),
+        ] {
+            let notice = fast_rustc_notice(has_toolchain);
+            assert!(notice.starts_with("fast: the Rattle dev backend is not used ("), "{notice}");
+            assert!(notice.contains(reason), "{notice}");
+            assert!(notice.ends_with("— used rustc; run danger doctor for setup"), "{notice}");
+        }
     }
 
     #[test]

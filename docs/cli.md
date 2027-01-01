@@ -15,6 +15,16 @@ Run `danger` to see commands for the nearest project. Use `danger help build` fo
 
 With no path, Danger looks for the nearest `Cargo.toml`, `src/main.rt` or `src/lib.rt`, starting at your working directory. Cargo takes precedence in a directory with both. You can always pass a source file, directory or manifest. A `.dg` extension alone doesn't make a Rust-compatible Cargo source a model.
 
+### Where a fast build stands
+
+`danger fast FILE.dg` (=`danger build --fast`) generates the native Rust and compiles it with rustc; the Rattle dev backend is behind `--backend rattle`, which runs the Rattle daemon on an installed toolchain. A fast build that ran on rustc says so on stderr:
+
+```
+danger: fast: the Rattle dev backend is not used (a standalone file's fast build compiles Rust directly; `--backend rattle` takes the Rattle daemon) — used rustc; run danger doctor for setup
+```
+
+When no toolchain is installed, the parenthetical names that instead ("no local Rattle toolchain; `danger toolchain install` installs one"). A rebuild with nothing to do says neither. `danger doctor --backend rattle` shows what the toolchain on the machine reaches.
+
 ### Start a project
 
 Run `danger new my-app` to create a Cargo application or `danger init --lib` in an existing Rust library directory. Both use Cargo's normal options. Inside any existing Cargo project, run `danger init --model handoff` to add a self-contained `src/handoff.dg` concurrency model that runs locally without Rattle (see [examples/cargo_companion](../examples/cargo_companion)). For Rattle, run `danger new --rattle my-worker` or `danger init --rattle`. These write `src/main.rt` without overwriting a file. From that directory, `danger doctor --probe` checks the toolchain, `danger run` executes it natively on Apple Silicon or x86-64 Linux, and `danger check` explores it. For a remote Linux host, use `danger run --on-host` with a [trusted Linux build host](backends.md#build-from-another-machine). On Apple Silicon macOS or Linux x86-64, install the prebuilt Rattle + LLVM toolchain in one command with `danger toolchain install`.

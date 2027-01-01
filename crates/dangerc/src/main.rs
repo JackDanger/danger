@@ -887,7 +887,7 @@ impl Source {
         if staticlib {
             let mut options = vec!["--crate-type=staticlib".to_string()];
             options.extend(protected.as_ref().map(protect::Toolchain::options).unwrap_or_default());
-            self.compile_native_with(&build, invocation.verbose, &options.iter().map(String::as_str).collect::<Vec<_>>())?;
+            self.compile_native_with(&build, invocation.verbose, &options.iter().map(String::as_str).collect::<Vec<_>>(), None)?;
             self.seal_library(&output, &rustc, invocation.verbose)?;
             if protected.as_ref().is_some_and(|p| !p.flags.is_empty()) {
                 // Without readelf on the host the build trusts the flags.
@@ -897,7 +897,13 @@ impl Source {
                 }
             }
         } else if backend == Backend::Rustc {
-            self.compile_native(&build, invocation.verbose)?;
+            let notice = (invocation.fast && invocation.backend.is_none()).then(|| {
+                let has_toolchain = backend::BuildHost::choose()
+                    .ok()
+                    .is_some_and(|host| host.local_toolchain().is_some());
+                backend::fast_rustc_notice(has_toolchain)
+            });
+            self.compile_native(&build, invocation.verbose, notice.as_deref())?;
         } else {
             build.compile("2021", &[], invocation.verbose)?;
         }
@@ -967,12 +973,13 @@ impl Source {
     }
 
     /// Builds the native program with rustc, whose errors are told as errors in the `.dg` file.
-    fn compile_native(&self, build: &backend::Build, verbose: bool) -> Result<(), String> {
-        self.compile_native_with(build, verbose, &[])
+    /// `notice`, when given, is said once on stderr by a build that ran rustc: a no-op build says nothing.
+    fn compile_native(&self, build: &backend::Build, verbose: bool, notice: Option<&str>) -> Result<(), String> {
+        self.compile_native_with(build, verbose, &[], notice)
     }
 
     /// As [`Source::compile_native`], with `extra` rustc options; a build with any is never remembered.
-    fn compile_native_with(&self, build: &backend::Build, verbose: bool, extra: &[&str]) -> Result<(), String> {
+    fn compile_native_with(&self, build: &backend::Build, verbose: bool, extra: &[&str], notice: Option<&str>) -> Result<(), String> {
         let started = Instant::now();
         let stamp = if extra.is_empty() { build.stamp(&self.crate_dir) } else { None };
         if stamp.as_ref().is_some_and(|s| s.is_current()) {
@@ -993,6 +1000,9 @@ impl Source {
             // A warning is worth saying again, so such a build is not remembered.
             if let Some(stamp) = stamp.filter(|_| rendered.is_empty()) {
                 stamp.built();
+            }
+            if let Some(notice) = notice {
+                eprintln!("danger: {notice}");
             }
             if verbose {
                 eprintln!("danger: rustc back end {:.2} s", started.elapsed().as_secs_f64());
