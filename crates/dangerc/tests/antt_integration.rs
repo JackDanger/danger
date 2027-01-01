@@ -72,11 +72,19 @@ impl Project {
     }
 
     fn cmd(&self) -> Command {
+        self.cmd_with_explorer("local")
+    }
+
+    fn cmd_mir(&self) -> Command {
+        self.cmd_with_explorer("mir")
+    }
+
+    fn cmd_with_explorer(&self, explorer: &str) -> Command {
         let mut cmd = start::danger();
         let path = env::var_os("PATH").unwrap_or_default();
         let paths = std::iter::once(self.0.clone()).chain(env::split_paths(&path));
         cmd.current_dir(&self.0)
-            .args(["check", "model.dg", "--json", "--explorer=local"])
+            .args(["check", "model.dg", "--json", &format!("--explorer={explorer}")])
             .env("PATH", env::join_paths(paths).unwrap())
             .env("DANGER_HOME", home())
             .env("DANGER_BUILD_HOST", HOST)
@@ -90,6 +98,10 @@ impl Project {
 
     fn prove(&self, success: bool) -> String {
         run(self.cmd().arg("--prove"), success)
+    }
+
+    fn prove_mir(&self, success: bool) -> String {
+        run(self.cmd_mir().arg("--prove"), success)
     }
 }
 
@@ -153,7 +165,7 @@ fn real_kernel_checks_masked_atomic_updates_and_reports_wide_limits() {
     let p = Project::new();
     p.write(
         "model.dg",
-        "shared x: u8 = 254;
+        "shared x: u8 = 252;
 shared y: i8 = -128;
 shared z: i64 = -1;
 proc worker {
@@ -193,7 +205,7 @@ fn real_kernel_rejects_false_base_and_wraparound_despite_a_permissive_solver() {
             "model.dg",
             &format!("shared x: {decl};\nproc p {{ {body} }}\ninvariant bad: {predicate};\nexpect [] => pass;"),
         );
-        let text = p.prove(false);
+        let text = p.prove_mir(false);
         assert!(
             text.contains("AnTT proof failed") && text.contains("model.dg:3: TypeMismatch"),
             "{text}"
@@ -233,7 +245,7 @@ fn refuse_project_changes_between_proof_and_explorer_publication() {
     let p = Project::new();
     p.write("proofs/src/Standalone.antt", GOOD);
     let host = format!("echo broken > proofs/src/Standalone.antt; {HOST}");
-    let text = run(p.cmd().arg("--prove").env("DANGER_BUILD_HOST", host), false);
+    let text = run(p.cmd_mir().arg("--prove").env("DANGER_BUILD_HOST", host), false);
     assert!(
         text.contains("AnTT sources") && text.contains("changed during checking"),
         "{text}"
@@ -294,7 +306,7 @@ proc worker { cas x: 2 => 3; }
 invariant even: (x & 1) == 0;
 expect [] => pass;",
     );
-    let text = p.prove(false);
+    let text = p.prove_mir(false);
     assert!(
         text.contains("AnTT proof failed") && text.contains("model.dg:3: TypeMismatch"),
         "{text}"
