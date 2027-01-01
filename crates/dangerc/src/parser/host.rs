@@ -1034,7 +1034,8 @@ impl Host {
         for (c, cv) in self.cvs.iter().enumerate() {
             if let Some(sem) = cv.name.strip_prefix("__sem_").filter(|_| cv.hidden) {
                 // Every release of the semaphore wakes its timed acquirers (src/discipline.rs).
-                writeln!(s, "fn __host_released_{sem}(h: &mut [u64; __HOST_LEN]) {{ __host_notify(h, {nt}, {c}, true, 0); }}").unwrap();
+                let word = if self.literal_len() { "[u64; __HOST_LEN]" } else { "[u64]" };
+                writeln!(s, "fn __host_released_{sem}(h: &mut {word}) {{ __host_notify(h, {nt}, {c}, true, 0); }}").unwrap();
                 continue;
             }
             writeln!(s, "aux __lw_{0}: bool = false;\ninvariant {0}_lost_wakeup: !__lw_{0};", cv.name).unwrap();
@@ -1172,7 +1173,7 @@ fn __host_tick(h: &mut [u64; __HOST_LEN], threads: usize, tasks: usize) {
 fn __host_sleep(h: &mut [u64; __HOST_LEN], k: usize, ticks: u64) {
     h[k] = if ticks == 0 { 2 } else { __HOST_TIMED | (ticks << 32) };
 }
-fn __host_in_effect(h: &[u64; __HOST_LEN], base: usize, count: usize, effect: u64) -> bool {
+fn __host_in_effect(h: &[u64], base: usize, count: usize, effect: u64) -> bool {
     let mut any = false;
     for k in base..base + count { if ((h[k] >> 17) & 32767) == effect { any = true; } }
     any
