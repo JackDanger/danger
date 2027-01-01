@@ -87,7 +87,8 @@ impl Linked {
         }
     }
 
-    fn reads(&self, place: &Path, path: &Path) -> bool {
+    /// Whether an edit of this file changes more than its own staged copy.
+    pub(super) fn reads(&self, place: &Path, path: &Path) -> bool {
         self.is_tangled || self.read.contains(place) || self.read.contains(path)
     }
 

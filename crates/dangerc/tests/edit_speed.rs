@@ -350,6 +350,30 @@ impl Package {
         times.sort();
         times[times.len() / 2]
     }
+
+    /// The median for one more file, which another one uses.
+    fn add_files(&self, user: &str) -> Duration {
+        let source = self.dir.join("src");
+        let (main, user) = (source.join("main.rs"), source.join(user));
+        let texts = [&main, &user].map(|path| fs::read_to_string(path).unwrap());
+        let (mut modules, mut last, mut times) = (String::new(), self.build().1, Vec::new());
+        for n in 1..=EDITS {
+            let text = format!("use std::fmt;\n\npub struct Extra(pub u64);\n\nimpl fmt::Display for Extra {{\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {{\n        write!(f, \"{{}}\", self.0)\n    }}\n}}\n\npub fn extra() -> u64 {{\n    Extra({n}).0\n}}\n");
+            fs::write(source.join(format!("extra{n}.rs")), text).unwrap();
+            modules += &format!("mod extra{n};\n");
+            fs::write(&main, format!("{modules}{}", texts[0])).unwrap();
+            let run = "pub fn run(seed: u64) -> u64 {";
+            fs::write(&user, texts[1].replace(run, &format!("{run}\n    let seed = seed ^ crate::extra{n}::extra();"))).unwrap();
+            let (taken, printed) = self.build();
+            assert_ne!(printed, last, "a new file was missed");
+            last = printed;
+            times.push(taken);
+        }
+        fs::write(&main, &texts[0]).unwrap();
+        fs::write(&user, &texts[1]).unwrap();
+        times.sort();
+        times[times.len() / 2]
+    }
 }
 
 impl Drop for Package {
@@ -598,6 +622,11 @@ fn an_edit_of_a_large_package_is_quick() {
     println!("  another name for a type that two files use: {taken:.1?}");
     if taken > PROMISED {
         slow.push(format!("another name for a type that two files use: {taken:.1?}"));
+    }
+    let taken = rust.add_files("m341.rs");
+    println!("  one more file, and its use: {taken:.1?}");
+    if taken > PROMISED {
+        slow.push(format!("one more file, and its use: {taken:.1?}"));
     }
     // Such a script has to run after each edit.
     fs::write(rust.dir.join("build.rs"), "fn main() { println!(\"cargo:rustc-cfg=told\"); }\n").unwrap();

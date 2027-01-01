@@ -1099,12 +1099,8 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
     let Ok(current) = Listing::of(&plan.local_dirs, work, &plan.local) else {
         return false;
     };
-    let pairs = || current.files.iter().zip(&plan.local.files);
-    if current.files.len() != plan.local.files.len() || pairs().any(|((new, _), (old, _))| new != old) {
-        return false;
-    }
-    let edited: HashSet<PathBuf> = pairs().filter(|(new, old)| new != old).map(|(new, _)| new.0.clone()).collect();
-    if edited.is_empty() && remade.is_empty() {
+    let Difference { mut edited, added, gone } = Difference::between(&plan.local.files, &current.files);
+    if edited.is_empty() && added.is_empty() && gone.is_empty() && remade.is_empty() {
         if current.folders != plan.local.folders || current_resources.folders != plan.resources.folders {
             plan.local = current;
             plan.resources = current_resources;
@@ -1112,25 +1108,68 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
         }
         return true;
     }
-    let mut staged = HashSet::new();
-    for path in &edited {
-        if restage(plan, path, &mut staged).is_none() {
-            return false;
-        }
+    if !(added.is_empty() && gone.is_empty()) && !keeps_targets(plan, &current, added.iter().chain(&gone)) {
+        return false;
     }
+    let mut staged = HashSet::new();
+    if gone.iter().any(|path| unstage(plan, path, &mut staged).is_none())
+        || edited.iter().any(|path| restage(plan, path, false, &mut staged).is_none())
+        || added.iter().any(|path| restage(plan, path, true, &mut staged).is_none())
+    {
+        return false;
+    }
+    edited.extend(added);
     if restage_again(plan, &edited, &mut staged).is_none() || remade.iter().any(|dir| restage_made(plan, dir, &mut staged).is_none()) {
         return false;
     }
-    for (path, stamp) in &mut plan.watched_files {
-        if staged.contains(path) {
-            *stamp = FileStamp::of(path);
-        }
-    }
+    plan.watched_files.retain(|(path, _)| !staged.contains(path));
+    plan.watched_files.extend(staged.into_iter().filter_map(|path| FileStamp::of(&path).map(|stamp| (path, Some(stamp)))));
+    plan.watched_files.sort_by(|a, b| a.0.cmp(&b.0));
     plan.local = current;
     plan.resources = current_resources;
     plan.said = said;
     let _ = save_plan(plan_path, plan);
     true
+}
+
+#[derive(Default)]
+struct Difference {
+    edited: HashSet<PathBuf>,
+    added: Vec<PathBuf>,
+    gone: Vec<PathBuf>,
+}
+
+impl Difference {
+    /// Both are in order.
+    fn between(old: &[(PathBuf, FileStamp)], new: &[(PathBuf, FileStamp)]) -> Self {
+        let (mut found, mut old) = (Self::default(), old.iter().peekable());
+        for (path, stamp) in new {
+            while let Some((gone, _)) = old.next_if(|(it, _)| it < path) {
+                found.gone.push(gone.clone());
+            }
+            match old.next_if(|(it, _)| it == path) {
+                None => found.added.push(path.clone()),
+                Some((_, before)) if before != stamp => {
+                    found.edited.insert(path.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        found.gone.extend(old.map(|(path, _)| path.clone()));
+        found
+    }
+}
+
+/// Whether Cargo finds the same targets, and each package has models as before, when the files of `paths`
+/// have come or gone.
+fn keeps_targets<'a>(plan: &FastPlan, now: &Listing, mut paths: impl Iterator<Item = &'a PathBuf>) -> bool {
+    let has_model = |files: &[(PathBuf, FileStamp)], dir: &Path| files.iter().any(|(path, _)| path.extension().is_some_and(|it| it == "dg") && path.starts_with(dir));
+    plan.local_dirs.iter().all(|dir| has_model(&plan.local.files, dir) == has_model(&now.files, dir))
+        && paths.all(|path| {
+            plan.local_dirs.iter().filter_map(|dir| path.strip_prefix(dir).ok()).all(|place| {
+                !place.starts_with("src/bin") && !["build.rs", "src/lib.rs", "src/main.rs"].iter().any(|it| place == Path::new(it))
+            })
+        })
 }
 
 /// What the compiler says of a program's calls of foreign code. It links them only with an image, which the
@@ -1175,6 +1214,11 @@ fn alone_has_file(alone: &Alone, path: &Path, units: &Path) -> bool {
     if !alone.is_direct {
         return units.join(&alone.unit).join(place).is_file();
     }
+    is_in_package(alone, path)
+}
+
+/// Whether `path` is below the crate's package and not in another one.
+fn is_in_package(alone: &Alone, path: &Path) -> bool {
     let Some((_, pkg_dir)) = &alone.scope.source_dir else { return false };
     let root_abs = pkg_dir.join(&alone.root);
     let mut cur = path.parent();
@@ -1192,7 +1236,37 @@ fn alone_has_file(alone: &Alone, path: &Path, units: &Path) -> bool {
     true
 }
 
-fn restage(plan: &FastPlan, path: &Path, staged: &mut HashSet<PathBuf>) -> Option<()> {
+/// Whether staging the whole package would copy a new file at `place` because of its folder alone.
+fn is_found(alone: &Alone, place: &Path, path: &Path) -> bool {
+    let is_apart = ["tests", "examples", "benches", "fuzz"].iter().any(|it| place.starts_with(it) && !alone.root.starts_with(it));
+    !is_apart && !place.iter().any(|it| it == "__pycache__") && is_in_package(alone, path)
+}
+
+/// Takes the copies of a file that is gone out of the crates that had it.
+fn unstage(plan: &FastPlan, path: &Path, staged: &mut HashSet<PathBuf>) -> Option<()> {
+    if plan.names.contains_key(path) {
+        return None;
+    }
+    let units = plan.stage_dir.join("units");
+    let mut known = 0;
+    for entry in plan.alone.iter().filter(|entry| path.starts_with(&entry.package_dir)) {
+        known += 1;
+        let alone = entry.get()?;
+        let Some(place) = alone.place(path) else { continue };
+        // A procedural macro may have read it.
+        if entry.has_again || place == alone.root || alone.linked.reads(place, path) {
+            return None;
+        }
+        let copy = units.join(&alone.unit).join(place);
+        if !alone.is_direct && copy.is_file() {
+            fs::remove_file(&copy).ok()?;
+            staged.insert(copy);
+        }
+    }
+    (known == plan.origins.values().filter(|dir| path.starts_with(dir)).count()).then_some(())
+}
+
+fn restage(plan: &FastPlan, path: &Path, is_new: bool, staged: &mut HashSet<PathBuf>) -> Option<()> {
     let text = fs::read_to_string(path).ok()?;
     if names_of(&text).as_ref() != plan.names.get(path) {
         return None;
@@ -1206,7 +1280,14 @@ fn restage(plan: &FastPlan, path: &Path, staged: &mut HashSet<PathBuf>) -> Optio
         known += 1;
         let alone = entry.get()?;
         let Some(place) = alone.place(path) else { continue };
-        if !alone_has_file(alone, path, &units) {
+        if is_new && !is_found(alone, place, path) {
+            // Code may still name it.
+            if plan.names.keys().any(|it| it.starts_with(&entry.package_dir)) {
+                return None;
+            }
+            continue;
+        }
+        if !is_new && !alone_has_file(alone, path, &units) {
             continue;
         }
         let rewritten = alone.staged(place, path, &text)?;
@@ -1219,7 +1300,14 @@ fn restage(plan: &FastPlan, path: &Path, staged: &mut HashSet<PathBuf>) -> Optio
             }
             continue;
         }
-        write_staged(units.join(&alone.unit).join(place), rewritten, staged)?;
+        let copy = units.join(&alone.unit).join(place);
+        if is_new {
+            fs::create_dir_all(copy.parent()?).ok()?;
+            fs::write(&copy, rewritten).ok()?;
+            staged.insert(copy);
+            continue;
+        }
+        write_staged(copy, rewritten, staged)?;
     }
     (known == plan.origins.values().filter(|dir| path.starts_with(dir)).count()).then_some(())
 }
@@ -1643,7 +1731,7 @@ mod tests {
         };
 
         let mut staged = HashSet::new();
-        assert!(restage(&plan, &sub_file, &mut staged).is_some());
+        assert!(restage(&plan, &sub_file, false, &mut staged).is_some());
         assert_eq!(
             fs::read_to_string(units.join("sub_pkg/src/lib.rs")).unwrap(),
             "pub fn sub() -> i32 { 2 }\n"

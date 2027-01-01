@@ -314,6 +314,93 @@ fn an_edit_of_a_staged_crate_restages_one_file() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Files that come, move and go are staged by themselves, and leave what preparing the package afresh
+/// does. The first package is staged for its build script, and the compiler reads the second one itself.
+#[test]
+fn files_come_and_go_without_staging_the_others() {
+    if !cfg!(unix) || !has_local_rattle_toolchain() {
+        return;
+    }
+    for has_script in [true, false] {
+        let dir = temp_dir();
+        let (pkg, target) = (dir.join("app"), dir.join("t"));
+        let write = |name: &str, text: &str| {
+            fs::create_dir_all(pkg.join(name).parent().unwrap()).unwrap();
+            fs::write(pkg.join(name), text).unwrap();
+        };
+        write("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+        if has_script {
+            write("build.rs", "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); println!(\"cargo:rustc-env=NOTE=a\"); }\n");
+        }
+        let main = |modules: &str, value: &str| write("src/main.rs", &format!("{modules}\nfn main() {{ println!(\"{{}}\", {value}); }}\n"));
+        main("", "1");
+
+        let run = |target: &Path| {
+            let out = run_danger(&["build", "--backend", "rattle", "--unproved", "--verbose"], &pkg, target, &[]);
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        let build = |expected: &str, is_planned: bool| {
+            let (is_built, program, errors) = run(&target);
+            assert!(is_built, "{errors}");
+            let run = Command::new(program.lines().last().unwrap().trim()).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+            assert_eq!(errors.contains("fast plan hit"), is_planned, "{expected}: {errors}");
+        };
+        let mut count = 0;
+        let mut as_afresh = || {
+            count += 1;
+            let fresh = dir.join(format!("fresh{count}"));
+            let (is_built, _, errors) = run(&fresh);
+            assert!(is_built, "{errors}");
+            if has_script {
+                assert_eq!(files_below(&staged(&target)), files_below(&staged(&fresh)));
+            }
+            let _ = run_danger(&["daemon", "stop"], &pkg, &fresh, &[]);
+        };
+        build("1", false);
+
+        write("src/one.rs", "pub fn value() -> u32 { 10 }\n");
+        write("src/deep/er/two.rs", "pub fn value() -> u32 { 20 }\n");
+        main("mod one; mod deep { pub mod er { pub mod two; } }", "one::value() + deep::er::two::value()");
+        build("30", true);
+        write("src/one.rs", "pub fn value() -> u32 { 11 }\n");
+        build("31", true);
+        as_afresh();
+
+        fs::rename(pkg.join("src/one.rs"), pkg.join("src/uno.rs")).unwrap();
+        main("mod uno; mod deep { pub mod er { pub mod two; } }", "uno::value() + deep::er::two::value()");
+        build("31", true);
+        fs::remove_file(pkg.join("src/deep/er/two.rs")).unwrap();
+        let (is_built, _, errors) = run(&target);
+        assert!(!is_built && errors.contains("two"), "a file that is gone was still found: {errors}");
+        main("mod uno;", "uno::value()");
+        assert!(run(&target).0);
+        build("11", true);
+        as_afresh();
+
+        // Another package, and folders that no build of this one looks in.
+        write("inner/Cargo.toml", "[package]\nname = \"inner\"\nversion = \"0.1.0\"\n[workspace]\n");
+        write("inner/src/lib.rs", "pub fn unused() {}\n");
+        write("tests/whole.rs", "fn unused() {}\n");
+        build("11", true);
+        as_afresh();
+
+        // These need more than the file that came or went.
+        write("src/three.rs", "pub fn value() -> usize { include_str!(\"uno.rs\").len() }\n");
+        main("mod uno; mod three;", "uno::value() as usize + three::value() * 0");
+        build("11", false);
+        write("src/bin/other.rs", "fn main() {}\n");
+        let (_, _, errors) = run(&target);
+        assert!(!errors.contains("fast plan hit"), "{errors}");
+        fs::remove_file(pkg.join("src/bin/other.rs")).unwrap();
+        let (_, _, errors) = run(&target);
+        assert!(!errors.contains("fast plan hit"), "{errors}");
+
+        let _ = run_danger(&["daemon", "stop"], &pkg, &target, &[]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 /// A build script that names no input runs once after each edit, and what it does then is used.
 #[test]
 fn an_edit_runs_a_build_script_that_names_no_input() {
