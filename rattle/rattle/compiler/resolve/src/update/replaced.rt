@@ -6,15 +6,15 @@
 
 use crate::collect::{MOST_RUNS, Runs, Source, impl_name};
 use crate::interface::push_mentions;
-use crate::names::Target;
+use crate::names::{Binding, Target};
 use crate::resolver::resolve_file;
 use crate::update::added::{moved, paths_before};
 use crate::update::difference::{Difference, Place, reads_methods_of};
 use crate::update::file::{
-    Wrote, compare, imports_impls, is_subsequence, relies_on, removal_from,
+    Wrote, are_plain_sources, compare, imports_impls, is_subsequence, relies_on, removal_from,
 };
 use crate::update::gone::{NamesGone, push_names};
-use crate::update::{Contents, Derived, Renewed};
+use crate::update::{Contents, Derived, Leaving, Renewed};
 use crate::{Definitions, Rounds};
 use base::{ItemId, Span};
 use pool::Pool;
@@ -46,6 +46,7 @@ struct Parts {
 impl Definitions {
     /// Like [`Self::update_file`], for a file whose other items may be anything, since they stay as they
     /// are. If the changed ones are in too many places, some that are between them resolve too.
+    /// `leaving` has the files of the modules in `gone`.
     pub fn replace_items<'s>(
         &mut self,
         old: Source<'_>,
@@ -54,6 +55,7 @@ impl Definitions {
         new: Source<'s>,
         rounds: &'s [Rounds],
         gone: &NamesGone,
+        leaving: &[Leaving<'_>],
         pool: &Pool,
     ) -> Option<Renewed<'s>> {
         if self.is_core()
@@ -62,6 +64,7 @@ impl Definitions {
             || !self.places.is_empty()
             || self.depends_on_macros(old)
             || self.depends_on_macros(new)
+            || !leaving.iter().all(|it| self.may_leave(it, &gone.modules))
         {
             return None;
         }
@@ -77,9 +80,10 @@ impl Definitions {
                 gone.items.retain(|name| !text.contains(name.as_str()));
             }
         }
-        if !before.is_replaceable(was, &after)
-            || !after.is_replaceable(is, &before)
+        if !before.is_replaceable(was, &after, &gone.modules)
+            || !after.is_replaceable(is, &before, &HashSet::new())
             || imports_impls(self, &after.modules(new.module()))
+            || imports_impls(self, &gone.modules)
             || !is_subsequence(
                 &before.outlines_without(old.text(), true, &gone)?,
                 &after.outlines(new.text(), true)?,
@@ -89,7 +93,16 @@ impl Definitions {
         }
 
         let imported = self.imports_of(old, was, new, is)?;
-        let own = items_in(&spans, located, derived);
+        let mut own = items_in(&spans, located, derived);
+        for file in leaving {
+            own.extend(file.located.iter().map(|it| it.0));
+            for it in &file.derived {
+                own.extend(it.located.iter().map(|it| it.0));
+            }
+        }
+        if self.leads_into(&gone.modules, &own, new.module()) {
+            return None;
+        }
         let expanded: Vec<&Derived<'_>> = derived.iter().filter(|it| is_in(&spans, it.site)).collect();
         let sources: Vec<Source<'_>> = expanded.iter().map(|it| it.source).collect();
         let was_written = Wrote::of(self, old.module(), &sources)?;
@@ -100,14 +113,18 @@ impl Definitions {
         for source in &sources {
             self.paths.release(source.module());
         }
-        let earlier = self.removal_of(old.module(), &own, &imported).swap(self);
+        for it in leaving.iter().flat_map(|it| it.derived.iter()) {
+            self.paths.release(it.source.module());
+        }
+        let earlier = self.removal_of(old.module(), &own, &imported, &gone.modules).swap(self);
         let (item_count, binding_count) = (self.items().added().len(), self.names().added().len());
-        for (item, _) in &earlier.added {
+        for (item, home) in &earlier.added {
             // A family's hidden trait is found without a path, so it has to go.
             // One that has another name now stays out: its members are gone, and nothing names it.
             if matches!(item.kind(), types::ItemKind::Trait(_))
                 && item.generics().inherited() == 0
                 && !gone.has_name(item.name())
+                && !matches!(home, Some(it) if gone.modules.contains(&it.module))
             {
                 self.keep_stale(item);
             }
@@ -130,12 +147,43 @@ impl Definitions {
         }
         locations.append(&mut found);
         let changes = compare(self, &restored, later)?.apply_without(self, Place::File, &gone)?;
+        self.take_out_modules(&gone.modules);
         Some(Renewed {
             changes,
             locations,
             expansions,
             replaced: sources.iter().map(|it| it.module()).collect(),
         })
+    }
+
+    /// Whether a file has nothing that only a whole resolve takes out, and is of these modules.
+    fn may_leave(&self, file: &Leaving<'_>, modules: &HashSet<ItemId>) -> bool {
+        let Some(contents) = Contents::of(self, file.source) else {
+            return false;
+        };
+        let own = contents.modules(file.source.module());
+        let sources: Vec<Source<'_>> = file.derived.iter().map(|it| it.source).collect();
+        own.iter().all(|it| modules.contains(it))
+            && !self.depends_on_macros(file.source)
+            && !contents.has_macros_but_derives(file.source)
+            && !contents.has_extern_block()
+            && contents.crate_wide_of_new().is_empty()
+            && are_plain_sources(self, &sources)
+    }
+
+    /// Whether anything else has an import of these modules, or of an item of theirs. `outer` declares them.
+    fn leads_into(&self, modules: &HashSet<ItemId>, own: &HashSet<ItemId>, outer: ItemId) -> bool {
+        if modules.is_empty() {
+            return false;
+        }
+        let is_apart = |module: ItemId| !modules.contains(&module) && !own.contains(&module);
+        let is_inside = |id: ItemId| matches!(self.home(id), Some(home) if modules.contains(&home.module));
+        let leads = |binding: &Binding| match binding.target {
+            Target::Module(id) => modules.contains(&id) && !(binding.parent == outer && id == binding.key()),
+            Target::Item(id) | Target::Variant(id, _) => own.contains(&id) && is_inside(id),
+        };
+        self.names().added().iter().any(|it| is_apart(it.parent) && leads(it))
+            || self.names().globs().iter().any(|it| is_apart(it.0) && (modules.contains(&it.1) || is_inside(it.1)))
     }
 
     /// Resolves a single hoisted item from a function's body in its block module, while keeping its
@@ -162,8 +210,8 @@ impl Definitions {
         }
         let block = new.module();
         let (before, after) = (Contents::of(self, old)?, Contents::of(self, new)?);
-        if !before.is_replaceable(old, &after)
-            || !after.is_replaceable(new, &before)
+        if !before.is_replaceable(old, &after, &HashSet::new())
+            || !after.is_replaceable(new, &before, &HashSet::new())
             || imports_impls(self, &after.modules(block))
             || before.others.iter().any(|it| matches!(it.item.kind(), ItemKind::Use(_)))
             || after.others.iter().any(|it| matches!(it.item.kind(), ItemKind::Use(_)))
@@ -187,7 +235,7 @@ impl Definitions {
         for source in &sources {
             self.paths.release(source.module());
         }
-        let earlier = self.removal_of(block, &own, &[]).swap(self);
+        let earlier = self.removal_of(block, &own, &[], &HashSet::new()).swap(self);
         let (item_count, binding_count) = (self.items().added().len(), self.names().added().len());
         for (item, _) in &earlier.added {
             if matches!(item.kind(), types::ItemKind::Trait(_))
@@ -330,12 +378,14 @@ impl Definitions {
         })
     }
 
-    /// Takes out these items of a module and the names that they and its `imported` ones have.
+    /// Takes out these items of a module and the names that they and its `imported` ones have, and all names
+    /// of the other modules.
     fn removal_of(
         &self,
         module: ItemId,
         own: &HashSet<ItemId>,
         imported: &[String],
+        modules: &HashSet<ItemId>,
     ) -> Difference {
         let mut difference = Difference::new();
         for &id in own {
@@ -350,7 +400,11 @@ impl Definitions {
             let is_import = binding.parent == module
                 && !is_name
                 && imported.iter().any(|it| it.as_str() == binding.name.as_str());
-            if is_name || is_variant || is_import {
+            let is_of_module = modules.contains(&binding.parent)
+                || matches!(binding.target, Target::Module(id) if binding.parent == module
+                    && id == binding.key()
+                    && modules.contains(&id));
+            if is_name || is_variant || is_import || is_of_module {
                 difference.unbound.push(binding.clone());
             }
         }
@@ -359,8 +413,13 @@ impl Definitions {
 }
 
 impl<'s> Contents<'s> {
-    /// `other` has what this replaces, or what replaces it.
-    fn is_replaceable(&self, source: Source<'s>, other: &Contents<'_>) -> bool {
+    /// `other` has what this replaces, or what replaces it. `leaving` are the modules that may be here.
+    fn is_replaceable(
+        &self,
+        source: Source<'s>,
+        other: &Contents<'_>,
+        leaving: &HashSet<ItemId>,
+    ) -> bool {
         !self.has_macros_but_derives(source)
             && self.crate_wide_beside(other).is_empty()
             && self.others.iter().all(|entry| {
@@ -377,6 +436,8 @@ impl<'s> Contents<'s> {
                             | ItemKind::Static { .. }
                     )
                     || matches!(entry.item.kind(), ItemKind::Const { name, .. } if name.as_str() != "_")
+                    || matches!(entry.item.kind(), ItemKind::Module { name, .. }
+                        if leaving.contains(&entry.module.child(name.as_str())))
             })
     }
 }

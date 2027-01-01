@@ -9,6 +9,7 @@ use crate::constants::compute_again;
 use crate::error::Failure;
 use crate::evaluate::{EVALUATED, evaluated_key, evaluation_key, unnoted_key};
 use crate::macros;
+use crate::modules::Removed;
 use crate::query::Key;
 use crate::scope::source;
 use crate::scope::steps::{first_step, item_names, takes_out_items};
@@ -16,7 +17,7 @@ use crate::session::Session;
 use base::{ItemId, Span};
 use pool::Pool;
 use resolve::{
-    Changes, Derived, Expansion, Extension, NamesGone, Rounds, Surroundings, has_name,
+    Changes, Derived, Expansion, Extension, Leaving, NamesGone, Rounds, Surroundings, has_name,
     imported_names, public_imported_names,
 };
 use std::collections::{HashMap, HashSet};
@@ -60,6 +61,7 @@ fn update_each(
 ) -> Result<Update, Failure> {
     let included = std::mem::replace(&mut session.included, HashMap::new());
     let added = std::mem::replace(&mut session.added_files, Vec::new());
+    let removed = std::mem::replace(&mut session.removed_files, Vec::new());
     let Some(edited) = session.edited.take() else {
         return Ok(Update::Refused);
     };
@@ -77,7 +79,7 @@ fn update_each(
         return Ok(Update::Refused);
     };
     files.append(&mut files_of(session, &edited));
-    let (mut steps, mut waiting_files) = (0, added.clone());
+    let (mut steps, mut waiting_files, mut staying) = (0, added.clone(), removed.clone());
     // Those that take out a type come last, since the others may name it until then.
     let mut put_off = Vec::new();
     while let Some((module, mut file)) = files.pop() {
@@ -103,7 +105,8 @@ fn update_each(
             replaced,
             removed_written,
             files: new_files,
-        }) = update_file(session, module, &file, &waiting_files, pool)
+            left,
+        }) = update_file(session, module, &file, &waiting_files, &removed, pool)
         else {
             // The text of a step may have an error that the file has not.
             if !is_whole {
@@ -151,6 +154,7 @@ fn update_each(
             }
             session.set_batches(expansion.id, expansion.file.clone(), groups);
         }
+        staying.retain(|it| !left.contains(&it.module));
         for id in replaced {
             keeps_items = false;
             session.remove_file(id);
@@ -165,8 +169,12 @@ fn update_each(
             None => return Ok(Update::Refused),
         }
     }
-    if !waiting_files.is_empty() {
+    if !waiting_files.is_empty() || !staying.is_empty() {
         return Ok(Update::Refused);
+    }
+    if !removed.is_empty() {
+        let numbers: Vec<usize> = removed.iter().map(|it| it.number).collect();
+        session.passes.scope.definitions.number_removed(&numbers);
     }
     if !added.is_empty() {
         let modules: Vec<ItemId> = session.modules.iter().map(|it| it.id()).collect();
@@ -524,6 +532,78 @@ struct Updated {
     removed_written: bool,
     /// The new files that it leads to, each with its items.
     files: Vec<(ItemId, Arc<ParsedFile>, Vec<Member>)>,
+    /// The modules whose files went with the `mod` that led to them.
+    left: Vec<ItemId>,
+}
+
+/// The modules that an edit of a file takes out, and those of them that have files.
+#[derive(Drop)]
+struct Taken {
+    modules: HashSet<ItemId>,
+    files: Vec<(Removed, Arc<ParsedFile>)>,
+}
+
+/// It is `None` if one of the modules has a file that stays, or none that is known.
+fn taken_out(
+    session: &Session,
+    module: ItemId,
+    old: &ParsedFile,
+    names: &[String],
+    removed: &[Removed],
+) -> Option<Taken> {
+    let mut taken = Taken { modules: HashSet::new(), files: Vec::new() };
+    let items = old.file().items();
+    for index in 0..items.len() {
+        if let Some(item) = items.get(index)
+            && let syntax::ItemKind::Module { name, .. } = item.kind()
+            && names.iter().any(|it| it.as_str() == name.as_str())
+        {
+            taken.add(session, module, item, removed)?;
+        }
+    }
+    let mut position = 0usize;
+    while let Some((file, text)) = taken.files.get(position).map(|it| (it.0.module, it.1.clone())) {
+        position += 1;
+        let items = text.file().items();
+        for index in 0..items.len() {
+            if let Some(item) = items.get(index) {
+                taken.add(session, file, item, removed)?;
+            }
+        }
+    }
+    Some(taken)
+}
+
+impl Taken {
+    /// Adds the modules that this item is or has.
+    fn add(
+        &mut self,
+        session: &Session,
+        outer: ItemId,
+        item: syntax::Item<'_>,
+        removed: &[Removed],
+    ) -> Option<()> {
+        let mut pending = vec![(outer, item)];
+        while let Some((outer, item)) = pending.pop() {
+            let syntax::ItemKind::Module { name, items } = item.kind() else {
+                continue;
+            };
+            let id = outer.child(name.as_str());
+            self.modules.insert(id).then_some(())?;
+            match items {
+                Some(items) => {
+                    for index in 0..items.len() {
+                        pending.extend(items.get(index).map(|it| (id, it)));
+                    }
+                }
+                None => {
+                    let file = removed.iter().find(|it| it.module == id)?;
+                    self.files.push((*file, session.batches.files.get(&id)?.file.clone()));
+                }
+            }
+        }
+        Some(())
+    }
 }
 
 fn has_external_module(file: &syntax::File<'_>) -> bool {
@@ -544,11 +624,13 @@ fn names_gone(
     module: ItemId,
     old: &ParsedFile,
     new: &ParsedFile,
+    removed: &[Removed],
 ) -> NamesGone {
     let mut gone = NamesGone {
         items: item_names(old),
         imports: imported_names(old.file()),
         public_imports: public_imported_names(old.file()),
+        modules: HashSet::new(),
     };
     let text = new.source().as_str();
     gone.items.retain(|it| !has_name(text, it.as_str()));
@@ -557,6 +639,8 @@ fn names_gone(
     if gone.items.is_empty() && gone.imports.is_empty() && gone.public_imports.is_empty() {
         return gone;
     }
+    // A module's own text may have its name, and goes with it.
+    let taken = taken_out(session, module, old, &gone.items, removed);
 
     // What the file's own types derive comes from its text.
     let has_child = has_external_module(old.file());
@@ -565,9 +649,14 @@ fn names_gone(
         .iter()
         .map(|(_, it)| it.id)
         .collect();
+    let mut leaving = HashSet::new();
+    for (file, _) in taken.iter().flat_map(|it| it.files.iter()) {
+        leaving.insert(file.module);
+        leaving.extend(family_of(expansions, file.module).iter().map(|it| it.1.id));
+    }
     // An expansion's text has no space between its words.
     for it in expansions {
-        if it.id == module {
+        if it.id == module || leaving.contains(&it.id) {
             continue;
         }
         let text = it.file.source().as_str();
@@ -587,7 +676,7 @@ fn names_gone(
         || (has_child && !gone.imports.is_empty())
     {
         for (id, resolved) in session.batches.files.iter() {
-            if *id != module && !own.contains(id) {
+            if *id != module && !own.contains(id) && !leaving.contains(id) {
                 let text = resolved.file.source().as_str();
                 gone.items.retain(|it| !has_name(text, it.as_str()));
                 gone.public_imports.retain(|it| !has_name(text, it.as_str()));
@@ -597,6 +686,9 @@ fn names_gone(
             }
         }
     }
+    if let Some(taken) = taken_out(session, module, old, &gone.items, removed) {
+        gone.modules = taken.modules;
+    }
     gone
 }
 
@@ -605,10 +697,11 @@ fn update_file(
     module: ItemId,
     new: &Arc<ParsedFile>,
     added: &[ItemId],
+    removed: &[Removed],
     pool: &Pool,
 ) -> Option<Updated> {
     let count = session.passes.scope.definitions.count_modules();
-    let updated = try_update_file(session, module, new, added, pool);
+    let updated = try_update_file(session, module, new, added, removed, pool);
     if updated.is_none() {
         session.passes.scope.definitions.forget_modules_from(count);
     }
@@ -620,6 +713,7 @@ fn try_update_file(
     module: ItemId,
     new: &Arc<ParsedFile>,
     added: &[ItemId],
+    removed: &[Removed],
     pool: &Pool,
 ) -> Option<Updated> {
     let old = session.batches.files.get(&module)?.file.clone();
@@ -630,18 +724,24 @@ fn try_update_file(
         located.push((member.id, member.span));
     }
 
-    let gone = names_gone(session, module, &old, new);
+    let gone = names_gone(session, module, &old, new, removed);
     let family = family_of(&session.passes.scope.expansions, module);
-    let mut derived = Vec::new();
-    for (site, expansion) in &family {
-        let mut located = Vec::new();
-        for member in session.members_in(expansion.id) {
-            located.push((member.id, member.span));
-        }
-        derived.push(Derived {
-            site: *site,
-            source: source(expansion.id, &expansion.file),
-            located,
+    let derived = derived_by(session, &family);
+    let taken = match gone.modules.is_empty() {
+        true => Taken { modules: HashSet::new(), files: Vec::new() },
+        false => taken_out(session, module, &old, &gone.items, removed)?,
+    };
+    let (mut families, mut left) = (Vec::new(), Vec::new());
+    for (file, _) in &taken.files {
+        families.push(family_of(&session.passes.scope.expansions, file.module));
+        left.push(file.module);
+    }
+    let mut leaving = Vec::new();
+    for ((file, text), family) in taken.files.iter().zip(families.iter()) {
+        leaving.push(Leaving {
+            source: source(file.module, text).with_extension(file.extension),
+            located: session.members_in(file.module).iter().map(|it| (it.id, it.span)).collect(),
+            derived: derived_by(session, family),
         });
     }
 
@@ -704,9 +804,10 @@ fn try_update_file(
             replaced = renewed.replaced;
             Some((renewed.changes, renewed.locations))
         }
+        None if !gone.modules.is_empty() => None,
         None => scope.definitions.update_functions(before, &located, after),
     };
-    if updated.is_none() {
+    if updated.is_none() && gone.modules.is_empty() {
         let found = scope
             .definitions
             .add_items(before, &located, after, &added_files, &rounds, pool);
@@ -725,9 +826,15 @@ fn try_update_file(
         None => {
             let definitions = &mut scope.definitions;
             let renewed = match definitions.replace_items(
-                before, &located, &derived, after, &again, &gone, pool,
+                before, &located, &derived, after, &again, &gone, &leaving, pool,
             ) {
-                Some(renewed) => renewed,
+                Some(mut renewed) => {
+                    for (file, family) in left.iter().zip(families.iter()) {
+                        renewed.replaced.push(*file);
+                        renewed.replaced.extend(family.iter().map(|it| it.1.id));
+                    }
+                    renewed
+                }
                 None => definitions.update_file(before, &own, &derived, after, &last, &gone, pool)?,
             };
             scope
@@ -790,7 +897,24 @@ fn try_update_file(
         replaced,
         removed_written,
         files,
+        left,
     })
+}
+
+fn derived_by<'a>(session: &Session, family: &'a [(Span, Expansion)]) -> Vec<Derived<'a>> {
+    let mut derived = Vec::new();
+    for (site, expansion) in family {
+        let mut located = Vec::new();
+        for member in session.members_in(expansion.id) {
+            located.push((member.id, member.span));
+        }
+        derived.push(Derived {
+            site: *site,
+            source: source(expansion.id, &expansion.file),
+            located,
+        });
+    }
+    derived
 }
 
 /// Whether the file, or a module that is written out in it, says `mod name;` for one of these modules.

@@ -351,6 +351,36 @@ impl Package {
         times[times.len() / 2]
     }
 
+    /// The median for a file that gets another name, which another one uses.
+    fn rename_file(&self, user: &str) -> Duration {
+        let source = self.dir.join("src");
+        let (main, user) = (source.join("main.rs"), source.join(user));
+        let texts = [&main, &user].map(|path| fs::read_to_string(path).unwrap());
+        let mut times = Vec::new();
+        let mut last = self.build().1;
+        for n in 0..=EDITS {
+            let _ = fs::remove_file(source.join(format!("named{}.rs", n.wrapping_sub(1))));
+            let code = format!("pub fn named(x: u64) -> u64 {{\n    assert!(x != 77);\n    x ^ {}\n}}\n", n + 1);
+            fs::write(source.join(format!("named{n}.rs")), code).unwrap();
+            fs::write(&main, format!("mod named{n};\n{}", texts[0])).unwrap();
+            let run = "pub fn run(seed: u64) -> u64 {";
+            let used = format!("{run}\n    let seed = crate::named{n}::named(seed % 50);");
+            fs::write(&user, texts[1].replace(run, &used)).unwrap();
+            let (taken, printed) = self.build();
+            assert_ne!(printed, last, "another name for a file was missed");
+            last = printed;
+            // The first adds the file.
+            if n > 0 {
+                times.push(taken);
+            }
+        }
+        fs::write(&main, &texts[0]).unwrap();
+        fs::write(&user, &texts[1]).unwrap();
+        fs::remove_file(source.join(format!("named{EDITS}.rs"))).unwrap();
+        times.sort();
+        times[times.len() / 2]
+    }
+
     /// The median for one more file, which another one uses.
     fn add_files(&self, user: &str) -> Duration {
         let source = self.dir.join("src");
@@ -627,6 +657,11 @@ fn an_edit_of_a_large_package_is_quick() {
     println!("  one more file, and its use: {taken:.1?}");
     if taken > PROMISED {
         slow.push(format!("one more file, and its use: {taken:.1?}"));
+    }
+    let taken = rust.rename_file("m342.rs");
+    println!("  another name for a file, and its use: {taken:.1?}");
+    if taken > PROMISED {
+        slow.push(format!("another name for a file, and its use: {taken:.1?}"));
     }
     let taken = rust.edit("m303.rs", run, |n| {
         format!("const MIX{n}: u64 = mix{n}({n});\n\nconst fn mix{n}(it: u64) -> u64 {{\n    it * 3 + 1\n}}\n\n{run}\n    let seed = seed ^ MIX{n} ^ mix{n}(5);")

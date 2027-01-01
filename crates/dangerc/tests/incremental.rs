@@ -401,7 +401,75 @@ fn files_come_and_go_without_staging_the_others() {
     }
 }
 
-/// A build script that names no input runs once after each edit, and what it does then is used.
+/// A module that goes takes all of its own with it, and one that comes back by an earlier name counts as new.
+#[test]
+fn modules_that_go_and_come_back_are_as_in_a_fresh_build() {
+    if !cfg!(unix) || !has_local_rattle_toolchain() {
+        return;
+    }
+    let dir = temp_dir();
+    let (pkg, target) = (dir.join("pkg"), dir.join("t"));
+    let write = |file: &str, text: &str| {
+        let path = pkg.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    let build = || run_danger(&["fast"], &pkg, &target, &[]);
+    let gives = |expected: &str, what: &str| {
+        let out = build();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{what}: {stderr}");
+        let program = Command::new(String::from_utf8_lossy(&out.stdout).trim()).arg("fail").output().unwrap();
+        let (said, error) = (String::from_utf8_lossy(&program.stdout), String::from_utf8_lossy(&program.stderr));
+        let place = error.lines().find_map(|line| line.split_once("panicked at ")).map_or("", |it| it.1);
+        let place = place.split_once("/pkg/").map_or(place, |it| it.1);
+        assert_eq!(format!("{} {}", said.trim(), place.trim_end_matches(':')), expected, "{what}: {stderr}");
+    };
+    let fails = |said: &str, what: &str| {
+        let out = build();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains(said), "{what}: {stderr}");
+    };
+    let code = "pub struct Own(pub u32);\n\
+        impl crate::Shape for Own { fn area(&self) -> u32 { self.0 } }\n\
+        impl crate::Shape for [u8; 3] { fn area(&self) -> u32 { 3 } }\n\
+        pub fn value(x: u32) -> u32 { assert!(x != 7); crate::area(&Own(x)) + crate::area(&[0u8; 3]) }\n";
+    let main = |module: &str, user: &str| {
+        format!(
+            "{module}\nmod user;\npub trait Shape {{ fn area(&self) -> u32; }}\n\
+             pub fn area(it: &dyn Shape) -> u32 {{ it.area() }}\n\
+             fn main() {{ println!(\"{{}}\", user::run(1)); if std::env::args().len() > 1 {{ {user}; }} }}\n"
+        )
+    };
+    let uses = |path: &str| write("src/user.rs", &format!("pub fn run(x: u32) -> u32 {{ crate::{path}::value(x) }}\n"));
+
+    write("Cargo.toml", "[package]\nname = \"goes\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    for (name, earlier) in [("one", ""), ("two", "one"), ("one", "two"), ("two", "one")] {
+        if !earlier.is_empty() {
+            fs::remove_file(pkg.join(format!("src/{earlier}.rs"))).unwrap();
+        }
+        write(&format!("src/{name}.rs"), code);
+        uses(name);
+        write("src/main.rs", &main(&format!("mod {name};"), &format!("{name}::value(7)")));
+        gives(&format!("4 src/{name}.rs:4:31"), &format!("a file is `{name}` after `{earlier}`"));
+    }
+
+    fs::remove_file(pkg.join("src/two.rs")).unwrap();
+    write("src/main.rs", &main(&format!("mod three {{\n{code}}}"), "three::value(7)"));
+    fails("two", "a module that is gone still has a user");
+    uses("three");
+    gives("4 src/main.rs:5:31", "the module is in `main`");
+
+    write("src/main.rs", &main("mod four { pub fn value(x: u32) -> u32 { x + 40 } }", "area(&[0u8; 3])"));
+    uses("four");
+    fails("Shape", "an impl went with its module");
+    write("src/main.rs", &main("mod four { pub fn value(x: u32) -> u32 { x + 40 } }", "panic!()"));
+    gives("41 src/main.rs:5:75", "nothing is left of the others");
+
+    run_danger(&["daemon", "stop"], &pkg, &target, &[]);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// An edit that changes which files there are reads the others from memory, once they are some seconds old.
 #[test]
 fn a_change_of_files_is_seen_beside_files_that_stay() {
@@ -488,6 +556,7 @@ fn a_change_of_files_is_seen_beside_files_that_stay() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A build script that names no input runs once after each edit, and what it does then is used.
 #[test]
 fn an_edit_runs_a_build_script_that_names_no_input() {
     if !cfg!(unix) || !has_local_rattle_toolchain() {

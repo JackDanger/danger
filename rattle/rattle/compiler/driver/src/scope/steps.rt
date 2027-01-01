@@ -5,6 +5,7 @@
 
 use base::{SourceFile, Span};
 use resolve::Extension;
+use std::collections::HashSet;
 use std::sync::Arc;
 use syntax::{Item, ItemKind, ParsedFile};
 
@@ -18,10 +19,15 @@ pub(super) fn first_step(
     has_others: bool,
 ) -> Option<Arc<ParsedFile>> {
     let (mut before, after) = (items_of(old), items_of(new));
-    let keeps_items = has_others && takes_out_items(old, new);
+    if let Some(text) = changed_beside_modules(old, &before, &after) {
+        return parsed(text, extension);
+    }
+    // A module that takes another's place comes first too.
+    let keeps_items = takes_out_items(old, new) && (has_others || adds_module(&before, &after));
     if keeps_items {
         // What goes stays in the text until the other files name it no more.
-        before.retain(|it| after.iter().any(|new| is_version_of(it, new)));
+        let kept = keys_of(&after);
+        before.retain(|it| kept.contains(&key_of(it)));
     }
     let (at, until, start, end) = if after.len() > before.len() {
         first_added(&before, &after, keeps_items)?
@@ -41,7 +47,11 @@ pub(super) fn first_step(
         .as_str()
         .get(first.span().start() as usize..end_of(last.span()))?;
     let (above, below) = (text.get(..place)?, text.get(rest..)?);
-    let source = SourceFile::new(format!("{above}\n{added}\n{below}")).ok()?;
+    parsed(format!("{above}\n{added}\n{below}"), extension)
+}
+
+fn parsed(text: String, extension: Extension) -> Option<Arc<ParsedFile>> {
+    let source = SourceFile::new(text).ok()?;
     // Such a file has names that would be keywords here.
     if extension == Extension::Rs && expansion::rs_tokens(source.as_str()).is_some() {
         return None;
@@ -50,12 +60,50 @@ pub(super) fn first_step(
     file.file().errors().is_empty().then_some(Arc::new(file))
 }
 
-/// Whether the old text has a type, alias, constant, static, trait or public import by a name that the new one lacks.
+/// The old text with the other changes made, if the edit only takes out modules besides. What is between a
+/// module and another change would have to resolve too.
+fn changed_beside_modules(old: &ParsedFile, before: &[Item<'_>], after: &[Item<'_>]) -> Option<String> {
+    if before.len() <= after.len() {
+        return None;
+    }
+    let source = old.source().as_str();
+    let (mut text, mut copied, mut next, mut has_changed) = (String::new(), 0usize, 0usize, false);
+    for item in before {
+        match after.get(next) {
+            Some(new) if is_version_of(item, new) => {
+                next += 1;
+                if item.written().as_str() != new.written().as_str() {
+                    text.push_str(source.get(copied..item.span().start() as usize)?);
+                    text.push_str(new.written().as_str());
+                    (copied, has_changed) = (end_of(item.span()), true);
+                }
+            }
+            _ if matches!(item.kind(), ItemKind::Module { .. }) => {}
+            _ => return None,
+        }
+    }
+    if next < after.len() || !has_changed {
+        return None;
+    }
+    text.push_str(source.get(copied..)?);
+    Some(text)
+}
+
+fn adds_module(before: &[Item<'_>], after: &[Item<'_>]) -> bool {
+    let known = keys_of(before);
+    after
+        .iter()
+        .any(|new| matches!(new.kind(), ItemKind::Module { .. }) && !known.contains(&key_of(new)))
+}
+
+/// Whether the old text has a type, alias, constant, static, trait, module or public import by a name that the
+/// new one lacks.
 pub(super) fn takes_out_items(old: &ParsedFile, new: &ParsedFile) -> bool {
     let mut kept = item_names(new);
     kept.extend(resolve::public_imported_names(new.file()));
     let mut old_names = item_names(old);
     old_names.extend(resolve::public_imported_names(old.file()));
+    let kept: HashSet<String> = kept.into_iter().collect();
     old_names.iter().any(|it| !kept.contains(it))
 }
 
@@ -70,7 +118,9 @@ pub(super) fn item_names(file: &ParsedFile) -> Vec<String> {
             ItemKind::Const { name, .. } if name.as_str() != "_" => {
                 names.push(String::from(name.as_str()))
             }
-            ItemKind::Static { name, .. } => names.push(String::from(name.as_str())),
+            ItemKind::Static { name, .. } | ItemKind::Module { name, .. } => {
+                names.push(String::from(name.as_str()))
+            }
             // Its future is a type.
             ItemKind::Function(it) if item.is_async() => names.push(String::from(it.name().as_str())),
             _ => {}
@@ -153,22 +203,28 @@ fn first_added(
 
 /// Whether one may be the other after an edit.
 fn is_version_of(old: &Item<'_>, new: &Item<'_>) -> bool {
-    let (this, that) = (old.written().as_str(), new.written().as_str());
-    this == that
-        || match (old.kind(), new.kind()) {
-            (ItemKind::Function(a), ItemKind::Function(b)) => a.name().as_str() == b.name().as_str(),
-            (ItemKind::Struct(a), ItemKind::Struct(b)) => a.name().as_str() == b.name().as_str(),
-            (ItemKind::Enum(a), ItemKind::Enum(b)) => a.name().as_str() == b.name().as_str(),
-            (ItemKind::Trait(a), ItemKind::Trait(b)) => a.name().as_str() == b.name().as_str(),
-            (ItemKind::TypeAlias { name: a, .. }, ItemKind::TypeAlias { name: b, .. })
-            | (ItemKind::Const { name: a, .. }, ItemKind::Const { name: b, .. })
-            | (ItemKind::Static { name: a, .. }, ItemKind::Static { name: b, .. }) => {
-                a.as_str() == b.as_str()
-            }
-            (ItemKind::Impl(_), ItemKind::Impl(_))
-            | (ItemKind::Module { .. }, ItemKind::Module { .. }) => {
-                matches!((this.split_once('{'), that.split_once('{')), (Some(a), Some(b)) if a.0 == b.0)
-            }
-            _ => false,
-        }
+    key_of(old) == key_of(new)
+}
+
+/// What an item keeps through an edit. It is the whole text for one that is only ever added or gone.
+fn key_of<'a>(item: &Item<'a>) -> (u8, &'a str) {
+    let text = item.written().as_str();
+    match item.kind() {
+        ItemKind::Function(it) => (1, it.name().as_str()),
+        ItemKind::Struct(it) => (2, it.name().as_str()),
+        ItemKind::Enum(it) => (3, it.name().as_str()),
+        ItemKind::Trait(it) => (4, it.name().as_str()),
+        ItemKind::TypeAlias { name, .. } => (5, name.as_str()),
+        ItemKind::Const { name, .. } => (6, name.as_str()),
+        ItemKind::Static { name, .. } => (7, name.as_str()),
+        ItemKind::Impl(_) | ItemKind::Module { .. } => match text.split_once('{') {
+            Some((header, _)) => (8, header),
+            None => (0, text),
+        },
+        _ => (0, text),
+    }
+}
+
+fn keys_of<'a>(items: &[Item<'a>]) -> HashSet<(u8, &'a str)> {
+    items.iter().map(|it| key_of(it)).collect()
 }
