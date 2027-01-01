@@ -132,22 +132,23 @@ def render_hub(ports: list[dict[str, Any]]) -> str:
     hero_kpis = ""
     if primary and pstats:
         pname = html.escape(primary["name"])
+        pslug = primary["slug"]
         rust_gain = abs(pstats["best_vs_rust"])
         c_gain = abs(pstats["best_vs_c"])
         models = html.escape(str(primary.get("models_proved", "")))
         hero_kpis = f"""      <div class="kpi-strip">
-        <div class="kpi win">
+        <a class="kpi win" href="./{pslug}/#benchmarks" style="text-decoration:none;">
           <span class="kpi-val">-{rust_gain:.1f}%</span>
           <span class="kpi-lbl">faster than Rust on {pname}</span>
-        </div>
-        <div class="kpi win">
+        </a>
+        <a class="kpi win" href="./{pslug}/#benchmarks" style="text-decoration:none;">
           <span class="kpi-val">-{c_gain:.1f}%</span>
           <span class="kpi-lbl">faster than Stock C on {pname}</span>
-        </div>
-        <div class="kpi">
+        </a>
+        <a class="kpi" href="./{pslug}/#evidence" style="text-decoration:none;">
           <span class="kpi-val">{models}</span>
           <span class="kpi-lbl">concurrency models proved</span>
-        </div>
+        </a>
       </div>"""
 
     prompt_text = "Use JackDanger/danger to fix the concurrency issues in any of the programs I work on"
@@ -173,7 +174,7 @@ def render_hub(ports: list[dict[str, Any]]) -> str:
 
   <main class="container">
     <div class="prompt-banner">
-      <div class="prompt-label">Paste this into your coding agent</div>
+      <div class="prompt-label">Paste this into your coding agent · <a href="https://github.com/JackDanger/danger/blob/main/docs/agent-quickstart.md">Agent quickstart →</a></div>
       <div class="prompt-row">
         <div class="prompt-text" id="agent-prompt">{html.escape(prompt_text)}</div>
         <button class="copy-btn" type="button" id="copy-prompt-btn">Copy prompt</button>
@@ -181,14 +182,21 @@ def render_hub(ports: list[dict[str, Any]]) -> str:
     </div>
 
     <section class="hero">
-      <span class="eyebrow">Formally proved · Compiled to native LLVM</span>
+      <span class="eyebrow">Formally proved · Compiled to native <a href="https://github.com/JackDanger/danger/tree/main/rattle/rattle/tools/mir-llvm" style="color:inherit;text-decoration:underline;">LLVM</a></span>
       <h1>Faster than Rust. Faster than C.</h1>
       <p class="lead">
         Real C programs ported to <a href="https://github.com/JackDanger/danger">Danger</a>,
         exhaustively checked for concurrency bugs, and benchmarked head-to-head against
-        stock C, cross-LTO Rust, and Rattle on ARM, Intel, and AMD.
+        stock C, cross-LTO <a href="https://www.rust-lang.org/">Rust</a>, and
+        <a href="https://github.com/JackDanger/danger/tree/main/rattle">Rattle</a> on ARM, Intel, and AMD.
       </p>
 {hero_kpis}
+      <div class="cta-row">
+        <a class="btn primary" href="https://github.com/JackDanger/danger/blob/main/docs/tutorial.md">Try the 30-second demo →</a>
+        <a class="btn" href="https://github.com/JackDanger/danger/blob/main/examples/bank.dg">See a tiny race-checking demo (bank.dg)</a>
+        <a class="btn" href="https://github.com/JackDanger/danger/tree/main/examples">All runnable examples</a>
+        <a class="btn" href="https://github.com/JackDanger/danger/blob/main/docs/installation.md">Install Danger</a>
+      </div>
     </section>
 
     <section>
