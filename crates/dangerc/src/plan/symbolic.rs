@@ -15,6 +15,127 @@ struct Affine {
     coeffs: BTreeMap<String, i128>,
 }
 
+/// An all-n depth bound: an exact affine part and the `ceil_div(n, d)` leaves it sums
+/// (each as `coefficient * ceil(numerator, ..)` — the divisor is exact affine and never
+/// enters the floor, because any divisor the plan accepts a binding with is >= 1). A
+/// numerator at least 1 for every binding gives its leaf the floor 1, an
+/// identically-zero one the exact 0; a bound that needs the ceiling above 1 to hold
+/// refuses, and `--prove` decides it.
+#[derive(Clone, Debug)]
+struct DepthBound {
+    base: Affine,
+    ceils: Vec<(i128, Affine)>,
+}
+
+impl DepthBound {
+    fn build(e: &Expr, vars: &BTreeMap<String, i128>) -> Result<Self> {
+        if let Expr::Binary(op, a, b) = e {
+            if op == "ceil_div" {
+                return Self::ceil(a, b, vars);
+            }
+        }
+        if let Ok(base) = Affine::from_expr(e, vars) {
+            return Ok(Self { base, ceils: Vec::new() });
+        }
+        let Expr::Binary(op, a, b) = e else {
+            return Ok(Self { base: Affine::from_expr(e, vars)?, ceils: Vec::new() });
+        };
+        match op.as_str() {
+            "+" => Self::build(a, vars)?.add(Self::build(b, vars)?, 1, vars),
+            "-" => Self::build(a, vars)?.add(Self::build(b, vars)?, -1, vars),
+            "*" => {
+                let l = Self::build(a, vars)?;
+                let r = Self::build(b, vars)?;
+                if let (true, Some(c)) = (l.ceils.is_empty(), l.base.as_const()) {
+                    return r.scale(c);
+                }
+                if let (true, Some(c)) = (r.ceils.is_empty(), r.base.as_const()) {
+                    return l.scale(c);
+                }
+                Err("nonlinear multiplication is not supported in all-n proof".into())
+            }
+            other => Err(format!("nonlinear `{other}` is not supported in all-n proof")),
+        }
+    }
+
+    /// One `ceil_div(n, d)` leaf: exact where both sides are constants, 0 where the
+    /// numerator is identically 0, and a floor-carrying leaf otherwise — the floor's
+    /// decision per zero-set belongs to `resolve`.
+    fn ceil(a: &Expr, b: &Expr, vars: &BTreeMap<String, i128>) -> Result<Self> {
+        let p = Affine::from_expr(a, vars)?;
+        let d = Affine::from_expr(b, vars)?;
+        if let (Some(pc), Some(dc)) = (p.as_const(), d.as_const()) {
+            let pcu = u64::try_from(pc).map_err(|_| "constant out of u64 range in all-n proof")?;
+            let dcu = u64::try_from(dc).map_err(|_| "constant out of u64 range in all-n proof")?;
+            let folded = Expr::Binary("ceil_div".into(), Box::new(Expr::Num(pcu)), Box::new(Expr::Num(dcu)));
+            let value = folded.eval(&BTreeMap::new()).map_err(|e| format!("{e} in all-n proof"))?;
+            return Ok(Self { base: Affine::constant(i128::from(value)), ceils: Vec::new() });
+        }
+        if p.coeffs.values().any(|&c| c < 0) {
+            return Err("a `ceil_div` bound needs a non-negative numerator; try `--prove`".into());
+        }
+        if p.as_const() == Some(0) {
+            return Ok(Self { base: Affine::zero(), ceils: Vec::new() });
+        }
+        Ok(Self { base: Affine::zero(), ceils: vec![(1, p)] })
+    }
+
+    fn add(mut self, other: Self, sign: i128, vars: &BTreeMap<String, i128>) -> Result<Self> {
+        if sign < 0 && !other.ceils.is_empty() {
+            return Err("a subtracted `ceil_div` term needs its exact value in all-n proof; try `--prove`".into());
+        }
+        self.base.add_assign(&other.base, sign)?;
+        for (coef, num) in other.ceils {
+            let next = coef.checked_mul(sign).ok_or("integer overflow in symbolic expression")?;
+            if next <= 0 {
+                return Err("a `ceil_div` bound needs a positive coefficient; try `--prove`".into());
+            }
+            self.ceils.push((next, num));
+        }
+        if sign < 0 && !self.base.is_non_negative(vars) {
+            return Err("subtraction may underflow u64 in all-n proof".into());
+        }
+        Ok(self)
+    }
+
+    fn scale(self, factor: i128) -> Result<Self> {
+        if factor == 0 {
+            return Ok(Self { base: Affine::zero(), ceils: Vec::new() });
+        }
+        if factor < 0 {
+            return Err("a `ceil_div` bound needs a positive coefficient; try `--prove`".into());
+        }
+        let mut ceils = Vec::with_capacity(self.ceils.len());
+        for (coef, num) in self.ceils {
+            ceils.push((coef.checked_mul(factor).ok_or("integer overflow in symbolic expression")?, num));
+        }
+        Ok(Self { base: self.base.scale(factor)?, ceils })
+    }
+
+    /// The bound on `zeros`' subdomain: the base part restricted, and each ceil leaf at
+    /// its floor on the restricted minimum — exactly 0 where its numerator is
+    /// identically 0, 1 where that minimum is at least 1.
+    fn resolve(&self, zeros: &BTreeSet<&str>, vars: &BTreeMap<String, i128>) -> Result<Affine> {
+        let mut out = self.base.restrict_zero(zeros);
+        for (coef, num) in &self.ceils {
+            let num_z = num.restrict_zero(zeros);
+            let Some(min) = num_z.min_value(vars) else {
+                return Err("the bound's `ceil_div` numerator is not known positive; try `--prove`".into());
+            };
+            let floor = if num_z.is_zero() {
+                0
+            } else if min >= 1 {
+                1
+            } else {
+                return Err("the bound needs the exact value of `ceil_div` here, not its floor; try `--prove`".into());
+            };
+            let step = coef.checked_mul(floor).ok_or("integer overflow in symbolic expression")?;
+            out.add_assign(&Affine::constant(step), 1)?;
+        }
+        Ok(out)
+    }
+}
+
 impl Affine {
     fn zero() -> Self {
         Self {
@@ -635,13 +756,13 @@ fn check_static_work(plan: &Plan, claim: &Claim, resource: &str, env: &BTreeMap<
     for f in &plan.effects {
         if f.resource == resource {
             let Ok(c) = f.count.eval(env) else {
-                return true;
+                return false; // the plan refuses the binding; not a counterexample
             };
             actual += u128::from(c);
         }
     }
     let Ok(expected) = claim.work[resource].eval(env) else {
-        return true;
+        return false;
     };
     actual != u128::from(expected)
 }
@@ -655,12 +776,12 @@ fn check_static_depth(
     let mut counts = Vec::with_capacity(plan.effects.len());
     for f in &plan.effects {
         let Ok(c) = f.count.eval(env) else {
-            return true;
+            return false; // the plan refuses the binding; not a counterexample
         };
         counts.push(c);
     }
     let Ok(bound) = expr.eval(env) else {
-        return true;
+        return false;
     };
     static_depths(plan, &counts, resource) > bound
 }
@@ -733,7 +854,7 @@ fn check_listing_work(
         }
     }
     let Ok(expected) = claim.work[resource].eval(env) else {
-        return true;
+        return false;
     };
     actual != u128::from(expected)
 }
@@ -792,7 +913,7 @@ fn check_static_zero_subsets(
     plan: &Plan,
     count_affines: &[Affine],
     param_vars: &BTreeMap<String, i128>,
-    bound: &Affine,
+    bound: &DepthBound,
     resource: Option<&str>,
 ) -> Result<bool> {
     let zeroable_vars: Vec<&str> = param_vars
@@ -825,7 +946,11 @@ fn check_static_zero_subsets(
             }
         }
         let mut depths: Vec<Vec<Affine>> = Vec::with_capacity(plan.effects.len());
-        let bound_z = bound.restrict_zero(&zeros);
+        let label = match resource {
+            Some(r) => format!("depth[{r}]"),
+            None => "depth".into(),
+        };
+        let bound_z = bound.resolve(&zeros, &vars_z).map_err(|e| format!("{label}: {e}"))?;
         for (k, f) in plan.effects.iter().enumerate() {
             let count_z = count_affines[k].restrict_zero(&zeros);
             let is_zero = count_z.is_zero();
@@ -978,7 +1103,7 @@ fn prove_listing(plan: &Plan, claim: &Claim, l: &Listing, param_vars: &BTreeMap<
         let ce = || {
             search_smallest_listing(&plan.params, l, extra_vals, &|env| {
                 let Ok(bound) = e.eval(env) else {
-                    return true;
+                    return false;
                 };
                 listing_depth(l, env, resource) > bound
             })
@@ -1165,10 +1290,10 @@ fn prove_static(plan: &Plan, claim: &Claim, param_vars: &BTreeMap<String, i128>,
                 if violates {
                     let ce = search_smallest_static(&plan.params, extra_vals, &|env| {
                         let Ok(ck) = f.count.eval(env) else {
-                            return true;
+                            return false;
                         };
                         let Ok(cj) = plan.effects[j].count.eval(env) else {
-                            return true;
+                            return false;
                         };
                         match pred_kind {
                             0 => ck > 0,
@@ -1208,10 +1333,13 @@ fn prove_static(plan: &Plan, claim: &Claim, param_vars: &BTreeMap<String, i128>,
     }
 
     let depth_ce = || search_smallest_static(&plan.params, extra_vals, &|env| check_static_depth(plan, &claim.depth, None, env));
-    let depth_bound = Affine::from_expr(&claim.depth, param_vars)
-        .map_err(|err| with_ce(err, depth_ce()))?;
+    let depth_bound = DepthBound::build(&claim.depth, param_vars).map_err(|err| with_ce(format!("depth: {err}"), depth_ce()))?;
     if !check_static_zero_subsets(plan, &count_affines, param_vars, &depth_bound, None)? {
-        return Err(with_ce("depth bound exceeded".into(), depth_ce()));
+        let ce = depth_ce();
+        if ce.is_none() {
+            return Err("depth: the `ceil_div` bound's floor form does not decide it and no sampled binding exceeds it; try `--prove`".into());
+        }
+        return Err(with_ce("depth bound exceeded".into(), ce));
     }
 
     for (r, expr) in &claim.resource_depth {
@@ -1220,22 +1348,58 @@ fn prove_static(plan: &Plan, claim: &Claim, param_vars: &BTreeMap<String, i128>,
                 check_static_depth(plan, expr, Some(r.as_str()), env)
             })
         };
-        let r_bound =
-            Affine::from_expr(expr, param_vars).map_err(|err| with_ce(err, r_ce()))?;
-        if !check_static_zero_subsets(plan, &count_affines, param_vars, &r_bound, Some(r.as_str()))?
-        {
-            return Err(with_ce(format!("depth[{r}] bound exceeded"), r_ce()));
+        let r_bound = DepthBound::build(expr, param_vars).map_err(|err| with_ce(format!("depth[{r}]: {err}"), r_ce()))?;
+        if !check_static_zero_subsets(plan, &count_affines, param_vars, &r_bound, Some(r.as_str()))? {
+            let ce = r_ce();
+            if ce.is_none() {
+                return Err(format!("depth[{r}]: the `ceil_div` bound's floor form does not decide it and no sampled binding exceeds it; try `--prove`"));
+            }
+            return Err(with_ce(format!("depth[{r}] bound exceeded"), ce));
         }
     }
     Ok(())
 }
 
+/// A plan or claim that subtracts from a parameter refuses the bindings that would
+/// underflow the checked u64s (`tail[n - 1]` refuses `n = 0`), so the induction's
+/// domain lifts to exactly the representable cardinalities: `name - constant` in any
+/// evaluated form raises that parameter's minimum.
+fn min_shifts(e: &Expr, mins: &mut BTreeMap<String, i128>) {
+    let Expr::Binary(op, a, b) = e else { return };
+    match op.as_str() {
+        "-" => {
+            if let (Expr::Name(name), Expr::Num(c)) = (a.as_ref(), b.as_ref()) {
+                let entry = mins.entry(name.clone()).or_insert(0);
+                *entry = (*entry).max(i128::from(*c));
+            }
+            min_shifts(a, mins);
+            min_shifts(b, mins);
+        }
+        _ => {
+            min_shifts(a, mins);
+            min_shifts(b, mins);
+        }
+    }
+}
+
 pub(super) fn prove(plan: &Plan, claim: &Claim) -> Result<()> {
-    let param_vars: BTreeMap<String, i128> = plan
+    let mut param_vars: BTreeMap<String, i128> = plan
         .params
         .iter()
         .map(|(k, positive)| (k.clone(), i128::from(*positive)))
         .collect();
+    for f in &plan.effects {
+        min_shifts(&f.count, &mut param_vars);
+    }
+    min_shifts(&plan.width, &mut param_vars);
+    min_shifts(&claim.depth, &mut param_vars);
+    min_shifts(&claim.width, &mut param_vars);
+    for e in claim.work.values() {
+        min_shifts(e, &mut param_vars);
+    }
+    for e in claim.resource_depth.values() {
+        min_shifts(e, &mut param_vars);
+    }
     let extra_vals = collect_constants(plan, claim);
     check_widths(plan, claim, &param_vars, &extra_vals, plan.listing.as_ref())?;
     match &plan.listing {

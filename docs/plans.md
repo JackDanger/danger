@@ -362,12 +362,22 @@ end SID
 ### All-size bounds
 
 Listing gates require structural proofs. `--all-n` also requires them for
-static plans with `n: u64`, `w: Width`, `[n]` families and `[i]`, `[i - 1]` or `[*]`
-edges (at most once per parent). Both require distinct resources and policy
-and claim width `w`. Work claims must literally use the derived cardinality
-(`1`, `p`, `n`, `pages`, `groups` as applicable). Depth bounds are constants
-or for packed plans `2 + stages * levels` with literal coefficients and
-`levels` for repeated resource depth. Unsupported forms fail closed.
+static plans with `n: u64`, `w: Width`, `[n]` families and `[i]`, `[i - 1]` or
+`[*]` edges (at most once per parent). Both require distinct resources and
+policy and claim width `w`. Work claims must literally use the derived
+cardinality (`1`, `p`, `n`, `pages`, `groups` as applicable). Depth bounds are
+constants, for packed plans `2 + stages * levels` with literal coefficients,
+for repeated resource depth `levels`, and — for static plans — affine forms
+and the `ceil_div(num, den)` staging rows they commonly carry: the induction
+uses each ceiling's domain floor, 1 wherever its numerator is at least 1 for
+every binding (a divisor the plan accepts a binding with is at least 1) and 0
+for an identically-zero numerator, so the ecosystem staging rows prove in
+place. A bound that needs the ceiling above 1 to hold refuses with a pointer
+at `--prove`, which decides it exactly. The same exactness runs over the
+representable cardinalities: a count or a claim row that subtracts from a
+parameter (`tail[n - 1]`, `work[..] == n - 1`) lifts that parameter's minimum,
+since lower bindings underflow and the plan refuses them. Unsupported forms
+fail closed.
 
 The proof concerns abstract graph work and longest paths for all representable
 cardinalities, not sampled schedules, memory capacity or wall time. Static

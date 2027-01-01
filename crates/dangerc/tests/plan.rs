@@ -339,6 +339,10 @@ claim chain_cost over persistent {
         &executor.replace("tail[i - 1]", "tail[i - 1], tail[i - 1]"),
     );
     f.run(&[], 4, "duplicate dependency");
+
+    // The chain carries `--all-n`'s structural induction too.
+    f.write("executor.dg", executor);
+    f.run(&["--all-n"], 0, "\"all_n\":true");
 }
 
 #[test]
@@ -483,3 +487,106 @@ claim serial_cost over drain {
     f.run(&[], 4, "`accept uniform` is for static serial routes");
 }
 
+#[test]
+fn ceil_div_bounds_prove_in_all_n() {
+    let f = Fixture::new("ceil");
+    let executor = r#"
+plan fan(n: u64, w: Width) {
+    let encode[n] = effect xz.encode_frag;
+    let splice[1] = effect xz.splice after encode[*];
+    schedule work_conserving(w);
+}
+
+executor Xz {
+    include "cost.dg";
+    let a = fan(4, 2);
+    let z = fan(0, 3);
+    gate a checks staggered_cost;
+    gate z checks staggered_cost;
+    expect [serial] a => violates staggered_cost.active;
+}
+"#;
+    let cost = r#"
+claim staggered_cost over fan {
+    work[xz.encode_frag] == n;
+    work[xz.splice] == 1;
+    depth <= ceil_div(n, w) + 1;
+    depth[xz.encode_frag] <= ceil_div(n, w);
+    whenever ready > 0 { active == min(w, ready) }
+}
+"#;
+    f.write("executor.dg", executor);
+    f.write("cost.dg", cost);
+    // The staging bounds are folded to the numerator's floor: at least 1
+    // wherever the family is nonempty. --all-n proves them for all bindings.
+    f.run(&["--all-n"], 0, "\"all_n\":true");
+
+    // A scaled leaf is the same one floor.
+    f.write(
+        "cost.dg",
+        &cost.replace("depth <= ceil_div(n, w) + 1;", "depth <= 2 * ceil_div(n, w) + 1;"),
+    );
+    f.run(&["--all-n"], 0, "\"all_n\":true");
+
+    // Dropping the stage from the bound is FALSE: the plan's depth is 2 where
+    // the ceiling is 1 (n = 1, w wide). A sampled binding carries that.
+    f.write(
+        "cost.dg",
+        &cost.replace("depth <= ceil_div(n, w) + 1;", "depth <= ceil_div(n, w);"),
+    );
+    f.run(&["--all-n"], 4, "depth bound exceeded");
+    f.run(&["--all-n", "--prove"], 1, "\"status\":\"broken\"");
+
+    // A bound whose floor form decides nothing (ceil(w + 1, w) is 2 at every
+    // width, but the floor says 1) refuses all-n and lets --prove take it.
+    f.write(
+        "cost.dg",
+        &cost.replace("depth <= ceil_div(n, w) + 1;", "depth <= ceil_div(w + 1, w);"),
+    );
+    f.run(&["--all-n"], 4, "does not decide");
+    f.run(&["--all-n", "--prove"], 4, "does not decide");
+    f.run(&["--prove"], 0, "\"status\":\"proved\"");
+}
+
+#[test]
+fn all_n_lifts_the_domain_a_subtraction_refuses() {
+    // `tail[n - 1]` with `work == n - 1` represents n >= 1: the n = 0 corner
+    // underflows and the plan refuses it at every binding. The all-n
+    // induction runs over exactly the representable cardinalities.
+    let f = Fixture::new("chain-n");
+    let executor = r#"
+plan persistent(n: u64, w: Width) {
+    let head[1] = effect xz.head;
+    let tail[n - 1] = effect xz.tail after head[0], tail[i - 1];
+    schedule work_conserving(1);
+}
+
+executor Xz {
+    include "cost.dg";
+    let a = persistent(4, 1);
+    gate a checks chain_cost;
+}
+"#;
+    let cost = r#"
+claim chain_cost over persistent {
+    work[xz.head] == 1;
+    work[xz.tail] == n - 1;
+    depth <= n;
+    accept uniform: "the route is one worker over the chunk chain";
+    whenever ready > 0 { active == 1 }
+}
+"#;
+    f.write("executor.dg", executor);
+    f.write("cost.dg", cost);
+    f.run(&[], 0, "\"pass\":true");
+    f.run(&["--all-n"], 0, "\"all_n\":true");
+    f.run(&["--prove"], 0, "\"status\":\"proved\"");
+
+    // The unrepresentable corner stays refused on a forced bind.
+    f.run(&["--bind", "a", "0,1"], 4, "invalid u64 arithmetic");
+
+    // And a claim bound too tight to hold over the lifted domain is broken.
+    f.write("cost.dg", &cost.replace("depth <= n;", "depth <= n - 1;"));
+    f.run(&["--all-n"], 4, "depth bound exceeded");
+    f.run(&["--prove"], 1, "\"status\":\"broken\"");
+}
