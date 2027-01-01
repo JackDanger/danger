@@ -628,6 +628,13 @@ fn an_edit_of_a_large_package_is_quick() {
     if taken > PROMISED {
         slow.push(format!("one more file, and its use: {taken:.1?}"));
     }
+    let taken = rust.edit("m303.rs", run, |n| {
+        format!("const MIX{n}: u64 = mix{n}({n});\n\nconst fn mix{n}(it: u64) -> u64 {{\n    it * 3 + 1\n}}\n\n{run}\n    let seed = seed ^ MIX{n} ^ mix{n}(5);")
+    });
+    println!("  a new `const fn`, and its use: {taken:.1?}");
+    if taken > PROMISED {
+        slow.push(format!("a new `const fn`, and its use: {taken:.1?}"));
+    }
     // Such a script has to run after each edit.
     fs::write(rust.dir.join("build.rs"), "fn main() { println!(\"cargo:rustc-cfg=told\"); }\n").unwrap();
     let taken = rust.edit("m302.rs", run, |n| format!("{run}\n    let seed = seed ^ {n};"));
