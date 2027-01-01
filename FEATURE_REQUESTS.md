@@ -146,8 +146,14 @@ Where one does not hold yet, the gap is a request below.
   64- and 128-bit `vuzp`/`vzip`, `vld1q_dup`, `x2` pair loads/stores, rev/hadd/tst/bsl, and all
   `vreinterpret*`) now lower directly to native AArch64 NEON LLVM IR/intrinsics in
   `mir-llvm/src/emit/arch.rs` (210/210 coverage), and `bench/compute/simd_scan.rs` passes
-  differential execution against `rustc -O` on Apple silicon. Remaining: compare `qemu-aarch64`
-  runs of `bench/` under the Rattle ARM64 backend against the LLVM backend.
+  differential execution against `rustc -O` on Apple silicon. Both AES round pairs join them:
+  the decrypt pair (`vaesdq_u8`, `vaesimcq_u8`) and the encrypt pair (`vaeseq_u8`, `vaesmcq_u8`),
+  whose operand XOR lands before the byte transform the same way AESD's does, so lockzippy's
+  model builds its AES-256 encrypt on the rows (`crypto.aese`, `crypto.aesmc`) beside the
+  decrypt rows and the arch_probe fixture prints identical lines from the rustc, rattle and
+  llvm builds of its FIPS-197 C.3 and SP 800-38A F.2.5 rows. Remaining: compare `qemu-aarch64`
+  runs of `bench/` under the Rattle ARM64 backend against the LLVM backend, and unfeatured
+  callers still fall back to the portable AES bodies where `aes` is absent on the taker.
 ### Checker
 
 - **Scenarios as a construct.** A model of several mechanisms selects one with `param SCEN`, `dormant`

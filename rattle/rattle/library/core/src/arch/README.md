@@ -172,6 +172,7 @@ start already walks, or `is_aarch64_feature_detected!` answers false.
 | `vpmaxq_u8` | `neon` | `llvm.aarch64.neon.umaxp.v16i8` |
 | `vpaddq_u8` | `neon` | `llvm.aarch64.neon.addp.v16i8` |
 | `vaesdq_u8`, `vaesimcq_u8` | `aes` | `llvm.aarch64.crypto.aesd`, `llvm.aarch64.crypto.aesimc` |
+| `vaeseq_u8`, `vaesmcq_u8` | `aes` | `llvm.aarch64.crypto.aese`, `llvm.aarch64.crypto.aesmc` |
 | `vqtbl1q_u8` | `neon` | `llvm.aarch64.neon.tbl1.v16i8`; an index of 16 or more gives 0 |
 | `vshrn_n_u16::<N>` | `neon` | IR: `lshr` by `N`, `trunc` to `<8 x i8>` |
 | `vshlq_n_u8/u64::<N>`, `vshrq_n_u8/u64::<N>` | `neon` | IR: `shl`, `lshr`; a right shift by the lane width gives 0 |

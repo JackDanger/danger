@@ -365,6 +365,8 @@ static ROWS: &[Row] = &[
     arm("vmull_high_p64", "vv", &["aes"]),
     arm("vaesdq_u8", "vv", &["aes"]),
     arm("vaesimcq_u8", "v", &["aes"]),
+    arm("vaeseq_u8", "vv", &["aes"]),
+    arm("vaesmcq_u8", "v", &["aes"]),
     arm("__crc32b", "wb", &["crc"]),
     arm("__crc32h", "wh", &["crc"]),
     arm("__crc32w", "ww", &["crc"]),
@@ -1368,6 +1370,8 @@ fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
         }
         "vaesdq_u8" => c.intrinsic("llvm.aarch64.crypto.aesd", V16, V16, 2),
         "vaesimcq_u8" => c.intrinsic("llvm.aarch64.crypto.aesimc", V16, V16, 1),
+        "vaeseq_u8" => c.intrinsic("llvm.aarch64.crypto.aese", V16, V16, 2),
+        "vaesmcq_u8" => c.intrinsic("llvm.aarch64.crypto.aesmc", V16, V16, 1),
         "__crc32b" | "__crc32h" | "__crc32w" | "__crc32cb" | "__crc32ch" | "__crc32cw" => {
             let castagnoli = name.starts_with("__crc32c");
             let size = name.chars().last().unwrap_or('b');
@@ -1719,6 +1723,15 @@ use super::*;
     }
 
     #[test]
+    fn the_encryption_aes_rows_ask_for_aes() {
+        for name in ["vaeseq_u8", "vaesmcq_u8"] {
+            let (index, declared) = rows_by_id()[&crate::program::item_id(&["core", "arch", "aarch64", name])];
+            assert_eq!(ROWS[index].needs, &["aes"], "{name}");
+            assert!(!declared);
+        }
+    }
+
+    #[test]
     fn a_byte_shift_reads_its_immediate() {
         let mut code = Code { prefix: "t".into(), next: 0, lines: Vec::new(), declares: Vec::new(), args: vec!["%a".into(), String::new()], imm: 8 };
         let Out::Vector(_, _) = x86_body("_mm_srli_si128", &mut code).unwrap() else { panic!() };
@@ -1734,6 +1747,8 @@ use super::*;
             ("vpaddq_u8", "@llvm.aarch64.neon.addp.v16i8", 2),
             ("vaesdq_u8", "@llvm.aarch64.crypto.aesd", 2),
             ("vaesimcq_u8", "@llvm.aarch64.crypto.aesimc", 1),
+            ("vaeseq_u8", "@llvm.aarch64.crypto.aese", 2),
+            ("vaesmcq_u8", "@llvm.aarch64.crypto.aesmc", 1),
         ] {
             let index = ROWS.iter().position(|row| row.name == name).unwrap();
             let args = ROWS[index].params.chars().enumerate().map(|(at, _)| format!("%p{at}")).collect();

@@ -1,7 +1,8 @@
 // The aarch64 `core::arch` intrinsics that the 7z ecosystem models ride, checked in
 // the run: `vpaddq_u8` folds against the portable body, the window mask against the
-// scalar one, and `vaesdq_u8`/`vaesimcq_u8` decrypt FIPS-197 appendix C.3's
-// AES-256 ciphertext. Every build prints the same lines.
+// scalar one, `vaesdq_u8`/`vaesimcq_u8` and `vaeseq_u8`/`vaesmcq_u8` decrypt and
+// encrypt FIPS-197 appendix C.3's AES-256 ciphertext, and the folded CBC chain
+// agrees with the scalar engine block by block. Every build prints the same lines.
 #[cfg(target_arch = "aarch64")]
 mod probe {
     use core::arch::aarch64::*;
@@ -25,7 +26,7 @@ mod probe {
         0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
         0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
         0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
-        0x04, 0x07, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+        0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
         0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
         0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
         0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
@@ -163,6 +164,106 @@ mod probe {
         out
     }
 
+    // The encrypt-direction references, the mirror of the two above: ShiftRows
+    // writes the byte that lands in each lane, SubBytes on it, and MixColumns
+    // of each column (2 3 1 1, not the inverse matrix).
+    fn shift_sub(s: &[u8; 16]) -> [u8; 16] {
+        [
+            AES_SBOX[s[0] as usize],  AES_SBOX[s[5] as usize],  AES_SBOX[s[10] as usize], AES_SBOX[s[15] as usize],
+            AES_SBOX[s[4] as usize],  AES_SBOX[s[9] as usize],  AES_SBOX[s[14] as usize], AES_SBOX[s[3] as usize],
+            AES_SBOX[s[8] as usize],  AES_SBOX[s[13] as usize], AES_SBOX[s[2] as usize],  AES_SBOX[s[7] as usize],
+            AES_SBOX[s[12] as usize], AES_SBOX[s[1] as usize],  AES_SBOX[s[6] as usize],  AES_SBOX[s[11] as usize],
+        ]
+    }
+
+    fn ref_aesmc(s: &[u8; 16]) -> [u8; 16] {
+        fn xtime(x: u8) -> u8 { (x << 1) ^ if (x & 0x80) != 0 { 0x1b } else { 0 } }
+        fn gf3(x: u8) -> u8 { let t = xtime(x); t ^ x }
+        let mut out = [0u8; 16];
+        let mut c = 0;
+        while c < 4 {
+            let i = c * 4;
+            let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+            out[i] = xtime(a0) ^ gf3(a1) ^ a2 ^ a3;
+            out[i + 1] = a0 ^ xtime(a1) ^ gf3(a2) ^ a3;
+            out[i + 2] = a0 ^ a1 ^ xtime(a2) ^ gf3(a3);
+            out[i + 3] = gf3(a0) ^ a1 ^ a2 ^ xtime(a3);
+            c += 1;
+        }
+        out
+    }
+
+    // The scalar schedule as byte round keys (word-major as in FIPS-197), the
+    // shape the .rs's scalar engine and both chains read.
+    fn schedule_keys(key: &[u8; 32]) -> [[u8; 16]; 15] {
+        let w = schedule_words(key);
+        let mut rk = [[0u8; 16]; 15];
+        let mut r = 0usize;
+        while r < 15 {
+            rk[r] = round_key(&w, r);
+            r += 1;
+        }
+        rk
+    }
+
+    // The textbook FIPS-197 encrypt round over those keys, as the scalar
+    // engine the AESE+AESMC rows fold against.
+    fn enc_block(block: &[u8; 16], rk: &[[u8; 16]; 15]) -> [u8; 16] {
+        let mut s = [0u8; 16];
+        let mut i = 0;
+        while i < 16 {
+            s[i] = block[i] ^ rk[0][i];
+            i += 1;
+        }
+        let mut r = 1usize;
+        while r < 14 {
+            let mixed = ref_aesmc(&shift_sub(&s));
+            let mut i = 0;
+            while i < 16 {
+                s[i] = mixed[i] ^ rk[r][i];
+                i += 1;
+            }
+            r += 1;
+        }
+        let subbed = shift_sub(&s);
+        let mut out = [0u8; 16];
+        let mut i = 0;
+        while i < 16 {
+            out[i] = subbed[i] ^ rk[14][i];
+            i += 1;
+        }
+        out
+    }
+
+    // The .rs's folded CBC chain (encrypt/cbc_hot/fold.rs), riding only the
+    // two encrypt intrinsics: the chain rides inside the first `aese` via the
+    // carried pre-final-round state and the `rk0 ^ rk14` fold constant.
+    unsafe fn cbc_chain(keys: &[[u8; 16]; 15], iv: &[u8; 16], buf: &mut [u8]) {
+        let fold = xor16(&keys[0], &keys[14]);
+        let mut s = xor16(iv, &keys[14]); // S_init = IV ^ rk14, the fold.rs algebra
+        let mut ready = xor16(&buf[0..16].try_into().unwrap(), &fold);
+        let nblocks = buf.len() / 16;
+        let mut done = 0usize;
+        while done < nblocks {
+            let mut b = bytes(vaeseq_u8(load(&s), load(&ready)));
+            b = bytes(vaesmcq_u8(load(&b)));
+            let mut r = 1usize;
+            while r < 13 {
+                b = bytes(vaesmcq_u8(vaeseq_u8(load(&b), load(&keys[r]))));
+                r += 1;
+            }
+            b = bytes(vaeseq_u8(load(&b), load(&keys[13])));
+            s = b;
+            if done + 1 < nblocks {
+                let next: [u8; 16] = buf[16 * (done + 1)..16 * (done + 1) + 16].try_into().unwrap();
+                ready = xor16(&next, &fold);
+            }
+            let out = xor16(&b, &keys[14]);
+            buf[16 * done..16 * done + 16].copy_from_slice(&out);
+            done += 1;
+        }
+    }
+
     fn ref_vpaddq(a: &[u8; 16], b: &[u8; 16]) -> [u8; 16] {
         let mut out = [0u8; 16];
         let mut lane = 0;
@@ -214,6 +315,28 @@ mod probe {
         println!("fips-c3 expects: {}", hex16(&plaintext));
         *fold = *fold ^ (eq16(got, plaintext) as u64);
 
+        // FIPS-197 appendix C.3: AES-256 encrypted through the two `vaese`
+        // rows — the folded round chain the lockzippy .dg's cbc_enc_folded
+        // rides, no AESMC before the first round, the last key fused by XOR.
+        let keys = schedule_keys(&key);
+        let folded = {
+            let mut b = bytes(vaeseq_u8(load(&plaintext), load(&keys[0])));
+            b = bytes(vaesmcq_u8(load(&b)));
+            let mut r = 1usize;
+            while r < 13 {
+                b = bytes(vaesmcq_u8(vaeseq_u8(load(&b), load(&keys[r]))));
+                r += 1;
+            }
+            b = bytes(vaeseq_u8(load(&b), load(&keys[13])));
+            xor16(&b, &keys[14])
+        };
+        println!("fips-c3 encrypt: {}", hex16(&folded));
+        println!("fips-c3 expects: {}", hex16(&published));
+        *fold = *fold ^ (eq16(folded, published) as u64);
+        let scalar = enc_block(&plaintext, &keys);
+        println!("fips-c3 scalar: mismatch {}", eq16(scalar, folded));
+        *fold = *fold ^ (eq16(scalar, folded) as u64);
+
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut round = 0;
         while round < 8 {
@@ -236,6 +359,16 @@ mod probe {
             let same2 = eq16(got2, want2);
             println!("aesimc round {round}: mismatch {same2}");
             *fold = *fold ^ (same2 as u64);
+            let want3 = shift_sub(&xor16(&a, &k));
+            let got3 = bytes(vaeseq_u8(load(&a), load(&k)));
+            let same3 = eq16(got3, want3);
+            println!("aese round {round}: mismatch {same3}");
+            *fold = *fold ^ (same3 as u64);
+            let want4 = ref_aesmc(&a);
+            let got4 = bytes(vaesmcq_u8(load(&a)));
+            let same4 = eq16(got4, want4);
+            println!("aesmc round {round}: mismatch {same4}");
+            *fold = *fold ^ (same4 as u64);
             round += 1;
         }
 
@@ -256,6 +389,41 @@ mod probe {
             println!("vpaddq pair {lane}: mismatch {same}");
             *fold = *fold ^ (same as u64);
             lane += 1;
+        }
+
+        // The folded CBC chain over the SP 800-38A F.2.5 plaintexts, folded
+        // against the scalar engine's own CBC chain (the chain shape's pin:
+        // the constants of F.2.5 key to SP 800-38A's own key, not this one).
+        let iv: [u8; 16] = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f];
+        let ptexts: [[u8; 16]; 4] = [
+            [0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a],
+            [0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac, 0x45, 0xaf, 0x8e, 0x51],
+            [0x30, 0xc8, 0x1c, 0x46, 0xa3, 0x5c, 0xe4, 0x11, 0xe5, 0xfb, 0xc1, 0x19, 0x1a, 0x0a, 0x52, 0xef],
+            [0xf6, 0x9f, 0x24, 0x45, 0xdf, 0x4f, 0x9b, 0x17, 0xad, 0x2b, 0x41, 0x7b, 0xe6, 0x6c, 0x37, 0x10],
+        ];
+        let mut prev = iv;
+        let mut scalar_cts = [[0u8; 16]; 4];
+        let mut bi = 0;
+        while bi < 4 {
+            let x = xor16(&ptexts[bi], &prev);
+            scalar_cts[bi] = enc_block(&x, &keys);
+            prev = scalar_cts[bi];
+            bi += 1;
+        }
+        let mut chain = [0u8; 64];
+        let mut bi = 0;
+        while bi < 4 {
+            chain[16 * bi..16 * bi + 16].copy_from_slice(&ptexts[bi]);
+            bi += 1;
+        }
+        cbc_chain(&keys, &iv, &mut chain);
+        let mut block = 0;
+        while block < 4 {
+            let folded: [u8; 16] = chain[16 * block..16 * block + 16].try_into().unwrap();
+            let same = eq16(folded, scalar_cts[block]);
+            println!("cbc chain block {block}: mismatch {same}");
+            *fold = *fold ^ (same as u64);
+            block += 1;
         }
         let mut buf = [0u8; 128];
         let mut round = 0;
