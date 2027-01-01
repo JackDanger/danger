@@ -168,7 +168,13 @@ impl<'s> Checker<'s> {
     pub(crate) fn explore(&self, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>) -> Result<ExploreOutput, String> {
         if inv.trace.is_some() && self.optimized.get().is_none() {
             let binary = self.built(Tier::Quick)?;
-            return local(&binary, self.source, inv, case, show, limit);
+            let output = local(&binary, self.source, inv, case, show, limit)?;
+            if output.exit_code == 101 || (output.exit_code >= 129 && output.exit_code != 124) {
+                if let Some(again) = self.interpreted_unless(inv, case, show, limit, false, true)? {
+                    return Ok(again);
+                }
+            }
+            return Ok(output);
         }
         let forgotten = self.quick.get().is_some_and(|draft| !draft.is_file());
         if self.optimized.get().is_none() && !forgotten && !self.long(case).exists() {
@@ -185,6 +191,13 @@ impl<'s> Checker<'s> {
         let binary = self.built(Tier::Optimized)?;
         let started = Instant::now();
         let output = local(&binary, self.source, inv, case, show, limit)?;
+        if output.exit_code == 101 || (output.exit_code >= 129 && output.exit_code != 124) {
+            // The checker died mid-search: a panic of the model that nothing caught. The
+            // interpreter answers with the fault as the verdict it always was.
+            if let Some(again) = self.interpreted_unless(inv, case, show, limit, false, true)? {
+                return Ok(again);
+            }
+        }
         if started.elapsed() < SOON / 4 && output.report.as_ref().is_some_and(|r| !r.stopped_at_bound() && r.states().is_some_and(|n| n < QUICK)) {
             let _ = std::fs::remove_file(self.long(case));
         }
@@ -216,12 +229,18 @@ impl<'s> Checker<'s> {
     /// What the interpreter finds, if it knows all of the checker, is done soon, and rustc finds
     /// nothing wrong with the program meanwhile.
     fn interpreted(&self, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>) -> Result<Option<ExploreOutput>, String> {
-        if cfg!(test) || self.maker.is_some() || self.quick.get().is_some() || case.spec.is_some() || self.compiled(case).exists() || std::env::var_os("DANGER_CHECKER").is_some_and(|how| how == "compiled") {
+        self.interpreted_unless(inv, case, show, limit, self.quick.get().is_some() || self.compiled(case).exists(), false)
+    }
+
+    /// What the interpreter finds, when `skip` does not rule it out: the first ask of a check, and
+    /// (`last_resort`) the answer when a compiled checker dies without a verdict.
+    fn interpreted_unless(&self, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>, skip: bool, last_resort: bool) -> Result<Option<ExploreOutput>, String> {
+        if cfg!(test) || skip || self.maker.is_some() || case.spec.is_some() || std::env::var_os("DANGER_CHECKER").is_some_and(|how| how == "compiled") {
             return Ok(None);
         }
         let (slip, started) = (Slip::new(self.source)?, Instant::now());
         let ran = self.source.drafted(self.model.as_deref(), &self.variants, |quick, text| {
-            if quick.is_built(text) {
+            if !last_resort && quick.is_built(text) {
                 return None;
             }
             let file = slip.0.with_extension("rs");

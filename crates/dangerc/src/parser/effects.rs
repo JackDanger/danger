@@ -1216,7 +1216,10 @@ fn helpers(out: &mut String, effect: &Effect, spec: &Spec) {
     let search = format!("'dg_search: {{ {search} }}");
     writeln!(
         out,
-        "#[allow(unused_variables, unused_mut, unused_parens, unused_labels, non_snake_case, clippy::all)]\npub fn __dg_eff_{name}_take(__dg_s: &mut __dg_spec_{s}{params}, __dg_k: usize) -> {ret} {{ let {tuple} = {{ {reads}let mut __dg_n: usize = 0; let mut __dg_found = None; {search} __dg_found.expect(\"effect {name}: its answer is gone\") }}; {writes}{{ {} }} {back}{result} }}",
+        // The caller takes only a k it counted (below), so this arm fires only where the count
+        // and the take disagree, which no model can write: it panics as it always did, in the
+        // checker as in the host's library, and the interpreter lowers the panic to the fault.
+        "#[allow(unused_variables, unused_mut, unused_parens, unused_labels, non_snake_case, clippy::all)]\npub fn __dg_eff_{name}_take(__dg_s: &mut __dg_spec_{s}{params}, __dg_k: usize) -> {ret} {{ let {tuple} = {{ {reads}let mut __dg_n: usize = 0; let mut __dg_found = None; {search} match __dg_found {{ Some(__dg_f) => __dg_f, None => panic!(\"effect {name}: its answer is gone\") }} }}; {writes}{{ {} }} {back}{result} }}",
         render(&action.body)
     )
     .unwrap();
@@ -1641,7 +1644,7 @@ fn calls(tokens: &[Token], effects: &[Effect]) -> Result<(Vec<Token>, BTreeSet<S
             None => String::new(),
         };
         let answer = format!(
-            "let __dg_n{fresh}: usize = __dg_eff_{n}_count(&*__dg_s{fresh}{with}); assert!(__dg_n{fresh} > 0, \"effect {n}: `{s}.{}` allows no answer here (with `waits` the call would wait for one)\"); let __dg_k{fresh}: usize = choose(0..__dg_n{fresh}); {}",
+            "let __dg_n{fresh}: usize = __dg_eff_{n}_count(&*__dg_s{fresh}{with}); assert!(__dg_n{fresh} > 0, \"effect {n}: `{s}.{}` allows no answer here (with `waits` the call would wait for one)\"); if __dg_n{fresh} > 0 {{ let __dg_k{fresh}: usize = choose(0..__dg_n{fresh}); {} }}",
             effect.action,
             assign(&format!("__dg_eff_{n}_take(&mut *__dg_s{fresh}{with}, __dg_k{fresh})"))
         );

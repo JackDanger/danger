@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// From starting `danger fast` to its end.
-const PROMISED: Duration = Duration::from_millis(100);
+const PROMISED: Duration = Duration::from_millis(50);
 const EDITS: u32 = 15;
 
 const RUST: &str = r#"//! One of many modules that are alike.

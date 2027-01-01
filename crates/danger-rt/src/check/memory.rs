@@ -36,7 +36,7 @@ fn is_plenty(free: Free) -> bool {
 pub fn give_back_blocks_over(bytes: std::ffi::c_int) {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        extern "C" {
+        unsafe extern "C" {
             fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
         }
         const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
@@ -49,7 +49,7 @@ pub fn give_back_blocks_over(bytes: std::ffi::c_int) {
 pub(super) fn give_back_freed() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        extern "C" {
+        unsafe extern "C" {
             fn malloc_trim(pad: usize) -> std::ffi::c_int;
         }
         // SAFETY: it returns free pages to the system and takes the allocator's own locks.

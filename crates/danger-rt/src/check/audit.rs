@@ -505,9 +505,15 @@ fn message() -> String {
     PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default()
 }
 
-/// The answer of code from the model, or its panic.
+/// The answer of code from the model, or its fault.
 fn quietly<T>(ask: impl FnOnce() -> T) -> Result<T, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask)).map_err(|_| message())
+    let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask));
+    // A fault of model code is its answer. A real panic the hook recorded is the answer too, with
+    // the hook's message: take_fault would drain the message of a panic that is no fault.
+    if super::faulted() {
+        return Err(super::take_fault().unwrap_or_default());
+    }
+    answered.map_err(|_| message())
 }
 
 fn panic_claim(message: &str) -> &'static str {

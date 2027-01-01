@@ -16,7 +16,7 @@ pub fn keep() {
     #[cfg(unix)]
     OUT.get_or_init(|| {
         use std::os::fd::FromRawFd;
-        extern "C" {
+        unsafe extern "C" {
             fn dup(fd: i32) -> i32;
             fn dup2(from: i32, to: i32) -> i32;
         }

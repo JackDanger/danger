@@ -8,6 +8,7 @@ use crate::messages::{Remembered, Seen};
 use crate::positions::Points;
 use crate::sema::{ProcInfo, Symbols};
 
+mod checked;
 mod lower;
 mod rows;
 mod spec;
@@ -70,6 +71,22 @@ pub fn generated(
     // What the program prints goes to stderr: the checker's stdout holds only its own answers, which
     // `danger` and scripts read, so no `println!` of a model can write a verdict line.
     out.push_str("macro_rules! println { ($($t:tt)*) => { ::std::eprintln!($($t)*) } }\nmacro_rules! print { ($($t:tt)*) => { ::std::eprint!($($t)*) } }\n\n");
+    // A failed assert of the model is a fault the checker reports, on every backend: the search
+    // needs no unwinding, so the checker can be compiled by Rattle, which aborts on a panic.
+    out.push_str(
+        "macro_rules! assert {\n\
+        \x20   ($cond:expr $(,)?) => { if !($cond) { ::danger_rt::check::fault(format_args!(\"assertion failed: {}\", stringify!($cond))); } };\n\
+        \x20   ($cond:expr, $($arg:tt)+) => { if !($cond) { ::danger_rt::check::fault(format_args!($($arg)+)); } };\n\
+        }\n\
+        macro_rules! assert_eq {\n\
+        \x20   ($left:expr, $right:expr $(,)?) => { match (&($left), &($right)) { (l, r) => if !(l == r) { ::danger_rt::check::fault(format_args!(\"assertion failed: `(left == right)`\\n  left: `{:?}`,\\n right: `{:?}`\", l, r)); } } };\n\
+        \x20   ($left:expr, $right:expr, $($arg:tt)+) => { match (&($left), &($right)) { (l, r) => if !(l == r) { ::danger_rt::check::fault(format_args!(\"assertion failed: `(left == right)`\\n  left: `{:?}`,\\n right: `{:?}`\\n  {}\", l, r, format_args!($($arg)+))); } } };\n\
+        }\n\
+        macro_rules! assert_ne {\n\
+        \x20   ($left:expr, $right:expr $(,)?) => { match (&($left), &($right)) { (l, r) => if !(l != r) { ::danger_rt::check::fault(format_args!(\"assertion failed: `(left != right)`\\n  left: `{:?}`,\\n right: `{:?}`\", l, r)); } } };\n\
+        \x20   ($left:expr, $right:expr, $($arg:tt)+) => { match (&($left), &($right)) { (l, r) => if !(l != r) { ::danger_rt::check::fault(format_args!(\"assertion failed: `(left != right)`\\n  left: `{:?}`,\\n right: `{:?}`\\n  {}\", l, r, format_args!($($arg)+))); } } };\n\
+        }\n\n",
+    );
     out.push_str(&gen::rust_items(program, Only::Model));
     let (names, words) = types::of(program);
     out.push_str(&words);

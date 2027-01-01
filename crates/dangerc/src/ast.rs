@@ -870,11 +870,13 @@ impl FetchOp {
         }
     }
 
-    /// The new value from `__previous` and `__value`; `+=` and `-=` abort on overflow.
+    /// The new value from `__previous` and `__value`; `+=` and `-=` fault on overflow, as the
+    /// panic a build that unwinds would raise, and go on with the wrapped value: nothing the
+    /// step does past a fault is read, so the message alone carries the overflow.
     pub fn update(self) -> &'static str {
         match self {
-            FetchOp::Add => "__previous.checked_add(__value).expect(\"fetch += overflowed\")",
-            FetchOp::Sub => "__previous.checked_sub(__value).expect(\"fetch -= overflowed\")",
+            FetchOp::Add => "match __previous.checked_add(__value) { Some(__next) => __next, None => { ::danger_rt::check::fault(format_args!(\"fetch += overflowed\")); __previous.wrapping_add(__value) } }",
+            FetchOp::Sub => "match __previous.checked_sub(__value) { Some(__next) => __next, None => { ::danger_rt::check::fault(format_args!(\"fetch -= overflowed\")); __previous.wrapping_sub(__value) } }",
             FetchOp::And => "__previous & __value",
             FetchOp::Or => "__previous | __value",
             FetchOp::Xor => "__previous ^ __value",

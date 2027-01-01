@@ -29,7 +29,7 @@ pub(crate) use self::stdlib::{
     current_exe_stamp, enabled, ensure_stdlib_built, rattle_target_flag, seal_bundled_stdlib,
     FileStamp,
 };
-use self::stdlib::STDLIB_LIST;
+pub(crate) use self::stdlib::STDLIB_LIST;
 
 const DEFAULT_IDLE_SECS: u64 = 300;
 /// How long it stays while at least half of the machine's memory is free. A new one compiles everything again,

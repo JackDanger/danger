@@ -24,7 +24,7 @@ mod shared;
 mod sizes;
 pub(crate) mod solver;
 mod steps;
-mod syntax;
+pub(crate) mod syntax;
 pub(crate) use saved::searched;
 pub(crate) use syntax::quoted;
 mod term;

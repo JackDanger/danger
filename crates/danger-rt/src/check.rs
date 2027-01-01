@@ -1,11 +1,11 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::mem::size_of;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 mod again;
@@ -20,6 +20,7 @@ mod history;
 mod memory;
 pub use memory::{give_back_blocks_over, is_plentiful as memory_is_plentiful, is_short as memory_is_short};
 mod order;
+pub mod ops;
 mod symmetry;
 pub mod within;
 use graph::{Flags, GoalCuts, Graph};
@@ -34,12 +35,11 @@ mod flow;
 mod tests;
 use history::History;
 use symmetry::Symmetry;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::claims::{bounds, listed, Answers, Claim, Growing, Kind, Scope, Status as Answer, ANSWERS};
-use crate::oracle::{Oracle, StepLimit, STEP_FUEL};
+use crate::oracle::{Oracle, STEP_FUEL};
 
 thread_local! {
     /// What was printed since [`evidence`] began, which is the trace of the claim that broke.
@@ -414,13 +414,17 @@ impl Unanswered {
     }
 }
 
-/// Asks a predicate from the model, which is user code and may panic.
+/// Asks a predicate from the model, which is user code and may fault. A fault is the answer;
+/// what still really panics — a verbatim `fn` item, a shift written as it is — is caught as it
+/// was, with the hook's message. Under Rattle the catch is the abort meaning: the panic aborts
+/// the checker and the search answers from the interpreter, as it does for any death.
 fn ask<T>(kind: &'static str, name: &str, predicate: impl FnOnce() -> T) -> Result<T, Unanswered> {
-    catch_unwind(AssertUnwindSafe(predicate)).map_err(|_| Unanswered {
-        kind,
-        name: name.to_string(),
-        message: PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default(),
-    })
+    let unanswered = |message: String| Unanswered { kind, name: name.to_string(), message };
+    let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(predicate));
+    if faulted() {
+        return Err(unanswered(take_fault().unwrap_or_default()));
+    }
+    answered.map_err(|_| unanswered(PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default()))
 }
 
 /// The first of these that is false in the state.
@@ -648,6 +652,36 @@ impl Liveness {
 
 thread_local! {
     static PANIC_MESSAGE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Set when model code faulted: a failed assert, an overflow, an index out of range. The
+    /// step or predicate that faulted is reported as a panic of it was, without unwinding.
+    static FAULTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Records a fault of model code, with the message a panic of it would have carried. Generated
+/// checkers call this where a build that unwinds would panic: the search reports the fault the
+/// same way, and nothing unwinds.
+pub fn fault(message: std::fmt::Arguments<'_>) {
+    // The first fault of a step is its answer, as the first panic was the payload. What a panic
+    // the model caught itself left in the hook is not the step's answer, and gives way to it.
+    let first = !FAULTED.with(|f| f.replace(true));
+    PANIC_MESSAGE.with(|m| {
+        if first || m.borrow().is_none() {
+            *m.borrow_mut() = Some(message.to_string());
+        }
+    });
+}
+
+/// Whether model code faulted since the fault was last taken.
+pub(crate) fn faulted() -> bool {
+    FAULTED.with(|f| f.get())
+}
+
+/// The message of the fault, if one was recorded, and a clean slate for the next ask or step.
+/// What only the hook recorded — a panic the model caught itself — is not a fault, and goes.
+pub(crate) fn take_fault() -> Option<String> {
+    let faulted = FAULTED.with(|f| f.replace(false));
+    let message = PANIC_MESSAGE.with(|m| m.borrow_mut().take());
+    faulted.then(|| message.unwrap_or_default())
 }
 
 fn silence_panics() {
@@ -655,6 +689,10 @@ fn silence_panics() {
 }
 
 fn note_panic(info: &std::panic::PanicHookInfo<'_>) {
+    if std::env::var_os("DANGER_DEBUG_PANIC").is_some() {
+        eprintln!("PANIC: {info}");
+        eprintln!("{}", std::backtrace::Backtrace::force_capture());
+    }
     let payload = info.payload();
     let message = payload
         .downcast_ref::<&str>()
@@ -957,11 +995,13 @@ fn settle(
     Answers { claims: claims.collect(), refused, states: Some(states as u64), cut: found.cut, stopped: matches!(verdict, Verdict::Incomplete), growing }
 }
 
-/// What [`replay_diverged`] ends a search with.
-struct Diverged;
+/// Marks a search whose steps did not replay: what the durable store kept disagrees with taking
+/// the steps again, so the model kept state the checker cannot see. Set, never cleared; the
+/// verdict of such a search is Hidden, however it ends.
+type Diverged = Arc<AtomicBool>;
 
-fn replay_diverged() -> ! {
-    std::panic::resume_unwind(Box::new(Diverged))
+fn diverged() -> Diverged {
+    Arc::new(AtomicBool::new(false))
 }
 
 const HIDDEN_NEXT: &str = "declare what the step reads or changes `shared`, or make it a `param` if it never changes";
@@ -1013,32 +1053,49 @@ impl<'a, M: Model + 'a> Iterator for Successors<'a, M> {
             None => Box::new(self.state.clone()),
         };
         let pid = self.pid;
-        let stepped = catch_unwind(AssertUnwindSafe(|| M::step(&mut successor, pid, &mut oracle)));
+        // The catch is a backstop for what faults do not cover (see `ask`): under Rattle it is
+        // the abort meaning, and the search answers from the interpreter.
+        let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| M::step(&mut successor, pid, &mut oracle)));
         if idle {
             QUIET.with(|quiet| quiet.set(false));
         }
-        Some(match stepped {
-            Err(payload) if payload.is::<StepLimit>() => Err(StepError::StepLimit),
+        let status = match stepped {
+            Ok(status) => status,
             Err(_) => {
-                let message = PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default();
+                let message = if faulted() { take_fault().unwrap_or_default() } else { PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default() };
                 self.prefix = oracle.next_prefix();
-                Err(StepError::Panic { message, choices: oracle.choices_made().to_vec() })
+                return Some(Err(StepError::Panic { message, choices: oracle.choices_made().to_vec() }));
             }
-            Ok(Status::Ran) => {
-                let sender = match oracle.received_from {
-                    Some(sender) => sender as u16,
-                    None if M::is_strong(pid) => STRONG_PROCESS,
-                    None => NO_SENDER,
-                };
-                self.prefix = oracle.next_prefix();
-                Ok(Step::Ran(Successor { state: successor, sender, spurious: oracle.spurious }))
-            }
-            Ok(other) => {
-                // This leaf consumed a choice too. Keep its replay ordinal
-                // and try the next prefix from the original state.
-                self.prefix = oracle.next_prefix();
-                self.spare = Some(successor);
-                Ok(Step::Stopped(other))
+        };
+        Some(if oracle.invalid_choice() {
+            // As the injected invalid-choice panic was read: a panic with no message.
+            let _ = take_fault();
+            self.prefix = oracle.next_prefix();
+            Err(StepError::Panic { message: String::new(), choices: oracle.choices_made().to_vec() })
+        } else if faulted() {
+            let message = take_fault().unwrap_or_default();
+            self.prefix = oracle.next_prefix();
+            Err(StepError::Panic { message, choices: oracle.choices_made().to_vec() })
+        } else if oracle.ran_out() {
+            Err(StepError::StepLimit)
+        } else {
+            match status {
+                Status::Ran => {
+                    let sender = match oracle.received_from {
+                        Some(sender) => sender as u16,
+                        None if M::is_strong(pid) => STRONG_PROCESS,
+                        None => NO_SENDER,
+                    };
+                    self.prefix = oracle.next_prefix();
+                    Ok(Step::Ran(Successor { state: successor, sender, spurious: oracle.spurious }))
+                }
+                other => {
+                    // This leaf consumed a choice too. Keep its replay ordinal
+                    // and try the next prefix from the original state.
+                    self.prefix = oracle.next_prefix();
+                    self.spare = Some(successor);
+                    Ok(Step::Stopped(other))
+                }
             }
         })
     }
@@ -1057,7 +1114,7 @@ fn others_move<M: Model>(state: &M::State, pid: usize) -> (bool, bool) {
     let any = fair || others.iter().any(|&q| !M::is_fair(q) && moves(q));
     // The probe's accesses are not the idle process's.
     crate::hb::take();
-    PANIC_MESSAGE.with(|m| m.borrow_mut().take());
+    take_fault();
     (fair, any)
 }
 
@@ -1175,6 +1232,7 @@ struct Common<S> {
     judges: bool,
     live: bool,
     witnessed: Arc<Witnessed>,
+    diverged: Diverged,
 }
 
 /// The claims that a thread asks of each step. Each thread has its own.
@@ -1219,10 +1277,14 @@ impl<S> Common<S> {
             let mut tree = share.tree.as_ref().expect("a share is of states with roots").reading(room);
             let hand = Hand { rows: Some(rows), symmetry: &self.symmetry, por: self.por.as_ref(), processes: self.processes, raw: self.raw, states: self.states };
             let mut read = tree::Read::default();
+            let mut lost = false;
             for id in share.first..share.first + share.root_count {
                 tree.yield_if_writer_waiting();
-                tree.tree().read_state_over(id as u32, &mut read).unwrap_or_else(|| replay_diverged());
-                let state = rows.decode(read.words()).unwrap_or_else(|| replay_diverged());
+                let state = tree.tree().read_state_over(id as u32, &mut read).and_then(|()| rows.decode(read.words()));
+                let Some(state) = state else {
+                    lost = true;
+                    break;
+                };
                 let within = claims.and_then(|all| first_broken("constraint", &all.constraints, &state).ok()).map(|broken| broken.is_none());
                 if within == Some(false) && id != 0 {
                     share.states.push(Expansion { state: None, within, rest: None, reduced: 0, events: share.steps.events.len(), saw: share.steps.saw.len() });
@@ -1233,6 +1295,10 @@ impl<S> Common<S> {
                 share.states.push(Expansion { state, within, rest, reduced, events: share.steps.events.len(), saw: share.steps.saw.len() });
             }
             drop(tree);
+            if lost {
+                self.diverged.store(true, Ordering::Relaxed);
+                return Sent(share);
+            }
         } else {
             // The log finds a state by the fingerprints of its row, whether or not the tree has it.
             let hand = Hand { rows: self.rows.as_ref(), symmetry: &self.symmetry, por: self.por.as_ref(), processes: self.processes, raw: self.raw, states: self.states };
@@ -1570,10 +1636,13 @@ fn expand<M: Model>(
     type StepList<S> = Result<Option<Vec<S>>, Option<What<S>>>;
     let mut memo: Vec<Option<CachedStep<M::State>>> = Vec::new();
     let compute_steps = |pid: usize| -> StepList<M::State> {
-        match catch_unwind(AssertUnwindSafe(|| M::steps(state, pid))) {
-            Ok(Some(all)) => Ok(Some(all)),
-            Ok(None) => Ok(None),
-            Err(payload) if payload.is::<StepLimit>() => Err(Some(What::StepLimit)),
+        // As `ask`: a fault is the answer, and a backstop catch reads a real panic's message.
+        let all = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| M::steps(state, pid)));
+        if faulted() {
+            return Err(Some(What::Panic { message: take_fault().unwrap_or_default(), choices: Vec::new() }));
+        }
+        match all {
+            Ok(all) => Ok(all),
             Err(_) => {
                 let message = PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default();
                 Err(Some(What::Panic { message, choices: Vec::new() }))
@@ -1809,12 +1878,14 @@ impl Hasher for StateSize {
     fn write(&mut self, bytes: &[u8]) { self.0 = self.0.saturating_add(bytes.len()); }
 }
 
-fn replay_choice<M: Model>(state: &M::State, pid: usize, choice: usize) -> M::State {
+/// The state the recorded `choice` of `pid` reaches from `state`, or None when the steps do not
+/// replay from what the search kept: the model kept state the checker cannot see.
+fn replay_choice<M: Model>(state: &M::State, pid: usize, choice: usize) -> Option<M::State> {
     let step = successors::<M>(state, pid).nth(choice);
     // Replay must not report a race on the next real edge.
     crate::hb::take();
-    let Some(Ok(Step::Ran(next))) = step else { replay_diverged() };
-    *next.state
+    let Some(Ok(Step::Ran(next))) = step else { return None };
+    Some(*next.state)
 }
 
 struct Explorer<M: Model> {
@@ -1846,6 +1917,9 @@ struct Explorer<M: Model> {
     symmetry: Symmetry,
     por: Option<PorTable>,
     found: RefCell<Found>,
+    /// Set when the steps the search took do not replay from what it kept: the model kept state
+    /// the checker cannot see. Shared with the threads that expand states.
+    diverged: Diverged,
     asked_invariants: Vec<Asked>,
     asked_refinements: Vec<Asked>,
     again: again::Again<M::State>,
@@ -1895,6 +1969,7 @@ impl<M: Model> Explorer<M> {
             processes,
             asked_invariants: Vec::new(),
             asked_refinements: Vec::new(),
+            diverged: diverged(),
             again: again::Again::new(),
             limit: options.max_states,
             until: options.until.clone(),
@@ -1988,14 +2063,21 @@ impl<M: Model> Explorer<M> {
         // From here on the log finds states by their fingerprints.
         let prints = root.and_then(|root| self.prints_of(root)).unwrap_or(prints);
         self.fatten(Some(prints))?;
-        let state = state.unwrap_or_else(|| self.stepped(step.0, step.1, step.2));
+        let state = match state {
+            Some(state) => state,
+            None => self.stepped(step.0, step.1, step.2)?,
+        };
         self.remember(*state, cursor)
     }
 
     /// The fingerprints of the state whose tree has this root.
     fn prints_of(&self, root: tree::Root) -> Option<(u64, u64)> {
         let kept = self.rows.as_ref()?;
-        Some(kept.tree.read().read_root(root).unwrap_or_else(|| replay_diverged()).prints())
+        let read = kept.tree.read().read_root(root);
+        if read.is_none() {
+            self.diverged.store(true, Ordering::Relaxed);
+        }
+        Some(read?.prints())
     }
 
     /// Goes on with a tree that shares more nodes, once the search has many states and has learned from the
@@ -2055,7 +2137,10 @@ impl<M: Model> Explorer<M> {
             let What::Ran(ran) = &mut event.what else { continue };
             // A state that the search had come to has the same number as before.
             let Some(root) = ran.root.filter(|_| ran.known.is_none()) else { continue };
-            let read = old.read_root(root).unwrap_or_else(|| replay_diverged());
+            let Some(read) = old.read_root(root) else {
+                self.diverged.store(true, Ordering::Relaxed);
+                break;
+            };
             match new.add(read.words(), None) {
                 Some(added) => (ran.root, ran.known) = (Some(added.root), added.known),
                 None => (ran.root, ran.prints) = (None, Some(read.prints())),
@@ -2086,6 +2171,7 @@ impl<M: Model> Explorer<M> {
             judges: self.judges(),
             live: self.liveness.is_some(),
             witnessed: Arc::clone(&self.witnessed),
+            diverged: Arc::clone(&self.diverged),
         }
     }
 
@@ -2187,9 +2273,19 @@ impl<M: Model> Explorer<M> {
     }
 
     /// The state of a step that the search kept only as its tree.
-    fn stepped(&self, current: usize, pid: usize, choice: usize) -> Box<M::State> {
-        let from = self.state(current).unwrap_or_else(|_| replay_diverged());
-        Box::new(self.canonical(replay_choice::<M>(&from, pid, choice)).0)
+    fn stepped(&self, current: usize, pid: usize, choice: usize) -> io::Result<Box<M::State>> {
+        let from = match self.state(current) {
+            Ok(from) => from,
+            Err(why) => {
+                self.diverged.store(true, Ordering::Relaxed);
+                return Err(why);
+            }
+        };
+        let Some(next) = replay_choice::<M>(&from, pid, choice) else {
+            self.diverged.store(true, Ordering::Relaxed);
+            return Err(io::Error::other("the same steps from the same states do not always end the same"));
+        };
+        Ok(Box::new(self.canonical(next).0))
     }
 
     /// Records the claim that the lines just printed show to be broken.
@@ -2455,11 +2551,19 @@ impl<M: Model> Explorer<M> {
             if choice == 0 {
                 // No previous alternatives to enumerate. The intermediate
                 // state is private to this replay, so step it in place.
-                let ran = catch_unwind(AssertUnwindSafe(|| M::step(&mut state, pid, &mut Oracle::new(Vec::new()))));
+                let mut oracle = Oracle::new(Vec::new());
+                let ran = M::step(&mut state, pid, &mut oracle);
                 crate::hb::take();
-                if !matches!(ran, Ok(Status::Ran)) { replay_diverged() }
+                if take_fault().is_some() || oracle.invalid_choice() || oracle.ran_out() || !matches!(ran, Status::Ran) {
+                    self.diverged.store(true, Ordering::Relaxed);
+                    return state;
+                }
             } else {
-                state = replay_choice::<M>(&state, pid, choice);
+                let Some(next) = replay_choice::<M>(&state, pid, choice) else {
+                    self.diverged.store(true, Ordering::Relaxed);
+                    return state;
+                };
+                state = next;
             }
             state = self.canonical(state).0;
             show(number + 1, &state);
@@ -2470,7 +2574,11 @@ impl<M: Model> Explorer<M> {
     fn state(&self, id: usize) -> io::Result<Rc<M::State>> {
         if let Some(read) = self.rows.as_ref().and_then(|kept| u32::try_from(id).ok().and_then(|id| kept.tree.read().read_state(id))) {
             let kept = self.rows.as_ref().expect("just read");
-            return Ok(Rc::new(kept.rows.decode(read.words()).unwrap_or_else(|| replay_diverged())));
+            let Some(state) = kept.rows.decode(read.words()) else {
+                self.diverged.store(true, Ordering::Relaxed);
+                return Err(io::Error::other("the same steps from the same states do not always end the same"));
+            };
+            return Ok(Rc::new(state));
         }
         let first = self.cached_end - self.recent.len();
         if (first..self.cached_end).contains(&id) {
@@ -2483,21 +2591,25 @@ impl<M: Model> Explorer<M> {
         // Reconstruct the state without consulting the visited table, so
         // this still works when every single hash is identical.
         let state = self.replay(&self.history.moves(id)?, &mut |_, _| {});
-        if self.fingerprints(&state).0 != self.history.record(id)?.hash { replay_diverged() }
+        if self.fingerprints(&state).0 != self.history.record(id)?.hash {
+            self.diverged.store(true, Ordering::Relaxed);
+            return Err(io::Error::other("the same steps from the same states do not always end the same"));
+        }
         Ok(Rc::new(state))
     }
 
     fn run(&mut self, options: &Options) -> io::Result<Verdict> {
-        let searched = catch_unwind(AssertUnwindSafe(|| {
+        let end = {
             let end = self.search(options);
             if !self.failed() && matches!(end, Ok(Verdict::Incomplete | Verdict::SlowStorage)) {
                 self.found.get_mut().growing = self.growing()?;
             }
             end
-        }));
-        let hidden = match &searched {
-            Err(payload) if payload.is::<Diverged>() => Some("the same steps from the same states do not always end the same".to_owned()),
-            _ => self.again.differs::<M>(&self.invariants).map(|(who, at)| format!("the step of {who} from {at} does not always end the same from the same state")),
+        };
+        let hidden = if self.diverged.load(Ordering::Relaxed) {
+            Some("the same steps from the same states do not always end the same".to_owned())
+        } else {
+            self.again.differs::<M>(&self.invariants).map(|(who, at)| format!("the step of {who} from {at} does not always end the same from the same state"))
         };
         if let Some(why) = hidden {
             let why = format!("{why}, so it depends on something that is neither `shared` nor `aux` nor a local, such as a file, the environment, a clock or a global of a dependency");
@@ -2505,7 +2617,6 @@ impl<M: Model> Explorer<M> {
             *self.found.get_mut() = Found { hidden: Some(why), ..Found::default() };
             return Ok(Verdict::Hidden);
         }
-        let end = searched.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
         if self.found.get_mut().broken.is_empty() {
             return end;
         }
@@ -2623,6 +2734,10 @@ impl<M: Model> Explorer<M> {
         let mut tree_arc = self.rows.as_ref().map(|k| Arc::clone(&k.tree));
         let mut tree_read: Option<std::sync::RwLockReadGuard<'_, tree::Tree>> = None;
         while cursor < self.history.len() {
+            if self.diverged.load(Ordering::Relaxed) {
+                // The steps do not replay from what the search kept; run() answers Hidden.
+                return Ok(Verdict::Incomplete);
+            }
             let current = cursor;
             progress.cursor = current;
             progress.transitions = transitions;
@@ -2680,6 +2795,11 @@ impl<M: Model> Explorer<M> {
                 }
             } else if tree_arc.as_ref().is_some_and(|t| t.writer_waiting()) {
                 tree_read = None;
+            }
+            if self.diverged.load(Ordering::Relaxed) {
+                // A share that came back short holds fewer states than it covers: deciding it
+                // would read past its end. run() answers Hidden.
+                return Ok(Verdict::Incomplete);
             }
             let at = current.checked_sub(ready.first).expect("states are decided in the order of their numbers");
             let begun_at = at.checked_sub(1).map_or((0, 0), |before| (ready.states[before].events, ready.states[before].saw));
@@ -2773,7 +2893,7 @@ impl<M: Model> Explorer<M> {
                         transitions += 1;
                         if root.is_none() && next.is_none() {
                             tree_read = None;
-                            next = Some(self.stepped(current, pid, choice));
+                            next = Some(self.stepped(current, pid, choice)?);
                         }
                         // While every state has a root in an exact tree, the roots alone say which state
                         // this is, and the discovery log, which may be on disk, is not read.
@@ -2812,7 +2932,7 @@ impl<M: Model> Explorer<M> {
                             }
                             let next = match &next {
                                 Some(next) => std::borrow::Cow::Borrowed(&**next),
-                                None => std::borrow::Cow::Owned(*self.stepped(current, pid, choice)),
+                                None => std::borrow::Cow::Owned(*self.stepped(current, pid, choice)?),
                             };
                             if let Some(same) = self.packed.as_ref().and_then(|cache| cache.matches(id, &next, &self.history)) {
                                 return Ok(same);
@@ -2835,7 +2955,7 @@ impl<M: Model> Explorer<M> {
                                 let sides = judged.and_then(|judged| judged.sides).filter(|_| self.liveness.is_some());
                                 if next.is_none() && (self.liveness.is_some() && sides.is_none() || !clean) {
                                     tree_read = None;
-                                    next = Some(self.stepped(current, pid, choice));
+                                    next = Some(self.stepped(current, pid, choice)?);
                                 }
                                 if let Some(sides) = sides {
                                     self.record_sides(sides);
@@ -2863,7 +2983,7 @@ impl<M: Model> Explorer<M> {
                         if !self.refinements.is_empty() && !judged.is_some_and(|judged| judged.allowed) {
                             tree_read = None;
                             if next.is_none() {
-                                next = Some(self.stepped(current, pid, choice));
+                                next = Some(self.stepped(current, pid, choice)?);
                             }
                             let next = next.as_deref().expect("just stepped to");
                             self.ask_refinements(here!(), raw.as_deref().unwrap_or(next), current, (pid, target, choice))?;
@@ -3093,7 +3213,11 @@ impl<M: Model> Explorer<M> {
     fn step_to(&self, state: &M::State, from: usize, pid: usize, target: usize) -> io::Result<M::State> {
         let node = self.history.record(target)?;
         if node.parent == from && node.pid as usize == pid {
-            return Ok(self.canonical(replay_choice::<M>(state, pid, node.choice)).0);
+            let Some(next) = replay_choice::<M>(state, pid, node.choice) else {
+                self.diverged.store(true, Ordering::Relaxed);
+                return Err(io::Error::other("the same steps from the same states do not always end the same"));
+            };
+            return Ok(self.canonical(next).0);
         }
         // A liveness loop or a rejected refinement may take a non-tree
         // edge. Select by exact state, including under hash collisions.
@@ -3105,7 +3229,8 @@ impl<M: Model> Explorer<M> {
                 if next == *wanted { return Ok(next); }
             }
         }
-        replay_diverged()
+        self.diverged.store(true, Ordering::Relaxed);
+        Err(io::Error::other("the same steps from the same states do not always end the same"))
     }
 
     fn path_from_root(&self, mut at: usize) -> io::Result<Vec<(usize, usize)>> {
@@ -3134,8 +3259,15 @@ impl<M: Model> Explorer<M> {
         let mut moves = moves.into_iter();
         let count = moves.len();
         self.print_steps(count, None, |state, _| {
-            let (pid, choice) = moves.next().unwrap_or_else(|| replay_diverged());
-            Ok((pid, replay_choice::<M>(state, pid, choice)))
+            let Some((pid, choice)) = moves.next() else {
+                self.diverged.store(true, Ordering::Relaxed);
+                return Err(io::Error::other("the same steps from the same states do not always end the same"));
+            };
+            let Some(next) = replay_choice::<M>(state, pid, choice) else {
+                self.diverged.store(true, Ordering::Relaxed);
+                return Err(io::Error::other("the same steps from the same states do not always end the same"));
+            };
+            Ok((pid, next))
         })
     }
 
@@ -3153,16 +3285,30 @@ impl<M: Model> Explorer<M> {
         if self.symmetry.is_none() {
             let mut moves = path.iter().copied();
             return self.print_steps(path.len(), None, |state, _| {
-                let (pid, choice) = moves.next().unwrap_or_else(|| replay_diverged());
-                Ok((pid, self.canonical(replay_choice::<M>(state, pid, choice)).0))
+                let Some((pid, choice)) = moves.next() else {
+                    self.diverged.store(true, Ordering::Relaxed);
+                    return Err(io::Error::other("the same steps from the same states do not always end the same"));
+                };
+                let Some(next) = replay_choice::<M>(state, pid, choice) else {
+                    self.diverged.store(true, Ordering::Relaxed);
+                    return Err(io::Error::other("the same steps from the same states do not always end the same"));
+                };
+                Ok((pid, self.canonical(next).0))
             });
         }
         let (moves, _) = self.relabeled_path(path, shows)?;
         let mut moves = moves.into_iter();
         let count = moves.len();
         self.print_steps(count, None, |state, _| {
-            let (pid, choice) = moves.next().unwrap_or_else(|| replay_diverged());
-            Ok((pid, replay_choice::<M>(state, pid, choice)))
+            let Some((pid, choice)) = moves.next() else {
+                self.diverged.store(true, Ordering::Relaxed);
+                return Err(io::Error::other("the same steps from the same states do not always end the same"));
+            };
+            let Some(next) = replay_choice::<M>(state, pid, choice) else {
+                self.diverged.store(true, Ordering::Relaxed);
+                return Err(io::Error::other("the same steps from the same states do not always end the same"));
+            };
+            Ok((pid, next))
         })
     }
 
@@ -3175,8 +3321,16 @@ impl<M: Model> Explorer<M> {
         for &(pid, choice) in path {
             moves.push((labels[pid], choice));
             before = real.clone();
-            real = replay_choice::<M>(&real, labels[pid], choice);
-            let (next, to) = self.canonical(replay_choice::<M>(&kept, pid, choice));
+            let Some(next_real) = replay_choice::<M>(&real, labels[pid], choice) else {
+                self.diverged.store(true, Ordering::Relaxed);
+                return Err(io::Error::other("the same steps from the same states do not always end the same"));
+            };
+            real = next_real;
+            let Some(next_kept) = replay_choice::<M>(&kept, pid, choice) else {
+                self.diverged.store(true, Ordering::Relaxed);
+                return Err(io::Error::other("the same steps from the same states do not always end the same"));
+            };
+            let (next, to) = self.canonical(next_kept);
             let mut moved = labels.clone();
             for (old, &new) in to.iter().enumerate() {
                 moved[new] = labels[old];
@@ -3184,13 +3338,17 @@ impl<M: Model> Explorer<M> {
             labels = moved;
             kept = next;
             if M::permute(&kept, &labels) != real {
-                replay_diverged();
+                self.diverged.store(true, Ordering::Relaxed);
+                return Err(io::Error::other("the same steps from the same states do not always end the same"));
             }
         }
         let chosen = self.symmetry.relabelings::<M, _>(&[&before, &real], |to| {
             shows(&M::permute(&before, to), &M::permute(&real, to)).then(|| to.to_vec())
         });
-        let Some(to) = chosen else { replay_diverged() };
+        let Some(to) = chosen else {
+            self.diverged.store(true, Ordering::Relaxed);
+            return Err(io::Error::other("the same steps from the same states do not always end the same"));
+        };
         for (pid, _) in &mut moves {
             *pid = to[*pid];
         }

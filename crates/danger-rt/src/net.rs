@@ -87,7 +87,9 @@ impl<M: Ord + Clone> Net<M> {
     pub fn send(&mut self, to: usize, from: usize, message: M, unordered: bool) {
         let mailbox = &mut self.boxes[to];
         if mailbox.len() >= MAX_MAILBOX {
-            panic!("the mailbox of process {to} grew past {MAX_MAILBOX} messages: the model is unbounded");
+            // The step is over: the search reports the fault, and what it did is not read.
+            crate::check::fault(format_args!("the mailbox of process {to} grew past {MAX_MAILBOX} messages: the model is unbounded"));
+            return;
         }
         let entry = (if unordered { ANY_SENDER } else { from }, message);
         let at = if unordered {

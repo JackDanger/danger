@@ -11,17 +11,19 @@ pub struct Oracle {
     arities: Vec<usize>,
     position: usize,
     fuel: u64,
+    /// Set when the fuel ran out: the step stops at its next [`Oracle::tick`], as the injected
+    /// step-limit panic stopped it, and the search reports it the same way.
+    limit: bool,
+    /// Set when a replay asked for a choice the step does not offer.
+    invalid: bool,
     sample: Option<Random>,
 }
 
 pub const STEP_FUEL: u64 = 1_000_000;
 
-/// The checker exhausted its own budget while executing a model step.
-pub(crate) struct StepLimit;
-
 impl Oracle {
     pub fn new(prefix: Vec<usize>) -> Self {
-        Oracle { received_from: None, spurious: false, prefix, arities: Vec::new(), position: 0, fuel: STEP_FUEL, sample: None }
+        Oracle { received_from: None, spurious: false, prefix, arities: Vec::new(), position: 0, fuel: STEP_FUEL, limit: false, invalid: false, sample: None }
     }
 
     pub(crate) fn sampled(seed: u64) -> Self {
@@ -29,12 +31,23 @@ impl Oracle {
     }
 
     pub fn choose(&mut self, arity: usize) -> usize {
-        assert!(arity > 0, "choose over an empty range");
+        if arity == 0 {
+            crate::check::fault(format_args!("choose over an empty range"));
+            return 0;
+        }
+        // A faulted step makes no more choices: what it asked before the fault is the whole
+        // of its answer, exactly as a panic there would have frozen it.
+        if crate::check::faulted() {
+            return 0;
+        }
         let choice = match self.prefix.get(self.position) {
             Some(&c) if c < arity => c,
             // A trace, or a deletion while shrinking it, may ask for an impossible
             // choice. Never feed it back into the model, even for one instruction.
-            Some(_) => std::panic::resume_unwind(Box::new(InvalidChoice)),
+            Some(_) => {
+                self.invalid = true;
+                return 0;
+            }
             None => {
                 let c = self.sample.as_mut().map_or(0, |rng| rng.index(arity));
                 self.prefix.push(c);
@@ -50,9 +63,24 @@ impl Oracle {
     where
         T: TryFrom<u128> + TryInto<u128> + Copy,
     {
-        let mut lo: u128 = range.start.try_into().ok().expect("choose: range start out of bounds");
-        let mut hi: u128 = range.end.try_into().ok().expect("choose: range end out of bounds");
-        assert!(hi > lo, "choose over an empty range");
+        let mut lo: u128 = match range.start.try_into() {
+            Ok(lo) => lo,
+            Err(_) => {
+                crate::check::fault(format_args!("choose: range start out of bounds"));
+                return range.start;
+            }
+        };
+        let mut hi: u128 = match range.end.try_into() {
+            Ok(hi) => hi,
+            Err(_) => {
+                crate::check::fault(format_args!("choose: range end out of bounds"));
+                return range.start;
+            }
+        };
+        if hi <= lo {
+            crate::check::fault(format_args!("choose over an empty range"));
+            return range.start;
+        }
         // A prefix digit holds a usize. Split larger ranges into adjacent
         // halves so depth-first replay still visits each value in order.
         let picked = loop {
@@ -70,13 +98,29 @@ impl Oracle {
         T::try_from(picked).ok().expect("choose: value out of bounds")
     }
 
-    pub fn tick(&mut self) {
+    /// False once the step is over without a state: its fuel ran out, or its code faulted.
+    /// The generated step returns at the next tick after either, and the search reads the
+    /// flags. What a step did before then stands, as it did when a panic ended it there.
+    pub fn tick(&mut self) -> bool {
+        if crate::check::faulted() {
+            return false;
+        }
         if self.fuel == 0 {
-            // Return through the step's unwind boundary without invoking
-            // the panic hook that records failures in the model.
-            std::panic::resume_unwind(Box::new(StepLimit));
+            self.limit = true;
+            return false;
         }
         self.fuel -= 1;
+        true
+    }
+
+    /// Whether the step's fuel ran out: the checker exhausted its own budget executing it.
+    pub(crate) fn ran_out(&self) -> bool {
+        self.limit
+    }
+
+    /// Whether a replay asked for a choice the step does not offer.
+    pub(crate) fn invalid_choice(&self) -> bool {
+        self.invalid
     }
 
     pub fn choices_made(&self) -> &[usize] {
@@ -92,8 +136,6 @@ impl Oracle {
         })
     }
 }
-
-pub(crate) struct InvalidChoice;
 
 /// SplitMix64. Freeze the stream here so a seed replays without a host RNG.
 pub(crate) struct Random(pub(crate) u64);

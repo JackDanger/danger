@@ -77,7 +77,7 @@ impl BuildHost {
     /// Linux the x86-64 `build/rattle` and `build/fast/rattle` cannot run, so
     /// the native `build/aarch64/rattle` is preferred and the x86-64 pair
     /// remains the only option otherwise.
-    fn built_compiler(sources: &Path) -> Option<PathBuf> {
+    pub(crate) fn built_compiler(sources: &Path) -> Option<PathBuf> {
         if Self::is_aarch64_linux() {
             let native = sources.join("build/aarch64/rattle");
             if executable(&native) {

@@ -48,7 +48,7 @@ fn oracle_preserves_single_digit_choices_and_splits_repeatedly_when_needed() {
 fn a_step_can_spend_its_entire_budget() {
     let mut oracle = Oracle::new(vec![]);
     for _ in 0..STEP_FUEL {
-        oracle.tick();
+        assert!(oracle.tick());
     }
-    assert!(std::panic::catch_unwind(move || oracle.tick()).is_err());
+    assert!(!oracle.tick());
 }

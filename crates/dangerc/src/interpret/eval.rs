@@ -1314,6 +1314,16 @@ impl<'p, 'o> Machine<'p, 'o> {
                     "len" => Ok(Value::usize(t.len())),
                     "is_empty" => Ok(Value::Bool(t.is_empty())),
                     "as_str" => Ok(Value::Text(t)),
+                    "split" => match &values[..] {
+                        [Value::Text(sep)] => Ok(Value::Iter(Box::new(Iter::Items(t.split(sep.as_ref()).map(Value::text).collect())))),
+                        [Value::Char(sep)] => Ok(Value::Iter(Box::new(Iter::Items(t.split(*sep).map(Value::text).collect())))),
+                        _ => stop("a split of a text by what is no text"),
+                    },
+                    "split_once" => match &values[..] {
+                        [Value::Text(sep)] => Ok(t.split_once(sep.as_ref()).map_or(Value::none(), |(a, b)| Value::some(Value::tuple(vec![Value::text(a), Value::text(b)])))),
+                        [Value::Char(sep)] => Ok(t.split_once(*sep).map_or(Value::none(), |(a, b)| Value::some(Value::tuple(vec![Value::text(a), Value::text(b)])))),
+                        _ => stop("a split of a text by what is no text"),
+                    },
                     _ => stop(format!("a method `{name}` of a text")),
                 }
             }
@@ -1365,8 +1375,8 @@ impl<'p, 'o> Machine<'p, 'o> {
                     Ok(Value::Int(h.finish().into(), Num::U64))
                 }
                 ("tick", []) => {
-                    self.oracle()?.tick();
-                    Ok(UNIT)
+                    let went = self.oracle()?.tick();
+                    Ok(Value::Bool(went))
                 }
                 ("choose", [n]) => {
                     let n = self.own(n.clone())?;

@@ -24,8 +24,10 @@ first lines. rustc refuses that attribute. In a Cargo package it covers
 only the crate that says it, and a panic that reaches another crate's
 frame aborts.
 
-- **Only the LLVM backend unwinds.** `rattle`, `rattle-o3`, `danger fast`
-  and `--verdict` refuse a program with the setting.
+- **Only the LLVM backend unwinds.** `rattle`, `rattle-o3` and `danger fast`
+  refuse a program with the setting. The model checker is not such a program:
+  `danger check` reports a fault of the model without unwinding, so Rattle
+  compiles the checker, `rattle-o3` included.
 - **A program that links native libraries** unwinds with the C library's own
   unwinder, from `libgcc_s`. A panic that reaches an `extern "C"` function
   aborts, as in Rust.

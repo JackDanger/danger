@@ -2,14 +2,13 @@
 //! oracle digits. Both shrinking and --trace run those digits through Model::step.
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 
 use super::{
-    ask, fine, first_broken, Invariant, Model, Oracle, Refinement, Status, Step, StepError,
-    StepLimit, Successor, Unanswered, NO_SENDER, PANIC_MESSAGE,
+    ask, faulted, fine, first_broken, take_fault, Invariant, Model, Oracle, Refinement, Status, Step, StepError,
+    Successor, Unanswered, NO_SENDER,
 };
-use crate::oracle::{InvalidChoice, Random};
+use crate::oracle::Random;
 
 struct Fault {
     name: String,
@@ -100,23 +99,36 @@ pub(crate) fn take<M: Model>(
     o: &mut Oracle,
 ) -> Option<Result<Step<M::State>, StepError>> {
     let mut next = state.clone();
-    let ran = catch_unwind(AssertUnwindSafe(|| M::step(&mut next, pid, o)));
+    // As in Successors::next: a backstop for what faults do not cover.
+    let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| M::step(&mut next, pid, o)));
     crate::hb::take();
-    Some(match ran {
-        Ok(Status::Ran) => Ok(Step::Ran(Successor {
-            state: Box::new(next),
-            sender: NO_SENDER,
-            spurious: o.spurious,
-        })),
-        Ok(other) => Ok(Step::Stopped(other)),
-        Err(e) if e.is::<InvalidChoice>() => return None,
-        Err(e) if e.is::<StepLimit>() => Err(StepError::StepLimit),
-        Err(_) => Err(StepError::Panic {
-            message: PANIC_MESSAGE
-                .with(|m| m.borrow_mut().take())
-                .unwrap_or_default(),
+    let status = match stepped {
+        Ok(status) => status,
+        Err(_) => {
+            let message = if faulted() { take_fault().unwrap_or_default() } else { super::PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default() };
+            return Some(Err(StepError::Panic { message, choices: o.choices_made().to_vec() }));
+        }
+    };
+    if o.invalid_choice() {
+        let _ = take_fault();
+        return None;
+    }
+    Some(if faulted() {
+        Err(StepError::Panic {
+            message: take_fault().unwrap_or_default(),
             choices: o.choices_made().to_vec(),
-        }),
+        })
+    } else if o.ran_out() {
+        Err(StepError::StepLimit)
+    } else {
+        match status {
+            Status::Ran => Ok(Step::Ran(Successor {
+                state: Box::new(next),
+                sender: NO_SENDER,
+                spurious: o.spurious,
+            })),
+            other => Ok(Step::Stopped(other)),
+        }
     })
 }
 

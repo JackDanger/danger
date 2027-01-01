@@ -10,6 +10,7 @@ use crate::lexer::{render, Token};
 use crate::messages::{Remembered, Seen};
 use crate::sema::{ProcInfo, Symbols};
 
+use super::checked::{checked_block_or_raw, checked_or_raw};
 use super::lower::top_level_range;
 use super::rows::row_type;
 use super::types;
@@ -537,7 +538,7 @@ pub(super) fn model_impl(
             out,
             "            __Invariant {{ name: \"{}\".to_string(), holds: Box::new(|__s: &__State| {{ {view} {} }}) }},",
             inv.name,
-            render(&inv.expr)
+            checked_or_raw(&inv.expr)
         )
         .unwrap();
     }
@@ -546,7 +547,7 @@ pub(super) fn model_impl(
     out.push_str(&transition_antecedents_code(&program.transitions, &crate::vacuity::fixed_names(program), &view, "__State"));
     out.push_str("    fn constraints() -> Vec<__Invariant<__State>> {\n        vec![\n");
     for (k, c) in constraints.iter().enumerate() {
-        writeln!(out, "            __Invariant {{ name: \"constraint {k}\".to_string(), holds: Box::new(|__s: &__State| {{ {view} {} }}) }},", render(c)).unwrap();
+        writeln!(out, "            __Invariant {{ name: \"constraint {k}\".to_string(), holds: Box::new(|__s: &__State| {{ {view} {} }}) }},", checked_or_raw(c)).unwrap();
     }
     out.push_str("        ]\n    }\n\n    fn properties() -> Vec<__LeadsTo<__State>> {\n        let mut all = Vec::new();\n");
     out.push_str(&properties_code(&program.properties, &crate::vacuity::fixed_names(program), &view, "__State"));
@@ -667,10 +668,10 @@ fn properties_code(properties: &[Property], fixed: &std::collections::BTreeSet<S
             // the property then holds at once, and is not reported as never triggered.
             Temporal::LeadsTo { p, q } => match crate::vacuity::fixed_gate(p, fixed) {
                 Some((gate, rest)) => (format!("if {gate} {{ {rest} }} else {{ true }}"), format!("if {gate} {{ {} }} else {{ true }}", render(q))),
-                None => (render(p), render(q)),
+                None => (checked_or_raw(p), checked_or_raw(q)),
             },
-            Temporal::AlwaysEventually { p } => ("true".to_string(), render(p)),
-            Temporal::Eventually { p } => ("__is_initial(__s)".to_string(), render(p)),
+            Temporal::AlwaysEventually { p } => ("true".to_string(), checked_or_raw(p)),
+            Temporal::Eventually { p } => ("__is_initial(__s)".to_string(), checked_or_raw(p)),
             Temporal::EventuallyAlways { .. } | Temporal::Within { .. } | Temporal::WithinTicks { .. } => continue,
         };
         let (open, close, label) = instances(prop);
@@ -691,7 +692,7 @@ fn persistence_code(properties: &[Property], view: &str, state: &str) -> String 
         writeln!(
             out,
             "        {open} all.push(__Invariant {{ name: {label}, holds: Box::new(move |__s: &{state}| {{ {view} {} }}) }}); {close}",
-            render(p)
+            checked_or_raw(p)
         )
         .unwrap();
     }
@@ -858,12 +859,12 @@ pub(super) fn spec_code(program: &Program, spec: &Spec, refinements: &[Refines],
                     writeln!(out, "        let mut {0} = self.{0}.clone();", v.name).unwrap();
                 }
             }
-            writeln!(out, "        if {} {{ {}{} __out.push({n} {{ {} }}); }}", render(guard), deferred_clones.concat(), render(&a.body), rebuild.join(", ")).unwrap();
+            writeln!(out, "        if {} {{ {}{} __out.push({n} {{ {} }}); }}", checked_or_raw(guard), deferred_clones.concat(), checked_block_or_raw(&a.body), rebuild.join(", ")).unwrap();
         } else {
             for v in &spec.vars {
                 writeln!(out, "        let mut {0} = self.{0}.clone();", v.name).unwrap();
             }
-            writeln!(out, "        {{ {} __out.push({n} {{ {} }}); }}", render(&a.body), rebuild.join(", ")).unwrap();
+            writeln!(out, "        {{ {} __out.push({n} {{ {} }}); }}", checked_block_or_raw(&a.body), rebuild.join(", ")).unwrap();
         }
         for _ in &a.params {
             out.push_str("        }\n");
@@ -901,7 +902,7 @@ pub(super) fn spec_code(program: &Program, spec: &Spec, refinements: &[Refines],
                     writeln!(out, "        let mut {0} = self.{0}.clone();", v.name).unwrap();
                 }
             }
-            writeln!(out, "        if {} {{ __out.push(vec![{}]); }}", render(guard), shown.join(", ")).unwrap();
+            writeln!(out, "        if {} {{ __out.push(vec![{}]); }}", checked_or_raw(guard), shown.join(", ")).unwrap();
         } else {
             writeln!(out, "        __out.push(vec![{}]);", shown.join(", ")).unwrap();
         }
@@ -972,7 +973,7 @@ pub(super) fn spec_code(program: &Program, spec: &Spec, refinements: &[Refines],
             out,
             "            __Invariant {{ name: \"{}\".to_string(), holds: Box::new(|__s: &{n}| {{ {view}{} }}) }},",
             inv.name,
-            render(&inv.expr)
+            checked_or_raw(&inv.expr)
         )
         .unwrap();
     }
@@ -1016,14 +1017,14 @@ pub(super) fn spec_code(program: &Program, spec: &Spec, refinements: &[Refines],
 fn antecedents_code(claims: &[Invariant], covers: &[Invariant], fixed: &std::collections::BTreeSet<String>, view: &str, state: &str) -> String {
     let goals = covers.iter().map(|goal| {
         let name = format!("\u{1e}{}", goal.name);
-        format!("            __Invariant {{ name: {name:?}.to_string(), holds: Box::new(|__s: &{state}| {{ {view} {} }}) }},\n", render(&goal.expr))
+        format!("            __Invariant {{ name: {name:?}.to_string(), holds: Box::new(|__s: &{state}| {{ {view} {} }}) }},\n", checked_or_raw(&goal.expr))
     });
     let guards: Vec<String> = claims
         .iter()
         .filter_map(|claim| {
             let (rust, text) = crate::vacuity::antecedent(&claim.expr, fixed)?;
             let name = format!("{}\u{1f}{}", claim.name, text);
-            Some(format!("            __Invariant {{ name: {name:?}.to_string(), holds: Box::new(|__s: &{state}| {{ {view} {} }}) }},\n", render(&rust)))
+            Some(format!("            __Invariant {{ name: {name:?}.to_string(), holds: Box::new(|__s: &{state}| {{ {view} {} }}) }},\n", checked_or_raw(&rust)))
         })
         .chain(goals)
         .collect();
@@ -1041,7 +1042,7 @@ fn transition_antecedents_code(transitions: &[Invariant], fixed: &std::collectio
             let name = format!("{}\u{1f}{}", claim.name, text);
             Some(format!(
                 "            __Transition {{ name: {name:?}.to_string(), holds: Box::new(|__old: &{state}, __s: &{state}| {{ {view} let old = __View::of(__old); {} }}) }},\n",
-                render(&rust)
+                checked_or_raw(&rust)
             ))
         })
         .collect();

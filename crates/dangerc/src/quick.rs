@@ -147,9 +147,9 @@ impl Quick<'_> {
     pub(crate) fn is_built(&self, text: &str) -> bool {
         let find = || {
             crate::native_cache::says_all(text).then_some(())?;
-            let library = Runtime::of(self.runtime, self.shared)?.library.display().to_string();
-            let common = Common::of(self.shared).map(|kept| kept.checker(&self.key(&library, text)));
-            Some(self.named(&library, text).is_file() || common.is_some_and(|c| c.is_file()))
+            let built_with = self.built_with(&Runtime::of(self.runtime, self.shared)?);
+            let common = Common::of(self.shared).map(|kept| kept.checker(&self.key(&built_with, text)));
+            Some(self.named(&built_with, text).is_file() || common.is_some_and(|c| c.is_file()))
         };
         find().unwrap_or(false)
     }
@@ -190,11 +190,23 @@ impl Quick<'_> {
         check().is_some()
     }
 
+    /// What checkers of this build are keyed by: the runtime, and the backend where the
+    /// optimized tier rides Rattle, so one backend's build never reuses the other's checker.
+    fn built_with(&self, runtime: &Runtime) -> String {
+        let rustc = runtime.library.display().to_string();
+        if self.rattle_wanted() { format!("{rustc}+rattle-o3") } else { rustc }
+    }
+
+    /// Whether the optimized tier is asked to ride Rattle for this build.
+    fn rattle_wanted(&self) -> bool {
+        self.made == Made::Fast && std::env::var_os("DANGER_CHECKER_BACKEND").is_some_and(|how| how == "rattle")
+    }
+
     fn checker(&self) -> Option<Built> {
         let text = std::fs::read_to_string(self.source).ok()?;
         let runtime = Runtime::of(self.runtime, self.shared)?;
         let dir = self.dir();
-        let binary = self.named(&runtime.library.display().to_string(), &text);
+        let binary = self.named(&self.built_with(&runtime), &text);
         let whole = crate::native_cache::says_all(&text);
         if whole && young(&binary) {
             return Some(Built::Checker(binary, String::new()));
@@ -215,6 +227,12 @@ impl Quick<'_> {
 
     /// Compiles `source` into `made`. What the compiler said, as an error if it refused.
     fn compile(&self, runtime: &Runtime, source: &Path, made: &Path) -> Option<Result<String, String>> {
+        if self.made == Made::Fast {
+            // The optimized tier rides Rattle where a toolchain is; rustc builds it otherwise.
+            if let Some(said) = self.rattle(source, made) {
+                return said;
+            }
+        }
         let build = || output(self.rustc(runtime, source).arg("-C").arg("strip=debuginfo").arg("-o").arg(made)).ok();
         let mut output = build()?;
         let mut said = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -230,7 +248,7 @@ impl Quick<'_> {
     /// `binary` in this one. It is compiled from a copy of its source beside it, because a program
     /// says where its source is when it panics, and that must not be some other project.
     fn common(&self, kept: &Common, runtime: &Runtime, text: &str, dir: &Path, binary: PathBuf) -> Option<Built> {
-        let key = self.key(&runtime.library.display().to_string(), text);
+        let key = self.key(&self.built_with(runtime), text);
         let checker = kept.checker(&key);
         if !young(&checker) {
             let own = Own::new(&kept.0)?;
@@ -267,6 +285,51 @@ impl Quick<'_> {
     }
 
     /// The name says all that went into the file, so two commands never disagree about it.
+    /// The checker `source` compiled by Rattle with -O3 against a Rattle-built runtime. None when
+    /// there is no toolchain or it cannot take the source, so rustc builds what it builds; the
+    /// message of a refusal is then rustc's, as it always was.
+    fn rattle(&self, source: &Path, made: &Path) -> Option<Option<Result<String, String>>> {
+        // The optimized tier rides Rattle when asked: its search is today slower than rustc's
+        // build of the same explorer on this target, so it is on only where it is asked for.
+        if !self.rattle_wanted() {
+            return None;
+        }
+        let dbg = std::env::var_os("DANGER_DEBUG_QUICK").is_some();
+        let tc = rattle_toolchain().or_else(|| {
+            if dbg { eprintln!("quick::rattle: no toolchain"); }
+            None
+        })?;
+        let rti = rattle_runtime(&tc, self.runtime, self.shared).or_else(|| {
+            if dbg { eprintln!("quick::rattle: no rattle runtime"); }
+            None
+        })?;
+        let target = crate::backend::Target::host();
+        let (_key, stdlib_specs) = crate::daemon::ensure_stdlib_built(&tc, target, true).ok().or_else(|| {
+            if dbg { eprintln!("quick::rattle: stdlib not built"); }
+            None
+        })?;
+        let mut rattle = Command::new(&tc.rattle);
+        rattle.arg("build").arg("--unproved").arg("-O3");
+        if let Some(flag) = crate::daemon::rattle_target_flag(target) {
+            rattle.arg("--target").arg(flag);
+        }
+        rattle.args(["--crate-name", "checker", "--edition", "checker/2021", "--output"])
+            .arg(made)
+            .args(["--library-crates", "core,os,access,heap,global,alloc,std", "--max-macro-steps", "67108864"]);
+        for v in self.variants {
+            rattle.arg("--feature").arg(format!("checker/{v}"));
+        }
+        rattle.args(stdlib_specs)
+            .arg(format!("danger_rt={}", rti.display()))
+            .arg(format!("checker={},danger_rt,core,std", source.display()));
+        let said = output(&mut rattle).ok()?;
+        if said.status.success() {
+            Some(Some(Ok(String::from_utf8_lossy(&said.stderr).into_owned())))
+        } else {
+            None
+        }
+    }
+
     fn named(&self, built_with: &str, text: &str) -> PathBuf {
         self.dir().join(format!("{}-{}{}", self.name, &self.key(built_with, text)[..16], std::env::consts::EXE_SUFFIX))
     }
@@ -543,4 +606,72 @@ mod tests {
         let gone = started(|| Command::new(&path).output()).unwrap_err();
         assert_eq!(gone.kind(), std::io::ErrorKind::NotFound, "any other failure is said at once");
     }
+}
+
+/// A Rattle toolchain on this machine, as the environment names one or the checkout builds one.
+fn rattle_toolchain() -> Option<crate::backend::LocalToolchain> {
+    if let Some(tc) = crate::backend::BuildHost::choose().ok()?.local_toolchain() {
+        return Some(tc);
+    }
+    let home = crate::home::Home::find().ok()?;
+    let sources = home.root.join("rattle/rattle");
+    let rattle = crate::backend::BuildHost::built_compiler(&sources)?;
+    Some(crate::backend::LocalToolchain { rattle, sources, mir_cache: home.work.join("mir") })
+}
+
+/// The runtime as a Rattle library, built once for this source and compiler, beside the rustc one.
+fn rattle_runtime(tc: &crate::backend::LocalToolchain, source: &Path, shared: &Path) -> Option<PathBuf> {
+    let dir = shared.join(format!("runtime-rattle-{}", known(source, &tc.rattle)?));
+    let rti = dir.join("danger_rt.rti");
+    if rti.is_file() {
+        return Some(rti);
+    }
+    let _turn = std::fs::File::create({
+        std::fs::create_dir_all(&dir).ok()?;
+        dir.join("turn")
+    })
+    .ok()?;
+    if rti.is_file() {
+        return Some(rti);
+    }
+    let (key, _) = crate::daemon::ensure_stdlib_built(tc, crate::backend::Target::host(), true).ok()?;
+    let stdlib = tc.mir_cache.join("stdlib-built").join(key);
+    let mut flags: Vec<std::ffi::OsString> = vec![
+        "--library-crates".into(),
+        crate::daemon::STDLIB_LIST.into(),
+        "--crate-name".into(),
+        "danger_rt".into(),
+        "--edition".into(),
+        "danger_rt/2021".into(),
+    ];
+    for name in ["core", "os", "access", "heap", "global", "alloc", "std"] {
+        flags.push("--interface".into());
+        flags.push(stdlib.join(format!("{name}.rti")).into_os_string());
+        flags.push("--codegen-interface".into());
+        flags.push(stdlib.join(format!("{name}.rtc")).into_os_string());
+    }
+    let own = Own::new(&dir)?;
+    let (out_rti, out_rtb) = (own.0.join("danger_rt.rti"), own.0.join("danger_rt.rtb"));
+    let lib = source.join("src").join("lib.rs");
+    let mut interface = Command::new(&tc.rattle);
+    interface
+        .arg("interface")
+        .args(&flags)
+        .arg("--output")
+        .arg(&out_rti)
+        .arg("--codegen-output")
+        .arg(own.0.join("danger_rt.rtc"))
+        .arg(&lib);
+    if !output(&mut interface).ok()?.status.success() {
+        return None;
+    }
+    let mut bodies = Command::new(&tc.rattle);
+    bodies.arg("bodies").args(&flags).arg("--output").arg(&out_rtb).arg(&lib);
+    if !output(&mut bodies).ok()?.status.success() {
+        return None;
+    }
+    std::fs::rename(&out_rti, &rti).ok()?;
+    let _ = std::fs::rename(out_rti.with_extension("rtc"), dir.join("danger_rt.rtc"));
+    let _ = std::fs::rename(&out_rtb, dir.join("danger_rt.rtb"));
+    Some(rti)
 }

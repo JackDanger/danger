@@ -664,7 +664,7 @@ fn handler_contracts_and_machine_laws_are_checked_in_the_model() {
     );
     let (native_rs, model_rs) = compiles(&source);
     assert!(model_rs.contains("grows") && model_rs.contains("bounded") && model_rs.contains("__old_n"), "{model_rs}");
-    assert!(model_rs.contains("__old_n = Default :: default ( ) ;"), "a checked snapshot is forgotten, so it does not split states:\n{model_rs}");
+    assert!(model_rs.contains("__old_n = Default::default();"), "a checked snapshot is forgotten, so it does not split states:\n{model_rs}");
     assert!(!native_rs.contains("__old_n"), "contracts are model-only:\n{native_rs}");
     rejected_with(&format!("{MESSAGES}machine m daemon mailbox<Msg> {{ var n: u64 = 0; start state A {{ on Msg::Ping requires {{ n.old < 1 }} => {{ }} }} }}"), "cannot read `.old`");
 }
@@ -1773,7 +1773,7 @@ fn a_match_arm_may_interleave_and_leave_its_loop_in_both_builds() {
         "shared x: u64 = 0;\nproc p { loop { match cas x: 0 => 1 { Ok(v) => { store x = v; break; } Err(e) if e > 3 => continue, Err(_) => return, } } }",
     );
     assert!(native_rs.contains("match __dg_op_1 {") && native_rs.contains("Err ( e ) if e > 3 =>"), "{native_rs}");
-    assert!(model_rs.contains("let (Ok ( v )) = __dg_match_3.clone() else { unreachable!() };"), "{model_rs}");
+    assert!(model_rs.contains("let (Ok ( v )) = __dg_match_3.clone() else { ::danger_rt::check::fault(format_args!(\"internal error: entered unreachable code\")); return __Status::Ran; };"), "{model_rs}");
     assert!(model_rs.contains("__dg_match_3 = Err(Default::default());"), "the matched value is forgotten:\n{model_rs}");
 }
 
@@ -1821,8 +1821,9 @@ fn a_function_with_operations_is_inlined_into_each_process_that_calls_it() {
     );
     for rs in [&native_rs, &model_rs] {
         assert!(!rs.contains("fn add") && rs.contains("fn pure"), "{rs}");
-        assert!(rs.contains("add_old + add_by"), "its locals are its own:\n{rs}");
     }
+    assert!(native_rs.contains("add_old + add_by"), "its locals are its own:\n{native_rs}");
+    assert!(model_rs.contains("ops::add(add_old, add_by)"), "its locals are its own, checked in the model:\n{model_rs}");
     assert!(!native_rs.contains("__dg_ret"), "one value at the end needs no slot:\n{native_rs}");
 }
 

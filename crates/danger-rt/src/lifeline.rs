@@ -159,7 +159,7 @@ mod guard {
         std::process::exit(0)
     }
 
-    extern "C" {
+    unsafe extern "C" {
         fn signal(number: i32, handler: usize) -> usize;
         fn kill(pid: i32, number: i32) -> i32;
     }
@@ -256,7 +256,7 @@ pub fn follow() {
 pub fn follow() {}
 
 #[cfg(unix)]
-extern "C" {
+unsafe extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn _exit(status: i32) -> !;
 }

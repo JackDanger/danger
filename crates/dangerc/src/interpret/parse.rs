@@ -125,7 +125,7 @@ pub enum Item {
 
 /// Macros that are expressions and take expressions.
 const MACROS: &[&str] = &[
-    "format", "panic", "unreachable", "assert_eq", "assert_ne", "debug_assert_eq", "todo", "unimplemented", "println", "eprintln",
+    "format", "format_args", "panic", "unreachable", "assert_eq", "assert_ne", "debug_assert_eq", "todo", "unimplemented", "println", "eprintln",
     "print", "eprint", "write", "writeln", "emit", "ask", "vec", "log", "eventlog",
 ];
 

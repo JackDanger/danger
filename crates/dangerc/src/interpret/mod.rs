@@ -80,7 +80,7 @@ pub fn check(args: &[String]) -> Result<(), String> {
     }
     deep(|| {
         danger_rt::audit::about(Running::new(loaded), || {
-            let notes = settled(asked_of(program(), None, "__notes", None, Vec::new())).unwrap_or_else(|| give_up("a checker without notes"));
+            let notes = settled(asked_of(program(), None, "__notes", None, Vec::new()), None).unwrap_or_else(|| give_up("a checker without notes"));
             notes.parts().iter().for_each(|note| danger_rt::answers::line(format_args!("{}", text(note))));
             danger_rt::check::check::<Interpreted>(name, options);
         });
@@ -162,11 +162,15 @@ fn guarded<T>(run: impl FnOnce() -> eval::Run<T>) -> eval::Run<T> {
     })
 }
 
-/// What a run of the program gave. A panic of the program becomes one of this process, with the same message.
-fn settled<T>(run: eval::Run<T>) -> T {
+/// What a run of the program gave. A fault of the program is recorded with the checker's runtime,
+/// as a panic of it was, and `on_fault` stands in for the answer, which nothing reads past a fault.
+fn settled<T>(run: eval::Run<T>, on_fault: T) -> T {
     match run {
         Ok(value) => value,
-        Err(Flow::Panic(message)) => panic!("{message}"),
+        Err(Flow::Panic(message)) => {
+            danger_rt::check::fault(format_args!("{message}"));
+            on_fault
+        }
         Err(Flow::Stop(why)) => give_up(&why),
         Err(_) => give_up("a jump out of a function"),
     }
@@ -191,7 +195,7 @@ fn asked_of(loaded: &Loaded, of: Option<&str>, name: &str, state: Option<&Value>
 }
 
 fn call(name: &str, state: Option<&Value>, rest: Vec<Value>) -> Option<Value> {
-    settled(asked(program(), name, state, rest))
+    settled(asked(program(), name, state, rest), None)
 }
 
 fn wanted(name: &str, state: Option<&Value>, rest: Vec<Value>) -> Value {
@@ -239,7 +243,7 @@ fn told(loaded: &Loaded, closure: &Value, states: &[&Value]) -> eval::Run<Value>
 }
 
 fn holds(closure: &Value, states: &[&Value]) -> bool {
-    truth(settled(told(program(), closure, states)))
+    truth(settled(told(program(), closure, states), Value::Bool(false)))
 }
 
 fn claims(name: &str) -> Vec<(String, Vec<Value>)> {
@@ -285,7 +289,7 @@ struct Refined {
 
 impl Refined {
     fn mapped(&self, state: &Value) -> Value {
-        settled(told(program(), &self.map, &[state]))
+        settled(told(program(), &self.map, &[state]), Value::Bool(false))
     }
 }
 
@@ -353,7 +357,7 @@ impl Model for Interpreted {
     }
 
     fn step(s: &mut Value, k: usize, oracle: &mut Oracle) -> Status {
-        settled(stepped(program(), s, k, oracle))
+        settled(stepped(program(), s, k, oracle), Status::Blocked)
     }
 
     fn location(s: &Value, k: usize) -> String {
@@ -444,12 +448,15 @@ impl Model for Interpreted {
     fn step_args(s: &Value, k: usize, next: &Value) -> Option<Vec<(String, String)>> {
         let loaded = program();
         let routine = loaded.program.method(MODEL, "step_args")?;
-        let value = settled(guarded(|| {
-            let mut machine = Machine::new(loaded, None);
-            let args = vec![Value::Ref(machine.keep(s.clone())), Value::usize(k), Value::Ref(machine.keep(next.clone()))];
-            let value = machine.call(routine, args)?;
-            machine.own(value)
-        }));
+        let value = settled(
+            guarded(|| {
+                let mut machine = Machine::new(loaded, None);
+                let args = vec![Value::Ref(machine.keep(s.clone())), Value::usize(k), Value::Ref(machine.keep(next.clone()))];
+                let value = machine.call(routine, args)?;
+                machine.own(value)
+            }),
+            Value::Bool(false),
+        );
         let args = inner(&value)?;
         Some(args.parts().iter().map(|one| (text(&one.parts()[0]), text(&one.parts()[1]))).collect())
     }
@@ -471,7 +478,7 @@ fn hashed<H: Hasher>(name: &str, s: &Value, rest: Vec<Value>, h: &mut H) -> Valu
     let mut args = vec![Value::Ref(machine.keep(s.clone()))];
     args.extend(rest);
     args.push(Value::Outside);
-    let value = settled(guarded(|| machine.call(routine, args)));
+    let value = settled(guarded(|| machine.call(routine, args)), Value::Bool(false));
     machine.hashed.iter().for_each(|v| v.hash(h));
     value
 }
@@ -484,7 +491,7 @@ fn named(name: &str, s: &Value) -> Vec<eval::Named> {
     machine.names_cells = name == "cells";
     let mut args = vec![Value::Ref(machine.keep(s.clone()))];
     args.extend((name == "values").then_some(Value::Outside));
-    settled(guarded(|| machine.call(routine, args)));
+    settled(guarded(|| machine.call(routine, args)), Value::Bool(false));
     machine.cells
 }
 

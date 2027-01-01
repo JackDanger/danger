@@ -21,7 +21,7 @@ pub struct Block {
 
 #[derive(Clone, Debug)]
 pub enum Item {
-    Let { line: u32, name: String, ty: Option<Vec<Token>>, value: Option<Expr> },
+    Let { line: u32, name: String, mutable: bool, ty: Option<Vec<Token>>, value: Option<Expr> },
     /// `let PATTERN = VALUE;`, where the pattern is not one name.
     Unpack { line: u32, pattern: Pattern, ty: Option<Vec<Token>>, value: Expr },
     Expr(Expr),
@@ -369,11 +369,11 @@ impl<'a> Parser<'a> {
                 self.expect("=")?;
                 let value = Some(self.expr(true)?);
                 self.expect(";")?;
-                stmts.push(Item::Let { line, name, ty, value });
+                stmts.push(Item::Let { line, name, mutable: false, ty, value });
                 continue;
             }
             if self.eat("let") {
-                self.eat("mut");
+                let mutable = self.eat("mut");
                 if self.nth(1) == "::" || !self.tokens.get(self.at).is_some_and(Token::is_ident) {
                     let pattern = self.single_pattern()?;
                     let ty = if self.eat(":") { Some(self.until(&["=", ";"])) } else { None };
@@ -387,7 +387,7 @@ impl<'a> Parser<'a> {
                 let ty = if self.eat(":") { Some(self.until(&["=", ";"])) } else { None };
                 let value = if self.eat("=") { Some(self.expr(true)?) } else { None };
                 self.expect(";")?;
-                stmts.push(Item::Let { line, name, ty, value });
+                stmts.push(Item::Let { line, name, mutable, ty, value });
                 continue;
             }
             if self.peek() == "#" && self.nth(1) == "[" {

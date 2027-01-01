@@ -1112,6 +1112,51 @@ impl<'p> Lower<'p> {
                 let (Node::Closure(lambda, _), ty) = self.closure(e, &[], &NUMBERS)? else { return Err("a box of no closure".into()) };
                 return Ok((Node::Closure(lambda, true), ty));
             }
+            "ops::add" | "ops::sub" | "ops::mul" | "ops::div" | "ops::rem" | "ops::shl" | "ops::shr" => {
+                let op = match name.as_str() {
+                    "ops::add" => Op::Add,
+                    "ops::sub" => Op::Sub,
+                    "ops::mul" => Op::Mul,
+                    "ops::div" => Op::Div,
+                    "ops::rem" => Op::Rem,
+                    "ops::shl" => Op::Shl,
+                    _ => Op::Shr,
+                };
+                let (left, right) = (args.first().ok_or("a one-sided operator")?, args.get(1).ok_or("a one-sided operator")?);
+                if matches!(op, Op::Shl | Op::Shr) {
+                    let (left, ty) = self.expr(left, want)?;
+                    let (right, _) = self.expr(right, &NUMBERS)?;
+                    return Ok((Node::Binary(op, Box::new(left), Box::new(right)), bare(&ty).clone()));
+                }
+                let (left, right, ty) = self.pair(left, right, want)?;
+                return Ok((Node::Binary(op, Box::new(left), Box::new(right)), ty));
+            }
+            "ops::at" | "ops::at_mut" => {
+                // `at(&w, i)` and `at_mut(&mut w, i)` both name the element `w[i]`: the reference
+                // the function returns is taken back off at the one place it is called.
+                let (container, index) = (args.first().ok_or("an index of nothing")?, args.get(1).ok_or("a one-sided index")?);
+                let inner = match container {
+                    crate::interpret::parse::Expr::Ref(inner) | crate::interpret::parse::Expr::Deref(inner) => inner,
+                    _ => container,
+                };
+                let (container, ty) = self.expr(inner, want)?;
+                let (index, _) = self.expr(index, &NUMBERS)?;
+                let element = match &ty {
+                    Type::Named(name, args) if name == "Vec" && !args.is_empty() => args[0].clone(),
+                    Type::Array(elem, _) => (**elem).clone(),
+                    Type::Ref(inner) => (**inner).clone(),
+                    _ => Type::Unknown,
+                };
+                return Ok((Node::Ref(Box::new(Node::Index(Box::new(container), Box::new(index)))), Type::Ref(Box::new(element))));
+            }
+            "ops::neg" => {
+                let (e, ty) = self.expr(args.first().ok_or("an operand")?, want)?;
+                return Ok((Node::Minus(Box::new(e)), bare(&ty).clone()));
+            }
+            "check::fault" => {
+                let message = self.expr(args.first().ok_or("an empty fault")?, &NUMBERS)?.0;
+                return Ok((Node::Panic(Box::new(message)), Type::Unknown));
+            }
             "mem::take" => {
                 let (node, ty) = self.expr(args.first().ok_or("nothing to take")?, &NUMBERS)?;
                 let ty = bare(&ty).clone();
@@ -1175,6 +1220,7 @@ impl<'p> Lower<'p> {
         let message = |lower: &mut Self, args: &[Expr], or: &str| if args.is_empty() { Ok(Node::Const(Value::text(or))) } else { lower.format(args) };
         Ok(match name {
             "format" => (self.format(args)?, named("String")),
+            "format_args" => (self.format(args)?, named("String")),
             "panic" => (Node::Panic(Box::new(message(self, args, "explicit panic")?)), Type::Unknown),
             "unreachable" => {
                 let message = match args {

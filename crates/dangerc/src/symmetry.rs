@@ -79,10 +79,18 @@ fn closing(tokens: &[Token], open: usize) -> Option<usize> {
     None
 }
 
-/// `[i]`, `[i as usize]` or `[(i) as usize]` starting at `at`, with where the index stands.
+/// `[i]`, `[i as usize]` or `[(i) as usize]` starting at `at`, with where the index stands, and
+/// the same element through the checked forms the checker emits: `(w)[i]`, `(w)[(i)]`, and the
+/// bounds-checked `at(&__g.w, ((i) as usize))` and `at_mut(&mut __g.w, ((i) as usize))`.
 fn own_element(tokens: &[Token], at: usize, index: &str) -> Option<usize> {
-    let forms: [(&[&str], usize); 3] =
-        [(&["[", index, "]"], 1), (&["[", index, "as", "usize", "]"], 1), (&["[", "(", index, ")", "as", "usize", "]"], 2)];
+    let forms: [(&[&str], usize); 6] = [
+        (&["[", index, "]"], 1),
+        (&["[", index, "as", "usize", "]"], 1),
+        (&["[", "(", index, ")", "as", "usize", "]"], 2),
+        (&[",", "(", "(", index, ")", "as", "usize", ")", ")"], 3),
+        (&[")", "[", index, "]"], 2),
+        (&[")", "[", "(", index, ")", "]"], 3),
+    ];
     forms.iter().find(|(form, _)| follows(tokens, at, form)).map(|(_, offset)| at + offset)
 }
 
@@ -90,7 +98,7 @@ fn own_element(tokens: &[Token], at: usize, index: &str) -> Option<usize> {
 fn messages(tokens: &[Token]) -> Vec<usize> {
     let mut found = Vec::new();
     for at in 0..tokens.len() {
-        let known = ["assert", "assert_eq", "assert_ne", "panic", "unreachable"].iter().any(|m| tokens[at].is(m));
+        let known = ["assert", "assert_eq", "assert_ne", "panic", "unreachable", "format_args"].iter().any(|m| tokens[at].is(m));
         if !known || !follows(tokens, at + 1, &["!", "("]) {
             continue;
         }
@@ -161,7 +169,7 @@ fn set<'a>(program: &'a Program, infos: &'a [ProcInfo], eliminated: &'a [BTreeSe
             }
         } else if token.is(index) && !precedes(&tokens, at, &["."]) {
             let own = arrays.iter().any(|name| {
-                (2..=3).any(|back| at >= back && tokens[at - back].is(name) && own_element(&tokens, at - back + 1, index) == Some(at))
+                (2..=4).any(|back| at >= back && tokens[at - back].is(name) && own_element(&tokens, at - back + 1, index) == Some(at))
             });
             if !own {
                 return None;

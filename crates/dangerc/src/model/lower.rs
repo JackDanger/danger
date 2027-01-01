@@ -6,6 +6,7 @@ use std::fmt::Write;
 use crate::ast::*;
 use crate::diag::{Error, Result};
 use crate::gen;
+use super::checked::checked_or_raw;
 use crate::lexer::{line_mark, render, Token};
 use crate::positions::Points;
 use crate::rename::{arm_parts, binders};
@@ -318,7 +319,7 @@ pub(super) fn process(
             writeln!(out, "    {2}let mut {0}: {1} = {taken}{unwrap};", h.name, h.ty, line_mark(h.line)).unwrap();
         }
     }
-    out.push_str("    let mut __first = true;\n    let __status = 'run: loop {\n        __o.tick();\n        match __pc {\n");
+    out.push_str("    let mut __first = true;\n    let __status = 'run: loop {\n        if !__o.tick() { break 'run __Status::Ran; }\n        match __pc {\n");
     for (id, b) in lowerer.blocks.iter().enumerate() {
         writeln!(out, "            {id} => {{").unwrap();
         if b.boundary {
@@ -393,7 +394,7 @@ pub(super) fn process(
         }
     }
     out.push_str("    __status\n}\n\n");
-    Ok((out.replace("__dg_choose (", "__o.choose_range ("), stops, eliminated))
+    Ok((out.replace("__dg_choose", "__o.choose_range"), stops, eliminated))
 }
 
 /// For each hoisted local (indexed into `hoisted`), returns the sorted list of boundary block IDs
@@ -603,12 +604,30 @@ pub(super) fn escape_str(text: &str) -> String {
 }
 
 fn index_of(place: &Place) -> String {
-    place.index.as_ref().map_or("0".to_string(), |i| format!("({}) as usize", render(i)))
+    place.index.as_ref().map_or("0".to_string(), |i| format!("({}) as usize", checked_or_raw(i)))
 }
 
+/// The place as a value: an indexed one is bounds-checked, faulting where an index out of range
+/// panicked in a build that unwinds.
+fn place_read(place: &Place) -> String {
+    match &place.index {
+        Some(_) => format!("*::danger_rt::check::ops::at(&__g.{}, ({}))", place.name, index_of(place)),
+        None => format!("__g.{}", place.name),
+    }
+}
+
+/// The place as something a step writes, as [`place_read`].
+fn place_write(place: &Place) -> String {
+    match &place.index {
+        Some(_) => format!("*::danger_rt::check::ops::at_mut(&mut __g.{}, ({}))", place.name, index_of(place)),
+        None => format!("__g.{}", place.name),
+    }
+}
+
+/// The place where either a read or a write goes: an indexed place's index expression, checked.
 fn place_model(place: &Place) -> String {
     match &place.index {
-        Some(index) => format!("__g.{}[({}) as usize]", place.name, render(index)),
+        Some(_) => place_read(place),
         None => format!("__g.{}", place.name),
     }
 }
@@ -708,42 +727,42 @@ impl Lowerer<'_> {
             }
             Op::Store { place, order, value, .. } => format!(
                 "{{ let __value = {}; {}{}{} = __value; }}",
-                render(value),
+                checked_or_raw(value),
                 self.access(place, "store", false, true, *order),
                 self.written(place, "__value"),
-                place_model(place)
+                place_write(place)
             ),
             Op::Swap { place, order, value, .. } => format!(
                 "{{ let __value = {}; {}{}std::mem::replace(&mut {}, __value) }}",
-                render(value),
+                checked_or_raw(value),
                 self.access(place, "swap", true, true, *order),
                 self.written(place, "__value"),
-                place_model(place)
+                place_write(place)
             ),
             Op::Fetch { place, order, kind, value, .. } => format!(
                 "{{ let __value = {}; {}let __previous = {}; let __next = {}; {}{} = __next; __previous }}",
-                render(value),
+                checked_or_raw(value),
                 self.access(place, "fetch", true, true, *order),
                 place_model(place),
                 kind.update(),
                 self.written(place, "__next"),
-                place_model(place)
+                place_write(place)
             ),
             Op::Cas { place, success, failure, weak, old, new, .. } => {
                 let spurious = if *weak { "__o.choose(2) == 1 && { __o.spurious = true; true }" } else { "false" };
                 format!(
                     "{{ let __old = {}; let __new = {}; let __seen = {}; if __seen == __old && !({spurious}) {{ {}{}{} = __new; Ok(__old) }} else {{ {}Err(__seen) }} }}",
-                    render(old),
-                    render(new),
-                    place_model(place),
+                    checked_or_raw(old),
+                    checked_or_raw(new),
+                    place_read(place),
                     self.access(place, "cas", true, true, *success),
                     self.written(place, "__new"),
-                    place_model(place),
+                    place_write(place),
                     self.access(place, "cas", true, false, *failure),
                 )
             }
             Op::Fence { .. } => "()".to_string(),
-            Op::Choose(range) => format!("__o.choose_range({})", render(range)),
+            Op::Choose(range) => format!("__o.choose_range({})", checked_or_raw(range)),
         }
     }
 
@@ -761,7 +780,7 @@ impl Lowerer<'_> {
         let Some(place) = op.place().filter(|p| self.audit && self.broken == 0 && !self.havoc(p)) else { return String::new() };
         let writes = match op {
             Op::Load { .. } => "false".to_string(),
-            Op::Cas { old, .. } => format!("{} == ({})", place_model(place), render(old)),
+            Op::Cas { old, .. } => format!("{} == ({})", place_model(place), checked_or_raw(old)),
             _ => "true".to_string(),
         };
         let site = crate::audit::breaks::site(&self.proc.name, line, op);
@@ -829,14 +848,14 @@ impl Lowerer<'_> {
     fn arm_head(&self, arm: &ReceiveArm) -> String {
         let from = arm.from.as_ref().map(|f| gen::from_binding(self.proc, f)).unwrap_or_default();
         let guard = match &arm.guard {
-            Some(g) => format!(" if {{ {from} {} }}", render(g)),
+            Some(g) => format!(" if {{ {from} {} }}", checked_or_raw(g)),
             None => String::new(),
         };
         format!("{}{guard}", render(&arm.pattern))
     }
 
     fn unhandled(&self) -> String {
-        format!("__other => panic!(\"{} received a message no arm handles: {{:?}}\", __other),", self.proc.name)
+        format!("__other => {{ ::danger_rt::check::fault(format_args!(\"{} received a message no arm handles: {{:?}}\", __other)); return __Status::Ran; }}", self.proc.name)
     }
 
     /// Releases a lock, as its own later transition under `--fine`, or when liveness is checked and
@@ -898,7 +917,10 @@ impl Lowerer<'_> {
         for h in self.hoisted.iter().filter(|h| temporary(&h.name) && Some(h.name.as_str()) != assigned) {
             let mentioned = code.match_indices(h.name.as_str()).any(|(at, _)| {
                 let after = &code[at + h.name.len()..];
-                let asks = h.name.starts_with("__dg_try_") && after.starts_with(" . is_");
+                // A try temporary asked `.is_none()`/`.is_some()` is not read: its value is taken
+                // apart in the branch that follows. Both renderings ask: the raw tokens space the
+                // dot, the checked emission does not.
+                let asks = h.name.starts_with("__dg_try_") && (after.starts_with(" . is_") || after.starts_with(".is_"));
                 !asks && !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
             });
             if mentioned {
@@ -1047,12 +1069,12 @@ impl Lowerer<'_> {
                     self.blocks[cur].label = Some(name.clone());
                 }
                 StmtKind::Lock { guard, lock, index, until, body } => {
-                    let element = index.as_ref().map(|i| render(i));
+                    let element = index.as_ref().map(|i| checked_or_raw(i));
                     let at = element.as_ref().map(|i| format!("[{i}]")).unwrap_or_default();
                     let (hold, until) = holds(until.as_deref());
                     let held = Guard { name: guard.clone(), lock: lock.clone(), index: element.clone(), hold: hold.clone() };
                     let condition = match until {
-                        Some(cond) => format!("if !{{ let {guard} = &__g.{lock}{at}; {} }} {{ break 'run __Status::Blocked; }} ", render(cond)),
+                        Some(cond) => format!("if !{{ let {guard} = &__g.{lock}{at}; {} }} {{ break 'run __Status::Blocked; }} ", checked_or_raw(cond)),
                         None => String::new(),
                     };
                     let hb = if self.tracked() { format!(" __g.__hb.lock(__me, loc::{lock}({}));", element.as_deref().unwrap_or("0")) } else { String::new() };
@@ -1093,8 +1115,9 @@ impl Lowerer<'_> {
                 }
                 StmtKind::If { cond, then, otherwise } => {
                     let (t, e, join) = (self.plain(s.line), self.plain(s.line), self.plain(s.line));
-                    self.blocks[cur].term = Term::Branch(render(cond), t, e);
-                    let resets = self.reset_temporaries(&render(cond), None);
+                    let cond_text = checked_or_raw(cond);
+                    self.blocks[cur].term = Term::Branch(cond_text.clone(), t, e);
+                    let resets = self.reset_temporaries(&cond_text, None);
                     self.blocks[t].code.push(resets.clone());
                     self.blocks[e].code.push(resets);
                     let broken = usize::from(crate::audit::breaks::asks(cond));
@@ -1122,7 +1145,7 @@ impl Lowerer<'_> {
                     let (head, inside, exit) = (self.plain(s.line), self.plain(s.line), self.plain(s.line));
                     self.goto(cur, head);
                     self.ends(s, &[head, exit]);
-                    self.blocks[head].term = Term::Branch(render(cond), inside, exit);
+                    self.blocks[head].term = Term::Branch(checked_or_raw(cond), inside, exit);
                     self.loops.push(Loop { exit, again: head, locks_outside: self.guards.len(), matches_outside: self.matches.len() });
                     let end = self.lower(body, inside)?;
                     self.loops.pop();
@@ -1145,8 +1168,8 @@ impl Lowerer<'_> {
                     let var = crate::sema::for_var(var, s.line);
                     self.blocks[cur].code.push(format!(
                         "{var} = {}; __end_{var} = {};",
-                        render(&iter[..split]),
-                        render(&iter[split + 1..])
+                        checked_or_raw(&iter[..split]),
+                        checked_or_raw(&iter[split + 1..])
                     ));
                     let (head, inside, step, exit) =
                         (self.plain(s.line), self.plain(s.line), self.plain(s.line), self.plain(s.line));
@@ -1156,7 +1179,7 @@ impl Lowerer<'_> {
                     }
                     self.ends(s, &[exit]);
                     self.blocks[head].term = Term::Branch(format!("{var} < __end_{var}"), inside, exit);
-                    self.blocks[step].code.push(format!("{var} += 1;"));
+                    self.blocks[step].code.push(format!("{var} = ::danger_rt::check::ops::add({var}, 1);"));
                     self.blocks[step].term = Term::Goto(head);
                     self.loops.push(Loop { exit, again: step, locks_outside: self.guards.len(), matches_outside: self.matches.len() });
                     let end = self.lower(body, inside)?;
@@ -1182,7 +1205,7 @@ impl Lowerer<'_> {
                     for (k, a) in arms.iter().enumerate() {
                         let from = a.from.as_ref().map(|f| format!("let __from = {received}.as_ref().unwrap().0; {}", gen::from_binding(self.proc, f))).unwrap_or_default();
                         self.prologues.push(format!(
-                            "let {} = <{message} as __Envelope>::unwrap({received}.clone().unwrap().1) else {{ unreachable!() }}; {from}",
+                            "let Some(__dg_from_{id}) = {received}.clone() else {{ ::danger_rt::check::fault(format_args!(\"called `Option::unwrap()` on a `None` value\")); return __Status::Ran; }}; let {} = <{message} as __Envelope>::unwrap(__dg_from_{id}.1) else {{ ::danger_rt::check::fault(format_args!(\"internal error: entered unreachable code\")); return __Status::Ran; }}; {from}",
                             render(&a.pattern)
                         ));
                         let body = self.plain(a.body.first().map_or(s.line, |b| b.line));
@@ -1230,7 +1253,7 @@ impl Lowerer<'_> {
                     let (matched, arm) = (format!("__dg_match_{id}"), format!("__dg_arm_{id}"));
                     let ty = &self.hoisted.iter().find(|h| h.name == matched).expect("sema hoisted the matched value").ty;
                     let forget = format!("{matched} = {};", empty_value(ty));
-                    let value = render(scrutinee);
+                    let value = checked_or_raw(scrutinee);
                     let heads: String = arms.iter().enumerate().map(|(k, (head, _))| format!("{} => {k}, ", render(head))).collect();
                     let resets = self.reset_temporaries(&value, None);
                     self.blocks[cur].code.push(format!("{matched} = ({value}).clone(); {resets}"));
@@ -1241,7 +1264,7 @@ impl Lowerer<'_> {
                         let (pattern, _) = arm_parts(head);
                         let binds = !binders(&pattern).is_empty();
                         if binds {
-                            self.prologues.push(format!("let ({}) = {matched}.clone() else {{ unreachable!() }};", render(&pattern)));
+                            self.prologues.push(format!("let ({}) = {matched}.clone() else {{ ::danger_rt::check::fault(format_args!(\"internal error: entered unreachable code\")); return __Status::Ran; }};", render(&pattern)));
                             self.matches.push(forget.clone());
                         }
                         let entry = self.plain(body.first().map_or(s.line, |b| b.line));
@@ -1345,15 +1368,15 @@ impl Lowerer<'_> {
             .map(|n| format!("__g.{n} = {n}; "))
             .collect();
         if value {
-            format!("{{ {bound}let __value = {{ {} }}; {restore}__value }}", render(tokens))
+            format!("{{ {bound}let __value = {{ {} }}; {restore}__value }}", checked_or_raw(tokens))
         } else {
-            format!("{{ {bound}{{ {} }} {restore}}}", render(tokens))
+            format!("{{ {bound}{{ {} }} {restore}}}", super::checked::checked_block_or_raw(tokens))
         }
     }
 
     fn structured_block(&self, body: &[Stmt], tick: bool) -> String {
         let inner: Vec<String> = body.iter().map(|s| self.structured(s, false)).collect();
-        let tick = if tick { "__o.tick(); " } else { "" };
+        let tick = if tick { "if !__o.tick() { return __Status::Ran; } " } else { "" };
         format!("{{ {tick}{} }}", inner.join(" "))
     }
 
@@ -1366,7 +1389,7 @@ impl Lowerer<'_> {
             StmtKind::Let { name, aux: true, rhs: Rhs::Expr(e), .. } => format!("{name} = {};", self.aux_code(e, true)),
             StmtKind::Let { name, ty, rhs, .. } => {
                 let value = match rhs {
-                    Rhs::Expr(e) => render(e),
+                    Rhs::Expr(e) => checked_or_raw(e),
                     Rhs::Op(op) => self.op_expr(op),
                 };
                 if hoisted_level {
@@ -1396,26 +1419,26 @@ impl Lowerer<'_> {
             ),
             StmtKind::Aux(tokens) => self.aux_code(tokens, false),
             StmtKind::If { cond, then, otherwise } => {
-                let mut text = format!("if {} {}", render(cond), self.structured_block(then, false));
+                let mut text = format!("if {} {}", checked_or_raw(cond), self.structured_block(then, false));
                 if let Some(o) = otherwise {
                     write!(text, " else {}", self.structured_block(o, false)).unwrap();
                 }
                 text
             }
-            StmtKind::While { cond, body } => format!("while {} {}", render(cond), self.structured_block(body, true)),
+            StmtKind::While { cond, body } => format!("while {} {}", checked_or_raw(cond), self.structured_block(body, true)),
             StmtKind::Loop { body } => format!("loop {}", self.structured_block(body, true)),
-            StmtKind::For { var, iter, body } => format!("for {var} in {} {}", render(iter), self.structured_block(body, true)),
+            StmtKind::For { var, iter, body } => format!("for {var} in {} {}", checked_or_raw(iter), self.structured_block(body, true)),
             StmtKind::Match { scrutinee, arms, .. } => {
                 let arms: Vec<String> = arms
                     .iter()
                     .map(|(pattern, body)| format!("{} => {}", render(pattern), self.structured_block(body, false)))
                     .collect();
-                format!("match {} {{ {} }}", render(scrutinee), arms.join(" "))
+                format!("match {} {{ {} }}", checked_or_raw(scrutinee), arms.join(" "))
             }
             StmtKind::Block(body) => self.structured_block(body, false),
             StmtKind::Break => "break;".into(),
             StmtKind::Continue => "continue;".into(),
-            StmtKind::Rust(tokens) => render(tokens),
+            StmtKind::Rust(tokens) => super::checked::checked_block_or_raw(tokens),
             StmtKind::Return | StmtKind::Lock { .. } | StmtKind::Label(_) | StmtKind::Pause | StmtKind::Receive { .. } => {
                 unreachable!("interleaving points and returns are always lowered")
             }

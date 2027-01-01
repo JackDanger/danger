@@ -1045,9 +1045,16 @@ pub(super) fn run<M: Model>(ex: &mut Explorer<M>, options: &Options) -> io::Resu
                         };
                         enabled |= 1 << pid;
                         local_transitions += 1;
-                        let next_state = ran.next.unwrap_or_else(|| {
-                            Box::new(ex.canonical(replay_choice::<M>(&here, pid, choice)).0)
-                        });
+                        let next_state = match ran.next {
+                            Some(next) => next,
+                            None => {
+                                let Some(next) = replay_choice::<M>(&here, pid, choice) else {
+                                    ex.diverged.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    continue;
+                                };
+                                Box::new(ex.canonical(next).0)
+                            }
+                        };
                         if !ex.refinements.is_empty() {
                             let target_state = ran.raw.as_deref().unwrap_or(&next_state);
                             let mut saw = Vec::new();
@@ -1660,6 +1667,13 @@ pub(super) fn run<M: Model>(ex: &mut Explorer<M>, options: &Options) -> io::Resu
     }
 
     guard.completed = true;
+    // As Explorer::run answers a search whose steps do not replay: the model kept state the
+    // checker cannot see, with the same reason.
+    if ex.diverged.load(std::sync::atomic::Ordering::Relaxed) {
+        let why = "the same steps from the same states do not always end the same, so it depends on something that is neither `shared` nor `aux` nor a local, such as a file, the environment, a clock or a global of a dependency".to_owned();
+        *ex.found.get_mut() = crate::check::Found { hidden: Some(why), ..Default::default() };
+        return Ok(crate::check::Verdict::Hidden);
+    }
     Ok(final_verdict)
 }
 

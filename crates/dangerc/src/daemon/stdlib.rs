@@ -19,7 +19,7 @@ pub(crate) const STDLIB_CRATES: [(&str, &[&str]); 7] = [
     ("std", &["core", "access", "alloc", "global", "heap", "os"]),
 ];
 
-pub(super) const STDLIB_LIST: &str = "core,os,access,heap,global,alloc,std";
+pub(crate) const STDLIB_LIST: &str = "core,os,access,heap,global,alloc,std";
 
 /// Include Unix change time and file identity. Replacing a compiler or
 /// restoring the original mtime on an edited manifest must invalidate the plan.

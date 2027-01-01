@@ -35,7 +35,7 @@ impl Int {
         Int(Repr::Small(value))
     }
 
-    fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool {
         matches!(self.0, Repr::Small(0))
     }
 

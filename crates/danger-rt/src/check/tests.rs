@@ -1,4 +1,5 @@
 use super::*;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Collision(usize);
@@ -98,7 +99,7 @@ fn stopped_siblings_keep_their_ordinals_during_replay() {
     }
     assert_eq!(moves, [(3, Collision(1)), (4, Collision(2)), (5, Collision(3))]);
     for (choice, state) in moves {
-        assert_eq!(replay_choice::<Siblings<false>>(&root, 0, choice), state);
+        assert_eq!(replay_choice::<Siblings<false>>(&root, 0, choice), Some(state));
     }
 }
 
@@ -578,7 +579,9 @@ impl Maze {
     }
 
     fn holds(&self, k: usize, at: usize) -> bool {
-        assert!(!self.raises[k].contains(&at), "raised");
+        if self.raises[k].contains(&at) {
+            fault(format_args!("raised"));
+        }
         !self.wrong[k].contains(&at)
     }
 
@@ -641,8 +644,8 @@ impl Model for Lost {
         let way = MAZE.with_borrow(|m| m.ways[*s][pid][oracle.choose(m.ways[*s][pid].len())]);
         match way {
             Way::To(next) => *s = next,
-            Way::Panics => panic!("lost"),
-            Way::Overflows => panic!("attempt to add with overflow"),
+            Way::Panics => fault(format_args!("lost")),
+            Way::Overflows => fault(format_args!("attempt to add with overflow")),
             Way::Waits => return Status::Blocked,
         }
         Status::Ran
