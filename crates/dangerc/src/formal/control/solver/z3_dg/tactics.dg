@@ -22,7 +22,7 @@ expect [] spec TacticPlan => pass;
 use super::adt_str::simplify_adt_and_strings;
 use super::big::{BigInt, BigRat};
 use super::fp::fold_fp_op;
-use super::smt2::{DatatypeDecl, Index, SExpr, Term};
+use super::smt2::{DatatypeDecl, FastMap, FastSet, Index, SExpr, Sort, Term};
 use std::collections::HashMap;
 
 /// Parsed Z3 tactic expression from `(check-sat-using TACTIC)`.
@@ -79,23 +79,100 @@ pub fn wants_bit_blast(tactic: &Tactic) -> bool {
     }
 }
 
+/// Preprocessing and strategy flags extracted from a `(check-sat-using TACTIC)` tree.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TacticFlags {
+    pub propagate_values: bool,
+    pub solve_eqs: bool,
+    pub elim_uncnstr: bool,
+    pub expand_select_store: bool,
+    pub expand_select_ite: bool,
+    pub bit_blast: bool,
+    pub split_clause: bool,
+}
+
+impl TacticFlags {
+    pub fn from_tactic(tactic: &Tactic) -> Self {
+        let mut f = Self::default();
+        f.collect(tactic);
+        f
+    }
+
+    pub fn has_preprocess(&self) -> bool {
+        self.propagate_values
+            || self.solve_eqs
+            || self.elim_uncnstr
+            || self.expand_select_store
+            || self.expand_select_ite
+    }
+
+    fn collect(&mut self, tactic: &Tactic) {
+        match tactic {
+            Tactic::Named(n) => match n.as_str() {
+                "propagate-values" => self.propagate_values = true,
+                "solve-eqs" => self.solve_eqs = true,
+                "elim-uncnstr" => self.elim_uncnstr = true,
+                "bit-blast" | "sat" | "qfbv" | "aig" => self.bit_blast = true,
+                "split-clause" => self.split_clause = true,
+                _ => {}
+            },
+            Tactic::Then(ts) => {
+                for t in ts {
+                    self.collect(t);
+                }
+            }
+            Tactic::OrElse(a, b) => {
+                self.collect(a);
+                self.collect(b);
+            }
+            Tactic::TryFor(t, _) | Tactic::Repeat(t, _) => self.collect(t),
+            Tactic::UsingParams(t, params) => {
+                self.collect(t);
+                for (k, v) in params {
+                    if v.as_atom() == Some("true") {
+                        match k.as_str() {
+                            ":expand_select_store" | ":expand-select-store" => self.expand_select_store = true,
+                            ":expand_select_ite" | ":expand-select-ite" => self.expand_select_ite = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Output of tactic-directed preprocessing (`propagate-values`, `solve-eqs`, `elim-uncnstr`, `expand_select_*`).
+pub struct PreprocessResult {
+    pub asserts: Vec<Term>,
+    pub dag_defs: Vec<(String, Term)>,
+    /// Eliminated `declare-const` bindings `(var, expr)` in elimination order;
+    /// replay in reverse order on a `Sat` model to reconstruct all eliminated variables.
+    pub recon: Vec<(String, Term)>,
+    pub changed: bool,
+}
+
 /// Constant-folding & algebraic simplifier for `(simplify t)` and pre-solving normalization.
 pub fn simplify_term(term: &Term, datatypes: &HashMap<String, DatatypeDecl>) -> Term {
     let t = simplify_adt_and_strings(term, datatypes);
-    simplify_core(&t)
+    simplify_core_opts(&t, false, false)
 }
 
 fn simplify_core(term: &Term) -> Term {
+    simplify_core_opts(term, false, false)
+}
+
+fn simplify_core_opts(term: &Term, expand_store: bool, expand_ite: bool) -> Term {
     match term {
         Term::Bool(_) | Term::Int(_) | Term::Real(_) | Term::BitVec { .. } | Term::Str(_) | Term::Var(_) => term.clone(),
-        Term::Annot { inner, .. } => simplify_core(inner),
-        Term::Let { .. } => simplify_core(&term.expand_lets(&HashMap::new())),
+        Term::Annot { inner, .. } => simplify_core_opts(inner, expand_store, expand_ite),
+        Term::Let { .. } => simplify_core_opts(&term.expand_lets(&HashMap::new()), expand_store, expand_ite),
         Term::ConstArray { sort, val } => Term::ConstArray {
             sort: sort.clone(),
-            val: Box::new(simplify_core(val)),
+            val: Box::new(simplify_core_opts(val, expand_store, expand_ite)),
         },
         Term::App { op, indices, args } => {
-            let sargs: Vec<Term> = args.iter().map(simplify_core).collect();
+            let sargs: Vec<Term> = args.iter().map(|a| simplify_core_opts(a, expand_store, expand_ite)).collect();
             match op.as_str() {
                 "not" if sargs.len() == 1 => match &sargs[0] {
                     Term::Bool(b) => Term::Bool(!*b),
@@ -131,13 +208,19 @@ fn simplify_core(term: &Term) -> Term {
                 "=>" if sargs.len() == 2 => match (&sargs[0], &sargs[1]) {
                     (Term::Bool(false), _) | (_, Term::Bool(true)) => Term::Bool(true),
                     (Term::Bool(true), b) => b.clone(),
-                    (a, Term::Bool(false)) => simplify_core(&Term::not(a.clone())),
+                    (a, Term::Bool(false)) => simplify_core_opts(&Term::not(a.clone()), expand_store, expand_ite),
                     _ => Term::app("=>", sargs),
                 },
-                "ite" if sargs.len() == 3 => match &sargs[0] {
-                    Term::Bool(true) => sargs[1].clone(),
-                    Term::Bool(false) => sargs[2].clone(),
-                    _ if sargs[1] == sargs[2] => sargs[1].clone(),
+                "ite" if sargs.len() == 3 => match (&sargs[0], &sargs[1], &sargs[2]) {
+                    (Term::Bool(true), t, _) => t.clone(),
+                    (Term::Bool(false), _, e) => e.clone(),
+                    (_, t, e) if t == e => t.clone(),
+                    (c, Term::Bool(true), Term::Bool(false)) => c.clone(),
+                    (c, Term::Bool(false), Term::Bool(true)) => simplify_core_opts(&Term::not(c.clone()), expand_store, expand_ite),
+                    (c, Term::Bool(true), e) => simplify_core_opts(&Term::or(vec![c.clone(), e.clone()]), expand_store, expand_ite),
+                    (c, Term::Bool(false), e) => simplify_core_opts(&Term::and(vec![Term::not(c.clone()), e.clone()]), expand_store, expand_ite),
+                    (c, t, Term::Bool(true)) => simplify_core_opts(&Term::or(vec![Term::not(c.clone()), t.clone()]), expand_store, expand_ite),
+                    (c, t, Term::Bool(false)) => simplify_core_opts(&Term::and(vec![c.clone(), t.clone()]), expand_store, expand_ite),
                     _ => Term::app("ite", sargs),
                 },
                 "=" if sargs.len() == 2 => {
@@ -145,7 +228,10 @@ fn simplify_core(term: &Term) -> Term {
                         return Term::Bool(true);
                     }
                     match (&sargs[0], &sargs[1]) {
-                        (Term::Bool(a), Term::Bool(b)) => Term::Bool(a == b),
+                        (Term::Bool(true), x) | (x, Term::Bool(true)) => x.clone(),
+                        (Term::Bool(false), x) | (x, Term::Bool(false)) => {
+                            simplify_core_opts(&Term::not(x.clone()), expand_store, expand_ite)
+                        }
                         (Term::Int(a), Term::Int(b)) => Term::Bool(a == b),
                         (Term::Real(a), Term::Real(b)) => Term::Bool(a == b),
                         (Term::BitVec { val: a, width: wa }, Term::BitVec { val: b, width: wb }) if wa == wb => {
@@ -162,6 +248,11 @@ fn simplify_core(term: &Term) -> Term {
                     });
                     Term::Int(sum)
                 }
+                "+" if sargs.len() == 2 => match (&sargs[0], &sargs[1]) {
+                    (Term::Int(a), x) if a.is_zero() => x.clone(),
+                    (x, Term::Int(b)) if b.is_zero() => x.clone(),
+                    _ => Term::app("+", sargs),
+                },
                 "-" if sargs.len() == 1 => match &sargs[0] {
                     Term::Int(n) => Term::Int(-n),
                     Term::Real(r) => Term::Real(-r),
@@ -170,6 +261,8 @@ fn simplify_core(term: &Term) -> Term {
                 "-" if sargs.len() == 2 => match (&sargs[0], &sargs[1]) {
                     (Term::Int(a), Term::Int(b)) => Term::Int(a - b),
                     (Term::Real(a), Term::Real(b)) => Term::Real(a - b),
+                    (x, Term::Int(b)) if b.is_zero() => x.clone(),
+                    (a, b) if a == b => Term::Int(BigInt::zero()),
                     _ => Term::app("-", sargs),
                 },
                 "*" if sargs.iter().all(|a| matches!(a, Term::Int(_))) => {
@@ -179,6 +272,11 @@ fn simplify_core(term: &Term) -> Term {
                     });
                     Term::Int(prod)
                 }
+                "*" if sargs.len() == 2 => match (&sargs[0], &sargs[1]) {
+                    (Term::Int(a), _) | (_, Term::Int(a)) if a.is_zero() => Term::Int(BigInt::zero()),
+                    (Term::Int(a), x) | (x, Term::Int(a)) if *a == BigInt::one() => x.clone(),
+                    _ => Term::app("*", sargs),
+                },
                 "div" if sargs.len() == 2 => {
                     if let (Term::Int(a), Term::Int(b)) = (&sargs[0], &sargs[1]) {
                         if !b.is_zero() {
@@ -201,26 +299,46 @@ fn simplify_core(term: &Term) -> Term {
                     }
                     Term::app("abs", sargs)
                 }
-                "<" if sargs.len() == 2 => match (&sargs[0], &sargs[1]) {
-                    (Term::Int(a), Term::Int(b)) => Term::Bool(a < b),
-                    (Term::Real(a), Term::Real(b)) => Term::Bool(a < b),
-                    _ => Term::app("<", sargs),
-                },
-                "<=" if sargs.len() == 2 => match (&sargs[0], &sargs[1]) {
-                    (Term::Int(a), Term::Int(b)) => Term::Bool(a <= b),
-                    (Term::Real(a), Term::Real(b)) => Term::Bool(a <= b),
-                    _ => Term::app("<=", sargs),
-                },
-                ">" if sargs.len() == 2 => match (&sargs[0], &sargs[1]) {
-                    (Term::Int(a), Term::Int(b)) => Term::Bool(a > b),
-                    (Term::Real(a), Term::Real(b)) => Term::Bool(a > b),
-                    _ => Term::app(">", sargs),
-                },
-                ">=" if sargs.len() == 2 => match (&sargs[0], &sargs[1]) {
-                    (Term::Int(a), Term::Int(b)) => Term::Bool(a >= b),
-                    (Term::Real(a), Term::Real(b)) => Term::Bool(a >= b),
-                    _ => Term::app(">=", sargs),
-                },
+                "<" if sargs.len() == 2 => {
+                    if sargs[0] == sargs[1] {
+                        return Term::Bool(false);
+                    }
+                    match (&sargs[0], &sargs[1]) {
+                        (Term::Int(a), Term::Int(b)) => Term::Bool(a < b),
+                        (Term::Real(a), Term::Real(b)) => Term::Bool(a < b),
+                        _ => Term::app("<", sargs),
+                    }
+                }
+                "<=" if sargs.len() == 2 => {
+                    if sargs[0] == sargs[1] {
+                        return Term::Bool(true);
+                    }
+                    match (&sargs[0], &sargs[1]) {
+                        (Term::Int(a), Term::Int(b)) => Term::Bool(a <= b),
+                        (Term::Real(a), Term::Real(b)) => Term::Bool(a <= b),
+                        _ => Term::app("<=", sargs),
+                    }
+                }
+                ">" if sargs.len() == 2 => {
+                    if sargs[0] == sargs[1] {
+                        return Term::Bool(false);
+                    }
+                    match (&sargs[0], &sargs[1]) {
+                        (Term::Int(a), Term::Int(b)) => Term::Bool(a > b),
+                        (Term::Real(a), Term::Real(b)) => Term::Bool(a > b),
+                        _ => Term::app(">", sargs),
+                    }
+                }
+                ">=" if sargs.len() == 2 => {
+                    if sargs[0] == sargs[1] {
+                        return Term::Bool(true);
+                    }
+                    match (&sargs[0], &sargs[1]) {
+                        (Term::Int(a), Term::Int(b)) => Term::Bool(a >= b),
+                        (Term::Real(a), Term::Real(b)) => Term::Bool(a >= b),
+                        _ => Term::app(">=", sargs),
+                    }
+                }
                 "select" if sargs.len() == 2 => {
                     // Read-over-write constant array, lambda beta-reduction, and identical-index store simplification!
                     fn has_lambda(t: &Term) -> bool {
@@ -237,27 +355,37 @@ fn simplify_core(term: &Term) -> Term {
                         Term::Lambda { vars, body } if vars.len() == 1 => {
                             let mut env = HashMap::new();
                             env.insert(vars[0].0.clone(), sargs[1].clone());
-                            simplify_core(&body.expand_lets(&env))
+                            simplify_core_opts(&body.expand_lets(&env), expand_store, expand_ite)
                         }
                         Term::App { op: sop, args: s_args, .. } if sop == "store" && s_args.len() == 3 => {
                             if s_args[1] == sargs[1] {
                                 s_args[2].clone()
-                            } else if has_lambda(&s_args[0]) {
-                                simplify_core(&Term::ite(
-                                    Term::eq(sargs[1].clone(), s_args[1].clone()),
-                                    s_args[2].clone(),
-                                    Term::app("select", vec![s_args[0].clone(), sargs[1].clone()]),
-                                ))
+                            } else if expand_store || has_lambda(&s_args[0]) {
+                                simplify_core_opts(
+                                    &Term::ite(
+                                        Term::eq(sargs[1].clone(), s_args[1].clone()),
+                                        s_args[2].clone(),
+                                        Term::app("select", vec![s_args[0].clone(), sargs[1].clone()]),
+                                    ),
+                                    expand_store,
+                                    expand_ite,
+                                )
                             } else {
                                 Term::app("select", sargs)
                             }
                         }
-                        Term::App { op: sop, args: s_args, .. } if sop == "ite" && s_args.len() == 3 && has_lambda(&sargs[0]) => {
-                            simplify_core(&Term::ite(
-                                s_args[0].clone(),
-                                Term::app("select", vec![s_args[1].clone(), sargs[1].clone()]),
-                                Term::app("select", vec![s_args[2].clone(), sargs[1].clone()]),
-                            ))
+                        Term::App { op: sop, args: s_args, .. }
+                            if sop == "ite" && s_args.len() == 3 && (expand_ite || has_lambda(&sargs[0])) =>
+                        {
+                            simplify_core_opts(
+                                &Term::ite(
+                                    s_args[0].clone(),
+                                    Term::app("select", vec![s_args[1].clone(), sargs[1].clone()]),
+                                    Term::app("select", vec![s_args[2].clone(), sargs[1].clone()]),
+                                ),
+                                expand_store,
+                                expand_ite,
+                            )
                         }
                         _ => Term::app("select", sargs),
                     }
@@ -270,6 +398,8 @@ fn simplify_core(term: &Term) -> Term {
                 _ => {
                     if let Some(folded) = fold_bv_op(op, indices, &sargs) {
                         folded
+                    } else if let Some(sym) = simplify_bv_symbolic(op, &sargs) {
+                        sym
                     } else if let Some(folded) = fold_fp_op(op, indices, &sargs) {
                         folded
                     } else {
@@ -280,6 +410,829 @@ fn simplify_core(term: &Term) -> Term {
         }
         other => other.clone(),
     }
+}
+
+fn simplify_bv_symbolic(op: &str, args: &[Term]) -> Option<Term> {
+    if args.len() != 2 {
+        return None;
+    }
+    let (a, b) = (&args[0], &args[1]);
+    if a == b {
+        return match op {
+            "bvule" | "bvuge" | "bvsle" | "bvsge" => Some(Term::Bool(true)),
+            "bvult" | "bvugt" | "bvslt" | "bvsgt" => Some(Term::Bool(false)),
+            "bvand" | "bvor" => Some(a.clone()),
+            _ => None,
+        };
+    }
+    match (op, a, b) {
+        ("bvule", Term::BitVec { val: 0, .. }, _) | ("bvuge", _, Term::BitVec { val: 0, .. }) => Some(Term::Bool(true)),
+        ("bvult", _, Term::BitVec { val: 0, .. }) | ("bvugt", Term::BitVec { val: 0, .. }, _) => Some(Term::Bool(false)),
+        ("bvule", _, Term::BitVec { val, width }) if (*val & bv_mask(*width)) == bv_mask(*width) => Some(Term::Bool(true)),
+        ("bvuge", Term::BitVec { val, width }, _) if (*val & bv_mask(*width)) == bv_mask(*width) => Some(Term::Bool(true)),
+        ("bvult", Term::BitVec { val, width }, _) if (*val & bv_mask(*width)) == bv_mask(*width) => Some(Term::Bool(false)),
+        ("bvugt", _, Term::BitVec { val, width }) if (*val & bv_mask(*width)) == bv_mask(*width) => Some(Term::Bool(false)),
+        ("bvadd", Term::BitVec { val: 0, .. }, x) | ("bvadd", x, Term::BitVec { val: 0, .. }) => Some(x.clone()),
+        ("bvsub", x, Term::BitVec { val: 0, .. }) => Some(x.clone()),
+        ("bvmul", Term::BitVec { val: 0, width }, _) | ("bvmul", _, Term::BitVec { val: 0, width }) => {
+            Some(Term::BitVec { val: 0, width: *width })
+        }
+        ("bvmul", Term::BitVec { val: 1, .. }, x) | ("bvmul", x, Term::BitVec { val: 1, .. }) => Some(x.clone()),
+        ("bvand", Term::BitVec { val: 0, width }, _) | ("bvand", _, Term::BitVec { val: 0, width }) => {
+            Some(Term::BitVec { val: 0, width: *width })
+        }
+        ("bvand", Term::BitVec { val, width }, x) | ("bvand", x, Term::BitVec { val, width })
+            if (*val & bv_mask(*width)) == bv_mask(*width) =>
+        {
+            Some(x.clone())
+        }
+        ("bvor", Term::BitVec { val: 0, .. }, x) | ("bvor", x, Term::BitVec { val: 0, .. }) => Some(x.clone()),
+        ("bvor", Term::BitVec { val, width }, _) | ("bvor", _, Term::BitVec { val, width })
+            if (*val & bv_mask(*width)) == bv_mask(*width) =>
+        {
+            Some(Term::BitVec { val: bv_mask(*width), width: *width })
+        }
+        ("bvxor", Term::BitVec { val: 0, .. }, x) | ("bvxor", x, Term::BitVec { val: 0, .. }) => Some(x.clone()),
+        _ => None,
+    }
+}
+
+fn is_ground_const(t: &Term) -> bool {
+    matches!(t, Term::Bool(_) | Term::Int(_) | Term::Real(_) | Term::BitVec { .. } | Term::Str(_))
+}
+
+fn term_size(t: &Term, cap: usize) -> usize {
+    match t {
+        Term::Bool(_) | Term::Int(_) | Term::Real(_) | Term::BitVec { .. } | Term::Str(_) | Term::Var(_) => 1,
+        Term::Annot { inner, .. } => term_size(inner, cap),
+        Term::ConstArray { val, .. } => 1 + term_size(val, cap.saturating_sub(1)),
+        Term::App { args, .. } => {
+            let mut s = 1usize;
+            for a in args {
+                s = s.saturating_add(term_size(a, cap.saturating_sub(s)));
+                if s > cap {
+                    return s;
+                }
+            }
+            s
+        }
+        _ => cap + 1,
+    }
+}
+
+fn term_has_var(t: &Term, target: &str) -> bool {
+    match t {
+        Term::Var(v) => v == target,
+        Term::Annot { inner, .. } => term_has_var(inner, target),
+        Term::ConstArray { val, .. } => term_has_var(val, target),
+        Term::App { args, .. } => args.iter().any(|a| term_has_var(a, target)),
+        _ => false,
+    }
+}
+
+fn term_has_any_var(t: &Term, targets: &FastSet<String>) -> bool {
+    if targets.is_empty() {
+        return false;
+    }
+    match t {
+        Term::Var(v) => targets.contains(v),
+        Term::Annot { inner, .. } => term_has_any_var(inner, targets),
+        Term::ConstArray { val, .. } => term_has_any_var(val, targets),
+        Term::App { args, .. } => args.iter().any(|a| term_has_any_var(a, targets)),
+        _ => false,
+    }
+}
+
+fn subst_chain(term: &Term, env: &FastMap<String, Term>, depth: usize) -> Term {
+    if env.is_empty() || depth > 32 {
+        return term.clone();
+    }
+    match term {
+        Term::Var(v) => match env.get(v) {
+            Some(rhs) => subst_chain(rhs, env, depth + 1),
+            None => term.clone(),
+        },
+        Term::Bool(_) | Term::Int(_) | Term::Real(_) | Term::BitVec { .. } | Term::Str(_) => term.clone(),
+        Term::Annot { inner, .. } => subst_chain(inner, env, depth),
+        Term::ConstArray { sort, val } => Term::ConstArray {
+            sort: sort.clone(),
+            val: Box::new(subst_chain(val, env, depth)),
+        },
+        Term::App { op, indices, args } => {
+            let mut changed = false;
+            let mut new_args = Vec::with_capacity(args.len());
+            for a in args {
+                let sa = subst_chain(a, env, depth);
+                if sa != *a {
+                    changed = true;
+                }
+                new_args.push(sa);
+            }
+            if !changed {
+                term.clone()
+            } else {
+                Term::App { op: op.clone(), indices: indices.clone(), args: new_args }
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn subst_fast(term: &Term, env: &FastMap<String, Term>) -> Term {
+    if env.is_empty() {
+        return term.clone();
+    }
+    match term {
+        Term::Var(v) => env.get(v).cloned().unwrap_or_else(|| term.clone()),
+        Term::Bool(_) | Term::Int(_) | Term::Real(_) | Term::BitVec { .. } | Term::Str(_) => term.clone(),
+        Term::Annot { inner, .. } => subst_fast(inner, env),
+        Term::ConstArray { sort, val } => Term::ConstArray {
+            sort: sort.clone(),
+            val: Box::new(subst_fast(val, env)),
+        },
+        Term::App { op, indices, args } => {
+            let mut changed = false;
+            let mut new_args = Vec::with_capacity(args.len());
+            for a in args {
+                let sa = subst_fast(a, env);
+                if sa != *a {
+                    changed = true;
+                }
+                new_args.push(sa);
+            }
+            if !changed {
+                term.clone()
+            } else {
+                Term::App { op: op.clone(), indices: indices.clone(), args: new_args }
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn collect_refs(term: &Term, out: &mut Vec<String>) {
+    match term {
+        Term::Var(v) => out.push(v.clone()),
+        Term::Annot { inner, .. } => collect_refs(inner, out),
+        Term::ConstArray { val, .. } => collect_refs(val, out),
+        Term::App { args, .. } => {
+            for a in args {
+                collect_refs(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expand_select_with_defs(
+    term: &Term,
+    def_map: &FastMap<String, Term>,
+    expand_store: bool,
+    expand_ite: bool,
+    depth: usize,
+) -> Term {
+    if depth > 16 {
+        return term.clone();
+    }
+    match term {
+        Term::Annot { inner, .. } => expand_select_with_defs(inner, def_map, expand_store, expand_ite, depth),
+        Term::App { op, indices, args } if op == "select" && args.len() == 2 => {
+            let arr = expand_select_with_defs(&args[0], def_map, expand_store, expand_ite, depth + 1);
+            let idx = expand_select_with_defs(&args[1], def_map, expand_store, expand_ite, depth + 1);
+            let resolved = match &arr {
+                Term::Var(v) => def_map.get(v).unwrap_or(&arr),
+                _ => &arr,
+            };
+            match resolved {
+                Term::ConstArray { val, .. } => (**val).clone(),
+                Term::App { op: sop, args: sargs, .. } if expand_store && sop == "store" && sargs.len() == 3 => {
+                    if sargs[1] == idx {
+                        sargs[2].clone()
+                    } else {
+                        let rest = expand_select_with_defs(
+                            &Term::app("select", vec![sargs[0].clone(), idx.clone()]),
+                            def_map,
+                            expand_store,
+                            expand_ite,
+                            depth + 1,
+                        );
+                        simplify_core_opts(&Term::ite(Term::eq(idx, sargs[1].clone()), sargs[2].clone(), rest), expand_store, expand_ite)
+                    }
+                }
+                Term::App { op: sop, args: sargs, .. } if expand_ite && sop == "ite" && sargs.len() == 3 => {
+                    let t_br = expand_select_with_defs(
+                        &Term::app("select", vec![sargs[1].clone(), idx.clone()]),
+                        def_map,
+                        expand_store,
+                        expand_ite,
+                        depth + 1,
+                    );
+                    let e_br = expand_select_with_defs(
+                        &Term::app("select", vec![sargs[2].clone(), idx]),
+                        def_map,
+                        expand_store,
+                        expand_ite,
+                        depth + 1,
+                    );
+                    simplify_core_opts(&Term::ite(sargs[0].clone(), t_br, e_br), expand_store, expand_ite)
+                }
+                _ => Term::App { op: op.clone(), indices: indices.clone(), args: vec![arr, idx] },
+            }
+        }
+        Term::App { op, indices, args } => Term::App {
+            op: op.clone(),
+            indices: indices.clone(),
+            args: args.iter().map(|a| expand_select_with_defs(a, def_map, expand_store, expand_ite, depth)).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn prune_unreachable_defs(asserts: &[Term], dag_defs: Vec<(String, Term)>) -> Vec<(String, Term)> {
+    if dag_defs.is_empty() {
+        return dag_defs;
+    }
+    let mut def_idx: FastMap<String, usize> = FastMap::default();
+    for (i, (name, _)) in dag_defs.iter().enumerate() {
+        def_idx.insert(name.clone(), i);
+    }
+    let mut visited = vec![false; dag_defs.len()];
+    let mut stack: Vec<String> = Vec::new();
+    for a in asserts {
+        collect_refs(a, &mut stack);
+    }
+    while let Some(v) = stack.pop() {
+        if let Some(&idx) = def_idx.get(&v) {
+            if !visited[idx] {
+                visited[idx] = true;
+                collect_refs(&dag_defs[idx].1, &mut stack);
+            }
+        }
+    }
+    dag_defs
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, d)| visited[i].then_some(d))
+        .collect()
+}
+
+fn diff_witness(expr: &Term, sort: &Sort) -> Option<Term> {
+    match sort {
+        Sort::Bool => Some(Term::not(expr.clone())),
+        Sort::Int => Some(Term::app("+", vec![expr.clone(), Term::Int(BigInt::one())])),
+        Sort::Real => Some(Term::app("+", vec![expr.clone(), Term::Real(BigRat::one())])),
+        Sort::BitVec(w) if *w >= 1 && *w <= 128 => {
+            Some(Term::app("bvadd", vec![expr.clone(), Term::BitVec { val: 1, width: *w }]))
+        }
+        _ => None,
+    }
+}
+
+fn rewrite_uncnstr(
+    term: &Term,
+    single_vars: &FastSet<String>,
+    sorts: &mut HashMap<String, Sort>,
+    fresh_id: &mut usize,
+    recon: &mut Vec<(String, Term)>,
+    eliminated: &mut FastSet<String>,
+) -> Term {
+    match term {
+        Term::App { op, indices, args } => {
+            if op == "=" && args.len() == 2 {
+                let target = match (&args[0], &args[1]) {
+                    (Term::Var(v), other) if single_vars.contains(v) && !eliminated.contains(v) && !term_has_var(other, v) => {
+                        Some((v.clone(), other.clone()))
+                    }
+                    (other, Term::Var(v)) if single_vars.contains(v) && !eliminated.contains(v) && !term_has_var(other, v) => {
+                        Some((v.clone(), other.clone()))
+                    }
+                    _ => None,
+                };
+                if let Some((v, other)) = target {
+                    if let Some(sort) = sorts.get(&v).cloned() {
+                        if let Some(diff) = diff_witness(&other, &sort) {
+                            let u = format!("__unc_{}", *fresh_id);
+                            *fresh_id += 1;
+                            sorts.insert(u.clone(), Sort::Bool);
+                            eliminated.insert(v.clone());
+                            recon.push((v, Term::ite(Term::Var(u.clone()), other, diff)));
+                            return Term::Var(u);
+                        }
+                    }
+                }
+            } else if args.len() == 2 && matches!(op.as_str(), "bvult" | "bvule" | "bvugt" | "bvuge") {
+                match (op.as_str(), &args[0], &args[1]) {
+                    ("bvult", Term::Var(v), Term::BitVec { val, width })
+                        if single_vars.contains(v) && !eliminated.contains(v) && (*val & bv_mask(*width)) > 0 =>
+                    {
+                        let u = format!("__unc_{}", *fresh_id);
+                        *fresh_id += 1;
+                        sorts.insert(u.clone(), Sort::Bool);
+                        eliminated.insert(v.clone());
+                        recon.push((
+                            v.clone(),
+                            Term::ite(
+                                Term::Var(u.clone()),
+                                Term::BitVec { val: 0, width: *width },
+                                Term::BitVec { val: *val, width: *width },
+                            ),
+                        ));
+                        return Term::Var(u);
+                    }
+                    ("bvule", Term::Var(v), Term::BitVec { val, width })
+                        if single_vars.contains(v) && !eliminated.contains(v) && (*val & bv_mask(*width)) < bv_mask(*width) =>
+                    {
+                        let u = format!("__unc_{}", *fresh_id);
+                        *fresh_id += 1;
+                        sorts.insert(u.clone(), Sort::Bool);
+                        eliminated.insert(v.clone());
+                        recon.push((
+                            v.clone(),
+                            Term::ite(
+                                Term::Var(u.clone()),
+                                Term::BitVec { val: 0, width: *width },
+                                Term::BitVec { val: bv_mask(*width), width: *width },
+                            ),
+                        ));
+                        return Term::Var(u);
+                    }
+                    ("bvult", Term::BitVec { val, width }, Term::Var(v))
+                        if single_vars.contains(v) && !eliminated.contains(v) && (*val & bv_mask(*width)) < bv_mask(*width) =>
+                    {
+                        let u = format!("__unc_{}", *fresh_id);
+                        *fresh_id += 1;
+                        sorts.insert(u.clone(), Sort::Bool);
+                        eliminated.insert(v.clone());
+                        recon.push((
+                            v.clone(),
+                            Term::ite(
+                                Term::Var(u.clone()),
+                                Term::BitVec { val: bv_mask(*width), width: *width },
+                                Term::BitVec { val: 0, width: *width },
+                            ),
+                        ));
+                        return Term::Var(u);
+                    }
+                    ("bvule", Term::BitVec { val, width }, Term::Var(v))
+                        if single_vars.contains(v) && !eliminated.contains(v) && (*val & bv_mask(*width)) > 0 =>
+                    {
+                        let u = format!("__unc_{}", *fresh_id);
+                        *fresh_id += 1;
+                        sorts.insert(u.clone(), Sort::Bool);
+                        eliminated.insert(v.clone());
+                        recon.push((
+                            v.clone(),
+                            Term::ite(
+                                Term::Var(u.clone()),
+                                Term::BitVec { val: *val, width: *width },
+                                Term::BitVec { val: 0, width: *width },
+                            ),
+                        ));
+                        return Term::Var(u);
+                    }
+                    _ => {}
+                }
+            }
+            let new_args = args
+                .iter()
+                .map(|a| rewrite_uncnstr(a, single_vars, sorts, fresh_id, recon, eliminated))
+                .collect();
+            Term::App { op: op.clone(), indices: indices.clone(), args: new_args }
+        }
+        other => other.clone(),
+    }
+}
+
+/// Applies tactic-requested preprocessing (`expand_select_*`, DAG `propagate-values`, `solve-eqs`,
+/// `elim-uncnstr`) with exact reverse-order model reconstruction for all eliminated variables.
+pub fn preprocess_goal(
+    orig_asserts: &[Term],
+    orig_dag_defs: &[(String, Term)],
+    sorts: &mut HashMap<String, Sort>,
+    datatypes: &HashMap<String, DatatypeDecl>,
+    flags: TacticFlags,
+) -> PreprocessResult {
+    let mut asserts: Vec<Term> = orig_asserts.to_vec();
+    let mut dag_defs: Vec<(String, Term)> = orig_dag_defs.to_vec();
+    let mut recon: Vec<(String, Term)> = Vec::new();
+    let mut changed = false;
+
+    let def_names: FastSet<String> = dag_defs.iter().map(|(n, _)| n.clone()).collect();
+    let simp = |t: &Term| {
+        let s = simplify_adt_and_strings(t, datatypes);
+        simplify_core_opts(&s, flags.expand_select_store, flags.expand_select_ite)
+    };
+
+    // 1. Expand array select-over-store / select-over-ite through `dag_defs`.
+    if flags.expand_select_store || flags.expand_select_ite {
+        let mut def_map: FastMap<String, Term> = FastMap::default();
+        for (n, b) in &dag_defs {
+            def_map.insert(n.clone(), b.clone());
+        }
+        for (_, body) in &mut dag_defs {
+            let expanded = expand_select_with_defs(body, &def_map, flags.expand_select_store, flags.expand_select_ite, 0);
+            let s = simp(&expanded);
+            if s != *body {
+                *body = s;
+                changed = true;
+            }
+        }
+        def_map.clear();
+        for (n, b) in &dag_defs {
+            def_map.insert(n.clone(), b.clone());
+        }
+        for a in &mut asserts {
+            let expanded = expand_select_with_defs(a, &def_map, flags.expand_select_store, flags.expand_select_ite, 0);
+            let s = simp(&expanded);
+            if s != *a {
+                *a = s;
+                changed = true;
+            }
+        }
+    }
+
+    // 2. DAG-aware fixed-point `propagate-values` (equisatisfiable top-down + bottom-up).
+    if flags.propagate_values || flags.solve_eqs {
+        let mut vals: FastMap<String, Term> = FastMap::default();
+        let mut def_expanded: FastSet<String> = FastSet::default();
+        let mut def_index: FastMap<String, usize> = FastMap::default();
+        for (i, (n, _)) in dag_defs.iter().enumerate() {
+            def_index.insert(n.clone(), i);
+        }
+
+        for _round in 0..8 {
+            let prev_vals = vals.len();
+            let mut extra_asserts: Vec<Term> = Vec::new();
+            let mut queue: Vec<Term> = Vec::new();
+            // Flatten top-level `and`s & `(not (or ...))`s into unit facts.
+            let mut work: Vec<Term> = std::mem::take(&mut asserts);
+            while let Some(a) = work.pop() {
+                let sa = simp(&subst_fast(&a, &vals));
+                match &sa {
+                    Term::Bool(false) => {
+                        return PreprocessResult {
+                            asserts: vec![Term::Bool(false)],
+                            dag_defs: Vec::new(),
+                            recon,
+                            changed: true,
+                        };
+                    }
+                    Term::Bool(true) => continue,
+                    Term::App { op, args, .. } if op == "and" => {
+                        for sub in args {
+                            work.push(sub.clone());
+                        }
+                        continue;
+                    }
+                    Term::App { op, args, .. } if op == "not" && args.len() == 1 => {
+                        if let Term::App { op: inner_op, args: inner_args, .. } = &args[0] {
+                            if inner_op == "or" {
+                                for sub in inner_args {
+                                    work.push(Term::not(sub.clone()));
+                                }
+                                continue;
+                            }
+                        }
+                        queue.push(sa);
+                    }
+                    _ => queue.push(sa),
+                }
+            }
+
+            let mut conflict = false;
+            let record_val = |name: String, val: Term, vals: &mut FastMap<String, Term>| -> bool {
+                if let Some(prev) = vals.get(&name) {
+                    if *prev != val {
+                        return false;
+                    }
+                } else {
+                    vals.insert(name, val);
+                }
+                true
+            };
+
+            let mut kept_asserts: Vec<Term> = Vec::with_capacity(queue.len());
+            for a in queue {
+                match &a {
+                    Term::Var(v) => {
+                        if !record_val(v.clone(), Term::Bool(true), &mut vals) {
+                            conflict = true;
+                            break;
+                        }
+                        if let Some(&idx) = def_index.get(v) {
+                            if def_expanded.insert(v.clone()) {
+                                extra_asserts.push(dag_defs[idx].1.clone());
+                            }
+                        }
+                        changed = true;
+                    }
+                    Term::App { op, args, .. } if op == "not" && args.len() == 1 => {
+                        if let Term::Var(v) = &args[0] {
+                            if !record_val(v.clone(), Term::Bool(false), &mut vals) {
+                                conflict = true;
+                                break;
+                            }
+                            if let Some(&idx) = def_index.get(v) {
+                                if def_expanded.insert(v.clone()) {
+                                    extra_asserts.push(Term::not(dag_defs[idx].1.clone()));
+                                }
+                            }
+                            changed = true;
+                        } else {
+                            kept_asserts.push(a);
+                        }
+                    }
+                    Term::App { op, args, .. } if op == "=" && args.len() == 2 => {
+                        let bound = match (&args[0], &args[1]) {
+                            (Term::Var(v), c) if is_ground_const(c) => Some((v.clone(), c.clone())),
+                            (c, Term::Var(v)) if is_ground_const(c) => Some((v.clone(), c.clone())),
+                            _ => None,
+                        };
+                        if let Some((v, c)) = bound {
+                            if !record_val(v.clone(), c.clone(), &mut vals) {
+                                conflict = true;
+                                break;
+                            }
+                            if let Some(&idx) = def_index.get(&v) {
+                                if def_expanded.insert(v.clone()) {
+                                    extra_asserts.push(Term::eq(dag_defs[idx].1.clone(), c));
+                                }
+                            }
+                            changed = true;
+                        } else {
+                            kept_asserts.push(a);
+                        }
+                    }
+                    _ => kept_asserts.push(a),
+                }
+            }
+            if conflict {
+                return PreprocessResult {
+                    asserts: vec![Term::Bool(false)],
+                    dag_defs: Vec::new(),
+                    recon,
+                    changed: true,
+                };
+            }
+            kept_asserts.extend(extra_asserts);
+            asserts = kept_asserts;
+
+            // Bottom-up simplify `dag_defs` under `vals` (skip when nothing changed).
+            if !vals.is_empty() {
+                for (name, body) in &mut dag_defs {
+                    if vals.contains_key(name) {
+                        continue;
+                    }
+                    let nb = simp(&subst_fast(body, &vals));
+                    if nb != *body {
+                        *body = nb;
+                        changed = true;
+                    }
+                    if is_ground_const(body) {
+                        if !record_val(name.clone(), body.clone(), &mut vals) {
+                            return PreprocessResult {
+                                asserts: vec![Term::Bool(false)],
+                                dag_defs: Vec::new(),
+                                recon,
+                                changed: true,
+                            };
+                        }
+                        def_expanded.insert(name.clone());
+                    }
+                }
+            }
+
+            if vals.len() == prev_vals && !asserts.iter().any(|a| matches!(a, Term::Var(_) | Term::Bool(false))) {
+                break;
+            }
+        }
+
+        // Record eliminated `declare-const` values for model reconstruction.
+        for (name, val) in &vals {
+            if !def_names.contains(name) {
+                recon.push((name.clone(), val.clone()));
+            }
+        }
+        // Final substitution pass & drop constant-folded `dag_defs`.
+        if !vals.is_empty() {
+            let mut next_asserts = Vec::with_capacity(asserts.len());
+            for a in asserts {
+                let sa = simp(&subst_fast(&a, &vals));
+                if matches!(sa, Term::Bool(false)) {
+                    return PreprocessResult {
+                        asserts: vec![Term::Bool(false)],
+                        dag_defs: Vec::new(),
+                        recon,
+                        changed: true,
+                    };
+                }
+                if !matches!(sa, Term::Bool(true)) {
+                    next_asserts.push(sa);
+                }
+            }
+            asserts = next_asserts;
+            dag_defs.retain(|(name, _)| !vals.contains_key(name));
+            for (_, body) in &mut dag_defs {
+                *body = simp(&subst_fast(body, &vals));
+            }
+        }
+    }
+
+    // 3. Acyclic `solve-eqs` on top-level `(= var rhs)` where `rhs` is compact.
+    //    Uses transitive `subst_chain` and forbids `def_names` in `rhs` so `eq_subst` is
+    //    provably acyclic and never creates circular definitions through `dag_defs`.
+    if flags.solve_eqs {
+        let is_scalar = |v: &str| {
+            matches!(
+                sorts.get(v),
+                Some(Sort::Bool | Sort::Int | Sort::Real | Sort::BitVec(_) | Sort::String)
+            )
+        };
+        let mut eq_subst: FastMap<String, Term> = FastMap::default();
+        let mut eq_order: Vec<(String, Term)> = Vec::new();
+        let mut next_asserts: Vec<Term> = Vec::with_capacity(asserts.len());
+        for a in asserts {
+            let cur = if eq_subst.is_empty() { a } else { simp(&subst_chain(&a, &eq_subst, 0)) };
+            if matches!(cur, Term::Bool(false)) {
+                return PreprocessResult {
+                    asserts: vec![Term::Bool(false)],
+                    dag_defs: Vec::new(),
+                    recon,
+                    changed: true,
+                };
+            }
+            if matches!(cur, Term::Bool(true)) {
+                changed = true;
+                continue;
+            }
+            if let Term::App { op, args, .. } = &cur {
+                if op == "=" && args.len() == 2 {
+                    let cand = match (&args[0], &args[1]) {
+                        (Term::Var(v), rhs)
+                            if !def_names.contains(v)
+                                && !eq_subst.contains_key(v)
+                                && is_scalar(v)
+                                && !term_has_var(rhs, v)
+                                && !term_has_any_var(rhs, &def_names)
+                                && term_size(rhs, 12) <= 12 =>
+                        {
+                            Some((v.clone(), rhs.clone()))
+                        }
+                        (lhs, Term::Var(v))
+                            if !def_names.contains(v)
+                                && !eq_subst.contains_key(v)
+                                && is_scalar(v)
+                                && !term_has_var(lhs, v)
+                                && !term_has_any_var(lhs, &def_names)
+                                && term_size(lhs, 12) <= 12 =>
+                        {
+                            Some((v.clone(), lhs.clone()))
+                        }
+                        _ => None,
+                    };
+                    if let Some((v, rhs)) = cand {
+                        eq_subst.insert(v.clone(), rhs.clone());
+                        eq_order.push((v, rhs));
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            next_asserts.push(cur);
+        }
+        asserts = next_asserts;
+        if !eq_subst.is_empty() {
+            for a in &mut asserts {
+                *a = simp(&subst_chain(a, &eq_subst, 0));
+                if matches!(a, Term::Bool(false)) {
+                    return PreprocessResult {
+                        asserts: vec![Term::Bool(false)],
+                        dag_defs: Vec::new(),
+                        recon,
+                        changed: true,
+                    };
+                }
+            }
+            asserts.retain(|a| !matches!(a, Term::Bool(true)));
+            for (_, body) in &mut dag_defs {
+                *body = simp(&subst_chain(body, &eq_subst, 0));
+            }
+            recon.extend(eq_order);
+        }
+    }
+
+    // Dead-code elimination of unreachable `dag_defs`.
+    let before_defs = dag_defs.len();
+    dag_defs = prune_unreachable_defs(&asserts, dag_defs);
+    if dag_defs.len() != before_defs {
+        changed = true;
+    }
+
+    // 4. `elim-uncnstr`: drop/abstract single-occurrence `declare-const` variables (DAG-multiplicity aware).
+    if flags.elim_uncnstr {
+        let mut def_ref_count: FastMap<String, usize> = FastMap::default();
+        let mut refs = Vec::new();
+        for a in &asserts {
+            refs.clear();
+            collect_refs(a, &mut refs);
+            for r in &refs {
+                *def_ref_count.entry(r.clone()).or_insert(0) += 1;
+            }
+        }
+        for (_, body) in &dag_defs {
+            refs.clear();
+            collect_refs(body, &mut refs);
+            for r in &refs {
+                *def_ref_count.entry(r.clone()).or_insert(0) += 1;
+            }
+        }
+        // Only treat a `declare-const` as occurring once if its total count across asserts + defs is 1
+        // AND if it appears inside a `dag_def`, that `dag_def` (and all ancestors) is referenced at most once.
+        let mut multi_defs: FastSet<String> = FastSet::default();
+        for (name, _) in &dag_defs {
+            if def_ref_count.get(name).copied().unwrap_or(0) > 1 {
+                multi_defs.insert(name.clone());
+            }
+        }
+        // Propagate multi-referenced status downward through `dag_defs`.
+        loop {
+            let prev = multi_defs.len();
+            for (name, body) in &dag_defs {
+                if multi_defs.contains(name) {
+                    refs.clear();
+                    collect_refs(body, &mut refs);
+                    for r in &refs {
+                        if def_names.contains(r) {
+                            multi_defs.insert(r.clone());
+                        }
+                    }
+                }
+            }
+            if multi_defs.len() == prev {
+                break;
+            }
+        }
+        let mut banned_in_multi: FastSet<String> = FastSet::default();
+        for (name, body) in &dag_defs {
+            if multi_defs.contains(name) {
+                refs.clear();
+                collect_refs(body, &mut refs);
+                for r in &refs {
+                    banned_in_multi.insert(r.clone());
+                }
+            }
+        }
+        let mut single_vars: FastSet<String> = FastSet::default();
+        for (v, &cnt) in &def_ref_count {
+            if cnt == 1 && !def_names.contains(v) && !banned_in_multi.contains(v) {
+                single_vars.insert(v.clone());
+            }
+        }
+
+        if !single_vars.is_empty() {
+            let mut fresh_id = 0usize;
+            let mut eliminated: FastSet<String> = FastSet::default();
+            for a in &mut asserts {
+                // Top-level `(= v e)` where `v` occurs nowhere else is trivially satisfiable!
+                if let Term::App { op, args, .. } = a {
+                    if op == "=" && args.len() == 2 {
+                        let top_elim = match (&args[0], &args[1]) {
+                            (Term::Var(v), e) if single_vars.contains(v) && !eliminated.contains(v) && !term_has_var(e, v) => {
+                                Some((v.clone(), e.clone()))
+                            }
+                            (e, Term::Var(v)) if single_vars.contains(v) && !eliminated.contains(v) && !term_has_var(e, v) => {
+                                Some((v.clone(), e.clone()))
+                            }
+                            _ => None,
+                        };
+                        if let Some((v, e)) = top_elim {
+                            eliminated.insert(v.clone());
+                            recon.push((v, e));
+                            *a = Term::Bool(true);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                let rewritten = rewrite_uncnstr(a, &single_vars, sorts, &mut fresh_id, &mut recon, &mut eliminated);
+                if rewritten != *a {
+                    *a = simp(&rewritten);
+                    changed = true;
+                }
+            }
+            for (_, body) in &mut dag_defs {
+                let rewritten = rewrite_uncnstr(body, &single_vars, sorts, &mut fresh_id, &mut recon, &mut eliminated);
+                if rewritten != *body {
+                    *body = simp(&rewritten);
+                    changed = true;
+                }
+            }
+            asserts.retain(|a| !matches!(a, Term::Bool(true)));
+            dag_defs = prune_unreachable_defs(&asserts, dag_defs);
+        }
+    }
+
+    PreprocessResult { asserts, dag_defs, recon, changed }
 }
 
 fn bv_mask(w: u32) -> u128 {

@@ -1455,3 +1455,39 @@ fn integers_are_what_trying_them_all_says() {
     let (sat, unknown) = (expected.iter().filter(|e| **e == "sat").count(), said.iter().filter(|s| **s == "unknown").count());
     assert!(sat * 5 > said.len() && sat * 5 < said.len() * 4 && unknown * 20 < said.len(), "too few to mean anything: {sat} sat, {unknown} unknown of {count}");
 }
+
+#[test]
+fn tactics_solve_eqs_handles_chains_and_dag_def_cycles() {
+    // 1. Chained equalities `(P a) /\ a = b /\ b = c /\ not (P c)` must stay unsat under `solve-eqs`.
+    // 2. A `define-fun` DAG node `d1 = v + 1` equated with `v` (`v = d1`) must stay unsat and never cycle.
+    // 3. Modified `define-fun` Array bodies must still register as BV DAG definitions without falling back.
+    let out = run_z3_dg(
+        "(push)
+(declare-const a (_ BitVec 8))
+(declare-const b (_ BitVec 8))
+(declare-const c (_ BitVec 8))
+(assert (bvult a #x10))
+(assert (= a b))
+(assert (= b c))
+(assert (not (bvult c #x10)))
+(check-sat-using (then simplify propagate-values solve-eqs elim-uncnstr bit-blast sat))
+(pop)
+(push)
+(declare-const v (_ BitVec 8))
+(define-fun d1 () (_ BitVec 8) (bvadd v #x01))
+(assert (= v d1))
+(check-sat-using (then simplify propagate-values solve-eqs elim-uncnstr bit-blast sat))
+(pop)
+(push)
+(declare-const k (_ BitVec 8))
+(declare-const arr (Array (_ BitVec 8) (_ BitVec 8)))
+(define-fun arr2 () (Array (_ BitVec 8) (_ BitVec 8)) (store arr k #x2a))
+(assert (= k #x03))
+(assert (= (select arr2 #x03) #x2a))
+(check-sat-using (then simplify propagate-values solve-eqs elim-uncnstr bit-blast sat))
+(get-value (k))
+(pop)
+",
+    );
+    assert_eq!(out.lines().collect::<Vec<_>>(), ["unsat", "unsat", "sat", "((k #x03))"], "{out}");
+}

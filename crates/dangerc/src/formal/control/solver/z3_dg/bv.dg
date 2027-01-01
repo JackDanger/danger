@@ -24,7 +24,7 @@ spec BvArraySoundness {
 expect [] spec BvArraySoundness => pass;
 
 use super::sat::{Lit, Sat};
-use super::smt2::{Index, Sort, Term, TermArena, TermId};
+use super::smt2::{FastMap, FastSet, Index, Sort, Term, TermArena, TermId};
 use std::collections::HashMap;
 
 const YES: Lit = 0;
@@ -58,41 +58,22 @@ impl ArrVal {
     }
 }
 
-type ReadEntry = (Vec<Lit>, Vec<Lit>);
+type LitPair = (Vec<Lit>, Vec<Lit>);
 type ViolatedRead = (Vec<Lit>, Vec<Lit>, Vec<Lit>, Vec<Lit>);
 pub type BvModel = HashMap<String, (Sort, u128)>;
 
-/// Fast non-cryptographic FxHash for high-frequency gate & term hash tables (zero dependencies).
-#[derive(Clone, Default)]
-struct FastBuildHasher;
-
-struct FastHasher(u64);
-
-impl std::hash::BuildHasher for FastBuildHasher {
-    type Hasher = FastHasher;
-    fn build_hasher(&self) -> Self::Hasher {
-        FastHasher(0)
-    }
+/// Deferred wide symbolic division `(a / b, a % b)` resolved lazily via CEGAR:
+/// starts with tiny exact algebraic axioms and bit-blasts only if violated in a SAT model.
+struct PendingDiv {
+    a: Vec<Lit>,
+    b: Vec<Lit>,
+    q: Vec<Lit>,
+    r: Vec<Lit>,
+    point_lemmas: u8,
+    blasted: bool,
+    unconditional: bool,
+    last_guard: Option<Lit>,
 }
-
-impl std::hash::Hasher for FastHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-    }
-    fn write_u32(&mut self, i: u32) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
-type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
 
 /// Exact linear polynomial in the wrapping ring Z / 2^width Z: `constant + sum(coeff * var)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,7 +133,7 @@ pub struct BvSolver {
     pub sat: Sat,
     vars: HashMap<String, (Sort, Vec<Lit>)>,
     arrays: HashMap<String, ArrVal>,
-    reads: std::collections::BTreeMap<u64, Vec<ReadEntry>>,
+    reads: std::collections::BTreeMap<u64, Vec<LitPair>>,
     arr_eqs: Vec<(Lit, ArrVal, ArrVal)>,
     propagated_eq_idx: std::collections::HashSet<(usize, Vec<Lit>)>,
     lin_defs: HashMap<String, BvLin>,
@@ -160,11 +141,17 @@ pub struct BvSolver {
     xors: FastMap<(Lit, Lit), Lit>,
     ites: FastMap<(Lit, Lit, Lit), Lit>,
     mosts: FastMap<(Lit, Lit, Lit), Lit>,
+    div_cache: FastMap<LitPair, usize>,
+    pending_divs: Vec<PendingDiv>,
+    div_exact_cache: FastMap<LitPair, LitPair>,
+    lazy_div: bool,
+    active_guard: Option<Lit>,
+    delta_term_keys: Vec<TermId>,
     arena: TermArena,
     term_cache: FastMap<TermId, Vec<Lit>>,
     fixed_bits: HashMap<String, (u128, u128)>,
     def_terms: HashMap<String, Term>,
-    def_in_progress: std::collections::HashSet<String>,
+    def_in_progress: FastSet<String>,
     next_arr_id: u64,
 }
 
@@ -201,11 +188,17 @@ impl BvSolver {
             xors: FastMap::default(),
             ites: FastMap::default(),
             mosts: FastMap::default(),
+            div_cache: FastMap::default(),
+            pending_divs: Vec::new(),
+            div_exact_cache: FastMap::default(),
+            lazy_div: true,
+            active_guard: None,
+            delta_term_keys: Vec::new(),
             arena: TermArena::new(),
             term_cache: FastMap::default(),
             fixed_bits: HashMap::new(),
             def_terms: HashMap::new(),
-            def_in_progress: std::collections::HashSet::new(),
+            def_in_progress: FastSet::default(),
             next_arr_id: 1,
         }
     }
@@ -226,6 +219,25 @@ impl BvSolver {
 
     pub fn has_def(&self, name: &str) -> bool {
         self.def_terms.contains_key(name)
+    }
+
+    pub fn set_lazy_div(&mut self, lazy: bool) {
+        self.lazy_div = lazy;
+    }
+
+    /// Marks the start of an incremental delta push-frame guarded by `act` so delta-only
+    /// `term_cache` entries and lazy `PendingDiv`s do not leak into subsequent queries after pop.
+    pub fn begin_delta(&mut self, act: Lit) {
+        self.active_guard = Some(act);
+        self.delta_term_keys.clear();
+    }
+
+    /// Cleans up delta-only `term_cache` entries at the end of an incremental push-frame.
+    pub fn end_delta(&mut self) {
+        self.active_guard = None;
+        for tid in self.delta_term_keys.drain(..) {
+            self.term_cache.remove(&tid);
+        }
     }
 
     /// Pre-scans top-level assertions to pin provably constant upper/lower bits of BV variables
@@ -470,6 +482,15 @@ impl BvSolver {
                     }
                     return Ok(());
                 }
+                if self.should_push_ite(&args[0], &args[1]) {
+                    let l = self.encode_eq_ite(&args[0], &args[1], sorts, 0)?;
+                    if let Some(g) = act {
+                        self.sat.add(&[g ^ 1, l]);
+                    } else {
+                        self.sat.add(&[l]);
+                    }
+                    return Ok(());
+                }
                 let a_bits = self.encode_bits(&args[0], sorts)?;
                 let b_bits = self.encode_bits(&args[1], sorts)?;
                 if a_bits.len() == 1 && b_bits.len() == 1 {
@@ -505,7 +526,7 @@ impl BvSolver {
 
     /// Emits Ackermann congruence axioms for all array reads (skipping provably distinct indices).
     pub fn emit_array_axioms(&mut self) {
-        let mut all: Vec<(u64, Vec<ReadEntry>)> = std::mem::take(&mut self.reads).into_iter().collect();
+        let mut all: Vec<(u64, Vec<LitPair>)> = std::mem::take(&mut self.reads).into_iter().collect();
         all.sort_by_key(|(id, _)| *id);
         for (_, reads) in &all {
             for (k, (i, v)) in reads.iter().enumerate() {
@@ -550,6 +571,9 @@ impl BvSolver {
                         }
                     }
                     if !self.arr_eqs.is_empty() && self.refine_array_eqs() {
+                        continue;
+                    }
+                    if !self.pending_divs.is_empty() && self.refine_pending_divs() {
                         continue;
                     }
                     let mut model = HashMap::new();
@@ -792,6 +816,9 @@ impl BvSolver {
                 if let Some(poly) = self.lin_defs.get(name) {
                     return Some(poly.clone());
                 }
+                if let Some(def_body) = self.def_terms.get(name) {
+                    return self.eval_bv_lin(def_body, sorts, depth + 1);
+                }
                 if let Some(Sort::BitVec(w)) = sorts.get(name) {
                     if *w > 0 && *w <= 128 {
                         return Some(BvLin::from_var(name.clone(), *w));
@@ -907,9 +934,230 @@ impl BvSolver {
             }
             let res = self.encode_bits_inner(term, sorts)?;
             self.term_cache.insert(tid, res.clone());
+            if self.active_guard.is_some() {
+                self.delta_term_keys.push(tid);
+            }
             return Ok(res);
         }
         self.encode_bits_inner(term, sorts)
+    }
+
+    fn resolve_ite<'a>(&'a self, mut term: &'a Term) -> Option<(&'a Term, &'a Term, &'a Term)> {
+        let mut hops = 0usize;
+        while hops < 8 {
+            match term {
+                Term::Annot { inner, .. } => term = inner,
+                Term::Var(name) => {
+                    term = self.def_terms.get(name)?;
+                    hops += 1;
+                }
+                Term::App { op, args, .. } if op == "ite" && args.len() == 3 => {
+                    return Some((&args[0], &args[1], &args[2]));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn collect_ite_leaves(&self, term: &Term, depth: usize, leaves: &mut Vec<Term>) -> bool {
+        if depth > 16 || leaves.len() > 3 {
+            return false;
+        }
+        if let Some((_, t, e)) = self.resolve_ite(term) {
+            return self.collect_ite_leaves(t, depth + 1, leaves)
+                && self.collect_ite_leaves(e, depth + 1, leaves);
+        }
+        if !leaves.contains(term) {
+            leaves.push(term.clone());
+        }
+        leaves.len() <= 3
+    }
+
+    fn should_push_ite(&self, a: &Term, b: &Term) -> bool {
+        if self.resolve_ite(a).is_some() {
+            let mut leaves = Vec::with_capacity(4);
+            if self.collect_ite_leaves(a, 0, &mut leaves) {
+                return true;
+            }
+        }
+        if self.resolve_ite(b).is_some() {
+            let mut leaves = Vec::with_capacity(4);
+            if self.collect_ite_leaves(b, 0, &mut leaves) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn encode_eq_ite(&mut self, a: &Term, b: &Term, sorts: &HashMap<String, Sort>, depth: usize) -> Result<Lit, String> {
+        if a == b {
+            return Ok(YES);
+        }
+        let ia = self.arena.intern(a);
+        let ib = self.arena.intern(b);
+        let eq_key = if ia <= ib {
+            Term::eq(a.clone(), b.clone())
+        } else {
+            Term::eq(b.clone(), a.clone())
+        };
+        let tid = self.arena.intern(&eq_key);
+        if let Some(cached) = self.term_cache.get(&tid) {
+            if let Some(&l) = cached.first() {
+                return Ok(l);
+            }
+        }
+        let lit = if depth < 16 {
+            if let Some((c, t, e)) = self.resolve_ite(a).map(|(c, t, e)| (c.clone(), t.clone(), e.clone())) {
+                let mut leaves = Vec::with_capacity(4);
+                if self.collect_ite_leaves(a, 0, &mut leaves) {
+                    let cl = self.encode_bool(&c, sorts)?;
+                    if cl == YES {
+                        self.encode_eq_ite(&t, b, sorts, depth + 1)?
+                    } else if cl == NO {
+                        self.encode_eq_ite(&e, b, sorts, depth + 1)?
+                    } else {
+                        let tl = self.encode_eq_ite(&t, b, sorts, depth + 1)?;
+                        let el = self.encode_eq_ite(&e, b, sorts, depth + 1)?;
+                        self.choice(cl, tl, el)
+                    }
+                } else {
+                    let ab = self.encode_bits(a, sorts)?;
+                    let bb = self.encode_bits(b, sorts)?;
+                    self.same(&ab, &bb)
+                }
+            } else if let Some((c, t, e)) = self.resolve_ite(b).map(|(c, t, e)| (c.clone(), t.clone(), e.clone())) {
+                let mut leaves = Vec::with_capacity(4);
+                if self.collect_ite_leaves(b, 0, &mut leaves) {
+                    let cl = self.encode_bool(&c, sorts)?;
+                    if cl == YES {
+                        self.encode_eq_ite(a, &t, sorts, depth + 1)?
+                    } else if cl == NO {
+                        self.encode_eq_ite(a, &e, sorts, depth + 1)?
+                    } else {
+                        let tl = self.encode_eq_ite(a, &t, sorts, depth + 1)?;
+                        let el = self.encode_eq_ite(a, &e, sorts, depth + 1)?;
+                        self.choice(cl, tl, el)
+                    }
+                } else {
+                    let ab = self.encode_bits(a, sorts)?;
+                    let bb = self.encode_bits(b, sorts)?;
+                    self.same(&ab, &bb)
+                }
+            } else {
+                let ab = self.encode_bits(a, sorts)?;
+                let bb = self.encode_bits(b, sorts)?;
+                self.same(&ab, &bb)
+            }
+        } else {
+            let ab = self.encode_bits(a, sorts)?;
+            let bb = self.encode_bits(b, sorts)?;
+            self.same(&ab, &bb)
+        };
+        self.term_cache.insert(tid, vec![lit]);
+        if self.active_guard.is_some() {
+            self.delta_term_keys.push(tid);
+        }
+        Ok(lit)
+    }
+
+    fn encode_cmp_ite(
+        &mut self,
+        op: &str,
+        a: &Term,
+        b: &Term,
+        sorts: &HashMap<String, Sort>,
+        depth: usize,
+    ) -> Result<Lit, String> {
+        if a == b {
+            return Ok(match op {
+                "bvule" | "bvuge" | "bvsle" | "bvsge" => YES,
+                _ => NO,
+            });
+        }
+        let cmp_key = Term::app(op, vec![a.clone(), b.clone()]);
+        let tid = self.arena.intern(&cmp_key);
+        if let Some(cached) = self.term_cache.get(&tid) {
+            if let Some(&l) = cached.first() {
+                return Ok(l);
+            }
+        }
+        let lit = if depth < 16 && self.should_push_ite(a, b) {
+            if let Some((c, t, e)) = self.resolve_ite(a).map(|(c, t, e)| (c.clone(), t.clone(), e.clone())) {
+                let mut leaves = Vec::with_capacity(4);
+                if self.collect_ite_leaves(a, 0, &mut leaves) {
+                    let cl = self.encode_bool(&c, sorts)?;
+                    if cl == YES {
+                        self.encode_cmp_ite(op, &t, b, sorts, depth + 1)?
+                    } else if cl == NO {
+                        self.encode_cmp_ite(op, &e, b, sorts, depth + 1)?
+                    } else {
+                        let tl = self.encode_cmp_ite(op, &t, b, sorts, depth + 1)?;
+                        let el = self.encode_cmp_ite(op, &e, b, sorts, depth + 1)?;
+                        self.choice(cl, tl, el)
+                    }
+                } else {
+                    self.encode_cmp_leaf(op, a, b, sorts)?
+                }
+            } else if let Some((c, t, e)) = self.resolve_ite(b).map(|(c, t, e)| (c.clone(), t.clone(), e.clone())) {
+                let mut leaves = Vec::with_capacity(4);
+                if self.collect_ite_leaves(b, 0, &mut leaves) {
+                    let cl = self.encode_bool(&c, sorts)?;
+                    if cl == YES {
+                        self.encode_cmp_ite(op, a, &t, sorts, depth + 1)?
+                    } else if cl == NO {
+                        self.encode_cmp_ite(op, a, &e, sorts, depth + 1)?
+                    } else {
+                        let tl = self.encode_cmp_ite(op, a, &t, sorts, depth + 1)?;
+                        let el = self.encode_cmp_ite(op, a, &e, sorts, depth + 1)?;
+                        self.choice(cl, tl, el)
+                    }
+                } else {
+                    self.encode_cmp_leaf(op, a, b, sorts)?
+                }
+            } else {
+                self.encode_cmp_leaf(op, a, b, sorts)?
+            }
+        } else {
+            self.encode_cmp_leaf(op, a, b, sorts)?
+        };
+        self.term_cache.insert(tid, vec![lit]);
+        if self.active_guard.is_some() {
+            self.delta_term_keys.push(tid);
+        }
+        Ok(lit)
+    }
+
+    fn encode_cmp_leaf(&mut self, op: &str, a: &Term, b: &Term, sorts: &HashMap<String, Sort>) -> Result<Lit, String> {
+        let mut ab = self.encode_bits(a, sorts)?;
+        let mut bb = self.encode_bits(b, sorts)?;
+        match op {
+            "bvult" => Ok(self.less(&ab, &bb)),
+            "bvugt" => Ok(self.less(&bb, &ab)),
+            "bvule" => Ok(self.less(&bb, &ab) ^ 1),
+            "bvuge" => Ok(self.less(&ab, &bb) ^ 1),
+            "bvslt" => {
+                *ab.last_mut().unwrap() ^= 1;
+                *bb.last_mut().unwrap() ^= 1;
+                Ok(self.less(&ab, &bb))
+            }
+            "bvsgt" => {
+                *ab.last_mut().unwrap() ^= 1;
+                *bb.last_mut().unwrap() ^= 1;
+                Ok(self.less(&bb, &ab))
+            }
+            "bvsle" => {
+                *ab.last_mut().unwrap() ^= 1;
+                *bb.last_mut().unwrap() ^= 1;
+                Ok(self.less(&bb, &ab) ^ 1)
+            }
+            "bvsge" => {
+                *ab.last_mut().unwrap() ^= 1;
+                *bb.last_mut().unwrap() ^= 1;
+                Ok(self.less(&ab, &bb) ^ 1)
+            }
+            _ => Err(format!("unknown cmp op: {op}")),
+        }
     }
 
     fn encode_bits_inner(&mut self, term: &Term, sorts: &HashMap<String, Sort>) -> Result<Vec<Lit>, String> {
@@ -942,14 +1190,26 @@ impl BvSolver {
                 "and" => {
                     let mut ls = Vec::with_capacity(args.len());
                     for a in args {
-                        ls.push(self.encode_bool(a, sorts)?);
+                        let l = self.encode_bool(a, sorts)?;
+                        if l == NO {
+                            return Ok(vec![NO]);
+                        }
+                        if l != YES {
+                            ls.push(l);
+                        }
                     }
                     Ok(vec![self.all(ls)])
                 }
                 "or" => {
                     let mut ls = Vec::with_capacity(args.len());
                     for a in args {
-                        ls.push(self.encode_bool(a, sorts)? ^ 1);
+                        let l = self.encode_bool(a, sorts)?;
+                        if l == YES {
+                            return Ok(vec![YES]);
+                        }
+                        if l != NO {
+                            ls.push(l ^ 1);
+                        }
                     }
                     Ok(vec![self.all(ls) ^ 1])
                 }
@@ -970,9 +1230,12 @@ impl BvSolver {
                     Ok(vec![rhs])
                 }
                 "=" if args.len() >= 2 => {
-                    if args.len() == 2 && !self.lin_defs.is_empty() {
+                    if args.len() == 2 && args[0] == args[1] {
+                        return Ok(vec![YES]);
+                    }
+                    if args.len() == 2 {
                         let involves_lin = |t: &Term| match t {
-                            Term::Var(v) => self.lin_defs.contains_key(v),
+                            Term::Var(v) => self.lin_defs.contains_key(v) || self.def_terms.contains_key(v),
                             Term::App { op, .. } => matches!(op.as_str(), "bvadd" | "bvsub" | "bvneg" | "bvmul" | "bvshl"),
                             _ => false,
                         };
@@ -986,6 +1249,9 @@ impl BvSolver {
                     }
                     if let (Ok(arr_a), Ok(arr_b)) = (self.encode_array(&args[0], sorts), self.encode_array(&args[1], sorts)) {
                         return Ok(vec![self.array_eq(&arr_a, &arr_b)?]);
+                    }
+                    if args.len() == 2 && self.should_push_ite(&args[0], &args[1]) {
+                        return Ok(vec![self.encode_eq_ite(&args[0], &args[1], sorts, 0)?]);
                     }
                     let mut eqs = Vec::with_capacity(args.len() - 1);
                     let first = self.encode_bits(&args[0], sorts)?;
@@ -1015,6 +1281,12 @@ impl BvSolver {
                 }
                 "ite" if args.len() == 3 => {
                     let c = self.encode_bool(&args[0], sorts)?;
+                    if c == YES {
+                        return self.encode_bits(&args[1], sorts);
+                    }
+                    if c == NO {
+                        return self.encode_bits(&args[2], sorts);
+                    }
                     let a = self.encode_bits(&args[1], sorts)?;
                     let b = self.encode_bits(&args[2], sorts)?;
                     Ok(a.iter().zip(&b).map(|(&x, &y)| self.choice(c, x, y)).collect())
@@ -1239,53 +1511,11 @@ impl BvSolver {
                     let b = self.encode_bits(&args[1], sorts)?;
                     Ok(self.shift(&a, &b, ShiftKind::ARight))
                 }
-                "bvult" if args.len() == 2 => {
-                    let a = self.encode_bits(&args[0], sorts)?;
-                    let b = self.encode_bits(&args[1], sorts)?;
-                    Ok(vec![self.less(&a, &b)])
-                }
-                "bvugt" if args.len() == 2 => {
-                    let a = self.encode_bits(&args[0], sorts)?;
-                    let b = self.encode_bits(&args[1], sorts)?;
-                    Ok(vec![self.less(&b, &a)])
-                }
-                "bvule" if args.len() == 2 => {
-                    let a = self.encode_bits(&args[0], sorts)?;
-                    let b = self.encode_bits(&args[1], sorts)?;
-                    Ok(vec![self.less(&b, &a) ^ 1])
-                }
-                "bvuge" if args.len() == 2 => {
-                    let a = self.encode_bits(&args[0], sorts)?;
-                    let b = self.encode_bits(&args[1], sorts)?;
-                    Ok(vec![self.less(&a, &b) ^ 1])
-                }
-                "bvslt" if args.len() == 2 => {
-                    let mut a = self.encode_bits(&args[0], sorts)?;
-                    let mut b = self.encode_bits(&args[1], sorts)?;
-                    *a.last_mut().unwrap() ^= 1;
-                    *b.last_mut().unwrap() ^= 1;
-                    Ok(vec![self.less(&a, &b)])
-                }
-                "bvsgt" if args.len() == 2 => {
-                    let mut a = self.encode_bits(&args[0], sorts)?;
-                    let mut b = self.encode_bits(&args[1], sorts)?;
-                    *a.last_mut().unwrap() ^= 1;
-                    *b.last_mut().unwrap() ^= 1;
-                    Ok(vec![self.less(&b, &a)])
-                }
-                "bvsle" if args.len() == 2 => {
-                    let mut a = self.encode_bits(&args[0], sorts)?;
-                    let mut b = self.encode_bits(&args[1], sorts)?;
-                    *a.last_mut().unwrap() ^= 1;
-                    *b.last_mut().unwrap() ^= 1;
-                    Ok(vec![self.less(&b, &a) ^ 1])
-                }
-                "bvsge" if args.len() == 2 => {
-                    let mut a = self.encode_bits(&args[0], sorts)?;
-                    let mut b = self.encode_bits(&args[1], sorts)?;
-                    *a.last_mut().unwrap() ^= 1;
-                    *b.last_mut().unwrap() ^= 1;
-                    Ok(vec![self.less(&a, &b) ^ 1])
+                "bvult" | "bvugt" | "bvule" | "bvuge" | "bvslt" | "bvsgt" | "bvsle" | "bvsge" if args.len() == 2 => {
+                    if self.should_push_ite(&args[0], &args[1]) {
+                        return Ok(vec![self.encode_cmp_ite(op.as_str(), &args[0], &args[1], sorts, 0)?]);
+                    }
+                    Ok(vec![self.encode_cmp_leaf(op.as_str(), &args[0], &args[1], sorts)?])
                 }
                 "bvcomp" if args.len() == 2 => {
                     let a = self.encode_bits(&args[0], sorts)?;
@@ -1528,20 +1758,169 @@ impl BvSolver {
         out
     }
 
-    fn divide(&mut self, a: &[Lit], b: &[Lit]) -> (Vec<Lit>, Vec<Lit>) {
-        let wide: Vec<Lit> = b.iter().copied().chain([NO]).collect();
-        let minus: Vec<Lit> = wide.iter().map(|l| l ^ 1).collect();
-        let mut left = vec![NO; wide.len()];
-        let mut out = vec![NO; a.len()];
-        for k in (0..a.len()).rev() {
-            left.rotate_right(1);
-            left[0] = a[k];
-            let below = self.less(&left, &wide);
-            let rest = self.sum(&left, &minus, YES);
-            left = left.iter().zip(&rest).map(|(l, r)| self.choice(below, *l, *r)).collect();
-            out[k] = below ^ 1;
+    fn refine_pending_divs(&mut self) -> bool {
+        let mut refined = false;
+        let mut blasted_this_round = 0usize;
+        for idx in 0..self.pending_divs.len() {
+            if self.pending_divs[idx].blasted {
+                continue;
+            }
+            if !self.pending_divs[idx].unconditional
+                && !self.pending_divs[idx].last_guard.is_some_and(|g| self.sat.is_true(g))
+            {
+                continue;
+            }
+            let w = self.pending_divs[idx].a.len() as u32;
+            let av = self.eval_bits_in_sat(&self.pending_divs[idx].a);
+            let bv = self.eval_bits_in_sat(&self.pending_divs[idx].b);
+            let qv = self.eval_bits_in_sat(&self.pending_divs[idx].q);
+            let rv = self.eval_bits_in_sat(&self.pending_divs[idx].r);
+            let (true_q, true_r) = match av.checked_div(bv) {
+                Some(q_val) => (q_val, av % bv),
+                None => (mask(w), av),
+            };
+            if qv == true_q && rv == true_r {
+                continue;
+            }
+            refined = true;
+            let a = self.pending_divs[idx].a.clone();
+            let b = self.pending_divs[idx].b.clone();
+            let q = self.pending_divs[idx].q.clone();
+            let r = self.pending_divs[idx].r.clone();
+            if self.pending_divs[idx].point_lemmas < 3 {
+                self.pending_divs[idx].point_lemmas += 1;
+                let a_bits: Vec<Lit> = (0..w as usize).map(|k| if (av >> k) & 1 == 1 { YES } else { NO }).collect();
+                let b_bits: Vec<Lit> = (0..w as usize).map(|k| if (bv >> k) & 1 == 1 { YES } else { NO }).collect();
+                let a_eq = self.same(&a, &a_bits);
+                let b_eq = self.same(&b, &b_bits);
+                let guard = self.both(a_eq, b_eq);
+                for k in 0..w as usize {
+                    let ql = if (true_q >> k) & 1 == 1 { q[k] } else { q[k] ^ 1 };
+                    let rl = if (true_r >> k) & 1 == 1 { r[k] } else { r[k] ^ 1 };
+                    self.sat.add(&[guard ^ 1, ql]);
+                    self.sat.add(&[guard ^ 1, rl]);
+                }
+            } else if blasted_this_round < 2 {
+                blasted_this_round += 1;
+                self.pending_divs[idx].blasted = true;
+                let (real_q, real_r) = self.divide_exact(&a, &b);
+                for (&qb, &rqb) in q.iter().zip(&real_q) {
+                    self.sat.add(&[qb ^ 1, rqb]);
+                    self.sat.add(&[qb, rqb ^ 1]);
+                }
+                for (&rb, &rrb) in r.iter().zip(&real_r) {
+                    self.sat.add(&[rb ^ 1, rrb]);
+                    self.sat.add(&[rb, rrb ^ 1]);
+                }
+            }
         }
-        left.pop();
+        refined
+    }
+
+    fn divide(&mut self, a: &[Lit], b: &[Lit]) -> (Vec<Lit>, Vec<Lit>) {
+        let key = (a.to_vec(), b.to_vec());
+        if let Some(&idx) = self.div_cache.get(&key) {
+            if let Some(g) = self.active_guard {
+                self.pending_divs[idx].last_guard = Some(g);
+            } else {
+                self.pending_divs[idx].unconditional = true;
+            }
+            return (self.pending_divs[idx].q.clone(), self.pending_divs[idx].r.clone());
+        }
+        if let Some(cached) = self.div_exact_cache.get(&key) {
+            return cached.clone();
+        }
+        let w = a.len();
+        if self.lazy_div && (16..=128).contains(&w) && const_bits(b).is_none() {
+            let q: Vec<Lit> = (0..w).map(|_| self.sat.var()).collect();
+            let r: Vec<Lit> = (0..w).map(|_| self.sat.var()).collect();
+            let zero = vec![NO; w];
+            let mut one = vec![NO; w];
+            one[0] = YES;
+            let b_zero = self.same(b, &zero);
+            let r_lt_b = self.less(&r, b);
+            // b != 0 => r < b
+            self.sat.add(&[b_zero, r_lt_b]);
+            // b == 0 => q == !0 && r == a
+            for k in 0..w {
+                self.sat.add(&[b_zero ^ 1, q[k]]);
+                self.sat.add(&[b_zero ^ 1, r[k] ^ 1, a[k]]);
+                self.sat.add(&[b_zero ^ 1, r[k], a[k] ^ 1]);
+            }
+            // a < b => q == 0 && r == a
+            let a_lt_b = self.less(a, b);
+            for k in 0..w {
+                self.sat.add(&[a_lt_b ^ 1, q[k] ^ 1]);
+                self.sat.add(&[a_lt_b ^ 1, r[k] ^ 1, a[k]]);
+                self.sat.add(&[a_lt_b ^ 1, r[k], a[k] ^ 1]);
+            }
+            // (a == b && b != 0) => q == 1 && r == 0
+            let a_eq_b = self.same(a, b);
+            let a_eq_b_nz = self.both(a_eq_b, b_zero ^ 1);
+            for k in 0..w {
+                self.sat.add(&[a_eq_b_nz ^ 1, if k == 0 { q[k] } else { q[k] ^ 1 }]);
+                self.sat.add(&[a_eq_b_nz ^ 1, r[k] ^ 1]);
+            }
+            // b == 1 => q == a && r == 0
+            let b_one = self.same(b, &one);
+            for k in 0..w {
+                self.sat.add(&[b_one ^ 1, q[k] ^ 1, a[k]]);
+                self.sat.add(&[b_one ^ 1, q[k], a[k] ^ 1]);
+                self.sat.add(&[b_one ^ 1, r[k] ^ 1]);
+            }
+            let idx = self.pending_divs.len();
+            self.pending_divs.push(PendingDiv {
+                a: a.to_vec(),
+                b: b.to_vec(),
+                q: q.clone(),
+                r: r.clone(),
+                point_lemmas: 0,
+                blasted: false,
+                unconditional: self.active_guard.is_none(),
+                last_guard: self.active_guard,
+            });
+            self.div_cache.insert(key, idx);
+            return (q, r);
+        }
+        let res = self.divide_exact(a, b);
+        self.div_exact_cache.insert(key, res.clone());
+        res
+    }
+
+    /// Exact triangular restoring unsigned divider: at step `s` (`0..w`), the partial remainder
+    /// satisfies `left < 2^(s+1)` so comparisons, subtractions, and muxes operate only on `s+1`
+    /// bits (2x fewer gates & clauses than a full rectangular divider), with exact SMT-LIB2 `b=0` semantics.
+    fn divide_exact(&mut self, a: &[Lit], b: &[Lit]) -> (Vec<Lit>, Vec<Lit>) {
+        let w = a.len();
+        let minus: Vec<Lit> = b.iter().map(|l| l ^ 1).collect();
+        // `high_b[j] = OR(b[j..w])` so `left < b` is trivially `YES` whenever any upper bit of `b` is 1.
+        let mut high_b = vec![NO; w + 1];
+        for j in (0..w).rev() {
+            high_b[j] = self.either(b[j], high_b[j + 1]);
+        }
+        let mut left = vec![NO; w];
+        let mut out = vec![NO; w];
+        for s in 0..w {
+            let k = w - 1 - s;
+            let len = s + 1;
+            for j in (1..len).rev() {
+                left[j] = left[j - 1];
+            }
+            left[0] = a[k];
+            let below = if high_b[len] == YES {
+                YES
+            } else {
+                let low_lt = self.less(&left[..len], &b[..len]);
+                self.either(high_b[len], low_lt)
+            };
+            out[k] = below ^ 1;
+            if below != YES {
+                let rest = self.sum(&left[..len], &minus[..len], YES);
+                for j in 0..len {
+                    left[j] = self.choice(below, left[j], rest[j]);
+                }
+            }
+        }
         (out, left)
     }
 

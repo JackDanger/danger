@@ -26,8 +26,47 @@ spec NiaRefinement {
 expect [] spec NiaRefinement => pass;
 
 use super::big::{BigInt, BigRat};
-use super::smt2::{Sort, Term};
+use super::smt2::{FastMap, Sort, Term};
+use std::cmp::Ordering;
 use std::collections::HashMap;
+
+/// Structural total order on simple arithmetic terms (avoids `format_smt2()` allocations in NIA).
+fn cmp_term(a: &Term, b: &Term) -> Ordering {
+    let tag = |t: &Term| -> u8 {
+        match t {
+            Term::Bool(_) => 0,
+            Term::Int(_) => 1,
+            Term::Real(_) => 2,
+            Term::BitVec { .. } => 3,
+            Term::Str(_) => 4,
+            Term::Var(_) => 5,
+            Term::App { .. } => 6,
+            Term::Annot { .. } => 7,
+            _ => 8,
+        }
+    };
+    tag(a).cmp(&tag(b)).then_with(|| match (a, b) {
+        (Term::Bool(x), Term::Bool(y)) => x.cmp(y),
+        (Term::Int(x), Term::Int(y)) => x.cmp(y),
+        (Term::Real(x), Term::Real(y)) => x.cmp(y),
+        (Term::BitVec { val: v1, width: w1 }, Term::BitVec { val: v2, width: w2 }) => w1.cmp(w2).then_with(|| v1.cmp(v2)),
+        (Term::Str(x), Term::Str(y)) => x.cmp(y),
+        (Term::Var(x), Term::Var(y)) => x.cmp(y),
+        (Term::App { op: o1, args: a1, .. }, Term::App { op: o2, args: a2, .. }) => {
+            o1.cmp(o2).then_with(|| a1.len().cmp(&a2.len())).then_with(|| {
+                for (x, y) in a1.iter().zip(a2.iter()) {
+                    match cmp_term(x, y) {
+                        Ordering::Equal => {}
+                        ord => return ord,
+                    }
+                }
+                Ordering::Equal
+            })
+        }
+        (Term::Annot { inner: i1, .. }, Term::Annot { inner: i2, .. }) => cmp_term(i1, i2),
+        _ => a.format_smt2().cmp(&b.format_smt2()),
+    })
+}
 
 /// A lifted nonlinear multiplication `prod_var = lhs * rhs`.
 #[derive(Clone, Debug)]
@@ -242,7 +281,7 @@ pub fn extract_nonlinear_prods(
     sorts: &mut HashMap<String, Sort>,
     lin_defs: &HashMap<String, Term>,
     prods: &mut Vec<NonlinearProd>,
-    memo: &mut HashMap<(Term, Term), String>,
+    memo: &mut FastMap<(Term, Term), String>,
     axioms: &mut Vec<Term>,
 ) -> Term {
     match term {
@@ -316,8 +355,8 @@ pub fn extract_nonlinear_prods(
                         acc = Term::app("*", vec![acc, nxt.clone()]);
                     } else {
                         // Canonicalize commutative pair `(a, b)` so `C * acked` and `acked * C`
-                        // share one auxiliary variable.
-                        let key = if acc.format_smt2() <= nxt.format_smt2() {
+                        // share one auxiliary variable (zero string allocations via `cmp_term`).
+                        let key = if cmp_term(&acc, nxt) != Ordering::Greater {
                             (acc.clone(), nxt.clone())
                         } else {
                             (nxt.clone(), acc.clone())

@@ -47,9 +47,10 @@ use super::nia::{collect_linear_defs, extract_nonlinear_prods, refine_violated_p
 use super::quant::{collect_ground_terms, collect_unexpanded_foralls, eliminate_quantifiers, skolemize_term};
 use super::sat::{Lit, Sat};
 use super::smt2::{
-    format_bv, parse_command, parse_sexprs, Command, DatatypeDecl, SExpr, Sort, Term, TermArena, TermId,
+    format_bv, parse_command, parse_sexprs, Command, DatatypeDecl, FastMap, FastSet, SExpr, Sort, Term, TermArena,
+    TermId,
 };
-use super::tactics::{parse_tactic, simplify_term};
+use super::tactics::{parse_tactic, preprocess_goal, simplify_term, TacticFlags};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
@@ -70,7 +71,7 @@ impl Verdict {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelVal {
     Bool(bool),
     Int(BigInt),
@@ -985,7 +986,7 @@ impl Session {
         out
     }
 
-    fn solve_current(&mut self, assumptions: &[Term], _tactic: Option<&super::tactics::Tactic>) -> Verdict {
+    fn solve_current(&mut self, assumptions: &[Term], tactic: Option<&super::tactics::Tactic>) -> Verdict {
         self.last_model.clear();
         self.last_core.clear();
         self.last_unsat_assumptions.clear();
@@ -1068,6 +1069,7 @@ impl Session {
 
         let work_limit = if self.rlimit > 0 { self.rlimit.saturating_mul(20) } else { 50_000_000 };
         let start_work_total = self.work_total;
+        let tactic_flags = tactic.map(TacticFlags::from_tactic).unwrap_or_default();
 
         // MBQI loop: if no unexpanded Foralls exist, runs exactly once.
         let max_mbqi_rounds = if unexpanded_foralls.is_empty() { 1 } else { 8 };
@@ -1088,29 +1090,148 @@ impl Session {
                 .filter(|(_, t)| !matches!(t, Term::Bool(true)))
                 .map(|(at, t)| (name(at), t.clone()))
                 .unzip();
+            let has_named = names.iter().any(Option::is_some);
             self.names = names;
+
+            // Tactic-directed preprocessing (`propagate-values`, `solve-eqs`, `elim-uncnstr`,
+            // `:expand_select_store`, `:expand_select_ite`) with reverse-order model reconstruction.
+            let mut recon: Vec<(String, Term)> = Vec::new();
+            let mut preprocessed_asserts: Option<Vec<Term>> = None;
+            let mut preprocessed_dag_defs: Option<Vec<(String, Term)>> = None;
+            let mut preprocessed_sorts: Option<HashMap<String, Sort>> = None;
+            if tactic_flags.has_preprocess()
+                && !has_named
+                && raw_assumps.is_empty()
+                && unexpanded_foralls.is_empty()
+                && !has_fp
+            {
+                let def_indices = self.bv_definitions(&non_trivial, &sorts);
+                let mut user_asserts: Vec<Term> = Vec::with_capacity(non_trivial.len());
+                let mut dag_pairs: Vec<(String, Term)> = Vec::with_capacity(def_indices.len());
+                for (idx, a) in non_trivial.iter().enumerate() {
+                    if def_indices.contains(&idx) {
+                        if let Term::App { args, .. } = a {
+                            if let Term::Var(n) = &args[0] {
+                                dag_pairs.push((n.clone(), args[1].clone()));
+                                continue;
+                            }
+                        }
+                    }
+                    user_asserts.push(a.clone());
+                }
+                let pre = preprocess_goal(&user_asserts, &dag_pairs, &mut sorts, &self.datatypes, tactic_flags);
+                if pre.changed {
+                    if pre.asserts.iter().any(|t| matches!(t, Term::Bool(false))) {
+                        self.last_verdict = Some(Verdict::Unsat);
+                        self.verified_unsats += 1;
+                        self.last_proof = "(proof (unsat))".to_owned();
+                        return Verdict::Unsat;
+                    }
+                    let kept_defs: FastSet<&str> = pre.dag_defs.iter().map(|(n, _)| n.as_str()).collect();
+                    let elim_vars: FastSet<&str> = pre.recon.iter().map(|(v, _)| v.as_str()).collect();
+                    let mut filtered_sorts = HashMap::with_capacity(sorts.len());
+                    for (k, v) in &sorts {
+                        if elim_vars.contains(k.as_str()) {
+                            continue;
+                        }
+                        if !self.const_sorts.contains_key(k)
+                            && self.fun_defs.contains_key(k)
+                            && !kept_defs.contains(k.as_str())
+                        {
+                            continue;
+                        }
+                        filtered_sorts.insert(k.clone(), v.clone());
+                    }
+                    recon = pre.recon;
+                    preprocessed_asserts = Some(pre.asserts);
+                    preprocessed_dag_defs = Some(pre.dag_defs);
+                    preprocessed_sorts = Some(filtered_sorts);
+                }
+            }
+            let preprocessed = preprocessed_asserts.is_some();
+            let active_asserts: &[Term] = preprocessed_asserts.as_deref().unwrap_or(&non_trivial);
+            let active_dag_defs: Option<&[(String, Term)]> = preprocessed_dag_defs.as_deref();
+            let solve_sorts: &mut HashMap<String, Sort> = preprocessed_sorts.as_mut().unwrap_or(&mut sorts);
+
             let before = self.scopes.first().map_or(0, |scope| scope.assertions_len).min(raw_asserts.len());
-            self.base_asserts = raw_asserts[..before].iter().filter(|t| !matches!(t, Term::Bool(true))).count();
+            self.base_asserts = if preprocessed {
+                0
+            } else {
+                raw_asserts[..before].iter().filter(|t| !matches!(t, Term::Bool(true))).count()
+            };
             let used_cdcl_t;
-            let v = if non_trivial.is_empty() && raw_assumps.iter().all(|t| matches!(t, Term::Bool(true))) {
+            let v = if active_asserts.is_empty() && raw_assumps.iter().all(|t| matches!(t, Term::Bool(true))) {
                 used_cdcl_t = false;
-                self.populate_default_model(&sorts);
+                self.populate_default_model(solve_sorts);
                 Verdict::Sat
-            } else if self.is_bv_compatible(&non_trivial, &raw_assumps, &sorts) {
-                match self.solve_bv(&non_trivial, &raw_assumps, &sorts, work_limit) {
+            } else if self.is_bv_compatible(active_asserts, active_dag_defs, &raw_assumps, solve_sorts) {
+                match self.solve_bv(active_asserts, active_dag_defs, &raw_assumps, solve_sorts, work_limit) {
                     Some(bv_v) => {
                         used_cdcl_t = false;
                         bv_v
                     }
                     None => {
                         used_cdcl_t = true;
-                        self.solve_cdcl_t(&non_trivial, &raw_assumps, &mut sorts, work_limit)
+                        if let Some(defs) = active_dag_defs {
+                            let mut combined: Vec<Term> = active_asserts.to_vec();
+                            for (n, b) in defs {
+                                combined.push(Term::eq(Term::Var(n.clone()), b.clone()));
+                            }
+                            self.solve_cdcl_t(&combined, &raw_assumps, solve_sorts, work_limit)
+                        } else {
+                            self.solve_cdcl_t(active_asserts, &raw_assumps, solve_sorts, work_limit)
+                        }
                     }
                 }
             } else {
                 used_cdcl_t = true;
-                self.solve_cdcl_t(&non_trivial, &raw_assumps, &mut sorts, work_limit)
+                if let Some(defs) = active_dag_defs {
+                    let mut combined: Vec<Term> = active_asserts.to_vec();
+                    for (n, b) in defs {
+                        combined.push(Term::eq(Term::Var(n.clone()), b.clone()));
+                    }
+                    self.solve_cdcl_t(&combined, &raw_assumps, solve_sorts, work_limit)
+                } else {
+                    self.solve_cdcl_t(active_asserts, &raw_assumps, solve_sorts, work_limit)
+                }
             };
+
+            // Reconstruct eliminated variables before model self-check: ground constants first,
+            // then remaining symbolic bindings in reverse elimination order.
+            if v == Verdict::Sat && !recon.is_empty() {
+                let to_model_val = |t: Term| match t {
+                    Term::Bool(b) => Some(ModelVal::Bool(b)),
+                    Term::Int(n) => Some(ModelVal::Int(n)),
+                    Term::Real(r) => Some(ModelVal::Real(r)),
+                    Term::BitVec { val, width } => Some(ModelVal::BitVec { val, width }),
+                    Term::Str(s) => Some(ModelVal::Str(s)),
+                    _ => None,
+                };
+                let mut const_reconstructed: FastSet<String> = FastSet::default();
+                for (var, expr) in &recon {
+                    if let Some(mv) = to_model_val(expr.clone()) {
+                        self.last_model.insert(var.clone(), mv);
+                        const_reconstructed.insert(var.clone());
+                    }
+                }
+                for _ in 0..4 {
+                    let mut updated = false;
+                    for (var, expr) in recon.iter().rev() {
+                        if const_reconstructed.contains(var) {
+                            continue;
+                        }
+                        if let Some(mv) = to_model_val(self.eval_term_in_model(expr)) {
+                            if self.last_model.get(var) != Some(&mv) {
+                                self.last_model.insert(var.clone(), mv);
+                                updated = true;
+                            }
+                        }
+                    }
+                    if !updated {
+                        break;
+                    }
+                }
+            }
 
             // Enforce per-query `:rlimit` ceiling so a query never bills more than requested.
             if self.rlimit > 0 {
@@ -1253,7 +1374,13 @@ impl Session {
         }
     }
 
-    fn is_bv_compatible(&self, asserts: &[Term], assumps: &[Term], sorts: &HashMap<String, Sort>) -> bool {
+    fn is_bv_compatible(
+        &self,
+        asserts: &[Term],
+        dag_defs: Option<&[(String, Term)]>,
+        assumps: &[Term],
+        sorts: &HashMap<String, Sort>,
+    ) -> bool {
         let ok_sort = |s: &Sort| match s {
             Sort::Bool | Sort::BitVec(_) => true,
             Sort::Array(k, v) => matches!(k.as_ref(), Sort::BitVec(_)) && matches!(v.as_ref(), Sort::Bool | Sort::BitVec(_)),
@@ -1263,10 +1390,17 @@ impl Session {
         for t in asserts.iter().chain(assumps) {
             collect_var_names(t, &mut used_vars);
         }
+        if let Some(defs) = dag_defs {
+            for (n, b) in defs {
+                used_vars.push(n.clone());
+                collect_var_names(b, &mut used_vars);
+            }
+        }
         if !used_vars.iter().all(|v| sorts.get(v).is_none_or(ok_sort)) {
             return false;
         }
         asserts.iter().chain(assumps).all(is_bv_term)
+            && dag_defs.is_none_or(|defs| defs.iter().all(|(_, b)| is_bv_term(b)))
     }
 
     /// Only the names in `sorts` mean what the solver took them for: it may know others from earlier
@@ -1322,12 +1456,20 @@ impl Session {
         found
     }
 
-    fn solve_bv(&mut self, asserts: &[Term], assumps: &[Term], sorts: &HashMap<String, Sort>, limit: u64) -> Option<Verdict> {
+    fn solve_bv(
+        &mut self,
+        asserts: &[Term],
+        explicit_dag_defs: Option<&[(String, Term)]>,
+        assumps: &[Term],
+        sorts: &HashMap<String, Sort>,
+        limit: u64,
+    ) -> Option<Verdict> {
         // Incremental assumption-scoped BV-SAT reuse across `(push)`/`(pop)` frames:
-        // When no named assertions are active and we are inside a scope frame, cache the base
-        // prefix's bit-blasted `BvSolver` + learned SAT clauses and guard delta assertions with a
-        // fresh activation literal `act` that is permanently disabled (`[act ^ 1]`) after solving.
-        if self.named_assertions.is_empty() && !self.scopes.is_empty() {
+        // When no named assertions are active, no tactic preprocessing rewrote the base, and we
+        // are inside a scope frame, cache the base prefix's bit-blasted `BvSolver` + learned SAT
+        // clauses and guard delta assertions with a fresh activation literal `act` that is
+        // permanently disabled (`[act ^ 1]`) after solving.
+        if explicit_dag_defs.is_none() && self.named_assertions.is_empty() && !self.scopes.is_empty() {
             let all = asserts;
             let defs = self.bv_definitions(asserts, sorts);
             let asserts: Vec<&Term> =
@@ -1384,6 +1526,7 @@ impl Session {
             }
             if let Some(mut cache) = self.bv_cache.take() {
                 let act = cache.bv.sat.var();
+                cache.bv.begin_delta(act);
                 let mut assumed_lits = vec![act];
                 let mut lit_to_assump: HashMap<Lit, Term> = HashMap::new();
                 let mut ok = true;
@@ -1418,6 +1561,7 @@ impl Session {
                         true
                     };
                     // Permanently deactivate this push-frame's activation literal so it cannot leak.
+                    cache.bv.end_delta();
                     cache.bv.sat.add(&[act ^ 1]);
                     self.bv_cache = Some(cache);
                     return match res {
@@ -1456,14 +1600,22 @@ impl Session {
         let mut bv = BvSolver::new_with_proofs();
         // Register 0-arg `define-fun` DAG nodes as direct AIG definitions instead of allocating
         // separate SAT variables and equality gates (collapses identical sub-circuits like BV mul).
-        let dag_def_indices = self.bv_definitions(asserts, sorts);
-        for (idx, a) in asserts.iter().enumerate() {
-            if let (true, Term::App { args, .. }) = (dag_def_indices.contains(&idx), a) {
-                if let Term::Var(name) = &args[0] {
-                    bv.register_def(name.clone(), args[1].clone());
+        let dag_def_indices = if let Some(defs) = explicit_dag_defs {
+            for (name, body) in defs {
+                bv.register_def(name.clone(), body.clone());
+            }
+            std::collections::HashSet::new()
+        } else {
+            let indices = self.bv_definitions(asserts, sorts);
+            for (idx, a) in asserts.iter().enumerate() {
+                if let (true, Term::App { args, .. }) = (indices.contains(&idx), a) {
+                    if let Term::Var(name) = &args[0] {
+                        bv.register_def(name.clone(), args[1].clone());
+                    }
                 }
             }
-        }
+            indices
+        };
         if assumps.is_empty() && self.named_assertions.is_empty() {
             bv.learn_bounds(asserts, sorts);
         }
@@ -1565,7 +1717,7 @@ impl Session {
                 let mut theory_axioms: Vec<Term> = Vec::new();
                 let mut str_len_vars: HashMap<Term, String> = HashMap::new();
                 let mut nia_prods: Vec<NonlinearProd> = Vec::new();
-                let mut nia_memo: HashMap<(Term, Term), String> = HashMap::new();
+                let mut nia_memo: FastMap<(Term, Term), String> = FastMap::default();
                 let mut arr_defs: HashMap<String, Term> = HashMap::new();
                 collect_arr_defs(&asserts[..base_n], &base_sorts, &mut arr_defs);
                 let mut ediv_memo: HashMap<(Term, Term), (String, String)> = HashMap::new();
@@ -1689,7 +1841,7 @@ impl Session {
                 collect_arr_defs(&asserts[cache.base_asserts.len()..], &delta_sorts, &mut delta_arr_defs);
                 let mut theory_axioms: Vec<Term> = Vec::new();
                 let mut nia_prods: Vec<NonlinearProd> = Vec::new();
-                let mut nia_memo: HashMap<(Term, Term), String> = HashMap::new();
+                let mut nia_memo: FastMap<(Term, Term), String> = FastMap::default();
                 let mut ediv_memo: HashMap<(Term, Term), (String, String)> = HashMap::new();
                 let pre_delta_raw: Vec<Term> = asserts[cache.base_asserts.len()..]
                     .iter()
@@ -1818,7 +1970,7 @@ impl Session {
         let mut theory_axioms: Vec<Term> = Vec::new();
         let mut str_len_vars: HashMap<Term, String> = HashMap::new();
         let mut nia_prods: Vec<NonlinearProd> = Vec::new();
-        let mut nia_memo: HashMap<(Term, Term), String> = HashMap::new();
+        let mut nia_memo: FastMap<(Term, Term), String> = FastMap::default();
         let mut arr_defs: HashMap<String, Term> = HashMap::new();
         collect_arr_defs(asserts, sorts, &mut arr_defs);
         let mut ediv_memo: HashMap<(Term, Term), (String, String)> = HashMap::new();
@@ -2042,6 +2194,11 @@ impl Session {
         let max_theory_rounds = 8192;
         let online_interval = if lit_to_atom.is_empty() { 0 } else { 64 };
         let start_sat_work = sat.work;
+        let mut partial_lits: Vec<(Lit, bool, usize)> = Vec::new();
+        let mut lia_atoms: Vec<(Lit, usize)> = Vec::new();
+        let mut euf_atoms: Vec<(Lit, usize)> = Vec::new();
+        let mut var_is_theory: Vec<bool> = Vec::new();
+        let mut lia_indexed = 0usize;
         for _ in 0..max_theory_rounds {
             let rem = limit.saturating_sub(sat.work.saturating_sub(start_sat_work));
             if rem == 0 {
@@ -2074,57 +2231,100 @@ impl Session {
                     }
                 }
             }
+            if lia_indexed < lit_to_atom.len() {
+                for (atom_idx, &(l, _)) in lit_to_atom.iter().enumerate().skip(lia_indexed) {
+                    let has_l = compiled_lia[atom_idx].is_some();
+                    let has_e = has_euf_atoms && compiled_euf.get(atom_idx).is_some_and(Option::is_some);
+                    if has_l {
+                        lia_atoms.push((l, atom_idx));
+                    }
+                    if has_e {
+                        euf_atoms.push((l, atom_idx));
+                    }
+                    if has_l || has_e {
+                        let v = (l >> 1) as usize;
+                        if v >= var_is_theory.len() {
+                            var_is_theory.resize(v + 1, false);
+                        }
+                        var_is_theory[v] = true;
+                    }
+                }
+                lia_indexed = lit_to_atom.len();
+            }
+            sat.set_theory_vars(&var_is_theory);
 
+            let mut last_ttrail_len = usize::MAX;
             let before = sat.work;
             let lia_w0 = lia.work;
             let lia_online_limit = lia_w0.saturating_add(rem.max(1));
             let sat_res = sat.solve_with_theory(assumed_lits, rem, online_interval, |s| {
-                // Fast online BCP theory consistency check using pre-compiled EUF/LIA atoms.
-                let mut partial_lits: Vec<(Lit, bool, usize)> = Vec::new();
-                for (atom_idx, &(l, _)) in lit_to_atom.iter().enumerate() {
-                    if s.is_true(l) {
-                        partial_lits.push((l, true, atom_idx));
-                    } else if s.is_false(l) {
-                        partial_lits.push((l ^ 1, false, atom_idx));
-                    }
-                }
-                if partial_lits.len() < 2 {
+                // O(1) dirty check via `theory_trail`: skip EUF and LIA when no theory literal changed.
+                let tlen = s.theory_trail().len();
+                if tlen < 2 || (s.theory_trail_min() == last_ttrail_len && tlen == last_ttrail_len) {
                     return None;
                 }
-                if has_euf_atoms {
-                    if euf.scope_depth() > 0 {
+                last_ttrail_len = tlen;
+
+                if !euf_atoms.is_empty() {
+                    partial_lits.clear();
+                    for &(l, atom_idx) in &euf_atoms {
+                        if s.is_true(l) {
+                            partial_lits.push((l, true, atom_idx));
+                        } else if s.is_false(l) {
+                            partial_lits.push((l ^ 1, false, atom_idx));
+                        }
+                    }
+                    if partial_lits.len() >= 2 {
+                        if euf.scope_depth() > 0 {
+                            euf.pop();
+                        }
+                        euf.push();
+                        for (idx, &(_, pol, atom_idx)) in partial_lits.iter().enumerate() {
+                            if let Some(ref ce) = compiled_euf[atom_idx] {
+                                if let Err(reasons) = apply_compiled_euf(euf, ce, pol, idx) {
+                                    euf.pop();
+                                    last_ttrail_len = usize::MAX;
+                                    if verify_euf_conflict(&reasons, &partial_lits, lit_to_atom) {
+                                        return Some(reasons.into_iter().map(|i| partial_lits[i].0 ^ 1).collect());
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                         euf.pop();
                     }
-                    euf.push();
-                    for (idx, &(_, pol, atom_idx)) in partial_lits.iter().enumerate() {
-                        if let Some(ref ce) = compiled_euf[atom_idx] {
-                            if let Err(reasons) = apply_compiled_euf(euf, ce, pol, idx) {
-                                euf.pop();
-                                if verify_euf_conflict(&reasons, &partial_lits, lit_to_atom) {
-                                    return Some(reasons.into_iter().map(|i| partial_lits[i].0 ^ 1).collect());
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    euf.pop();
                 }
 
-                lia.reset_bounds();
-                let mut has_lia = false;
-                for (idx, &(_, pol, atom_idx)) in partial_lits.iter().enumerate() {
-                    if let Some(ref ca) = compiled_lia[atom_idx] {
-                        match apply_compiled_lia_real(lia, ca, pol, idx) {
-                            Ok(used) => has_lia |= used,
-                            Err(reasons) => {
-                                return Some(reasons.into_iter().map(|i| partial_lits[i].0 ^ 1).collect());
+                if !lia_atoms.is_empty() {
+                    partial_lits.clear();
+                    for &(l, atom_idx) in &lia_atoms {
+                        if s.is_true(l) {
+                            partial_lits.push((l, true, atom_idx));
+                        } else if s.is_false(l) {
+                            partial_lits.push((l ^ 1, false, atom_idx));
+                        }
+                    }
+                    if partial_lits.len() < 2 {
+                        return None;
+                    }
+                    lia.reset_bounds();
+                    let mut has_lia = false;
+                    for (idx, &(_, pol, atom_idx)) in partial_lits.iter().enumerate() {
+                        if let Some(ref ca) = compiled_lia[atom_idx] {
+                            match apply_compiled_lia_real(lia, ca, pol, idx) {
+                                Ok(used) => has_lia |= used,
+                                Err(reasons) => {
+                                    last_ttrail_len = usize::MAX;
+                                    return Some(reasons.into_iter().map(|i| partial_lits[i].0 ^ 1).collect());
+                                }
                             }
                         }
                     }
-                }
-                if has_lia {
-                    if let Err(reasons) = lia.check_real_budget(16, lia_online_limit) {
-                        return Some(reasons.into_iter().map(|i| partial_lits[i].0 ^ 1).collect());
+                    if has_lia {
+                        if let Err(reasons) = lia.check_real_budget(16, lia_online_limit) {
+                            last_ttrail_len = usize::MAX;
+                            return Some(reasons.into_iter().map(|i| partial_lits[i].0 ^ 1).collect());
+                        }
                     }
                 }
                 None
@@ -2472,9 +2672,13 @@ impl Session {
 
     /// Independently checks that no ground scalar (Bool/Int/Real/BitVec) assertion or assumption
     /// evaluates to `false` under `self.last_model`, preventing any silent false-SAT verdict.
+    /// Uses memoized `eval_with` so `define-fun` DAGs are verified against their true definitions.
     fn verify_model_holds(&self, asserts: &[Term], assumps: &[Term]) -> bool {
-        let mut env = HashMap::with_capacity(self.last_model.len());
+        let mut known = HashMap::with_capacity(self.last_model.len());
         for (name, val) in &self.last_model {
+            if !self.const_sorts.contains_key(name) && self.fun_defs.contains_key(name) {
+                continue;
+            }
             let t = match val {
                 ModelVal::Bool(b) => Term::Bool(*b),
                 ModelVal::Int(n) => Term::Int(n.clone()),
@@ -2482,87 +2686,18 @@ impl Session {
                 ModelVal::BitVec { val, width } => Term::BitVec { val: *val, width: *width },
                 ModelVal::Str(_) | ModelVal::Uninterp(_) => continue,
             };
-            env.insert(name.clone(), t);
+            known.insert(name.clone(), t);
         }
         for t in asserts.iter().chain(assumps) {
-            if contains_quantifier(t) || !is_evaluable_scalar_term(t, &env) {
+            if contains_quantifier(t) {
                 continue;
             }
-            let eval = simplify_term(&t.expand_lets(&env), &self.datatypes);
+            let eval = self.eval_with(t, &mut known);
             if matches!(eval, Term::Bool(false)) {
                 return false;
             }
         }
         true
-    }
-}
-
-fn is_evaluable_scalar_term(t: &Term, env: &HashMap<String, Term>) -> bool {
-    match t {
-        Term::Bool(_) | Term::Int(_) | Term::Real(_) | Term::BitVec { .. } => true,
-        Term::Var(v) => env.contains_key(v),
-        Term::Annot { inner, .. } => is_evaluable_scalar_term(inner, env),
-        Term::App { op, args, .. } => {
-            matches!(
-                op.as_str(),
-                "not"
-                    | "and"
-                    | "or"
-                    | "xor"
-                    | "=>"
-                    | "ite"
-                    | "="
-                    | "distinct"
-                    | "<"
-                    | "<="
-                    | ">"
-                    | ">="
-                    | "+"
-                    | "-"
-                    | "*"
-                    | "/"
-                    | "div"
-                    | "mod"
-                    | "abs"
-                    | "to_real"
-                    | "bvadd"
-                    | "bvsub"
-                    | "bvmul"
-                    | "bvudiv"
-                    | "bvurem"
-                    | "bvsdiv"
-                    | "bvsrem"
-                    | "bvsmod"
-                    | "bvand"
-                    | "bvor"
-                    | "bvxor"
-                    | "bvnot"
-                    | "bvneg"
-                    | "bvshl"
-                    | "bvlshr"
-                    | "bvashr"
-                    | "bvult"
-                    | "bvule"
-                    | "bvugt"
-                    | "bvuge"
-                    | "bvslt"
-                    | "bvsle"
-                    | "bvsgt"
-                    | "bvsge"
-                    | "concat"
-                    | "extract"
-                    | "zero_extend"
-                    | "sign_extend"
-                    | "repeat"
-                    | "rotate_left"
-                    | "rotate_right"
-                    | "bvcomp"
-                    | "bvnand"
-                    | "bvnor"
-                    | "bvxnor"
-            ) && args.iter().all(|a| is_evaluable_scalar_term(a, env))
-        }
-        _ => false,
     }
 }
 
@@ -2911,7 +3046,7 @@ fn seed_compiled_lia_chains(
     compiled: &[Option<CompiledAtom>],
     new_from: usize,
 ) {
-    let mut touched_vars: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut touched_vars: FastSet<usize> = FastSet::default();
     if new_from > 0 {
         for ca in &compiled[new_from..] {
             let Some(CompiledAtom::Inequality { pos, neg }) = ca else { continue };
@@ -3000,22 +3135,22 @@ fn compile_lia_atom(lia: &mut LiaSolver, atom: &Term, sorts: &HashMap<String, So
     let rhs_const = &rhs_k - &lhs_k;
     let terms: Vec<(usize, BigRat)> = diff.into_iter().collect();
     match op.as_str() {
-        "<=" => Some(CompiledAtom::Inequality {
-            pos: lia.compile_le(&terms, rhs_const.clone(), false),
-            neg: lia.compile_ge(&terms, rhs_const, true),
-        }),
-        "<" => Some(CompiledAtom::Inequality {
-            pos: lia.compile_le(&terms, rhs_const.clone(), true),
-            neg: lia.compile_ge(&terms, rhs_const, false),
-        }),
-        ">=" => Some(CompiledAtom::Inequality {
-            pos: lia.compile_ge(&terms, rhs_const.clone(), false),
-            neg: lia.compile_le(&terms, rhs_const, true),
-        }),
-        ">" => Some(CompiledAtom::Inequality {
-            pos: lia.compile_ge(&terms, rhs_const.clone(), true),
-            neg: lia.compile_le(&terms, rhs_const, false),
-        }),
+        "<=" => {
+            let (pos, neg) = lia.compile_ineq_pair(&terms, rhs_const, false);
+            Some(CompiledAtom::Inequality { pos, neg })
+        }
+        "<" => {
+            let (pos, neg) = lia.compile_ineq_pair(&terms, rhs_const, true);
+            Some(CompiledAtom::Inequality { pos, neg })
+        }
+        ">=" => {
+            let (neg, pos) = lia.compile_ineq_pair(&terms, rhs_const, true);
+            Some(CompiledAtom::Inequality { pos, neg })
+        }
+        ">" => {
+            let (neg, pos) = lia.compile_ineq_pair(&terms, rhs_const, false);
+            Some(CompiledAtom::Inequality { pos, neg })
+        }
         "=" => Some(CompiledAtom::Eq {
             le: lia.compile_le(&terms, rhs_const.clone(), false),
             ge: lia.compile_ge(&terms, rhs_const, false),
@@ -3743,10 +3878,11 @@ pub fn encode_bv_cnf_deterministic(script: &str) -> Result<(usize, Vec<u32>, BvS
         );
         sorts = fp_ctx.sorts;
     }
-    if !sess.is_bv_compatible(&raw_asserts, &[], &sorts) {
+    if !sess.is_bv_compatible(&raw_asserts, None, &[], &sorts) {
         return Err("query is not QF_ABV/QF_FP-compatible for RUP certificate export".into());
     }
     let mut bv = BvSolver::new_with_proofs();
+    bv.set_lazy_div(false);
     // Declare in deterministic sorted order so CNF variable numbering is reproducible across replays.
     let mut names: Vec<String> = sorts.keys().cloned().collect();
     names.sort();

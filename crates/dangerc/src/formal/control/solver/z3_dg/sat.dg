@@ -31,6 +31,8 @@ expect [] spec CdclTrail => pass;
 /// Literal encoding: `2 * var` for positive, `2 * var + 1` for negated.
 pub type Lit = u32;
 
+use super::smt2::FastSet;
+
 const NONE: u32 = u32::MAX;
 const PAUSE: u64 = 100;
 const ROOM: usize = 2000;
@@ -238,6 +240,11 @@ impl RupState {
             return true;
         }
         let mut i = self.orig_done;
+        let rem_orig = orig.len().saturating_sub(i);
+        if rem_orig > 1024 {
+            self.clauses.reserve(rem_orig / 2);
+            self.deleted.reserve(rem_orig / 2);
+        }
         while i < orig.len() {
             let len = orig[i] as usize;
             let lits = &orig[i + 1..i + 1 + len];
@@ -330,11 +337,19 @@ pub struct Sat {
     trail: Vec<Lit>,
     limits: Vec<usize>,
     head: usize,
+    is_theory_var: Vec<bool>,
+    theory_trail: Vec<Lit>,
+    theory_trail_min: usize,
     activity: Vec<f64>,
     bump: f64,
     heap: Vec<u32>,
     place: Vec<u32>,
     seen: Vec<bool>,
+    learn_touched: Vec<usize>,
+    learn_kept: Vec<Lit>,
+    learn_stack: Vec<usize>,
+    learn_added: Vec<usize>,
+    learn_levels: Vec<u32>,
     elim_stack: Vec<(u32, Vec<Vec<Lit>>)>,
     rup: Option<RupState>,
     bve_done: bool,
@@ -366,6 +381,27 @@ impl Sat {
 
     pub fn is_broken(&self) -> bool {
         self.broken
+    }
+
+    pub fn theory_trail(&self) -> &[Lit] {
+        &self.theory_trail
+    }
+
+    pub fn theory_trail_min(&self) -> usize {
+        self.theory_trail_min
+    }
+
+    pub fn set_theory_vars(&mut self, flags: &[bool]) {
+        self.is_theory_var.clear();
+        self.is_theory_var.extend_from_slice(flags);
+        self.theory_trail.clear();
+        for &l in &self.trail {
+            let v = (l >> 1) as usize;
+            if v < self.is_theory_var.len() && self.is_theory_var[v] {
+                self.theory_trail.push(l);
+            }
+        }
+        self.theory_trail_min = 0;
     }
 
     pub fn var(&mut self) -> Lit {
@@ -532,6 +568,7 @@ impl Sat {
         let (mut lbd_fast, mut lbd_slow, mut conflicts) = (0.0f64, 0.0f64, 0u64);
         let mut decisions_since_theory = 0usize;
         let mut cur_theory_interval = theory_interval;
+        self.theory_trail_min = 0;
         loop {
             // Multi-core portfolio escalation on hard standalone SAT queries.
             if assumed.is_empty()
@@ -603,7 +640,6 @@ impl Sat {
                             break;
                         }
                         if !lemma.contains(&l) {
-                            // Drop level-0 falsified literals when not emitting RUP proofs.
                             if !self.produce_proofs
                                 && self.value[l as usize] == -1
                                 && self.level[(l >> 1) as usize] == 0
@@ -655,11 +691,7 @@ impl Sat {
                                 if lemma.len() == 1 {
                                     self.set(lemma[0], NONE);
                                 } else {
-                                    let at = self.store(&lemma, (back_lvl as u32 + 1).min(lemma.len() as u32));
-                                    if lemma.len() > 2 {
-                                        self.learned.push(at);
-                                        self.learned_step.push(usize::MAX);
-                                    }
+                                    let at = self.store(&lemma, 0);
                                     self.set(lemma[0], at);
                                 }
                                 since += 1;
@@ -669,13 +701,33 @@ impl Sat {
                             }
                         }
                         self.back(0);
-                        self.add(&lemma);
-                        if self.broken {
-                            return Some(Err(Vec::new()));
+                        let mut open: Vec<Lit> = Vec::with_capacity(lemma.len());
+                        let mut sat_lvl0 = false;
+                        for &l in &lemma {
+                            if self.value[l as usize] == 1 {
+                                sat_lvl0 = true;
+                                break;
+                            }
+                            if self.value[l as usize] == 0 {
+                                open.push(l);
+                            }
+                        }
+                        if !sat_lvl0 {
+                            match open[..] {
+                                [] => {
+                                    self.broken = true;
+                                    return Some(Err(Vec::new()));
+                                }
+                                [l] => self.set(l, NONE),
+                                _ => {
+                                    self.store(&open, 0);
+                                }
+                            }
                         }
                         continue;
                     }
                 } else {
+                    self.theory_trail_min = self.theory_trail.len();
                     cur_theory_interval = (cur_theory_interval.saturating_mul(2)).min(512);
                 }
             }
@@ -804,18 +856,35 @@ impl Sat {
         self.level[v] = self.limits.len() as u32;
         self.reason[v] = reason;
         self.trail.push(l);
+        if v < self.is_theory_var.len() && self.is_theory_var[v] {
+            self.theory_trail.push(l);
+        }
     }
 
     fn back(&mut self, level: usize) {
         let Some(&to) = self.limits.get(level) else { return };
-        for l in self.trail.split_off(to) {
+        for k in to..self.trail.len() {
+            let l = self.trail[k];
             self.value[l as usize] = 0;
             self.value[(l ^ 1) as usize] = 0;
             self.phase[(l >> 1) as usize] = l & 1 == 0;
             self.insert(l >> 1);
         }
+        self.trail.truncate(to);
         self.limits.truncate(level);
         self.head = to;
+        if !self.theory_trail.is_empty() {
+            while let Some(&tl) = self.theory_trail.last() {
+                if self.value[tl as usize] == 0 {
+                    self.theory_trail.pop();
+                } else {
+                    break;
+                }
+            }
+            if self.theory_trail.len() < self.theory_trail_min {
+                self.theory_trail_min = self.theory_trail.len();
+            }
+        }
     }
 
     fn propagate(&mut self) -> u32 {
@@ -824,30 +893,33 @@ impl Sat {
             let gone = self.trail[self.head] ^ 1;
             self.head += 1;
             self.work += 1;
-            let bin_len = self.bin_watches[gone as usize].len();
-            self.work += bin_len as u64;
-            for k in 0..bin_len {
-                let w = self.bin_watches[gone as usize][k];
-                match self.value[w.other as usize] {
-                    1 => {}
-                    -1 => {
-                        conflict = w.clause;
-                        break;
+            if !self.bin_watches[gone as usize].is_empty() {
+                let bins = std::mem::take(&mut self.bin_watches[gone as usize]);
+                self.work += bins.len() as u64;
+                for &w in &bins {
+                    match self.value[w.other as usize] {
+                        1 => {}
+                        -1 => {
+                            conflict = w.clause;
+                            break;
+                        }
+                        _ => self.set(w.other, w.clause),
                     }
-                    _ => self.set(w.other, w.clause),
                 }
+                self.bin_watches[gone as usize] = bins;
             }
             if conflict != NONE || self.watches[gone as usize].is_empty() {
                 continue;
             }
             let mut all = std::mem::take(&mut self.watches[gone as usize]);
             let (mut from, mut to) = (0, 0);
-            'next: while let Some(&watch) = all.get(from) {
+            'next: while from < all.len() {
+                let watch = all[from];
                 from += 1;
                 all[to] = watch;
                 to += 1;
                 self.work += 1;
-                if conflict != NONE || self.value[watch.other as usize] == 1 {
+                if self.value[watch.other as usize] == 1 {
                     continue;
                 }
                 let lits = self.lits(watch.clause);
@@ -874,6 +946,14 @@ impl Sat {
                 self.work += (lits.end - (at + 2)) as u64;
                 if self.value[first as usize] == -1 {
                     conflict = watch.clause;
+                    let rem = all.len() - from;
+                    if rem > 0 {
+                        if to != from {
+                            all.copy_within(from.., to);
+                        }
+                        to += rem;
+                    }
+                    break;
                 } else {
                     self.set(first, watch.clause);
                 }
@@ -887,7 +967,8 @@ impl Sat {
     fn learn(&mut self, mut conflict: u32) -> (Vec<Lit>, usize, u32) {
         let now = self.limits.len() as u32;
         let mut out = vec![0];
-        let mut touched: Vec<usize> = Vec::new();
+        let mut touched = std::mem::take(&mut self.learn_touched);
+        touched.clear();
         let (mut open, mut at) = (0, self.trail.len());
         loop {
             let lits = self.lits(conflict);
@@ -925,9 +1006,10 @@ impl Sat {
         for &q in &out[1..] {
             level_mask |= 1u64 << (self.level[(q >> 1) as usize] & 63);
         }
-        let mut kept: Vec<Lit> = Vec::with_capacity(out.len() - 1);
-        let mut stack: Vec<usize> = Vec::new();
-        let mut added: Vec<usize> = Vec::new();
+        let mut kept = std::mem::take(&mut self.learn_kept);
+        kept.clear();
+        let mut stack = std::mem::take(&mut self.learn_stack);
+        let mut added = std::mem::take(&mut self.learn_added);
         for &q in &out[1..] {
             let root = (q >> 1) as usize;
             if self.reason[root] == NONE {
@@ -968,18 +1050,29 @@ impl Sat {
             }
         }
         out.truncate(1);
-        out.append(&mut kept);
-        touched.into_iter().for_each(|v| self.seen[v] = false);
-        let level = |q: &Lit| self.level[(q >> 1) as usize];
+        out.extend_from_slice(&kept);
+        for &v in &touched {
+            self.seen[v] = false;
+        }
+        self.learn_touched = touched;
+        self.learn_kept = kept;
+        self.learn_stack = stack;
+        self.learn_added = added;
         let mut back = 0;
-        if let Some(k) = (1..out.len()).max_by_key(|k| level(&out[*k])) {
-            back = level(&out[k]) as usize;
+        if let Some(k) = (1..out.len()).max_by_key(|&k| self.level[(out[k] >> 1) as usize]) {
+            back = self.level[(out[k] >> 1) as usize] as usize;
             out.swap(1, k);
         }
-        let mut levels: Vec<u32> = out.iter().map(level).collect();
+        let mut levels = std::mem::take(&mut self.learn_levels);
+        levels.clear();
+        for &q in &out {
+            levels.push(self.level[(q >> 1) as usize]);
+        }
         levels.sort_unstable();
         levels.dedup();
-        (out, back, levels.len() as u32)
+        let lbd = levels.len() as u32;
+        self.learn_levels = levels;
+        (out, back, lbd)
     }
 
     /// Learned-clause vivification: temporarily propagates negated prefixes of low-LBD learned
@@ -1042,14 +1135,18 @@ impl Sat {
         let mut gone: Vec<u32> = self.learned.iter().copied().filter(|c| self.clauses[*c as usize + 1] > 2).collect();
         gone.sort_by_key(|c| std::cmp::Reverse((self.clauses[*c as usize + 1], self.clauses[*c as usize], *c)));
         gone.truncate(gone.len() / 2);
-        gone.sort_unstable();
-        self.watches.iter_mut().for_each(|all| all.retain(|w| gone.binary_search(&w.clause).is_err()));
+        let mut gone_set = FastSet::default();
+        gone_set.reserve(gone.len());
+        for c in gone {
+            gone_set.insert(c);
+        }
+        self.watches.iter_mut().for_each(|all| all.retain(|w| !gone_set.contains(&w.clause)));
         let proof_pos = self.proof.len();
         let mut new_learned = Vec::with_capacity(self.learned.len());
         let mut new_steps = Vec::with_capacity(self.learned_step.len());
         for (idx, &c) in self.learned.iter().enumerate() {
             let sid = self.learned_step.get(idx).copied().unwrap_or(usize::MAX);
-            if gone.binary_search(&c).is_ok() {
+            if gone_set.contains(&c) {
                 if self.produce_proofs && sid != usize::MAX {
                     self.proof_dels.push((proof_pos, sid));
                 }

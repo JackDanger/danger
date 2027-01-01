@@ -38,10 +38,20 @@ pub struct BigLimbs {
 
 /// Arbitrary-precision signed integer with zero-allocation `i128` fast path.
 /// Canonical invariant: `Big` is only constructed when the value does not fit in `i128`.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash)]
 pub enum BigInt {
     Small(i128),
     Big(Box<BigLimbs>),
+}
+
+impl Clone for BigInt {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Small(v) => Self::Small(*v),
+            Self::Big(b) => Self::Big(b.clone()),
+        }
+    }
 }
 
 impl Default for BigInt {
@@ -433,14 +443,43 @@ impl BigInt {
         (q, r)
     }
 
+    /// Binary (Stein's) GCD on `u128` with hardware `u64` fast path — zero software `u128` division.
     #[inline]
-    fn gcd_u128(mut x: u128, mut y: u128) -> u128 {
-        while y != 0 {
-            let r = x % y;
-            x = y;
-            y = r;
+    fn gcd_u128(mut u: u128, mut v: u128) -> u128 {
+        if u == 0 {
+            return v;
         }
-        x
+        if v == 0 {
+            return u;
+        }
+        if u <= u128::from(u64::MAX) && v <= u128::from(u64::MAX) {
+            let mut a = u as u64;
+            let mut b = v as u64;
+            let shift = (a | b).trailing_zeros();
+            a >>= a.trailing_zeros();
+            loop {
+                b >>= b.trailing_zeros();
+                if a > b {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                b -= a;
+                if b == 0 {
+                    return u128::from(a << shift);
+                }
+            }
+        }
+        let shift = (u | v).trailing_zeros();
+        u >>= u.trailing_zeros();
+        loop {
+            v >>= v.trailing_zeros();
+            if u > v {
+                std::mem::swap(&mut u, &mut v);
+            }
+            v -= u;
+            if v == 0 {
+                return u << shift;
+            }
+        }
     }
 
     pub fn gcd(a: &Self, b: &Self) -> Self {
@@ -483,7 +522,7 @@ impl BigInt {
 }
 
 impl Ord for BigInt {
-    #[inline]
+    #[inline(always)]
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Self::Small(a), Self::Small(b)) => a.cmp(b),
@@ -500,7 +539,7 @@ impl Ord for BigInt {
 }
 
 impl PartialOrd for BigInt {
-    #[inline]
+    #[inline(always)]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
@@ -635,10 +674,17 @@ impl fmt::Debug for BigInt {
 }
 
 /// Exact reduced rational `num / den` with `den > 0` and `gcd(|num|, den) == 1`.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash)]
 pub struct BigRat {
     pub num: BigInt,
     pub den: BigInt,
+}
+
+impl Clone for BigRat {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        Self { num: self.num.clone(), den: self.den.clone() }
+    }
 }
 
 impl Default for BigRat {
@@ -678,15 +724,40 @@ impl BigRat {
             if d == 1 {
                 return Self { num: BigInt::Small(n), den: BigInt::Small(1) };
             }
+            if d == -1 {
+                if let Some(nn) = n.checked_neg() {
+                    return Self { num: BigInt::Small(nn), den: BigInt::Small(1) };
+                }
+            }
             if d < 0 {
                 if let (Some(nn), Some(nd)) = (n.checked_neg(), d.checked_neg()) {
                     n = nn;
                     d = nd;
                     let g = BigInt::gcd_u128(n.unsigned_abs(), d.unsigned_abs()) as i128;
+                    if g == 1 {
+                        return Self { num: BigInt::Small(n), den: BigInt::Small(d) };
+                    }
+                    if let (Ok(n64), Ok(d64)) = (i64::try_from(n), i64::try_from(d)) {
+                        let g64 = g as i64;
+                        return Self {
+                            num: BigInt::Small(i128::from(n64 / g64)),
+                            den: BigInt::Small(i128::from(d64 / g64)),
+                        };
+                    }
                     return Self { num: BigInt::Small(n / g), den: BigInt::Small(d / g) };
                 }
             } else {
                 let g = BigInt::gcd_u128(n.unsigned_abs(), d.unsigned_abs()) as i128;
+                if g == 1 {
+                    return Self { num: BigInt::Small(n), den: BigInt::Small(d) };
+                }
+                if let (Ok(n64), Ok(d64)) = (i64::try_from(n), i64::try_from(d)) {
+                    let g64 = g as i64;
+                    return Self {
+                        num: BigInt::Small(i128::from(n64 / g64)),
+                        den: BigInt::Small(i128::from(d64 / g64)),
+                    };
+                }
                 return Self { num: BigInt::Small(n / g), den: BigInt::Small(d / g) };
             }
         }
@@ -786,9 +857,18 @@ impl BigRat {
 }
 
 impl Ord for BigRat {
-    #[inline]
+    #[inline(always)]
     fn cmp(&self, other: &Self) -> Ordering {
-        if self.den == other.den {
+        if let (BigInt::Small(an), BigInt::Small(ad), BigInt::Small(bn), BigInt::Small(bd)) =
+            (&self.num, &self.den, &other.num, &other.den)
+        {
+            if *ad == *bd {
+                return an.cmp(bn);
+            }
+            if let (Some(lhs), Some(rhs)) = (an.checked_mul(*bd), bn.checked_mul(*ad)) {
+                return lhs.cmp(&rhs);
+            }
+        } else if self.den == other.den {
             return self.num.cmp(&other.num);
         }
         (&self.num * &other.den).cmp(&(&other.num * &self.den))
@@ -796,7 +876,7 @@ impl Ord for BigRat {
 }
 
 impl PartialOrd for BigRat {
-    #[inline]
+    #[inline(always)]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
@@ -823,6 +903,21 @@ impl Add for &BigRat {
     type Output = BigRat;
     #[inline]
     fn add(self, rhs: &BigRat) -> BigRat {
+        if let (BigInt::Small(an), BigInt::Small(ad), BigInt::Small(bn), BigInt::Small(bd)) =
+            (&self.num, &self.den, &rhs.num, &rhs.den)
+        {
+            if *an == 0 {
+                return BigRat { num: BigInt::Small(*bn), den: BigInt::Small(*bd) };
+            }
+            if *bn == 0 {
+                return BigRat { num: BigInt::Small(*an), den: BigInt::Small(*ad) };
+            }
+            if *ad == 1 && *bd == 1 {
+                if let Some(s) = an.checked_add(*bn) {
+                    return BigRat { num: BigInt::Small(s), den: BigInt::Small(1) };
+                }
+            }
+        }
         if self.is_zero() {
             return rhs.clone();
         }
@@ -840,6 +935,18 @@ impl Sub for &BigRat {
     type Output = BigRat;
     #[inline]
     fn sub(self, rhs: &BigRat) -> BigRat {
+        if let (BigInt::Small(an), BigInt::Small(ad), BigInt::Small(bn), BigInt::Small(bd)) =
+            (&self.num, &self.den, &rhs.num, &rhs.den)
+        {
+            if *bn == 0 {
+                return BigRat { num: BigInt::Small(*an), den: BigInt::Small(*ad) };
+            }
+            if *ad == 1 && *bd == 1 {
+                if let Some(d) = an.checked_sub(*bn) {
+                    return BigRat { num: BigInt::Small(d), den: BigInt::Small(1) };
+                }
+            }
+        }
         if rhs.is_zero() {
             return self.clone();
         }
@@ -857,6 +964,18 @@ impl Mul for &BigRat {
     type Output = BigRat;
     #[inline]
     fn mul(self, rhs: &BigRat) -> BigRat {
+        if let (BigInt::Small(an), BigInt::Small(ad), BigInt::Small(bn), BigInt::Small(bd)) =
+            (&self.num, &self.den, &rhs.num, &rhs.den)
+        {
+            if *an == 0 || *bn == 0 {
+                return BigRat::zero();
+            }
+            if *ad == 1 && *bd == 1 {
+                if let Some(p) = an.checked_mul(*bn) {
+                    return BigRat { num: BigInt::Small(p), den: BigInt::Small(1) };
+                }
+            }
+        }
         if self.is_zero() || rhs.is_zero() {
             return BigRat::zero();
         }
