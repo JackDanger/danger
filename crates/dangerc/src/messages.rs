@@ -423,7 +423,12 @@ pub fn expand(program: &Program) -> Program {
         inv.expr = expanded(program, &inv.expr);
     }
     for p in &mut out.properties {
-        for part in p.formula.parts_mut() {
+        for part in p.exprs_mut() {
+            *part = expanded(program, part);
+        }
+    }
+    for o in &mut out.overtakes {
+        for part in o.parts_mut() {
             *part = expanded(program, part);
         }
     }

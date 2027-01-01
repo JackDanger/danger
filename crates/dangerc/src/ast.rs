@@ -37,6 +37,9 @@ pub struct Program {
     /// assumptions, proved first in declaration order.
     pub lemmas: Vec<Invariant>,
     pub properties: Vec<Property>,
+    /// `property NAME: W overtaken by E at most Y until D;`, lowered to the aux words of [`Overtake`] and
+    /// the invariant `NAME`, which the explorer checks and the prover proves as any other.
+    pub overtakes: Vec<Overtake>,
     pub fairness: Vec<FairItem>,
     pub specs: Vec<Spec>,
     /// `effect NAME(..) -> R by SPEC.ACTION;`, already written as items and statements (src/parser/effects.rs).
@@ -500,6 +503,69 @@ pub struct Property {
     pub name: String,
     pub forall: Option<(String, Tokens)>,
     pub formula: Temporal,
+    /// `decreases E1, E2, ..`: a lexicographic measure of what is left to do, unsigned integers over the state,
+    /// that the prover checks before it looks for one of its own.
+    pub decreases: Vec<Tokens>,
+}
+
+impl Property {
+    /// The expressions over states that it says: the predicates of its formula, then its measure.
+    pub fn exprs_mut(&mut self) -> Vec<&mut Tokens> {
+        let mut all = self.formula.parts_mut();
+        all.extend(self.decreases.iter_mut());
+        all
+    }
+
+    pub fn exprs(&self) -> Vec<&Tokens> {
+        let mut all = self.formula.parts();
+        all.extend(self.decreases.iter());
+        all
+    }
+}
+
+/// `property NAME: W overtaken by E at most Y until D;`: while a waiter waits, from a state where `W` holds
+/// until one where `D` does, `E` becomes true at most `Y` times.
+///
+/// The count is kept in the aux words [`Overtake::count`] and [`Overtake::on`], which every step of every
+/// process updates from the states before and after it, `s` and `t`:
+///
+/// ```text
+/// waiting(s) = on(s) || (W(s) && !D(s))
+/// on(t)      = !D(t) && (waiting(s) || W(t))
+/// count(t)   = D(t) ? 0 : !waiting(s) ? 0 : count(s) + (waiting(s) && !E(s) && E(t) && count(s) <= Y)
+/// ```
+///
+/// and the claim is `invariant NAME: count <= Y`. The count stops at `Y + 1`, which is already a
+/// violation, so a search of a model whose runs overtake for ever still ends.
+#[derive(Debug, Clone)]
+pub struct Overtake {
+    pub name: String,
+    pub waits: Tokens,
+    pub by: Tokens,
+    pub most: Tokens,
+    pub until: Tokens,
+    pub line: u32,
+}
+
+impl Overtake {
+    /// The aux word that counts how often `E` became true while the waiter waits.
+    pub fn count(&self) -> String {
+        format!("__dg_over_{}", self.name)
+    }
+
+    /// The aux flag that says the waiter waits.
+    pub fn on(&self) -> String {
+        format!("__dg_over_{}_on", self.name)
+    }
+
+    /// The predicates that the steps read, and the bound.
+    pub fn parts(&self) -> [&Tokens; 4] {
+        [&self.waits, &self.by, &self.until, &self.most]
+    }
+
+    pub fn parts_mut(&mut self) -> [&mut Tokens; 4] {
+        [&mut self.waits, &mut self.by, &mut self.until, &mut self.most]
+    }
 }
 
 /// `fair weak|strong PROC[k];`: fairness on a process set or one member.

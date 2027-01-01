@@ -259,6 +259,19 @@ pub fn acquired(body: &[Stmt]) -> Option<(&str, &str, &[Stmt])> {
     (back.strip_prefix(RELEASE) == Some(n)).then_some((lock.as_str(), n, held.as_slice()))
 }
 
+/// The local that says the process holds the units of the `acquire` numbered `n`.
+pub fn holds(n: &str) -> String {
+    format!("{HOLDS}{n}")
+}
+
+/// The local of a timed acquire that the body of its release clears, if it is one's.
+pub fn cleared(body: &[Stmt]) -> Option<String> {
+    body.iter().find_map(|s| match &s.kind {
+        StmtKind::Rust(t) => t.windows(3).find(|w| w[0].text.starts_with("__ta") && w[1].is("=") && w[2].is("false")).map(|w| w[0].text.clone()),
+        _ => None,
+    })
+}
+
 /// The local of a timed acquire that its release clears (see [`acquire`]), read from the release.
 fn taken_flag(inner: &[Stmt]) -> Option<String> {
     let Some(Stmt { kind: StmtKind::Lock { body, .. }, .. }) = inner.last() else { return None };
@@ -326,9 +339,11 @@ pub fn conservation(program: &Program) -> Vec<crate::ast::Invariant> {
                     fits = false;
                 }
                 let (units, holds) = (render(units), flag.unwrap_or_else(|| format!("{HOLDS}{n}")));
+                // A single process's units are read from where it stands, as a holder form is, so the lemma
+                // needs no fact about the flag: the explorer reads the flag, which is set just there.
                 let term = match &proc.index {
                     Some((_, lo, hi)) => format!("(({}..{}).filter(|i| {}[*i].{holds}).count() as u64) * ({units})", render(lo), render(hi), proc.name),
-                    None => format!("(if {}[0].{holds} {{ {units} }} else {{ 0 }})", proc.name),
+                    None => format!("(if __dg_holder(3, \"{holds}\", u64::MAX, \"{0}\", u64::MAX, \"\", {0}[0].{holds}) {{ {units} }} else {{ 0 }})", proc.name),
                 };
                 write!(sum, " + {term}").unwrap();
             }

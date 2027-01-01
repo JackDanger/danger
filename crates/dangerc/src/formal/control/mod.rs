@@ -373,11 +373,14 @@ struct Job<'j> {
     shared: Option<&'static shared::Shared>,
     /// When its attempts end, if somebody else says so.
     guard: Option<solver::Guard>,
+    /// Some declared claim is not proved: a promise is tried in its cheapest turns only, so that what
+    /// it comes to is said without the search that a proved program is worth.
+    spare: bool,
 }
 
 impl<'j> Job<'j> {
     fn new(module: &'j str, program: &'j Program, selected: &'j [String], budget: u64) -> Self {
-        Job { module, path: Path::new(""), program, selected, budget, seeds: None, reduce: None, search: Effort::Full, every: false, most: budget, model: None, spec: false, wide_spec: false, shared: None, guard: None }
+        Job { module, path: Path::new(""), program, selected, budget, seeds: None, reduce: None, search: Effort::Full, every: false, most: budget, model: None, spec: false, wide_spec: false, shared: None, guard: None, spare: false }
     }
 
     /// What a file says that holds `facts` for the declared claims, and for the others what it says now.
@@ -902,7 +905,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     fn worded(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, left: u64) -> String {
         // Every field by name, so that a new one has to be thought of here.
         let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, needed: _, unlimited, counts, promise, ordered, waiting: _, tired: _, deeper: _, unproved: _, lost: _, refused: _, outright: _, sure, entire: _, whole: _ } = self;
-        let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, every: _, most: _, model: _, spec: _, wide_spec: _, shared: _, guard: _ } = job;
+        let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, every: _, most: _, model: _, spec: _, wide_spec: _, shared: _, guard: _, spare: _ } = job;
         let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
         format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{sure:?}\n{seeds:?}\n{}\n{left}", saved::trail::known())
     }
@@ -1805,6 +1808,12 @@ fn with_built_in(mut all: Attempts<'_, '_>, mut report: Report) -> Result<Report
         let outright = all.outright.clone();
         let (every, told) = both(|| beside::settle(&mut all, seeds), || response::settle(&Job { seeds, ..*job }, &report.findings, &found, &outright));
         return Ok(put_together(all, report, every, told));
+    }
+    // A promise rests only on the claims that its own attempt proves, so it is attempted though some declared
+    // claim is not proved: it is never left out unsaid.
+    if !job.program.properties.is_empty() {
+        let (found, outright) = (all.helpers.clone(), all.outright.clone());
+        report.findings.extend(response::settle(&Job { spare: true, ..*job }, &report.findings, &found, &outright).0);
     }
     races::within(job.program, &mut report.findings);
     Ok(report)

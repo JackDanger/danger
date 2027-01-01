@@ -315,7 +315,10 @@ fn check_expectations(program: &Program) -> Result<()> {
 pub fn predicates(program: &Program) -> Vec<&Tokens> {
     let mut all: Vec<&Tokens> = program.invariants.iter().chain(&program.transitions).chain(&program.lemmas).map(|p| &p.expr).collect();
     for p in &program.properties {
-        all.extend(p.formula.parts());
+        all.extend(p.exprs());
+    }
+    for o in &program.overtakes {
+        all.extend(o.parts());
     }
     all.extend(program.refinements.iter().flat_map(|r| r.fields.iter().map(|(_, e)| e)));
     all

@@ -334,10 +334,20 @@ fn choices(count: usize, size: usize) -> Vec<Vec<usize>> {
 impl Search<'_, '_> {
     /// Why no measure proves that the answer comes, or nothing if one does.
     pub(super) fn eventually(&mut self, known: &Known<'_>, overflow: Overflow) -> Result<Option<String>, Halt> {
+        // An answer that holds in every state, or a question that none asks, is never due: no measure is needed.
+        // A claim guarded by a param that the model holds (`SCEN != 3 || ..`) is such a one outside its scenario.
+        let answered = self.system.promise_answers.is_some_and(|q| self.terms.as_bool(q) == Some(true));
+        let unasked = self.system.promise_asks.is_some_and(|p| self.terms.as_bool(p) == Some(false));
+        if answered || unasked {
+            return Ok(None);
+        }
         let fair = self.system.fair.clone();
         let able = self.able();
         let cleans = self.clean_specs();
-        let (mut groups, words) = self.compared();
+        let (mut groups, mut words) = self.compared();
+        // The measure that the claim gives comes last among the words, and is tried first.
+        let given = words.len();
+        words.extend(self.system.promise_measure.iter().map(|&word| Counter { word, slot: None, tier: 0 }));
         let name = self.measured_by(&groups, &words, &able, overflow);
         let every = groups.clone();
         if let Some(needed) = trail::ask(name) {
@@ -365,6 +375,7 @@ impl Search<'_, '_> {
         let mut refuted = Refuted::default();
         let mut chosen = Chosen::new(&sample, &words);
         let mut recv_accepts: BTreeMap<(usize, usize), BTreeSet<u64>> = BTreeMap::new();
+        let mut given_why = None;
         for &(r, _, f) in &sample.channels {
             let set = self.system.state.slots[r].set;
             let pcs: BTreeSet<u64> = self.system.locations[set]
@@ -377,6 +388,35 @@ impl Search<'_, '_> {
                 })
                 .collect();
             recv_accepts.insert((r, f), pcs);
+        }
+        // The given measure, with the helpers that the small instances show for the steps it leaves as they
+        // were, is checked by the same four conditions as one that is looked for.
+        if given < words.len() {
+            let mut left: Vec<&Edge> = sample.edges.iter().collect();
+            let mut levels = Vec::new();
+            for w in given..words.len() {
+                let mut lowers = falls(&sample, &left, w, None).into_iter();
+                left.retain(|_| lowers.next() == Some(false));
+                levels.push(Level::Word(words[w].word, None));
+            }
+            let mut why = "in small instances no helper is seen to lower the given measure".to_owned();
+            for size in 0..=2 {
+                let Some((helpers, recv_helpers)) = helpers(&groups, &sample, &fair, &left, size, &Refuted::default(), &recv_accepts) else { continue };
+                if !tried.insert(format!("{levels:?}{helpers:?}{recv_helpers:?}")) {
+                    continue;
+                }
+                match self.falls(known, overflow, &groups, &able, (&levels, &helpers, &recv_helpers), &cleans, &waits_facts, FIRST)? {
+                    Falls::Always => {
+                        if let Some(needed) = written(&levels, &helpers, &recv_helpers, &groups, &every, &words) {
+                            self.meter.note((name, needed, u64::MAX));
+                        }
+                        return Ok(None);
+                    }
+                    Falls::NoHelper => why = "nothing shows that some process can go on that lowers the given measure".to_owned(),
+                    Falls::Lost { why: lost, .. } => why = lost,
+                }
+            }
+            given_why = Some(why);
         }
         for sizes in [(0, 0), (0, 1), (1, 1), (1, 2), (2, 2)] {
             let mut no_helper_retries = 0usize;
@@ -451,7 +491,10 @@ impl Search<'_, '_> {
                 }
             }
         }
-        Ok(Some(last))
+        Ok(Some(match given_why {
+            Some(given) => format!("the measure it gives does not prove it: {given}; nor does one looked for: {last}"),
+            None => last,
+        }))
     }
 
     /// What a file calls the question which measure proves that the answer comes.

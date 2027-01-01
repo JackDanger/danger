@@ -301,7 +301,11 @@ fn written_with(tokens: Vec<Token>, allow_contract_mangled: bool) -> Result<Prog
             "property" if next_is_ident => {
                 p.expect_attrs_empty(&attrs, "property")?;
                 p.bump();
-                program.properties.push(p.property()?);
+                if let Some(over) = p.overtake()? {
+                    overtaken(&mut program, over);
+                } else {
+                    program.properties.push(p.property()?);
+                }
             }
             "fair" if p.peek_at_is(1, "weak") || p.peek_at_is(1, "strong") => {
                 p.expect_attrs_empty(&attrs, "fair")?;
@@ -842,7 +846,7 @@ fn announce_to(s: &mut Stmt, monitors: &[String]) -> Result<()> {
 fn hot_property(proc: &Proc) -> Property {
     let states: Vec<String> = proc.hot_states.iter().map(|k| format!("__m.__dg_state == {k}")).collect();
     let p = toks(&format!("! {}.iter().any(|__m| {})", proc.name, states.join(" || ")), proc.line);
-    Property { name: format!("{}_leaves_hot_states", proc.name), forall: None, formula: Temporal::AlwaysEventually { p } }
+    Property { name: format!("{}_leaves_hot_states", proc.name), forall: None, formula: Temporal::AlwaysEventually { p }, decreases: Vec::new() }
 }
 
 fn atomic_prim_of(ty: &[Token]) -> Option<(&str, &'static str)> {
@@ -983,6 +987,39 @@ fn shared_kind(ty: &[Token], line: u32) -> Result<SharedKind> {
             render(ty)
         ),
     ))
+}
+
+/// Declares what a bypass bound counts with, and its claim: [`Overtake`] says how the steps keep the count.
+fn overtaken(program: &mut Program, over: Overtake) {
+    let line = over.line;
+    let at = |text: &str| -> Tokens {
+        let mut tokens = crate::lexer::lex(text).unwrap_or_default();
+        tokens.iter_mut().for_each(|t| t.line = line);
+        tokens
+    };
+    program.auxes.push(AuxGlobal { name: over.count(), ty: at("u64"), init: at("0"), line });
+    program.auxes.push(AuxGlobal { name: over.on(), ty: at("bool"), init: at("false"), line });
+    let mut expr = at(&format!("{} <= (", over.count()));
+    expr.extend(over.most.iter().cloned());
+    expr.extend(at(") as u64"));
+    program.invariants.push(Invariant { name: over.name.clone(), expr, when: Vec::new(), by: None, pre: PreScope::default() });
+    program.overtakes.push(over);
+}
+
+/// Takes `decreases E1, E2, ..` off the end of a property: the entries of the measure, split at the commas
+/// outside brackets.
+fn measure(body: &mut Tokens) -> Vec<Tokens> {
+    let mut depth = 0;
+    let at = body.iter().position(|t| {
+        if t.kind == Kind::Punct {
+            depth += i32::from(["(", "[", "{"].iter().any(|c| t.is(c))) - i32::from([")", "]", "}"].iter().any(|c| t.is(c)));
+        }
+        depth == 0 && t.is("decreases")
+    });
+    let Some(at) = at else { return Vec::new() };
+    let rest = body.split_off(at + 1);
+    body.pop();
+    split_top(&rest, ",")
 }
 
 /// Takes `within STEPS` off the end of a property. `within` is a word of its own only behind an
@@ -1827,6 +1864,42 @@ impl Parser {
         Ok(claim)
     }
 
+    /// `NAME: W overtaken by E at most Y until D;`, if the property is one; otherwise nothing is taken.
+    fn overtake(&mut self) -> Result<Option<Overtake>> {
+        let start = self.at;
+        let line = self.line();
+        let Some(name) = self.tokens.get(self.at).filter(|t| t.is_ident()).map(|t| t.text.clone()) else { return Ok(None) };
+        if !self.tokens.get(self.at + 1).is_some_and(|t| t.is(":")) {
+            return Ok(None);
+        }
+        let end = (self.at..self.tokens.len()).find(|&k| self.tokens[k].is(";")).unwrap_or(self.tokens.len());
+        let body: Tokens = self.tokens[self.at + 2..end].to_vec();
+        let mut depth = 0;
+        let mut words = Vec::new();
+        for (k, t) in body.iter().enumerate() {
+            if t.kind == Kind::Punct {
+                depth += i32::from(["(", "[", "{"].iter().any(|c| t.is(c))) - i32::from([")", "]", "}"].iter().any(|c| t.is(c)));
+            }
+            let next = |w: &str| body.get(k + 1).is_some_and(|n| n.is(w));
+            if depth == 0 && (t.is("overtaken") && next("by") || t.is("at") && next("most") || t.is("until")) {
+                words.push(k);
+            }
+        }
+        let Some(&first) = words.first().filter(|&&k| body[k].is("overtaken")) else { return Ok(None) };
+        let shape = || Error::at(line, format!("property `{name}`: a bypass bound is `W overtaken by E at most Y until D;`"));
+        let [over, most, until] = words[..] else { return Err(shape()) };
+        if over != first || !body[most].is("at") || !body[until].is("until") {
+            return Err(shape());
+        }
+        let (waits, by, bound, done) = (&body[..over], &body[over + 2..most], &body[most + 2..until], &body[until + 1..]);
+        if [waits, by, bound, done].iter().any(|part| part.is_empty()) {
+            return Err(shape());
+        }
+        self.at = start + 2 + body.len();
+        self.expect(";")?;
+        Ok(Some(Overtake { name, waits: quantify(waits)?, by: quantify(by)?, most: bound.to_vec(), until: quantify(done)?, line }))
+    }
+
     fn property(&mut self) -> Result<Property> {
         let name = self.ident()?;
         if self.peek_is("[") {
@@ -1846,6 +1919,10 @@ impl Parser {
         let line = self.line();
         let mut body = self.until(&[";"])?;
         self.expect(";")?;
+        let decreases = measure(&mut body).iter().map(|e| quantify(e)).collect::<Result<Vec<_>>>()?;
+        if decreases.iter().any(Vec::is_empty) {
+            return Err(Error::at(line, format!("property `{name}`: `decreases` takes a list of expressions, `decreases E1, E2;`")));
+        }
         let steps = bound(&mut body);
         let starts = |a: &str, b: &str| body.first().is_some_and(|t| t.is(a)) && body.get(1).is_some_and(|t| t.is(b));
         let formula = if starts("always", "eventually") {
@@ -1878,7 +1955,10 @@ impl Parser {
             Some(steps) => Temporal::Within { formula: Box::new(formula), steps },
             None => formula,
         };
-        Ok(Property { name, forall, formula })
+        if !decreases.is_empty() && !matches!(formula, Temporal::LeadsTo { .. } | Temporal::AlwaysEventually { .. } | Temporal::Eventually { .. } | Temporal::WithinTicks { .. }) {
+            return Err(Error::at(line, format!("property `{name}`: `decreases` measures what is left before an answer, so it goes with `leads_to` or `eventually`, without `within` steps")));
+        }
+        Ok(Property { name, forall, formula, decreases })
     }
 
     fn fair_item(&mut self, line: u32) -> Result<FairItem> {

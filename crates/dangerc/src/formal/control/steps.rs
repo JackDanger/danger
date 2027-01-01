@@ -87,6 +87,9 @@ pub struct Location<'a> {
     within_for: Vec<(String, Tokens, Tokens)>,
     /// The head of the `for` over literals that this location starts, whose turns start again here.
     restarts: Option<usize>,
+    /// The flags of the semaphore acquires that the process holds units of here (src/discipline.rs): what
+    /// `__dg_holder(3, FLAG, ..)` reads.
+    pub(super) standing: Vec<String>,
 }
 
 impl Location<'_> {
@@ -143,6 +146,8 @@ enum Unlocks {
 struct Builder<'a> {
     at: Vec<Location<'a>>,
     guards: Vec<Guard>,
+    /// The flags of the acquires whose units the process holds at the locations added now.
+    standing: Vec<String>,
     /// Where each of these locks was taken.
     taken: Vec<usize>,
     arms: Vec<(usize, &'a ReceiveArm)>,
@@ -169,6 +174,7 @@ impl<'a> Builder<'a> {
             within: Vec::new(),
             within_for: Vec::new(),
             restarts: None,
+            standing: self.standing.clone(),
         });
         self.at.len() - 1
     }
@@ -253,14 +259,24 @@ impl<'a> Builder<'a> {
                     self.at[cur].label = Some(name.clone());
                 }
                 StmtKind::Lock { guard, lock, index, until, body } => {
+                    let name = guard;
                     let guard = Guard { name: guard.clone(), lock: lock.clone(), at: index.as_ref().map(|i| render(i)) };
                     self.guards.push(guard.clone());
                     let acquired = self.step(cur, s, Head::Lock { until: until.as_ref() });
+                    // An `acquire`'s units are held from the step that takes them to the one that gives them
+                    // back (src/discipline.rs): up to this lock, and not in the code under it.
+                    if let Some(n) = name.strip_prefix(crate::discipline::RELEASE) {
+                        let cleared = crate::discipline::cleared(body);
+                        self.standing.retain(|f| *f != crate::discipline::holds(n) && cleared.as_ref() != Some(f));
+                    }
                     self.taken.push(acquired);
                     let last = self.lower(body, acquired)?;
                     self.guards.pop();
                     self.taken.pop();
                     self.unlock(last, guard, acquired);
+                    if let Some(n) = name.strip_prefix(crate::discipline::ACQUIRE).filter(|n| !n.starts_with('t')) {
+                        self.standing.push(crate::discipline::holds(n));
+                    }
                     cur = last;
                 }
                 StmtKind::If { cond, then, otherwise } => {
@@ -269,7 +285,19 @@ impl<'a> Builder<'a> {
                     }
                     let (t, e, join) = (self.plain(s.line), self.plain(s.line), self.plain(s.line));
                     self.at[cur].term = Term::Branch(cond.clone(), t, e);
+                    // A timed acquire that got its units holds them in `if __taN { .. }` (src/parser/host.rs).
+                    let taken = match &cond[..] {
+                        [flag] if flag.text.starts_with("__ta") => Some(flag.text.clone()),
+                        _ => None,
+                    };
+                    if let Some(flag) = &taken {
+                        self.at[t].standing.push(flag.clone());
+                        self.standing.push(flag.clone());
+                    }
                     let end = self.lower(then, t)?;
+                    if let Some(flag) = &taken {
+                        self.standing.retain(|f| f != flag);
+                    }
                     self.goto(end, join);
                     let end = self.lower(otherwise.as_deref().unwrap_or(&[]), e)?;
                     self.goto(end, join);
@@ -492,6 +520,8 @@ pub struct System<'a> {
     /// The trigger and answer predicates of an unbounded promise, evaluated on `state`.
     pub promise_asks: Option<T>,
     pub promise_answers: Option<T>,
+    /// The measure that a promise gives with `decreases`, evaluated on `state`: unsigned words, the first the most significant.
+    pub promise_measure: Vec<T>,
     /// Predicates that only the explorer judges, but whose evaluation must not fail either.
     pub watched: Vec<(String, Tokens)>,
     /// Declarations that only the explorer evaluates.
@@ -667,7 +697,11 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         // call (the host's `__hb_E` wait, src/parser/host.rs): what the holder forms read.
         let mut holding: BTreeMap<String, Vec<(u64, Option<String>)>> = BTreeMap::new();
         let mut inside: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        let mut standing: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for (k, l) in b.at.iter().enumerate() {
+            for flag in &l.standing {
+                standing.entry(flag.clone()).or_default().push(k as u64);
+            }
             for g in l.holds() {
                 holding.entry(g.lock.clone()).or_default().push((k as u64, g.at.clone()));
             }
@@ -687,6 +721,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
             done: b.at.len() as u64,
             holding,
             inside,
+            standing,
         });
         locations.push(b.at);
         lates.push(b.late);
@@ -828,11 +863,14 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         init.globals.insert(LATE.to_owned(), Val::Int { signed: false, t: late });
     }
     let state = arbitrary(program, &world, terms, &types, &tallied, &witnesses.quotas, &init)?;
-    let (mut promise_asks, mut promise_answers) = (None, None);
+    let (mut promise_asks, mut promise_answers, mut promise_measure) = (None, None, Vec::new());
     if let Some(promise) = setup.promise {
         promise_answers = Some(promise.holds(&world, terms, &state, &promise.answers)?);
         if let Some(asks) = &promise.asks {
             promise_asks = Some(promise.holds(&world, terms, &state, asks)?);
+        }
+        for measure in &promise.measure {
+            promise_measure.push(promise.counts(&world, terms, &state, measure)?);
         }
     }
     shape.extend(witnesses.counted(&world, terms, &state));
@@ -951,6 +989,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
                     witnesses: &witnesses,
                     index_var,
                     promise: setup.promise,
+                    overtakes: &program.overtakes,
                     liveness,
                     slot,
                     idle: program.idle.contains(&program.procs[mover.set].name),
@@ -1012,6 +1051,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         limit,
         promise_asks,
         promise_answers,
+        promise_measure,
         watched: watched(program),
         unread: unread(program),
         indexes,
@@ -1116,6 +1156,7 @@ pub(super) fn restep_proc(
                 witnesses: &system.witnesses,
                 index_var,
                 promise: None,
+                overtakes: &program.overtakes,
                 liveness: false,
                 slot,
                 idle: program.idle.contains(&program.procs[proc_idx].name),
@@ -2539,6 +2580,7 @@ fn initial(
         .chain(&program.transitions)
         .flat_map(|c| c.expr.iter())
         .chain(program.properties.iter().flat_map(|p| p.formula.goal().iter()))
+        .chain(program.overtakes.iter().flat_map(|o| o.parts()).flatten())
         .filter(|t| t.is_ident() && t.text.ends_with("__owner"))
         .map(|t| t.text.clone())
         .collect();
@@ -2585,6 +2627,7 @@ fn initial(
         .chain(&program.transitions)
         .flat_map(|c| c.expr.iter())
         .chain(program.properties.iter().flat_map(|p| p.formula.goal().iter()))
+        .chain(program.overtakes.iter().flat_map(|o| o.parts()).flatten())
         .filter(|t| t.is_ident())
         .map(|t| t.text.clone())
         .collect();
@@ -2864,10 +2907,58 @@ struct Run<'r, 'a> {
     witnesses: &'r Witnesses,
     index_var: Option<&'r String>,
     promise: Option<&'r super::response::Promise>,
+    /// The bypass bounds, whose counts every step keeps.
+    overtakes: &'r [crate::ast::Overtake],
     liveness: bool,
     slot: usize,
     /// The process is `idle`: each of its steps is a tick of the model clock.
     idle: bool,
+}
+
+/// The count of a bypass bound after a step from `state` to `next`, as [`crate::ast::Overtake`] says and the
+/// explorer's steps keep it.
+fn overtaken(world: &World, terms: &mut Terms, over: &crate::ast::Overtake, state: &State, next: &mut State) -> Result<()> {
+    let holds = |terms: &mut Terms, state: &State, tokens: &Tokens| -> Result<T> {
+        let mut e = Eval::new(world, terms, state.clone());
+        let v = e.tokens(tokens, over.line)?;
+        let holds = e.truth(v, over.line)?;
+        let fails: Vec<T> = e.sites.iter().chain(&e.risks).map(|s| s.when).collect();
+        if e.drawn || fails.iter().any(|t| e.terms.as_bool(*t) != Some(false)) {
+            return refuse(over.line, format!("the bypass bound `{}`, whose predicates' evaluation may fail", over.name));
+        }
+        Ok(holds)
+    };
+    let (Some(Val::Int { t: count, .. }), Some(Val::Bool(on))) = (state.globals.get(&over.count()), state.globals.get(&over.on())) else {
+        return refuse(over.line, format!("the bypass bound `{}`, whose count the state does not hold", over.name));
+    };
+    let (count, on) = (*count, *on);
+    let (w0, d0, e0) = (holds(terms, state, &over.waits)?, holds(terms, state, &over.until)?, holds(terms, state, &over.by)?);
+    let (w1, d1, e1) = (holds(terms, next, &over.waits)?, holds(terms, next, &over.until)?, holds(terms, next, &over.by)?);
+    let most = {
+        let mut e = Eval::new(world, terms, next.clone());
+        match e.typed_tokens(&over.most, &Ty::Int(64, false), over.line)? {
+            Val::Int { t, .. } => t,
+            _ => return refuse(over.line, format!("the bound of `{}`, which is not a number", over.name)),
+        }
+    };
+    let not_d0 = terms.not(d0);
+    let fresh = terms.and(&[w0, not_d0]);
+    let waiting = terms.or(&[on, fresh]);
+    let (not_e0, not_d1) = (terms.not(e0), terms.not(d1));
+    let room = terms.cmp("bvule", count, most);
+    let rises = terms.and(&[waiting, not_e0, e1, room]);
+    let one = terms.bv(64, 1);
+    let more = terms.bin("bvadd", count, one);
+    let kept = terms.ite(rises, more, count);
+    let not_waiting = terms.not(waiting);
+    let ends = terms.or(&[d1, not_waiting]);
+    let zero = terms.bv(64, 0);
+    let count = terms.ite(ends, zero, kept);
+    let still = terms.or(&[waiting, w1]);
+    let on = terms.and(&[not_d1, still]);
+    next.globals.insert(over.count(), Val::Int { signed: false, t: count });
+    next.globals.insert(over.on(), Val::Bool(on));
+    Ok(())
 }
 
 struct Path {
@@ -3015,6 +3106,9 @@ impl Run<'_, '_> {
         if let (Some(promise), Val::Int { t: before, .. }) = (self.promise, state.globals.get(LATE).unwrap_or(&Val::Unit)) {
             let late = promise.late(self.world, e.terms, &next, Some(*before), self.idle && self.locations[from].text != "start")?;
             next.globals.insert(LATE.to_owned(), Val::Int { signed: false, t: late });
+        }
+        for over in self.overtakes {
+            overtaken(self.world, e.terms, over, state, &mut next)?;
         }
         let moved = next.slots.iter().zip(&state.slots).any(|(a, b)| self.fixed(a) != self.fixed(b));
         if moved {

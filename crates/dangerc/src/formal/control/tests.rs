@@ -4666,3 +4666,99 @@ invariant set_owner: forall i in 0..N { !worker[i].at(crit) || (m.held_by(worker
 
 
 
+
+/// A promise that the prover does not prove is said to be open, with the reason, though some declared claim is not
+/// proved either: it is never left out.
+#[test]
+fn a_promise_is_attempted_and_said_though_a_claim_is_not_proved() {
+    if !live_z3() {
+        return;
+    }
+    let source = "shared x: u64 = 0;
+        proc p { while load x < 3 { fetch x += 1; } }
+        invariant wrong: x < 3;
+        property reaches: true leads_to x == 3;
+        property never: true leads_to x == 4;";
+    let program = model(source);
+    let report = super::entire(&Job::new("test", &program, &[], BUDGET)).unwrap();
+    assert!(!report.proved, "{:?}", report.findings);
+    let proved = |name: &str| report.findings.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == name && c.kind == danger_rt::claims::Kind::LeadsTo));
+    assert!(proved("reaches"), "{:?}", report.findings);
+    let said = report.findings.iter().find(|f| f.subject.as_ref().is_some_and(|s| s.id == "never" && s.kind == danger_rt::claims::Kind::LeadsTo));
+    let said = said.unwrap_or_else(|| panic!("{:?}", report.findings));
+    assert!(said.severity != Severity::Pass && said.message.contains("`never` is not proved"), "{}", said.message);
+}
+
+/// `decreases E1, E2` is a measure that the prover checks by the four conditions, before any that it looks for.
+#[test]
+fn a_given_measure_proves_a_promise_and_a_wrong_one_is_said() {
+    if !live_z3() {
+        return;
+    }
+    let given = |measure: &str| {
+        format!(
+            "shared x: u64 = 0;
+            shared go: bool = false;
+            proc p {{ while load x < 3 {{ fetch x += 1; }} store go = true; }}
+            property reaches: true leads_to go decreases {measure};"
+        )
+    };
+    let proved = promised(&given("3 - x, (!go) as u64"));
+    assert!(proved.iter().any(|c| c.invariant == "reaches"), "{proved:?}");
+    // It is not a number: the prover says so, and does not look further.
+    let found = findings(&model(&given("x == 3")), BUDGET);
+    let said = found.iter().find(|f| f.subject.as_ref().is_some_and(|s| s.id == "reaches")).unwrap_or_else(|| panic!("{found:?}"));
+    assert!(said.message.contains("not an unsigned integer"), "{}", said.message);
+    // A measure that the steps raise is refuted, and one that the prover finds proves the promise anyway.
+    let found = findings(&model(&given("x")), BUDGET);
+    assert!(found.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "reaches")), "{found:?}");
+}
+
+#[test]
+fn decreases_and_bypass_bounds_parse_as_they_are_meant() {
+    let program = model(
+        "shared x: u64 = 0;
+        proc p { label wants; fetch x += 1; label got; }
+        property a: true leads_to x == 1 decreases 1 - x, (x * 2) / 2;
+        property b: p.at(wants) overtaken by x == 1 at most 0 until p.at(got);",
+    );
+    let a = program.properties.iter().find(|p| p.name == "a").unwrap();
+    assert_eq!(a.decreases.iter().map(|e| lexer::render(e)).collect::<Vec<_>>(), ["1 - x", "(x * 2) / 2"]);
+    assert!(program.properties.iter().all(|p| p.name != "b"));
+    let over = &program.overtakes[0];
+    assert_eq!((over.name.as_str(), lexer::render(&over.most).as_str()), ("b", "0"));
+    assert!(program.invariants.iter().any(|i| i.name == "b"));
+    assert!(program.auxes.iter().any(|a| a.name == over.count()) && program.auxes.iter().any(|a| a.name == over.on()));
+    for wrong in [
+        "shared x: u64 = 0;\nproc p { fetch x += 1; }\nproperty a: true leads_to x == 1 within 3 decreases x;",
+        "shared x: u64 = 0;\nproc p { fetch x += 1; }\nproperty a: true leads_to x == 1 decreases;",
+        "shared x: u64 = 0;\nproc p { fetch x += 1; }\nproperty b: x == 0 overtaken by x == 1 until x == 1;",
+    ] {
+        assert!(parser::parse(lexer::lex(wrong).unwrap()).is_err(), "{wrong}");
+    }
+}
+
+/// `W overtaken by E at most Y until D` is the invariant that a count kept by every step stays at `Y` or below, proved
+/// by induction; one more overtaking breaks it, by a real run.
+#[test]
+fn a_bypass_bound_is_proved_and_one_more_overtaking_breaks_it() {
+    if !live_z3() {
+        return;
+    }
+    let source = |rounds: u64| {
+        format!(
+            "shared go: bool = false;
+            shared work: u64 = 0;
+            proc statement {{ label wants_lane; load go until |v| v; label got_lane; }}
+            proc background {{
+                let mut k: u64 = 0;
+                while k < {rounds} {{ label enter; fetch work += 1; k = k + 1; }}
+                store go = true;
+            }}
+            property bg_yields: statement.at(wants_lane) overtaken by background.at(enter) at most 2 until statement.at(got_lane);"
+        )
+    };
+    assert!(proves(&source(2), &[]), "{:?}", attempt(&source(2), &[]).map(|r| r.findings));
+    let report = attempt(&source(3), &[]).unwrap();
+    assert!(!report.proved && report.findings.iter().any(|f| f.subject.as_ref().is_some_and(|s| s.id == "bg_yields" && super::breaks(s))), "{:?}", report.findings);
+}

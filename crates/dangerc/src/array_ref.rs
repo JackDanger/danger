@@ -583,11 +583,16 @@ fn for_each_program_tokens(
         if let Some((_, range)) = &prop.forall {
             f(range, None);
         }
-        for part in prop.formula.parts() {
+        for part in prop.exprs() {
             f(part, None);
         }
         if let Temporal::Within { steps, .. } = &prop.formula {
             f(steps, None);
+        }
+    }
+    for over in &program.overtakes {
+        for part in over.parts() {
+            f(part, None);
         }
     }
     for spec in &program.specs {
@@ -666,11 +671,16 @@ fn for_each_program_tokens_mut(
         if let Some((_, range)) = &mut prop.forall {
             f(range);
         }
-        for part in prop.formula.parts_mut() {
+        for part in prop.exprs_mut() {
             f(part);
         }
         if let Temporal::Within { steps, .. } = &mut prop.formula {
             f(steps);
+        }
+    }
+    for over in &mut program.overtakes {
+        for part in over.parts_mut() {
+            f(part);
         }
     }
     for spec in &mut program.specs {

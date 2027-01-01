@@ -256,6 +256,9 @@ pub struct ProcShape {
     /// For each `blocking for D` effect, the positions where the process waits out a call's ticks:
     /// what `p.in_effect(E)` reads.
     pub inside: BTreeMap<String, Vec<u64>>,
+    /// For each flag of a semaphore acquire, the positions where the process holds its units: what a
+    /// semaphore's conservation lemma reads (src/discipline.rs).
+    pub standing: BTreeMap<String, Vec<u64>>,
 }
 
 #[derive(Clone)]
@@ -5748,8 +5751,9 @@ impl<'w> Eval<'w> {
     }
 
     /// `__dg_holder(KIND, "LOCK", AT, "PROC", MEMBER, "EFFECT", EXPLORED)`, which src/parser/holders.rs
-    /// writes for `m.held()` (KIND 0), `m.held_by(p)` (1) and `p.in_effect(E)` (2): the processes
-    /// that stand where they hold the lock, or where they wait out the effect's ticks. `AT` and
+    /// writes for `m.held()` (KIND 0), `m.held_by(p)` (1) and `p.in_effect(E)` (2), and src/discipline.rs
+    /// for a semaphore's units (3, with the acquire's flag for `LOCK`): the processes that stand where
+    /// they hold the lock, where they wait out the effect's ticks, or where they hold the units. `AT` and
     /// `MEMBER` are `u64::MAX` when no index is named. `EXPLORED` is the explorer's reading of the
     /// same, from its own state, which a proof has no word for.
     fn holder(&mut self, args: &[Expr], line: u32) -> Result<Val> {
@@ -5803,6 +5807,8 @@ impl<'w> Eval<'w> {
             }
             let places: Vec<(u64, Option<String>)> = if kind == 2 {
                 shape.inside.get(&effect).map(|at| at.iter().map(|n| (*n, None)).collect()).unwrap_or_default()
+            } else if kind == 3 {
+                shape.standing.get(&lock).map(|at| at.iter().map(|n| (*n, None)).collect()).unwrap_or_default()
             } else {
                 shape.holding.get(&lock).cloned().unwrap_or_default()
             };

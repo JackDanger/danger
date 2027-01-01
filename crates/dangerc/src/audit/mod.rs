@@ -1004,6 +1004,8 @@ fn written(program: &Program) -> Vec<String> {
     }
     names.extend(program.auxes.iter().map(|a| a.name.clone()).filter(|a| aux.contains(a)));
     names.extend(program.shared.iter().filter(|s| s.havoc).map(|s| s.name.clone()));
+    // Every step writes the count of a bypass bound.
+    names.extend(program.overtakes.iter().flat_map(|o| [o.count(), o.on()]));
     names
 }
 

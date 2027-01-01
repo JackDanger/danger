@@ -471,6 +471,18 @@ pub(super) fn model_impl(
     out.push_str("    }\n\n    fn location(s: &__State, pid: usize) -> String {\n");
     out.push_str(&dispatch(&|p| format!("return location_{0}(s.{0}[k].pc).to_string();", p.name)));
     out.push_str("    }\n\n    fn step(s: &mut __State, pid: usize, o: &mut danger_rt::Oracle) -> __Status {\n");
+    let counted = !program.overtakes.is_empty();
+    let view = gen::state_view(program, symbols, "__s");
+    if counted {
+        // Each bypass bound reads the state before the step and after it (ast::Overtake).
+        let before: Vec<String> = program
+            .overtakes
+            .iter()
+            .map(|o| format!("(__s.g.{} || (({}) && !({})), {})", o.on(), render(&o.waits), render(&o.until), render(&o.by)))
+            .collect();
+        writeln!(out, "        let __over_before = {{ let __s: &__State = &*s; {view} [{}] }};", before.join(", ")).unwrap();
+        out.push_str("        let __status = (|s: &mut __State, o: &mut danger_rt::Oracle| -> __Status {\n");
+    }
     if let Some(restarts) = &program.restarts {
         out.push_str(&restart_step(program, restarts));
     }
@@ -480,6 +492,23 @@ pub(super) fn model_impl(
     } else {
         out.push_str("        let __State { g, .. } = s;\n");
         out.push_str(&dispatch(&|p| format!("return step_{0}(&mut s.{0}[k], g, pid, o);", p.name)));
+    }
+    if counted {
+        out.push_str("        })(s, o);\n");
+        let after: Vec<String> =
+            program.overtakes.iter().map(|o| format!("({}, {}, {}, ({}) as u64)", render(&o.waits), render(&o.by), render(&o.until), render(&o.most))).collect();
+        writeln!(out, "        let __over_after = {{ let __s: &__State = &*s; {view} [{}] }};", after.join(", ")).unwrap();
+        for (k, o) in program.overtakes.iter().enumerate() {
+            let (count, on) = (o.count(), o.on());
+            writeln!(
+                out,
+                "        if matches!(__status, __Status::Ran) {{ let (__waiting, __was) = __over_before[{k}]; let (__w, __is, __done, __most) = __over_after[{k}]; \
+                 s.g.{count} = if __done || !__waiting {{ 0 }} else if !__was && __is && s.g.{count} <= __most {{ s.g.{count} + 1 }} else {{ s.g.{count} }}; \
+                 s.g.{on} = !__done && (__waiting || __w); }}"
+            )
+            .unwrap();
+        }
+        out.push_str("        __status\n");
     }
     out.push_str("    }\n\n");
 

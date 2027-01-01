@@ -245,7 +245,7 @@ pub fn members(program: &mut Program) {
     }
     let claims = program.invariants.iter_mut().chain(&mut program.lemmas).chain(&mut program.covers).map(|c| &mut c.expr);
     let fields = program.refinements.iter_mut().flat_map(|r| &mut r.fields).map(|(_, e)| e);
-    let formulas = program.properties.iter_mut().flat_map(|p| p.formula.parts_mut());
+    let formulas = program.properties.iter_mut().flat_map(|p| p.exprs_mut()).chain(program.overtakes.iter_mut().flat_map(|o| o.parts_mut()));
     for expr in claims.chain(fields).chain(formulas) {
         *expr = member(expr, &single);
     }

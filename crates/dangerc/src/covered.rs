@@ -114,7 +114,7 @@ pub(crate) fn covers(program: &Program) -> bool {
 /// What the model has that no random program does, in the words of its source.
 fn uncovered(program: &Program) -> Option<String> {
     let Program {
-        rust_items, not_inlined, shared, auxes, params, held: _, variants, procs, invariants, transitions, lemmas: _, properties, fairness, specs, effects, refinements, monitors,
+        rust_items, not_inlined, shared, auxes, params, held: _, variants, procs, invariants, transitions, lemmas: _, properties, overtakes, fairness, specs, effects, refinements, monitors,
         models, expectations: _, acceptances: _, unwinds, placed: _, told: _, fine: _, fair: _, in_order: _, contracts, bindings, restarts, idle, spec_refinements, abstractions: _, recoveries, invariant_scopes, records, codes, names, shapes, covers, coverages, deprecations: _, discipline: _, emitted: _,
     } = &program.for_model();
     let named = |found: bool, what: &str| found.then(|| what.to_owned());
@@ -133,6 +133,7 @@ fn uncovered(program: &Program) -> Option<String> {
         .or_else(|| named(!coverages.is_empty(), "a `coverage` table"))
         .or_else(|| variants.first().map(|v| format!("`variant {}`", v.name)))
         .or_else(|| transitions.first().map(|t| format!("`transition {}`", t.name)))
+        .or_else(|| overtakes.first().map(|o| format!("the bypass bound `{}`", o.name)))
         .or_else(|| fairness.iter().find(|f| f.member.is_some()).map(|f| format!("the `fair` at line {} for one member", f.line)))
         .or_else(|| specs.iter().find_map(|s| spec(s, &constants)))
         .or_else(|| together(&program.for_model()))
@@ -177,11 +178,11 @@ fn uncovered(program: &Program) -> Option<String> {
                 stray(claimed, &names).map(|found| format!("{found} in `{name}`"))
             };
             let live = |p: &Property| {
-                let Property { name, forall, formula } = p;
+                let Property { name, forall, formula, decreases } = p;
                 let one = |t: &Tokens| claim(name, t);
                 named(forall.is_some(), &format!("the `for` of `{name}`")).or_else(|| match formula {
                     Temporal::Within { .. } => Some(format!("the bound on steps of `{name}`")),
-                    _ => formula.parts().into_iter().find_map(one),
+                    _ => formula.parts().into_iter().chain(decreases).find_map(one),
                 })
             };
             let maps = |r: &Refines| {

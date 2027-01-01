@@ -87,7 +87,10 @@ pub fn place(program: &mut Program, lemmas: Lemmas) {
     program.refinements.iter().flat_map(|r| &r.fields).for_each(|(_, e)| read(e));
     program.rust_items.iter().filter(|i| i.keyword == "fn").for_each(|i| read(&i.body));
     for p in &program.properties {
-        p.formula.parts().into_iter().for_each(|t| read(t));
+        p.exprs().into_iter().for_each(|t| read(t));
+    }
+    for o in &program.overtakes {
+        o.parts().into_iter().for_each(|t| read(t));
     }
     for p in &program.procs {
         crate::ast::walk(&p.body, &mut |s| {

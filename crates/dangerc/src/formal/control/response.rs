@@ -52,6 +52,8 @@ pub struct Promise {
     pub mine: Vec<String>,
     /// `within K ticks`: only the steps of an `idle` process, the clock's ticks, count.
     pub ticks: bool,
+    /// `decreases E1, E2, ..`: the measure the claim gives, tried before any that the prover looks for.
+    pub measure: Vec<Tokens>,
 }
 
 impl Promise {
@@ -93,6 +95,24 @@ impl Promise {
         Ok(holds)
     }
 
+    /// The value of one entry of the given measure in `state`: an unsigned integer whose evaluation cannot fail.
+    pub(super) fn counts(&self, world: &World, terms: &mut Terms, state: &State, tokens: &Tokens) -> Parsed<T> {
+        let line = tokens.first().map_or(self.line, |t| t.line);
+        let mut e = Eval::new(world, terms, state.clone());
+        let v = e.tokens(tokens, line)?;
+        // A measure that wraps is still a number of the state's: that no step raises it while the answer is
+        // due, and some helper lowers it, is all that the proof asks of it. Whatever else may fail has no value.
+        let wraps = |s: &&super::eval::Site| s.kind == super::eval::Kind::Overflow;
+        let fails: Vec<T> = e.sites.iter().chain(&e.risks).filter(|s| !wraps(s)).map(|s| s.when).collect();
+        if e.drawn || fails.iter().any(|t| e.terms.as_bool(*t) != Some(false)) {
+            return refuse(line, "a measure whose evaluation may fail other than by wrapping");
+        }
+        match v {
+            Val::Int { signed: false, t } => Ok(t),
+            _ => refuse(line, format!("the measure `{}`, which is not an unsigned integer", render(tokens))),
+        }
+    }
+
     pub fn limit(&self, world: &World, terms: &mut Terms, state: &State) -> Parsed<Option<u64>> {
         let Some(limit) = &self.limit else { return Ok(None) };
         let mut e = Eval::new(world, terms, state.clone());
@@ -108,7 +128,7 @@ fn promise(formula: &Temporal, limit: Option<Tokens>, line: u32) -> Option<Promi
         Temporal::Eventually { p } => (None, p.clone(), true),
         _ => return None,
     };
-    Some(Promise { asks, answers, once, limit, line, mine: Vec::new(), ticks: false })
+    Some(Promise { asks, answers, once, limit, line, mine: Vec::new(), ticks: false, measure: Vec::new() })
 }
 
 /// What `property` counts, and the claim that the count stays within its limit and never wraps.
@@ -136,19 +156,49 @@ fn counted(property: &Property) -> Option<(Promise, Tokens)> {
 /// the search ran out of work come beside.
 pub(super) fn settle(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[Outright]) -> (Vec<Finding>, super::saved::Open) {
     let (mut out, open) = eventually(job, findings, facts, outright);
-    let promises: Vec<_> = job.program.properties.iter().filter_map(|p| Some((p, counted(p)?))).collect();
+    let bounded = |p: &&Property| matches!(p.formula, Temporal::Within { .. } | Temporal::WithinTicks { .. });
+    let (promises, uncounted): (Vec<_>, Vec<_>) = job.program.properties.iter().filter(bounded).map(|p| (p, counted(p))).partition(|(_, c)| c.is_some());
+    let said = |out: &[Finding], p: &Property| out.iter().any(|f| f.subject.as_ref().is_some_and(|s| s.id == p.name) && f.certificate.is_none());
+    for (p, _) in uncounted {
+        if !said(&out, p) {
+            out.extend(declined(job, [p], "the prover counts the steps to an answer only for a promise that is not to each of a set", None));
+        }
+    }
+    let promises: Vec<_> = promises.into_iter().filter_map(|(p, c)| Some((p, c?))).collect();
     if promises.is_empty() {
         return (out, open);
     }
     let mut fine = job.program.clone();
     crate::moments::defer(&mut fine);
     let job = Job { program: &fine, seeds: None, reduce: None, ..*job };
-    let Ok(all) = Attempts::new(&job) else { return (out, open) };
+    let all = match Attempts::new(&job) {
+        Ok(all) => all,
+        Err(halt) => {
+            for (p, _) in &promises {
+                if !said(&out, p) {
+                    out.extend(declined(&job, [*p], &reason(&halt), cause(&halt)));
+                }
+            }
+            return (out, open);
+        }
+    };
     let proved = |name: &str| findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.invariant == name);
     for (property, (promise, claim)) in &promises {
+        if said(&out, property) {
+            // It does not come at last: no count of the steps to it makes it a proof.
+            continue;
+        }
         let bound = one(&all, property, promise, claim, &proved);
+        let unbound = || {
+            let what = if promise.ticks { "ticks" } else { "steps" };
+            let why = format!("no invariant found shows that the count of {what} while the answer is due stays within the bound");
+            declined(&job, [*property], &why, None)
+        };
         if !promise.ticks {
-            out.extend(bound);
+            match bound {
+                Some(bound) => out.push(bound),
+                None => out.extend(unbound()),
+            }
             continue;
         }
         // A bound on ticks says nothing of the steps between them: the answer must come at last as
@@ -164,7 +214,10 @@ pub(super) fn settle(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outrig
                 let within = bound.message.split_once(": ").map_or(String::new(), |(_, m)| m.to_owned());
                 out[k].message = format!("`{}`: it comes at last, {at_last}; and within {ticks} ticks, {within}", property.name);
             }
-            (Some(k), None) => drop(out.remove(k)),
+            (Some(k), None) => {
+                drop(out.remove(k));
+                out.extend(unbound());
+            }
             _ => {}
         }
     }
@@ -179,19 +232,30 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[O
     let open = |p: &&Property| check && seeds.is_some_and(|s| s.open.get(&p.name).is_some_and(Vec::is_empty));
     let unless_of = |p: &Property| check.then(|| seeds.and_then(|s| s.open.get(&p.name)).map(Vec::as_slice).filter(|u| !u.is_empty())).flatten();
     let line = |p: &Property| p.formula.parts().first().and_then(|p| p.first()).map_or(1, |t| t.line);
-    let inner = |p: &Property| match &p.formula {
-        Temporal::WithinTicks { formula, .. } => promise(formula, None, line(p)),
-        other => promise(other, None, line(p)),
+    let inner = |p: &Property| {
+        let promise = match &p.formula {
+            Temporal::WithinTicks { formula, .. } => promise(formula, None, line(p)),
+            other => promise(other, None, line(p)),
+        };
+        promise.map(|promise| Promise { measure: p.decreases.clone(), ..promise })
     };
     let promises: Vec<_> = job.program.properties.iter().filter(|p| !open(p)).filter_map(|p| Some((p, inner(p)?))).collect();
-    if promises.is_empty() || job.program.procs.iter().any(|p| p.may_panic) {
+    if promises.is_empty() {
         return (Vec::new(), super::saved::Open::new());
+    }
+    // A liveness claim that the prover does not attempt is said to be open, with the reason: it is never left out.
+    if let Some(p) = job.program.procs.iter().find(|p| p.may_panic) {
+        let why = format!("the prover does not follow `#[may_panic]` on `{}`, whose panic ends the process and not the run", p.name);
+        return (declined(job, promises.iter().map(|(p, _)| *p), &why, None), super::saved::Open::new());
     }
     let orig = job.program;
     let mut fair = job.program.clone();
     crate::moments::part(&mut fair);
     let job = Job { program: &fair, seeds: None, reduce: None, ..*job };
-    let Ok(mut all) = Attempts::new(&job) else { return (Vec::new(), super::saved::Open::new()) };
+    let mut all = match Attempts::new(&job) {
+        Ok(all) => all,
+        Err(halt) => return (declined(&job, promises.iter().map(|(p, _)| *p), &reason(&halt), cause(&halt)), super::saved::Open::new()),
+    };
     all.helpers = facts.to_vec();
     if !fair.fair && crate::moments::alike(orig, &fair) {
         all.outright = outright.to_vec();
@@ -221,30 +285,89 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[O
                 record_open(&mut open, property, &found);
                 out.push(found);
             }
-            Ok(None) => retry_ordered.push((property, promise)),
+            Ok(None) => retry_ordered.push((property, promise, Halt::Failed(UNSHOWN.to_owned()))),
             Err(Halt::Work) => {
                 open.insert(property.name.clone(), Vec::new());
-                retry_ordered.push((property, promise));
+                retry_ordered.push((property, promise, Halt::Work));
             }
-            Err(_) => {}
+            Err(Halt::Failed(why)) => retry_ordered.push((property, promise, Halt::Failed(why))),
+            Err(halt) => out.extend(declined(&job, [property], &reason(&halt), cause(&halt))),
         }
     }
-    if !retry_ordered.is_empty() && super::mail::in_order(&fair) {
+    let again = !retry_ordered.is_empty() && !job.spare && super::mail::in_order(&fair);
+    if again {
         all.ordered = true;
-        for (property, promise) in retry_ordered {
+    }
+    for (property, promise, first) in retry_ordered {
+        let halt = if !again {
+            first
+        } else {
             match at_last(&all, property, &promise, seeds, unless_of(property), (unwrapped, !check), &proved) {
                 Ok(Some(found)) => {
                     record_open(&mut open, property, &found);
                     out.push(found);
+                    continue;
                 }
                 Err(Halt::Work) => {
                     open.insert(property.name.clone(), Vec::new());
+                    Halt::Work
                 }
-                Ok(None) | Err(_) => {}
+                // What the first attempt says is as good a reason as this one's.
+                Ok(None) => first,
+                Err(Halt::Failed(why)) if matches!(first, Halt::Failed(_)) => Halt::Failed(why),
+                Err(Halt::Failed(_)) => first,
+                Err(halt) => halt,
             }
+        };
+        let mut why = reason(&halt);
+        if job.spare && matches!(halt, Halt::Work) {
+            why.push_str(", which is small while a declared claim is not proved: prove those first");
         }
+        out.extend(declined(&job, [property], &why, cause(&halt)));
     }
     (out, open)
+}
+
+/// What no attempt at a promise said more of.
+const UNSHOWN: &str = "no measure shows that the answer comes";
+
+fn reason(halt: &Halt) -> String {
+    match halt {
+        Halt::Failed(why) => why.clone(),
+        Halt::Work => "the search for a measure spent its work limit".to_owned(),
+        Halt::Clock => halt.to_string(),
+    }
+}
+
+fn cause(halt: &Halt) -> Option<danger_rt::claims::Cause> {
+    matches!(halt, Halt::Work).then_some(danger_rt::claims::Cause::WorkLimit)
+}
+
+/// That each of `properties` is not proved, and why: a claim that is not attempted, or not proved, is never
+/// left out of what the prover says.
+fn declined<'p>(job: &Job<'_>, properties: impl IntoIterator<Item = &'p Property>, why: &str, cause: Option<danger_rt::claims::Cause>) -> Vec<Finding> {
+    let line = |p: &Property| p.formula.parts().first().and_then(|p| p.first()).map(|t| t.line);
+    properties
+        .into_iter()
+        .map(|p| {
+            let next = "a measure: `decreases E1, E2, ..` after the claim, or a lemma that the measure's steps need; `danger check` explores it over the model's values".to_owned();
+            let about = crate::formal::claims::Subject {
+                kind: Kind::LeadsTo,
+                id: p.name.clone(),
+                reason: why.to_owned(),
+                stuck: None,
+                elsewhere: false,
+                run: None,
+                movers: Vec::new(),
+                taken: false,
+                declined: false,
+                cause,
+                trace: None,
+                next: next.clone(),
+            };
+            Finding::warn(job.module, "liveness", line(p), format!("property `{}` is not proved: {why}\n    next: {next}", p.name)).about(about)
+        })
+        .collect()
 }
 
 /// The promises that together are `property`, each to one process: to an arbitrary one, or to every
@@ -254,7 +377,7 @@ fn each(program: &Program, property: &Property, promise: &Promise, pinned: &[Str
     let to = |who: &str| {
         let who = lex(who).unwrap_or_default();
         let named = |all: &Tokens| -> Tokens { all.iter().flat_map(|t| if t.is(var) { who.iter().map(|w| Token { line: t.line, ..w.clone() }).collect() } else { vec![t.clone()] }).collect() };
-        Promise { asks: promise.asks.as_ref().map(named), answers: named(&promise.answers), ..promise.clone() }
+        Promise { asks: promise.asks.as_ref().map(named), answers: named(&promise.answers), measure: promise.measure.iter().map(named).collect(), ..promise.clone() }
     };
     if !arbitrary {
         let mut terms = Terms::default();
@@ -303,6 +426,33 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
         .map(|p| p.name.clone())
         .collect();
     let mail = program.procs.iter().any(|p| p.mailbox.is_some());
+    // A promise that reads a param the model holds is first asked with it held, with little work: one that a
+    // scenario's guard makes true in every state (`SCEN != 3 || ..` in another scenario) is answered at once.
+    let said: Vec<&Token> = promise.asks.iter().flatten().chain(&promise.answers).collect();
+    // When some declared claim is not proved (`Job::spare`), that little is all it is given: with the
+    // params the model holds, and then with none held.
+    let quick: Vec<Vec<String>> = match (all.job.spare, pins.is_empty()) {
+        (true, false) => vec![pins.clone(), Vec::new()],
+        (true, true) => vec![Vec::new()],
+        (false, false) if said.iter().any(|t| pins.iter().any(|p| t.is(p))) => vec![pins.clone()],
+        (false, _) => Vec::new(),
+    };
+    let mut why = None;
+    for pinned in &quick {
+        if let Some(promises) = each(program, property, promise, pinned, false) {
+            let meter = Meter::new(super::solver::scale(TRYING), all.guard);
+            let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (Overflow::Wraps, false), seeds, &meter)).collect();
+            match found {
+                Ok(found) => return Ok(together(found, property, program)),
+                Err(Halt::Failed(reason)) => why = why.or(Some(reason)),
+                Err(Halt::Work) => {}
+                Err(halt) => return Err(halt),
+            }
+        }
+    }
+    if all.job.spare {
+        return Err(why.map_or(Halt::Work, Halt::Failed));
+    }
     let mut turns: Vec<(Vec<String>, bool)> = Vec::new();
     if let Some(u) = unless.filter(|u| !u.is_empty() && u.iter().all(|h| program.params.iter().any(|p| p.name == *h))) {
         turns.extend([(u.to_vec(), true), (u.to_vec(), false)]);
@@ -339,7 +489,7 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
     let more = turns.len() > 2;
     let modes: &[bool] = if !all.helpers.is_empty() || seeds.is_some() || goals.len() > 1 { &[true, false] } else { &[false] };
     let now = |all: &mut Attempts<'_, '_>| {
-        let (mut kept, mut tired) = (None, false);
+        let (mut kept, mut tired, mut why) = (None, false, None);
         'turns: for (n, (promises, pinned)) in turns.iter().enumerate() {
             for (k, overflow) in overflows.into_iter().enumerate() {
                 // It rests on less than the one before, which failed.
@@ -356,7 +506,7 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
                             continue 'turns;
                         }
                         Ok(found) => return Ok(together(found, property, program)),
-                        Err(Halt::Failed(_)) => {}
+                        Err(Halt::Failed(reason)) => why = why.or(Some(reason)),
                         Err(Halt::Work) if kept.is_some() => break 'turns,
                         Err(Halt::Work) => tired = true,
                         Err(halt) => return Err(halt),
@@ -370,7 +520,11 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
         if let Some(found) = kept {
             return Ok(together(found, property, program));
         }
-        if tired { Err(Halt::Work) } else { Ok(None) }
+        match (tired, why) {
+            (true, _) => Err(Halt::Work),
+            (false, Some(why)) => Err(Halt::Failed(why)),
+            (false, None) => Ok(None),
+        }
     };
     // The first turn mostly takes long to fail, and what the others come to does not depend on it. The one that holds the
     // most goes before any that holds less.
