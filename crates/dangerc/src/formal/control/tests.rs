@@ -3544,6 +3544,86 @@ fn prover_reads_pointers_a_model_makes_from_its_own_places() {
 }
 
 #[test]
+fn prover_reads_the_cfg_conditions_a_model_gates_its_statements_with() {
+    if !live_z3() {
+        return;
+    }
+    // The branch the host target keeps folds to the body it gates; the branch it leaves out is
+    // not part of the model, and the steps hold what the kept one did.
+    proves(
+        "shared x: u64 = 0;\
+         fn turned(n: u64) -> u64 {\
+             let mut out = n;\
+             #[cfg(target_arch = \"aarch64\")]\
+             if n > 0 {\
+                 out = n + 1;\
+             }\
+             #[cfg(not(target_arch = \"aarch64\"))]\
+             {\
+                 out = n.wrapping_sub(1);\
+             }\
+             out\
+         }\
+         proc p {\
+             store x = turned(1);\
+         }\
+         invariant ok: x == 0 || x == 2;",
+        &[],
+    );
+    proves(
+        "shared x: u64 = 0;\
+         fn trimmed(count: usize) -> u64 {\
+             let mut v = Vec::with_capacity(9);\
+             v.push(5u64);\
+             v.push(6u64);\
+             #[cfg(any(target_arch = \"aarch64\", target_os = \"linux\"))]\
+             unsafe { v.set_len(2); }\
+             #[cfg(target_os = \"macos\")]\
+             v.clear();\
+             v.len() as u64\
+         }\
+         proc p {\
+             store x = trimmed(2);\
+         }\
+         invariant ok: x == 0 || x == 2;",
+        &[],
+    );
+}
+
+#[test]
+fn prover_read_rows_a_vec_of_whole_rows_holds() {
+    if !live_z3() {
+        return;
+    }
+    // A Vec whose element is a row: the append fills the row's places, one cell write lands in the
+    // row's own places, and a read from another row keeps what an untouched row holds.
+    proves(
+        "shared x: u64 = 0;\
+         const ROW: usize = 200;\
+         const FILL: u16 = 800;\
+         struct Engine { pub probs: Vec<[u16; ROW]> }\
+         fn assemble(rows: usize) -> Engine {\
+             let mut lit: Vec<[u16; ROW]> = Vec::with_capacity(rows);\
+             let mut i: usize = 0;\
+             while i < rows {\
+                 lit.push([FILL; ROW]);\
+                 i += 1;\
+             }\
+             Engine { probs: lit }\
+         }\
+         fn place(e: &mut Engine, row: usize, cell: usize, v: u16) { e.probs[row][cell] = v; }\
+         fn take(e: &Engine, row: usize, cell: usize) -> u16 { e.probs[row][cell] }\
+         proc p {\
+             let mut e: Engine = assemble(3);\
+             place(&mut e, 1, 2, 77);\
+             store x = take(&e, 1, 2) as u64 + take(&e, 0, 0) as u64;\
+         }\
+         invariant ok: x == 0 || x == 877;",
+        &[],
+    );
+}
+
+#[test]
 fn parameterized_reservation_width_proves_for_every_k() {
     if !live_z3() {
         return;

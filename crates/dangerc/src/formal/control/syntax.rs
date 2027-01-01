@@ -390,6 +390,18 @@ impl<'a> Parser<'a> {
                 stmts.push(Item::Let { line, name, ty, value });
                 continue;
             }
+            if self.peek() == "#" && self.nth(1) == "[" {
+                // A `#[cfg(..)]` above a statement folds here: the condition is fixed by the
+                // build the proof reads the file for, so the statement either stands for the
+                // proof or is not part of the model at all.
+                match self.statement_cfg()? {
+                    Some(false) => {
+                        self.skip_the_statement()?;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let blockish = matches!(self.peek(), "if" | "match" | "for" | "while" | "loop" | "unsafe" | "{" | "#");
             let e = if blockish { self.primary(true)? } else { self.expr(true)? };
             let ends = self.at >= self.tokens.len() || self.peek() == "}";
@@ -402,6 +414,119 @@ impl<'a> Parser<'a> {
             stmts.push(Item::Expr(e));
         }
         Ok(Block { stmts, value: None })
+    }
+
+    /// The `#[cfg(..)]` attribute where a statement sits: whether the build the proof reads the
+    /// file for keeps it (`true`), leaves it out (`false`), or it says nothing of that (`None`).
+    /// `cfg_attr(..)` rides the same value for its plain part; a `#[test]` or rustc-only attribute
+    /// the model carries alongside is read as none.
+    /// The attribute where a statement sits, resolved against the build the proof reads the file
+    /// for: `true` when the statement stays, `false` when the file leaves it out under that
+    /// condition, and `None` when what follows says nothing of the kind. The reader takes
+    /// `#[cfg(..)]`, the plain part of `#[cfg_attr(..)]`, and the attributes that say nothing a
+    /// proof reads (`inline`, `allow`).
+    fn statement_cfg(&mut self) -> Result<Option<bool>> {
+        while self.peek() == "#" && self.nth(1) == "[" {
+            // What the attribute says decides. The loop attributes the reader speaks stay for the
+            // path that reads them; an attribute whose tokens the proof never reads is consumed.
+            let first = self.at + 2;
+            let Some(own) = self.tokens.get(first) else { return refuse(self.here(), "an attribute ends early") };
+            if matches!(own.text.as_str(), "invariant" | "decreases") {
+                return Ok(None);
+            }
+            let start = self.here();
+            self.at += 2;
+            let attr = self.ident()?;
+            if !matches!(attr.as_str(), "cfg" | "cfg_attr" | "inline" | "allow") {
+                return refuse(start, format!("unsupported attribute `#[{attr}(..)]` inside a function body"));
+            }
+            if !self.eat("(") {
+                continue;
+            }
+            let inner = self.until_group()?;
+            if !self.eat(")") {
+                return refuse(start, "an attribute ends early");
+            }
+            self.expect("]")?;
+            let condition = if attr == "cfg" {
+                inner
+            } else if attr == "cfg_attr" {
+                let tokens = crate::lexer::lex(&inner).map_err(|_| Refusal { line: start, what: inner.clone() })?;
+                match crate::sugar::split_top(&tokens, ",").into_iter().next() {
+                    Some(first) if !first.is_empty() => crate::lexer::render(&first),
+                    _ => return refuse(start, "a `cfg_attr(..)` without a condition"),
+                }
+            } else {
+                continue;
+            };
+            let tokens = crate::cargo::Tokens::lex(&condition).map_err(|why| Refusal { line: start, what: format!("a `cfg` condition the checker cannot read: {why}") })?;
+            let cfg = crate::cargo::cfg::Cfg { target_arch: std::env::consts::ARCH.to_owned(), ..crate::cargo::cfg::Cfg::default() };
+            let Some(value) = cfg.holds(&tokens, 0, tokens.len()).ok() else {
+                return refuse(start, format!("a `cfg` condition the checker cannot fix: `{condition}`"));
+            };
+            return Ok(Some(value));
+        }
+        Ok(None)
+    }
+
+    /// The balanced `(..)` group of an attribute, as the text it plays.
+    fn until_group(&mut self) -> Result<String> {
+        let mut depth = 1usize;
+        let first = self.at;
+        while depth > 0 {
+            match self.tokens.get(self.at) {
+                Some(t) if matches!(t.text.as_str(), "(" | "{" | "[") => depth += 1,
+                Some(t) if matches!(t.text.as_str(), ")" | "}" | "]") => depth -= 1,
+                Some(_) => {}
+                None => return refuse(self.here(), "an attribute ends early"),
+            }
+            if depth > 0 {
+                self.at += 1;
+            }
+        }
+        let inner = self.tokens[first..self.at].to_vec();
+        Ok(crate::lexer::render(&inner))
+    }
+
+    /// The statement a false condition left behind: tokens the model carries but the proof does
+    /// not read. A `let` runs to its `;`; an `if`, `match`, `for`, `while`, `loop`, plain `{..}`
+    /// or `unsafe { .. }` statement runs out at the `}` of the block that opens it, and an `else`
+    /// after that block keeps the same statement going.
+    fn skip_the_statement(&mut self) -> Result<()> {
+        let mut depth = 0usize;
+        let mut block = None;
+        loop {
+            match self.tokens.get(self.at) {
+                Some(t) if t.text == ";" && block.is_none() && depth == 0 => {
+                    self.at += 1;
+                    return Ok(());
+                }
+                Some(t) if matches!(t.text.as_str(), "(" | "[" | "{") => {
+                    depth += 1;
+                    if depth == 1 && t.text == "{" && block.is_none() {
+                        block = Some(true);
+                    }
+                    self.at += 1;
+                }
+                Some(t) if matches!(t.text.as_str(), ")" | "]" | "}") => {
+                    if depth == 0 {
+                        return refuse(self.here(), "a statement a condition left out");
+                    }
+                    depth -= 1;
+                    self.at += 1;
+                    if depth == 0 && block == Some(true) {
+                        if self.peek() == "else" {
+                            continue;
+                        }
+                        return Ok(());
+                    }
+                }
+                Some(_) => {
+                    self.at += 1;
+                }
+                None => return Ok(()),
+            }
+        }
     }
 
     fn expr(&mut self, structs: bool) -> Result<Expr> {

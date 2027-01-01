@@ -950,6 +950,15 @@ impl<'w> Eval<'w> {
         })
     }
 
+    /// The width of a row that a Vec of rows holds, as the written constant the type names.
+    fn row_width(&mut self, width: &str, line: u32) -> Result<u64> {
+        let shape = self.array_len(width)?;
+        match shape {
+            Err(count) if count > 0 => Ok(count),
+            _ => refuse(line, "a `Vec` of rows whose width is not a written constant"),
+        }
+    }
+
     pub fn truth(&mut self, v: Val, line: u32) -> Result<T> {
         match v {
             Val::Bool(t) => Ok(t),
@@ -1757,6 +1766,44 @@ impl<'w> Eval<'w> {
                 let words = self.terms.lambda(at, spliced);
                 Ok(Val::Slice { elem, len, words })
             }
+            (Step::Index(index), Val::Slice { elem: Ty::Array(cell, width), len, words }) => {
+                // What the range the row covers keeps: a whole row written over, or the one cell
+                // `steps[1]` names, lands at the row's own places in the words the run holds.
+                let row = self.int(index.clone(), 64, line)?;
+                let width_n = self.row_width(&width, line)?;
+                let one_row = self.terms.bv(64, width_n);
+                let start = self.terms.bin("bvmul", row, one_row);
+                if steps.len() == 1 {
+                    let written = self.coerce(v, &Ty::Slice(cell.clone()), line)?;
+                    let Val::Slice { words: row_words, .. } = written else {
+                        return refuse(line, "mismatched slice type");
+                    };
+                    let stop = self.terms.bin("bvadd", start, one_row);
+                    let at = self.terms.bound("row", Sort::Scalar(Scalar::Bv(64)));
+                    let given = self.terms.bin("bvsub", at, start);
+                    let on_the_row = self.terms.select(row_words, given);
+                    let found = self.terms.select(words, at);
+                    let first = self.terms.cmp("bvule", start, at);
+                    let until = self.terms.cmp("bvult", at, stop);
+                    let is_the_row = self.terms.and(&[first, until]);
+                    let either = self.terms.ite(is_the_row, on_the_row, found);
+                    let flat = self.terms.lambda(at, either);
+                    Ok(Val::Slice { elem: Ty::Array(cell.clone(), width.clone()), len, words: flat })
+                } else if let (Step::Index(cell_at), rest @ [..]) = (&steps[1], &steps[2..]) {
+                    if !rest.is_empty() {
+                        return refuse(line, "a write into one cell that is not the last step");
+                    }
+                    let cell_at = self.int(cell_at.clone(), 64, line)?;
+                    let at = self.terms.bin("bvmul", row, one_row);
+                    let at = self.terms.bin("bvadd", at, cell_at);
+                    let at = self.terms.bin("bvadd", at, cell_at);
+                    let cell_at = self.coerce(v, &cell, line)?;
+                    let word = self.word(cell_at, line)?;
+                    Ok(Val::Slice { elem: Ty::Array(cell.clone(), width.clone()), len, words: self.terms.store(words, at, word) })
+                } else {
+                    refuse(line, "this assignment target")
+                }
+            }
             (Step::Index(index), Val::Words { elem, len, words }) if steps.len() == 1 => {
                 let index = self.int(index.clone(), 64, line)?;
                 let v = self.coerce(v, &elem, line)?;
@@ -1933,6 +1980,21 @@ impl<'w> Eval<'w> {
                     out = self.merge(here, v, out, line)?;
                 }
                 Ok(out)
+            }
+            Val::Slice { elem: Ty::Array(cell, width), len, words } => {
+                // A Vec of whole rows hands out the row at that place: what it reads at a place
+                // `k` inside the row is what the words hold at the row's start and `k`.
+                let index = self.int(index, 64, line)?;
+                let inside = self.terms.cmp("bvult", index, len);
+                self.require(inside, line);
+                let width = self.row_width(&width, line)?;
+                let one_row = self.terms.bv(64, width);
+                let start = self.terms.bin("bvmul", index, one_row);
+                let at = self.terms.bound("row", Sort::Scalar(Scalar::Bv(64)));
+                let here = self.terms.bin("bvadd", at, start);
+                let on_the_row = self.terms.select(words, here);
+                let row = self.terms.lambda(at, on_the_row);
+                Ok(Val::Slice { elem: (*cell).clone(), len: one_row, words: row })
             }
             Val::Slice { elem, len, words } | Val::Words { elem, len, words } => {
                 let index = self.int(index, 64, line)?;
@@ -4995,6 +5057,11 @@ impl<'w> Eval<'w> {
             Ty::Int(w, _) => self.terms.bv(*w, 0),
             Ty::Bool => self.terms.bool(false),
             Ty::Unknown(s) if s.is_empty() => self.terms.bv(64, 0),
+            Ty::Array(cell, _) => match scalar_of(cell) {
+                Some(Scalar::Bv(w)) => self.terms.bv(w, 0),
+                _ => return refuse(line, "a `Vec` of rows of compound values"),
+                None => return refuse(line, "a `Vec` of rows of compound values"),
+            },
             _ => return refuse(line, "a `Vec` of compound values"),
         };
         Ok(Val::Slice {
@@ -5095,6 +5162,28 @@ impl<'w> Eval<'w> {
         };
         match (name, args) {
             ("push", [item]) => {
+                if let Ty::Array(cell, width) = &elem {
+                    // A row append: the row's own words stand where the Vec's length said, and
+                    // what the Vec reads past that length is what the row carries from its first.
+                    let row = self.typed(item, &elem)?;
+                    let Val::Words { words: row_words, .. } = row else {
+                        return refuse(line, "a row that is not a whole row");
+                    };
+                    let count = self.row_width(&width, line)?;
+                    let one_row = self.terms.bv(64, count);
+                    let added = self.terms.bin("bvadd", len, one_row);
+                    let overflow = self.terms.cmp("bvule", added, len);
+                    self.site(overflow, line, Kind::Overflow);
+                    let at = self.terms.bound("row", Sort::Scalar(Scalar::Bv(64)));
+                    let kept = self.terms.cmp("bvult", at, len);
+                    let behind = self.terms.bin("bvsub", at, len);
+                    let stayed = self.terms.select(words, at);
+                    let given = self.terms.select(row_words, behind);
+                    let both = self.terms.ite(kept, stayed, given);
+                    let next_words = self.terms.lambda(at, both);
+                    self.assign(base, Val::Slice { elem, len: added, words: next_words })?;
+                    return Ok(Val::Unit);
+                }
                 let (v, words) = self.pushed(item, &mut elem, words, line)?;
                 let word = self.word(v, line)?;
                 let one = self.terms.bv(64, 1);
