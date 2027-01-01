@@ -269,6 +269,13 @@ Where one does not hold yet, the gap is a request below.
   that the flag is false wherever the thread stands outside the acquire, and in a model of thirty
   processes it does not (host_fixed.dg's `lanes`, `leases`, `drop`, `shutdown`, `merge`). Done when
   the lemma reads where the thread stands, as the holder forms do, and those models prove it.
+- **Prove host_fixed.dg's progress claims.** A `leads_to` property is now attempted when a declared
+  claim is not proved, and one it does not prove is listed with why (`property X is not proved: ..`),
+  so none is silently left out. While a declared claim is open it gets a small budget only (the params
+  the model holds, then none, with `TRYING` work each); host_fixed.dg's ten properties come back as
+  "the search for a measure spent its work limit" in every scenario whose invariants are not all
+  proved. Done when each scenario's invariants prove (so the properties get the full budget) and each
+  property proves, with `decreases E1, E2, ..` where the inferred measure is not found.
 - **The model's values for the params a scenario pins.** `danger prove --model M` holds the params
   that the `start`s read and leaves the rest symbolic under the unnamed constraints, so a claim that
   depends on a value M sets (host_fixed.dg's `merge` sets `LOCK_TIMEOUT = 5`) is not proved. Done when

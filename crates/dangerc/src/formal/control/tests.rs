@@ -4723,7 +4723,7 @@ fn decreases_and_bypass_bounds_parse_as_they_are_meant() {
         property b: p.at(wants) overtaken by x == 1 at most 0 until p.at(got);",
     );
     let a = program.properties.iter().find(|p| p.name == "a").unwrap();
-    assert_eq!(a.decreases.iter().map(|e| lexer::render(e)).collect::<Vec<_>>(), ["1 - x", "(x * 2) / 2"]);
+    assert_eq!(a.decreases.iter().map(|e| lexer::render(e)).collect::<Vec<_>>(), ["1 - x", "( x * 2 ) / 2"]);
     assert!(program.properties.iter().all(|p| p.name != "b"));
     let over = &program.overtakes[0];
     assert_eq!((over.name.as_str(), lexer::render(&over.most).as_str()), ("b", "0"));
