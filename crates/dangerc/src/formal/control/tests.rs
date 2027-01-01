@@ -4240,5 +4240,70 @@ property terminates: !done leads_to done;";
     assert!(promised(&broken).is_empty());
 }
 
+#[test]
+fn lock_held_by_and_owner_consistent_prove_and_refute() {
+    let source = "
+use std::sync::Mutex;
+shared m: Mutex<u8> = Mutex::new(0);
+proc a {
+    lock g = m {
+        *g = 1;
+        label in_a;
+        *g = 0;
+    }
+}
+proc b {
+    lock g = m {
+        *g = 2;
+        label in_b;
+        *g = 0;
+    }
+}
+invariant owner_consistent:
+    (!a.at(in_a) || (m.held() && m.held_by(a) && !m.held_by(b)))
+    && (!b.at(in_b) || (m.held() && m.held_by(b) && !m.held_by(a)));
+";
+    assert!(proves(source, &[]), "expected owner_consistent with m.held_by(..) to prove");
+
+    let wrong = source.replace("m.held_by(a) && !m.held_by(b)", "m.held_by(b)");
+    assert!(!proves(&wrong, &[]), "wrong holder must not prove");
+
+    let array_source = "
+use std::sync::Mutex;
+shared ms: [Mutex<u8>; 2] = [Mutex::new(0), Mutex::new(0)];
+proc a {
+    lock g = ms[0] {
+        *g = 1;
+        label in_a;
+    }
+}
+proc b {
+    lock g = ms[1] {
+        *g = 2;
+        label in_b;
+    }
+}
+invariant array_owners:
+    (!a.at(in_a) || (ms[0].held() && ms[0].held_by(a)))
+    && (!b.at(in_b) || (ms[1].held() && ms[1].held_by(b)));
+";
+    assert!(proves(array_source, &[]), "expected array mutex held_by to prove");
+
+    let set_source = "
+use std::sync::Mutex;
+param N: usize = 3;
+model { N = 2; }
+shared m: Mutex<u8> = Mutex::new(0);
+proc worker[i in 0..N] {
+    lock g = m {
+        *g = 1;
+        label crit;
+    }
+}
+invariant set_owner: forall i in 0..N { !worker[i].at(crit) || (m.held_by(worker[i]) && m.held_by(worker)) };
+";
+    assert!(proves(set_source, &[]), "expected parametric worker[i] held_by to prove");
+}
+
 
 

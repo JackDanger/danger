@@ -159,9 +159,6 @@ Where one does not hold yet, the gap is a request below.
   procs and `SCEN != k ||` on both sides of each claim ([docs/host.md](docs/host.md#scenarios)). A
   `model NAME { run p, q; }` that starts only the procs named, and claims scoped to a model, would drop
   the guards and the idle procs. Done when host_fixed.dg's nine scenarios need no `SCEN` guard.
-- **A held-by claim the prover reads.** `m.held_by(p)` and `p.in_effect(E)` (src/parser/holders.rs)
-  read `m__owner` and the host's words, which `danger prove` refuses by name. Done when the prover
-  translates the owner field of a lock and proves `owner_consistent`-style invariants.
 - **A cheaper `blocking for D`.** Each call branches D+1 ways on its ticks. A call whose ticks only
   bound a wait (no claim reads a shorter one) could take exactly D. Done when a `for exactly D` form,
   or a reduction that finds the shorter ticks dominated, halves convoy.dg's states.

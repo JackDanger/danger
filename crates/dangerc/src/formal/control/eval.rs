@@ -4150,6 +4150,31 @@ impl<'w> Eval<'w> {
         }
     }
 
+    /// Returns `(base, count)` in `pid` numbering for process group `set`.
+    pub(crate) fn proc_base_and_count(&mut self, set: usize) -> (T, T) {
+        let mut base = self.terms.bv(64, 0);
+        for (idx, p) in self.world.procs.iter().enumerate() {
+            let count = self.terms.bin("bvsub", p.hi, p.lo);
+            if idx == set {
+                return (base, count);
+            }
+            base = self.terms.bin("bvadd", base, count);
+        }
+        (base, self.terms.bv(64, 0))
+    }
+
+    /// Returns the `pid` of the currently executing slot, if any.
+    pub(crate) fn current_actor_pid(&mut self) -> Option<T> {
+        let me = self.me?;
+        let slot = self.state.slots.get(me)?;
+        let set = slot.set;
+        let idx = slot.index;
+        let lo = self.world.procs.get(set)?.lo;
+        let (base, _) = self.proc_base_and_count(set);
+        let off = self.terms.bin("bvsub", idx, lo);
+        Some(self.terms.bin("bvadd", base, off))
+    }
+
     fn call(&mut self, name: &str, args: &[Expr], line: u32) -> Result<Val> {
         if let Some((ty, k)) = self.variant(name) {
             let world = self.world;
@@ -4190,6 +4215,37 @@ impl<'w> Eval<'w> {
                 self.choices.push(t);
                 self.quiet.push(t);
                 return Ok(Val::Bool(t));
+            }
+            (call, _) if call.starts_with("pid::") => {
+                let rest = &call["pid::".len()..];
+                if let Some(pname) = rest.strip_prefix("base_") {
+                    if args.is_empty() {
+                        if let Some(set) = self.world.procs.iter().position(|p| p.name == pname) {
+                            let (base, _) = self.proc_base_and_count(set);
+                            return Ok(Val::Int { signed: false, t: base });
+                        }
+                    }
+                } else if let Some(pname) = rest.strip_prefix("count_") {
+                    if args.is_empty() {
+                        if let Some(set) = self.world.procs.iter().position(|p| p.name == pname) {
+                            let (_, count) = self.proc_base_and_count(set);
+                            return Ok(Val::Int { signed: false, t: count });
+                        }
+                    }
+                } else if let Some(set) = self.world.procs.iter().position(|p| p.name == rest) {
+                    let (base, _) = self.proc_base_and_count(set);
+                    match args {
+                        [] => return Ok(Val::Int { signed: false, t: base }),
+                        [idx_expr] => {
+                            let idx = self.typed(idx_expr, &Ty::Int(64, false))?;
+                            let idx = self.int(idx, 64, line)?;
+                            let lo = self.world.procs[set].lo;
+                            let off = self.terms.bin("bvsub", idx, lo);
+                            return Ok(Val::Int { signed: false, t: self.terms.bin("bvadd", base, off) });
+                        }
+                        _ => {}
+                    }
+                }
             }
             ("__dg_choose", [e]) => {
                 let range = self.expr(e)?;
@@ -4934,6 +4990,11 @@ impl<'w> Eval<'w> {
             (Val::Result { ok, .. }, "is_err", []) => Ok(Val::Bool(self.terms.not(ok))),
             (Val::Option { some, .. }, "is_some", []) => Ok(Val::Bool(some)),
             (Val::Option { some, .. }, "is_none", []) => Ok(Val::Bool(self.terms.not(some))),
+            (Val::Option { some, inner }, "unwrap_or", [default]) => {
+                let fallback = self.expr(default)?;
+                self.merge(some, *inner, fallback, line)
+            }
+            (v @ Val::Int { .. }, "index", []) => Ok(v),
             (Val::Option { some, inner }, "unwrap" | "expect", _) => {
                 self.require(some, line);
                 Ok(*inner)

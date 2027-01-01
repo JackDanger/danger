@@ -2497,6 +2497,16 @@ fn initial(
 ) -> Result<Opening> {
     let slots = slots(world, terms, shape);
     let mut e = Eval::new(world, terms, State { globals: Vals::new(), slots });
+    let claimed_owners: BTreeSet<String> = program
+        .invariants
+        .iter()
+        .chain(&program.lemmas)
+        .chain(&program.transitions)
+        .flat_map(|c| c.expr.iter())
+        .chain(program.properties.iter().flat_map(|p| p.formula.goal().iter()))
+        .filter(|t| t.is_ident() && t.text.ends_with("__owner"))
+        .map(|t| t.text.clone())
+        .collect();
     for s in &program.shared {
         let ty = match &s.kind {
             SharedKind::Mutex { inner, len: Some(len) } => Ty::Array(Box::new(parse_ty(&render(inner))), render(len)),
@@ -2522,6 +2532,13 @@ fn initial(
                 }
                 v @ (Val::Bool(_) | Val::Words { .. }) => drop(e.state.globals.insert(held(&s.name), v)),
                 _ => return refuse(s.line, format!("the number of locks in `{}`", s.name)),
+            }
+            let owner_name = format!("{}__owner", s.name);
+            if claimed_owners.contains(&owner_name) {
+                let opt_ty = Ty::Option(Box::new(Ty::Int(64, false)));
+                let owner_ty = len.as_ref().map_or(opt_ty.clone(), |len| Ty::Array(Box::new(opt_ty), render(len)));
+                let owner_init = e.zero(&owner_ty, &owner_name);
+                e.state.globals.insert(owner_name, owner_init);
             }
         }
     }
@@ -2678,6 +2695,33 @@ fn give(e: &mut Eval<'_>, guard: &Guard, taken: bool, line: u32) -> Result<()> {
             e.state.globals.insert(held(&guard.lock), Val::Words { elem: Ty::Bool, len, words });
         }
         _ => return refuse(line, format!("the lock `{}`", guard.lock)),
+    }
+    let owner_name = format!("{}__owner", guard.lock);
+    if let Some(prev_owner) = e.state.globals.get(&owner_name).cloned() {
+        let pid_val = if taken {
+            e.current_actor_pid().unwrap_or_else(|| e.terms.bv(64, 0))
+        } else {
+            e.terms.bv(64, 0)
+        };
+        let new_owner = Val::Option {
+            some: to,
+            inner: Box::new(Val::Int { signed: false, t: pid_val }),
+        };
+        match (prev_owner, at) {
+            (Val::Option { .. }, None) => {
+                e.state.globals.insert(owner_name, new_owner);
+            }
+            (Val::Array(each), Some(at)) => {
+                let mut updated = Vec::with_capacity(each.len());
+                for (k, was) in each.into_iter().enumerate() {
+                    let n = e.terms.bv(64, k as u64);
+                    let here = e.terms.eq(at, n);
+                    updated.push(e.merge(here, new_owner.clone(), was, line)?);
+                }
+                e.state.globals.insert(owner_name, Val::Array(updated));
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
