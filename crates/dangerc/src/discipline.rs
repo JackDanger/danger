@@ -1023,6 +1023,346 @@ pub fn header(file: &str, program: &Program) -> String {
     out
 }
 
+/// `--header OUT.h --guards`: the header, then each scalar mutex of the model as a C++ type. A
+/// `danger::locks::Mutex<L, Host>` refuses, before it waits, an acquisition that the model's order
+/// forbids against the locks its thread holds through such types, and `danger::locks::Blocking<E,
+/// Host>` refuses a blocking effect under one that is not `held across` it. The check is the one the
+/// trace replay makes, at the call, so hand code cannot take an emitted lock out of order or hold it
+/// across a forbidden effect and go on. `Host` says what a refusal does and what a lock trace writes.
+pub fn guards(file: &str, program: &Program) -> String {
+    let all = locks(program);
+    let mut out = header(file, program);
+    if all.is_empty() {
+        return out;
+    }
+    let effects: Vec<&crate::ast::Effect> = program.effects.iter().collect();
+    out.push_str(
+        "
+// --guards: the locks as types.
+//
+// danger::locks::Mutex<L, Host, Backing = std::mutex> is the model's lock L: it takes a Backing and
+// is a Clang capability, so std::lock_guard, std::unique_lock, std::shared_lock and
+// std::condition_variable_any work with it. Before it waits, lock() asks Held, the locks this thread
+// holds through a Mutex of this header, whether may_take allows L under each of them; if one forbids
+// it, Host::out_of_order(held, L) is called before anything is taken, and the thread aborts if it
+// returns. try_lock never waits, so it is in no order. danger::locks::mutex::<lock><Host> names each
+// scalar mutex, and DANGER_MUTEX_<lock>(Host[, Backing]) declares it as the member the model names,
+// with its DANGER_LOCK_ORDER_<lock>: `mutable DANGER_MUTEX_m(Host);`, then any AFTER/BEFORE macro.
+// danger::locks::Blocking<E, Host> (or blocking<Host>(E)) goes around a blocking effect: a held lock
+// that the model does not hold across E calls Host::held_across(lock, E) and the thread aborts if it
+// returns. A Host is a class with
+//
+//   struct State;                                              kept in each Mutex, from an acquire to its release
+//   template <Lock L> static void acquired(State &, const void * identity, bool tried) noexcept;   once held
+//   template <Lock L> static void released(State &, const void * identity) noexcept;   before it is let go
+//   static void out_of_order(Lock held, Lock taken);           may throw: nothing is taken yet
+//   static void held_across(Lock held, Effect effect);         may throw: the effect has not begun
+//
+// danger::locks::Guard<M> holds one for a scope where Clang sees it with any standard library.
+// `identity` is the Mutex's address. danger::locks::Untraced writes nothing, and a refusal aborts.
+// Held sees only the locks taken through this header; other locks are for -Wthread-safety and
+// `danger locks --trace`.
+#include <cstddef>
+#include <cstdlib>
+#include <mutex>
+
+#if defined(__clang__)
+#define DANGER_TSA_CAPABILITY __attribute__((capability(\"mutex\")))
+#define DANGER_TSA_SCOPED __attribute__((scoped_lockable))
+#define DANGER_TSA_ACQUIRE(...) __attribute__((acquire_capability(__VA_ARGS__)))
+#define DANGER_TSA_ACQUIRE_SHARED(...) __attribute__((acquire_shared_capability(__VA_ARGS__)))
+#define DANGER_TSA_TRY_ACQUIRE(...) __attribute__((try_acquire_capability(__VA_ARGS__)))
+#define DANGER_TSA_TRY_ACQUIRE_SHARED(...) __attribute__((try_acquire_shared_capability(__VA_ARGS__)))
+#define DANGER_TSA_RELEASE(...) __attribute__((release_capability(__VA_ARGS__)))
+#define DANGER_TSA_RELEASE_SHARED(...) __attribute__((release_shared_capability(__VA_ARGS__)))
+#else
+#define DANGER_TSA_CAPABILITY
+#define DANGER_TSA_SCOPED
+#define DANGER_TSA_ACQUIRE(...)
+#define DANGER_TSA_ACQUIRE_SHARED(...)
+#define DANGER_TSA_TRY_ACQUIRE(...)
+#define DANGER_TSA_TRY_ACQUIRE_SHARED(...)
+#define DANGER_TSA_RELEASE(...)
+#define DANGER_TSA_RELEASE_SHARED(...)
+#endif
+
+namespace danger::locks
+{
+",
+    );
+    writeln!(out, "inline constexpr std::uint32_t lock_count = {};", all.len()).unwrap();
+    writeln!(out, "inline constexpr std::uint32_t effect_count = {};", effects.len()).unwrap();
+    if !effects.is_empty() {
+        out.push_str("/// lock_held_across[lock * effect_count + effect]: the model holds the lock across the effect.\n");
+        let cells: Vec<&str> = all
+            .iter()
+            .flat_map(|l| effects.iter().map(move |e| if program.discipline.held_across(&l.name, &e.name) { "true" } else { "false" }))
+            .collect();
+        writeln!(out, "inline constexpr bool lock_held_across[] = {{ {} }};", cells.join(", ")).unwrap();
+        out.push_str(
+            "/// Whether a thread may be in `effect` while it holds `held`: the effect does not block, the lock has no\n\
+             /// level, or the lock says `held across` it.\n\
+             inline constexpr bool may_hold_across(Lock held, Effect effect)\n{\n    \
+             const auto l = static_cast<std::uint32_t>(held);\n    \
+             const auto e = static_cast<std::uint32_t>(effect);\n    \
+             return !effect_blocking[e] || lock_levels[l] == UINT32_MAX || lock_held_across[l * effect_count + e];\n}\n",
+        );
+    }
+    out.push_str(
+        "
+/// The locks this thread holds through a Mutex of this header, in the order it took them. Every waited
+/// acquisition is strictly below all of them, so a thread holds at most one per level, plus its tries.
+class Held
+{
+public:
+    struct Entry
+    {
+        Lock lock;
+        const void * identity;
+    };
+    static constexpr std::size_t capacity = 64;
+
+    /// The first held lock under which `taken` may not be waited for, or nullptr.
+    static const Entry * forbids(Lock taken) noexcept
+    {
+        const Stack & s = stack();
+        for (std::size_t i = 0; i < s.size; ++i)
+            if (!may_take(s.entries[i].lock, taken))
+                return &s.entries[i];
+        return nullptr;
+    }
+",
+    );
+    if !effects.is_empty() {
+        out.push_str(
+            "
+    /// The first held lock that may not be held across `effect`, or nullptr.
+    static const Entry * forbids(Effect effect) noexcept
+    {
+        const Stack & s = stack();
+        for (std::size_t i = 0; i < s.size; ++i)
+            if (!may_hold_across(s.entries[i].lock, effect))
+                return &s.entries[i];
+        return nullptr;
+    }
+",
+        );
+    }
+    out.push_str(
+        "
+    static std::size_t depth() noexcept { return stack().size; }
+
+    /// After the lock is held. More than `capacity` at once is no order the model has: abort.
+    static void enter(Lock lock, const void * identity) noexcept
+    {
+        Stack & s = stack();
+        if (s.size == capacity)
+            std::abort();
+        s.entries[s.size++] = Entry{lock, identity};
+    }
+
+    /// Before the lock is let go: the latest entry of `identity`. Release order is free, as a
+    /// std::unique_lock may unlock out of nesting order.
+    static void leave(const void * identity) noexcept
+    {
+        Stack & s = stack();
+        for (std::size_t i = s.size; i-- > 0;)
+        {
+            if (s.entries[i].identity == identity)
+            {
+                for (std::size_t j = i + 1; j < s.size; ++j)
+                    s.entries[j - 1] = s.entries[j];
+                --s.size;
+                return;
+            }
+        }
+        /// A lock released by a thread that does not hold it: std::mutex says that is undefined.
+        std::abort();
+    }
+
+private:
+    struct Stack
+    {
+        Entry entries[capacity];
+        std::size_t size = 0;
+    };
+
+    static Stack & stack() noexcept
+    {
+        thread_local Stack s;
+        return s;
+    }
+};
+
+/// A Host that writes no trace; a refusal aborts.
+struct Untraced
+{
+    struct State
+    {
+    };
+    template <Lock>
+    static void acquired(State &, const void *, bool) noexcept
+    {
+    }
+    template <Lock>
+    static void released(State &, const void *) noexcept
+    {
+    }
+    static void out_of_order(Lock, Lock) noexcept
+    {
+    }
+",
+    );
+    if !effects.is_empty() {
+        out.push_str("    static void held_across(Lock, Effect) noexcept\n    {\n    }\n");
+    }
+    out.push_str(
+        "};
+
+template <Lock L, class Host, class Backing = std::mutex>
+class DANGER_TSA_CAPABILITY Mutex
+{
+public:
+    static constexpr Lock lock_id = L;
+    static constexpr std::uint32_t level = lock_levels[static_cast<std::uint32_t>(L)];
+
+    Mutex() = default;
+    Mutex(const Mutex &) = delete;
+    Mutex & operator=(const Mutex &) = delete;
+
+    void lock() DANGER_TSA_ACQUIRE()
+    {
+        admit();
+        backing.lock();
+        held(false);
+    }
+
+    bool try_lock() DANGER_TSA_TRY_ACQUIRE(true)
+    {
+        if (!backing.try_lock())
+            return false;
+        held(true);
+        return true;
+    }
+
+    void unlock() DANGER_TSA_RELEASE()
+    {
+        let_go();
+        backing.unlock();
+    }
+
+    /// A Backing with shared ownership (std::shared_mutex): instantiated only where it is called.
+    void lock_shared() DANGER_TSA_ACQUIRE_SHARED()
+    {
+        admit();
+        backing.lock_shared();
+        held(false);
+    }
+
+    bool try_lock_shared() DANGER_TSA_TRY_ACQUIRE_SHARED(true)
+    {
+        if (!backing.try_lock_shared())
+            return false;
+        held(true);
+        return true;
+    }
+
+    void unlock_shared() DANGER_TSA_RELEASE_SHARED()
+    {
+        let_go();
+        backing.unlock_shared();
+    }
+
+private:
+    static void admit()
+    {
+        if (const Held::Entry * outer = Held::forbids(L))
+        {
+            Host::out_of_order(outer->lock, L);
+            std::abort();
+        }
+    }
+
+    void held(bool tried) noexcept
+    {
+        Held::enter(L, this);
+        Host::template acquired<L>(state, this, tried);
+    }
+
+    void let_go() noexcept
+    {
+        Host::template released<L>(state, this);
+        Held::leave(this);
+    }
+
+    Backing backing;
+    typename Host::State state{};
+};
+
+/// Holds a Mutex of this header for a scope, as std::lock_guard does, but visible to Clang's analysis
+/// whatever the standard library: `danger::locks::Guard lock(m);`.
+template <class M>
+class DANGER_TSA_SCOPED Guard
+{
+public:
+    explicit Guard(M & mutex_) DANGER_TSA_ACQUIRE(mutex_) : mutex(mutex_) { mutex.lock(); }
+    ~Guard() DANGER_TSA_RELEASE() { mutex.unlock(); }
+    Guard(const Guard &) = delete;
+    Guard & operator=(const Guard &) = delete;
+
+private:
+    M & mutex;
+};
+",
+    );
+    if !effects.is_empty() {
+        out.push_str(
+            "
+/// Refuses `effect` under a held lock that may not be held across it.
+template <class Host>
+void blocking(Effect effect)
+{
+    if (const Held::Entry * held = Held::forbids(effect))
+    {
+        Host::held_across(held->lock, effect);
+        std::abort();
+    }
+}
+
+/// Around one blocking effect E: blocking<Host>(E) when it begins.
+template <Effect E, class Host>
+class Blocking
+{
+public:
+    Blocking() { blocking<Host>(E); }
+    Blocking(const Blocking &) = delete;
+    Blocking & operator=(const Blocking &) = delete;
+};
+",
+        );
+    }
+    out.push_str("\n/// Each scalar mutex of the model, by its name: `danger::locks::mutex::NAME<Host>`.\nnamespace mutex\n{\n");
+    let scalar: Vec<&Lock> = all.iter().filter(|l| l.kind == "mutex").collect();
+    for l in &scalar {
+        let id = ident_of(&l.name);
+        let level = l.level.map_or("no level".to_string(), |v| format!("level {v}"));
+        let across = l.across.as_ref().map_or("no blocking effect".to_string(), |a| a.effects.join(", "));
+        writeln!(out, "/// `{}` ({}): {level}, held across {across}.", l.name, l.host).unwrap();
+        writeln!(out, "template <class Host, class Backing = std::mutex>\nusing {id} = Mutex<Lock::{id}, Host, Backing>;").unwrap();
+    }
+    out.push_str("}\n}\n\n");
+    for l in &scalar {
+        let member = l.class.as_ref().map_or(l.host.clone(), |c| c.1.clone());
+        // A member is declared by name: a host name that is an expression (`sync->mutex`) has no macro.
+        if member.is_empty() || !member.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || member.starts_with(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
+        let id = ident_of(&l.name);
+        writeln!(out, "#define DANGER_MUTEX_{id}(...) ::danger::locks::Mutex<::danger::locks::Lock::{id}, __VA_ARGS__> {member} DANGER_LOCK_ORDER_{id}").unwrap();
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------------------------
 // A host's lock trace against the rules.
 
@@ -1208,8 +1548,8 @@ fn out_of_order(program: &Program, all: &[Lock], lock: &Lock, index: Option<u64>
 
 pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCode, String> {
     let args: Vec<String> = options.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-    let usage = "usage: danger locks FILE.dg [--plan EXECUTOR.dg] [--trace TRACE.jsonl] [--header OUT.h | --header -] [--json]";
-    let (mut file, mut trace, mut header_to, mut json) = (None, None, None, false);
+    let usage = "usage: danger locks FILE.dg [--plan EXECUTOR.dg] [--trace TRACE.jsonl] [--header OUT.h | --header -] [--guards] [--json]";
+    let (mut file, mut trace, mut header_to, mut json, mut with_guards) = (None, None, None, false, false);
     let mut plans: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -1218,6 +1558,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
             "--header" => header_to = Some(it.next().ok_or("--header takes the file to write, or - for stdout")?.clone()),
             "--plan" => plans.push(it.next().ok_or("--plan takes an executor whose `share lane .. semaphore(NAME)` names a semaphore of the model")?.clone()),
             "--json" | "--brief" => json = true,
+            "--guards" => with_guards = true,
             a if a.starts_with('-') => return Err(format!("unknown option `{a}`. See `danger help locks`.")),
             a => {
                 if file.replace(a.to_owned()).is_some() {
@@ -1227,6 +1568,9 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
         }
     }
     let file: String = file.ok_or(usage)?;
+    if with_guards && header_to.is_none() {
+        return Err("--guards adds the locks as C++ types to the header: give it --header OUT.h (or -)".into());
+    }
     let path = Path::new(&file);
     let program = crate::gates::load(path)?;
     // The rules are the compiler's: a program that breaks them has no table to hold a trace against.
@@ -1236,7 +1580,7 @@ pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCod
     crate::sema::analyze(&model).map_err(|e| format!("{file}: line {}: {}", e.line, e.message))?;
     let plans = plans.iter().map(|p| shared_lanes(&model, Path::new(p))).collect::<std::result::Result<Vec<_>, String>>()?;
     if let Some(to) = &header_to {
-        let text = header(&file, &program);
+        let text = if with_guards { guards(&file, &program) } else { header(&file, &program) };
         if to == "-" {
             print!("{text}");
         } else {

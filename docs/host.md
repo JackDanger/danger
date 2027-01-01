@@ -317,6 +317,55 @@ the other client leads with no time passing (`within 0 ticks`). The variants bre
 lease as long as the session timeout, an unknown outcome taken for success, and a watch that
 never fires. `danger audit` finds every one of its 31 breaks noticed.
 
+## The locks as C++ types
+
+`danger locks FILE.dg --header OUT.h --guards` writes the header that `--header` writes (the order as
+Clang attributes, the names a trace writes; see [cli.md](cli.md)) and then each scalar mutex of the model
+as a C++ type, so a host's orchestration locks are the model's code and not code written beside it:
+
+```cpp
+struct Throwing : danger::locks::Untraced          // what a refusal does, what a trace writes
+{
+    static void out_of_order(danger::locks::Lock held, danger::locks::Lock taken) { throw std::logic_error(".."); }
+    static void held_across(danger::locks::Lock held, danger::locks::Effect effect) { throw std::logic_error(".."); }
+};
+
+class DrainBounds
+{
+    mutable DANGER_MUTEX_drain_bounds(Throwing);    // danger::locks::Mutex<Lock::drain_bounds, Throwing> mutex DANGER_LOCK_ORDER_drain_bounds
+    Word current() const { danger::locks::Guard lock(mutex); .. }
+};
+```
+
+- **`danger::locks::Mutex<L, Host, Backing = std::mutex>`** is the model's lock `L`, with its level
+  (`Mutex::level`). Before `lock()` or `lock_shared()` waits, it asks `danger::locks::Held`, the locks its
+  thread holds through this header, whether `may_take` allows `L` under each; if one does not,
+  `Host::out_of_order(held, L)` is called with nothing taken, and the thread aborts if that returns. A
+  `try_lock` never waits, so it is in no order, as in `--trace`. It is a Clang capability, so
+  `std::unique_lock`, `std::shared_lock` and `std::condition_variable_any` work with it, and a wait goes
+  through `unlock` and `lock` like any other release and acquire.
+- **`DANGER_MUTEX_<lock>(Host[, Backing])`** declares the member the model names (`#[host(class = "C",
+  name = "m")]`), with its `DANGER_LOCK_ORDER_<lock>`; put any `DANGER_LOCK_AFTER_`/`BEFORE_` macro after
+  it. `danger::locks::mutex::<lock><Host>` is the type by the model's name.
+- **`danger::locks::Guard<M>`** holds one for a scope where Clang's analysis sees it with any standard
+  library (libstdc++'s `std::lock_guard` carries no attributes), so `-Wthread-safety` still refuses the
+  order and a call under `DANGER_EXCLUDES_<effect>` at compile time.
+- **`danger::locks::Blocking<E, Host>`**, or `blocking<Host>(E)`, goes where a blocking effect begins: a
+  held lock that the model does not hold `across` `E` calls `Host::held_across(lock, E)`, and the thread
+  aborts if that returns.
+- **The `Host`** says what a refusal does and what a lock trace writes: `acquired<L>(state, identity,
+  tried)` once the lock is held and `released<L>(state, identity)` before it is let go, where `identity`
+  is the `Mutex`'s address and `state` is a `Host::State` kept in the `Mutex` from an acquire to its
+  release (so a trace switched on while a lock is held never writes a release without its acquire).
+  `danger::locks::Untraced` writes nothing and aborts on a refusal.
+
+What it checks and what it does not: `Held` is per thread and sees only the locks taken through this
+header, so a lock of another kind (an array element, a semaphore, a mutex that stays hand written) is
+checked by `-Wthread-safety` and by `danger locks --trace`, not here. A thread holds at most one lock
+per level through waited acquisitions, and `Held` keeps 64; more aborts. The check costs a
+thread-local walk of the held locks at each acquire. `tests/locks.rs` compiles a host with Clang and
+shows both refusals at run time and both warnings at compile time.
+
 ## How it is built, and what that costs
 
 All the host state is one `shared __host: Mutex<[u64; N]> level 0`: a word per thread, task,

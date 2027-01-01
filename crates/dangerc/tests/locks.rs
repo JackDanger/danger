@@ -261,6 +261,124 @@ fn the_header_orders_mutexes_of_two_classes_and_hides_the_compilers_own_lock() {
     }
 }
 
+#[test]
+fn the_guards_make_each_mutex_a_type_that_refuses_a_forbidden_order_or_effect_at_compile_and_run_time() {
+    let model = example();
+    let (code, header, err) = run(&["locks", model.to_str().unwrap(), "--header", "-", "--guards"]);
+    assert_eq!(code, 0, "{err}");
+    // The header without --guards is the start of the one with it.
+    let (code, plain, err) = run(&["locks", model.to_str().unwrap(), "--header", "-"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(header.starts_with(&plain), "{header}");
+    for said in [
+        "inline constexpr bool lock_held_across[] = { true, true, true, false, true, true, false, false };",
+        "template <Lock L, class Host, class Backing = std::mutex>\nclass DANGER_TSA_CAPABILITY Mutex",
+        "using state_mutex = Mutex<Lock::state_mutex, Host, Backing>;",
+        "#define DANGER_MUTEX_merge_mutex(...) ::danger::locks::Mutex<::danger::locks::Lock::merge_mutex, __VA_ARGS__> merge_mutex DANGER_LOCK_ORDER_merge_mutex",
+    ] {
+        assert!(header.contains(said), "{said} in {header}");
+    }
+    // An array has no member macro: its host name is an expression.
+    assert!(!header.contains("DANGER_MUTEX_parts"), "{header}");
+    let (code, _, err) = run(&["locks", model.to_str().unwrap(), "--guards"]);
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains("--guards adds the locks as C++ types to the header"), "{err}");
+    let Some(clang) = ["clang++", "clang++-21", "clang++-19", "clang++-18"].into_iter().find(|c| std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success())) else {
+        return;
+    };
+    let h = scratch("Guards.h", &header);
+    let cpp = scratch("guards.cpp", &GUARDS_CPP.replace("GUARDS_H", &h.display().to_string()));
+    let exe = cpp.with_extension("out");
+    let compile = |bad: bool| {
+        let mut c = std::process::Command::new(clang);
+        c.args(["-std=c++20", "-Wall", "-Wextra", "-Wthread-safety", "-Wthread-safety-beta", "-Werror"]).arg(&cpp);
+        if bad {
+            c.args(["-DBAD", "-fsyntax-only"]);
+        } else {
+            c.arg("-o").arg(&exe);
+        }
+        let o = c.output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let (ok, text) = compile(false);
+    assert!(ok, "{text}");
+    // At run time: the order and the effect each refused before anything is taken, the trace hooks
+    // called once per acquire and release, a condition wait through both, and nothing left held.
+    let o = std::process::Command::new(&exe).output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{out}");
+    for said in ["refused: merge_mutex under state_mutex", "refused: s3_put under state_mutex", "+merge_mutex +state_mutex -state_mutex +state_mutex -state_mutex -merge_mutex", "depth 0 refused 2"] {
+        assert!(out.contains(said), "{said} in {out}");
+    }
+    // At compile time: Clang sees the emitted Guard, so the same two mistakes do not build.
+    let (ok, text) = compile(true);
+    assert!(!ok, "{text}");
+    for said in ["mutex 'merge_mutex' must be acquired before 'state_mutex'", "cannot call function 's3_put' while mutex 'state_mutex' is held"] {
+        assert!(text.contains(said), "{said} in {text}");
+    }
+}
+
+/// A host of the guards of `examples/host_locks.dg`: a Host that throws on a refusal and logs the
+/// trace hooks, and a table whose two mutexes are declared by their macros.
+const GUARDS_CPP: &str = r#"#include "GUARDS_H"
+#include <condition_variable>
+#include <cstdio>
+#include <shared_mutex>
+#include <stdexcept>
+#include <string>
+namespace dl = danger::locks;
+struct Throwing : dl::Untraced
+{
+    struct State { int acquires = 0; };
+    inline static std::string log;
+    template <dl::Lock L> static void acquired(State & s, const void *, bool tried) noexcept { ++s.acquires; log += std::string("+") + dl::lock_names[unsigned(L)] + (tried ? "?" : "") + " "; }
+    template <dl::Lock L> static void released(State &, const void *) noexcept { log += std::string("-") + dl::lock_names[unsigned(L)] + " "; }
+    static void out_of_order(dl::Lock held, dl::Lock taken) { throw std::logic_error(std::string(dl::lock_names[unsigned(taken)]) + " under " + dl::lock_names[unsigned(held)]); }
+    static void held_across(dl::Lock held, dl::Effect e) { throw std::logic_error(std::string(dl::effect_names[unsigned(e)]) + " under " + dl::lock_names[unsigned(held)]); }
+};
+struct Table
+{
+    DANGER_MUTEX_merge_mutex(Throwing);
+    mutable DANGER_MUTEX_state_mutex(Throwing, std::shared_mutex);
+    std::condition_variable_any cv;
+    bool ready = false;
+    void s3_put() DANGER_EXCLUDES_s3_put { dl::Blocking<dl::Effect::s3_put, Throwing> b; }
+    void good()
+    {
+        dl::Guard m(merge_mutex);
+        { std::lock_guard s(state_mutex); }
+        s3_put();
+        { std::shared_lock s(state_mutex); }
+    }
+    void wait()
+    {
+        std::unique_lock s(state_mutex);
+        ready = true;
+        cv.wait(s, [&] { return ready; });
+    }
+#ifdef BAD
+    void order() { dl::Guard s(state_mutex); dl::Guard m(merge_mutex); }
+    void put() { dl::Guard s(state_mutex); s3_put(); }
+#endif
+    void order_at_run_time() { std::lock_guard s(state_mutex); merge_mutex.lock(); merge_mutex.unlock(); }
+    void put_at_run_time() { std::lock_guard s(state_mutex); dl::blocking<Throwing>(dl::Effect::s3_put); }
+};
+static_assert(dl::mutex::state_mutex<Throwing>::level == 20);
+static_assert(!dl::may_hold_across(dl::Lock::state_mutex, dl::Effect::s3_put));
+static_assert(dl::may_hold_across(dl::Lock::merge_mutex, dl::Effect::s3_put));
+int main()
+{
+    Table t;
+    t.good();
+    t.wait();
+    int refused = 0;
+    try { t.order_at_run_time(); } catch (const std::logic_error & e) { std::printf("refused: %s\n", e.what()); ++refused; }
+    try { t.put_at_run_time(); } catch (const std::logic_error & e) { std::printf("refused: %s\n", e.what()); ++refused; }
+    std::printf("%s\ndepth %zu refused %d\n", Throwing::log.c_str(), dl::Held::depth(), refused);
+    return refused == 2 && dl::Held::depth() == 0 ? 0 : 1;
+}
+"#;
+
 /// Partition locks in ascending order, a semaphore of lanes under them, and a state mutex below.
 const RANKED: &str = r#"
 param NP: usize = 2;

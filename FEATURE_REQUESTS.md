@@ -169,6 +169,12 @@ Where one does not hold yet, the gap is a request below.
   handles. Done when one shared-lane object, opened from the executor's `share lane`,
   admits for every handle and a compiled driver replays two statements with `--shared`.
 
+- **Guards for arrays and semaphores, and for locks written by hand.** `danger locks --header --guards`
+  emits a type for each scalar mutex only; an ascending array's elements and a `Semaphore`'s units are
+  checked by `--trace`, and a host mutex not made by the header is not in `danger::locks::Held`, so a
+  guard cannot refuse a lock taken under it (docs/host.md, "The locks as C++ types"). Done when the
+  header emits `Mutex` arrays in `ascending` order and a counted semaphore, and a hand-written mutex can
+  enter `Held`.
 - **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
   (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
   on Windows kills a `danger` and sees its checker end within a second.

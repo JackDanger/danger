@@ -831,6 +831,12 @@ and, in `namespace danger::locks`, `enum class Lock`, `lock_names`, `lock_levels
 Effect`, `effect_names`, `effect_blocking`, and `may_take(held, taken)`, the order as a `constexpr`
 function for a run-time check (a strictly lower level, across classes).
 
+`--guards` (with `--header`) adds each scalar mutex as a C++ type after the same text:
+`danger::locks::Mutex<L, Host>` refuses at run time an acquisition out of the model's order and
+`danger::locks::Blocking<E, Host>` a blocking effect under a lock not held across it, against the
+locks the thread holds through the header; `DANGER_MUTEX_<lock>(Host)` declares the member, and
+`danger::locks::Guard` holds one where Clang sees it. See [host.md](host.md#the-locks-as-c-types).
+
 A lock is the member of a C++ class when it says so:
 
 ```
