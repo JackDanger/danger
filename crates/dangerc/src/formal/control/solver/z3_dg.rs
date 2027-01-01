@@ -55,3 +55,79 @@ pub mod cli {
 }
 
 pub use cli::cli_main;
+
+#[cfg(test)]
+mod big_tests {
+    use super::big::{BigInt, BigRat};
+
+    fn int(s: &str) -> BigInt {
+        BigInt::parse_decimal(s).expect("a decimal")
+    }
+
+    /// Numbers of one to twelve limbs, of both signs, with runs of zero and all-one limbs.
+    fn numbers() -> Vec<BigInt> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut out = Vec::new();
+        for n in 0..400 {
+            let limbs = 1 + n % 12;
+            let mut v = BigInt::zero();
+            let base = BigInt::from_u128(1 << 64);
+            for _ in 0..limbs {
+                let limb = match next() % 4 {
+                    0 => u64::MAX,
+                    1 => 0,
+                    _ => next(),
+                };
+                v = &(&v * &base) + &BigInt::from_u64(limb);
+            }
+            out.push(if next() % 2 == 0 { -v } else { v });
+        }
+        out.extend(["1", "-1", "2", "170141183460469231731687303715884105727", "-170141183460469231731687303715884105728",
+            "340282366920938463463374607431768211456", "18446744073709551616"].map(int));
+        out
+    }
+
+    #[test]
+    fn division_gcd_and_rationals_agree_with_their_definitions() {
+        let all = numbers();
+        for (i, a) in all.iter().enumerate() {
+            for b in all.iter().skip(i % 7).step_by(7) {
+                if b.is_zero() {
+                    continue;
+                }
+                let (q, r) = a.div_rem(b);
+                assert_eq!(&(&q * b) + &r, *a, "{a} = q * {b} + r");
+                assert!(r.abs() < b.abs() && (r.is_zero() || r.is_neg() == a.is_neg()), "{a} rem {b} = {r}");
+                let g = BigInt::gcd(a, b);
+                assert!(g.is_pos() && a.div_rem(&g).1.is_zero() && b.div_rem(&g).1.is_zero(), "gcd({a}, {b}) = {g}");
+                assert!(BigInt::gcd(&a.div_rem(&g).0, &b.div_rem(&g).0).is_one(), "gcd({a}, {b}) = {g} is not the greatest");
+                let (x, y) = (BigRat::new(a.clone(), b.clone()), BigRat::new(b.clone(), a.clone().max(BigInt::one())));
+                for (op, got, want) in [
+                    ("+", &x + &y, BigRat::new(&(&x.num * &y.den) + &(&y.num * &x.den), &x.den * &y.den)),
+                    ("-", &x - &y, BigRat::new(&(&x.num * &y.den) - &(&y.num * &x.den), &x.den * &y.den)),
+                    ("*", &x * &y, BigRat::new(&x.num * &y.num, &x.den * &y.den)),
+                    ("/", &x / &y, BigRat::new(&x.num * &y.den, &x.den * &y.num)),
+                ] {
+                    assert!(got == want && got.den.is_pos() && BigInt::gcd(&got.num, &got.den).is_one(), "{x} {op} {y} = {got}, not {want}");
+                }
+                assert_eq!(x.cmp(&y), (&x.num * &y.den).cmp(&(&y.num * &x.den)), "{x} against {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn small_values_divide_as_the_machine_does() {
+        for a in [-1_000_000_007i128, -65_536, -9, -1, 0, 1, 7, 4_294_967_296, i128::from(i64::MAX), i128::MAX, i128::MIN + 1] {
+            for b in [-3i128, -1, 1, 2, 9, 1 << 40, i128::MAX] {
+                let (q, r) = BigInt::from_i128(a).div_rem(&BigInt::from_i128(b));
+                assert_eq!((q.to_i128(), r.to_i128()), (Some(a / b), Some(a % b)), "{a} / {b}");
+            }
+        }
+    }
+}
