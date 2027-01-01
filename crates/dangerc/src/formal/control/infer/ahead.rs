@@ -6,17 +6,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use super::super::saved::trail;
 use super::super::steps::System;
 use super::super::term::Set;
 use super::super::solver::{Halt, Meter, Solver, Verdict};
-use super::ask::{Question, LAST_WAVE};
+use super::ask::{Lessons, Question, LAST_WAVE};
 use super::{Case, Kind, Say, Search, Site};
 
 /// The most questions at a time.
-const MOST: usize = 8;
+const MOST: usize = 16;
 
 /// The claims to check in one case: those that share hypotheses together, any other by itself.
 struct Errand {
@@ -26,8 +26,83 @@ struct Errand {
     wave: usize,
 }
 
-/// Of each claim that was shown by itself, by the place of the step and of the claim: what it rests on, and the work.
-pub(super) type Shown = BTreeMap<(usize, usize), (Vec<super::T>, u64)>;
+/// What came of one claim that is asked by itself, and what it rests on, if that is known.
+type Came = (Verdict, Option<Vec<super::T>>);
+
+/// Of each claim that was shown by itself, by the place of the step and of the claim: what it rests on, if that is known,
+/// and what the question spent and noted.
+pub(super) type Shown = BTreeMap<(usize, usize), (Option<Vec<super::T>>, Meter)>;
+
+/// Which questions can be asked now. A claim's questions learn from those of its own earlier waves only, so they wait for
+/// no others.
+struct Turns {
+    lessons: Lessons,
+    waiting: BTreeSet<usize>,
+    /// How many errands of each claim have not ended, by wave.
+    left: Vec<[usize; LAST_WAVE + 1]>,
+    /// What the errands of each claim rested on, by the place of the step, and are not learned from yet.
+    learned: Vec<BTreeMap<usize, Vec<super::T>>>,
+    /// The most work that one errand of each claim took.
+    most: Vec<u64>,
+    running: usize,
+    /// Whether a worker ended early, as all of them will.
+    halted: bool,
+}
+
+impl Turns {
+    fn over(errands: &[Errand], lessons: Lessons) -> Turns {
+        let claims = errands.iter().flat_map(|e| &e.goals).max().map_or(0, |g| g + 1);
+        let mut left = vec![[0; LAST_WAVE + 1]; claims];
+        for errand in errands {
+            errand.goals.iter().for_each(|g| left[*g][errand.wave] += 1);
+        }
+        Turns { lessons, waiting: (0..errands.len()).collect(), left, learned: vec![BTreeMap::new(); claims], most: vec![0; claims], running: 0, halted: false }
+    }
+
+    /// The next errand, if there is one that waits for no other: first those that others wait for, and of the last ones
+    /// those of the claim that took the most.
+    fn take(&mut self, errands: &[Errand]) -> Option<usize> {
+        if self.halted {
+            return None;
+        }
+        let ready = |n: &&usize| errands[**n].goals.iter().all(|g| self.left[*g][..errands[**n].wave].iter().all(|left| *left == 0));
+        let n = *self.waiting.iter().filter(ready).min_by_key(|n| (errands[**n].wave, std::cmp::Reverse(self.most[errands[**n].goals[0]]), **n))?;
+        self.waiting.remove(&n);
+        self.running += 1;
+        Some(n)
+    }
+}
+
+/// One errand that a worker took.
+struct Turn<'t> {
+    line: &'t Mutex<Turns>,
+    changed: &'t Condvar,
+    errands: &'t [Errand],
+    n: usize,
+    /// What the claim rested on and the work, if that is to be learned from. Without an outcome, the worker ends early.
+    came: Option<Option<(Vec<super::T>, u64)>>,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let Ok(mut line) = self.line.lock() else { return };
+        let (line, errand) = (&mut *line, &self.errands[self.n]);
+        line.running -= 1;
+        line.halted |= self.came.is_none();
+        if let Some(Some((used, work))) = self.came.take() {
+            let g = errand.goals[0];
+            line.most[g] = line.most[g].max(work);
+            line.learned[g].insert(errand.place, used);
+        }
+        for &g in &errand.goals {
+            line.left[g][errand.wave] -= 1;
+            if line.left[g][errand.wave] == 0 {
+                std::mem::take(&mut line.learned[g]).into_values().for_each(|used| line.lessons.learn(g, &used));
+            }
+        }
+        self.changed.notify_all();
+    }
+}
 
 /// What the check works with, the initial states first.
 pub(super) struct Checked<'c> {
@@ -135,7 +210,7 @@ impl<'s> Search<'s, '_> {
         }
         let meter = self.meter.apart(self.meter.left());
         let narrow = Mutex::new(BTreeSet::new());
-        let shown = Mutex::new(Shown::new());
+        let shown = Mutex::new(BTreeMap::new());
         // Where each claim first failed. The check does not ask about it again after that.
         let failed: Vec<AtomicUsize> = self.goals.iter().map(|_| AtomicUsize::new(usize::MAX)).collect();
         // The first place at which the check may end.
@@ -153,38 +228,54 @@ impl<'s> Search<'s, '_> {
                 });
             }
         });
-        let mut lessons = self.lessons.clone();
-        for wave in 0..=LAST_WAVE {
-            let errands: Vec<&Errand> = errands.iter().filter(|e| e.wave == wave).collect();
-            let (next, learned) = (AtomicUsize::new(0), Mutex::new(BTreeMap::new()));
-            std::thread::scope(|scope| {
-                for _ in 0..workers.min(errands.len()) {
-                    scope.spawn(|| -> Result<(), Halt> {
-                        let mut own = self.apart(&meter);
-                        own.lessons = lessons.clone();
-                        let mut z3 = own.solver()?;
-                        while let Some(errand) = errands.get(next.fetch_add(1, Relaxed)) {
-                            if errand.place <= end.load(Relaxed) {
-                                let work = z3.work;
-                                let Some((verdict, used)) = own.run(&mut z3, checked, errand, (&failed, &end), &narrow)? else { continue };
-                                let name = (errand.place, errand.goals[0]);
-                                if verdict == Verdict::Unsat {
-                                    shown.lock().unwrap().insert(name, (used.clone(), z3.work - work));
+        let sure = |(place, g): &(usize, usize)| *place <= end.load(Relaxed) && *place <= failed[*g].load(Relaxed);
+        let (line, changed) = (Mutex::new(Turns::over(&errands, self.lessons.clone())), Condvar::new());
+        let meters: Vec<Meter> = errands.iter().map(|_| meter.apart(meter.left())).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| -> Result<(), Halt> {
+                    let mut own = self.apart(&meter);
+                    let mut z3 = own.solver()?;
+                    let terms = own.terms.len() as super::T;
+                    loop {
+                        let (n, lesson) = {
+                            let mut line = line.lock().unwrap();
+                            loop {
+                                if let Some(n) = line.take(&errands) {
+                                    break (n, line.lessons.clone());
                                 }
-                                learned.lock().unwrap().insert(name, used);
+                                if line.running == 0 || line.halted {
+                                    return Ok(());
+                                }
+                                line = changed.wait(line).unwrap();
+                            }
+                        };
+                        // Whoever waits goes on, however this ends.
+                        let mut turn = Turn { line: &line, changed: &changed, errands: &errands, n, came: None };
+                        let errand = &errands[n];
+                        (own.lessons, own.meter) = (lesson, &meters[n]);
+                        let mut came = None;
+                        if errand.place <= end.load(Relaxed) {
+                            let found = own.run(&mut z3, checked, errand, (&failed, &end), &narrow)?;
+                            meter.charge(own.meter.spent())?;
+                            if let Some((verdict, used)) = found {
+                                let name = (errand.place, errand.goals[0]);
+                                // Other searches do not have the terms that this one made.
+                                if verdict == Verdict::Unsat && used.iter().flatten().all(|t| *t < terms) {
+                                    shown.lock().unwrap().insert(name, (used.clone(), n));
+                                }
+                                came = sure(&name).then(|| (used.unwrap_or_default(), own.meter.spent()));
                             }
                         }
-                        Ok(())
-                    });
-                }
-            });
-            let sure = |(place, g): &(usize, usize)| *place <= end.load(Relaxed) && *place <= failed[*g].load(Relaxed);
-            for ((_, g), used) in learned.into_inner().unwrap().into_iter().filter(|(at, _)| sure(at)) {
-                lessons.learn(g, &used);
+                        turn.came = Some(came);
+                    }
+                });
             }
-            narrow.lock().unwrap().retain(sure);
-        }
-        (shown.into_inner().unwrap(), narrow.into_inner().unwrap())
+        });
+        narrow.lock().unwrap().retain(sure);
+        let mut meters: Vec<Option<Meter>> = meters.into_iter().map(Some).collect();
+        let shown = shown.into_inner().unwrap().into_iter().filter_map(|(name, (used, n))| Some((name, (used, meters[n].take()?)))).collect();
+        (shown, narrow.into_inner().unwrap())
     }
 
     /// What a step is taken to know when the question is whether it overflows or panics.
@@ -397,8 +488,8 @@ impl<'s> Search<'s, '_> {
         Ok(())
     }
 
-    /// Returns whether a claim that is asked by itself holds, and on what, empty if nobody knows.
-    fn run(&mut self, z3: &mut Solver, checked: &Checked<'_>, errand: &Errand, (failed, end): (&[AtomicUsize], &AtomicUsize), narrow: &Mutex<BTreeSet<(usize, usize)>>) -> Result<Option<(Verdict, Vec<super::T>)>, Halt> {
+    /// Returns whether a claim that is asked by itself holds, and on what, if that is known.
+    fn run(&mut self, z3: &mut Solver, checked: &Checked<'_>, errand: &Errand, (failed, end): (&[AtomicUsize], &AtomicUsize), narrow: &Mutex<BTreeSet<(usize, usize)>>) -> Result<Option<Came>, Halt> {
         let Checked { all, alive, proving, first, wide } = *checked;
         let case = all[errand.place];
         let mut declared = Set::default();
@@ -410,7 +501,7 @@ impl<'s> Search<'s, '_> {
             let verdict = if self.singly(case, g) {
                 let others = self.against(case, g, alive, proving, &BTreeSet::new());
                 let (verdict, used) = self.focused(z3, case, g, &others)?;
-                rested = Some((verdict, used.unwrap_or_default()));
+                rested = Some((verdict, used));
                 verdict
             } else {
                 if !std::mem::replace(&mut ready, true) {
@@ -462,5 +553,28 @@ impl<'s> Search<'s, '_> {
         let known: Vec<super::T> = case.given.iter().chain(&l.known[g]).copied().collect();
         let [stated, lemmas] = [&l.stated, &l.known].map(|all| all.iter().flatten().copied().collect::<Vec<super::T>>());
         self.judged(z3, &Question { known: &known, others, stated: &stated, lemmas: &lemmas, claim: l.claim.unwrap_or(t), skolems: &case.chosen[g].skolems }, Some(g))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claim_waits_for_its_own_earlier_waves_and_for_no_other_claim() {
+        let errand = |place, g, wave| Errand { place, goals: vec![g], wave };
+        let errands = [errand(0, 0, 0), errand(0, 1, 0), errand(1, 0, 1), errand(1, 1, 1), errand(2, 1, 1)];
+        let (line, changed) = (Mutex::new(Turns::over(&errands, Lessons::over(&Default::default(), 2))), Condvar::new());
+        let take = || line.lock().unwrap().take(&errands);
+        let ends = |n, work| drop(Turn { line: &line, changed: &changed, errands: &errands, n, came: Some(Some((Vec::new(), work))) });
+        assert_eq!([take(), take(), take()], [Some(0), Some(1), None]);
+        ends(1, 9);
+        // The first claim still runs its first question, and the second goes on.
+        assert_eq!(take(), Some(3));
+        ends(0, 1);
+        // Of two that could go on, first the one of the claim that took the most.
+        assert_eq!([take(), take(), take()], [Some(4), Some(2), None]);
+        drop(Turn { line: &line, changed: &changed, errands: &errands, n: 2, came: None });
+        assert!(line.lock().unwrap().halted);
     }
 }

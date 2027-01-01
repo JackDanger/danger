@@ -529,6 +529,12 @@ impl Meter {
         Some((Meter::new(self.limit, guard), unwanted))
     }
 
+    /// One for what is only asked ahead, with as much as is left, which ends once the flag is set too.
+    pub fn ahead(&self) -> (Self, &'static Unwanted) {
+        let (guard, unwanted) = self.guard.mute().unless();
+        (Meter::new(self.left(), guard), unwanted)
+    }
+
     pub fn charge(&self, work: u64) -> Result<(), Halt> {
         if self.guard.unwanted.is_some_and(Unwanted::is_raised) {
             return Err(Halt::Clock);

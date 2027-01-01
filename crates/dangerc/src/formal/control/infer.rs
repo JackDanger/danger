@@ -1185,7 +1185,33 @@ impl Search<'_, '_> {
                 None => Foretold::Lines,
             };
             let names = std::mem::take(&mut self.names);
-            let broken = self.broken(&start, &mut cases, (&pool, &alive, &proving), overflow, (plan.say != Say::Names).then_some((&names, plan.say)));
+            let said = (plan.say != Say::Names).then_some((&names, plan.say));
+            let broken = if plan.reduce.is_some() && has_open && super::solver::Tiring::is_kept_for_later() {
+                // What the attempt asks once all claims hold, which most often do where facts are to be saved.
+                self.terms.settle();
+                let (meter, unwanted) = self.meter.ahead();
+                let mut own = self.apart(&meter);
+                own.generic.clone_from(&self.generic);
+                own.names = names.clone();
+                own.leans = system.partial().then(Leans::default);
+                let (first, before) = (start.clone(), cases.clone());
+                let (broken, ()) = super::both(
+                    || {
+                        let broken = self.broken(&start, &mut cases, (&pool, &alive, &proving), overflow, said);
+                        if !broken.as_ref().is_ok_and(Vec::is_empty) {
+                            unwanted.raise();
+                        }
+                        broken
+                    },
+                    || match builtins {
+                        Some(deadlock) => drop(own.builtins(&first, &before, &pool, &alive, &proving, overflow, deadlock)),
+                        None => drop(own.open(&first, &before, &alive, &proving)),
+                    },
+                );
+                broken
+            } else {
+                self.broken(&start, &mut cases, (&pool, &alive, &proving), overflow, said)
+            };
             self.names = names;
             phase.ends("checking the claims");
             let broken = broken?;
@@ -2721,7 +2747,7 @@ impl Search<'_, '_> {
             for _ in 0..WIDER {
                 self.terms.settle();
                 let all: Vec<&Case> = [start].into_iter().chain(cases.iter()).collect();
-                let (_, narrow) = self.ask_ahead(&ahead::Checked { all: &all, alive, proving, first, wide: &wide }, 0);
+                let (held, narrow) = self.ask_ahead(&ahead::Checked { all: &all, alive, proving, first, wide: &wide }, 0);
                 let built = self.terms.len();
                 let mut more = false;
                 for (n, g) in narrow {
@@ -2741,6 +2767,7 @@ impl Search<'_, '_> {
                 }
                 self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
                 if !more {
+                    shown = held;
                     break;
                 }
             }
@@ -2791,10 +2818,18 @@ impl Search<'_, '_> {
                 if !proving[g] || self.is_apart(g) || goal.given || out.contains_key(&g) || self.terms.as_bool(t) == Some(true) {
                     continue;
                 }
-                if self.foretold != Foretold::Nothing && out.is_empty() {
-                    if let Some((used, work)) = shown.remove(&(n, g)).filter(|(_, work)| *work <= self.meter.left()) {
-                        self.meter.charge(work)?;
-                        self.lessons.learn(g, &used);
+                if out.is_empty() {
+                    if let Some((used, spent)) = shown.remove(&(n, g)).filter(|(_, spent)| spent.spent() <= self.meter.left()) {
+                        self.meter.charge(spent.spent())?;
+                        self.meter.absorb(&spent);
+                        if let Some(step) = step.filter(|_| wide.contains(&(n, g))) {
+                            let name = self.wants_all(step, t);
+                            self.meter.note(trail::open(name));
+                        }
+                        (ready, told, held) = (false, false, None);
+                        self.lessons.learn(g, used.as_deref().unwrap_or_default());
+                        drop(self.rested.remove(&(n, g)));
+                        self.rested.extend(used.map(|used| ((n, g), used)));
                         continue;
                     }
                 }
