@@ -855,6 +855,19 @@ function for a run-time check (a strictly lower level, across classes).
 locks the thread holds through the header; `DANGER_MUTEX_<lock>(Host)` declares the member, and
 `danger::locks::Guard` holds one where Clang sees it. See [host.md](host.md#the-locks-as-c-types).
 
+A lock `gated by CV` (`shared parts: [Mutex<u64>; NP] level 60 ascending gated by part_free = ..;`,
+with `condvar part_free;`) notifies `CV` after each of its releases: in the model, every
+`lock g = parts[i] { .. }` ends with `notify_all part_free;`, so a waiter on `part_free` that checks
+what the holder did is woken by the release itself, and `part_free_lost_wakeup` says whether any
+is lost. Its block may not `return`, `break` or `continue` out, nor `wait`, since each would
+release it with no notify after. Its C++ type is `danger::locks::GatedMutex<L, Host, Backing,
+Nests>` (`danger::locks::gated::<lock><Host>`, and `DANGER_MUTEX_<lock>` for a scalar):
+`unlock()` releases the backing lock and then notifies the gate's condition variable under the
+gate's mutex, and `lock_unless(stop, deadline)` tries the lock and checks `stop()` under the gate's
+mutex before each sleep, so no release is missed and no tick is needed; `wake()` sends the waiters
+back to `stop()` after the caller changed what it reads (a cancellation). `Nests` is true for an
+`ascending` array, whose elements a thread may hold several of.
+
 A lock is the member of a C++ class when it says so:
 
 ```

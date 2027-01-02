@@ -318,6 +318,109 @@ fn the_guards_make_each_mutex_a_type_that_refuses_a_forbidden_order_or_effect_at
     }
 }
 
+#[test]
+fn a_gated_lock_is_a_type_whose_release_wakes_the_waiters_that_check_it_under_its_gate() {
+    let model = scratch("gated.dg", GATED);
+    let (code, table, err) = run(&["locks", model.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(table.contains(r#""name":"parts","kind":"array","level":60,"host":"parts","line":5,"order":"ascending","gated_by":"part_free""#), "{table}");
+    let (code, header, err) = run(&["locks", model.to_str().unwrap(), "--header", "-", "--guards"]);
+    assert_eq!(code, 0, "{err}");
+    for said in [
+        "#include <condition_variable>",
+        "template <Lock L, class Host, class Backing = std::mutex, bool Nests = false>\nclass DANGER_TSA_CAPABILITY GatedMutex",
+        "using parts = GatedMutex<Lock::parts, Host, Backing, true>;",
+        "using one = GatedMutex<Lock::one, Host, Backing, false>;",
+    ] {
+        assert!(header.contains(said), "{said} in {header}");
+    }
+    // A header with no gated lock has none of it.
+    let (code, plain, err) = run(&["locks", example().to_str().unwrap(), "--header", "-", "--guards"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!plain.contains("GatedMutex") && !plain.contains("<condition_variable>"), "{plain}");
+    let Some(clang) = ["clang++", "clang++-21", "clang++-19", "clang++-18"].into_iter().find(|c| std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success())) else {
+        return;
+    };
+    let h = scratch("Gated.h", &header);
+    let cpp = scratch("gated.cpp", &GATED_CPP.replace("GATED_H", &h.display().to_string()));
+    let exe = cpp.with_extension("out");
+    let o = std::process::Command::new(clang)
+        .args(["-std=c++20", "-Wall", "-Wextra", "-Wthread-safety", "-Werror", "-pthread"])
+        .arg(&cpp)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = std::process::Command::new(&exe).output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{out}");
+    for said in ["released: taken", "woken: stopped", "deadline: expired", "nested: 2", "refused: parts under state_mutex", "depth 0"] {
+        assert!(out.contains(said), "{said} in {out}");
+    }
+}
+
+const GATED: &str = "
+param NP: usize = 2;
+condvar part_free;
+shared one: Mutex<u64> level 70 gated by part_free = 0;
+shared parts: [Mutex<u64>; NP] level 60 ascending gated by part_free = [0; NP];
+shared state_mutex: Mutex<u64> level 20 = 0;
+proc p {
+    lock o = one { lock a = parts[0] { lock b = parts[1] { lock s = state_mutex { *s = 1; } *b = 1; } *a = 1; } *o = 1; }
+}
+";
+
+/// The gate at run time: a release wakes a waiter at once, wake() after a stop, a deadline on its own, the
+/// elements of an ascending array nest, and the order of the other locks is still refused.
+const GATED_CPP: &str = r#"#include "GATED_H"
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+#include <thread>
+namespace dl = danger::locks;
+struct Throwing : dl::Untraced
+{
+    template <dl::Lock L> static void out_of_order(State &, const void *, dl::Lock held) { throw std::logic_error(std::string(dl::lock_names[unsigned(L)]) + " under " + dl::lock_names[unsigned(held)]); }
+};
+using Clock = std::chrono::steady_clock;
+int main()
+{
+    dl::gated::parts<Throwing> a, b;
+    const auto far = Clock::now() + std::chrono::hours(1);
+    std::atomic<bool> stop{false};
+    // A release: the waiter holds the lock as soon as the holder lets it go, long before its deadline.
+    a.lock();
+    std::thread t1([&] { if (a.lock_unless([&] { return stop.load(); }, far)) { std::printf("released: taken\n"); a.unlock(); } });
+    std::this_thread::yield();
+    a.unlock();
+    t1.join();
+    // A stop: wake() sends the waiter back to its predicate.
+    a.lock();
+    std::thread t2([&] { if (a.lock_unless([&] { return stop.load(); }, far)) a.unlock(); else std::printf("woken: stopped\n"); });
+    stop = true;
+    a.wake();
+    t2.join();
+    stop = false;
+    // A deadline, with nobody to wake it.
+    std::thread t3([&] { if (a.lock_unless([&] { return stop.load(); }, Clock::now() + std::chrono::milliseconds(20))) a.unlock(); else std::printf("deadline: expired\n"); });
+    t3.join();
+    a.unlock();
+    // Two elements of the ascending array, the second under the first.
+    {
+        std::lock_guard la(a);
+        std::lock_guard lb(b);
+        std::printf("nested: %zu\n", dl::Held::depth());
+    }
+    dl::mutex::state_mutex<Throwing> s;
+    try { std::lock_guard ls(s); a.lock(); a.unlock(); } catch (const std::logic_error & e) { std::printf("refused: %s\n", e.what()); }
+    std::printf("depth %zu\n", dl::Held::depth());
+    return dl::Held::depth() == 0 ? 0 : 1;
+}
+"#;
+
 /// A host of the guards of `examples/host_locks.dg`: a Host that throws on a refusal and logs the
 /// trace hooks, and a table whose two mutexes are declared by their macros.
 const GUARDS_CPP: &str = r#"#include "GUARDS_H"

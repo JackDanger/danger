@@ -51,6 +51,8 @@ pub struct Rules {
     ascending: bool,
     across: Option<Across>,
     semaphore: bool,
+    /// `gated by CV`: every release of the lock notifies the condition variable `CV` after it.
+    gated: Option<String>,
     pub host: Option<Host>,
 }
 
@@ -68,7 +70,7 @@ impl Rules {
     /// The words between `level N` and `=`.
     pub fn read(tokens: &[Token], line: u32) -> Result<Rules> {
         let bad = || {
-            Error::at(line, "after its level a lock takes `ascending` (an array whose elements nest in ascending index order) or `held across EFFECT, .. \"WHY\"` (the blocking effects it may be held across)")
+            Error::at(line, "after its level a lock takes `ascending` (an array whose elements nest in ascending index order), `gated by CV` (each release notifies the condition variable CV) or `held across EFFECT, .. \"WHY\"` (the blocking effects it may be held across)")
         };
         let mut rules = Rules::default();
         let mut i = 0;
@@ -76,6 +78,12 @@ impl Rules {
             if tokens[i].is("ascending") && !rules.ascending {
                 rules.ascending = true;
                 i += 1;
+            } else if tokens[i].is("gated") && rules.gated.is_none() {
+                let Some(cv) = tokens.get(i + 2).filter(|t| t.is_ident() && tokens[i + 1].is("by")) else {
+                    return Err(Error::at(line, "`gated by CV` names the condition variable that each release of the lock notifies: `gated by partition_free`"));
+                };
+                rules.gated = Some(cv.text.clone());
+                i += 3;
             } else if tokens[i].is("held") && tokens.get(i + 1).is_some_and(|t| t.is("across")) && rules.across.is_none() {
                 i += 2;
                 let mut effects = Vec::new();
@@ -147,6 +155,8 @@ pub struct Discipline {
     pub host: BTreeMap<String, String>,
     /// The C++ class and member of a lock that `#[host(class = ..)]` names.
     pub class: BTreeMap<String, (String, String)>,
+    /// `gated by CV`: the condition variable each release of the lock notifies.
+    pub gated: BTreeMap<String, String>,
 }
 
 impl Discipline {
@@ -161,6 +171,12 @@ impl Discipline {
                 return Err(Error::at(shared.line, format!("`{name}`: `ascending` orders the elements within a level: give the array a level first")));
             }
             self.ascending.insert(name.clone());
+        }
+        if let Some(cv) = rules.gated {
+            if rules.semaphore || !matches!(shared.kind, SharedKind::Mutex { .. }) {
+                return Err(Error::at(shared.line, format!("`{name}`: only a `Mutex` or an array of them is `gated by` a condition variable")));
+            }
+            self.gated.insert(name.clone(), cv);
         }
         if let Some(across) = rules.across {
             if shared.level.is_none() {
@@ -644,6 +660,8 @@ pub struct Lock {
     pub host: String,
     /// `#[host(class = ..)]`: the C++ class and member.
     pub class: Option<(String, String)>,
+    /// `gated by CV`: the condition variable each release notifies, and the emitted type is a `GatedMutex`.
+    pub gate: Option<String>,
     pub line: u32,
 }
 
@@ -676,6 +694,7 @@ pub fn locks(program: &Program) -> Vec<Lock> {
                 across: d.across.get(&s.name).cloned(),
                 host: d.host.get(&s.name).cloned().unwrap_or_else(|| s.name.clone()),
                 class: d.class.get(&s.name).cloned(),
+                gate: d.gated.get(&s.name).cloned(),
                 line: s.line,
             })
         })
@@ -823,6 +842,9 @@ fn table_json(file: &str, program: &Program, plans: &[crate::plan::Lanes]) -> St
                     .collect();
                 write!(out, ",\"capacity\":{},\"demand\":{},\"contended\":{contended},\"users\":[{}],\"plans\":[{}]", q(c), d.map_or("null".into(), |d| d.to_string()), users.join(","), planned.join(",")).unwrap();
             }
+            if let Some(cv) = &l.gate {
+                write!(out, ",\"gated_by\":{}", q(cv)).unwrap();
+            }
             if let Some(a) = &l.across {
                 write!(out, ",\"held_across\":{}", exception_json(None, &l.name, a)).unwrap();
             }
@@ -860,6 +882,9 @@ fn table_text(program: &Program, plans: &[crate::plan::Lanes]) -> String {
             _ => "",
         };
         write!(out, "{}: {} {level}{order}", l.name, l.kind).unwrap();
+        if let Some(cv) = &l.gate {
+            write!(out, ", gated by {cv}").unwrap();
+        }
         if let Some(c) = &l.capacity {
             let by_plans = planned(plans, &l.name);
             match demand(program, &uses, &l.name).and_then(|d| d.checked_add(by_plans)) {
@@ -1029,6 +1054,108 @@ pub fn header(file: &str, program: &Program) -> String {
 /// Host>` refuses a blocking effect under one that is not `held across` it. The check is the one the
 /// trace replay makes, at the call, so hand code cannot take an emitted lock out of order or hold it
 /// across a forbidden effect and go on. `Host` says what a refusal does and what a lock trace writes.
+/// The emitted type of a lock `gated by CV` (`danger locks --guards`): the model's release that notifies CV after it.
+const GATED_MUTEX: &str = "
+/// A lock `gated by` a condition variable: a Mutex whose every unlock notifies its gate after the backing lock is
+/// released, under the gate's mutex, so that a waiter of lock_unless, which tries the lock and checks its stop
+/// predicate under the gate's mutex before it sleeps, cannot miss a release (the model's release that notifies the
+/// condition variable after it). No tick wakes a waiter: a release, wake() or its deadline does. wake() is for whatever
+/// else a stop predicate reads (a query's cancellation, a shutdown): change it, then call wake(). `Nests`: the
+/// elements of an ascending array, which a thread may hold several of (the model orders them by index); Held checks
+/// the other locks' order.
+template <Lock L, class Host, class Backing = std::mutex, bool Nests = false>
+class DANGER_TSA_CAPABILITY GatedMutex
+{
+public:
+    static constexpr Lock lock_id = L;
+    static constexpr std::uint32_t level = lock_levels[static_cast<std::uint32_t>(L)];
+
+    GatedMutex() = default;
+    GatedMutex(const GatedMutex &) = delete;
+    GatedMutex & operator=(const GatedMutex &) = delete;
+
+    void lock() DANGER_TSA_ACQUIRE()
+    {
+        admit();
+        backing.lock();
+        held(false);
+    }
+
+    bool try_lock() DANGER_TSA_TRY_ACQUIRE(true)
+    {
+        if (!backing.try_lock())
+            return false;
+        held(true);
+        return true;
+    }
+
+    /// Takes the lock, or returns false once `stop()` holds or `deadline` passes, whichever comes first. `stop` is called
+    /// under the gate's mutex, before each sleep and after each wakeup; it must not take this lock.
+    template <class Stop, class Clock, class Duration>
+    bool lock_unless(Stop && stop, const std::chrono::time_point<Clock, Duration> & deadline) DANGER_TSA_TRY_ACQUIRE(true)
+    {
+        admit();
+        std::unique_lock<std::mutex> g(gate);
+        while (!backing.try_lock())
+        {
+            if (stop())
+                return false;
+            if (gate_cv.wait_until(g, deadline) == std::cv_status::timeout)
+            {
+                if (backing.try_lock())
+                    break;
+                return false;
+            }
+        }
+        held(false);
+        return true;
+    }
+
+    void unlock() DANGER_TSA_RELEASE()
+    {
+        let_go();
+        backing.unlock();
+        wake();
+    }
+
+    /// Wakes every waiter of lock_unless to check its stop predicate again.
+    void wake() noexcept
+    {
+        {
+            std::lock_guard<std::mutex> g(gate);
+        }
+        gate_cv.notify_all();
+    }
+
+private:
+    void admit()
+    {
+        if (const Held::Entry * outer = Held::forbids(L, Nests))
+        {
+            Host::template out_of_order<L>(state, this, outer->lock);
+            std::abort();
+        }
+    }
+
+    void held(bool tried) noexcept
+    {
+        Held::enter(L, this);
+        Host::template acquired<L>(state, this, tried);
+    }
+
+    void let_go() noexcept
+    {
+        Host::template released<L>(state, this);
+        Held::leave(this);
+    }
+
+    Backing backing;
+    std::mutex gate;
+    std::condition_variable gate_cv;
+    typename Host::State state{};
+};
+";
+
 pub fn guards(file: &str, program: &Program) -> String {
     let all = locks(program);
     let mut out = header(file, program);
@@ -1122,12 +1249,13 @@ public:
     };
     static constexpr std::size_t capacity = 64;
 
-    /// The first held lock under which `taken` may not be waited for, or nullptr.
-    static const Entry * forbids(Lock taken) noexcept
+    /// The first held lock under which `taken` may not be waited for, or nullptr. `nests`: `taken` is an element of an
+    /// ascending array, which may be taken under its other elements (the model orders them by index).
+    static const Entry * forbids(Lock taken, bool nests = false) noexcept
     {
         const Stack & s = stack();
         for (std::size_t i = 0; i < s.size; ++i)
-            if (!may_take(s.entries[i].lock, taken))
+            if (!may_take(s.entries[i].lock, taken) && !(nests && s.entries[i].lock == taken))
                 return &s.entries[i];
         return nullptr;
     }
@@ -1330,6 +1458,11 @@ template <class M>
 Guard(M &) -> Guard<M>;
 ",
     );
+    let gated: Vec<&Lock> = all.iter().filter(|l| l.gate.is_some()).collect();
+    if !gated.is_empty() {
+        out = out.replacen("#include <mutex>\n", "#include <chrono>\n#include <condition_variable>\n#include <mutex>\n", 1);
+        out.push_str(GATED_MUTEX);
+    }
     if !effects.is_empty() {
         out.push_str(
             "
@@ -1363,9 +1496,22 @@ public:
         let level = l.level.map_or("no level".to_string(), |v| format!("level {v}"));
         let across = l.across.as_ref().map_or("no blocking effect".to_string(), |a| a.effects.join(", "));
         writeln!(out, "/// `{}` ({}): {level}, held across {across}.", l.name, l.host).unwrap();
-        writeln!(out, "template <class Host, class Backing = std::mutex>\nusing {id} = Mutex<Lock::{id}, Host, Backing>;").unwrap();
+        let ty = if l.gate.is_some() { "GatedMutex" } else { "Mutex" };
+        writeln!(out, "template <class Host, class Backing = std::mutex>\nusing {id} = {ty}<Lock::{id}, Host, Backing>;").unwrap();
     }
-    out.push_str("}\n}\n\n");
+    out.push_str("}\n");
+    if !gated.is_empty() {
+        out.push_str("\n/// Each lock `gated by` a condition variable, by its name: `danger::locks::gated::NAME<Host>`, the type of the\n/// lock (of each element, for an array).\nnamespace gated\n{\n");
+        for l in &gated {
+            let id = ident_of(&l.name);
+            let level = l.level.map_or("no level".to_string(), |v| format!("level {v}"));
+            let nests = l.kind == "array" && l.ascending;
+            writeln!(out, "/// `{}` ({}): {} {level}, gated by `{}`{}.", l.name, l.host, l.kind, l.gate.as_deref().unwrap_or(""), if nests { ", its elements nested in ascending index order" } else { "" }).unwrap();
+            writeln!(out, "template <class Host, class Backing = std::mutex>\nusing {id} = GatedMutex<Lock::{id}, Host, Backing, {nests}>;").unwrap();
+        }
+        out.push_str("}\n");
+    }
+    out.push_str("}\n\n");
     for l in &scalar {
         let member = l.class.as_ref().map_or(l.host.clone(), |c| c.1.clone());
         // A member is declared by name: a host name that is an expression (`sync->mutex`) has no macro.
@@ -1373,7 +1519,8 @@ public:
             continue;
         }
         let id = ident_of(&l.name);
-        writeln!(out, "#define DANGER_MUTEX_{id}(...) ::danger::locks::Mutex<::danger::locks::Lock::{id}, __VA_ARGS__> {member} DANGER_LOCK_ORDER_{id}").unwrap();
+        let ty = if l.gate.is_some() { "GatedMutex" } else { "Mutex" };
+        writeln!(out, "#define DANGER_MUTEX_{id}(...) ::danger::locks::{ty}<::danger::locks::Lock::{id}, __VA_ARGS__> {member} DANGER_LOCK_ORDER_{id}").unwrap();
     }
     out
 }

@@ -49,6 +49,30 @@ fn a_notify_before_the_wait_is_a_lost_wakeup() {
 }
 
 #[test]
+fn a_gated_lock_notifies_its_condition_variable_after_each_release() {
+    expectations_hold("gated.dg");
+    // Without the gate the same holder never notifies, and the waiter is lost.
+    let source = std::fs::read_to_string(fixture("gated.dg")).unwrap().replace(" gated by part_free", "");
+    let file = scratch("ungated.dg", &source);
+    let (code, text) = run(&["check", file.to_str().unwrap(), "--brief"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("part_free_lost_wakeup"), "{text}");
+    let cases = [
+        ("gated_nocv.dg", "shared m: Mutex<u64> level 2 gated by free = 0; condvar other; proc p { lock g = m { *g = 1; } }", "`m` is `gated by free`, and there is no `condvar free;`"),
+        ("gated_break.dg", "shared m: Mutex<u64> level 2 gated by free = 0; condvar free; proc p { loop { lock g = m { *g = 1; break; } } }", "a `break` out of its block would release it with no notify after"),
+        ("gated_wait.dg", "shared m: Mutex<u64> level 2 gated by free = 0; condvar free; proc p { lock g = m { wait free until *g == 0; } }", "a `wait` in its block releases it with no notify"),
+        ("gated_sem.dg", "shared s: Semaphore level 2 gated by free = 2; condvar free; proc p { acquire s { } }", "only a `Mutex` or an array of them is `gated by`"),
+        ("gated_by.dg", "shared m: Mutex<u64> level 2 gated = 0; condvar free; proc p { lock g = m { *g = 1; } }", "`gated by CV` names the condition variable"),
+    ];
+    for (name, source, says) in cases {
+        let file = scratch(name, source);
+        let (code, text) = run(&["check", file.to_str().unwrap(), "--brief"]);
+        assert_eq!(code, 4, "{name}: {text}");
+        assert!(text.contains(says), "{name}: {text}");
+    }
+}
+
+#[test]
 fn a_backstop_recovers_a_lost_notify_within_its_period() {
     expectations_hold("backstop.dg");
     let (code, text) = run(&["check", fixture("backstop.dg").to_str().unwrap()]);

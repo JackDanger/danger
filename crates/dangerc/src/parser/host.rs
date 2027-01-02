@@ -99,6 +99,9 @@ struct Host {
     timed: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// Fresh names for the locals of each `wait`.
     fresh: std::cell::Cell<usize>,
+    /// `shared L: .. gated by CV ..;`: the lock, the condition variable each release of it notifies,
+    /// and the line.
+    gated: Vec<(String, String, u32)>,
     /// The word of the thread whose code is being written: its number among all threads, from its
     /// process set's place and its index, so that no statement needs `me`, which the prover does
     /// not read. A `machine`'s handlers keep `me.index()`.
@@ -472,6 +475,24 @@ fn declarations(tokens: &[Token]) -> Result<(Host, Tokens)> {
         rest.push(t.clone());
         i += 1;
     }
+    // `shared L: .. gated by CV ..;`: every release of L notifies CV after it (src/discipline.rs
+    // reads the rule for the lock table and the emitted `GatedMutex`).
+    for (k, t) in tokens.iter().enumerate() {
+        if !(t.is("shared") && is_item_start(tokens, k) && tokens.get(k + 1).is_some_and(Token::is_ident)) {
+            continue;
+        }
+        let Some(end) = next_at_depth(tokens, k, &["=", ";"]) else { continue };
+        if let Some(g) = (k + 2..end).find(|&g| tokens[g].is("gated") && tokens.get(g + 1).is_some_and(|b| b.is("by"))) {
+            if let Some(cv) = tokens.get(g + 2).filter(|c| c.is_ident()) {
+                host.gated.push((tokens[k + 1].text.clone(), cv.text.clone(), t.line));
+            }
+        }
+    }
+    for (lock, cv, line) in &host.gated {
+        if !host.cvs.iter().any(|c| &c.name == cv && !c.hidden) {
+            return Err(Error::at(*line, format!("`{lock}` is `gated by {cv}`, and there is no `condvar {cv};`")));
+        }
+    }
     // `acquire S(K) for D { .. }`: each semaphore that a timed acquire waits on has a condition
     // variable that every release of it notifies (src/discipline.rs).
     for (k, t) in tokens.iter().enumerate() {
@@ -574,6 +595,31 @@ impl Host {
             }
             let name_at = |k: usize| tokens.get(k).filter(|n| n.is_ident()).map(|n| n.text.as_str());
             let semi = || next_at_depth(tokens, i, &[";"]).ok_or_else(|| Error::at(line, format!("`{}` ends with `;`", t.text)));
+            // `lock g = L[..] { .. }` of a lock `gated by CV`: the release notifies CV after it, as the
+            // emitted `GatedMutex::unlock` does, so a waiter on CV that checks the lock's state again
+            // is woken by every release. The body runs to its end: an early exit would release the
+            // lock where no notify follows.
+            if start && t.is("lock") && name_at(i + 1).is_some() && tokens.get(i + 2).is_some_and(|n| n.is("=")) {
+                if let Some((lock, cv, _)) = name_at(i + 3).and_then(|l| self.gated.iter().find(|g| g.0 == l)) {
+                    if let Some(open) = next_at_depth(tokens, i + 3, &["{"]) {
+                        let close = close_of(tokens, open).ok_or_else(|| Error::at(line, "a `lock` block's `{` without its `}`"))?;
+                        let body = &tokens[open + 1..close];
+                        if let Some(how) = escapes(body) {
+                            return Err(Error::at(line, format!("`{lock}` is `gated by {cv}`: a `{how}` out of its block would release it with no notify after: end the block instead")));
+                        }
+                        if self.top_wait(body)?.is_some() {
+                            return Err(Error::at(line, format!("`{lock}` is `gated by {cv}`: a `wait` in its block releases it with no notify: wait under another lock")));
+                        }
+                        out.extend(self.rewrite(&tokens[i..open], nested)?);
+                        out.push(tokens[open].clone());
+                        out.extend(self.rewrite(body, nested)?);
+                        out.push(tokens[close].clone());
+                        out.extend(self.rewrite(&toks(&format!("notify_all {cv};"), line), nested)?);
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
             // `lock g = m { .. wait cv until c; .. }`
             if start && t.is("lock") && name_at(i + 1).is_some() && tokens.get(i + 2).is_some_and(|n| n.is("=")) {
                 if let Some(open) = next_at_depth(tokens, i + 3, &["{"]) {

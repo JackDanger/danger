@@ -80,7 +80,7 @@ item        := shared | aux_item | param | variant | proc | machine | invariant 
              | property | fair | spec | effect | refines | monitor | model | expect | accept | record | codes | names | fresh | shape | cover | coverage | rattle_item
 
 shared      := "shared" IDENT ":" type ["level" expr {rule}] "=" expr ";"
-rule        := "ascending" | "held" "across" IDENT {"," IDENT} STRING          (S6)
+rule        := "ascending" | "gated" "by" IDENT | "held" "across" IDENT {"," IDENT} STRING   (S6)
 aux_item    := "aux" IDENT ":" type "=" expr ";"
 effect      := "effect" IDENT "(" [IDENT ":" type ("," IDENT ":" type)*] ")" ["->" type]
                "by" IDENT "." IDENT ["returns" IDENT] {"waits" | "blocking" ["for" expr]} ";"
@@ -158,7 +158,7 @@ clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "tot
 |---|---|
 | `shared NAME: T = INIT;` | State shared between threads. `T` is `Sync`. A scalar `T` that the target can make atomic stands for `Atomic<T>`, and an array of them for an array of atomics. `level N` gives a `Mutex` or `RwLock` its level. An array whose length is a `param` is initialized by a closure from index to element, `= \|k\| k as u64`. `#[align(N)]` on the item sets its alignment. |
 | `shared lanes: Semaphore level 3 = 16;` | A count of free units under a lock, `16` at the start: the capacity, a literal or a `param`. Only `acquire` takes and gives units; a claim reads the free ones as `*lanes`. A semaphore's level orders its wait as a lock's does (S6). |
-| `level N ascending`, `level N held across E, .. "WHY"` | On an array of locks, its elements may nest in ascending index order. On a lock or semaphore, it may be held across the `blocking` effects named, for the reason given (S6). `held across sleep` lets time pass under it: `sleep for D` and `wait .. for D` (S6). `#[host("NAME")]` gives a lock the C++ name `danger locks --header` writes, `#[host(class = "C", name = "M")]` makes it the member `M` of the class `C`. |
+| `level N ascending`, `level N held across E, .. "WHY"` | On an array of locks, its elements may nest in ascending index order. `gated by CV` on a mutex or an array of them: each release notifies the condition variable `CV` after it, and its C++ type is a `GatedMutex` ([cli.md](cli.md)). On a lock or semaphore, it may be held across the `blocking` effects named, for the reason given (S6). `held across sleep` lets time pass under it: `sleep for D` and `wait .. for D` (S6). `#[host("NAME")]` gives a lock the C++ name `danger locks --header` writes, `#[host(class = "C", name = "M")]` makes it the member `M` of the class `C`. |
 | `effect .. by S.a blocking;` | The host's call may take unbounded time: a Keeper or S3 request, a wait for a pool. No leveled lock is held across it unless the lock says `held across` it (S6). |
 | `effect .. by S.a blocking for D;` | In a model with a `clock`, each call takes up to `D` ticks, chosen by the explorer, before its action: a convoy behind a lock held across it is measured with `within K ticks` ([host.md](host.md#time-under-a-lock)). |
 | `effect .. by S.a blocking [for D] faults[(lost, unknown)];` | Each call may lose its session before the action runs (`lost`) or run the action and lose its reply (`unknown`): the call is the `bool` that says whether the reply came, and the explorer tries every outcome ([host.md](host.md#requests-that-fail)). |

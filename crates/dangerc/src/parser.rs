@@ -1246,9 +1246,9 @@ impl Parser {
     fn shared(&mut self, attrs: &[Token], line: u32) -> Result<(Shared, crate::discipline::Rules)> {
         let name = self.ident()?;
         self.expect(":")?;
-        let ty = cell_type(&self.until(&["=", "level", "held", "ascending"])?);
+        let ty = cell_type(&self.until(&["=", "level", "held", "ascending", "gated"])?);
         let level = if self.eat("level") { Some(literal_u32(Some(&self.bump()), line, "`level`")?) } else { None };
-        // After the level: `ascending`, `held across E, .. "WHY"` (src/discipline.rs).
+        // After the level: `ascending`, `gated by CV`, `held across E, .. "WHY"` (src/discipline.rs).
         let mut rules = crate::discipline::Rules::read(&self.until(&["="])?, line)?;
         self.expect("=")?;
         let init = cell_value(&self.until(&[";"])?);
