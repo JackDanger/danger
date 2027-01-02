@@ -377,8 +377,8 @@ struct Job<'j> {
     shared: Option<&'static shared::Shared>,
     /// When its attempts end, if somebody else says so.
     guard: Option<solver::Guard>,
-    /// Some declared claim is not proved: a promise is tried in its cheapest turns only, so that what
-    /// it comes to is said without the search that a proved program is worth.
+    /// Some declared claim is not proved: a promise is searched for in full with those claims assumed, and
+    /// its proof says it is `given` them.
     spare: bool,
 }
 

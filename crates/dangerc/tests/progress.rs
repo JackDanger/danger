@@ -221,3 +221,21 @@ fn a_bypass_bound_is_checked_proved_and_broken_by_one_more() {
     assert!(out.contains("invariant `bg_yields`: proved for runs of every length"), "{out}");
     assert!(out.contains("`served`") && !out.contains("`served` is not proved"), "{out}");
 }
+
+/// While a declared claim is not proved, a promise is still searched for in full, with that claim assumed: it
+/// is proved `given` it, and says so. `waits` needs `never_n`, which is broken for other values of `N`; with
+/// `N` held to 3 by a constraint, `never_n` is proved and `waits` rests on nothing.
+#[test]
+fn a_promise_is_proved_given_the_claims_that_are_not() {
+    let open = "param N: u64 = 3;\nmodel { N = 3; }\nshared x: u64 = 0;\nproc grow { let mut i: u64 = 0; while i < 3 { let v: u64 = load x; store x = v + 2; i = i + 1; } }\nproc wait { loop { let v: u64 = load x; if v != N { break; } } label done; }\ninvariant never_n: x != N;\nproperty waits: eventually wait.at(done);\nexpect [] => pass;\n";
+    let run = |name: &str, source: &str| {
+        let output = Project::new(name, source).cmd().args(["prove", "sweep.dg", "--fresh"]).output().unwrap();
+        (output.status.code(), String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned())
+    };
+    let (code, out) = run("given-open", open);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("`waits`: proved for runs of every length, only with N = 3, given `never_n`, which is not proved"), "{out}");
+    let (code, out) = run("given-none", &open.replace("model { N = 3; }", "model { N = 3; constraint N == 3; }"));
+    assert!(code != Some(1) && !out.contains("given `never_n`"), "{out}");
+    assert!(out.contains("`waits`: proved for runs of every length"), "{out}");
+}

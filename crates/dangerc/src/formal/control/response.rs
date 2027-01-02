@@ -334,9 +334,20 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[O
     };
     let (mut out, mut open) = (Vec::new(), super::saved::Open::new());
     let mut retry_ordered = Vec::new();
+    let failed = |name: &str| findings.iter().any(|f| f.certificate.is_none() && f.subject.as_ref().is_some_and(|s| s.id == name));
+    let assumed = assumed(&all, job.spare, &failed);
+    let conditional = |mut found: Finding| -> Finding {
+        if let Some(c) = found.certificate.as_mut().filter(|_| !assumed.is_empty()) {
+            let extra: Vec<String> = assumed.iter().filter(|a| !c.given.contains(a)).cloned().collect();
+            c.given.extend(extra);
+            found.message = format!("{}, given {}, which {} not proved", found.message, assumed.iter().map(|a| format!("`{a}`")).collect::<Vec<_>>().join(", "), if assumed.len() == 1 { "is" } else { "are" });
+        }
+        found
+    };
     for (property, promise) in promises {
         match at_last(&all, property, &promise, seeds, unless_of(property), (unwrapped, !check), &proved) {
             Ok(Some(found)) => {
+                let found = conditional(found);
                 record_open(&mut open, property, &found);
                 out.push(found);
             }
@@ -359,6 +370,7 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[O
         } else {
             match at_last(&all, property, &promise, seeds, unless_of(property), (unwrapped, !check), &proved) {
                 Ok(Some(found)) => {
+                    let found = conditional(found);
                     record_open(&mut open, property, &found);
                     out.push(found);
                     continue;
@@ -375,12 +387,21 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[O
             }
         };
         let mut why = reason(&halt);
-        if job.spare && matches!(halt, Halt::Work) {
-            why.push_str(", which is small while a declared claim is not proved: prove those first");
+        if !assumed.is_empty() {
+            why.push_str(&format!(", even given {}, which {} not proved", assumed.iter().map(|a| format!("`{a}`")).collect::<Vec<_>>().join(", "), if assumed.len() == 1 { "is" } else { "are" }));
         }
         out.extend(declined(&job, [property], &why, cause(&halt)));
     }
     (out, open)
+}
+
+/// The declared claims that a promise assumes while `spare` and that are not proved. [`at_last`] takes every
+/// claim with no certificate as given, and a lemma has none though it is proved: those that `failed` are named.
+fn assumed(all: &Attempts<'_, '_>, spare: bool, failed: &dyn Fn(&str) -> bool) -> Vec<String> {
+    if !spare {
+        return Vec::new();
+    }
+    all.goals.iter().filter(|g| !g.helper && !g.step && failed(g.name)).map(|g| g.name.to_owned()).collect()
 }
 
 /// What no attempt at a promise said more of.
@@ -475,7 +496,17 @@ fn each(program: &Program, property: &Property, promise: &Promise, pinned: &[Str
 fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds: Option<&Seeds>, unless: Option<&[String]>, (unwrapped, searched): (bool, bool), holds: &dyn Fn(&str) -> bool) -> Result<Option<Finding>, Halt> {
     let (program, sure) = (all.job.program, lex("true").unwrap_or_default());
     let mine = Goal { name: &property.name, line: promise.line, expr: &sure, step: false, lemma: false, helper: false, given: false, by: None, pre_all: false };
-    let goals: Vec<Goal<'_>> = all.goals.iter().filter(|g| (g.lemma || holds(g.name)) && !g.step).copied().chain([mine]).collect();
+    // While some declared claim is not proved (`Job::spare`), each of those is assumed (`given`): the promise is then
+    // proved only as far as they hold, and says so ([`assumed`]).
+    let spare = all.job.spare;
+    let open = |g: &Goal<'_>| spare && !g.helper && !holds(g.name);
+    let goals: Vec<Goal<'_>> = all
+        .goals
+        .iter()
+        .filter(|g| (g.lemma || holds(g.name) || open(g)) && !g.step)
+        .map(|g| Goal { given: g.given || open(g), ..*g })
+        .chain([mine])
+        .collect();
     let pins = all.pins.params.clone();
     let every: Vec<String> = program.params.iter().map(|p| p.name.clone()).collect();
     let proc_pins: Vec<String> = program
@@ -488,29 +519,22 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
     // A promise that reads a param the model holds is first asked with it held, with little work: one that a
     // scenario's guard makes true in every state (`SCEN != 3 || ..` in another scenario) is answered at once.
     let said: Vec<&Token> = promise.asks.iter().flatten().chain(&promise.answers).collect();
-    // When some declared claim is not proved (`Job::spare`), that little is all it is given: with the
-    // params the model holds, and then with none held.
-    let quick: Vec<Vec<String>> = match (all.job.spare, pins.is_empty()) {
-        (true, false) => vec![pins.clone(), Vec::new()],
-        (true, true) => vec![Vec::new()],
-        (false, false) if said.iter().any(|t| pins.iter().any(|p| t.is(p))) => vec![pins.clone()],
-        (false, _) => Vec::new(),
+    let quick: Vec<Vec<String>> = match pins.is_empty() {
+        false if said.iter().any(|t| pins.iter().any(|p| t.is(p))) => vec![pins.clone()],
+        _ => Vec::new(),
     };
-    let mut why = None;
-    for pinned in &quick {
+    // That answer needs no claim: it is asked first with none, which a model of many claims makes far cheaper.
+    let alone = [mine];
+    for (pinned, goals) in quick.iter().flat_map(|pinned| [(pinned, &alone[..]), (pinned, &goals[..])]) {
         if let Some(promises) = each(program, property, promise, pinned, false) {
             let meter = Meter::new(super::solver::scale(TRYING), all.guard);
-            let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (Overflow::Wraps, false), seeds, &meter)).collect();
+            let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, goals, promise, pinned, (Overflow::Wraps, false), seeds, &meter)).collect();
             match found {
                 Ok(found) => return Ok(together(found, property, program)),
-                Err(Halt::Failed(reason)) => why = why.or(Some(reason)),
-                Err(Halt::Work) => {}
+                Err(Halt::Failed(_) | Halt::Work) => {}
                 Err(halt) => return Err(halt),
             }
         }
-    }
-    if all.job.spare {
-        return Err(why.map_or(Halt::Work, Halt::Failed));
     }
     let mut turns: Vec<(Vec<String>, bool)> = Vec::new();
     if let Some(u) = unless.filter(|u| !u.is_empty() && u.iter().all(|h| program.params.iter().any(|p| p.name == *h))) {

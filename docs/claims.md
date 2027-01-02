@@ -22,6 +22,9 @@ the built-in ones that no declaration asks for: no `panic`, no `overflow`, no `d
   does not use, a full search of the model does not settle the claim. `next` names the values to
   search. The explorer tries them first, and the reason says so if it did not reach the failure.
 - Proofs that rest on each other settle nothing until something else settles one of them.
+- A `property` is searched for in full though some declared claim is not proved. It assumes those,
+  lists them in `given`, and its message ends "given `X`, which is not proved": it is settled
+  once they are.
 
 The scope of a settled claim is `every` for every value of the params, `model` for the model's
 values, `limited` for every value of the params that `reason` names or that the model's constraints on them allow, `capped` for
