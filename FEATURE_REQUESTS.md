@@ -571,5 +571,9 @@ agents now do by hand.
   (docs/cli.md#downstream) compares a downstream's verdicts under its pinned binary and this one, but the
   pinned binary must already be built. Done when `--pin REV` builds that revision once into a cache, and
   a run that reads the danger cache of the other side (`DANGER_TARGET_DIR` set by the gates) is flagged.
+  Both sides inherit one `DANGER_HOME`: on SharedMergeTree's gates (0df055640 vs a2695f943) 192 pinned runs
+  exited 4 ("the runtime in DANGER_HOME/crates/danger-rt is not the one this danger was built with"), so the
+  preview needed a wrapper setting the pinned side's home; `--pin REV` should set it. Runs whose arguments hold
+  a temporary path (`danger locks --trace /tmp/tmpXXXX/..`, 24 a side) never match: match them modulo such paths.
 
 ### Proof lockfile, bisect & adversarial contract audit
