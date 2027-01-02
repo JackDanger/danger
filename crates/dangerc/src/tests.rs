@@ -1387,6 +1387,36 @@ fn explore_script_wires_flags_for_dg_and_rattle() {
 }
 
 #[test]
+fn unwind_binary_type_check_keeps_panic_unwind_and_lib_rejects_it() {
+    let dir = tempfile_dir("unwind-json-check");
+    let src = dir.join("main.rs");
+    let out = dir.join("main.bin");
+    std::fs::write(&src, "#![panic(unwind)]\nfn main() {}\n").unwrap();
+    let build = crate::backend::Build {
+        source: &src,
+        project_root: None,
+        crate_name: "uw",
+        variants: &[],
+        backend: crate::backend::Backend::Rattle,
+        target: crate::backend::Target::X86_64,
+        release: false,
+        draft: false,
+        rustc: std::path::Path::new("rustc"),
+        target_cpu: None,
+        verdict: false,
+        machine: crate::backend::Machine::AcquireRelease,
+        auto_proof_facts: None,
+        output: &out,
+    };
+    let lib_err = build.validate_for(true).unwrap_err();
+    assert!(lib_err.contains("abort"), "{lib_err}");
+    assert!(build.validate_for(false).is_ok());
+    let script = build.remote_script_for_test("2021", true).unwrap();
+    assert!(script.contains("--panic-unwind --lib"), "{script}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn verdict_of_handles_mir_explorer_outputs() {
     assert_eq!(
         crate::verdict_of("INVARIANT VIOLATED: `peterson::__dg_invariant__mutual_exclusion`"),

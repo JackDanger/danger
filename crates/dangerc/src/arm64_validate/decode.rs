@@ -187,6 +187,8 @@ pub enum DecodedInsn {
     // Plain memory & misc
     PlainLoad,
     PlainStore,
+    FpLoad,
+    FpStore,
     Nop,
     Other,
 }
@@ -245,6 +247,19 @@ pub fn decode_word(word: u32) -> DecodedInsn {
     if word == 0xD69F_03E0 || word == 0xD69F_0BFF || word == 0xD69F_0FFF {
         return DecodedInsn::Privileged("eret");
     }
+    // SYS / SYSL / DRPS / DCPS1..3
+    if (word & 0xFFF8_0000) == 0xD508_0000 {
+        return DecodedInsn::Privileged("sys");
+    }
+    if (word & 0xFFF8_0000) == 0xD528_0000 {
+        return DecodedInsn::Privileged("sysl");
+    }
+    if word == 0xD6BF_03E0 {
+        return DecodedInsn::Privileged("drps");
+    }
+    if matches!(word & 0xFFE0_001F, 0xD4A0_0001..=0xD4A0_0003) {
+        return DecodedInsn::Privileged("dcps");
+    }
     // BRK #imm16: 1101_0100_001_imm16_00000
     if (word & 0xFFE0_001F) == 0xD420_0000 {
         let imm16 = ((word >> 5) & 0xFFFF) as u16;
@@ -255,20 +270,29 @@ pub fn decode_word(word: u32) -> DecodedInsn {
         let imm16 = ((word >> 5) & 0xFFFF) as u16;
         return DecodedInsn::Hlt(imm16);
     }
-    // BR Xn: 1101_0110_0001_1111_0000_00_Rn_00000
-    if (word & 0xFFFF_FC1F) == 0xD61F_0000 {
+    // BR Xn / BRAAZ / BRABZ / BRAA / BRAB
+    if (word & 0xFFFF_FC1F) == 0xD61F_0000
+        || (word & 0xFFFF_F81F) == 0xD61F_081F
+        || (word & 0xFFFF_F800) == 0xD71F_0800
+    {
         let rn = ((word >> 5) & 0x1F) as u8;
         return DecodedInsn::Br { rn };
     }
-    // BLR Xn: 1101_0110_0011_1111_0000_00_Rn_00000
-    if (word & 0xFFFF_FC1F) == 0xD63F_0000 {
+    // BLR Xn / BLRAAZ / BLRABZ / BLRAA / BLRAB
+    if (word & 0xFFFF_FC1F) == 0xD63F_0000
+        || (word & 0xFFFF_F81F) == 0xD63F_081F
+        || (word & 0xFFFF_F800) == 0xD73F_0800
+    {
         let rn = ((word >> 5) & 0x1F) as u8;
         return DecodedInsn::Blr { rn };
     }
-    // RET {Xn}: 1101_0110_0101_1111_0000_00_Rn_00000
+    // RET {Xn} / RETAA / RETAB
     if (word & 0xFFFF_FC1F) == 0xD65F_0000 {
         let rn = ((word >> 5) & 0x1F) as u8;
         return DecodedInsn::Ret { rn };
+    }
+    if word == 0xD65F_0BFF || word == 0xD65F_0FFF {
+        return DecodedInsn::Ret { rn: 30 };
     }
     // B imm26: 0001_01_imm26
     if (word & 0xFC00_0000) == 0x1400_0000 {
@@ -311,31 +335,31 @@ pub fn decode_word(word: u32) -> DecodedInsn {
         };
     }
     // LDAR{,B,H}: size[31:30] 001000 1 1 0 11111 1 11111 Rn Rt
-    if (word & 0x3FFF_FC00) == 0x08DF_FC00 {
+    if (word & 0x3FFF_FC00) == 0x08DF_FC00 || (word & 0x3FFF_FC00) == 0x08DF_7C00 {
         return DecodedInsn::Ldar;
     }
     // STLR{,B,H}: size[31:30] 001000 1 0 0 11111 1 11111 Rn Rt
-    if (word & 0x3FFF_FC00) == 0x089F_FC00 {
+    if (word & 0x3FFF_FC00) == 0x089F_FC00 || (word & 0x3FFF_FC00) == 0x089F_7C00 {
         return DecodedInsn::Stlr;
     }
     // LDAPR{,B,H} (ARMv8.3-RCPC): size[31:30] 111000 10 1 11111 1100 00 Rn Rt
     if (word & 0x3FFF_FC00) == 0x38BF_C000 {
         return DecodedInsn::Ldapr;
     }
-    // LDAXR{,B,H} (acquire exclusive load)
-    if (word & 0x3FFF_FC00) == 0x085F_FC00 {
+    // LDAXR{,B,H} / LDAXP (acquire exclusive load / pair)
+    if (word & 0x3FFF_FC00) == 0x085F_FC00 || (word & 0xBFFF_8000) == 0x887F_8000 {
         return DecodedInsn::Ldaxr;
     }
-    // LDXR{,B,H} (relaxed exclusive load)
-    if (word & 0x3FFF_FC00) == 0x085F_7C00 {
+    // LDXR{,B,H} / LDXP (relaxed exclusive load / pair)
+    if (word & 0x3FFF_FC00) == 0x085F_7C00 || (word & 0xBFFF_8000) == 0x887F_0000 {
         return DecodedInsn::Ldxr;
     }
-    // STLXR{,B,H} (release exclusive store)
-    if (word & 0x3FE0_FC00) == 0x0800_FC00 {
+    // STLXR{,B,H} / STLXP (release exclusive store / pair)
+    if (word & 0x3FE0_FC00) == 0x0800_FC00 || (word & 0xBFE0_8000) == 0x8820_8000 {
         return DecodedInsn::Stlxr;
     }
-    // STXR{,B,H} (relaxed exclusive store)
-    if (word & 0x3FE0_FC00) == 0x0800_7C00 {
+    // STXR{,B,H} / STXP (relaxed exclusive store / pair)
+    if (word & 0x3FE0_FC00) == 0x0800_7C00 || (word & 0xBFE0_8000) == 0x8820_0000 {
         return DecodedInsn::Stxr;
     }
     // CAS{,A,L,AL}{,B,H} (LSE): size 001000 1 L[22] 1 Rs o0[15] 11111 Rn Rt
@@ -380,13 +404,19 @@ pub fn decode_word(word: u32) -> DecodedInsn {
             release,
         };
     }
-    // STP / LDP (general-purpose, post-index / signed-offset / pre-index):
-    // opc[31:30] 101 0 mode[25:23] L[22] imm7[21:15] Rt2[14:10] Rn[9:5] Rt[4:0]
+    // STP / LDP / LDNP / STNP (general-purpose, V=0):
     if ((word >> 26) & 0xF) == 0xA {
         let opc = (word >> 30) & 0x3;
         let mode = (word >> 23) & 0x7;
+        let is_load = ((word >> 22) & 1) != 0;
+        if mode == 0 && (opc == 0 || opc == 2) {
+            return if is_load {
+                DecodedInsn::PlainLoad
+            } else {
+                DecodedInsn::PlainStore
+            };
+        }
         if opc != 0x3 && (1..=3).contains(&mode) {
-            let is_load = ((word >> 22) & 1) != 0;
             let rt = (word & 0x1F) as u8;
             let rn = ((word >> 5) & 0x1F) as u8;
             let rt2 = ((word >> 10) & 0x1F) as u8;
@@ -408,8 +438,28 @@ pub fn decode_word(word: u32) -> DecodedInsn {
             };
         }
     }
-    // Plain unsigned-offset LDR/STR (all widths, excluding PRFM size=3 opc=2).
-    if (word & 0x3B00_0000) == 0x3900_0000 {
+    // SIMD/FP pair load/store (V=1).
+    if ((word >> 26) & 0xF) == 0xB {
+        let opc = (word >> 30) & 0x3;
+        let mode = (word >> 23) & 0x7;
+        if opc != 0x3 && mode <= 3 {
+            let is_load = ((word >> 22) & 1) != 0;
+            return if is_load {
+                DecodedInsn::FpLoad
+            } else {
+                DecodedInsn::FpStore
+            };
+        }
+    }
+    // LDR (literal), integer (V=0) and SIMD/FP (V=1), excluding PRFM (literal).
+    if (word & 0x3F00_0000) == 0x1800_0000 && ((word >> 30) & 0x3) != 0x3 {
+        return DecodedInsn::PlainLoad;
+    }
+    if (word & 0x3F00_0000) == 0x1C00_0000 && ((word >> 30) & 0x3) != 0x3 {
+        return DecodedInsn::FpLoad;
+    }
+    // Plain integer unsigned-offset LDR/STR (V=0, excluding PRFM size=3 opc=2).
+    if (word & 0x3F00_0000) == 0x3900_0000 {
         let size = (word >> 30) & 0x3;
         let opc = (word >> 22) & 0x3;
         if !(size == 3 && opc == 2) {
@@ -420,8 +470,19 @@ pub fn decode_word(word: u32) -> DecodedInsn {
             };
         }
     }
-    // Plain unscaled (LDUR/STUR), post-index, and pre-index single-reg loads/stores (excluding PRFUM).
-    if (word & 0x3B20_0000) == 0x3800_0000 && ((word >> 10) & 0x3) != 0x2 {
+    // FP/SIMD unsigned-offset LDR/STR (V=1).
+    if (word & 0x3F00_0000) == 0x3D00_0000 {
+        let size = (word >> 30) & 0x3;
+        let opc = (word >> 22) & 0x3;
+        if opc == 0 || (size == 0 && opc == 2) {
+            return DecodedInsn::FpStore;
+        }
+        if opc == 1 || (size == 0 && opc == 3) {
+            return DecodedInsn::FpLoad;
+        }
+    }
+    // Plain integer unscaled (LDUR/STUR), LDTR/STTR, post-index, and pre-index (V=0, excluding PRFUM).
+    if (word & 0x3F20_0000) == 0x3800_0000 {
         let size = (word >> 30) & 0x3;
         let opc = (word >> 22) & 0x3;
         if !(size == 3 && opc == 2) {
@@ -432,8 +493,19 @@ pub fn decode_word(word: u32) -> DecodedInsn {
             };
         }
     }
-    // Plain register-offset LDR/STR (excluding PRFM).
-    if (word & 0x3B20_0C00) == 0x3820_0800 {
+    // FP/SIMD unscaled, post-index, and pre-index loads/stores (V=1).
+    if (word & 0x3F20_0000) == 0x3C00_0000 && ((word >> 10) & 0x3) != 0x2 {
+        let size = (word >> 30) & 0x3;
+        let opc = (word >> 22) & 0x3;
+        if opc == 0 || (size == 0 && opc == 2) {
+            return DecodedInsn::FpStore;
+        }
+        if opc == 1 || (size == 0 && opc == 3) {
+            return DecodedInsn::FpLoad;
+        }
+    }
+    // Plain integer register-offset LDR/STR (V=0, excluding PRFM).
+    if (word & 0x3F20_0C00) == 0x3820_0800 {
         let size = (word >> 30) & 0x3;
         let opc = (word >> 22) & 0x3;
         if !(size == 3 && opc == 2) {
@@ -442,6 +514,17 @@ pub fn decode_word(word: u32) -> DecodedInsn {
             } else {
                 DecodedInsn::PlainLoad
             };
+        }
+    }
+    // FP/SIMD register-offset loads/stores (V=1).
+    if (word & 0x3F20_0C00) == 0x3C20_0800 {
+        let size = (word >> 30) & 0x3;
+        let opc = (word >> 22) & 0x3;
+        if opc == 0 || (size == 0 && opc == 2) {
+            return DecodedInsn::FpStore;
+        }
+        if opc == 1 || (size == 0 && opc == 3) {
+            return DecodedInsn::FpLoad;
         }
     }
     // ADR / ADRP: op[31] immlo[30:29] 10000 immhi[23:5] Rd[4:0]

@@ -15,8 +15,9 @@ from danger_proofs.Landing use
   without_a_raise_the_meanings_agree
 from danger_proofs.CallSites use Listing, found_in, listed, listed_pad, unlisted
 from danger_proofs.Unwinds use
-  Frames, Heap, UFrame, all_ok, call_heap, outer_footprint, owns_any,
-  set_len_then_call, unwind_tails, unwinds_goal_is_sound
+  Frames, Heap, Kind, TailAct, UFrame, all_ok, barrier_kind, call_heap, catching_kind,
+  drop_value, marked, outer_footprint, owns_any, passes, repair, safe, set_len_then_call,
+  unwind_tails, unwinds_goal_is_sound
 
 pub data Unit : Type 0 where
   tt : Unit
@@ -389,17 +390,17 @@ native_cleanup tbl (nf ∷ rest) ran popped =
 abbrev pub native_tables : List TableRow → List NativeFrame → Outcome
 native_tables tbl stack = when_found (native_search tbl stack) (native_cleanup tbl stack [] [])
 
+abbrev pub nat_list_eq : List ℕ → List ℕ → Bool
+nat_list_eq [] [] = true
+nat_list_eq (x ∷ xs) (y ∷ ys) = eqb x y && nat_list_eq xs ys
+nat_list_eq _ _ = false
+
 abbrev pub covers_entry : Option Entry → Entry → Bool
 covers_entry none filter = true
 covers_entry (some filter) filter = true
 covers_entry (some catch_all) catch_all = true
 covers_entry (some no_entry) no_entry = true
 covers_entry (some (cleanup a)) (cleanup b) = nat_list_eq a b
-  where
-    nat_list_eq : List ℕ → List ℕ → Bool
-    nat_list_eq [] [] = true
-    nat_list_eq (x ∷ xs) (y ∷ ys) = eqb x y && nat_list_eq xs ys
-    nat_list_eq _ _ = false
 covers_entry _ _ = false
 
 abbrev pub table_covers_frame : List TableRow → NativeFrame → Bool
@@ -892,7 +893,7 @@ arm64_fpr_slot fp i =
 
 abbrev pub arm64_step : Arm64FrameDesc → (ℕ → ℕ) → Arm64Cursor → Option Arm64Cursor
 arm64_step desc mem cur =
-    cond (ltb cur.fp 128) none
+    cond (eqb cur.fp 0) none
       (some (record {
         pc = mem (cur.fp + 8);
         sp = cur.fp + 16;
@@ -913,17 +914,14 @@ arm64_frame_valid desc mem cur caller =
 pub arm64_step_restores_caller : (desc : Arm64FrameDesc) (mem : ℕ → ℕ) (cur caller : Arm64Cursor) →
     arm64_frame_valid desc mem cur caller → arm64_step desc mem cur ≡ some caller
 arm64_step_restores_caller desc mem cur caller valid =
+    let nz : eqb cur.fp 0 ≡ false = grind (valid.0) in
     let gpr_eq = fun_ext valid.4 in
     let fpr_eq = fun_ext valid.5 in
-    grind (valid.0, valid.1, valid.2, valid.3, gpr_eq, fpr_eq)
-
-pub arm64_low_fp_fails_closed : (desc : Arm64FrameDesc) (mem : ℕ → ℕ) (cur : Arm64Cursor) →
-    ltb cur.fp 128 ≡ true → arm64_step desc mem cur ≡ none
-arm64_low_fp_fails_closed desc mem cur hfp = grind (hfp)
+    grind (nz, valid.1, valid.2, valid.3, gpr_eq, fpr_eq)
 
 pub arm64_zero_fp_fails_closed : (desc : Arm64FrameDesc) (mem : ℕ → ℕ) (cur : Arm64Cursor) →
     cur.fp ≡ 0 → arm64_step desc mem cur ≡ none
-arm64_zero_fp_fails_closed desc mem cur hfp = arm64_low_fp_fails_closed desc mem cur (grind (hfp))
+arm64_zero_fp_fails_closed desc mem cur hfp = grind (hfp)
 
 abbrev pub opt_bind_arm64 : Option Arm64Cursor → (Arm64Cursor → Option Arm64Cursor) → Option Arm64Cursor
 opt_bind_arm64 none k = none
@@ -1134,12 +1132,6 @@ pool_all_slots_used_fails_closed p st full =
     let no_slot = find_free_slot_none_when_all_used st.slots 0 8 full in
     grind (no_slot)
 
-pub pool_depth7_with_caught_slot_full_fails_closed : (p idx : ℕ) (st : PoolState) →
-    st.depth ≡ 7 → st.caught_slot ≡ some idx → all_used st.slots 0 8 ≡ true →
-    pool_raise p st ≡ none
-pool_depth7_with_caught_slot_full_fails_closed p idx st _ _ full =
-    pool_all_slots_used_fails_closed p st full
-
 abbrev pub nat_len : List ℕ → ℕ
 nat_len [] = zero
 nat_len (_ ∷ xs) = suc (nat_len xs)
@@ -1148,10 +1140,135 @@ abbrev pub mem_nat : ℕ → List ℕ → Bool
 mem_nat _ [] = false
 mem_nat x (y ∷ ys) = cond (eqb x y) true (mem_nat x ys)
 
+abbrev pub all_lt : ℕ → List ℕ → Bool
+all_lt _ [] = true
+all_lt n (x ∷ xs) = ltb x n && all_lt n xs
+
+abbrev pub no_dup : List ℕ → Bool
+no_dup [] = true
+no_dup (x ∷ xs) = not (mem_nat x xs) && no_dup xs
+
+abbrev pub filter_ne : ℕ → List ℕ → List ℕ
+filter_ne _ [] = []
+filter_ne k (x ∷ xs) = cond (eqb x k) (filter_ne k xs) (x ∷ filter_ne k xs)
+
+pub filter_ne_not_mem : (k : ℕ) (xs : List ℕ) → mem_nat k (filter_ne k xs) ≡ false
+filter_ne_not_mem k [] = refl
+filter_ne_not_mem k (x ∷ xs) = by_eq (eqb x k) refl (filter_ne_not_mem k xs)
+  where
+    by_eq : (e : Bool) → eqb x k ≡ e → mem_nat k (filter_ne k xs) ≡ false →
+        mem_nat k (cond e (filter_ne k xs) (x ∷ filter_ne k xs)) ≡ false
+    by_eq true _ ih = ih
+    by_eq false ne ih = grind (ne, ih)
+
+pub filter_ne_mem_subset : (k y : ℕ) (xs : List ℕ) →
+    mem_nat y (filter_ne k xs) ≡ true → mem_nat y xs ≡ true
+filter_ne_mem_subset k y [] h = absurd (false≢true h)
+filter_ne_mem_subset k y (x ∷ xs) h =
+    by_eq (eqb x k) refl h (λ h'. filter_ne_mem_subset k y xs h')
+  where
+    by_eq : (e : Bool) → eqb x k ≡ e →
+        mem_nat y (cond e (filter_ne k xs) (x ∷ filter_ne k xs)) ≡ true →
+        (mem_nat y (filter_ne k xs) ≡ true → mem_nat y xs ≡ true) →
+        mem_nat y (x ∷ xs) ≡ true
+    by_eq true _ hy ih = by_tail (eqb y x) refl (ih hy)
+      where
+        by_tail : (eq : Bool) → eqb y x ≡ eq → mem_nat y xs ≡ true → mem_nat y (x ∷ xs) ≡ true
+        by_tail true eq _ = ap (λ b. cond b true (mem_nat y xs)) eq
+        by_tail false eq h' = ap (λ b. cond b true (mem_nat y xs)) eq ∙ h'
+    by_eq false _ hy ih = by_head (eqb y x) refl hy
+      where
+        by_head : (eq : Bool) → eqb y x ≡ eq → cond eq true (mem_nat y (filter_ne k xs)) ≡ true →
+            mem_nat y (x ∷ xs) ≡ true
+        by_head true eq _ = ap (λ b. cond b true (mem_nat y xs)) eq
+        by_head false eq hrest = ap (λ b. cond b true (mem_nat y xs)) eq ∙ ih hrest
+
+pub filter_ne_nodup : (k : ℕ) (xs : List ℕ) → no_dup xs ≡ true → no_dup (filter_ne k xs) ≡ true
+filter_ne_nodup k [] _ = refl
+filter_ne_nodup k (x ∷ xs) h =
+    let p = both_of_and (not (mem_nat x xs)) (no_dup xs) h in
+    by_eq (eqb x k) refl p.0 (filter_ne_nodup k xs p.1)
+  where
+    by_eq : (e : Bool) → eqb x k ≡ e → not (mem_nat x xs) ≡ true → no_dup (filter_ne k xs) ≡ true →
+        no_dup (cond e (filter_ne k xs) (x ∷ filter_ne k xs)) ≡ true
+    by_eq true _ _ ih = ih
+    by_eq false _ hnm ih =
+        let nm' : mem_nat x (filter_ne k xs) ≡ false = by_mem (mem_nat x (filter_ne k xs)) refl in
+        grind (nm', ih)
+      where
+        by_mem : (m : Bool) → mem_nat x (filter_ne k xs) ≡ m → m ≡ false
+        by_mem false _ = refl
+        by_mem true hm = absurd (false≢true (grind (hnm, filter_ne_mem_subset k x xs hm)))
+
+pub filter_ne_all_lt : (b : ℕ) (xs : List ℕ) → all_lt (suc b) xs ≡ true → all_lt b (filter_ne b xs) ≡ true
+filter_ne_all_lt b [] _ = refl
+filter_ne_all_lt b (x ∷ xs) h =
+    let p = both_of_and (ltb x (suc b)) (all_lt (suc b) xs) h in
+    by_eq (eqb x b) refl p.0 (filter_ne_all_lt b xs p.1)
+  where
+    by_eq : (e : Bool) → eqb x b ≡ e → ltb x (suc b) ≡ true → all_lt b (filter_ne b xs) ≡ true →
+        all_lt b (cond e (filter_ne b xs) (x ∷ filter_ne b xs)) ≡ true
+    by_eq true _ _ ih = ih
+    by_eq false ne hlt ih = grind (ne, hlt, ih)
+
+pub filter_ne_len_absent : (k : ℕ) (xs : List ℕ) → mem_nat k xs ≡ false →
+    nat_len (filter_ne k xs) ≡ nat_len xs
+filter_ne_len_absent k [] _ = refl
+filter_ne_len_absent k (x ∷ xs) h =
+    let ne : eqb x k ≡ false = grind (h) in
+    let hrest : mem_nat k xs ≡ false = grind (h) in
+    grind (ne, filter_ne_len_absent k xs hrest)
+
+pub filter_ne_len_nodup : (k : ℕ) (xs : List ℕ) → no_dup xs ≡ true →
+    ltb (nat_len xs) (suc (suc (nat_len (filter_ne k xs)))) ≡ true
+filter_ne_len_nodup k [] _ = refl
+filter_ne_len_nodup k (x ∷ xs) h =
+    let p = both_of_and (not (mem_nat x xs)) (no_dup xs) h in
+    by_eq (eqb x k) refl p.0 (filter_ne_len_nodup k xs p.1)
+  where
+    by_eq : (e : Bool) → eqb x k ≡ e → not (mem_nat x xs) ≡ true →
+        ltb (nat_len xs) (suc (suc (nat_len (filter_ne k xs)))) ≡ true →
+        ltb (suc (nat_len xs)) (suc (suc (nat_len (cond e (filter_ne k xs) (x ∷ filter_ne k xs))))) ≡ true
+    by_eq true eq hnm _ =
+        let hxk : x ≡ k = same_of_eqb x k eq in
+        let hnm_k : mem_nat k xs ≡ false = grind (hxk, hnm) in
+        let heq = filter_ne_len_absent k xs hnm_k in
+        grind (heq)
+    by_eq false _ _ ih = grind (ih)
+
+pub no_dup_all_lt_len : (bound : ℕ) (xs : List ℕ) →
+    no_dup xs ≡ true → all_lt bound xs ≡ true →
+    ltb (nat_len xs) (suc bound) ≡ true
+no_dup_all_lt_len zero [] _ _ = refl
+no_dup_all_lt_len zero (x ∷ xs) _ hlt = absurd (false≢true (grind (hlt)))
+no_dup_all_lt_len (suc b) xs hnd hlt =
+    let ih = no_dup_all_lt_len b (filter_ne b xs) (filter_ne_nodup b xs hnd) (filter_ne_all_lt b xs hlt) in
+    let step = filter_ne_len_nodup b xs hnd in
+    grind (ih, step)
+
 abbrev pub active_slots_valid : List ℕ → (ℕ → Option ℕ) → Bool
 active_slots_valid [] _ = true
 active_slots_valid (idx ∷ rest) slots =
     ltb idx 8 && slot_used (slots idx) && not (mem_nat idx rest) && active_slots_valid rest slots
+
+pub active_slots_valid_parts : (stk : List ℕ) (slots : ℕ → Option ℕ) →
+    active_slots_valid stk slots ≡ true →
+    (all_lt 8 stk ≡ true) × (no_dup stk ≡ true) ×
+    ((k : ℕ) → mem_nat k stk ≡ true → slot_used (slots k) ≡ true)
+active_slots_valid_parts [] slots _ =
+    (refl, refl, λ k hm. absurd (false≢true hm))
+active_slots_valid_parts (x ∷ xs) slots hv =
+    let a = both_of_and (ltb x 8 && slot_used (slots x) && not (mem_nat x xs)) (active_slots_valid xs slots) hv in
+    let b = both_of_and (ltb x 8 && slot_used (slots x)) (not (mem_nat x xs)) a.0 in
+    let c = both_of_and (ltb x 8) (slot_used (slots x)) b.0 in
+    let rec = active_slots_valid_parts xs slots a.1 in
+    (grind (c.0, rec.0), grind (b.1, rec.1), λ k hm. by_head k (eqb k x) refl hm rec.2 c.1)
+  where
+    by_head : (k : ℕ) (eq : Bool) → eqb k x ≡ eq → cond eq true (mem_nat k xs) ≡ true →
+        ((m : ℕ) → mem_nat m xs ≡ true → slot_used (slots m) ≡ true) →
+        slot_used (slots x) ≡ true → slot_used (slots k) ≡ true
+    by_head k true eq _ _ hu = grind (same_of_eqb k x eq, hu)
+    by_head k false _ hm' lookup _ = lookup k hm'
 
 abbrev pub caught_slot_valid : Option ℕ → List ℕ → (ℕ → Option ℕ) → Bool
 caught_slot_valid none _ _ = true
@@ -1325,6 +1442,43 @@ pool_caught_preserves_valid p record { depth = d; panics = pn; global_panics = g
 pool_caught_preserves_valid p record { depth = _; panics = _; global_panics = _; caught_slot = none; active_stack = _; slots = _ } st' valid got =
     absurd (false≢true (grind (got)))
 
+pub pool_depth7_with_caught_slot_full_fails_closed : (p idx : ℕ) (st : PoolState) →
+    is_valid_pool st → st.depth ≡ 7 → st.caught_slot ≡ some idx →
+    pool_raise p st ≡ none
+pool_depth7_with_caught_slot_full_fails_closed p idx st valid hdepth hcaught =
+    let cv : caught_slot_valid (some idx) st.active_stack st.slots ≡ true =
+        ap (λ c. caught_slot_valid c st.active_stack st.slots) (sym hcaught) ∙ valid.5 in
+    let cb = both_of_and (ltb idx 8 && slot_used (st.slots idx)) (not (mem_nat idx st.active_stack)) cv in
+    let ca = both_of_and (ltb idx 8) (slot_used (st.slots idx)) cb.0 in
+    let ap_all = active_slots_valid_parts st.active_stack st.slots valid.4 in
+    let combined_lt : all_lt 8 (idx ∷ st.active_stack) ≡ true = grind (ca.0, ap_all.0) in
+    let combined_nd : no_dup (idx ∷ st.active_stack) ≡ true = grind (cb.1, ap_all.1) in
+    let combined_len : nat_len (idx ∷ st.active_stack) ≡ 8 = grind (valid.3, hdepth) in
+    let used_in_comb : (k : ℕ) → mem_nat k (idx ∷ st.active_stack) ≡ true → slot_used (st.slots k) ≡ true =
+        λ k hm. by_comb k (eqb k idx) refl hm ca.1 ap_all.2 in
+    let cover : (k : ℕ) → ltb k 8 ≡ true → slot_used (st.slots k) ≡ true =
+        λ k hlt. used_in_comb k (by_mem k (mem_nat k (idx ∷ st.active_stack)) refl hlt combined_nd combined_lt combined_len) in
+    let full : all_used st.slots 0 8 ≡ true =
+        grind (cover 0 refl, cover 1 refl, cover 2 refl, cover 3 refl,
+               cover 4 refl, cover 5 refl, cover 6 refl, cover 7 refl) in
+    pool_all_slots_used_fails_closed p st full
+  where
+    by_comb : (k : ℕ) (eq : Bool) → eqb k idx ≡ eq → cond eq true (mem_nat k st.active_stack) ≡ true →
+        slot_used (st.slots idx) ≡ true →
+        ((m : ℕ) → mem_nat m st.active_stack ≡ true → slot_used (st.slots m) ≡ true) →
+        slot_used (st.slots k) ≡ true
+    by_comb k true eq _ hidx _ = grind (same_of_eqb k idx eq, hidx)
+    by_comb k false _ hm' _ lookup = lookup k hm'
+    by_mem : (k : ℕ) (m : Bool) → mem_nat k (idx ∷ st.active_stack) ≡ m → ltb k 8 ≡ true →
+        no_dup (idx ∷ st.active_stack) ≡ true → all_lt 8 (idx ∷ st.active_stack) ≡ true →
+        nat_len (idx ∷ st.active_stack) ≡ 8 → m ≡ true
+    by_mem k true _ _ _ _ _ = refl
+    by_mem k false hnm hlt cnd clt clen =
+        let ext_nd : no_dup (k ∷ idx ∷ st.active_stack) ≡ true = grind (hnm, cnd) in
+        let ext_lt : all_lt 8 (k ∷ idx ∷ st.active_stack) ≡ true = grind (hlt, clt) in
+        let bad = no_dup_all_lt_len 8 (k ∷ idx ∷ st.active_stack) ext_nd ext_lt in
+        absurd (false≢true (grind (bad, clen)))
+
 abbrev pub no_catch_above : List Frame → Bool
 no_catch_above [] = true
 no_catch_above (record { mode = abort_flavor; site = _; holds_linear = _ } ∷ rest) = no_catch_above rest
@@ -1403,8 +1557,140 @@ abbrev pub uframe_len : List UFrame → ℕ
 uframe_len [] = zero
 uframe_len (_ ∷ rs) = suc (uframe_len rs)
 
-abbrev pub stack_aligns : List Frame → List UFrame → Type 0
-stack_aligns popped ps = frame_len popped ≡ uframe_len ps
+abbrev pub tail_targets : List TailAct → List ℕ
+tail_targets [] = []
+tail_targets (drop_value j ∷ rest) = j ∷ tail_targets rest
+tail_targets (repair _ _ ∷ rest) = tail_targets rest
+
+abbrev pub uframes_tail_targets : List UFrame → List ℕ
+uframes_tail_targets [] = []
+uframes_tail_targets (u ∷ rest) = tail_targets u.tail ++ uframes_tail_targets rest
+
+abbrev pub site_tail : Site → List ℕ
+site_tail (checked t) = t
+site_tail _ = []
+
+abbrev pub popped_ran : List Frame → List ℕ
+popped_ran [] = []
+popped_ran (f ∷ rest) = site_tail f.site ++ popped_ran rest
+
+abbrev pub eqb_mode : Mode → Mode → Bool
+eqb_mode unwind_flavor unwind_flavor = true
+eqb_mode abort_flavor abort_flavor = true
+eqb_mode _ _ = false
+
+abbrev pub eqb_kind : Kind → Kind → Bool
+eqb_kind safe safe = true
+eqb_kind marked marked = true
+eqb_kind barrier_kind barrier_kind = true
+eqb_kind catching_kind catching_kind = true
+eqb_kind _ _ = false
+
+abbrev pub site_matches_uframe : Site → UFrame → Bool
+site_matches_uframe (checked t) u = passes u.kind && nat_list_eq t (tail_targets u.tail)
+site_matches_uframe unchecked u = passes u.kind && nat_list_eq [] (tail_targets u.tail)
+site_matches_uframe barrier u = eqb_kind u.kind barrier_kind && nat_list_eq [] (tail_targets u.tail)
+site_matches_uframe catching u = eqb_kind u.kind catching_kind && nat_list_eq [] (tail_targets u.tail)
+
+abbrev pub frame_aligns : Frame → UFrame → Bool
+frame_aligns f u = eqb_mode f.mode unwind_flavor && site_matches_uframe f.site u
+
+abbrev pub stack_aligns : List Frame → List UFrame → Bool
+stack_aligns [] [] = true
+stack_aligns (f ∷ fs) (u ∷ us) = frame_aligns f u && stack_aligns fs us
+stack_aligns _ _ = false
+
+pub nat_append_nil : (xs : List ℕ) → xs ++ [] ≡ xs
+nat_append_nil [] = refl
+nat_append_nil (x ∷ xs) = ap (λ ys. x ∷ ys) (nat_append_nil xs)
+
+pub nat_append_assoc : (xs ys zs : List ℕ) → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+nat_append_assoc [] ys zs = refl
+nat_append_assoc (x ∷ xs) ys zs = ap (λ rest. x ∷ rest) (nat_append_assoc xs ys zs)
+
+pub popped_ran_append : (xs ys : List Frame) → popped_ran (xs ++ ys) ≡ popped_ran xs ++ popped_ran ys
+popped_ran_append [] ys = refl
+popped_ran_append (x ∷ xs) ys =
+    ap (λ r. site_tail x.site ++ r) (popped_ran_append xs ys)
+      ∙ sym (nat_append_assoc (site_tail x.site) (popped_ran xs) (popped_ran ys))
+
+pub stack_aligns_len : (popped : List Frame) (ps : List UFrame) →
+    stack_aligns popped ps ≡ true → frame_len popped ≡ uframe_len ps
+stack_aligns_len [] [] _ = refl
+stack_aligns_len [] (_ ∷ _) h = absurd (false≢true h)
+stack_aligns_len (_ ∷ _) [] h = absurd (false≢true h)
+stack_aligns_len (f ∷ fs) (u ∷ us) h =
+    let parts = both_of_and (frame_aligns f u) (stack_aligns fs us) h in
+    ap suc (stack_aligns_len fs us parts.1)
+
+pub site_matches_uframe_ran : (s : Site) (u : UFrame) →
+    site_matches_uframe s u ≡ true → site_tail s ≡ tail_targets u.tail
+site_matches_uframe_ran (checked t) u h =
+    nat_list_eq_sound t (tail_targets u.tail) (both_of_and (passes u.kind) _ h).1
+site_matches_uframe_ran unchecked u h =
+    nat_list_eq_sound [] (tail_targets u.tail) (both_of_and (passes u.kind) _ h).1
+site_matches_uframe_ran barrier u h =
+    nat_list_eq_sound [] (tail_targets u.tail) (both_of_and (eqb_kind u.kind barrier_kind) _ h).1
+site_matches_uframe_ran catching u h =
+    nat_list_eq_sound [] (tail_targets u.tail) (both_of_and (eqb_kind u.kind catching_kind) _ h).1
+
+pub stack_aligns_ran_eq : (popped : List Frame) (ps : List UFrame) →
+    stack_aligns popped ps ≡ true → popped_ran popped ≡ uframes_tail_targets ps
+stack_aligns_ran_eq [] [] _ = refl
+stack_aligns_ran_eq [] (_ ∷ _) h = absurd (false≢true h)
+stack_aligns_ran_eq (_ ∷ _) [] h = absurd (false≢true h)
+stack_aligns_ran_eq (f ∷ fs) (u ∷ us) h =
+    let parts = both_of_and (frame_aligns f u) (stack_aligns fs us) h in
+    let sm = (both_of_and (eqb_mode f.mode unwind_flavor) (site_matches_uframe f.site u) parts.0).1 in
+    let head_eq = site_matches_uframe_ran f.site u sm in
+    let tail_eq = stack_aligns_ran_eq fs us parts.1 in
+    ap (λ a. a ++ popped_ran fs) head_eq ∙ ap (λ b. tail_targets u.tail ++ b) tail_eq
+
+pub native_cleanup_ran_eq : (tbl : List TableRow) (nstack : List NativeFrame)
+    (ran0 ran : List ℕ) (popped0 popped rest : List Frame) →
+    table_covers_stack tbl nstack ≡ true →
+    native_cleanup tbl nstack ran0 popped0 ≡ caught ran popped rest →
+    (rem : List ℕ) × (ran0 ++ rem ≡ ran) × (popped_ran popped0 ++ rem ≡ popped_ran popped)
+native_cleanup_ran_eq tbl [] ran0 ran popped0 popped rest _ ended = absurd (false≢true (grind (ended)))
+native_cleanup_ran_eq tbl (nf ∷ rest_n) ran0 ran popped0 popped rest cov ended =
+    let parts = both_of_and (table_covers_frame tbl nf) (table_covers_stack tbl rest_n) cov in
+    let pad_eq = pad_covered (linear_lookup tbl nf.pc) nf (native_frames rest_n) ran0 popped0
+          (λ more gone. native_cleanup tbl rest_n more gone)
+          (λ more gone. native_cleanup tbl rest_n more gone)
+          parts.0 (λ _ _ . refl) in
+    by_entry nf.frame.mode nf.frame.site refl (sym pad_eq ∙ ended) parts.1
+      (λ r0 p0 cov_r h'. native_cleanup_ran_eq tbl rest_n r0 ran p0 popped rest cov_r h')
+  where
+    by_entry : (m : Mode) (s : Site) → nf.frame.site ≡ s →
+        match_pad (entry_at m s) nf.frame (native_frames rest_n) ran0 popped0
+          (λ more gone. native_cleanup tbl rest_n more gone) ≡ caught ran popped rest →
+        table_covers_stack tbl rest_n ≡ true →
+        ((r0 : List ℕ) (p0 : List Frame) → table_covers_stack tbl rest_n ≡ true →
+          native_cleanup tbl rest_n r0 p0 ≡ caught ran popped rest →
+          (rem : List ℕ) × (r0 ++ rem ≡ ran) × (popped_ran p0 ++ rem ≡ popped_ran popped)) →
+        (rem : List ℕ) × (ran0 ++ rem ≡ ran) × (popped_ran popped0 ++ rem ≡ popped_ran popped)
+    by_entry abort_flavor _ _ h _ _ = absurd (false≢true (grind (h)))
+    by_entry unwind_flavor barrier _ h _ _ = absurd (false≢true (grind (h)))
+    by_entry unwind_flavor catching _ h _ _ =
+        let hr : ran0 ≡ ran = grind (h) in
+        let hp : popped0 ≡ popped = grind (h) in
+        ([], nat_append_nil ran0 ∙ hr, nat_append_nil (popped_ran popped0) ∙ ap popped_ran hp)
+    by_entry unwind_flavor unchecked hsite h cov_r ih =
+        let rec = ih ran0 (popped0 ++ (nf.frame ∷ [])) cov_r h in
+        let hpr : popped_ran (popped0 ++ (nf.frame ∷ [])) ≡ popped_ran popped0 =
+            popped_ran_append popped0 (nf.frame ∷ [])
+              ∙ ap (λ sx. popped_ran popped0 ++ (site_tail sx ++ [])) hsite
+              ∙ nat_append_nil (popped_ran popped0) in
+        (rec.0, rec.1, ap (λ p. p ++ rec.0) (sym hpr) ∙ rec.2)
+    by_entry unwind_flavor (checked t) hsite h cov_r ih =
+        let rec = ih (ran0 ++ t) (popped0 ++ (nf.frame ∷ [])) cov_r h in
+        let hpr : popped_ran (popped0 ++ (nf.frame ∷ [])) ≡ popped_ran popped0 ++ t =
+            popped_ran_append popped0 (nf.frame ∷ [])
+              ∙ ap (λ sx. popped_ran popped0 ++ (site_tail sx ++ [])) hsite
+              ∙ ap (λ r. popped_ran popped0 ++ r) (nat_append_nil t) in
+        (t ++ rec.0,
+         sym (nat_append_assoc ran0 t rec.0) ∙ rec.1,
+         sym (nat_append_assoc (popped_ran popped0) t rec.0) ∙ ap (λ p. p ++ rec.0) (sym hpr) ∙ rec.2)
 
 pub no_raise_verdicts_agree : (p : List Step) (m : Machine) →
     raises p ≡ false → run_unwind p m ≡ run_abort p m
@@ -1416,7 +1702,7 @@ pub strict_verdict_preserves_safety_on_caught_panic :
     policy_allows_unsafe_unwind pol ≡ false →
     table_covers_stack tbl nstack ≡ true →
     policy_admits pol ps h0 →
-    stack_aligns popped ps →
+    stack_aligns popped ps ≡ true →
     all_keep_the_rule (native_frames nstack) ≡ true →
     native_tables tbl nstack ≡ caught ran popped rest →
     (native_tables tbl nstack ≡ reference (native_frames nstack)) ×
@@ -1425,14 +1711,24 @@ pub strict_verdict_preserves_safety_on_caught_panic :
     ((j : ℕ) → outer_footprint ps j ≡ true → (unwind_tails ps (call_heap ps h0)).0 j ≡ true) ×
     ((j : ℕ) → owns_any ps j ≡ false → (unwind_tails ps (call_heap ps h0)).0 j ≡ h0 j) ×
     (none_linear popped ≡ true) ×
-    (frame_len popped ≡ uframe_len ps)
+    (frame_len popped ≡ uframe_len ps) ×
+    (ran ≡ uframes_tail_targets ps)
 strict_verdict_preserves_safety_on_caught_panic strict_verdict tbl nstack ps h0 ran popped rest _ cov frames aligned kept ended =
     let agrees = native_table_agrees_with_reference tbl nstack cov in
     let ref_ended = sym agrees ∙ ended in
     let consistent = two_phase_consistent tbl nstack cov in
     let sound = unwinds_goal_is_sound ps h0 frames in
     let no_lin = a_linear_value_is_never_popped (native_frames nstack) ran popped rest kept ref_ended in
-    (agrees, consistent, sound.0, sound.1, sound.2, no_lin, aligned)
+    let len_eq = stack_aligns_len popped ps aligned in
+    let ran_align = stack_aligns_ran_eq popped ps aligned in
+    let found_eq : native_search tbl nstack ≡ true =
+        sym consistent ∙ ap is_caught ended in
+    let cleanup_ended : native_cleanup tbl nstack [] [] ≡ caught ran popped rest =
+        sym (ap (λ b. when_found b (native_cleanup tbl nstack [] [])) found_eq) ∙ ended in
+    let ran_native_pair =
+        native_cleanup_ran_eq tbl nstack [] ran [] popped rest cov cleanup_ended in
+    let ran_native : ran ≡ popped_ran popped = sym ran_native_pair.1 ∙ ran_native_pair.2 in
+    (agrees, consistent, sound.0, sound.1, sound.2, no_lin, len_eq, ran_native ∙ ran_align)
 strict_verdict_preserves_safety_on_caught_panic unwind_as_rust tbl nstack ps h0 ran popped rest bad _ _ _ _ _ =
     absurd (false≢true (sym bad))
 

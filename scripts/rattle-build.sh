@@ -60,7 +60,7 @@ source_file=${positional[0]} output=${positional[1]}
 [[ -z $staticlib || ( $backend == llvm && -z $check ) ]] || { echo "--staticlib is for the llvm back end, without --lib" >&2; exit 2; }
 if [[ -n $check ]]; then
   [[ -z $target_cpu ]] || { echo "--lib does not generate machine code. Omit --target-cpu." >&2; exit 2; }
-  [[ -z $unwinds && ${#emit_options[@]} -eq 0 ]] || { echo "emission options require a program. Omit --lib." >&2; exit 2; }
+  [[ ${#emit_options[@]} -eq 0 ]] || { echo "emission options require a program. Omit --lib." >&2; exit 2; }
   case $backend:$target in
     rattle:x86_64|rattle-o3:x86_64|rattle:aarch64|rattle-o3:aarch64|llvm:x86_64|llvm:aarch64|llvm:riscv64) ;;
     *) echo "$usage" >&2; exit 2 ;;
@@ -124,7 +124,7 @@ panic_options=()
 unwind_tmp_dir=
 if [ -n "$unwinds" ]; then
   panic_options=(--panic unwind)
-  emit_options+=(--unwind)
+  if [[ -z $check ]]; then emit_options+=(--unwind); fi
   ext=rs
   case "$source_file" in
     *.rt) ext=rt ;;
@@ -383,7 +383,7 @@ if [ -n "$release" ]; then options+=(--no-debug-assertions "$name"); fi
 if [[ -n $check ]]; then
   work=$(mktemp -d "$output.check.XXXXXX")
   trap 'find "$work" -depth -delete' EXIT
-  flags=(--crate-name "$name" --library-crates "$crate_list" ${options[@]+"${options[@]}"})
+  flags=(--crate-name "$name" --library-crates "$crate_list" ${panic_options[@]+"${panic_options[@]}"} ${options[@]+"${options[@]}"})
   for crate in core std; do
     flags+=(--interface "$library/$crate/$crate.rti" --codegen-interface "$library/$crate/$crate.rtc")
   done

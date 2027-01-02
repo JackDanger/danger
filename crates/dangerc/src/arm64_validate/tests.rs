@@ -710,10 +710,10 @@ fn mir_symbol_expectations_validate_frames_calls_and_atomics_and_catch_tampers()
 fn switch_table_indirect_br_passes_while_unverified_br_fails() {
     let contract = OrderingContract::verified_default();
 
-    // Valid jump-table sequence: adr x16, #0; ldr x9, [x16]; add x16, x16, x9; br x16
+    // Valid jump-table sequence: adr x16, #0; ldrsw x9, [x16]; add x16, x16, x9; br x16
     let valid_switch = [
         0x1000_0010, // adr x16, #0 (targets .text at 0x1000)
-        0xF940_0209, // ldr x9, [x16]
+        0xB980_0209, // ldrsw x9, [x16]
         0x8B09_0210, // add x16, x16, x9
         INSN_BR_X16,
         INSN_RET,
@@ -1813,7 +1813,21 @@ fn hardens_switch_dataflow_long_jump_and_elf_phdr_overlaps() {
         INSN_RET,
     ];
     let elf_long = build_synthetic_elf64(&long_ok, &[("long_fn", 0x1000, 20)]);
-    assert!(validate_binary_bytes(&elf_long, &contract).is_ok());
+    assert!(validate_binary_bytes(&elf_long, &contract).is_err());
+    assert!(validate_binary_bytes(&elf_long, &OrderingContract::verified_rattle_arm64()).is_ok());
+    let long_clobber_x27 = [
+        0xAA00_03FB, // mov x27, x0
+        0xD280_0010 | (0x0014 << 5),
+        0xF2A0_0010,
+        0x8B10_0370,
+        INSN_BR_X16,
+        INSN_RET,
+    ];
+    assert!(validate_binary_bytes(
+        &build_synthetic_elf64(&long_clobber_x27, &[("long_fn", 0x1000, 24)]),
+        &OrderingContract::verified_rattle_arm64(),
+    )
+    .is_err());
 
     // Out-of-bounds Rattle long jump rejected
     let long_oob = [
@@ -1937,5 +1951,387 @@ fn rejects_privileged_ops_msr_tpidr_ldur_bad_symtab_and_sig_overlap() {
     assert_eq!(code, ExitCode::from(1));
     let receipt = std::fs::read_to_string(&r).unwrap();
     assert!(receipt.contains("\"relink_deterministic\":false") || receipt.contains("\"relink_deterministic\": false"), "{receipt}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_unaligned_section_vaddr_and_macho_aliasing_gaps() {
+    let contract = OrderingContract::verified_default();
+
+    let mut unaligned_elf = build_synthetic_elf64(&[INSN_RET, INSN_RET, INSN_RET], &[("f", 0x1002, 12)]);
+    unaligned_elf[64 + 16..64 + 24].copy_from_slice(&0x1002u64.to_le_bytes());
+    let err = validate_binary_bytes(&unaligned_elf, &contract).unwrap_err();
+    assert!(err.contains("unaligned"), "{err}");
+
+    let mut unaligned_macho = build_synthetic_macho64(&[INSN_RET], &[("_f", 0x1002)], [1u8; 16], b"s");
+    unaligned_macho[32 + 24..32 + 32].copy_from_slice(&0x1002u64.to_le_bytes());
+    unaligned_macho[104 + 32..104 + 40].copy_from_slice(&0x1002u64.to_le_bytes());
+    let err = validate_binary_bytes(&unaligned_macho, &contract).unwrap_err();
+    assert!(err.contains("unaligned"), "{err}");
+
+    let mut alias_macho = build_synthetic_macho64(&[INSN_RET, INSN_RET], &[("_f", 0x1000)], [1u8; 16], b"s");
+    alias_macho[32 + 48..32 + 56].copy_from_slice(&8u64.to_le_bytes());
+    alias_macho[32 + 32..32 + 40].copy_from_slice(&8u64.to_le_bytes());
+    alias_macho[104 + 40..104 + 48].copy_from_slice(&4u64.to_le_bytes());
+    alias_macho[104 + 48..104 + 52].copy_from_slice(&((32 + 240 + 4) as u32).to_le_bytes());
+    let err = validate_binary_bytes(&alias_macho, &contract).unwrap_err();
+    assert!(err.contains("aliases"), "{err}");
+
+    let mut extra_exec = build_synthetic_macho64(&[INSN_RET], &[("_f", 0x1000)], [1u8; 16], b"s");
+    let mut seg2 = [0u8; 72];
+    seg2[0..4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    seg2[4..8].copy_from_slice(&72u32.to_le_bytes());
+    seg2[8..14].copy_from_slice(b"__EVIL");
+    seg2[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    seg2[32..40].copy_from_slice(&0x4000u64.to_le_bytes());
+    seg2[56..60].copy_from_slice(&5u32.to_le_bytes());
+    seg2[60..64].copy_from_slice(&5u32.to_le_bytes());
+    let old_sz = read_u32_le(&extra_exec, 20).unwrap();
+    let old_ncmds = read_u32_le(&extra_exec, 16).unwrap();
+    extra_exec[16..20].copy_from_slice(&(old_ncmds + 1).to_le_bytes());
+    extra_exec[20..24].copy_from_slice(&(old_sz + 72).to_le_bytes());
+    extra_exec.splice(32 + old_sz as usize..32 + old_sz as usize, seg2);
+    let err = validate_binary_bytes(&extra_exec, &contract).unwrap_err();
+    assert!(err.contains("forbidden outside __TEXT"), "{err}");
+
+    let mut vmsz_mismatch = build_synthetic_macho64(&[INSN_RET], &[("_f", 0x1000)], [1u8; 16], b"s");
+    vmsz_mismatch[32 + 32..32 + 40].copy_from_slice(&0x4000u64.to_le_bytes());
+    let err = validate_binary_bytes(&vmsz_mismatch, &contract).unwrap_err();
+    assert!(err.contains("vmsize"), "{err}");
+
+    let mut wx16k = build_synthetic_macho64(&[INSN_RET], &[("_f", 0x1000)], [1u8; 16], b"s");
+    let mut rw_seg = [0u8; 72];
+    rw_seg[0..4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    rw_seg[4..8].copy_from_slice(&72u32.to_le_bytes());
+    rw_seg[8..14].copy_from_slice(b"__DATA");
+    rw_seg[24..32].copy_from_slice(&0x2000u64.to_le_bytes());
+    rw_seg[32..40].copy_from_slice(&0x1000u64.to_le_bytes());
+    rw_seg[56..60].copy_from_slice(&3u32.to_le_bytes());
+    rw_seg[60..64].copy_from_slice(&3u32.to_le_bytes());
+    let old_sz = read_u32_le(&wx16k, 20).unwrap();
+    let old_ncmds = read_u32_le(&wx16k, 16).unwrap();
+    wx16k[16..20].copy_from_slice(&(old_ncmds + 1).to_le_bytes());
+    wx16k[20..24].copy_from_slice(&(old_sz + 72).to_le_bytes());
+    wx16k.splice(32 + old_sz as usize..32 + old_sz as usize, rw_seg);
+    let err = validate_binary_bytes(&wx16k, &contract).unwrap_err();
+    assert!(err.contains("16 KiB"), "{err}");
+
+    let mut dup_main = build_synthetic_macho64(&[INSN_RET], &[("_f", 0x1000)], [1u8; 16], b"s");
+    let mut lc_main = [0u8; 24];
+    lc_main[0..4].copy_from_slice(&LC_MAIN.to_le_bytes());
+    lc_main[4..8].copy_from_slice(&24u32.to_le_bytes());
+    let old_sz = read_u32_le(&dup_main, 20).unwrap();
+    let old_ncmds = read_u32_le(&dup_main, 16).unwrap();
+    dup_main[16..20].copy_from_slice(&(old_ncmds + 1).to_le_bytes());
+    dup_main[20..24].copy_from_slice(&(old_sz + 24).to_le_bytes());
+    dup_main.splice(32 + old_sz as usize..32 + old_sz as usize, lc_main);
+    let err = validate_binary_bytes(&dup_main, &contract).unwrap_err();
+    assert!(err.contains("duplicate LC_MAIN"), "{err}");
+
+    let mut unixthread = build_synthetic_macho64(&[INSN_RET], &[("_f", 0x1000)], [1u8; 16], b"s");
+    let mut lc_ut = [0u8; 16];
+    lc_ut[0..4].copy_from_slice(&LC_UNIXTHREAD.to_le_bytes());
+    lc_ut[4..8].copy_from_slice(&16u32.to_le_bytes());
+    let old_sz = read_u32_le(&unixthread, 20).unwrap();
+    let old_ncmds = read_u32_le(&unixthread, 16).unwrap();
+    unixthread[16..20].copy_from_slice(&(old_ncmds + 1).to_le_bytes());
+    unixthread[20..24].copy_from_slice(&(old_sz + 16).to_le_bytes());
+    unixthread.splice(32 + old_sz as usize..32 + old_sz as usize, lc_ut);
+    let err = validate_binary_bytes(&unixthread, &contract).unwrap_err();
+    assert!(err.contains("LC_UNIXTHREAD"), "{err}");
+
+    let mut trunc_main = build_synthetic_macho64(&[INSN_RET], &[("_f", 0x1000)], [1u8; 16], b"s");
+    trunc_main[184 + 4..184 + 8].copy_from_slice(&16u32.to_le_bytes());
+    assert!(validate_binary_bytes(&trunc_main, &contract).is_err());
+
+    let mut bad_sec_attr = build_synthetic_macho64(&[INSN_RET], &[("_f", 0x1000)], [1u8; 16], b"s");
+    let _ = S_ATTR_PURE_INSTRUCTIONS;
+    bad_sec_attr[104 + 64..104 + 68].copy_from_slice(&S_ATTR_PURE_INSTRUCTIONS.to_le_bytes());
+    assert!(validate_binary_bytes(&bad_sec_attr, &contract).is_ok());
+
+    let oob_b = [encode_b(0x100), INSN_RET];
+    let err = validate_binary_bytes(&build_synthetic_elf64(&oob_b, &[("f", 0x1000, 8)]), &contract).unwrap_err();
+    assert!(err.contains("escapes aligned executable sections"), "{err}");
+    let oob_bl = [encode_bl(0x100), INSN_RET];
+    let err = validate_binary_bytes(&build_synthetic_elf64(&oob_bl, &[("f", 0x1000, 8)]), &contract).unwrap_err();
+    assert!(err.contains("escapes aligned executable sections"), "{err}");
+}
+
+#[test]
+fn rejects_fp_confusion_unbounded_switch_and_allows_bounded_table() {
+    let contract = OrderingContract::verified_default();
+    assert_eq!(decode_word(0xFD40_0020), DecodedInsn::FpLoad);
+    assert_eq!(decode_word(0x3D80_0020), DecodedInsn::FpStore);
+
+    let fp_spoof = [0x1000_0001u32, 0xFD40_0020, 0x8B00_0020, INSN_BR_X0, INSN_RET];
+    let err = validate_binary_bytes(&build_synthetic_elf64(&fp_spoof, &[("f", 0x1000, 20)]), &contract).unwrap_err();
+    assert!(err.contains("unverified indirect branch `br x0`"), "{err}");
+
+    let reg_off_spoof = [0x1000_0000u32, 0xF861_6800, INSN_BR_X0, INSN_RET];
+    let err = validate_binary_bytes(&build_synthetic_elf64(&reg_off_spoof, &[("f", 0x1000, 16)]), &contract).unwrap_err();
+    assert!(err.contains("unverified indirect branch `br x0`"), "{err}");
+
+    let add_w_spoof = [0x1000_0000u32, 0x1100_0000, 0xF940_0000, INSN_BR_X0, INSN_RET];
+    assert!(validate_binary_bytes(&build_synthetic_elf64(&add_w_spoof, &[("f", 0x1000, 20)]), &contract).is_err());
+
+    let add_lsl12_spoof = [0x1000_0000u32, 0x9140_4000, 0xF940_0000, INSN_BR_X0, INSN_RET];
+    assert!(validate_binary_bytes(&build_synthetic_elf64(&add_lsl12_spoof, &[("f", 0x1000, 20)]), &contract).is_err());
+
+    let disp_oob = [0x1000_0000u32, 0xF97F_FC00, INSN_BR_X0, INSN_RET];
+    assert!(validate_binary_bytes(&build_synthetic_elf64(&disp_oob, &[("f", 0x1000, 16)]), &contract).is_err());
+
+    let target = 0x1018u64;
+    let tbl_ok = [
+        0xF100_045F, // 0x1000: cmp x2, #1
+        0x5400_00C8, // 0x1004: b.hi +24 -> 0x101c (ret)
+        0x1000_00E1, // 0x1008: adr x1, +28 -> 0x1024 (table)
+        0xF862_7820, // 0x100c: ldr x0, [x1, x2, lsl #3]
+        INSN_BR_X0,  // 0x1010: br x0
+        INSN_NOP,    // 0x1014
+        INSN_RET,    // 0x1018: target 0
+        INSN_RET,    // 0x101c: target 1
+        INSN_NOP,    // 0x1020
+        (target & 0xFFFF_FFFF) as u32,
+        (target >> 32) as u32,
+        (0x101Cu64 & 0xFFFF_FFFF) as u32,
+        (0x101Cu64 >> 32) as u32,
+    ];
+    let elf_tbl = build_synthetic_elf64(&tbl_ok, &[("sw", 0x1000, (tbl_ok.len() * 4) as u64)]);
+    assert!(validate_binary_bytes(&elf_tbl, &contract).is_ok());
+
+    let mut tbl_bad = tbl_ok;
+    tbl_bad[11] = 0xDEAD_0000;
+    assert!(validate_binary_bytes(
+        &build_synthetic_elf64(&tbl_bad, &[("sw", 0x1000, (tbl_bad.len() * 4) as u64)]),
+        &contract
+    )
+    .is_err());
+}
+
+#[test]
+fn decodes_pac_privileged_exclusive_pairs_and_plain_ops() {
+    let contract = OrderingContract::verified_default();
+    let mut strict = contract.clone();
+    strict.strict_atomic_symbols.push("atom".into());
+
+    assert_eq!(decode_word(0xD61F_081F), DecodedInsn::Br { rn: 0 });
+    assert_eq!(decode_word(0xD61F_0C1F), DecodedInsn::Br { rn: 0 });
+    assert_eq!(decode_word(0xD71F_0800), DecodedInsn::Br { rn: 0 });
+    assert_eq!(decode_word(0xD71F_0C00), DecodedInsn::Br { rn: 0 });
+    assert_eq!(decode_word(0xD73F_0800), DecodedInsn::Blr { rn: 0 });
+    assert_eq!(decode_word(0xD65F_0BFF), DecodedInsn::Ret { rn: 30 });
+    assert_eq!(decode_word(0xD508_751F), DecodedInsn::Privileged("sys"));
+    assert_eq!(decode_word(0xD528_0000), DecodedInsn::Privileged("sysl"));
+    assert_eq!(decode_word(0xD6BF_03E0), DecodedInsn::Privileged("drps"));
+    assert_eq!(decode_word(0xD4A0_0001), DecodedInsn::Privileged("dcps"));
+    assert_eq!(decode_word(0xC87F_0020), DecodedInsn::Ldxr);
+    assert_eq!(decode_word(0xC822_0020), DecodedInsn::Stxr);
+    assert_eq!(decode_word(0xC87F_8020), DecodedInsn::Ldaxr);
+    assert_eq!(decode_word(0xC822_8020), DecodedInsn::Stlxr);
+    assert_eq!(decode_word(0xC8DF_7C20), DecodedInsn::Ldar);
+    assert_eq!(decode_word(0xC89F_7C20), DecodedInsn::Stlr);
+
+    for bad in [
+        0xD61F_081Fu32,
+        0xD508_751Fu32,
+        0xD528_0000u32,
+        0xD6BF_03E0u32,
+        0xD4A0_0001u32,
+        0xC87F_0020u32,
+        0xC822_0020u32,
+        0x5800_0040u32,
+        0xA840_0420u32,
+        0xA800_0420u32,
+        0xF840_0820u32,
+        0xF800_0820u32,
+        0xA940_0420u32,
+        0xA900_0420u32,
+    ] {
+        let bin = build_synthetic_elf64(&[bad, INSN_RET], &[("atom", 0x1000, 8)]);
+        assert!(validate_binary_bytes(&bin, &strict).is_err(), "expected reject for {bad:#x}");
+    }
+    let exp = vec![MirSymbolExpectation {
+        symbol: "atom".into(),
+        forbid_relaxed_ops: true,
+        ..Default::default()
+    }];
+    assert!(validate_mir_against_binary(
+        &build_synthetic_elf64(&[0xA900_0420, INSN_RET], &[("atom", 0x1000, 8)]),
+        &contract,
+        &exp,
+    )
+    .is_err());
+}
+
+#[test]
+fn rejects_overlapping_ro_segments_pt_gnu_stack_sig_linkedit_and_bad_uuid() {
+    let table = encode_unwind_table(&[(0x101C8, 0x101C8, 1u32 << 16, 0)]);
+    let words = rattle_unwind_text(0x1000);
+    let mut ro_overlap = build_sectionless_elf64_with_rodata(&table, 0x4, &words, PF_X | 0x4);
+    ro_overlap[56..58].copy_from_slice(&3u16.to_le_bytes());
+    let mut ph2 = [0u8; 56];
+    ph2[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    ph2[4..8].copy_from_slice(&0x4u32.to_le_bytes());
+    ph2[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    ph2[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    ph2[32..40].copy_from_slice(&(table.len() as u64).to_le_bytes());
+    ph2[40..48].copy_from_slice(&(table.len() as u64).to_le_bytes());
+    ro_overlap[64 + 2 * 56..64 + 3 * 56].copy_from_slice(&ph2);
+    assert!(validate_binary_bytes(&ro_overlap, &OrderingContract::verified_rattle_arm64()).is_err());
+
+    let mut gnu_stack = build_sectionless_elf64_with_rodata(&table, 0x4, &words, PF_X | 0x4);
+    gnu_stack[56..58].copy_from_slice(&3u16.to_le_bytes());
+    let mut ph_stk = [0u8; 56];
+    ph_stk[0..4].copy_from_slice(&PT_GNU_STACK.to_le_bytes());
+    ph_stk[4..8].copy_from_slice(&(PF_W | PF_X | 0x4).to_le_bytes());
+    gnu_stack[64 + 2 * 56..64 + 3 * 56].copy_from_slice(&ph_stk);
+    let err = validate_binary_bytes(&gnu_stack, &OrderingContract::verified_rattle_arm64()).unwrap_err();
+    assert!(err.contains("PT_GNU_STACK"), "{err}");
+
+    let mut ro_same_page = build_sectionless_elf64_with_rodata(&table, 0x4, &words, PF_X | 0x4);
+    let mut ph_w = [0u8; 56];
+    ph_w[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    ph_w[4..8].copy_from_slice(&(PF_W | 0x4).to_le_bytes());
+    ph_w[8..16].copy_from_slice(&0x1800u64.to_le_bytes());
+    ph_w[16..24].copy_from_slice(&0x1800u64.to_le_bytes());
+    ph_w[32..40].copy_from_slice(&16u64.to_le_bytes());
+    ph_w[40..48].copy_from_slice(&16u64.to_le_bytes());
+    ro_same_page[56..58].copy_from_slice(&3u16.to_le_bytes());
+    ro_same_page[64 + 2 * 56..64 + 3 * 56].copy_from_slice(&ph_w);
+    let err = validate_binary_bytes(&ro_same_page, &OrderingContract::verified_rattle_arm64()).unwrap_err();
+    assert!(err.contains("writable"), "{err}");
+
+    let mut sig_sym = build_synthetic_macho64(&[INSN_RET], &[("_main", 0x1000)], [1u8; 16], b"1234567890123456");
+    let sym_off = read_u32_le(&sig_sym, 232 + 8).unwrap();
+    let ncmds = read_u32_le(&sig_sym, 16).unwrap() as usize;
+    let mut c = 32usize;
+    for _ in 0..ncmds {
+        let cmd = read_u32_le(&sig_sym, c).unwrap();
+        let sz = read_u32_le(&sig_sym, c + 4).unwrap() as usize;
+        if cmd == LC_CODE_SIGNATURE {
+            sig_sym[c + 8..c + 12].copy_from_slice(&sym_off.to_le_bytes());
+            sig_sym[c + 12..c + 16].copy_from_slice(&16u32.to_le_bytes());
+        }
+        c += sz;
+    }
+    let err = normalize_binary_for_relink(&sig_sym).unwrap_err();
+    assert!(err.contains("LC_SYMTAB"), "{err}");
+
+    let mut sig_fix = build_synthetic_macho64(&[INSN_RET], &[("_main", 0x1000)], [1u8; 16], b"1234567890123456");
+    let mut fix = [0u8; 16];
+    fix[0..4].copy_from_slice(&LC_DYLD_CHAINED_FIXUPS.to_le_bytes());
+    fix[4..8].copy_from_slice(&16u32.to_le_bytes());
+    let old_sz = read_u32_le(&sig_fix, 20).unwrap();
+    let old_ncmds = read_u32_le(&sig_fix, 16).unwrap();
+    sig_fix[16..20].copy_from_slice(&(old_ncmds + 1).to_le_bytes());
+    sig_fix[20..24].copy_from_slice(&(old_sz + 16).to_le_bytes());
+    sig_fix.splice(32 + old_sz as usize..32 + old_sz as usize, fix);
+    let mut c = 32usize;
+    let mut fix_off = 0u32;
+    for _ in 0..(old_ncmds + 1) {
+        let cmd = read_u32_le(&sig_fix, c).unwrap();
+        let sz = read_u32_le(&sig_fix, c + 4).unwrap() as usize;
+        if cmd == LC_CODE_SIGNATURE {
+            fix_off = read_u32_le(&sig_fix, c + 8).unwrap();
+        }
+        c += sz;
+    }
+    let fix_cmd_off = 32 + old_sz as usize;
+    sig_fix[fix_cmd_off + 8..fix_cmd_off + 12].copy_from_slice(&fix_off.to_le_bytes());
+    sig_fix[fix_cmd_off + 12..fix_cmd_off + 16].copy_from_slice(&4u32.to_le_bytes());
+    assert!(normalize_binary_for_relink(&sig_fix).is_err());
+
+    let mut dup_uuid = build_synthetic_macho64(&[INSN_RET], &[("_main", 0x1000)], [1u8; 16], b"sig");
+    let mut u2 = [0u8; 24];
+    u2[0..4].copy_from_slice(&LC_UUID.to_le_bytes());
+    u2[4..8].copy_from_slice(&24u32.to_le_bytes());
+    let old_sz = read_u32_le(&dup_uuid, 20).unwrap();
+    let old_ncmds = read_u32_le(&dup_uuid, 16).unwrap();
+    dup_uuid[16..20].copy_from_slice(&(old_ncmds + 1).to_le_bytes());
+    dup_uuid[20..24].copy_from_slice(&(old_sz + 24).to_le_bytes());
+    dup_uuid.splice(32 + old_sz as usize..32 + old_sz as usize, u2);
+    assert!(validate_binary_bytes(&dup_uuid, &OrderingContract::verified_default()).is_err());
+
+    let mut bad_uuid = build_synthetic_macho64(&[INSN_RET], &[("_main", 0x1000)], [1u8; 16], b"sig");
+    bad_uuid[208 + 4..208 + 8].copy_from_slice(&20u32.to_le_bytes());
+    assert!(validate_binary_bytes(&bad_uuid, &OrderingContract::verified_default()).is_err());
+}
+
+#[test]
+fn verifies_full_barrier_msg_and_long_jump_abort_stub() {
+    let mut ro = encode_unwind_table(&[(0x101C8, 0x101C8, 1u32 << 16, 0)]);
+    let msg_off = 0x1000u32 + ro.len() as u32;
+    ro.extend_from_slice(BARRIER_MSG);
+
+    let mut words = rattle_unwind_text(0x1000);
+    let stub_off = 0x10000u32 + (words.len() as u32) * 4;
+    let mlo = msg_off & 0xFFFF;
+    let mhi = (msg_off >> 16) & 0xFFFF;
+    words.extend_from_slice(&[
+        0xD280_0040,
+        0xD280_0001 | (mlo << 5),
+        0xF2A0_0001 | (mhi << 5),
+        0x8B01_0361,
+        0xD280_0B22,
+        0xD280_0808,
+        0xD400_0001,
+        0x0000_0000,
+    ]);
+    let slo = stub_off & 0xFFFF;
+    let shi = (stub_off >> 16) & 0xFFFF;
+    words[104] = 0xD280_0010 | (slo << 5);
+    words[105] = 0xF2A0_0010 | (shi << 5);
+    words[106] = 0x8B10_0370;
+    words[107] = INSN_BR_X16;
+
+    let ok = build_sectionless_elf64_with_rodata(&ro, 0x4, &words, PF_X | 0x4);
+    assert!(validate_binary_bytes(&ok, &OrderingContract::verified_rattle_arm64()).is_ok());
+
+    let trunc_ro = ro[..ro.len() - 32].to_vec();
+    let bad = build_sectionless_elf64_with_rodata(&trunc_ro, 0x4, &words, PF_X | 0x4);
+    assert!(validate_binary_bytes(&bad, &OrderingContract::verified_rattle_arm64()).is_err());
+}
+
+#[test]
+fn macho_same_address_symbols_and_relink_digest_recomputed() {
+    let words = [INSN_STR, INSN_RET, INSN_RET];
+    let macho = build_synthetic_macho64(
+        &words,
+        &[("_alias_a", 0x1000), ("_main", 0x1000), ("_after", 0x1008)],
+        [1u8; 16],
+        b"sig",
+    );
+    let mut strict = OrderingContract::verified_default();
+    strict.strict_atomic_symbols.push("alias_a".into());
+    let err = validate_binary_bytes(&macho, &strict).unwrap_err();
+    assert!(err.contains("alias_a"), "{err}");
+
+    let dir = std::env::temp_dir().join(format!("danger-relink-digest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.elf");
+    let b = dir.join("b.elf");
+    let r = dir.join("r.json");
+    let elf_a = build_synthetic_elf64(&[INSN_RET], &[("f", 0x1000, 4)]);
+    let elf_b = build_synthetic_elf64(&[INSN_NOP], &[("f", 0x1000, 4)]);
+    let pass_digest = validate_binary_bytes(&elf_a, &OrderingContract::verified_default())
+        .unwrap()
+        .verdict_digest;
+    std::fs::write(&a, elf_a).unwrap();
+    std::fs::write(&b, elf_b).unwrap();
+    let code = run(&[
+        a.into_os_string(),
+        "--relink-check".into(),
+        b.into_os_string(),
+        "--receipt".into(),
+        r.clone().into_os_string(),
+        "--json".into(),
+    ])
+    .unwrap();
+    assert_eq!(code, ExitCode::from(1));
+    let receipt = crate::cargo::json::Json::parse(&std::fs::read_to_string(&r).unwrap()).unwrap();
+    let fail_digest = receipt.get("arm64_validate_digest").text();
+    assert_eq!(fail_digest.len(), 64);
+    assert_ne!(fail_digest, pass_digest);
     let _ = std::fs::remove_dir_all(&dir);
 }

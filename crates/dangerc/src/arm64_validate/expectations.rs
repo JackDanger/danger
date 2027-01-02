@@ -190,6 +190,7 @@ pub struct OrderingContract {
     pub forbid_privileged_sysregs: bool,
     /// Forbid indirect `BR` jumps that do not match a local `ADR`/`ADRP` switch table.
     pub forbid_unverified_indirect_br: bool,
+    pub allow_rattle_long_jump: bool,
     /// Require at least one `DMB ISH` or `DMB SY` barrier in executable text.
     pub require_dmb_ish: bool,
     /// Require at least one `SVC` instruction in executable text.
@@ -216,6 +217,7 @@ impl OrderingContract {
             forbid_traps: true,
             forbid_privileged_sysregs: true,
             forbid_unverified_indirect_br: true,
+            allow_rattle_long_jump: false,
             require_dmb_ish: false,
             require_svc: false,
             strict_atomic_symbols: Vec::new(),
@@ -250,6 +252,7 @@ impl OrderingContract {
     pub fn verified_rattle_arm64() -> Self {
         Self {
             forbid_traps: false,
+            allow_rattle_long_jump: true,
             ..Self::verified_default()
         }
     }
