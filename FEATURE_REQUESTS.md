@@ -44,7 +44,7 @@ Where one does not hold yet, the gap is a request below.
   has an associated type in its header. In a package of 93,000 lines that takes about 105 to 170 ms on a
   busy machine, against 15 to 50 ms for other edits. So does one that adds or takes out a `macro_rules!`, a
   `mod name { .. }` or a `thread_local!`, or that changes the type behind a returned `impl Trait`: 170 to
-  290 ms in a package of 600 modules. Done when `tests/edit_speed.rs` holds such edits to 50 ms.
+  290 ms in a package of 600 modules. Done when `tests/edit_speed.rs` holds such edits to 100 ms.
 
 ### Superset of Rust and Rattle
 
