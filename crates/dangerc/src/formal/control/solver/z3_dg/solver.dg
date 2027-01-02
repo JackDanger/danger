@@ -44,7 +44,9 @@ use super::euf::{EufSolver, NodeId};
 use super::fp::{contains_fp, lower_fp_sorts, lower_fp_to_bv, FpCtx};
 use super::lia::{CompiledBound, LiaSolver};
 use super::nia::{collect_linear_defs, extract_nonlinear_prods, refine_violated_product, NonlinearProd};
-use super::quant::{collect_ground_terms, collect_unexpanded_foralls, eliminate_quantifiers, skolemize_term};
+use super::quant::{
+    all_examined, collect_ground_terms, collect_unexpanded_foralls, contains_quantifier, eliminate_quantifiers, skolemize_term,
+};
 use super::sat::{Lit, Sat};
 use super::smt2::{
     format_bv, parse_command, parse_sexprs, Command, DatatypeDecl, FastMap, FastSet, SExpr, Sort, Term, TermArena,
@@ -1017,6 +1019,8 @@ impl Session {
         // 2) Collect ground terms (variables & Skolem constants first), then instantiate Foralls.
         let mut raw_assumps = raw_assumps;
         let mut unexpanded_foralls: Vec<(Vec<(String, Sort)>, Term)> = Vec::new();
+        // The formulas with quantifiers, and whether those that were not expanded are in `unexpanded_foralls`.
+        let mut quantified: Vec<(Term, bool)> = Vec::new();
         let has_quant = raw_asserts.iter().chain(&raw_assumps).any(contains_quantifier);
         if has_quant {
             let mut sk = 0usize;
@@ -1031,6 +1035,8 @@ impl Session {
             for a in &raw_asserts {
                 collect_unexpanded_foralls(a, &mut unexpanded_foralls);
             }
+            let all = raw_asserts.iter().map(|a| (a, true)).chain(raw_assumps.iter().map(|a| (a, false)));
+            quantified = all.filter(|(a, _)| contains_quantifier(a)).map(|(a, checked)| (a.clone(), checked)).collect();
             let all_terms: Vec<Term> = raw_asserts.iter().chain(&raw_assumps).cloned().collect();
             let ground = collect_ground_terms(&all_terms, &sorts);
             raw_asserts = raw_asserts
@@ -1254,8 +1260,13 @@ impl Session {
             // Independent model self-check: never return a false `sat` if any ground assertion fails.
             let v = if v == Verdict::Sat {
                 if self.verify_model_holds(&non_trivial, &raw_assumps) {
-                    self.verified_sats += 1;
-                    Verdict::Sat
+                    if self.examined_quantifiers(&quantified) {
+                        self.verified_sats += 1;
+                        Verdict::Sat
+                    } else {
+                        self.last_reason_unknown = "incomplete quantifiers".to_owned();
+                        Verdict::Unknown
+                    }
                 } else {
                     self.last_reason_unknown = "model self-check failed".to_owned();
                     Verdict::Unknown
@@ -2694,6 +2705,30 @@ impl Session {
     /// evaluates to `false` under `self.last_model`, preventing any silent false-SAT verdict.
     /// Uses memoized `eval_with` so `define-fun` DAGs are verified against their true definitions.
     fn verify_model_holds(&self, asserts: &[Term], assumps: &[Term]) -> bool {
+        let mut known = self.scalars_of_model();
+        for t in asserts.iter().chain(assumps) {
+            if contains_quantifier(t) {
+                continue;
+            }
+            let eval = self.eval_with(t, &mut known);
+            if matches!(eval, Term::Bool(false)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `self.last_model` says something about each quantifier, so that `sat` may be said.
+    fn examined_quantifiers(&self, quantified: &[(Term, bool)]) -> bool {
+        if quantified.is_empty() {
+            return true;
+        }
+        let mut known = self.scalars_of_model();
+        let mut holds = |t: &Term| matches!(self.eval_with(t, &mut known), Term::Bool(true));
+        quantified.iter().all(|(t, checked)| all_examined(t, *checked, &mut holds))
+    }
+
+    fn scalars_of_model(&self) -> HashMap<String, Term> {
         let mut known = HashMap::with_capacity(self.last_model.len());
         for (name, val) in &self.last_model {
             if !self.const_sorts.contains_key(name) && self.fun_defs.contains_key(name) {
@@ -2708,16 +2743,7 @@ impl Session {
             };
             known.insert(name.clone(), t);
         }
-        for t in asserts.iter().chain(assumps) {
-            if contains_quantifier(t) {
-                continue;
-            }
-            let eval = self.eval_with(t, &mut known);
-            if matches!(eval, Term::Bool(false)) {
-                return false;
-            }
-        }
-        true
+        known
     }
 }
 
@@ -3600,16 +3626,6 @@ fn lift_non_bool_ites(
             Term::App { op: op.clone(), indices: indices.clone(), args: largs }
         }
         other => other.clone(),
-    }
-}
-
-fn contains_quantifier(t: &Term) -> bool {
-    match t {
-        Term::Forall { .. } | Term::Exists { .. } => true,
-        Term::Annot { inner, .. } => contains_quantifier(inner),
-        Term::App { args, .. } => args.iter().any(contains_quantifier),
-        Term::Let { bindings, body } => bindings.iter().any(|(_, v)| contains_quantifier(v)) || contains_quantifier(body),
-        _ => false,
     }
 }
 

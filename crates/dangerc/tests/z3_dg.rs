@@ -1837,6 +1837,32 @@ fn words_are_what_trying_them_all_says() {
     assert!(sat * 5 > unsat && unsat * 5 > sat && unknown * 5 < sat + unsat, "too few to mean anything: {sat} sat, {unsat} unsat, {unknown} unknown");
 }
 
+/// A quantifier has a side in each: below a name, `=`, `xor`, `distinct` or `ite` it counts both as it is and negated.
+#[test]
+fn a_quantifier_counts_below_every_connective() {
+    let never = "(forall ((q Bool)) q)";
+    let always = "(exists ((q Int)) (= q 3))";
+    for (text, says) in [
+        (format!("(define-fun d () Bool {never})(assert d)"), "unsat"),
+        (format!("(define-fun d () Bool {never})(define-fun e () Bool (not d))(assert (not e))"), "unsat"),
+        (format!("(define-fun d () Bool {never})(assert (not d))"), "sat"),
+        (format!("(assert (= p {never}))(assert p)"), "unsat"),
+        (format!("(assert (= p r {always}))(assert (not r))"), "unsat"),
+        (format!("(assert (xor p {never}))(assert (not p))"), "unsat"),
+        (format!("(assert (distinct p {always}))(assert p)"), "unsat"),
+        (format!("(assert (distinct p r {always}))"), "unsat"),
+        (format!("(assert (ite {never} p (not p)))(assert p)"), "unsat"),
+        (format!("(assert (ite {always} p r))(assert p)"), "sat"),
+        ("(assert (= p (forall ((q Int)) (= (f q) 1))))(assert p)(assert (= (f 3) 2))".to_owned(), "unsat"),
+    ] {
+        let out = run_z3_dg(&format!("(declare-const p Bool)(declare-const r Bool)(declare-fun f (Int) Int){text}(check-sat)"));
+        assert_eq!(out.trim(), says, "{text}");
+    }
+    // Where the solver cannot look at a quantifier, it may not know, and may not say `sat`.
+    let hidden = format!("(declare-const x Int)(assert (= x (ite {never} 1 2)))(assert (= x 1))(check-sat)");
+    assert_ne!(run_z3_dg(&hidden).trim(), "sat");
+}
+
 /// Asks one question in every way. Most are small, where a fault in one rule shows, and the others large, where many
 /// rules meet.
 fn words_agree(seed: u64, tally: &mut [usize; 3]) {

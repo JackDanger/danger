@@ -25,41 +25,139 @@ use super::smt2::{Sort, Term};
 use std::collections::{HashMap, HashSet};
 
 /// Converts a formula to Negation Normal Form (NNF), pushing `not` inward past `and`/`or`/`=>`/`forall`/`exists`.
+/// `=`, `xor`, `distinct` and `ite` over formulas with quantifiers become `and` and `or` too, since a quantifier
+/// below one of them counts both as it is and negated.
 pub fn to_nnf(term: &Term, pos: bool) -> Term {
+    nnf_below(term, pos, 0)
+}
+
+/// Each such connective doubles what is below it. Past this many inside one another they stay, and `all_examined`
+/// then keeps the solver from a `sat`.
+const MOST_DOUBLINGS: usize = 8;
+
+fn nnf_below(term: &Term, pos: bool, doublings: usize) -> Term {
     match term {
         Term::Bool(b) => Term::Bool(if pos { *b } else { !*b }),
-        Term::Annot { inner, .. } => to_nnf(inner, pos),
-        Term::App { op, args, .. } if op == "not" && args.len() == 1 => to_nnf(&args[0], !pos),
+        Term::Annot { inner, .. } => nnf_below(inner, pos, doublings),
+        Term::App { op, args, .. } if op == "not" && args.len() == 1 => nnf_below(&args[0], !pos, doublings),
         Term::App { op, args, .. } if op == "and" => {
-            let sub: Vec<Term> = args.iter().map(|a| to_nnf(a, pos)).collect();
+            let sub: Vec<Term> = args.iter().map(|a| nnf_below(a, pos, doublings)).collect();
             if pos { Term::and(sub) } else { Term::or(sub) }
         }
         Term::App { op, args, .. } if op == "or" => {
-            let sub: Vec<Term> = args.iter().map(|a| to_nnf(a, pos)).collect();
+            let sub: Vec<Term> = args.iter().map(|a| nnf_below(a, pos, doublings)).collect();
             if pos { Term::or(sub) } else { Term::and(sub) }
         }
         Term::App { op, args, .. } if op == "=>" && args.len() == 2 => {
             if pos {
-                Term::or(vec![to_nnf(&args[0], false), to_nnf(&args[1], true)])
+                Term::or(vec![nnf_below(&args[0], false, doublings), nnf_below(&args[1], true, doublings)])
             } else {
-                Term::and(vec![to_nnf(&args[0], true), to_nnf(&args[1], false)])
+                Term::and(vec![nnf_below(&args[0], true, doublings), nnf_below(&args[1], false, doublings)])
             }
         }
         Term::Forall { vars, body, patterns } => {
             if pos {
-                Term::Forall { vars: vars.clone(), body: Box::new(to_nnf(body, true)), patterns: patterns.clone() }
+                Term::Forall { vars: vars.clone(), body: Box::new(nnf_below(body, true, doublings)), patterns: patterns.clone() }
             } else {
-                Term::Exists { vars: vars.clone(), body: Box::new(to_nnf(body, false)), patterns: patterns.clone() }
+                Term::Exists { vars: vars.clone(), body: Box::new(nnf_below(body, false, doublings)), patterns: patterns.clone() }
             }
         }
         Term::Exists { vars, body, patterns } => {
             if pos {
-                Term::Exists { vars: vars.clone(), body: Box::new(to_nnf(body, true)), patterns: patterns.clone() }
+                Term::Exists { vars: vars.clone(), body: Box::new(nnf_below(body, true, doublings)), patterns: patterns.clone() }
             } else {
-                Term::Forall { vars: vars.clone(), body: Box::new(to_nnf(body, false)), patterns: patterns.clone() }
+                Term::Forall { vars: vars.clone(), body: Box::new(nnf_below(body, false, doublings)), patterns: patterns.clone() }
+            }
+        }
+        Term::App { op, args, .. } if doublings < MOST_DOUBLINGS && contains_quantifier(term) && joins_formulas(op, args) => {
+            let mut is = |t: &Term, pos: bool| nnf_below(t, pos, doublings + 1);
+            match op.as_str() {
+                "ite" => Term::and(vec![
+                    Term::or(vec![is(&args[0], false), is(&args[1], pos)]),
+                    Term::or(vec![is(&args[0], true), is(&args[2], pos)]),
+                ]),
+                // No three formulas differ from one another.
+                "distinct" if args.len() > 2 => Term::Bool(!pos),
+                "=" if args.len() > 2 => {
+                    let pairs = args.windows(2).map(|two| alike(&two[0], &two[1], pos, &mut is)).collect();
+                    if pos { Term::and(pairs) } else { Term::or(pairs) }
+                }
+                "=" => alike(&args[0], &args[1], pos, &mut is),
+                _ => alike(&args[0], &args[1], !pos, &mut is),
             }
         }
         other => if pos { other.clone() } else { Term::not(other.clone()) },
+    }
+}
+
+/// Whether two formulas are equal, or with `same` false, whether they differ.
+fn alike(a: &Term, b: &Term, same: bool, is: &mut impl FnMut(&Term, bool) -> Term) -> Term {
+    Term::and(vec![Term::or(vec![is(a, false), is(b, same)]), Term::or(vec![is(a, true), is(b, !same)])])
+}
+
+/// Whether what `nnf_below` came to is a connective over formulas, not over other values. It comes only to formulas,
+/// so an `ite` there is between two.
+fn joins_formulas(op: &str, args: &[Term]) -> bool {
+    match op {
+        "ite" => args.len() == 3,
+        "xor" => args.len() == 2,
+        "=" | "distinct" => args.len() >= 2 && args.iter().any(is_formula),
+        _ => false,
+    }
+}
+
+/// Whether a term is a formula by its own shape. The two sides of an `=` have one sort, so one such side is enough.
+fn is_formula(term: &Term) -> bool {
+    match term {
+        Term::Bool(_) | Term::Forall { .. } | Term::Exists { .. } => true,
+        Term::Annot { inner, .. } => is_formula(inner),
+        Term::App { op, args, .. } => match op.as_str() {
+            "not" | "and" | "or" | "=>" | "xor" | "=" | "distinct" => true,
+            "ite" => args.len() == 3 && args[1..].iter().any(is_formula),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn contains_quantifier(t: &Term) -> bool {
+    match t {
+        Term::Forall { .. } | Term::Exists { .. } => true,
+        Term::Annot { inner, .. } => contains_quantifier(inner),
+        Term::ConstArray { val, .. } => contains_quantifier(val),
+        Term::Lambda { body, .. } => contains_quantifier(body),
+        Term::App { args, .. } => args.iter().any(contains_quantifier),
+        Term::Let { bindings, body } => bindings.iter().any(|(_, v)| contains_quantifier(v)) || contains_quantifier(body),
+        Term::Match { scrutinee, arms } => contains_quantifier(scrutinee) || arms.iter().any(|(_, r)| contains_quantifier(r)),
+        _ => false,
+    }
+}
+
+/// Whether a model that satisfies what `eliminate_quantifiers` left of a Skolemized formula satisfies the formula.
+/// It does where each quantifier was expanded in full, is checked against the model later (`checked`, for what
+/// `collect_unexpanded_foralls` gathers), or stands beside a case of an `or` that holds.
+pub fn all_examined(term: &Term, checked: bool, holds: &mut impl FnMut(&Term) -> bool) -> bool {
+    if !contains_quantifier(term) {
+        return true;
+    }
+    match term {
+        Term::Annot { inner, .. } => all_examined(inner, checked, holds),
+        Term::App { op, args, .. } if op == "and" => args.iter().all(|a| all_examined(a, checked, holds)),
+        Term::App { op, args, .. } if op == "or" => {
+            args.iter().any(|a| !contains_quantifier(a) && holds(a)) || args.iter().all(|a| all_examined(a, false, holds))
+        }
+        Term::Forall { vars, .. } if finite_domain_combos(vars, 32).is_none() => checked,
+        _ => expands_in_full(term),
+    }
+}
+
+/// Whether `elim_inner` leaves no quantifier of a formula and loses none of its cases.
+fn expands_in_full(term: &Term) -> bool {
+    match term {
+        Term::App { op, args, .. } if op == "and" || op == "or" => args.iter().all(expands_in_full),
+        Term::Exists { body, .. } => expands_in_full(body),
+        Term::Forall { vars, body, .. } => finite_domain_combos(vars, 32).is_some() && expands_in_full(body),
+        _ => !contains_quantifier(term),
     }
 }
 
