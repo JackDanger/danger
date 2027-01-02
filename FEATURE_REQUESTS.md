@@ -455,10 +455,9 @@ agents now do by hand.
   is proved in the model. In a benchmark it is checked only by reading a CPU profile. Done when the runtime
   that `--emit-runtime` writes counts what each cost claim bounds, exposes the counts to the host, and a
   debug build aborts on the first count over its bound, naming the claim.
-- **Try a downstream's proofs on an unpushed Danger.** Each new feature that the engine needs goes
-  through push, repin, rebuild of the pinned binary and the full proof replay, before anyone learns
-  whether it works for the engine. Done when `danger downstream DIR --gates CMD` builds the local
-  tree once, runs the downstream's gate command with it, and reports the verdicts that changed
-  compared with the pinned Danger.
+- **Build the pinned Danger for `danger downstream`.** `danger downstream DIR --gates CMD --pinned BIN`
+  (docs/cli.md#downstream) compares a downstream's verdicts under its pinned binary and this one, but the
+  pinned binary must already be built. Done when `--pin REV` builds that revision once into a cache, and
+  a run that reads the danger cache of the other side (`DANGER_TARGET_DIR` set by the gates) is flagged.
 
 ### Proof lockfile, bisect & adversarial contract audit

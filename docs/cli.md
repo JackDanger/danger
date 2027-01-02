@@ -235,6 +235,23 @@ prints the matrix as Markdown, or one object with `--json`, and exits 1 when a c
 `optional` is empty or a job gave no answer. `--spec`, `--variant` and the options after `--` go to
 each check.
 
+### Downstream
+
+`danger downstream DIR --gates CMD --pinned BIN` tries this Danger on a downstream project before a
+push: it runs the project's gate command in `DIR` twice, with `BIN`, its pinned Danger, and with this
+one (`--local BIN` names another). Each side puts a `danger` of its own first on `PATH`, also named in
+`DANGER`, which runs that side's binary with the same input and output and notes each run's directory,
+arguments, exit code and `outcome`. So the gate command needs no change. Runs are matched by directory
+and arguments, and so is the gate command's own exit code. It lists each verdict that changed as
+`WORSE` (it passed with the pinned Danger and not with this one), `BETTER` or `CHANGED`, and exits 1
+when one is `WORSE`. With `--json` the answer is one object (`changed[]` with `run`, `move`, `pinned`,
+`local`), and the gates' own output goes to stderr.
+
+```sh
+cargo build --release -p dangerc
+target/release/danger downstream ../engine --gates 'python3 tools/gates.py' --pinned ~/pin/danger
+```
+
 ### Requirements
 
 `covers "ID"` after a claim's name links it to a requirement: `invariant own_view covers "R-C6": ..;`,

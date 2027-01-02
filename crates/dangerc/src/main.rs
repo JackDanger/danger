@@ -20,6 +20,7 @@ mod diagnose;
 mod discipline;
 mod host_emit;
 mod trace_check;
+mod downstream;
 mod endless;
 mod demo;
 mod formal;
