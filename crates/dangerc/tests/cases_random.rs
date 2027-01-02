@@ -39,11 +39,14 @@ struct Shape {
     cap: usize,
     names: &'static [&'static str],
     has_array: bool,
+    ty: &'static str,
 }
 
 /// A word that an action splits on and the end of its domain, which starts at 0.
 struct Split {
-    word: &'static str,
+    word: String,
+    /// The word as the cases read it: a sum in it wraps.
+    wrapped: String,
     end: usize,
 }
 
@@ -66,7 +69,7 @@ impl Action {
     /// That no step of the action is outside its split.
     fn covered(&self, ty: &str) -> Option<String> {
         let split = self.split.as_ref()?;
-        let inside = format!("!({}) || {} < {}", self.guard.as_deref().unwrap_or("true"), split.word, split.end);
+        let inside = format!("!({}) || {} < {}", self.guard.as_deref().unwrap_or("true"), split.wrapped, split.end);
         Some(self.arg.map_or(inside.clone(), |end| format!("(0..{end}{ty}).all(|k| {inside})")))
     }
 }
@@ -97,7 +100,14 @@ impl Shape {
         if self.has_array {
             all.extend(["a[0]", "a[1]"]);
         }
-        r.pick(&all).to_owned()
+        let one = r.pick(&all).to_owned();
+        if r.of(10) { format!("({} + {})", r.pick(self.names), self.much(r, &one)) } else { one }
+    }
+
+    /// `one`, or a number that few others can be added to.
+    fn much(&self, r: &mut Rng, one: &str) -> String {
+        let most = if self.ty == "u8" { u8::MAX.into() } else { u64::MAX };
+        if r.of(50) { (most - r.below(self.cap + 2) as u64).to_string() } else { one.to_owned() }
     }
 
     fn condition(&self, r: &mut Rng, arg: bool) -> String {
@@ -136,8 +146,16 @@ impl Shape {
             _ => Some(self.condition(r, arg)),
         };
         let split = match r.below(5) {
-            0..=2 => Some(Split { word: r.pick(self.names), end: self.cap + 1 + r.below(3) }),
-            3 if arg => Some(Split { word: "k", end: domain }),
+            0..=2 => {
+                let (word, end) = (r.pick(self.names), self.cap + 1 + r.below(3));
+                if r.of(15) {
+                    let much = self.much(r, "1");
+                    Some(Split { word: format!("{word} + {much}"), wrapped: format!("{word}.wrapping_add({much})"), end })
+                } else {
+                    Some(Split { word: word.to_owned(), wrapped: word.to_owned(), end })
+                }
+            }
+            3 if arg => Some(Split { word: "k".to_owned(), wrapped: "k".to_owned(), end: domain }),
             _ => None,
         };
         let body: Vec<String> = (0..=r.below(3)).map(|_| self.statement(r, arg, 0)).collect();
@@ -149,7 +167,7 @@ impl Spec {
     /// A small spec with several claims, of which some hold, some don't and some hold without being inductive.
     fn random(r: &mut Rng) -> Self {
         let ty = if r.of(33) { "u8" } else { "u64" };
-        let it = Shape { cap: 2 + r.below(4), names: if r.of(50) { &["x", "y"] } else { &["x", "y", "z"] }, has_array: r.of(40) };
+        let it = Shape { cap: 2 + r.below(4), names: if r.of(50) { &["x", "y"] } else { &["x", "y", "z"] }, has_array: r.of(40), ty };
         let mut vars: String = it.names.iter().map(|name| format!("    var {name}: {ty} = {};\n", r.pick(&["0", "0", "1"]))).collect();
         if it.has_array {
             vars += &format!("    var a: [{ty}; 2] = [0; 2];\n");
@@ -163,6 +181,11 @@ impl Spec {
         }
         if it.has_array {
             claims.push(format!("a[0] <= {0} && a[1] <= {0}", it.cap));
+            if r.of(40) {
+                let with = it.much(r, "1");
+                let each = format!("(0..2).{}(|i| a[i] + {with} {} {})", r.pick(&["all", "any"]), r.pick(&["<=", ">="]), 1 + r.below(it.cap + 1));
+                claims.push(if r.of(50) { format!("{} || {each}", it.condition(r, false)) } else { each });
+            }
         }
         for _ in 0..=r.below(3) {
             let (a, b) = (it.condition(r, false), it.condition(r, false));
@@ -185,9 +208,8 @@ impl Spec {
         format!("spec F {{\n{}{}{claims}}}\n", self.vars, self.actions())
     }
 
-    /// A spec that can only take the steps of `run`, and claims that they do not lead to a state that is
-    /// as shown and breaks the claim. A run may show a step that changes nothing, as of an action whose
-    /// guard is false, so each may be passed over.
+    /// A spec that can only take the steps of `run`, and claims that it does not take them all to a state
+    /// that is as shown and breaks the claim.
     fn replay(&self, run: &Run) -> String {
         let steps: String = run
             .steps
@@ -197,8 +219,7 @@ impl Spec {
                 let a = &self.actions[*action];
                 let arg = k.map(|k| format!("k: {} in {k}..{}", self.ty, k + 1)).unwrap_or_default();
                 let guard = a.guard.as_deref().unwrap_or("true");
-                let next = n + 1;
-                format!("    action step{n}({arg}) when taken == {n} && ({guard}) {{ {} taken = {next}; }}\n    action pass{n}() when taken == {n} {{ taken = {next}; }}\n", a.body)
+                format!("    action step{n}({arg}) when taken == {n} && ({guard}) {{ {} taken = {}; }}\n", a.body, n + 1)
             })
             .collect();
         let ends = run.ends.join(" && ");
