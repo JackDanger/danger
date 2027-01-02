@@ -389,6 +389,12 @@ Where one does not hold yet, the gap is a request below.
   breaks the promise, yet the search still judges claims on it, so a claim may be reported broken by a run
   the real system never takes (a false alarm, never a wrong pass). Done when prove's measure search takes
   the promises, an `assume` may be about whole runs, and the search leaves out (4).
+- **A component's `leads_to` guarantee proved in its own file.** `danger prove` leaves it to `check` there too, and
+  it cannot be given a measure: `guarantee lapses: live == 0 leads_to lapsed == 1 || live == 1 decreases lapser.le;`
+  is refused (it names `lapser`), and the search finds none for the SMT floor lease component (clickhouse
+  `danger/newengine/lease/lease_component.dg`: `check` passes in 507 states; prove says "nothing shows that some
+  process can go on"). That component restates spec LeaseLife (proved) as procs, since spec Engine cannot use a
+  component. Done when a guarantee takes a `decreases` over its own file's processes and prove settles it there.
 - **Pool jobs count in a lane's accounting: what is left.** The pool's accounting is now proved with the
   model (`POOL_busy_counted`, `POOL_queue_fits`, docs/host.md#thread-pools), and `*lanes <= LANES` proves for
   every `T` and `LANES` when jobs take the lanes (`tests/fixtures/host_exec/pool_lanes.dg`). Still open:
