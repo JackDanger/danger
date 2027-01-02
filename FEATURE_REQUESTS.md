@@ -291,6 +291,15 @@ Where one does not hold yet, the gap is a request below.
   directly, runs bounded multi-step BMC (`2..=4` steps) before falling back, handles coarse-lock
   deadlocks without falling back, and supports `--spec`. Remaining: benchmark on the 5,000-mutant
   downstream step-function module (`not measured` here).
+- **Evidence for a whole answer.** An `unsat` of the built-in solver comes with a derivation that a separate checker
+  replays, but only from the clauses on. That the clauses say what the question says, after simplifying, substituting,
+  expanding arrays and turning words into bits, and that a clause from integer or array reasoning is true, is tested
+  (`docs/formal-induction.md`, "What a proof rests on") and not proved. *Done when* each of those steps leaves evidence
+  that a checker with none of the solver's code replays against the question as it was asked, a saved proof can be
+  checked so, and a fault put into any of them makes that check fail.
+- **`expect` says for which sizes a claim is proved.** `expect => proved CLAIM;` is met by a proof for the model's own
+  sizes as well as by one for every size, so a change that makes a proof weaker passes every example. *Done when* an
+  `expect` can ask for a proof at every size, the examples that have one ask for it, and `danger test` fails if it is lost.
 - **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 31 CPU-seconds for
   `paxos.dg`, 118 for `termination.dg`, 80 for `two_phase_commit.dg`, 49 for `gzippy_ring.dg` and 23 for
   `mpmc_queue.dg`, which on eight busy cores is 9, 31, 24, 11 and 9 seconds. `prove --check` takes 5.1, 7.2, 5.4, 0.9

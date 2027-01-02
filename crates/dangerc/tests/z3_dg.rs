@@ -5,6 +5,7 @@
 //!    EUF, LIA, LRA, ADTs, Strings/RegLan, Quantifiers, Tactics, Simplify/Eval, Models).
 //! 3. `danger prove` proves real `.dg` examples without any external Z3 binary.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -1490,4 +1491,402 @@ fn tactics_solve_eqs_handles_chains_and_dag_def_cycles() {
 ",
     );
     assert_eq!(out.lines().collect::<Vec<_>>(), ["unsat", "unsat", "sat", "((k #x03))"], "{out}");
+}
+
+/// A question about words of two to four bits and an array of four, which has few enough values to try them all.
+#[derive(Clone)]
+enum Word {
+    Var(usize),
+    Lit(u64, u32),
+    Of(&'static str, Vec<Word>, u32),
+    Extract(u32, u32, Box<Word>),
+    Extend(&'static str, u32, Box<Word>),
+    Read(Box<Array>, Box<Word>),
+    If(Box<Truth>, Box<Word>, Box<Word>),
+    Named(usize, Box<Word>),
+}
+
+#[derive(Clone)]
+enum Array {
+    Var,
+    Store(Box<Array>, Box<Word>, Box<Word>),
+    If(Box<Truth>, Box<Array>, Box<Array>),
+    Named(usize, Box<Array>),
+}
+
+#[derive(Clone)]
+enum Truth {
+    Of(&'static str, Word, Word),
+    Same(Array, Array),
+    Join(&'static str, Vec<Truth>),
+    Every(bool, Box<Truth>),
+    Named(usize, Box<Truth>),
+}
+
+/// What a question may say by name, as the terms of a proof that occur more than once.
+#[derive(Clone)]
+enum Shared {
+    Word(Word),
+    Array(Array),
+    Truth(Truth),
+}
+
+struct Asking {
+    dice: Asked,
+    shared: Vec<Shared>,
+}
+
+impl Asking {
+    fn roll(&mut self, n: u64) -> u64 {
+        self.dice.roll(n)
+    }
+
+    /// One of the shared terms for which `of` gives something, at times.
+    fn named<T>(&mut self, of: impl Fn(usize, &Shared) -> Option<T>) -> Option<T> {
+        let mut all: Vec<T> = self.shared.iter().enumerate().filter_map(|(n, s)| of(n, s)).collect();
+        (!all.is_empty() && self.roll(4) == 0).then(|| all.swap_remove(self.roll(all.len() as u64) as usize))
+    }
+
+    /// Shares another term, and says how the question defines it.
+    fn share(&mut self) -> String {
+        let name = self.shared.len();
+        let (sort, text, one) = match self.roll(5) {
+            0 => {
+                let of = Array::random(self, 2, false);
+                ("(Array (_ BitVec 2) (_ BitVec 2))".to_owned(), of.text(), Shared::Array(of))
+            }
+            1 => {
+                let of = Truth::random(self, 2, false);
+                ("Bool".to_owned(), of.text(), Shared::Truth(of))
+            }
+            width => {
+                let of = Word::random(self, width as u32, 2, false);
+                (format!("(_ BitVec {width})"), of.text(), Shared::Word(of))
+            }
+        };
+        self.shared.push(one);
+        format!("(define-fun d{name} () {sort} {text})\n")
+    }
+}
+
+const WIDTHS: [u32; 4] = [2, 3, 4, 2];
+/// The place of the word that a quantifier binds, beside those of [`WIDTHS`].
+const BOUND: usize = 4;
+const ORDERS: [&str; 10] = ["=", "distinct", "bvult", "bvule", "bvugt", "bvuge", "bvslt", "bvsle", "bvsgt", "bvsge"];
+const SUMS: [&str; 13] = ["bvadd", "bvsub", "bvmul", "bvudiv", "bvurem", "bvsdiv", "bvsrem", "bvand", "bvor", "bvxor", "bvshl", "bvlshr", "bvashr"];
+
+/// What each name stands for: the words, then the array in two bits for each place.
+struct Values([u64; 5], u64);
+
+const fn mask(width: u32) -> u64 {
+    (1 << width) - 1
+}
+
+const fn signed(value: u64, width: u32) -> i64 {
+    ((value << (64 - width)) as i64) >> (64 - width)
+}
+
+impl Word {
+    /// A word of `width` bits. Half of the constants are the least or the greatest, which most rules are about.
+    fn random(dice: &mut Asking, width: u32, deep: u32, bound: bool) -> Word {
+        let vars: Vec<usize> = (0..WIDTHS.len()).filter(|v| WIDTHS[*v] == width).chain((bound && width == 2).then_some(BOUND)).collect();
+        let next = deep.saturating_sub(1);
+        let named = |n: usize, s: &Shared| match s {
+            Shared::Word(w) if w.width() == width => Some(Word::Named(n, Box::new(w.clone()))),
+            _ => None,
+        };
+        if let Some(word) = dice.named(named) {
+            return word;
+        }
+        match dice.roll(if deep > 0 { 17 } else { 3 }) {
+            0 | 1 if !vars.is_empty() => Word::Var(vars[dice.roll(vars.len() as u64) as usize]),
+            0..=2 => Word::Lit(if dice.roll(2) == 0 { mask(width) * dice.roll(2) } else { dice.roll(1 << width) }, width),
+            3 => Word::Of(["bvnot", "bvneg"][dice.roll(2) as usize], vec![Word::random(dice, width, next, bound)], width),
+            4 if width == 4 => Word::Of("concat", vec![Word::random(dice, 2, next, bound), Word::random(dice, 2, next, bound)], 4),
+            4 | 5 if width < 4 => {
+                let low = dice.roll(u64::from(5 - width)) as u32;
+                Word::Extract(low + width - 1, low, Box::new(Word::random(dice, 4, next, bound)))
+            }
+            4..=6 if width > 2 => Word::Extend(["zero_extend", "sign_extend"][dice.roll(2) as usize], width - 2, Box::new(Word::random(dice, 2, next, bound))),
+            6 | 7 | 14..=16 if width == 2 => Word::Read(Box::new(Array::random(dice, next, bound)), Box::new(Word::random(dice, 2, next, bound))),
+            8 | 9 => Word::If(Box::new(Truth::random(dice, next, bound)), Box::new(Word::random(dice, width, next, bound)), Box::new(Word::random(dice, width, next, bound))),
+            _ => Word::Of(SUMS[dice.roll(SUMS.len() as u64) as usize], vec![Word::random(dice, width, next, bound), Word::random(dice, width, next, bound)], width),
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Word::Var(BOUND) => "q".to_owned(),
+            Word::Var(v) => format!("v{v}"),
+            Word::Lit(n, width) => format!("(_ bv{n} {width})"),
+            Word::Of(op, of, _) => format!("({op} {})", of.iter().map(Word::text).collect::<Vec<_>>().join(" ")),
+            Word::Extract(high, low, of) => format!("((_ extract {high} {low}) {})", of.text()),
+            Word::Extend(op, by, of) => format!("((_ {op} {by}) {})", of.text()),
+            Word::Read(array, at) => format!("(select {} {})", array.text(), at.text()),
+            Word::Named(n, _) => format!("d{n}"),
+            Word::If(c, a, b) => format!("(ite {} {} {})", c.text(), a.text(), b.text()),
+        }
+    }
+
+    fn width(&self) -> u32 {
+        match self {
+            Word::Var(BOUND) | Word::Read(..) => 2,
+            Word::Var(v) => WIDTHS[*v],
+            Word::Lit(_, width) | Word::Of(_, _, width) => *width,
+            Word::Extract(high, low, _) => high - low + 1,
+            Word::Extend(_, by, of) => by + of.width(),
+            Word::If(_, of, _) | Word::Named(_, of) => of.width(),
+        }
+    }
+
+    fn value(&self, env: &mut Values) -> u64 {
+        let width = self.width();
+        let value = match self {
+            Word::Var(v) => env.0[*v],
+            Word::Lit(n, _) => *n,
+            Word::Of(op, of, _) => {
+                let all: Vec<u64> = of.iter().map(|w| w.value(env)).collect();
+                let (a, b) = (all[0], *all.last().unwrap());
+                let (x, y) = (signed(a, width), signed(b, width));
+                match *op {
+                    "bvnot" => !a,
+                    "bvneg" => a.wrapping_neg(),
+                    "concat" => a << 2 | b,
+                    "bvadd" => a + b,
+                    "bvsub" => a.wrapping_sub(b),
+                    "bvmul" => a * b,
+                    "bvudiv" => a.checked_div(b).unwrap_or(u64::MAX),
+                    "bvurem" => a.checked_rem(b).unwrap_or(a),
+                    "bvsdiv" => x.checked_div(y).unwrap_or(if x < 0 { 1 } else { -1 }) as u64,
+                    "bvsrem" => x.checked_rem(y).unwrap_or(x) as u64,
+                    "bvand" => a & b,
+                    "bvor" => a | b,
+                    "bvxor" => a ^ b,
+                    "bvshl" => a << b,
+                    "bvlshr" => a >> b,
+                    "bvashr" => (x >> b) as u64,
+                    op => unreachable!("{op}"),
+                }
+            }
+            Word::Extract(_, low, of) => of.value(env) >> low,
+            Word::Extend("sign_extend", _, of) => signed(of.value(env), of.width()) as u64,
+            Word::Extend(_, _, of) => of.value(env),
+            Word::Read(array, at) => array.value(env) >> (2 * at.value(env)),
+            Word::Named(_, of) => of.value(env),
+            Word::If(c, a, b) => if c.value(env) { a.value(env) } else { b.value(env) },
+        };
+        value & mask(width)
+    }
+}
+
+impl Array {
+    fn random(dice: &mut Asking, deep: u32, bound: bool) -> Array {
+        let next = deep.saturating_sub(1);
+        if let Some(array) = dice.named(|n, s| if let Shared::Array(a) = s { Some(Array::Named(n, Box::new(a.clone()))) } else { None }) {
+            return array;
+        }
+        match dice.roll(if deep > 0 { 5 } else { 1 }) {
+            0 | 1 => Array::Var,
+            2 => Array::If(Box::new(Truth::random(dice, next, bound)), Box::new(Array::random(dice, next, bound)), Box::new(Array::random(dice, next, bound))),
+            _ => Array::Store(Box::new(Array::random(dice, next, bound)), Box::new(Word::random(dice, 2, next, bound)), Box::new(Word::random(dice, 2, next, bound))),
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Array::Var => "a".to_owned(),
+            Array::Store(of, at, to) => format!("(store {} {} {})", of.text(), at.text(), to.text()),
+            Array::Named(n, _) => format!("d{n}"),
+            Array::If(c, a, b) => format!("(ite {} {} {})", c.text(), a.text(), b.text()),
+        }
+    }
+
+    fn value(&self, env: &mut Values) -> u64 {
+        match self {
+            Array::Var => env.1,
+            Array::Store(of, at, to) => {
+                let (all, place, new) = (of.value(env), 2 * at.value(env), to.value(env));
+                all & !(3 << place) | new << place
+            }
+            Array::Named(_, of) => of.value(env),
+            Array::If(c, a, b) => if c.value(env) { a.value(env) } else { b.value(env) },
+        }
+    }
+}
+
+impl Truth {
+    fn random(dice: &mut Asking, deep: u32, bound: bool) -> Truth {
+        let next = deep.saturating_sub(1);
+        if let Some(truth) = dice.named(|n, s| if let Shared::Truth(t) = s { Some(Truth::Named(n, Box::new(t.clone()))) } else { None }) {
+            return truth;
+        }
+        match dice.roll(if deep > 0 { 12 } else { 6 }) {
+            0..=5 => {
+                let width = 2 + dice.roll(3) as u32;
+                let deep = deep * u32::from(dice.roll(3) > 0);
+                Truth::Of(ORDERS[dice.roll(10) as usize], Word::random(dice, width, deep, bound), Word::random(dice, width, deep, bound))
+            }
+            6 => Truth::Same(Array::random(dice, deep, bound), Array::random(dice, deep, bound)),
+            7 => Truth::Join("not", vec![Truth::random(dice, next, bound)]),
+            8 if !bound && dice.roll(4) == 0 => Truth::Every(dice.roll(2) == 0, Box::new(Truth::random(dice, next, true))),
+            n => Truth::Join(["and", "or", "=>", "xor"][n as usize % 4], vec![Truth::random(dice, next, bound), Truth::random(dice, next, bound)]),
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Truth::Of(op, a, b) => format!("({op} {} {})", a.text(), b.text()),
+            Truth::Same(a, b) => format!("(= {} {})", a.text(), b.text()),
+            Truth::Join(op, of) => format!("({op} {})", of.iter().map(Truth::text).collect::<Vec<_>>().join(" ")),
+            Truth::Named(n, _) => format!("d{n}"),
+            Truth::Every(all, of) => format!("({} ((q (_ BitVec 2))) {})", if *all { "forall" } else { "exists" }, of.text()),
+        }
+    }
+
+    fn value(&self, env: &mut Values) -> bool {
+        match self {
+            Truth::Of(op, a, b) => {
+                let width = a.width();
+                let (a, b) = (a.value(env), b.value(env));
+                let (x, y) = (signed(a, width), signed(b, width));
+                match *op {
+                    "=" => a == b,
+                    "distinct" => a != b,
+                    "bvult" => a < b,
+                    "bvule" => a <= b,
+                    "bvugt" => a > b,
+                    "bvuge" => a >= b,
+                    "bvslt" => x < y,
+                    "bvsle" => x <= y,
+                    "bvsgt" => x > y,
+                    "bvsge" => x >= y,
+                    op => unreachable!("{op}"),
+                }
+            }
+            Truth::Same(a, b) => a.value(env) == b.value(env),
+            Truth::Join(op, of) => {
+                let (a, b) = (of[0].value(env), of[of.len() - 1].value(env));
+                match *op {
+                    "not" => !a,
+                    "and" => a && b,
+                    "or" => a || b,
+                    "=>" => !a || b,
+                    _ => a != b,
+                }
+            }
+            Truth::Named(_, of) => of.value(env),
+            Truth::Every(all, of) => (0..4).all(|q| {
+                env.0[BOUND] = q;
+                of.value(env) == *all
+            }) == *all,
+        }
+    }
+}
+
+/// Whether some values satisfy `all`, of which `text` says each name that they use.
+fn some_values_satisfy(all: &[&Truth], text: &str) -> bool {
+    let used = WIDTHS.iter().enumerate().map(|(v, w)| if text.contains(&format!("v{v}")) { *w } else { 0 }).collect::<Vec<_>>();
+    let places = if text.contains(" a ") || text.contains(" a)") { 8 } else { 0 };
+    (0..1u64 << (used.iter().sum::<u32>() + places)).any(|mut n| {
+        let mut env = Values([0; 5], n & mask(places));
+        n >>= places;
+        for (v, width) in used.iter().enumerate() {
+            env.0[v] = n & mask(*width);
+            n >>= width;
+        }
+        all.iter().all(|t| t.value(&mut env))
+    })
+}
+
+/// The ways in which a proof puts a question.
+const WAYS: [&str; 9] = [
+    "(check-sat)",
+    "(check-sat-using smt)",
+    "(check-sat-using (then simplify propagate-values solve-eqs smt))",
+    "(check-sat-using (then simplify propagate-values solve-eqs elim-uncnstr simplify smt))",
+    "(check-sat-using (then simplify propagate-values solve-eqs (repeat (then split-clause simplify propagate-values solve-eqs) 4) smt))",
+    "(check-sat-using (then (using-params simplify :expand_select_store true :expand_select_ite true) smt))",
+    "(check-sat-using (then (using-params simplify :expand_select_store true :expand_select_ite true) propagate-values solve-eqs (using-params simplify :expand_select_store true :expand_select_ite true) bit-blast sat))",
+    "(check-sat-using (then simplify propagate-values bit-blast sat))",
+    "(check-sat-using (then simplify propagate-values solve-eqs elim-uncnstr simplify bit-blast sat))",
+];
+
+/// Whether the hypotheses have names, which keeps them apart, and whether some are said in a scope.
+const MANNERS: [[bool; 2]; 4] = [[true, false], [true, true], [false, false], [false, true]];
+
+/// What the solver says of words and arrays, however it is asked, is what trying every value says, and so is that an
+/// `unsat` follows from the hypotheses that it names.
+#[test]
+fn words_are_what_trying_them_all_says() {
+    let setting = |name: &str, default: u64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+    let (count, seed) = (setting("DANGER_SOUNDNESS_BITS", 1200), setting("DANGER_SOUNDNESS_SEED", 4000));
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get() as u64).min(4);
+    let tallies: Vec<[usize; 3]> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..workers)
+            .map(|w| scope.spawn(move || {
+                let mut tally = [0; 3];
+                for n in (w..count).step_by(workers as usize) {
+                    words_agree(seed + n, &mut tally);
+                }
+                tally
+            }))
+            .collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let [sat, unsat, unknown] = [0, 1, 2].map(|k| tallies.iter().map(|t| t[k]).sum::<usize>());
+    assert!(sat * 5 > unsat && unsat * 5 > sat && unknown * 5 < sat + unsat, "too few to mean anything: {sat} sat, {unsat} unsat, {unknown} unknown");
+}
+
+/// Asks one question in every way. Most are small, where a fault in one rule shows, and the others large, where many
+/// rules meet.
+fn words_agree(seed: u64, tally: &mut [usize; 3]) {
+    let mut dice = Asking { dice: Asked((seed << 20) | 0xb175), shared: Vec::new() };
+    for _ in 0..8 {
+        dice.roll(2);
+    }
+    let shared: String = (0..dice.roll(5)).map(|_| dice.share()).collect();
+    let (most, deep) = if seed.is_multiple_of(8) { (9, 3) } else { (4, 1 + dice.roll(2) as u32) };
+    let all: Vec<Truth> = (0..2 + dice.roll(most - 1)).map(|_| Truth::random(&mut dice, deep, false)).collect();
+    let text = all.iter().map(Truth::text).chain([shared.clone()]).collect::<String>();
+    let holds = some_values_satisfy(&all.iter().collect::<Vec<_>>(), &text);
+    let names: String = WIDTHS.iter().enumerate().map(|(v, w)| format!("(declare-const v{v} (_ BitVec {w}))\n")).collect::<String>() + "(declare-const a (Array (_ BitVec 2) (_ BitVec 2)))\n" + &shared;
+    let named: Vec<String> = all.iter().enumerate().map(|(n, t)| format!("(assert (! {} :named h{n}))\n", t.text())).collect();
+    let plain: Vec<String> = all.iter().map(|t| format!("(assert {})\n", t.text())).collect();
+    let early = dice.roll(named.len() as u64 + 1) as usize;
+    let mut script = String::new();
+    for [names_them, scoped] in MANNERS {
+        for way in WAYS {
+            let (before, after) = if names_them { &named } else { &plain }.split_at(if scoped { early } else { 0 });
+            let [push, pop] = if scoped { ["(push)\n", "(pop)\n"] } else { ["", ""] };
+            let [option, core] = if names_them { ["(set-option :produce-unsat-cores true)\n", "(get-unsat-core)\n"] } else { ["", ""] };
+            script += &format!("(reset)\n{option}{names}{}{push}{}(echo \"?\")\n{way}\n{core}{pop}", before.concat(), after.concat());
+        }
+    }
+    let out = run_z3_dg(&script);
+    let said: Vec<&str> = out.split('?').skip(1).collect();
+    assert_eq!(said.len(), MANNERS.len() * WAYS.len(), "{out}");
+    let mut cores = BTreeMap::new();
+    for (n, said) in said.iter().enumerate() {
+        let [names_them, scoped] = MANNERS[n / WAYS.len()];
+        let question = || format!("question {seed}, {}{}:\n{names}{}", WAYS[n % WAYS.len()], if scoped { " in a scope" } else { "" }, if names_them { &named } else { &plain }.concat());
+        match said.trim_matches(['"', '\n']).lines().next().unwrap_or_default() {
+            "sat" => {
+                assert!(holds, "`sat`, yet no values do for {}", question());
+                tally[0] += 1;
+            }
+            "unsat" => {
+                assert!(!holds, "`unsat`, yet some values do for {}", question());
+                tally[1] += 1;
+                if !names_them {
+                    continue;
+                }
+                let core = said.lines().find(|l| l.starts_with('(')).unwrap_or_else(|| panic!("no core for {}", question()));
+                let few: BTreeSet<usize> = core.trim_matches(['(', ')']).split_whitespace().map(|h| h[1..].parse().unwrap()).collect();
+                let enough = *cores.entry(few).or_insert_with_key(|few| !some_values_satisfy(&few.iter().map(|n| &all[*n]).collect::<Vec<_>>(), &text));
+                assert!(enough, "{core} is not enough for {}", question());
+            }
+            "unknown" => tally[2] += 1,
+            other => panic!("`{other}` for {}", question()),
+        }
+    }
 }

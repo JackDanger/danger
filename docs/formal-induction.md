@@ -1105,7 +1105,7 @@ verdict build, which proves the generated code on its own.
 each accepted one, also when the proof starts from false facts or has to count
 processes. Another test holds the integers against the words on random formulas.
 `tests/soundness.rs` compares those runs with the
-checker. Both need Z3. After changing an engine, search further.
+checker. After changing an engine, search further.
 
 ```sh
 DANGER_SOUNDNESS_SEED=1 DANGER_SOUNDNESS_PROGRAMS=100000 DANGER_SOUNDNESS_CONTROL=1000 DANGER_SOUNDNESS_FACTS=1000 \
@@ -1113,7 +1113,26 @@ DANGER_SOUNDNESS_SEED=1 DANGER_SOUNDNESS_PROGRAMS=100000 DANGER_SOUNDNESS_CONTRO
   cargo test --release -p dangerc -- soundness the_integers --nocapture
 ```
 
-Every night `.github/workflows/soundness.yml` does this with programs that no earlier run has tried.
+### What a proof rests on
+
+A proof holds if each of these does. Only the second is checked each time. The others are tested.
+
+| Part | What holds it to the truth |
+|---|---|
+| The program is turned into the right questions | Random programs, each accepted claim held against every interleaving (`formal::soundness`) |
+| A contradiction between clauses | A separate checker replays the derivation of every `unsat`, and an answer that does not replay counts as none |
+| The question is turned into those clauses: simplifying, substituting, expanding arrays, turning words into bits | `words_are_what_trying_them_all_says` asks random questions in every way that a proof does and compares with trying every value, also for the hypotheses that an answer names |
+| The same for integers | `integers_are_what_trying_them_all_says` |
+| The proofs of the examples | cvc5, which shares no code with the built-in solver, answers every question again |
+
+The tests that try every value use words of two to four bits, and the same code serves every width. After changing the
+solver, search further, and put a fault in the rule you changed to see that the test finds it:
+
+```sh
+DANGER_SOUNDNESS_SEED=1 DANGER_SOUNDNESS_BITS=60000 cargo test --release -p dangerc --test z3_dg -- trying_them_all
+```
+
+Every night `.github/workflows/soundness.yml` does all of this with programs that no earlier run has tried.
 To repeat a failure, start the workflow by hand with the first seed from its summary.
 
 ## Checking the same model with AnTT
