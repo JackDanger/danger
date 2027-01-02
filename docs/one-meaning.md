@@ -15,8 +15,8 @@ This is the plan that ends both, and the rules that hold meanwhile.
 |---|---|---|
 | Proof results | One module makes every question of a proof and alone closes them. Only a result with no open question and no condition counts as proved | The saved-proof check with another solver |
 | Operators, casts, methods | One list of what can go wrong with each | How a word is computed, and when it goes wrong: numbers in the interpreter, terms in the prover |
-| Syntax and types | One tree with positions and one typing rule, for every reader | The interpreter's own parser, which may refuse a result and never give one |
-| Steps of a process | One graph, which the search and the prover walk | Plain runs of the same program |
+| Order, effects, types and failures | One translation into typed steps, which the checker prints and the prover reads | Rust, run on the source text; the interpreter's own parser |
+| Steps of a process | The same blocks: one graph, which the search and the prover walk | Plain runs of the same program |
 
 rustc is the judge outside. Every operator, cast and method is compared with it on every pair of 8-bit
 values and at the edges of wider types, and so are random programs, which test precedence, literal types
@@ -47,16 +47,36 @@ Each step ships alone, leaves the tool working, and is compared old against new 
 
    *Done when* each known false proof is refused or conditional in text, JSON and exit code, no other verdict changes
    unexplained, and dropping any one condition inside the module makes a test fail.
+   Every start and every step of the program has its image in what is proved, whatever the claims say of the state after
+   it. That a claim overflows when it is read is never a hypothesis. Whether the hypotheses can be met shows only that
+   some step is left, not that all are.
 4. **The same for contracts** of Rust functions, which have a path of their own today.
-5. **One operator list.** One family per commit. *Done when* the solver is asked the same questions byte for byte.
-6. **One tree for the small readers,** and a list of files that may look at tokens, which only shrinks.
-7. **One typing rule,** first in the shadow of the old ones, then written into the checker that rustc compiles, then in the prover.
-8. **One graph per process,** the search first.
-9. **Count.** Only if the faults found since step 2 call for it, go further.
+5. **Typed steps, for one family.** A program is translated once, before any Rust is printed and before a size is fixed,
+   into blocks of typed operations. Each block ends in a branch, a jump, a wait, a fault, a return or a place where
+   another process may run. An operation takes values and a store, and gives values, a store and its faults. So the order
+   of evaluation, what is skipped, what is written and what may fail are decided in one place. The checker prints Rust
+   from the blocks, and the prover turns them into terms. Neither reads the source for it.
+   The first family is one scalar action of a `spec`. It runs beside the old path and decides nothing.
+   *Done when* both give the same verdicts on all examples and random programs of the family, each fault planted in the
+   translation is found by the referee, and neither the checks nor the proofs are slower.
+   *Stop* if a fault planted there is seen by no one, or the time cannot be had back.
+6. **Family by family:** plain steps of a process with checked arithmetic; calls, closures and `match`; arrays, slices and
+   `Vec`; locks; messages; contracts. With each family the prover's own reading of it goes, in the same series. What is
+   not translated stays on the old path as a whole: no step is made of both.
+7. **One list of operators and of their faults,** which the translation names. The words are still computed once per
+   engine, and the referee compares them.
+8. **Count** the faults found since step 2, and decide what is next by them.
 
-Steps 2 and 3 come first because they stop false results, whatever becomes of the rest.
+Steps 2 to 4 come first because they stop false results, whatever becomes of the rest. Step 5 makes the referee matter more
+and not less: where all engines share a translation, they share its mistakes, and only Rust itself can tell. Its programs
+are therefore taken from source text, never from what Danger printed.
 
-`scripts/bench-prove.py` runs before and after steps 3, 5, 7 and 8. A step that makes the proofs of the examples more than 5%
+Two reviews from outside, one of which did not see this plan, both came to steps 5 and 6. Of about fifty programs on which
+a proof was false, nearly all had their cause in the prover's own reading of an expression. Ruled out as the base: the
+compiler's MIR, which lacks specs, fairness and `aux` state, and may be too slow for an edit; a separate checker of
+proofs, which would be a second definition of the language; and other search methods, which change neither cause.
+
+`scripts/bench-prove.py` runs before and after each step from 3 on. A step that makes the proofs of the examples more than 5%
 slower is not finished.
 
 ## Rules from now on
