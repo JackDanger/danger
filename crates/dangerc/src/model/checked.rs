@@ -463,7 +463,7 @@ fn emit_assign(op: &str, a: &Expr, b: &Expr, out: &mut String) {
         out.push_str("; let __dg_place = &mut (");
         emit(a, out);
         let value = if is_number(b) { "__dg_value" } else { "::danger_rt::check::ops::val(__dg_value)" };
-        write!(out, "); *__dg_place = ::danger_rt::check::ops::{f}(*__dg_place, {value}); }}").unwrap();
+        write!(out, "); *__dg_place = ::danger_rt::check::ops::{f}(::core::clone::Clone::clone(&*__dg_place), {value}); }}").unwrap();
         return;
     }
     emit(a, out);
