@@ -1016,7 +1016,9 @@ larger model that needs the component to move is left to `danger check`.
 every environment. With the component's steps replaced by the summary's it is a fair run of the larger
 model, as the summary owes no step, and it still keeps the promise, since `P` and `Q` see only the boundary.
 So a claim that holds of the fair runs that keep every promise holds of the real system
-(`judged_on_kept_runs` in [proofs/src/Components.antt](../proofs/src/Components.antt)). A loop inside a set
+(`judged_on_kept_runs` in [proofs/src/Components.antt](../proofs/src/Components.antt), which proves both
+steps: `fairness_crosses_the_boundary`, given that the rest's processes step alike in the two loops, and
+`the_promise_crosses_the_boundary`, given that the replacement leaves the boundary as it was). A loop inside a set
 of states with no `Q` state keeps the promise only if it passes no `P` state (`a_kept_loop_passes_no_trigger`),
 so taking the `P` states out loses no run that keeps it. A run whose stem passes `P` and whose loop passes
 neither is judged still: that may cost a false alarm, never a wrong pass.
