@@ -2462,13 +2462,12 @@ const PROVED: &str = "proved for runs of every length";
 /// How one goes on if its runs stop at an overflow.
 const UNTIL: &str = ", up to the first integer overflow";
 
-fn scope(program: &Program, system: &steps::System<'_>, outcome: &infer::Outcome, overflow: Overflow) -> String {
-    let mut out = String::from(PROVED);
-    let free: Vec<&str> = system.params.iter().map(|(n, _, _)| n.as_str()).collect();
+/// For which values of the params a proof holds: of those that are `free`, all within `limits`.
+fn params(program: &Program, free: &[&str], limits: &[&str]) -> String {
+    let mut out = String::new();
     if !free.is_empty() {
         out.push_str(&format!(" and every {}", free.join(", ")));
     }
-    let limits: Vec<&str> = system.assumed.iter().chain(&system.bounds).map(String::as_str).collect();
     if !limits.is_empty() {
         out.push_str(&format!(" where {}", limits.join(" and ")));
     }
@@ -2481,6 +2480,13 @@ fn scope(program: &Program, system: &steps::System<'_>, outcome: &infer::Outcome
     if !fixed.is_empty() {
         out.push_str(&format!(", only with {}", fixed.join(" and ")));
     }
+    out
+}
+
+fn scope(program: &Program, system: &steps::System<'_>, outcome: &infer::Outcome, overflow: Overflow) -> String {
+    let free: Vec<&str> = system.params.iter().map(|(n, _, _)| n.as_str()).collect();
+    let limits: Vec<&str> = system.assumed.iter().chain(&system.bounds).map(String::as_str).collect();
+    let mut out = format!("{PROVED}{}", params(program, &free, &limits));
     let mut open: BTreeMap<Kind, BTreeSet<u32>> = BTreeMap::new();
     for (line, kind) in &outcome.open {
         open.entry(*kind).or_default().insert(*line);

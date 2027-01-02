@@ -815,7 +815,9 @@ are proved when neither the start nor a step or guard of any case can panic or
 overflow, from a state where the claims hold. That is every reachable state, and only once every claim is
 proved. Where z3 gives up on all the sites of a step at once, the sites are
 asked about 32 at a time, and each group is halved where it still gives up.
-`deadlock` holds by construction: each step is one action under one lock.
+What the proof holds of the params is said with each claim: a `bool` or an enum
+is read at the model's value, `only with FAST = true`, and the model's constraints
+limit the rest. `deadlock` holds by construction: each step is one action under one lock.
 `--only` without `overflow` leaves overflows out. A spec whose invariants are
 `true`, and whose actions may set any word, proves that a function is total:
 `proof_total.dg` proves that none of its 16 procedures panics or overflows, for

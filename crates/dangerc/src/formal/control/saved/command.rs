@@ -1737,13 +1737,14 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
     // From states where every claim holds, which is every reachable state once each claim is proved.
     let all_proved = outcome.settled && outcome.claims.iter().all(|c| matches!(c.3, Fate::Proved)) && outcome.covers.is_empty();
     let builtins_hold = |ctis: &[super::super::cases::Cti], unknown: &[String]| all_proved && ctis.is_empty() && unknown.is_empty();
+    let within = outcome.limits.text(program);
     let panic_proved = builtins_hold(&outcome.panics, &outcome.unknown_panics);
     if panic_proved {
-        findings.push(Finding::pass(module, analysis, None, "`panic`: no step panics, for runs of every length, by cases (z3)".to_owned()));
+        findings.push(Finding::pass(module, analysis, None, format!("`panic`: no step panics, for runs of every length{within}, by cases (z3)")));
     }
     let overflow_proved = overflows && builtins_hold(&outcome.overflows, &outcome.unknown_overflows);
     if overflow_proved {
-        findings.push(Finding::pass(module, analysis, None, "`overflow`: no step overflows, for runs of every length, by cases (z3)".to_owned()));
+        findings.push(Finding::pass(module, analysis, None, format!("`overflow`: no step overflows, for runs of every length{within}, by cases (z3)")));
     }
     let mut proved = 0;
     for (name, line, lemma, fate) in &outcome.claims {
@@ -1751,7 +1752,7 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
         let finding = match fate {
             Fate::Proved => {
                 proved += 1;
-                Finding::pass(module, analysis, Some(*line), format!("{kind} `{name}`: proved for runs of every length, by cases, whatever its arithmetic overflows to (z3)"))
+                Finding::pass(module, analysis, Some(*line), format!("{kind} `{name}`: proved for runs of every length{within}, by cases, whatever its arithmetic overflows to (z3)"))
             }
             Fate::Broken(_, Some(run)) => Finding::error(
                 module,
@@ -1774,8 +1775,7 @@ fn by_case(request: &Request, module: &str, program: &Program, plan: &crate::spe
             Fate::Unknown(steps) => Finding::error(module, analysis, Some(*line), format!("{kind} `{name}` is not proved: z3 gave up on it across {} step{}: {} ({giveup_detail})", steps.len(), if steps.len() == 1 { "" } else { "s" }, steps.iter().take(8).map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "))),
             Fate::Unsettled(why) => Finding::error(module, analysis, Some(*line), format!("{kind} `{name}` is not proved: {why}")),
         };
-        let params: Vec<(String, crate::formal::ParamScope)> = program.params.iter().map(|p| (p.name.clone(), crate::formal::ParamScope::Every)).collect();
-        findings.push(crate::formal::by_cases_of(finding, name, fate, covered, &request.variants, &params));
+        findings.push(crate::formal::by_cases_of(finding, name, fate, covered, &request.variants, program, &outcome.limits));
     }
     let all = outcome.claims.len();
     let settled = proved == all && covered && panic_proved && (overflow_proved || !overflows);

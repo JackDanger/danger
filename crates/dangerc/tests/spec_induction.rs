@@ -536,6 +536,31 @@ fn a_lemma_that_holds_up_to_an_overflow_is_not_assumed_past_it() {
     assert!(code == 4 && !text.contains("`small` is proved"), "{text}");
 }
 
+/// An expectation of a spec that splits is judged by the proof by cases.
+#[test]
+fn a_proof_by_cases_says_which_params_it_holds_at_the_model_s_value() {
+    let fast = |name: &str, split: &str, rest: &str| Dir::new(name, &format!("param FAST: bool = true;\nspec S {{\n    var x: u64 = 0;\n    action a() when !FAST{split} {{ x = 1; }}\n    invariant z: x == 0;\n}}\n{rest}"));
+    let text = fast("held", "", "").prove(&["--cases"], 0);
+    assert!(text.contains("`z`: proved for runs of every length, only with FAST = true, by cases"), "{text}");
+    assert!(text.contains("no step panics, for runs of every length, only with FAST = true, by cases"), "{text}");
+    assert!(text.contains("no step overflows, for runs of every length, only with FAST = true, by cases"), "{text}");
+    let kind = Dir::new("held-enum", "#[derive(Clone, Copy, PartialEq, Eq)]\nenum Mode { Fast, Slow }\nparam MODE: Mode = Mode::Fast;\nspec S {\n    var x: u64 = 0;\n    action a() when MODE == Mode::Slow { x = 1; }\n    invariant z: x == 0;\n}\n");
+    let text = kind.prove(&["--cases"], 0);
+    assert!(text.contains("`z`: proved for runs of every length, only with MODE = Mode :: Fast, by cases"), "{text}");
+    let number = Dir::new("free", "param N: u64 = 2;\nspec S {\n    var x: u64 = 0;\n    action a() when x < N { x += 1; }\n    invariant z: x <= N;\n}\n");
+    assert!(number.prove(&["--cases"], 0).contains("`z`: proved for runs of every length, by cases"));
+    let limited = Dir::new("bounded", "param N: u64 = 2;\nmodel { constraint N <= 3; }\nspec S {\n    var x: u64 = 0;\n    action a() when x < N { x += 1; }\n    invariant z: x <= 3;\n}\n");
+    assert!(limited.prove(&["--cases"], 0).contains("`z`: proved for runs of every length and every N where N <= 3, by cases"));
+    let every = fast("held-every", " split on x in 0..2", "expect [] => proved z for every size;\n");
+    let (code, text) = every.run("test", &["--spec", "S"]);
+    assert!(code != 0, "FAST = false breaks `z`: {text}");
+    let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let ledger = fast("held-ledger", "", &format!("// {fresh}\n"));
+    ledger.prove(&["--cases"], 0);
+    let (code, text) = ledger.run("prove", &["--cases", "--only", "panic", "--assume", "z"]);
+    assert!(code == 4 && text.contains("--assume z: no run"), "{text}");
+}
+
 #[test]
 fn saturating_and_wrapping_arithmetic_needs_no_guard() {
     let model = "shared x: u8 = 250;\nshared y: i8 = 120;\nproc p { let v: u8 = load x; store x = v.saturating_add(10); let w: i8 = load y; store y = w.saturating_add(10).saturating_sub(1); let z: u8 = load x; store x = z.wrapping_add(10); }\ninvariant capped: x == 250 || x == 255 || x == 9;\ninvariant icapped: y == 120 || y == 126;\n";

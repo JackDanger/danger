@@ -640,8 +640,9 @@ impl Analysis {
 }
 
 /// `finding`, which a proof by cases gave of `claim`, with the claim it answers: a certificate
-/// when the claim is proved and every split covers its steps, else the claim as its subject.
-pub(crate) fn by_cases_of(finding: Finding, claim: &str, fate: &control::cases::Fate, covered: bool, variants: &[String], params: &[(String, ParamScope)]) -> Finding {
+/// when the claim is proved and every split covers its steps, else the claim as its subject. The
+/// certificate has the `limits` of the proof.
+pub(crate) fn by_cases_of(finding: Finding, claim: &str, fate: &control::cases::Fate, covered: bool, variants: &[String], program: &Program, limits: &control::cases::Limits) -> Finding {
     use control::cases::Fate;
     let subject = |reason: String, stuck: Option<String>, taken: bool, declined: bool, cause: Option<danger_rt::claims::Cause>, next: &str| claims::Subject {
         kind: danger_rt::claims::Kind::Invariant,
@@ -663,9 +664,9 @@ pub(crate) fn by_cases_of(finding: Finding, claim: &str, fate: &control::cases::
             invariant: claim.to_owned(),
             engine: Engine::Control,
             variants: variants.to_vec(),
-            params: params.to_vec(),
-            assumptions: Vec::new(),
-            bounds: Vec::new(),
+            params: program.params.iter().map(|p| (p.name.clone(), if limits.held.contains(&p.name) { ParamScope::Only(crate::lexer::render(&p.value)) } else { ParamScope::Every })).collect(),
+            assumptions: limits.assumed.iter().cloned().collect(),
+            bounds: limits.bounds.iter().cloned().collect(),
             order: MemoryOrder::SequentiallyConsistent,
             arithmetic: Arithmetic::Wraps,
             outlives_panics: true,
@@ -721,11 +722,11 @@ fn prove_split_spec(name: &str, path: &Path, program: &Program, variants: &[Stri
         };
         findings.push(Finding::error(name, analysis, None, format!("the split of `{action}` on {split} does not cover its steps: {why}")));
     }
-    let params: Vec<(String, ParamScope)> = program.params.iter().map(|p| (p.name.clone(), ParamScope::Every)).collect();
+    let within = outcome.limits.text(program);
     for (claim, line, lemma, fate) in &outcome.claims {
         let noun = if *lemma { "lemma" } else { "invariant" };
         let finding = match fate {
-            Fate::Proved if covered => Finding::pass(name, analysis, Some(*line), format!("{noun} `{claim}`: proved for runs of every length, by cases, whatever its arithmetic overflows to (z3)")),
+            Fate::Proved if covered => Finding::pass(name, analysis, Some(*line), format!("{noun} `{claim}`: proved for runs of every length{within}, by cases, whatever its arithmetic overflows to (z3)")),
             Fate::Proved => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: a split does not cover its steps")),
             Fate::Broken(_, Some(_)) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is broken: a run reaches a state that violates it")),
             Fate::Broken(_, None) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: it is not inductive")),
@@ -733,7 +734,7 @@ fn prove_split_spec(name: &str, path: &Path, program: &Program, variants: &[Stri
             Fate::Unknown(steps) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: z3 gave up on {} step(s)", steps.len())),
             Fate::Unsettled(why) => Finding::error(name, analysis, Some(*line), format!("{noun} `{claim}` is not proved: {why}")),
         };
-        let finding = by_cases_of(finding, claim, fate, covered, variants, &params);
+        let finding = by_cases_of(finding, claim, fate, covered, variants, program, &outcome.limits);
         findings.push(finding);
     }
     ModuleReport { name: name.to_owned(), path: path.to_path_buf(), orderings: Vec::new(), claims: Vec::new(), findings }

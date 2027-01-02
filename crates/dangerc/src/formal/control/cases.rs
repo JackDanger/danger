@@ -129,8 +129,46 @@ type Before = Result<Vec<(String, u64)>, String>;
 
 pub(crate) type GiveUpInfo = (String, usize, Option<(String, u32, usize)>);
 
+/// What a proof takes to be so of the params: those held at the model's value, and the limits on the others.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Limits {
+    pub held: BTreeSet<String>,
+    /// Limits that the model's values do not meet, and those that they do.
+    pub assumed: BTreeSet<String>,
+    pub bounds: BTreeSet<String>,
+}
+
+impl Limits {
+    fn of(system: &System<'_>, program: &Program) -> Self {
+        let free = |name: &str| system.params.iter().any(|(n, _, _)| n == name);
+        Limits {
+            held: program.params.iter().map(|p| p.name.clone()).filter(|n| !free(n)).collect(),
+            assumed: system.assumed.iter().cloned().collect(),
+            bounds: system.bounds.iter().cloned().collect(),
+        }
+    }
+
+    fn join(&mut self, other: Limits) {
+        self.held.extend(other.held);
+        self.assumed.extend(other.assumed);
+        self.bounds.extend(other.bounds);
+    }
+
+    /// The limits in words, to go after "every length". Empty if there are none.
+    pub fn text(&self, program: &Program) -> String {
+        if *self == Limits::default() {
+            return String::new();
+        }
+        let free: Vec<&str> = program.params.iter().map(|p| p.name.as_str()).filter(|n| !self.held.contains(*n)).collect();
+        let limits: Vec<&str> = self.assumed.iter().chain(&self.bounds).map(String::as_str).collect();
+        super::params(program, &free, &limits)
+    }
+}
+
 /// The outcome of a proof by cases.
 pub(crate) struct Outcome {
+    /// What every system that the proof asked about holds of the params, together.
+    pub limits: Limits,
     /// For each claim, its name, line, whether it is a lemma, and its fate.
     pub claims: Vec<(String, u32, bool, Fate)>,
     /// Each cover of a split that did not hold: the action, its split, and the state before.
@@ -173,6 +211,7 @@ struct Answers {
     words: Option<Vec<(String, Vec<u64>)>>,
     /// Largest sub-term recorded when z3 gave up on this case.
     largest: Option<(String, u32, usize)>,
+    limits: Limits,
 }
 
 /// The step of a counterexample that is the start itself.
@@ -230,6 +269,7 @@ fn standing(program: &Program, selected: &[String], plan: &Plan, spec: &str, mut
         for claim in out.claims.iter_mut().filter(|c| proved(c)) {
             claim.3 = again.claims.iter().find(|c| c.0 == claim.0).map_or_else(|| Fate::Unsettled("it was not proved again".into()), |c| c.3.clone());
         }
+        out.limits.join(again.limits);
         out.covers.extend(again.covers);
         out.settled &= again.settled;
         let named: Vec<String> = without.iter().map(|n| format!("`{n}`")).collect();
@@ -256,10 +296,13 @@ fn attempt(program: &Program, selected: &[String], plan: &Plan, spec: &str, over
     let mut fates: Vec<Option<Fate>> = goals.iter().map(|g| without.contains(g.name).then(|| Fate::Unsettled("it is left out of this proof".into()))).collect();
     let (mut start_panics, mut start_overflows) = (None, None);
 
+    let mut limits = Limits::default();
+
     // The start.
     {
         let mut terms = Terms::default();
         let system = built(&base, selected, &mut terms)?;
+        limits.join(Limits::of(&system, program));
         let mut z3 = Solver::start(deadline()).map_err(|h| h.to_string())?;
         let mut given = system.starts.clone();
         for site in system.start_sites.iter().filter(|s| s.kind == Kind::Panic) {
@@ -318,6 +361,7 @@ fn attempt(program: &Program, selected: &[String], plan: &Plan, spec: &str, over
         guard_unknown.clear();
         let mut base_terms = Terms::default();
         let base_system = built(&base, selected, &mut base_terms)?;
+        limits.join(Limits::of(&base_system, program));
         let base_assumed = assumed(&base_system, &mut base_terms, &base_system.state, &goals, &alive)?;
         base_terms.settle();
         {
@@ -389,6 +433,7 @@ fn attempt(program: &Program, selected: &[String], plan: &Plan, spec: &str, over
                 for &(k, _) in &step.conds {
                     batched_case[k] = true;
                 }
+                limits.join(step.limits.clone());
                 batches.push(step);
             }
         }
@@ -585,7 +630,8 @@ fn attempt(program: &Program, selected: &[String], plan: &Plan, spec: &str, over
         for u in &mut unknown {
             u.clear();
         }
-        for (k, answers) in results {
+        for (k, mut answers) in results {
+            limits.join(std::mem::take(&mut answers.limits));
             if answers.skipped {
                 skipped += 1;
             } else if answers.vacuous {
@@ -672,7 +718,7 @@ fn attempt(program: &Program, selected: &[String], plan: &Plan, spec: &str, over
             Some(Verdict::Unsat) | None => {}
         }
     }
-    Ok(Outcome { claims, covers, panics, overflows: overflowed_ctis, unknown_panics, unknown_overflows, settled, notes, gave_up, largest_giveup })
+    Ok(Outcome { limits, claims, covers, panics, overflows: overflowed_ctis, unknown_panics, unknown_overflows, settled, notes, gave_up, largest_giveup })
 }
 
 /// The order in which to take cases: the actions in turn, and within an action a stride through its
@@ -769,6 +815,7 @@ struct BatchStep {
     unassumed: Vec<(String, Left, Vec<T>)>,
     conds: Vec<(usize, T)>,
     action: usize,
+    limits: Limits,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -875,8 +922,9 @@ fn build_batch(
     let pos: std::collections::HashMap<usize, usize> = order.iter().enumerate().map(|(i, &k)| (k, i)).collect();
     conds.sort_by_key(|(k, _)| pos.get(k).copied().unwrap_or(usize::MAX));
     let action = action_of[batch.cases[0]];
+    let limits = Limits::of(&system, base);
     terms.settle();
-    Some(BatchStep { terms, given, wanted, every, before, after, unassumed, conds, action })
+    Some(BatchStep { terms, given, wanted, every, before, after, unassumed, conds, action, limits })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1065,6 +1113,7 @@ fn case(
     one.procs = vec![process.clone()];
     let mut terms = Terms::default();
     let system = built(&one, selected, &mut terms)?;
+    out.limits = Limits::of(&system, program);
     let shown_case = &plan.cases[k].shown;
     for t in &system.transitions {
         let mut given = assumed(&system, &mut terms, &system.state, goals, alive)?;
@@ -1775,7 +1824,7 @@ fn merged(levels: Vec<(Plan, Outcome)>, cells: &Cells, split_on: &[String]) -> O
         plan.cases.iter().find(|c| c.process == process).is_none_or(|c| cells.get(&c.unit).map_or(c.cell.is_empty(), |all| all.contains(&c.cell)))
     };
     let mut claims: Vec<(String, u32, bool, Fate)> = levels[0].1.claims.iter().map(|(n, l, lemma, _)| (n.clone(), *l, *lemma, Fate::Proved)).collect();
-    let mut out = Outcome { claims: Vec::new(), covers: Vec::new(), panics: Vec::new(), overflows: Vec::new(), unknown_panics: Vec::new(), unknown_overflows: Vec::new(), settled: true, notes: Vec::new(), gave_up: Vec::new(), largest_giveup: None };
+    let mut out = Outcome { limits: Limits::default(), claims: Vec::new(), covers: Vec::new(), panics: Vec::new(), overflows: Vec::new(), unknown_panics: Vec::new(), unknown_overflows: Vec::new(), settled: true, notes: Vec::new(), gave_up: Vec::new(), largest_giveup: None };
     let mut names: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
     let mut still: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (plan, o) in &levels {
@@ -1812,6 +1861,7 @@ fn merged(levels: Vec<(Plan, Outcome)>, cells: &Cells, split_on: &[String]) -> O
                 (before, Fate::Proved) => before,
             };
         }
+        out.limits.join(o.limits);
         out.covers.extend(o.covers);
         out.panics.extend(o.panics);
         out.overflows.extend(o.overflows);
