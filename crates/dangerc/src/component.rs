@@ -564,7 +564,7 @@ fn own(c: &Component, tokens: &[Token]) -> Result<String> {
         out.push_str(&domain_claim(&format!("{}_domain_{}", c.name, w.name), w, &ty(w)?.ty).unwrap_or_default());
     }
     let unchanged: Vec<String> = c.owns.iter().map(|w| Ok(format!("{}(old({}), {})", same(&ty(w)?.ty), w.name, w.name))).collect::<Result<_>>()?;
-    let names: Vec<String> = procs(tokens).into_iter().map(|(n, _)| n).collect();
+    let names: Vec<String> = top_items(tokens).into_iter().filter(|i| matches!(i.keyword.as_str(), "proc" | "machine")).map(|i| i.name).collect();
     for rule in &c.guarantees {
         if rule.leads() {
             if let Some(t) = rule.expr.iter().find(|t| t.is_ident() && names.contains(&t.text)) {
