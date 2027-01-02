@@ -895,6 +895,35 @@ fn a_struct_from_foreign_code_is_laid_out_in_every_build() {
 }
 
 /// A table that the compiler computes is kept for as long as all that it is made of is the same.
+/// The length of an array in a struct is part of its type. Lent as a struct that ends in a slice, it had no
+/// length, and its elements were read as the slice's address and length.
+#[test]
+fn an_array_in_a_struct_is_never_read_as_a_slice() {
+    if !cfg!(unix) || !has_local_rattle_toolchain() {
+        return;
+    }
+    let dir = temp_dir();
+    let target = dir.join("t");
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"tails\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n").unwrap();
+    let fast = |main: &str| {
+        let row = "struct Row<T: ?Sized> { number: usize, seats: T }\nconst fn none() -> &'static mut [u64] { &mut [] }\n";
+        fs::write(dir.join("src/main.rs"), format!("{row}fn main() {{ {main} }}\n")).unwrap();
+        run_danger(&["fast"], &dir, &target, &[])
+    };
+    for lent in ["let lent: &Row<[u64]> = &row;", "let lent = unsafe { &*(&row as *const Row<[u64; 2]> as *const Row<[u64]>) };"] {
+        let out = fast(&format!("let row = Row {{ number: 1, seats: [7u64, 3] }}; {lent} println!(\"{{}} {{}}\", lent.number, lent.seats.len());"));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("a struct that ends in a slice"), "{lent}\n{said}");
+    }
+    let out = fast("let held = [7u64, 3]; let row = Row { number: 1, seats: &held[..] }; let lent: &Row<&[u64]> = &row; println!(\"{} {} {}\", lent.number, lent.seats.len(), none().len());");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ran = Command::new(String::from_utf8_lossy(&out.stdout).trim()).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "1 2 0\n");
+    let _ = run_danger(&["daemon", "stop"], &dir, &target, &[]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_computed_table_outlives_edits_of_other_code() {
     if !cfg!(unix) || !has_local_rattle_toolchain() {

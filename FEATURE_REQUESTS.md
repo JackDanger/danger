@@ -48,6 +48,13 @@ Where one does not hold yet, the gap is a request below.
 
 ### Superset of Rust and Rattle
 
+- **Structs of a program's own that end in a slice.** `&Row<[T; N]>` does not coerce to `&Row<[T]>`, for
+  `struct Row<T: ?Sized> { number: usize, seats: T }`, and `&Row { number, seats: *b"ab" }` is not a
+  `&Row<[u8]>`. The compiler refuses both, since it writes `Row<[T]>` and `Row<&[T]>` as one type and the
+  pointer has no length. Up to 0.3.2 it took the first and read the array as an address and a length. It still
+  does so for `N` = 0, which `ndarray` needs and never reads: `lent.seats.len()` is then a wrong number. Done
+  when the pointer is wide, as one to a struct that ends in a `dyn` is (`core/src/object/tail.rt`),
+  `rattle/rattle/tests/errors/missing/slice_tails.rs` builds, and so does a package that uses `bstr`.
 - **Build tokio 1.55.** `Pin::as_deref_mut` is now implemented across `core` and `alloc` (`89359d92b`),
   unblocking tokio 1.55.1; `scripts/test-hosted-panics.py` still pins 1.52.3. Done when that script is
   bumped and passes with the newest tokio.

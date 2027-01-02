@@ -5,7 +5,7 @@ ghost { from RattleLemmas.Options use IfSome };
 
 use crate::checker::Checker;
 use crate::checker::unsized_ids;
-use crate::{Callee, Expr, ExprKind};
+use crate::{Callee, Error, Expr, ExprKind, Feature};
 use base::SmallVec;
 use types::{Access, Head, LangItem, Ty};
 
@@ -53,6 +53,36 @@ impl Checker<'_> {
         )
     }
 
+    /// Whether one is the other with a slice in place of an array whose length isn't known to be 0. A
+    /// pointer to the second has no length yet, and the field would be read as a slice's address and length.
+    pub(crate) fn loses_length(&mut self, pointee: Ty, target: Ty) -> bool
+        requires { HasTy self.old.cx pointee × HasTy self.old.cx target }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let (Head::Named(from_id), Head::Named(to_id)) = (self.head(pointee), self.head(target)) else {
+            return false;
+        };
+        if from_id != to_id || !self.cx.settings().unsized_syntax {
+            return false;
+        }
+        let Some(item) = self.cx.items().find_known(from_id) else {
+            return false;
+        };
+        let maybe_sized = item.generics().maybe_sized();
+        let from = SmallVec::from_slice(self.cx.children(pointee));
+        let to = SmallVec::from_slice(self.cx.children(target));
+        for index in 0..from.len().min(to.len()) {
+            if maybe_sized.contains(&(index as u32))
+                && self.head(from.as_slice()[index]) == Head::Array
+                && self.cx.as_slice(to.as_slice()[index]).is_some()
+            {
+                let length = self.cx.children(from.as_slice()[index])[1];
+                return self.head(length) != Head::Number(0);
+            }
+        }
+        false
+    }
+
     pub(super) fn coerce_slice_tail_ref(
         &mut self,
         expr: Expr,
@@ -81,6 +111,10 @@ impl Checker<'_> {
         let maybe_sized = item.generics().maybe_sized();
         if maybe_sized.is_empty() {
             return None;
+        }
+        if self.loses_length(pointee, target) {
+            let span = self.cx.span(expr);
+            return Some(self.reject(span, Error::Unsupported(Feature::SliceTail)));
         }
         let from_children = SmallVec::from_slice(self.cx.children(pointee));
         let to_children = SmallVec::from_slice(self.cx.children(target));
