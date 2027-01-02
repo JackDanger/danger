@@ -747,7 +747,7 @@ impl Host {
                                 format!("let mut {name}: bool = false; lock __h = __host {{ {name} = __host_submit(&mut *__h, {w}, {q}, {entry}); }}")
                             }
                             None => format!(
-                                "let mut __sub{n}: bool = false; lock __h = __host {{ __sub{n} = __host_submit(&mut *__h, {w}, {q}, {entry}); }} assert!(__sub{n}, \"CANNOT_SCHEDULE_TASK: the queue of pool `{}` is full\");",
+                                "lock __h = __host {{ let __sub{n}: bool = __host_submit(&mut *__h, {w}, {q}, {entry}); assert!(__sub{n}, \"CANNOT_SCHEDULE_TASK: the queue of pool `{}` is full\"); }}",
                                 job.pool
                             ),
                         };
@@ -1125,7 +1125,7 @@ impl Host {
             self.me.replace(self.host_word(&format!("({before}) + __i")));
             out.extend(toks(
                 &format!(
-                    "proc {0}_worker[__i in 0..({1})] daemon {{ loop {{ let mut __job: u64 = 0; lock __hw = __host until __host_job_ready(&*__hw, {w}, ({1}) as u64) {{ __job = __host_job_take(&mut *__hw, {w}, {q}); }} let __arg: u64 = __job >> 8;",
+                    "proc {0}_worker[__i in 0..({1})] daemon {{ let mut __busy: bool = false; loop {{ let mut __job: u64 = 0; lock __hw = __host until __host_job_ready(&*__hw, {w}, ({1}) as u64) {{ __job = __host_job_take(&mut *__hw, {w}, {q}); __busy = true; }} let __arg: u64 = __job >> 8;",
                     pool.name,
                     text(&pool.threads)
                 ),
@@ -1142,7 +1142,22 @@ impl Host {
                 out.extend(self.rewrite(&job.body, 0)?);
                 out.extend(toks("}", job.line));
             }
-            out.extend(toks(&format!("lock __h = __host {{ __host_job_end(&mut *__h, {w}); }} }} }}"), pool.line));
+            out.extend(toks(&format!("lock __h = __host {{ __host_job_end(&mut *__h, {w}); __busy = false; }} }} }}"), pool.line));
+            // What the pool's words hold, proved with the model, so that a claim about jobs need
+            // not state the host's own accounting: the threads in use and the running jobs are the
+            // workers that hold a job, and the queue's head and length fit in the queue.
+            let threads = text(&pool.threads);
+            let mut facts = format!(
+                "lemma {0}_busy_counted: __host[{w}] == (0..({threads})).filter(|i| {0}_worker[*i].__busy).count() as u64 && __host[{w} + 1] == __host[{w}];\n",
+                pool.name
+            );
+            if q != "0" {
+                facts.push_str(&format!(
+                    "lemma {0}_queue_fits: (__host[{w} + 2] & 4294967295) <= ({q}) as u64 && (__host[{w} + 2] >> 32) < ({q}) as u64;\n",
+                    pool.name
+                ));
+            }
+            out.extend(toks(&facts, pool.line));
         }
         for (e, events) in self.events.iter().enumerate() {
             let w = self.events_word(e);

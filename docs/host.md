@@ -334,6 +334,15 @@ rejected: `submit JOB(e);` breaks an assertion named `CANNOT_SCHEDULE_TASK`, and
 until no job is queued and none runs. A worker takes jobs in the order they were queued. A job's
 argument is one integer, `x: u64` or a smaller unsigned type.
 
+The pool's workers are `NAME_worker[0..T]`, interchangeable in `danger check`, and `T` may be a param.
+The compiler states the pool's own accounting as two lemmas that `danger prove` proves with the model:
+`NAME_busy_counted`, that the threads in use are the workers that hold a job, and `NAME_queue_fits`,
+that the queue's length and head fit in it. So a claim about what jobs do, such as a semaphore's
+lanes that jobs take (`*lanes <= LANES`), is proved for every `T` with no lemma of the host's words
+(`tests/fixtures/host_exec/pool_lanes.dg`). A claim that counts what jobs hold still needs its own
+count, as any process set does (formal-induction.md). A `submit` that must not be rejected asserts it
+in the step that queues the job, so a `panic` left open shows the queue as the submit found it.
+
 ## Callbacks from a foreign thread
 
 `events NAME capacity C;` is a thread that the model does not own, such as Keeper's event thread.

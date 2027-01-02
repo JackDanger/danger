@@ -273,6 +273,16 @@ fn prove_reads_the_host_forms_and_proves_a_lost_wakeup_away() {
 }
 
 #[test]
+fn a_pools_accounting_is_proved_with_the_model_for_every_number_of_threads() {
+    expectations_hold("pool_lanes.dg");
+    let file = scratch("pool_lanes.dg", &std::fs::read_to_string(fixture("pool_lanes.dg")).unwrap());
+    let (_, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+    for claim in ["lemma `work_busy_counted`", "lemma `work_queue_fits`", "invariant `loss_releases`"] {
+        assert!(text.contains(&format!("{claim}: proved for runs of every length and every LANES, T,")), "{claim}: {text}");
+    }
+}
+
+#[test]
 fn prove_counts_ticks_only_when_every_fair_process_waits() {
     // Time passes only when the rest wait, so the busy process's three steps come first, for every
     // SLEEP of at least one tick.

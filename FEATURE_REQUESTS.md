@@ -365,9 +365,16 @@ Where one does not hold yet, the gap is a request below.
   component, and only safety carries over (the summary is `unfair`, so liveness and `deadlock` are not
   judged through it). Done when a lock or an array can be owned, components nest, and a `guarantee` can
   promise progress (`leads_to`) that the larger model's liveness claims may use.
-- **Pool jobs count in a lane's accounting.** `loss_releases` proves in a model whose work runs on named
-  procs, and not once the same work is submitted as jobs to a thread pool: the prover loses which job holds
-  which lane. Done when a job's acquires are tied to the job, as a proc's are, and the claim proves with jobs.
+- **Pool jobs count in a lane's accounting: what is left.** The pool's accounting is now proved with the
+  model (`POOL_busy_counted`, `POOL_queue_fits`, docs/host.md#thread-pools), and `*lanes <= LANES` proves for
+  every `T` and `LANES` when jobs take the lanes (`tests/fixtures/host_exec/pool_lanes.dg`). Still open:
+  (1) a job's argument is any value of its type in an induction, since nothing says what the queue's
+  entries hold, so `fetch x += n` in a job leaves `overflow` open; (2) a `submit` that must not be rejected
+  leaves `panic` open unless a lemma bounds `POOL.queued()` by the submits so far, which takes a position
+  for each step of the lowered `lock`; (3) a lemma that counts the workers at a position inside an
+  `acquire` in a job proves only at the model's `T` (`using` in that fixture, removed). Done when the pool
+  lemmas say which arguments are queued, `POOL.submitted()` counts submits, and a count of job positions
+  proves for every `T`.
 
 ### Records and lints
 
@@ -397,8 +404,9 @@ Where one does not hold yet, the gap is a request below.
   induction over the shape), so that the production shape is no separate splice. A downstream
   engine models its merge pool as a fixed 2 threads: a `usize` param for the pool's size broke
   every host prove, and 3 threads made one model 7 times larger, enough that a planted bug got
-  past the search. Done also when a pool, a worker set or a partition set is a param of any size,
-  processes of one proc are interchangeable (symmetry reduction in `check`), and `prove` covers them all.
+  past the search. A pool's size may now be a param: its workers are interchangeable in `check`, and its
+  accounting proves for every size (docs/host.md#thread-pools). Done also when a worker set or a
+  partition set of any size proves its loop claims the same way.
 ### Specs of a whole system
 
 Requests from a downstream storage engine whose concurrency, retention and cost rules are written in
