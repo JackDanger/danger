@@ -9,7 +9,7 @@
 //! `aux let __told_CV` of each thread that notifies says that it has passed its last notify. A thread
 //! that notifies in a loop without an end, as a worker, a task or an events thread may, never passes its
 //! last notify, and counts unless it sleeps on `CV` itself: then the stall may be all that is left, and
-//! `Discipline::unheard` says so.
+//! `Discipline::unheard` leaves the claim undecided.
 //!
 //! All this is only for a program in which some process may go on for ever. In any other, each run comes
 //! to rest, and the stall sees every lost wakeup.
@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::host::ASKED;
 use crate::ast::{walk, Proc, Program, Rhs, Stmt, StmtKind, Tokens};
 use crate::diag::Result;
+use crate::discipline::Unheard;
 use crate::lexer::{render, Kind, Token};
 use crate::sugar::{matching_close, quantify, split_top, toks};
 
@@ -211,8 +212,8 @@ fn clean(body: &mut Vec<Stmt>) {
 }
 
 /// Adds to each `CV_lost_wakeup` what can be judged without a stall, and returns each condition
-/// variable of which too little can where some process may go on for ever, with the line and why.
-pub(super) fn judge(program: &mut Program) -> Result<Vec<(u32, String)>> {
+/// variable's claim of which too little can where some process may go on for ever.
+pub(super) fn judge(program: &mut Program) -> Result<Vec<Unheard>> {
     let mut names = BTreeMap::new();
     let all: Vec<Site> = program.procs.iter().enumerate().flat_map(|(k, p)| sites(p, k, &mut names)).collect();
     program.procs.iter_mut().for_each(|p| clean(&mut p.body));
@@ -253,8 +254,17 @@ pub(super) fn judge(program: &mut Program) -> Result<Vec<(u32, String)>> {
             rest.push(of_set(proc, false, &may.join(" && ")));
         }
         if !known || always.is_some() {
-            let who = always.map_or_else(|| "its condition takes steps of its own".to_owned(), |p| format!("`{p}` may always notify `{name}` once more"));
-            left.push((line, format!("`{claim}`: {who}, and `{forever}` may go on for ever. Where it does, a run need not show that a wakeup of `{name}` is lost: the claim sees it where a run comes to rest")));
+            let turns = always.as_ref() == Some(&forever);
+            let (who, step) = always.map_or_else(
+                || ("a condition that `wait`s for it does more than a claim can read".to_owned(), String::new()),
+                |p| (format!("`{p}` notifies it in a loop without an end"), format!("give `{p}` a last notify of `{name}`, in a loop that ends, or ")),
+            );
+            let goes = if turns { "which may go on for ever".to_owned() } else { format!("and `{forever}` may go on for ever") };
+            left.push(Unheard {
+                why: format!("a wakeup of `{name}` may be lost where no run shows it: {who}, {goes}, so that no run need come to rest"),
+                next: format!("{step}write `accept {claim}: \"REASON\";`, which leaves a lost wakeup of `{name}` unseen"),
+                claim: claim.clone(),
+            });
         }
         if !known {
             continue;

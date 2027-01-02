@@ -585,6 +585,10 @@ fn a_lost_wakeup_is_seen_beside_a_process_that_never_stops() {
                 let (code, text) = run(&["check", file.to_str().unwrap()]);
                 assert_eq!(text.contains(&format!("INVARIANT VIOLATED: `{claim}`")), broken, "{name} {k} {broken}: {text}");
                 assert_eq!(code, i32::from(broken), "{name} {k} {broken}: {text}");
+                if name == "gate" && !broken {
+                    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+                    assert_eq!(code, 0, "{name} {k}: {text}");
+                }
                 if broken {
                     let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
                     assert_ne!(code, 0, "{name} {k}: {text}");
@@ -628,5 +632,51 @@ fn a_job_a_task_or_a_callback_that_never_ends_is_a_deadlock() {
         let file = scratch(name, source);
         let (code, text) = run(&["check", file.to_str().unwrap()]);
         assert_eq!(code, 0, "{name}: {text}");
+    }
+}
+
+#[test]
+fn a_lost_wakeup_that_a_loop_of_notifies_hides_is_undecided() {
+    // `pinger` never tells of `n`, but its loop has no last notify, and `bg` keeps every run from its rest.
+    let model = |setter: &str, pinger: &str, bg: &str, more: &str| {
+        format!(
+            "condvar c;\nshared y: u64 = 0;\nshared n: Mutex<u64> level 10 = 0;\nshared q: Mutex<u64> level 20 = 0;\n{bg}\n\
+             proc setter {{ {setter} }}\n{pinger}\nproc waiter {{ lock g = n {{ wait c until *g > 0; }} }}\n{more}\n"
+        )
+    };
+    let (lost, told) = ("notify_all c; lock g = n { *g = 1; }", "lock g = n { *g = 1; } notify_all c;");
+    let endless = "proc pinger daemon { loop { lock g = q until *g > 0 { *g = 0; } notify_all c; } }";
+    let worker = "pool pinger threads 1 queue 1;\njob tell on pinger { notify_all c; }";
+    let (queued, early) = ("lock g = n { *g = 1; } submit tell();", "submit tell(); lock g = n { *g = 1; }");
+    let ends = "proc pinger { for k in 0u64..2 { notify_all c; } }";
+    let busy = "proc bg daemon { loop { store y = 1; } }";
+    let accept = "accept c_lost_wakeup: \"the pinger tells again\";";
+    let cases = [
+        ("lost", model(lost, endless, busy, ""), 2),
+        ("told", model(told, endless, busy, ""), 2),
+        ("accepted", model(told, endless, busy, accept), 0),
+        ("last", model(told, ends, busy, ""), 0),
+        // A loop that waits at each turn may go on, too, as far as its text says.
+        ("turns", model(told, endless, "", ""), 2),
+        ("worker", model(queued, worker, busy, ""), 2),
+        // Workers alone come to rest, and then the stall sees all.
+        ("rest", model(queued, worker, "", ""), 0),
+        ("rest_lost", model(early, worker, "", ""), 1),
+    ];
+    for (name, source, check) in cases {
+        let file = scratch(&format!("notifies_for_ever_{name}.dg"), &source);
+        let path = file.to_str().unwrap();
+        let (code, text) = run(&["check", path]);
+        assert_eq!(code, check, "{name}: {text}");
+        let settled = text.contains("ok        c_lost_wakeup");
+        assert_eq!(settled, matches!(name, "last" | "rest"), "{name}: {text}");
+        if check == 2 {
+            let (who, goes) = match name {
+                "turns" => ("pinger", "which may go on for ever"),
+                "worker" => ("pinger_worker", "and `bg` may go on for ever"),
+                _ => ("pinger", "and `bg` may go on for ever"),
+            };
+            assert!(text.contains(&format!("`{who}` notifies it in a loop without an end, {goes}")), "{name}: {text}");
+        }
     }
 }

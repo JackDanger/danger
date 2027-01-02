@@ -304,8 +304,11 @@ back, with no notify after it, breaks the claim.
 
 What is left: a thread that notifies `NAME` in a loop without an end, such as a worker whose jobs notify,
 has no last notify. A wakeup that is lost beside it is seen only where a run comes to rest, or while it
-sleeps on `NAME`. `danger` says so with a note that names the condition variable and the process that may
-go on.
+sleeps on `NAME`. So where no run breaks `NAME_lost_wakeup`, `check` and `prove` leave it undecided, and the
+reason names the condition variable, the thread that notifies for ever and the process that may go on. A
+loop that waits for a lock at each turn counts as one that may go on. The claim is also undecided for a `COND`
+that does more than a claim can read. Give the thread a last notify, in a loop that ends, or write
+`accept NAME_lost_wakeup: "REASON";`, which leaves a lost wakeup of `NAME` unseen.
 
 ### Spurious wakeups
 

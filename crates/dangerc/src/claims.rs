@@ -982,6 +982,8 @@ pub(crate) struct Report {
     specs: Vec<(String, Vec<String>)>,
     /// The claims that this selection of variants does not make.
     off: BTreeSet<String>,
+    /// The claims that no answer settles, though a run may break them.
+    unheard: Vec<crate::discipline::Unheard>,
     /// Faults in how the model is written, each with its line, that break no claim by themselves.
     warnings: Vec<(u32, String)>,
 }
@@ -1005,6 +1007,7 @@ impl Report {
         report.specs = program.specs.iter().map(|s| (s.name.clone(), claims(s))).filter(|(_, all)| !all.is_empty()).collect();
         if spec.is_none() {
             report.warnings = crate::apart::warnings(program);
+            report.unheard.clone_from(&program.discipline.unheard);
         }
         if spec.is_none() {
             let off = program.invariants.iter().chain(&program.transitions).filter(|c| !c.claimed(variants));
@@ -1026,9 +1029,18 @@ impl Report {
         report
     }
 
-    fn add(&mut self, claim: Claim) {
+    fn add(&mut self, mut claim: Claim) {
         if self.off.contains(&claim.id) && !matches!(claim.status, Status::Broken { .. }) {
             return;
+        }
+        if let Some(limit) = self.unheard.iter().find(|u| u.claim == claim.id) {
+            let declined = claim.reason.starts_with(&limit.why);
+            if declined || matches!(claim.status, Status::Proved { .. } | Status::Checked { .. }) {
+                (claim.status, claim.reason) = (Status::Unchecked, limit.why.clone());
+            }
+            if matches!(claim.status, Status::Unchecked | Status::Unproved { elsewhere: false, .. }) && claim.reason != UNANSWERED {
+                claim.next.clone_from(&limit.next);
+            }
         }
         if !self.order.contains(&claim.id) {
             self.order.push(claim.id.clone());
