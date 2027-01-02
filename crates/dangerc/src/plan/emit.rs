@@ -29,8 +29,8 @@ pub(super) fn runtime_source(m: &Module) -> Result<String, String> {
         )
         .unwrap();
         match policy {
-            Policy::Flags(count, clauses) => {
-                for i in 0..*count {
+            Policy::Flags(names, clauses) => {
+                for i in 0..names.len() {
                     write!(source, "_a{i}:bool,").unwrap();
                 }
                 source.push_str(") -> bool { ");
@@ -63,4 +63,162 @@ pub(super) fn runtime_source(m: &Module) -> Result<String, String> {
         source.push_str(" }\n");
     }
     Ok(source)
+}
+
+/// How many flags a policy may take for `--emit-tests` to try every input: 2^12 rows.
+const EVERY_INPUT_UP_TO: usize = 12;
+
+/// `--emit-tests cpp|rust`: a test of each policy that `--emit-runtime` exports, in the host's language.
+pub(super) fn tests(m: &Module, lang: &str) -> Result<ExitCode, String> {
+    print!("{}", tests_source(m, lang)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The inputs of a flag policy that a test tries: every one up to [`EVERY_INPUT_UP_TO`] flags. Past
+/// that, a covering set: all false and all true, each flag flipped from both, and for each clause the
+/// inputs that make only its terms true, with the rest false and then true.
+fn flag_rows(count: usize, clauses: &[Vec<(usize, bool)>]) -> Vec<Vec<bool>> {
+    if count <= EVERY_INPUT_UP_TO {
+        return (0..1u32 << count).map(|bits| (0..count).map(|i| bits >> i & 1 == 1).collect()).collect();
+    }
+    let mut rows: Vec<Vec<bool>> = Vec::new();
+    for base in [false, true] {
+        rows.push(vec![base; count]);
+        for i in 0..count {
+            let mut row = vec![base; count];
+            row[i] = !base;
+            rows.push(row);
+        }
+        for terms in clauses {
+            let mut row = vec![base; count];
+            for &(index, negated) in terms {
+                row[index] = !negated;
+            }
+            rows.push(row);
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    rows.retain(|r| seen.insert(r.clone()));
+    rows
+}
+
+/// The model's value of a flag policy at one input.
+fn flags_value(clauses: &[Vec<(usize, bool)>], row: &[bool]) -> bool {
+    clauses.iter().any(|terms| terms.iter().all(|&(index, negated)| row[index] != negated))
+}
+
+/// The tags a test tries: each tag, which the policy accepts, and near misses, which it does not
+/// unless they are tags too: the empty tag, each tag with a byte more and with its last byte less.
+fn tag_rows(tags: &std::collections::BTreeSet<String>) -> Vec<(String, bool)> {
+    let mut all: std::collections::BTreeSet<String> = tags.clone();
+    all.insert(String::new());
+    for tag in tags {
+        all.insert(format!("{tag}x"));
+        let mut less = tag.clone();
+        less.pop();
+        all.insert(less);
+    }
+    all.into_iter().map(|t| {
+        let hit = tags.contains(&t);
+        (t, hit)
+    }).collect()
+}
+
+/// A C or Rust string literal of `text`, escaping what is not printable ASCII.
+fn literal(text: &str) -> String {
+    let mut out = String::from("\"");
+    for b in text.bytes() {
+        match b {
+            b'"' | b'\\' => write!(out, "\\{}", b as char).unwrap(),
+            0x20..=0x7e => out.push(b as char),
+            _ => write!(out, "\\x{b:02x}").unwrap(),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub(super) fn tests_source(m: &Module, lang: &str) -> Result<String, String> {
+    use super::parse::Policy;
+    let cpp = match lang {
+        "cpp" | "c++" => true,
+        "rust" => false,
+        other => return Err(format!("--emit-tests takes cpp or rust, not `{other}`")),
+    };
+    if m.policies.is_empty() {
+        return Err("--emit-tests: the executor declares no `policy`, so there is nothing to test".into());
+    }
+    let mut s = String::new();
+    if cpp {
+        s.push_str("// Written by `danger plan --emit-tests cpp`: each policy's value at each input, from the model.\n");
+        s.push_str("// Link with the runtime of `danger plan --emit-runtime`. danger_policy_tests() prints each input\n");
+        s.push_str("// whose value differs and returns how many did; main() runs it unless DANGER_POLICY_TESTS_NO_MAIN.\n");
+        s.push_str("#include <cstddef>\n#include <cstdio>\n#include <cstring>\n\nextern \"C\" {\n");
+        for (name, policy) in &m.policies {
+            match policy {
+                Policy::Flags(names, _) => writeln!(s, "bool danger_policy_{name}({});", vec!["bool"; names.len()].join(", ")).unwrap(),
+                Policy::Tags(_) => writeln!(s, "bool danger_policy_{name}(const char *, size_t);").unwrap(),
+            }
+        }
+        s.push_str("}\n\nint danger_policy_tests()\n{\n    int failed = 0;\n");
+    } else {
+        s.push_str("// Written by `danger plan --emit-tests rust`: each policy's value at each input, from the model.\n");
+        s.push_str("// Append it to the source of `danger plan --emit-runtime` and run `rustc --test`.\n");
+        s.push_str("#[cfg(test)]\nmod danger_policy_tests {\n    use super::*;\n");
+    }
+    for (name, policy) in &m.policies {
+        match policy {
+            Policy::Flags(names, clauses) => {
+                let rows = flag_rows(names.len(), clauses);
+                let every = names.len() <= EVERY_INPUT_UP_TO;
+                let what = if every { "every input" } else { "a covering set of inputs" };
+                let row_text = |row: &[bool]| row.iter().map(|b| b.to_string()).collect::<Vec<_>>();
+                if cpp {
+                    writeln!(s, "    // {name}({}): {what}, {} rows.", names.join(", "), rows.len()).unwrap();
+                    writeln!(s, "    static const bool {name}_rows[][{}] = {{", names.len() + 1).unwrap();
+                    for row in &rows {
+                        writeln!(s, "        {{{}, {}}},", row_text(row).join(", "), flags_value(clauses, row)).unwrap();
+                    }
+                    s.push_str("    };\n");
+                    writeln!(s, "    for (const auto & r : {name}_rows)\n        if (danger_policy_{name}({}) != r[{}])\n        {{", (0..names.len()).map(|i| format!("r[{i}]")).collect::<Vec<_>>().join(", "), names.len()).unwrap();
+                    let fmt: Vec<String> = names.iter().map(|n| format!("{n}=%d")).collect();
+                    let vals: Vec<String> = (0..names.len()).map(|i| format!("int(r[{i}])")).collect();
+                    writeln!(s, "            std::fprintf(stderr, \"{name}({}): the model says %d\\n\", {}, int(r[{}]));\n            ++failed;\n        }}", fmt.join(", "), vals.join(", "), names.len()).unwrap();
+                } else {
+                    writeln!(s, "    /// {name}({}): {what}, {} rows.\n    #[test]\n    fn {name}_agrees_with_the_model() {{", names.join(", "), rows.len()).unwrap();
+                    writeln!(s, "        let rows: &[([bool; {}], bool)] = &[", names.len()).unwrap();
+                    for row in &rows {
+                        writeln!(s, "            ([{}], {}),", row_text(row).join(", "), flags_value(clauses, row)).unwrap();
+                    }
+                    s.push_str("        ];\n        for (r, want) in rows {\n");
+                    let args: Vec<String> = (0..names.len()).map(|i| format!("r[{i}]")).collect();
+                    writeln!(s, "            assert_eq!(unsafe {{ danger_policy_{name}({}) }}, *want, \"{name}({}) = {{:?}}\", r);\n        }}\n    }}", args.join(", "), names.join(", ")).unwrap();
+                }
+            }
+            Policy::Tags(tags) => {
+                let rows = tag_rows(tags);
+                if cpp {
+                    writeln!(s, "    // {name}: each tag and its near misses, {} rows.", rows.len()).unwrap();
+                    writeln!(s, "    static const struct {{ const char * tag; bool want; }} {name}_rows[] = {{").unwrap();
+                    for (tag, want) in &rows {
+                        writeln!(s, "        {{{}, {want}}},", literal(tag)).unwrap();
+                    }
+                    s.push_str("    };\n");
+                    writeln!(s, "    for (const auto & r : {name}_rows)\n        if (danger_policy_{name}(r.tag, std::strlen(r.tag)) != r.want)\n        {{\n            std::fprintf(stderr, \"{name}(\\\"%s\\\"): the model says %d\\n\", r.tag, int(r.want));\n            ++failed;\n        }}").unwrap();
+                } else {
+                    writeln!(s, "    /// {name}: each tag and its near misses, {} rows.\n    #[test]\n    fn {name}_agrees_with_the_model() {{\n        let rows: &[(&str, bool)] = &[", rows.len()).unwrap();
+                    for (tag, want) in &rows {
+                        writeln!(s, "            ({}, {want}),", literal(tag)).unwrap();
+                    }
+                    writeln!(s, "        ];\n        for (tag, want) in rows {{\n            assert_eq!(unsafe {{ danger_policy_{name}(tag.as_ptr(), tag.len()) }}, *want, \"{name}({{:?}})\", tag);\n        }}\n    }}").unwrap();
+                }
+            }
+        }
+    }
+    if cpp {
+        s.push_str("    return failed;\n}\n\n#ifndef DANGER_POLICY_TESTS_NO_MAIN\nint main()\n{\n    int failed = danger_policy_tests();\n    if (failed == 0)\n        std::puts(\"every policy agrees with the model\");\n    return failed == 0 ? 0 : 1;\n}\n#endif\n");
+    } else {
+        s.push_str("}\n");
+    }
+    Ok(s)
 }

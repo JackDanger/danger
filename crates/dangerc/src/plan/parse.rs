@@ -39,8 +39,8 @@ pub(super) struct Claim {
 }
 
 pub(super) enum Policy {
-    // Arity and disjunction of conjunctions of (argument index, negated).
-    Flags(usize, Vec<Vec<(usize, bool)>>),
+    // Argument names in order, and a disjunction of conjunctions of (argument index, negated).
+    Flags(Vec<String>, Vec<Vec<(usize, bool)>>),
     Tags(BTreeSet<String>),
 }
 
@@ -468,7 +468,9 @@ impl<'a> Parser<'a> {
             }
             clauses.push(terms);
             if !self.take("or") {
-                return Ok(Policy::Flags(args.len(), clauses));
+                let mut names: Vec<(usize, String)> = args.into_iter().map(|(name, index)| (index, name)).collect();
+                names.sort();
+                return Ok(Policy::Flags(names.into_iter().map(|(_, name)| name).collect(), clauses));
             }
         }
     }

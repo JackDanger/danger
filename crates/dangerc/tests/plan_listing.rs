@@ -975,6 +975,37 @@ int main() {
     );
 }
 
+/// `--emit-tests cpp|rust`: each policy's value at every input, from the model, agrees with the
+/// runtime's; and a runtime that answers otherwise fails the test.
+#[test]
+#[cfg(target_os = "linux")]
+fn policy_tests_in_cpp_and_rust_agree_with_the_runtime() {
+    let t = Test::new("policytests");
+    let with_policy = |p| EXECUTOR.replace("executor Store {", &format!("executor Store {{ {p}"));
+    t.write("executor.dg", &with_policy(r#"policy test(a,b,c) = !a or b and c; policy tag = "x" or "a b";"#));
+    let runtime = t.run(&["--emit-runtime"], 0, "danger_plan_next");
+    let rust = t.run(&["--emit-tests", "rust"], 0, "fn test_agrees_with_the_model");
+    assert!(rust.contains("([true, false, false], false)") && rust.contains("(\"a b\", true)") && rust.contains("(\"xx\", false)"), "{rust}");
+    let cpp = t.run(&["--emit-tests", "cpp"], 0, "int danger_policy_tests()");
+    t.write("all.rs", &format!("{runtime}\n{rust}"));
+    t.write("policies.cpp", &cpp);
+    let build = |bin: &str, args: &[&str]| assert!(Command::new(bin).args(args).current_dir(&t.0).status().unwrap().success(), "{bin} {args:?}");
+    build("rustc", &["--edition=2021", "--test", "-o", "rust_tests", "all.rs"]);
+    assert!(Command::new(t.0.join("rust_tests")).output().unwrap().status.success());
+    t.write("runtime.rs", &runtime);
+    build("rustc", &["--edition=2021", "--crate-type=staticlib", "-Cpanic=abort", "-o", "libruntime.a", "runtime.rs"]);
+    build("c++", &["-std=c++17", "policies.cpp", "-L.", "-lruntime", "-pthread", "-ldl", "-o", "policies"]);
+    let out = Command::new(t.0.join("policies")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // A runtime whose policy answers otherwise at one input fails the C++ test there.
+    t.write("runtime.rs", &runtime.replace("!_a0 || _a1 && _a2", "!_a0 || _a1"));
+    build("rustc", &["--edition=2021", "--crate-type=staticlib", "-Cpanic=abort", "-o", "libruntime.a", "runtime.rs"]);
+    build("c++", &["-std=c++17", "policies.cpp", "-L.", "-lruntime", "-pthread", "-ldl", "-o", "policies"]);
+    let out = Command::new(t.0.join("policies")).output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("test(a=1, b=1, c=0): the model says 0"), "{}", String::from_utf8_lossy(&out.stderr));
+    t.run(&["--emit-tests", "go"], 4, "cpp or rust");
+}
+
 /// `--emit-runtime --emit staticlib`: the same runtime as a freestanding object, which a C host links
 /// with `cc` alone, giving it an allocator; its run passes the checker as the Rust build's does.
 #[test]

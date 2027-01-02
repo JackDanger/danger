@@ -25,6 +25,7 @@ pub(crate) const HELP: &str = "Check a closed executor and print its concrete ef
 Usage: danger plan FILE.dg [--json] [--prove] [--all-n] [--bind VALUE ARGS] [--trace VALUE FILE [--statement ID]] [--shared FILE]
        danger plan FILE.dg --emit-runtime
        danger plan FILE.dg --emit-runtime --emit obj|staticlib -o OUT [--target ARCH]
+       danger plan FILE.dg --emit-tests cpp|rust
 
 Each gate checks exact work by resource, critical depth and utilization.
 --prove proves work, critical depth, edge validity, paired dependencies, and
@@ -40,6 +41,9 @@ executor's `share lane`: each against its plan, all within the shared lanes.
 --emit obj|staticlib with -o OUT compiles that runtime into a freestanding
 object or archive for Linux (--target x86_64 or aarch64, which carries BTI
 and PAC), with OUT.h; the host gives it danger_plan_alloc and danger_plan_free.
+--emit-tests cpp|rust prints a test of each `policy` the runtime exports: its
+value from the model at every input (a covering set past 12 flags), for C++ or
+for `rustc --test` with the runtime's source.
 See docs/plans.md for event and runtime formats.";
 
 fn inventory(root: &Path) -> Result<BTreeSet<String>, String> {
@@ -481,6 +485,7 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     let mut output: Option<std::path::PathBuf> = None;
     let mut target: Option<crate::backend::Target> = None;
     let mut verbose = false;
+    let mut emit_tests: Option<&str> = None;
     let mut all_n = false;
     let mut prove = false;
     let mut shared = None;
@@ -491,6 +496,7 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
             "--all-n" if !all_n => all_n = true,
             "--statement" if statement.is_none() => statement = Some(args.next().ok_or(HELP)?),
             "--emit-runtime" if !emit => emit = true,
+            "--emit-tests" if emit_tests.is_none() => emit_tests = Some(args.next().ok_or(HELP)?),
             "--emit" if native.is_none() => native = Some(crate::cabi::Emit::parse(args.next().ok_or(HELP)?)?),
             "-o" | "--output" if output.is_none() => output = Some(args.next().ok_or(HELP)?.into()),
             "--target" if target.is_none() => target = Some(crate::backend::Target::parse(args.next().ok_or(HELP)?)?),
@@ -522,6 +528,12 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
         return Err("--emit, -o and --target go together with --emit-runtime: danger plan FILE.dg --emit-runtime --emit obj|staticlib -o OUT".into());
     }
     let m = Module::load(Path::new(file))?;
+    if let Some(lang) = emit_tests {
+        if emit || prove || bind.is_some() || trace.is_some() || shared.is_some() {
+            return Err("--emit-tests goes alone: danger plan FILE.dg --emit-tests cpp|rust".into());
+        }
+        return emit::tests(&m, lang);
+    }
     let proof_state = if prove {
         Some(prove::prove_module(&m)?)
     } else {

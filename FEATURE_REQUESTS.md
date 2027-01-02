@@ -446,11 +446,10 @@ agents now do by hand.
 - **An effect argument of any type.** An emitted effect records `bool` and `u8` .. `u64` arguments and refuses
   the others (an array, a struct). Done when it records them in the JSON the model's type has, as `danger
   replay` reads values.
-- **Exhaustive tests of a decision from its table.** A plan's decision over a finite domain
-  (`gc_attempt(listed, garbage, stale, due, own_sync, background)`) is emitted as a runtime function,
-  and its C++ test of every input was written by hand. Done when `danger plan --emit-tests` writes a
-  test, in the host's language, of every input the domain has (or of a covering set, when the domain is
-  large), each checked against the model's value.
+- **Exhaustive tests of a decision that is not a `policy`.** `danger plan --emit-tests cpp|rust`
+  (docs/plans.md#executor-policies) tests each `policy` at every input. A decision over integers or an
+  enum (a step function's `match`, a `fn` of the model that the runtime exports) has no such test.
+  Done when each exported decision over a finite domain gets one, with a covering set past a size.
 - **A runtime monitor for each cost claim.** A claim such as "at most one sync per partition per installed view"
   is proved in the model. In a benchmark it is checked only by reading a CPU profile. Done when the runtime
   that `--emit-runtime` writes counts what each cost claim bounds, exposes the counts to the host, and a

@@ -404,6 +404,19 @@ quoted strings. Supply a readable slice for the call (null only at zero length).
 Neither form needs a handle or allocates. The host supplies facts and clocks;
 the predicates neither advance a listing nor enter its trace or cost proof.
 
+`danger plan executor.dg --emit-tests cpp` (or `rust`) writes a test of each policy: its value from
+the model at every input of its flags, or past 12 flags a covering set (all false, all true, each flag
+flipped from both, and each `and` clause alone), and for a tag policy each tag and its near misses
+(the empty tag, a byte more, a byte less). The C++ file declares the calls, and its
+`danger_policy_tests()` prints each input where the runtime differs and returns how many; its `main`
+runs it unless `DANGER_POLICY_TESTS_NO_MAIN` is defined. The Rust file is a `#[cfg(test)]` module to
+append to the `--emit-runtime` source for `rustc --test`.
+
+```sh
+danger plan executor.dg --emit-tests cpp > policies.cpp
+c++ -std=c++17 policies.cpp -L. -lruntime -o policies && ./policies
+```
+
 ### Generated runtime for C++
 
 ```sh
