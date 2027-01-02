@@ -144,6 +144,20 @@ fn splices_includes_inside_macro_rules_bodies() {
 }
 
 #[test]
+fn an_include_after_the_doc_of_its_file_is_of_items() {
+    let root = std::env::temp_dir().join(format!("danger-rewrite-doc-include-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("items.rs"), "#[inline]\npub fn nine() -> u8 { 9 }\n").unwrap();
+    std::fs::write(root.join("value.rs"), "1 + 2\n").unwrap();
+    let (scope, macros, mut expanders) = (Scope::default(), HashMap::new(), HashMap::new());
+    let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new(), expansion_cache: None };
+    let rewritten = rewriter.file("//! What the file is.\n//! It has more lines.\n\ninclude!(\"items.rs\");\nconst N: u8 = include!(\"value.rs\") * 3;\n", &root).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(!rewritten.contains("(#[inline]") && rewritten.contains("pub fn nine()"), "{rewritten}");
+    assert!(rewritten.contains("(1 + 2") && !rewritten.contains("include!"), "{rewritten}");
+}
+
+#[test]
 fn strips_proc_macro_extern_crate_and_use_reexports() {
     let mut scope = Scope::default();
     scope.reach.insert("serde_derive".to_string(), vec![(0, "serde_derive-1".to_string())]);

@@ -197,7 +197,7 @@ fn spliced_is_items(tokens: &Tokens) -> bool {
 /// Whether a call stands where a statement or an item may, so its output needs no brackets.
 fn is_statement(tokens: &Tokens, first: usize, open: usize, close: usize) -> bool {
     let before = first.checked_sub(1).and_then(|index| tokens.kind(index));
-    let starts = matches!(before, None | Some(Kind::Punct(b';')) | Some(Kind::Open(b'{')) | Some(Kind::Close(b'{')) | Some(Kind::Close(b'[')));
+    let starts = matches!(before, None | Some(Kind::InnerDoc | Kind::OuterDoc) | Some(Kind::Punct(b';')) | Some(Kind::Open(b'{')) | Some(Kind::Close(b'{')) | Some(Kind::Close(b'[')));
     let ends = tokens.kind(open) == Some(Kind::Open(b'{')) || tokens.is_punct(close + 1, b';') || close + 1 == tokens.len();
     starts && ends
 }
