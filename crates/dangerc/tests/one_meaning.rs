@@ -389,3 +389,23 @@ fn a_second_start_is_not_proved_to_be_safe() {
         assert!(code != 0 && !text.contains("`panic`: proved"), "{procs}\n{text}");
     }
 }
+
+/// Every form of a destructuring assignment changes the locals in the step that it is in.
+#[test]
+fn a_destructuring_assignment_is_seen_at_once() {
+    let dir = Dir::new("targets");
+    for assign in ["(a, b) = (5, 6);", "[a, b] = [5, 6];", "S { a, b } = S { a: 5, b: 6 };", "W(a, b) = W(5, 6);", "(v[0], b) = (5, 6); a = v[0];", "((a, _), b) = ((5, 7), 6);"] {
+        dir.write(
+            "m.dg",
+            &format!(
+                "#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]\nstruct S {{ a: u64, b: u64 }}\n#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]\nstruct W(u64, u64);\n\
+                 shared x: u64 = 0;\nproc p {{\n    let mut a: u64 = 1;\n    let mut b: u64 = 2;\n    let mut v: [u64; 2] = [1, 1];\n    {assign}\n    store x = a * 10 + b;\n}}\ninvariant stale: x != 56;\n"
+            ),
+        );
+        for checker in ["interpreted", "compiled"] {
+            let out = dir.command(&["check", "m.dg"]).env("DANGER_CHECKER", checker).output().unwrap();
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.code() == Some(1) && text.contains("VIOLATED: `stale`"), "{assign} {checker}\n{text}");
+        }
+    }
+}
