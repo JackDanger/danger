@@ -599,27 +599,37 @@ pub(crate) enum Called {
     Panicked(String),
 }
 
-/// Calls the function `name` of `source` (Rust that `danger emit --functions` writes, with
-/// `features` on) once for each row of `u64` arguments, and gives what each call returned, which
-/// must be a `u64` or a `bool` (as 0 or 1). The interpreter knows the Rust it knows; anything else
-/// is an error that says what it does not know.
-pub(crate) fn call_rows(source: &str, features: &[String], name: &str, rows: &[Vec<u64>]) -> Result<Vec<Called>, String> {
-    let loaded = load(source, features)?;
-    let Some(&k) = loaded.program.named.get(name) else { return Err(format!("no function `{name}`")) };
-    deep(|| {
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let mut machine = Machine::new(&loaded, None);
-            let args = row.iter().map(|&n| Value::Int(i128::from(n), Num::U64)).collect();
-            out.push(match machine.call(k, args) {
-                Ok(Value::Int(n, _)) => Called::Value(u64::try_from(n).map_err(|_| format!("`{name}` returned {n}, which is not a u64"))?),
-                Ok(Value::Bool(b)) => Called::Value(u64::from(b)),
-                Ok(_) => return Err(format!("`{name}` returned a value that is not a number")),
-                Err(eval::Flow::Panic(message)) => Called::Panicked(message),
-                Err(eval::Flow::Stop(why)) => return Err(why),
-                Err(_) => return Err(format!("`{name}` left by a break or a continue")),
-            });
-        }
-        Ok(out)
-    })
+/// A file of Rust that `danger emit --functions` writes, read by the interpreter, whose functions
+/// may be called from outside.
+pub(crate) struct Functions(Loaded);
+
+impl Functions {
+    /// Reads `source` with `features` on. The interpreter knows the Rust it knows; anything else is an
+    /// error that says what it does not know.
+    pub(crate) fn new(source: &str, features: &[String]) -> Result<Functions, String> {
+        load(source, features).map(Functions)
+    }
+
+    /// Calls the function `name` once for each row of `u64` arguments, and gives what each call
+    /// returned, which must be a `u64` or a `bool` (as 0 or 1).
+    pub(crate) fn call(&self, name: &str, rows: &[Vec<u64>]) -> Result<Vec<Called>, String> {
+        let loaded = &self.0;
+        let Some(&k) = loaded.program.named.get(name) else { return Err(format!("no function `{name}`")) };
+        deep(|| {
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut machine = Machine::new(loaded, None);
+                let args = row.iter().map(|&n| Value::Int(i128::from(n), Num::U64)).collect();
+                out.push(match machine.call(k, args) {
+                    Ok(Value::Int(n, _)) => Called::Value(u64::try_from(n).map_err(|_| format!("`{name}` returned {n}, which is not a u64"))?),
+                    Ok(Value::Bool(b)) => Called::Value(u64::from(b)),
+                    Ok(_) => return Err(format!("`{name}` returned a value that is not a number")),
+                    Err(eval::Flow::Panic(message)) => Called::Panicked(message),
+                    Err(eval::Flow::Stop(why)) => return Err(why),
+                    Err(_) => return Err(format!("`{name}` left by a break or a continue")),
+                });
+            }
+            Ok(out)
+        })
+    }
 }

@@ -222,6 +222,10 @@ fn wrappers(d: &Decision<'_>) -> String {
     )
 }
 
+fn counted(rows: usize) -> String {
+    if rows == 1 { "1 row".into() } else { format!("{rows} rows") }
+}
+
 fn rust_type(d: &Domain) -> String {
     match d {
         Domain::Bool => "bool".into(),
@@ -238,7 +242,17 @@ pub fn tests(program: &Program, prefix: &str, lang: &str, features: &[String]) -
         other => return Err(format!("--tests takes cpp or rust, not `{other}`")),
     };
     let plan = super::plan(program, None, prefix)?;
-    let functions = crate::gen::functions(program)?;
+    let mut functions = crate::gen::functions(program)?;
+    // The interpreter reads each variant as the constant that this build's features make it.
+    for v in &program.variants {
+        let on = features.contains(&v.name);
+        let declared = format!("pub const {0}: bool = cfg!(feature = \"{0}\");", v.name);
+        if functions.contains(&declared) {
+            functions = functions.replace(&declared, &format!("pub const {}: bool = {on};", v.name));
+        } else {
+            functions.push_str(&format!("\npub const {}: bool = {on};", v.name));
+        }
+    }
     let items: Vec<&RustItem> = crate::gen::function_items(program).collect();
     // Each bound of a `#[requires]` is a constant expression that the interpreter works out.
     let mut bounds = String::new();
@@ -257,9 +271,10 @@ pub fn tests(program: &Program, prefix: &str, lang: &str, features: &[String]) -
         }
     }
     let with_bounds = format!("{functions}\n{bounds}");
+    let bounded = crate::interpret::Functions::new(&with_bounds, features);
     let mut bound = |expr: &str| -> Result<u64, String> {
         let k = asked.iter().position(|a| a == expr).expect("asked");
-        match crate::interpret::call_rows(&with_bounds, features, &format!("__dgt_bound_{k}"), &[Vec::new()])?.as_slice() {
+        match bounded.as_ref().map_err(Clone::clone)?.call(&format!("__dgt_bound_{k}"), &[Vec::new()])?.as_slice() {
             [Called::Value(v)] => Ok(*v),
             _ => Err(format!("its bound `{expr}` panics")),
         }
@@ -277,6 +292,27 @@ pub fn tests(program: &Program, prefix: &str, lang: &str, features: &[String]) -
     for d in &decisions {
         source.push_str(&wrappers(d));
     }
+    let interpreted = crate::interpret::Functions::new(&source, features);
+    // Each decision's rows and values, or why the interpreter could not work them out.
+    let mut worked = Vec::new();
+    for d in decisions {
+        let (all, every) = inputs(&d.params);
+        let answer = interpreted.as_ref().map_err(Clone::clone).and_then(|i| i.call(&format!("__dgt_req_{}", d.f.name), &all)).and_then(|wanted| {
+            let rows: Vec<Vec<u64>> = all.into_iter().zip(wanted).filter(|(_, w)| *w == Called::Value(1)).map(|(r, _)| r).collect();
+            let values = interpreted.as_ref().map_err(Clone::clone)?.call(&format!("__dgt_call_{}", d.f.name), &rows)?;
+            Ok((rows, values))
+        });
+        match answer {
+            Ok((rows, values)) => worked.push((d, rows, values, every)),
+            Err(why) => skipped.push((d.f.name.clone(), format!("the interpreter does not know its Rust: {why}"))),
+        }
+    }
+    if worked.is_empty() {
+        return Err(format!(
+            "--tests: no exported function has a finite domain{}",
+            skipped.first().map_or(String::new(), |(n, why)| format!(" (`{n}`: {why})"))
+        ));
+    }
     let mut s = String::new();
     writeln!(s, "// Written by `danger emit --functions --tests {lang}`.").unwrap();
     writeln!(s, "// Each exported function over a finite domain, with the model's value at each input, which Danger's").unwrap();
@@ -285,7 +321,7 @@ pub fn tests(program: &Program, prefix: &str, lang: &str, features: &[String]) -
         s.push_str("// Link with the object of `danger build --functions`. danger_decision_tests() prints each input whose\n");
         s.push_str("// value differs and returns how many did; main() runs it unless DANGER_DECISION_TESTS_NO_MAIN.\n");
         s.push_str("#include <cstdint>\n#include <cstdio>\n\nextern \"C\" {\n");
-        for d in &decisions {
+        for (d, ..) in &worked {
             let params: Vec<&str> = d.params.iter().map(Domain::c_type).collect();
             writeln!(s, "{} {}({});", d.result.c_type(), d.f.symbol, params.join(", ")).unwrap();
         }
@@ -294,21 +330,18 @@ pub fn tests(program: &Program, prefix: &str, lang: &str, features: &[String]) -
         s.push_str("// Append it to the source of `danger emit --functions` and run `rustc --test`.\n");
         s.push_str("#[cfg(test)]\n#[allow(unused_parens)]\nmod danger_decision_tests {\n    use super::*;\n");
     }
-    for d in &decisions {
-        let (all, every) = inputs(&d.params);
-        let wanted = crate::interpret::call_rows(&source, features, &format!("__dgt_req_{}", d.f.name), &all).map_err(|why| format!("`{}`: the interpreter {why}", d.f.name))?;
-        let rows: Vec<Vec<u64>> = all.into_iter().zip(wanted).filter(|(_, w)| *w == Called::Value(1)).map(|(r, _)| r).collect();
-        let values = crate::interpret::call_rows(&source, features, &format!("__dgt_call_{}", d.f.name), &rows).map_err(|why| format!("`{}`: the interpreter {why}", d.f.name))?;
+    for (d, rows, values, every) in &worked {
+        let every = *every;
         let panics = values.iter().filter(|v| matches!(v, Called::Panicked(_))).count();
         let names: Vec<&str> = d.f.params.iter().map(|p| p.name.as_str()).collect();
         let what = if every { "every input" } else { "a covering set of inputs" };
         let note = if panics > 0 { format!(", less {panics} at which the model panics") } else { String::new() };
-        let kept: Vec<(&Vec<u64>, u64)> = rows.iter().zip(&values).filter_map(|(r, v)| match v {
+        let kept: Vec<(&Vec<u64>, u64)> = rows.iter().zip(values.iter()).filter_map(|(r, v)| match v {
             Called::Value(v) => Some((r, *v)),
             Called::Panicked(_) => None,
         }).collect();
         if cpp {
-            writeln!(s, "    // {}({}): {what}, {} rows{note}.", d.f.name, names.join(", "), kept.len()).unwrap();
+            writeln!(s, "    // {}({}): {what}, {}{note}.", d.f.name, names.join(", "), counted(kept.len())).unwrap();
             let fmt: Vec<String> = names.iter().map(|n| format!("{n}=%llu")).collect();
             for (row, want) in &kept {
                 let args: Vec<String> = row.iter().zip(&d.params).map(|(v, dom)| dom.cpp(*v)).collect();
@@ -325,7 +358,7 @@ pub fn tests(program: &Program, prefix: &str, lang: &str, features: &[String]) -
                 .unwrap();
             }
         } else {
-            writeln!(s, "    /// {}({}): {what}, {} rows{note}.\n    #[test]\n    fn {}_agrees_with_the_model() {{", d.f.name, names.join(", "), kept.len(), d.f.name).unwrap();
+            writeln!(s, "    /// {}({}): {what}, {}{note}.\n    #[test]\n    fn {}_agrees_with_the_model() {{", d.f.name, names.join(", "), counted(kept.len()), d.f.name).unwrap();
             for (row, want) in &kept {
                 let args: Vec<String> = row.iter().zip(&d.params).map(|(v, dom)| dom.rust(*v)).collect();
                 let call = format!("{}({})", d.f.name, args.join(", "));
@@ -336,12 +369,6 @@ pub fn tests(program: &Program, prefix: &str, lang: &str, features: &[String]) -
             }
             s.push_str("    }\n");
         }
-    }
-    if decisions.is_empty() {
-        return Err(format!(
-            "--tests: no exported function has a finite domain{}",
-            skipped.first().map_or(String::new(), |(n, why)| format!(" (`{n}`: {why})"))
-        ));
     }
     if cpp {
         s.push_str("    return failed;\n}\n\n#ifndef DANGER_DECISION_TESTS_NO_MAIN\nint main()\n{\n    int failed = danger_decision_tests();\n    if (failed == 0)\n        std::puts(\"every decision agrees with the model\");\n    return failed == 0 ? 0 : 1;\n}\n#endif\n");
