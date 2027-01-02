@@ -924,3 +924,14 @@ spec BatchedMany {{
     assert!(text.contains("step(23) with mode == 2"), "expected exact broken case name:\n{text}");
     assert!(text.contains("BatchedMany.bad && BatchedMany.mode == 2"), "expected broken state:\n{text}");
 }
+
+/// The proof from atomic updates alone words its result in its own way, and counts like any other.
+#[test]
+fn a_lemma_proved_from_atomic_updates_may_be_assumed() {
+    let dir = Dir::new("atomic-updates", "shared x: u64 = 0;\nproc p { loop { store x = 1; store x = 0; } }\nlemma a: x <= 1;\ninvariant b: x <= 2;\n");
+    let (code, text) = dir.run("prove", &["--only", "b", "--assume", "a"]);
+    assert_eq!(code, 4, "{text}");
+    dir.prove(&[], 0);
+    let text = dir.prove(&["--only", "b", "--assume", "a"], 0);
+    assert!(text.contains("`b` is proved"), "{text}");
+}

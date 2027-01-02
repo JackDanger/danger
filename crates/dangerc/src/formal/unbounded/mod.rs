@@ -150,7 +150,8 @@ pub(super) fn analyze_with_smt(
                 return vec![Finding::error(module, "unbounded", None, format!("lemma `{lemma_name}`: {fail}"))];
             }
         }
-        findings.push(Finding::pass(module, "lemma", *line, format!("`{lemma_name}` proved inductive (z3), {} obligation(s)", chain.len())));
+        findings.push(Finding::pass(module, "lemma", *line, format!("`{lemma_name}` proved inductive (z3), {} obligation(s)", chain.len()))
+            .certified(Certificate::at_model_values(lemma_name, Engine::Word, Arithmetic::Wraps, program, variants)));
     }
     for obligations in grouped.into_values() {
         // One solver session per word: every part's define-fun is declared

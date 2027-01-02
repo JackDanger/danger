@@ -1890,7 +1890,7 @@ fn only(request: &Request, program: Program) -> Result<Program, String> {
 
 /// Whether some finding is a proof of `claim`, and not of a claim that rests on it.
 fn proves(findings: &[Finding], claim: &str) -> bool {
-    findings.iter().any(|f| f.severity == Severity::Pass && f.message.contains(&format!("`{claim}`:")))
+    findings.iter().any(|f| f.severity == Severity::Pass && is_of(f, claim))
 }
 
 /// `out` with only what it says of the claims that `--only` and `--assume` name, and its verdict
@@ -1990,7 +1990,7 @@ impl Ledger {
         }
         let declared = program.invariants.iter().chain(&program.lemmas).map(|c| c.name.as_str()).filter(|n| *n != ONLY_TRUE);
         let proved: Vec<&str> = declared
-            .filter(|n| out.findings.iter().any(|f| f.severity == Severity::Pass && f.message.contains(&format!("`{n}`:")) && is_unlimited(program, f)))
+            .filter(|n| out.findings.iter().any(|f| f.severity == Severity::Pass && is_of(f, n) && is_unlimited(program, f)))
             .filter(|n| !out.findings.iter().any(|f| f.severity == Severity::Error && f.message.contains(&format!("`{n}`"))))
             .collect();
         if proved.is_empty() {
@@ -2004,6 +2004,11 @@ impl Ledger {
         }
         let _ = write(path, &(all.join("\n") + "\n"));
     }
+}
+
+/// Whether `found` tells of the claim `name`: by its certificate, or by its words if it has none.
+fn is_of(found: &Finding, name: &str) -> bool {
+    found.certificate.as_ref().is_some_and(|c| c.invariant == name) || found.message.contains(&format!("`{name}`:"))
 }
 
 /// Whether the proof that `found` tells of covers every run, past any overflow and panic and for every
