@@ -7,13 +7,64 @@ use std::collections::BTreeMap;
 
 pub(super) type Env = BTreeMap<String, u64>;
 
+#[derive(Clone)]
 pub(super) enum Expr {
     Num(u64),
     Name(String),
     Binary(String, Box<Expr>, Box<Expr>),
 }
 
+/// `A OP B`, a comparison of two expressions: what an `unless` of an `ensures` says.
+#[derive(Clone)]
+pub(super) struct Cond {
+    pub lhs: Expr,
+    pub op: String,
+    pub rhs: Expr,
+}
+
+impl Cond {
+    pub(super) fn holds(&self, env: &Env) -> std::result::Result<bool, String> {
+        let (a, b) = (self.lhs.eval(env)?, self.rhs.eval(env)?);
+        Ok(match self.op.as_str() {
+            "==" => a == b,
+            "!=" => a != b,
+            "<" => a < b,
+            "<=" => a <= b,
+            ">" => a > b,
+            _ => a >= b,
+        })
+    }
+
+    pub(super) fn text(&self) -> String {
+        format!("{} {} {}", self.lhs.text(), self.op, self.rhs.text())
+    }
+
+    /// The comparison as Rust over `env`, a `BTreeMap<&str, u64>`: `None` when a name is missing
+    /// or the arithmetic fails, as the cost monitor's bounds are.
+    pub(super) fn rust_over_env(&self) -> String {
+        format!("(|| Some({} {} {}))()", rust_of(&self.lhs), self.op, rust_of(&self.rhs))
+    }
+}
+
+fn rust_of(e: &Expr) -> String {
+    match e {
+        Expr::Num(n) => format!("{n}u64"),
+        Expr::Name(name) => format!("env.get({name:?}).copied()?"),
+        Expr::Binary(op, a, b) => format!("__dg_bin({op:?}, Some({}), Some({}))?", rust_of(a), rust_of(b)),
+    }
+}
+
 impl Parser<'_> {
+    pub(super) fn cond(&mut self) -> Result<Cond> {
+        let lhs = self.expr()?;
+        let op = self.next()?.text.clone();
+        if !matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+            return self.fail("`unless { A OP B }` compares two expressions with == != < <= > or >=");
+        }
+        let rhs = self.expr()?;
+        Ok(Cond { lhs, op, rhs })
+    }
+
     pub(super) fn expr(&mut self) -> Result<Expr> {
         self.binary(0, 0)
     }

@@ -174,6 +174,7 @@ pub(super) fn shared(
     holders: &std::collections::BTreeMap<String, Holder>,
     capacity: u64,
     ensures: &std::collections::BTreeMap<String, super::parse::Ensures>,
+    args: &std::collections::BTreeMap<String, super::arithmetic::Env>,
     file: &str,
     text: &str,
 ) -> Result<(String, Vec<String>)> {
@@ -183,13 +184,16 @@ pub(super) fn shared(
                 return Err(format!("ensures {name}: `{v}` is not a held plan value or a user of the shared lanes"));
             }
         }
+        if !e.unless.is_empty() && matches!(holders.get(&e.value), Some(Holder::User(..))) {
+            return Err(format!("ensures {name}: `{}` is a user of the shared lanes, which has no parameters for an `unless` to read", e.value));
+        }
     }
     let mut open: std::collections::BTreeMap<&str, Open> = std::collections::BTreeMap::new();
     // Each open statement: its value, when it began, and the `ensures` it still owes.
     let mut began: std::collections::BTreeMap<&str, (&str, usize, BTreeSet<&str>)> = std::collections::BTreeMap::new();
     let mut broken = Vec::new();
     // For each `ensures`: the statements that returned, and those that kept it.
-    let mut counts: std::collections::BTreeMap<&str, (usize, usize)> = ensures.keys().map(|k| (k.as_str(), (0, 0))).collect();
+    let mut counts: std::collections::BTreeMap<&str, (usize, usize, usize)> = ensures.keys().map(|k| (k.as_str(), (0, 0, 0))).collect();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut statements = Vec::new();
     let (mut max_held, mut max_blocked, mut max_open) = (0u64, 0u128, 0usize);
@@ -216,8 +220,13 @@ pub(super) fn shared(
                 max_open = max_open.max(open.len());
             }
             ["end", sid] => {
+                // The plan's parameters at its return, with its arguments: what an `unless` reads.
+                let mut env = super::arithmetic::Env::new();
                 let done = match open.remove(sid) {
-                    Some(Open::Plan(m, cursor, ..)) => cursor.finished(&m),
+                    Some(Open::Plan(m, cursor, ..)) => {
+                        env.extend(m.parameters().into_iter().map(|(k, v)| (k.to_owned(), v)));
+                        cursor.finished(&m)
+                    }
                     Some(Open::User(_, held, _)) => held == 0,
                     None => return Err(at(format!("end of statement {sid}, which is not open"))),
                 };
@@ -231,10 +240,19 @@ pub(super) fn shared(
                         owes.remove(name.as_str());
                     }
                 }
+                if let Some(given) = args.get(value) {
+                    env.extend(given.iter().map(|(k, v)| (k.clone(), *v)));
+                }
                 for name in ensures.iter().filter(|(_, e)| e.value == value).map(|(k, _)| k.as_str()) {
                     let count = counts.get_mut(name).expect("counted");
                     count.0 += 1;
-                    if owed.contains(name) {
+                    let mut excused = false;
+                    for c in &ensures[name].unless {
+                        excused |= c.holds(&env).map_err(|e| at(format!("ensures {name}: `unless {{ {} }}`: {e}", c.text())))?;
+                    }
+                    if excused {
+                        count.2 += 1;
+                    } else if owed.contains(name) {
                         broken.push(format!("{file}:{line_no}: ensures {name}: statement {sid} of {value} returns, and no statement of {} began and ended inside it", ensures[name].runs));
                     } else {
                         count.1 += 1;
@@ -276,7 +294,7 @@ pub(super) fn shared(
     }
     let kept: Vec<String> = counts
         .iter()
-        .map(|(name, (returned, kept))| format!(r#"{{"name":{},"value":{},"runs":{},"returned":{returned},"kept":{kept}}}"#, q(name), q(&ensures[*name].value), q(&ensures[*name].runs)))
+        .map(|(name, (returned, kept, excused))| format!(r#"{{"name":{},"value":{},"runs":{},"returned":{returned},"kept":{kept},"excused":{excused}}}"#, q(name), q(&ensures[*name].value), q(&ensures[*name].runs)))
         .collect();
     Ok((
         format!(

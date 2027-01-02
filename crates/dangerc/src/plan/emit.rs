@@ -253,8 +253,54 @@ fn monitors(m: &Module) -> Result<String, String> {
             writeln!(bounds, "        ({value:?}, {r:?}) => Some(({claim:?}, {})),", rust_expr(e)).unwrap();
         }
     }
+    // Each `ensures` a value's return owes: its name, what it runs, and its `unless`.
+    let (mut owed, mut unless_fns) = (String::new(), String::new());
+    let mut by_value: std::collections::BTreeMap<&str, Vec<String>> = std::collections::BTreeMap::new();
+    for (name, e) in &m.ensures {
+        for v in [&e.value, &e.runs] {
+            if !m.values.contains_key(v) && !m.users.contains_key(v) {
+                return Err(format!("ensures {name}: `{v}` is not a plan value or a user of the shared lanes"));
+            }
+        }
+        if !e.unless.is_empty() && !m.values.contains_key(&e.value) {
+            return Err(format!("ensures {name}: `{}` is a user of the shared lanes, which has no parameters for an `unless` to read", e.value));
+        }
+    }
+    for (k, (name, e)) in m.ensures.iter().enumerate() {
+        let conds: Vec<String> = e.unless.iter().map(|c| format!("{}.unwrap_or(false)", c.rust_over_env())).collect();
+        let body = if conds.is_empty() { "false".to_owned() } else { conds.join(" || ") };
+        writeln!(unless_fns, "#[allow(unused_variables)]\nfn __dg_unless_{k}(env: &BTreeMap<&str, u64>) -> bool {{ {body} }}").unwrap();
+        by_value.entry(e.value.as_str()).or_default().push(format!("({name:?}, {:?}, __dg_unless_{k})", e.runs));
+    }
+    for (value, list) in &by_value {
+        writeln!(owed, "        {value:?} => &[{}],", list.join(", ")).unwrap();
+    }
+    let runs: std::collections::BTreeSet<&str> = m.ensures.values().map(|e| e.runs.as_str()).collect();
+    let slots: String = runs.iter().enumerate().map(|(k, r)| format!("        {r:?} => Some({k}),\n")).collect();
+    let words = vec!["core::sync::atomic::AtomicU64::new(0)"; runs.len().max(1)].join(", ");
+    let count = runs.len().max(1);
     Ok(format!(
         "
+/// Each `ensures` a return of the value owes: its name, the value or user it runs, and whether an
+/// `unless` excuses the return, over the plan's parameters.
+#[allow(clippy::type_complexity)]
+fn owed(value: &str) -> &'static [(&'static str, &'static str, fn(&BTreeMap<&str, u64>) -> bool)] {{
+    match value {{
+{owed}        _ => &[],
+    }}
+}}
+
+/// The word of `ENSURES_RAN` of a value or user that some `ensures` runs.
+#[allow(unused_variables)]
+fn ran_slot(name: &str) -> Option<usize> {{
+    match name {{
+{slots}        _ => None,
+    }}
+}}
+
+static ENSURES_RAN: [core::sync::atomic::AtomicU64; {count}] = [{words}];
+
+{unless_fns}
 /// The arguments a value binds its plan's parameters to.
 fn plan_args(value: &str) -> &'static [(&'static str, u64)] {{
     match value {{

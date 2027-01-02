@@ -49,4 +49,13 @@ void danger_plan_close(DangerPlan *);
 // runtime built with debug assertions panics there instead, naming it.
 unsigned long long danger_plan_count(const DangerPlan *, const char * resource);
 const char * danger_plan_over(const DangerPlan *);
+// The first `ensures` this statement returned without ("ensures NAME: a statement of VALUE
+// returned, and no statement of OTHER began and ended inside it"), or nullptr, and how many returns
+// of every statement and user broke one; a runtime built with debug assertions panics there instead.
+const char * danger_plan_broken(const DangerPlan *);
+unsigned long long danger_plan_broken_count(void);
+// A run of a user of the shared lanes, for the `ensures` that name it: begin gives the tick that
+// end takes. end returns 0 when the run kept what it owes, 1 when it broke one, -1 for a bad name.
+unsigned long long danger_plan_user_begin(const char * user);
+int danger_plan_user_end(const char * user, unsigned long long began);
 }

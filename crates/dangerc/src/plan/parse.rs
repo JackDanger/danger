@@ -70,6 +70,8 @@ pub(super) struct Module {
 pub(super) struct Ensures {
     pub value: String,
     pub runs: String,
+    /// `unless { A OP B }`: when the statement returns owing nothing, over its plan's parameters.
+    pub unless: Vec<super::arithmetic::Cond>,
 }
 
 #[derive(Clone, Copy)]
@@ -546,7 +548,13 @@ impl<'a> Parser<'a> {
                 if runs == value {
                     return self.fail("a statement cannot run itself inside itself: name another value or user");
                 }
-                self.insert(&mut m.ensures, name, Ensures { value, runs })?;
+                let mut unless = Vec::new();
+                while self.take("unless") {
+                    self.need("{")?;
+                    unless.push(self.cond()?);
+                    self.need("}")?;
+                }
+                self.insert(&mut m.ensures, name, Ensures { value, runs, unless })?;
             } else if self.take("gate") {
                 let value = self.name()?;
                 self.need("checks")?;

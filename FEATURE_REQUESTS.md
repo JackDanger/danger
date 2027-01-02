@@ -446,12 +446,11 @@ Requests from a downstream storage engine whose concurrency, retention and cost 
 Danger, and whose C++ only performs effects (Keeper and S3 requests, file IO). Each is something its
 agents now do by hand.
 
-- **Contracts on a plan statement's return: what is left.** `ensures NAME on return of VALUE { runs OTHER };`
-  in an executor is judged by `--shared` (docs/plans.md#lanes-shared-by-concurrent-statements). Still open:
-  (1) VALUE and OTHER must be held values or users of the shared lanes, so a statement that takes no lane
-  cannot be named; (2) the generated runtime does not check it (a handle of VALUE could count the
-  statements of OTHER begun and ended while it is open, and say so at `danger_plan_finish`); (3) no `unless`,
-  as a `proc`'s `ensures .. on return` has, for a statement with nothing to sync. Done when each is there.
+- **Contracts on a plan statement's return: what is left.** `ensures NAME on return of VALUE { runs OTHER }
+  unless { A OP B };` is judged by `--shared` and by the generated runtime at each return
+  (docs/plans.md#lanes-shared-by-concurrent-statements). Still open: under `--shared`, VALUE and OTHER must
+  be held values or users of the shared lanes, so a statement that takes no lane cannot be named there
+  (the runtime takes any plan value). Done when the replay takes every value.
 - **Requirements of a plan's claims, and of `.proof` files.** `covers "ID"` links a `.dg` claim to a
   requirement (`danger coverage --requirements`), but a `claim NAME over PLAN` of `danger plan` cannot
   carry one, so a cost requirement (`R-P2`) shows as uncovered. Done when plan claims take `covers` and

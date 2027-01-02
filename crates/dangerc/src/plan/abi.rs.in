@@ -36,6 +36,52 @@ pub struct Handle {
     /// Each claimed resource's bound when last worked out: bounds only grow as listings arrive,
     /// so a count at or under it needs no new one.
     bounds: BTreeMap<String, u64>,
+    /// When the statement began, on the clock that orders the statements of `ensures`.
+    began: u64,
+    /// The first `ensures` the statement returned without (`ensures NAME: ..`), or none.
+    broken: Option<CString>,
+}
+
+/// The clock of the statements that an `ensures` orders: each statement and user run takes a tick
+/// when it begins.
+static ENSURES_CLOCK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+/// How many returns broke an `ensures`, in every handle and user of the process.
+static ENSURES_BROKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn ensures_tick() -> u64 {
+    ENSURES_CLOCK.fetch_add(1, core::sync::atomic::Ordering::SeqCst)
+}
+
+/// A statement or user run of `name`, begun at `began`, has ended. For each plan value and user
+/// that an `ensures` runs, `ENSURES_RAN` keeps the latest tick at which one that has ended began:
+/// a statement of VALUE that began at `t` kept `ensures .. { runs OTHER }` when it returns if one of
+/// OTHER that began after `t` has ended, so that tick is past `t`.
+fn ensures_ran(name: &str, began: u64) {
+    if let Some(slot) = ran_slot(name) {
+        ENSURES_RAN[slot].fetch_max(began, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Each `ensures` that a return of `value`, begun at `began`, broke, judged over `env`. A build with
+/// debug assertions panics at the first, naming it; a release build counts each and gives the first.
+fn ensures_judge(value: &str, began: u64, env: &BTreeMap<&str, u64>) -> Option<String> {
+    let mut first = None;
+    for (name, runs, unless) in owed(value) {
+        if unless(env) {
+            continue;
+        }
+        let kept = ran_slot(runs).is_some_and(|slot| ENSURES_RAN[slot].load(core::sync::atomic::Ordering::SeqCst) > began);
+        if kept {
+            continue;
+        }
+        let message = format!("ensures {name}: a statement of {value} returned, and no statement of {runs} began and ended inside it");
+        if cfg!(debug_assertions) {
+            panic!("danger plan: {message}");
+        }
+        ENSURES_BROKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        first.get_or_insert(message);
+    }
+    first
 }
 
 // No unwinding assumed: generated libraries also run with panic=abort.
@@ -97,6 +143,21 @@ impl Handle {
         }
     }
 
+    /// The statement has returned: it ran for the `ensures` that run it, and is judged by those it owes.
+    fn returned(&mut self) {
+        ensures_ran(&self.value, self.began);
+        if owed(&self.value).is_empty() {
+            return;
+        }
+        let mut env = self.machine.parameters();
+        for (k, v) in plan_args(&self.value) {
+            env.insert(k, *v);
+        }
+        if let Some(message) = ensures_judge(&self.value, self.began, &env) {
+            self.broken.get_or_insert(CString::new(message).unwrap_or_default());
+        }
+    }
+
     fn abort_trace(&mut self) {
         if let Some(t) = self.trace.take() {
             let _ = t.send(format!("abort {}", t.sid));
@@ -143,6 +204,7 @@ impl Handle {
             if self.machine.finished() {
                 self.watch(None);
                 self.status = 1;
+                self.returned();
                 if let Some(t) = self.trace.take() {
                     if !t.send(format!("end {}", t.sid)) {
                         self.status = -1;
@@ -194,7 +256,7 @@ pub unsafe extern "C" fn danger_plan_open(value: *const c_char) -> *mut Handle {
     Box::into_raw(Box::new(Handle {
         machine, value: value.into(), output: CString::default(), error: CString::default(),
         status: 0, trace: None, installing: BTreeSet::new(), pending: Default::default(),
-        over: None, bounds: BTreeMap::new(),
+        over: None, bounds: BTreeMap::new(), began: ensures_tick(), broken: None,
     }))
 }
 
@@ -211,6 +273,36 @@ pub unsafe extern "C" fn danger_plan_count(h: *const Handle, resource: *const c_
 #[no_mangle]
 pub unsafe extern "C" fn danger_plan_over(h: *const Handle) -> *const c_char {
     h.as_ref().and_then(|h| h.over.as_ref()).map_or(std::ptr::null(), |c| c.as_ptr())
+}
+
+/// The first `ensures` this statement returned without (`ensures NAME: ..`), or null.
+#[no_mangle]
+pub unsafe extern "C" fn danger_plan_broken(h: *const Handle) -> *const c_char {
+    h.as_ref().and_then(|h| h.broken.as_ref()).map_or(std::ptr::null(), |c| c.as_ptr())
+}
+
+/// How many returns, of every statement and user of the process, broke an `ensures`.
+#[no_mangle]
+pub extern "C" fn danger_plan_broken_count() -> u64 {
+    ENSURES_BROKEN.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// A run of user `name` of the shared lanes begins: the tick to give `danger_plan_user_end`.
+#[no_mangle]
+pub unsafe extern "C" fn danger_plan_user_begin(name: *const c_char) -> u64 {
+    match text(name) {
+        Ok(_) => ensures_tick(),
+        Err(_) => 0,
+    }
+}
+
+/// A run of user `name`, begun at `began`, ends: it ran for the `ensures` that run it, and is judged
+/// by those it owes. 0 when it kept them, 1 when it broke one, -1 for a bad name.
+#[no_mangle]
+pub unsafe extern "C" fn danger_plan_user_end(name: *const c_char, began: u64) -> i32 {
+    let Ok(name) = text(name) else { return -1 };
+    ensures_ran(name, began);
+    i32::from(ensures_judge(name, began, &BTreeMap::new()).is_some())
 }
 
 #[no_mangle]

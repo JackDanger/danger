@@ -324,8 +324,25 @@ each statement of `detach` must see a statement of `sync` begin after it began a
 before it ends; one that ends without is a failure of the `share` object, `ensures synced:
 statement S of detach returns, and no statement of sync began and ended inside it`, with
 its line, and exits 1. The `trace` object counts, for each `ensures`, the statements that
-returned (`returned`) and those that kept it (`kept`). A name that is no held value or user
-is a protocol error (exit 4).
+returned (`returned`), those that kept it (`kept`) and those an `unless` excused (`excused`).
+A name that is no held value or user is a protocol error (exit 4).
+
+```rust
+ensures synced on return of detach { runs sync } unless { p == 0 };
+```
+
+Each `unless { A OP B }` compares two expressions of the value's plan parameters (`p`, `n`,
+`pages`, ..) and arguments at the return, with `==`, `!=`, `<`, `<=`, `>` or `>=`: a return
+where one holds owes nothing. A user has no parameters, so an `ensures` of a user has no `unless`.
+
+The generated runtime judges each `ensures` too, at each return. Each statement, and each run of
+a user that the host brackets with `danger_plan_user_begin(name)` and
+`danger_plan_user_end(name, began)`, takes a tick of one clock when it begins; a statement of
+`detach` kept `synced` if a statement or user run of `sync` that began after it has ended. A
+broken one panics, naming it, in a build with debug assertions, as a broken cost claim does; a
+release build counts it (`danger_plan_broken_count()`) and keeps the first of each handle for
+`danger_plan_broken(handle)`. A run of a user is judged by the `ensures` it owes at
+`danger_plan_user_end`, which returns 1 when it broke one.
 
 In the generated runtime each handle admits as if it had `capacity` lanes to itself,
 until the host says otherwise. Under the host lock, before each `next` or `dispatch`,

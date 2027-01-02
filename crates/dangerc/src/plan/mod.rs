@@ -276,6 +276,16 @@ impl Module {
         ))
     }
 
+    /// Each value's plan arguments by the names of its plan's parameters.
+    fn arguments(&self) -> std::collections::BTreeMap<String, arithmetic::Env> {
+        let mut out = std::collections::BTreeMap::new();
+        for (value, (plan, given)) in &self.values {
+            let names = &self.plans[plan].params;
+            out.insert(value.clone(), names.iter().zip(given).map(|((n, _), v)| (n.clone(), *v)).collect());
+        }
+        out
+    }
+
     fn holders(&self) -> Result<std::collections::BTreeMap<String, replay::Holder>, String> {
         let mut out = std::collections::BTreeMap::new();
         for (key, (plan, args)) in &self.values {
@@ -594,7 +604,7 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     let shared_trace = match &shared {
         Some((path, text)) => {
             let share = m.share.ok_or("--shared needs a `share lane` in the executor")?;
-            Some(replay::shared(&m.holders()?, share.capacity, &m.ensures, path, text)?)
+            Some(replay::shared(&m.holders()?, share.capacity, &m.ensures, &m.arguments(), path, text)?)
         }
         None => None,
     };

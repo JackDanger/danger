@@ -1043,6 +1043,88 @@ mod monitor {
     assert!(!ok && said.contains("danger plan: a cost claim is broken: gc_cost.work[s3.delete_batch]: "), "{said}");
 }
 
+/// `ensures` in the runtime: a statement of `gc` that returns with no run of user `insert` begun and
+/// ended inside it is named by danger_plan_broken and counted, and a build with debug assertions
+/// panics there, naming it; one with such a run inside it, or that an `unless` excuses, owes nothing.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_runtime_judges_each_ensures_at_the_return() {
+    let t = Test::new("ensures");
+    let small = "hold lane(2) until install capacity(3) blocked(1) pool(3);";
+    let shared = "    share lane capacity(3) pool(3);\n    user insert lane(1) blocked(0);\n    ensures swept on return of gc { runs insert } unless { p == 7 };\n    gate install checks install_cost;";
+    let executor = EXECUTOR.replace(HOLD, small).replace("    gate install checks install_cost;", shared);
+    t.write("executor.dg", &executor);
+    let driver = r#"
+#[cfg(test)]
+mod judged {
+    use super::*;
+    /// Drains `gc`; with `inside`, a run of `insert` begins after it and ends before it returns.
+    fn run(inside: bool) -> (Option<String>, u64) {
+        unsafe {
+            let h = danger_plan_open(c"gc".as_ptr());
+            assert!(!h.is_null());
+            if inside {
+                let began = danger_plan_user_begin(c"insert".as_ptr());
+                assert_eq!(danger_plan_user_end(c"insert".as_ptr(), began), 0);
+            }
+            let mut issued: Vec<(usize, String)> = Vec::new();
+            loop {
+                let next = CStr::from_ptr(danger_plan_next(h)).to_str().unwrap().to_owned();
+                if next == "end" { break; }
+                if next == "wait" {
+                    let (id, resource) = issued.remove(0);
+                    let reply = match resource.as_str() { "keeper.partitions" => "q,p", "keeper.dead" => "a,b,c", _ => "-" };
+                    let reply = std::ffi::CString::new(reply).unwrap();
+                    assert_eq!(danger_plan_done(h, id, reply.as_ptr()), 0);
+                    continue;
+                }
+                let mut words = next.split(' ');
+                let id: usize = words.next().unwrap().parse().unwrap();
+                issued.push((id, words.next().unwrap().to_owned()));
+            }
+            let broken = danger_plan_broken(h);
+            let broken = (!broken.is_null()).then(|| CStr::from_ptr(broken).to_str().unwrap().to_owned());
+            danger_plan_close(h);
+            (broken, danger_plan_broken_count())
+        }
+    }
+    #[test]
+    fn kept() {
+        let (broken, count) = run(true);
+        println!("kept {broken:?} {count}");
+    }
+    #[test]
+    fn broken() {
+        let (broken, count) = run(false);
+        println!("broken {broken:?} {count}");
+    }
+}
+"#;
+    let runtime = t.run(&["--emit-runtime"], 0, "danger_plan_broken");
+    let build = |name: &str, runtime: &str, opt: &[&str]| {
+        t.write("all.rs", &format!("{runtime}\n{driver}"));
+        let mut args = vec!["--edition=2021", "--test", "-o", name, "all.rs"];
+        args.extend_from_slice(opt);
+        assert!(Command::new("rustc").args(&args).current_dir(&t.0).status().unwrap().success());
+    };
+    let said = |name: &str, test: &str| {
+        let out = Command::new(t.0.join(name)).args(["--nocapture", "--exact", &format!("judged::{test}")]).output().unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    build("release", &runtime, &["-O"]);
+    let (ok, out) = said("release", "kept");
+    assert!(ok && out.contains("kept None 0"), "{out}");
+    let (ok, out) = said("release", "broken");
+    assert!(ok && out.contains("broken Some(\"ensures swept: a statement of gc returned, and no statement of insert began and ended inside it\") 1"), "{out}");
+    build("debug", &runtime, &["-Cdebug-assertions=on"]);
+    let (ok, out) = said("debug", "broken");
+    assert!(!ok && out.contains("danger plan: ensures swept: a statement of gc returned"), "{out}");
+    // An `unless` that holds at the return excuses it: `gc` listed two partitions.
+    build("excused", &runtime.replace("p == 7", "p == 2").replace(r#"env.get("p").copied()? == 7u64"#, r#"env.get("p").copied()? == 2u64"#), &["-Cdebug-assertions=on"]);
+    let (ok, out) = said("excused", "broken");
+    assert!(ok && out.contains("broken None 0"), "{out}");
+}
+
 /// `--emit-tests cpp|rust`: each policy's value at every input, from the model, agrees with the
 /// runtime's; and a runtime that answers otherwise fails the test.
 #[test]
@@ -1215,7 +1297,15 @@ fn statements_share_one_set_of_lanes() {
     t.write("joint", &joint);
     t.write("executor.dg", &executor.replace("    share lane", &format!("{owes}    share lane")));
     let out = t.run(&["--shared", "joint"], 1, "ensures syncs: statement t of install returns, and no statement of insert began and ended inside it");
-    assert!(out.contains(r#""ensures":[{"name":"syncs","value":"install","runs":"insert","returned":2,"kept":1}]"#), "{out}");
+    assert!(out.contains(r#""ensures":[{"name":"syncs","value":"install","runs":"insert","returned":2,"kept":1,"excused":0}]"#), "{out}");
+    // An `unless` over the plan's parameters excuses a return: each `install` lists two partitions.
+    t.write("executor.dg", &executor.replace("    share lane", &format!("{}    share lane", owes.replace("};", "} unless { p == 2 };"))));
+    let out = t.run(&["--shared", "joint"], 0, r#""ensures":[{"name":"syncs","value":"install","runs":"insert","returned":2,"kept":0,"excused":2}]"#);
+    assert!(!out.contains("began and ended inside it"), "{out}");
+    t.write("executor.dg", &executor.replace("    share lane", &format!("{}    share lane", owes.replace("};", "} unless { parts == 3 };"))));
+    t.run(&["--shared", "joint"], 4, "ensures syncs: `unless { parts == 3 }`: unknown parameter `parts`");
+    t.write("executor.dg", &executor.replace("    share lane", &format!("{}    share lane", owes.replace("of install", "of insert").replace("runs insert", "runs install").replace("};", "} unless { p == 3 };"))));
+    t.run(&["--shared", "joint"], 4, "ensures syncs: `insert` is a user of the shared lanes, which has no parameters for an `unless` to read");
     t.write("executor.dg", &executor.replace("    share lane", &format!("{}    share lane", owes.replace("runs insert", "runs delete"))));
     t.run(&["--shared", "joint"], 4, "ensures syncs: `delete` is not a held plan value or a user");
     t.write("executor.dg", &executor.replace("    share lane", &format!("{}    share lane", owes.replace("runs insert", "runs install"))));
