@@ -137,6 +137,8 @@ fn no_change_inside_an_expression_is_lost() {
         ("match (a, 4u8) { (1, v) | (v, 1) => v, _ => 0 }", "s != 4"),
         ("match (a, 4u8) { (v, _) | (_, v) if v == 4 => 4, _ => 0 }", "s != 4"),
         ("match a { 1 | 1 if { x += 1; false } => 0, _ => x }", "s != 3"),
+        ("match (Some(a), 4u8) { (Some(v), _) | (_, v) if v == 4 => 4, _ => 0 }", "s != 4"),
+        ("if matches!((a, 4u8), (v, _) | (_, v) if v == 4) { 4 } else { 0 }", "s != 4"),
         // A message that is not shown.
         ("assert!(true, \"{}\", { x = 2; x }); x", "s != 1"),
         ("assert_eq!(a, a, \"{}\", { x = 2; x }); x", "s != 1"),

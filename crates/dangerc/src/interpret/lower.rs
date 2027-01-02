@@ -901,25 +901,36 @@ impl<'p> Lower<'p> {
             Expr::Matches(on, pattern, guard) => {
                 let depth = self.scope.len();
                 let (on, ty) = self.expr(on, &NUMBERS)?;
-                let found = Node::Matches(Box::new(on), self.pattern(pattern, &ty)?);
-                let node = match guard {
-                    Some(guard) => Node::And(Box::new(found), boxed(self.expr(guard, &boolean)?)),
-                    None => found,
+                let Some(guard) = guard else {
+                    let found = Node::Matches(Box::new(on), self.pattern(pattern, &ty)?);
+                    self.scope.truncate(depth);
+                    return Ok((found, boolean));
                 };
-                self.scope.truncate(depth);
-                (node, boolean)
+                let mut out = Vec::new();
+                for pattern in pattern.each_alternative()? {
+                    let pattern = self.pattern(&pattern, &ty)?;
+                    let guard = self.expr(guard, &boolean)?.0;
+                    self.scope.truncate(depth);
+                    out.push((pattern, Some(guard), Node::Const(Value::Bool(true))));
+                }
+                out.push((Match::Any, None, Node::Const(Value::Bool(false))));
+                (Node::Match(Box::new(on), out), boolean)
             }
             Expr::Match(on, arms) => {
                 let (on, on_ty) = self.expr(on, &NUMBERS)?;
                 let (mut out, mut ty) = (Vec::new(), None);
                 for Arm { pattern, guard, body } in arms {
-                    let depth = self.scope.len();
-                    let pattern = self.pattern(pattern, &on_ty)?;
-                    let guard = guard.as_ref().map(|g| self.expr(g, &boolean)).transpose()?.map(|(node, _)| node);
-                    let (body, one) = self.expr(body, want)?;
-                    self.scope.truncate(depth);
-                    ty = Some(ty.map_or(one.clone(), |ty| join(ty, one)));
-                    out.push((pattern, guard, body));
+                    // Rust asks the guard of each alternative that fits, until it holds.
+                    let each = if guard.is_some() { pattern.each_alternative()? } else { vec![pattern.clone()] };
+                    for pattern in &each {
+                        let depth = self.scope.len();
+                        let pattern = self.pattern(pattern, &on_ty)?;
+                        let guard = guard.as_ref().map(|g| self.expr(g, &boolean)).transpose()?.map(|(node, _)| node);
+                        let (body, one) = self.expr(body, want)?;
+                        self.scope.truncate(depth);
+                        ty = Some(ty.map_or(one.clone(), |ty| join(ty, one)));
+                        out.push((pattern, guard, body));
+                    }
                 }
                 (Node::Match(Box::new(on), out), ty.unwrap_or(Type::Unknown))
             }

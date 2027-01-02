@@ -34,6 +34,48 @@ pub enum Pattern {
     Ref(Box<Pattern>),
 }
 
+impl Pattern {
+    /// The patterns without `|` that this one stands for, in the order in which Rust tries them.
+    pub fn each_alternative(&self) -> Result<Vec<Pattern>, String> {
+        let one = |p: &Pattern, made: &dyn Fn(Box<Pattern>) -> Pattern| -> Result<Vec<Pattern>, String> {
+            Ok(p.each_alternative()?.into_iter().map(|p| made(Box::new(p))).collect())
+        };
+        let all = |parts: &[Pattern], made: &dyn Fn(Vec<Pattern>) -> Pattern| -> Result<Vec<Pattern>, String> {
+            let mut out: Vec<Vec<Pattern>> = vec![Vec::new()];
+            for part in parts {
+                let each = part.each_alternative()?;
+                out = out.iter().flat_map(|head| each.iter().map(move |p| head.iter().cloned().chain([p.clone()]).collect())).collect();
+                if out.len() > 64 {
+                    return Err("a guard on so many alternatives".into());
+                }
+            }
+            Ok(out.into_iter().map(made).collect())
+        };
+        Ok(match self {
+            Pattern::Any | Pattern::Literal(_) | Pattern::Range(..) | Pattern::Path(_) | Pattern::Rest | Pattern::Bind { inner: None, .. } => vec![self.clone()],
+            Pattern::Bind { name, by_ref, inner: Some(p) } => one(p, &|p| Pattern::Bind { name: name.clone(), by_ref: *by_ref, inner: Some(p) })?,
+            Pattern::Ref(p) => one(p, &Pattern::Ref)?,
+            Pattern::Tuple(parts) => all(parts, &Pattern::Tuple)?,
+            Pattern::Slice(parts) => all(parts, &Pattern::Slice)?,
+            Pattern::TupleVariant(path, parts) => all(parts, &|parts| Pattern::TupleVariant(path.clone(), parts))?,
+            Pattern::Fields(path, fields) => {
+                let parts: Vec<Pattern> = fields.iter().map(|(_, p)| p.clone()).collect();
+                all(&parts, &|parts| Pattern::Fields(path.clone(), fields.iter().map(|(name, _)| name.clone()).zip(parts).collect()))?
+            }
+            Pattern::Or(parts) => {
+                let mut out = Vec::new();
+                for p in parts {
+                    out.extend(p.each_alternative()?);
+                }
+                if out.len() > 64 {
+                    return Err("a guard on so many alternatives".into());
+                }
+                out
+            }
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Arm {
     pub pattern: Pattern,
