@@ -24,6 +24,7 @@ use object::Rope;
 use pool::Pool;
 use prover::Verdict;
 use runtime::RuntimeConfig;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 
@@ -65,6 +66,104 @@ pub fn write_executable(
         &error,
     ));
     disk::end_executable(arguments.output, file, &partial, outcome)
+}
+
+#[never_panics]
+#[unconfined]
+pub fn write_executable_unwinding(
+    arguments: &Arguments<'_>,
+    verdict: &Verdict,
+    ids: Ids,
+    config: RuntimeConfig,
+    theorem_texts: &[String],
+    theorem_fn_unwinds: &HashMap<u64, bool>,
+    pool: &Pool,
+) -> Result<(), String> {
+    if arguments.unwind_as_rust {
+        return Err(String::from(
+            "error: `--unwind-as-rust` cannot be used with `verdict`",
+        ));
+    }
+    let hints = bodies::read_all(&arguments.bodies, verdict.limits())?;
+    let mut texts = theorem_texts.to_vec();
+    let mut fn_unwinds = theorem_fn_unwinds.clone();
+    for (body_path, bodies) in arguments.bodies.iter().zip(&hints) {
+        let unwind_path = format!("{body_path}.unwind");
+        if disk::is_file(&unwind_path) {
+            let needs = (bodies.functions().is_empty() && texts.is_empty())
+                || bodies
+                    .functions()
+                    .iter()
+                    .any(|f| !fn_unwinds.contains_key(&f.id.to_bits()));
+            if needs {
+                let text = disk::read_text(&unwind_path)?;
+                let is_u = !text.trim_start().starts_with("mode abort");
+                texts.push(text);
+                for f in bodies.functions() {
+                    fn_unwinds.entry(f.id.to_bits()).or_insert(is_u);
+                }
+            }
+        }
+    }
+    let facts = unwind::UnwindFacts::parse_crates(&texts, false)
+        .map_err(|e| format!("error: {e}"))?;
+    let crate_unwinds: Vec<bool> = verdict
+        .crates()
+        .iter()
+        .map(|unit| {
+            unit.functions()
+                .iter()
+                .any(|f| fn_unwinds.get(&f.id().to_bits()).copied().unwrap_or(false))
+        })
+        .collect();
+    disk::note(
+        "this unwind verdict checks contracts under the abort elaboration; unwinding uses strict barriers (no `--unwind-as-rust`) and trusts the native unwinder and barrier facts (see `proofs/src/NativeUnwind.antt`)",
+    )?;
+    ids.with_own()?;
+    let arm64_os = match arguments.target {
+        Target::Arm64Macos => Some(arm64_macos::Arm64Os::Macos),
+        Target::Arm64Linux => Some(arm64_macos::Arm64Os::Linux),
+        Target::X86_64Linux | Target::Riscv64Linux => None,
+    };
+    if let Some(os) = arm64_os {
+        let program = Program {
+            crates: verdict.crates(),
+            hints: &hints,
+            assembly: &[],
+            main: verdict.main(),
+            limits: verdict.limits(),
+            runtime: config,
+        };
+        let image = arm64_image_unwinding(
+            os,
+            arguments,
+            program,
+            &[],
+            &facts,
+            &crate_unwinds,
+            pool,
+        )?;
+        return disk::write_executable_bytes(arguments.output, &image);
+    }
+    let Some(assembly) = assembled::definitions_of(verdict.assembly()) else {
+        return Err(String::from("error: an `asm fn` has no machine code"));
+    };
+    let runtime = config.with_avx512(verdict.uses_avx512());
+    let program = Program {
+        crates: verdict.crates(),
+        hints: hints.as_slice(),
+        assembly: assembly.as_slice(),
+        main: verdict.main(),
+        limits: verdict.limits(),
+        runtime,
+    };
+    let build_config = config::of_whole_build(arguments);
+    let mut workers = config::workers(arguments, build_config, pool)?;
+    let bytes = worded(
+        arguments,
+        backend::build_unwinding(program, build_config, &facts, &crate_unwinds, &mut workers, pool),
+    )?;
+    disk::write_executable(arguments.output, &bytes)
 }
 
 /// Both builds and verdicts lower the same MIR for ARM64, on macOS and Linux.
@@ -112,6 +211,40 @@ pub fn arm64_image_with_crossings(
         arguments.dynamic_linker,
         effective_soname(arguments),
         program.limits,
+    )
+}
+
+#[never_panics]
+#[unconfined]
+pub fn arm64_image_unwinding(
+    os: arm64_macos::Arm64Os,
+    arguments: &Arguments<'_>,
+    program: Program<'_>,
+    dylibs: &[&str],
+    facts: &unwind::UnwindFacts,
+    crate_unwinds: &[bool],
+    _pool: &Pool,
+) -> Result<Vec<u8>, String> {
+    let cpu = arm64_cpu(arguments, os);
+    let output_kind = match arguments.crate_type {
+        CrateType::Bin => arm64_macos::Arm64OutputKind::Executable,
+        CrateType::Cdylib => arm64_macos::Arm64OutputKind::SharedLib,
+        CrateType::Staticlib => arm64_macos::Arm64OutputKind::StaticLib,
+    };
+    arm64_macos::compile_with_options_unwinding(
+        os,
+        cpu,
+        output_kind,
+        program.crates,
+        program.crates,
+        &[],
+        arguments.crate_name,
+        dylibs,
+        arguments.dynamic_linker,
+        effective_soname(arguments),
+        program.limits,
+        facts,
+        crate_unwinds,
     )
 }
 

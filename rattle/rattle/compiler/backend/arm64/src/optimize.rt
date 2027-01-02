@@ -12,11 +12,19 @@ use base::ItemId;
 use codegen::{Named, Unit};
 use crate::pfacts::ProofFacts;
 use limits::CompilationConfig;
-use mir::{PackedDeclaration, PackedFunction};
+use mir::{Declaration, PackedDeclaration, PackedFunction};
 use mir_library::{Bodies, Declared, Defined, Hint, Library, Source};
 use mir_optimizer::Budget;
 use pool::Pool;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use unwind::{ConcreteType, UnwindFacts, function_has_unwound};
+
+#[derive(Clone, Drop)]
+pub struct OriginInfo {
+    pub origin_id: ItemId,
+    pub concrete_args: Option<Vec<ConcreteType>>,
+    pub caller_is_unwind: bool,
+}
 
 #[partial]
 fn as_one(units: &[Unit], proof_facts: Option<&ProofFacts>) -> Bodies {
@@ -165,4 +173,209 @@ pub fn optimize_program(
         Err(_) => hollowed,
     };
     Some(kept)
+}
+
+#[partial]
+fn recur_crates_unwinding(units: &[Unit], no_inline_into: &HashSet<ItemId>) -> Vec<Unit> {
+    let mut out = Vec::with_capacity(units.len());
+    for unit in units {
+        let mut funcs = Vec::with_capacity(unit.functions().len());
+        for named in unit.functions() {
+            let id = named.id();
+            let name = named.name().clone();
+            let item = if no_inline_into.contains(&id) {
+                named.item().clone()
+            } else {
+                match recursion::recur(id, &named.item().get()) {
+                    Some(turned) => turned,
+                    None => named.item().clone(),
+                }
+            };
+            funcs.push(Named::new(id, name, item));
+        }
+        let mut decls: Vec<Named<PackedDeclaration>> = Vec::with_capacity(unit.declarations().len());
+        for d in unit.declarations() {
+            decls.push(Named::new(d.id(), d.name().clone(), d.item().clone()));
+        }
+        out.push(Unit::new(funcs, decls));
+    }
+    out
+}
+
+#[partial]
+fn collect_unwind_roots(units: &[Unit], entry_roots: &[ItemId], in_tail: Option<ItemId>) -> Vec<ItemId> {
+    let mut existing = HashSet::new();
+    for unit in units {
+        for f in unit.functions() {
+            existing.insert(f.id());
+        }
+    }
+    let mut roots = clone_ids(entry_roots);
+    for candidate in [unwind::STD_PANIC_FROM_CORE_ID(), unwind::TELL_ID()] {
+        if existing.contains(&candidate) {
+            roots.push(candidate);
+        }
+    }
+    for unit in units {
+        for d in unit.declarations() {
+            if let Declaration::Impl(it) = d.item().get() {
+                if Some(d.id()) == in_tail || it.methods.len() == 1 {
+                    if let Some(m) = it.methods.clone().next() {
+                        if existing.contains(&m.function) {
+                            roots.push(m.function);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+#[partial]
+fn find_in_tail_drop_units(units: &[Unit], in_tail: Option<ItemId>) -> Option<ItemId> {
+    let impl_id = in_tail?;
+    for unit in units {
+        for d in unit.declarations() {
+            if d.id() == impl_id {
+                if let Declaration::Impl(it) = d.item().get() {
+                    return it.methods.clone().next().map(|m| m.function);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[partial]
+pub fn optimize_program_unwinding(
+    crates: &[Unit],
+    main_id: ItemId,
+    entry_roots: &[ItemId],
+    has_foreign: bool,
+    limits: CompilationConfig,
+    proof_facts: Option<&ProofFacts>,
+    facts: &UnwindFacts,
+    crate_unwinds: &[bool],
+) -> Option<(Vec<Unit>, HashMap<u64, OriginInfo>)> {
+    let pool = Pool::new(1);
+    let extra_roots = collect_unwind_roots(crates, entry_roots, facts.in_tail());
+    let pruned = match pruning::prune_from(crates, main_id, clone_ids(&extra_roots), &pool) {
+        Ok(kept) => kept,
+        Err(_) => return None,
+    };
+
+    let folded_before = static_loads::fold_loads_before(&pruned, HashSet::new(), &pool);
+    let plain = if !has_foreign {
+        plain_atomics::make_plain(&folded_before)
+    } else {
+        None
+    };
+    let source: &[Unit] = match &plain {
+        Some(p) => p.as_slice(),
+        None => folded_before.as_slice(),
+    };
+
+    let in_tail_drop = find_in_tail_drop_units(source, facts.in_tail());
+    let asm = ItemId::root("core").child("inline_asm").child("block");
+    let mut prepared_crates: Vec<Bodies> = Vec::with_capacity(source.len());
+    let mut all_no_inline: HashSet<ItemId> = HashSet::new();
+    let mut fn_origins: HashMap<u64, OriginInfo> = HashMap::new();
+
+    for (ci, unit) in source.iter().enumerate() {
+        let unwinds = crate_unwinds.get(ci).copied().unwrap_or(false);
+        let mut functions = Vec::new();
+        let mut declarations = Vec::new();
+        for named in unit.functions() {
+            let id = named.id();
+            fn_origins.insert(
+                id.to_bits(),
+                OriginInfo {
+                    origin_id: id,
+                    concrete_args: None,
+                    caller_is_unwind: unwinds,
+                },
+            );
+            if id == asm {
+                continue;
+            }
+            let func = named.item().get();
+            let has_u = function_has_unwound(&func);
+            let preserve = facts.needs_mir_preserved(id);
+            let is_known = UnwindFacts::is_known_or_in_tail(id, in_tail_drop);
+            let is_bar = !unwinds || facts.is_barrier(id);
+            let preserve_pfacts = proof_facts
+                .and_then(|pf| pf.lookup(id, named.name().as_str()))
+                .map(|f| f.atomic_order.is_some() || !f.param_facts.is_empty())
+                .unwrap_or(false);
+            if !unwinds || has_u || preserve {
+                all_no_inline.insert(id);
+            }
+            let force_never = preserve_pfacts || is_known || is_bar || preserve || has_u;
+            let hint = if force_never { Hint::NEVER } else { Hint::UNMARKED };
+            functions.push(Defined {
+                id,
+                name: named.name().clone(),
+                header: None,
+                source: Some(Source::new(named.item().clone(), hint)),
+            });
+        }
+        for named in unit.declarations() {
+            declarations.push(Declared {
+                id: named.id(),
+                name: named.name().clone(),
+                declaration: named.item().clone(),
+            });
+        }
+        prepared_crates.push(Bodies::new(functions, declarations, Vec::new()));
+    }
+
+    let library = Library::new(&prepared_crates, limits);
+    let budget = Budget {
+        sees_all_calls: entry_roots.is_empty(),
+        specializes_pointers: false,
+        ..Budget::large()
+    };
+    let mut runs = Vec::with_capacity(prepared_crates.len());
+    for (ci, own) in prepared_crates.iter().enumerate() {
+        let unwinds = crate_unwinds.get(ci).copied().unwrap_or(false);
+        let crate_id = ItemId::root(&format!("crate_{ci}"));
+        let lent = library.lend();
+        let run = mir_optimizer::rewrite_unwinding(
+            crate_id,
+            own,
+            lent,
+            lent,
+            budget,
+            &all_no_inline,
+            &pool,
+        );
+        for (copy_id, origin_id, args) in run.origins() {
+            fn_origins.insert(
+                copy_id.to_bits(),
+                OriginInfo {
+                    origin_id: *origin_id,
+                    concrete_args: Some(args.clone()),
+                    caller_is_unwind: unwinds,
+                },
+            );
+            if all_no_inline.contains(origin_id) {
+                all_no_inline.insert(*copy_id);
+            }
+        }
+        runs.push(run);
+    }
+
+    let applied = match apply::apply(source, &runs, limits) {
+        Ok(units) => units,
+        Err(_) => return None,
+    };
+    let recurred = recur_crates_unwinding(&applied, &all_no_inline);
+    let folded = static_loads::fold_loads(&recurred, &pool);
+    let final_roots = collect_unwind_roots(&folded, entry_roots, facts.in_tail());
+    let kept = match pruning::prune_from(&folded, main_id, final_roots, &pool) {
+        Ok(k) => k,
+        Err(_) => folded,
+    };
+    Some((kept, fn_origins))
 }

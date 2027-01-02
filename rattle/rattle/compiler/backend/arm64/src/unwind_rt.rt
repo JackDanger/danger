@@ -1,0 +1,806 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::arm64::*;
+use crate::buf::*;
+use crate::data::Interner;
+use crate::runtime::rt_key;
+use base::ItemId;
+use layout::{Concrete, Types, View};
+use mir::{Declaration, Generics, List, Term, TermBuf};
+use unwind::{
+    ACTION_CATCH, ACTION_CLEANUP, ACTION_RESUME, ACTION_ROOT_CATCH, ConcreteType, Droppable, Known,
+    PANIC_IN_MAIN, STD_PANIC_FROM_CORE_ID, Taken, UnwindFacts,
+};
+
+pub const UNWIND_TABLE_HEADER_BYTES: usize = 16;
+pub const UNWIND_TABLE_ENTRY_BYTES: usize = 16;
+pub const UNWIND_TLS_BYTES: u64 = 352;
+pub const UNWIND_TLS_ALIGN: u64 = 16;
+
+const TLS_PANICS: u32 = 0;
+const TLS_DEPTH: u32 = 1;
+const TLS_CAUGHT: u32 = 2;
+const TLS_STACK_BYTES: u64 = 24;
+const TLS_POOL_BYTES: u64 = 96;
+const SLOT_DATA: u32 = 0;
+const SLOT_TABLE: u32 = 1;
+const SLOT_IN_USE: u32 = 2;
+
+const MAX_DROP_TYPES: u64 = 4096;
+const MAX_WITNESS_DEPTH: u32 = 64;
+
+pub const BARRIER_MSG: &[u8] =
+    b"fatal runtime error: the panic reached a function that it can't unwind through, aborting\n";
+
+fn load_tls(b: &mut CodeBuf, dst: u32) {
+    b.load_item_addr(dst, rt_key(RT_UNWIND_STATE_TLS), 0);
+    b.emit(add_reg(dst, dst, TLS_REG));
+}
+
+fn emit_atomic_add_i64(b: &mut CodeBuf, addr_reg: u32, delta: i32, armv80_atomics: bool) {
+    if armv80_atomics {
+        let retry = b.new_label();
+        b.bind(retry);
+        b.emit(ldaxr(Width::B64, X11, addr_reg));
+        if delta >= 0 {
+            b.emit(add_imm(X11, X11, delta as u32));
+        } else {
+            b.emit(sub_imm(X11, X11, (0i32.wrapping_sub(delta)) as u32));
+        }
+        b.emit(stlxr(Width::B64, X12, X11, addr_reg));
+        b.cbnz(X12, retry);
+    } else {
+        if delta >= 0 {
+            b.emit(movz(X11, delta as u32, 0));
+        } else {
+            b.emit(movn(X11, (0i32.wrapping_sub(delta).wrapping_sub(1)) as u32, 0));
+        }
+        b.emit(ldaddal(Width::B64, X11, X12, addr_reg));
+    }
+}
+
+fn capture_cursor(b: &mut CodeBuf, dst_reg: u32, caller_sp: u32, caller_pc: u32, caller_fp: u32) {
+    b.emit(str_uoff(Width::B64, caller_pc, dst_reg, 0));
+    b.emit(str_uoff(Width::B64, caller_sp, dst_reg, 1));
+    b.emit(str_uoff(Width::B64, caller_fp, dst_reg, 2));
+    b.emit(stp_off(X19, X20, dst_reg, 3));
+    b.emit(stp_off(X21, X22, dst_reg, 5));
+    b.emit(stp_off(X23, X24, dst_reg, 7));
+    b.emit(str_uoff(Width::B64, X25, dst_reg, 9));
+    b.emit(stp_d_off(8, 9, dst_reg, 10));
+    b.emit(stp_d_off(10, 11, dst_reg, 12));
+    b.emit(stp_d_off(12, 13, dst_reg, 14));
+    b.emit(stp_d_off(14, 15, dst_reg, 16));
+}
+
+#[partial]
+fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push(((v >> 16) & 0xFF) as u8);
+    out.push(((v >> 24) & 0xFF) as u8);
+}
+
+#[partial]
+pub fn serialize_arm64_tables(sites: &mut Vec<(u32, u32, u32)>) -> Vec<u8> {
+    sites.sort_unstable_by_key(|it| it.0);
+    let mut out = Vec::with_capacity(
+        UNWIND_TABLE_HEADER_BYTES.wrapping_add(sites.len().wrapping_mul(UNWIND_TABLE_ENTRY_BYTES)),
+    );
+    push_u32_le(&mut out, sites.len() as u32);
+    push_u32_le(&mut out, 0);
+    push_u32_le(&mut out, 0);
+    push_u32_le(&mut out, 0);
+    for &(call_ret_off, pad_off, frame_meta) in sites.iter() {
+        push_u32_le(&mut out, call_ret_off);
+        push_u32_le(&mut out, pad_off);
+        push_u32_le(&mut out, frame_meta);
+        push_u32_le(&mut out, 0);
+    }
+    out
+}
+
+pub fn emit_barrier_abort(is_linux: bool) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    b.emit(movz(X0, 2, 0));
+    b.load_item_addr(X1, rt_key(RT_UNWIND_BARRIER_MSG), 0);
+    b.emit(movz(X2, BARRIER_MSG.len() as u32, 0));
+    if is_linux {
+        b.emit(movz(X8, 64, 0));
+        b.emit(svc(0));
+    } else {
+        b.emit(movz(X16, 4, 0));
+        b.emit(svc(0x80));
+    }
+    b.emit(UDF);
+    b
+}
+
+pub fn emit_lookup() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let loop_top = b.new_label();
+    let go_right = b.new_label();
+    let go_left = b.new_label();
+    let miss = b.new_label();
+
+    b.emit(uxt(Width::B32, X0, X0));
+    b.load_item_addr(X9, rt_key(RT_UNWIND_TABLES), 0);
+    b.emit(ldr_uoff(Width::B32, X10, X9, 0));
+    b.emit(add_imm(X9, X9, UNWIND_TABLE_HEADER_BYTES as u32));
+    b.emit(movz(X11, 0, 0));
+
+    b.bind(loop_top);
+    b.emit(cmp_reg(X11, X10));
+    b.b_cond(Cond::Hs, miss);
+    b.emit(add_reg(X12, X11, X10));
+    b.emit(lsr_imm(X12, X12, 1));
+    b.emit(lsl_imm(X13, X12, 4));
+    b.emit(add_reg(X13, X9, X13));
+    b.emit(ldr_uoff(Width::B32, X14, X13, 0));
+    b.emit(cmp_reg(X14, X0));
+    b.b_cond(Cond::Lo, go_right);
+    b.b_cond(Cond::Hi, go_left);
+    b.emit(mov_reg(X0, X13));
+    b.emit(RET);
+
+    b.bind(go_right);
+    b.emit(add_imm(X11, X12, 1));
+    b.b(loop_top);
+
+    b.bind(go_left);
+    b.emit(mov_reg(X10, X12));
+    b.b(loop_top);
+
+    b.bind(miss);
+    b.emit(movz(X0, 0, 0));
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+pub fn emit_step() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let fail = b.new_label();
+    let skip_g0 = b.new_label();
+    let skip_g2 = b.new_label();
+    let skip_g4 = b.new_label();
+    let skip_g7 = b.new_label();
+    let skip_f0 = b.new_label();
+    let skip_f2 = b.new_label();
+    let skip_f4 = b.new_label();
+    let skip_f6 = b.new_label();
+
+    b.emit(ldr_uoff(Width::B64, X9, X0, 2));
+    b.cbz(X9, fail);
+    b.emit(ldr_uoff(Width::B32, X10, X1, 2));
+    b.emit(ubfm64(X11, X10, 0, 7));
+    b.emit(ubfm64(X12, X10, 8, 15));
+
+    b.cbz(X11, skip_g0);
+    b.emit(ldp_off(X13, X14, X9, -3));
+    b.emit(stp_off(X13, X14, X0, 3));
+    b.bind(skip_g0);
+
+    b.emit(cmp_imm(X11, 2));
+    b.b_cond(Cond::Ls, skip_g2);
+    b.emit(ldp_off(X13, X14, X9, -5));
+    b.emit(stp_off(X13, X14, X0, 5));
+    b.bind(skip_g2);
+
+    b.emit(cmp_imm(X11, 4));
+    b.b_cond(Cond::Ls, skip_g4);
+    b.emit(ldp_off(X13, X14, X9, -7));
+    b.emit(stp_off(X13, X14, X0, 7));
+    b.bind(skip_g4);
+
+    b.emit(cmp_imm(X11, 7));
+    b.b_cond(Cond::Ne, skip_g7);
+    b.emit(ldur(Width::B64, X13, X9, -64));
+    b.emit(str_uoff(Width::B64, X13, X0, 9));
+    b.bind(skip_g7);
+
+    b.cbz(X12, skip_f0);
+    b.emit(ldp_off(X13, X14, X9, -10));
+    b.emit(stp_off(X13, X14, X0, 10));
+    b.bind(skip_f0);
+
+    b.emit(cmp_imm(X12, 2));
+    b.b_cond(Cond::Ls, skip_f2);
+    b.emit(ldp_off(X13, X14, X9, -12));
+    b.emit(stp_off(X13, X14, X0, 12));
+    b.bind(skip_f2);
+
+    b.emit(cmp_imm(X12, 4));
+    b.b_cond(Cond::Ls, skip_f4);
+    b.emit(ldp_off(X13, X14, X9, -14));
+    b.emit(stp_off(X13, X14, X0, 14));
+    b.bind(skip_f4);
+
+    b.emit(cmp_imm(X12, 6));
+    b.b_cond(Cond::Ls, skip_f6);
+    b.emit(ldp_off(X13, X14, X9, -16));
+    b.emit(stp_off(X13, X14, X0, 16));
+    b.bind(skip_f6);
+
+    b.emit(ldp_off(X13, X14, X9, 0));
+    b.emit(add_imm(X15, X9, 16));
+    b.emit(str_uoff(Width::B64, X14, X0, 0));
+    b.emit(str_uoff(Width::B64, X15, X0, 1));
+    b.emit(str_uoff(Width::B64, X13, X0, 2));
+    b.emit(movz(X0, 1, 0));
+    b.emit(RET);
+
+    b.bind(fail);
+    b.emit(movz(X0, 0, 0));
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+pub fn emit_phase2(short_branches: bool) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    b.short_branches = short_branches;
+    let loop_top = b.new_label();
+    let take_pad = b.new_label();
+    let do_step = b.new_label();
+    let abort_lbl = b.new_label();
+
+    b.emit(mov_reg(X19, X0));
+
+    b.bind(loop_top);
+    b.emit(ldr_uoff(Width::B64, X0, X19, 0));
+    b.emit(sub_reg(X0, X0, BASE_REG));
+    b.call_item(rt_key(RT_UNWIND_LOOKUP));
+    b.cbz(X0, abort_lbl);
+
+    b.emit(mov_reg(X20, X0));
+    b.emit(ldr_uoff(Width::B32, X9, X20, 2));
+    b.emit(ubfm64(X9, X9, 16, 23));
+    b.emit(cmp_imm(X9, ACTION_CLEANUP as u32));
+    b.b_cond(Cond::Eq, take_pad);
+    b.emit(cmp_imm(X9, ACTION_CATCH as u32));
+    b.b_cond(Cond::Eq, take_pad);
+    b.emit(cmp_imm(X9, ACTION_ROOT_CATCH as u32));
+    b.b_cond(Cond::Eq, take_pad);
+
+    b.bind(do_step);
+    b.emit(mov_reg(X0, X19));
+    b.emit(mov_reg(X1, X20));
+    b.call_item(rt_key(RT_UNWIND_STEP));
+    b.cbz(X0, abort_lbl);
+    b.b(loop_top);
+
+    b.bind(take_pad);
+    b.emit(ldr_uoff(Width::B32, X10, X20, 1));
+    b.cbz(X10, abort_lbl);
+    b.emit(add_reg(X16, BASE_REG, X10));
+    b.emit(mov_reg(X17, X19));
+    b.emit(ldp_d_off(8, 9, X17, 10));
+    b.emit(ldp_d_off(10, 11, X17, 12));
+    b.emit(ldp_d_off(12, 13, X17, 14));
+    b.emit(ldp_d_off(14, 15, X17, 16));
+    b.emit(ldp_off(X19, X20, X17, 3));
+    b.emit(ldp_off(X21, X22, X17, 5));
+    b.emit(ldp_off(X23, X24, X17, 7));
+    b.emit(ldr_uoff(Width::B64, X25, X17, 9));
+    b.emit(ldr_uoff(Width::B64, FP, X17, 2));
+    b.emit(ldr_uoff(Width::B64, X9, X17, 1));
+    b.emit(mov_sp(SP, X9));
+    b.emit(br(X16));
+
+    b.bind(abort_lbl);
+    b.jump_item(rt_key(RT_UNWIND_BARRIER_ABORT));
+    b.resolve_labels();
+    b
+}
+
+pub fn emit_raise(armv80_atomics: bool, short_branches: bool) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    b.short_branches = short_branches;
+    let find_slot = b.new_label();
+    let found_slot = b.new_label();
+    let phase1_loop = b.new_label();
+    let go_phase2 = b.new_label();
+    let overflow_lbl = b.new_label();
+    let abort_lbl = b.new_label();
+
+    b.emit(mov_sp(X9, SP));
+    b.emit(mov_reg(X10, LR));
+    b.emit(mov_reg(X11, FP));
+    b.emit(sub_imm(SP, SP, 304));
+    b.emit(stp_off(X0, X1, SP, 36));
+    capture_cursor(&mut b, SP, X9, X10, X11);
+    b.emit(add_imm(X12, SP, 144));
+    capture_cursor(&mut b, X12, X9, X10, X11);
+
+    b.emit(mov_sp(X19, SP));
+    b.emit(mov_reg(X20, X12));
+
+    load_tls(&mut b, X22);
+    b.emit(movz(X9, 0, 0));
+
+    b.bind(find_slot);
+    b.emit(cmp_imm(X9, 8));
+    b.b_cond(Cond::Hs, overflow_lbl);
+    b.emit(lsl_imm(X10, X9, 5));
+    b.emit(add_reg(X10, X22, X10));
+    b.emit(add_imm(X10, X10, TLS_POOL_BYTES as u32));
+    b.emit(ldr_uoff(Width::B64, X11, X10, SLOT_IN_USE));
+    b.cbz(X11, found_slot);
+    b.emit(add_imm(X9, X9, 1));
+    b.b(find_slot);
+
+    b.bind(found_slot);
+    b.emit(ldr_uoff(Width::B64, X11, X22, TLS_DEPTH));
+    b.emit(cmp_imm(X11, 8));
+    b.b_cond(Cond::Hs, overflow_lbl);
+
+    b.emit(ldp_off(X12, X13, SP, 36));
+    b.emit(str_uoff(Width::B64, X12, X10, SLOT_DATA));
+    b.emit(str_uoff(Width::B64, X13, X10, SLOT_TABLE));
+    b.emit(movz(X12, 1, 0));
+    b.emit(str_uoff(Width::B64, X12, X10, SLOT_IN_USE));
+
+    b.emit(lsl_imm(X12, X11, 3));
+    b.emit(add_reg(X12, X22, X12));
+    b.emit(add_imm(X12, X12, TLS_STACK_BYTES as u32));
+    b.emit(str_uoff(Width::B64, X9, X12, 0));
+
+    b.emit(add_imm(X11, X11, 1));
+    b.emit(str_uoff(Width::B64, X11, X22, TLS_DEPTH));
+
+    b.emit(ldr_uoff(Width::B64, X11, X22, TLS_PANICS));
+    b.emit(add_imm(X11, X11, 1));
+    b.emit(str_uoff(Width::B64, X11, X22, TLS_PANICS));
+
+    b.load_item_addr(X9, rt_key(RT_UNWIND_PANICS_IN_FLIGHT), 0);
+    emit_atomic_add_i64(&mut b, X9, 1, armv80_atomics);
+
+    b.bind(phase1_loop);
+    b.emit(ldr_uoff(Width::B64, X0, X19, 0));
+    b.emit(sub_reg(X0, X0, BASE_REG));
+    b.call_item(rt_key(RT_UNWIND_LOOKUP));
+    b.cbz(X0, abort_lbl);
+
+    b.emit(mov_reg(X21, X0));
+    b.emit(ldr_uoff(Width::B32, X9, X21, 2));
+    b.emit(ubfm64(X9, X9, 16, 23));
+    b.emit(cmp_imm(X9, ACTION_CATCH as u32));
+    b.b_cond(Cond::Eq, go_phase2);
+    b.emit(cmp_imm(X9, ACTION_ROOT_CATCH as u32));
+    b.b_cond(Cond::Eq, go_phase2);
+
+    b.emit(mov_reg(X0, X19));
+    b.emit(mov_reg(X1, X21));
+    b.call_item(rt_key(RT_UNWIND_STEP));
+    b.cbz(X0, abort_lbl);
+    b.b(phase1_loop);
+
+    b.bind(go_phase2);
+    b.emit(mov_reg(X0, X20));
+    b.jump_item(rt_key(RT_UNWIND_PHASE2));
+
+    b.bind(overflow_lbl);
+    b.emit(mov_reg(X9, LIMIT_REG));
+    b.jump_item(rt_key(RT_OVERFLOW));
+
+    b.bind(abort_lbl);
+    b.jump_item(rt_key(RT_UNWIND_BARRIER_ABORT));
+    b.resolve_labels();
+    b
+}
+
+pub fn emit_resume(short_branches: bool) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    b.short_branches = short_branches;
+    let abort_lbl = b.new_label();
+
+    b.emit(mov_sp(X9, SP));
+    b.emit(mov_reg(X10, LR));
+    b.emit(mov_reg(X11, FP));
+    b.emit(sub_imm(SP, SP, 144));
+    capture_cursor(&mut b, SP, X9, X10, X11);
+    b.emit(mov_sp(X19, SP));
+
+    b.emit(ldr_uoff(Width::B64, X0, X19, 0));
+    b.emit(sub_reg(X0, X0, BASE_REG));
+    b.call_item(rt_key(RT_UNWIND_LOOKUP));
+    b.cbz(X0, abort_lbl);
+
+    b.emit(mov_reg(X20, X0));
+    b.emit(ldr_uoff(Width::B32, X9, X20, 2));
+    b.emit(ubfm64(X9, X9, 16, 23));
+    b.emit(cmp_imm(X9, ACTION_RESUME as u32));
+    b.b_cond(Cond::Ne, abort_lbl);
+
+    b.emit(mov_reg(X0, X19));
+    b.emit(mov_reg(X1, X20));
+    b.call_item(rt_key(RT_UNWIND_STEP));
+    b.cbz(X0, abort_lbl);
+
+    b.emit(mov_reg(X0, X19));
+    b.jump_item(rt_key(RT_UNWIND_PHASE2));
+
+    b.bind(abort_lbl);
+    b.jump_item(rt_key(RT_UNWIND_BARRIER_ABORT));
+    b.resolve_labels();
+    b
+}
+
+pub fn emit_catch(armv80_atomics: bool) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let bad = b.new_label();
+
+    load_tls(&mut b, X9);
+    b.emit(ldr_uoff(Width::B64, X10, X9, TLS_DEPTH));
+    b.cbz(X10, bad);
+    b.emit(sub_imm(X10, X10, 1));
+    b.emit(str_uoff(Width::B64, X10, X9, TLS_DEPTH));
+
+    b.emit(lsl_imm(X10, X10, 3));
+    b.emit(add_reg(X10, X9, X10));
+    b.emit(add_imm(X10, X10, TLS_STACK_BYTES as u32));
+    b.emit(ldr_uoff(Width::B64, X13, X10, 0));
+
+    b.emit(ldr_uoff(Width::B64, X10, X9, TLS_PANICS));
+    b.emit(sub_imm(X10, X10, 1));
+    b.emit(str_uoff(Width::B64, X10, X9, TLS_PANICS));
+
+    b.load_item_addr(X10, rt_key(RT_UNWIND_PANICS_IN_FLIGHT), 0);
+    emit_atomic_add_i64(&mut b, X10, -1, armv80_atomics);
+
+    b.emit(ldr_uoff(Width::B64, X10, X9, TLS_CAUGHT));
+    b.cbnz(X10, bad);
+    b.emit(add_imm(X13, X13, 1));
+    b.emit(str_uoff(Width::B64, X13, X9, TLS_CAUGHT));
+    b.emit(RET);
+
+    b.bind(bad);
+    b.emit(UDF);
+    b.resolve_labels();
+    b
+}
+
+pub fn emit_catch_discard(armv80_atomics: bool) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let bad = b.new_label();
+
+    load_tls(&mut b, X9);
+    b.emit(ldr_uoff(Width::B64, X10, X9, TLS_DEPTH));
+    b.cbz(X10, bad);
+    b.emit(sub_imm(X10, X10, 1));
+    b.emit(str_uoff(Width::B64, X10, X9, TLS_DEPTH));
+
+    b.emit(lsl_imm(X10, X10, 3));
+    b.emit(add_reg(X10, X9, X10));
+    b.emit(add_imm(X10, X10, TLS_STACK_BYTES as u32));
+    b.emit(ldr_uoff(Width::B64, X13, X10, 0));
+
+    b.emit(lsl_imm(X13, X13, 5));
+    b.emit(add_reg(X13, X9, X13));
+    b.emit(add_imm(X13, X13, TLS_POOL_BYTES as u32));
+    b.emit(str_uoff(Width::B64, XZR, X13, SLOT_IN_USE));
+
+    b.emit(ldr_uoff(Width::B64, X10, X9, TLS_PANICS));
+    b.emit(sub_imm(X10, X10, 1));
+    b.emit(str_uoff(Width::B64, X10, X9, TLS_PANICS));
+
+    b.load_item_addr(X10, rt_key(RT_UNWIND_PANICS_IN_FLIGHT), 0);
+    emit_atomic_add_i64(&mut b, X10, -1, armv80_atomics);
+    b.emit(RET);
+
+    b.bind(bad);
+    b.emit(UDF);
+    b.resolve_labels();
+    b
+}
+
+pub fn emit_caught() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let bad = b.new_label();
+
+    load_tls(&mut b, X9);
+    b.emit(ldr_uoff(Width::B64, X10, X9, TLS_CAUGHT));
+    b.cbz(X10, bad);
+    b.emit(sub_imm(X10, X10, 1));
+    b.emit(lsl_imm(X10, X10, 5));
+    b.emit(add_reg(X10, X9, X10));
+    b.emit(add_imm(X10, X10, TLS_POOL_BYTES as u32));
+    b.emit(ldr_uoff(Width::B64, X11, X10, SLOT_DATA));
+    b.emit(ldr_uoff(Width::B64, X12, X10, SLOT_TABLE));
+    b.emit(str_uoff(Width::B64, X11, RES_REG, 0));
+    b.emit(str_uoff(Width::B64, X12, RES_REG, 1));
+    b.emit(str_uoff(Width::B64, XZR, X10, SLOT_IN_USE));
+    b.emit(str_uoff(Width::B64, XZR, X9, TLS_CAUGHT));
+    b.emit(RET);
+
+    b.bind(bad);
+    b.emit(UDF);
+    b.resolve_labels();
+    b
+}
+
+pub fn emit_unwinding() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let zero = b.new_label();
+
+    b.load_item_addr(X9, rt_key(RT_UNWIND_PANICS_IN_FLIGHT), 0);
+    b.emit(ldar(Width::B64, X10, X9));
+    b.cbz(X10, zero);
+    load_tls(&mut b, X9);
+    b.emit(ldr_uoff(Width::B64, X10, X9, TLS_PANICS));
+    b.emit(cmp_imm(X10, 0));
+    b.emit(cset(X0, Cond::Ne));
+    b.emit(RET);
+
+    b.bind(zero);
+    b.emit(movz(X0, 0, 0));
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+pub fn emit_unwind_root(main_key: ItemKey, short_branches: bool) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    b.short_branches = short_branches;
+    let pad = b.new_label();
+
+    b.emit(stp_pre(FP, LR, SP, -2));
+    b.emit(mov_sp(FP, SP));
+    b.call_item(main_key);
+    let call_word = b.words.len().wrapping_sub(1);
+    b.emit(ldp_post(FP, LR, SP, 2));
+    b.emit(RET);
+
+    b.bind(pad);
+    b.call_item(rt_key(RT_UNWIND_CATCH_DISCARD));
+    b.emit(movz(X0, PANIC_IN_MAIN as u32, 0));
+    b.emit(ldp_post(FP, LR, SP, 2));
+    b.emit(RET);
+
+    b.unwind_sites.push(Arm64LocalSite {
+        call_word,
+        pad_label: Some(pad),
+        action: ACTION_ROOT_CATCH,
+    });
+    b.resolve_labels();
+    b
+}
+
+#[partial]
+pub fn concrete_to_unwind_type(types: &Types<'_>, c: Concrete, depth: usize) -> ConcreteType {
+    if depth > 64 {
+        return ConcreteType::Unknown;
+    }
+    match types.view(c) {
+        View::Scalar(_) | View::Const(_) | View::Witness(_) | View::MaybeUninit(_) => {
+            ConcreteType::Droppable
+        }
+        View::Array(elem, _) | View::Simd(elem, _) => {
+            ConcreteType::Array(Box::new(concrete_to_unwind_type(types, elem, depth + 1)))
+        }
+        View::Instance(id) => {
+            let raw_args = types.arguments_of(c);
+            let mut args = Vec::with_capacity(raw_args.len());
+            for a in raw_args {
+                args.push(concrete_to_unwind_type(types, a, depth + 1));
+            }
+            ConcreteType::Named(id, args)
+        }
+    }
+}
+
+pub fn find_in_tail_drop(types: &Types<'_>, in_tail: Option<ItemId>) -> Option<(ItemId, ItemId)> {
+    let impl_id = in_tail?;
+    let Some(Declaration::Impl(it)) = types.declaration(impl_id) else {
+        return None;
+    };
+    let method = it.methods.clone().next()?;
+    Some((method.function, it.trait_id))
+}
+
+#[derive(Drop)]
+pub enum InTailAction {
+    Call(ItemId, Vec<Concrete>),
+    Abort,
+    Noop,
+}
+
+#[partial]
+fn witness_of(
+    types: &mut Types<'_>,
+    implementation: ItemId,
+    parameters: &[Concrete],
+    constants: &[u64],
+    indices: &[u32],
+) -> Result<Option<Concrete>, String> {
+    let mut terms = TermBuf::new();
+    for &constant in constants {
+        let _ = terms.push(&Term::Const(constant));
+    }
+    let position = terms.push(&Term::Impl(implementation, List::new(indices)));
+    let generics = Generics {
+        parameter_count: parameters.len() as u32,
+        terms: terms.as_list(),
+    };
+    let Ok(env) = types.instantiate(&generics, parameters) else {
+        return Ok(None);
+    };
+    let Ok(w) = env.lookup((parameters.len() as u32).wrapping_add(position)) else {
+        return Ok(None);
+    };
+    Ok(Some(w))
+}
+
+#[partial]
+fn drop_witness(
+    types: &mut Types<'_>,
+    facts: &UnwindFacts,
+    ty: Concrete,
+    depth: u32,
+) -> Result<Option<Concrete>, String> {
+    if depth > MAX_WITNESS_DEPTH {
+        return Ok(None);
+    }
+    match types.view(ty) {
+        View::Scalar(_) => {
+            let Some(by_copy) = facts.by_copy() else {
+                return Ok(None);
+            };
+            witness_of(types, by_copy, &[ty], &[], &[0])
+        }
+        View::Array(element, length) => {
+            let Some(for_array) = facts.for_array() else {
+                return Ok(None);
+            };
+            let Some(inner) = drop_witness(types, facts, element, depth.wrapping_add(1))? else {
+                return Ok(None);
+            };
+            witness_of(types, for_array, &[element, inner], &[length], &[0, 2, 1])
+        }
+        View::Instance(id) => {
+            let Some((implementation, recipe)) = facts.dropper_of(id) else {
+                return Ok(None);
+            };
+            let implementation = *implementation;
+            let recipe = recipe.clone();
+            let arguments = types.arguments_of(ty);
+            let mut taken = Vec::with_capacity(recipe.len());
+            for part in &recipe {
+                let found = match *part {
+                    Taken::Type(index) => arguments.get(index).copied(),
+                    Taken::Witness(index) => match arguments.get(index) {
+                        Some(&argument) => {
+                            drop_witness(types, facts, argument, depth.wrapping_add(1))?
+                        }
+                        None => None,
+                    },
+                };
+                let Some(found) = found else {
+                    return Ok(None);
+                };
+                taken.push(found);
+            }
+            let mut indices = Vec::with_capacity(taken.len());
+            for i in 0..taken.len() {
+                indices.push(i as u32);
+            }
+            witness_of(types, implementation, &taken, &[], &indices)
+        }
+        View::Simd(..) | View::MaybeUninit(_) | View::Const(_) | View::Witness(_) => Ok(None),
+    }
+}
+
+#[partial]
+fn can_drop(types: &Types<'_>, facts: &UnwindFacts, ty: Concrete) -> bool {
+    let mut pending = vec![ty];
+    let mut looked: u64 = 0;
+    while let Some(next) = pending.pop() {
+        looked = looked.saturating_add(1);
+        if looked > MAX_DROP_TYPES {
+            return false;
+        }
+        match types.view(next) {
+            View::Scalar(_) | View::Const(_) | View::Witness(_) | View::MaybeUninit(_) => {}
+            View::Array(element, _) | View::Simd(element, _) => pending.push(element),
+            View::Instance(id) => match facts.drop_of(id) {
+                Some(Droppable::Always) => {}
+                Some(Droppable::When(parameters)) => {
+                    let arguments = types.arguments_of(next);
+                    for &parameter in parameters {
+                        match arguments.get(parameter as usize) {
+                            Some(&argument) => pending.push(argument),
+                            None => return false,
+                        }
+                    }
+                }
+                Some(Droppable::Never) | None => return false,
+            },
+        }
+    }
+    true
+}
+
+#[partial]
+pub fn resolve_in_tail_drop(
+    types: &mut Types<'_>,
+    facts: &UnwindFacts,
+    trait_id: ItemId,
+    ty: Concrete,
+) -> Result<InTailAction, String> {
+    match drop_witness(types, facts, ty, 0)? {
+        Some(witness) => {
+            let Ok((id, generic_args)) = types.method(witness, trait_id, 0) else {
+                return Ok(InTailAction::Noop);
+            };
+            Ok(InTailAction::Call(id, generic_args))
+        }
+        None if !can_drop(types, facts, ty) => Ok(InTailAction::Abort),
+        None => Ok(InTailAction::Noop),
+    }
+}
+
+#[partial]
+pub fn emit_known_or_in_tail_stub(
+    types: &mut Types<'_>,
+    facts: &UnwindFacts,
+    callee_id: ItemId,
+    generic_args: &[Concrete],
+    in_tail_drop: Option<(ItemId, ItemId)>,
+    has_std_tell: bool,
+    short_branches: bool,
+    interner: &mut Interner,
+) -> Result<Option<CodeBuf>, String> {
+    let mut b = CodeBuf::new();
+    b.short_branches = short_branches;
+    if let Some((drop_fn_id, trait_id)) = in_tail_drop {
+        if callee_id == drop_fn_id {
+            let Some(&ty) = generic_args.first() else {
+                b.emit(RET);
+                return Ok(Some(b));
+            };
+            match resolve_in_tail_drop(types, facts, trait_id, ty)? {
+                InTailAction::Call(target_id, target_args) => {
+                    let cid = interner.intern_callee(target_id, target_args);
+                    b.jump_item(ItemKey {
+                        kind: KIND_FUNCTION,
+                        id: cid,
+                        extra: 0,
+                    });
+                }
+                InTailAction::Abort => {
+                    b.jump_item(rt_key(RT_PANIC));
+                }
+                InTailAction::Noop => {
+                    b.emit(RET);
+                }
+            }
+            return Ok(Some(b));
+        }
+    }
+    match Known::of(callee_id) {
+        Some(Known::Raise) => {
+            b.jump_item(rt_key(RT_UNWIND_RAISE));
+            Ok(Some(b))
+        }
+        Some(Known::Caught) => {
+            b.jump_item(rt_key(RT_UNWIND_CAUGHT));
+            Ok(Some(b))
+        }
+        Some(Known::Unwinding) => {
+            b.jump_item(rt_key(RT_UNWIND_UNWINDING));
+            Ok(Some(b))
+        }
+        Some(Known::Tell) if has_std_tell => {
+            let cid = interner.intern_callee(STD_PANIC_FROM_CORE_ID(), Vec::new());
+            b.jump_item(ItemKey {
+                kind: KIND_FUNCTION,
+                id: cid,
+                extra: 0,
+            });
+            Ok(Some(b))
+        }
+        _ => Ok(None),
+    }
+}

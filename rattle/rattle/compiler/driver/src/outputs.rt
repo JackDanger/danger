@@ -213,6 +213,107 @@ impl Session {
         self.keep_object(&batches, &checked, &compiled, used, &imported);
         Ok(object_of(&compiled, imported))
     }
+
+    pub fn object_unwinding(
+        &mut self,
+        pool: &Pool,
+        facts_text: &str,
+        as_rust: bool,
+    ) -> Result<Object, Errors> {
+        if facts_text == "mode abort\n" {
+            return self.object(pool);
+        }
+        let mut facts = unwind::UnwindFacts::new(as_rust);
+        if let Err(_) = facts.parse_crate(facts_text, as_rust) {
+            return Err(vec![Diagnostic::new(
+                ItemId::root(self.name.as_str()),
+                Span::new(0, 0),
+                Error::Refused(codegen::Refusal::Unsupported),
+            )]);
+        }
+        resolve_and_reveal(self, pool)?;
+        let (checked, foreign) = check_callers(self, pool)?;
+        let batches = self.all_batches();
+        let used = build_neighbors(self, &foreign, &batches, &checked, pool)?;
+
+        let in_tail_drop_fn = find_in_tail_drop(&checked, facts.in_tail());
+        let (compiled, sites, drop_impl_methods) =
+            crate::back::series::code_unwinding(self, &checked, &facts, in_tail_drop_fn, pool);
+        let (mut outside, mut errors) = (Vec::new(), Vec::new());
+        for batch in &compiled {
+            report(self, &batch.failures, &mut errors);
+            outside.extend_from_slice(&batch.outside);
+        }
+        fail_on(errors)?;
+
+        let mut user_outside = Vec::with_capacity(outside.len());
+        let mut rt_imports: Vec<(object::Symbol, &'static str)> = Vec::new();
+        let mut seen_rt = HashSet::new();
+        for (id, sym) in outside {
+            if let Some(name) = unwind::unwind_rt_name(sym) {
+                if seen_rt.insert(sym.key()) {
+                    rt_imports.push((sym, name));
+                }
+            } else {
+                user_outside.push((id, sym));
+            }
+        }
+
+        let made_up = results::made_up(self, pool)?;
+        let mut imported = imports(self, user_outside, &made_up, &used, pool)?;
+        for (sym, name) in rt_imports {
+            imported.push(Declaration::new(sym, base::Name::new(name), Vec::new()));
+        }
+        let obj = object_of(&compiled, imported);
+        let mut type_drops = Vec::new();
+        for (&type_id, droppable) in facts.drops() {
+            let dropper = facts
+                .dropper_of(type_id)
+                .map(|(impl_id, taken)| (*impl_id, None, taken.clone()));
+            type_drops.push(unwind::TypeDropFact {
+                type_id,
+                droppable: droppable.clone(),
+                dropper,
+            });
+        }
+        for (&type_id, (impl_id, taken)) in facts.droppers() {
+            if facts.drop_of(type_id).is_none() {
+                type_drops.push(unwind::TypeDropFact {
+                    type_id,
+                    droppable: unwind::Droppable::Never,
+                    dropper: Some((*impl_id, None, taken.clone())),
+                });
+            }
+        }
+        let meta = unwind::ObjectUnwindMeta {
+            sites,
+            type_drops,
+            in_tail: facts.in_tail(),
+            drop_for_copy: facts.by_copy(),
+            drop_for_array: facts.for_array(),
+            drop_impl_methods,
+        };
+        let payload = unwind::encode_meta(&meta);
+        let meta_def = unwind::meta_definition(self.name.as_str(), &payload);
+        let mut all_batches = obj.batches().to_vec();
+        let imports = obj.imports().to_vec();
+        all_batches.push(object::Batch::new(vec![meta_def]));
+        Ok(Object::from_batches(all_batches, imports))
+    }
+}
+
+fn find_in_tail_drop(checked: &[Arc<Checked>], in_tail: Option<ItemId>) -> Option<ItemId> {
+    let impl_id = in_tail?;
+    for batch in checked {
+        for decl in batch.unit.declarations() {
+            if decl.id() == impl_id {
+                if let mir::Declaration::Impl(it) = decl.item().get() {
+                    return it.methods.clone().next().map(|m| m.function);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn object_of(compiled: &[Arc<Compiled>], imported: Vec<Declaration>) -> Object {

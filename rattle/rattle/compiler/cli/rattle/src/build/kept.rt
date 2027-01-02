@@ -66,8 +66,11 @@ pub struct Kept {
     pub object: Option<Arc<Object>>,
     pub specialized: Option<Specialized>,
     pub proc_macros: Vec<(String, String)>,
-    /// Present only for `--target arm64-macos | aarch64-linux` incremental builds.
     pub arm64: Option<Arm64Kept>,
+    pub unwinds: bool,
+    pub unwind_as_rust: bool,
+    pub is_library: bool,
+    pub unwind_facts: Option<String>,
 }
 
 #[derive(Drop)]
@@ -87,11 +90,8 @@ pub struct Turn<'a> {
 #[derive(Drop)]
 pub enum Step {
     Interfaces(Below),
-    /// In a dev build, a source only gets as far as its MIR.
     Object,
-    /// It comes with what every crate below exports.
-    Specialize(Vec<Export>),
-    /// For ARM64 targets, produce only the crate's MIR `Unit` (no x86 codegen).
+    Specialize(Vec<Export>, Option<Arc<unwind::UnwindFacts>>),
     Arm64Mir,
 }
 
@@ -109,7 +109,9 @@ impl<'a> Job for Turn<'a> {
         let outcome = match step {
             Step::Interfaces(below) => kept.update_interfaces(listed, &below, pool),
             Step::Object => kept.compile(pool),
-            Step::Specialize(below) => kept.specialize(listed.name, below, pool),
+            Step::Specialize(below, facts) => {
+                kept.specialize(listed.name, below, facts, pool)
+            }
             Step::Arm64Mir => kept.compile_arm64(pool),
         };
         (listed, kept, outcome)
@@ -128,6 +130,7 @@ impl Kept {
                 stamps: Vec::new(),
                 is_unread: true,
                 is_arm64,
+                unwinds: arguments.unwinds,
             }),
             None => {
                 let mut session = jobs::new_session(Mode::Incremental, listed, limits, effort);
@@ -151,6 +154,10 @@ impl Kept {
             },
             proc_macros: listed.proc_macros.clone(),
             arm64: is_arm64.then(Arm64Kept::new),
+            unwinds: arguments.unwinds,
+            unwind_as_rust: arguments.unwind_as_rust,
+            is_library: listed.is_library,
+            unwind_facts: None,
         }
     }
 
@@ -303,16 +310,40 @@ impl Kept {
     fn compile(&mut self, pool: &Pool) -> Result<(), String> {
         let (mut versions, object) = match (&mut self.origin, &mut self.specialized) {
             (Origin::Source(session), None) => {
-                (Versions::none(), object_of(session, &self.proc_macros, pool)?)
+                if self.unwinds {
+                    let obj = object_of_unwinding(
+                        session,
+                        &self.proc_macros,
+                        self.is_library,
+                        self.unwind_as_rust,
+                        pool,
+                    )?;
+                    (Versions::none(), obj)
+                } else {
+                    (Versions::none(), object_of(session, &self.proc_macros, pool)?)
+                }
             }
             (Origin::Source(session), Some(specialized)) => {
                 self.object = take_bodies(session, &self.proc_macros, specialized, pool)?;
+                if self.unwinds {
+                    let refused = session.unwinds_refusals();
+                    if !refused.is_empty() {
+                        return Err(refused.join("\n"));
+                    }
+                    self.unwind_facts = Some(session.unwind_facts(self.is_library));
+                }
                 return Ok(());
             }
             (Origin::Built(files), None) => files.read_object("rto", pool)?,
             (Origin::Built(files), Some(specialized)) => {
                 let (exported, export) = files.read_export()?;
                 specialized.set_stored(export);
+                if self.unwinds {
+                    self.unwind_facts = Some(disk::read_unwind_or_abort(&format!(
+                        "{}.rtg.unwind",
+                        files.stem
+                    ))?);
+                }
                 let (mut versions, object) = files.read_object("rts", pool)?;
                 versions.add_dependency(&exported);
                 (versions, object)
@@ -329,12 +360,21 @@ impl Kept {
 
     #[never_panics]
     #[unconfined]
-    fn specialize(&mut self, name: &str, below: Vec<Export>, pool: &Pool) -> Result<(), String> {
+    fn specialize(
+        &mut self,
+        name: &str,
+        below: Vec<Export>,
+        facts: Option<Arc<unwind::UnwindFacts>>,
+        pool: &Pool,
+    ) -> Result<(), String> {
         let Some(specialized) = &mut self.specialized else {
             return Ok(());
         };
-
-        specialized.specialize(name, below, pool)?;
+        let own_unwinds = self
+            .unwind_facts
+            .as_deref()
+            .is_some_and(|t| !t.trim_start().starts_with("mode abort"));
+        specialized.specialize(name, below, facts.as_deref(), own_unwinds, pool)?;
         self.object = specialized.object();
         Ok(())
     }
@@ -361,6 +401,13 @@ impl Kept {
                 }
                 let edited = jobs::worded(session, outcome)?;
                 let new_foreign = edited.rest.foreign().to_vec();
+                if self.unwinds && (!edited.changes.is_empty() || self.unwind_facts.is_none()) {
+                    let refused = session.unwinds_refusals();
+                    if !refused.is_empty() {
+                        return Err(refused.join("\n"));
+                    }
+                    self.unwind_facts = Some(session.unwind_facts(self.is_library));
+                }
                 if edited.changes.is_empty()
                     && arm64.last_unit.is_some()
                     && arm64.foreign == new_foreign
@@ -384,6 +431,12 @@ impl Kept {
                     interfaces.add_to(&mut versions);
                 }
                 let unit = Arc::new(Parts::new(vec![Arc::new(whole::unit_of(&bodies)?)]));
+                if self.unwinds {
+                    self.unwind_facts = Some(disk::read_unwind_or_abort(&format!(
+                        "{}.rtb.unwind",
+                        files.stem
+                    ))?);
+                }
                 arm64.foreign = bodies.foreign().to_vec();
                 arm64.last_unit = Some(Arc::clone(&unit));
                 arm64.unit = Some(unit);
@@ -460,6 +513,33 @@ fn take_bodies(
 
 #[never_panics]
 #[unconfined]
+fn object_of_unwinding(
+    session: &mut Session,
+    expanders: &[(String, String)],
+    is_library: bool,
+    as_rust: bool,
+    pool: &Pool,
+) -> Result<Object, String> {
+    let mut check_out = session.check(pool);
+    for _ in 0..64 {
+        if check_out.is_err() && proc_macro::resolve_missing(session, expanders)? {
+            check_out = session.check(pool);
+            continue;
+        }
+        break;
+    }
+    let _ = jobs::worded(session, check_out)?;
+    let refused = session.unwinds_refusals();
+    if !refused.is_empty() {
+        return Err(refused.join("\n"));
+    }
+    let facts = session.unwind_facts(is_library);
+    let outcome = session.object_unwinding(pool, &facts, as_rust);
+    jobs::worded(session, outcome)
+}
+
+#[never_panics]
+#[unconfined]
 fn object_of(
     session: &mut Session,
     expanders: &[(String, String)],
@@ -486,6 +566,7 @@ struct BuiltFiles {
     /// Whether they have changed since a build last got as far as this crate.
     is_unread: bool,
     is_arm64: bool,
+    unwinds: bool,
 }
 
 impl BuiltFiles {
@@ -497,9 +578,15 @@ impl BuiltFiles {
             for extension in ["rti", "rtc", "rtb"] {
                 stamps.push(self.stamp(extension));
             }
+            if self.unwinds {
+                stamps.push(self.stamp("rtb.unwind"));
+            }
         } else {
             for extension in ["rti", "rtc", "rto", "rts", "rtg"] {
                 stamps.push(self.stamp(extension));
+            }
+            if self.unwinds {
+                stamps.push(self.stamp("rtg.unwind"));
             }
         }
         stamps

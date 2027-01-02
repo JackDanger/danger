@@ -93,6 +93,164 @@ pub fn define_function<'a>(
     define_compiled(declared, id, function, layouts, compiled, scratch, out)
 }
 
+#[never_panics]
+pub fn define_function_unwinding<'a>(
+    declared: &Declaration,
+    id: ItemId,
+    function: &'a Function<'a>,
+    layouts: &'a Layouts<'a>,
+    signatures: &'a Signatures<'a>,
+    facts: &unwind::UnwindFacts,
+    is_in_tail_drop: bool,
+    scratch: &mut Scratch,
+    out: &mut Vec<Definition>,
+) -> Result<Vec<unwind::LocalSite>, Refusal> {
+    let x64_backend::CompiledUnwind { compiled, mut sites } = x64_backend::compile_unwinding(
+        id,
+        function,
+        layouts,
+        signatures,
+        facts,
+        is_in_tail_drop,
+        &mut scratch.x64,
+    )?;
+    let Compiled { code, slots } = compiled;
+    let thunk = x64_backend::thunk_unwinding(id, function, layouts, &slots, &mut scratch.x64)?;
+    let generics = &function.generics;
+    define_tables(
+        declared,
+        id,
+        generics,
+        &slots,
+        true,
+        &mut scratch.recipes,
+        out,
+    )?;
+    scratch.x64.recycle(slots);
+    match thunk {
+        Some((thunk_code, _, thunk_site)) => {
+            if let Some(site) = thunk_site {
+                sites.push(site);
+            }
+            define_code(declared, Symbol::Thunk(id), thunk_code, out);
+            define(declared, Symbol::Function(id), Contents::Code(code), out);
+        }
+        None => define_shared_entry(declared, id, code, out),
+    }
+    if function.generics.parameter_count == 0 {
+        define_descriptor(declared, id, out);
+    }
+    Ok(sites)
+}
+
+#[never_panics]
+pub fn define_function_unwinding_with_plan<'a>(
+    declared: &Declaration,
+    id: ItemId,
+    function: &'a Function<'a>,
+    layouts: &'a Layouts<'a>,
+    signatures: &'a Signatures<'a>,
+    plan: unwind::FunctionPlan,
+    is_in_tail_drop: bool,
+    scratch: &mut Scratch,
+    out: &mut Vec<Definition>,
+) -> Result<Vec<unwind::LocalSite>, Refusal> {
+    let emits_thunk_site = !matches!(plan, unwind::FunctionPlan::Barrier);
+    let x64_backend::CompiledUnwind {
+        compiled,
+        mut sites,
+    } = x64_backend::compile_unwinding_with_plan(
+        id,
+        function,
+        layouts,
+        signatures,
+        plan,
+        is_in_tail_drop,
+        &mut scratch.x64,
+    )?;
+    let Compiled { code, slots } = compiled;
+    let generics = &function.generics;
+    define_tables(
+        declared,
+        id,
+        generics,
+        &slots,
+        true,
+        &mut scratch.recipes,
+        out,
+    )?;
+    if emits_thunk_site {
+        let thunk = x64_backend::thunk_unwinding(id, function, layouts, &slots, &mut scratch.x64)?;
+        scratch.x64.recycle(slots);
+        match thunk {
+            Some((thunk_code, _, thunk_site)) => {
+                if let Some(site) = thunk_site {
+                    sites.push(site);
+                }
+                define_code(declared, Symbol::Thunk(id), thunk_code, out);
+                define(declared, Symbol::Function(id), Contents::Code(code), out);
+            }
+            None => define_shared_entry(declared, id, code, out),
+        }
+    } else {
+        let thunk = x64_backend::thunk(id, function, layouts, &slots, &mut scratch.x64)?;
+        scratch.x64.recycle(slots);
+        define_entries(declared, id, thunk, code, out);
+    }
+    if function.generics.parameter_count == 0 {
+        define_descriptor(declared, id, out);
+    }
+    Ok(sites)
+}
+
+#[never_panics]
+pub fn define_compiled_unwinding(
+    declared: &Declaration,
+    id: ItemId,
+    function: &Function<'_>,
+    layouts: &Layouts<'_>,
+    compiled: Compiled,
+    emit_thunk_site: bool,
+    scratch: &mut Scratch,
+    out: &mut Vec<Definition>,
+) -> Result<Option<unwind::LocalSite>, Refusal> {
+    let Compiled { code, slots } = compiled;
+    let generics = &function.generics;
+    define_tables(
+        declared,
+        id,
+        generics,
+        &slots,
+        true,
+        &mut scratch.recipes,
+        out,
+    )?;
+    let thunk_site = if emit_thunk_site {
+        let thunk = x64_backend::thunk_unwinding(id, function, layouts, &slots, &mut scratch.x64)?;
+        scratch.x64.recycle(slots);
+        match thunk {
+            Some((thunk_code, _, site)) => {
+                define_code(declared, Symbol::Thunk(id), thunk_code, out);
+                define(declared, Symbol::Function(id), Contents::Code(code), out);
+                site
+            }
+            None => {
+                define_shared_entry(declared, id, code, out);
+                None
+            }
+        }
+    } else {
+        let thunk = x64_backend::thunk(id, function, layouts, &slots, &mut scratch.x64)?;
+        scratch.x64.recycle(slots);
+        define_entries(declared, id, thunk, code, out);
+        None
+    };
+    if function.generics.parameter_count == 0 {
+        define_descriptor(declared, id, out);
+    }
+    Ok(thunk_site)
+}
+
 /// Like [`define_function`], for the code of another backend. No theorem relies on this.
 #[never_panics]
 pub fn define_compiled(

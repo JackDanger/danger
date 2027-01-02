@@ -19,6 +19,85 @@ use mir::{
     Projection, Rvalue, Statement, Term, Ty, UnaryOp, VectorOp,
 };
 use std::collections::{HashMap, HashSet};
+use unwind::{ACTION_CATCH, ACTION_CLEANUP, ACTION_PASS_THROUGH, ACTION_RESUME, FunctionPlan, Known};
+
+#[derive(Drop)]
+enum Arm64UnwindPlan {
+    Barrier,
+    Catch,
+    PassAll,
+    Sites(HashSet<usize>),
+}
+
+impl Arm64UnwindPlan {
+    fn from_plan(plan: FunctionPlan) -> Self {
+        match plan {
+            FunctionPlan::Barrier | FunctionPlan::AsRust(unwind::Role::LeavesPoll { .. }) => {
+                Arm64UnwindPlan::Barrier
+            }
+            FunctionPlan::AsRust(unwind::Role::Leaves) | FunctionPlan::PassAll => {
+                Arm64UnwindPlan::PassAll
+            }
+            FunctionPlan::Catch => Arm64UnwindPlan::Catch,
+            FunctionPlan::Sites {
+                mut barriers,
+                param_sites,
+                ..
+            } => {
+                for &idx in param_sites.keys() {
+                    barriers.insert(idx);
+                }
+                if barriers.is_empty() {
+                    Arm64UnwindPlan::PassAll
+                } else {
+                    Arm64UnwindPlan::Sites(barriers)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Arm64SiteKind {
+    Barrier,
+    Catch,
+    Pass,
+}
+
+#[derive(Drop)]
+struct UnwindEmit {
+    plan: Arm64UnwindPlan,
+    call_index: usize,
+    tail_depth: usize,
+}
+
+impl UnwindEmit {
+    fn new(plan: FunctionPlan) -> Self {
+        UnwindEmit {
+            plan: Arm64UnwindPlan::from_plan(plan),
+            call_index: 0,
+            tail_depth: 0,
+        }
+    }
+
+    fn site_kind(&self, index: usize) -> Arm64SiteKind {
+        if self.tail_depth > 0 {
+            return Arm64SiteKind::Barrier;
+        }
+        match &self.plan {
+            Arm64UnwindPlan::Barrier => Arm64SiteKind::Barrier,
+            Arm64UnwindPlan::Catch => Arm64SiteKind::Catch,
+            Arm64UnwindPlan::PassAll => Arm64SiteKind::Pass,
+            Arm64UnwindPlan::Sites(barriers) => {
+                if barriers.contains(&index) {
+                    Arm64SiteKind::Barrier
+                } else {
+                    Arm64SiteKind::Pass
+                }
+            }
+        }
+    }
+}
 
 fn operand_local(op: Operand) -> Option<Local> {
     match op {
@@ -679,6 +758,7 @@ struct FnCtx<'a, 'b> {
     local_ranges: HashMap<u32, IntRange>,
     /// Statically folded boolean locals from range-known comparisons, cleared inside loops.
     known_bools: HashMap<u32, bool>,
+    unwind: Option<UnwindEmit>,
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
@@ -2939,19 +3019,21 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         f_body: &Body<'_>,
         cur_depth: u64,
     ) -> Result<(), String> {
-        if let Some(local) = operand_local(test) {
-            if let Some(&bval) = self.known_bools.get(&local) {
-                if bval {
-                    return self.emit_body(t_body, cur_depth);
+        if self.unwind.is_none() {
+            if let Some(local) = operand_local(test) {
+                if let Some(&bval) = self.known_bools.get(&local) {
+                    if bval {
+                        return self.emit_body(t_body, cur_depth);
+                    }
+                    return self.emit_body(f_body, cur_depth);
                 }
+            }
+            if is_dead_trap(t_body, self.fn_facts, 0) {
                 return self.emit_body(f_body, cur_depth);
             }
-        }
-        if is_dead_trap(t_body, self.fn_facts, 0) {
-            return self.emit_body(f_body, cur_depth);
-        }
-        if is_dead_trap(f_body, self.fn_facts, 0) {
-            return self.emit_body(t_body, cur_depth);
+            if is_dead_trap(f_body, self.fn_facts, 0) {
+                return self.emit_body(t_body, cur_depth);
+            }
         }
         let end = self.b.new_label();
         self.load_word(test, X0);
@@ -3216,8 +3298,29 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 
     #[partial]
+    fn emit_unwind_after_items(
+        &mut self,
+        deliver: Option<Statement<'_>>,
+        addresses: &[Statement<'_>],
+    ) -> Result<(), String> {
+        if let Some(Statement::Store(place, op)) = deliver {
+            let _ = self.eval_place(&place, X10)?;
+            self.write_operand_to(op, X10, 0)?;
+        }
+        for stmt in addresses {
+            if let Statement::Assign(to, rval) = stmt {
+                let _ = self.local_ranges.remove(to);
+                let _ = self.known_bools.remove(to);
+                self.emit_assign(*to, rval)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[partial]
     fn emit_body(&mut self, body: &Body<'_>, cur_depth: u64) -> Result<(), String> {
-        for stmt in body.clone() {
+        let mut cursor = body.copy();
+        while let Some(stmt) = cursor.next() {
             match stmt {
                 Statement::Assign(to, rval) => {
                     let _ = self.local_ranges.remove(&to);
@@ -3290,6 +3393,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     }
                 }
                 Statement::Call(to, fref, args) => {
+                    let site_idx_opt = if let Some(u) = &mut self.unwind {
+                        let idx = u.call_index;
+                        u.call_index = idx.saturating_add(1);
+                        Some(idx)
+                    } else {
+                        None
+                    };
                     // Prepare arguments; place constant non-word args in temp stack above `cur_depth`
                     let mut tmp_depth = cur_depth;
                     let mut arg_ops: Vec<Operand> = Vec::new();
@@ -3317,10 +3427,34 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         let _ = self.known_bools.remove(&to);
                         continue;
                     }
-                    if self.try_emit_slice_index_call(to, &fref, &arg_ops) {
+                    if self.unwind.is_none() && self.try_emit_slice_index_call(to, &fref, &arg_ops) {
                         let _ = self.local_ranges.remove(&to);
                         let _ = self.known_bools.remove(&to);
                         continue;
+                    }
+                    let (unwind_callee_id, unwind_known) = match &fref {
+                        FunctionRef::Function(cid, _) => (Some(*cid), Known::of(*cid)),
+                        _ => (None, None),
+                    };
+                    if self.unwind.is_some() {
+                        if matches!(unwind_known, Some(Known::Unwound)) {
+                            return Err(String::from("arm64: unexpected standalone unwound() call"));
+                        }
+                        if matches!(unwind_known, Some(Known::Resume)) {
+                            let tail_depth = self.unwind.as_ref().map_or(0, |u| u.tail_depth);
+                            if tail_depth == 0 {
+                                return Err(String::from("arm64: resume() outside unwind tail"));
+                            }
+                            self.b.call_item(rt_key(RT_UNWIND_RESUME));
+                            let call_word = self.b.words.len().wrapping_sub(1);
+                            self.b.unwind_sites.push(Arm64LocalSite {
+                                call_word,
+                                pad_label: None,
+                                action: ACTION_RESUME,
+                            });
+                            self.b.emit(UDF);
+                            continue;
+                        }
                     }
                     // Pre-materialize any non-word constant args into stack slots
                     let mut const_depths: Vec<Option<u64>> = Vec::with_capacity(arg_ops.len());
@@ -3388,15 +3522,117 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     } else {
                         self.b.emit(blr(X16));
                     }
+                    let call_word = self.b.words.len().wrapping_sub(1);
                     if rh.is_word && rh.size > 0 {
                         self.store_word(to, X0);
                     }
                     let _ = self.local_ranges.remove(&to);
                     let _ = self.known_bools.remove(&to);
-                    if let (Some(all), FunctionRef::Function(callee_id, _)) = (self.all_facts, &fref) {
-                        if let Some(cf) = all.lookup(*callee_id, "") {
-                            if let Some(r) = cf.ret_range {
-                                self.local_ranges.insert(to, r);
+                    if self.unwind.is_none() {
+                        if let (Some(all), FunctionRef::Function(callee_id, _)) = (self.all_facts, &fref) {
+                            if let Some(cf) = all.lookup(*callee_id, "") {
+                                if let Some(r) = cf.ret_range {
+                                    self.local_ranges.insert(to, r);
+                                }
+                            }
+                        }
+                    } else if let Some(site_idx) = site_idx_opt {
+                        let check = unwind::check_after(to, &cursor.copy());
+                        let never_unwinds = unwind_callee_id.is_some_and(Known::never_unwinds);
+                        let kind = if never_unwinds {
+                            Arm64SiteKind::Barrier
+                        } else if let Some(u) = &self.unwind {
+                            u.site_kind(site_idx)
+                        } else {
+                            Arm64SiteKind::Barrier
+                        };
+                        match (check, kind) {
+                            (Some(c), Arm64SiteKind::Barrier) => {
+                                cursor = c.rest;
+                                self.emit_unwind_after_items(c.deliver, &c.addresses)?;
+                                if let Some(u) = &mut self.unwind {
+                                    u.call_index = u.call_index.saturating_add(1).saturating_add(c.tail_calls);
+                                }
+                            }
+                            (Some(c), Arm64SiteKind::Catch) => {
+                                cursor = c.rest;
+                                self.emit_unwind_after_items(c.deliver, &c.addresses)?;
+                                let after_pad = self.b.new_label();
+                                let pad_lbl = self.b.new_label();
+                                self.b.stmt_b(after_pad);
+                                self.b.bind(pad_lbl);
+                                self.b.call_item(rt_key(RT_UNWIND_CATCH));
+                                self.b.emit(movz(X0, 1, 0));
+                                self.b.emit(mov_sp(SP, FP));
+                                self.b.emit(ldp_post(FP, LR, SP, 2));
+                                self.b.emit(RET);
+                                self.b.bind(after_pad);
+                                self.b.unwind_sites.push(Arm64LocalSite {
+                                    call_word,
+                                    pad_label: Some(pad_lbl),
+                                    action: ACTION_CATCH,
+                                });
+                                self.local_ranges.clear();
+                                self.known_bools.clear();
+                                if let Some(u) = &mut self.unwind {
+                                    u.call_index = u.call_index.saturating_add(1).saturating_add(c.tail_calls);
+                                }
+                            }
+                            (Some(c), Arm64SiteKind::Pass) => {
+                                cursor = c.rest;
+                                self.emit_unwind_after_items(c.deliver, &c.addresses)?;
+                                let after_pad = self.b.new_label();
+                                let pad_lbl = self.b.new_label();
+                                self.b.stmt_b(after_pad);
+                                self.b.bind(pad_lbl);
+                                self.local_ranges.clear();
+                                self.known_bools.clear();
+                                self.emit_unwind_after_items(None, &c.addresses)?;
+                                if let Some(u) = &mut self.unwind {
+                                    u.call_index = u.call_index.saturating_add(1);
+                                    u.tail_depth = u.tail_depth.saturating_add(1);
+                                }
+                                let tail_res = self.emit_body(&c.tail, cur_depth);
+                                if let Some(u) = &mut self.unwind {
+                                    u.tail_depth = u.tail_depth.saturating_sub(1);
+                                }
+                                tail_res?;
+                                self.b.emit(UDF);
+                                self.b.bind(after_pad);
+                                self.b.unwind_sites.push(Arm64LocalSite {
+                                    call_word,
+                                    pad_label: Some(pad_lbl),
+                                    action: ACTION_CLEANUP,
+                                });
+                                self.local_ranges.clear();
+                                self.known_bools.clear();
+                            }
+                            (None, Arm64SiteKind::Barrier) => {}
+                            (None, Arm64SiteKind::Catch) => {
+                                let after_pad = self.b.new_label();
+                                let pad_lbl = self.b.new_label();
+                                self.b.stmt_b(after_pad);
+                                self.b.bind(pad_lbl);
+                                self.b.call_item(rt_key(RT_UNWIND_CATCH));
+                                self.b.emit(movz(X0, 1, 0));
+                                self.b.emit(mov_sp(SP, FP));
+                                self.b.emit(ldp_post(FP, LR, SP, 2));
+                                self.b.emit(RET);
+                                self.b.bind(after_pad);
+                                self.b.unwind_sites.push(Arm64LocalSite {
+                                    call_word,
+                                    pad_label: Some(pad_lbl),
+                                    action: ACTION_CATCH,
+                                });
+                                self.local_ranges.clear();
+                                self.known_bools.clear();
+                            }
+                            (None, Arm64SiteKind::Pass) => {
+                                self.b.unwind_sites.push(Arm64LocalSite {
+                                    call_word,
+                                    pad_label: None,
+                                    action: ACTION_PASS_THROUGH,
+                                });
                             }
                         }
                     }
@@ -3434,6 +3670,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     self.interner.opened_witness = true;
                     let candidates = witness_tables_for(self.types, self.interner, trait_id);
                     let l_join = self.b.new_label();
+                    let wit_base = self.unwind.as_ref().map(|u| u.call_index);
+                    let wit_calls = if wit_base.is_some() {
+                        unwind::count_calls_in_body(inner.copy())
+                    } else {
+                        0
+                    };
                     for (tid, witness) in candidates {
                         let Ok(inner_env) =
                             open_witness_env(self.types, &self.env, witness, terms.clone())
@@ -3492,6 +3734,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         }
                         let saved_ranges = std::mem::take(&mut self.local_ranges);
                         let saved_bools = std::mem::take(&mut self.known_bools);
+                        if let (Some(base), Some(u)) = (wit_base, &mut self.unwind) {
+                            u.call_index = base;
+                        }
                         let res = self.emit_body(&inner, branch_depth);
                         self.local_ranges = saved_ranges;
                         self.known_bools = saved_bools;
@@ -3514,6 +3759,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     }
                     self.b.jump_item(rt_key(RT_OVERFLOW));
                     self.b.bind(l_join);
+                    if let (Some(base), Some(u)) = (wit_base, &mut self.unwind) {
+                        u.call_index = base.saturating_add(wit_calls);
+                    }
                     self.local_ranges.clear();
                     self.known_bools.clear();
                 }
@@ -3561,8 +3809,21 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         ai = ai.wrapping_add(1);
                     }
 
-                    // Fall through to `otherwise`
+                    let switch_base = self.unwind.as_ref().map(|u| u.call_index);
+                    let mut arms_calls = 0usize;
+                    if switch_base.is_some() {
+                        for arm in arms.clone() {
+                            arms_calls = arms_calls.saturating_add(unwind::count_calls_in_body(arm.body));
+                        }
+                    }
+                    if let (Some(base), Some(u)) = (switch_base, &mut self.unwind) {
+                        u.call_index = base.saturating_add(arms_calls);
+                    }
                     self.emit_body(&otherwise, cur_depth)?;
+                    let switch_end = self.unwind.as_ref().map(|u| u.call_index);
+                    if let (Some(base), Some(u)) = (switch_base, &mut self.unwind) {
+                        u.call_index = base;
+                    }
                     self.b.stmt_b(l_end);
 
                     ai = 0;
@@ -3573,6 +3834,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             self.b.stmt_b(l_end);
                         }
                         ai = ai.wrapping_add(1);
+                    }
+                    if let (Some(end), Some(u)) = (switch_end, &mut self.unwind) {
+                        u.call_index = end;
                     }
                     self.b.bind(l_end);
                 }
@@ -3590,10 +3854,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let l_top = self.b.new_label();
                     self.b.bind(l_top);
                     self.exits.push(l_top);
-                    let unroll_copies: usize = if self
-                        .fn_facts
-                        .map(|f| f.no_overflow || f.unreachable_trap)
-                        .unwrap_or(false)
+                    let unroll_copies: usize = if self.unwind.is_none()
+                        && self
+                            .fn_facts
+                            .map(|f| f.no_overflow || f.unreachable_trap)
+                            .unwrap_or(false)
                     {
                         let mut count: usize = 0;
                         if unroll_stmts(&inner, self.types, &self.env, self.fn_facts, &mut count, 48, 0) {
@@ -3671,7 +3936,6 @@ pub fn in_function(message: String, name: &str) -> String {
     if name.is_empty() { message } else { format!("{message}, in `{name}`") }
 }
 
-/// Compile one monomorphized MIR `Function` at `generic_args` into an ARM64 `CodeBuf`.
 #[partial]
 pub fn compile_function(
     types: &mut Types<'_>,
@@ -3684,6 +3948,64 @@ pub fn compile_function(
     relocatable: bool,
     fn_facts: Option<&FnProofFacts>,
     all_facts: Option<&ProofFacts>,
+) -> Result<CodeBuf, String> {
+    compile_function_inner(
+        types,
+        func,
+        generic_args,
+        interner,
+        foreign_adapters,
+        armv80_atomics,
+        short_branches,
+        relocatable,
+        fn_facts,
+        all_facts,
+        None,
+    )
+}
+
+#[partial]
+pub fn compile_function_unwinding(
+    types: &mut Types<'_>,
+    func: &Function<'_>,
+    generic_args: &[Concrete],
+    interner: &mut Interner,
+    foreign_adapters: &HashSet<u64>,
+    armv80_atomics: bool,
+    short_branches: bool,
+    relocatable: bool,
+    fn_facts: Option<&FnProofFacts>,
+    all_facts: Option<&ProofFacts>,
+    plan: FunctionPlan,
+) -> Result<CodeBuf, String> {
+    compile_function_inner(
+        types,
+        func,
+        generic_args,
+        interner,
+        foreign_adapters,
+        armv80_atomics,
+        short_branches,
+        relocatable,
+        fn_facts,
+        all_facts,
+        Some(UnwindEmit::new(plan)),
+    )
+}
+
+#[partial]
+fn compile_function_inner(
+    types: &mut Types<'_>,
+    func: &Function<'_>,
+    generic_args: &[Concrete],
+    interner: &mut Interner,
+    foreign_adapters: &HashSet<u64>,
+    armv80_atomics: bool,
+    short_branches: bool,
+    relocatable: bool,
+    fn_facts: Option<&FnProofFacts>,
+    all_facts: Option<&ProofFacts>,
+    unwind: Option<UnwindEmit>,
 ) -> Result<CodeBuf, String> {
     if !is_shallow(&func.body) {
         return Err(format!("error: a function nests more than {DEEPEST_BODY} blocks"));
@@ -3805,6 +4127,7 @@ pub fn compile_function(
         param_count,
         local_ranges,
         known_bools: HashMap::new(),
+        unwind,
     };
 
     // ---- Prologue: stack limit check, frame setup, then arguments directly to homes.

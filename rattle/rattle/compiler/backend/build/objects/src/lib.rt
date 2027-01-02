@@ -56,6 +56,194 @@ pub struct Compiled {
 }
 
 /// Compiles the first crate, which may copy bodies from those after it. Every level has one ABI.
+pub fn compile_unwinding(
+    crate_name: &str,
+    crates: &[Bodies],
+    config: Config,
+    limits: CompilationConfig,
+    facts: &unwind::UnwindFacts,
+    own_unwinds: bool,
+    workers: &mut Vec<o3_worker::Worker>,
+    pool: &Pool,
+) -> Result<Compiled, BuildError> {
+    if let Some(optimizer) = config.optimizer() {
+        let (own, below) = crates.split_first().ok_or(BuildError::NoMain)?;
+        let foreign = foreign_functions(own.foreign().to_vec(), below);
+        let crate_id = ItemId::root(crate_name);
+        let kept = promises::taken_back(crates, pool);
+        let object = backend::compile_crate_unwinding(
+            crate_id,
+            &kept,
+            optimizer.budget,
+            limits,
+            facts,
+            own_unwinds,
+            workers,
+            pool,
+        )?;
+        let object = linking::with_foreign(object, &foreign);
+        return Ok(Compiled {
+            object,
+            fallbacks: Vec::new(),
+            retries: Vec::new(),
+        });
+    }
+    let (own, below) = crates.split_first().ok_or(BuildError::NoMain)?;
+    let policy = match config.generator() {
+        Generator::Quick(policy) => policy,
+        Generator::Baseline | Generator::Optimizing => Policy::with_exposed(0),
+    };
+    let in_tail_drop = find_in_tail_drop(std::slice::from_ref(own), below, facts.in_tail());
+    let methods = drop_impl_methods(own);
+    let own_shelf = shelves::of_one_unwinding(own, facts, own_unwinds, in_tail_drop);
+    let lower_shelf = shelves::below_unwinding(vec![own], below, facts, in_tail_drop);
+    let foreign = foreign_functions(own.foreign().to_vec(), below);
+    let ctx = emitter::UnwindContext {
+        facts,
+        crate_unwinds: own_unwinds,
+        in_tail_drop,
+        crate_name,
+    };
+    compile_shelves_unwinding(
+        ItemId::root(crate_name),
+        &own_shelf,
+        &lower_shelf,
+        &foreign,
+        Scope::Crate,
+        None,
+        policy,
+        limits,
+        Afterward::Exits,
+        ctx,
+        methods,
+        pool,
+    )
+}
+
+pub fn compile_shelved_unwinding<'a>(
+    main_crate: &str,
+    mut imported: HashSet<ItemId>,
+    own: Shelved<'a>,
+    below: &'a [Bodies],
+    policy: Policy,
+    limits: CompilationConfig,
+    afterward: Afterward,
+    facts: &unwind::UnwindFacts,
+    own_unwinds: bool,
+    pool: &Pool,
+) -> Result<Compiled, BuildError> {
+    imported.insert(ItemId::root(main_crate).child("main"));
+    let in_tail_drop = find_in_tail_drop(own.crates, below, facts.in_tail());
+    let mut methods = Vec::new();
+    for bodies in own.crates {
+        methods.append(&mut drop_impl_methods(bodies));
+    }
+    let ctx = emitter::UnwindContext {
+        facts,
+        crate_unwinds: own_unwinds,
+        in_tail_drop,
+        crate_name: main_crate,
+    };
+    let lower_shelf = shelves::below_unwinding(
+        own.crates.iter().collect(),
+        below,
+        facts,
+        in_tail_drop,
+    );
+    let foreign = foreign_functions(foreign_functions(Vec::new(), own.crates), below);
+    let mut entries = Some(imported);
+    if let Some(entries) = &mut entries {
+        entries.extend(own.linked.iter().copied());
+    }
+    let compiled = compile_shelves_unwinding(
+        ItemId::root(main_crate),
+        &own.shelf,
+        &lower_shelf,
+        &foreign,
+        Scope::Program,
+        entries.as_ref(),
+        policy,
+        limits,
+        afterward,
+        ctx,
+        methods,
+        pool,
+    );
+    if let Afterward::Exits = afterward {
+        parallel::leave(pool, vec![own]);
+    }
+    compiled
+}
+
+pub fn find_in_tail_drop(
+    own: &[Bodies],
+    below: &[Bodies],
+    in_tail: Option<ItemId>,
+) -> Option<ItemId> {
+    let impl_id = in_tail?;
+    for bodies in own.iter().chain(below.iter()) {
+        for decl in bodies.declarations() {
+            if decl.id == impl_id {
+                if let Declaration::Impl(it) = decl.declaration.get() {
+                    return it.methods.clone().next().map(|m| m.function);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn drop_impl_methods(bodies: &Bodies) -> Vec<(ItemId, ItemId)> {
+    let mut out = Vec::new();
+    for decl in bodies.declarations() {
+        if let Declaration::Impl(it) = decl.declaration.get() {
+            if it.methods.len() == 1 {
+                if let Some(method) = it.methods.clone().next() {
+                    out.push((decl.id, method.function));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn compile_shelves_unwinding<'s, 'a>(
+    crate_id: ItemId,
+    own: &'s Shelf<'a>,
+    below: &'s Shelf<'a>,
+    foreign: &[Name],
+    scope: Scope,
+    entries: Option<&HashSet<ItemId>>,
+    policy: Policy,
+    limits: CompilationConfig,
+    afterward: Afterward,
+    ctx: emitter::UnwindContext<'a>,
+    drop_impl_methods: Vec<(ItemId, ItemId)>,
+    pool: &Pool,
+) -> Result<Compiled, BuildError> {
+    let library = Library::new(own, vec![below], limits);
+    if let Some(id) = library.clash().or(foreign_clash(&library, foreign)) {
+        return Err(BuildError::SameId(id));
+    }
+    let ids = roots(&library, scope, entries);
+    let goal = Goal {
+        crate_id,
+        scope,
+        afterward,
+    };
+    let mut compiled = tries::compile_with_unwind(
+        goal,
+        &library,
+        &ids,
+        policy,
+        Some(ctx),
+        drop_impl_methods,
+        pool,
+    )?;
+    compiled.object = linking::with_foreign(compiled.object, foreign);
+    Ok(compiled)
+}
+
 pub fn compile(
     crate_name: &str,
     crates: &[Bodies],

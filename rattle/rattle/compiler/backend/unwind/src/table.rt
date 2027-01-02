@@ -1,0 +1,743 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::facts::{Droppable, Taken};
+use base::ItemId;
+use encoding::{DecodeError, DecodeErrorKind};
+use object::Symbol;
+use std::collections::HashMap;
+
+pub const ACTION_PASS_THROUGH: u8 = 0;
+pub const ACTION_CLEANUP: u8 = 1;
+pub const ACTION_CATCH: u8 = 2;
+pub const ACTION_ROOT_CATCH: u8 = 3;
+pub const ACTION_RESUME: u8 = 4;
+pub const ACTION_GENERIC_PARAM_CHECK: u8 = 5;
+
+pub const FRAME_BASELINE: u8 = 0;
+pub const FRAME_QUICK: u8 = 1;
+pub const FRAME_OPTIMIZING: u8 = 2;
+pub const FRAME_OPTIMIZING_LOWERED: u8 = 3;
+
+pub const DROP_NEVER: u32 = 0;
+pub const DROP_ALWAYS: u32 = 1;
+pub const DROP_WHEN: u32 = 2;
+
+pub const TAKEN_WITNESS_BIT: u32 = 0x8000_0000;
+
+pub const UNWIND_HEADER_BYTES: usize = 64;
+pub const UNWIND_SITE_BYTES: usize = 16;
+pub const UNWIND_FRAME_BYTES: usize = 24;
+pub const UNWIND_TYPE_ENTRY_BYTES: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct FrameDesc {
+    pub kind: u8,
+    pub flags: u8,
+    pub frame_size_or_top: u32,
+    pub save_off: [i32; 4],
+}
+
+impl FrameDesc {
+    #[total]
+    pub fn baseline() -> FrameDesc {
+        FrameDesc {
+            kind: FRAME_BASELINE,
+            flags: 0,
+            frame_size_or_top: 0,
+            save_off: [-1, -1, -1, -1],
+        }
+    }
+
+    #[total]
+    pub fn quick(frame_size_or_top: u32, save_off: [i32; 4]) -> FrameDesc {
+        FrameDesc {
+            kind: FRAME_QUICK,
+            flags: 0,
+            frame_size_or_top,
+            save_off,
+        }
+    }
+
+    #[total]
+    pub fn optimizing(frame_size_or_top: u32, save_off: [i32; 4], lowered: bool) -> FrameDesc {
+        FrameDesc {
+            kind: if lowered {
+                FRAME_OPTIMIZING_LOWERED
+            } else {
+                FRAME_OPTIMIZING
+            },
+            flags: 0,
+            frame_size_or_top,
+            save_off,
+        }
+    }
+}
+
+#[never_panics]
+pub fn type_drop_facts(facts: &crate::facts::UnwindFacts) -> Vec<TypeDropFact> {
+    let mut type_drops = Vec::new();
+    for (&type_id, droppable) in facts.drops() {
+        let dropper = facts
+            .dropper_of(type_id)
+            .map(|(impl_id, taken)| (*impl_id, None, taken.clone()));
+        type_drops.push(TypeDropFact {
+            type_id,
+            droppable: droppable.clone(),
+            dropper,
+        });
+    }
+    for (&type_id, (impl_id, taken)) in facts.droppers() {
+        if facts.drop_of(type_id).is_none() {
+            type_drops.push(TypeDropFact {
+                type_id,
+                droppable: Droppable::Never,
+                dropper: Some((*impl_id, None, taken.clone())),
+            });
+        }
+    }
+    type_drops
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct LocalSite {
+    pub symbol: Symbol,
+    pub call_ret_off: u32,
+    pub pad_off: u32,
+    pub frame_desc: FrameDesc,
+    pub action: u8,
+    pub params: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct UnwindSite {
+    pub call_return_off: u32,
+    pub landing_pad_off: u32,
+    pub frame_desc_idx: u32,
+    pub action_and_aux: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct TypeDropFact {
+    pub type_id: ItemId,
+    pub droppable: Droppable,
+    pub dropper: Option<(ItemId, Option<ItemId>, Vec<Taken>)>,
+}
+
+#[derive(Clone, Debug, Drop)]
+pub struct ObjectUnwindMeta {
+    pub sites: Vec<LocalSite>,
+    pub type_drops: Vec<TypeDropFact>,
+    pub in_tail: Option<ItemId>,
+    pub drop_for_copy: Option<ItemId>,
+    pub drop_for_array: Option<ItemId>,
+    pub drop_impl_methods: Vec<(ItemId, ItemId)>,
+}
+
+impl ObjectUnwindMeta {
+    #[never_panics]
+    pub fn new() -> Self {
+        ObjectUnwindMeta {
+            sites: Vec::new(),
+            type_drops: Vec::new(),
+            in_tail: None,
+            drop_for_copy: None,
+            drop_for_array: None,
+            drop_impl_methods: Vec::new(),
+        }
+    }
+
+    #[never_panics]
+    pub fn merge(&mut self, mut other: ObjectUnwindMeta) {
+        self.sites.append(&mut other.sites);
+        self.type_drops.append(&mut other.type_drops);
+        if other.in_tail.is_some() {
+            self.in_tail = other.in_tail;
+        }
+        if other.drop_for_copy.is_some() {
+            self.drop_for_copy = other.drop_for_copy;
+        }
+        if other.drop_for_array.is_some() {
+            self.drop_for_array = other.drop_for_array;
+        }
+        self.drop_impl_methods.append(&mut other.drop_impl_methods);
+    }
+}
+
+#[never_panics]
+pub fn encode_meta(meta: &ObjectUnwindMeta) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_u32(&mut out, meta.sites.len() as u32);
+    for site in &meta.sites {
+        let sym_bytes = encoding::to_payload(&site.symbol);
+        push_u32(&mut out, sym_bytes.len() as u32);
+        out.extend_from_slice(&sym_bytes);
+        push_u32(&mut out, site.call_ret_off);
+        push_u32(&mut out, site.pad_off);
+        out.push(site.frame_desc.kind);
+        out.push(site.frame_desc.flags);
+        push_u32(&mut out, site.frame_desc.frame_size_or_top);
+        for offset in &site.frame_desc.save_off {
+            push_u32(&mut out, *offset as u32);
+        }
+        out.push(site.action);
+        push_u32(&mut out, site.params.len() as u32);
+        for param in &site.params {
+            push_u32(&mut out, *param);
+        }
+    }
+    push_u32(&mut out, meta.type_drops.len() as u32);
+    for entry in &meta.type_drops {
+        push_u64(&mut out, entry.type_id.to_bits());
+        match &entry.droppable {
+            Droppable::Never => out.push(0u8),
+            Droppable::Always => out.push(1u8),
+            Droppable::When(params) => {
+                out.push(2u8);
+                push_u32(&mut out, params.len() as u32);
+                for param in params {
+                    push_u32(&mut out, *param);
+                }
+            }
+        }
+        match &entry.dropper {
+            None => out.push(0u8),
+            Some((impl_id, drop_fn, taken)) => {
+                out.push(1u8);
+                push_u64(&mut out, impl_id.to_bits());
+                push_opt_id(&mut out, *drop_fn);
+                push_u32(&mut out, taken.len() as u32);
+                for part in taken {
+                    match *part {
+                        Taken::Type(idx) => push_u32(&mut out, idx as u32),
+                        Taken::Witness(idx) => push_u32(&mut out, TAKEN_WITNESS_BIT | idx as u32),
+                    }
+                }
+            }
+        }
+    }
+    push_opt_id(&mut out, meta.in_tail);
+    push_opt_id(&mut out, meta.drop_for_copy);
+    push_opt_id(&mut out, meta.drop_for_array);
+    push_u32(&mut out, meta.drop_impl_methods.len() as u32);
+    for &(impl_id, fn_id) in &meta.drop_impl_methods {
+        push_u64(&mut out, impl_id.to_bits());
+        push_u64(&mut out, fn_id.to_bits());
+    }
+    out
+}
+
+#[never_panics]
+pub fn decode_meta(bytes: &[u8]) -> Result<ObjectUnwindMeta, DecodeError> {
+    let mut input = Reader::new(bytes);
+    let site_count = input.read_u32()? as usize;
+    let mut sites = Vec::with_capacity(site_count);
+    for _ in 0..site_count {
+        let sym_len = input.read_u32()? as usize;
+        let sym_bytes = input.read_bytes(sym_len)?;
+        let symbol = encoding::from_payload::<Symbol>(sym_bytes)?;
+        let call_ret_off = input.read_u32()?;
+        let pad_off = input.read_u32()?;
+        let kind = input.read_u8()?;
+        let flags = input.read_u8()?;
+        let frame_size_or_top = input.read_u32()?;
+        let s0 = input.read_u32()? as i32;
+        let s1 = input.read_u32()? as i32;
+        let s2 = input.read_u32()? as i32;
+        let s3 = input.read_u32()? as i32;
+        let action = input.read_u8()?;
+        let param_count = input.read_u32()? as usize;
+        let mut params = Vec::with_capacity(param_count);
+        for _ in 0..param_count {
+            params.push(input.read_u32()?);
+        }
+        sites.push(LocalSite {
+            symbol,
+            call_ret_off,
+            pad_off,
+            frame_desc: FrameDesc {
+                kind,
+                flags,
+                frame_size_or_top,
+                save_off: [s0, s1, s2, s3],
+            },
+            action,
+            params,
+        });
+    }
+    let drop_count = input.read_u32()? as usize;
+    let mut type_drops = Vec::with_capacity(drop_count);
+    for _ in 0..drop_count {
+        let type_id = input.read_id()?;
+        let droppable = match input.read_u8()? {
+            0 => Droppable::Never,
+            1 => Droppable::Always,
+            2 => {
+                let count = input.read_u32()? as usize;
+                let mut params = Vec::with_capacity(count);
+                for _ in 0..count {
+                    params.push(input.read_u32()?);
+                }
+                Droppable::When(params)
+            }
+            _ => return Err(input.invalid()),
+        };
+        let dropper = match input.read_u8()? {
+            0 => None,
+            1 => {
+                let impl_id = input.read_id()?;
+                let drop_fn = input.read_opt_id()?;
+                let count = input.read_u32()? as usize;
+                let mut taken = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let raw = input.read_u32()?;
+                    if (raw & TAKEN_WITNESS_BIT) != 0 {
+                        taken.push(Taken::Witness((raw & !TAKEN_WITNESS_BIT) as usize));
+                    } else {
+                        taken.push(Taken::Type(raw as usize));
+                    }
+                }
+                Some((impl_id, drop_fn, taken))
+            }
+            _ => return Err(input.invalid()),
+        };
+        type_drops.push(TypeDropFact {
+            type_id,
+            droppable,
+            dropper,
+        });
+    }
+    let in_tail = input.read_opt_id()?;
+    let drop_for_copy = input.read_opt_id()?;
+    let drop_for_array = input.read_opt_id()?;
+    let method_count = input.read_u32()? as usize;
+    let mut drop_impl_methods = Vec::with_capacity(method_count);
+    for _ in 0..method_count {
+        let impl_id = input.read_id()?;
+        let fn_id = input.read_id()?;
+        drop_impl_methods.push((impl_id, fn_id));
+    }
+    Ok(ObjectUnwindMeta {
+        sites,
+        type_drops,
+        in_tail,
+        drop_for_copy,
+        drop_for_array,
+        drop_impl_methods,
+    })
+}
+
+#[derive(Drop)]
+pub struct PreparedTables {
+    pub frames: Vec<FrameDesc>,
+    pub params: Vec<u32>,
+    pub taken: Vec<u32>,
+    pub site_entries: Vec<(LocalSite, u32, u32)>,
+    pub type_entries: Vec<(ItemId, u32, u32, Option<ItemId>, Option<ItemId>, u32, u32)>,
+    pub drop_for_copy: Option<ItemId>,
+    pub drop_for_array: Option<ItemId>,
+    pub in_tail: Option<ItemId>,
+}
+
+impl PreparedTables {
+    #[never_panics]
+    pub fn from_meta(meta: &ObjectUnwindMeta) -> Self {
+        let mut method_map = HashMap::new();
+        for &(impl_id, fn_id) in &meta.drop_impl_methods {
+            method_map.insert(impl_id, fn_id);
+        }
+        let mut frames: Vec<FrameDesc> = Vec::new();
+        let mut params: Vec<u32> = Vec::new();
+        let mut site_entries = Vec::with_capacity(meta.sites.len());
+        for site in &meta.sites {
+            let frame_idx = find_or_push_frame(&mut frames, site.frame_desc);
+            let aux = if site.action == ACTION_GENERIC_PARAM_CHECK {
+                let start = params.len() as u32;
+                params.push(site.params.len() as u32);
+                for &p in &site.params {
+                    params.push(p);
+                }
+                start
+            } else {
+                0
+            };
+            site_entries.push((site.clone(), frame_idx, aux));
+        }
+        let mut taken: Vec<u32> = Vec::new();
+        let mut seen_types = HashMap::new();
+        for entry in &meta.type_drops {
+            seen_types.insert(entry.type_id, entry);
+        }
+        let mut type_entries = Vec::with_capacity(seen_types.len());
+        for entry in &meta.type_drops {
+            let Some(chosen) = seen_types.remove(&entry.type_id) else {
+                continue;
+            };
+            let (drop_kind, drop_params_idx) = match &chosen.droppable {
+                Droppable::Never => (DROP_NEVER, 0),
+                Droppable::Always => (DROP_ALWAYS, 0),
+                Droppable::When(list) => {
+                    let start = params.len() as u32;
+                    params.push(list.len() as u32);
+                    for &p in list {
+                        params.push(p);
+                    }
+                    (DROP_WHEN, start)
+                }
+            };
+            let (impl_id, fn_id, taken_start, taken_len) = match &chosen.dropper {
+                None => (None, None, 0, 0),
+                Some((impl_id, opt_fn, parts)) => {
+                    let resolved_fn = opt_fn.or_else(|| method_map.get(impl_id).copied());
+                    let start = taken.len() as u32;
+                    for part in parts {
+                        match *part {
+                            Taken::Type(idx) => taken.push(idx as u32),
+                            Taken::Witness(idx) => taken.push(TAKEN_WITNESS_BIT | idx as u32),
+                        }
+                    }
+                    let direct_fn = if parts.is_empty() { resolved_fn } else { None };
+                    (Some(*impl_id), direct_fn, start, parts.len() as u32)
+                }
+            };
+            type_entries.push((
+                chosen.type_id,
+                drop_kind,
+                drop_params_idx,
+                impl_id,
+                fn_id,
+                taken_start,
+                taken_len,
+            ));
+        }
+        PreparedTables {
+            frames,
+            params,
+            taken,
+            site_entries,
+            type_entries,
+            drop_for_copy: meta.drop_for_copy,
+            drop_for_array: meta.drop_for_array,
+            in_tail: meta.in_tail,
+        }
+    }
+
+    #[never_panics]
+    pub fn byte_len(&self) -> usize {
+        compute_table_size(
+            self.site_entries.len(),
+            self.frames.len(),
+            self.params.len(),
+            self.type_entries.len(),
+            self.taken.len(),
+        )
+    }
+}
+
+#[never_panics]
+fn find_or_push_frame(frames: &mut Vec<FrameDesc>, desc: FrameDesc) -> u32 {
+    for index in 0..frames.len() {
+        if frames.get(index) == Some(&desc) {
+            return index as u32;
+        }
+    }
+    let idx = frames.len() as u32;
+    frames.push(desc);
+    idx
+}
+
+#[never_panics]
+pub fn compute_table_size(
+    sites_count: usize,
+    frames_count: usize,
+    params_count: usize,
+    types_count: usize,
+    taken_count: usize,
+) -> usize {
+    let mut size = UNWIND_HEADER_BYTES;
+    size = align8(size);
+    size += sites_count * UNWIND_SITE_BYTES;
+    size = align8(size);
+    size += frames_count * UNWIND_FRAME_BYTES;
+    size = align8(size);
+    size += params_count * 4;
+    size = align8(size);
+    size += types_count * UNWIND_TYPE_ENTRY_BYTES;
+    size = align8(size);
+    size += taken_count * 4;
+    align8(size)
+}
+
+#[never_panics]
+pub fn serialize_tables<F: Fn(Symbol) -> Option<u64> + Drop>(
+    prepared: &PreparedTables,
+    resolve_addr: F,
+) -> Vec<u8> {
+    let mut sites: Vec<UnwindSite> = Vec::with_capacity(prepared.site_entries.len());
+    for (site, frame_idx, aux) in &prepared.site_entries {
+        let Some(base) = resolve_addr(site.symbol) else {
+            continue;
+        };
+        let call_return_off = base as u32 + site.call_ret_off;
+        let landing_pad_off = if site.pad_off == 0 {
+            0
+        } else {
+            base as u32 + site.pad_off
+        };
+        sites.push(UnwindSite {
+            call_return_off,
+            landing_pad_off,
+            frame_desc_idx: *frame_idx,
+            action_and_aux: (site.action as u32) | (*aux << 8),
+        });
+    }
+    sites.sort_by_key(|it| it.call_return_off);
+
+    let mut types = Vec::with_capacity(prepared.type_entries.len());
+    for &(type_id, drop_kind, drop_params_idx, impl_id, fn_id, taken_start, taken_len) in
+        &prepared.type_entries
+    {
+        let Some(recipe_addr) = resolve_addr(Symbol::Recipe(type_id)) else {
+            continue;
+        };
+        let dropper_impl_recipe_off = impl_id
+            .and_then(|id| resolve_addr(Symbol::Recipe(id)))
+            .unwrap_or(0) as u32;
+        let dropper_fn_off = fn_id
+            .and_then(|id| resolve_addr(Symbol::Function(id)))
+            .unwrap_or(0) as u32;
+        types.push((
+            recipe_addr as u32,
+            drop_kind,
+            drop_params_idx,
+            dropper_impl_recipe_off,
+            dropper_fn_off,
+            taken_start,
+            taken_len,
+        ));
+    }
+    types.sort_by_key(|it| it.0);
+
+    let total_size = prepared.byte_len();
+    let sites_off = align8(UNWIND_HEADER_BYTES);
+    let frames_off = align8(sites_off + prepared.site_entries.len() * UNWIND_SITE_BYTES);
+    let params_off = align8(frames_off + prepared.frames.len() * UNWIND_FRAME_BYTES);
+    let types_off = align8(params_off + prepared.params.len() * 4);
+    let taken_off = align8(types_off + prepared.type_entries.len() * UNWIND_TYPE_ENTRY_BYTES);
+
+    let drop_for_copy_off = prepared
+        .drop_for_copy
+        .and_then(|id| resolve_addr(Symbol::Recipe(id)))
+        .unwrap_or(0) as u32;
+    let drop_for_array_off = prepared
+        .drop_for_array
+        .and_then(|id| resolve_addr(Symbol::Recipe(id)))
+        .unwrap_or(0) as u32;
+    let (in_tail_lo, in_tail_hi) = match prepared.in_tail {
+        Some(id) => {
+            let bits = id.to_bits();
+            (bits as u32, (bits >> 32) as u32)
+        }
+        None => (0, 0),
+    };
+
+    let mut out = vec![0u8; total_size];
+    write_u32(&mut out, 0, sites_off as u32);
+    write_u32(&mut out, 4, sites.len() as u32);
+    write_u32(&mut out, 8, frames_off as u32);
+    write_u32(&mut out, 12, prepared.frames.len() as u32);
+    write_u32(&mut out, 16, params_off as u32);
+    write_u32(&mut out, 20, prepared.params.len() as u32);
+    write_u32(&mut out, 24, types_off as u32);
+    write_u32(&mut out, 28, types.len() as u32);
+    write_u32(&mut out, 32, taken_off as u32);
+    write_u32(&mut out, 36, prepared.taken.len() as u32);
+    write_u32(&mut out, 40, drop_for_copy_off);
+    write_u32(&mut out, 44, drop_for_array_off);
+    write_u32(&mut out, 48, in_tail_lo);
+    write_u32(&mut out, 52, in_tail_hi);
+
+    let mut pos = sites_off;
+    for site in &sites {
+        write_u32(&mut out, pos, site.call_return_off);
+        write_u32(&mut out, pos + 4, site.landing_pad_off);
+        write_u32(&mut out, pos + 8, site.frame_desc_idx);
+        write_u32(&mut out, pos + 12, site.action_and_aux);
+        pos += UNWIND_SITE_BYTES;
+    }
+
+    pos = frames_off;
+    for frame in &prepared.frames {
+        write_u8(&mut out, pos, frame.kind);
+        write_u8(&mut out, pos + 1, frame.flags);
+        write_u32(&mut out, pos + 4, frame.frame_size_or_top);
+        for i in 0..4 {
+            if let Some(&offset) = frame.save_off.get(i) {
+                write_u32(&mut out, pos + 8 + i * 4, offset as u32);
+            }
+        }
+        pos += UNWIND_FRAME_BYTES;
+    }
+
+    pos = params_off;
+    for &param in &prepared.params {
+        write_u32(&mut out, pos, param);
+        pos += 4;
+    }
+
+    pos = types_off;
+    for &(recipe_off, drop_kind, drop_params_idx, impl_off, fn_off, taken_start, taken_len) in
+        &types
+    {
+        write_u32(&mut out, pos, recipe_off);
+        write_u32(&mut out, pos + 4, drop_kind);
+        write_u32(&mut out, pos + 8, drop_params_idx);
+        write_u32(&mut out, pos + 12, impl_off);
+        write_u32(&mut out, pos + 16, fn_off);
+        write_u32(&mut out, pos + 20, taken_start);
+        write_u32(&mut out, pos + 24, taken_len);
+        pos += UNWIND_TYPE_ENTRY_BYTES;
+    }
+
+    pos = taken_off;
+    for &entry in &prepared.taken {
+        write_u32(&mut out, pos, entry);
+        pos += 4;
+    }
+    out
+}
+
+#[total]
+fn align8(value: usize) -> usize {
+    (value + 7) & !7
+}
+
+#[never_panics]
+fn write_u8(out: &mut [u8], offset: usize, value: u8) {
+    if let Some(slot) = out.get_mut(offset) {
+        *slot = value;
+    }
+}
+
+#[never_panics]
+fn write_u32(out: &mut [u8], offset: usize, value: u32) {
+    let bytes = value.to_le_bytes();
+    for i in 0..4 {
+        if let (Some(slot), Some(&byte)) = (out.get_mut(offset + i), bytes.get(i)) {
+            *slot = byte;
+        }
+    }
+}
+
+#[never_panics]
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+#[never_panics]
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+#[never_panics]
+fn push_opt_id(out: &mut Vec<u8>, id: Option<ItemId>) {
+    match id {
+        None => out.push(0u8),
+        Some(id) => {
+            out.push(1u8);
+            push_u64(out, id.to_bits());
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    #[total]
+    fn new(bytes: &'a [u8]) -> Self {
+        Reader { bytes, pos: 0 }
+    }
+
+    #[total]
+    fn invalid(&self) -> DecodeError {
+        DecodeError::new(DecodeErrorKind::InvalidValue, self.pos)
+    }
+
+    #[never_panics]
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], DecodeError> {
+        let Some(end) = self.pos.checked_add(len) else {
+            return Err(DecodeError::new(DecodeErrorKind::UnexpectedEnd, self.pos));
+        };
+        let Some(slice) = self.bytes.get(self.pos..end) else {
+            return Err(DecodeError::new(DecodeErrorKind::UnexpectedEnd, self.pos));
+        };
+        self.pos = end;
+        Ok(slice)
+    }
+
+    #[never_panics]
+    fn read_u8(&mut self) -> Result<u8, DecodeError> {
+        let slice = self.read_bytes(1)?;
+        slice
+            .first()
+            .copied()
+            .ok_or_else(|| DecodeError::new(DecodeErrorKind::UnexpectedEnd, self.pos))
+    }
+
+    #[never_panics]
+    fn read_u32(&mut self) -> Result<u32, DecodeError> {
+        let s = self.read_bytes(4)?;
+        let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) =
+            (s.first(), s.get(1), s.get(2), s.get(3))
+        else {
+            return Err(DecodeError::new(DecodeErrorKind::UnexpectedEnd, self.pos));
+        };
+        Ok(u32::from_le_bytes([b0, b1, b2, b3]))
+    }
+
+    #[never_panics]
+    fn read_u64(&mut self) -> Result<u64, DecodeError> {
+        let s = self.read_bytes(8)?;
+        let (
+            Some(&b0),
+            Some(&b1),
+            Some(&b2),
+            Some(&b3),
+            Some(&b4),
+            Some(&b5),
+            Some(&b6),
+            Some(&b7),
+        ) = (
+            s.first(),
+            s.get(1),
+            s.get(2),
+            s.get(3),
+            s.get(4),
+            s.get(5),
+            s.get(6),
+            s.get(7),
+        )
+        else {
+            return Err(DecodeError::new(DecodeErrorKind::UnexpectedEnd, self.pos));
+        };
+        Ok(u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
+    }
+
+    #[never_panics]
+    fn read_id(&mut self) -> Result<ItemId, DecodeError> {
+        Ok(ItemId::from_bits(self.read_u64()?))
+    }
+
+    #[never_panics]
+    fn read_opt_id(&mut self) -> Result<Option<ItemId>, DecodeError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_id()?)),
+            _ => Err(self.invalid()),
+        }
+    }
+}

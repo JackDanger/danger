@@ -9,7 +9,7 @@ use crate::bodies::read_own;
 use base::ItemId;
 use cli::arguments::Level;
 use cli::exports::Export;
-use cli::{messages, proc_macro, render, stored};
+use cli::{disk, messages, proc_macro, render, stored};
 use driver::{Diagnostic, Loaded, Scratches, Session};
 use engine::Mode;
 use files::Disk;
@@ -120,6 +120,7 @@ pub fn new_session(
     let session = Session::new(mode, listed.name, limits, effort, Vec::new(), &[]);
     let mut session = Box::new(session);
     session.set_may_be_library(listed.is_library);
+    session.set_unwinds(listed.unwinds);
     session.set_features(listed.features.clone());
     session.set_debug_assertions(listed.has_debug_assertions);
     session.set_edition(listed.edition);
@@ -267,6 +268,7 @@ pub fn export(
 pub struct Finish<'a> {
     pub input: Input<'a>,
     pub level: Level,
+    pub unwinds: bool,
 }
 
 #[derive(Drop)]
@@ -283,23 +285,24 @@ pub type Finished = (usize, Result<Compiled, String>);
 #[derive(Drop)]
 pub enum Compiled {
     Code(Object),
-    /// With the ids that it has or names.
-    ToOptimize(Bodies, Vec<ItemId>),
-    /// Read from files. In a dev build, it has what the crate exports.
-    Built(Versions, stored::Input, Option<Export>),
-    /// Read from a file, for O3 to compile again.
-    BuiltBodies(Versions, Bodies),
+    ToOptimize(Bodies, Vec<ItemId>, Option<String>),
+    Built(Versions, stored::Input, Option<Export>, Option<String>),
+    BuiltBodies(Versions, Bodies, Option<String>),
 }
 
 impl Finish<'_> {
     #[never_panics]
     #[unconfined]
     pub fn run(self, pool: &Pool) -> Finished {
-        let Finish { input, level } = self;
+        let Finish {
+            input,
+            level,
+            unwinds,
+        } = self;
         let mut parsed = match input {
             Input::Source(parsed) => parsed,
             Input::Built(position, stem, limits, wanted) => {
-                return (position, read(stem, limits, &wanted, level, pool));
+                return (position, read(stem, limits, &wanted, level, unwinds, pool));
             }
         };
 
@@ -312,7 +315,15 @@ impl Finish<'_> {
         };
         (
             position,
-            compile(&mut parsed.session, &parsed.listed.proc_macros, level, pool),
+            compile(
+                &mut parsed.session,
+                &parsed.listed.proc_macros,
+                level,
+                parsed.listed.is_library,
+                parsed.listed.unwinds,
+                parsed.listed.unwind_as_rust,
+                pool,
+            ),
         )
     }
 }
@@ -324,11 +335,12 @@ fn read(
     limits: CompilationConfig,
     wanted: &Option<Interfaces>,
     level: Level,
+    unwinds: bool,
     pool: &Pool,
 ) -> Result<Compiled, String> {
-    let mut compiled = read_code(stem, limits, level, pool)?;
+    let mut compiled = read_code(stem, limits, level, unwinds, pool)?;
     if let Some(interfaces) = wanted
-        && let Compiled::Built(versions, ..) | Compiled::BuiltBodies(versions, _) = &mut compiled
+        && let Compiled::Built(versions, ..) | Compiled::BuiltBodies(versions, _, _) = &mut compiled
     {
         interfaces.add_to(versions);
     }
@@ -341,22 +353,33 @@ fn read_code(
     stem: &str,
     limits: CompilationConfig,
     level: Level,
+    unwinds: bool,
     pool: &Pool,
 ) -> Result<Compiled, String> {
     match level {
         Level::Baseline => {
             let (versions, object) = stored::Input::open(&format!("{stem}.rto"), limits, pool)?;
-            Ok(Compiled::Built(versions, object, None))
+            Ok(Compiled::Built(versions, object, None, None))
         }
         Level::Dev => {
             let (mut versions, object) = stored::Input::open(&format!("{stem}.rts"), limits, pool)?;
             let (exported, export) = Export::open(&format!("{stem}.rtg"), limits)?;
+            let text = if unwinds {
+                Some(disk::read_unwind_or_abort(&format!("{stem}.rtg.unwind"))?)
+            } else {
+                None
+            };
             versions.add_dependency(&exported);
-            Ok(Compiled::Built(versions, object, Some(export)))
+            Ok(Compiled::Built(versions, object, Some(export), text))
         }
         Level::O3 => {
             let (versions, bodies) = read_own(&format!("{stem}.rtb"), limits)?;
-            Ok(Compiled::BuiltBodies(versions, bodies))
+            let text = if unwinds {
+                Some(disk::read_unwind_or_abort(&format!("{stem}.rtb.unwind"))?)
+            } else {
+                None
+            };
+            Ok(Compiled::BuiltBodies(versions, bodies, text))
         }
     }
 }
@@ -367,9 +390,31 @@ fn compile(
     session: &mut Session,
     expanders: &[(String, String)],
     level: Level,
+    is_library: bool,
+    unwinds: bool,
+    unwind_as_rust: bool,
     pool: &Pool,
 ) -> Result<Compiled, String> {
     if let Level::Baseline = level {
+        if unwinds {
+            let mut check_out = session.check(pool);
+            for _ in 0..64 {
+                if check_out.is_err() && proc_macro::resolve_missing(session, expanders)? {
+                    check_out = session.check(pool);
+                    continue;
+                }
+                break;
+            }
+            let _ = worded(session, check_out)?;
+            let refused = session.unwinds_refusals();
+            if !refused.is_empty() {
+                return Err(refused.join("\n"));
+            }
+            let facts = session.unwind_facts(is_library);
+            let outcome = session.object_unwinding(pool, &facts, unwind_as_rust);
+            let object = worded(session, outcome)?;
+            return Ok(Compiled::Code(object));
+        }
         let mut outcome = session.object(pool);
         for _ in 0..64 {
             if outcome.is_err() && proc_macro::resolve_missing(session, expanders)? {
@@ -389,7 +434,16 @@ fn compile(
         break;
     }
     let (bodies, wanted) = worded(session, outcome)?;
-    Ok(Compiled::ToOptimize(bodies, wanted))
+    let unwind_text = if unwinds {
+        let refused = session.unwinds_refusals();
+        if !refused.is_empty() {
+            return Err(refused.join("\n"));
+        }
+        Some(session.unwind_facts(is_library))
+    } else {
+        None
+    };
+    Ok(Compiled::ToOptimize(bodies, wanted, unwind_text))
 }
 
 #[never_panics]

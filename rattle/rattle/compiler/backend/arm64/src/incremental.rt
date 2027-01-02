@@ -29,6 +29,7 @@ use crate::linux_elf;
 use crate::linux_runtime::{self, linux_base_imports};
 use crate::macho::{self, LayoutOffsets};
 use crate::runtime::{self, rt_key};
+use crate::unwind_rt;
 use crate::{
     Arm64Cpu, Arm64Os, align_up, dedup_non_empty, extract_crossing, is_all_zero, push_u64_le,
     split_darwin_dylibs,
@@ -333,6 +334,9 @@ struct CachedCode {
     bytes: Vec<u8>,
     fixups: Vec<CanonFixup>,
     extra_deps: Vec<CanonTarget>,
+    unwind_sites: Vec<(u32, u32, u8)>,
+    gpr_saved: u8,
+    fp_saved: u8,
 }
 
 #[derive(Drop)]
@@ -419,6 +423,7 @@ enum DataSource {
     CachedTable(u32),
     CachedStatic(u64),
     Descriptor(u32),
+    EphemeralRodata(usize),
 }
 
 /// Fast BFS worklist with dense bit-vectors for high-frequency targets.
@@ -588,6 +593,7 @@ pub struct Arm64Incremental {
     local_cache: HashMap<u64, CachedLocal>,
     syscall_cache: Vec<Option<CachedCode>>,
     adapter_cache: HashMap<(u64, u32), CachedCode>,
+    last_unwind_texts: Vec<String>,
     linked: Option<Linked>,
 }
 
@@ -728,6 +734,9 @@ fn encode_runtime_buf(buf: &CodeBuf, function_ccid: u32) -> CachedCode {
         bytes,
         fixups,
         extra_deps: Vec::new(),
+        unwind_sites: buf.resolved_unwind_sites(),
+        gpr_saved: buf.gpr_saved,
+        fp_saved: buf.fp_saved,
     }
 }
 
@@ -751,6 +760,9 @@ fn encode_plain_stub(buf: &CodeBuf) -> CachedCode {
         bytes,
         fixups,
         extra_deps: Vec::new(),
+        unwind_sites: buf.resolved_unwind_sites(),
+        gpr_saved: buf.gpr_saved,
+        fp_saved: buf.fp_saved,
     }
 }
 
@@ -871,6 +883,9 @@ fn translate_code_buf(
         bytes,
         fixups,
         extra_deps,
+        unwind_sites: buf.resolved_unwind_sites(),
+        gpr_saved: buf.gpr_saved,
+        fp_saved: buf.fp_saved,
     })
 }
 
@@ -1037,6 +1052,7 @@ impl Arm64Incremental {
             local_cache: HashMap::new(),
             syscall_cache: Vec::new(),
             adapter_cache: HashMap::new(),
+            last_unwind_texts: Vec::new(),
             linked: None,
         }
     }
@@ -1376,6 +1392,50 @@ impl Arm64Incremental {
         Ok(Output::Whole(bytes))
     }
 
+    #[partial]
+    pub fn compile_unwinding(
+        &mut self,
+        units: &[Arc<Parts>],
+        main_crate: &str,
+        foreign_dylibs: &[&str],
+        dynamic_linker: Option<&str>,
+        facts: &unwind::UnwindFacts,
+        unwind_texts: &[String],
+        crate_unwinds: &[bool],
+        pool: &Pool,
+    ) -> Result<Output<'_>, String> {
+        let _ = self.sync_crates(units);
+        if self.last_unwind_texts.as_slice() != unwind_texts {
+            self.func_cache.clear();
+            self.last_unwind_texts = unwind_texts.to_vec();
+        }
+        self.linked = None;
+        let mut linked = self.link_round_inner(
+            main_crate,
+            foreign_dylibs,
+            dynamic_linker,
+            pool,
+            Some((facts, crate_unwinds)),
+        )?;
+        if linked.is_none() {
+            self.short_branches = false;
+            self.func_cache.clear();
+            self.syscall_cache.clear();
+            self.adapter_cache.clear();
+            linked = self.link_round_inner(
+                main_crate,
+                foreign_dylibs,
+                dynamic_linker,
+                pool,
+                Some((facts, crate_unwinds)),
+            )?;
+        }
+        let Some(bytes) = linked else {
+            return Err(String::from("arm64: text image exceeds branch range"));
+        };
+        Ok(Output::Whole(bytes))
+    }
+
     /// Returns `Ok(None)` only when `short_branches` is true and `.text` exceeds 128 MiB.
     #[partial]
     fn link_round(
@@ -1384,6 +1444,18 @@ impl Arm64Incremental {
         foreign_dylibs: &[&str],
         dynamic_linker: Option<&str>,
         pool: &Pool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.link_round_inner(main_crate, foreign_dylibs, dynamic_linker, pool, None)
+    }
+
+    #[partial]
+    fn link_round_inner(
+        &mut self,
+        main_crate: &str,
+        foreign_dylibs: &[&str],
+        dynamic_linker: Option<&str>,
+        pool: &Pool,
+        unwind_opt: Option<(&unwind::UnwindFacts, &[bool])>,
     ) -> Result<Option<Vec<u8>>, String> {
         let is_linux = matches!(self.os, Arm64Os::Linux);
         let armv80_atomics = is_armv80(self.cpu);
@@ -1454,14 +1526,46 @@ impl Arm64Incremental {
         work.enqueue(CanonTarget::Runtime(RT_SETTINGS));
         work.enqueue(CanonTarget::Runtime(RT_IGNORE_ACTION));
         work.enqueue(CanonTarget::Runtime(RT_BOUNDS));
+        if unwind_opt.is_some() {
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_ROOT));
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_STATE_TLS));
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_PANICS_IN_FLIGHT));
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_BARRIER_MSG));
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_BARRIER_ABORT));
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_LOOKUP));
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_STEP));
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_PHASE2));
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_RAISE));
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_RESUME));
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_CATCH));
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_CATCH_DISCARD));
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_CAUGHT));
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_UNWINDING));
+        }
 
         // 3. Lazy round-local layout table (zero cost for cache hits!)
         let mut types = Types::new(&self.type_impl_map);
         let mut canon_to_c: HashMap<u32, Concrete> = HashMap::new();
         let mut c_to_canon: HashMap<Concrete, u32> = HashMap::new();
+        let unwind_ctx = unwind_opt.map(|(facts, crate_unwinds)| compiling::UnwindCompileCtx {
+            facts,
+            crate_unwinds,
+            in_tail_drop: unwind_rt::find_in_tail_drop(&types, facts.in_tail()),
+            has_std_tell: self.funcs.contains_key(&unwind::STD_PANIC_FROM_CORE_ID().to_bits()),
+        });
+        let start_target = if unwind_opt.is_some() {
+            rt_key(RT_UNWIND_ROOT)
+        } else {
+            ItemKey {
+                kind: KIND_FUNCTION,
+                id: 0,
+                extra: 0,
+            }
+        };
 
         let mut code_items: Vec<(CanonTarget, CodeSource)> = Vec::new();
         let mut ephemeral_code: Vec<CachedCode> = Vec::new();
+        let mut ephemeral_rodata: Vec<(Vec<u8>, u64)> = Vec::new();
         let mut rodata_items: Vec<(CanonTarget, DataSource)> = Vec::new();
         let mut data_items: Vec<(CanonTarget, DataSource)> = Vec::new();
         let mut bss_items: Vec<(CanonTarget, u64, u64)> = Vec::new();
@@ -1490,7 +1594,7 @@ impl Arm64Incremental {
 
             match target {
                 CanonTarget::Function(ccid) => {
-                    if proof_facts.is_empty() {
+                    if proof_facts.is_empty() && unwind_ctx.is_none() {
                         workers.compile_ahead(
                             &work.queue,
                             wi.wrapping_sub(1),
@@ -1537,13 +1641,24 @@ impl Arm64Incremental {
                             armv80_atomics,
                             short_branches,
                         };
-                        compiling.bring_up_to_date(
-                            slot,
-                            &callee_key,
-                            entry,
-                            fn_facts,
-                            if proof_facts.is_empty() { None } else { Some(&proof_facts) },
-                        )?;
+                        if let Some(uw) = unwind_ctx {
+                            compiling.bring_up_to_date_unwinding(
+                                slot,
+                                &callee_key,
+                                entry,
+                                fn_facts,
+                                if proof_facts.is_empty() { None } else { Some(&proof_facts) },
+                                uw,
+                            )?;
+                        } else {
+                            compiling.bring_up_to_date(
+                                slot,
+                                &callee_key,
+                                entry,
+                                fn_facts,
+                                if proof_facts.is_empty() { None } else { Some(&proof_facts) },
+                            )?;
+                        }
                     }
 
                     if let Some(Some(cached)) = self.func_cache.get(ccid as usize) {
@@ -1754,9 +1869,9 @@ impl Arm64Incremental {
                     if rt_id == RT_START {
                         let buf = if is_linux {
                             linux_start_idx = Some(code_items.len());
-                            linux_runtime::emit_start(dummy_main_key)
+                            linux_runtime::emit_start(start_target)
                         } else {
-                            runtime::emit_start(dummy_main_key)
+                            runtime::emit_start(start_target)
                         };
                         let eidx = ephemeral_code.len();
                         ephemeral_code.push(encode_runtime_buf(&buf, main_ccid));
@@ -1858,6 +1973,59 @@ impl Arm64Incremental {
                         bss_items.push((target, 32, 8));
                     } else if rt_id == RT_BOUNDS {
                         bss_items.push((target, 48, 8));
+                    } else if rt_id == RT_UNWIND_STATE_TLS {
+                        local_items.push((target, unwind_rt::UNWIND_TLS_BYTES, unwind_rt::UNWIND_TLS_ALIGN));
+                    } else if rt_id == RT_UNWIND_PANICS_IN_FLIGHT {
+                        bss_items.push((target, 8, 8));
+                    } else if rt_id == RT_UNWIND_BARRIER_MSG {
+                        let ridx = ephemeral_rodata.len();
+                        ephemeral_rodata.push((unwind_rt::BARRIER_MSG.to_vec(), 1));
+                        rodata_items.push((target, DataSource::EphemeralRodata(ridx)));
+                    } else if rt_id == RT_UNWIND_BARRIER_ABORT {
+                        let eidx = ephemeral_code.len();
+                        ephemeral_code.push(encode_plain_stub(&unwind_rt::emit_barrier_abort(is_linux)));
+                        code_items.push((target, CodeSource::Ephemeral(eidx)));
+                    } else if rt_id == RT_UNWIND_LOOKUP {
+                        let eidx = ephemeral_code.len();
+                        ephemeral_code.push(encode_plain_stub(&unwind_rt::emit_lookup()));
+                        code_items.push((target, CodeSource::Ephemeral(eidx)));
+                    } else if rt_id == RT_UNWIND_STEP {
+                        let eidx = ephemeral_code.len();
+                        ephemeral_code.push(encode_plain_stub(&unwind_rt::emit_step()));
+                        code_items.push((target, CodeSource::Ephemeral(eidx)));
+                    } else if rt_id == RT_UNWIND_PHASE2 {
+                        let eidx = ephemeral_code.len();
+                        ephemeral_code.push(encode_plain_stub(&unwind_rt::emit_phase2(short_branches)));
+                        code_items.push((target, CodeSource::Ephemeral(eidx)));
+                    } else if rt_id == RT_UNWIND_RAISE {
+                        let eidx = ephemeral_code.len();
+                        ephemeral_code.push(encode_plain_stub(&unwind_rt::emit_raise(armv80_atomics, short_branches)));
+                        code_items.push((target, CodeSource::Ephemeral(eidx)));
+                    } else if rt_id == RT_UNWIND_RESUME {
+                        let eidx = ephemeral_code.len();
+                        ephemeral_code.push(encode_plain_stub(&unwind_rt::emit_resume(short_branches)));
+                        code_items.push((target, CodeSource::Ephemeral(eidx)));
+                    } else if rt_id == RT_UNWIND_CATCH {
+                        let eidx = ephemeral_code.len();
+                        ephemeral_code.push(encode_plain_stub(&unwind_rt::emit_catch(armv80_atomics)));
+                        code_items.push((target, CodeSource::Ephemeral(eidx)));
+                    } else if rt_id == RT_UNWIND_CATCH_DISCARD {
+                        let eidx = ephemeral_code.len();
+                        ephemeral_code.push(encode_plain_stub(&unwind_rt::emit_catch_discard(armv80_atomics)));
+                        code_items.push((target, CodeSource::Ephemeral(eidx)));
+                    } else if rt_id == RT_UNWIND_CAUGHT {
+                        let eidx = ephemeral_code.len();
+                        ephemeral_code.push(encode_plain_stub(&unwind_rt::emit_caught()));
+                        code_items.push((target, CodeSource::Ephemeral(eidx)));
+                    } else if rt_id == RT_UNWIND_UNWINDING {
+                        let eidx = ephemeral_code.len();
+                        ephemeral_code.push(encode_plain_stub(&unwind_rt::emit_unwinding()));
+                        code_items.push((target, CodeSource::Ephemeral(eidx)));
+                    } else if rt_id == RT_UNWIND_ROOT {
+                        let eidx = ephemeral_code.len();
+                        let buf = unwind_rt::emit_unwind_root(dummy_main_key, short_branches);
+                        ephemeral_code.push(encode_runtime_buf(&buf, main_ccid));
+                        code_items.push((target, CodeSource::Ephemeral(eidx)));
                     }
                 }
                 CanonTarget::Syscall(csid) => {
@@ -1980,7 +2148,7 @@ impl Arm64Incremental {
         if is_linux && linux_dynamic {
             if let Some(idx) = linux_start_idx {
                 let eidx = ephemeral_code.len();
-                let buf = linux_runtime::emit_start_dynamic(dummy_main_key, is_bionic);
+                let buf = linux_runtime::emit_start_dynamic(start_target, is_bionic);
                 ephemeral_code.push(encode_runtime_buf(&buf, main_ccid));
                 if let Some(slot) = code_items.get_mut(idx) {
                     slot.1 = CodeSource::Ephemeral(eidx);
@@ -1994,6 +2162,35 @@ impl Arm64Incremental {
                     slot.1 = CodeSource::Ephemeral(eidx);
                 }
             }
+        }
+
+        let mut unwind_tables_eph_idx: Option<usize> = None;
+        if unwind_opt.is_some() {
+            let mut total_sites: usize = 0;
+            for &(_, src) in &code_items {
+                let code_opt = match src {
+                    CodeSource::CachedFunc(ccid) => {
+                        self.func_cache.get(ccid as usize).and_then(|o| o.as_ref()).map(|f| &f.code)
+                    }
+                    CodeSource::CachedSyscall(csid) => {
+                        self.syscall_cache.get(csid as usize).and_then(|o| o.as_ref())
+                    }
+                    CodeSource::CachedAdapter(aid, slot) => self.adapter_cache.get(&(aid, slot)),
+                    CodeSource::Ephemeral(eidx) => ephemeral_code.get(eidx),
+                };
+                if let Some(c) = code_opt {
+                    total_sites = total_sites.wrapping_add(c.unwind_sites.len());
+                }
+            }
+            let table_bytes = unwind_rt::UNWIND_TABLE_HEADER_BYTES
+                .wrapping_add(total_sites.wrapping_mul(unwind_rt::UNWIND_TABLE_ENTRY_BYTES));
+            let ridx = ephemeral_rodata.len();
+            ephemeral_rodata.push((vec![0u8; table_bytes], 8));
+            unwind_tables_eph_idx = Some(ridx);
+            rodata_items.push((
+                CanonTarget::Runtime(RT_UNWIND_TABLES),
+                DataSource::EphemeralRodata(ridx),
+            ));
         }
 
         if !is_linux && imports.len() > 2048 {
@@ -2016,6 +2213,10 @@ impl Arm64Incremental {
                         None => (0, 1),
                     },
                     DataSource::Descriptor(_) => (8, 8),
+                    DataSource::EphemeralRodata(ridx) => match ephemeral_rodata.get(ridx) {
+                        Some((bytes, align)) => (bytes.len() as u64, *align),
+                        None => (0, 1),
+                    },
                 };
                 rodata_size = align_up(rodata_size, align);
                 rodata_rel.push(rodata_size);
@@ -2082,6 +2283,10 @@ impl Arm64Incremental {
                         None => (0, 1, 0),
                     },
                     DataSource::Descriptor(_) => (8, 8, 1),
+                    DataSource::EphemeralRodata(ridx) => match ephemeral_rodata.get(ridx) {
+                        Some((bytes, align)) => (bytes.len() as u64, *align, 0),
+                        None => (0, 1, 0),
+                    },
                 };
                 data_size = align_up(data_size, align);
                 data_rel.push(data_size);
@@ -2252,6 +2457,45 @@ impl Arm64Incremental {
         pad_zeros(&mut text_bytes, text_size as usize);
 
         // 8. Emit `rodata`, `data`, and `pointers` relocation table
+        if let Some(ridx) = unwind_tables_eph_idx {
+            let mut all_sites: Vec<(u32, u32, u32)> = Vec::new();
+            for &(target, src) in &code_items {
+                let code_opt = match src {
+                    CodeSource::CachedFunc(ccid) => {
+                        self.func_cache.get(ccid as usize).and_then(|o| o.as_ref()).map(|f| &f.code)
+                    }
+                    CodeSource::CachedSyscall(csid) => {
+                        self.syscall_cache.get(csid as usize).and_then(|o| o.as_ref())
+                    }
+                    CodeSource::CachedAdapter(aid, slot) => self.adapter_cache.get(&(aid, slot)),
+                    CodeSource::Ephemeral(eidx) => ephemeral_code.get(eidx),
+                };
+                let Some(code) = code_opt else {
+                    continue;
+                };
+                if code.unwind_sites.is_empty() {
+                    continue;
+                }
+                let Some(base) = offsets.get(target) else {
+                    continue;
+                };
+                let base32 = base as u32;
+                let saved_bits = (code.gpr_saved as u32) | ((code.fp_saved as u32) << 8);
+                for &(call_ret_off, pad_off, action) in &code.unwind_sites {
+                    let abs_pad = if pad_off == 0 {
+                        0
+                    } else {
+                        base32.wrapping_add(pad_off)
+                    };
+                    let frame_meta = saved_bits | ((action as u32) << 16);
+                    all_sites.push((base32.wrapping_add(call_ret_off), abs_pad, frame_meta));
+                }
+            }
+            let serialized = unwind_rt::serialize_arm64_tables(&mut all_sites);
+            if let Some((slot, _)) = ephemeral_rodata.get_mut(ridx) {
+                *slot = serialized;
+            }
+        }
         let mut rodata_bytes: Vec<u8> = Vec::with_capacity(rodata_size as usize);
         i = 0;
         while i < rodata_items.len() {
@@ -2270,6 +2514,11 @@ impl Arm64Incremental {
                     }
                     DataSource::Descriptor(_) => {
                         rodata_bytes.extend_from_slice(&[0u8; 8]);
+                    }
+                    DataSource::EphemeralRodata(ridx) => {
+                        if let Some((bytes, _)) = ephemeral_rodata.get(ridx) {
+                            rodata_bytes.extend_from_slice(bytes);
+                        }
                     }
                 }
             }
@@ -2336,6 +2585,7 @@ impl Arm64Incremental {
                             }
                         }
                     }
+                    DataSource::EphemeralRodata(_) => {}
                 }
             }
             i = i.wrapping_add(1);

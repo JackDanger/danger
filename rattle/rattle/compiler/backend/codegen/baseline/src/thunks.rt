@@ -143,6 +143,44 @@ fn has_terms(function: &Function<'_>) -> bool
     function.generics.parameter_count > 0 || function.generics.terms.len() > 0
 }
 
+pub fn thunk_unwinding(
+    id: ItemId,
+    function: &Function<'_>,
+    layouts: &Layouts<'_>,
+    table: &recipes::Slots,
+    scratch: &mut Scratch,
+) -> Result<Option<(Code, bool, Option<unwind::LocalSite>)>, Refusal> {
+    if ways_agree(function, layouts) {
+        return Ok(None);
+    }
+    if !has_few_parameters(function) {
+        return Err(Refusal::LargeFrame);
+    }
+    if let Some((code, ret_off)) = short::thunk_unwinding(id, function, layouts, scratch) {
+        let site = ret_off.map(|call_ret_off| unwind::LocalSite {
+            symbol: Symbol::Thunk(id),
+            call_ret_off,
+            pad_off: 0,
+            frame_desc: unwind::FrameDesc::baseline(),
+            action: unwind::ACTION_PASS_THROUGH,
+            params: Vec::new(),
+        });
+        return Ok(Some((code, false, site)));
+    }
+    let instantiates = must_instantiate(function, layouts);
+    check_slots(function, layouts, table, instantiates)?;
+    let (code, call_ret_off) = assemble_with_ret(id, function, layouts, table, scratch, instantiates)?;
+    let site = unwind::LocalSite {
+        symbol: Symbol::Thunk(id),
+        call_ret_off,
+        pad_off: 0,
+        frame_desc: unwind::FrameDesc::baseline(),
+        action: unwind::ACTION_PASS_THROUGH,
+        params: Vec::new(),
+    };
+    Ok(Some((code, instantiates, Some(site))))
+}
+
 fn assemble(
     id: ItemId,
     function: &Function<'_>,
@@ -185,6 +223,44 @@ fn assemble(
         scopes,
     });
     Ok(code)
+}
+
+fn assemble_with_ret(
+    id: ItemId,
+    function: &Function<'_>,
+    layouts: &Layouts<'_>,
+    table: &recipes::Slots,
+    scratch: &mut Scratch,
+    instantiates: bool,
+) -> Result<(Code, u32), Refusal> {
+    let Buffers {
+        mut body,
+        prologue,
+        homes,
+        scopes,
+    } = scratch.take();
+    open_frame(&mut body, function);
+    save_words(&mut body, function);
+    find_own_table(&mut body, id, function, table, instantiates)?;
+    save_table(&mut body, function);
+    let way = returning(function, layouts);
+    forward_all(&mut body, function, layouts, table)?;
+    body.emit(Mov(R11, Mem(RESULT_ADDRESS)));
+    place_result(&mut body, function, table, way)?;
+    body.emit(Mov(R10, Mem(DESCRIPTOR)));
+    body.refer(Call, Symbol::Function(id));
+    let call_ret_off = body.offset();
+    leave(&mut body, function, way);
+    let Ok(code) = body.finish() else {
+        return Err(Refusal::LargeCode);
+    };
+    scratch.put_back(Buffers {
+        body,
+        prologue,
+        homes,
+        scopes,
+    });
+    Ok((code, call_ret_off))
 }
 
 fn frame_word(index: usize) -> Address

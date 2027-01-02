@@ -31,6 +31,7 @@ pub fn objects(
     };
     let (mut objects, mut versions, mut imported) = (Vec::new(), Vec::new(), HashSet::new());
     let (mut own, mut exports) = (Vec::new(), Vec::new());
+    let (mut texts, mut crate_unwinds) = (Vec::new(), Vec::new());
     for it in listed {
         let Some(Some(kept)) = crates.get(it.position) else {
             continue;
@@ -43,23 +44,59 @@ pub fn objects(
             recorded.add_dependency(&exported);
             versions.push(recorded);
             objects.push(Arc::clone(object));
+            if arguments.unwinds {
+                if let Some(t) = &kept.unwind_facts {
+                    texts.push(t.clone());
+                } else {
+                    texts.push(cli::disk::read_unwind_or_abort(&format!("{stem}.rtg.unwind"))?);
+                }
+            }
         } else if let Some(specialized) = &kept.specialized {
-            own.extend(specialized.bodies());
+            if let Some(bodies) = specialized.bodies() {
+                own.push(bodies);
+                if arguments.unwinds {
+                    let t = kept.unwind_facts.clone().unwrap_or_default();
+                    crate_unwinds.push(!t.trim_start().starts_with("mode abort"));
+                    texts.push(t);
+                }
+            }
         }
     }
     steps::check_versions(&versions)?;
 
     let below = [bodies::read_reached(&own, &exports, pool)?];
-    match objects::compile_reached(
-        arguments.crate_name,
-        imported,
-        &own,
-        &below,
-        policy,
-        arguments.limits,
-        Afterward::GoesOn,
-        pool,
-    ) {
+    let outcome = if arguments.unwinds {
+        let facts = unwind::UnwindFacts::parse_crates(&texts, arguments.unwind_as_rust)
+            .map_err(|e| format!("error: {e}"))?;
+        let own_unwinds = crate_unwinds.iter().any(|&u| u);
+        let in_tail_drop = objects::find_in_tail_drop(&own, &below, facts.in_tail());
+        let shelved =
+            objects::Shelved::new_unwinding(&own, &crate_unwinds, &facts, in_tail_drop, pool);
+        objects::compile_shelved_unwinding(
+            arguments.crate_name,
+            imported,
+            shelved,
+            &below,
+            policy,
+            arguments.limits,
+            Afterward::GoesOn,
+            &facts,
+            own_unwinds,
+            pool,
+        )
+    } else {
+        objects::compile_reached(
+            arguments.crate_name,
+            imported,
+            &own,
+            &below,
+            policy,
+            arguments.limits,
+            Afterward::GoesOn,
+            pool,
+        )
+    };
+    match outcome {
         Ok(compiled) => objects.push(Arc::new(bodies::noted(compiled, arguments.wants_notes())?)),
         Err(error) => return Err(format!("error: {}", messages::build_error(&error, "main"))),
     }

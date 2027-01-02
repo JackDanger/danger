@@ -81,7 +81,7 @@ pub fn memory(base: u8, offset: u32) -> Rm
 
 /// A place in the code: so many bytes, and so many jumps.
 #[derive(Clone, Copy)]
-struct Point {
+pub(crate) struct Point {
     bytes: usize,
     jumps: u32,
 }
@@ -256,6 +256,94 @@ impl Encoder {
         let rex = width / 8 % 2 * 8 + register / 8;
         self.byte_if(rex != 0, 0x40 + rex);
         self.byte(opcode + register % 8);
+    }
+
+    #[inline(always)]
+    pub(crate) fn point(&self) -> Point {
+        self.here()
+    }
+
+    pub(crate) fn emit_xor_eax_eax(&mut self) {
+        self.bytes.push(0x31);
+        self.bytes.push(0xC0);
+    }
+
+    pub(crate) fn finish_with_points(
+        &mut self,
+        call_points: &[(u32, Point)],
+        pad_targets: &[(u32, Point)],
+        frame_desc: unwind::FrameDesc,
+        symbol: Symbol,
+        actions: &[(u32, u8)],
+    ) -> Option<(Code, Vec<unwind::LocalSite>)> {
+        let count = self.jumps.len();
+        if self.bytes.len() + 6 * count as usize > MAX_OFFSET as usize {
+            return None;
+        }
+        self.outline.lay(
+            &self.bytes,
+            &self.jumps,
+            &self.labels,
+            &self.references,
+            &self.rare,
+        );
+        let laid = &self.outline;
+        self.routes
+            .find(&laid.jumps, &laid.targets, laid.bytes.len());
+        finish::size_jumps(&mut self.routes.jumps, &self.routes.targets, count);
+        finish::weave(
+            &mut self.whole,
+            &laid.bytes,
+            &self.routes.jumps,
+            &self.routes.targets,
+            count,
+        );
+        let relocations = finish::relocations(&laid.references, &self.routes.jumps);
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&self.whole);
+        let mut sites = Vec::with_capacity(actions.len());
+        for &(tag, action) in actions {
+            let Some(&(_, call_pt)) = call_points.iter().find(|it| it.0 == tag) else {
+                continue;
+            };
+            let call_ret_off =
+                finish::final_offset(&self.routes.jumps, laid.map_point(&self.jumps, call_pt));
+            let pad_off = if action == unwind::ACTION_CLEANUP {
+                let Some(&(_, pad_pt)) = pad_targets.iter().find(|it| it.0 == tag) else {
+                    self.jumps.clear();
+                    self.labels.clear();
+                    self.references.clear();
+                    return None;
+                };
+                let after_off =
+                    finish::final_offset(&self.routes.jumps, laid.map_point(&self.jumps, pad_pt));
+                let pad_at = bytes.len() as u32;
+                let rel = after_off.wrapping_sub(pad_at.wrapping_add(10));
+                bytes.push(0xB8);
+                bytes.push(0x01);
+                bytes.push(0x00);
+                bytes.push(0x00);
+                bytes.push(0x00);
+                bytes.push(0xE9);
+                push_four(&mut bytes, rel);
+                pad_at
+            } else {
+                0
+            };
+            sites.push(unwind::LocalSite {
+                symbol,
+                call_ret_off,
+                pad_off,
+                frame_desc,
+                action,
+                params: Vec::new(),
+            });
+        }
+        self.jumps.clear();
+        self.labels.clear();
+        self.references.clear();
+        Some((Code::new(bytes, relocations), sites))
     }
 
     #[inline(always)]

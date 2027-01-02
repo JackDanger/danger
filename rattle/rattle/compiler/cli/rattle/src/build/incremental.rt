@@ -83,6 +83,7 @@ struct Arm64State {
     id_names: HashMap<ItemId, (Name, usize)>,
     id_funcs: HashMap<ItemId, Holders>,
     ids_dirty: bool,
+    last_unwind_texts: Vec<String>,
     last_output: Option<(Vec<Arc<Parts>>, Stamp)>,
 }
 
@@ -97,6 +98,7 @@ impl Arm64State {
             id_names: HashMap::new(),
             id_funcs: HashMap::new(),
             ids_dirty: true,
+            last_unwind_texts: Vec::new(),
             last_output: None,
         }
     }
@@ -510,10 +512,16 @@ impl Build {
         if !arguments.links {
             return leave_unlinked(arguments);
         }
+        let (unwind_texts, crate_unwinds) = if arguments.unwinds {
+            round::arm64_unwind_of(&self.crates)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let Some(state) = &mut self.arm64 else {
             return Err(String::from("error: internal missing arm64 incremental state"));
         };
         if let Some((prev_units, prev_stamp)) = &state.last_output
+            && state.last_unwind_texts.as_slice() == unwind_texts.as_slice()
             && prev_units.len() == units.len()
             && prev_units
                 .iter()
@@ -532,14 +540,32 @@ impl Build {
         let outcome = state
             .check_all_ids(&units, &foreign_by_crate, arguments.crate_name)
             .and_then(|()| {
-                state.backend.compile(
-                    &units,
-                    arguments.crate_name,
-                    &arguments.images,
-                    arguments.dynamic_linker,
-                    last.is_some(),
-                    pool,
-                )
+                if arguments.unwinds {
+                    let facts = unwind::UnwindFacts::parse_crates(
+                        &unwind_texts,
+                        arguments.unwind_as_rust,
+                    )
+                    .map_err(|e| format!("error: {e}"))?;
+                    state.backend.compile_unwinding(
+                        &units,
+                        arguments.crate_name,
+                        &arguments.images,
+                        arguments.dynamic_linker,
+                        &facts,
+                        &unwind_texts,
+                        &crate_unwinds,
+                        pool,
+                    )
+                } else {
+                    state.backend.compile(
+                        &units,
+                        arguments.crate_name,
+                        &arguments.images,
+                        arguments.dynamic_linker,
+                        last.is_some(),
+                        pool,
+                    )
+                }
             });
         match (outcome, last) {
             (Ok(arm64_macos::Output::Patches(patches)), Some(file)) => {
@@ -567,6 +593,7 @@ impl Build {
             }
         }
         if let Some(stamp) = Stamp::of(std::fs::symlink_metadata(arguments.output)) {
+            state.last_unwind_texts = unwind_texts;
             state.last_output = Some((units, stamp));
         }
         super::note_unproved()

@@ -31,6 +31,7 @@ pub mod pfacts;
 mod runtime;
 mod sha256;
 pub mod stack;
+mod unwind_rt;
 
 pub use incremental::{Arm64Incremental, Output, Patch};
 pub use parts::Parts;
@@ -381,6 +382,39 @@ pub fn compile_with_options(
 }
 
 #[partial]
+pub fn compile_with_options_unwinding(
+    os: Arm64Os,
+    cpu: Arm64Cpu,
+    output_kind: Arm64OutputKind,
+    crates: &[Unit],
+    original_crates: &[Unit],
+    extra_crossings: &[&Crossing],
+    main_crate: &str,
+    foreign_dylibs: &[&str],
+    dynamic_linker: Option<&str>,
+    soname: Option<&str>,
+    limits: CompilationConfig,
+    facts: &unwind::UnwindFacts,
+    crate_unwinds: &[bool],
+) -> Result<Vec<u8>, String> {
+    emit_program_inner(
+        os,
+        cpu,
+        output_kind,
+        crates,
+        original_crates,
+        extra_crossings,
+        main_crate,
+        foreign_dylibs,
+        dynamic_linker,
+        soname,
+        limits,
+        true,
+        Some((facts, crate_unwinds)),
+    )
+}
+
+#[partial]
 fn enqueue_runtime_from_fixups(interner: &mut Interner, buf: &CodeBuf) {
     let mut i: usize = 0;
     while i < buf.fixups.len() {
@@ -449,6 +483,39 @@ fn emit_program(
     limits: CompilationConfig,
     short_branches: bool,
 ) -> Result<Vec<u8>, String> {
+    emit_program_inner(
+        os,
+        cpu,
+        output_kind,
+        crates,
+        original_crates,
+        extra_crossings,
+        main_crate,
+        foreign_dylibs,
+        dynamic_linker,
+        soname,
+        limits,
+        short_branches,
+        None,
+    )
+}
+
+#[partial]
+fn emit_program_inner(
+    os: Arm64Os,
+    cpu: Arm64Cpu,
+    output_kind: Arm64OutputKind,
+    crates: &[Unit],
+    original_crates: &[Unit],
+    extra_crossings: &[&Crossing],
+    main_crate: &str,
+    foreign_dylibs: &[&str],
+    dynamic_linker: Option<&str>,
+    soname: Option<&str>,
+    limits: CompilationConfig,
+    short_branches: bool,
+    unwind_opt: Option<(&unwind::UnwindFacts, &[bool])>,
+) -> Result<Vec<u8>, String> {
     let is_linux = matches!(os, Arm64Os::Linux);
     let armv80_atomics = matches!(cpu, Arm64Cpu::Armv80A);
     let linux_libc = linux_elf::detect_libc(dynamic_linker);
@@ -457,6 +524,12 @@ fn emit_program(
     let (darwin_has_libsystem, darwin_extra_dylibs) = split_darwin_dylibs(&dedup_dylibs);
     let is_library = !matches!(output_kind, Arm64OutputKind::Executable);
     let relocatable = matches!(output_kind, Arm64OutputKind::StaticLib);
+
+    if is_library && unwind_opt.is_some() {
+        return Err(String::from(
+            "error: `--panic unwind` is not yet supported for ARM64 `--crate-type cdylib|staticlib`",
+        ));
+    }
 
     if !is_linux && relocatable {
         return Err(String::from(
@@ -536,7 +609,40 @@ fn emit_program(
         }
     }
     let pf_opt = if proof_facts.is_empty() { None } else { Some(&proof_facts) };
-    let optimized_crates = if !is_library {
+    let mut fn_origins: HashMap<u64, crate::optimize::OriginInfo> = HashMap::new();
+    let optimized_crates = if let Some((facts, crate_unwinds)) = unwind_opt {
+        match crate::optimize::optimize_program_unwinding(
+            crates,
+            main_id,
+            &entry_roots,
+            has_foreign,
+            limits,
+            pf_opt,
+            facts,
+            crate_unwinds,
+        ) {
+            Some((opt, origins)) => {
+                fn_origins = origins;
+                Some(opt)
+            }
+            None => {
+                for (ci, unit) in crates.iter().enumerate() {
+                    let unwinds = crate_unwinds.get(ci).copied().unwrap_or(false);
+                    for f in unit.functions() {
+                        fn_origins.insert(
+                            f.id().to_bits(),
+                            crate::optimize::OriginInfo {
+                                origin_id: f.id(),
+                                concrete_args: None,
+                                caller_is_unwind: unwinds,
+                            },
+                        );
+                    }
+                }
+                None
+            }
+        }
+    } else if !is_library {
         crate::optimize::optimize_program(crates, main_id, &entry_roots, has_foreign, limits, pf_opt)
     } else {
         None
@@ -815,7 +921,34 @@ fn emit_program(
         interner.enqueue(rt_key(RT_SETTINGS));
         interner.enqueue(rt_key(RT_IGNORE_ACTION));
         interner.enqueue(rt_key(RT_BOUNDS));
+        if unwind_opt.is_some() {
+            interner.enqueue(rt_key(RT_UNWIND_ROOT));
+            interner.enqueue(rt_key(RT_UNWIND_STATE_TLS));
+            interner.enqueue(rt_key(RT_UNWIND_PANICS_IN_FLIGHT));
+            interner.enqueue(rt_key(RT_UNWIND_BARRIER_MSG));
+            interner.enqueue(rt_key(RT_UNWIND_BARRIER_ABORT));
+            interner.enqueue(rt_key(RT_UNWIND_LOOKUP));
+            interner.enqueue(rt_key(RT_UNWIND_STEP));
+            interner.enqueue(rt_key(RT_UNWIND_PHASE2));
+            interner.enqueue(rt_key(RT_UNWIND_RAISE));
+            interner.enqueue(rt_key(RT_UNWIND_RESUME));
+            interner.enqueue(rt_key(RT_UNWIND_CATCH));
+            interner.enqueue(rt_key(RT_UNWIND_CATCH_DISCARD));
+            interner.enqueue(rt_key(RT_UNWIND_CAUGHT));
+            interner.enqueue(rt_key(RT_UNWIND_UNWINDING));
+        }
     }
+    let in_tail_drop = match unwind_opt {
+        Some((facts, _)) => unwind_rt::find_in_tail_drop(&types, facts.in_tail()),
+        None => None,
+    };
+    let has_std_tell = unwind_opt.is_some()
+        && funcs.contains_key(&unwind::STD_PANIC_FROM_CORE_ID().to_bits());
+    let start_target = if unwind_opt.is_some() {
+        rt_key(RT_UNWIND_ROOT)
+    } else {
+        main_key
+    };
 
     // 4. BFS monomorphization & emission loop
     let mut code_items: Vec<(ItemKey, CodeBuf)> = Vec::new();
@@ -864,18 +997,63 @@ fn emit_program(
             let fn_facts = proof_facts.lookup(callee.id, fn_name);
             interner.opened_witness = false;
             let tables_before = interner.tables.len();
-            let buf = emit::compile_function(
-                &mut types,
-                &func,
-                &callee.args,
-                &mut interner,
-                &foreign_adapter_ids,
-                armv80_atomics,
-                short_branches,
-                relocatable,
-                fn_facts,
-                if proof_facts.is_empty() { None } else { Some(&proof_facts) },
-            ).map_err(|message| emit::in_function(message, fn_name))?;
+            let buf = if let Some((facts, _)) = unwind_opt {
+                if let Some(stub) = unwind_rt::emit_known_or_in_tail_stub(
+                    &mut types,
+                    facts,
+                    callee.id,
+                    &callee.args,
+                    in_tail_drop,
+                    has_std_tell,
+                    short_branches,
+                    &mut interner,
+                )? {
+                    stub
+                } else {
+                    let origin = fn_origins.get(&callee.id.to_bits());
+                    let (origin_id, origin_args, caller_is_unwind) = match origin {
+                        Some(info) => (info.origin_id, info.concrete_args.as_deref(), info.caller_is_unwind),
+                        None => (callee.id, None, true),
+                    };
+                    let mut owned_args = Vec::new();
+                    let plan_args = match origin_args {
+                        Some(args) => Some(args),
+                        None => {
+                            for &a in &callee.args {
+                                owned_args.push(unwind_rt::concrete_to_unwind_type(&types, a, 0));
+                            }
+                            Some(owned_args.as_slice())
+                        }
+                    };
+                    let plan = facts.plan_for_origin(origin_id, &func, caller_is_unwind, plan_args);
+                    emit::compile_function_unwinding(
+                        &mut types,
+                        &func,
+                        &callee.args,
+                        &mut interner,
+                        &foreign_adapter_ids,
+                        armv80_atomics,
+                        short_branches,
+                        relocatable,
+                        fn_facts,
+                        if proof_facts.is_empty() { None } else { Some(&proof_facts) },
+                        plan,
+                    ).map_err(|message| emit::in_function(message, fn_name))?
+                }
+            } else {
+                emit::compile_function(
+                    &mut types,
+                    &func,
+                    &callee.args,
+                    &mut interner,
+                    &foreign_adapter_ids,
+                    armv80_atomics,
+                    short_branches,
+                    relocatable,
+                    fn_facts,
+                    if proof_facts.is_empty() { None } else { Some(&proof_facts) },
+                ).map_err(|message| emit::in_function(message, fn_name))?
+            };
             if is_library {
                 enqueue_runtime_from_fixups(&mut interner, &buf);
             }
@@ -998,9 +1176,9 @@ fn emit_program(
             if key.id == RT_START {
                 let buf = if is_linux {
                     linux_start_idx = Some(code_items.len());
-                    linux_runtime::emit_start(main_key)
+                    linux_runtime::emit_start(start_target)
                 } else {
-                    runtime::emit_start(main_key)
+                    runtime::emit_start(start_target)
                 };
                 code_items.push((key, buf));
             } else if key.id == RT_LIB_INIT {
@@ -1077,6 +1255,42 @@ fn emit_program(
                 bss_items.push((key, 32, 8));
             } else if key.id == RT_BOUNDS {
                 bss_items.push((key, 48, 8));
+            } else if key.id == RT_UNWIND_STATE_TLS {
+                local_items.push((key, unwind_rt::UNWIND_TLS_BYTES, unwind_rt::UNWIND_TLS_ALIGN));
+            } else if key.id == RT_UNWIND_PANICS_IN_FLIGHT {
+                bss_items.push((key, 8, 8));
+            } else if key.id == RT_UNWIND_BARRIER_MSG {
+                rodata_items.push((
+                    key,
+                    EncodedData {
+                        bytes: unwind_rt::BARRIER_MSG.to_vec(),
+                        align: 1,
+                        writable: false,
+                        relocs: Vec::new(),
+                    },
+                ));
+            } else if key.id == RT_UNWIND_BARRIER_ABORT {
+                code_items.push((key, unwind_rt::emit_barrier_abort(is_linux)));
+            } else if key.id == RT_UNWIND_LOOKUP {
+                code_items.push((key, unwind_rt::emit_lookup()));
+            } else if key.id == RT_UNWIND_STEP {
+                code_items.push((key, unwind_rt::emit_step()));
+            } else if key.id == RT_UNWIND_PHASE2 {
+                code_items.push((key, unwind_rt::emit_phase2(short_branches)));
+            } else if key.id == RT_UNWIND_RAISE {
+                code_items.push((key, unwind_rt::emit_raise(armv80_atomics, short_branches)));
+            } else if key.id == RT_UNWIND_RESUME {
+                code_items.push((key, unwind_rt::emit_resume(short_branches)));
+            } else if key.id == RT_UNWIND_CATCH {
+                code_items.push((key, unwind_rt::emit_catch(armv80_atomics)));
+            } else if key.id == RT_UNWIND_CATCH_DISCARD {
+                code_items.push((key, unwind_rt::emit_catch_discard(armv80_atomics)));
+            } else if key.id == RT_UNWIND_CAUGHT {
+                code_items.push((key, unwind_rt::emit_caught()));
+            } else if key.id == RT_UNWIND_UNWINDING {
+                code_items.push((key, unwind_rt::emit_unwinding()));
+            } else if key.id == RT_UNWIND_ROOT {
+                code_items.push((key, unwind_rt::emit_unwind_root(main_key, short_branches)));
             }
         } else if key.kind == KIND_SYSCALL {
             let Some(name) = interner.syscalls.get(key.id as usize) else {
@@ -1212,18 +1426,63 @@ fn emit_program(
                             .map(|s| s.as_str())
                             .unwrap_or("");
                         let fn_facts = proof_facts.lookup(callee.id, fn_name);
-                        let buf = emit::compile_function(
-                            &mut types,
-                            &func,
-                            &callee.args,
-                            &mut interner,
-                            &foreign_adapter_ids,
-                            armv80_atomics,
-                            short_branches,
-                            relocatable,
-                            fn_facts,
-                            if proof_facts.is_empty() { None } else { Some(&proof_facts) },
-                        ).map_err(|message| emit::in_function(message, fn_name))?;
+                        let buf = if let Some((facts, _)) = unwind_opt {
+                            if let Some(stub) = unwind_rt::emit_known_or_in_tail_stub(
+                                &mut types,
+                                facts,
+                                callee.id,
+                                &callee.args,
+                                in_tail_drop,
+                                has_std_tell,
+                                short_branches,
+                                &mut interner,
+                            )? {
+                                stub
+                            } else {
+                                let origin = fn_origins.get(&callee.id.to_bits());
+                                let (origin_id, origin_args, caller_is_unwind) = match origin {
+                                    Some(info) => (info.origin_id, info.concrete_args.as_deref(), info.caller_is_unwind),
+                                    None => (callee.id, None, true),
+                                };
+                                let mut owned_args = Vec::new();
+                                let plan_args = match origin_args {
+                                    Some(args) => Some(args),
+                                    None => {
+                                        for &a in &callee.args {
+                                            owned_args.push(unwind_rt::concrete_to_unwind_type(&types, a, 0));
+                                        }
+                                        Some(owned_args.as_slice())
+                                    }
+                                };
+                                let plan = facts.plan_for_origin(origin_id, &func, caller_is_unwind, plan_args);
+                                emit::compile_function_unwinding(
+                                    &mut types,
+                                    &func,
+                                    &callee.args,
+                                    &mut interner,
+                                    &foreign_adapter_ids,
+                                    armv80_atomics,
+                                    short_branches,
+                                    relocatable,
+                                    fn_facts,
+                                    if proof_facts.is_empty() { None } else { Some(&proof_facts) },
+                                    plan,
+                                ).map_err(|message| emit::in_function(message, fn_name))?
+                            }
+                        } else {
+                            emit::compile_function(
+                                &mut types,
+                                &func,
+                                &callee.args,
+                                &mut interner,
+                                &foreign_adapter_ids,
+                                armv80_atomics,
+                                short_branches,
+                                relocatable,
+                                fn_facts,
+                                if proof_facts.is_empty() { None } else { Some(&proof_facts) },
+                            ).map_err(|message| emit::in_function(message, fn_name))?
+                        };
                         if is_library {
                             enqueue_runtime_from_fixups(&mut interner, &buf);
                         }
@@ -1249,7 +1508,7 @@ fn emit_program(
     if is_linux && !is_library && linux_dynamic {
         if let Some(idx) = linux_start_idx {
             if let Some(slot) = code_items.get_mut(idx) {
-                slot.1 = linux_runtime::emit_start_dynamic(main_key, is_bionic);
+                slot.1 = linux_runtime::emit_start_dynamic(start_target, is_bionic);
             }
         }
         if let Some(idx) = linux_spawn_idx {
@@ -1257,6 +1516,26 @@ fn emit_program(
                 slot.1 = linux_runtime::emit_spawn_dynamic();
             }
         }
+    }
+
+    let mut unwind_tables_rodata_idx: Option<usize> = None;
+    if unwind_opt.is_some() {
+        let mut total_sites: usize = 0;
+        for (_, buf) in &code_items {
+            total_sites = total_sites.wrapping_add(buf.unwind_sites.len());
+        }
+        let table_bytes = unwind_rt::UNWIND_TABLE_HEADER_BYTES
+            .wrapping_add(total_sites.wrapping_mul(unwind_rt::UNWIND_TABLE_ENTRY_BYTES));
+        unwind_tables_rodata_idx = Some(rodata_items.len());
+        rodata_items.push((
+            rt_key(RT_UNWIND_TABLES),
+            EncodedData {
+                bytes: vec![0u8; table_bytes],
+                align: 8,
+                writable: false,
+                relocs: Vec::new(),
+            },
+        ));
     }
 
     if !is_linux && imports.len() > 2048 {
@@ -1317,7 +1596,7 @@ fn emit_program(
 
     // B and BL span +/-128 MiB. For larger images select full-width calls instead.
     if short_branches && text_size > 0x0800_0000 {
-        return emit_program(
+        return emit_program_inner(
             os,
             cpu,
             output_kind,
@@ -1330,6 +1609,7 @@ fn emit_program(
             soname,
             limits,
             false,
+            unwind_opt,
         );
     }
 
@@ -1839,6 +2119,32 @@ fn emit_program(
     }
 
     // 8. Emit `rodata`, `data`, and `pointers` relocation table
+    if let Some(tidx) = unwind_tables_rodata_idx {
+        let mut all_sites: Vec<(u32, u32, u32)> = Vec::new();
+        for (key, buf) in &code_items {
+            if buf.unwind_sites.is_empty() {
+                continue;
+            }
+            let Some(&base) = offsets.get(key) else {
+                continue;
+            };
+            let base32 = base as u32;
+            let saved_bits = (buf.gpr_saved as u32) | ((buf.fp_saved as u32) << 8);
+            for (call_ret_off, pad_off, action) in buf.resolved_unwind_sites() {
+                let abs_pad = if pad_off == 0 {
+                    0
+                } else {
+                    base32.wrapping_add(pad_off)
+                };
+                let frame_meta = saved_bits | ((action as u32) << 16);
+                all_sites.push((base32.wrapping_add(call_ret_off), abs_pad, frame_meta));
+            }
+        }
+        let serialized = unwind_rt::serialize_arm64_tables(&mut all_sites);
+        if let Some((_, enc)) = rodata_items.get_mut(tidx) {
+            enc.bytes = serialized;
+        }
+    }
     let mut rodata_bytes: Vec<u8> = Vec::with_capacity(rodata_size as usize);
     i = 0;
     while i < rodata_items.len() {

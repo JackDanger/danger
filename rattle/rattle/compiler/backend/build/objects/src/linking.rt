@@ -26,6 +26,71 @@ use std::ops::Range;
 
 /// No relocation shows which layouts the code relies on, and what a session looked into depends on what
 /// it did before. So the object imports all that one may be lent.
+pub fn object_unwinding(
+    library: &Library<'_, '_>,
+    roots: &[ItemId],
+    emitted: &mut [Emitted],
+    afterward: Afterward,
+    ctx: &crate::emitter::UnwindContext<'_>,
+    drop_impl_methods: Vec<(ItemId, ItemId)>,
+    pool: &Pool,
+) -> Object {
+    let positions = positions_in(emitted);
+    let uses = uses_of_all(library, &positions, emitted, pool);
+
+    let (mut order, mut foreign) = (Vec::new(), BTreeMap::new());
+    let (all, known, pieces) = (&*emitted, &positions, uses.as_slice());
+    for found in pool.map(
+        &[true, false],
+        |is_order|
+            requires { LeadBelow (length all.now) known.now × Cover (length all.now) pieces.now }
+            ensures { IsFound (length all.now) result }
+        {
+            match is_order {
+                true => Found::Order(arrange(starts(roots, all, known), all.len(), pieces)),
+                false => Found::Foreign(foreign_in_all(library, pieces, pool)),
+            }
+        },
+    ) {
+        match found {
+            Found::Order(it) => order = it,
+            Found::Foreign(it) => foreign = it,
+        }
+    }
+
+    let mut sites = Vec::new();
+    if ctx.crate_unwinds {
+        for &pos in &order {
+            sites.append(&mut std::mem::take(&mut emitted[pos].sites));
+        }
+    }
+    let mut batches = gather_all(emitted, &order, pool);
+    if ctx.crate_unwinds {
+        let type_drops = unwind::type_drop_facts(ctx.facts)
+            .into_iter()
+            .filter(|e| library.is_own(e.type_id))
+            .collect();
+        let meta = unwind::ObjectUnwindMeta {
+            sites,
+            type_drops,
+            in_tail: ctx.facts.in_tail(),
+            drop_for_copy: ctx.facts.by_copy(),
+            drop_for_array: ctx.facts.for_array(),
+            drop_impl_methods,
+        };
+        let payload = unwind::encode_meta(&meta);
+        batches.push(Batch::new(vec![unwind::meta_definition(
+            ctx.crate_name,
+            &payload,
+        )]));
+    }
+
+    if let Afterward::Exits = afterward {
+        parallel::leave(pool, uses);
+    }
+    Object::from_batches(batches, imports(library, &foreign))
+}
+
 pub fn object(
     library: &Library<'_, '_>,
     roots: &[ItemId],
@@ -494,6 +559,9 @@ fn imports(library: &Library<'_, '_>, foreign: &Foreign) -> Vec<Declaration> {
 pub fn declare(library: &Library<'_, '_>, id: ItemId, symbol: Symbol) -> Option<Declaration>
     ensures { IsOwn library.now id → IsSome result }
 {
+    if let Some(name) = unwind::unwind_rt_name(symbol) {
+        return Some(Declaration::new(symbol, Name::new(name), Vec::new()));
+    }
     if library.own_function(id).is_none()
         && let Some(declared) = library.declaration(id)
     {

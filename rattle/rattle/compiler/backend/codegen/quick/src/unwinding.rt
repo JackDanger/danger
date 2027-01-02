@@ -1,0 +1,553 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::Backend;
+use crate::builder::Builder;
+use crate::emit::{self, Emitter, binds, falls, frame, latest_call, moves, symbol, turns, walking};
+use crate::encode::{Point, control};
+use crate::from_code;
+use crate::from_mir;
+use crate::improve;
+use crate::reached::Reached;
+use base::ItemId;
+use flat_ir::*;
+use layout::Layouts;
+use limits::{BUILDS_AFTER_UNROLLING, MAX_FLAT_FRAME_BYTES};
+use mir::Function;
+use object::{Code, Runtime, Symbol};
+use std::collections::{HashMap, HashSet};
+use unwind::{
+    ACTION_CLEANUP, ACTION_PASS_THROUGH, ACTION_RESUME, FrameDesc, Known, LocalSite,
+    UNWIND_RESUME_RT_ID,
+};
+use x64_backend::{Compiled, Signatures};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallPlan {
+    Normal,
+    IgnoreTrap,
+    TailBarrier,
+    PassCall(u32),
+    CheckedCall(u32),
+    UnwoundCall(u32),
+    ResumeCall(u32),
+}
+
+impl Backend {
+    pub fn compile_unwinding(
+        &mut self,
+        id: ItemId,
+        function: &Function<'_>,
+        layouts: &Layouts<'_>,
+        signatures: &Signatures<'_>,
+        table: bool,
+        emit_sites: bool,
+        has_unwound: bool,
+    ) -> Option<(Compiled, Vec<LocalSite>)> {
+        self.pad_all(false);
+        let first = self.compile_once_unwinding(
+            id,
+            function,
+            layouts,
+            signatures,
+            table,
+            emit_sites,
+            has_unwound,
+        );
+        if !self.allocator.needs_padding {
+            return first;
+        }
+        self.pad_all(true);
+        self.compile_once_unwinding(
+            id,
+            function,
+            layouts,
+            signatures,
+            table,
+            emit_sites,
+            has_unwound,
+        )
+    }
+
+    fn compile_once_unwinding(
+        &mut self,
+        id: ItemId,
+        function: &Function<'_>,
+        layouts: &Layouts<'_>,
+        signatures: &Signatures<'_>,
+        table: bool,
+        emit_sites: bool,
+        has_unwound: bool,
+    ) -> Option<(Compiled, Vec<LocalSite>)> {
+        self.reached = Reached::Header;
+        let slots = from_mir::read(
+            id,
+            function,
+            layouts,
+            signatures,
+            table,
+            &mut self.reader.l,
+            &mut self.homes,
+            &mut self.reached,
+        )?;
+        self.reached = Reached::Promoting;
+        if !self.promoter.run(&mut self.reader.l.b, 3, true) {
+            return None;
+        }
+        let (code, sites) = self.finish_unwinding(id, emit_sites, has_unwound)?;
+        Some((Compiled { code, slots }, sites))
+    }
+
+    pub fn compile_code_unwinding(
+        &mut self,
+        id: ItemId,
+        written: &mut specializer::Written<'_, '_>,
+        emit_sites: bool,
+        has_unwound: bool,
+    ) -> Option<(Code, Vec<LocalSite>)> {
+        self.pad_all(false);
+        let first = self.compile_code_once_unwinding(id, written, emit_sites, has_unwound);
+        if !self.allocator.needs_padding {
+            return first;
+        }
+        self.pad_all(true);
+        self.compile_code_once_unwinding(id, written, emit_sites, has_unwound)
+    }
+
+    fn compile_code_once_unwinding(
+        &mut self,
+        id: ItemId,
+        written: &mut specializer::Written<'_, '_>,
+        emit_sites: bool,
+        has_unwound: bool,
+    ) -> Option<(Code, Vec<LocalSite>)> {
+        written.show();
+        if !from_code::read(written, &mut self.reader) {
+            return None;
+        }
+        improve::shortcut::shorten_all(&mut self.reader.l.b);
+        let is_unrolled = if has_unwound {
+            false
+        } else {
+            self.unroller.run(&mut self.reader.l.b)
+        };
+        let rounds = if is_unrolled {
+            BUILDS_AFTER_UNROLLING
+        } else {
+            1
+        };
+        if !self.promoter.run(&mut self.reader.l.b, rounds, is_unrolled) {
+            return None;
+        }
+        if !has_unwound && !self.unroll_again() {
+            return None;
+        }
+        self.finish_unwinding(id, emit_sites, has_unwound)
+    }
+
+    fn finish_unwinding(
+        &mut self,
+        id: ItemId,
+        emit_sites: bool,
+        has_unwound: bool,
+    ) -> Option<(Code, Vec<LocalSite>)> {
+        self.reader.l.b.forget_links();
+        self.recaller.recall(&mut self.reader.l.b);
+        if !self.steering.run(&mut self.promoter, &mut self.reader.l.b) {
+            return None;
+        }
+        self.dispatcher.run(&mut self.reader.l.b);
+        self.reached = Reached::Allocating;
+        if !self.sweeper.run(&mut self.reader.l.b)
+            || !self.allocator.run_unwinding(&self.reader.l.b, &mut self.sweeper)
+        {
+            return None;
+        }
+        if self.allocator.frame_size > MAX_FLAT_FRAME_BYTES {
+            return None;
+        }
+
+        let count = self.reader.l.b.position();
+        let (call_plans, actions) = if emit_sites {
+            classify_calls(&self.reader.l.b, count, has_unwound)?
+        } else {
+            (vec![CallPlan::Normal; count as usize], Vec::new())
+        };
+
+        let is_framed = (self.allocator.frame_size != 0) | (self.allocator.calls.len() > 0);
+        let used = self.allocator.used;
+        let above = frame::pushed(used) + 8;
+        let frame_size = if is_framed {
+            (self.allocator.frame_size + above + 15) / 16 * 16 - above
+        } else {
+            0
+        };
+        let mut save_off = [-1i32; 4];
+        let mut off = frame_size as i32;
+        if has(used, 13) {
+            save_off[3] = off;
+            off += 8;
+        }
+        if has(used, 12) {
+            save_off[2] = off;
+            off += 8;
+        }
+        if has(used, 5) {
+            save_off[1] = off;
+            off += 8;
+        }
+        if has(used, 3) {
+            save_off[0] = off;
+            off += 8;
+        }
+        let frame_desc = FrameDesc::quick((off + 8) as u32, save_off);
+
+        self.reached = Reached::Encoding;
+        self.encoder.clear();
+        let mut call_points: Vec<(u32, Point)> = Vec::new();
+        let mut pad_targets: Vec<(u32, Point)> = Vec::new();
+        let mut emitter = Emitter {
+            b: &self.reader.l.b,
+            s: &self.sweeper,
+            a: &self.allocator,
+            out: &mut self.encoder,
+            moves: &mut self.moves,
+            count,
+            frame: frame::NO_FRAME,
+            oldest: 0,
+        };
+        emitter.moves.clear();
+        frame::prologue(&mut emitter);
+        let first = turns::first_mark(&emitter);
+        let mut walk = walking(true, NONE);
+        for position in 1..count {
+            let op = emitter.b.op(position);
+            if op.kind == Kind::Call {
+                let plan = call_plans[position as usize];
+                walk = emit_call(
+                    &mut emitter,
+                    op,
+                    position,
+                    walk,
+                    plan,
+                    &mut call_points,
+                    &mut pad_targets,
+                );
+            } else {
+                walk = emitter.turn(position, walk, first);
+            }
+        }
+        if walk.is_reached || emitter.out.is_empty() {
+            control::trap(emitter.out);
+        }
+        if !emit_sites {
+            let code = emitter.out.finish()?;
+            drop(emitter);
+            return Some((code, Vec::new()));
+        }
+        let res = emitter.out.finish_with_points(
+            &call_points,
+            &pad_targets,
+            frame_desc,
+            Symbol::Function(id),
+            &actions,
+        );
+        drop(emitter);
+        res
+    }
+}
+
+fn emit_call(
+    e: &mut Emitter<'_>,
+    op: Op,
+    position: u32,
+    walk: emit::Walk,
+    plan: CallPlan,
+    call_points: &mut Vec<(u32, Point)>,
+    pad_targets: &mut Vec<(u32, Point)>,
+) -> emit::Walk {
+    if !walk.is_reached {
+        return walking(false, walk.call);
+    }
+    let _ = e.catch_up(op, walk.call);
+    match plan {
+        CallPlan::UnwoundCall(tag) => {
+            moves::before_call_unwinding(e, op, position);
+            moves::make_moves(e.out, e.moves);
+            e.out.emit_xor_eax_eax();
+            pad_targets.push((tag, e.out.point()));
+            walking(true, position)
+        }
+        CallPlan::ResumeCall(tag) => {
+            moves::make_moves(e.out, e.moves);
+            control::call_symbol(e.out, Symbol::Function(UNWIND_RESUME_RT_ID()));
+            call_points.push((tag, e.out.point()));
+            control::trap(e.out);
+            walking(false, 0)
+        }
+        CallPlan::CheckedCall(tag) | CallPlan::PassCall(tag) => {
+            moves::before_call_unwinding(e, op, position);
+            moves::make_moves(e.out, e.moves);
+            frame::call_unwinding(e, op);
+            call_points.push((tag, e.out.point()));
+            walking(falls(op), latest_call(op, position, 0))
+        }
+        CallPlan::Normal | CallPlan::IgnoreTrap | CallPlan::TailBarrier => {
+            moves::before_call_unwinding(e, op, position);
+            moves::make_moves(e.out, e.moves);
+            frame::call_unwinding(e, op);
+            walking(falls(op), latest_call(op, position, 0))
+        }
+    }
+}
+
+fn is_trap_call(b: &Builder, op: Op) -> bool {
+    if op.x == BY_POINTER || op.x == BY_DESCRIPTOR {
+        return false;
+    }
+    matches!(
+        symbol(b, op.c),
+        Symbol::Runtime(Runtime::Panic | Runtime::Overflow)
+    )
+}
+
+fn known_call(b: &Builder, op: Op) -> Option<Known> {
+    if op.x == BY_POINTER || op.x == BY_DESCRIPTOR {
+        return None;
+    }
+    match symbol(b, op.c) {
+        Symbol::Function(id) => Known::of(id),
+        _ => None,
+    }
+}
+
+fn classify_calls(
+    b: &Builder,
+    count: u32,
+    has_unwound: bool,
+) -> Option<(Vec<CallPlan>, Vec<(u32, u8)>)> {
+    let n = count as usize;
+    let mut plans = vec![CallPlan::Normal; n];
+    let mut actions = Vec::new();
+    let mut next_tag = 0u32;
+
+    if !has_unwound {
+        for pos in 1..count {
+            let op = b.op(pos);
+            if op.kind != Kind::Call {
+                continue;
+            }
+            if known_call(b, op).is_some_and(|k| matches!(k, Known::Unwound | Known::Resume)) {
+                return None;
+            }
+            if is_trap_call(b, op) {
+                plans[pos as usize] = CallPlan::IgnoreTrap;
+            } else {
+                let tag = next_tag;
+                next_tag += 1;
+                plans[pos as usize] = CallPlan::PassCall(tag);
+                actions.push((tag, ACTION_PASS_THROUGH));
+            }
+        }
+        return Some((plans, actions));
+    }
+
+    let mut label_to_bb: HashMap<u32, usize> = HashMap::new();
+    let mut op_bb = vec![0usize; n];
+    let mut bb_starts = vec![1usize];
+    let mut cur_bb = 0usize;
+    let mut start_new = false;
+    for pos in 1..n {
+        let op = b.op(pos as u32);
+        if binds(op) {
+            if pos > bb_starts[cur_bb] {
+                cur_bb = bb_starts.len();
+                bb_starts.push(pos);
+            }
+            label_to_bb.insert(op.c, cur_bb);
+            start_new = false;
+        } else if start_new {
+            cur_bb = bb_starts.len();
+            bb_starts.push(pos);
+            start_new = false;
+        }
+        op_bb[pos] = cur_bb;
+        if matches!(op.kind, Kind::Jump | Kind::Branch | Kind::Return | Kind::Unreachable)
+            || (op.kind == Kind::Call
+                && (op.x == FOR_GOOD || known_call(b, op) == Some(Known::Resume)))
+        {
+            start_new = true;
+        }
+    }
+    let num_bbs = bb_starts.len();
+    let mut bb_ends = vec![n; num_bbs];
+    for bb in 0..num_bbs.saturating_sub(1) {
+        bb_ends[bb] = bb_starts[bb + 1];
+    }
+
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); num_bbs];
+    let mut bb_has_resume = vec![false; num_bbs];
+    let mut bb_has_normal_exit = vec![false; num_bbs];
+    let mut bb_has_call = vec![false; num_bbs];
+    let mut bb_has_unwound = vec![false; num_bbs];
+    let mut unwound_positions = Vec::new();
+    for bb in 0..num_bbs {
+        let end = bb_ends[bb];
+        let mut falls_out = true;
+        for pos in bb_starts[bb]..end {
+            let op = b.op(pos as u32);
+            if op.kind == Kind::Call {
+                bb_has_call[bb] = true;
+                match known_call(b, op) {
+                    Some(Known::Unwound) => {
+                        bb_has_unwound[bb] = true;
+                        unwound_positions.push(pos);
+                    }
+                    Some(Known::Resume) => {
+                        bb_has_resume[bb] = true;
+                        falls_out = false;
+                        break;
+                    }
+                    _ if op.x == FOR_GOOD => {
+                        bb_has_normal_exit[bb] = true;
+                        falls_out = false;
+                    }
+                    _ => {}
+                }
+            } else if op.kind == Kind::Jump {
+                if let Some(&target) = label_to_bb.get(&op.c) {
+                    succs[bb].push(target);
+                }
+                falls_out = false;
+            } else if op.kind == Kind::Branch {
+                if let Some(&target) = label_to_bb.get(&op.c) {
+                    succs[bb].push(target);
+                }
+            } else if op.kind == Kind::Return || op.kind == Kind::Unreachable {
+                bb_has_normal_exit[bb] = true;
+                falls_out = false;
+            }
+        }
+        if falls_out && bb + 1 < num_bbs {
+            succs[bb].push(bb + 1);
+        }
+    }
+
+    let mut reaches_resume = bb_has_resume.clone();
+    let mut reaches_normal = bb_has_normal_exit.clone();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bb in 0..num_bbs {
+            let mut r = reaches_resume[bb];
+            let mut m = reaches_normal[bb];
+            for &succ in &succs[bb] {
+                if !bb_has_unwound[bb] {
+                    r |= reaches_resume[succ];
+                }
+                m |= reaches_normal[succ];
+            }
+            if r != reaches_resume[bb] || m != reaches_normal[bb] {
+                reaches_resume[bb] = r;
+                reaches_normal[bb] = m;
+                changed = true;
+            }
+        }
+    }
+
+    let mut resume_vars: HashSet<u32> = HashSet::new();
+    for bb in 0..num_bbs {
+        if bb_has_call[bb] && !bb_has_unwound[bb] && reaches_resume[bb] && reaches_normal[bb] {
+            return None;
+        }
+        if reaches_resume[bb] && !reaches_normal[bb] {
+            for pos in bb_starts[bb]..bb_ends[bb] {
+                let op = b.op(pos as u32);
+                if op.kind == Kind::Get {
+                    resume_vars.insert(b.entry(op.c).number);
+                }
+            }
+        }
+    }
+
+    let mut paired_calls: HashSet<usize> = HashSet::new();
+    for &u_pos in &unwound_positions {
+        let mut c_pos_opt = None;
+        let mut cursor = u_pos;
+        while cursor > 1 {
+            cursor -= 1;
+            let op = b.op(cursor as u32);
+            if op.kind == Kind::Call {
+                if known_call(b, op) == Some(Known::Unwound) {
+                    return None;
+                }
+                c_pos_opt = Some(cursor);
+                break;
+            }
+            if binds(op)
+                || matches!(
+                    op.kind,
+                    Kind::Jump
+                        | Kind::Branch
+                        | Kind::Return
+                        | Kind::Unreachable
+                        | Kind::Atomic
+                        | Kind::Barrier
+                        | Kind::Outgoing
+                        | Kind::EndLoop
+                )
+            {
+                return None;
+            }
+            if op.kind == Kind::Set && resume_vars.contains(&b.entry(op.c).number) {
+                return None;
+            }
+        }
+        let c_pos = c_pos_opt?;
+        let c_op = b.op(c_pos as u32);
+        if c_op.x == FOR_GOOD || !paired_calls.insert(c_pos) {
+            return None;
+        }
+        if reaches_resume[op_bb[c_pos]] && !reaches_normal[op_bb[c_pos]] {
+            return None;
+        }
+        let tag = next_tag;
+        next_tag += 1;
+        plans[c_pos] = CallPlan::CheckedCall(tag);
+        plans[u_pos] = CallPlan::UnwoundCall(tag);
+        actions.push((tag, ACTION_CLEANUP));
+    }
+
+    for pos in 1..n {
+        if plans[pos] != CallPlan::Normal {
+            continue;
+        }
+        let op = b.op(pos as u32);
+        if op.kind != Kind::Call {
+            continue;
+        }
+        match known_call(b, op) {
+            Some(Known::Resume) => {
+                let tag = next_tag;
+                next_tag += 1;
+                plans[pos] = CallPlan::ResumeCall(tag);
+                actions.push((tag, ACTION_RESUME));
+            }
+            Some(Known::Unwound) => return None,
+            _ if is_trap_call(b, op) => {
+                plans[pos] = CallPlan::IgnoreTrap;
+            }
+            _ if reaches_resume[op_bb[pos]] && !reaches_normal[op_bb[pos]] => {
+                plans[pos] = CallPlan::TailBarrier;
+            }
+            _ => {
+                let tag = next_tag;
+                next_tag += 1;
+                plans[pos] = CallPlan::PassCall(tag);
+                actions.push((tag, ACTION_PASS_THROUGH));
+            }
+        }
+    }
+
+    Some((plans, actions))
+}

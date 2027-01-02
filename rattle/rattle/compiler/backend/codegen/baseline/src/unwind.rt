@@ -1,0 +1,420 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::codegen::Codegen;
+use crate::frame::Repr;
+use crate::refusal::Refusal;
+use crate::scopes::Scopes;
+use assembler::Instruction::Ud2;
+use assembler::RelativeOp::{Call, Jump};
+use base::ItemId;
+use mir::{Body, Function, FunctionRef, List, Local, Operand, Statement, Walk};
+use object::{Code, Symbol};
+use std::collections::{HashMap, HashSet};
+use unwind::{
+    ACTION_CATCH, ACTION_CLEANUP, ACTION_GENERIC_PARAM_CHECK, ACTION_PASS_THROUGH, ACTION_RESUME,
+    FrameDesc, FunctionPlan, Known, LocalSite, UNWIND_CATCH_RT_ID, UNWIND_IN_TAIL_DROP_RT_ID,
+    UNWIND_RAISE_RT_ID, UNWIND_RESUME_RT_ID, UNWIND_UNWINDING_RT_ID, UNWIND_CAUGHT_RT_ID,
+    UnwindFacts, check_after, count_calls_in_body,
+};
+
+#[derive(Drop)]
+pub struct CodegenUnwind {
+    pub(crate) plan: UnwindPlan,
+    pub(crate) has_generics: bool,
+    pub(crate) call_index: usize,
+    pub(crate) tail_depth: usize,
+    pub(crate) last_call_ret_off: Option<u32>,
+    pub(crate) sites: Vec<LocalSite>,
+}
+
+#[derive(Drop)]
+pub enum UnwindPlan {
+    Barrier,
+    Catch,
+    PassAll,
+    Sites {
+        barriers: HashSet<usize>,
+        param_sites: HashMap<usize, Vec<u32>>,
+    },
+}
+
+impl CodegenUnwind {
+    pub fn from_plan(plan: FunctionPlan, has_generics: bool) -> Self {
+        let plan = match plan {
+            FunctionPlan::Barrier | FunctionPlan::AsRust(unwind::Role::LeavesPoll { .. }) => {
+                UnwindPlan::Barrier
+            }
+            FunctionPlan::AsRust(unwind::Role::Leaves) | FunctionPlan::PassAll => {
+                UnwindPlan::PassAll
+            }
+            FunctionPlan::Catch => UnwindPlan::Catch,
+            FunctionPlan::Sites {
+                barriers,
+                param_sites,
+                ..
+            } => UnwindPlan::Sites {
+                barriers,
+                param_sites,
+            },
+        };
+        CodegenUnwind {
+            plan,
+            has_generics,
+            call_index: 0,
+            tail_depth: 0,
+            last_call_ret_off: None,
+            sites: Vec::new(),
+        }
+    }
+
+    pub fn from_facts(id: ItemId, function: &Function<'_>, facts: &UnwindFacts) -> Self {
+        CodegenUnwind::from_plan(facts.plan(id, function), function.generics.parameter_count > 0)
+    }
+
+    pub fn needs_table(&self) -> bool {
+        if !self.has_generics {
+            return false;
+        }
+        match &self.plan {
+            UnwindPlan::Sites { param_sites, .. } => !param_sites.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn site_kind(&self, index: usize) -> SiteKind {
+        if self.tail_depth > 0 {
+            return SiteKind::Barrier;
+        }
+        match &self.plan {
+            UnwindPlan::Barrier => SiteKind::Barrier,
+            UnwindPlan::Catch => SiteKind::Catch,
+            UnwindPlan::PassAll => SiteKind::Pass,
+            UnwindPlan::Sites {
+                barriers,
+                param_sites,
+            } => {
+                if barriers.contains(&index) {
+                    SiteKind::Barrier
+                } else if let Some(params) = param_sites.get(&index) {
+                    SiteKind::GenericParams(params.clone())
+                } else {
+                    SiteKind::Pass
+                }
+            }
+        }
+    }
+
+    pub fn finish(self, symbol: Symbol, prologue_len: u32) -> Vec<LocalSite> {
+        let mut out = Vec::with_capacity(self.sites.len());
+        for mut site in self.sites {
+            site.symbol = symbol;
+            site.call_ret_off = site.call_ret_off.saturating_add(prologue_len);
+            if site.pad_off != 0 {
+                site.pad_off = site.pad_off.saturating_add(prologue_len);
+            }
+            out.push(site);
+        }
+        out
+    }
+}
+
+#[derive(Drop)]
+enum SiteKind {
+    Barrier,
+    Catch,
+    Pass,
+    GenericParams(Vec<u32>),
+}
+
+pub fn known_stub(id: ItemId, is_in_tail_drop: bool) -> Option<Code> {
+    let target = if is_in_tail_drop {
+        UNWIND_IN_TAIL_DROP_RT_ID()
+    } else {
+        match Known::of(id)? {
+            Known::Raise => UNWIND_RAISE_RT_ID(),
+            Known::Caught => UNWIND_CAUGHT_RT_ID(),
+            Known::Unwinding => UNWIND_UNWINDING_RT_ID(),
+            _ => return None,
+        }
+    };
+    let mut asm = assembler::Assembler::new();
+    asm.refer(Jump, Symbol::Function(target));
+    Some(asm.finish_short())
+}
+
+impl<'a> Codegen<'a> {
+    pub(crate) fn note_call_ret(&mut self) {
+        let off = self.asm.offset();
+        if let Some(unwind) = &mut self.unwind {
+            unwind.last_call_ret_off = Some(off);
+        }
+    }
+
+    fn take_call_ret(&mut self) -> Option<u32> {
+        match &mut self.unwind {
+            Some(unwind) => unwind.last_call_ret_off.take(),
+            None => None,
+        }
+    }
+
+    pub(crate) fn unwind_call<'b>(
+        &mut self,
+        scopes: &mut Scopes,
+        local: Local,
+        callee: FunctionRef<'b>,
+        arguments: List<'b, Operand>,
+        walk: &mut Walk<'b, crate::statement::After<'a, 'b>>,
+    ) -> Result<(), Refusal> {
+        let depth = self.depth;
+        let callee_id = match callee {
+            FunctionRef::Function(id, _) => Some(id),
+            _ => None,
+        };
+        let known = callee_id.and_then(Known::of);
+        let site_idx = {
+            let Some(unwind) = &mut self.unwind else {
+                return Err(Refusal::Unsupported);
+            };
+            let idx = unwind.call_index;
+            unwind.call_index = idx.saturating_add(1);
+            unwind.last_call_ret_off = None;
+            idx
+        };
+
+        if matches!(known, Some(Known::Unwound)) {
+            return Err(Refusal::Unsupported);
+        }
+        if matches!(known, Some(Known::Resume)) {
+            let tail_depth = self.unwind.as_ref().map_or(0, |u| u.tail_depth);
+            if tail_depth == 0 {
+                return Err(Refusal::Unsupported);
+            }
+            self.asm.refer(Call, Symbol::Function(UNWIND_RESUME_RT_ID()));
+            let call_ret_off = self.asm.offset();
+            if let Some(unwind) = &mut self.unwind {
+                unwind.sites.push(LocalSite {
+                    symbol: Symbol::Function(self.id),
+                    call_ret_off,
+                    pad_off: 0,
+                    frame_desc: FrameDesc::baseline(),
+                    action: ACTION_RESUME,
+                    params: Vec::new(),
+                });
+            }
+            self.emit(Ud2);
+            return Ok(());
+        }
+
+        let rest = walk.rest();
+        let check = check_after(local, &rest);
+        let never_unwinds = callee_id.is_some_and(Known::never_unwinds);
+        let kind = if never_unwinds {
+            SiteKind::Barrier
+        } else if let Some(unwind) = &self.unwind {
+            unwind.site_kind(site_idx)
+        } else {
+            SiteKind::Barrier
+        };
+
+        if let Some(check) = check {
+            let unwind::CheckMatch {
+                flag: _,
+                deliver,
+                addresses,
+                tail,
+                rest: next_rest,
+                tail_calls,
+            } = check;
+            walk.go_to(next_rest);
+            match kind {
+                SiteKind::Barrier => {
+                    self.call(local, callee, arguments)?;
+                    let _ = self.take_call_ret();
+                    self.free_temporaries(depth);
+                    self.emit_after_call(scopes, deliver, &addresses, depth)?;
+                    if let Some(unwind) = &mut self.unwind {
+                        unwind.call_index =
+                            unwind.call_index.saturating_add(1).saturating_add(tail_calls);
+                    }
+                    Ok(())
+                }
+                SiteKind::Catch => {
+                    self.call(local, callee, arguments)?;
+                    let call_ret_off = self.take_call_ret();
+                    self.free_temporaries(depth);
+                    self.emit_after_call(scopes, deliver, &addresses, depth)?;
+                    let after_pad = self.fresh_label();
+                    let to_after = after_pad.label();
+                    self.jump_to(to_after);
+                    let pad_off = self.asm.offset();
+                    self.asm.refer(Call, Symbol::Function(UNWIND_CATCH_RT_ID()));
+                    self.emit(assembler::Instruction::Mov(
+                        assembler::Register::Rax,
+                        assembler::Source::Imm(1),
+                    ));
+                    self.leave();
+                    self.bind_label(after_pad);
+                    if let (Some(call_ret_off), Some(unwind)) = (call_ret_off, &mut self.unwind) {
+                        unwind.sites.push(LocalSite {
+                            symbol: Symbol::Function(self.id),
+                            call_ret_off,
+                            pad_off,
+                            frame_desc: FrameDesc::baseline(),
+                            action: ACTION_CATCH,
+                            params: Vec::new(),
+                        });
+                        unwind.call_index =
+                            unwind.call_index.saturating_add(1).saturating_add(tail_calls);
+                    }
+                    Ok(())
+                }
+                SiteKind::Pass => {
+                    self.emit_unwind_call_with_check(
+                        scopes, local, callee, arguments, deliver, &addresses, tail, depth, Vec::new(),
+                    )
+                }
+                SiteKind::GenericParams(params) => {
+                    self.emit_unwind_call_with_check(
+                        scopes, local, callee, arguments, deliver, &addresses, tail, depth, params,
+                    )
+                }
+            }
+        } else {
+            self.call(local, callee, arguments)?;
+            let call_ret_off = self.take_call_ret();
+            self.free_temporaries(depth);
+            match kind {
+                SiteKind::Barrier => Ok(()),
+                SiteKind::Catch => {
+                    let after_pad = self.fresh_label();
+                    let to_after = after_pad.label();
+                    self.jump_to(to_after);
+                    let pad_off = self.asm.offset();
+                    self.asm.refer(Call, Symbol::Function(UNWIND_CATCH_RT_ID()));
+                    self.emit(assembler::Instruction::Mov(
+                        assembler::Register::Rax,
+                        assembler::Source::Imm(1),
+                    ));
+                    self.leave();
+                    self.bind_label(after_pad);
+                    if let (Some(call_ret_off), Some(unwind)) = (call_ret_off, &mut self.unwind) {
+                        unwind.sites.push(LocalSite {
+                            symbol: Symbol::Function(self.id),
+                            call_ret_off,
+                            pad_off,
+                            frame_desc: FrameDesc::baseline(),
+                            action: ACTION_CATCH,
+                            params: Vec::new(),
+                        });
+                    }
+                    Ok(())
+                }
+                SiteKind::Pass => {
+                    self.record_pass_site(call_ret_off, Vec::new());
+                    Ok(())
+                }
+                SiteKind::GenericParams(params) => {
+                    self.record_pass_site(call_ret_off, params);
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn record_pass_site(&mut self, call_ret_off: Option<u32>, params: Vec<u32>) {
+        if let (Some(call_ret_off), Some(unwind)) = (call_ret_off, &mut self.unwind) {
+            let action = if params.is_empty() {
+                ACTION_PASS_THROUGH
+            } else {
+                ACTION_GENERIC_PARAM_CHECK
+            };
+            unwind.sites.push(LocalSite {
+                symbol: Symbol::Function(self.id),
+                call_ret_off,
+                pad_off: 0,
+                frame_desc: FrameDesc::baseline(),
+                action,
+                params,
+            });
+        }
+    }
+
+    fn emit_unwind_call_with_check<'b>(
+        &mut self,
+        scopes: &mut Scopes,
+        local: Local,
+        callee: FunctionRef<'b>,
+        arguments: List<'b, Operand>,
+        deliver: Option<Statement<'b>>,
+        addresses: &[Statement<'b>],
+        tail: Body<'b>,
+        depth: u32,
+        params: Vec<u32>,
+    ) -> Result<(), Refusal> {
+        let arg_count = arguments.len();
+        self.call(local, callee, arguments)?;
+        let call_ret_off = self.take_call_ret();
+        self.free_temporaries(depth);
+        self.emit_after_call(scopes, deliver, addresses, depth)?;
+        let after_pad = self.fresh_label();
+        let to_after = after_pad.label();
+        self.jump_to(to_after);
+        let pad_off = self.asm.offset();
+        if arg_count <= limits::MAX_OFFSET as usize / 16 {
+            self.free_room(arg_count);
+        }
+        self.emit_after_call(scopes, None, addresses, depth)?;
+        if let Some(unwind) = &mut self.unwind {
+            unwind.call_index = unwind.call_index.saturating_add(1);
+            unwind.tail_depth = unwind.tail_depth.saturating_add(1);
+        }
+        let tail_res = self.body(scopes, tail);
+        if let Some(unwind) = &mut self.unwind {
+            unwind.tail_depth = unwind.tail_depth.saturating_sub(1);
+        }
+        tail_res?;
+        self.emit(Ud2);
+        self.free_temporaries(depth);
+        self.bind_label(after_pad);
+        if let (Some(call_ret_off), Some(unwind)) = (call_ret_off, &mut self.unwind) {
+            let action = if params.is_empty() {
+                ACTION_CLEANUP
+            } else {
+                ACTION_GENERIC_PARAM_CHECK
+            };
+            unwind.sites.push(LocalSite {
+                symbol: Symbol::Function(self.id),
+                call_ret_off,
+                pad_off,
+                frame_desc: FrameDesc::baseline(),
+                action,
+                params,
+            });
+        }
+        Ok(())
+    }
+
+    fn emit_after_call(
+        &mut self,
+        _scopes: &Scopes,
+        deliver: Option<Statement<'_>>,
+        addresses: &[Statement<'_>],
+        depth: u32,
+    ) -> Result<(), Refusal> {
+        if let Some(Statement::Store(place, value)) = deliver {
+            self.store_place(place, value)?;
+            self.free_temporaries(depth);
+        }
+        for stmt in addresses {
+            if let Statement::Assign(target, mir::Rvalue::AddressOf(place)) = stmt {
+                self.assign(
+                    *target,
+                    mir::Rvalue::AddressOf(crate::function::copy_place(place)),
+                )?;
+                self.free_temporaries(depth);
+            }
+        }
+        Ok(())
+    }
+}

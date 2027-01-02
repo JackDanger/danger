@@ -49,16 +49,31 @@ pub fn bodies(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
         Err(errors) => return Err(render::errors(&session, &errors)),
     };
     add_own_versions(&mut versions, &interface, &layouts);
+    let unwind_text = if arguments.unwinds {
+        let refused = session.unwinds_refusals();
+        if !refused.is_empty() {
+            return Err(refused.join("\n"));
+        }
+        let is_library = cli::arguments::has_name(&arguments.library_crates, arguments.crate_name);
+        Some(session.unwind_facts(is_library))
+    } else {
+        None
+    };
     let parts = mir_library::to_parts(&bodies, false);
     let has_directory = arguments.export_output.is_some();
     let exported = mir_library::to_parts(&bodies.export(Visible::Generic), has_directory);
     versions.add_encoded(ALL, &parts.0);
     versions.add_encoded(EXPORTED, &exported.0);
     if let Some(path) = arguments.export_output {
+        if let Some(text) = &unwind_text {
+            disk::write(&format!("{path}.unwind"), text.as_bytes())?;
+        }
         write_export(path, &versions, exported, arguments.limits)?;
     }
 
-    // The process is about to exit, so freeing these would only waste time.
+    if let Some(text) = &unwind_text {
+        disk::write(&format!("{}.unwind", arguments.output), text.as_bytes())?;
+    }
     let outcome = exports::write(arguments.output, versions, arguments.limits, parts);
     std::mem::forget((session, bodies));
     outcome
@@ -71,6 +86,10 @@ pub fn export(arguments: &Arguments<'_>) -> Result<(), String> {
         return Err(String::from("error: expected one file of bodies"));
     };
     let (versions, own) = read_own(path, arguments.limits)?;
+    if arguments.unwinds {
+        let text = disk::read_unwind_or_abort(&format!("{path}.unwind"))?;
+        disk::write(&format!("{}.unwind", arguments.output), text.as_bytes())?;
+    }
     let parts = mir_library::to_parts(&own.export(Visible::Generic), true);
     write_export(arguments.output, &versions, parts, arguments.limits)
 }
@@ -109,7 +128,25 @@ pub fn object(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
     } else {
         with_reached(own, rest, &mut versions, arguments.limits, pool)?
     };
-    let object = compile(arguments, crates, pool)?;
+    let object = if arguments.unwinds {
+        let mut texts = Vec::with_capacity(1 + rest.len());
+        let own_text = disk::read_unwind_or_abort(&format!("{first}.unwind"))?;
+        let own_is_unwind = !own_text.trim_start().starts_with("mode abort");
+        texts.push(own_text);
+        for dep in rest {
+            texts.push(disk::read_unwind_or_abort(&format!("{dep}.unwind"))?);
+        }
+        let own_unwinds = if arguments.is_whole_program {
+            texts.iter().any(|t| !t.trim_start().starts_with("mode abort"))
+        } else {
+            own_is_unwind
+        };
+        let facts = unwind::UnwindFacts::parse_crates(&texts, arguments.unwind_as_rust)
+            .map_err(|e| format!("error: {e}"))?;
+        compile_unwinding(arguments, crates, &facts, own_unwinds, pool)?
+    } else {
+        compile(arguments, crates, pool)?
+    };
 
     if arguments.wants_notes() {
         disk::note("this code is specialized, so no theorem covers it")?;
@@ -118,6 +155,31 @@ pub fn object(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
 }
 
 /// Compiles the first crate, over those after it.
+#[never_panics]
+#[unconfined]
+pub(crate) fn compile_unwinding(
+    arguments: &Arguments<'_>,
+    crates: Vec<Bodies>,
+    facts: &unwind::UnwindFacts,
+    own_unwinds: bool,
+    pool: &Pool,
+) -> Result<Object, String> {
+    let config = config::of(arguments);
+    let mut workers = config::workers(arguments, config, pool)?;
+    let (name, limits) = (arguments.crate_name, arguments.limits);
+    let outcome = objects::compile_unwinding(
+        name,
+        &crates,
+        config,
+        limits,
+        facts,
+        own_unwinds,
+        &mut workers,
+        pool,
+    );
+    accepted(arguments, outcome)
+}
+
 #[never_panics]
 #[unconfined]
 pub(crate) fn compile(arguments: &Arguments<'_>, crates: Vec<Bodies>, pool: &Pool) -> Result<Object, String> {

@@ -1,0 +1,792 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::known::Known;
+use base::ItemId;
+use mir::{
+    Arm, ArmBuf, Body, BodyBuf, Function, FunctionRef, List, Local, Operand, PackedFunction,
+    Rvalue, Statement, Term, Ty, Walk,
+};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum ConcreteType {
+    Droppable,
+    Never,
+    Array(Box<ConcreteType>),
+    Named(ItemId, Vec<ConcreteType>),
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Droppable {
+    Always,
+    Never,
+    When(Vec<u32>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Taken {
+    Type(usize),
+    Witness(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Site {
+    pub index: usize,
+    pub parameters: Option<Vec<u32>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Role {
+    Leaves,
+    LeavesPoll { drop: ItemId },
+}
+
+#[derive(Clone, Drop)]
+pub enum FunctionPlan {
+    Barrier,
+    Catch,
+    PassAll,
+    Sites {
+        call_count: usize,
+        barriers: HashSet<usize>,
+        param_sites: HashMap<usize, Vec<u32>>,
+    },
+    AsRust(Role),
+}
+
+impl FunctionPlan {
+    pub fn has_param_sites(&self) -> bool {
+        match self {
+            FunctionPlan::Sites { param_sites, .. } => !param_sites.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct UnwindFacts {
+    passes: HashSet<ItemId>,
+    as_rust: HashMap<ItemId, Role>,
+    reads_as_rust: bool,
+    calls: HashMap<ItemId, usize>,
+    sites: HashMap<ItemId, Vec<Site>>,
+    drops: HashMap<ItemId, Droppable>,
+    droppers: HashMap<ItemId, (ItemId, Vec<Taken>)>,
+    in_tail: Option<ItemId>,
+    by_copy: Option<ItemId>,
+    for_array: Option<ItemId>,
+}
+
+const NOT_A_BARRIER_IN_RUST: [&str; 5] = [
+    "unsafe-call",
+    "past-safety",
+    "guarded-pointer",
+    "linear",
+    "checked-coroutine",
+];
+
+const CHECKED_COROUTINE: &str = "checked-coroutine";
+
+impl UnwindFacts {
+    pub fn new(as_rust: bool) -> Self {
+        UnwindFacts {
+            passes: HashSet::new(),
+            as_rust: HashMap::new(),
+            reads_as_rust: as_rust,
+            calls: HashMap::new(),
+            sites: HashMap::new(),
+            drops: HashMap::new(),
+            droppers: HashMap::new(),
+            in_tail: None,
+            by_copy: None,
+            for_array: None,
+        }
+    }
+
+    pub fn parse_crate(&mut self, text: &str, as_rust: bool) -> Result<(), String> {
+        let mut lines = text.lines();
+        let Some(first) = lines.next() else {
+            return Ok(());
+        };
+        let crate_as_rust = as_rust && first == "mode unwind";
+        self.add_line(first, crate_as_rust)?;
+        for line in lines {
+            if !line.is_empty() {
+                self.add_line(line, crate_as_rust)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn add_line(&mut self, line: &str, as_rust: bool) -> Result<(), String> {
+        let words: Vec<&str> = line.split(' ').collect();
+        match words.as_slice() {
+            ["mode", _] => Ok(()),
+            ["passes", id] => {
+                self.passes.insert(parse_id(id, line)?);
+                Ok(())
+            }
+            ["barrier", id, reason] => {
+                if as_rust && is_rust_passing_reason(reason) {
+                    let creator = parse_id(id, line)?;
+                    self.as_rust.insert(creator, Role::Leaves);
+                    if *reason == CHECKED_COROUTINE {
+                        let future = creator.child("future");
+                        let drop = future.child("impl-Drop").child("drop");
+                        self.as_rust
+                            .insert(future.child("impl-Future").child("poll"), Role::LeavesPoll { drop });
+                        self.as_rust
+                            .insert(future.child("impl-Future").child("finish"), Role::Leaves);
+                        self.as_rust.insert(drop, Role::Leaves);
+                    }
+                }
+                Ok(())
+            }
+            ["barrier", ..] => Ok(()),
+            ["calls", id, count] => {
+                self.calls
+                    .insert(parse_id(id, line)?, parse_usize(count, line)?);
+                Ok(())
+            }
+            ["site", id, index] => {
+                let item = parse_id(id, line)?;
+                let site = Site {
+                    index: parse_usize(index, line)?,
+                    parameters: None,
+                };
+                self.sites.entry(item).or_insert_with(Vec::new).push(site);
+                Ok(())
+            }
+            ["site", id, index, "params", list] => {
+                let item = parse_id(id, line)?;
+                let site = Site {
+                    index: parse_usize(index, line)?,
+                    parameters: Some(parse_u32_list(list, line)?),
+                };
+                self.sites.entry(item).or_insert_with(Vec::new).push(site);
+                Ok(())
+            }
+            ["drop", id, "always"] => {
+                self.drops.insert(parse_id(id, line)?, Droppable::Always);
+                Ok(())
+            }
+            ["drop", id, "never"] => {
+                self.drops.insert(parse_id(id, line)?, Droppable::Never);
+                Ok(())
+            }
+            ["drop", id, "params", list] => {
+                self.drops
+                    .insert(parse_id(id, line)?, Droppable::When(parse_u32_list(list, line)?));
+                Ok(())
+            }
+            ["dropper", id, implementation, taken @ ..] => {
+                let mut parts = Vec::with_capacity(taken.len());
+                for word in taken {
+                    parts.push(parse_taken(word, line)?);
+                }
+                self.droppers
+                    .insert(parse_id(id, line)?, (parse_id(implementation, line)?, parts));
+                Ok(())
+            }
+            ["in-tail", id] => {
+                self.in_tail = Some(parse_id(id, line)?);
+                Ok(())
+            }
+            ["drop-for-copy", id] => {
+                self.by_copy = Some(parse_id(id, line)?);
+                Ok(())
+            }
+            ["drop-for-array", id] => {
+                self.for_array = Some(parse_id(id, line)?);
+                Ok(())
+            }
+            _ => Err(format!("not an unwind fact: `{line}`")),
+        }
+    }
+
+    pub fn merge(&mut self, other: &UnwindFacts) {
+        self.reads_as_rust |= other.reads_as_rust;
+        for &id in &other.passes {
+            self.passes.insert(id);
+        }
+        for (&id, &role) in &other.as_rust {
+            self.as_rust.insert(id, role);
+        }
+        for (&id, &count) in &other.calls {
+            self.calls.insert(id, count);
+        }
+        for (&id, sites) in &other.sites {
+            self.sites.insert(id, sites.clone());
+        }
+        for (&id, drop) in &other.drops {
+            self.drops.insert(id, drop.clone());
+        }
+        for (&id, dropper) in &other.droppers {
+            self.droppers.insert(id, dropper.clone());
+        }
+        if other.in_tail.is_some() {
+            self.in_tail = other.in_tail;
+        }
+        if other.by_copy.is_some() {
+            self.by_copy = other.by_copy;
+        }
+        if other.for_array.is_some() {
+            self.for_array = other.for_array;
+        }
+    }
+
+    pub fn reads_as_rust(&self) -> bool {
+        self.reads_as_rust
+    }
+
+    pub fn in_tail(&self) -> Option<ItemId> {
+        self.in_tail
+    }
+
+    pub fn by_copy(&self) -> Option<ItemId> {
+        self.by_copy
+    }
+
+    pub fn for_array(&self) -> Option<ItemId> {
+        self.for_array
+    }
+
+    pub fn drop_of(&self, id: ItemId) -> Option<&Droppable> {
+        self.drops.get(&id)
+    }
+
+    pub fn dropper_of(&self, id: ItemId) -> Option<&(ItemId, Vec<Taken>)> {
+        self.droppers.get(&id)
+    }
+
+    pub fn drops(&self) -> &HashMap<ItemId, Droppable> {
+        &self.drops
+    }
+
+    pub fn droppers(&self) -> &HashMap<ItemId, (ItemId, Vec<Taken>)> {
+        &self.droppers
+    }
+
+    #[never_panics]
+    pub fn is_barrier(&self, id: ItemId) -> bool {
+        !self.passes.contains(&id)
+    }
+
+    #[never_panics]
+    pub fn parse_crates(texts: &[String], as_rust: bool) -> Result<UnwindFacts, String> {
+        let mut facts = UnwindFacts::new(as_rust);
+        for text in texts {
+            facts.parse_crate(text, as_rust)?;
+        }
+        Ok(facts)
+    }
+
+    pub fn has_param_sites(&self, id: ItemId) -> bool {
+        let Some(sites) = self.sites.get(&id) else {
+            return false;
+        };
+        sites.iter().any(|site| match &site.parameters {
+            Some(params) => !params.is_empty(),
+            None => false,
+        })
+    }
+
+    pub fn needs_mir_preserved(&self, id: ItemId) -> bool {
+        Known::of(id) == Some(Known::Attempt)
+            || self.calls.contains_key(&id)
+            || self.sites.contains_key(&id)
+            || matches!(self.as_rust.get(&id), Some(Role::LeavesPoll { .. }))
+    }
+
+    pub fn is_known_or_in_tail(id: ItemId, in_tail_drop: Option<ItemId>) -> bool {
+        Known::of(id).is_some() || in_tail_drop == Some(id)
+    }
+
+    pub fn concrete_is_droppable(&self, ty: &ConcreteType, depth: usize) -> Option<bool> {
+        if depth > 64 {
+            return None;
+        }
+        match ty {
+            ConcreteType::Droppable => Some(true),
+            ConcreteType::Never => Some(false),
+            ConcreteType::Unknown => None,
+            ConcreteType::Array(elem) => self.concrete_is_droppable(elem, depth + 1),
+            ConcreteType::Named(id, args) => match self.drop_of(*id)? {
+                Droppable::Always => Some(true),
+                Droppable::Never => Some(false),
+                Droppable::When(params) => {
+                    for &p in params {
+                        let arg = args.get(p as usize)?;
+                        if !self.concrete_is_droppable(arg, depth + 1)? {
+                            return Some(false);
+                        }
+                    }
+                    Some(true)
+                }
+            },
+        }
+    }
+
+    pub fn plan_for_origin(
+        &self,
+        origin_id: ItemId,
+        function: &Function<'_>,
+        caller_is_unwind: bool,
+        concrete_args: Option<&[ConcreteType]>,
+    ) -> FunctionPlan {
+        if !caller_is_unwind {
+            return FunctionPlan::Barrier;
+        }
+        match self.plan(origin_id, function) {
+            FunctionPlan::Sites {
+                call_count,
+                mut barriers,
+                param_sites,
+            } => {
+                if let Some(args) = concrete_args {
+                    for (site_idx, params) in &param_sites {
+                        let mut ok = true;
+                        for &p in params {
+                            match args.get(p as usize) {
+                                Some(ty) => {
+                                    if self.concrete_is_droppable(ty, 0) != Some(true) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            barriers.insert(*site_idx);
+                        }
+                    }
+                    if barriers.is_empty() {
+                        FunctionPlan::PassAll
+                    } else {
+                        FunctionPlan::Sites {
+                            call_count,
+                            barriers,
+                            param_sites: HashMap::new(),
+                        }
+                    }
+                } else {
+                    FunctionPlan::Sites {
+                        call_count,
+                        barriers,
+                        param_sites,
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub fn plan(&self, id: ItemId, function: &Function<'_>) -> FunctionPlan {
+        if Known::of(id) == Some(Known::Attempt) {
+            return FunctionPlan::Catch;
+        }
+        if let Some(&role) = self.as_rust.get(&id) {
+            return FunctionPlan::AsRust(role);
+        }
+        if self.is_barrier(id) {
+            return FunctionPlan::Barrier;
+        }
+        let call_count = count_calls_in_body(function.body.copy());
+        let listed = self.sites.get(&id);
+        match (self.calls.get(&id), listed) {
+            (Some(&expected), _) if expected != call_count => return FunctionPlan::Barrier,
+            (None, Some(sites)) if !sites.is_empty() => return FunctionPlan::Barrier,
+            (None, None) => return FunctionPlan::PassAll,
+            _ => {}
+        }
+        let Some(sites) = listed else {
+            return FunctionPlan::PassAll;
+        };
+        if sites.is_empty() {
+            return FunctionPlan::PassAll;
+        }
+        let mut barriers = HashSet::new();
+        let mut param_sites = HashMap::new();
+        for site in sites {
+            match &site.parameters {
+                None => {
+                    barriers.insert(site.index);
+                }
+                Some(params) if params.is_empty() => {}
+                Some(params) => {
+                    param_sites.insert(site.index, params.clone());
+                }
+            }
+        }
+        if barriers.is_empty() && param_sites.is_empty() {
+            FunctionPlan::PassAll
+        } else {
+            FunctionPlan::Sites {
+                call_count,
+                barriers,
+                param_sites,
+            }
+        }
+    }
+}
+
+fn is_rust_passing_reason(reason: &str) -> bool {
+    for allowed in &NOT_A_BARRIER_IN_RUST {
+        if *allowed == reason {
+            return true;
+        }
+    }
+    false
+}
+
+#[never_panics]
+pub fn body_has_unwound(body: Body<'_>) -> bool {
+    let mut pending = vec![body];
+    while let Some(next) = pending.pop() {
+        for statement in next {
+            match statement {
+                Statement::Call(_, callee, _)
+                    if Known::is(&callee, Known::Unwound)
+                        || Known::is(&callee, Known::Resume) =>
+                {
+                    return true;
+                }
+                Statement::Cond(_, yes, no) => {
+                    pending.push(no);
+                    pending.push(yes);
+                }
+                Statement::Switch(_, arms, otherwise) => {
+                    pending.push(otherwise);
+                    for Arm { keys: _, body } in arms {
+                        pending.push(body);
+                    }
+                }
+                Statement::Block(inner)
+                | Statement::Loop(inner)
+                | Statement::WithStorage(_, _, inner)
+                | Statement::WithWitness(_, _, _, _, inner) => pending.push(inner),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+#[never_panics]
+pub fn function_has_unwound(function: &Function<'_>) -> bool {
+    body_has_unwound(function.body.copy())
+}
+
+#[derive(Drop)]
+enum StripAround<'a> {
+    Block(BodyBuf),
+    Loop(BodyBuf),
+    Storage(BodyBuf, Local, mir::Ty),
+    Witness(BodyBuf, Operand, ItemId, List<'a, Term<'a>>, List<'a, mir::Ty>),
+    Yes(BodyBuf, Operand, Body<'a>),
+    No(BodyBuf, Operand, BodyBuf),
+    Switch(Box<StripArms<'a>>),
+}
+
+#[derive(Drop)]
+struct StripArms<'a> {
+    around: BodyBuf,
+    on: Operand,
+    written: ArmBuf,
+    keys: Option<List<'a, u128>>,
+    left: List<'a, Arm<'a>>,
+    last: Body<'a>,
+}
+
+impl<'a> StripArms<'a> {
+    fn next(&mut self) -> Body<'a> {
+        match self.left.next() {
+            Some(arm) => {
+                self.keys = Some(arm.keys);
+                arm.body
+            }
+            None => {
+                self.keys = None;
+                self.last.copy()
+            }
+        }
+    }
+}
+
+fn take_buf(out: &mut BodyBuf) -> BodyBuf {
+    std::mem::replace(out, BodyBuf::new())
+}
+
+#[partial]
+pub fn strip_unwound_checks(function: &Function<'_>) -> PackedFunction {
+    let mut out = BodyBuf::new();
+    let mut walk = Walk::new(function.body.copy());
+    'bodies: loop {
+        while let Some(statement) = walk.next() {
+            match statement {
+                Statement::Call(dest, callee, args) => {
+                    let rest = walk.rest();
+                    if let Some(matched) = check_after(dest, &rest) {
+                        out.push(&Statement::Call(dest, callee, args));
+                        if let Some(deliver) = matched.deliver {
+                            out.push(&deliver);
+                        }
+                        for addr in matched.addresses {
+                            out.push(&addr);
+                        }
+                        walk.go_to(matched.rest);
+                    } else {
+                        out.push(&Statement::Call(dest, callee, args));
+                    }
+                }
+                Statement::Cond(test, yes, no) => {
+                    walk.enter(yes, StripAround::Yes(take_buf(&mut out), test, no));
+                }
+                Statement::Block(inner) => {
+                    walk.enter(inner, StripAround::Block(take_buf(&mut out)));
+                }
+                Statement::Loop(inner) => {
+                    walk.enter(inner, StripAround::Loop(take_buf(&mut out)));
+                }
+                Statement::WithStorage(pointer, ty, inner) => {
+                    walk.enter(inner, StripAround::Storage(take_buf(&mut out), pointer, ty));
+                }
+                Statement::WithWitness(table, id, terms, variables, inner) => {
+                    walk.enter(
+                        inner,
+                        StripAround::Witness(take_buf(&mut out), table, id, terms, variables),
+                    );
+                }
+                Statement::Switch(on, arms, last) => {
+                    let mut all = Box::new(StripArms {
+                        around: take_buf(&mut out),
+                        on,
+                        written: ArmBuf::new(),
+                        keys: None,
+                        left: arms,
+                        last,
+                    });
+                    let first = all.next();
+                    walk.enter(first, StripAround::Switch(all));
+                }
+                other => out.push(&other),
+            }
+        }
+        let Some(around) = walk.leave() else {
+            break;
+        };
+        let mut own = take_buf(&mut out);
+        match around {
+            StripAround::Block(outer) => {
+                out = outer;
+                out.push_block(&mut own);
+            }
+            StripAround::Loop(outer) => {
+                out = outer;
+                out.push_loop(&mut own);
+            }
+            StripAround::Storage(outer, pointer, ty) => {
+                out = outer;
+                out.push_storage(pointer, ty, &mut own);
+            }
+            StripAround::Witness(outer, table, id, terms, variables) => {
+                out = outer;
+                out.push_witness(table, id, &terms, &variables, &mut own);
+            }
+            StripAround::Yes(outer, test, no) => {
+                walk.enter(no, StripAround::No(outer, test, own));
+            }
+            StripAround::No(outer, test, mut yes) => {
+                out = outer;
+                out.push_cond(test, &mut yes, &mut own);
+            }
+            StripAround::Switch(mut arms) => match arms.keys.take() {
+                Some(keys) => {
+                    arms.written.push_arm(keys, &mut own);
+                    let next = arms.next();
+                    walk.enter(next, StripAround::Switch(arms));
+                }
+                None => {
+                    let mut arms = Box::into_inner(arms);
+                    out = arms.around;
+                    out.push_switch(arms.on, &mut arms.written, &mut own);
+                }
+            },
+        }
+    }
+    let entry = match &function.entry {
+        mir::Entry::Start => mir::Entry::Start,
+        mir::Entry::Resume(place, local, count) => {
+            mir::Entry::Resume(copy_place(place), *local, *count)
+        }
+    };
+    PackedFunction::new(&Function {
+        generics: mir::Generics {
+            parameter_count: function.generics.parameter_count,
+            terms: function.generics.terms.clone(),
+        },
+        parameters: function.parameters.clone(),
+        result: function.result,
+        variables: function.variables.clone(),
+        entry,
+        body: out.as_body(),
+    })
+}
+
+fn copy_place<'a>(place: &mir::Place<'a>) -> mir::Place<'a> {
+    mir::Place {
+        pointer: place.pointer,
+        ty: place.ty,
+        projections: place.projections.clone(),
+    }
+}
+
+#[never_panics]
+pub fn count_calls(body: &Body<'_>) -> usize {
+    count_calls_in_body(body.copy())
+}
+
+#[never_panics]
+pub fn count_calls_in_body(body: Body<'_>) -> usize {
+    let mut pending = vec![body];
+    let mut count = 0usize;
+    while let Some(next) = pending.pop() {
+        for statement in next {
+            match statement {
+                Statement::Call(..) => count = count.saturating_add(1),
+                Statement::Cond(_, yes, no) => {
+                    pending.push(no);
+                    pending.push(yes);
+                }
+                Statement::Switch(_, arms, otherwise) => {
+                    pending.push(otherwise);
+                    for Arm { keys: _, body } in arms {
+                        pending.push(body);
+                    }
+                }
+                Statement::Block(inner)
+                | Statement::Loop(inner)
+                | Statement::WithStorage(_, _, inner)
+                | Statement::WithWitness(_, _, _, _, inner) => pending.push(inner),
+                _ => {}
+            }
+        }
+    }
+    count
+}
+
+#[derive(Drop)]
+pub struct CheckMatch<'a> {
+    pub flag: Local,
+    pub deliver: Option<Statement<'a>>,
+    pub addresses: Vec<Statement<'a>>,
+    pub tail: Body<'a>,
+    pub rest: Body<'a>,
+    pub tail_calls: usize,
+}
+
+#[never_panics]
+pub fn check_after<'a>(
+    dest: Local,
+    after_call: &Body<'a>,
+) -> Option<CheckMatch<'a>> {
+    let mut cursor = after_call.copy();
+    let first = cursor.next()?;
+    let (deliver, unwound_stmt) = match first {
+        Statement::Store(_, Operand::Copy(src)) if src == dest => {
+            (Some(first), cursor.next()?)
+        }
+        other => (None, other),
+    };
+    let Statement::Call(flag, callee, arguments) = unwound_stmt else {
+        return None;
+    };
+    if !Known::is(&callee, Known::Unwound) || arguments.len() != 0 {
+        return None;
+    }
+    let mut addresses = Vec::new();
+    let cond_stmt = loop {
+        let next = cursor.next()?;
+        match next {
+            Statement::Assign(_, Rvalue::AddressOf(_)) => addresses.push(next),
+            other => break other,
+        }
+    };
+    match cond_stmt {
+        Statement::Cond(Operand::Copy(tested), tail, otherwise)
+            if tested == flag && otherwise.is_empty() =>
+        {
+            let tail_calls = count_calls_in_body(tail.copy());
+            Some(CheckMatch {
+                flag,
+                deliver,
+                addresses,
+                tail,
+                rest: cursor,
+                tail_calls,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_id(word: &str, line: &str) -> Result<ItemId, String> {
+    let digits = word.strip_prefix("0x").unwrap_or(word);
+    if digits.is_empty() || digits.len() > 16 {
+        return Err(format!("invalid id in unwind fact: `{line}`"));
+    }
+    let mut bits: u64 = 0;
+    for byte in digits.bytes() {
+        let digit = match byte {
+            b'0'..=b'9' => (byte - b'0') as u64,
+            b'a'..=b'f' => (byte - b'a' + 10) as u64,
+            b'A'..=b'F' => (byte - b'A' + 10) as u64,
+            _ => return Err(format!("invalid id in unwind fact: `{line}`")),
+        };
+        bits = (bits << 4) | digit;
+    }
+    Ok(ItemId::from_bits(bits))
+}
+
+fn parse_usize(word: &str, line: &str) -> Result<usize, String> {
+    word.parse::<usize>()
+        .map_err(|_| format!("invalid number in unwind fact: `{line}`"))
+}
+
+fn parse_u32_list(word: &str, line: &str) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    for part in word.split(',') {
+        if !part.is_empty() {
+            let value = part
+                .parse::<u32>()
+                .map_err(|_| format!("invalid index list in unwind fact: `{line}`"))?;
+            out.push(value);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_taken(word: &str, line: &str) -> Result<Taken, String> {
+    let bytes = word.as_bytes();
+    let Some((&tag, rest)) = bytes.split_first() else {
+        return Err(format!("invalid dropper argument in unwind fact: `{line}`"));
+    };
+    let rest_str = word.get(1..).ok_or_else(|| {
+        format!("invalid dropper argument in unwind fact: `{line}`")
+    })?;
+    let index = rest_str
+        .parse::<usize>()
+        .map_err(|_| format!("invalid dropper argument in unwind fact: `{line}`"))?;
+    let _ = rest;
+    match tag {
+        b't' => Ok(Taken::Type(index)),
+        b'w' => Ok(Taken::Witness(index)),
+        _ => Err(format!("invalid dropper argument in unwind fact: `{line}`")),
+    }
+}

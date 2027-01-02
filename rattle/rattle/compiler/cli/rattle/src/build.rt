@@ -80,7 +80,12 @@ fn build_listed<'a>(
 ) -> Result<(), String> {
     let is_arm64 = matches!(arguments.target, Target::Arm64Macos | Target::Arm64Linux);
     let level = if is_arm64 { Level::O3 } else { arguments.level() };
-    let schedule = Schedule::new(arguments.limits, arguments.effort(), level);
+    let schedule = Schedule::new(
+        arguments.limits,
+        arguments.effort(),
+        level,
+        arguments.unwinds,
+    );
     let mut build = Build::new();
     if pool.threads() == 1 {
         build.add_in_turn(schedule, listed, pool)?;
@@ -94,7 +99,22 @@ fn build_listed<'a>(
             pool.grow(most_threads, started);
             pool.set_brief(false);
         }
-        whole::write_executable(arguments, &build.bodies, pool)?;
+        if arguments.unwinds {
+            let facts = unwind::UnwindFacts::parse_crates(
+                &build.unwind_facts,
+                arguments.unwind_as_rust,
+            )
+            .map_err(|e| format!("error: {e}"))?;
+            whole::write_executable_unwinding(
+                arguments,
+                &build.bodies,
+                &facts,
+                &build.crate_unwinds,
+                pool,
+            )?;
+        } else {
+            whole::write_executable(arguments, &build.bodies, pool)?;
+        }
         return note_unproved();
     }
 
@@ -105,10 +125,24 @@ fn build_listed<'a>(
             link(arguments, own, build, pool)?;
         }
         Generator::Optimizing => {
-            // This compiles the built crates too, so the size of the source doesn't tell its work.
             pool.grow(most_threads, started);
             pool.set_brief(false);
-            whole::write_native(arguments, build.bodies, pool)?;
+            if arguments.unwinds {
+                let facts = unwind::UnwindFacts::parse_crates(
+                    &build.unwind_facts,
+                    arguments.unwind_as_rust,
+                )
+                .map_err(|e| format!("error: {e}"))?;
+                whole::write_executable_unwinding(
+                    arguments,
+                    &build.bodies,
+                    &facts,
+                    &build.crate_unwinds,
+                    pool,
+                )?;
+            } else {
+                whole::write_native(arguments, build.bodies, pool)?;
+            }
         }
     }
     note_unproved()
@@ -124,9 +158,44 @@ fn specialize(
     pool: &Pool,
 ) -> Result<Object, String> {
     let (name, limits) = (arguments.crate_name, arguments.limits);
-    let (own, below) = build.shelve_and_read(pool)?;
     let (imported, afterward) = (stored::imported_items(&build.objects), Afterward::Exits);
-    match objects::compile_shelved(name, imported, own, &below, policy, limits, afterward, pool) {
+    let outcome = if arguments.unwinds {
+        let facts = unwind::UnwindFacts::parse_crates(
+            &build.unwind_facts,
+            arguments.unwind_as_rust,
+        )
+        .map_err(|e| format!("error: {e}"))?;
+        let own_unwinds = build.source_unwinds.iter().any(|&u| u);
+        let below = bodies::read_wanted(&build.bodies, &build.wanted, &build.exports, pool)?;
+        let in_tail_drop = objects::find_in_tail_drop(
+            &build.bodies,
+            std::slice::from_ref(&below),
+            facts.in_tail(),
+        );
+        let own = objects::Shelved::new_unwinding(
+            &build.bodies,
+            &build.source_unwinds,
+            &facts,
+            in_tail_drop,
+            pool,
+        );
+        objects::compile_shelved_unwinding(
+            name,
+            imported,
+            own,
+            &[below],
+            policy,
+            limits,
+            afterward,
+            &facts,
+            own_unwinds,
+            pool,
+        )
+    } else {
+        let (own, below) = build.shelve_and_read(pool)?;
+        objects::compile_shelved(name, imported, own, &below, policy, limits, afterward, pool)
+    };
+    match outcome {
         Ok(compiled) => bodies::noted(compiled, arguments.wants_notes()),
         Err(error) => Err(format!("error: {}", messages::build_error(&error, "main"))),
     }
@@ -194,6 +263,9 @@ struct Build {
     wanted: Vec<Vec<ItemId>>,
     /// In a dev build, what the built crates export.
     exports: Vec<Export>,
+    unwind_facts: Vec<String>,
+    crate_unwinds: Vec<bool>,
+    source_unwinds: Vec<bool>,
 }
 
 /// What two threads make at once.
@@ -235,6 +307,9 @@ impl Build {
             bodies: Vec::new(),
             wanted: Vec::new(),
             exports: Vec::new(),
+            unwind_facts: Vec::new(),
+            crate_unwinds: Vec::new(),
+            source_unwinds: Vec::new(),
         }
     }
 
@@ -293,18 +368,32 @@ impl Build {
     fn keep(&mut self, compiled: Compiled) {
         match compiled {
             Compiled::Code(object) => self.own.push(object),
-            Compiled::ToOptimize(bodies, wanted) => {
+            Compiled::ToOptimize(bodies, wanted, unwind_text) => {
                 self.bodies.push(bodies);
                 self.wanted.push(wanted);
+                if let Some(text) = unwind_text {
+                    let u = !text.trim_start().starts_with("mode abort");
+                    self.unwind_facts.push(text);
+                    self.crate_unwinds.push(u);
+                    self.source_unwinds.push(u);
+                }
             }
-            Compiled::Built(versions, object, export) => {
+            Compiled::Built(versions, object, export, unwind_text) => {
                 self.versions.push(versions);
                 self.objects.push(object);
                 self.exports.extend(export);
+                if let Some(text) = unwind_text {
+                    self.unwind_facts.push(text);
+                }
             }
-            Compiled::BuiltBodies(versions, bodies) => {
+            Compiled::BuiltBodies(versions, bodies, unwind_text) => {
                 self.versions.push(versions);
                 self.bodies.push(bodies);
+                if let Some(text) = unwind_text {
+                    let u = !text.trim_start().starts_with("mode abort");
+                    self.unwind_facts.push(text);
+                    self.crate_unwinds.push(u);
+                }
             }
         }
     }

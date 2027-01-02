@@ -1,0 +1,1205 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::at;
+use crate::linux;
+use assembler::AluOp::{Add, And, Cmp, Sub, Xor};
+use assembler::Instruction::{
+    Alu, CallIndirect, Imul, JumpIndirect, Lea, Load, Locked, Mov, MovAbs, Ret, Set, ShiftImm,
+    SignExtend, Store, Ud2, ZeroExtend,
+};
+use assembler::Register::{
+    R8, R9, R10, R11, R12, R13, R14, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp,
+};
+use assembler::RelativeOp::{Call, Jump, JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Assembler, Condition, LockedOp, Register, ShiftOp, Width};
+use base::{ItemId, Name};
+use object::{Code, Contents, Data, Declaration, Definition, Marker, Object, Runtime, Symbol};
+use unwind::{
+    ACTION_CATCH, ACTION_CLEANUP, ACTION_GENERIC_PARAM_CHECK, ACTION_RESUME, ACTION_ROOT_CATCH,
+    BARRIER_MSG_ID, DROP_ALWAYS, DROP_NEVER, FRAME_BASELINE, FRAME_OPTIMIZING_LOWERED, FrameDesc,
+    LocalSite, PANIC_IN_MAIN,
+    PANICS_IN_FLIGHT_ID, UNWIND_CATCH_DISCARD_RT_ID, UNWIND_CATCH_RT_ID, UNWIND_CAUGHT_RT_ID,
+    UNWIND_IN_TAIL_DROP_RT_ID, UNWIND_RAISE_RT_ID, UNWIND_RESUME_RT_ID, UNWIND_ROOT_ID,
+    UNWIND_STATE_TLS_ID, UNWIND_TABLES_ID, UNWIND_UNWINDING_RT_ID,
+};
+
+const SYS_WRITE: u16 = 1;
+const TLS_BYTES: u64 = 352;
+const TLS_PANICS: i32 = 0;
+const TLS_DEPTH: i32 = 8;
+const TLS_CAUGHT: i32 = 16;
+const TLS_STACK: i32 = 24;
+const TLS_POOL: i32 = 96;
+const SLOT_BYTES: i32 = 32;
+const SLOT_DATA: i32 = 0;
+const SLOT_TABLE: i32 = 8;
+const SLOT_IN_USE: i32 = 16;
+
+const CUR_RIP: i32 = 0;
+const CUR_RSP: i32 = 8;
+const CUR_RBP: i32 = 16;
+const CUR_RBX: i32 = 24;
+const CUR_R12: i32 = 32;
+const CUR_R13: i32 = 40;
+
+const HEAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+const TABLE_INTERN_INDEX: u8 = 20;
+const TABLE_METHOD_ENTRY_INDEX: u8 = 109;
+const TABLE_SCRATCH_BYTES: i32 = 1440;
+const TABLE_ARGUMENTS: i32 = 24;
+const TABLE_SIZE: i32 = -8;
+const TABLE_FLAGS: i32 = -13;
+const TABLE_FLAG_SCALAR: i32 = 2;
+const TABLE_CODE: i32 = -8;
+
+const BARRIER_MSG: &[u8] =
+    "fatal runtime error: the panic reached a function that it can't unwind through, aborting\n"
+        .as_bytes();
+
+fn helper_id(name: &str) -> ItemId {
+    ItemId::root("__rattle_unwind").child(name)
+}
+
+fn fn_def(id: ItemId, name: &str, code: Code) -> Definition {
+    let decl = Declaration::new(Symbol::Function(id), Name::new(name), Vec::new());
+    Definition::new(decl, Contents::Code(code))
+}
+
+fn load_tls(asm: &mut Assembler, dst: Register) {
+    asm.refer(LoadAddress(dst), Symbol::ThreadLocal(UNWIND_STATE_TLS_ID()));
+    asm.emit(Alu(Add, dst, Reg(R14)));
+}
+
+fn load_head_masked(asm: &mut Assembler, dst: Register, tbl: Register, scratch: Register) {
+    asm.emit(Mov(dst, Mem(at(tbl, 0))));
+    asm.emit(MovAbs(scratch, HEAD_MASK));
+    asm.emit(Alu(And, dst, Reg(scratch)));
+}
+
+fn atomic_add_global(asm: &mut Assembler, delta: i32) {
+    asm.refer(LoadAddress(Rax), Symbol::Static(PANICS_IN_FLIGHT_ID()));
+    asm.emit(Mov(Rcx, Imm(delta)));
+    asm.emit(Locked(LockedOp::Add, Width::Bits64, at(Rax, 0), Rcx));
+}
+
+pub fn unwind_object(main: Declaration) -> (Object, LocalSite) {
+    let lookup_id = helper_id("lookup_site");
+    let step_id = helper_id("step_frame");
+    let find_type_id = helper_id("find_type_drop");
+    let is_drop_id = helper_id("type_is_droppable");
+    let abort_id = helper_id("barrier_abort");
+    let phase2_id = helper_id("phase2_loop");
+    let intern_id = helper_id("call_table_intern");
+    let method_entry_id = helper_id("call_table_method_entry");
+    let witness_id = helper_id("build_drop_witness");
+    let drop_tbl_id = helper_id("drop_by_table");
+
+    let (root_code, root_site) = root_fn(main.symbol());
+    let defs = vec![
+        Definition::new(
+            Declaration::new(
+                Symbol::ThreadLocal(UNWIND_STATE_TLS_ID()),
+                Name::new("__rattle_unwind_state_tls"),
+                Vec::new(),
+            ),
+            Contents::ThreadLocal(TLS_BYTES, 16),
+        ),
+        Definition::new(
+            Declaration::new(
+                Symbol::Static(PANICS_IN_FLIGHT_ID()),
+                Name::new("__rattle_panics_in_flight"),
+                Vec::new(),
+            ),
+            Contents::Zeroed(8, 8),
+        ),
+        Definition::new(
+            Declaration::new(
+                Symbol::Static(BARRIER_MSG_ID()),
+                Name::new("__rattle_barrier_msg"),
+                Vec::new(),
+            ),
+            Contents::Constant(Data::new(BARRIER_MSG.to_vec(), Vec::new(), 1)),
+        ),
+        fn_def(abort_id, "__rattle_unwind_barrier_abort", barrier_abort()),
+        fn_def(lookup_id, "__rattle_unwind_lookup_site", lookup_site()),
+        fn_def(step_id, "__rattle_unwind_step_frame", step_frame()),
+        fn_def(find_type_id, "__rattle_unwind_find_type_drop", find_type_drop()),
+        fn_def(is_drop_id, "__rattle_unwind_type_is_droppable", type_is_droppable(find_type_id, is_drop_id)),
+        fn_def(phase2_id, "__rattle_unwind_phase2_loop", phase2_loop(lookup_id, step_id, abort_id)),
+        fn_def(UNWIND_RAISE_RT_ID(), "__rattle_unwind_raise", raise_fn(lookup_id, step_id, is_drop_id, abort_id, phase2_id)),
+        fn_def(UNWIND_RESUME_RT_ID(), "__rattle_unwind_resume", resume_fn(lookup_id, step_id, abort_id, phase2_id)),
+        fn_def(UNWIND_CATCH_RT_ID(), "__rattle_unwind_catch", catch_fn()),
+        fn_def(UNWIND_CATCH_DISCARD_RT_ID(), "__rattle_unwind_catch_discard", catch_discard_fn()),
+        fn_def(UNWIND_CAUGHT_RT_ID(), "__rattle_unwind_caught", caught_fn()),
+        fn_def(UNWIND_UNWINDING_RT_ID(), "__rattle_unwind_unwinding", unwinding_fn()),
+        fn_def(intern_id, "__rattle_unwind_table_intern", call_table_intern()),
+        fn_def(method_entry_id, "__rattle_unwind_table_method_entry", call_table_method_entry()),
+        fn_def(witness_id, "__rattle_unwind_build_drop_witness", build_drop_witness(find_type_id, intern_id, witness_id)),
+        fn_def(drop_tbl_id, "__rattle_unwind_drop_by_table", drop_by_table(find_type_id, is_drop_id, witness_id, method_entry_id, drop_tbl_id)),
+        fn_def(UNWIND_IN_TAIL_DROP_RT_ID(), "__rattle_unwind_in_tail_drop", in_tail_drop_fn(drop_tbl_id)),
+        fn_def(UNWIND_ROOT_ID(), "__rattle_unwind_root", root_code),
+    ];
+    let tables_decl = Declaration::new(
+        Symbol::Static(UNWIND_TABLES_ID()),
+        Name::new("__rattle_unwind_tables"),
+        Vec::new(),
+    );
+    (Object::new(defs, vec![main, tables_decl]), root_site)
+}
+
+fn barrier_abort() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rdi, Imm(2)));
+    asm.refer(LoadAddress(Rsi), Symbol::Static(BARRIER_MSG_ID()));
+    asm.emit(Mov(Rdx, Imm(BARRIER_MSG.len() as i32)));
+    linux::call(&mut asm, SYS_WRITE);
+    asm.emit(Ud2);
+    asm.finish_short()
+}
+
+fn lookup_site() -> Code {
+    let mut asm = Assembler::new();
+    let loop_top = asm.new_label();
+    let to_loop = loop_top.label();
+    let miss = asm.new_label();
+    let to_miss = miss.label();
+    let go_right = asm.new_label();
+    let to_right = go_right.label();
+    let go_left = asm.new_label();
+    let to_left = go_left.label();
+
+    asm.emit(ZeroExtend(Rdi, Width::Bits32));
+    asm.refer(LoadAddress(R8), Symbol::Static(UNWIND_TABLES_ID()));
+    asm.emit(Load(R9, Width::Bits32, at(R8, 0)));
+    asm.emit(Alu(Add, R9, Reg(R8)));
+    asm.emit(Load(Rcx, Width::Bits32, at(R8, 4)));
+    asm.emit(Alu(Xor, Rsi, Reg(Rsi)));
+
+    asm.bind(loop_top);
+    asm.emit(Alu(Cmp, Rsi, Reg(Rcx)));
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_miss);
+    asm.emit(Mov(Rdx, Reg(Rsi)));
+    asm.emit(Alu(Add, Rdx, Reg(Rcx)));
+    asm.emit(ShiftImm(ShiftOp::Shr, Rdx, 1));
+    asm.emit(Mov(Rax, Reg(Rdx)));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rax, 4));
+    asm.emit(Alu(Add, Rax, Reg(R9)));
+    asm.emit(Load(R10, Width::Bits32, at(Rax, 0)));
+    asm.emit(Alu(Cmp, R10, Reg(Rdi)));
+    asm.jump(JumpIf(Condition::Below), to_right);
+    asm.jump(JumpIf(Condition::Above), to_left);
+    asm.emit(Ret);
+
+    asm.bind(go_right);
+    asm.emit(Lea(Rsi, at(Rdx, 1)));
+    asm.jump(Jump, to_loop);
+
+    asm.bind(go_left);
+    asm.emit(Mov(Rcx, Reg(Rdx)));
+    asm.jump(Jump, to_loop);
+
+    asm.bind(miss);
+    asm.emit(Alu(Xor, Rax, Reg(Rax)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn find_type_drop() -> Code {
+    let mut asm = Assembler::new();
+    let loop_top = asm.new_label();
+    let to_loop = loop_top.label();
+    let miss = asm.new_label();
+    let to_miss = miss.label();
+    let go_right = asm.new_label();
+    let to_right = go_right.label();
+    let go_left = asm.new_label();
+    let to_left = go_left.label();
+
+    asm.emit(ZeroExtend(Rdi, Width::Bits32));
+    asm.refer(LoadAddress(R8), Symbol::Static(UNWIND_TABLES_ID()));
+    asm.emit(Load(R9, Width::Bits32, at(R8, 24)));
+    asm.emit(Alu(Add, R9, Reg(R8)));
+    asm.emit(Load(Rcx, Width::Bits32, at(R8, 28)));
+    asm.emit(Alu(Xor, Rsi, Reg(Rsi)));
+
+    asm.bind(loop_top);
+    asm.emit(Alu(Cmp, Rsi, Reg(Rcx)));
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_miss);
+    asm.emit(Mov(Rdx, Reg(Rsi)));
+    asm.emit(Alu(Add, Rdx, Reg(Rcx)));
+    asm.emit(ShiftImm(ShiftOp::Shr, Rdx, 1));
+    asm.emit(Mov(Rax, Reg(Rdx)));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rax, 5));
+    asm.emit(Alu(Add, Rax, Reg(R9)));
+    asm.emit(Load(R10, Width::Bits32, at(Rax, 0)));
+    asm.emit(Alu(Cmp, R10, Reg(Rdi)));
+    asm.jump(JumpIf(Condition::Below), to_right);
+    asm.jump(JumpIf(Condition::Above), to_left);
+    asm.emit(Ret);
+
+    asm.bind(go_right);
+    asm.emit(Lea(Rsi, at(Rdx, 1)));
+    asm.jump(Jump, to_loop);
+
+    asm.bind(go_left);
+    asm.emit(Mov(Rcx, Reg(Rdx)));
+    asm.jump(Jump, to_loop);
+
+    asm.bind(miss);
+    asm.emit(Alu(Xor, Rax, Reg(Rax)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn step_frame() -> Code {
+    let mut asm = Assembler::new();
+    let non_baseline = asm.new_label();
+    let to_non_baseline = non_baseline.label();
+    let fail = asm.new_label();
+    let to_fail = fail.label();
+
+    asm.emit(Load(Rax, Width::Bits8, at(Rsi, 0)));
+    asm.emit(Alu(Cmp, Rax, Imm(FRAME_BASELINE as i32)));
+    asm.jump(JumpIf(Condition::NotEqual), to_non_baseline);
+
+    asm.emit(Mov(Rcx, Mem(at(Rdi, CUR_RBP))));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_fail);
+    asm.emit(Mov(Rdx, Mem(at(Rcx, 0))));
+    asm.emit(Mov(R8, Mem(at(Rcx, 8))));
+    asm.emit(Lea(R9, at(Rcx, 16)));
+    asm.emit(Store(Width::Bits64, at(Rdi, CUR_RIP), R8));
+    asm.emit(Store(Width::Bits64, at(Rdi, CUR_RSP), R9));
+    asm.emit(Store(Width::Bits64, at(Rdi, CUR_RBP), Rdx));
+    asm.emit(Mov(Rax, Imm(1)));
+    asm.emit(Ret);
+
+    asm.bind(non_baseline);
+    let lowered = asm.new_label();
+    let to_lowered = lowered.label();
+    asm.emit(Mov(R8, Mem(at(Rdi, CUR_RSP))));
+    let save_slots = [(8, CUR_RBX), (12, CUR_RBP), (16, CUR_R12), (20, CUR_R13)];
+    for (desc_off, cur_off) in save_slots {
+        let skip = asm.new_label();
+        let to_skip = skip.label();
+        asm.emit(Load(Rcx, Width::Bits32, at(rsi_reg(), desc_off)));
+        asm.emit(SignExtend(Rcx, Width::Bits32));
+        asm.emit(Alu(Cmp, Rcx, Imm(0)));
+        asm.jump(JumpIf(Condition::Less), to_skip);
+        asm.emit(Alu(Add, Rcx, Reg(R8)));
+        asm.emit(Mov(Rdx, Mem(at(Rcx, 0))));
+        asm.emit(Store(Width::Bits64, at(Rdi, cur_off), Rdx));
+        asm.bind(skip);
+    }
+    asm.emit(Load(Rax, Width::Bits8, at(Rsi, 0)));
+    asm.emit(Alu(Cmp, Rax, Imm(FRAME_OPTIMIZING_LOWERED as i32)));
+    asm.jump(JumpIf(Condition::Equal), to_lowered);
+    asm.emit(Load(Rcx, Width::Bits32, at(Rsi, 4)));
+    asm.emit(Alu(Cmp, Rcx, Imm(8)));
+    asm.jump(JumpIf(Condition::Below), to_fail);
+    asm.emit(Alu(Add, R8, Reg(Rcx)));
+    asm.emit(Mov(Rdx, Mem(at(R8, -8))));
+    asm.emit(Store(Width::Bits64, at(Rdi, CUR_RIP), Rdx));
+    asm.emit(Store(Width::Bits64, at(Rdi, CUR_RSP), R8));
+    asm.emit(Mov(Rax, Imm(1)));
+    asm.emit(Ret);
+
+    asm.bind(lowered);
+    asm.emit(Load(Rcx, Width::Bits32, at(Rsi, 4)));
+    asm.emit(Alu(Add, Rcx, Reg(R8)));
+    asm.emit(Mov(R8, Mem(at(Rcx, 0))));
+    asm.emit(Alu(Cmp, R8, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_fail);
+    asm.emit(Mov(Rdx, Mem(at(R8, 0))));
+    asm.emit(Lea(R9, at(R8, 8)));
+    asm.emit(Store(Width::Bits64, at(Rdi, CUR_RIP), Rdx));
+    asm.emit(Store(Width::Bits64, at(Rdi, CUR_RSP), R9));
+    asm.emit(Mov(Rax, Imm(1)));
+    asm.emit(Ret);
+
+    asm.bind(fail);
+    asm.emit(Alu(Xor, Rax, Reg(Rax)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn rsi_reg() -> Register {
+    Rsi
+}
+
+fn type_is_droppable(find_type_id: ItemId, is_drop_id: ItemId) -> Code {
+    let mut asm = Assembler::new();
+    let ret_false = asm.new_label();
+    let to_false = ret_false.label();
+    let ret_true = asm.new_label();
+    let to_true = ret_true.label();
+    let not_const = asm.new_label();
+    let to_not_const = not_const.label();
+    let not_arr = asm.new_label();
+    let to_not_arr = not_arr.label();
+    let lookup = asm.new_label();
+    let to_lookup = lookup.label();
+    let check_when = asm.new_label();
+    let to_when = check_when.label();
+    let loop_top = asm.new_label();
+    let to_loop = loop_top.label();
+
+    asm.emit(Alu(Sub, Rsp, Imm(40)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 0), Rbx));
+    asm.emit(Store(Width::Bits64, at(Rsp, 8), R12));
+    asm.emit(Store(Width::Bits64, at(Rsp, 16), R13));
+
+    asm.emit(Alu(Cmp, Rsi, Imm(64)));
+    asm.jump(JumpIf(Condition::Above), to_false);
+    asm.emit(Alu(Cmp, Rdi, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_false);
+
+    asm.emit(Mov(R12, Reg(Rdi)));
+    asm.emit(Lea(R13, at(Rsi, 1)));
+    load_head_masked(&mut asm, Rax, R12, Rcx);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_not_const);
+
+    asm.emit(Load(Rcx, Width::Bits8, at(R12, TABLE_FLAGS)));
+    asm.emit(Alu(And, Rcx, Imm(TABLE_FLAG_SCALAR)));
+    asm.jump(JumpIf(Condition::NotEqual), to_true);
+    asm.emit(Mov(Rax, Reg(R12)));
+    asm.emit(Alu(Sub, Rax, Mem(at(R12, 8))));
+    asm.jump(Jump, to_lookup);
+
+    asm.bind(not_const);
+    asm.emit(Alu(Cmp, Rax, Imm(2)));
+    asm.jump(JumpIf(Condition::Above), to_not_arr);
+    asm.emit(Mov(Rdi, Mem(at(R12, TABLE_ARGUMENTS))));
+    asm.emit(Mov(Rsi, Reg(R13)));
+    asm.refer(Call, Symbol::Function(is_drop_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_true);
+    asm.jump(Jump, to_false);
+
+    asm.bind(not_arr);
+    asm.emit(Alu(Cmp, Rax, Imm(4)));
+    asm.jump(JumpIf(Condition::BelowOrEqual), to_true);
+
+    asm.bind(lookup);
+    asm.refer(LoadAddress(Rcx), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Alu(Sub, Rax, Reg(Rcx)));
+    asm.emit(Mov(Rdi, Reg(Rax)));
+    asm.refer(Call, Symbol::Function(find_type_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_false);
+
+    asm.emit(Load(Rcx, Width::Bits32, at(Rax, 4)));
+    asm.emit(Alu(Cmp, Rcx, Imm(DROP_NEVER as i32)));
+    asm.jump(JumpIf(Condition::Equal), to_false);
+    asm.emit(Alu(Cmp, Rcx, Imm(DROP_ALWAYS as i32)));
+    asm.jump(JumpIf(Condition::Equal), to_true);
+
+    asm.bind(check_when);
+    asm.emit(Load(Rcx, Width::Bits32, at(Rax, 8)));
+    asm.refer(LoadAddress(R8), Symbol::Static(UNWIND_TABLES_ID()));
+    asm.emit(Load(R9, Width::Bits32, at(R8, 16)));
+    asm.emit(Alu(Add, R9, Reg(R8)));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rcx, 2));
+    asm.emit(Alu(Add, R9, Reg(Rcx)));
+    asm.emit(Load(Rcx, Width::Bits32, at(R9, 0)));
+    asm.emit(Alu(Add, R9, Imm(4)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 24), R9));
+    asm.emit(Store(Width::Bits64, at(Rsp, 32), Rcx));
+    asm.emit(Alu(Xor, Rbx, Reg(Rbx)));
+
+    asm.bind(loop_top);
+    asm.emit(Alu(Cmp, Rbx, Mem(at(Rsp, 32))));
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_true);
+    asm.emit(Mov(R9, Mem(at(Rsp, 24))));
+    asm.emit(Mov(Rcx, Reg(Rbx)));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rcx, 2));
+    asm.emit(Alu(Add, R9, Reg(Rcx)));
+    asm.emit(Load(Rdx, Width::Bits32, at(R9, 0)));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rdx, 3));
+    asm.emit(Alu(Add, Rdx, Reg(R12)));
+    asm.emit(Mov(Rdi, Mem(at(Rdx, TABLE_ARGUMENTS))));
+    asm.emit(Mov(Rsi, Reg(R13)));
+    asm.refer(Call, Symbol::Function(is_drop_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_false);
+    asm.emit(Alu(Add, Rbx, Imm(1)));
+    asm.jump(Jump, to_loop);
+
+    asm.bind(ret_true);
+    asm.emit(Mov(Rax, Imm(1)));
+    let done = asm.new_label();
+    asm.jump(Jump, done.label());
+
+    asm.bind(ret_false);
+    asm.emit(Alu(Xor, Rax, Reg(Rax)));
+
+    asm.bind(done);
+    asm.emit(Mov(Rbx, Mem(at(Rsp, 0))));
+    asm.emit(Mov(R12, Mem(at(Rsp, 8))));
+    asm.emit(Mov(R13, Mem(at(Rsp, 16))));
+    asm.emit(Alu(Add, Rsp, Imm(40)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn phase2_loop(lookup_id: ItemId, step_id: ItemId, abort_id: ItemId) -> Code {
+    let mut asm = Assembler::new();
+    let loop_top = asm.new_label();
+    let to_loop = loop_top.label();
+    let step_lbl = asm.new_label();
+    let to_step = step_lbl.label();
+    let take_pad = asm.new_label();
+    let to_pad = take_pad.label();
+    let abort_lbl = asm.new_label();
+    let to_abort = abort_lbl.label();
+
+    asm.emit(Mov(R12, Reg(Rdi)));
+    asm.emit(Alu(Sub, Rsp, Imm(16)));
+
+    asm.bind(loop_top);
+    asm.emit(Mov(Rdi, Mem(at(R12, CUR_RIP))));
+    asm.refer(LoadAddress(Rcx), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Alu(Sub, Rdi, Reg(Rcx)));
+    asm.refer(Call, Symbol::Function(lookup_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
+
+    asm.emit(Mov(R13, Reg(Rax)));
+    asm.emit(Load(Rcx, Width::Bits8, at(R13, 12)));
+    asm.emit(Alu(Cmp, Rcx, Imm(ACTION_CLEANUP as i32)));
+    asm.jump(JumpIf(Condition::Equal), to_pad);
+    asm.emit(Alu(Cmp, Rcx, Imm(ACTION_CATCH as i32)));
+    asm.jump(JumpIf(Condition::Equal), to_pad);
+    asm.emit(Alu(Cmp, Rcx, Imm(ACTION_ROOT_CATCH as i32)));
+    asm.jump(JumpIf(Condition::Equal), to_pad);
+    asm.emit(Alu(Cmp, Rcx, Imm(ACTION_GENERIC_PARAM_CHECK as i32)));
+    asm.jump(JumpIf(Condition::NotEqual), to_step);
+    asm.emit(Load(Rdx, Width::Bits32, at(R13, 4)));
+    asm.emit(Alu(Cmp, Rdx, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_pad);
+
+    asm.bind(step_lbl);
+    asm.refer(LoadAddress(Rsi), Symbol::Static(UNWIND_TABLES_ID()));
+    asm.emit(Load(Rdx, Width::Bits32, at(Rsi, 8)));
+    asm.emit(Alu(Add, Rsi, Reg(Rdx)));
+    asm.emit(Load(Rcx, Width::Bits32, at(R13, 8)));
+    asm.emit(Imul(Rcx, Imm(24)));
+    asm.emit(Alu(Add, Rsi, Reg(Rcx)));
+    asm.emit(Mov(Rdi, Reg(R12)));
+    asm.refer(Call, Symbol::Function(step_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
+    asm.jump(Jump, to_loop);
+
+    asm.bind(take_pad);
+    asm.emit(Load(Rax, Width::Bits32, at(R13, 4)));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
+    asm.refer(LoadAddress(Rcx), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Alu(Add, Rax, Reg(Rcx)));
+    asm.emit(Mov(Rbx, Mem(at(R12, CUR_RBX))));
+    asm.emit(Mov(R13, Mem(at(R12, CUR_R13))));
+    asm.emit(Mov(Rbp, Mem(at(R12, CUR_RBP))));
+    asm.emit(Mov(Rsp, Mem(at(R12, CUR_RSP))));
+    asm.emit(Mov(R12, Mem(at(R12, CUR_R12))));
+    asm.emit(JumpIndirect(Rax));
+
+    asm.bind(abort_lbl);
+    asm.refer(Jump, Symbol::Function(abort_id));
+    asm.finish_short()
+}
+
+fn capture_cursor(asm: &mut Assembler, dst: Register, caller_rsp: Register, caller_rip: Register) {
+    asm.emit(Store(Width::Bits64, at(dst, CUR_RIP), caller_rip));
+    asm.emit(Store(Width::Bits64, at(dst, CUR_RSP), caller_rsp));
+    asm.emit(Store(Width::Bits64, at(dst, CUR_RBP), Rbp));
+    asm.emit(Store(Width::Bits64, at(dst, CUR_RBX), Rbx));
+    asm.emit(Store(Width::Bits64, at(dst, CUR_R12), R12));
+    asm.emit(Store(Width::Bits64, at(dst, CUR_R13), R13));
+}
+
+fn raise_fn(
+    lookup_id: ItemId,
+    step_id: ItemId,
+    is_drop_id: ItemId,
+    abort_id: ItemId,
+    phase2_id: ItemId,
+) -> Code {
+    let mut asm = Assembler::new();
+    let find_slot = asm.new_label();
+    let to_find_slot = find_slot.label();
+    let found_slot = asm.new_label();
+    let to_found_slot = found_slot.label();
+    let phase1_loop = asm.new_label();
+    let to_phase1 = phase1_loop.label();
+    let check_params = asm.new_label();
+    let to_check_params = check_params.label();
+    let params_loop = asm.new_label();
+    let to_params_loop = params_loop.label();
+    let step_p1 = asm.new_label();
+    let to_step_p1 = step_p1.label();
+    let go_phase2 = asm.new_label();
+    let to_phase2 = go_phase2.label();
+    let abort_lbl = asm.new_label();
+    let to_abort = abort_lbl.label();
+
+    asm.emit(Mov(R8, Mem(at(Rsp, 0))));
+    asm.emit(Lea(R9, at(Rsp, 8)));
+    asm.emit(Alu(Sub, Rsp, Imm(152)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 136), Rdi));
+    asm.emit(Store(Width::Bits64, at(Rsp, 144), Rsi));
+    capture_cursor(&mut asm, Rsp, R9, R8);
+    asm.emit(Lea(R10, at(Rsp, 48)));
+    capture_cursor(&mut asm, R10, R9, R8);
+    asm.emit(Mov(Rbx, Reg(Rsp)));
+    asm.emit(Mov(R12, Reg(R10)));
+
+    load_tls(&mut asm, R10);
+    asm.emit(Alu(Xor, Rcx, Reg(Rcx)));
+    asm.bind(find_slot);
+    asm.emit(Alu(Cmp, Rcx, Imm(8)));
+    let overflow_lbl = asm.new_label();
+    let to_overflow = overflow_lbl.label();
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_overflow);
+    asm.emit(Mov(Rax, Reg(Rcx)));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rax, 5));
+    asm.emit(Alu(Add, Rax, Reg(R10)));
+    asm.emit(Mov(Rdx, Mem(at(Rax, TLS_POOL + SLOT_IN_USE))));
+    asm.emit(Alu(Cmp, Rdx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_found_slot);
+    asm.emit(Alu(Add, Rcx, Imm(1)));
+    asm.jump(Jump, to_find_slot);
+
+    asm.bind(found_slot);
+    asm.emit(Mov(Rdx, Mem(at(R10, TLS_DEPTH))));
+    asm.emit(Alu(Cmp, Rdx, Imm(8)));
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_overflow);
+    asm.emit(Mov(R8, Mem(at(Rsp, 136))));
+    asm.emit(Store(Width::Bits64, at(Rax, TLS_POOL + SLOT_DATA), R8));
+    asm.emit(Mov(R8, Mem(at(Rsp, 144))));
+    asm.emit(Store(Width::Bits64, at(Rax, TLS_POOL + SLOT_TABLE), R8));
+    asm.emit(Mov(R8, Imm(1)));
+    asm.emit(Store(Width::Bits64, at(Rax, TLS_POOL + SLOT_IN_USE), R8));
+    asm.emit(Mov(R8, Reg(Rdx)));
+    asm.emit(ShiftImm(ShiftOp::Shl, R8, 3));
+    asm.emit(Alu(Add, R8, Reg(R10)));
+    asm.emit(Store(Width::Bits64, at(R8, TLS_STACK), Rcx));
+    asm.emit(Alu(Add, Rdx, Imm(1)));
+    asm.emit(Store(Width::Bits64, at(R10, TLS_DEPTH), Rdx));
+    asm.emit(Mov(R8, Mem(at(R10, TLS_PANICS))));
+    asm.emit(Alu(Add, R8, Imm(1)));
+    asm.emit(Store(Width::Bits64, at(R10, TLS_PANICS), R8));
+    atomic_add_global(&mut asm, 1);
+
+    asm.bind(phase1_loop);
+    asm.emit(Mov(Rdi, Mem(at(Rbx, CUR_RIP))));
+    asm.refer(LoadAddress(Rcx), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Alu(Sub, Rdi, Reg(Rcx)));
+    asm.refer(Call, Symbol::Function(lookup_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
+    asm.emit(Mov(R13, Reg(Rax)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 128), Rax));
+    asm.emit(Load(Rcx, Width::Bits8, at(R13, 12)));
+    asm.emit(Alu(Cmp, Rcx, Imm(ACTION_CATCH as i32)));
+    asm.jump(JumpIf(Condition::Equal), to_phase2);
+    asm.emit(Alu(Cmp, Rcx, Imm(ACTION_ROOT_CATCH as i32)));
+    asm.jump(JumpIf(Condition::Equal), to_phase2);
+    asm.emit(Alu(Cmp, Rcx, Imm(ACTION_GENERIC_PARAM_CHECK as i32)));
+    asm.jump(JumpIf(Condition::Equal), to_check_params);
+    asm.jump(Jump, to_step_p1);
+
+    asm.bind(check_params);
+    asm.emit(Mov(R8, Mem(at(Rbx, CUR_RBP))));
+    asm.emit(Alu(Cmp, R8, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
+    asm.emit(Mov(R9, Mem(at(R8, -8))));
+    asm.emit(Alu(Cmp, R9, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
+    asm.emit(Store(Width::Bits64, at(Rsp, 112), R9));
+    asm.emit(Load(Rcx, Width::Bits32, at(R13, 12)));
+    asm.emit(ShiftImm(ShiftOp::Shr, Rcx, 8));
+    asm.refer(LoadAddress(R8), Symbol::Static(UNWIND_TABLES_ID()));
+    asm.emit(Load(R9, Width::Bits32, at(R8, 16)));
+    asm.emit(Alu(Add, R9, Reg(R8)));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rcx, 2));
+    asm.emit(Alu(Add, R9, Reg(Rcx)));
+    asm.emit(Load(Rcx, Width::Bits32, at(R9, 0)));
+    asm.emit(Alu(Add, R9, Imm(4)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 96), R9));
+    asm.emit(Store(Width::Bits64, at(Rsp, 104), Rcx));
+    asm.emit(Alu(Xor, Rax, Reg(Rax)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 120), Rax));
+
+    asm.bind(params_loop);
+    asm.emit(Mov(Rcx, Mem(at(Rsp, 120))));
+    asm.emit(Alu(Cmp, Rcx, Mem(at(Rsp, 104))));
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_step_p1);
+    asm.emit(Mov(R9, Mem(at(Rsp, 96))));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rcx, 2));
+    asm.emit(Alu(Add, R9, Reg(Rcx)));
+    asm.emit(Load(Rdx, Width::Bits32, at(R9, 0)));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rdx, 3));
+    asm.emit(Alu(Add, Rdx, Mem(at(Rsp, 112))));
+    asm.emit(Mov(Rdi, Mem(at(Rdx, TABLE_ARGUMENTS))));
+    asm.emit(Alu(Xor, Rsi, Reg(Rsi)));
+    asm.refer(Call, Symbol::Function(is_drop_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
+    asm.emit(Mov(Rcx, Mem(at(Rsp, 120))));
+    asm.emit(Alu(Add, Rcx, Imm(1)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 120), Rcx));
+    asm.jump(Jump, to_params_loop);
+
+    asm.bind(step_p1);
+    asm.emit(Mov(R13, Mem(at(Rsp, 128))));
+    asm.refer(LoadAddress(Rsi), Symbol::Static(UNWIND_TABLES_ID()));
+    asm.emit(Load(Rdx, Width::Bits32, at(Rsi, 8)));
+    asm.emit(Alu(Add, Rsi, Reg(Rdx)));
+    asm.emit(Load(Rcx, Width::Bits32, at(R13, 8)));
+    asm.emit(Imul(Rcx, Imm(24)));
+    asm.emit(Alu(Add, Rsi, Reg(Rcx)));
+    asm.emit(Mov(Rdi, Reg(Rbx)));
+    asm.refer(Call, Symbol::Function(step_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
+    asm.jump(Jump, to_phase1);
+
+    asm.bind(go_phase2);
+    asm.emit(Mov(Rdi, Reg(R12)));
+    asm.refer(Jump, Symbol::Function(phase2_id));
+
+    asm.bind(overflow_lbl);
+    asm.refer(Jump, Symbol::Runtime(Runtime::Overflow));
+
+    asm.bind(abort_lbl);
+    asm.refer(Jump, Symbol::Function(abort_id));
+    asm.finish_short()
+}
+
+fn resume_fn(lookup_id: ItemId, step_id: ItemId, abort_id: ItemId, phase2_id: ItemId) -> Code {
+    let mut asm = Assembler::new();
+    let abort_lbl = asm.new_label();
+    let to_abort = abort_lbl.label();
+
+    asm.emit(Mov(R8, Mem(at(Rsp, 0))));
+    asm.emit(Lea(R9, at(Rsp, 8)));
+    asm.emit(Alu(Sub, Rsp, Imm(56)));
+    capture_cursor(&mut asm, Rsp, R9, R8);
+    asm.emit(Mov(R12, Reg(Rsp)));
+
+    asm.emit(Mov(Rdi, Mem(at(R12, CUR_RIP))));
+    asm.refer(LoadAddress(Rcx), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Alu(Sub, Rdi, Reg(Rcx)));
+    asm.refer(Call, Symbol::Function(lookup_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
+
+    asm.emit(Load(Rcx, Width::Bits8, at(Rax, 12)));
+    asm.emit(Alu(Cmp, Rcx, Imm(ACTION_RESUME as i32)));
+    asm.jump(JumpIf(Condition::NotEqual), to_abort);
+
+    asm.refer(LoadAddress(Rsi), Symbol::Static(UNWIND_TABLES_ID()));
+    asm.emit(Load(Rdx, Width::Bits32, at(Rsi, 8)));
+    asm.emit(Alu(Add, Rsi, Reg(Rdx)));
+    asm.emit(Load(Rcx, Width::Bits32, at(Rax, 8)));
+    asm.emit(Imul(Rcx, Imm(24)));
+    asm.emit(Alu(Add, Rsi, Reg(Rcx)));
+    asm.emit(Mov(Rdi, Reg(R12)));
+    asm.refer(Call, Symbol::Function(step_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
+
+    asm.emit(Mov(Rdi, Reg(R12)));
+    asm.refer(Jump, Symbol::Function(phase2_id));
+
+    asm.bind(abort_lbl);
+    asm.refer(Jump, Symbol::Function(abort_id));
+    asm.finish_short()
+}
+
+fn catch_fn() -> Code {
+    let mut asm = Assembler::new();
+    let bad = asm.new_label();
+    let to_bad = bad.label();
+
+    load_tls(&mut asm, R8);
+    asm.emit(Mov(Rcx, Mem(at(R8, TLS_DEPTH))));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_bad);
+    asm.emit(Alu(Sub, Rcx, Imm(1)));
+    asm.emit(Store(Width::Bits64, at(R8, TLS_DEPTH), Rcx));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rcx, 3));
+    asm.emit(Alu(Add, Rcx, Reg(R8)));
+    asm.emit(Mov(Rdx, Mem(at(Rcx, TLS_STACK))));
+    asm.emit(Mov(R9, Mem(at(R8, TLS_PANICS))));
+    asm.emit(Alu(Sub, R9, Imm(1)));
+    asm.emit(Store(Width::Bits64, at(R8, TLS_PANICS), R9));
+    atomic_add_global(&mut asm, -1);
+    asm.emit(Mov(R9, Mem(at(R8, TLS_CAUGHT))));
+    asm.emit(Alu(Cmp, R9, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_bad);
+    asm.emit(Lea(Rdx, at(Rdx, 1)));
+    asm.emit(Store(Width::Bits64, at(R8, TLS_CAUGHT), Rdx));
+    asm.emit(Ret);
+
+    asm.bind(bad);
+    asm.emit(Ud2);
+    asm.finish_short()
+}
+
+fn catch_discard_fn() -> Code {
+    let mut asm = Assembler::new();
+    let bad = asm.new_label();
+    let to_bad = bad.label();
+
+    load_tls(&mut asm, R8);
+    asm.emit(Mov(Rcx, Mem(at(R8, TLS_DEPTH))));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_bad);
+    asm.emit(Alu(Sub, Rcx, Imm(1)));
+    asm.emit(Store(Width::Bits64, at(R8, TLS_DEPTH), Rcx));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rcx, 3));
+    asm.emit(Alu(Add, Rcx, Reg(R8)));
+    asm.emit(Mov(Rdx, Mem(at(Rcx, TLS_STACK))));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rdx, 5));
+    asm.emit(Alu(Add, Rdx, Reg(R8)));
+    asm.emit(Alu(Xor, Rax, Reg(Rax)));
+    asm.emit(Store(Width::Bits64, at(Rdx, TLS_POOL + SLOT_IN_USE), Rax));
+    asm.emit(Mov(R9, Mem(at(R8, TLS_PANICS))));
+    asm.emit(Alu(Sub, R9, Imm(1)));
+    asm.emit(Store(Width::Bits64, at(R8, TLS_PANICS), R9));
+    atomic_add_global(&mut asm, -1);
+    asm.emit(Ret);
+
+    asm.bind(bad);
+    asm.emit(Ud2);
+    asm.finish_short()
+}
+
+fn caught_fn() -> Code {
+    let mut asm = Assembler::new();
+    let bad = asm.new_label();
+    let to_bad = bad.label();
+
+    load_tls(&mut asm, R8);
+    asm.emit(Mov(Rcx, Mem(at(R8, TLS_CAUGHT))));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_bad);
+    asm.emit(Alu(Sub, Rcx, Imm(1)));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rcx, 5));
+    asm.emit(Alu(Add, Rcx, Reg(R8)));
+    asm.emit(Mov(Rax, Mem(at(Rcx, TLS_POOL + SLOT_DATA))));
+    asm.emit(Mov(Rdx, Mem(at(Rcx, TLS_POOL + SLOT_TABLE))));
+    asm.emit(Alu(Xor, R9, Reg(R9)));
+    asm.emit(Store(Width::Bits64, at(Rcx, TLS_POOL + SLOT_IN_USE), R9));
+    asm.emit(Store(Width::Bits64, at(R8, TLS_CAUGHT), R9));
+    asm.emit(Ret);
+
+    asm.bind(bad);
+    asm.emit(Ud2);
+    asm.finish_short()
+}
+
+fn unwinding_fn() -> Code {
+    let mut asm = Assembler::new();
+    let zero = asm.new_label();
+    let to_zero = zero.label();
+
+    asm.refer(LoadAddress(R8), Symbol::Static(PANICS_IN_FLIGHT_ID()));
+    asm.emit(Mov(Rax, Mem(at(R8, 0))));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_zero);
+    load_tls(&mut asm, R8);
+    asm.emit(Mov(Rax, Mem(at(R8, TLS_PANICS))));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.emit(Set(Condition::NotEqual, Rax));
+    asm.emit(Alu(And, Rax, Imm(1)));
+    asm.emit(Ret);
+
+    asm.bind(zero);
+    asm.emit(Alu(Xor, Rax, Reg(Rax)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn call_table_intern() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Alu(Sub, Rsp, Imm(TABLE_SCRATCH_BYTES)));
+    asm.emit(Mov(R11, Reg(Rsp)));
+    asm.emit(Alu(Xor, Rax, Reg(Rax)));
+    asm.emit(Store(Width::Bits64, at(R11, 20 * 8), Rax));
+    asm.emit(Store(Width::Bits64, at(R11, 21 * 8), Rsi));
+    asm.emit(Store(Width::Bits64, at(R11, 22 * 8), Rdx));
+    asm.emit(Store(Width::Bits64, at(R11, 23 * 8), Rax));
+    asm.emit(Store(Width::Bits64, at(R11, 24 * 8), Rax));
+    asm.emit(Store(Width::Bits64, at(R11, 25 * 8), Rax));
+    asm.emit(Store(Width::Bits64, at(Rsp, -16), Rdi));
+    asm.emit(Store(Width::Bits64, at(Rsp, -24), Rdx));
+    asm.emit(Store(Width::Bits64, at(Rsp, -32), Rax));
+    asm.emit(Alu(Xor, Rdx, Reg(Rdx)));
+    asm.refer(Call, Symbol::Runtime(Runtime::Table(TABLE_INTERN_INDEX)));
+    asm.emit(Alu(Add, Rsp, Imm(TABLE_SCRATCH_BYTES)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn call_table_method_entry() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Alu(Sub, Rsp, Imm(TABLE_SCRATCH_BYTES)));
+    asm.emit(Mov(R11, Reg(Rsp)));
+    asm.emit(Alu(Xor, Rax, Reg(Rax)));
+    asm.emit(Store(Width::Bits64, at(Rsp, -16), Rdi));
+    asm.emit(Store(Width::Bits64, at(Rsp, -24), Rax));
+    asm.emit(Store(Width::Bits64, at(Rsp, -32), Rax));
+    asm.emit(Store(Width::Bits64, at(Rsp, -40), Rax));
+    asm.emit(Store(Width::Bits64, at(Rsp, -48), Rax));
+    asm.emit(Alu(Xor, Rdx, Reg(Rdx)));
+    asm.refer(Call, Symbol::Runtime(Runtime::Table(TABLE_METHOD_ENTRY_INDEX)));
+    asm.emit(Alu(Add, Rsp, Imm(TABLE_SCRATCH_BYTES)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn build_drop_witness(find_type_id: ItemId, intern_id: ItemId, witness_id: ItemId) -> Code {
+    let mut asm = Assembler::new();
+    let fail = asm.new_label();
+    let to_fail = fail.label();
+    let done = asm.new_label();
+    let to_done = done.label();
+    let not_const = asm.new_label();
+    let to_not_const = not_const.label();
+    let not_arr = asm.new_label();
+    let to_not_arr = not_arr.label();
+    let named = asm.new_label();
+    let to_named = named.label();
+    let loop_top = asm.new_label();
+    let to_loop = loop_top.label();
+    let store_part = asm.new_label();
+    let to_store = store_part.label();
+    let do_intern = asm.new_label();
+    let to_intern = do_intern.label();
+
+    asm.emit(Alu(Sub, Rsp, Imm(200)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 0), Rbx));
+    asm.emit(Store(Width::Bits64, at(Rsp, 8), R12));
+    asm.emit(Store(Width::Bits64, at(Rsp, 16), R13));
+    asm.emit(Store(Width::Bits64, at(Rsp, 24), Rbp));
+
+    asm.emit(Alu(Cmp, Rsi, Imm(64)));
+    asm.jump(JumpIf(Condition::Above), to_fail);
+    asm.emit(Mov(R12, Reg(Rdi)));
+    asm.emit(Lea(R13, at(Rsi, 1)));
+    load_head_masked(&mut asm, Rax, R12, Rcx);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_not_const);
+
+    asm.emit(Load(Rcx, Width::Bits8, at(R12, TABLE_FLAGS)));
+    asm.emit(Alu(And, Rcx, Imm(TABLE_FLAG_SCALAR)));
+    let copy_witness = asm.new_label();
+    let to_copy = copy_witness.label();
+    asm.jump(JumpIf(Condition::NotEqual), to_copy);
+    asm.emit(Mov(Rax, Reg(R12)));
+    asm.emit(Alu(Sub, Rax, Mem(at(R12, 8))));
+    asm.jump(Jump, to_named);
+
+    asm.bind(copy_witness);
+    asm.refer(LoadAddress(R8), Symbol::Static(UNWIND_TABLES_ID()));
+    asm.emit(Load(Rcx, Width::Bits32, at(R8, 40)));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_fail);
+    asm.refer(LoadAddress(R9), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Alu(Add, Rcx, Reg(R9)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 64), R12));
+    asm.emit(Mov(Rdi, Reg(Rcx)));
+    asm.emit(Lea(Rsi, at(Rsp, 64)));
+    asm.emit(Mov(Rdx, Imm(1)));
+    asm.refer(Call, Symbol::Function(intern_id));
+    asm.jump(Jump, to_done);
+
+    asm.bind(not_const);
+    asm.emit(Alu(Cmp, Rax, Imm(1)));
+    asm.jump(JumpIf(Condition::NotEqual), to_not_arr);
+    asm.refer(LoadAddress(R8), Symbol::Static(UNWIND_TABLES_ID()));
+    asm.emit(Load(Rcx, Width::Bits32, at(R8, 44)));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_fail);
+    asm.refer(LoadAddress(R9), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Alu(Add, Rcx, Reg(R9)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 32), Rcx));
+    asm.emit(Mov(Rdi, Mem(at(R12, TABLE_ARGUMENTS))));
+    asm.emit(Mov(Rsi, Reg(R13)));
+    asm.refer(Call, Symbol::Function(witness_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_fail);
+    asm.emit(Mov(Rcx, Mem(at(R12, TABLE_ARGUMENTS))));
+    asm.emit(Store(Width::Bits64, at(Rsp, 64), Rcx));
+    asm.emit(Mov(Rcx, Mem(at(R12, TABLE_ARGUMENTS + 8))));
+    asm.emit(Store(Width::Bits64, at(Rsp, 72), Rcx));
+    asm.emit(Store(Width::Bits64, at(Rsp, 80), Rax));
+    asm.emit(Mov(Rdi, Mem(at(Rsp, 32))));
+    asm.emit(Lea(Rsi, at(Rsp, 64)));
+    asm.emit(Mov(Rdx, Imm(3)));
+    asm.refer(Call, Symbol::Function(intern_id));
+    asm.jump(Jump, to_done);
+
+    asm.bind(not_arr);
+    asm.emit(Alu(Cmp, Rax, Imm(4)));
+    asm.jump(JumpIf(Condition::BelowOrEqual), to_fail);
+
+    asm.bind(named);
+    asm.refer(LoadAddress(Rcx), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Alu(Sub, Rax, Reg(Rcx)));
+    asm.emit(Mov(Rdi, Reg(Rax)));
+    asm.refer(Call, Symbol::Function(find_type_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_fail);
+
+    asm.emit(Load(Rcx, Width::Bits32, at(Rax, 12)));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_fail);
+    asm.refer(LoadAddress(R9), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Alu(Add, Rcx, Reg(R9)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 32), Rcx));
+
+    asm.emit(Load(Rdx, Width::Bits32, at(Rax, 24)));
+    asm.emit(Alu(Cmp, Rdx, Imm(16)));
+    asm.jump(JumpIf(Condition::Above), to_fail);
+    asm.emit(Store(Width::Bits64, at(Rsp, 40), Rdx));
+    asm.emit(Load(Rcx, Width::Bits32, at(Rax, 20)));
+    asm.refer(LoadAddress(R8), Symbol::Static(UNWIND_TABLES_ID()));
+    asm.emit(Load(R9, Width::Bits32, at(R8, 32)));
+    asm.emit(Alu(Add, R9, Reg(R8)));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rcx, 2));
+    asm.emit(Alu(Add, R9, Reg(Rcx)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 48), R9));
+    asm.emit(Alu(Xor, Rbx, Reg(Rbx)));
+
+    asm.bind(loop_top);
+    asm.emit(Alu(Cmp, Rbx, Mem(at(Rsp, 40))));
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_intern);
+    asm.emit(Mov(R9, Mem(at(Rsp, 48))));
+    asm.emit(Mov(Rcx, Reg(Rbx)));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rcx, 2));
+    asm.emit(Alu(Add, R9, Reg(Rcx)));
+    asm.emit(Load(Rdx, Width::Bits32, at(R9, 0)));
+    asm.emit(Mov(Rbp, Reg(Rdx)));
+    asm.emit(MovAbs(R8, 0x7FFF_FFFF));
+    asm.emit(Alu(And, Rdx, Reg(R8)));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rdx, 3));
+    asm.emit(Alu(Add, Rdx, Reg(R12)));
+    asm.emit(Mov(Rax, Mem(at(Rdx, TABLE_ARGUMENTS))));
+    asm.emit(ShiftImm(ShiftOp::Shr, Rbp, 31));
+    asm.emit(Alu(Cmp, Rbp, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_store);
+
+    asm.emit(Mov(Rdi, Reg(Rax)));
+    asm.emit(Mov(Rsi, Reg(R13)));
+    asm.refer(Call, Symbol::Function(witness_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_fail);
+
+    asm.bind(store_part);
+    asm.emit(Mov(Rcx, Reg(Rbx)));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rcx, 3));
+    asm.emit(Alu(Add, Rcx, Reg(Rsp)));
+    asm.emit(Store(Width::Bits64, at(Rcx, 64), Rax));
+    asm.emit(Alu(Add, Rbx, Imm(1)));
+    asm.jump(Jump, to_loop);
+
+    asm.bind(do_intern);
+    asm.emit(Mov(Rdi, Mem(at(Rsp, 32))));
+    asm.emit(Lea(Rsi, at(Rsp, 64)));
+    asm.emit(Mov(Rdx, Mem(at(Rsp, 40))));
+    asm.refer(Call, Symbol::Function(intern_id));
+    asm.jump(Jump, to_done);
+
+    asm.bind(fail);
+    asm.emit(Alu(Xor, Rax, Reg(Rax)));
+
+    asm.bind(done);
+    asm.emit(Mov(Rbx, Mem(at(Rsp, 0))));
+    asm.emit(Mov(R12, Mem(at(Rsp, 8))));
+    asm.emit(Mov(R13, Mem(at(Rsp, 16))));
+    asm.emit(Mov(Rbp, Mem(at(Rsp, 24))));
+    asm.emit(Alu(Add, Rsp, Imm(200)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn drop_by_table(
+    find_type_id: ItemId,
+    is_drop_id: ItemId,
+    witness_id: ItemId,
+    method_entry_id: ItemId,
+    drop_tbl_id: ItemId,
+) -> Code {
+    let mut asm = Assembler::new();
+    let done = asm.new_label();
+    let to_done = done.label();
+    let not_const = asm.new_label();
+    let to_not_const = not_const.label();
+    let not_arr = asm.new_label();
+    let to_not_arr = not_arr.label();
+    let arr_loop = asm.new_label();
+    let to_arr_loop = arr_loop.label();
+    let named = asm.new_label();
+    let to_named = named.label();
+    let check_droppable = asm.new_label();
+    let to_check_drop = check_droppable.label();
+    let use_generic = asm.new_label();
+    let to_generic = use_generic.label();
+    let trap = asm.new_label();
+    let to_trap = trap.label();
+
+    asm.emit(Alu(Sub, Rsp, Imm(56)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 0), Rbx));
+    asm.emit(Store(Width::Bits64, at(Rsp, 8), R12));
+    asm.emit(Store(Width::Bits64, at(Rsp, 16), R13));
+    asm.emit(Store(Width::Bits64, at(Rsp, 24), Rbp));
+
+    asm.emit(Mov(R12, Reg(Rdi)));
+    asm.emit(Mov(R13, Reg(Rsi)));
+    asm.emit(Mov(Rbp, Reg(Rdx)));
+    asm.emit(Alu(Cmp, Rbp, Imm(64)));
+    asm.jump(JumpIf(Condition::Above), to_check_drop);
+
+    load_head_masked(&mut asm, Rax, R12, Rcx);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_not_const);
+    asm.emit(Load(Rcx, Width::Bits8, at(R12, TABLE_FLAGS)));
+    asm.emit(Alu(And, Rcx, Imm(TABLE_FLAG_SCALAR)));
+    asm.jump(JumpIf(Condition::NotEqual), to_done);
+    asm.emit(Mov(Rax, Reg(R12)));
+    asm.emit(Alu(Sub, Rax, Mem(at(R12, 8))));
+    asm.jump(Jump, to_named);
+
+    asm.bind(not_const);
+    asm.emit(Alu(Cmp, Rax, Imm(1)));
+    asm.jump(JumpIf(Condition::NotEqual), to_not_arr);
+    asm.emit(Mov(R8, Mem(at(R12, TABLE_ARGUMENTS))));
+    asm.emit(Mov(R9, Mem(at(R12, TABLE_ARGUMENTS + 8))));
+    asm.emit(Mov(Rcx, Mem(at(R9, TABLE_ARGUMENTS))));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Store(Width::Bits64, at(Rsp, 32), R8));
+    asm.emit(Store(Width::Bits64, at(Rsp, 40), Rcx));
+    asm.emit(Mov(Rdx, Mem(at(R8, TABLE_SIZE))));
+    asm.emit(Store(Width::Bits64, at(Rsp, 48), Rdx));
+    asm.emit(Alu(Xor, Rbx, Reg(Rbx)));
+    asm.emit(Lea(Rbp, at(Rbp, 1)));
+    asm.bind(arr_loop);
+    asm.emit(Alu(Cmp, Rbx, Mem(at(Rsp, 40))));
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_done);
+    asm.emit(Mov(Rdi, Mem(at(Rsp, 32))));
+    asm.emit(Mov(Rsi, Reg(R13)));
+    asm.emit(Mov(Rdx, Reg(Rbp)));
+    asm.refer(Call, Symbol::Function(drop_tbl_id));
+    asm.emit(Alu(Add, R13, Mem(at(Rsp, 48))));
+    asm.emit(Alu(Add, Rbx, Imm(1)));
+    asm.jump(Jump, to_arr_loop);
+
+    asm.bind(not_arr);
+    asm.emit(Alu(Cmp, Rax, Imm(4)));
+    asm.jump(JumpIf(Condition::BelowOrEqual), to_done);
+
+    asm.bind(named);
+    asm.refer(LoadAddress(Rcx), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Alu(Sub, Rax, Reg(Rcx)));
+    asm.emit(Mov(Rdi, Reg(Rax)));
+    asm.refer(Call, Symbol::Function(find_type_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_trap);
+
+    asm.emit(Mov(Rbx, Reg(Rax)));
+    asm.emit(Load(Rcx, Width::Bits32, at(Rbx, 16)));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_generic);
+    asm.refer(LoadAddress(R8), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Alu(Add, Rcx, Reg(R8)));
+    asm.emit(Mov(Rdi, Reg(R13)));
+    asm.emit(CallIndirect(Rcx));
+    asm.jump(Jump, to_done);
+
+    asm.bind(use_generic);
+    asm.emit(Load(Rcx, Width::Bits32, at(Rbx, 12)));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_check_drop);
+    asm.emit(Mov(Rdi, Reg(R12)));
+    asm.emit(Mov(Rsi, Reg(Rbp)));
+    asm.refer(Call, Symbol::Function(witness_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_check_drop);
+    asm.emit(Mov(Rdi, Reg(Rax)));
+    asm.refer(Call, Symbol::Function(method_entry_id));
+    asm.emit(Mov(R10, Reg(Rax)));
+    asm.emit(Mov(Rdi, Reg(R13)));
+    asm.emit(Mov(Rax, Mem(at(R10, TABLE_CODE))));
+    asm.emit(CallIndirect(Rax));
+    asm.jump(Jump, to_done);
+
+    asm.bind(check_droppable);
+    asm.emit(Mov(Rdi, Reg(R12)));
+    asm.emit(Alu(Xor, Rsi, Reg(Rsi)));
+    asm.refer(Call, Symbol::Function(is_drop_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_done);
+
+    asm.bind(trap);
+    asm.emit(Ud2);
+
+    asm.bind(done);
+    asm.emit(Mov(Rbx, Mem(at(Rsp, 0))));
+    asm.emit(Mov(R12, Mem(at(Rsp, 8))));
+    asm.emit(Mov(R13, Mem(at(Rsp, 16))));
+    asm.emit(Mov(Rbp, Mem(at(Rsp, 24))));
+    asm.emit(Alu(Add, Rsp, Imm(56)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn in_tail_drop_fn(drop_tbl_id: ItemId) -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rsi, Reg(Rdi)));
+    asm.emit(Mov(Rdi, Mem(at(R10, TABLE_ARGUMENTS))));
+    asm.emit(Alu(Xor, Rdx, Reg(Rdx)));
+    asm.refer(Jump, Symbol::Function(drop_tbl_id));
+    asm.finish_short()
+}
+
+fn root_fn(main: Symbol) -> (Code, LocalSite) {
+    let mut asm = Assembler::new();
+    let pad = asm.new_label();
+    let to_pad = pad.label();
+    let _ = to_pad;
+
+    asm.emit(Store(Width::Bits64, at(Rsp, -8), Rbp));
+    asm.emit(Lea(Rbp, at(Rsp, -8)));
+    asm.emit(Lea(Rsp, at(Rbp, -16)));
+    asm.refer(Call, main);
+    let call_ret_off = asm.offset();
+    asm.emit(Lea(Rsp, at(Rbp, 8)));
+    asm.emit(Mov(Rbp, Mem(at(Rbp, 0))));
+    asm.emit(Ret);
+
+    asm.bind(pad);
+    let pad_off = asm.offset();
+    asm.refer(Call, Symbol::Function(UNWIND_CATCH_DISCARD_RT_ID()));
+    asm.emit(Mov(Rax, Imm(PANIC_IN_MAIN as i32)));
+    asm.emit(Lea(Rsp, at(Rbp, 8)));
+    asm.emit(Mov(Rbp, Mem(at(Rbp, 0))));
+    asm.emit(Ret);
+
+    let site = LocalSite {
+        symbol: Symbol::Function(UNWIND_ROOT_ID()),
+        call_ret_off,
+        pad_off,
+        frame_desc: FrameDesc::baseline(),
+        action: ACTION_ROOT_CATCH,
+        params: Vec::new(),
+    };
+    (asm.finish_short(), site)
+}

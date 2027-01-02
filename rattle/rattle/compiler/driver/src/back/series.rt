@@ -75,6 +75,74 @@ fn compile_all(
     Some(all)
 }
 
+pub fn code_unwinding(
+    session: &Session,
+    batches: &[Arc<Checked>],
+    facts: &unwind::UnwindFacts,
+    in_tail_drop_fn: Option<ItemId>,
+    pool: &Pool,
+) -> (Vec<Arc<Compiled>>, Vec<unwind::LocalSite>, Vec<(ItemId, ItemId)>) {
+    let mut scratch = session.passes.scratches.take();
+    let (mut all, mut outside) = (Vec::with_capacity(batches.len()), Outside::new());
+    let mut all_sites = Vec::new();
+    let mut all_methods = Vec::new();
+    let mut all_failures = Vec::new();
+    'code: for batch in batches {
+        let mut definitions = codegen::Definitions::new();
+        let built = &mut Built { session, batch };
+        let outcome = codegen::compile_unwinding(
+            &batch.items(),
+            &batch.callees,
+            built,
+            facts,
+            in_tail_drop_fn,
+            &mut scratch.codegen,
+            &mut definitions,
+        );
+        let failures = match outcome {
+            Ok((refused, mut sites, mut methods)) => {
+                all_sites.append(&mut sites);
+                all_methods.append(&mut methods);
+                let mut f = Vec::new();
+                for (position, refusal) in refused {
+                    let error = match refusal {
+                        codegen::Refusal::LargeType => crate::error::Error::TypeTooLarge,
+                        other => crate::error::Error::Refused(other),
+                    };
+                    f.push(crate::error::Failure::at_item(batch.parts[position].id, error));
+                }
+                f
+            }
+            Err(Missing(id)) => {
+                let name = crate::checked::name_of(
+                    session.passes.scope.definitions.items(),
+                    &[],
+                    id,
+                );
+                vec![crate::error::Failure::at_item(
+                    batch.parts[0].id,
+                    crate::error::Error::Undeclared(name),
+                )]
+            }
+        };
+        let (functions, declarations) = definitions.into_parts();
+        let symbols = outside.of_batch(&session.passes, &batch.unit, [&functions, &declarations]);
+        all_failures.extend_from_slice(&failures);
+        all.push(Arc::new(Compiled {
+            functions: object::Batch::new(functions),
+            declarations: object::Batch::new(declarations),
+            outside: symbols,
+            failures,
+            layouts: Vec::new(),
+            headers: Vec::new(),
+        }));
+    }
+    let _ = all_failures;
+    session.passes.scratches.give_back(scratch);
+    let _ = pool;
+    (all, all_sites, all_methods)
+}
+
 /// The layouts and headers that the session has built.
 #[derive(Drop)]
 struct Built<'a> {

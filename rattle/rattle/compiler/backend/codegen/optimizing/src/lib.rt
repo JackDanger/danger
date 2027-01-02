@@ -20,8 +20,9 @@ use layout::Layouts;
 use limits::MAX_OFFSET;
 use mir::Function;
 pub use o3_pipeline::{Options, Tables};
-use object::{Code, Relocation};
+use object::{Code, Relocation, Symbol};
 use to_mid::Lowered;
+use unwind::{ACTION_PASS_THROUGH, FrameDesc, LocalSite};
 use x64_backend::{Compiled, Signatures};
 
 /// Why a function is left to the one-pass backend.
@@ -41,6 +42,76 @@ pub fn take_counts(tables: &mut Tables, shape: u32, counts: &[u8], marks: &[u16]
     ensures { Ready_ tables.new }
 {
     o3_pipeline::take_counts(tables, shape, counts, marks);
+}
+
+pub fn compile_unwinding<'a>(
+    id: ItemId,
+    function: &'a Function<'a>,
+    layouts: &'a Layouts<'a>,
+    signatures: &'a Signatures<'a>,
+    options: Options,
+    tables: &mut Tables,
+    emit_sites: bool,
+    has_unwound: bool,
+) -> Result<(Compiled, Vec<LocalSite>), Declined> {
+    if function.generics.parameter_count == 0 && !x64_backend::can_start(function, layouts) {
+        return Err(Declined::CannotStart);
+    }
+
+    let lowered = to_mid::lower(id, function, layouts, signatures);
+    let Lowered {
+        graph,
+        wrapper,
+        slots,
+        refused_plan,
+    } = match lowered {
+        Ok(lowered) => lowered,
+        Err(reason) => return Err(Declined::Lowering(reason)),
+    };
+
+    o3_pipeline::note_plan(tables, refused_plan);
+    let (body, mut sites) =
+        match o3_pipeline::optimize_unwinding(id, &graph, options, tables, emit_sites, has_unwound) {
+            Ok(pair) => pair,
+            Err(reason) => return Err(Declined::Optimizing(reason)),
+        };
+    if wrapper.bytes().len() + body.bytes().len() > MAX_OFFSET as usize {
+        return Err(Declined::LargeCode);
+    }
+    let start = wrapper.bytes().len() as u32;
+    if start > 0 {
+        for site in &mut sites {
+            site.call_ret_off = site.call_ret_off.saturating_add(start);
+            if site.pad_off != 0 {
+                site.pad_off = site.pad_off.saturating_add(start);
+            }
+        }
+        if emit_sites {
+            let wbytes = wrapper.bytes();
+            let mut end = wbytes.len();
+            while end > 0 && wbytes[end - 1] == 0xc3 {
+                end -= 1;
+            }
+            const CLOSE_FRAME: [u8; 8] = [0x48, 0x8d, 0x65, 0x08, 0x48, 0x8b, 0x6d, 0x00];
+            if end >= 13
+                && wbytes[end - 8..end] == CLOSE_FRAME
+                && wbytes[end - 13] == 0xe8
+            {
+                sites.push(LocalSite {
+                    symbol: Symbol::Function(id),
+                    call_ret_off: (end - 8) as u32,
+                    pad_off: 0,
+                    frame_desc: FrameDesc::baseline(),
+                    action: ACTION_PASS_THROUGH,
+                    params: Vec::new(),
+                });
+            } else {
+                return Err(Declined::CannotStart);
+            }
+        }
+    }
+    let code = join(&wrapper, body);
+    Ok((Compiled { code, slots }, sites))
 }
 
 /// Stands in for `x64_backend::compile`.

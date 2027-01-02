@@ -245,18 +245,43 @@ fn references_path(arguments: &Arguments<'_>) -> String {
 #[unconfined]
 pub fn object(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
     let (mut session, used) = open_for_linking(arguments, pool)?;
-    // The versions cover every impl.
-    session.omit_unused_impls();
-    let mut outcome = session.object(pool);
-    for _ in 0..64 {
-        if outcome.is_err()
-            && proc_macro::resolve_missing_refs(&mut session, &arguments.proc_macros)?
-        {
-            outcome = session.object(pool);
-            continue;
+    let outcome = if arguments.unwinds {
+        let mut check_out = session.check(pool);
+        for _ in 0..64 {
+            if check_out.is_err()
+                && proc_macro::resolve_missing_refs(&mut session, &arguments.proc_macros)?
+            {
+                check_out = session.check(pool);
+                continue;
+            }
+            break;
         }
-        break;
-    }
+        check_layouts(arguments, &session)?;
+        if let Err(errors) = check_out {
+            return Err(render::errors(&session, &errors));
+        }
+        let refused = session.unwinds_refusals();
+        if !refused.is_empty() {
+            return Err(refused.join("\n"));
+        }
+        let is_library = has_name(&arguments.library_crates, arguments.crate_name);
+        let facts = session.unwind_facts(is_library);
+        session.object_unwinding(pool, &facts, arguments.unwind_as_rust)
+    } else {
+        // The versions cover every impl.
+        session.omit_unused_impls();
+        let mut outcome = session.object(pool);
+        for _ in 0..64 {
+            if outcome.is_err()
+                && proc_macro::resolve_missing_refs(&mut session, &arguments.proc_macros)?
+            {
+                outcome = session.object(pool);
+                continue;
+            }
+            break;
+        }
+        outcome
+    };
     check_layouts(arguments, &session)?;
     let object = outcome.map_err(|errors| render::errors(&session, &errors))?;
     let outcome = with_own_versions(&mut session, used, pool);
@@ -340,19 +365,46 @@ pub fn arm64_link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> 
         CrateType::Cdylib => arm64_macos::Arm64OutputKind::SharedLib,
         CrateType::Staticlib => arm64_macos::Arm64OutputKind::StaticLib,
     };
-    let image = arm64_macos::compile_with_options(
-        os,
-        cpu,
-        output_kind,
-        &units,
-        &units,
-        &[],
-        arguments.crate_name,
-        &arguments.images,
-        arguments.dynamic_linker,
-        effective_soname(arguments),
-        limits,
-    )?;
+    let image = if arguments.unwinds {
+        let mut texts = Vec::with_capacity(arguments.inputs.len());
+        let mut crate_unwinds = Vec::with_capacity(arguments.inputs.len());
+        for path in &arguments.inputs {
+            let text = disk::read_unwind_or_abort(&format!("{path}.unwind"))?;
+            crate_unwinds.push(!text.trim_start().starts_with("mode abort"));
+            texts.push(text);
+        }
+        let facts = unwind::UnwindFacts::parse_crates(&texts, arguments.unwind_as_rust)
+            .map_err(|e| format!("error: {e}"))?;
+        arm64_macos::compile_with_options_unwinding(
+            os,
+            cpu,
+            output_kind,
+            &units,
+            &units,
+            &[],
+            arguments.crate_name,
+            &arguments.images,
+            arguments.dynamic_linker,
+            effective_soname(arguments),
+            limits,
+            &facts,
+            &crate_unwinds,
+        )?
+    } else {
+        arm64_macos::compile_with_options(
+            os,
+            cpu,
+            output_kind,
+            &units,
+            &units,
+            &[],
+            arguments.crate_name,
+            &arguments.images,
+            arguments.dynamic_linker,
+            effective_soname(arguments),
+            limits,
+        )?
+    };
     let outcome = if matches!(arguments.crate_type, CrateType::Staticlib) {
         disk::write(arguments.output, &image)
     } else {
@@ -381,8 +433,13 @@ pub fn link_inputs(
     check_needs_no_image(&stored::load_crossings(&inputs, pool)?)?;
 
     let main = ItemId::root(arguments.crate_name).child("main");
-    let needed = stored::load_reached(&inputs, main, pool)?;
-    parallel::leave(pool, inputs);
+    let needed = if arguments.unwinds {
+        stored::load_whole(inputs, pool)?
+    } else {
+        let reached = stored::load_reached(&inputs, main, pool)?;
+        parallel::leave(pool, inputs);
+        reached
+    };
 
     let (limits, config) = (arguments.limits, arguments.runtime());
     let program = codegen::link_program(needed, arguments.crate_name, limits, config, pool).map_err(
@@ -448,7 +505,11 @@ pub fn link_objects(
     needs_no_image?;
 
     let main = ItemId::root(arguments.crate_name).child("main");
-    let needed = pruned(objects, vec![main], pool);
+    let needed = if arguments.unwinds {
+        objects
+    } else {
+        pruned(objects, vec![main], pool)
+    };
     let (limits, config) = (arguments.limits, arguments.runtime());
     let program = codegen::link_program(needed, arguments.crate_name, limits, config, pool).map_err(
         |error| link_error(arguments, &error),

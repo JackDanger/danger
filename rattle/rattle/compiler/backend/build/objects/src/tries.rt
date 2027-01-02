@@ -34,14 +34,36 @@ pub fn compile<'a>(
     goal: Goal,
     library: &'a Library<'a, 'a>,
     roots: &[ItemId],
+    policy: Policy,
+    pool: &Pool,
+) -> Result<Compiled, BuildError>
+    requires { AllAre (IsOwn library.now) roots.now }
+{
+    compile_with_unwind(goal, library, roots, policy, None, Vec::new(), pool)
+}
+
+pub fn compile_with_unwind<'a>(
+    goal: Goal,
+    library: &'a Library<'a, 'a>,
+    roots: &[ItemId],
     mut policy: Policy,
+    unwind: Option<crate::emitter::UnwindContext<'a>>,
+    drop_impl_methods: Vec<(ItemId, ItemId)>,
     pool: &Pool,
 ) -> Result<Compiled, BuildError>
     requires { AllAre (IsOwn library.now) roots.now }
 {
     let mut retries = Vec::new();
     loop {
-        match attempt_in_order(goal, library, roots, policy, pool) {
+        match attempt_in_order(
+            goal,
+            library,
+            roots,
+            policy,
+            unwind,
+            &drop_impl_methods,
+            pool,
+        ) {
             Ok(mut compiled) => {
                 compiled.retries = retries;
                 return Ok(compiled);
@@ -81,16 +103,36 @@ fn attempt_in_order<'a>(
     library: &'a Library<'a, 'a>,
     roots: &[ItemId],
     policy: Policy,
+    unwind: Option<crate::emitter::UnwindContext<'a>>,
+    drop_impl_methods: &[(ItemId, ItemId)],
     pool: &Pool,
 ) -> Result<Compiled, Failure>
     requires { AllAre (IsOwn library.now) roots.now }
 {
     let is_staged = policy.fuel > 0;
-    let outcome = attempt(goal, library, roots, policy, is_staged, pool);
+    let outcome = attempt(
+        goal,
+        library,
+        roots,
+        policy,
+        unwind,
+        drop_impl_methods,
+        is_staged,
+        pool,
+    );
     if outcome.is_ok() || (pool.threads() == 1 && !is_staged) {
         return outcome;
     }
-    attempt(goal, library, roots, policy, false, &pool.alone())
+    attempt(
+        goal,
+        library,
+        roots,
+        policy,
+        unwind,
+        drop_impl_methods,
+        false,
+        &pool.alone(),
+    )
 }
 
 fn attempt<'a>(
@@ -98,6 +140,8 @@ fn attempt<'a>(
     library: &'a Library<'a, 'a>,
     roots: &[ItemId],
     policy: Policy,
+    unwind: Option<crate::emitter::UnwindContext<'a>>,
+    drop_impl_methods: &[(ItemId, ItemId)],
     is_staged: bool,
     pool: &Pool,
 ) -> Result<Compiled, Failure>
@@ -112,8 +156,9 @@ fn attempt<'a>(
         is_staged,
         claims: Claims::new(library, roots, pool.threads()),
         queue: Queue::new(ordered, pool.threads()),
+        unwind,
     };
-    let outcome = finish(&build, roots, goal.afterward, pool);
+    let outcome = finish(&build, roots, goal.afterward, drop_impl_methods, pool);
     let has_declared = build.claims.has_declared();
 
     if let Afterward::Exits = goal.afterward
@@ -131,6 +176,7 @@ fn finish(
     build: &Build<'_>,
     roots: &[ItemId],
     afterward: Afterward,
+    drop_impl_methods: &[(ItemId, ItemId)],
     pool: &Pool,
 ) -> Result<Compiled, BuildError> {
     let Output {
@@ -139,7 +185,18 @@ fn finish(
         ..
     } = build.run(pool)?;
     build.complete(roots, &mut emitted, pool)?;
-    let object = linking::object(build.library, roots, &mut emitted, afterward, pool);
+    let object = match build.unwind {
+        Some(ctx) => linking::object_unwinding(
+            build.library,
+            roots,
+            &mut emitted,
+            afterward,
+            &ctx,
+            drop_impl_methods.to_vec(),
+            pool,
+        ),
+        None => linking::object(build.library, roots, &mut emitted, afterward, pool),
+    };
 
     if let Afterward::Exits = afterward {
         parallel::leave(pool, emitted);

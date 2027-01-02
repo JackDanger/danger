@@ -39,7 +39,8 @@ use low_func::regs::Locs;
 use refusal::{Outcome, Refusal};
 use wide_low::BLOCKS;
 use wide_x64_low::{Func, Term};
-use x64_asm::{Code, LABELS};
+use x64::{AluOp, Imm, Op, RSP, Rm};
+use x64_asm::{Code, ITEMS, Item, LABELS};
 use x64_machine::X64;
 
 /// The pass's tables, made once and reused for each function.
@@ -66,6 +67,99 @@ fn refused(why: Refusal) -> Outcome
     ensures { ¬ (result ≡ Outcome.Ok) }
 {
     Outcome::Refused { why, detail: 0 }
+}
+
+pub fn lay_out_unwinding(
+    f: &Func,
+    sigs: &Signatures,
+    out: &mut Code,
+    s: &mut Scratch,
+) -> (Outcome, u32, bool) {
+    if !shape::fits(f, sigs, &mut s.locs) {
+        s.order.take_counts(&[]);
+        return (refused(Refusal::Internal), 0, false);
+    }
+    order::search::<X64>(f, &mut s.order);
+    if !order::fits(f, &s.order) {
+        return (refused(Refusal::SearchRefused), 0, false);
+    }
+    let incoming = ids_func::stack_words(sigs, sigs.of[f.id.id as usize].params);
+    let Fitted::Frame { frame } = frame::fit(f, incoming) else {
+        return (refused(Refusal::FrameTooLarge), 0, false);
+    };
+    write(f, sigs, frame, out, s);
+    if out.full {
+        return (refused(Refusal::TooLarge), 0, false);
+    }
+    let mut has_tail = false;
+    for k in 0..out.nitems {
+        if matches!(out.items[k], Item::Tail { .. }) {
+            has_tail = true;
+            break;
+        }
+    }
+    if has_tail {
+        let mut rewritten = Vec::with_capacity(out.nitems + 8);
+        for k in 0..out.nitems {
+            let item = out.items[k];
+            if let Item::Tail { callee } = item {
+                let mut popped_add = None;
+                if frame.top > 0 {
+                    if let Some(Item::Inst {
+                        inst:
+                            x64::Inst::Op {
+                                coding: x64::Coding::Plain,
+                                op:
+                                    Op::AluImm {
+                                        op: AluOp::Add,
+                                        dst: Rm::Reg { reg },
+                                        imm: Imm::I64 { value },
+                                    },
+                            },
+                    }) = rewritten.last().copied()
+                    {
+                        if reg.n == RSP.n && value as u32 == frame.top {
+                            popped_add = rewritten.pop();
+                        }
+                    }
+                }
+                rewritten.push(Item::Call { callee });
+                if let Some(add_item) = popped_add {
+                    rewritten.push(add_item);
+                } else if frame.top > 0 {
+                    rewritten.push(Item::Inst {
+                        inst: x64::Inst::Op {
+                            coding: x64::Coding::Plain,
+                            op: Op::AluImm {
+                                op: AluOp::Add,
+                                dst: Rm::Reg { reg: RSP },
+                                imm: Imm::I64 {
+                                    value: frame.top as i32,
+                                },
+                            },
+                        },
+                    });
+                }
+                rewritten.push(Item::Inst {
+                    inst: x64::Inst::Ret,
+                });
+            } else {
+                rewritten.push(item);
+            }
+        }
+        if rewritten.len() > ITEMS {
+            return (refused(Refusal::TooLarge), 0, false);
+        }
+        for k in 0..rewritten.len() {
+            out.items[k] = rewritten[k];
+        }
+        out.nitems = rewritten.len();
+    }
+    if !verify::is_well_formed(out, &mut s.defined, frame.span > 16) {
+        (refused(Refusal::Internal), 0, false)
+    } else {
+        (Outcome::Ok, frame.top, frame.lowered)
+    }
 }
 
 pub fn lay_out(f: &Func, sigs: &Signatures, out: &mut Code, s: &mut Scratch) -> Outcome

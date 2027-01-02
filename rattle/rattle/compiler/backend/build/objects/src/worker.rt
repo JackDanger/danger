@@ -131,9 +131,21 @@ impl<'c, 'a> Worker<'c, 'a> {
         claims: &'c Claims<'a>,
         is_staged: bool,
     ) -> Self {
+        Worker::new_with_unwind(crate_id, library, scope, policy, claims, is_staged, None)
+    }
+
+    pub fn new_with_unwind(
+        crate_id: ItemId,
+        library: &'a Library<'a, 'a>,
+        scope: Scope,
+        policy: Policy,
+        claims: &'c Claims<'a>,
+        is_staged: bool,
+        unwind: Option<crate::emitter::UnwindContext<'a>>,
+    ) -> Self {
         Worker {
             session: Session::new(crate_id, library, policy),
-            emitter: Emitter::new(library, scope, policy),
+            emitter: Emitter::new_with_unwind(library, scope, policy, unwind),
             claims,
             emitted: Vec::new(),
             described: Vec::new(),
@@ -241,6 +253,62 @@ impl<'c, 'a> Worker<'c, 'a> {
         };
 
         let original = function.body.ok_or(BuildError::Missing(id))?;
+        if let Some(ctx) = self.emitter.unwind {
+            if let Some(stub) =
+                x64_backend::known_stub(id, ctx.in_tail_drop == Some(id))
+            {
+                return Ok((subject, Draft::UnwindStub(stub, Some(original.clone()))));
+            }
+            let (plan, has_u) =
+                crate::emitter::plan_for_library_origin(library, id, ctx, None);
+            let is_bar = matches!(plan, unwind::FunctionPlan::Barrier);
+            if is_bar && has_u {
+                let stripped = unwind::strip_unwound_checks(&original.get());
+                return Ok((
+                    subject,
+                    Draft::DeclinedUnwind(
+                        stripped,
+                        crate::emitter::Needs::shared(),
+                        unwind::FunctionPlan::Barrier,
+                        false,
+                    ),
+                ));
+            }
+            let block_inline = matches!(
+                plan,
+                unwind::FunctionPlan::Catch
+                    | unwind::FunctionPlan::Sites { .. }
+                    | unwind::FunctionPlan::AsRust(unwind::Role::LeavesPoll { .. })
+            ) || has_u;
+            let saved = if block_inline {
+                let s = self.session.save_inline_limits();
+                self.session.set_inline_limits((0, 0, 0));
+                Some(s)
+            } else {
+                None
+            };
+            let made = if is_kept {
+                self.session.kept_function(id)
+            } else {
+                self.session.function(id)
+            };
+            let draft = match made {
+                Ok(mut written) => {
+                    self.emitter
+                        .draft_unwinding(&subject, &mut written, plan, has_u, is_bar)
+                }
+                Err(_) => Draft::DeclinedUnwind(
+                    original.clone(),
+                    crate::emitter::Needs::shared(),
+                    plan,
+                    !is_bar,
+                ),
+            };
+            if let Some(s) = saved {
+                self.session.set_inline_limits(s);
+            }
+            return Ok((subject, draft));
+        }
         let made = if is_kept {
             self.session.kept_function(id)
         } else {

@@ -1,0 +1,208 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::BuildError;
+use assembler::Assembler;
+use assembler::RelativeOp::Jump;
+use base::Name;
+use limits::CompilationConfig;
+use object::{Batch, Contents, Data, Declaration, Definition, Object, Symbol};
+use pool::Pool;
+use runtime::{Calls, Fills, RuntimeConfig, Starter};
+use std::collections::HashSet;
+use std::sync::Arc;
+use unwind::{
+    ObjectUnwindMeta, PreparedTables, STD_PANIC_FROM_CORE_ID, TELL_ID, UNWIND_META_MAGIC,
+    UNWIND_ROOT_ID, UNWIND_TABLES_ID, decode_meta, is_meta_definition, serialize_tables,
+};
+
+#[never_panics]
+pub fn has_unwind_meta(objects: &[Object]) -> bool {
+    for object in objects {
+        for batch in object.batches() {
+            for def in batch.definitions() {
+                if is_meta_definition(def) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[never_panics]
+pub fn has_unwind_meta_shared(objects: &[Arc<Object>]) -> bool {
+    for object in objects {
+        for batch in object.batches() {
+            for def in batch.definitions() {
+                if is_meta_definition(def) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[never_panics]
+pub fn link_with_unwind(
+    objects: Vec<Object>,
+    main: Declaration,
+    calls: &Calls,
+    fills: &Fills,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    reserve: u32,
+    pool: &Pool,
+) -> Result<link::Rope, BuildError> {
+    let mut meta = ObjectUnwindMeta::new();
+    let mut stripped = Vec::with_capacity(objects.len());
+    let mut defined: HashSet<u128> = HashSet::new();
+    let std_tell = Symbol::Function(STD_PANIC_FROM_CORE_ID());
+    let core_tell = Symbol::Function(TELL_ID());
+    let mut has_std_tell = false;
+    let mut std_tell_decl: Option<Declaration> = None;
+
+    for object in objects {
+        let mut batches = Vec::new();
+        for batch in object.batches() {
+            let mut has_meta = false;
+            for def in batch.definitions() {
+                if is_meta_definition(def) {
+                    has_meta = true;
+                } else {
+                    let sym = def.symbol();
+                    defined.insert(sym.key());
+                    if sym == std_tell {
+                        has_std_tell = true;
+                        std_tell_decl = Some(def.declaration().clone());
+                    }
+                }
+            }
+            if !has_meta {
+                batches.push(batch.clone());
+                continue;
+            }
+            let mut kept = Vec::new();
+            for def in batch.definitions() {
+                if is_meta_definition(def) {
+                    let Contents::Constant(data) = def.contents() else {
+                        continue;
+                    };
+                    let raw = data.bytes().to_vec();
+                    if raw.len() >= UNWIND_META_MAGIC.len() {
+                        if let Ok(part) = decode_meta(&raw[UNWIND_META_MAGIC.len()..]) {
+                            meta.merge(part);
+                        }
+                    }
+                } else {
+                    kept.push(def.clone());
+                }
+            }
+            if !kept.is_empty() {
+                batches.push(Batch::new(kept));
+            }
+        }
+        stripped.push(Object::from_batches(batches, object.imports().to_vec()));
+    }
+
+    if has_std_tell && defined.contains(&core_tell.key()) {
+        rewrite_tell(&mut stripped, core_tell, std_tell, &std_tell_decl);
+        meta.sites.retain(|site| site.symbol != core_tell);
+    }
+
+    let (rt_unwind, root_site) = runtime::unwind_object(main.clone());
+    defined.insert(root_site.symbol.key());
+    meta.sites.push(root_site);
+
+    meta.sites.retain(|site| defined.contains(&site.symbol.key()));
+    meta.type_drops
+        .retain(|entry| defined.contains(&Symbol::Recipe(entry.type_id).key()));
+
+    let prepared = PreparedTables::from_meta(&meta);
+    let table_len = prepared.byte_len();
+    let table_sym = Symbol::Static(UNWIND_TABLES_ID());
+    let table_def = Definition::new(
+        Declaration::new(table_sym, Name::new("__rattle_unwind_tables"), Vec::new()),
+        Contents::Constant(Data::new(vec![0u8; table_len], Vec::new(), 8)),
+    );
+
+    let root_decl = Declaration::new(
+        Symbol::Function(UNWIND_ROOT_ID()),
+        Name::new("__rattle_unwind_root"),
+        Vec::new(),
+    );
+    let mut all = stripped;
+    all.push(rt_unwind);
+    all.push(Object::new(vec![table_def], Vec::new()));
+    all.push(runtime::unproved_object(
+        root_decl,
+        Starter::Linux,
+        calls,
+        fills,
+        config,
+        reserve,
+    ));
+    all.push(tables::object(limits));
+    all.push(crate::program::byte_routines());
+
+    let linked = link::link_with_tables(
+        &all,
+        table_sym,
+        |addrs| serialize_tables(&prepared, |sym| addrs.resolve(sym)),
+        pool,
+    );
+    let mut batches = Vec::new();
+    for object in all {
+        batches.append(&mut object.into_batches());
+    }
+    parallel::leave(pool, batches);
+    linked.map_err(|error| BuildError::Link(error))
+}
+
+fn rewrite_tell(
+    objects: &mut [Object],
+    core_tell: Symbol,
+    std_tell: Symbol,
+    std_tell_decl: &Option<Declaration>,
+) {
+    let mut asm = Assembler::new();
+    asm.refer(Jump, std_tell);
+    let code = asm.finish_short();
+    for object in objects.iter_mut() {
+        let mut new_batches = Vec::with_capacity(object.batches().len());
+        let mut changed = false;
+        for batch in object.batches() {
+            if batch
+                .definitions()
+                .iter()
+                .any(|def| def.symbol() == core_tell)
+            {
+                changed = true;
+                let mut defs = Vec::with_capacity(batch.definitions().len());
+                for def in batch.definitions() {
+                    if def.symbol() == core_tell {
+                        defs.push(Definition::new(
+                            def.declaration().clone(),
+                            Contents::Code(code.clone()),
+                        ));
+                    } else {
+                        defs.push(def.clone());
+                    }
+                }
+                new_batches.push(Batch::new(defs));
+            } else {
+                new_batches.push(batch.clone());
+            }
+        }
+        if changed {
+            let mut imports = object.imports().to_vec();
+            if let Some(decl) = std_tell_decl {
+                if !imports.iter().any(|existing| existing.symbol() == std_tell) {
+                    imports.push(decl.clone());
+                }
+            }
+            *object = Object::from_batches(new_batches, imports);
+        }
+    }
+}

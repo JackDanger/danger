@@ -84,6 +84,87 @@ pub fn link(objects: &[Object], pool: &Pool) -> Result<Rope, Error>
     write(&larger, &Layout::new_in(&larger, pool)?, pool)
 }
 
+#[derive(Drop)]
+pub struct LayoutAddresses<'a> {
+    layout: &'a Layout<'a>,
+}
+
+impl<'a> LayoutAddresses<'a> {
+    pub fn resolve(&self, symbol: Symbol) -> Option<u64> {
+        Some(self.layout.find(symbol)?.site.address)
+    }
+}
+
+#[partial]
+pub fn link_with_tables<F: Fn(&LayoutAddresses<'_>) -> Vec<u8> + Drop>(
+    objects: &[Object],
+    table_symbol: Symbol,
+    fill: F,
+    pool: &Pool,
+) -> Result<Rope, Error> {
+    let layout = Layout::new_in(objects, pool)?;
+    if reach::is_small(&layout) {
+        let bytes = fill(&LayoutAddresses { layout: &layout });
+        let updated = replace_table(objects, table_symbol, bytes)?;
+        let updated_layout = Layout::new_in(&updated, pool)?;
+        return write(&updated, &updated_layout, pool);
+    }
+
+    let larger = stubs::added(objects, pool);
+    let final_layout = Layout::new_in(&larger, pool)?;
+    let bytes = fill(&LayoutAddresses {
+        layout: &final_layout,
+    });
+    let updated = replace_table(&larger, table_symbol, bytes)?;
+    let updated_layout = Layout::new_in(&updated, pool)?;
+    write(&updated, &updated_layout, pool)
+}
+
+fn replace_table(
+    objects: &[Object],
+    table_symbol: Symbol,
+    bytes: Vec<u8>,
+) -> Result<Vec<Object>, Error> {
+    let mut out = Vec::with_capacity(objects.len());
+    let mut replaced = false;
+    for object in objects {
+        let mut batches = Vec::with_capacity(object.batches().len());
+        for batch in object.batches() {
+            if !replaced
+                && batch
+                    .definitions()
+                    .iter()
+                    .any(|def| def.symbol() == table_symbol)
+            {
+                let mut defs = Vec::with_capacity(batch.definitions().len());
+                for def in batch.definitions() {
+                    if !replaced && def.symbol() == table_symbol {
+                        if def.contents().size() != bytes.len() {
+                            return Err(Error::Malformed(def.declaration().name().clone()));
+                        }
+                        let data = object::Data::new(bytes.clone(), Vec::new(), 8);
+                        defs.push(object::Definition::new(
+                            def.declaration().clone(),
+                            object::Contents::Constant(data),
+                        ));
+                        replaced = true;
+                    } else {
+                        defs.push(def.clone());
+                    }
+                }
+                batches.push(object::Batch::new(defs));
+            } else {
+                batches.push(batch.clone());
+            }
+        }
+        out.push(Object::from_batches(batches, object.imports().to_vec()));
+    }
+    if !replaced {
+        return Err(Error::NoStart);
+    }
+    Ok(out)
+}
+
 #[partial]
 fn write(objects: &[Object], layout: &Layout<'_>, pool: &Pool) -> Result<Rope, Error>
     requires { IsLayoutOf layout.now (definitions_of objects.now) }

@@ -88,7 +88,83 @@ fn compile_one(
     Ok((code, used))
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct UnwindCompileCtx<'a> {
+    pub facts: &'a unwind::UnwindFacts,
+    pub crate_unwinds: &'a [bool],
+    pub in_tail_drop: Option<(base::ItemId, base::ItemId)>,
+    pub has_std_tell: bool,
+}
+
 impl Compiling<'_, '_> {
+    #[partial]
+    pub fn bring_up_to_date_unwinding(
+        &mut self,
+        slot: &mut Option<CachedFunc>,
+        callee: &CanonCalleeKey,
+        entry: &FuncEntry,
+        fn_facts: Option<&FnProofFacts>,
+        all_facts: Option<&ProofFacts>,
+        uw: UnwindCompileCtx<'_>,
+    ) -> Result<(), String> {
+        if is_current(Some(&*slot), entry) {
+            return Ok(());
+        }
+        let mut arguments = Vec::with_capacity(callee.args.len());
+        for &it in &callee.args {
+            arguments.push(self.canon_types.to_concrete(it, self.types, self.canon_to_c, self.c_to_canon)?);
+        }
+        let mut used = Interner::new();
+        let code = if let Some(stub) = crate::unwind_rt::emit_known_or_in_tail_stub(
+            self.types,
+            uw.facts,
+            callee.id,
+            &arguments,
+            uw.in_tail_drop,
+            uw.has_std_tell,
+            self.short_branches,
+            &mut used,
+        )? {
+            stub
+        } else {
+            let caller_is_unwind = uw.crate_unwinds.get(entry.crate_idx).copied().unwrap_or(false);
+            let mut uw_args = Vec::with_capacity(arguments.len());
+            for &a in &arguments {
+                uw_args.push(crate::unwind_rt::concrete_to_unwind_type(self.types, a, 0));
+            }
+            let func = entry.pf().get();
+            let plan = uw.facts.plan_for_origin(callee.id, &func, caller_is_unwind, Some(uw_args.as_slice()));
+            emit::compile_function_unwinding(
+                self.types,
+                &func,
+                &arguments,
+                &mut used,
+                self.foreign_adapter_ids,
+                self.armv80_atomics,
+                self.short_branches,
+                false,
+                fn_facts,
+                all_facts,
+                plan,
+            )
+            .map_err(|message| emit::in_function(message, entry.named().name().as_str()))?
+        };
+        let code = translate_code_buf(
+            &code,
+            &used,
+            self.types,
+            self.canon_types,
+            self.canon_callees,
+            self.canon_syscalls,
+            self.c_to_canon,
+        )?;
+        *slot = Some(CachedFunc {
+            crate_idx: entry.crate_idx,
+            crate_gen: entry.crate_gen,
+            code,
+        });
+        Ok(())
+    }
     /// Compiles the function, unless the slot has the code of the same MIR.
     #[partial]
     pub fn bring_up_to_date(

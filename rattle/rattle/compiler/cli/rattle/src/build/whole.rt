@@ -15,6 +15,74 @@ use pool::Pool;
 
 #[never_panics]
 #[unconfined]
+pub fn write_executable_unwinding(
+    arguments: &Arguments<'_>,
+    bodies: &[Bodies],
+    facts: &unwind::UnwindFacts,
+    crate_unwinds: &[bool],
+    pool: &Pool,
+) -> Result<(), String> {
+    let (mut crates, mut foreign) = (Vec::new(), Vec::new());
+    for it in bodies {
+        crates.push(unpromised(unit_of(it)?));
+        foreign.append(&mut it.foreign().to_vec());
+    }
+    for unit in &crates {
+        crate::foreign::check_ids(&[unit], &foreign)?;
+    }
+    steps::check_ids(&crates, arguments.crate_name)?;
+    let main = ItemId::root(arguments.crate_name).child("main");
+    let program = Program {
+        crates: &crates,
+        hints: bodies,
+        assembly: &[],
+        main,
+        limits: arguments.limits,
+        runtime: arguments.runtime(),
+    };
+    let arm64_os = match arguments.target {
+        Target::Arm64Macos => Some(arm64_macos::Arm64Os::Macos),
+        Target::Arm64Linux => Some(arm64_macos::Arm64Os::Linux),
+        Target::X86_64Linux | Target::Riscv64Linux => None,
+    };
+    if let Some(os) = arm64_os {
+        let image = match proved::arm64_image_unwinding(
+            os,
+            arguments,
+            program,
+            &arguments.images,
+            facts,
+            crate_unwinds,
+            pool,
+        ) {
+            Ok(image) => image,
+            Err(message) => {
+                if let Some(id_str) = message.strip_prefix("arm64: missing MIR function id=") {
+                    for b in bodies {
+                        for linked in b.linked() {
+                            if format!("{}", linked.id.to_bits()) == id_str {
+                                return Err(format!(
+                                    "error: {}",
+                                    messages::undefined(linked.name.as_str())
+                                ));
+                            }
+                        }
+                    }
+                }
+                return Err(message);
+            }
+        };
+        return disk::write_executable_bytes(arguments.output, &image);
+    }
+    let config = config::of(arguments);
+    let mut workers = config::workers(arguments, config, pool)?;
+    let bytes = backend::build_unwinding(program, config, facts, crate_unwinds, &mut workers, pool)
+        .map_err(|error| format!("error: {}", messages::build_error(&error, "main")))?;
+    disk::write_executable(arguments.output, &bytes)
+}
+
+#[never_panics]
+#[unconfined]
 pub fn write_executable(
     arguments: &Arguments<'_>,
     bodies: &[Bodies],

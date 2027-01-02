@@ -116,6 +116,126 @@ pub struct Settings<'a> {
 
 impl Kept {
     /// Like [`crate::specialize_crate`], but the object has another order.
+    pub fn renew_unwinding<'a>(
+        &mut self,
+        settings: Settings<'_>,
+        own: &'a Bodies,
+        below: &'a [Bodies],
+        facts: &unwind::UnwindFacts,
+        crate_unwinds: bool,
+        pool: &Pool,
+    ) -> Result<Compiled, BuildError> {
+        let in_tail_drop = crate::find_in_tail_drop(std::slice::from_ref(own), below, facts.in_tail());
+        let drop_impl_methods = crate::drop_impl_methods(own);
+        let own_type_ids: HashSet<ItemId> = own.declarations().iter().map(|d| d.id).collect();
+        let type_drops: Vec<unwind::TypeDropFact> = unwind::type_drop_facts(facts)
+            .into_iter()
+            .filter(|e| own_type_ids.contains(&e.type_id))
+            .collect();
+        let ctx = crate::emitter::UnwindContext {
+            facts,
+            crate_unwinds,
+            in_tail_drop,
+            crate_name: settings.crate_name,
+        };
+        let own_shelf = shelves::of_one_unwinding(own, facts, crate_unwinds, in_tail_drop);
+        let lower_shelf = shelves::below_unwinding(vec![own], below, facts, in_tail_drop);
+        let foreign = foreign_functions(own.foreign().to_vec(), below);
+
+        *self = Kept::new();
+        self.users = Users::of(&crates_of(own, below));
+        if let Some(made) = make_all_unwinding(
+            self,
+            settings,
+            &own_shelf,
+            &lower_shelf,
+            &foreign,
+            ctx,
+            drop_impl_methods.clone(),
+            type_drops,
+            pool,
+        ) {
+            return Ok(made);
+        }
+
+        *self = Kept::new();
+        crate::compile_shelves_unwinding(
+            ItemId::root(settings.crate_name),
+            &own_shelf,
+            &lower_shelf,
+            &foreign,
+            Scope::Crate,
+            None,
+            settings.policy,
+            settings.limits,
+            Afterward::GoesOn,
+            ctx,
+            drop_impl_methods,
+            pool,
+        )
+    }
+
+    pub fn patch_unwinding(
+        &mut self,
+        settings: Settings<'_>,
+        own: &Stock,
+        below: &Stock,
+        changes: &[Change],
+        facts: &unwind::UnwindFacts,
+        crate_unwinds: bool,
+        pool: &Pool,
+    ) -> Option<Compiled> {
+        let (stocks, changed) = (Stocks { own, below }, ids_of(changes));
+        if self.is_spent(&changed) || stocks.may_clash(&changed) {
+            return None;
+        }
+        let in_tail_drop = find_in_tail_drop_stocks(own, below, facts.in_tail());
+        let drop_impl_methods = drop_impl_methods_stock(own);
+        let own_type_ids = own_type_ids_stock(own);
+        let type_drops: Vec<unwind::TypeDropFact> = unwind::type_drop_facts(facts)
+            .into_iter()
+            .filter(|e| own_type_ids.contains(&e.type_id))
+            .collect();
+        let mut stale = self.users.update(stocks, &changed, &redeclared_in(changes));
+        let mut next = stale.all.clone();
+        while !next.is_empty() {
+            self.remove(&next);
+            let picked = stocks.pick_reached(&next, &self.users);
+            let ctx = crate::emitter::UnwindContext {
+                facts,
+                crate_unwinds,
+                in_tail_drop,
+                crate_name: settings.crate_name,
+            };
+            let opened = make_stale_unwinding(self, settings, stocks, &picked, &next, ctx, pool)?;
+            next = self.users.spread(opened, &mut stale).into_iter().collect();
+        }
+        let picked = stocks.pick(&self.parts.forget_imports(&changed));
+        let ctx = crate::emitter::UnwindContext {
+            facts,
+            crate_unwinds,
+            in_tail_drop,
+            crate_name: settings.crate_name,
+        };
+        let own_shelf = shelves::of_one_unwinding(&picked.own, facts, crate_unwinds, in_tail_drop);
+        let lower_shelf = shelves::below_unwinding(
+            vec![&picked.own],
+            &picked.below,
+            facts,
+            in_tail_drop,
+        );
+        finish_unwinding(
+            self,
+            settings,
+            &own_shelf,
+            &lower_shelf,
+            &stocks.foreign(),
+            ctx,
+            drop_impl_methods,
+            type_drops,
+        )
+    }
+
     pub fn renew<'a>(
         &mut self,
         settings: Settings<'_>,
@@ -297,6 +417,125 @@ fn own_among(library: &Library<'_, '_>, wanted: &HashSet<ItemId>) -> Vec<ItemId>
     ids
 }
 
+fn find_in_tail_drop_stocks(
+    own: &Stock,
+    below: &Stock,
+    in_tail: Option<ItemId>,
+) -> Option<ItemId> {
+    let impl_id = in_tail?;
+    let decl = own.declaration(impl_id).or_else(|| below.declaration(impl_id))?;
+    if let mir::Declaration::Impl(it) = decl.declaration.get() {
+        return it.methods.clone().next().map(|m| m.function);
+    }
+    None
+}
+
+fn drop_impl_methods_stock(own: &Stock) -> Vec<(ItemId, ItemId)> {
+    let mut out = Vec::new();
+    for decl in own.all_declarations() {
+        if let mir::Declaration::Impl(it) = decl.declaration.get() {
+            if it.methods.len() == 1 {
+                if let Some(method) = it.methods.clone().next() {
+                    out.push((decl.id, method.function));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn own_type_ids_stock(own: &Stock) -> HashSet<ItemId> {
+    let mut ids = HashSet::new();
+    for decl in own.all_declarations() {
+        ids.insert(decl.id);
+    }
+    ids
+}
+
+fn make_all_unwinding<'s, 'a>(
+    kept: &mut Kept,
+    settings: Settings<'_>,
+    own: &'s Shelf<'a>,
+    below: &'s Shelf<'a>,
+    foreign: &[Name],
+    ctx: crate::emitter::UnwindContext<'a>,
+    drop_impl_methods: Vec<(ItemId, ItemId)>,
+    type_drops: Vec<unwind::TypeDropFact>,
+    pool: &Pool,
+) -> Option<Compiled> {
+    let library = Library::new(own, vec![below], settings.limits);
+    if library
+        .clash()
+        .or(foreign_clash(&library, foreign))
+        .is_some()
+    {
+        return None;
+    }
+    let roots = library.own_ids();
+    let output = make_roots_unwinding(kept, settings, &library, roots, Some(ctx), pool)?;
+    kept.add(&library, roots, output, pool);
+    finish_unwinding(
+        kept,
+        settings,
+        own,
+        below,
+        foreign,
+        ctx,
+        drop_impl_methods,
+        type_drops,
+    )
+}
+
+fn make_stale_unwinding(
+    kept: &mut Kept,
+    settings: Settings<'_>,
+    stocks: Stocks<'_>,
+    picked: &Picked,
+    stale: &HashSet<ItemId>,
+    ctx: crate::emitter::UnwindContext<'_>,
+    pool: &Pool,
+) -> Option<Vec<ItemId>> {
+    let own_shelf = shelves::of_one_unwinding(&picked.own, ctx.facts, ctx.crate_unwinds, ctx.in_tail_drop);
+    let lower_shelf = shelves::below_unwinding(
+        vec![&picked.own],
+        &picked.below,
+        ctx.facts,
+        ctx.in_tail_drop,
+    );
+    let library = Library::new(&own_shelf, vec![&lower_shelf], settings.limits);
+    let roots = own_among(&library, stale);
+    let output = make_roots_unwinding(kept, settings, &library, &roots, Some(ctx), pool)?;
+    if output.described.iter().any(|it| stocks.have(it.0)) {
+        return None;
+    }
+    Some(kept.add(&library, &roots, output, pool))
+}
+
+fn finish_unwinding<'s, 'a>(
+    kept: &mut Kept,
+    settings: Settings<'_>,
+    own: &'s Shelf<'a>,
+    below: &'s Shelf<'a>,
+    foreign: &[Name],
+    ctx: crate::emitter::UnwindContext<'_>,
+    drop_impl_methods: Vec<(ItemId, ItemId)>,
+    type_drops: Vec<unwind::TypeDropFact>,
+) -> Option<Compiled> {
+    for id in kept.parts.remove_unused()? {
+        kept.instances.remove(&id);
+    }
+    let library = Library::new(own, vec![below], settings.limits);
+    Some(Compiled {
+        object: linking::with_foreign(
+            kept.parts
+                .object_unwinding(&library, &ctx, drop_impl_methods, type_drops),
+            foreign,
+        ),
+        fallbacks: kept.parts.fallbacks(),
+        retries: Vec::new(),
+    })
+}
+
 fn make_roots<'a>(
     kept: &'a Kept,
     settings: Settings<'_>,
@@ -306,8 +545,21 @@ fn make_roots<'a>(
 ) -> Option<Output>
     requires { AllAre (IsOwn library.now) roots.now }
 {
+    make_roots_unwinding(kept, settings, library, roots, None, pool)
+}
+
+fn make_roots_unwinding<'a>(
+    kept: &'a Kept,
+    settings: Settings<'_>,
+    library: &'a Library<'a, 'a>,
+    roots: &[ItemId],
+    unwind: Option<crate::emitter::UnwindContext<'a>>,
+    pool: &Pool,
+) -> Option<Output>
+    requires { AllAre (IsOwn library.now) roots.now }
+{
     let (crate_id, policy) = (ItemId::root(settings.crate_name), settings.policy);
-    make(&kept.instances, crate_id, library, roots, policy, pool).ok()
+    make(&kept.instances, crate_id, library, roots, policy, unwind, pool).ok()
 }
 
 fn make<'a>(
@@ -316,6 +568,7 @@ fn make<'a>(
     library: &'a Library<'a, 'a>,
     roots: &[ItemId],
     policy: Policy,
+    unwind: Option<crate::emitter::UnwindContext<'a>>,
     pool: &Pool,
 ) -> Result<Output, BuildError>
     requires { AllAre (IsOwn library.now) roots.now }
@@ -330,6 +583,7 @@ fn make<'a>(
         is_staged: policy.fuel > 0,
         claims: Claims::beside(library, instances, threads),
         queue: Queue::new(Own::for_threads(Own::all(library, roots), threads), threads),
+        unwind,
     };
     build.run_on(threads, pool)
 }

@@ -12,8 +12,8 @@ use crate::claims::{Claim, Claims, Identity, Usage};
 use crate::emitted::{Bare, Emitted};
 use base::{ItemId, Name};
 use codegen::define::{
-    can_compile, can_define, define_compiled, define_declaration, define_function, define_private,
-    laid_out_terms, own_term,
+    can_compile, can_define, define_compiled, define_compiled_unwinding, define_declaration,
+    define_function, define_function_unwinding_with_plan, define_private, laid_out_terms, own_term,
 };
 use codegen::{BuildError, Scratch};
 use fallback::{Cause, Fallback, Loss};
@@ -26,7 +26,16 @@ use specializer::{Instance, Library, Origins, Policy, Reason, Session, Written, 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tables::Slots;
+use unwind::{ConcreteType, FunctionPlan, LocalSite, Role, UnwindFacts};
 use x64_backend::{Compiled, Refusal, Signature, Signatures};
+
+#[derive(Clone, Copy)]
+pub struct UnwindContext<'a> {
+    pub facts: &'a UnwindFacts,
+    pub crate_unwinds: bool,
+    pub in_tail_drop: Option<ItemId>,
+    pub crate_name: &'a str,
+}
 
 #[derive(Drop)]
 pub struct Emitter<'a> {
@@ -39,6 +48,7 @@ pub struct Emitter<'a> {
     signatures: HashMap<ItemId, Arc<Signature>>,
     scratch: Scratch,
     pub fallbacks: Vec<Fallback>,
+    pub unwind: Option<UnwindContext<'a>>,
 }
 
 /// What some MIR may need, and what it is known to.
@@ -48,15 +58,27 @@ pub struct Needs {
     table: bool,
 }
 
+impl Needs {
+    pub(crate) fn shared() -> Needs {
+        Needs {
+            shared_code: true,
+            table: false,
+        }
+    }
+}
+
 /// How far an item is once the flat backend has seen it.
 #[derive(Drop)]
 pub enum Draft<'a> {
     Declaration(&'a PackedDeclaration),
     Unspecialized(&'a PackedFunction),
     Private(Code),
-    /// With its header and its number of parameters.
     Compiled(Code, PackedFunction, u32),
     Declined(PackedFunction, Needs),
+    UnwindStub(Code, Option<PackedFunction>),
+    PrivateUnwind(Code, Vec<LocalSite>),
+    CompiledUnwind(Code, PackedFunction, u32, Vec<LocalSite>),
+    DeclinedUnwind(PackedFunction, Needs, FunctionPlan, bool),
 }
 
 /// The item that is being compiled.
@@ -69,6 +91,30 @@ pub struct Subject {
 }
 
 /// All of each function's definitions.
+pub fn complete_unwinding<'a>(
+    library: &'a Library<'a, 'a>,
+    scope: Scope,
+    policy: Policy,
+    pointees: &[(usize, Box<Bare>)],
+    cut: Cut,
+) -> Result<Vec<(usize, Vec<Definition>, Option<LocalSite>)>, BuildError> {
+    let mut emitter = Emitter::new(library, scope, policy);
+    let mut completed = Vec::with_capacity(cut.end() - cut.start());
+    for index in cut.start()..cut.end() {
+        let (position, bare) = &pointees[index];
+        let code = bare.code.clone();
+        let (definitions, thunk_site) = emitter.with_entries_unwinding(
+            bare.id,
+            &bare.declared,
+            &bare.header,
+            code,
+            bare.emit_thunk_site,
+        )?;
+        completed.push((*position, definitions, thunk_site));
+    }
+    Ok(completed)
+}
+
 pub fn complete<'a>(
     library: &'a Library<'a, 'a>,
     scope: Scope,
@@ -92,6 +138,15 @@ pub fn complete<'a>(
 
 impl<'a> Emitter<'a> {
     pub fn new(library: &'a Library<'a, 'a>, scope: Scope, policy: Policy) -> Self {
+        Emitter::new_with_unwind(library, scope, policy, None)
+    }
+
+    pub fn new_with_unwind(
+        library: &'a Library<'a, 'a>,
+        scope: Scope,
+        policy: Policy,
+        unwind: Option<UnwindContext<'a>>,
+    ) -> Self {
         Emitter {
             library,
             has_fuel: policy.fuel > 0,
@@ -105,6 +160,7 @@ impl<'a> Emitter<'a> {
             signatures: HashMap::new(),
             scratch: Scratch::new(),
             fallbacks: Vec::new(),
+            unwind,
         }
     }
 
@@ -163,7 +219,79 @@ impl<'a> Emitter<'a> {
     ) -> Result<Emitted, BuildError>
         requires { handed_by session.old ≡ Some instance }
     {
-        let name = name_of(session.origins().unwrap());
+        let origin = session.origins().unwrap();
+        let name = name_of(origin);
+        let origin_id = origin.generic.id;
+        let concrete_args = if self.unwind.is_some() {
+            session.instance_concrete_args()
+        } else {
+            None
+        };
+        let declared = Declaration::new(Symbol::Function(instance.id), name, Vec::new());
+        let subject = Subject {
+            id: instance.id,
+            declared,
+            is_private: !is_declared,
+        };
+        if let Some(ctx) = self.unwind {
+            if let Some(stub) =
+                x64_backend::known_stub(subject.id, ctx.in_tail_drop == Some(subject.id))
+            {
+                let header = self
+                    .library
+                    .function(origin_id)
+                    .and_then(|d| d.header.or(d.body))
+                    .cloned();
+                let mut emitted = self.emit(&subject, Draft::UnwindStub(stub, header))?;
+                emitted.is_declared = is_declared;
+                return Ok(emitted);
+            }
+            let (plan, has_u) = plan_for_library_origin(
+                self.library,
+                origin_id,
+                ctx,
+                concrete_args.as_deref(),
+            );
+            let is_bar = matches!(plan, FunctionPlan::Barrier);
+            let block_inline = matches!(
+                plan,
+                FunctionPlan::Catch
+                    | FunctionPlan::Sites { .. }
+                    | FunctionPlan::AsRust(Role::LeavesPoll { .. })
+            ) || has_u;
+            let saved = if block_inline {
+                let s = session.save_inline_limits();
+                session.set_inline_limits((0, 0, 0));
+                Some(s)
+            } else {
+                None
+            };
+            let made = if is_kept {
+                session.kept_instance()
+            } else {
+                session.write()
+            };
+            let draft = match made {
+                Ok(mut written) => {
+                    self.draft_unwinding(&subject, &mut written, plan, has_u, is_bar)
+                }
+                Err(idle) => match idle.reason() {
+                    Reason::Declined => {
+                        return Err(BuildError::Refused(
+                            subject.declared.name().clone(),
+                            Refusal::LargeCode,
+                        ));
+                    }
+                    Reason::NoneWaits => unreachable!(),
+                },
+            };
+            if let Some(s) = saved {
+                session.set_inline_limits(s);
+            }
+            let mut emitted = self.emit(&subject, draft)?;
+            emitted.is_declared = is_declared;
+            return Ok(emitted);
+        }
         let made = if is_kept {
             session.kept_instance()
         } else {
@@ -172,17 +300,14 @@ impl<'a> Emitter<'a> {
         let mut written = match made {
             Ok(written) => written,
             Err(idle) => match idle.reason() {
-                // Other code calls that copy already.
-                Reason::Declined => return Err(BuildError::Refused(name, Refusal::LargeCode)),
+                Reason::Declined => {
+                    return Err(BuildError::Refused(
+                        subject.declared.name().clone(),
+                        Refusal::LargeCode,
+                    ));
+                }
                 Reason::NoneWaits => unreachable!(),
             },
-        };
-
-        let declared = Declaration::new(Symbol::Function(instance.id), name, Vec::new());
-        let subject = Subject {
-            id: instance.id,
-            declared,
-            is_private: !is_declared,
         };
         let draft = self.draft(&subject, &mut written);
         let mut emitted = self.emit(&subject, draft)?;
@@ -216,6 +341,70 @@ impl<'a> Emitter<'a> {
     }
 
     /// The flat backend reads most code as it is. The rest goes back to MIR first.
+    pub fn draft_unwinding(
+        &mut self,
+        subject: &Subject,
+        written: &mut Written<'_, '_>,
+        plan: FunctionPlan,
+        has_unwound: bool,
+        is_barrier: bool,
+    ) -> Draft<'a> {
+        if is_barrier {
+            if has_unwound {
+                let packed = written.pack();
+                let stripped = unwind::strip_unwound_checks(&packed.get());
+                let needs = Needs {
+                    shared_code: written.calls_shared(),
+                    table: false,
+                };
+                return Draft::DeclinedUnwind(stripped, needs, FunctionPlan::Barrier, false);
+            }
+            let Some((code, _)) = self
+                .flat
+                .compile_code_unwinding(subject.id, written, false, false)
+            else {
+                let function = written.pack();
+                let needs = Needs {
+                    shared_code: written.calls_shared(),
+                    table: self.flat.needs_table(),
+                };
+                return Draft::DeclinedUnwind(function, needs, FunctionPlan::Barrier, false);
+            };
+            if subject.is_private {
+                return Draft::Private(code);
+            }
+            return Draft::Compiled(code, written.header(), written.code().parameter_count);
+        }
+        if matches!(
+            plan,
+            FunctionPlan::Catch
+                | FunctionPlan::Sites { .. }
+                | FunctionPlan::AsRust(Role::LeavesPoll { .. })
+        ) {
+            let function = written.pack();
+            let needs = Needs {
+                shared_code: written.calls_shared(),
+                table: false,
+            };
+            return Draft::DeclinedUnwind(function, needs, plan, true);
+        }
+        let Some((code, sites)) =
+            self.flat
+                .compile_code_unwinding(subject.id, written, true, has_unwound)
+        else {
+            let function = written.pack();
+            let needs = Needs {
+                shared_code: written.calls_shared(),
+                table: self.flat.needs_table(),
+            };
+            return Draft::DeclinedUnwind(function, needs, plan, true);
+        };
+        if subject.is_private {
+            return Draft::PrivateUnwind(code, sites);
+        }
+        Draft::CompiledUnwind(code, written.header(), written.code().parameter_count, sites)
+    }
+
     pub fn draft(&mut self, subject: &Subject, written: &mut Written<'_, '_>) -> Draft<'a> {
         let Some(code) = self.flat.compile_code(written) else {
             let function = written.pack();
@@ -241,13 +430,39 @@ impl<'a> Emitter<'a> {
                 Ok(Emitted::new(subject.id, vec![own], true))
             }
             Draft::Compiled(code, header, parameters) => {
-                self.emit_code(subject, code, header, parameters)
+                self.emit_code(subject, code, header, parameters, Vec::new(), false)
             }
             Draft::Declined(function, needs) => {
                 if needs.shared_code {
                     self.note_shared(subject, &function.get());
                 }
                 self.function(subject, &function, needs)
+            }
+            Draft::UnwindStub(code, header) => {
+                if subject.is_private {
+                    let own = Definition::new(subject.declared.clone(), Contents::Code(code));
+                    Ok(Emitted::new(subject.id, vec![own], true))
+                } else if let Some(header) = header {
+                    let defs =
+                        self.with_entries(subject.id, &subject.declared, &header, code)?;
+                    Ok(Emitted::new(subject.id, defs, true))
+                } else {
+                    let own = Definition::new(subject.declared.clone(), Contents::Code(code));
+                    Ok(Emitted::new(subject.id, vec![own], true))
+                }
+            }
+            Draft::PrivateUnwind(code, sites) => {
+                let own = Definition::new(subject.declared.clone(), Contents::Code(code));
+                Ok(Emitted::new(subject.id, vec![own], true).with_sites(sites))
+            }
+            Draft::CompiledUnwind(code, header, parameters, sites) => {
+                self.emit_code(subject, code, header, parameters, sites, true)
+            }
+            Draft::DeclinedUnwind(function, needs, plan, emit_sites) => {
+                if needs.shared_code {
+                    self.note_shared(subject, &function.get());
+                }
+                self.function_unwinding(subject, &function, needs, plan, emit_sites)
             }
         }
     }
@@ -300,21 +515,28 @@ impl<'a> Emitter<'a> {
         code: Code,
         header: PackedFunction,
         parameters: u32,
+        mut sites: Vec<LocalSite>,
+        emit_thunk_site: bool,
     ) -> Result<Emitted, BuildError> {
         let (id, declared) = (subject.id, &subject.declared);
         if matches!(self.scope, Scope::Crate) || parameters > PARAMETERS_OF_A_SAFE_THUNK {
-            let definitions = self.with_entries(id, declared, &header, code)?;
-            return Ok(Emitted::new(id, definitions, true));
+            let (definitions, thunk_site) =
+                self.with_entries_unwinding(id, declared, &header, code, emit_thunk_site)?;
+            if let Some(site) = thunk_site {
+                sites.push(site);
+            }
+            return Ok(Emitted::new(id, definitions, true).with_sites(sites));
         }
 
-        // Its types have to be within the limits even if it never gets a thunk.
         self.load(&header.get().generics, declared.name())?;
         Ok(Emitted::of_bare(Bare {
             id,
             declared: declared.clone(),
             header,
             code,
-        }))
+            emit_thunk_site,
+        })
+        .with_sites(sites))
     }
 
     fn with_entries(
@@ -324,6 +546,18 @@ impl<'a> Emitter<'a> {
         header: &PackedFunction,
         code: Code,
     ) -> Result<Vec<Definition>, BuildError> {
+        let (defs, _) = self.with_entries_unwinding(id, declared, header, code, false)?;
+        Ok(defs)
+    }
+
+    fn with_entries_unwinding(
+        &mut self,
+        id: ItemId,
+        declared: &Declaration,
+        header: &PackedFunction,
+        code: Code,
+        emit_thunk_site: bool,
+    ) -> Result<(Vec<Definition>, Option<LocalSite>), BuildError> {
         let function = header.get();
         self.load(&function.generics, declared.name())?;
 
@@ -332,17 +566,130 @@ impl<'a> Emitter<'a> {
             slots: Slots::new(),
         };
         let mut definitions = Vec::new();
-        define_compiled(
+        let thunk_site = if emit_thunk_site {
+            define_compiled_unwinding(
+                declared,
+                id,
+                &function,
+                &self.layouts,
+                whole,
+                true,
+                &mut self.scratch,
+                &mut definitions,
+            )
+            .map_err(|refusal| BuildError::refused(declared.name(), refusal))?
+        } else {
+            define_compiled(
+                declared,
+                id,
+                &function,
+                &self.layouts,
+                whole,
+                &mut self.scratch,
+                &mut definitions,
+            )
+            .map_err(|refusal| BuildError::refused(declared.name(), refusal))?;
+            None
+        };
+        Ok((definitions, thunk_site))
+    }
+
+    fn function_unwinding(
+        &mut self,
+        subject: &Subject,
+        packed: &PackedFunction,
+        needs: Needs,
+        plan: FunctionPlan,
+        emit_sites: bool,
+    ) -> Result<Emitted, BuildError> {
+        let (function, name) = (packed.get(), subject.declared.name());
+        let callees = if needs.shared_code {
+            self.callees(&function, name)?
+        } else {
+            Vec::new()
+        };
+        self.load(&function.generics, name)?;
+        if !can_compile(&function, &self.layouts) {
+            return Err(BuildError::TypeTooLarge(name.clone()));
+        }
+        let mut definitions = Vec::new();
+        let sites = self
+            .define_unwinding(
+                subject,
+                packed,
+                &by_id(&callees),
+                needs,
+                plan,
+                emit_sites,
+                &mut definitions,
+            )
+            .map_err(|refusal| BuildError::refused(name, refusal))?;
+        let is_hot = function.generics.parameter_count == 0;
+        Ok(Emitted::new(subject.id, definitions, is_hot).with_sites(sites))
+    }
+
+    fn define_unwinding(
+        &mut self,
+        subject: &Subject,
+        packed: &PackedFunction,
+        signatures: &Signatures<'_>,
+        needs: Needs,
+        plan: FunctionPlan,
+        emit_sites: bool,
+        out: &mut Vec<Definition>,
+    ) -> Result<Vec<LocalSite>, Refusal> {
+        let (id, declared, function) = (subject.id, &subject.declared, packed.get());
+        let is_offered = self.has_fuel && function.generics.parameter_count == 0;
+        let can_use_flat = !matches!(
+            plan,
+            FunctionPlan::Catch
+                | FunctionPlan::Sites { .. }
+                | FunctionPlan::AsRust(Role::LeavesPoll { .. })
+        );
+        let has_u = unwind::function_has_unwound(&function);
+        if is_offered && can_use_flat {
+            if let Some((compiled, mut sites)) = self.flat.compile_unwinding(
+                id,
+                &function,
+                &self.layouts,
+                signatures,
+                needs.table,
+                emit_sites,
+                has_u,
+            ) {
+                if subject.is_private {
+                    define_private(declared, id, &function.generics, compiled, out)?;
+                    return Ok(sites);
+                }
+                if let Some(ts) = define_compiled_unwinding(
+                    declared,
+                    id,
+                    &function,
+                    &self.layouts,
+                    compiled,
+                    emit_sites,
+                    &mut self.scratch,
+                    out,
+                )? {
+                    sites.push(ts);
+                }
+                return Ok(sites);
+            }
+        }
+        let is_in_tail = self
+            .unwind
+            .is_some_and(|ctx| ctx.in_tail_drop == Some(id));
+        define_function_unwinding_with_plan(
             declared,
             id,
             &function,
             &self.layouts,
-            whole,
+            signatures,
+            plan,
+            is_in_tail,
             &mut self.scratch,
-            &mut definitions,
+            out,
         )
-        .map_err(|refusal| BuildError::refused(declared.name(), refusal))?;
-        Ok(definitions)
     }
 
     fn function(
@@ -521,6 +868,26 @@ fn define_in_one_pass(
 }
 
 /// A private copy also names the function that it belongs to.
+pub(crate) fn plan_for_library_origin(
+    library: &Library<'_, '_>,
+    origin_id: ItemId,
+    ctx: UnwindContext<'_>,
+    concrete_args: Option<&[ConcreteType]>,
+) -> (FunctionPlan, bool) {
+    let Some(defined) = library.function(origin_id) else {
+        return (FunctionPlan::Barrier, false);
+    };
+    let Some(body) = defined.body else {
+        return (FunctionPlan::Barrier, false);
+    };
+    let func = body.get();
+    let has_u = unwind::function_has_unwound(&func);
+    let plan = ctx
+        .facts
+        .plan_for_origin(origin_id, &func, ctx.crate_unwinds, concrete_args);
+    (plan, has_u)
+}
+
 fn name_of(origins: Origins<'_>) -> Name {
     let generic = origins.generic.name;
     let Some(buyer) = origins.buyer else {

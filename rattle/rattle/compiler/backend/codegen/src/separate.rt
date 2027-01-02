@@ -101,6 +101,106 @@ pub fn compile<'a, C: Context<'a>>(
 }
 
 #[never_panics]
+pub fn compile_unwinding<'a, C: Context<'a>>(
+    items: &[Part<'_>],
+    callees: &[ItemId],
+    context: &mut C,
+    facts: &unwind::UnwindFacts,
+    in_tail_drop_fn: Option<ItemId>,
+    scratch: &mut Scratch,
+    out: &mut Definitions,
+) -> Result<(Vec<(usize, Refusal)>, Vec<unwind::LocalSite>, Vec<(ItemId, ItemId)>), Missing> {
+    out.make_room(items);
+    let own = own_declarations(items);
+    let mut scope = Scope::new(&own, context.limits());
+    let mut layouts = Layouts::with_capacity(0);
+    let closures = closure_signatures(items, callees, context, &mut scope, &mut layouts)?;
+    let signatures = signatures_of(callees, &closures, context)?;
+    let uncertain = uncertain_callees(callees, &closures, layouts.gave_up(), context)?;
+    if layouts.gave_up() {
+        layouts.clear();
+    }
+
+    let mut refused = Vec::new();
+    let mut sites = Vec::new();
+    let mut impl_methods = Vec::new();
+    'items: for index in 0..items.len() {
+        let item = items[index];
+        let mut refusal = None;
+        for function in item.functions {
+            if calls_any(function, &uncertain) {
+                refusal = Some(Refusal::LargeType);
+                continue;
+            }
+            let (id, body) = (function.id(), function.item().get());
+            if let Err(missing) = load(&body.generics, context, &mut scope, &mut layouts) {
+                return Err(missing);
+            }
+            if layouts.gave_up() {
+                layouts.clear();
+                refusal = Some(Refusal::LargeType);
+                continue;
+            }
+            let interface = context
+                .own_header(id)
+                .map_or(Vec::new(), |it| encoding::to_bytes(it));
+            let declared = Declaration::new(Symbol::Function(id), function.name().clone(), interface);
+            let is_in_tail = in_tail_drop_fn == Some(id);
+            match crate::define::define_function_unwinding(
+                &declared,
+                id,
+                &body,
+                &layouts,
+                &signatures,
+                facts,
+                is_in_tail,
+                scratch,
+                &mut out.functions,
+            ) {
+                Ok(mut fn_sites) => sites.append(&mut fn_sites),
+                Err(reason) => refusal = Some(reason),
+            }
+        }
+        for declaration in item.declarations {
+            let own_t = own_term(declaration.id());
+            let decl_val = declaration.item().get();
+            if let mir::Declaration::Impl(it) = &decl_val {
+                if it.methods.len() == 1 {
+                    if let Some(method) = it.methods.clone().next() {
+                        impl_methods.push((declaration.id(), method.function));
+                    }
+                }
+            }
+            load(
+                &laid_out_terms(&decl_val, own_t.as_slice()),
+                context,
+                &mut scope,
+                &mut layouts,
+            )?;
+            if layouts.gave_up() || !can_define(&decl_val, &layouts, scratch) {
+                layouts.clear();
+                refusal = Some(Refusal::LargeType);
+                continue;
+            }
+            let outcome = compile_declaration(
+                declaration,
+                &layouts,
+                scratch,
+                &mut out.declarations,
+            );
+            if let Err(reason) = outcome {
+                layouts.clear();
+                refusal = Some(reason);
+            }
+        }
+        if let Some(reason) = refusal {
+            refused.push((index, reason));
+        }
+    }
+    Ok((refused, sites, impl_methods))
+}
+
+#[never_panics]
 fn compile_alone<'a, C: Context<'a>>(
     items: &[Part<'_>],
     callees: &[ItemId],

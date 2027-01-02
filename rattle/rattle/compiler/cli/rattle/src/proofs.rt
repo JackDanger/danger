@@ -30,6 +30,7 @@ use prover::{
 };
 use resolve::Expansion;
 use runtime::RuntimeConfig;
+use std::collections::HashMap;
 use types::Items;
 
 /// An interface with no records begins with its checksum, which ties it to the rest of its file.
@@ -328,6 +329,17 @@ pub fn theorem(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
         { render::errors(&session, &errors) },
     )?;
 
+    let unwind_text = if arguments.unwinds {
+        let refused = session.unwinds_refusals();
+        if !refused.is_empty() {
+            return Err(refused.join("\n"));
+        }
+        let is_library = cli::arguments::has_name(&arguments.library_crates, arguments.crate_name);
+        Some(session.unwind_facts(is_library))
+    } else {
+        None
+    };
+
     let mir = whole_crate(&batches);
     let mut written = with_bodies(&mir, session.items());
     for item in session.items().added() {
@@ -389,14 +401,20 @@ pub fn theorem(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
     std::mem::forget(sources);
     std::mem::forget((bodies, mir, batches, session));
     match proved? {
-        Some((theorem, interface)) => write_theorem(
-            &known,
-            arguments.output,
-            inputs,
-            Ids::new(),
-            theorem,
-            &interface,
-        ),
+        Some((theorem, interface)) => {
+            write_theorem(
+                &known,
+                arguments.output,
+                inputs,
+                Ids::new(),
+                theorem,
+                &interface,
+            )?;
+            if let Some(text) = &unwind_text {
+                disk::write(&format!("{}.unwind", arguments.output), text.as_bytes())?;
+            }
+            Ok(())
+        }
         None => Ok(()),
     }
 }
@@ -505,7 +523,15 @@ pub fn typing(arguments: &Arguments<'_>) -> Result<(), String>
     let proved = read_stored(proved)?;
     let mut ids = Ids::new();
     ids.add_all(made.into_vec())?;
-    write_theorem(&known, arguments.output, inputs, ids, theorem, &proved)
+    write_theorem(&known, arguments.output, inputs, ids, theorem, &proved)?;
+    if arguments.unwinds {
+        let src = format!("{path}.unwind");
+        if disk::is_file(&src) {
+            let bytes = disk::read(&src)?;
+            disk::write(&format!("{}.unwind", arguments.output), &bytes)?;
+        }
+    }
+    Ok(())
 }
 
 /// antt compares the MIR in the theorems' files with what they prove.
@@ -514,7 +540,13 @@ pub fn verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
     panics_only_if { AnttMayPanic }
 {
     let (prover, known) = start(arguments)?;
-    let (theorems, proved, ids) = read_theorems(arguments, &known, pool)?;
+    let (crates, proved, ids) = read_theorems_raw(arguments, &known, pool)?;
+    let (unwind_texts, fn_unwinds) = if arguments.unwinds && !arguments.writes_mir {
+        collect_theorem_unwind_facts(arguments, &crates)?
+    } else {
+        (Vec::new(), HashMap::new())
+    };
+    let theorems = all_layers(crates);
 
     let verdict = prover
         .check_program(
@@ -540,6 +572,16 @@ pub fn verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
     list_axioms(arguments.output, &described)?;
     let written = if arguments.writes_mir {
         crate::proved::write_mir(arguments, verdict, ids)
+    } else if arguments.unwinds {
+        crate::proved::write_executable_unwinding(
+            arguments,
+            &verdict,
+            ids,
+            config,
+            &unwind_texts,
+            &fn_unwinds,
+            pool,
+        )
     } else {
         crate::proved::write_executable(arguments, &verdict, ids, config, pool)
     };
@@ -550,14 +592,38 @@ pub fn verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
     Ok(())
 }
 
+#[never_panics]
+#[unconfined]
+fn collect_theorem_unwind_facts(
+    arguments: &Arguments<'_>,
+    crates: &[Layers],
+) -> Result<(Vec<String>, HashMap<u64, bool>), String> {
+    let mut texts = Vec::with_capacity(crates.len());
+    let mut fn_unwinds = HashMap::new();
+    for (path, (lower, upper)) in arguments.inputs.iter().zip(crates) {
+        let text = disk::read_unwind_or_abort(&format!("{path}.unwind"))?;
+        let is_u = !text.trim_start().starts_with("mode abort");
+        texts.push(text);
+        for layer in lower.as_slice() {
+            for f in layer.mir().functions() {
+                fn_unwinds.insert(f.id().to_bits(), is_u);
+            }
+        }
+        for f in upper.mir().functions() {
+            fn_unwinds.insert(f.id().to_bits(), is_u);
+        }
+    }
+    Ok((texts, fn_unwinds))
+}
+
 /// All the crates' layers, each crate's interface, and the ids that their steps made.
 #[never_panics]
 #[unconfined]
-fn read_theorems(
+fn read_theorems_raw(
     arguments: &Arguments<'_>,
     known: &KnownLogic,
     pool: &Pool,
-) -> Result<(Vec<Theorem>, Vec<StoredInterface>, Ids), String> {
+) -> Result<(Vec<Layers>, Vec<StoredInterface>, Ids), String> {
     let (mut made_from, mut crates, mut proved) = (Vec::new(), Vec::new(), Vec::new());
     let mut ids = Ids::new();
     for file in pool.map(
@@ -574,6 +640,17 @@ fn read_theorems(
     for (path, inputs) in arguments.inputs.iter().zip(&made_from) {
         inputs.check_interfaces(path, &made_from)?;
     }
+    Ok((crates, proved, ids))
+}
+
+#[never_panics]
+#[unconfined]
+fn read_theorems(
+    arguments: &Arguments<'_>,
+    known: &KnownLogic,
+    pool: &Pool,
+) -> Result<(Vec<Theorem>, Vec<StoredInterface>, Ids), String> {
+    let (crates, proved, ids) = read_theorems_raw(arguments, known, pool)?;
     Ok((all_layers(crates), proved, ids))
 }
 
@@ -582,6 +659,11 @@ fn read_theorems(
 pub fn conditional_verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
     panics_only_if { AnttMayPanic }
 {
+    if arguments.unwinds {
+        return Err(String::from(
+            "error: `verdict --panic unwind` does not yet support `--image` (foreign code)",
+        ));
+    }
     let (prover, known) = start(arguments)?;
     let (theorems, proved, ids) = read_theorems(arguments, &known, pool)?;
 

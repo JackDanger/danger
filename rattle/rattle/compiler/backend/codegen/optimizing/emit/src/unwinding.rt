@@ -1,0 +1,964 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::base::Bases;
+use crate::convention::{self, row};
+use crate::line::{Line, Referent};
+use crate::plan::{Need, Plan, Stance, need};
+use crate::rewrite::{self, Place};
+use crate::{Declined, Refused, Tables, delay, encode, first, is_ok, relocate, scan};
+use base::ItemId;
+use ids::{FnId, Signatures};
+use machine::{Size, Width};
+use o3_graph::{Graph, Target};
+use object::{Runtime, Symbol};
+use std::collections::{HashMap, HashSet};
+use unwind::{
+    ACTION_CLEANUP, ACTION_PASS_THROUGH, ACTION_RESUME, FrameDesc, Known, LocalSite,
+    UNWIND_RESUME_RT_ID,
+};
+use wide_x64_low::Func;
+use x64::{AluOp, Coding, Inst, Long, Mem, Op, RAX, Rm, RSP};
+use x64_asm::Item;
+
+const KEPT_REGS: [u32; 4] = [3, 5, 12, 13];
+const RSP_N: u32 = 4;
+const RBP_N: u32 = 5;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegState {
+    Unreached,
+    InReg,
+    SavedAt(i32),
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SaveState {
+    regs: [RegState; 4],
+    slots: [Option<i32>; 4],
+}
+
+impl SaveState {
+    fn unreached() -> Self {
+        SaveState {
+            regs: [RegState::Unreached; 4],
+            slots: [None; 4],
+        }
+    }
+
+    fn entry() -> Self {
+        SaveState {
+            regs: [RegState::InReg; 4],
+            slots: [None; 4],
+        }
+    }
+
+    fn join(&mut self, other: SaveState) -> bool {
+        let mut changed = false;
+        for k in 0..4 {
+            let next_reg = join_reg(self.regs[k], other.regs[k]);
+            let next_slot = match (self.regs[k], other.regs[k], self.slots[k], other.slots[k]) {
+                (RegState::Unreached, _, _, s) => s,
+                (_, RegState::Unreached, s, _) => s,
+                (_, _, Some(a), Some(b)) if a == b => Some(a),
+                _ => None,
+            };
+            if next_reg != self.regs[k] || next_slot != self.slots[k] {
+                self.regs[k] = next_reg;
+                self.slots[k] = next_slot;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn is_reached(self) -> bool {
+        self.regs[0] != RegState::Unreached
+    }
+}
+
+fn join_reg(a: RegState, b: RegState) -> RegState {
+    match (a, b) {
+        (RegState::Unreached, x) | (x, RegState::Unreached) => x,
+        (RegState::InReg, RegState::InReg) => RegState::InReg,
+        (RegState::SavedAt(x), RegState::SavedAt(y)) if x == y => RegState::SavedAt(x),
+        _ => RegState::Unknown,
+    }
+}
+
+fn kept_index(reg_n: u32) -> Option<usize> {
+    match reg_n {
+        3 => Some(0),
+        5 => Some(1),
+        12 => Some(2),
+        13 => Some(3),
+        _ => None,
+    }
+}
+
+fn invalidate_slot(state: &mut SaveState, disp: i32) {
+    for k in 0..4 {
+        if state.slots[k] == Some(disp) {
+            state.slots[k] = None;
+        }
+        if state.regs[k] == RegState::SavedAt(disp) {
+            state.regs[k] = RegState::Unknown;
+        }
+    }
+}
+
+fn clobber_reg(state: &mut SaveState, reg_n: u32) {
+    if let Some(k) = kept_index(reg_n) {
+        match state.regs[k] {
+            RegState::InReg => {
+                if let Some(disp) = state.slots[k] {
+                    state.regs[k] = RegState::SavedAt(disp);
+                } else {
+                    state.regs[k] = RegState::Unknown;
+                }
+            }
+            RegState::SavedAt(_) | RegState::Unknown | RegState::Unreached => {}
+        }
+    }
+}
+
+fn store_disp(mem: Mem, is_based: bool, base_off: u32) -> Option<i32> {
+    match mem {
+        Mem::Base { base, disp } if base.n == RSP_N => Some(disp),
+        Mem::Base { base, disp } if base.n == RBP_N && is_based => {
+            disp.checked_add(base_off as i32)
+        }
+        _ => None,
+    }
+}
+
+fn step_state(state: &mut SaveState, item: Item, is_based: bool, base_off: u32) -> bool {
+    match item {
+        Item::Inst {
+            inst: Inst::Op { op, .. },
+        } => {
+            match op {
+                Op::Store {
+                    w: Width::W64,
+                    dst,
+                    src,
+                } => {
+                    if let Some(disp) = store_disp(dst, is_based, base_off) {
+                        invalidate_slot(state, disp);
+                        if let Some(k) = kept_index(src.n) {
+                            if state.regs[k] == RegState::InReg {
+                                state.slots[k] = Some(disp);
+                            }
+                        }
+                        return true;
+                    }
+                    if matches!(dst, Mem::Indexed { base, .. } if base.n == RSP_N || (base.n == RBP_N && is_based)) {
+                        return false;
+                    }
+                }
+                Op::Store { dst, .. }
+                | Op::StoreImm { dst, .. }
+                | Op::FloatStore { dst, .. }
+                | Op::VecStore { dst, .. }
+                | Op::Long {
+                    op: Long::Store { dst, .. },
+                } => {
+                    if let Some(disp) = store_disp(dst, is_based, base_off) {
+                        invalidate_slot(state, disp);
+                    } else if matches!(dst, Mem::Indexed { base, .. } if base.n == RSP_N || (base.n == RBP_N && is_based)) {
+                        return false;
+                    }
+                }
+                Op::Mov {
+                    s: Size::S64,
+                    dst,
+                    src: Rm::Mem { mem },
+                } => {
+                    if let Some(k) = kept_index(dst.n) {
+                        if let Some(disp) = store_disp(mem, is_based, base_off) {
+                            if state.regs[k] == RegState::SavedAt(disp) {
+                                state.regs[k] = RegState::InReg;
+                                return true;
+                            }
+                        }
+                    }
+                    clobber_reg(state, dst.n);
+                }
+                Op::AluTo {
+                    dst: Rm::Mem { mem },
+                    ..
+                }
+                | Op::AluImm {
+                    dst: Rm::Mem { mem },
+                    ..
+                }
+                | Op::Unary {
+                    dst: Rm::Mem { mem },
+                    ..
+                }
+                | Op::Shift {
+                    dst: Rm::Mem { mem },
+                    ..
+                }
+                | Op::ShiftCl {
+                    dst: Rm::Mem { mem },
+                    ..
+                }
+                | Op::Set {
+                    dst: Rm::Mem { mem },
+                    ..
+                } => {
+                    if let Some(disp) = store_disp(mem, is_based, base_off) {
+                        invalidate_slot(state, disp);
+                    } else if matches!(mem, Mem::Indexed { base, .. } if base.n == RSP_N || (base.n == RBP_N && is_based)) {
+                        return false;
+                    }
+                }
+                _ => {
+                    clobber_op_dst(state, op);
+                }
+            }
+            true
+        }
+        Item::Inst {
+            inst: Inst::Pop { dst },
+        } => {
+            clobber_reg(state, dst.n);
+            true
+        }
+        Item::Inst {
+            inst: Inst::LeaRip { dst, .. },
+        }
+        | Item::AddrOf { dst, .. }
+        | Item::Address { dst, .. } => {
+            clobber_reg(state, dst.n);
+            true
+        }
+        Item::Inst {
+            inst: Inst::Sync { mem, reg, .. },
+        } => {
+            if let Some(disp) = store_disp(mem, is_based, base_off) {
+                invalidate_slot(state, disp);
+            } else if matches!(mem, Mem::Indexed { base, .. } if base.n == RSP_N || (base.n == RBP_N && is_based)) {
+                return false;
+            }
+            clobber_reg(state, reg.n);
+            clobber_reg(state, 0);
+            true
+        }
+        _ => true,
+    }
+}
+
+fn clobber_op_dst(state: &mut SaveState, op: Op) {
+    match op {
+        Op::Mov { dst, .. }
+        | Op::Const { dst, .. }
+        | Op::Movzx { dst, .. }
+        | Op::Movsx { dst, .. }
+        | Op::Movsxd { dst, .. }
+        | Op::Lea { dst, .. }
+        | Op::Alu { dst, .. }
+        | Op::Imul { dst, .. }
+        | Op::ImulImm { dst, .. }
+        | Op::Cmov { dst, .. }
+        | Op::FromXmm { dst, .. }
+        | Op::FloatToInt { dst, .. }
+        | Op::Signs { dst, .. }
+        | Op::Bits { dst, .. }
+        | Op::Three { dst, .. }
+        | Op::Rorx { dst, .. }
+        | Op::Bit { dst, .. } => clobber_reg(state, dst.n),
+        Op::AluTo {
+            dst: Rm::Reg { reg },
+            ..
+        }
+        | Op::AluImm {
+            dst: Rm::Reg { reg },
+            ..
+        }
+        | Op::Unary {
+            dst: Rm::Reg { reg },
+            ..
+        }
+        | Op::Shift {
+            dst: Rm::Reg { reg },
+            ..
+        }
+        | Op::ShiftCl {
+            dst: Rm::Reg { reg },
+            ..
+        }
+        | Op::Set {
+            dst: Rm::Reg { reg },
+            ..
+        } => clobber_reg(state, reg.n),
+        Op::Mulx { high, low, .. } => {
+            clobber_reg(state, high.n);
+            clobber_reg(state, low.n);
+        }
+        _ => {}
+    }
+}
+
+fn verify_saves(
+    items: &[Item],
+    nlabels: usize,
+    bases: &Bases,
+) -> Option<Vec<SaveState>> {
+    let mut label_pos: HashMap<u32, usize> = HashMap::new();
+    for idx in 0..items.len() {
+        if let Item::Here { label } = items[idx] {
+            label_pos.insert(label.id, idx);
+        }
+    }
+    let mut in_states = vec![SaveState::unreached(); items.len()];
+    let mut label_states = vec![SaveState::unreached(); nlabels];
+    if !items.is_empty() {
+        in_states[0] = SaveState::entry();
+    }
+    let mut changed = true;
+    let mut rounds = 0u32;
+    while changed && rounds < 64 {
+        changed = false;
+        rounds += 1;
+        let mut cur = SaveState::unreached();
+        for idx in 0..items.len() {
+            let item = items[idx];
+            if let Item::Here { label } = item {
+                if let Some(&ls) = label_states.get(label.id as usize) {
+                    if ls.is_reached() {
+                        if !cur.is_reached() {
+                            cur = ls;
+                        } else {
+                            cur.join(ls);
+                        }
+                    }
+                }
+            } else if idx == 0 {
+                cur = SaveState::entry();
+            }
+            if !cur.is_reached() {
+                in_states[idx] = SaveState::unreached();
+                continue;
+            }
+            if in_states[idx].join(cur) {
+                changed = true;
+            }
+            let mut next = in_states[idx];
+            if !step_state(&mut next, item, bases.at(idx), bases.base) {
+                return None;
+            }
+            match item {
+                Item::Jmp { to } => {
+                    if let Some(ls) = label_states.get_mut(to.id as usize) {
+                        if ls.join(next) {
+                            changed = true;
+                        }
+                    }
+                    cur = SaveState::unreached();
+                }
+                Item::Jcc { to, .. } => {
+                    if let Some(ls) = label_states.get_mut(to.id as usize) {
+                        if ls.join(next) {
+                            changed = true;
+                        }
+                    }
+                    cur = next;
+                }
+                Item::Entry { to, .. } => {
+                    if let Some(ls) = label_states.get_mut(to.id as usize) {
+                        if ls.join(next) {
+                            changed = true;
+                        }
+                    }
+                    cur = SaveState::unreached();
+                }
+                Item::Inst {
+                    inst: Inst::Ret | Inst::Ud2 | Inst::JmpTo { .. },
+                }
+                | Item::Tail { .. } => {
+                    cur = SaveState::unreached();
+                }
+                _ => {
+                    cur = next;
+                }
+            }
+        }
+    }
+    if changed {
+        return None;
+    }
+    Some(in_states)
+}
+
+fn frame_desc_at(
+    state: SaveState,
+    stance: Stance,
+    frame_top: u32,
+    frame_lowered: bool,
+) -> Option<FrameDesc> {
+    match stance {
+        Stance::Framed => {
+            let mut save_off = [-1i32; 4];
+            for k in 0..4 {
+                match state.regs[k] {
+                    RegState::InReg => save_off[k] = -1,
+                    RegState::SavedAt(disp) if disp >= 0 => save_off[k] = disp,
+                    _ => return None,
+                }
+            }
+            let size = if frame_lowered {
+                frame_top
+            } else {
+                frame_top.checked_add(8)?
+            };
+            Some(FrameDesc::optimizing(size, save_off, frame_lowered))
+        }
+        Stance::Bare => {
+            if frame_lowered {
+                return None;
+            }
+            for k in 0..4 {
+                if state.regs[k] != RegState::InReg {
+                    return None;
+                }
+            }
+            Some(FrameDesc::optimizing(8, [-1, -1, -1, -1], false))
+        }
+        Stance::Stacking { .. } | Stance::Either => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemPlan {
+    Normal,
+    IgnoreTrap,
+    TailBarrier,
+    PassCall(u32),
+    CheckedCall(u32),
+    UnwoundCall(u32),
+    ResumeCall(u32),
+}
+
+fn same_stance(a: Stance, b: Stance) -> bool {
+    matches!(
+        (a, b),
+        (Stance::Framed, Stance::Framed)
+            | (Stance::Bare, Stance::Bare)
+            | (Stance::Either, Stance::Either)
+    )
+}
+
+fn known_of_callee(graph: &Graph, id: FnId) -> Option<Known> {
+    let callee = row(graph, id)?;
+    match callee.target {
+        Target::Symbol(Symbol::Function(sym_id)) => Known::of(sym_id),
+        _ => None,
+    }
+}
+
+fn is_trap_callee(graph: &Graph, id: FnId) -> bool {
+    matches!(need(graph, id), Need::Trap)
+}
+
+fn is_unwinding_callee(graph: &Graph, id: FnId) -> bool {
+    match row(graph, id) {
+        Some(callee) => matches!(
+            callee.target,
+            Target::Symbol(Symbol::Function(_)) | Target::Code | Target::Descriptor
+        ),
+        None => false,
+    }
+}
+
+fn is_safe_gap_item(item: Item, is_based: bool) -> bool {
+    match item {
+        Item::Inst {
+            inst: Inst::Vzeroupper,
+        } => true,
+        Item::Inst {
+            inst: Inst::Op { op, .. },
+        } => match op {
+            Op::Mov {
+                dst,
+                src: Rm::Reg { reg },
+                ..
+            } => {
+                matches!(reg.n, 0 | 1 | 2 | 6 | 7 | 8 | 9 | 10 | 11)
+                    && dst.n != RSP_N
+                    && !(dst.n == RBP_N && is_based)
+            }
+            Op::Store { dst, src, .. } => {
+                matches!(src.n, 0 | 1 | 2 | 6 | 7 | 8 | 9 | 10 | 11)
+                    && matches!(dst, Mem::Base { base, .. } if base.n == RSP_N || (base.n == RBP_N && is_based))
+            }
+            Op::Movaps { src, .. } => src.n == 0 || src.n == 1,
+            Op::FloatStore { dst, src, .. }
+            | Op::VecStore { dst, src }
+            | Op::Long {
+                op: Long::Store { dst, src },
+            } => {
+                (src.n == 0 || src.n == 1)
+                    && matches!(dst, Mem::Base { base, .. } if base.n == RSP_N || (base.n == RBP_N && is_based))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn classify_items(
+    graph: &Graph,
+    items: &[Item],
+    plan: &Plan,
+    bases: &Bases,
+    has_unwound: bool,
+) -> Option<(Vec<ItemPlan>, Vec<(u32, u8)>)> {
+    let n = items.len();
+    let mut plans = vec![ItemPlan::Normal; n];
+    let mut actions = Vec::new();
+    let mut next_tag = 0u32;
+
+    if !has_unwound {
+        for idx in 0..n {
+            let (Item::Call { callee } | Item::CallVia { callee }) = items[idx] else {
+                continue;
+            };
+            if known_of_callee(graph, callee)
+                .is_some_and(|k| matches!(k, Known::Unwound | Known::Resume))
+            {
+                return None;
+            }
+            if is_trap_callee(graph, callee) {
+                plans[idx] = ItemPlan::IgnoreTrap;
+            } else if is_unwinding_callee(graph, callee) {
+                let tag = next_tag;
+                next_tag += 1;
+                plans[idx] = ItemPlan::PassCall(tag);
+                actions.push((tag, ACTION_PASS_THROUGH));
+            }
+        }
+        return Some((plans, actions));
+    }
+
+    let mut label_to_bb: HashMap<u32, usize> = HashMap::new();
+    let mut item_bb = vec![0usize; n];
+    let mut bb_starts = vec![0usize];
+    let mut cur_bb = 0usize;
+    let mut start_new = false;
+    for idx in 0..n {
+        let item = items[idx];
+        if let Item::Here { label } = item {
+            if idx > bb_starts[cur_bb] {
+                cur_bb = bb_starts.len();
+                bb_starts.push(idx);
+            }
+            label_to_bb.insert(label.id, cur_bb);
+            start_new = false;
+        } else if start_new {
+            cur_bb = bb_starts.len();
+            bb_starts.push(idx);
+            start_new = false;
+        }
+        item_bb[idx] = cur_bb;
+        match item {
+            Item::Jmp { .. }
+            | Item::Jcc { .. }
+            | Item::Entry { .. }
+            | Item::Tail { .. }
+            | Item::Inst {
+                inst: Inst::Ret | Inst::Ud2 | Inst::JmpTo { .. },
+            } => start_new = true,
+            Item::Call { callee } | Item::CallVia { callee }
+                if is_trap_callee(graph, callee)
+                    || known_of_callee(graph, callee) == Some(Known::Resume) =>
+            {
+                start_new = true;
+            }
+            _ => {}
+        }
+    }
+    let num_bbs = bb_starts.len();
+    let mut bb_ends = vec![n; num_bbs];
+    for bb in 0..num_bbs.saturating_sub(1) {
+        bb_ends[bb] = bb_starts[bb + 1];
+    }
+
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); num_bbs];
+    let mut bb_has_resume = vec![false; num_bbs];
+    let mut bb_has_normal = vec![false; num_bbs];
+    let mut bb_has_call = vec![false; num_bbs];
+    let mut bb_has_unwound = vec![false; num_bbs];
+    let mut unwound_idxs = Vec::new();
+    for bb in 0..num_bbs {
+        let mut falls = true;
+        for idx in bb_starts[bb]..bb_ends[bb] {
+            match items[idx] {
+                Item::Call { callee } | Item::CallVia { callee } => {
+                    bb_has_call[bb] = true;
+                    match known_of_callee(graph, callee) {
+                        Some(Known::Unwound) => {
+                            bb_has_unwound[bb] = true;
+                            unwound_idxs.push(idx);
+                        }
+                        Some(Known::Resume) => {
+                            bb_has_resume[bb] = true;
+                            falls = false;
+                            break;
+                        }
+                        _ if is_trap_callee(graph, callee) => {
+                            bb_has_normal[bb] = true;
+                            falls = false;
+                        }
+                        _ => {}
+                    }
+                }
+                Item::Jmp { to } => {
+                    if let Some(&t) = label_to_bb.get(&to.id) {
+                        succs[bb].push(t);
+                    }
+                    falls = false;
+                }
+                Item::Jcc { to, .. } => {
+                    if let Some(&t) = label_to_bb.get(&to.id) {
+                        succs[bb].push(t);
+                    }
+                }
+                Item::Entry { to, .. } => {
+                    if let Some(&t) = label_to_bb.get(&to.id) {
+                        succs[bb].push(t);
+                    }
+                    falls = false;
+                }
+                Item::Tail { .. }
+                | Item::Inst {
+                    inst: Inst::Ret | Inst::Ud2 | Inst::JmpTo { .. },
+                } => {
+                    bb_has_normal[bb] = true;
+                    falls = false;
+                }
+                _ => {}
+            }
+        }
+        if falls && bb + 1 < num_bbs {
+            succs[bb].push(bb + 1);
+        }
+    }
+
+    let mut reaches_resume = bb_has_resume.clone();
+    let mut reaches_normal = bb_has_normal.clone();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bb in 0..num_bbs {
+            let mut r = reaches_resume[bb];
+            let mut m = reaches_normal[bb];
+            for &succ in &succs[bb] {
+                if !bb_has_unwound[bb] {
+                    r |= reaches_resume[succ];
+                }
+                m |= reaches_normal[succ];
+            }
+            if r != reaches_resume[bb] || m != reaches_normal[bb] {
+                reaches_resume[bb] = r;
+                reaches_normal[bb] = m;
+                changed = true;
+            }
+        }
+    }
+    for bb in 0..num_bbs {
+        if bb_has_call[bb] && !bb_has_unwound[bb] && reaches_resume[bb] && reaches_normal[bb] {
+            return None;
+        }
+    }
+
+    let mut paired = HashSet::new();
+    for &u_idx in &unwound_idxs {
+        if !same_stance(plan.mark(u_idx).stance, plan.mark(u_idx + 1).stance) {
+            return None;
+        }
+        let mut cursor = u_idx;
+        let mut c_idx_opt = None;
+        while cursor > 0 {
+            cursor -= 1;
+            match items[cursor] {
+                Item::Call { callee } | Item::CallVia { callee } => {
+                    if known_of_callee(graph, callee) == Some(Known::Unwound) {
+                        return None;
+                    }
+                    c_idx_opt = Some(cursor);
+                    break;
+                }
+                other => {
+                    if !is_safe_gap_item(other, bases.at(cursor)) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let c_idx = c_idx_opt?;
+        if !paired.insert(c_idx)
+            || !same_stance(plan.mark(c_idx).stance, plan.mark(u_idx).stance)
+            || bases.at(c_idx) != bases.at(u_idx)
+        {
+            return None;
+        }
+        if reaches_resume[item_bb[c_idx]] && !reaches_normal[item_bb[c_idx]] {
+            return None;
+        }
+        let tag = next_tag;
+        next_tag += 1;
+        plans[c_idx] = ItemPlan::CheckedCall(tag);
+        plans[u_idx] = ItemPlan::UnwoundCall(tag);
+        actions.push((tag, ACTION_CLEANUP));
+    }
+
+    for idx in 0..n {
+        if plans[idx] != ItemPlan::Normal {
+            continue;
+        }
+        let (Item::Call { callee } | Item::CallVia { callee }) = items[idx] else {
+            continue;
+        };
+        match known_of_callee(graph, callee) {
+            Some(Known::Resume) => {
+                let tag = next_tag;
+                next_tag += 1;
+                plans[idx] = ItemPlan::ResumeCall(tag);
+                actions.push((tag, ACTION_RESUME));
+            }
+            Some(Known::Unwound) => return None,
+            _ if is_trap_callee(graph, callee) => {
+                plans[idx] = ItemPlan::IgnoreTrap;
+            }
+            _ if reaches_resume[item_bb[idx]] && !reaches_normal[item_bb[idx]] => {
+                plans[idx] = ItemPlan::TailBarrier;
+            }
+            _ if is_unwinding_callee(graph, callee) => {
+                let tag = next_tag;
+                next_tag += 1;
+                plans[idx] = ItemPlan::PassCall(tag);
+                actions.push((tag, ACTION_PASS_THROUGH));
+            }
+            _ => {}
+        }
+    }
+    Some((plans, actions))
+}
+
+fn is_call_line(line: Line) -> bool {
+    matches!(
+        line,
+        Line::CallTo(_)
+            | Line::Item(Item::Inst {
+                inst: Inst::CallTo { .. } | Inst::Call { .. },
+            })
+    )
+}
+
+pub fn emit_unwinding(
+    id: ItemId,
+    graph: &Graph,
+    function: &Func,
+    signatures: &Signatures,
+    pool: &[u64],
+    tables: &mut Tables,
+    emit_sites: bool,
+    has_unwound: bool,
+) -> Result<(object::Code, Vec<LocalSite>), Declined> {
+    let (outcome, frame_top, frame_lowered) = x64_layout::lay_out_unwinding(
+        function,
+        signatures,
+        &mut tables.laid_out,
+        &mut tables.layout,
+    );
+    tables.laying = outcome;
+    if !is_ok(outcome) {
+        return Err(Declined::LayOut);
+    }
+
+    let items = first(&tables.laid_out.items, tables.laid_out.nitems);
+    let size = tables.laid_out.frame;
+    if !convention::receives(graph, signatures, function.id)
+        || !convention::calls_match(graph, signatures, function)
+        || !convention::are_named(graph, items)
+    {
+        return Err(Declined::Convention);
+    }
+    if !scan::is_ordinary(graph, items) {
+        return Err(Declined::Scan);
+    }
+
+    let frame = crate::plan::Frame {
+        size,
+        outgoing: function.outgoing,
+        area: function.area,
+    };
+    let ranks = first(&tables.layout.ranks, function.nblocks);
+    let labels = tables.laid_out.nlabels;
+    let mut refused = Refused {
+        late_frame: false,
+        pushes: false,
+        base: false,
+    };
+    let plan = delay::choose(graph, items, labels, ranks, frame, &mut refused);
+    let bases = crate::base::choose(graph, items, labels, &mut refused);
+    tables.refused = refused;
+
+    if !emit_sites {
+        let lines = rewrite::rewrite(graph, items, size, &plan, &bases);
+        let encoded = encode::encode(
+            &lines,
+            &tables.laid_out,
+            &mut tables.code,
+            &mut tables.places,
+            &mut tables.image,
+        )?;
+        let code = relocate::relocate(&lines, encoded, pool)?;
+        hooks::assembled(function, &tables.code, &tables.places, &code);
+        return Ok((code, Vec::new()));
+    }
+
+    let states = verify_saves(items, labels, &bases).ok_or(Declined::Scan)?;
+    let (item_plans, actions) =
+        classify_items(graph, items, &plan, &bases, has_unwound).ok_or(Declined::Scan)?;
+
+    let mut call_lines: HashMap<u32, usize> = HashMap::new();
+    let mut pad_lines: HashMap<u32, usize> = HashMap::new();
+    let mut call_descs: HashMap<u32, FrameDesc> = HashMap::new();
+
+    let mut lines = Vec::with_capacity(items.len() + 16);
+    let is_late = rewrite::checks_late(items, size, &plan);
+    if plan.is_checked && !is_late {
+        rewrite::check_stack(&mut lines, size);
+    }
+    let top = size.saturating_sub(8);
+    for idx in 0..items.len() {
+        if idx == 1 && is_late {
+            rewrite::abort_below_limit(&mut lines, RSP);
+        }
+        let here = plan.mark(idx);
+        let next = plan.mark(idx + 1);
+        let place = Place {
+            top,
+            base: bases.base,
+            here,
+            next,
+            is_based: bases.at(idx),
+            stays_based: bases.at(idx + 1),
+        };
+        let item = items[idx];
+        match item_plans[idx] {
+            ItemPlan::UnwoundCall(tag) => {
+                lines.push(rewrite::operation(Op::Alu {
+                    op: AluOp::Xor,
+                    w: Width::W32,
+                    dst: RAX,
+                    src: Rm::Reg { reg: RAX },
+                }));
+                pad_lines.insert(tag, lines.len() - 1);
+            }
+            ItemPlan::ResumeCall(tag) => {
+                let Some(state) = states.get(idx).copied() else {
+                    return Err(Declined::Scan);
+                };
+                if !state.is_reached() {
+                    lines.push(rewrite::instruction(Inst::Ud2));
+                    continue;
+                }
+                let desc = frame_desc_at(state, here.stance, frame_top, frame_lowered)
+                    .ok_or(Declined::Scan)?;
+                if !here.is_checked {
+                    rewrite::abort_below_limit(&mut lines, RSP);
+                }
+                lines.push(Line::CallTo(Referent::Symbol(Symbol::Function(
+                    UNWIND_RESUME_RT_ID(),
+                ))));
+                call_lines.insert(tag, lines.len() - 1);
+                call_descs.insert(tag, desc);
+                lines.push(rewrite::instruction(Inst::Ud2));
+            }
+            ItemPlan::CheckedCall(tag) | ItemPlan::PassCall(tag) => {
+                let Some(state) = states.get(idx).copied() else {
+                    return Err(Declined::Scan);
+                };
+                if state.is_reached() {
+                    let desc = frame_desc_at(state, here.stance, frame_top, frame_lowered)
+                        .ok_or(Declined::Scan)?;
+                    let before = lines.len();
+                    rewrite::spell(&mut lines, graph, place, &item);
+                    let mut found_line = None;
+                    for li in before..lines.len() {
+                        if is_call_line(lines[li]) {
+                            found_line = Some(li);
+                        }
+                    }
+                    let line_idx = found_line.ok_or(Declined::Scan)?;
+                    call_lines.insert(tag, line_idx);
+                    call_descs.insert(tag, desc);
+                } else {
+                    rewrite::spell(&mut lines, graph, place, &item);
+                }
+            }
+            ItemPlan::Normal | ItemPlan::IgnoreTrap | ItemPlan::TailBarrier => {
+                rewrite::spell(&mut lines, graph, place, &item);
+            }
+        }
+    }
+
+    let mut encoded = encode::encode(
+        &lines,
+        &tables.laid_out,
+        &mut tables.code,
+        &mut tables.places,
+        &mut tables.image,
+    )?;
+
+    let mut sites = Vec::with_capacity(actions.len());
+    let symbol = Symbol::Function(id);
+    for &(tag, action) in &actions {
+        let Some(&call_line) = call_lines.get(&tag) else {
+            continue;
+        };
+        let Some(&frame_desc) = call_descs.get(&tag) else {
+            continue;
+        };
+        let Some(&call_ret_off) = encoded.ends.get(call_line) else {
+            return Err(Declined::Assemble);
+        };
+        let pad_off = if action == ACTION_CLEANUP {
+            let Some(&pad_line) = pad_lines.get(&tag) else {
+                return Err(Declined::Scan);
+            };
+            let Some(&after_off) = encoded.ends.get(pad_line) else {
+                return Err(Declined::Assemble);
+            };
+            let pad_at = encoded.bytes.len() as u32;
+            let rel = after_off.wrapping_sub(pad_at.wrapping_add(10));
+            encoded.bytes.push(0xB8);
+            encoded.bytes.push(0x01);
+            encoded.bytes.push(0x00);
+            encoded.bytes.push(0x00);
+            encoded.bytes.push(0x00);
+            encoded.bytes.push(0xE9);
+            encoded.bytes.extend_from_slice(&rel.to_le_bytes());
+            pad_at
+        } else {
+            0
+        };
+        sites.push(LocalSite {
+            symbol,
+            call_ret_off,
+            pad_off,
+            frame_desc,
+            action,
+            params: Vec::new(),
+        });
+    }
+
+    let code = relocate::relocate(&lines, encoded, pool)?;
+    hooks::assembled(function, &tables.code, &tables.places, &code);
+    Ok((code, sites))
+}

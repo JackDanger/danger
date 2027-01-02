@@ -41,6 +41,127 @@ pub struct Compiled {
     pub slots: Slots,
 }
 
+#[derive(Drop)]
+pub struct CompiledUnwind {
+    pub compiled: Compiled,
+    pub sites: Vec<unwind::LocalSite>,
+}
+
+pub fn compile_unwinding<'a>(
+    id: ItemId,
+    function: &'a Function<'a>,
+    layouts: &'a Layouts<'a>,
+    signatures: &'a Signatures<'a>,
+    facts: &unwind::UnwindFacts,
+    is_in_tail_drop: bool,
+    scratch: &mut Scratch,
+) -> Result<CompiledUnwind, Refusal> {
+    let plan = facts.plan(id, function);
+    compile_unwinding_with_plan(id, function, layouts, signatures, plan, is_in_tail_drop, scratch)
+}
+
+pub fn compile_unwinding_with_plan<'a>(
+    id: ItemId,
+    function: &'a Function<'a>,
+    layouts: &'a Layouts<'a>,
+    signatures: &'a Signatures<'a>,
+    plan: unwind::FunctionPlan,
+    is_in_tail_drop: bool,
+    scratch: &mut Scratch,
+) -> Result<CompiledUnwind, Refusal> {
+    if let Some(code) = crate::unwind::known_stub(id, is_in_tail_drop) {
+        let mut slots = scratch.take_slots();
+        slots.start(&function.generics)?;
+        return Ok(CompiledUnwind {
+            compiled: Compiled { code, slots },
+            sites: Vec::new(),
+        });
+    }
+    let is_small = are_all_small(function, layouts);
+    let mut way = Way {
+        room: 0,
+        key: None,
+        placed: &[],
+        is_small,
+    };
+    if names_gaps(&function.generics, layouts) {
+        way.key = key_for(function);
+    }
+    match compile_with_unwind(id, function, layouts, signatures, &plan, way, scratch) {
+        Err(Refusal::Unsupported) => way.room = room_for(function, layouts)?,
+        other => return other,
+    }
+    if way.room > 0 && way.key.is_some() {
+        match compile_with_unwind(id, function, layouts, signatures, &plan, way, scratch) {
+            Err(Refusal::Unsupported) => {}
+            other => return other,
+        }
+    }
+    way.key = None;
+    compile_with_unwind(id, function, layouts, signatures, &plan, way, scratch)
+}
+
+fn compile_with_unwind<'a>(
+    id: ItemId,
+    function: &'a Function<'a>,
+    layouts: &'a Layouts<'a>,
+    signatures: &'a Signatures<'a>,
+    plan: &unwind::FunctionPlan,
+    way: Way<'_>,
+    scratch: &mut Scratch,
+) -> Result<CompiledUnwind, Refusal> {
+    let always_starts = can_start(function, layouts);
+    let parameters = count_parameters(function, always_starts)?;
+    let table = first_table(function, layouts, way, scratch)?;
+    let Buffers {
+        body,
+        prologue,
+        homes,
+        mut scopes,
+    } = scratch.take();
+    let mut codegen = Codegen::new(
+        id,
+        function,
+        layouts,
+        signatures,
+        false,
+        body,
+        homes,
+        way,
+        table,
+    )?;
+    let unwind_state =
+        crate::unwind::CodegenUnwind::from_plan(plan.clone(), function.generics.parameter_count > 0);
+    if unwind_state.needs_table() {
+        codegen.table.is_read = true;
+    }
+    codegen.unwind = Some(Box::new(unwind_state));
+    codegen.repr(function.result);
+    codegen.enter(&mut scopes, &function.entry, function.body.clone())?;
+    codegen.emit(Instruction::Ud2);
+
+    let body_len = codegen.asm.offset();
+    let has_steps = codegen.has_steps();
+    let body = codegen.begin_prologue(prologue, always_starts);
+    let instantiates = codegen.prologue(id, parameters)?;
+    let Ok(code) = codegen.asm.finish_before(&body) else {
+        return Err(Refusal::LargeCode);
+    };
+    let prologue_len = code.bytes().len() as u32 - body_len;
+    let unwind_out = std::mem::replace(&mut codegen.unwind, None);
+    let sites = match unwind_out {
+        Some(state) => Box::into_inner(state).finish(object::Symbol::Function(id), prologue_len),
+        None => Vec::new(),
+    };
+    let last = keep_buffers(codegen, body, scopes, scratch);
+    let slots = with_scopes(last)?;
+    check_slots(function, layouts, &slots, instantiates, has_steps)?;
+    Ok(CompiledUnwind {
+        compiled: Compiled { code, slots },
+        sites,
+    })
+}
+
 /// Compiles one function, once for all its generic arguments.
 ///
 /// With `proved_only`, this refuses any part of MIR that the backend's proof doesn't cover yet.

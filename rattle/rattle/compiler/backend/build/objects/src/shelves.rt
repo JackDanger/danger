@@ -14,6 +14,17 @@ pub fn of_one<'a>(bodies: &'a Bodies) -> Shelf<'a> {
     shelf
 }
 
+pub fn of_one_unwinding<'a>(
+    bodies: &'a Bodies,
+    facts: &unwind::UnwindFacts,
+    crate_unwinds: bool,
+    in_tail_drop: Option<ItemId>,
+) -> Shelf<'a> {
+    let mut shelf = Shelf::new();
+    shelf.extend(vec![lend_unwinding(bodies, facts, crate_unwinds, in_tail_drop)]);
+    shelf
+}
+
 /// The crates below these, and the linked functions that none of them defines.
 pub fn below<'a>(mut all: Vec<&'a Bodies>, below: &'a [Bodies]) -> Shelf<'a> {
     let mut loans = Vec::new();
@@ -22,6 +33,24 @@ pub fn below<'a>(mut all: Vec<&'a Bodies>, below: &'a [Bodies]) -> Shelf<'a> {
         all.push(bodies);
     }
     loans.push(lend_undefined(&all));
+
+    let mut shelf = Shelf::new();
+    shelf.extend(loans);
+    shelf
+}
+
+pub fn below_unwinding<'a>(
+    mut all: Vec<&'a Bodies>,
+    below: &'a [Bodies],
+    facts: &unwind::UnwindFacts,
+    in_tail_drop: Option<ItemId>,
+) -> Shelf<'a> {
+    let mut loans = Vec::new();
+    for bodies in below {
+        loans.push(lend_unwinding(bodies, facts, true, in_tail_drop));
+        all.push(bodies);
+    }
+    loans.push(lend_undefined_unwinding(&all, facts, in_tail_drop));
 
     let mut shelf = Shelf::new();
     shelf.extend(loans);
@@ -42,6 +71,35 @@ impl<'a> Shelved<'a> {
         let each: Vec<&'a Bodies> = crates.iter().collect();
         let (mut loans, mut linked) = (Vec::new(), Vec::new());
         for (loan, mut found) in pool.map(&each, |bodies| (lend(*bodies), linked_in(bodies))) {
+            loans.push(loan);
+            linked.append(&mut found);
+        }
+
+        let mut shelf = Shelf::new();
+        shelf.extend(loans);
+        Shelved {
+            crates,
+            shelf,
+            linked,
+        }
+    }
+
+    pub fn new_unwinding(
+        crates: &'a [Bodies],
+        crate_unwinds: &[bool],
+        facts: &unwind::UnwindFacts,
+        in_tail_drop: Option<ItemId>,
+        pool: &Pool,
+    ) -> Self {
+        let indexed: Vec<(usize, &'a Bodies)> = crates.iter().enumerate().collect();
+        let (mut loans, mut linked) = (Vec::new(), Vec::new());
+        for (loan, mut found) in pool.map(&indexed, |&(ci, bodies)| {
+            let unwinds = crate_unwinds.get(ci).copied().unwrap_or(false);
+            (
+                lend_unwinding(bodies, facts, unwinds, in_tail_drop),
+                linked_in(bodies),
+            )
+        }) {
             loans.push(loan);
             linked.append(&mut found);
         }
@@ -88,12 +146,56 @@ fn lend<'a>(bodies: &'a Bodies) -> Loan<'a> {
     loan
 }
 
+fn lend_unwinding<'a>(
+    bodies: &'a Bodies,
+    facts: &unwind::UnwindFacts,
+    crate_unwinds: bool,
+    in_tail_drop: Option<ItemId>,
+) -> Loan<'a> {
+    let mut loan = Loan::new();
+    'functions: for function in bodies.functions() {
+        loan.define(
+            function.id,
+            lent_unwinding(function, facts, crate_unwinds, in_tail_drop),
+        );
+    }
+    'declarations: for it in bodies.declarations() {
+        loan.declare(
+            it.id,
+            Declared {
+                name: &it.name,
+                declaration: &it.declaration,
+            },
+        );
+    }
+    loan
+}
+
 fn lend_undefined<'a>(crates: &[&'a Bodies]) -> Loan<'a> {
     let mut loan = Loan::new();
     'crates: for &bodies in crates {
         'linked: for function in bodies.linked() {
             if !crates.iter().any(|it| defines(it, function.id)) {
                 loan.define(function.id, lent(function));
+            }
+        }
+    }
+    loan
+}
+
+fn lend_undefined_unwinding<'a>(
+    crates: &[&'a Bodies],
+    facts: &unwind::UnwindFacts,
+    in_tail_drop: Option<ItemId>,
+) -> Loan<'a> {
+    let mut loan = Loan::new();
+    'crates: for &bodies in crates {
+        'linked: for function in bodies.linked() {
+            if !crates.iter().any(|it| defines(it, function.id)) {
+                loan.define(
+                    function.id,
+                    lent_unwinding(function, facts, true, in_tail_drop),
+                );
             }
         }
     }
@@ -114,6 +216,37 @@ fn lent<'a>(function: &'a mir_library::Defined) -> Defined<'a> {
         header: function.header.as_ref(),
         body,
         hint: backend::hint_of(function),
+        is_generic: is_generic(function),
+    }
+}
+
+fn lent_unwinding<'a>(
+    function: &'a mir_library::Defined,
+    facts: &unwind::UnwindFacts,
+    crate_unwinds: bool,
+    in_tail_drop: Option<ItemId>,
+) -> Defined<'a> {
+    let body = match &function.source {
+        Some(source) => Some(&source.function),
+        None => None,
+    };
+    let id = function.id;
+    let has_u = body.is_some_and(|b| unwind::function_has_unwound(&b.get()));
+    let force_never = !crate_unwinds
+        || unwind::UnwindFacts::is_known_or_in_tail(id, in_tail_drop)
+        || facts.is_barrier(id)
+        || facts.needs_mir_preserved(id)
+        || has_u;
+    let hint = if force_never {
+        specializer::Hint::Never
+    } else {
+        backend::hint_of(function)
+    };
+    Defined {
+        name: &function.name,
+        header: function.header.as_ref(),
+        body,
+        hint,
         is_generic: is_generic(function),
     }
 }

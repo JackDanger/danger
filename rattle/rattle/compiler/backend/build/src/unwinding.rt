@@ -1,0 +1,898 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{Config, Program, optimize, recur};
+use base::{ItemId, Name};
+use codegen::define::{
+    can_compile, can_define, define_compiled_unwinding, define_declaration,
+    define_function_unwinding_with_plan, laid_out_terms, own_term,
+};
+use codegen::{BuildError, Declarations, Named, Scratch, Unit};
+use layout::{Item, Items, Layouts};
+use limits::CompilationConfig;
+use link::Rope;
+use mir::{Declaration, Function, Generics, PackedDeclaration, PackedFunction};
+use mir_library::{Bodies, Declared, Defined, Hint, Library, Source};
+use mir_optimizer::{Budget, Outgrown};
+use o3_worker::Worker;
+use object::{Batch, Contents, Declaration as ObjDecl, Definition, Object, Symbol};
+use pool::Pool;
+use profile::Profile;
+use rewrite::Rewrite;
+use static_loads::{fold_loads, fold_loads_beside};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use unwind::{
+    ConcreteType, FunctionPlan, Known, LocalSite, ObjectUnwindMeta, Role, UnwindFacts,
+    function_has_unwound, meta_definition, strip_unwound_checks, type_drop_facts, unwind_rt_name,
+};
+use x64_backend::{Signature, Signatures};
+
+pub fn prepare_bodies_for_unwind(
+    bodies: &Bodies,
+    facts: &UnwindFacts,
+    crate_unwinds: bool,
+    in_tail_drop: Option<ItemId>,
+) -> (Bodies, HashSet<ItemId>) {
+    let mut no_inline_into = HashSet::new();
+    let mut functions = Vec::with_capacity(bodies.functions().len());
+    for defined in bodies.functions() {
+        let mut next = defined.clone();
+        if let Some(source) = &defined.source {
+            let func = source.function.get();
+            let id = defined.id;
+            let has_u = function_has_unwound(&func);
+            let preserve = facts.needs_mir_preserved(id);
+            let is_known = UnwindFacts::is_known_or_in_tail(id, in_tail_drop);
+            let is_bar = !crate_unwinds || facts.is_barrier(id);
+            if has_u || preserve {
+                no_inline_into.insert(id);
+            }
+            let force_never = is_known || is_bar || preserve || has_u;
+            let hint = if force_never {
+                Hint::NEVER
+            } else {
+                source.summary.hint
+            };
+            next.source = Some(Source::new(source.function.clone(), hint));
+        }
+        functions.push(next);
+    }
+    let mut linked = Vec::with_capacity(bodies.linked().len());
+    for defined in bodies.linked() {
+        let mut next = defined.clone();
+        if let Some(source) = &defined.source {
+            let func = source.function.get();
+            let id = defined.id;
+            let has_u = function_has_unwound(&func);
+            let preserve = facts.needs_mir_preserved(id);
+            let is_known = UnwindFacts::is_known_or_in_tail(id, in_tail_drop);
+            let is_bar = !crate_unwinds || facts.is_barrier(id);
+            if has_u || preserve {
+                no_inline_into.insert(id);
+            }
+            let force_never = is_known || is_bar || preserve || has_u;
+            let hint = if force_never {
+                Hint::NEVER
+            } else {
+                source.summary.hint
+            };
+            next.source = Some(Source::new(source.function.clone(), hint));
+        }
+        linked.push(next);
+    }
+    let out = Bodies::with_foreign(
+        functions,
+        bodies.declarations().to_vec(),
+        bodies.roots().to_vec(),
+        bodies.foreign().to_vec(),
+    )
+    .with_linked(linked);
+    (out, no_inline_into)
+}
+
+fn find_in_tail_drop_units(units: &[Unit], in_tail: Option<ItemId>) -> Option<ItemId> {
+    let impl_id = in_tail?;
+    for unit in units {
+        for decl in unit.declarations() {
+            if decl.id() == impl_id {
+                if let Declaration::Impl(it) = decl.item().get() {
+                    return it.methods.clone().next().map(|m| m.function);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_in_tail_drop_bodies(crates: &[Bodies], in_tail: Option<ItemId>) -> Option<ItemId> {
+    let impl_id = in_tail?;
+    for bodies in crates {
+        for decl in bodies.declarations() {
+            if decl.id == impl_id {
+                if let Declaration::Impl(it) = decl.declaration.get() {
+                    return it.methods.clone().next().map(|m| m.function);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn drop_impl_methods_units(units: &[Unit]) -> Vec<(ItemId, ItemId)> {
+    let mut methods = Vec::new();
+    for unit in units {
+        for decl in unit.declarations() {
+            if let Declaration::Impl(it) = decl.item().get() {
+                if it.methods.len() == 1 {
+                    if let Some(method) = it.methods.clone().next() {
+                        methods.push((decl.id(), method.function));
+                    }
+                }
+            }
+        }
+    }
+    methods
+}
+
+fn drop_impl_methods_bodies(bodies: &Bodies) -> Vec<(ItemId, ItemId)> {
+    let mut methods = Vec::new();
+    for decl in bodies.declarations() {
+        if let Declaration::Impl(it) = decl.declaration.get() {
+            if it.methods.len() == 1 {
+                if let Some(method) = it.methods.clone().next() {
+                    methods.push((decl.id, method.function));
+                }
+            }
+        }
+    }
+    methods
+}
+
+#[derive(Clone, Drop)]
+struct OriginInfo {
+    origin_id: ItemId,
+    concrete_args: Option<Vec<ConcreteType>>,
+    caller_is_unwind: bool,
+}
+
+#[derive(Drop)]
+struct UnitItems<'a> {
+    declarations: &'a Declarations,
+    functions: &'a HashMap<u64, PackedFunction>,
+}
+
+impl<'a> Items<'a> for UnitItems<'a> {
+    #[total]
+    fn get(&mut self, id: ItemId) -> Option<&'a Item> {
+        let mut decls = self.declarations;
+        decls.get(id)
+    }
+
+    #[total]
+    fn limits(&self) -> CompilationConfig {
+        self.declarations.limits()
+    }
+}
+
+pub fn build_unwinding(
+    program: Program<'_>,
+    config: Config,
+    facts: &UnwindFacts,
+    crate_unwinds: &[bool],
+    workers: &mut Vec<Worker>,
+    pool: &Pool,
+) -> Result<Rope, BuildError> {
+    let limits = program.limits;
+    let in_tail_drop = find_in_tail_drop_units(program.crates, facts.in_tail());
+    let mut prepared_crates = Vec::with_capacity(program.crates.len());
+    let mut all_no_inline = HashSet::new();
+    let mut fn_origins: HashMap<u64, OriginInfo> = HashMap::new();
+
+    for (ci, unit) in program.crates.iter().enumerate() {
+        let unwinds = crate_unwinds.get(ci).copied().unwrap_or(false);
+        let hint_bodies = program.hints.get(ci);
+        let bodies = bodies_from_unit(unit, hint_bodies);
+        let (prepared, no_inline) = prepare_bodies_for_unwind(&bodies, facts, unwinds, in_tail_drop);
+        for id in no_inline {
+            all_no_inline.insert(id);
+        }
+        for func in unit.functions() {
+            fn_origins.insert(
+                func.id().to_bits(),
+                OriginInfo {
+                    origin_id: func.id(),
+                    concrete_args: None,
+                    caller_is_unwind: unwinds,
+                },
+            );
+        }
+        prepared_crates.push(prepared);
+    }
+
+    let profile = Worker::profile_of(workers);
+    let outgrown = Outgrown::none();
+    let optimizer = config.optimizer();
+    let mut runs = Vec::new();
+    if let Some(opt) = optimizer {
+        let budget = opt.budget;
+        let library = Library::new(&prepared_crates, limits);
+        for (ci, own) in prepared_crates.iter().enumerate() {
+            let unwinds = crate_unwinds.get(ci).copied().unwrap_or(false);
+            let crate_id = ItemId::root(&format!("crate_{ci}"));
+            let lent = library.lend();
+            let run = mir_optimizer::rewrite_by_unwinding(
+                crate_id,
+                own,
+                lent,
+                lent,
+                budget,
+                &profile,
+                &outgrown,
+                &all_no_inline,
+                pool,
+            );
+            for (copy_id, origin_id, args) in run.origins() {
+                fn_origins.insert(
+                    copy_id.to_bits(),
+                    OriginInfo {
+                        origin_id: *origin_id,
+                        concrete_args: Some(args.clone()),
+                        caller_is_unwind: unwinds,
+                    },
+                );
+                if all_no_inline.contains(origin_id) {
+                    all_no_inline.insert(*copy_id);
+                }
+            }
+            runs.push(run);
+        }
+    }
+
+    let applied = optimize::apply(program.crates, &runs, limits)?;
+    let recurred = recur::crates_unwinding(&applied, &all_no_inline, pool);
+    let folded = fold_loads(&recurred, pool);
+    let mut existing_fns = HashSet::new();
+    for unit in &folded {
+        for func in unit.functions() {
+            existing_fns.insert(func.id());
+        }
+    }
+    let mut roots = Vec::new();
+    for candidate in [unwind::STD_PANIC_FROM_CORE_ID(), unwind::TELL_ID()] {
+        if existing_fns.contains(&candidate) {
+            roots.push(candidate);
+        }
+    }
+    if let Some(id) = in_tail_drop {
+        if existing_fns.contains(&id) {
+            roots.push(id);
+        }
+    }
+    for (_, method_id) in drop_impl_methods_units(&folded) {
+        if existing_fns.contains(&method_id) {
+            roots.push(method_id);
+        }
+    }
+    let kept = optimize::prune(&folded, program.main, roots, pool)?;
+
+    let mut decl_refs: Vec<Named<PackedDeclaration>> = Vec::new();
+    let mut fn_map: HashMap<u64, PackedFunction> = HashMap::new();
+    let mut work_fns: Vec<Named<PackedFunction>> = Vec::new();
+    let mut work_decls: Vec<Named<PackedDeclaration>> = Vec::new();
+    for unit in &kept {
+        for decl in unit.declarations() {
+            decl_refs.push(Named::new(decl.id(), decl.name().clone(), decl.item().clone()));
+            work_decls.push(Named::new(decl.id(), decl.name().clone(), decl.item().clone()));
+        }
+        for func in unit.functions() {
+            fn_map.insert(func.id().to_bits(), func.item().clone());
+            work_fns.push(Named::new(func.id(), func.name().clone(), func.item().clone()));
+        }
+    }
+    let mut main_ifaces: HashMap<u64, Vec<u8>> = HashMap::new();
+    main_ifaces.insert(
+        program.main.to_bits(),
+        encoding::to_bytes(&codegen::main_header()),
+    );
+    let decl_ptrs: Vec<&Named<PackedDeclaration>> = decl_refs.iter().collect();
+    let declarations = Declarations::new(&decl_ptrs, limits, pool);
+    let (mut definitions, sites) = compile_all_unwinding(
+        &work_fns,
+        &work_decls,
+        &declarations,
+        &fn_map,
+        &main_ifaces,
+        facts,
+        &fn_origins,
+        in_tail_drop,
+        true,
+        workers,
+        pool,
+    )?;
+
+    for asm_def in program.assembly {
+        definitions.push(asm_def.clone());
+    }
+
+    let imports = collect_rt_imports(&definitions);
+    let mut batches = vec![Batch::new(definitions)];
+    let meta = ObjectUnwindMeta {
+        sites,
+        type_drops: type_drop_facts(facts),
+        in_tail: facts.in_tail(),
+        drop_for_copy: facts.by_copy(),
+        drop_for_array: facts.for_array(),
+        drop_impl_methods: drop_impl_methods_units(&kept),
+    };
+    let payload = unwind::encode_meta(&meta);
+    let meta_def = meta_definition("program", &payload);
+    batches.push(Batch::new(vec![meta_def]));
+
+    let obj = Object::from_batches(batches, imports);
+    let main_name = program.main.to_bits();
+    let _ = main_name;
+    let main_crate = crate_name_of_main(&work_fns, program.main);
+    codegen::link_program(vec![obj], &main_crate, limits, program.runtime, pool)
+}
+
+pub fn compile_crate_unwinding(
+    crate_id: ItemId,
+    crates: &[Bodies],
+    budget: Budget,
+    limits: CompilationConfig,
+    facts: &UnwindFacts,
+    own_unwinds: bool,
+    workers: &mut Vec<Worker>,
+    pool: &Pool,
+) -> Result<Object, BuildError> {
+    let Some((own, below)) = crates.split_first() else {
+        return Err(BuildError::NoMain);
+    };
+    let in_tail_drop = find_in_tail_drop_bodies(crates, facts.in_tail());
+    let mut prepared = Vec::with_capacity(crates.len());
+    let mut all_no_inline = HashSet::new();
+    let mut fn_origins: HashMap<u64, OriginInfo> = HashMap::new();
+
+    for (ci, bodies) in crates.iter().enumerate() {
+        let unwinds = if ci == 0 {
+            own_unwinds
+        } else {
+            true
+        };
+        let (prep, no_inline) = prepare_bodies_for_unwind(bodies, facts, unwinds, in_tail_drop);
+        for id in no_inline {
+            all_no_inline.insert(id);
+        }
+        for func in bodies.functions() {
+            let caller_is_unwind = if ci == 0 {
+                own_unwinds
+            } else {
+                !facts.is_barrier(func.id)
+            };
+            fn_origins.insert(
+                func.id.to_bits(),
+                OriginInfo {
+                    origin_id: func.id,
+                    concrete_args: None,
+                    caller_is_unwind,
+                },
+            );
+        }
+        prepared.push(prep);
+    }
+
+    let profile = Worker::profile_of(workers);
+    let outgrown = Outgrown::none();
+    let library = Library::new(&prepared, limits);
+    let lent = library.lend();
+    let run = mir_optimizer::rewrite_by_unwinding(
+        crate_id,
+        &prepared[0],
+        lent,
+        lent,
+        budget,
+        &profile,
+        &outgrown,
+        &all_no_inline,
+        pool,
+    );
+    for (copy_id, origin_id, args) in run.origins() {
+        fn_origins.insert(
+            copy_id.to_bits(),
+            OriginInfo {
+                origin_id: *origin_id,
+                concrete_args: Some(args.clone()),
+                caller_is_unwind: own_unwinds,
+            },
+        );
+        if all_no_inline.contains(origin_id) {
+            all_no_inline.insert(*copy_id);
+        }
+    }
+
+    let mut work_fns = Vec::new();
+    let mut changed = HashSet::new();
+    for named in run.changed() {
+        changed.insert(named.id());
+        work_fns.push(Named::new(named.id(), named.name().clone(), named.item().clone()));
+    }
+    for it in own.functions() {
+        if let Some(source) = &it.source
+            && !changed.contains(&it.id)
+        {
+            work_fns.push(Named::new(it.id, it.name.clone(), source.function.clone()));
+        }
+    }
+    let needed = crate::needed::among(&work_fns, own, &run);
+    work_fns.retain(|it: &Named<PackedFunction>| needed.contains(&it.id()));
+    let mut work_decls = Vec::new();
+    let mut decl_refs = Vec::new();
+    for bodies in crates {
+        for it in bodies.declarations() {
+            decl_refs.push(Named::new(it.id, it.name.clone(), it.declaration.clone()));
+        }
+    }
+    for it in own.declarations() {
+        work_decls.push(Named::new(it.id, it.name.clone(), it.declaration.clone()));
+    }
+
+    let recurred = recur::unit_unwinding(&Unit::new(work_fns, Vec::new()), &all_no_inline, pool);
+    let mut seen_decls = Vec::new();
+    for bodies in crates {
+        for it in bodies.declarations() {
+            seen_decls.push(&it.declaration);
+        }
+    }
+    let folded = fold_loads_beside(recurred.functions(), &seen_decls);
+    let mut fn_map: HashMap<u64, PackedFunction> = HashMap::new();
+    let mut iface_map: HashMap<u64, Vec<u8>> = HashMap::new();
+    for bodies in crates {
+        for it in bodies.functions() {
+            if let Some(sig) = it.signature() {
+                fn_map.insert(it.id.to_bits(), sig.clone());
+            }
+            let iface = it
+                .header
+                .as_ref()
+                .map_or(Vec::new(), |h| encoding::to_bytes(h));
+            iface_map.entry(it.id.to_bits()).or_insert(iface);
+        }
+        for it in bodies.linked() {
+            if let Some(sig) = it.signature() {
+                fn_map.entry(it.id.to_bits()).or_insert_with(|| sig.clone());
+            }
+            let iface = it
+                .header
+                .as_ref()
+                .map_or(Vec::new(), |h| encoding::to_bytes(h));
+            iface_map.entry(it.id.to_bits()).or_insert(iface);
+        }
+        for it in bodies.declarations() {
+            iface_map
+                .entry(it.id.to_bits())
+                .or_insert_with(|| encoding::to_bytes(&it.declaration));
+        }
+    }
+    for func in &folded {
+        fn_map.insert(func.id().to_bits(), func.item().clone());
+    }
+    let decl_ptrs: Vec<&Named<PackedDeclaration>> = decl_refs.iter().collect();
+    let declarations = Declarations::new(&decl_ptrs, limits, pool);
+    let (mut definitions, sites) = compile_all_unwinding(
+        &folded,
+        &work_decls,
+        &declarations,
+        &fn_map,
+        &iface_map,
+        facts,
+        &fn_origins,
+        in_tail_drop,
+        own_unwinds,
+        workers,
+        pool,
+    )?;
+
+    let mut defined_keys = HashSet::new();
+    for def in &definitions {
+        defined_keys.insert(def.symbol().key());
+    }
+    let imports = collect_imports(&definitions, &defined_keys, crates);
+    let _ = below;
+    let mut batches = vec![Batch::new(definitions)];
+    if own_unwinds {
+        let mut own_decl_ids = HashSet::new();
+        for d in own.declarations() {
+            own_decl_ids.insert(d.id);
+        }
+        let type_drops = type_drop_facts(facts)
+            .into_iter()
+            .filter(|e| own_decl_ids.contains(&e.type_id))
+            .collect();
+        let meta = ObjectUnwindMeta {
+            sites,
+            type_drops,
+            in_tail: facts.in_tail(),
+            drop_for_copy: facts.by_copy(),
+            drop_for_array: facts.for_array(),
+            drop_impl_methods: drop_impl_methods_bodies(own),
+        };
+        let payload = unwind::encode_meta(&meta);
+        batches.push(Batch::new(vec![meta_definition("crate", &payload)]));
+    }
+    Ok(Object::from_batches(batches, imports))
+}
+
+fn compile_all_unwinding(
+    functions: &[Named<PackedFunction>],
+    declarations: &[Named<PackedDeclaration>],
+    decl_store: &Declarations,
+    fn_map: &HashMap<u64, PackedFunction>,
+    iface_map: &HashMap<u64, Vec<u8>>,
+    facts: &UnwindFacts,
+    fn_origins: &HashMap<u64, OriginInfo>,
+    in_tail_drop: Option<ItemId>,
+    default_unwinds: bool,
+    workers: &mut Vec<Worker>,
+    pool: &Pool,
+) -> Result<(Vec<Definition>, Vec<LocalSite>), BuildError> {
+    let worker_pool: Mutex<Vec<Worker>> = Mutex::new(std::mem::take(workers));
+    let fn_outcomes: Vec<Result<(Vec<Definition>, Vec<LocalSite>), BuildError>> = pool.map(
+        functions,
+        |named: &Named<PackedFunction>| {
+            let mut maybe_worker = worker_pool.lock().pop();
+            let res = compile_one_unwinding(
+                named,
+                decl_store,
+                fn_map,
+                iface_map,
+                facts,
+                fn_origins,
+                in_tail_drop,
+                default_unwinds,
+                &mut maybe_worker,
+            );
+            if let Some(worker) = maybe_worker {
+                worker_pool.lock().push(worker);
+            }
+            res
+        },
+    );
+    workers.append(&mut worker_pool.lock());
+
+    let mut defs = Vec::new();
+    let mut sites = Vec::new();
+    for outcome in fn_outcomes {
+        let (mut d, mut s) = outcome?;
+        defs.append(&mut d);
+        sites.append(&mut s);
+    }
+
+    let mut items = UnitItems {
+        declarations: decl_store,
+        functions: fn_map,
+    };
+    let mut layouts = Layouts::with_capacity(0);
+    let mut scratch = Scratch::new();
+    for decl in declarations {
+        let val = decl.item().get();
+        let own_t = own_term(decl.id());
+        layouts.clear();
+        let _ = layouts.load(&laid_out_terms(&val, own_t.as_slice()), &mut items);
+        if layouts.gave_up() || !can_define(&val, &layouts, &scratch) {
+            return Err(BuildError::TypeTooLarge(decl.name().clone()));
+        }
+        let iface = iface_map
+            .get(&decl.id().to_bits())
+            .cloned()
+            .unwrap_or_default();
+        let declared = ObjDecl::new(Symbol::Static(decl.id()), decl.name().clone(), iface);
+        define_declaration(&declared, decl.id(), &val, &layouts, &mut scratch, &mut defs)
+            .map_err(|r| BuildError::refused(decl.name(), r))?;
+    }
+    Ok((defs, sites))
+}
+
+fn compile_one_unwinding(
+    named: &Named<PackedFunction>,
+    decl_store: &Declarations,
+    fn_map: &HashMap<u64, PackedFunction>,
+    iface_map: &HashMap<u64, Vec<u8>>,
+    facts: &UnwindFacts,
+    fn_origins: &HashMap<u64, OriginInfo>,
+    in_tail_drop: Option<ItemId>,
+    default_unwinds: bool,
+    worker: &mut Option<Worker>,
+) -> Result<(Vec<Definition>, Vec<LocalSite>), BuildError> {
+    let id = named.id();
+    let name = named.name();
+    let packed = named.item();
+    let func = packed.get();
+    let iface = iface_map.get(&id.to_bits()).cloned().unwrap_or_default();
+    let declared = ObjDecl::new(Symbol::Function(id), name.clone(), iface);
+
+    if x64_backend::known_stub(id, in_tail_drop == Some(id)).is_some() {
+        let mut items = UnitItems {
+            declarations: decl_store,
+            functions: fn_map,
+        };
+        let mut layouts = Layouts::with_capacity(0);
+        if layouts.load(&func.generics, &mut items).is_err() || layouts.gave_up() {
+            return Err(BuildError::TypeTooLarge(name.clone()));
+        }
+        let mut scratch = Scratch::new();
+        let mut out = Vec::new();
+        let _ = define_function_unwinding_with_plan(
+            &declared,
+            id,
+            &func,
+            &layouts,
+            &Signatures::new(),
+            FunctionPlan::Barrier,
+            in_tail_drop == Some(id),
+            &mut scratch,
+            &mut out,
+        )
+        .map_err(|r| BuildError::refused(name, r))?;
+        return Ok((out, Vec::new()));
+    }
+
+    let origin = fn_origins.get(&id.to_bits());
+    let (origin_id, concrete_args, caller_is_unwind) = match origin {
+        Some(info) => (info.origin_id, info.concrete_args.as_deref(), info.caller_is_unwind),
+        None => (id, None, default_unwinds),
+    };
+    let plan = facts.plan_for_origin(origin_id, &func, caller_is_unwind, concrete_args);
+    let mut items = UnitItems {
+        declarations: decl_store,
+        functions: fn_map,
+    };
+    let mut layouts = Layouts::with_capacity(0);
+    if layouts.load(&func.generics, &mut items).is_err() || layouts.gave_up() {
+        return Err(BuildError::TypeTooLarge(name.clone()));
+    }
+    if !can_compile(&func, &layouts) {
+        return Err(BuildError::TypeTooLarge(name.clone()));
+    }
+    let mut sig_storage: Vec<(ItemId, Arc<Signature>)> = Vec::new();
+    for callee_id in x64_backend::generic_callees(&func) {
+        let Some(callee_packed) = fn_map.get(&callee_id.to_bits()) else {
+            return Err(BuildError::Missing(callee_id));
+        };
+        let callee_fn = callee_packed.get();
+        let mut callee_layouts = Layouts::with_capacity(0);
+        if callee_layouts.load(&callee_fn.generics, &mut items).is_err() || callee_layouts.gave_up() {
+            return Err(BuildError::TypeTooLarge(name.clone()));
+        }
+        sig_storage.push((
+            callee_id,
+            Arc::new(Signature::new(
+                callee_fn.parameters.clone(),
+                callee_fn.result,
+                &callee_layouts,
+            )),
+        ));
+    }
+    let mut signatures = Signatures::new();
+    for (cid, sig) in &sig_storage {
+        signatures.insert(*cid, &**sig);
+    }
+
+    let mut scratch = Scratch::new();
+    let mut out = Vec::new();
+    match &plan {
+        FunctionPlan::Barrier => {
+            let stripped_opt = if function_has_unwound(&func) {
+                Some(strip_unwound_checks(&func))
+            } else {
+                None
+            };
+            let target_fn = match &stripped_opt {
+                Some(sp) => sp.get(),
+                None => packed.get(),
+            };
+            if let Some(w) = worker {
+                if let Ok((compiled, _)) =
+                    w.compile_unwinding(id, &target_fn, &layouts, &signatures, false, false)
+                {
+                    let _ = define_compiled_unwinding(
+                        &declared,
+                        id,
+                        &target_fn,
+                        &layouts,
+                        compiled,
+                        false,
+                        &mut scratch,
+                        &mut out,
+                    )
+                    .map_err(|r| BuildError::refused(name, r))?;
+                    return Ok((out, Vec::new()));
+                }
+            }
+            let _ = define_function_unwinding_with_plan(
+                &declared,
+                id,
+                &target_fn,
+                &layouts,
+                &signatures,
+                FunctionPlan::Barrier,
+                false,
+                &mut scratch,
+                &mut out,
+            )
+            .map_err(|r| BuildError::refused(name, r))?;
+            Ok((out, Vec::new()))
+        }
+        FunctionPlan::PassAll | FunctionPlan::AsRust(Role::Leaves) => {
+            let has_u = function_has_unwound(&func);
+            if let Some(w) = worker {
+                if let Ok((compiled, mut fn_sites)) =
+                    w.compile_unwinding(id, &func, &layouts, &signatures, true, has_u)
+                {
+                    if let Some(ts) = define_compiled_unwinding(
+                        &declared,
+                        id,
+                        &func,
+                        &layouts,
+                        compiled,
+                        true,
+                        &mut scratch,
+                        &mut out,
+                    )
+                    .map_err(|r| BuildError::refused(name, r))?
+                    {
+                        fn_sites.push(ts);
+                    }
+                    return Ok((out, fn_sites));
+                }
+            }
+            let fn_sites = define_function_unwinding_with_plan(
+                &declared,
+                id,
+                &func,
+                &layouts,
+                &signatures,
+                plan,
+                false,
+                &mut scratch,
+                &mut out,
+            )
+            .map_err(|r| BuildError::refused(name, r))?;
+            Ok((out, fn_sites))
+        }
+        FunctionPlan::Catch | FunctionPlan::Sites { .. } | FunctionPlan::AsRust(Role::LeavesPoll { .. }) => {
+            let fn_sites = define_function_unwinding_with_plan(
+                &declared,
+                id,
+                &func,
+                &layouts,
+                &signatures,
+                plan,
+                false,
+                &mut scratch,
+                &mut out,
+            )
+            .map_err(|r| BuildError::refused(name, r))?;
+            Ok((out, fn_sites))
+        }
+    }
+}
+
+fn bodies_from_unit(unit: &Unit, hints: Option<&Bodies>) -> Bodies {
+    let mut hint_map: HashMap<u64, Hint> = HashMap::new();
+    if let Some(h) = hints {
+        for def in h.functions() {
+            if let Some(src) = &def.source {
+                hint_map.insert(def.id.to_bits(), src.summary.hint);
+            }
+        }
+    }
+    let mut functions = Vec::with_capacity(unit.functions().len());
+    for f in unit.functions() {
+        let hint = hint_map.get(&f.id().to_bits()).copied().unwrap_or(Hint::UNMARKED);
+        functions.push(Defined {
+            id: f.id(),
+            name: f.name().clone(),
+            header: None,
+            source: Some(Source::new(f.item().clone(), hint)),
+        });
+    }
+    let mut declarations = Vec::with_capacity(unit.declarations().len());
+    for d in unit.declarations() {
+        declarations.push(Declared {
+            id: d.id(),
+            name: d.name().clone(),
+            declaration: d.item().clone(),
+        });
+    }
+    Bodies::new(functions, declarations, Vec::new())
+}
+
+fn crate_name_of_main(functions: &[Named<PackedFunction>], main: ItemId) -> String {
+    for f in functions {
+        if f.id() == main {
+            if let Some((prefix, _)) = f.name().as_str().rsplit_once("::main") {
+                return String::from(prefix);
+            }
+        }
+    }
+    String::from("main")
+}
+
+fn collect_rt_imports(definitions: &[Definition]) -> Vec<ObjDecl> {
+    let mut seen = HashSet::new();
+    let mut imports = Vec::new();
+    for def in definitions {
+        for reloc in def.contents().relocations() {
+            let sym = reloc.target();
+            if let Some(name) = unwind_rt_name(sym) {
+                if seen.insert(sym.key()) {
+                    imports.push(ObjDecl::new(sym, Name::new(name), Vec::new()));
+                }
+            }
+        }
+    }
+    imports
+}
+
+fn collect_imports(
+    definitions: &[Definition],
+    defined_keys: &HashSet<u128>,
+    crates: &[Bodies],
+) -> Vec<ObjDecl> {
+    let mut seen = HashSet::new();
+    let mut imports = Vec::new();
+    let mut fn_lookup: HashMap<u64, &Defined> = HashMap::new();
+    let mut decl_lookup: HashMap<u64, &Declared> = HashMap::new();
+    for b in crates {
+        for f in b.functions() {
+            fn_lookup.entry(f.id.to_bits()).or_insert(f);
+        }
+        for f in b.linked() {
+            fn_lookup.entry(f.id.to_bits()).or_insert(f);
+        }
+        for d in b.declarations() {
+            decl_lookup.entry(d.id.to_bits()).or_insert(d);
+        }
+    }
+    let mut add_sym = |sym: Symbol| {
+        if defined_keys.contains(&sym.key()) || !seen.insert(sym.key()) {
+            return;
+        }
+        if let Some(name) = unwind_rt_name(sym) {
+            imports.push(ObjDecl::new(sym, Name::new(name), Vec::new()));
+            return;
+        }
+        match sym {
+            Symbol::Function(id) | Symbol::Thunk(id) | Symbol::Descriptors(id) => {
+                if let Some(f) = fn_lookup.get(&id.to_bits()) {
+                    let iface = f.header.as_ref().map_or(Vec::new(), |h| encoding::to_bytes(h));
+                    imports.push(ObjDecl::new(sym, f.name.clone(), iface));
+                }
+            }
+            Symbol::Recipe(id) => {
+                if let Some(d) = decl_lookup.get(&id.to_bits()) {
+                    imports.push(ObjDecl::new(sym, d.name.clone(), encoding::to_bytes(&d.declaration)));
+                } else if let Some(f) = fn_lookup.get(&id.to_bits()) {
+                    let iface = f.header.as_ref().map_or(Vec::new(), |h| encoding::to_bytes(h));
+                    imports.push(ObjDecl::new(sym, f.name.clone(), iface));
+                }
+            }
+            Symbol::Static(id) | Symbol::ThreadLocal(id) => {
+                if let Some(d) = decl_lookup.get(&id.to_bits()) {
+                    imports.push(ObjDecl::new(sym, d.name.clone(), encoding::to_bytes(&d.declaration)));
+                }
+            }
+            _ => {}
+        }
+    };
+    for def in definitions {
+        for reloc in def.contents().relocations() {
+            add_sym(reloc.target());
+        }
+        for ptr in def.contents().pointers() {
+            add_sym(ptr.target());
+        }
+    }
+    imports
+}
