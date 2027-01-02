@@ -914,6 +914,36 @@ fn a_check_does_not_ask_again_about_a_line_that_the_file_leaves_open() {
     assert!(code == Some(2) && said.contains("now it rests on `overflow`"), "{said}");
 }
 
+/// So does `check --prove` of a program with relaxed accesses, which it would read a second time with them in one order.
+#[test]
+fn a_check_does_not_search_again_for_what_a_file_leaves_open() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let read = |kind: &str| fs::read_to_string(examples.join(format!("gzippy_ring.{kind}"))).unwrap();
+    let dir = Dir::new("open-relaxed", &read("dg"));
+    dir.write("m.proof", &read("proof"));
+    let out = start::prover().current_dir(&dir.0).args(["check", "m.dg", "--prove"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_TARGET_DIR", dir.0.join("target")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+    let check = Check::of(&out);
+    assert!(check.code == Some(0) && check.said.contains("proved, the model's values, given `overflow` and `panic`"), "{}", check.said);
+    assert!(check.work() < 40_000_000 && !check.trace.contains("attempt worked back from the claims"), "{}", check.work());
+}
+
+/// Only with its accesses in one order does this never fail its assertion, which a check finds out unless the file marks that as open.
+#[test]
+fn a_check_reads_relaxed_accesses_in_one_order_for_what_no_file_leaves_open() {
+    let dir = Dir::new("handed", "param N: usize = 8;\nmodel { N = 2; }\nshared turn: usize = 0;\nshared data: u64 = 0;\n\
+        proc p[i in 0..N] { loop {\n    load turn until |t| t == i;\n    let seen = load@relaxed data;\n    assert!(seen <= 1);\n    store@relaxed data = seen ^ 1;\n    store turn = (i + 1) % N;\n} }\n");
+    let panic = |proof: &str| {
+        dir.write("m.proof", proof);
+        let (code, text) = dir.run("check", &["--prove"]);
+        assert_eq!(code, 0, "{text}");
+        text.lines().find(|l| l.starts_with("  ok        panic ")).unwrap_or_else(|| panic!("{text}")).to_owned()
+    };
+    for proof in ["", "proof overflow {\n    open;\n}\n"] {
+        assert!(panic(proof).contains("proved, every value of the params"), "{proof}");
+    }
+    assert!(panic("proof panic {\n    open;\n}\n").contains("checked, the model's values"));
+}
+
 /// The same of a program without messages, where each line that may overflow was asked about once for every step.
 #[test]
 fn a_check_of_the_queue_does_not_ask_again_about_open_lines() {

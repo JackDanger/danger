@@ -94,9 +94,11 @@ pub(crate) fn proves_spec(name: String) {
 /// The findings of `--prove`, given what the scalar engine found, and whether they come from here.
 ///
 /// A program with accesses weaker than `seqcst` is read as it stands first. What that leaves open is
-/// tried with its words in one order, if no two such accesses race.
+/// tried with its words in one order, if no two such accesses race. What the saved proof says is open was
+/// tried so when it was written, and is not again.
 pub(super) fn settle(module: &str, path: &Path, program: &Program, selected: &[String], scalar: Vec<Finding>, lowered: bool, spec: bool) -> (Vec<Finding>, bool) {
-    let saved = races::saved(Book::load(path).and_then(|b| b.select(selected)).as_ref());
+    let known = Book::load(path).and_then(|b| b.select(selected));
+    let saved = races::saved(known.as_ref());
     let copied = |copy: Program| {
         let (mut findings, by_control) = settle_as(module, path, &copy, selected, Vec::new(), true, spec);
         races::within(&copy, &mut findings);
@@ -120,7 +122,8 @@ pub(super) fn settle(module: &str, path: &Path, program: &Program, selected: &[S
     }
     let found = settle_as(module, path, program, selected, scalar, lowered, spec);
     let all_props = program.properties.iter().all(|p| found.0.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == p.name)));
-    if all_props && found.0.iter().all(|f| f.subject.is_none() && f.severity != super::Severity::Error) {
+    let tried = |claim: &str| known.as_ref().is_some_and(|k| k.open.get(claim).is_some_and(Vec::is_empty));
+    if all_props && found.0.iter().all(|f| f.subject.as_ref().is_none_or(|s| tried(&s.id)) && f.severity != super::Severity::Error) {
         return found;
     }
     match copy.unwrap_or_else(|| races::calm(program, selected).ok().map(copied)) {
