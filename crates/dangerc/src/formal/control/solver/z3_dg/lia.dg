@@ -324,6 +324,7 @@ pub struct LiaSolver {
     /// The variable that stands for each sum that has a bound.
     sums: FastMap<Vec<(VarId, BigRat)>, VarId>,
     total_nnz: usize,
+    orig_nnz: usize,
     bloated: bool,
     pub work: u64,
 }
@@ -349,13 +350,14 @@ impl LiaSolver {
             self.upper[v] = None;
         }
         self.bin_bounds.clear();
-        if self.bloated || self.total_nnz > MAX_TABLEAU_NNZ / 2 {
+        if self.bloated || self.total_nnz > (MAX_TABLEAU_NNZ / 2).max(self.orig_nnz.saturating_mul(2)) {
             self.rebuild_from_orig();
         }
     }
 
     fn rebuild_from_orig(&mut self) {
         if self.orig_rows.is_empty() {
+            self.bloated = false;
             return;
         }
         let mut is_slack = vec![false; self.val.len()];
@@ -363,6 +365,7 @@ impl LiaSolver {
             is_slack[*s] = true;
         }
         if self.orig_rows.iter().any(|(_, coeffs)| coeffs.iter().any(|(v, _)| is_slack[*v])) {
+            self.bloated = false;
             return;
         }
         for v in 0..self.val.len() {
@@ -566,6 +569,7 @@ impl LiaSolver {
             self.var_to_row[s] = new_ridx;
             self.total_nnz += vec_coeffs.len();
             self.rows.push(Row { basic: s, coeffs: vec_coeffs });
+            self.orig_nnz = self.orig_nnz.saturating_add(key.len());
             self.orig_rows.push((s, key.clone()));
             self.sums.insert(key, s);
             s
@@ -752,6 +756,7 @@ impl LiaSolver {
             self.var_to_row[s] = new_ridx;
             self.total_nnz += vec_coeffs.len();
             self.rows.push(Row { basic: s, coeffs: vec_coeffs });
+            self.orig_nnz = self.orig_nnz.saturating_add(key.len());
             self.orig_rows.push((s, key.clone()));
             self.sums.insert(key, s);
             s
@@ -1312,6 +1317,7 @@ impl LiaSolver {
             orig_rows: Vec::new(),
             sums: FastMap::default(),
             total_nnz: self.total_nnz,
+            orig_nnz: 0,
             bloated: self.bloated,
             work: self.work,
         }
@@ -1327,6 +1333,7 @@ impl LiaSolver {
         max_branches: usize,
         work_limit: u64,
     ) -> Result<Option<HashMap<String, BigRat>>, Vec<usize>> {
+        self.work = self.work.saturating_add(self.bin_bounds.len() as u64);
         self.propagate_bin_bounds()?;
         if !self.check_real_budget(max_pivots, work_limit)? {
             return Ok(None);
@@ -1348,10 +1355,9 @@ impl LiaSolver {
         if max_branches == 0 {
             return Ok(None);
         }
-        // Fast read-only multi-variable row interval tightening with exact minimal conflict reasons!
+        self.work = self.work.saturating_add(self.orig_rows.len() as u64);
         let (tight_lo, tight_hi) = self.propagate_row_bounds_readonly()?;
-        // Integer equality Gaussian elimination + GCD modular bound tightening:
-        // derives exact implied cuts like `r_s - r_r = 0` or `0 <= y - 25*q2 <= 24` with minimal reasons.
+        self.work = self.work.saturating_add(self.orig_rows.len() as u64);
         let eq_cuts = self.propagate_int_equalities(&tight_lo, &tight_hi)?;
         let mut derived_reasons: Vec<Vec<usize>> = Vec::new();
         let expand_reasons = |raw: Vec<usize>, derived: &[Vec<usize>]| -> Vec<usize> {
@@ -1455,12 +1461,16 @@ impl LiaSolver {
         }
         let mut used_cuts = false;
         for _ in 0..6 {
+            if cut_work.work >= work_limit {
+                self.work = cut_work.work;
+                return Ok(None);
+            }
             match cut_work.add_gomory_cut() {
                 Ok(true) => used_cuts = true,
                 Ok(false) => break,
                 Err(_) => {
                     self.work = cut_work.work;
-                    return Err(expand_reasons(cut_work.all_active_reasons(), &derived_reasons));
+                    return Err(expand_reasons(self.all_active_reasons(), &derived_reasons));
                 }
             }
             match cut_work.check_real_budget(max_pivots, work_limit) {
@@ -1471,7 +1481,7 @@ impl LiaSolver {
                 Ok(true) => {}
                 Err(r) => {
                     self.work = cut_work.work;
-                    let raw = if used_cuts { cut_work.all_active_reasons() } else { r };
+                    let raw = if used_cuts { self.all_active_reasons() } else { r };
                     return Err(expand_reasons(raw, &derived_reasons));
                 }
             }
@@ -1479,7 +1489,7 @@ impl LiaSolver {
         let mut cut_branches = 0usize;
         let cut_res = match cut_work.solve_bnb(max_pivots, max_branches, &mut cut_branches, work_limit) {
             Err(r) if used_cuts && r.contains(&usize::MAX) => {
-                Err(expand_reasons(cut_work.all_active_reasons(), &derived_reasons))
+                Err(expand_reasons(self.all_active_reasons(), &derived_reasons))
             }
             Err(r) => Err(expand_reasons(r, &derived_reasons)),
             other => other,
@@ -1981,6 +1991,7 @@ impl LiaSolver {
         }
         let mut best: Option<GomoryCut> = None;
         for ridx in 0..self.rows.len() {
+            self.work = self.work.saturating_add(1);
             let b = self.rows[ridx].basic;
             if !self.is_int[b] || !self.val[b].d.is_zero() || self.val[b].r.is_int() {
                 continue;
@@ -2080,7 +2091,7 @@ impl LiaSolver {
         let concrete = self.concrete_values();
         let mut frac_var: Option<(VarId, BigRat, Option<BigRat>)> = None;
         for (v, val) in concrete.iter().enumerate() {
-            if self.is_int[v] && !self.names[v].starts_with("__s") && !val.is_int() {
+            if self.is_int[v] && !self.is_slack[v] && !val.is_int() {
                 let span = match (&self.lower[v], &self.upper[v]) {
                     (Some(lo), Some(hi)) => Some(&hi.val.r - &lo.val.r),
                     _ => None,
@@ -2099,7 +2110,7 @@ impl LiaSolver {
         let Some((v, val, _)) = frac_var else {
             let mut model = HashMap::new();
             for (idx, name) in self.names.iter().enumerate() {
-                if !name.starts_with("__s") {
+                if !self.is_slack[idx] {
                     model.insert(name.clone(), concrete[idx].clone());
                 }
             }

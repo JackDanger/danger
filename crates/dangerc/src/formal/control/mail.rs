@@ -1614,10 +1614,12 @@ impl<'w> Eval<'w> {
         Ok(false)
     }
 
-    /// No memory holds 2^64 messages, so a count of them never wraps.
     fn room(&mut self, when: T, count: T, next: T) {
+        let mut conds = self.path.clone();
+        conds.push(when);
+        let active = self.terms.and(&conds);
         let ok = self.terms.cmp("bvule", count, next);
-        let fits = self.terms.implies(when, ok);
+        let fits = self.terms.implies(active, ok);
         self.facts.push(fits);
         self.room.push(fits);
     }

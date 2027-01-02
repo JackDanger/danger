@@ -1350,6 +1350,16 @@ fn a_file_says_which_params_a_liveness_proof_holds() {
     assert_ne!(broken, ring);
     let dir = Dir::new("liveness-unless", &broken);
     dir.write("m.proof", &ring_proof);
-    let (_, text) = dir.run("prove", &["--check"]);
-    assert!(!text.contains("`writer_finishes`: proved"), "{text}");
+    let (code, text) = dir.run("prove", &["--check"]);
+    assert!(code != 0 && !text.contains("`writer_finishes`: proved"), "code={code} text={text}");
+    let bogus = ring_proof.replace("open unless BLOCKS, SLOTS, WORKERS;", "open unless BOGUS;");
+    let dir_bogus = Dir::new("liveness-unless-bogus", &ring);
+    dir_bogus.write("m.proof", &bogus);
+    let (code, text) = dir_bogus.run("prove", &["--check"]);
+    assert!(code != 0 && text.contains("BOGUS"), "code={code} text={text}");
+    let dropped = ring_proof.replace("open unless BLOCKS, SLOTS, WORKERS;", "open unless BLOCKS, SLOTS;");
+    let dir_drop = Dir::new("liveness-unless-drop", &ring);
+    dir_drop.write("m.proof", &dropped);
+    let (code, text) = dir_drop.run("prove", &["--check"]);
+    assert!(code != 0, "expected stale when held param is dropped: {text}");
 }

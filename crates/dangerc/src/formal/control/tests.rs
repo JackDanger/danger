@@ -4762,3 +4762,77 @@ fn a_bypass_bound_is_proved_and_one_more_overtaking_breaks_it() {
     let report = attempt(&source(3), &[]).unwrap();
     assert!(!report.proved && report.findings.iter().any(|f| f.subject.as_ref().is_some_and(|s| s.id == "bg_yields" && super::breaks(s))), "{:?}", report.findings);
 }
+
+#[test]
+fn receive_helper_refuses_deadlocked_receiver_and_room_is_path_guarded() {
+    if !live_z3() {
+        return;
+    }
+    let deadlock_src = "\
+enum Msg { Go }
+shared flag: bool = false;
+shared done: bool = false;
+proc r daemon mailbox<Msg> {
+    load flag until |v| v;
+    receive {
+        Msg::Go => { store done = true; }
+    }
+}
+proc s {
+    send to r: Msg::Go;
+    choose {
+        a => { store flag = true; }
+        b => {}
+    }
+}
+property finishes: !done leads_to done;";
+    let report = attempt(deadlock_src, &[]).unwrap();
+    let proved_finishes = report.findings.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "finishes"));
+    assert!(!proved_finishes, "deadlocked receiver falsely proved finishes: {:?}", report.findings);
+
+    let room_src = "\
+enum Msg { B }
+shared cond: bool = false;
+shared ok: bool = true;
+proc r daemon mailbox<Msg> {
+    receive {
+        Msg::B => {}
+    }
+}
+proc s {
+    let c: bool = load cond;
+    if c {
+        send to r: Msg::B;
+    } else {
+        store ok = true;
+    }
+}
+invariant always_ok: ok;";
+    let program = model(room_src);
+    let mut terms = super::term::Terms::default();
+    let setup = super::steps::Setup {
+        program: &program,
+        selected: &[],
+        unlimited: false,
+        pinned: &[],
+        offsets: &[],
+        witnesses: false,
+        promise: None,
+        asked: &[],
+        facts: Vec::new(),
+        most: None,
+        ordered: false,
+    };
+    let sys = super::steps::build(&setup, &mut terms).unwrap_or_else(|e| panic!("{}", e.what));
+    let cond_steps: Vec<_> = sys.transitions.iter().filter(|t| !t.room.is_empty()).collect();
+    assert!(!cond_steps.is_empty(), "expected at least one step with room() constraint");
+    for st in cond_steps {
+        for &r in &st.room {
+            assert_ne!(terms.as_bool(r), Some(true), "room() constraint unexpectedly simplified to true");
+            let Some((op, args)) = terms.applied(r) else {
+                panic!("room() constraint is not a compound implication: {:?}", terms.name_of(r));
+            };
+            assert!(op == "=>" || op == "or", "room() constraint lacks path guard: {op} ({args:?})");
+        }
+    }
+}

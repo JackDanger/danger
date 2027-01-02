@@ -2441,7 +2441,10 @@ impl Search<'_, '_> {
                 let empty = self.terms.eq(cnt, zero);
                 let has = self.terms.not(empty);
                 let in_ranks = self.terms.cmp("bvult", recv_nus[n], max16);
-                Some(self.terms.and(&[slots[rh.receiver].exists, slots[rh.sender].exists, has, in_ranks]))
+                let zero16 = self.terms.bv(16, 0);
+                let nu_zero = self.terms.eq(recv_nus[n], zero16);
+                let can_step = self.terms.or(&[nu_zero, able[rh.receiver]]);
+                Some(self.terms.and(&[slots[rh.receiver].exists, slots[rh.sender].exists, has, in_ranks, can_step]))
             })
             .collect();
         if recv_guards.len() != recv_helpers.len() {
@@ -2548,6 +2551,8 @@ impl Search<'_, '_> {
                         return Ok(Falls::Lost { why: "cannot evaluate clean predicate".into(), from: None, levels: vec![n], helpers: Vec::new(), recv_helpers: Vec::new() });
                     };
                     let after_drawn = e_after.drawn;
+                    let after_partial = e_after.partial;
+                    let after_has_facts = !e_after.facts.is_empty();
                     let after_sites = e_after.sites;
                     for (fam, key) in e_after.msg_keys {
                         keys.entry(super::super::mail::group(fam)).or_default().push(key);
@@ -2569,9 +2574,15 @@ impl Search<'_, '_> {
                         return Ok(Falls::Lost { why: "cannot evaluate clean predicate".into(), from: None, levels: vec![n], helpers: Vec::new(), recv_helpers: Vec::new() });
                     };
                     let before_drawn = e_before.drawn;
+                    let before_partial = e_before.partial;
+                    let before_has_facts = !e_before.facts.is_empty();
                     let before_sites = e_before.sites;
                     if after_drawn
                         || before_drawn
+                        || after_partial
+                        || before_partial
+                        || after_has_facts
+                        || before_has_facts
                         || after_sites
                             .iter()
                             .chain(&before_sites)
@@ -3313,14 +3324,18 @@ fn helpers(
             let Some(&fr) = ranks.get(&fp) else { return true };
             let Some(tp) = sample.at[e.to][r] else { return false };
             let Some(&tr) = ranks.get(&tp) else { return false };
-            fr == 0 || (sample.able[e.from][r] && tr < fr)
+            fr == 0 || (sample.able[e.from][r] && tr < fr && (tr == 0 || sample.able[e.to][r]))
         });
         if !stays_in {
             continue;
         }
         let rh = ReceiveHelper { receiver: r, sender: s, family: f, return_ranks: ranks.clone() };
         let states: Vec<usize> = (0..bare.len())
-            .filter(|&n| sample.whole[n] && sample.channel_counts[n][ci] > 0 && sample.at[n][r].is_some_and(|pc| ranks.contains_key(&pc)))
+            .filter(|&n| {
+                sample.whole[n]
+                    && sample.channel_counts[n][ci] > 0
+                    && sample.at[n][r].is_some_and(|pc| ranks.get(&pc).is_some_and(|&rk| rk == 0 || sample.able[n][r]))
+            })
             .collect();
         if !states.is_empty() {
             weak_ok = true;

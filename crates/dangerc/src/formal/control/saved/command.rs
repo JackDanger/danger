@@ -1229,6 +1229,43 @@ fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
             return stale(format!("{} says that the proof of `{claim}` rests on {}, and now it rests on {}", file.display(), listed(was), listed(now)), report.findings);
         }
     }
+    let asked_names = asked(job.program);
+    if let Some(first) = open.iter().find(|o| asked_names.contains(&o.claim.as_str())) {
+        return stale(format!("{} leaves `{}` open: {}", file.display(), first.claim, first.why), report.findings);
+    }
+    let seeds_held: BTreeSet<&str> = seeds.held.iter().map(String::as_str).collect();
+    for (prop, saved_unless) in &seeds.open {
+        if !promised(prop) && !BUILT_IN.contains(&prop.as_str()) {
+            return stale(format!("{} has an entry for `{prop}`, which the program does not state", file.display()), report.findings);
+        }
+        if saved_unless.is_empty() {
+            continue;
+        }
+        if let Some(bad) = saved_unless.iter().find(|h| !job.program.params.iter().any(|p| p.name == **h)) {
+            return stale(format!("{} holds unknown parameter `{bad}` for `{prop}`", file.display()), report.findings);
+        }
+        let proved = report.findings.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == *prop));
+        if !proved {
+            return stale(format!("{} says `{prop}` holds unless {} are free, but `{prop}` is no longer proved", file.display(), listed(saved_unless)), report.findings);
+        }
+        let saved_set: BTreeSet<&str> = saved_unless.iter().map(String::as_str).collect();
+        let expects_open = saved_unless.iter().any(|p| !seeds_held.contains(p.as_str()));
+        let now_set = report.open.get(prop).map(|v| v.iter().map(String::as_str).collect::<BTreeSet<_>>());
+        let matches = if expects_open { now_set.as_ref() == Some(&saved_set) } else { now_set.is_none() || now_set.as_ref() == Some(&saved_set) };
+        if !matches {
+            return stale(format!("{} says `{prop}` holds with {} held, which no longer matches what was proved", file.display(), listed(saved_unless)), report.findings);
+        }
+    }
+    for (prop, now_unless) in &report.open {
+        if now_unless.is_empty() {
+            continue;
+        }
+        let now_set: BTreeSet<&str> = now_unless.iter().map(String::as_str).collect();
+        let saved_set = seeds.open.get(prop).map(|v| v.iter().map(String::as_str).collect::<BTreeSet<_>>());
+        if saved_set.as_ref() != Some(&now_set) {
+            return stale(format!("{} does not record that `{prop}` holds only with {} held", file.display(), listed(now_unless)), report.findings);
+        }
+    }
     Answer { code: SETTLED, headline: format!("{} is current", file.display()), findings: report.findings, saved: Some("current"), open, not_checked, ..Answer::default() }
 }
 

@@ -1921,3 +1921,47 @@ fn words_agree(seed: u64, tally: &mut [usize; 3]) {
         }
     }
 }
+
+#[test]
+fn bnb_handles_user_vars_named_double_underscore_s() {
+    let unsat_q = "(set-logic QF_LIA)\n\
+(declare-const __s Int)\n\
+(declare-const y Int)\n\
+(assert (>= (+ (* 3 __s) (* 2 y)) 1))\n\
+(assert (<= (+ (* 3 __s) (* 2 y)) 2))\n\
+(assert (>= (- (* 3 __s) (* 2 y)) 1))\n\
+(assert (<= (- (* 3 __s) (* 2 y)) 2))\n\
+(check-sat)\n";
+    let out = run_z3_dg(unsat_q);
+    assert_eq!(out.trim(), "unsat", "{out}");
+
+    let sat_q = "(set-logic QF_LIA)\n\
+(declare-const __s Int)\n\
+(declare-const y Int)\n\
+(assert (>= (+ (* 3 __s) (* 2 y)) 3))\n\
+(assert (<= (+ (* 3 __s) (* 2 y)) 4))\n\
+(assert (>= (- (* 3 __s) (* 2 y)) 2))\n\
+(assert (<= (- (* 3 __s) (* 2 y)) 3))\n\
+(assert (= __s 1))\n\
+(check-sat)\n";
+    let out = run_z3_dg(sat_q);
+    assert_eq!(out.trim(), "sat", "{out}");
+}
+
+#[test]
+fn gomory_cut_disjunctive_sat_keeps_original_bound_reasons() {
+    let mut s = String::from("(set-logic QF_LIA)\n(declare-const g Bool)\n");
+    for i in 0..8 {
+        s.push_str(&format!("(declare-const x{i} Int)\n"));
+        s.push_str(&format!("(assert (=> (not g) (and (>= x{i} 0) (<= x{i} 1))))\n"));
+    }
+    s.push_str("(declare-const a Int)\n(declare-const b Int)\n");
+    s.push_str("(assert (=> (not g) (and (>= (+ (* 3 a) (* 2 b)) 1) (<= (+ (* 3 a) (* 2 b)) 2) (>= (- (* 3 a) (* 2 b)) 1) (<= (- (* 3 a) (* 2 b)) 2) ");
+    for i in 0..8 {
+        s.push_str(&format!("(>= (+ (* 2 x{i}) a) 1) "));
+    }
+    s.push_str(")))\n");
+    s.push_str("(assert (=> g (and (= a 5) (= b 0))))\n(check-sat)\n");
+    let out = run_z3_dg(&s);
+    assert_eq!(out.trim(), "sat", "{out}");
+}
