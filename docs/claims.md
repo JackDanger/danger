@@ -7,7 +7,7 @@ the built-in ones that no declaration asks for: no `panic`, no `overflow`, no `d
 | Status | Meaning | Settled |
 |---|---|---|
 | `proved` | Induction covers every run, provided the claims listed in `given` hold | Once each of those is settled |
-| `checked` | Every state was explored | Yes |
+| `checked` | Every state was explored, at the model's values | Yes |
 | `broken` | A real run breaks it. The trace shows it | No |
 | `unproved` | A proof was tried and failed, and no run is known to break it | No |
 | `unchecked` | Nothing decided it | No |

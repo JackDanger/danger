@@ -1,8 +1,9 @@
 # The explorer on Rattle's interpreter
 
-F3 in [rattle-fork.md](rattle-fork.md) builds Danger's model checker from the fork's MIR
-interpreter. This document says what the first version does, how its semantics compares with the
-prototype's `crates/danger-rt/src/check.rs`, what it assumes without proof, and what it measured.
+Danger has two model checkers. The local one is `crates/danger-rt/src/check.rs`, called the
+prototype below. The other runs on the fork's MIR interpreter (F3 in
+[rattle-fork.md](rattle-fork.md)). This page says what each does, how they differ and what they
+assume without proof.
 
 ## What it is
 
@@ -36,13 +37,12 @@ first that fails. The code is in the fork's `compiler/interpreter/src/explore.rt
   violation. This assumes deterministic replay and isolated predicate
   evaluation. The interpreter moves the script out before copying the
   world for the predicate and restores that world after evaluation.
-- **Invariants, for now:** an assertion in the program, or `--invariant PATH`, a function that
+- **Invariants:** an assertion in the program, or `--invariant PATH`, a function that
   returns `bool` and takes nothing or a reference to the static that `--state PATH` names. It runs
   on a thread of its own after every step, reads the latest write of each atomic and records no
-  access. This lasts until F3's fourth change compiles Danger's predicates to functions over a
-  generated view of the state.
+  access. For a `.dg` model `danger` names the functions.
 
-## The four changes
+## How it searches
 
 1. **Enumerated choices by replay.** `Choices` replays a script of picks and records how many
    options each had; the explorer enumerates a step's picks depth first, as the prototype's
@@ -68,7 +68,7 @@ first that fails. The code is in the fork's `compiler/interpreter/src/explore.rt
    unlock starts a step too, and so does a change of a local that a claim reads, since another process
    may take the lock first. In a Danger model `--fine`
    ends no step at a plain access, which would part `aux` code from the operation before it.
-4. **Predicates as MIR functions:** the interim form above.
+4. **Predicates as MIR functions,** as above.
 
 **Bounding the runtime.** A native program's state space includes its runtime: every atomic in the
 allocator, in `Arc`'s counts and in thread spawn and join is an interleaving point with a choice of
@@ -86,7 +86,7 @@ message age. Three options keep that in reach:
 
 **Restoring states.** A state keeps its canonical key, its parent and the picks of the
 step from it. A state waiting to be expanded keeps the snapshot it was reached in, up to
-`--waiting` of them (8,192 by default); past that, the explorer restores the nearest ancestor that
+`--waiting` of them (8,192 by default, 32,768 with `--model-heap`); past that, the explorer restores the nearest ancestor that
 a cache of 64 snapshots holds and replays the steps from there. The first state, and the first
 where the threads' runs part, stay pinned. A snapshot shares every unwritten block with the machine it was
 taken from, and all snapshots share one table of types and the program's MIR. `--by-replay`
@@ -426,7 +426,7 @@ Add `--full-replay` for the full counter instead of just the small liveness mode
 
 ## Proof obligations
 
-Except where a proof is named, none of these is proved yet. Each is stated so that a proof in
+Except where a proof is named, none of these is proved. Each is stated so that a proof in
 `proofs/` can discharge it.
 
 - **The step reduction.** For a program without data races, every state that an interleaving of
@@ -526,102 +526,21 @@ Except where a proof is named, none of these is proved yet. Each is stated so th
 - **The prefix before the first spawn.** No history is recorded before a second thread exists, so
   the history component of its key is empty.
 
-## Results
+## What a run costs
 
-Measured on a 24-core x86-64 Linux host, one run at a time, each under a 6 GB address limit, with the fork's `-O3`
-build. The programs are in the fork's `compiler/interpreter/explore/`. Every run with
-`--preemptions` also has `--opaque heap,global,alloc,std::sync::arc`. States are counted with dangling
-pointers merged (see the proof obligations), which left every verdict as it was and cut states
-by up to 18%; times are from before that change.
-
-| Program | Options | Verdict | States | Time |
-|---|---|---|---|---|
-| racy counter | `--preemptions 1` | FAIL (lost update) | 736 | 0.19 s |
-| Peterson | `--preemptions 2 --invariant at_most_one_inside` | INCOMPLETE, holds within the bound | 4,791 | 0.92 s |
-| Peterson `bug` | the same | FAIL (invariant) | 652 | 0.17 s |
-| Peterson `weak` | the same | FAIL (invariant) | 502, before the merge | |
-| shrunk MPMC | `--preemptions 2` | INCOMPLETE, holds within the bound | 5,130 | 1.2 s |
-| shrunk MPMC `publish_first` | `--preemptions 2` | FAIL (assertion) | 1,469 | 0.66 s |
-| `opaque_drop`: a lost update in a `Drop` run from `Arc::drop` | `--preemptions 2` | FAIL (assertion) | 5,042 | 1.9 s |
-| `blocked --feature bug`: `main` returns while a thread waits | `--preemptions 2` | FAIL (BLOCKED FOREVER) | 55 | |
-| `blocked` | `--preemptions 2` | INCOMPLETE, holds within the bound | 3,474 | 0.35 s |
-| `leads_to`: a spin wait for a flag another proc sets | `--leads-to always,done` | PASS | 1,465 | 9.7 s (dev build) |
-| `leads_to --feature bug`: the flag is never set | the same | FAIL (a fair lasso) | 210 | 2.1 s (dev build) |
-| `leads_to` | `--leads-to always,done --fair waiter` | FAIL (the setter may never run) | 1,465 | 11 s (dev build) |
-| `leads_to` | `--leads-to always,done --fair waiter,setter` | PASS | 1,465 | 12 s (dev build) |
-
-Every counterexample's replay is checked: none printed `REPLAY NOT FAITHFUL`. `--replay` with
-buggy Peterson's vector reports its invariant, and an out-of-range vector `REPLAY DIVERGED`.
-
-**Emitted Danger examples.** Of the bugs native code can show (see Gaps), with
-`--opaque heap,global,alloc,std::sync::arc --model-heap --waiting 1024` on the `-O3` build:
-
-| Example | Preemptions | Verdict | States | Time |
-|---|---|---|---|---|
-| `termination unsigned_counter` | 2 | FAIL (debug-build overflow) | 464 | 11 s (without `--model-heap`) |
-| `epoch_reclamation load_before_pin` | 2 | FAIL (`assert!(value != POISON)`) | 70,213 | 73 s |
-| `epoch_reclamation skip_stale` | 2 | FAIL (the same) | 71,149 | 76 s |
-| `epoch_reclamation lag_one` | 2 | not found in 600 s | | |
-| `epoch_reclamation lag_one` | 3 | FAIL (the same) | 307,945 | 250 s |
-
-Every counterexample replays faithfully. `lag_one` needs three preemptions: `POISON` stays in a
-freed slot only until the writer's next step reuses it, and the reader must pin after the
-writer's first advance (a switch away from the writer), load `head` before the writer swaps it
-(a switch back), and read in that one step (a third). The writer never blocks and the other
-reader cannot help, so no run with two preemptions reaches it.
-
-**Where an emitted state's cost went.** `--count-statements` attributes every statement to the
-function it ran in, and takes a census of the snapshots. Without `--model-heap`, 60% of emitted
-epoch's 4,700 statements a state were the heap cycling pages (`page::extend`, `free_empty_pages`,
-`segment::map`), and its procs ran 2%. A waiting snapshot cost about 3 MB, almost all the race
-detector's history: `page::extend` writes across each new page, making a line of history per 256
-bytes, and a snapshot copies its history whole. `--model-heap` takes the heap's four entry points
-over, as Miri does: each object is a block of its own, so none of the heap's code runs. That cut
-emitted epoch to 413 statements a state, raised it from about 140 to 950 states a second, and
-lowered its peak from 4.5 GB to 366 MB; 506 waiting snapshots then hold 5 MB of chunks and 19,000
-lines of history in all.
-Paxos was not tried: the prototype needs 4.7 million model states, and each native state costs
-the runtime's states too.
-
-**Speed.** Per state the `-O3` build expands about 4,700 states a second on Peterson's first
-20,000, 5,300 within two preemptions, and 2,600 on the racy counter's first 300. The prototype
-explores `mpmc_queue` (`crossbeam_fix`) at about 217,000 states a second, so on these small
-programs the explorer is about 40 to 80 times slower per state, and an emitted Danger example,
-whose states each run thousands of the runtime's statements, slower again. Against the version
-the review left, the runs above are 12 to 85 times faster in all: Peterson within two preemptions
-went from 31 s and 29,511 states to 0.92 s and 4,921, `blocked` from 30 s to 0.35 s. Three changes
-made that:
-- **Mappings where the heap expects them.** A fresh mapping goes just below the lowest live one.
-  Random fresh addresses had broken the heap's assumption that a new mapping ends where the last
-  began, so it mapped twice for every aligned segment and each step ran 2.5 times the statements;
-  with them in place the heap's states merge too, which cut the bounded Peterson search's states
-  sixfold.
-- **Shared parts.** A snapshot shares a world's blocks in 64 parts, and its statics and their
-  addresses. The current explorer also groups read-only statics in a separate shared part.
-- **Waiting snapshots.** Breadth first, a state's ancestors have left the 64-snapshot cache by the
-  time it is expanded: rebuilding them ran 84% of all statements. A waiting state now keeps its
-  snapshot, and rebuilding runs none.
-
-A profile of the bounded Peterson search after these finds dropping values 19%, the allocator
-about 15%, interpretation about 40%, snapshots about 10% and hashing about 6%.
-
-**Memory.** These older figures predate canonical key storage. Peterson's first 20,000 states peak at 787 MB with 8,192 snapshots waiting, the bounded
-search at 18 MB. A snapshot costs what its steps wrote since the state before: a few kilobytes for
-Peterson, 700 KB for emitted `epoch_reclamation`.
-
-**Against `danger check`.** The verdicts agree where the native program keeps what the model
-checks, but the state counts cannot: the explorer counts the runtime's states (allocator, `Arc`,
-threads, `Mutex` and `Condvar` futexes) and the prototype the model's. `peterson` has 74 states in
-`danger check` and its native program 4,921 within two preemptions.
+The MIR explorer counts the states of the whole program, with its allocator, `Arc`, threads and
+locks. The local checker counts the model's. So a native program has many more states than its
+model, and each takes longer. Use `--preemptions 2` and `--opaque heap,global,alloc,std::sync::arc`
+first. `--preemptions` can miss a bug: the `lag_one` variant of `epoch_reclamation` needs three.
+`--count-statements` shows which functions the steps spent their time in.
 
 ## Where the model lowering plugs in
 
 The explorer takes its predicates as functions in the program: `--invariant`, `--leads-to`,
-`--eventually-always` and `--refines` name them by path, and the same lists in `Exploration` are
-what the model lowering's `std::danger` hooks will fill. For a refinement the lowering gives three
-functions: the mapping from the generated view of the state to the spec's state as plain data,
-the spec's `init` on a reference to it, and its `next` on two. Until then, a hand-written stand-in
-does the same; `explore/refines.rs` is one.
+`--eventually-always` and `--refines` name them by path. For a refinement there are three
+functions: the mapping from a view of the state to the spec's state as plain data, the spec's
+`init` on a reference to it, and its `next` on two. `explore/refines.rs` is written by hand in
+this form.
 
 **Danger programs.** A program lowered from Danger, marked by the `__dg_total` its lowering
 defines, gets `--model-heap` unless `--no-model-heap` says otherwise.
@@ -641,8 +560,7 @@ the start of the next operation. A `std::danger` call is sorted by its name
 
 Outside `std::danger`, an operation starts where a thread enters `core::sync::atomic`, `std` or
 `os` code outside the `--opaque` paths. A second visible operation in one step with no such entry
-before it is counted, and the bounds name it as `UNSOUND`. None of this has been built yet: it
-is on the fork's `wip/explorer`, for the integration build to compile and measure.
+before it is counted, and the bounds name it as `UNSOUND`.
 
 A send stays an operation: `Mailboxes` keeps one FIFO queue per receiver, and sends from two
 senders to one queue do not commute (design review §1.1). `World.antt` proves sends left movers
@@ -665,20 +583,10 @@ FOREVER`.
 
 ## Gaps
 
-- Two endless threads cost tens of thousands of states, and two endless writers to one atomic
-  more than the explorer reaches. With `SeqCst`, `--model-heap` and `main` joining both, a store
-  loop beside a load loop closes at 57,031 states, and stores to two different atomics at 84,956,
-  but stores or swaps to one atomic run past 100,000, and `lock_lasso.rs`, two test-and-set loops
-  on one lock, past 1,000,000. A likely cause is that each atomic keeps its 16 newest writes, each
-  with its own view, even those no thread can read any more: a `SeqCst` access never reads below
-  the global view. Dropping a write older than every thread's oldest readable one would merge
-  them; its obligation is that such a write is never read nor placed after again. The explorer
-  now drops them after every step (`History::prune`, fork `wip/explorer`, not yet built or
-  measured), on the argument that views only grow. Under
-  `--preemptions 2` or `3` the search ends, but the starving cycle costs a preemption each round,
-  so it is not in the bounded graph. Until then, `lock_lasso.rs` cannot show its `FAIL`.
-- Refinement, strong fairness and the `--spec` explorer are not ported. Strong fairness is per
-  receive from a sender, which needs the mailbox events that the model lowering's hooks will give.
+- Two endless threads that write one atomic can take more states than a search gets through. After
+  each step the explorer drops the writes that no thread can read any more. `--preemptions 2` ends
+  the search, but a cycle that starves a thread costs a preemption each round, so a bounded
+  search does not show it.
 - `danger emit`'s native Rust drops labels, `invariant`s and aux code, so only a bug that a
   native `assert!` or a debug-build overflow catches can show: `epoch_reclamation`'s three
   variants (`assert!(value != POISON)`) and `termination`'s `unsigned_counter`. `mpmc_queue`'s
@@ -687,10 +595,8 @@ FOREVER`.
   `termination`'s `no_false_alarm` and `paxos`'s `agreement` are invariants: none has anything
   native to fail.
 - The interpreter's `theorem_test` does not cover the explorer.
-- Without `--model-heap`, the heap's pages make each emitted state cost 4,700 statements and each
-  waiting snapshot 3 MB.
-- Spurious futex wakes and weak compare-exchange failures are not explored, and a use of a freed
-  heap object is not a fault; every verdict says so.
+- Spurious futex wakes and weak compare-exchange failures are not explored. Without `--model-heap`
+  a use of a freed heap object is not a fault. Every verdict says so.
 
 ## Passes the MIR explorer cannot give
 
@@ -763,31 +669,14 @@ refused, and so is one over a model that may call such code of its package.
 The local checker runs sequentially consistent steps only. It gives a program with weak orderings a verdict
 if it is robust, and otherwise names the race and `--explorer mir`.
 
-## Explorer speedups and readable counterexamples
+## Fewer steps, and readable traces
 
-Recent explorer work in the Rattle fork (`compiler/interpreter/src/{explore,machine}.rt`,
-`machine/{atomics,world}.rt`) adds four improvements without changing semantics:
-
-1. **Stateless spin-waits as `Kind::Local`:** `std::danger::spin_wait` folds into its `load ... until`
-   step instead of splitting a second state PC per spin iteration. On `gzippy/src/infra/reorder_window.dg`
-   (unbounded weak-memory `@acquire`/`@release`, TLA+ `refines`, and P-monitor liveness), this cuts the
-   explored state space from **48,059 states / 49.13 s** to **26,434 states / 22.87 s** (**1.82× fewer
-   states, 2.15× faster**), and cuts `examples/mixed_cargo` from **579 → 507 states**.
-2. **Refinement transition memoization (`refines_cache`):** `Explorer::refines` caches accepted
-   `(refinement_idx, from_bytes, to_bytes)` pairs so repeated transitions between the same abstract
-   images skip re-interpreting the TLA+ `next` predicate.
-3. **Sleep-set partial-order reduction (Godefroid):** When exploring safety/invariants without
-   liveness, refinements, `--fine`, or `--preemptions`, each step records its read/write memory
-   footprint (atomics, non-atomic shared accesses, and a virtual fence address for weak-memory
-   `SeqCst` operations so Dekker/Peterson fence ordering is preserved). Independent transitions
-   already explored from a state are carried into children's sleep sets (with sleep-set intersection
-   revisiting on state revisit), pruning redundant interleavings while preserving every reachable
-   state and asymmetric invariant violation (`por_bench.dg` `--sequential`: 308 transitions pruned,
-   3,874 → 3,515 states; `por_bench.dg` weak-memory: 166 transitions pruned).
-4. **User-frame counterexamples:** `Machine::place_of` walks past `std::danger::`,
-   `std::danger_aux::`, `core::`, `std::`, and `os::` wrapper frames to report the user function,
-   MIR path, and Danger operation name (e.g. `mixed_cargo::work_queue::complete at [4, 1, 2, 3] (operation)`
-   instead of `std::danger::model::operation at [0]`).
+- `std::danger::spin_wait` is part of its `load .. until` step.
+- A refinement check of the same two abstract images runs once.
+- Steps that do not touch the same memory need not be tried in both orders (sleep sets, after
+  Godefroid). This is off when the run checks liveness or a refinement, and under `--fine` or
+  `--preemptions`.
+- A counterexample names the user's function and the Danger operation, not the library's frames.
 
 ## Driving the explorer from `danger`
 
@@ -817,18 +706,13 @@ can impose their own defaults.
 Treat incomplete or refused runs as missing verdicts. `danger check` gives each its own
 [exit code](cli.md#claims) on both paths.
 
-A model that draws many states keeps both explorers there for minutes
-without a word on stdout (`peterson.dg` with the MIR explorer was past
-130,000 states after 5 minutes), because the explorer prints its report
-only once the run has ended. `danger check` names the wait on its own:
-every 10 s it prints `mir explorer still running (Ns)` on stderr until
-the run ends, with the state cap the run is under (`-- --max-states N`
-or none). To end in a verdict instead of waiting the model out, bound
-the search after `--`: `-- --max-states N` reaches the bound and answers
-`RESULT: INCOMPLETE, N states`. `--quiet-mir` stills the beats.
+The MIR explorer prints its report only when the run has ended, which can take minutes. Until then
+`danger check` prints `mir explorer still running (Ns)` on stderr every 10 s, with the state cap of
+the run. `--quiet-mir` turns that off. To end in a verdict, bound the search after `--`:
+`-- --max-states N` answers `RESULT: INCOMPLETE, N states`.
 
 ```sh
-# Explore a .dg file with the MIR explorer instead of the prototype interpreter
+# Explore a .dg file with the MIR explorer instead of the local checker
 danger check examples/peterson.dg --explorer mir -- --preemptions 2 --sequential
 danger test  examples/peterson.dg --explorer mir -- --preemptions 2 --sequential
 

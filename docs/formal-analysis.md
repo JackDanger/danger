@@ -192,6 +192,6 @@ failures.
   The warning makes no claim that either value reaches the branch.
 * Binding and contract diagnostics report matching declarations. A
   file-wide list of atomic orderings cannot establish correct lowering.
-  An explicit `guarantees tv_NAME: x OP N == x OP N;` asks Z3 for a
-  wrapping 64-bit identity under `--prove`. Both terms must use a supported
+  An explicit `guarantees tv_NAME: x OP N == x OP N;` asks the
+  built-in solver to prove a wrapping 64-bit identity under `--prove`. Both terms must use a supported
   operation and an in-range constant. Shifts must be less than 64.

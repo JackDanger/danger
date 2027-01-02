@@ -142,7 +142,7 @@ checks passed, 1 a false claim or surviving plant, 4 invalid input including a
 malformed or non-DAG trace (diagnostic on stderr instead of a manifest).
 
 With `--prove`, Danger also proves every claim symbolically over all parameter
-values (exact mathematical integers via Z3, without materializing any DAG) and
+values. It asks the solver built into `danger` about exact mathematical integers, builds no DAG, and
 adds a `proofs` array (`plan`, `claim`, `status`, `parameters`,
 `counterexample`, `failures`) to the JSON manifest. Each proof checks `paired`
 dependencies, `Selection::Same` cardinality equality, `Selection::One` index

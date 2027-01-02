@@ -19,8 +19,7 @@ the current semantics:
 So a proved program may load `(*(p as *const S)).y` where `p` points 8 bytes before an 8-byte
 block that holds exactly `y`. MIR allows that load, but `gep inbounds p, 0, 1` is poison.
 
-Two statements are possible. The LLVM agent picks one, through the coordinator, before either is
-proved:
+Two statements are possible:
 
 1. **`ProjectionFaults`, a semantics change.** `field_of` and `element_of` fault unless
    `[base, base + size_of(base type))` lies in one live block, or the size is 0. Then `inbounds`
@@ -40,8 +39,8 @@ Run LLVM 19 to check its rules for a zero-offset `inbounds` before stating eithe
 `WithAddr` that keeps `generic_dispatch` from vectorizing ([llvm-backend.md](llvm-backend.md),
 lemma 5). `split_last_mut` and the two `front * size_of::<T>()` steps in the same file have the
 same shape. `with_addr` may move a pointer anywhere (`Intrinsics.antt`, "Only an access has to be
-inside its block"), and nothing in the semantics faults when a step leaves its block, so a verdict
-says nothing about it yet. Walking by index instead doesn't help: with `generic_dispatch`'s two
+inside its block"), and nothing in the semantics faults when a step leaves its block, so the
+step needs a statement of its own. Walking by index instead doesn't help: with `generic_dispatch`'s two
 `iter_mut` loops written as `values[i]` loops, LLVM's `-O3` IR has the same 9 `<4 x i64>`
 operations, against 154 with `inbounds` on the step.
 
@@ -75,10 +74,9 @@ instead goes through a contract and one theorem:
   `seat_fact` drops. `owned_step` (`logic/sep/src/State/Blocks/Exposing.antt`) gives `StaysInside`
   from bytes owned at a pointer, by `owned_block` per byte, and `machine_step_stays`
   (`logic/types/src/Slice/Steps.antt`) from the places of the first `index` elements. The
-  contract asks `IsSize (index * size_of T)`, which slice callers discharge from the layout. What
-  remains is the theorem that turns each crate's `IsStepOf` into `steps_stay`'s hypothesis for the
-  linked program, as `logic/contracts/src/Limits.antt` does for limits, and a verdict statement
-  that includes `KeepsSteps` for the listed ids.
+  contract asks `IsSize (index * size_of T)`, which slice callers discharge from the layout.
+  `logic/contracts/src/Stepping.antt` carries it to the linked program, and the verdict's statement
+  (`logic/guarantees/src/Verified.antt`) includes `KeepsSteps` for the listed ids.
 - **mir-llvm marks `inbounds` by id, never by path:** only in a function whose id is in the
   verdict's `steps` and whose MIR body is exactly `WithAddr` of its two parameters. Its lowering
   must keep each Rattle block one LLVM object: each stack local its own `alloca`, and an
@@ -151,7 +149,7 @@ Each load is ordered before its thread's later writes, which forbids every reads
 (`ordering_loads_before_later_writes_forbids_every_reads_from_cycle`). herd7 agrees on
 `proofs/litmus/LB+ldaprs.litmus` (`ldapr` loads, plain `str` stores), on `LB+ldaddas.litmus` and
 `LB+swpas.litmus` (never observed, where `ldadd` and `swp` without acquire allow it), and on the
-fence tests. x86-64's code is the same as today's.
+fence tests. x86-64's code is the same either way.
 
 Let `Weak` be Rattle's machine (`logic/semantics/machine`) with one more access mode, relaxed. Its
 accesses are still numbered in execution order, and:
@@ -184,19 +182,18 @@ mir-llvm lowers `relaxed_*` this way only once both theorems hold:
    Each hypothesis that comes from `aarch64.cat` has a litmus test whose herd7 verdict witnesses
    it, and `proofs/litmus/check.sh` fails when a verdict drifts (`proofs/README.md` pairs them).
 
-   `Weak` is not in Rattle yet. Fork 99b4c7d17 adds `relaxed_row` as a law over the machine's
-   existing `acquire_release` step; the machine itself (`perform_atomic`) still makes every read
-   `learn` its message's view and every write publish the thread's view. Without the relaxed mode,
-   the table's `str` stores do not refine the machine: when T0 stores `x = 1`, `x = 2`, `y = 1` and
+   Rattle's default machine has no relaxed mode: `relaxed_row` is a law over its `acquire_release`
+   step, and `perform_atomic` makes every read `learn` its message's view and every write publish
+   the thread's view. So the table's `str` stores do not refine it: when T0 stores `x = 1`, `x = 2`, `y = 1` and
    T1 reads `y` then `x` with `ldapr`, herd7 allows `y = 1, x = 1`
    (`proofs/litmus/MP2W+po+ldaprs.litmus`), and a replay of the machine's rules forbids it
    ([`proofs/src/Views.antt`](../proofs/src/Views.antt),
-   `the_machine_forbids_stale_data_after_the_flag`). The corrected statement has two forms:
-   - **With `Weak`.** Add the relaxed mode above to `logic/semantics/machine`, then prove that an
+   `the_machine_forbids_stale_data_after_the_flag`). The statement has two forms:
+   - **(a) With `Weak`,** the machine beside it in `logic/semantics/machine/src/Weak.antt`. Prove that an
      execution with such an order and such views replays as a run of `Weak`. The fork's machine
      fence is the global `after_fence`, not C11's acquire and release fences, so the relaxed mode
      needs C11's fences beside it.
-   - **Without `Weak`.** Lower `Relaxed` as acquire/release, so that the machine's
+   - **(b) Without `Weak`.** Lower `Relaxed` as acquire/release, so that the machine's
      `acquire_release` step and its global fence are what run:
 
      | Relaxed | LLVM | AArch64 |
@@ -260,22 +257,20 @@ mir-llvm lowers `relaxed_*` this way only once both theorems hold:
      second of the two accesses fails `record_access`'s race check. This form costs `stlr`
      wherever `str` would do.
 
-Core's `relaxed_load`, `relaxed_store` and `relaxed_fetch_*` come with that change: each calls its
-method with `Ordering::Relaxed` and promises only `relaxed_row`.
+Core's `relaxed_load`, `relaxed_store` and `relaxed_fetch_*` promise only `relaxed_row`.
 
 ## `Weak`: relaxed mode and C11 fences (design)
 
 This is the design for form (a) above. It lets mir-llvm lower relaxed stores to plain `str`
-without `stlr`. Until it is proved, mir-llvm lowers them to `stlr` (form (b)). Fork `rattle-lemmas`
-is the base: `logic/semantics/language/src/Syntax.antt`, `logic/semantics/machine/src/History.antt`
-and `World.antt`.
+without `stlr`, which it does only under `--machine weak`. By default it lowers them to `stlr`
+(form (b)).
 
 ### Machine
 
 - **Orderings.** `Ordering` becomes `relaxed | acquire_release | seq_cst`. The `fence` intrinsic
   takes a `FenceKind`: `acquire | release | acquire_release | seq_cst`. Today's `fence` becomes
   `fence seq_cst`. Core's `acquire_fence`, `release_fence` and `acquire_release_fence`
-  (`library/core/src/sync/atomic.rt`, 06fefca26) call the matching intrinsic instead of having
+  (`library/core/src/sync/atomic.rt`) call the matching intrinsic instead of having
   empty bodies.
 - **Three more views per thread** in `History`, beside `views`, which stays the thread's
   happens-before view and is what race checks read:
@@ -381,26 +376,10 @@ Each new `ob` fact gets a litmus test in `proofs/litmus/`:
 - `str x; dmb ish` against `ldar y; ldapr x`;
 - a relaxed read passed on by a release write (the `rfe; bob; rfe; bob; fre` cycle).
 
-### Ripple
+### Placement: a machine beside today's
 
-In fork `rattle-lemmas` the change reaches:
-
-- **50 `.antt` files** that cite `perform_atomic` or `after_fence`: the backend's refinement lemmas
-  under `compiler/backend/codegen/*/refinement` and `compiler/backend/passes/*/theory`, the
-  `Synchronizing` lemmas, and `bootstrap/proof`. Theorem 1 keeps their statements. Their proofs
-  gain a case for each new step.
-- **46 files** that use `fseen` or `fat`, which see formulas read at the triple of views.
-- **159 `.antt` and `.rt` files** that match on `acquire_release` or `seq_cst`, which the new
-  `Ordering` constructor and `FenceKind` reach across the language, MIR lowering and codegen.
-- **`relaxed_load`** in `Atomic.antt`, which hands out `fat W (K old)` for invariants that are not
-  `pure`. Its soundness proof is redone with the smaller W.
-
-### Placement: a machine beside today's (amended before implementation)
-
-Built literally, the design above changes `Message`, today's `acquire_release` and `seq_cst`
-steps, and `Ordering`. In fork `danger`, 36 of the 51 files that cite `perform_atomic` or
-`after_fence`, and the 17 files that build `Message` literals, sit under `compiler/backend`. Fork
-principle 1 ([rattle-fork.md](rattle-fork.md)) keeps that tree byte-identical to upstream. So
+Built literally, the design above would change definitions that many files under
+`compiler/backend` use. Fork principle 1 ([rattle-fork.md](rattle-fork.md)) keeps that tree byte-identical to upstream. So
 `Weak` changes no existing definition.
 
 - **A new module.** `logic/semantics/machine/src/Weak.antt` defines `Weak`'s state as today's
@@ -421,10 +400,9 @@ principle 1 ([rattle-fork.md](rattle-fork.md)) keeps that tree byte-identical to
   - **The oldest message.** `messages_at` makes the oldest message up, with `access = 0`, which is
     a real write's number. `Weak` adds nothing to `Extra` for it.
   - **The seq_cst fence.** Core's `fence(SeqCst)` is a `SeqCst` swap on a local `AtomicU32`, not
-    the `fence` intrinsic. It moves to its own function, `seq_cst_fence`, which `relaxing` names.
+    the `fence` intrinsic. It has its own function, `seq_cst_fence`, which `relaxing` names.
     `Weak` treats a call to it as `acquire_release` followed by `after_fence`, and publishes
-    `observed` into a coherence twin of `fenced`. mir-llvm's `FENCE_BY_SWAP` moves to that
-    function.
+    `observed` into a coherence twin of `fenced`.
 - **Relaxed calls are known by callee.** `Weak` takes `relaxing : FunctionId → Option
   RelaxedCall`, which names core's `relaxed_load`, `relaxed_store`, `relaxed_swap`,
   `relaxed_fetch_*` and `relaxed_compare_exchange`, and `acquire_fence`, `release_fence` and
@@ -433,12 +411,9 @@ principle 1 ([rattle-fork.md](rattle-fork.md)) keeps that tree byte-identical to
   - Core's `load`, `store` and the others call these functions for `Ordering::Relaxed`.
   - Their bodies stay the `acquire_release` intrinsics, so Rattle's x86-64 backend compiles them,
     and today's machine runs them, exactly as now.
-  - mir-llvm knows only `core::sync::atomic::fence` by path. It does not know `acquire_fence`,
-    `release_fence` or `acquire_release_fence`. It already weakens any `relaxed_*` body in an
-    unverified build (`relaxed_atomics = !verified`). So before M2 adds `relaxed_store`, mir-llvm
-    must emit `fence acquire`, `fence release` and `fence acq_rel` for the three functions.
-    Otherwise an unverified AArch64 build emits `str` behind an empty `fence(Release)`. One list
-    generates both `relaxing` and mir-llvm's `is_relaxed_atomic`.
+  - One list of ids, `core_relaxing_ids`, serves both `relaxing` and mir-llvm
+    (`tools/mir-llvm/src/weak.rs`), which emits `fence acquire`, `fence release` and
+    `fence acq_rel` for the fence functions.
   - The `impl-Atomic-$T` functions are monomorphic, so the function id fixes the size. Each
     `relaxed_*` body stays one intrinsic. Calls through function pointers or `dyn` reach the same
     `Callee.id`. mir-llvm decides per instance, so it and `Weak` agree.
@@ -454,19 +429,11 @@ principle 1 ([rattle-fork.md](rattle-fork.md)) keeps that tree byte-identical to
      naming core's functions, that are free of faults and races and end in their postconditions.
      Each `relaxing` function's contract (`relaxed_row`, the fence rules) must hold both for its
      `Weak` step and for its body on today's machine.
-  4. Proved in Danger (`WeakReplay.antt`) over a litmus-level `Weak`. Milestone M4 links it to
-     Rattle's `Weak.antt`.
-- **Milestones.**
-  - **M1.** `Weak.antt`'s step and theorem 1, in the machine library, with no existing module
-    edited.
-  - **M2.** Core's relaxed functions, `seq_cst_fence` and the `Relaxed` dispatch, each with its
-    own row, with core's and std's proofs passing under the trusted bootstrap and Bazel. It lands
-    after or with mir-llvm's fences for the fence functions.
-  - **M3.** `frel` and `facq` in the logic, and adequacy over `Weak` (theorem 3). This ports the
-    adequacy proved against `Machine.Step` (about 10 files in `logic/sep/src/Adequate`) to
-    `Weak`'s step, and proves the `relaxed_released` case on today's machine.
-  - **M4.** A simulation from Rattle's `Weak.antt` to the model in Danger's `WeakReplay.antt`.
-  - mir-llvm may lower relaxed stores to plain `str` only after M3.
+  4. Proved in Danger (`WeakReplay.antt`) over a litmus-level `Weak`. A simulation from Rattle's
+     `Weak.antt` to that model is still to be proved.
+- **Where the proofs are.** Theorem 1 is in `logic/semantics/machine/src/Weak.antt`, theorem 2 in
+  `WeakSimulation.antt` beside it, and the work on theorem 3 in `logic/sep/src/WeakAdequate/` and
+  `logic/contracts/src/WeakLink.antt`.
 
 ### Liveness
 
@@ -479,9 +446,8 @@ x86-64 runs today's machine, so the verdict holds there.
 Theorem 3 is safety only: a proved program's `Weak` runs never fault and keep the trace allowed.
 Termination and returning threads are unproved under `Weak`. Until they are, a total claim must not
 carry over to a lowering that relies on `Weak`, which is mir-llvm's plain `str` for relaxed stores.
-So the verdict refuses `total = some` for a program that can call a `relaxing` function. Fork
-5b7e041a1 on `wip/weak-adequacy`, written and not yet built, adds the check to the prover's
-`check_program` and `check_assuming` (`compiler/proving/prover/src/verdict.rt`):
+So the prover refuses `total = some` for a program that can call a `relaxing` function
+(`compiler/proving/prover/src/verdict.rt`):
 - It acts only when `main` claims to end: the main crate's theorem records `main`'s
   `may_be_total`, which is what makes `main-guarantee`'s `total` `some`.
 - It walks the linked MIR from `main`. A function leads to what its body names. A trait impl is
@@ -494,30 +460,9 @@ So the verdict refuses `total = some` for a program that can call a `relaxing` f
 A partial `main` still gets its verdict. Meanwhile the explorer and Danger's checker refuse weak
 orderings that race.
 
-### Settled by review
+### What is proved of form (a)
 
-Two independent reviews settled these points. The second, of the placement, found the
-seq_cst fence and mir-llvm fence gaps, the oldest-message collision and the need for a step of
-`Weak`'s own, all folded in above. The first, of the design, found:
-
-- **The flaws it found.** Theorem 2 needed "up to faults". Theorem 4 needed the `fenced` and
-  `woken` edges in its order. `frel` duplicated resources. The coherence part was never published.
-  `wait` ignored `observed`.
-- **Checked by reasoning over `aarch64.cat`, not yet by herd7:**
-  - message passing through fences;
-  - the release sequence through `ldadda`;
-  - CoRR (a read takes a prefix of the messages, so marking the message it read is enough);
-  - SB with `stlr` then `ldapr`;
-  - `is_update` with relaxed read-modify-writes;
-  - a relaxed read followed by a plain read counting as a race.
-
-A relaxed read adds the message's access to `observed`, not to `views`, so the race checks stay
-C11's.
-
-### (a) progress
-
-Theorem 4 is proved for the table above, up to a plain race. No counterexample to the design
-turned up.
+Theorem 4 is proved for the table above, up to a plain race.
 
 - **The step.** `proofs/src/Weak.antt` runs `Weak`'s step on litmus programs. It covers:
   - the relaxed, `acquire_release` and `SeqCst` reads and writes;
@@ -536,7 +481,7 @@ turned up.
   - `SB+dmb.ishs`, Never, and `SB+dmb.ishld-ldaprs` and `SB+stlr+ldaprs`, Sometimes;
   - `2RMW+ldaddas`, `LB+ldaprs`, `MP+dmb.ishs`, `R+dmb.ishs`, `2+2W+dmb.ishs` and
     `IRIW+dmb.ishs`, Never;
-  - `MP2W+po+ldaprs`, which is now allowed.
+  - `MP2W+po+ldaprs`, Sometimes.
 
   A plain load after a relaxed flag races, and fences make it race-free.
 - **The replay.** `proofs/src/WeakReplay.antt` proves
@@ -553,17 +498,12 @@ turned up.
   - A thread's own store that its next `ldadda` reads reaches other threads only through
     coherence, because `coi` is not in `ob`. So a witness may be a coherence successor of the
     write, and `fr ; co ⊆ fr` closes the case.
-  - Wording only: `released` must hold a coherence part as well, as the design's pairs say. The
-    line "always a subset of `views`" covers its happens-before part.
+  - `released` must hold a coherence part as well. Only its happens-before part is always a subset
+    of `views`.
 - **Still open.**
   - The replay covers the (a) table and plain accesses. Programs that mix in `acquire_release`
     or `SeqCst` accesses, waits or wakes are checked only on litmus tests.
   - `Know` is matched to `Weak.antt`'s step by construction, not by a simulation proof.
-  - Theorem 1 needs the 50 files that cite `perform_atomic` or `after_fence` to gain a case for
-    each new step.
-  - Theorem 2 needs each `assume` to be anti-monotone in the views.
-  - Theorem 3 needs `frel` and `facq` over the triple and `relaxed_load`'s soundness proof redone,
-    plus the 46 `fseen`/`fat` files and the 159 files that match on `Ordering`.
 
 ## `noalias`, `readonly` and `dereferenceable`: Tree Borrows
 
@@ -575,7 +515,7 @@ order:
 1. **Check the facts against proved data.** mir-llvm should check a header's `s`/`u` letters and
    pointee sizes against the verified MIR's types, and the verdict's `--mir` should carry the
    headers so that they come from the same run as the theorems. This removes the trust in the
-   files and leaves the aliasing rule. That is the LLVM agent's change, in `tools/mir-llvm` and
+   files and leaves the aliasing rule. The change is in `tools/mir-llvm` and
    `compiler/driver/src/references.rt`.
 2. **Find violations by running the code.** Give the interpreter Tree Borrows' rule for function
    arguments as an optional check, `rattle interpret --tree-borrows`:

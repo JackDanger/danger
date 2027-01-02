@@ -6,9 +6,12 @@ cannot prove goes to [induction through control flow](#induction-through-control
 Run `danger check even.dg --prove`.
 This example has two workers, each of which adds two to the same byte.
 
-`--prove` runs Danger's built-in pure-`.dg` SMT solver (`z3_dg`) directly
-in-process with zero external dependencies and live RUP, Farkas, EUF, and
-scalar model self-checking.
+Danger proves with its own solver, `z3_dg`. It is written in Danger and is
+part of the `danger` program, so there is nothing to install. It reads the
+same SMT-LIB text as Microsoft's Z3 and has its option names, and shares no
+code with it. Where a message says `z3`, or a saved proof says `z3 5.5.0`,
+this built-in solver is meant.
+[What a proof rests on](#what-a-proof-rests-on) says what you trust.
 
 ```rust
 shared seq: u8 = 0;
@@ -54,8 +57,8 @@ the two words applies its full write in one atomic step, an
 `aux { a += 1; b += 1; }` block moves both counters together, and a
 statement writing neither stutters them. A relation cannot cross two widths
 or two signednesses. AnTT does not lower the relational shape yet; a
-`--prove` request over relational invariants reports z3's per-invariant
-verdicts and AnTT's recorded boundary, like every unsupported-for-AnTT
+`--prove` request over relational invariants reports the solver's verdict for
+each invariant and AnTT's recorded boundary, like every unsupported-for-AnTT
 shape.
 
 The word may be a shared atomic or a model-only ghost (`aux NAME: T =
@@ -82,7 +85,7 @@ It checks each invariant independently. It declines unsupported syntax,
 including data-dependent operands, arbitrary Rust, arrays, assumptions,
 multiple-word predicates and quantified formulas. A model without a state
 invariant has nothing to prove. Without `--prove` this analysis
-does not invoke Z3.
+asks the solver nothing.
 
 A supported `guarantees tv_...` identity can accompany the invariant.
 Translation validation must first prove that identity independently.
@@ -100,8 +103,7 @@ selected run, the default selection folds every variant-false arm and
 proves the base program, and a selected variant's amputation is proved
 (the report records the selection). `--prove --variant NAME` checks that the
 name is declared and records the selection in the report; the run derives
-every obligation fresh from the current model bytes and reuses nothing from
-an earlier model, variant, atomicity mode or solver run. The temporal
+every obligation from the current model. The temporal
 properties are separately machine-checked by the explorer, whose progress
 argument the proof report records with its explicit fairness and recovery
 assumptions; `--no-liveness` leaves each property `unchecked`, so the run
@@ -111,7 +113,8 @@ ends undecided.
 
 The compiler defines the complete predicate P once and passes it to
 `danger_rt::engines::smt_induction::prove_inductive` in the fixed-width
-bit-vector logic `QF_BV`. The runtime asks Z3 two separate questions.
+bit-vector logic `QF_BV`. The runtime asks the built-in solver two separate
+questions.
 
 1. Does any initial value violate P? It checks `x = initial ∧ ¬P(x)`.
 2. Can a step break P? It checks `P(x) ∧ T(x, y) ∧ ¬P(y)`.
@@ -135,21 +138,20 @@ A bounded run can pass while induction fails. Starting a `u8` at 1, one
 addition of 1 leaves it positive. Yet the transition from 255 to 0
 violates `x >= 1`, so that predicate fails the second check.
 
-Each query needs its own `unsat` answer, completion marker, successful Z3
-exit and empty diagnostic stream. Missing Z3, timeout, `unknown`, malformed
-or incomplete output, and unsupported models leave the obligation unproved.
-A `z3` that cannot start ends the run with exit code 4. So does one that
-reports another version than the pin, and so does a run whose box has no
-matching `z3` and cannot fetch one.
+Each question needs its own `unsat` answer, followed by a completion marker.
+`unknown`, an error, and malformed or incomplete output leave the obligation
+unproved. Each question has a fixed limit of work, which `DANGER_PROVE_WORK`
+does not change. No other solver is started, and a `z3` on your `PATH` is not
+used.
 
 [FormalInduction.antt](../proofs/src/FormalInduction.antt), declaration
 `from_runtime_queries`, proves the rule for arbitrary concrete states,
 actions and projections onto a word. Assuming the initial condition admits
 the start, every concrete step is covered by T, and neither query has a
-witness, the predicate holds after every finite run. The Rust translation
-and Z3's answers are trusted inputs to that theorem. Run `proofs/check.sh` for the theorem and
-`cargo test -p dangerc formal::` with Z3 available for the translation
-and live solver checks.
+witness, the predicate holds after every finite run. The theorem takes the
+Rust translation and the built-in solver's `unsat` as given. Run
+`proofs/check.sh` for the theorem and `cargo test -p dangerc formal::` for
+the translation and the solver.
 
 ## Rust contracts in a Cargo workspace
 
@@ -314,8 +316,8 @@ fn bind(mut handles: [u64; 4], slot: usize, h: u64) -> [u64; 4] {
 ## Claims about params alone
 
 A claim that reads no shared word, no local and no `aux` state is as true in one state as in any
-other, so it takes no induction. The prover asks Z3 one question about it: is there a value of the
-params that breaks it?
+other, so it takes no induction. The prover asks the solver one question about it: is there a value of
+the params that breaks it?
 
 ```rust
 param A: u64 = 3;
@@ -342,8 +344,8 @@ Such claims are decided side by side, one solver for each core up to 16, and bes
   factors, tries the factors of a product that must be a known number, and splits a param by its high
   bits. Limits on the params, in the claim or in a `constraint`, make that work.
 - An overflow or a panic while the claim is evaluated leaves `overflow` or `panic` open, as in a step.
-- A claim that Z3 cannot decide within its work limit, or within 30 seconds, is `not proved` and the
-  message says so. No helper fact can help it. Split it into cases, constrain a param, or let
+- A claim that the solver cannot decide within its work limit is `not proved`, and the message says
+  `z3 gave up on it` or `z3 spent its work limit on it`. No helper fact can help it. Split it into cases, constrain a param, or let
   `danger check` try the values you name.
 
 ## Induction through control flow
@@ -398,11 +400,11 @@ the failure within 100000 states, or a value is too large to run, the claim
 is unproved and the reason says that the run is not known to be one.
 
 The engine first guesses plain helper facts, discards those that a small run
-breaks and keeps the largest set that Z3 proves inductive. If a claim is left
+breaks and keeps the largest set that the solver proves inductive. If a claim is left
 over, it searches from the failure: it takes the state before the step that
 breaks the claim, tries the simplest fact that excludes that state and holds
 in every small run, and proves that fact the same way. Facts range over
-processes and array cells. Z3 proves the final set again at full word width.
+processes and array cells. The solver proves the final set again at full word width.
 Where a process waits until a shared word is a number that it holds, the plain facts also say that no
 two hold the same, and that a word is 0 or 1 unless that turn is still to come.
 Where bits stall it, it reads the words as integers below their modulus, and a
@@ -442,9 +444,11 @@ does. `DANGER_PROVE_TRACE=1` lists the groups.
 
 Where two filters count the same set, each step asks whether any process can pass both, or only one of
 them. If none can pass both, the two counts fit in the set together: so no two majorities are apart.
-State that no process votes twice, and that each tally is a count, and this holds for every `N`:
+State that a process votes once, for one side only, and that each tally is a count, and this holds for
+every `N`. Here `voter[i]` sets `left[i]` or `right[i]` in the step that leaves `voted`:
 
 ```rust
+lemma fresh: forall i in 0..N { voter[i].at(voted) || voter[i].done() || (!left[i] && !right[i]) };
 lemma once: forall i in 0..N { !left[i] || !right[i] };
 lemma lefts: yes == (0..N).filter(|i| left[*i]).count();
 lemma rights: no == (0..N).filter(|i| right[*i]).count();
@@ -469,7 +473,7 @@ all that were proved.
 - `panic` covers each `assert!`, explicit panic, `unwrap`, index, division and `choose` over an empty
   range, in processes, in claims and in the initial state.
 - `overflow` covers the same places. When it is open, the engine lets the arithmetic wrap and proves
-  what survives. The ticket lock above keeps `exclusion` and `deadlock` for `N <= 4294967296`,
+  what survives. The ticket lock above keeps `exclusion` and `deadlock` for `N <= 4294967295`,
   because more waiting processes than tickets would share one. When each process takes one `u64`
   ticket, no counter passes `N`, and every claim holds for every `N`.
 - Both also cover what runs outside a step: the ends of a process range, each index of an array
@@ -609,7 +613,7 @@ lemma fresh by (): forall a in 0..ACCEPTORS { !acceptor[a].at("start") || accept
 ```
 
 The proof of a claim with `by` uses only itself, the claims named there and the helper facts, and `by ()`
-names none. Its questions to Z3 stay small however many lemmas the file has, and it gets work of its own, as
+names none. Its questions to the solver stay small however many lemmas the file has, and it gets work of its own, as
 if proved by a run of its own. Two claims that need each other name each other, and are proved together or
 not at all. A claim without `by` may use every other. To write such a proof, prove one lemma at a time with
 [`--only` and `--assume`](#one-claim), then put the names given to `--assume` after `by`.
@@ -625,21 +629,26 @@ lemma heard: one.votes == (0..N).filter(|i| received(Rep::Yes from voter[*i] to 
 
 Other params stay free where the proof allows it.
 
-The search has a limit of work, which Z3 counts alike on every machine, so
-the same source gets the same verdict on a slow or busy one. A report of `undecided: time ran out on this
-machine` comes from the 15-minute guard against a hung solver and says
-nothing about the claim. `DANGER_PROVE_WORK=N` sets the work of one claim
-that reads only params (100,000,000 by default), and every other limit grows
-with it; the last command a claim tries may take all the work it has left.
+The search has a limit of work. The solver counts its own steps, not seconds, so the same source gets
+the same verdict on a slow or busy machine. A report of `undecided: time ran out on this machine` comes
+from a guard against a hung solver and says nothing about the claim. The guard is 15 minutes, and
+`DANGER_PROVE_GUARD=SECONDS` changes it.
 
-Danger answers most questions of a search itself, without z3 (`solver/own.rs`). A counterexample
-counts once it was tried on the question. That there is none only decides what the search looks at
-next: z3 confirms every fact and claim before it is reported as proved. `DANGER_PROVE_OWN=off` asks z3
-everything.
+`DANGER_PROVE_WORK=N` raises or lowers the work, in proportion to its default of 100,000,000. That number is
+what one claim that reads only params may take. These limits follow it: the total of a run, the full-size
+questions, a case of a spec, a function contract, and the search for a measure or a bound on steps.
+These do not: the first quick round of guesses, trying and suggesting single facts, reading facts off
+small runs, cutting the facts to a few, and the induction over the shared words alone. So more work helps
+when a message says that the work limit was spent. When a fact is missing, state it as a `lemma`.
 
-`DANGER_PROVE_DUMP=DIR` writes each query that z3 does not decide, or that
-kills it, to `DIR/CLAIM-KIND-PID-N.smt2`, with the commands tried and their
-work limits in comments at the top. `z3 -smt2 FILE` runs it again.
+The built-in solver has two parts. A quick one (`solver/own.rs`) answers most questions of a search. Its
+counterexample counts once it was tried on the question. When it finds none, that only decides what the
+search looks at next. Every fact and claim that is reported as proved rests on an `unsat` from `z3_dg`.
+`DANGER_PROVE_OWN=off` asks `z3_dg` everything.
+
+`DANGER_PROVE_DUMP=DIR` writes each question that the solver does not decide to a file in `DIR`, whose
+name starts with the claim and ends in `.smt2`. Comments at the top give the commands tried and their work
+limits. `danger z3 -smt2 FILE` runs it again.
 
 ## Spacing between concurrent reservations
 
@@ -782,21 +791,21 @@ that anyway. In the case for the rest, every branch that compares the word with
 a value of the split, or with a bound past them, is decided, so that case is
 small too.
 
-Where z3 gives up on a case, and on nothing else, the prover splits that case
+Where the solver gives up on a case, and on nothing else, the prover splits that case
 by itself. It takes the word of the spec's state that the step's branches
 compare with the most literals (and the bounds they compare it with), splits
 the case on those values with a case for the rest, and proves the new cases,
-with a cover. Where z3 gives up on one of those, that one is split on the next
+with a cover. Where it gives up on one of those, that one is split on the next
 word, up to three words deep. It says which splits proved what, and the `split
 on` hint that makes the same split every time. A split never proves more than
 the cases do: a claim or a built-in claim is proved only when every case that is
 left proves it and every cover holds, and a counterexample in any case fails it.
-`--no-split` leaves the cases that z3 gives up on as they are.
+`--no-split` leaves the cases that the solver gives up on as they are.
 
 A proof by cases keeps no facts: what it needs goes into the spec as a
 `lemma`. When a claim is not inductive, it lists up to six counterexamples to
 induction for each action: the case, the words of the state before that are
-not 0 (as few as z3 allows), and what the step changes. Its arithmetic wraps,
+not 0 (as few as the solver allows), and what the step changes. Its arithmetic wraps,
 so a proof holds whether or not a step overflows, and a counterexample says
 when it rests on an overflow. A claim is proved only where reading the claim
 itself does not overflow either. A claim that z3 gives up on counts as one that
@@ -805,7 +814,7 @@ file that the proof did not assume and that would rule out the step's
 counterexamples: one that `--only` left out (assume it with `--assume`), or
 one that is broken itself, which is settled first, since a claim that breaks
 is not assumed by the round that proves the rest again. `DANGER_PROVE_JOBS` (2 by default) proves that
-many cases at once, and `DANGER_PROVE_TRACE=1` prints a line for each. It also prints one for each question to z3
+many cases at once, and `DANGER_PROVE_TRACE=1` prints a line for each. It also prints one for each question to the solver
 and for each attempt at a proof: where its facts come from, how many claims it leaves open, and the work
 and time it took. An attempt that spends its whole limit is where a slow proof loses its time. A line that
 starts with `open:` names a claim that an attempt could not prove, and the step at which it failed.
@@ -813,7 +822,7 @@ starts with `open:` names a claim that an attempt could not prove, and the step 
 A proof by cases also answers for the built-in claims. `panic` and `overflow`
 are proved when neither the start nor a step or guard of any case can panic or
 overflow, from a state where the claims hold. That is every reachable state, and only once every claim is
-proved. Where z3 gives up on all the sites of a step at once, the sites are
+proved. Where the solver gives up on all the sites of a step at once, the sites are
 asked about 32 at a time, and each group is halved where it still gives up.
 What the proof holds of the params is said with each claim: a `bool` or an enum
 is read at the model's value, `only with FAST = true`, and the model's constraints
@@ -821,22 +830,21 @@ limit the rest. `deadlock` holds by construction: each step is one action under 
 `--only` without `overflow` leaves overflows out. A spec whose invariants are
 `true`, and whose actions may set any word, proves that a function is total:
 `proof_total.dg` proves that none of its 16 procedures panics or overflows, for
-every state and input, in 5 s.
+every state and input.
 
 ### One claim
 
-`danger prove FILE.dg --only CLAIM` proves `CLAIM` alone, which may be a built-in
-claim such as `panic`, with the work of the run to itself. It saves no proof file,
-but it records each claim that it proves under `work/proved`, keyed by the file's
-text, its variants, model and spec, and the runtime of the binary.
+`danger prove FILE.dg --only CLAIM` reports on `CLAIM` only, which may be a built-in claim such as `panic`,
+and gives it all the work of the run. The file's other claims are not proved: they are **assumed** at both
+ends of every step, and the output says how many. So `proved` here holds only if they hold too. It saves no
+proof file.
 
-`--assume LEMMA` (repeatable) then takes a lemma that such a record holds: the
-proof keeps it among its hypotheses, read as the claims proved together are, and
-does not prove it again. A claim proved only up to an overflow or a panic, or
-only for some sizes, gets no record. A lemma without a record is refused, so every assumed
-lemma has a run of its own, which may itself have assumed only lemmas proved
-before it. On `retire_at_cover.dg`, `--only work --assume work_paid --assume
-owe_exact` proves in 20 s, where the three together take 50 s.
+`--assume LEMMA` (repeatable) takes a lemma that an earlier run proved as a hypothesis in every state and
+does not prove it again. A run of the whole file records what it proves. A run with `--only` records its
+claim once every claim that it assumed is recorded. A claim proved only up to an
+overflow or a panic, or only for some sizes, gets no record. A lemma without one is refused with exit code 4.
+The records are kept beside the builds for this text, these variants, model and spec, and this `danger`, so
+an edit or an upgrade asks for the proof again.
 
 `danger check FILE.dg --only CLAIM` searches the runs for a violation of that
 claim alone, with panics and deadlocks, and leaves the other declared claims out.
@@ -867,7 +875,8 @@ Danger infers `i <= n` and `j == i`. It tries both directions for `!=` and disca
 entry or after an iteration, the prover removes it and checks the remaining
 ones together again (Houdini). The proof also checks overflow, the decrease of
 `n - i` on each turn, and the return value on exit. It covers every `u64` input.
-Run `danger prove count.rs --solver cvc5` to replay the solver obligations.
+With cvc5 installed, `danger prove count.rs --solver cvc5` also asks cvc5 the
+questions that the proof rests on.
 On success, `danger prove` saves inferred facts for a contract-only file
 in `count.rs.proof`. Keeping the extension leaves `count.proof` available for
 a sibling model. `danger prove count.rs --check` reruns inference and proof,
@@ -876,7 +885,7 @@ the check undecided. The sidecar supplies no assumptions. Selecting individual
 claims or variants skips this file.
 
 Unsigned counters of the same width may also advance at different rates. Save
-this function in `double.rs` and run `danger prove double.rs --solver cvc5`.
+this function in `double.rs` and run `danger prove double.rs`.
 
 ```rust
 #[requires(n <= u64::MAX / 2)]
@@ -900,7 +909,7 @@ Run `danger prove double.rs --check` to recheck the facts in `double.rs.proof`.
 
 A constant difference in the starting values also works. In `double.rs`,
 initialize `j` to `1`, change the postcondition to `result == 2 * n + 1` and
-keep the same precondition. Run `danger prove double.rs --solver cvc5` again.
+keep the same precondition. Run `danger prove double.rs` again.
 The new fact is `i <= 9223372036854775807 && j == i * 2 + 1`. Starting at
 `i = 3`, `j = 1` on `u8` instead suggests
 `i >= 3 && i <= 130 && j == (i - 3) * 2 + 1`. Subtracting before multiplying
@@ -1047,8 +1056,8 @@ finds facts that are quicker to check. `trail { .. }` at the end says, in letter
 hypotheses each question needed, but for the smallest. A check starts from those and asks the solver all the same, so a wrong
 trail costs time and proves nothing. After an edit it still serves the questions that the edit does not reach.
 It also names the measure that proves a `leads_to` or an `eventually`, which a check then proves without looking for one.
-`solver "z3 5.5.0";` names the solver that checked the
-proofs below it, and `--check` warns when it runs another one.
+`solver "z3 5.5.0";` stands for the solver built into `danger`, under the version of Z3 whose language it
+follows. Microsoft's Z3 had no part in the proof. `--check` warns when the file names another solver.
 
 ### Search every state instead
 
@@ -1072,7 +1081,7 @@ Two questions have separate answers.
 |---|---|---|
 | Is every claim settled? | `danger prove lock.dg` or `danger check lock.dg --prove` | Each claim is proved, so is everything its proof rests on, and no run was found that breaks `panic`, `overflow` or `deadlock` |
 | Is the saved proof current? | `danger prove lock.dg --check` | The saved facts alone prove every claim, given no more and no less than the file says, and none is stale |
-| Does another solver agree? | `danger prove lock.dg --check --solver cvc5` | It answers every question that the proof rests on as z3 did |
+| Does another solver agree? | `danger prove lock.dg --check --solver cvc5` | It answers `unsat` to every question that the proof rests on |
 
 Once the declared claims are proved, `danger prove` also reports `panic`,
 `overflow`, `deadlock` and `leak`. If a real run breaks one, that is the answer: it exits 1,
@@ -1089,12 +1098,19 @@ command that decides it.
 
 ### Ask a second solver
 
-`danger prove FILE.dg --check --solver PROGRAM` first checks the saved proof with the pinned z3. Then it puts each
-question that z3 answered `unsat` to `PROGRAM`, which is cvc5 or another version of z3, in a new process and
-without z3's settings. The proof counts only if every answer is `unsat` again. A question that it answers
-`sat`, or not at all within its limits, ends the command with exit code 2 and is kept in a `.smt2` file, which
-the message names. This guards against a fault in one solver. It says nothing of how Danger turns a program into
-questions, which [real runs](#holding-the-engines-to-real-runs) test.
+`danger prove FILE.dg --check --solver PROGRAM` first checks the saved proof with the built-in solver. Then it
+puts each question that got `unsat` there to `PROGRAM`, in a new process and without the built-in solver's
+settings. `PROGRAM` is cvc5 or Microsoft's Z3, which you install yourself. The Z3 may not be version 5.5.0,
+since Danger takes that number for its own solver. Without the program the command ends with exit code 4.
+
+The proof counts only if every answer is `unsat` again. A question that `PROGRAM` answers `sat`, or not at all
+within its limits, ends the command with exit code 2. It is kept in a `.smt2` file, which the message names.
+For a question with remainders or divisions of words, cvc5 may instead refute a weaker question about
+integers, which implies the first. The output says so.
+
+With this a fault in the built-in solver alone cannot let a false proof pass. It says nothing of how Danger
+turns a program into questions, which [real runs](#holding-the-engines-to-real-runs) test. Nor does it cover the
+[induction over the shared words alone](#what-a-pass-establishes), which `danger check --prove` runs first.
 
 ### Suggest a fact
 
@@ -1182,15 +1198,16 @@ DANGER_SOUNDNESS_SEED=1 DANGER_SOUNDNESS_PROGRAMS=100000 DANGER_SOUNDNESS_CONTRO
 
 ### What a proof rests on
 
-A proof holds if each of these does. Only the second is checked each time. The others are tested.
+You trust the solver built into `danger` unless you [ask a second one](#ask-a-second-solver). A proof holds if
+each of these does. Only the second is checked while it proves. The others are tested.
 
 | Part | What holds it to the truth |
 |---|---|
 | The program is turned into the right questions | Random programs, each accepted claim held against every interleaving (`formal::soundness`) |
-| A contradiction between clauses | A separate checker replays the derivation of every `unsat`, and an answer that does not replay counts as none |
+| A contradiction between clauses or in linear arithmetic | The solver replays each derivation that its search finds, in separate code. One that does not replay counts as no answer. An `unsat` that simplifying alone finds has no derivation, and rests on the next two rows. An answer [kept from an earlier run](cli.md) is not replayed again |
 | The question is turned into those clauses: simplifying, substituting, expanding arrays, turning words into bits | `words_are_what_trying_them_all_says` asks random questions in every way that a proof does and compares with trying every value, also for the hypotheses that an answer names |
 | The same for integers | `integers_are_what_trying_them_all_says` |
-| The proofs of the examples | cvc5, which shares no code with the built-in solver, answers every question again |
+| The proofs of the examples | Every night cvc5, which shares no code with the built-in solver, answers every question again |
 
 The tests that try every value use words of two to four bits, and the same code serves every width. After changing the
 solver, search further, and put a fault in the rule you changed to see that the test finds it:
@@ -1210,7 +1227,7 @@ both backends. Set `ANTT` to the executable and `ANTT_HOME` to the
 looks under its own `rattle/antt` for a release or debug build. An ordinary
 `check` does not start AnTT. With no configured checker a proof request
 reports that it skipped AnTT, and warns if that left project proofs
-unchecked. The Z3 induction checks and explorer are still required. An
+unchecked. The solver's induction checks and the explorer are still required. An
 explicit checker that cannot run fails the request.
 
 The compiler shares the validated word widths, two’s-complement literals,
@@ -1225,7 +1242,7 @@ still satisfies it after that update. AnTT checks all 256 inputs with
 order the bit patterns after rotating by half the modulus. A failed
 compare-and-swap preserves the old byte. For wider words AnTT checks only
 the initial predicate and reports that limit when the word has writers.
-Z3 checks induction at every supported width. Neither backend takes an
+The built-in solver checks induction at every supported width. Neither backend takes an
 unsupported expression as an assumption. The separate translation
 validator handles supported `tv_` contracts.
 
@@ -1251,24 +1268,19 @@ Under `--prove`, the driver proves each lemma in declaration order (each
 with the lemmas before it assumed at both ends of the step) and proves
 every invariant last with the whole lemma chain assumed. The chain's
 fixture is the bounded counter above: `y_bounded` is not inductive alone
-(the forgotten branch's odd wrap 253 -> 255 breaks the bound) and z3's
+(the forgotten branch's odd wrap 253 -> 255 breaks the bound) and the
 counterexample names exactly that step; with the lemma, the bound proves.
 A lemma's finding reports its own analysis (`lemma`), so the per-invariant
 pass counts stay one per invariant.
 
-The AnTT kernel cannot yet elaborate the byte closure this chain needs over
-an unsigned order comparison whose update wraps: `y <= 254` with
-`fetch y += 2` lowers to `leb` under `all_below`, and the kernel reports
-`TypeMismatch: expected type \`all_below 256 step_0_0 ≡ true\`, but this
-has type \`all_below 256 step_0_0 ≡ all_below 256 step_0_0\``, so
-`danger check examples/lemma_decomposition.dg --prove` exits nonzero on the
-AnTT half while the z3 chain proves. The gate is load-bearing — a permissive
-solver must not discharge a byte-word order invariant on its own (the
-permissive-solver integration tests pin this) — so the obligations are never
-waived over the gap. Closing the shape is rattle/antt kernel work.
+Run `danger check examples/lemma_decomposition.dg --prove` to see it. With an
+AnTT checker configured, the AnTT kernel cannot elaborate the byte lemma for an
+unsigned order comparison whose update wraps, as in `y <= 254` with
+`fetch y += 2`. The failed AnTT proof is reported and is not waived because the
+solver proved the claim.
 
 The AnTT-side record of the same decomposition is
-[FormalInduction.antt](../proofs/src/FormalInduction.antt), mod
+[FormalInduction.antt](../proofs/src/FormalInduction.antt), section
 `-- the lemma chain's two-element shape`: `helper_preserved` mirrors the
 solver's first obligation and `from_lemma_chain` composes a run of the
 target under the helper's covers premise. An n-element chain applies the
@@ -1296,6 +1308,11 @@ Danger checks the selected paths and file contents again before publishing
 the verdict. It ignores old `DANGER_ANTT_CACHE` marker files.
 
 ## Runtime SMT API
+
+Your own Rust program can use the same induction. `danger` gives this API its
+built-in solver. A program that links `danger_rt` by itself does not get it: there
+the API starts a `z3` program from `PATH`, or the one given to `set_z3_path`, so
+install Z3 for that.
 
 `danger_rt::engines::smt_induction::prove_inductive` checks caller-written
 SMT-LIB terms in two separate solver contexts. The caller supplies a

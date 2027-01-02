@@ -144,11 +144,11 @@ danger check counter.dg --variant racy
 - If the explorers model a wait differently, [`#[expect_local(VERDICT)]`](syntax.md#expectations-and-danger-test) on an `expect` line selects the exact verdict for both local modes. MIR uses the verdict after `=>`. Preview either plan with `danger test --list --explorer local` or `danger test --list --explorer mir`.
 - `danger audit FILE`, or `danger audit PACKAGE` for each model of a Cargo package, breaks the program on purpose and reports each break that [no claim notices](audit.md), with a line to add. When every case of a single file matches, `test` runs a quick version and names the first gaps. In JSON the answer is `audit`. It does not change the exit code.
 - `--quick` skips slow expectations. The local checker defers [experimental unwind cases](unwinding.md). A skipped or deferred case has no verdict. With the in-tree Rattle compiler, use `danger test examples/unwind_linear.dg --explorer mir` to run them. Add `--fine` for the second scheduling mode.
-- Both explorers run without a state count limit by default. Use `--max-states N` to give each search a budget of N distinct states. Revisits cost no slots. Discovering another state after the budget runs out gives `INCOMPLETE`. Older MIR toolchains may impose their own default. A large search can exhaust memory, and an infinite search may never finish; a run like that says `still running (Ns)` on stderr every 30 s (see [the MIR explorer](explorer.md#driving-the-explorer-from-danger)).
+- Both explorers run without a state count limit by default. Use `--max-states N` to give each search a budget of N distinct states. Revisits cost no slots. Discovering another state after the budget runs out gives `INCOMPLETE`. Older MIR toolchains may impose their own default. A large search can exhaust memory, and an infinite search may never finish; the MIR explorer then says `still running (Ns)` on stderr every 10 s (see [driving it](explorer.md#driving-the-explorer-from-danger)).
 - `-D NAME=VALUE` (or `-DNAME=VALUE`, repeatable) sets `param NAME`, or the model value of `shape NAME`, for this run of any command: `check`, `test`, `prove`, `audit`, `emit`. It wins over the file's value and over every `model { .. }` block, and reaches imported params too. A name that is no param or shape of the file is refused.
 - `--no-liveness` omits liveness checks. Only use it when that narrower question is intentional.
 - `--no-symmetry` makes the local checker explore every relabeling of [interchangeable processes](explorer.md#interchangeable-processes). The verdict is the same.
-- `--every-failure` makes the local checker go on past the first broken claim. Without it the search stops about 20,000 states later, and a claim it has not broken by then is `unchecked`. With it the search goes to `--max-states` or its end, each claim that breaks gets its trace, and a claim that never breaks in a finished search holds.
+- `--every-failure` makes the local checker go on past the first broken claim. Without it the search [stops some time later](claims.md#after-a-failure), and a claim it has not broken by then is `unchecked`. With it the search goes to `--max-states` or its end, each claim that breaks gets its trace, and a claim that never breaks in a finished search holds.
 
 For large local searches, Danger keeps the visited states in RAM as long
 as a quarter of the machine, or 1 GiB, would stay free. A table that grows by
@@ -185,7 +185,7 @@ A proof gives up after 15 minutes of wall-clock time and reports the claim undec
 
 A proof still at work says so on stderr every 30 seconds. `--timeout SECS` (or `DANGER_PROVE_TIMEOUT=SECS`) ends it then with a verdict: `UNDECIDED: danger prove ran out of its SECS s (--timeout) with N still open: CLAIMS`, or with `--json` an object whose `verdict` is `timeout` and whose `open` lists each claim, and exit code 2. Prove one claim at a time with `--only CLAIM` to find the one that takes the time.
 
-What Z3 answered is kept beside the builds, under the exact Z3 program and the exact question, so a proof after an edit asks only what the edit changed. It also keeps which attempts at a proof spent all of their work, for this `danger`, this Z3 and this program, and does not repeat them. `DANGER_PROVE_ANSWERS=off` asks everything, and `verify` asks everything and fails if an answer or such an attempt ends differently from the kept one. When `danger prove` exits 0 and changed no file, the same command prints the same answer at once until the program, the `.proof` file, the options, Z3 or `danger` changes. `--fresh` or any `DANGER_PROVE_` setting proves it again. Several target directories can share what is kept with `DANGER_SHARED_DIR=DIR`. They then share compiled checkers too, up to 1 GiB, so a new worktree does not compile again what another has.
+The solver is built into `danger`, and no other program is run. Messages call it `z3`, and [what that means for trust](formal-induction.md#what-a-proof-rests-on) is in the guide. Its answers are kept beside the builds, for this `danger` and the exact question, so a proof after an edit asks only what the edit changed. Attempts that spent all of their work are kept too and not repeated. `DANGER_PROVE_ANSWERS=off` asks everything again. `DANGER_PROVE_ANSWERS=verify` also fails if an answer or such an attempt ends differently from the kept one. When `danger prove` exits 0 and changed no file, the same command prints the same answer at once until the program, the `.proof` file, the options or `danger` changes. `--fresh` or any `DANGER_PROVE_` setting searches for the proof again, and still uses kept answers unless `DANGER_PROVE_ANSWERS` says otherwise. Several target directories can share what is kept with `DANGER_SHARED_DIR=DIR`. They then share compiled checkers too, up to 1 GiB, so a new worktree does not compile again what another has.
 
 ### Shape lint
 
@@ -1102,7 +1102,7 @@ For a portable lock, run `danger lock . --embed` while the checked sidecars
 are still present. This copies their proof text into the lock. Downstream
 users can then run `danger lock . --check` and
 `danger build --release --contracts --certified` with just the workspace
-sources and lock, without copying the sidecars or installing either solver.
+sources and lock, without copying the sidecars or installing cvc5.
 Regenerating a portable lock requires the sidecars again.
 
 Both commands regenerate each obligation from source and check the embedded
@@ -1186,9 +1186,8 @@ folded slices, both keyed by the binary the sidecar names: the answer carried is
 
 `--verdict` on `danger check`, `prove` or `test` prints one object, `{"verdict":..,"exit_code":..,
 "command":..,"danger_exit_code":..,"claims":[..],"unproved":[..]}`, and exits with a code for each
-verdict: 0 `pass`, 1 `violated`, 2 `incomplete`, 3 `refused`, 4 `invalid`, 5 `gave_up` (z3 answered
-`unknown`) and 6 `work_limit` (a proof spent its work limit). Without it, 2 stands for the last three
-kinds of undecided, and a proof that spent its work limit before it found helper facts exits 3. The
+verdict: 0 `pass`, 1 `violated`, 2 `incomplete`, 3 `refused`, 4 `invalid`, 5 `gave_up` (the solver answered
+`unknown`) and 6 `work_limit` (a proof spent its work limit). Without it, `incomplete`, `gave_up` and `work_limit` all exit 2. The
 verdict is read from danger's JSON, never from what the program printed: a checker writes its answers to a descriptor of its own and points descriptor 1 at stderr before the model runs, so whatever a model writes, by `println!`, `std::io::stdout()` or a raw `write(1, ..)`, goes to stderr, and the checker's stdout holds only danger's own lines.
 
 ### Variant gates
