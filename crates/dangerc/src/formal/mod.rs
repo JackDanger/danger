@@ -185,6 +185,15 @@ impl Certificate {
     }
 }
 
+/// Holds `program` to the rules of the language before its steps are decided. The rules for held units
+/// and lock levels know an `acquire` by the block it is written as, which deciding the steps takes
+/// apart, and the proof of `deadlock` by lock ranks rests on them.
+pub(crate) fn judge_as_written(program: &Program, model: Option<&str>) -> crate::diag::Result<()> {
+    let mut written = program.for_model();
+    written.apply_model(model)?;
+    crate::sema::analyze(&written).map(drop)
+}
+
 /// Whether some access is weaker than `seqcst`, so that a run need not be an interleaving.
 pub(crate) fn reads_weakly(program: &Program) -> bool {
     memory_order(&program.for_build(crate::ast::Only::Model)) == MemoryOrder::Weaker
@@ -450,6 +459,7 @@ impl Analysis {
             }
             program.apply_model(inv.model.as_deref()).map_err(locate)?;
             if inv.prove {
+                judge_as_written(&with_sources, inv.model.as_deref()).map_err(locate)?;
                 dormant::settle(&mut program).map_err(locate)?;
                 crate::sema::analyze(&program).map_err(locate)?;
                 source.shows_its_state()?;

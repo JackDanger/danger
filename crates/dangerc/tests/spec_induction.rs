@@ -512,6 +512,20 @@ fn no_setting_assumes_an_overflow_away() {
     assert!(!out.status.success() && !text.contains("no step overflows"), "{text}");
 }
 
+/// Two processes that each hold one of two units wait for the other's for ever.
+#[test]
+fn a_proof_refuses_units_taken_while_holding_some() {
+    let shared = "shared s: Semaphore level 4 = 2;\nshared a: Mutex<u64> level 2 = 0;\n";
+    let claim = "invariant t: true;\n";
+    let twice = Dir::new("units-twice", &format!("{shared}proc p[i in 0..2] {{ acquire s {{ acquire s {{ lock g = a {{ *g = 1; }} }} }} }}\n{claim}"));
+    let text = twice.prove(&[], 4);
+    assert!(text.contains("`acquire s` while this process holds units of `s`"), "{text}");
+    let left = Dir::new("units-left", &format!("{shared}proc p {{ loop {{ acquire s {{ break; }} }} }}\n{claim}"));
+    assert!(left.prove(&[], 4).contains("this leaves the block that holds units of `s`"));
+    let once = Dir::new("units-once", &format!("{shared}proc p[i in 0..2] {{ acquire s {{ lock g = a {{ *g = 1; }} }} }}\n{claim}"));
+    assert!(once.prove(&[], 0).contains("`deadlock`: no set of processes waits for one another"));
+}
+
 #[test]
 fn saturating_and_wrapping_arithmetic_needs_no_guard() {
     let model = "shared x: u8 = 250;\nshared y: i8 = 120;\nproc p { let v: u8 = load x; store x = v.saturating_add(10); let w: i8 = load y; store y = w.saturating_add(10).saturating_sub(1); let z: u8 = load x; store x = z.wrapping_add(10); }\ninvariant capped: x == 250 || x == 255 || x == 9;\ninvariant icapped: y == 120 || y == 126;\n";
