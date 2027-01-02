@@ -936,6 +936,8 @@ fn emit_program_inner(
             interner.enqueue(rt_key(RT_UNWIND_CATCH_DISCARD));
             interner.enqueue(rt_key(RT_UNWIND_CAUGHT));
             interner.enqueue(rt_key(RT_UNWIND_UNWINDING));
+            interner.enqueue(rt_key(RT_UNWIND_DEPTH_MSG));
+            interner.enqueue(rt_key(RT_UNWIND_DEPTH_ABORT));
         }
     }
     let in_tail_drop = match unwind_opt {
@@ -1271,6 +1273,18 @@ fn emit_program_inner(
                 ));
             } else if key.id == RT_UNWIND_BARRIER_ABORT {
                 code_items.push((key, unwind_rt::emit_barrier_abort(is_linux)));
+            } else if key.id == RT_UNWIND_DEPTH_MSG {
+                rodata_items.push((
+                    key,
+                    EncodedData {
+                        bytes: unwind_rt::UNWIND_DEPTH_MSG.to_vec(),
+                        align: 1,
+                        writable: false,
+                        relocs: Vec::new(),
+                    },
+                ));
+            } else if key.id == RT_UNWIND_DEPTH_ABORT {
+                code_items.push((key, unwind_rt::emit_depth_abort(is_linux)));
             } else if key.id == RT_UNWIND_LOOKUP {
                 code_items.push((key, unwind_rt::emit_lookup()));
             } else if key.id == RT_UNWIND_STEP {
@@ -2128,19 +2142,25 @@ fn emit_program_inner(
             let Some(&base) = offsets.get(key) else {
                 continue;
             };
-            let base32 = base as u32;
+            let base32 = u32::try_from(base)
+                .map_err(|_| String::from("arm64: unwind function offset exceeds u32"))?;
             let saved_bits = (buf.gpr_saved as u32) | ((buf.fp_saved as u32) << 8);
             for (call_ret_off, pad_off, action) in buf.resolved_unwind_sites() {
                 let abs_pad = if pad_off == 0 {
                     0
                 } else {
-                    base32.wrapping_add(pad_off)
+                    base32
+                        .checked_add(pad_off)
+                        .ok_or_else(|| String::from("arm64: unwind landing pad offset overflow"))?
                 };
+                let abs_ret = base32
+                    .checked_add(call_ret_off)
+                    .ok_or_else(|| String::from("arm64: unwind return offset overflow"))?;
                 let frame_meta = saved_bits | ((action as u32) << 16);
-                all_sites.push((base32.wrapping_add(call_ret_off), abs_pad, frame_meta));
+                all_sites.push((abs_ret, abs_pad, frame_meta));
             }
         }
-        let serialized = unwind_rt::serialize_arm64_tables(&mut all_sites);
+        let serialized = unwind_rt::serialize_arm64_tables(&mut all_sites)?;
         if let Some((_, enc)) = rodata_items.get_mut(tidx) {
             enc.bytes = serialized;
         }

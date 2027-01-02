@@ -57,6 +57,11 @@ const TABLE_CODE: i32 = -8;
 const BARRIER_MSG: &[u8] =
     "fatal runtime error: the panic reached a function that it can't unwind through, aborting\n"
         .as_bytes();
+const UNWIND_DEPTH_MSG: &[u8] =
+    "fatal runtime error: panic unwind nesting limit exceeded, aborting\n".as_bytes();
+const UNWIND_DEPTH_MSG_ID: fn() -> ItemId = || helper_id("depth_msg");
+const SCOPE_KIND: u16 = 2;
+const FIRST_RECIPE_ADDR: u64 = 4096;
 
 fn helper_id(name: &str) -> ItemId {
     ItemId::root("__rattle_unwind").child(name)
@@ -121,6 +126,14 @@ pub fn unwind_object(main: Declaration) -> (Object, LocalSite) {
                 Vec::new(),
             ),
             Contents::Constant(Data::new(BARRIER_MSG.to_vec(), Vec::new(), 1)),
+        ),
+        Definition::new(
+            Declaration::new(
+                Symbol::Static(UNWIND_DEPTH_MSG_ID()),
+                Name::new("__rattle_unwind_depth_msg"),
+                Vec::new(),
+            ),
+            Contents::Constant(Data::new(UNWIND_DEPTH_MSG.to_vec(), Vec::new(), 1)),
         ),
         fn_def(abort_id, "__rattle_unwind_barrier_abort", barrier_abort()),
         fn_def(lookup_id, "__rattle_unwind_lookup_site", lookup_site()),
@@ -617,8 +630,26 @@ fn raise_fn(
     asm.emit(Alu(Cmp, R8, Imm(0)));
     asm.jump(JumpIf(Condition::Equal), to_abort);
     asm.emit(Mov(R9, Mem(at(R8, -8))));
+    let scope_loop = asm.new_label();
+    let to_scope_loop = scope_loop.label();
+    let scope_done = asm.new_label();
+    let to_scope_done = scope_done.label();
+    asm.emit(Mov(R10, Imm(64)));
+    asm.bind(scope_loop);
     asm.emit(Alu(Cmp, R9, Imm(0)));
     asm.jump(JumpIf(Condition::Equal), to_abort);
+    asm.emit(Alu(Cmp, R10, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
+    load_head_masked(&mut asm, Rax, R9, Rcx);
+    asm.emit(Alu(Cmp, Rax, Imm(FIRST_RECIPE_ADDR as i32)));
+    asm.jump(JumpIf(Condition::Below), to_scope_done);
+    asm.emit(Load(Rcx, Width::Bits16, at(Rax, 0)));
+    asm.emit(Alu(Cmp, Rcx, Imm(SCOPE_KIND as i32)));
+    asm.jump(JumpIf(Condition::NotEqual), to_scope_done);
+    asm.emit(Mov(R9, Mem(at(R9, TABLE_ARGUMENTS + 8))));
+    asm.emit(Alu(Sub, R10, Imm(1)));
+    asm.jump(Jump, to_scope_loop);
+    asm.bind(scope_done);
     asm.emit(Store(Width::Bits64, at(Rsp, 112), R9));
     asm.emit(Load(Rcx, Width::Bits32, at(R13, 12)));
     asm.emit(ShiftImm(ShiftOp::Shr, Rcx, 8));
@@ -673,7 +704,11 @@ fn raise_fn(
     asm.refer(Jump, Symbol::Function(phase2_id));
 
     asm.bind(overflow_lbl);
-    asm.refer(Jump, Symbol::Runtime(Runtime::Overflow));
+    asm.emit(Mov(Rdi, Imm(2)));
+    asm.refer(LoadAddress(Rsi), Symbol::Static(UNWIND_DEPTH_MSG_ID()));
+    asm.emit(Mov(Rdx, Imm(UNWIND_DEPTH_MSG.len() as i32)));
+    linux::call(&mut asm, SYS_WRITE);
+    asm.emit(Ud2);
 
     asm.bind(abort_lbl);
     asm.refer(Jump, Symbol::Function(abort_id));

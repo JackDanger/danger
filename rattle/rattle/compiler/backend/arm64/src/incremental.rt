@@ -594,6 +594,9 @@ pub struct Arm64Incremental {
     syscall_cache: Vec<Option<CachedCode>>,
     adapter_cache: HashMap<(u64, u32), CachedCode>,
     last_unwind_texts: Vec<String>,
+    last_was_unwinding: bool,
+    last_as_rust: bool,
+    last_crate_unwinds: Vec<bool>,
     linked: Option<Linked>,
 }
 
@@ -1053,6 +1056,9 @@ impl Arm64Incremental {
             syscall_cache: Vec::new(),
             adapter_cache: HashMap::new(),
             last_unwind_texts: Vec::new(),
+            last_was_unwinding: false,
+            last_as_rust: false,
+            last_crate_unwinds: Vec::new(),
             linked: None,
         }
     }
@@ -1356,6 +1362,13 @@ impl Arm64Incremental {
         pool: &Pool,
     ) -> Result<Output<'_>, String> {
         let edits = self.sync_crates(units);
+        if self.last_was_unwinding {
+            self.func_cache.clear();
+            self.last_was_unwinding = false;
+            self.last_as_rust = false;
+            self.last_crate_unwinds.clear();
+            self.last_unwind_texts.clear();
+        }
         let keeps_file = matches!(self.os, Arm64Os::Macos);
         if may_patch || keeps_file {
             // A whole link says what is wrong, if it needs what can't be compiled.
@@ -1405,8 +1418,16 @@ impl Arm64Incremental {
         pool: &Pool,
     ) -> Result<Output<'_>, String> {
         let _ = self.sync_crates(units);
-        if self.last_unwind_texts.as_slice() != unwind_texts {
+        let as_rust = facts.reads_as_rust();
+        if !self.last_was_unwinding
+            || self.last_as_rust != as_rust
+            || self.last_crate_unwinds.as_slice() != crate_unwinds
+            || self.last_unwind_texts.as_slice() != unwind_texts
+        {
             self.func_cache.clear();
+            self.last_was_unwinding = true;
+            self.last_as_rust = as_rust;
+            self.last_crate_unwinds = crate_unwinds.to_vec();
             self.last_unwind_texts = unwind_texts.to_vec();
         }
         self.linked = None;
@@ -1541,6 +1562,8 @@ impl Arm64Incremental {
             work.enqueue(CanonTarget::Runtime(RT_UNWIND_CATCH_DISCARD));
             work.enqueue(CanonTarget::Runtime(RT_UNWIND_CAUGHT));
             work.enqueue(CanonTarget::Runtime(RT_UNWIND_UNWINDING));
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_DEPTH_MSG));
+            work.enqueue(CanonTarget::Runtime(RT_UNWIND_DEPTH_ABORT));
         }
 
         // 3. Lazy round-local layout table (zero cost for cache hits!)
@@ -1984,6 +2007,14 @@ impl Arm64Incremental {
                     } else if rt_id == RT_UNWIND_BARRIER_ABORT {
                         let eidx = ephemeral_code.len();
                         ephemeral_code.push(encode_plain_stub(&unwind_rt::emit_barrier_abort(is_linux)));
+                        code_items.push((target, CodeSource::Ephemeral(eidx)));
+                    } else if rt_id == RT_UNWIND_DEPTH_MSG {
+                        let ridx = ephemeral_rodata.len();
+                        ephemeral_rodata.push((unwind_rt::UNWIND_DEPTH_MSG.to_vec(), 1));
+                        rodata_items.push((target, DataSource::EphemeralRodata(ridx)));
+                    } else if rt_id == RT_UNWIND_DEPTH_ABORT {
+                        let eidx = ephemeral_code.len();
+                        ephemeral_code.push(encode_plain_stub(&unwind_rt::emit_depth_abort(is_linux)));
                         code_items.push((target, CodeSource::Ephemeral(eidx)));
                     } else if rt_id == RT_UNWIND_LOOKUP {
                         let eidx = ephemeral_code.len();
@@ -2479,19 +2510,25 @@ impl Arm64Incremental {
                 let Some(base) = offsets.get(target) else {
                     continue;
                 };
-                let base32 = base as u32;
+                let base32 = u32::try_from(base)
+                    .map_err(|_| String::from("arm64: unwind function offset exceeds u32"))?;
                 let saved_bits = (code.gpr_saved as u32) | ((code.fp_saved as u32) << 8);
                 for &(call_ret_off, pad_off, action) in &code.unwind_sites {
                     let abs_pad = if pad_off == 0 {
                         0
                     } else {
-                        base32.wrapping_add(pad_off)
+                        base32
+                            .checked_add(pad_off)
+                            .ok_or_else(|| String::from("arm64: unwind landing pad offset overflow"))?
                     };
+                    let abs_ret = base32
+                        .checked_add(call_ret_off)
+                        .ok_or_else(|| String::from("arm64: unwind return offset overflow"))?;
                     let frame_meta = saved_bits | ((action as u32) << 16);
-                    all_sites.push((base32.wrapping_add(call_ret_off), abs_pad, frame_meta));
+                    all_sites.push((abs_ret, abs_pad, frame_meta));
                 }
             }
-            let serialized = unwind_rt::serialize_arm64_tables(&mut all_sites);
+            let serialized = unwind_rt::serialize_arm64_tables(&mut all_sites)?;
             if let Some((slot, _)) = ephemeral_rodata.get_mut(ridx) {
                 *slot = serialized;
             }
