@@ -1048,3 +1048,100 @@ spec Gate {
     assert_ne!(code, 0, "the variant must break `safe`:\nstdout:\n{out}\nstderr:\n{err}");
     assert!(!out.contains("invariant `safe`: proved"), "{out}");
 }
+
+// Each action of a spec takes and releases the spec's lock in one step. The stuck-state search once chose states where
+// the lock was held and every action waited for it, so `deadlock` stayed unproved for a spec this size (the
+// production IncLife, 2027-01-01). With coarse steps a lock that no process holds where it pauses is free.
+#[test]
+fn a_spec_whose_actions_wait_only_for_its_lock_cannot_deadlock() {
+    let path = write_temp(
+        "spec_lock_free.dg",
+        r#"
+variant alloc_resets_state;
+variant join_resets_counter;
+param NMAX: u64 = 3;
+const NCAP: u64 = 1048576;
+fn ia_alloc(v: u64, n: u64) -> [u64; 5] {
+    [1, v, n + 1, 1, n]
+}
+fn jl_set(k: u64, v: u64, n: u64) -> [u64; 3] {
+    [1, n, if k == 0 { 1 } else { 2 }]
+}
+spec Inc {
+    var next: u64 = 0;
+    var jst: u64 = 1;
+    var ver: u64 = 0;
+    var made: u64 = 0;
+    var dup: bool = false;
+    var skip: bool = false;
+    var moved: bool = false;
+    var cur: u64 = 0;
+    var rn: u64 = 0;
+    var rv: u64 = 0;
+    var phase: u64 = 0;
+    var pend: bool = false;
+    var pn: u64 = 0;
+    var pv: u64 = 0;
+    var plive: bool = false;
+    var mphase: u64 = 0;
+    var mk: u64 = 0;
+    var mv: u64 = 0;
+    var mn: u64 = 0;
+    var mpend: bool = false;
+    var mpk: u64 = 0;
+    var mpv: u64 = 0;
+    var mpn: u64 = 0;
+    action read() when phase == 0 && jst == 1 { rn = next; rv = ver; phase = 1; }
+    action commit() when phase == 1 && next < NMAX && ver < NMAX && rn < NCAP {
+        let o: [u64; 5] = ia_alloc(rv, rn);
+        if o[0] == 0 || ver == o[1] {
+            if o[4] < made { dup = true; }
+            if o[4] != rn { skip = true; }
+            if o[3] != jst { moved = true; }
+            next = o[2];
+            jst = o[3];
+            ver += 1;
+            if o[4] + 1 > made { made = o[4] + 1; }
+            cur = o[4] + 1;
+        }
+        phase = 0;
+    }
+    action land() when pend && plive && next < NMAX && ver < NMAX && pn < NCAP {
+        let o: [u64; 5] = ia_alloc(pv, pn);
+        if o[0] == 0 || ver == o[1] {
+            if o[4] < made { dup = true; }
+            if o[4] != pn { skip = true; }
+            if o[3] != jst { moved = true; }
+            next = o[2];
+            jst = o[3];
+            ver += 1;
+            if o[4] + 1 > made { made = o[4] + 1; }
+        }
+        pend = false;
+    }
+    action mread(k in 0..2u64) when mphase == 0 && jst == (if k == 0 { 2 } else { 1 }) { mk = k; mv = ver; mn = next; mphase = 1; }
+    action mset() when mphase == 1 && ver < NMAX && mn < NCAP {
+        let o: [u64; 3] = jl_set(mk, mv, mn);
+        if o[0] == 0 || ver == mv { ver += 1; next = o[1]; jst = o[2]; }
+        mphase = 0;
+    }
+    action mexpire() { mpend = false; }
+    invariant consecutive: dup == false && skip == false && made == next;
+    invariant monotone: cur <= next;
+    invariant state_kept: moved == false;
+    lemma basics: (pend == false || (pv <= ver && pn <= next && (pv != ver || pn == next)))
+        && (phase != 1 || (rv <= ver && rn <= next && (rv != ver || rn == next))) && next == made
+        && (mphase != 1 || (mv <= ver && mn <= next && (mv != ver || mn == next)))
+        && (mpend == false || (mpv <= ver && mpn <= next && (mpv != ver || mpn == next)))
+        && (jst == 1 || jst == 2) && mk < 2 && mpk < 2
+        && (phase != 1 || rv != ver || jst == 1) && (pend == false || pv != ver || jst == 1) && (moved == false || alloc_resets_state);
+    lemma bounded: next <= NCAP && made <= NCAP && ver <= NMAX;
+}
+"#,
+    );
+    let p = path.to_str().unwrap();
+    let (code, out, err) = run(&["prove", p, "--spec", "Inc"]);
+    assert_eq!(code, 0, "prove failed:\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("`deadlock`: proved"), "deadlock is proved:\n{out}");
+    assert!(out.contains("every claim is proved"), "{out}");
+}
