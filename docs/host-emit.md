@@ -1,4 +1,4 @@
-# The host as emitted code: cells, bound waits, stops, task lifetimes, effects, proved progress
+# The host as emitted code: cells, bound waits, stops, task lifetimes, effects, budgets, proved progress
 
 `danger locks --header --guards` made a model's locks the C++ locks (docs/host.md, "The locks as C++ types"). This
 design does the same for the rest of a host's concurrency: the atomics and flags that carry protocol state, the
@@ -7,7 +7,7 @@ lifecycle. The model stays the one description; `danger host FILE.dg --header OU
 hand-written C++ file can change that state only through them. Then the claims `danger check` and `danger prove` settle
 for the model hold of the C++ that runs, not of a description beside it.
 
-Four parts, each a piece of sugar over the forms Danger has (so the explorer, `audit`, `test` and the prover read them
+Six parts, each a piece of sugar over the forms Danger has (so the explorer, `audit`, `test` and the prover read them
 unchanged), plus what the prover needs to settle the claims they bring:
 
 1. **`cell`**: a host component's shared state and the only transitions that change it.
@@ -18,6 +18,8 @@ unchanged), plus what the prover needs to settle the claims they bring:
    bypass (`overtakes .. at most Y`) as a safety claim.
 5. **Effects**: each declared effect as a C++ call that records its own trace event, and `danger trace check`, which
    refuses a trace event the model does not declare.
+6. **Budgets**: a cost claim of the model (`syncs <= views`) over a cell's counters, whose C++ counts through the
+   emitted transitions and effects and aborts a debug build at the first count over its bound.
 
 ## 1. Cells
 
@@ -272,6 +274,45 @@ bool ok = danger::host::effect::s3_put<Host>([&](const auto & token, std::uint64
   declaration names is found at its first event, not guessed at by a conformance check later. It exits 4 for a
   line that is not an event.
 
+## 6. Budgets: the cost claims at run time
+
+A budget is a claim of the model that bounds a count: "at most one sync per installed view". Its counter lives in a
+cell, so the C++ changes it only through the cell's transitions, and a transition can say that it counts an effect,
+so the C++ cannot perform the effect without counting it:
+
+```
+effect keeper_sync(p: u64) by Keeper.sync blocking;
+cell sync_budget {
+    var syncs: u64 = 0;
+    var views: u64 = 0;
+    transition installed() { views = views + 1; }
+    transition synced() counts keeper_sync { syncs = syncs + 1; }
+    budget sync_coalesced: syncs <= views;
+}
+proc sync { keeper_sync(1); }                     // is `sync_budget.synced(); keeper_sync(1);`
+```
+
+- `budget NAME: COUNTER <= BOUND;` (or `<`): `COUNTER` is an integer var of the cell, `BOUND` an integer expression
+  over its vars, params and literals, as a transition's right sides are. It is the model's `invariant NAME:
+  sync_budget.syncs <= sync_budget.views;`, checked and proved like any invariant: nothing about the claim changes.
+- `transition T() counts E [when G] ..`: each call of the effect `E` in a proc, task, job or callback takes `T` first,
+  as `CELL.T();` does (a false guard is `CELL_T_refused`). A call of `E` is then a statement, `E(..);` or `let x: T
+  = E(..);`. `T` takes no arguments, its cell is an atomic one (not `guarded by`), and one transition counts `E`.
+- **C++.** `Budget`, `budget_names`, `budget_claims` (`"syncs <= views"`) and `budget_cell` name every budget.
+  `danger::host::budget::NAME` has `id`, `strict`, `count_of(snapshot)`, `bound_of(snapshot)`,
+  `within(snapshot)`, and `count(cell)`, `bound(cell)` (for a guarded cell, `count(cell, held)`). Each transition of
+  the cell that assigns a var a budget reads checks the budget on the state it stores; when it is over, it calls
+  `Host::over_budget(Budget::NAME, count, bound)` and then aborts, unless the build defines `NDEBUG` (a Host's
+  `static constexpr bool abort_over_budget` overrides that either way). A transition of an atomic cell calls it
+  after its compare-and-swap, a cell under a mutex under it. So the first transition that takes a count over its
+  bound names the claim, in the thread that did it.
+- A counted effect's call takes the cell first: `danger::host::effect::keeper_sync<Host>(sync_budget, perform, p)`
+  (`Perform<Effect::keeper_sync, Host>::call(cell, perform, p)`) takes `synced()` and then records the begin, as the
+  model does. An implementation that takes a `Performing<Effect::keeper_sync>` runs only inside that call, so a
+  host that performs the effect counts it, and a call without the cell does not compile.
+- What a budget does not see: a count kept in C++ outside the cell (a hand-written `++syncs`) is not this budget's.
+  A claim over many cells, or over `shared` and `aux` state, is not a budget: move its counters into one cell.
+
 ## What is checked where
 
 | Property | Model | C++ |
@@ -285,6 +326,8 @@ bool ok = danger::host::effect::s3_put<Host>([&](const auto & token, std::uint64
 | A stoppable wait's outcome is handled | A call without `let ok` is refused | `[[nodiscard]]` |
 | No task or job outlives what it captures | `T_within_A` invariants | `Anchor` refuses a destruction with users left |
 | An effect is performed with its event | The model declares the effect | Its implementation takes a `Performing<E>` only the traced call makes; `trace check` refuses an undeclared one |
+| A budget's count stays within its bound | `budget NAME` is an invariant, checked and proved | The cell's transitions check it: `Host::over_budget`, then abort (debug) |
+| A counted effect is counted | A call of `E` takes `T` first | `effect::E<Host>(cell, ..)` takes `T`; only it makes `Performing<E>` |
 | Shutdown, DROP and watches make progress | Liveness proved for every length of run | Follows from the above: the C++ is the model's transitions |
 
 ## Limits
