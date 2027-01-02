@@ -205,6 +205,13 @@ fn a_predicate_that_panics_fails_the_run_and_is_named_with_a_trace() {
 }
 
 #[test]
+fn a_failed_assert_is_the_answer_of_its_step_not_a_later_panic() {
+    let (code, text) = checked("assert_first.dg", &["--spec", "R"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("assertion failed: k < 4") && !text.contains("index out of bounds"), "{text}");
+}
+
+#[test]
 fn a_refusal_names_the_mir_explorer_only_where_it_can_decide() {
     let (code, text) = checked("handoff.dg", &[]);
     assert_eq!(code, Some(3), "{text}");

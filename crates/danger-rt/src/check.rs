@@ -699,6 +699,11 @@ fn note_panic(info: &std::panic::PanicHookInfo<'_>) {
         .map(|s| s.to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "panic".to_string());
+    // A panic after a fault of the same step (a failed assert! records its fault and the step goes on, so a later
+    // index past the end panics) is not the step's answer: the first fault is, as `fault` keeps it.
+    if faulted() {
+        return;
+    }
     PANIC_MESSAGE.with(|m| *m.borrow_mut() = Some(message));
 }
 
