@@ -28,6 +28,15 @@ danger fast -p dangerc      # prints the path of a `danger` that runs
 
 The first build takes a minute. After an edit it takes about 0.1 s, and `cargo build` 20 s. Rattle checks the types and borrows there, so let `cargo test` have the last word.
 
+While you change the prover, build it with a profile that keeps what an edit leaves alone, and hold it to the last version:
+
+```sh
+cargo build --profile prover -p dangerc                         # target/prover/danger
+python3 scripts/compare-prove.py OLD_DANGER target/prover/danger   # exits 1 if a verdict got weaker
+```
+
+`compare-prove.py` keeps what each binary said, so the old one runs once.
+
 ## Layout
 
 | Path | What it is |
