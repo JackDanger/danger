@@ -337,7 +337,7 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[O
     let failed = |name: &str| findings.iter().any(|f| f.certificate.is_none() && f.subject.as_ref().is_some_and(|s| s.id == name));
     let assumed = assumed(&all, job.spare, &failed);
     let conditional = |mut found: Finding| -> Finding {
-        if let Some(c) = found.certificate.as_mut().filter(|_| !assumed.is_empty()) {
+        if let Some(c) = found.certificate.as_mut().filter(|_| !assumed.is_empty() && !found.message.ends_with(HELD)) {
             let extra: Vec<String> = assumed.iter().filter(|a| !c.given.contains(a)).cloned().collect();
             c.given.extend(extra);
             found.message = format!("{}, given {}, which {} not proved", found.message, assumed.iter().map(|a| format!("`{a}`")).collect::<Vec<_>>().join(", "), if assumed.len() == 1 { "is" } else { "are" });
@@ -495,6 +495,9 @@ fn each(program: &Program, property: &Property, promise: &Promise, pinned: &[Str
 
 fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds: Option<&Seeds>, unless: Option<&[String]>, (unwrapped, searched): (bool, bool), holds: &dyn Fn(&str) -> bool) -> Result<Option<Finding>, Halt> {
     let (program, sure) = (all.job.program, lex("true").unwrap_or_default());
+    if let Some(found) = held_answer(all.job, property, promise) {
+        return Ok(Some(found));
+    }
     let mine = Goal { name: &property.name, line: promise.line, expr: &sure, step: false, lemma: false, helper: false, given: false, by: None, pre_all: false };
     // While some declared claim is not proved (`Job::spare`), each of those is assumed (`given`): the promise is then
     // proved only as far as they hold, and says so ([`assumed`]).
@@ -523,12 +526,10 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
         false if said.iter().any(|t| pins.iter().any(|p| t.is(p))) => vec![pins.clone()],
         _ => Vec::new(),
     };
-    // That answer needs no claim: it is asked first with none, which a model of many claims makes far cheaper.
-    let alone = [mine];
-    for (pinned, goals) in quick.iter().flat_map(|pinned| [(pinned, &alone[..]), (pinned, &goals[..])]) {
+    for pinned in &quick {
         if let Some(promises) = each(program, property, promise, pinned, false) {
             let meter = Meter::new(super::solver::scale(TRYING), all.guard);
-            let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, goals, promise, pinned, (Overflow::Wraps, false), seeds, &meter)).collect();
+            let found: Result<Vec<Finding>, Halt> = promises.iter().map(|promise| shown(all, &goals, promise, pinned, (Overflow::Wraps, false), seeds, &meter)).collect();
             match found {
                 Ok(found) => return Ok(together(found, property, program)),
                 Err(Halt::Failed(_) | Halt::Work) => {}
@@ -753,6 +754,59 @@ fn shown(all: &Attempts<'_, '_>, goals: &[Goal<'_>], promise: &Promise, pinned: 
     }
 }
 
+/// How a promise that [`held_answer`] settles ends, which rests on no other claim.
+const HELD: &str = ", since the scenario's params answer it in every state";
+
+/// A promise whose answer the params that the scenario holds make true, or whose ask they make false
+/// (`SCEN != 3 || ..` in a model of another scenario): it holds in every state, with no search, for those values.
+fn held_answer(job: &Job<'_>, property: &Property, promise: &Promise) -> Option<Finding> {
+    let program = job.program;
+    let held = crate::formal::dormant::held_values(program);
+    if held.is_empty() || property.forall.is_some() || !promise.mine.is_empty() {
+        return None;
+    }
+    // Some disjunct at the top of `tokens` that the held params decide to be `want`, with no other read.
+    let decides = |tokens: &Tokens, want: bool| -> bool {
+        let mut depth = 0i32;
+        let mut parts: Vec<Tokens> = vec![Vec::new()];
+        for t in tokens {
+            depth += i32::from(t.is("(") || t.is("[") || t.is("{")) - i32::from(t.is(")") || t.is("]") || t.is("}"));
+            if depth == 0 && t.is(if want { "||" } else { "&&" }) {
+                parts.push(Vec::new());
+            } else if let Some(last) = parts.last_mut() {
+                last.push(t.clone());
+            }
+        }
+        parts.iter().any(|p| !p.is_empty() && crate::formal::dormant::decide(p, &held) == Some(want))
+    };
+    let answered = decides(&promise.answers, true) || promise.asks.as_ref().is_some_and(|a| decides(a, false));
+    if !answered {
+        return None;
+    }
+    let params = program.params.iter().map(|p| {
+        let scope = match held.get(&p.name) {
+            Some(v) => super::super::ParamScope::Only(v.to_string()),
+            None => super::super::ParamScope::Every,
+        };
+        (p.name.clone(), scope)
+    });
+    let certificate = super::super::Certificate {
+        kind: Kind::LeadsTo,
+        invariant: property.name.clone(),
+        engine: super::super::Engine::Control,
+        variants: job.selected.to_vec(),
+        params: params.collect(),
+        assumptions: Vec::new(),
+        bounds: Vec::new(),
+        order: super::super::memory_order(program),
+        arithmetic: Arithmetic::Wraps,
+        outlives_panics: true,
+        given: Vec::new(),
+    };
+    let message = format!("`{}`: {}{HELD}", property.name, claims::covers(&certificate, program));
+    Some(Finding::pass(job.module, "liveness", Some(promise.line), message).certified(certificate))
+}
+
 /// One finding for the promises to each process, which holds as far as all of theirs do.
 fn together(found: Vec<Finding>, property: &Property, program: &Program) -> Option<Finding> {
     let mut found = found.into_iter();
@@ -774,6 +828,9 @@ fn together(found: Vec<Finding>, property: &Property, program: &Program) -> Opti
 }
 
 fn one(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, claim: &Tokens, holds: &dyn Fn(&str) -> bool) -> Option<Finding> {
+    if let Some(found) = held_answer(all.job, property, promise) {
+        return Some(found);
+    }
     let mine = Goal { name: &property.name, line: promise.line, expr: claim, step: false, lemma: false, helper: false, given: false, by: None, pre_all: false };
     let beside: Vec<Goal<'_>> = all.goals.iter().filter(|g| holds(g.name) && !g.step).copied().chain([mine]).collect();
     let pins = all.pins.params.clone();

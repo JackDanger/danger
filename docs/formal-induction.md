@@ -368,6 +368,11 @@ proc worker[i in 0..N] {
 invariant exclusion: forall a in 0..N { forall b in 0..N { a == b || !(worker[a].at(critical) && worker[b].at(critical)) } };
 ```
 
+The prover knows some of what a process's position says without a fact: a local that every path to a
+place last set to a literal, or to a local that held one, or whose `if` on a bool it has just passed,
+holds that value there; and a process that a scenario `start`s stands at its start until its starter has
+passed the `start`.
+
 Read the scope in the message before relying on a proof.
 
 - `every N` covers every value that the type and the constraints allow.
@@ -556,6 +561,11 @@ and makes it smaller. So a claim that rests on two processes in turn needs no hi
 
 A release is a step of its own here if the step that took the lock may reach it, and so is each release and
 `send` of an `unfair` process. A `lemma` that a proof rests on must hold right before such a release too.
+
+A promise whose answer the params that a scenario holds make true (`SCEN != 3 || ..` in a model of another
+scenario), or whose ask they make false, holds in every state and is proved with no search, for those values.
+While a declared claim is not proved, a promise is still searched for, with that claim assumed: its proof says
+`given` it.
 
 The proof may rest on the declared `invariant`s and `lemma`s. If a promise is left open, state what is true
 while the answer is due, such as who holds the ticket that is served. For `for i in RANGE` with a param, write

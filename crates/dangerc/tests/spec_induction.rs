@@ -584,6 +584,43 @@ fn a_proof_refuses_units_beyond_the_capacity_only_where_the_scenario_runs() {
     assert!(text.contains("`acquire s(1)` waits for more units than `s` has (0)"), "{text}");
 }
 
+/// A local that every path to a place last set to a literal holds it there, with no fact to find: `n` is 2 at
+/// the `store`, which the search used to need `p.n == 2` for. Where a branch may set it to something else,
+/// nothing is known of it, and the claim that rested on it breaks.
+#[test]
+fn a_local_set_to_a_literal_holds_it_where_every_path_did() {
+    let source = "shared x: u64 = 0;\nshared y: u64 = 0;\nproc p { let mut n: u64 = 7; n = 2; let v: u64 = load y; store x = n + v; }\ninvariant two: x == 0 || x == 2;\n";
+    let text = Dir::new("literal-local", source).prove(&["--fresh"], 0);
+    assert!(text.contains("invariant `two`: proved") && !text.contains("p.n == 2"), "{text}");
+    let bumped = source.replace("let v: u64 = load y;", "let v: u64 = load y; if v == 0 { n = 1; }");
+    let text = Dir::new("literal-local-bumped", &bumped).prove(&["--fresh"], 1);
+    assert!(text.contains("invariant `two` is not proved"), "{text}");
+    // A local set to another that held a literal holds it too.
+    let copied = source.replace("let mut n: u64 = 7; n = 2;", "let m: u64 = 2; let mut n: u64 = m;");
+    let text = Dir::new("literal-local-copied", &copied).prove(&["--fresh"], 0);
+    assert!(text.contains("invariant `two`: proved") && !text.contains("p.n == 2"), "{text}");
+    // A `for` keeps its bound in a local of its own that no statement sets: nothing is known of it at the start.
+    let counted = "shared x: u8 = 0;\nproc p { for v in 0..2u8 { store x = v + 1; } }\ninvariant never: x == 0;\n";
+    let text = Dir::new("literal-local-for", counted).prove(&["--fresh"], 1);
+    assert!(text.contains("invariant `never` is not proved"), "{text}");
+}
+
+/// A `leads_to` whose answer the scenario's held params make true in every state is proved with no search; in
+/// the scenario that runs its process it is searched for, and here not proved, since `b` waits for ever.
+#[test]
+fn a_promise_that_the_scenario_answers_needs_no_search() {
+    let source = "param SCEN: u64 = 1;\nmodel one { SCEN = 1; }\nmodel two { SCEN = 2; }\nshared x: u64 = 0;\n\
+                  proc main { if SCEN == 1 { start a; } if SCEN == 2 { start b; } }\n\
+                  proc a dormant { store x = 1; label done; }\n\
+                  proc b dormant { loop { let v: u64 = load x; if v == 5 { break; } } label done; }\n\
+                  invariant small: x <= 1;\nproperty b_ends: SCEN != 2 || true leads_to SCEN != 2 || b.done();\n";
+    let dir = Dir::new("held-answer", source);
+    let text = dir.prove(&["--fresh", "--model", "one"], 0);
+    assert!(text.contains("`b_ends`: proved for runs of every length, only with SCEN = 1, since the scenario's params answer it in every state"), "{text}");
+    let text = dir.prove(&["--fresh", "--model", "two"], 0);
+    assert!(text.contains("property `b_ends` is not proved"), "{text}");
+}
+
 #[test]
 fn saturating_and_wrapping_arithmetic_needs_no_guard() {
     let model = "shared x: u8 = 250;\nshared y: i8 = 120;\nproc p { let v: u8 = load x; store x = v.saturating_add(10); let w: i8 = load y; store y = w.saturating_add(10).saturating_sub(1); let z: u8 = load x; store x = z.wrapping_add(10); }\ninvariant capped: x == 250 || x == 255 || x == 9;\ninvariant icapped: y == 120 || y == 126;\n";

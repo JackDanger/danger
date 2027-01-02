@@ -973,6 +973,46 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         }
         shape.push(terms.or(&parts));
     }
+    // A local that every path to a place last set to a literal holds that literal there (a cell transition's
+    // `__n_phase = 2;` before its `store`, `let mut id = mutation;` after `let mutation = 2;`), whatever the search
+    // picks for it.
+    let mut known_literals: BTreeMap<usize, Vec<BTreeMap<Literal, Vec<u64>>>> = BTreeMap::new();
+    for slot in &state.slots {
+        let tracked: Vec<(String, Val)> = slot
+            .locals
+            .iter()
+            .filter(|(name, v)| {
+                let indexed = program.procs[slot.set].index.as_ref().is_some_and(|(var, _, _)| var == *name);
+                matches!(v, Val::Bool(_) | Val::Int { .. }) && !indexed && *name != witness::INDEX && declared(&locations[slot.set], name)
+            })
+            .map(|(name, v)| (name.clone(), v.clone()))
+            .collect();
+        let names: Vec<String> = tracked.iter().map(|(n, _)| n.clone()).collect();
+        let found = known_literals.entry(slot.set).or_insert_with(|| literals(&locations[slot.set], &lates[slot.set], &names));
+        for ((_, v), values) in tracked.iter().zip(found.iter()) {
+            let t = match v {
+                Val::Bool(t) | Val::Int { t, .. } => *t,
+                _ => continue,
+            };
+            for (value, places) in values {
+                let here: Vec<T> = places.iter().map(|n| { let n = terms.bv(16, *n); terms.eq(slot.pc, n) }).collect();
+                let here = terms.or(&here);
+                let is = match (v, value) {
+                    (Val::Bool(_), Literal::Bool(b)) => if *b { t } else { terms.not(t) },
+                    (Val::Int { .. }, Literal::Int(n)) => {
+                        let width = terms.width(t);
+                        if width > 64 || *n < 0 || (width < 64 && *n >= 1i128 << width) {
+                            continue;
+                        }
+                        let c = terms.bv(width, *n as u64);
+                        terms.eq(t, c)
+                    }
+                    _ => continue,
+                };
+                shape.push(terms.implies(here, is));
+            }
+        }
+    }
     shape.extend(genuine(&world, terms, &state));
     let (mut transitions, mut mirrored, mut stops) = (Vec::new(), Vec::new(), Vec::new());
     for (slot, mover) in state.slots.iter().enumerate().filter(|_| steps) {
@@ -1375,6 +1415,219 @@ fn past(all: &[Location<'_>], late: &Late<'_>, marks: &[usize]) -> Vec<u64> {
     let from: Vec<Option<usize>> = marks.iter().flat_map(|m| next(&all[*m])).collect();
     let (seen, end) = reached(all, &from, &BTreeSet::new());
     with_lists(late, seen, end, all.len() as u64)
+}
+
+/// A literal that a local may be known to hold.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Literal {
+    Bool(bool),
+    Int(i128),
+}
+
+fn literal(tokens: &[Token]) -> Option<Literal> {
+    match tokens {
+        [t] if t.is("true") => Some(Literal::Bool(true)),
+        [t] if t.is("false") => Some(Literal::Bool(false)),
+        [t] if t.kind == crate::lexer::Kind::Literal => {
+            let text: String = t.text.chars().filter(|c| *c != '_').collect();
+            let end = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+            let (num, suffix) = text.split_at(end);
+            let known = ["", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize"];
+            (known.contains(&suffix) && !num.is_empty()).then(|| num.parse().ok().map(Literal::Int)).flatten()
+        }
+        _ => None,
+    }
+}
+
+/// What a statement sets a local to.
+#[derive(Clone, PartialEq, Debug)]
+enum Set {
+    Literal(Literal),
+    /// The value of another local.
+    Copy(String),
+    /// Something else, or it may.
+    Other,
+}
+
+/// What a statement does to the local `name`, or `None` if it leaves it as it was.
+fn sets(s: &Stmt, name: &str) -> Option<Set> {
+    let value = |tokens: &[Token]| match tokens {
+        [t] if t.is_ident() && !t.is("true") && !t.is("false") && !t.is(name) => Set::Copy(t.text.clone()),
+        _ => literal(tokens).map_or(Set::Other, Set::Literal),
+    };
+    // In Rust code: `name = VALUE;` as a whole statement at the top, or any other write of `name`.
+    let written = |tokens: &[Token], top: bool| -> Option<Set> {
+        let (mut out, mut depth) = (None, 0i32);
+        for (k, t) in tokens.iter().enumerate() {
+            depth += i32::from(t.is("{")) - i32::from(t.is("}"));
+            if !t.is(name) {
+                continue;
+            }
+            let before = k.checked_sub(1).map(|b| &tokens[b]);
+            if before.is_some_and(|b| b.is("mut") || b.is("let")) {
+                return Some(Set::Other);
+            }
+            let after = tokens.get(k + 1);
+            let assigns = after.is_some_and(|a| ["=", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<<=", ">>="].iter().any(|op| a.is(op)));
+            if !assigns {
+                continue;
+            }
+            let starts = before.is_none_or(|b| b.is(";") || b.is("{") || b.is("}"));
+            let end = tokens[k + 2..].iter().position(|t| t.is(";")).map(|e| k + 2 + e);
+            match (after.is_some_and(|a| a.is("=")) && starts && top && depth == 0, end) {
+                (true, Some(e)) => out = Some(value(&tokens[k + 2..e])),
+                _ => return Some(Set::Other),
+            }
+        }
+        out
+    };
+    match &s.kind {
+        StmtKind::Let { name: n, rhs, .. } if n == name => Some(match rhs {
+            Rhs::Expr(e) => value(e),
+            Rhs::Op(_) => Set::Other,
+        }),
+        StmtKind::Assign { name: n, .. } if n == name => Some(Set::Other),
+        StmtKind::Rust(tokens) => written(tokens, true),
+        _ => {
+            let mut set = false;
+            crate::ast::walk(std::slice::from_ref(s), &mut |inner| {
+                set |= match &inner.kind {
+                    StmtKind::Let { name: n, .. } | StmtKind::Assign { name: n, .. } => n == name,
+                    StmtKind::Rust(tokens) => written(tokens, false).is_some(),
+                    _ => false,
+                };
+            });
+            set.then_some(Set::Other)
+        }
+    }
+}
+
+/// Whether `name` is a local that a `let` of the process's own code declares, and no `for` counts with: the
+/// steps keep others (a `for`'s `__end_` bound, what a lock or a receive binds) that no statement here sets.
+fn declared(all: &[Location<'_>], name: &str) -> bool {
+    let mut lets = false;
+    for l in all {
+        for code in &l.code {
+            match code {
+                Code::Stmt(s) => crate::ast::walk(std::slice::from_ref(*s), &mut |inner| {
+                    if let StmtKind::Let { name: n, .. } = &inner.kind {
+                        lets |= n == name;
+                    }
+                }),
+                Code::Start { var, .. } | Code::Next { var, .. } if var == name || format!("__end_{var}") == name => return false,
+                _ => {}
+            }
+        }
+    }
+    lets
+}
+
+/// For each of the locals `names`, each literal, and the places (boundaries, the
+/// lists of late effects, the end) where every path from the start last set the local to that literal, or to a
+/// local that held it.
+fn literals(all: &[Location<'_>], late: &Late<'_>, names: &[String]) -> Vec<BTreeMap<Literal, Vec<u64>>> {
+    // What a step knows of each local on arriving at each location: `Some(v)` that it holds `v`.
+    type Known = Option<Vec<Option<Literal>>>;
+    let mut known: Vec<Known> = vec![None; all.len()];
+    let mut end: Known = None;
+    if all.is_empty() || names.is_empty() {
+        return vec![BTreeMap::new(); names.len()];
+    }
+    let index = |n: &str| names.iter().position(|m| m == n);
+    // Nothing is said of a local before the code sets it: a run's first state and the explorer's need not agree
+    // on what one not yet set holds.
+    known[0] = Some(vec![None; names.len()]);
+    let mut left = vec![0usize];
+    while let Some(at) = left.pop() {
+        let Some(mut now) = known[at].clone() else { continue };
+        let l = &all[at];
+        match &l.head {
+            Head::Op(_, Some(n)) => {
+                if let Some(k) = index(n) {
+                    now[k] = None;
+                }
+            }
+            Head::Receive { .. } => now.iter_mut().for_each(|v| *v = None),
+            _ => {}
+        }
+        for code in &l.code {
+            match code {
+                Code::Stmt(s) => {
+                    let before = now.clone();
+                    for (k, name) in names.iter().enumerate() {
+                        match sets(s, name) {
+                            None => {}
+                            Some(Set::Literal(v)) => now[k] = Some(v),
+                            Some(Set::Copy(from)) => now[k] = index(&from).and_then(|f| before[f]),
+                            Some(Set::Other) => now[k] = None,
+                        }
+                    }
+                }
+                Code::Start { var, .. } | Code::Next { var, .. } => {
+                    for n in [var.clone(), format!("__end_{var}")] {
+                        if let Some(k) = index(&n) {
+                            now[k] = None;
+                        }
+                    }
+                }
+                Code::Dispatch { .. } | Code::Pick { .. } => now.iter_mut().for_each(|v| *v = None),
+                _ => {}
+            }
+        }
+        // A branch on a bool local itself tells each side what it is.
+        let on = |now: &mut Vec<Option<Literal>>, yes: bool| {
+            let Term::Branch(cond, _, _) = &l.term else { return };
+            let (name, value) = match cond.as_slice() {
+                [t] => (t, yes),
+                [b, t] if b.is("!") => (t, !yes),
+                _ => return,
+            };
+            if let Some(k) = index(&name.text) {
+                now[k] = Some(Literal::Bool(value));
+            }
+        };
+        let sides: Vec<(Option<usize>, Vec<Option<Literal>>)> = match l.term {
+            Term::Branch(_, yes, no) if yes != no => next(l)
+                .into_iter()
+                .map(|to| {
+                    let mut side = now.clone();
+                    on(&mut side, to == Some(yes));
+                    (to, side)
+                })
+                .collect(),
+            _ => next(l).into_iter().map(|to| (to, now.clone())).collect(),
+        };
+        for (to, now) in sides {
+            let slot = match to {
+                Some(to) => &mut known[to],
+                None => &mut end,
+            };
+            let met: Vec<Option<Literal>> = match slot {
+                None => now,
+                Some(was) => was.iter().zip(&now).map(|(a, b)| if a == b { *a } else { None }).collect(),
+            };
+            if slot.as_ref() != Some(&met) {
+                *slot = Some(met);
+                if let Some(to) = to {
+                    left.push(to);
+                }
+            }
+        }
+    }
+    let lists: Vec<(u64, Known)> = late.leads().map(|(k, to)| (k, to.map_or(end.clone(), |to| known[to].clone()))).collect();
+    let mut places: Vec<(u64, Known)> = all.iter().enumerate().filter(|(_, l)| l.boundary || l.cut).map(|(k, _)| (k as u64, known[k].clone())).collect();
+    places.retain(|(k, _)| !lists.iter().any(|(n, _)| n == k));
+    places.extend(lists);
+    places.push((all.len() as u64, end));
+    let mut out: Vec<BTreeMap<Literal, Vec<u64>>> = vec![BTreeMap::new(); names.len()];
+    for (k, v) in places {
+        for (n, v) in v.into_iter().flatten().enumerate() {
+            if let Some(v) = v {
+                out[n].entry(v).or_default().push(k);
+            }
+        }
+    }
+    out
 }
 
 /// For each label, the places at it or that every path from the start to them passes it at.

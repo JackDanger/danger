@@ -283,19 +283,62 @@ Where one does not hold yet, the gap is a request below.
   acquire's wait still lets the search pick a state where `__taN` is set before the take (`lanes`,
   `leases`, `shutdown`). Both want the budget of the built-ins not to shrink with an easier proof, and
   the wait's steps to say `__taN` is `false` until the take.
-- **Prove host_fixed.dg's progress claims.** A `leads_to` property is now attempted when a declared
-  claim is not proved, and one it does not prove is listed with why (`property X is not proved: ..`),
-  so none is silently left out. While a declared claim is open it gets a small budget only (the params
-  the model holds, then none, with `TRYING` work each); host_fixed.dg's ten properties come back as
-  "the search for a measure spent its work limit" in every scenario whose invariants are not all
-  proved. Done when each scenario's invariants prove (so the properties get the full budget) and each
-  property proves, with `decreases E1, E2, ..` where the inferred measure is not found. Also: `prove
-  --only NAME` refuses a property, so one `leads_to` cannot be given the whole budget by itself.
+  Since: a local that every path last set to a literal (or to a local that held one), or that an `if` on
+  it has just tested, is known at each place with no fact (steps.rs `literals`), so `__taN` is `false` in
+  the timeout's branch and after the release. Not before its `let` on a first pass: with each local known
+  as zero at the start, `lanes_conserved` proves in `merge` and `drop`, but a run that reaches a panic is
+  then no longer found to be one (`formal::control::tests::a_panic_is_ruled_out_or_reported_by_line`
+  says "the step may panic"), so that was not kept. Still open in `lanes`, `leases`, `shutdown`, `merge`
+  and `drop`, stuck at `insert`'s `label wants_lane` with `__ta0` unknown, or inside the timed wait:
+  `insert.at("after `lock __h = __host`", 1) && insert.__tw0 && LANES > 2 && lanes == 1`, which leaves
+  `lanes == 0` with `__ta0` not yet set. Wanted: a local not yet declared on a path is its zero for the
+  proof and for the search that confirms a run alike; and the take of a timed acquire in the step whose
+  wait ends (the wait's `__tw0` and the take that sets `__ta0` are separate steps now).
+- **Prove host_fixed.dg's progress claims.** Shipped: a property is searched for in full while a declared
+  claim is open, with that claim assumed and named in `given`; one whose answer the scenario's held params
+  make true (`SCEN != 3 || ..` in `--model shutdown`) is proved with no search; a started process waits for
+  its starter; `p.after(LABEL)`. So in each model only the properties of its own scenario are left, and
+  each of them comes back "the search for a measure spent its work limit", with the default budget and on
+  64 cores of Batch (smtci run 20270102T131246-a03f): `lane_wait_bounded` (lanes, leases, shutdown),
+  `deactivate_bounded` (merge), `retry_bounded` (session), `watch_wakes_waiter` (watch),
+  `statement_returns` (runtime), `drop_sync_bounded` (drop), `shutdown_progress`, `loss_returns`,
+  `shutdown_completes` (shutdown), and `callbacks_delivered` in all eleven. In `session` every declared
+  claim is proved and `retry_bounded` still spends the limit, so it is the measure search, not the
+  open claims. `callbacks_delivered` is `eventually keeper_events.queued() == 0`, which the first state
+  answers in every model that fires nothing before it (`Promise::once`), and it still spends the limit
+  over a system of about 30 processes and 60 claims. Wanted: (1) an `eventually P`
+  that the initial state answers for every value of the params is proved with no search, as
+  `held_answer` does for held params; (2) a measure search whose work does not grow with processes that
+  the promise's measure never reads (the `alloc` loop of `retry_bounded` is `RETRY_BOUND - alloc.attempt`
+  over the one process and the locks it waits for); (3) `prove --only NAME` accepting a property, so
+  one can get the whole budget. Done when each of the ten proves in the models that run it, with
+  `decreases E1, E2, ..` where the inferred measure is not found.
 - **The model's values for the params a scenario pins.** `danger prove --model M` holds the params
   that the `start`s read and leaves the rest symbolic under the unnamed constraints, so a claim that
   depends on a value M sets (host_fixed.dg's `merge` sets `LOCK_TIMEOUT = 5`) is not proved. Done when
-  a model can say which of its values a proof keeps.
+  a model can say which of its values a proof keeps. Also `shutdown` and `leases` set `LANES = 1`, and the
+  states that break `lanes_conserved` and `loss_releases` there have `LANES == 30` or `LANES > 2`.
 
+- **A cell transition's read under its lock.** A cell transition is lowered as `lock __cell_X_lock {
+  let __wN = load __cell_X; .. if GUARD { .. store __cell_X = ..; } else { aux { __rf_X_T = true; } } }`,
+  and the prover knows nothing of `__wN`, `__v_*` or `__n_*` at the places inside. host_fixed.dg's
+  `shutdown` states the order of `lifecycle` by hand (`lemma lifecycle_order`, over `after(LABEL)`), and
+  with it the five `lifecycle_*_refused` claims and `shutdown_once` prove, but not from run to run alike:
+  with a few more facts of the literal kind they did not (smtci 20270102T121656-794a), stuck at the
+  `store` of `try_stop_admission` with the guard's `__v_phase <= 1` unknown. `drop` and `persist` have no
+  such lemma, and their `drop_state_*_refused` and `persist_state_*_refused` stay open. Wanted:
+  while a process holds the cell's lock, a word it loaded under it equals the cell's word (every write of
+  it is under the lock, which sema already holds), or a transition that is one step. Done when
+  `lifecycle_*_refused`, `drop_state_*_refused` and `persist_state_*_refused` prove in `shutdown`,
+  `drop` and `persist` with no lemma about the phase.
+- **What a deactivated task is, past its `deactivate`.** host_fixed.dg's `shutdown` needs two lemmas to
+  say that past `deactivate sync_task` the task is neither active nor running (`sync_stays_off`,
+  `tasks_stay_off`, at labels put there for them), and `drop`'s `sync_task_within_working_set` and
+  `merge_task_within_working_set` have none and stay open, stuck at `store __anchor_working_set = true`
+  with `__host[35] == 0`: the word of the task that the earlier `deactivate` set. Wanted: an emitted
+  lemma per task that, past a `deactivate T` of a process and until something schedules `T` again,
+  `!T.active() && !T.running()`. Done when the `*_within_*` claims prove in `shutdown` and `drop` with no
+  hand lemma.
 - **Prove the host forms without lemmas.** `danger prove` reads the host forms, follows the idle
   clock and `danger_rt::quiet()` soundly, and proves `P leads_to Q within K ticks` (docs/host.md).
   `proved.dg` proves `ready_cv_lost_wakeup` with one lemma over `CV.sleeping(P)`, and `clock.dg`
