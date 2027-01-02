@@ -204,3 +204,20 @@ fn a_run_that_starves_a_process_names_it_and_what_settles_it() {
     let out = run("starves-nobody", loops);
     assert!(out.contains("No `fair` line settles this") && out.contains("next: fix the program") && !out.contains("WAITS"), "{out}");
 }
+
+/// A bypass bound `W overtaken by E at most Y until D` is checked by the explorer and proved by induction, and a
+/// variant that overtakes once more breaks it; `decreases` gives the measure of a promise.
+#[test]
+fn a_bypass_bound_is_checked_proved_and_broken_by_one_more() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/progress/bypass.dg");
+    let p = Project::new("bypass", &fs::read_to_string(path).unwrap());
+    let output = p.cmd().args(["test", "sweep.dg", "--json"]).output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code(), Some(0), "{out}");
+    assert!(out.contains(r#""failed":0"#), "{out}");
+    let output = p.cmd().args(["prove", "sweep.dg"]).output().unwrap();
+    let out = String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned();
+    assert_eq!(output.status.code(), Some(0), "{out}");
+    assert!(out.contains("invariant `bg_yields`: proved for runs of every length"), "{out}");
+    assert!(out.contains("`served`") && !out.contains("`served` is not proved"), "{out}");
+}

@@ -258,7 +258,7 @@ pub struct ProcShape {
     pub inside: BTreeMap<String, Vec<u64>>,
     /// For each flag of a semaphore acquire, the positions where the process holds its units: what a
     /// semaphore's conservation lemma reads (src/discipline.rs).
-    pub standing: BTreeMap<String, Vec<u64>>,
+    pub standing: BTreeMap<String, Vec<(u64, Option<String>)>>,
 }
 
 #[derive(Clone)]
@@ -5808,7 +5808,7 @@ impl<'w> Eval<'w> {
             let places: Vec<(u64, Option<String>)> = if kind == 2 {
                 shape.inside.get(&effect).map(|at| at.iter().map(|n| (*n, None)).collect()).unwrap_or_default()
             } else if kind == 3 {
-                shape.standing.get(&lock).map(|at| at.iter().map(|n| (*n, None)).collect()).unwrap_or_default()
+                shape.standing.get(&lock).cloned().unwrap_or_default()
             } else {
                 shape.holding.get(&lock).cloned().unwrap_or_default()
             };
@@ -5816,7 +5816,13 @@ impl<'w> Eval<'w> {
             for (n, local) in places {
                 let n = self.terms.bv(16, n);
                 let mut all = vec![exists, self.terms.eq(pc, n)];
-                if let (Some(at), Some(local)) = (at, &local) {
+                // Where a timed acquire may or may not have taken its units, its own flag says.
+                if let (3, Some(flag)) = (kind, &local) {
+                    let Some(Val::Bool(t)) = self.state.slots[k].locals.get(flag).cloned() else {
+                        return refuse(line, format!("the flag `{flag}` of `{}`", shape.name));
+                    };
+                    all.push(t);
+                } else if let (Some(at), Some(local)) = (at, &local) {
                     let Some(Val::Int { t, .. }) = self.state.slots[k].locals.get(local).cloned() else {
                         return refuse(line, format!("the index of `{lock}` that `{}` holds", shape.name));
                     };
