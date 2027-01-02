@@ -355,3 +355,37 @@ fn a_promise_of_a_component_is_checked_before_any_command_takes_it() {
         assert!(code == 3 && text.contains("component `gate` does not pass"), "{command} gave {code}\n{text}");
     }
 }
+
+const STARTED: &str = "param A: u64 = 1;\nshared x: u64 = 0;\nshared y: u64 = 0;\nproc p dormant { store x = 2; }\n";
+
+/// An unfair starter may stop before the `start`, and then the process never runs.
+#[test]
+fn a_process_runs_only_once_its_start_has() {
+    let dir = Dir::new("start");
+    for start in ["start p;", "if A == 1 { start p; }", "if A == 1 { if A >= 1 { start p; } } store y = 3;"] {
+        dir.write("m.dg", &format!("{STARTED}proc main unfair {{ store y = 1; {start} }}\nproperty c0: y == 0 leads_to x == 2;\n"));
+        assert_eq!(dir.run(&["check", "m.dg"]).0, 1, "{start}");
+        let (code, text) = dir.run(&["prove", "m.dg"]);
+        assert!(code != 0 && !text.contains("`c0`: proved"), "{start}\n{text}");
+        dir.write("m.dg", &format!("{STARTED}proc main {{ store y = 1; {start} }}\ninvariant c0: x == 0 || y >= 1;\nproperty c1: y == 0 leads_to x == 2;\n"));
+        let (code, text) = dir.run(&["prove", "m.dg"]);
+        assert_eq!(code, 0, "{start}\n{text}");
+    }
+}
+
+/// The second `start` of a process is a panic.
+#[test]
+fn a_second_start_is_not_proved_to_be_safe() {
+    let dir = Dir::new("twice");
+    for procs in [
+        "proc main { start p; store y = 1; start p; }",
+        "proc main { start p; }\nproc other { start p; }",
+        "proc main[i in 0..2] { start p; }",
+        "proc main[i in 0..1] { if A == 1 { start p; } }\nproc other { start p; }",
+    ] {
+        dir.write("m.dg", &format!("{STARTED}{procs}\ninvariant c0: x == 0 || x == 2;\n"));
+        assert_eq!(dir.run(&["check", "m.dg"]).0, 1, "{procs}");
+        let (code, text) = dir.run(&["prove", "m.dg"]);
+        assert!(code != 0 && !text.contains("`panic`: proved"), "{procs}\n{text}");
+    }
+}

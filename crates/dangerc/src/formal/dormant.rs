@@ -5,22 +5,22 @@
 //! `model` sets (docs/host.md, "Scenarios"). The prover follows no `start`, so this pass settles the
 //! starts before it reads the program, when they are settled by the params alone:
 //!
-//! - every `start P` is a statement of a process that is not dormant, under `if` conditions that
-//!   read only params and literals, and in no loop;
+//! - every `start P` is a statement of a single process that is not dormant, under `if` conditions
+//!   that read only params and literals, and in no loop, and one of them at most runs at the model's
+//!   values: a second `start` of a process is a panic, which a proof without the starts would not see;
 //! - a dormant process that some such `start` runs at the model's values becomes an ordinary one
 //!   whose first step waits until its starter has run the `start` (`Program::gated`): the `start`
 //!   stays as an empty block with the source `start NAME`, and the prover lets the process leave its
 //!   first place only while the starter stands where a path from that block leads (src/formal/control/
 //!   steps.rs, `gate`). So what the starter does before the `start` happens before the process's
-//!   first step, as in the explorer. A starter that is a member of a set is not followed: its process
-//!   may step at once, which adds runs and removes none;
+//!   first step, as in the explorer, and a starter that stops before the `start` leaves it waiting;
 //! - a dormant process that no `start` runs keeps its labels but never reaches them (`if false`), and
 //!   is `unfair`, so no liveness claim may count on it, as none may in the explorer;
 //! - the params that the conditions read are held at the model's values: the proof is for the
 //!   scenario the model selects, and for every value of the other params.
 //!
-//! Anything else (a `start` in a loop, in a dormant process, under a condition on the state, of a
-//! member of a set) is refused, as before.
+//! Anything else (a `start` in a loop, in a dormant process, under a condition on the state, of or by a
+//! member of a set, or beside another one that runs) is refused.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -78,7 +78,7 @@ fn settled(program: &mut Program) -> Result<()> {
             proc.body = vec![Stmt { line, source: "if false".into(), kind: StmtKind::If { cond: vec![word("false", line)], then: body, otherwise: None } }];
         }
     }
-    program.gated = gated.into_iter().filter(|(_, owner)| !owner.is_empty()).collect();
+    program.gated = gated;
     program.held.extend(read.iter().filter(|n| params.contains_key(*n)).cloned());
     Ok(())
 }
@@ -114,6 +114,12 @@ pub fn site(proc: &str) -> String {
     format!("start {proc}")
 }
 
+/// Whether `s` is the empty block of that source, or holds it: an `if` that the params decide runs as
+/// one step with what it holds.
+pub fn runs(s: &Stmt, site: &str) -> bool {
+    (s.source == site && matches!(&s.kind, StmtKind::Block(b) if b.is_empty())) || s.children().iter().any(|c| c.iter().any(|s| runs(s, site)))
+}
+
 fn word(text: &str, line: u32) -> Token {
     crate::sugar::toks(text, line).into_iter().next().expect("a word")
 }
@@ -138,7 +144,7 @@ struct Walk<'w> {
     owner: &'w str,
     within_dormant: bool,
     gated: &'w mut BTreeMap<String, String>,
-    /// The owner is a member of a set, which the gate cannot name.
+    /// The owner is a set, each member of which runs the `start`.
     indexed: bool,
 }
 
@@ -169,24 +175,20 @@ impl Walk<'_> {
                 if looped {
                     return refuse("in a loop");
                 }
-                let mut kept = false;
+                if self.indexed && reached != Some(false) {
+                    return refuse("by a member of a set");
+                }
                 match reached {
                     Some(true) => {
-                        self.started.insert(proc.clone());
-                        if !self.indexed {
-                            // Two starters: neither is followed, and the process may step at once.
-                            let owner = match self.gated.get(proc.as_str()) {
-                                Some(was) if was != self.owner => String::new(),
-                                _ => self.owner.to_owned(),
-                            };
-                            self.gated.insert(proc.clone(), owner);
-                            kept = true;
+                        if !self.started.insert(proc.clone()) {
+                            return refuse("a second time");
                         }
+                        self.gated.insert(proc.clone(), self.owner.to_owned());
                     }
                     Some(false) => {}
                     None => return refuse("under a condition on the state"),
                 }
-                s.source = if kept { site(proc) } else { "start".into() };
+                s.source = if reached == Some(true) { site(proc) } else { "start".into() };
                 s.kind = StmtKind::Block(Vec::new());
             }
             StmtKind::If { cond, then, otherwise } => {

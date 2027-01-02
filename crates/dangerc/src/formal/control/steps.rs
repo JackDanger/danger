@@ -630,7 +630,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
     let held = crate::formal::dormant::held_values(program);
     for proc in &program.procs {
         if proc.dormant {
-            return refuse(proc.line, format!("the dormant process `{}`: the prover follows a `start` of a single process only in a process that is not dormant, under `if`s on params and literals, in no loop", proc.name));
+            return refuse(proc.line, format!("the dormant process `{}`: the prover follows a `start` of a single process, run once, only in a single process that is not dormant, under `if`s on params and literals, in no loop", proc.name));
         }
         if proc.may_panic {
             return refuse(proc.line, format!("`#[may_panic]` on `{}`", proc.name));
@@ -704,14 +704,12 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
     }
     for (started, starter) in &program.gated {
         let (Some(p), Some(k)) = (program.procs.iter().position(|p| p.name == *started), program.procs.iter().position(|p| p.name == *starter)) else { continue };
-        if program.procs[k].index.is_some() || program.procs[p].index.is_some() {
-            continue;
-        }
         let site = crate::formal::dormant::site(started);
-        let marks: Vec<usize> = locations[k].iter().enumerate().filter(|(_, l)| l.code.iter().any(|c| matches!(c, Code::Stmt(s) if s.source == site && matches!(&s.kind, StmtKind::Block(b) if b.is_empty())))).map(|(n, _)| n).collect();
-        if !marks.is_empty() {
-            world.procs[p].gate = Some((k, past(&locations[k], &lates[k], &marks)));
+        let marks: Vec<usize> = locations[k].iter().enumerate().filter(|(_, l)| l.code.iter().any(|c| matches!(c, Code::Stmt(s) if crate::formal::dormant::runs(s, &site)))).map(|(n, _)| n).collect();
+        if marks.len() != 1 {
+            return refuse(program.procs[k].line, format!("`start {started}`, which is no one step of `{starter}`"));
         }
+        world.procs[p].gate = Some((k, past(&locations[k], &lates[k], &marks)));
     }
     if let Some(most) = setup.most {
         for (proc, set) in program.procs.iter().zip(&world.procs).filter(|(_, set)| set.symbolic) {
