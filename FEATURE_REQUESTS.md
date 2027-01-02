@@ -158,6 +158,9 @@ Where one does not hold yet, the gap is a request below.
   callers still fall back to the portable AES bodies where `aes` is absent on the taker.
 ### Checker
 
+- **An `expect` of a break that is not the first.** `expect [bad] => violates second` fails with "expected violates second, got
+  violates first" when a state breaks both claims, since the search ends at the first claim it finds broken. So a model cannot hold a
+  weak claim to its own variant beside a stronger one. Done when such an `expect` passes if some run breaks `second`.
 - **Scenarios as a construct.** A model of several mechanisms selects one with `param SCEN`, `dormant`
   procs and `SCEN != k ||` on both sides of each claim ([docs/host.md](docs/host.md#scenarios)). A
   `model NAME { run p, q; }` that starts only the procs named, and claims scoped to a model, would drop
@@ -263,6 +266,8 @@ Where one does not hold yet, the gap is a request below.
 
 ### Prover
 
+- **Prove an action whose parameter takes listed bools.** `danger check` accepts `action a(x in [false, true])`, and `danger prove`
+  says "nothing says the integer type of `x`". Done when it proves `invariant t: b || !b` of a spec with that action.
 - **Semaphore flags in a large model.** A semaphore's `NAME_conserved` counts each acquire's units by
   a flag of the acquiring thread (`__dg_holds_N`, a timed acquire's `__taN`). The prover must find
   that the flag is false wherever the thread stands outside the acquire, and in a model of thirty
