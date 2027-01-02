@@ -153,7 +153,7 @@ pub fn verify_at(
                             declined: true,
                             cause: None,
                             trace: None,
-                            next: "ensure Z3 is available (`danger doctor`)".into(),
+                            next: "danger doctor".into(),
                         }),
                 );
                 report.results.push(FnContractResult {

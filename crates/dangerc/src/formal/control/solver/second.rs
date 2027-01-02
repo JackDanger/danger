@@ -73,10 +73,11 @@ impl Second {
             [_, true] => ("z3", &Z3),
             _ => return Err(format!("--solver {path}: this command knows how to ask cvc5 and z3, and it is neither")),
         };
-        let name = format!("{name} {version}");
-        if name == super::super::saved::solver() {
-            return Err(format!("--solver {path}: this is {name}, which found the proof"));
+        // The built-in solver answers to z3's name and version. What tells the two apart is its mark.
+        if text.contains("(danger-z3-dg)") {
+            return Err(format!("--solver {path}: this is the solver built into `danger`, which found the proof"));
         }
+        let name = if name == "z3" { format!("external z3 {version}") } else { format!("{name} {version}") };
         Ok(Second { program: Path::new(path).into(), ways, name })
     }
 
@@ -197,5 +198,21 @@ mod tests {
         let whole = super::super::whole::read(script).expect("symbolic bvurem should lower to QF_ALIA");
         assert!(whole.divides, "64-bit symbolic remainder should mark divides=true");
         assert!(whole.script.contains("(< "), "linear-integer abstraction should bound remainder below divisor");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_z3_from_outside_is_a_second_opinion_and_the_built_in_one_is_not() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("danger-second-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let find = |name: &str, says: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho '{says}'\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            super::Second::find(path.to_str().unwrap()).map(|s| s.name)
+        };
+        assert_eq!(find("outside", "Z3 version 5.5.0 - 64 bit").unwrap(), "external z3 5.5.0");
+        assert!(find("built-in", "Z3 version 5.5.0 - 64 bit (danger-z3-dg)").unwrap_err().contains("built into"));
     }
 }
