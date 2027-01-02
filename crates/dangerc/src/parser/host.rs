@@ -66,6 +66,9 @@ struct Pool {
 struct Job {
     name: String,
     param: Option<(String, Tokens)>,
+    /// `where E`: what every argument the job is submitted with keeps, which `submit` asserts and the
+    /// proof of the pool's queue then knows of each queued job.
+    bound: Option<Tokens>,
     pool: String,
     body: Tokens,
     line: u32,
@@ -194,6 +197,30 @@ fn param(tokens: &[Token], at: usize, line: u32, what: &str) -> Result<(Option<(
         }
         _ => Err(Error::at(line, format!("{what} takes at most one parameter, written `(x: u64)`"))),
     }
+}
+
+/// `expr` with each `x` of it, but for a field or a path named so, written `with`.
+fn substituted(expr: &[Token], x: &str, with: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for (k, t) in expr.iter().enumerate() {
+        let qualified = k > 0 && (expr[k - 1].is(".") || expr[k - 1].is("::"));
+        out.push(if t.is(x) && !qualified { format!("({with})") } else { t.text.clone() });
+    }
+    out.join(" ")
+}
+
+/// Whether `body` binds `x` again, in a `let`, a `for`, a match arm or a closure's parameters, or
+/// sets it.
+fn binds(body: &[Token], x: &str) -> bool {
+    let within = |from: usize, ends: &[&str]| body[from..].iter().take_while(|t| !ends.iter().any(|e| t.is(e))).any(|t| t.is(x));
+    body.iter().enumerate().any(|(k, t)| {
+        let next = body.get(k + 1);
+        (t.is("let") && within(k + 1, &["=", ";"]))
+            || (t.is("for") && within(k + 1, &["in"]))
+            || (t.is("=>") && body[..k].iter().rev().take_while(|b| !(b.is(",") || b.is("{") || b.is("}") || b.is(";"))).any(|b| b.is(x)))
+            || (t.is("|") && body[k + 1..].iter().take(8).take_while(|b| !b.is("|")).all(|b| b.is_ident() || b.is(",") || b.is(":") || b.is("&")) && within(k + 1, &["|"]))
+            || (t.is(x) && next.is_some_and(|n| ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].iter().any(|b| n.is(b))))
+    })
 }
 
 /// Whether `body` leaves the code it is copied into: a `return`, or a `break` or `continue` that
@@ -342,6 +369,34 @@ impl Host {
         format!("({} + {} + {c})", self.threads(), self.tasks.len())
     }
 
+    /// What a queued job of pool `pool`, read as `kind` and `arg`, is: none, or a job of the pool
+    /// with an argument of its parameter's type that its `where` allows.
+    fn entry_fact(&self, pool: &str, kind: &str, arg: &str) -> String {
+        let mut cases = vec![format!("({kind} == 0 && {arg} == 0)")];
+        for (k, job) in self.jobs.iter().filter(|j| j.pool == pool).enumerate() {
+            let mut holds = vec![format!("{kind} == {}", k + 1)];
+            match &job.param {
+                Some((x, ty)) => {
+                    let most = match text(ty).as_str() {
+                        "u8" => Some(u8::MAX as u64),
+                        "u16" => Some(u16::MAX as u64),
+                        "u32" => Some(u32::MAX as u64),
+                        _ => None,
+                    };
+                    if let Some(most) = most {
+                        holds.push(format!("{arg} <= {most}"));
+                    }
+                    if let Some(bound) = &job.bound {
+                        holds.push(format!("({})", substituted(bound, x, &format!("{arg} as {}", text(ty)))));
+                    }
+                }
+                None => holds.push(format!("{arg} == 0")),
+            }
+            cases.push(format!("({})", holds.join(" && ")));
+        }
+        cases.join(" || ")
+    }
+
     fn queue_len(&self, pool: usize) -> String {
         match &self.pools[pool].queue {
             Some(q) if self.has_workers(pool) => format!("({})", text(q)),
@@ -349,15 +404,11 @@ impl Host {
         }
     }
 
-    /// Whether an argument of one of `params` may fill a whole word. An entry of a queue holds the number of
-    /// the job in its low 8 bits and the argument above it. Then a second word holds the high 8 bits of the
-    /// argument, after the entries.
+    /// Whether an argument of one of `params` may fill a whole word. An entry of an `events` queue holds the
+    /// number of the callback in its low 8 bits and the argument above it. Then a second word holds the high 8
+    /// bits of the argument, after the entries. (A pool's entry is two words, its job and its argument.)
     fn wide<'a>(mut params: impl Iterator<Item = &'a Option<(String, Tokens)>>) -> bool {
         params.any(|p| p.as_ref().is_some_and(|(_, ty)| !["u8", "u16", "u32"].contains(&text(ty).trim())))
-    }
-
-    fn wide_jobs(&self, pool: usize) -> bool {
-        Self::wide(self.jobs.iter().filter(|j| j.pool == self.pools[pool].name).map(|j| &j.param))
     }
 
     fn wide_callbacks(&self, events: usize) -> bool {
@@ -374,11 +425,11 @@ impl Host {
     }
 
     /// The first word of pool `p`: its threads in use, its running jobs, then its queue's head and
-    /// length, and the queue.
+    /// length, and the queue: two words an entry, the job's kind (0 for none) and its argument.
     fn pool_word(&self, p: usize) -> String {
         let mut at = format!("{} + {} + {}", self.threads(), self.tasks.len(), self.cvs.len());
         for k in 0..p {
-            at = format!("{at} + 3 + {}{}", if self.wide_jobs(k) { "2 * " } else { "" }, self.queue_len(k));
+            at = format!("{at} + 3 + 2 * {}", self.queue_len(k));
         }
         format!("({at})")
     }
@@ -538,7 +589,17 @@ fn declarations(tokens: &[Token]) -> Result<(Host, Tokens)> {
             let what = format!("{kind} `{name}`");
             let (param, at) = if kind == "task" { (None, i + 2) } else { param(tokens, i + 2, line, &what)? };
             let open = next_at_depth(tokens, at, &["{", ";"]).filter(|&k| tokens[k].is("{")).ok_or_else(|| Error::at(line, format!("{what} needs a body in braces")))?;
-            let head = &tokens[at..open];
+            let mut head = &tokens[at..open];
+            let mut bound = None;
+            if kind == "job" {
+                if let Some(w) = head.iter().position(|t| t.is("where")) {
+                    if param.is_none() || w + 1 == head.len() {
+                        return Err(Error::at(line, format!("{what}: `where E` bounds the job's parameter, as `job {name}(x: u64) on POOL where x < K {{ .. }}`")));
+                    }
+                    bound = Some(head[w + 1..].to_vec());
+                    head = &head[..w];
+                }
+            }
             let on = match head {
                 [] if kind == "task" => None,
                 [word, place] if word.is("on") && place.is_ident() => Some(place.text.clone()),
@@ -552,7 +613,7 @@ fn declarations(tokens: &[Token]) -> Result<(Host, Tokens)> {
             }
             match kind.as_str() {
                 "task" => host.tasks.push(Task { name, pool: on, body, line }),
-                "job" => host.jobs.push(Job { name, param, pool: on.expect("a job has a pool"), body, line }),
+                "job" => host.jobs.push(Job { name, param, bound, pool: on.expect("a job has a pool"), body, line }),
                 _ => host.callbacks.push(Callback { name, param, events: on.expect("a callback has its events"), body, line }),
             }
             i = close + 1;
@@ -857,21 +918,39 @@ impl Host {
                         }
                         let p = self.pool(&job.pool).expect("checked");
                         let (w, q) = (self.pool_word(p), self.queue_len(p));
-                        let arg = if arg.is_empty() { "0".to_string() } else { text(&arg) };
                         let kind = self.jobs.iter().filter(|o| o.pool == job.pool).position(|o| o.name == job.name).expect("its own pool") + 1;
                         let n = self.fresh();
-                        let (sent, arg, high) = Self::sent(self.wide_jobs(p), &format!("__sent{n}"), &arg, &format!("{w} + 2"), &q);
-                        let entry = format!("({kind} as u64) | ((({arg}) as u64) << 8)");
-                        let kept = |ok: &str| if high.is_empty() { String::new() } else { format!(" if {ok} {{ {high} }}") };
+                        // The argument, of the parameter's own type, and what its `where` says of it.
+                        // The bound is asserted in the step that queues the job, so that the queued
+                        // entry is known to keep it. A literal is bound in that step too, as it reads
+                        // nothing another thread writes; any other argument is read before the lock.
+                        let (mut before, mut bounded) = (String::new(), String::new());
+                        let arg = match &job.param {
+                            Some((x, ty)) => {
+                                let literal = matches!(arg.as_slice(), [t] if t.text.starts_with(|c: char| c.is_ascii_digit()));
+                                let bind = format!("let __a{n}: {} = {}; ", text(ty), text(&arg));
+                                if literal {
+                                    bounded.push_str(&bind);
+                                } else {
+                                    before.push_str(&bind);
+                                }
+                                if let Some(bound) = &job.bound {
+                                    let said = text(bound).replace('"', "'");
+                                    bounded.push_str(&format!("assert!({}, \"job `{}`: its argument breaks `where {said}`\"); ", substituted(bound, x, &format!("__a{n}")), job.name));
+                                }
+                                format!("(__a{n} as u64)")
+                            }
+                            None => "0".to_string(),
+                        };
+                        let entry = format!("{kind} as u64, {arg}");
                         let code = match result {
                             Some(binding) => {
                                 let name = binding.first().filter(|b| b.is_ident()).map(|b| b.text.clone()).ok_or_else(|| Error::at(line, "`let NAME = submit ..;` binds one name"))?;
-                                format!("let mut {name}: bool = false; lock __h = __host {{ {sent}{name} = __host_submit(&mut *__h, {w}, {q}, {entry});{} }}", kept(&name))
+                                format!("{before}let mut {name}: bool = false; lock __h = __host {{ {bounded}{name} = __host_submit(&mut *__h, {w}, {q}, {entry}); }}")
                             }
                             None => format!(
-                                "lock __h = __host {{ {sent}let __sub{n}: bool = __host_submit(&mut *__h, {w}, {q}, {entry}); assert!(__sub{n}, \"CANNOT_SCHEDULE_TASK: the queue of pool `{}` is full\");{} }}",
-                                job.pool,
-                                kept(&format!("__sub{n}"))
+                                "{before}lock __h = __host {{ {bounded}let __sub{n}: bool = __host_submit(&mut *__h, {w}, {q}, {entry}); assert!(__sub{n}, \"CANNOT_SCHEDULE_TASK: the queue of pool `{}` is full\"); }}",
+                                job.pool
                             ),
                         };
                         out.extend(toks(&code, line));
@@ -1274,30 +1353,48 @@ impl Host {
                 }
             }
             self.me.replace(self.host_word(&format!("({before}) + __i")));
-            let (high, take, arg) = match self.wide_jobs(p) {
-                true => ("let mut __high: u64 = 0; ", format!("__high = __host_take_high(&mut *__hw, {w} + 2, {q}); "), "(__job >> 8) | (__high << 56)"),
-                false => ("", String::new(), "__job >> 8"),
-            };
+            // A job's parameter that no other job of the pool names and no body binds or sets again
+            // is a local of the worker, set in the step that takes the job, so that a proof knows
+            // it is the argument the worker holds (`POOL_JOB_argument`). Any other is bound at the
+            // start of its job's body.
+            let jobs: Vec<&Job> = self.jobs.iter().filter(|j| j.pool == pool.name).collect();
+            let held: Vec<bool> = jobs
+                .iter()
+                .map(|job| {
+                    job.param.as_ref().is_some_and(|(x, _)| {
+                        let named = jobs.iter().any(|o| o.name != job.name && o.param.as_ref().is_some_and(|(y, _)| y == x));
+                        !named && !binds(&job.body, x)
+                    })
+                })
+                .collect();
+            let (mut locals, mut taken, mut ended) = (String::new(), String::new(), String::new());
+            for (kind, job) in jobs.iter().enumerate() {
+                if let (true, Some((x, ty))) = (held[kind], &job.param) {
+                    locals.push_str(&format!("let mut {x}: {} = 0; let mut __has{}: bool = false; ", text(ty), kind + 1));
+                    taken.push_str(&format!("if __kind == {0} {{ {x} = __arg as {1}; __has{0} = true; }} ", kind + 1, text(ty)));
+                    ended.push_str(&format!("__has{} = false; ", kind + 1));
+                }
+            }
             out.extend(toks(
                 &format!(
-                    "proc {0}_worker[__i in 0..({1})] daemon {{ let mut __busy: bool = false; loop {{ let mut __job: u64 = 0; {high}lock __hw = __host until __host_job_ready(&*__hw, {w}, ({1}) as u64) {{ {take}__job = __host_job_take(&mut *__hw, {w}, {q}); __busy = true; }} let __arg: u64 = {arg};",
+                    "proc {0}_worker[__i in 0..({1})] daemon {{ let mut __busy: bool = false; loop {{ let mut __kind: u64 = 0; let mut __arg: u64 = 0; {locals}lock __hw = __host until __host_job_ready(&*__hw, {w}, ({1}) as u64) {{ let __s: usize = __host_job_take(&mut *__hw, {w}, {q}); __kind = __hw[__s]; __arg = __hw[__s + 1]; __hw[__s] = 0; __hw[__s + 1] = 0; __busy = true; {taken}}}",
                     pool.name,
                     text(&pool.threads)
                 ),
                 pool.line,
             ));
             let mut first = true;
-            for (kind, job) in self.jobs.iter().filter(|j| j.pool == pool.name).enumerate() {
+            for (kind, job) in jobs.iter().enumerate() {
                 let open = if first { "" } else { "else " };
                 first = false;
-                out.extend(toks(&format!("{open}if (__job & 255) == {} {{", kind + 1), job.line));
-                if let Some((x, ty)) = &job.param {
+                out.extend(toks(&format!("{open}if __kind == {} {{", kind + 1), job.line));
+                if let (false, Some((x, ty))) = (held[kind], &job.param) {
                     out.extend(toks(&format!("let {x}: {} = __arg as {};", text(ty), text(ty)), job.line));
                 }
                 out.extend(self.rewrite(&job.body, 0)?);
                 out.extend(toks("}", job.line));
             }
-            out.extend(toks(&format!("lock __h = __host {{ __host_job_end(&mut *__h, {w}); __busy = false; }} }} }}"), pool.line));
+            out.extend(toks(&format!("lock __h = __host {{ if __busy {{ __host_job_end(&mut *__h, {w}); }} __busy = false; {ended}}} }} }}"), pool.line));
             // What the pool's words hold, proved with the model, so that a claim about jobs need
             // not state the host's own accounting: the threads in use and the running jobs are the
             // workers that hold a job, and the queue's head and length fit in the queue.
@@ -1311,6 +1408,24 @@ impl Host {
                     "lemma {0}_queue_fits: (__host[{w} + 2] & 4294967295) <= ({q}) as u64 && (__host[{w} + 2] >> 32) < ({q}) as u64;\n",
                     pool.name
                 ));
+                // Each entry of the queue, and the job each worker holds, is none or one that a
+                // `submit` makes: a job of this pool with an argument its `where` allows.
+                let slot = |k: usize| format!("__host[{w} + 3 + 2 * (__k as usize) + {k}]");
+                facts.push_str(&format!("lemma {0}_queued_jobs: forall __k in 0..({q}) {{ {1} }};\n", pool.name, self.entry_fact(&pool.name, &slot(0), &slot(1))));
+                // A job's parameter that its worker holds is one its `where` allows, from the queued
+                // entry it was taken from. The lemma names the worker's flag of the job, not the kind
+                // it branches on, so the branch stays in the step that takes the job.
+                for (kind, job) in jobs.iter().enumerate() {
+                    if let (true, Some((x, ty)), Some(bound)) = (held[kind], &job.param, &job.bound) {
+                        facts.push_str(&format!(
+                            "lemma {0}_{1}_argument: forall __k in 0..({threads}) {{ !{0}_worker[__k].__has{2} || ({3}) }};\n",
+                            pool.name,
+                            job.name,
+                            kind + 1,
+                            substituted(bound, x, &format!("{}_worker[__k].{x} as {}", pool.name, text(ty)))
+                        ));
+                    }
+                }
             }
             out.extend(toks(&facts, pool.line));
         }
@@ -1472,16 +1587,30 @@ fn __host_take_high(h: &mut [u64; __HOST_LEN], at: usize, capacity: u64) -> u64 
     h[slot] = 0;
     high
 }
-fn __host_submit(h: &mut [u64; __HOST_LEN], pool: usize, queue: u64, entry: u64) -> bool {
-    __host_push(h, pool + 2, queue, entry)
+fn __host_queue(h: &mut [u64; __HOST_LEN], at: usize, capacity: u64, kind: u64, arg: u64) -> bool {
+    let (head, len) = (h[at] >> 32, h[at] & __HOST_LOW);
+    if len >= capacity { return false; }
+    let slot = at + 1 + 2 * (((head + len) % capacity) as usize);
+    h[slot] = kind;
+    h[slot + 1] = arg;
+    h[at] = (head << 32) | (len + 1);
+    true
+}
+fn __host_dequeue(h: &mut [u64; __HOST_LEN], at: usize, capacity: u64) -> usize {
+    let (head, len) = (h[at] >> 32, h[at] & __HOST_LOW);
+    h[at] = (((head + 1) % capacity) << 32) | (len - 1);
+    at + 1 + 2 * (head as usize)
+}
+fn __host_submit(h: &mut [u64; __HOST_LEN], pool: usize, queue: u64, kind: u64, arg: u64) -> bool {
+    __host_queue(h, pool + 2, queue, kind, arg)
 }
 fn __host_job_ready(h: &[u64; __HOST_LEN], pool: usize, threads: u64) -> bool {
     (h[pool + 2] & __HOST_LOW) != 0 && h[pool] < threads
 }
-fn __host_job_take(h: &mut [u64; __HOST_LEN], pool: usize, queue: u64) -> u64 {
+fn __host_job_take(h: &mut [u64; __HOST_LEN], pool: usize, queue: u64) -> usize {
     h[pool] += 1;
     h[pool + 1] += 1;
-    __host_pop(h, pool + 2, queue)
+    __host_dequeue(h, pool + 2, queue)
 }
 fn __host_job_end(h: &mut [u64; __HOST_LEN], pool: usize) {
     h[pool] -= 1;

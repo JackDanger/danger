@@ -295,6 +295,19 @@ fn a_pools_accounting_is_proved_with_the_model_for_every_number_of_threads() {
 }
 
 #[test]
+fn a_jobs_argument_is_kept_whole_and_its_where_is_proved_for_every_number_of_threads() {
+    // Before, a job's argument shared a word with its kind, so one at or above 2^56 lost its top bits.
+    expectations_hold("pool_jobs.dg");
+    let file = scratch("pool_jobs.dg", &std::fs::read_to_string(fixture("pool_jobs.dg")).unwrap());
+    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+    assert_eq!(code, 0, "{text}");
+    for claim in ["lemma `work_queued_jobs`", "lemma `work_add_argument`", "invariant `small`", "invariant `whole`"] {
+        assert!(text.contains(&format!("{claim}: proved for runs of every length and every T")), "{claim}: {text}");
+    }
+    assert!(text.contains("`panic`: proved for runs of every length") && text.contains("`overflow`: proved for runs of every length"), "{text}");
+}
+
+#[test]
 fn prove_counts_ticks_only_when_every_fair_process_waits() {
     // Time passes only when the rest wait, so the busy process's three steps come first, for every
     // SLEEP of at least one tick.

@@ -24,7 +24,7 @@ Every form here is sugar. The parser rewrites it into ordinary Danger (`shared`,
 | `task NAME [on POOL] { .. }` | A `BackgroundSchedulePool::TaskHolder` |
 | `schedule T [after D];` | `task->schedule()`, `task->scheduleAfter(D)` |
 | `deactivate T;`, `activate T;`, `activate_and_schedule T;` | The same `TaskHolder` methods |
-| `job NAME[(x: u64)] on POOL { .. }` | What a job submitted to a `ThreadPool` runs |
+| `job NAME[(x: u64)] on POOL [where EXPR] { .. }` | What a job submitted to a `ThreadPool` runs, and what its argument is |
 | `submit JOB(e);` | `pool.scheduleOrThrowOnError(..)`: a full queue is an assertion, `CANNOT_SCHEDULE_TASK` |
 | `let ok = submit JOB(e);` | `pool.trySchedule(..)`: rejection is the value `false` |
 | `join POOL;` | `pool.wait()`: until no job is queued or running |
@@ -350,13 +350,17 @@ of at most `Q` jobs waiting. `submit` adds a job to the queue. When the queue is
 rejected: `submit JOB(e);` breaks an assertion named `CANNOT_SCHEDULE_TASK`, and
 `let ok = submit JOB(e);` makes `ok` false, an outcome the model must handle. `join POOL;` waits
 until no job is queued and none runs. A worker takes jobs in the order they were queued. A job's
-argument is one integer, `x: u64` or a smaller unsigned type, and the job gets every bit of it. A pool
-has at most 255 jobs, `events` at most 255 callbacks and a program at most 255 condition variables.
+argument is one integer, `x: u64` or a smaller unsigned type, and the job gets every bit of it.
+`where EXPR` says what the argument may be: each `submit` asserts it, and the job's body may rely on
+it. A pool has at most 255 jobs, `events` at most 255 callbacks and a program at most 255 condition
+variables.
 
 The pool's workers are `NAME_worker[0..T]`, interchangeable in `danger check`, and `T` may be a param.
 The compiler states the pool's own accounting as two lemmas that `danger prove` proves with the model:
 `NAME_busy_counted`, that the threads in use are the workers that hold a job, and `NAME_queue_fits`,
-that the queue's length and head fit in it. So a claim about what jobs do, such as a semaphore's
+that the queue's length and head fit in it. `NAME_queued_jobs` says that each queued entry is a job
+of the pool with an argument its `where` allows, and `NAME_J_argument` that a worker running job `J`
+holds such an argument (`pool_jobs.dg`). So a claim about what jobs do, such as a semaphore's
 lanes that jobs take (`*lanes <= LANES`), is proved for every `T` with no lemma of the host's words
 (`tests/fixtures/host_exec/pool_lanes.dg`). A claim that counts what jobs hold still needs its own
 count, as any process set does (formal-induction.md). A `submit` that must not be rejected asserts it

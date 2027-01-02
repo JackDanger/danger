@@ -395,16 +395,18 @@ Where one does not hold yet, the gap is a request below.
   `danger/newengine/lease/lease_component.dg`: `check` passes in 507 states; prove says "nothing shows that some
   process can go on"). That component restates spec LeaseLife (proved) as procs, since spec Engine cannot use a
   component. Done when a guarantee takes a `decreases` over its own file's processes and prove settles it there.
-- **Pool jobs count in a lane's accounting: what is left.** The pool's accounting is now proved with the
-  model (`POOL_busy_counted`, `POOL_queue_fits`, docs/host.md#thread-pools), and `*lanes <= LANES` proves for
-  every `T` and `LANES` when jobs take the lanes (`tests/fixtures/host_exec/pool_lanes.dg`). Still open:
-  (1) a job's argument is any value of its type in an induction, since nothing says what the queue's
-  entries hold, so `fetch x += n` in a job leaves `overflow` open; (2) a `submit` that must not be rejected
-  leaves `panic` open unless a lemma bounds `POOL.queued()` by the submits so far, which takes a position
-  for each step of the lowered `lock`; (3) a lemma that counts the workers at a position inside an
-  `acquire` in a job proves only at the model's `T` (`using` in that fixture, removed). Done when the pool
-  lemmas say which arguments are queued, `POOL.submitted()` counts submits, and a count of job positions
-  proves for every `T`.
+- **Pool jobs count in a lane's accounting: what is left.** The pool's accounting is proved with the
+  model (`POOL_busy_counted`, `POOL_queue_fits`), and so is what the queue holds: `job J(x: T) on POOL
+  where EXPR` bounds the argument, asserted where it is submitted, and `POOL_queued_jobs` and
+  `POOL_J_argument` carry it to the job's body, so a claim about what jobs do proves for every `T`
+  (`tests/fixtures/host_exec/pool_jobs.dg`, docs/host.md#thread-pools). Still open: (1) a plain `submit`,
+  which must not be rejected, leaves `panic` open unless a lemma bounds `POOL.queued()` by the submits so
+  far, which takes a position for each step of the lowered `lock` (`let ok = submit` proves); (2) a
+  `submit` whose argument is not a literal reads it a step before the lock, so its `where` assertion needs
+  a position fact the prover may not find; (3) a parameter that two jobs of one pool share a name, or that
+  the body binds again, gets no `POOL_J_argument`; (4) a lemma that counts the workers at a position inside
+  an `acquire` in a job proves only at the model's `T`. Done when `POOL.submitted()` counts submits, the
+  argument is known at the submit for any expression, and a count of job positions proves for every `T`.
 
 ### Records and lints
 
