@@ -986,7 +986,8 @@ fn code_that_the_prover_cannot_read_ends_the_search_also_with_relaxed_reads() {
 }
 
 /// Several claims at once are more than z3 takes, which cost it half a second in every check. The file says so, and a
-/// check asks about each of them alone.
+/// check asks about each of them alone. How many questions a check asks depends on the cores, since some are asked ahead. The
+/// work of an attempt does not.
 #[test]
 fn a_check_of_the_queue_does_not_ask_what_z3_gives_up_on() {
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
@@ -1000,12 +1001,13 @@ fn a_check_of_the_queue_does_not_ask_what_z3_gives_up_on() {
         let trace = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(!trace.contains("rlimit 3000000: Unknown"), "the integers settle each division before the costly ways");
         let unknowns = trace.lines().filter(|l| l.contains("rlimit 300000: Unknown")).count();
-        let queries = trace.lines().filter(|l| l.contains("danger prove: query ")).count();
-        (unknowns, queries)
+        let attempt = trace.lines().find(|l| l.contains("attempt with given facts, overflow Excluded")).unwrap();
+        let work: u64 = attempt.split_once(" claims open, ").unwrap().1.split_once(" of ").unwrap().0.parse().unwrap();
+        (unknowns, work)
     };
-    let (told_unk, told_q) = measure("queue-told", &proof);
-    let (untold_unk, untold_q) = measure("queue-untold", proof.split_once("// What the questions").unwrap().0);
-    assert!(told_unk <= untold_unk && told_q < untold_q, "told=({told_unk}, {told_q}) untold=({untold_unk}, {untold_q})");
+    let (told_unk, told_work) = measure("queue-told", &proof);
+    let (untold_unk, untold_work) = measure("queue-untold", proof.split_once("// What the questions").unwrap().0);
+    assert!(told_unk <= untold_unk && told_work * 5 < untold_work * 4, "told=({told_unk}, {told_work}) untold=({untold_unk}, {untold_work})");
 }
 
 /// Whether some process can always step rests on all facts at once. The file names the few that show it, and a file that
