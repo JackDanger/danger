@@ -37,6 +37,8 @@ use std::path::{Path, PathBuf};
 
 use crate::ast::Tokens;
 use crate::diag::{Error, Result};
+use crate::cargo::json::Json;
+use crate::imports::{top_items, Item};
 use crate::lexer::{lex, Kind, Token};
 
 /// The prefix of every name that a component's expansion writes: reserved, as `__` names are, but
@@ -322,8 +324,7 @@ fn draw(local: &str, word: &Word, ty: &[Token], component: &str, line: u32) -> R
     }
     let nonempty = |lo: &Tokens, hi: &Tokens, t: &str| format!("(({}) as {t}) < (({}) as {t})", text(lo), text(hi));
     Ok(match (&word.domain, is_bool(ty)) {
-        (None, true) => (format!("let {local}: bool = choose(0..2usize) == 1;"), "true".to_owned()),
-        (Some((lo, hi)), true) => (format!("let {local}: bool = choose((({}) as usize)..(({}) as usize)) == 1;", text(lo), text(hi)), nonempty(lo, hi, "usize")),
+        (_, true) => (format!("let {local}: bool = choose(0..2usize) == 1;"), "true".to_owned()),
         (Some((lo, hi)), false) => (format!("let {local}: {ty_text} = choose((({}) as {ty_text})..(({}) as {ty_text}));", text(lo), text(hi)), nonempty(lo, hi, &ty_text)),
         (None, false) => {
             return Err(Error::at(line, format!("component `{component}`: give `{}` a domain, `{} in A..B`, for the values its other side may write", word.name, word.name)))
@@ -331,7 +332,103 @@ fn draw(local: &str, word: &Word, ty: &[Token], component: &str, line: u32) -> R
     })
 }
 
-/// Whether a process's code writes the word `name`.
+/// Refuses a domain on a `bool`: no claim would hold the other side to it.
+fn fits(word: &Word, ty: &[Token], component: &str, line: u32) -> Result<()> {
+    if is_bool(ty) && word.domain.is_some() {
+        return Err(Error::at(line, format!("component `{component}`: `{}` is a `bool`, which takes no domain: name it alone", word.name)));
+    }
+    Ok(())
+}
+
+/// The items of a file that say what `name` means: those that declare it, and those of a kind that may
+/// declare it inside. A param stands for every value, so its own value is left out.
+fn meanings(items: &[Item], name: &str) -> Vec<(String, Tokens)> {
+    const HOLDS_NAMES: [&str; 9] = ["codes", "names", "record", "impl", "mod", "trait", "use", "unsafe", "macro_rules"];
+    let declares = |i: &&Item| {
+        let after = matches!(i.keyword.as_str(), "const" | "static" | "extern" | "async") && matches!(i.name.as_str(), "fn" | "mut" | "");
+        let inside = after || HOLDS_NAMES.contains(&i.keyword.as_str());
+        i.name == name || (inside && i.tokens.iter().any(|t| t.is(name)))
+    };
+    let mut out: Vec<(String, Tokens)> = items
+        .iter()
+        .filter(declares)
+        .filter(|i| !matches!(i.keyword.as_str(), "model" | "expect" | "accept" | "component"))
+        .map(|i| {
+            let end = if i.keyword == "param" { i.tokens.iter().position(|t| t.is("=")) } else { None };
+            (i.keyword.clone(), i.tokens[..end.unwrap_or(i.tokens.len())].to_vec())
+        })
+        .collect();
+    out.sort_by_key(|(_, tokens)| text(tokens));
+    out
+}
+
+/// Holds the larger model to the component's meaning of each name on its boundary. The rules are
+/// written again in the larger model, where a constant, a function or a process of the same name could
+/// say something else than what the component's proof is about.
+fn same_meanings(c: &Component, boundary: &[(String, Declared)], theirs: &[Token], ours: &[Token], line: u32) -> Result<()> {
+    const FIXED: [&str; 16] =
+        ["const", "static", "param", "shape", "fn", "struct", "enum", "type", "codes", "names", "record", "predicate", "impl", "mod", "trait", "macro_rules"];
+    let (theirs, ours) = (top_items(theirs), top_items(ours));
+    let rules = c.assumes.iter().chain(&c.guarantees).map(|r| &r.expr);
+    let domains = c.owns.iter().chain(&c.reads).filter_map(|w| w.domain.as_ref()).flat_map(|(lo, hi)| [lo, hi]);
+    let declared = boundary.iter().flat_map(|(_, d)| [&d.ty, &d.init]);
+    let names = |tokens: &[Token]| tokens.iter().filter(|t| t.is_ident()).map(|t| t.text.clone()).collect::<Vec<_>>();
+    let mut open: Vec<String> = rules.chain(domains).chain(declared).flat_map(|t| names(t)).collect();
+    let mut seen: Vec<String> = boundary.iter().map(|(n, _)| n.clone()).collect();
+    while let Some(name) = open.pop() {
+        if seen.contains(&name) {
+            continue;
+        }
+        let (there, here) = (meanings(&theirs, &name), meanings(&ours, &name));
+        seen.push(name.clone());
+        let same = there.len() == here.len() && there.iter().zip(&here).all(|(a, b)| text(&a.1) == text(&b.1));
+        if !same || there.iter().any(|(keyword, _)| !FIXED.contains(&keyword.as_str())) {
+            return Err(Error::at(
+                line,
+                format!("component `{}` speaks of `{name}` at its boundary, so this file and the component's must declare `{name}` alike, as a constant, a param, a type or a function", c.name),
+            ));
+        }
+        open.extend(there.iter().flat_map(|(_, tokens)| names(tokens)));
+    }
+    Ok(())
+}
+
+/// Each `constraint` that holds of every model of a file, as text.
+fn constraints(tokens: &[Token]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in top_items(tokens).iter().filter(|i| i.keyword == "model" && i.name.is_empty()) {
+        for (k, _) in item.tokens.iter().enumerate().filter(|(_, t)| t.is("constraint")) {
+            let end = (k..item.tokens.len()).find(|&j| item.tokens[j].is(";")).unwrap_or(item.tokens.len());
+            out.push(text(&item.tokens[k + 1..end]));
+        }
+    }
+    out
+}
+
+/// What the proof of a component takes for granted that the file using it, with the constraints
+/// `stated`, does not state.
+fn unstated(answer: &Json, stated: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for limit in answer.get("limits").array() {
+        for taken in limit.get("bounds").array().iter().chain(limit.get("assumptions").array()) {
+            let taken = lex(taken.text()).map_or_else(|_| taken.text().to_owned(), |t| text(&t));
+            if !stated.contains(&taken) {
+                out.push(format!("where `{taken}`, which this file does not state as a `constraint` of its `model`"));
+            }
+        }
+        if limit.get("arithmetic").text() != "wrapping" {
+            out.push("up to the first overflow".to_owned());
+        }
+        if !matches!(limit.get("outlives_panics"), Json::Bool(true)) {
+            out.push("up to the first panic".to_owned());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether a file's code writes the word `name`.
 fn writes(tokens: &[Token], name: &str) -> Option<u32> {
     for (k, t) in tokens.iter().enumerate() {
         if !t.is(name) || (k > 0 && (tokens[k - 1].is(".") || tokens[k - 1].is("::"))) {
@@ -355,31 +452,9 @@ fn writes(tokens: &[Token], name: &str) -> Option<u32> {
     None
 }
 
-/// The processes of a file, as spans of tokens.
-fn procs(tokens: &[Token]) -> Vec<(String, std::ops::Range<usize>)> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut k = 0;
-    while k < tokens.len() {
-        let t = &tokens[k];
-        if depth == 0 && (t.is("proc") || t.is("machine")) && tokens.get(k + 1).is_some_and(Token::is_ident) {
-            if let Some(open) = (k..tokens.len()).find(|&j| tokens[j].is("{")) {
-                let end = closed(tokens, open).unwrap_or(tokens.len());
-                out.push((tokens[k + 1].text.clone(), k..end));
-                k = end;
-                continue;
-            }
-        }
-        if t.kind == Kind::Punct {
-            match t.text.as_str() {
-                "{" | "(" | "[" => depth += 1,
-                "}" | ")" | "]" => depth -= 1,
-                _ => {}
-            }
-        }
-        k += 1;
-    }
-    out
+/// The code of a file, by the name of the item it stands in.
+fn code(tokens: &[Token]) -> Vec<(String, Tokens)> {
+    top_items(tokens).into_iter().filter(|i| i.keyword != "spec").map(|i| (i.name, i.tokens)).collect()
 }
 
 /// `fn __dgc_same_T(a: T, b: T) -> bool { a == b }` for each type: an unchanged word, said without a
@@ -448,9 +523,12 @@ fn own(c: &Component, tokens: &[Token]) -> Result<String> {
             return Err(Error::at(c.line, format!("`shared {name}` is neither owned nor read by component `{}`: every shared word of its file is on its boundary", c.name)));
         }
     }
-    for (proc, span) in procs(tokens) {
+    for w in c.owns.iter().chain(&c.reads) {
+        fits(w, &ty(w)?.ty, &c.name, c.line)?;
+    }
+    for (proc, code) in code(tokens) {
         for w in &c.reads {
-            if let Some(line) = writes(&tokens[span.clone()], &w.name) {
+            if let Some(line) = writes(&code, &w.name) {
                 return Err(Error::at(line, format!("`{proc}` writes `{}`, which component `{}` reads: only its other side writes it", w.name, c.name)));
             }
         }
@@ -539,15 +617,19 @@ fn used(name: &str, path: &str, line: u32, tokens: &[Token], file: &Path) -> Res
             )));
         }
     }
-    for (proc, span) in procs(tokens) {
+    for (proc, code) in code(tokens) {
         for w in &c.owns {
-            if let Some(l) = writes(&tokens[span.clone()], &w.name) {
+            if let Some(l) = writes(&code, &w.name) {
                 return Err(Error::at(l, format!("`{proc}` writes `{}`, which component `{name}` owns: only its summary writes it here", w.name)));
             }
         }
     }
     let boundary: Vec<(String, Declared)> =
         c.owns.iter().chain(&c.reads).map(|w| Ok((w.name.clone(), word(w)?.clone()))).collect::<Result<_>>()?;
+    for w in c.owns.iter().chain(&c.reads) {
+        fits(w, &word(w)?.ty, name, line)?;
+    }
+    same_meanings(&c, &boundary, &theirs, tokens, line)?;
     let mut out = String::new();
     let mut types = Vec::new();
     for w in &c.owns {
@@ -772,26 +854,35 @@ pub(crate) fn refused_uses(args: &[std::ffi::OsString]) -> Option<std::process::
     let tokens = lex(&text).ok()?;
     let (_, used) = found(&tokens).ok()?;
     let exe = std::env::current_exe().ok()?;
+    let stated = constraints(&tokens);
     for (name, path, line, _) in used {
         let source = file.parent().unwrap_or(Path::new(".")).join(&path);
         let out = std::process::Command::new(&exe).arg("prove").arg(&source).arg("--json").output();
-        let answer = out.ok().and_then(|o| crate::cargo::json::Json::parse(&String::from_utf8_lossy(&o.stdout)).ok());
+        let answer = out.ok().and_then(|o| Json::parse(&String::from_utf8_lossy(&o.stdout)).ok());
         let outcome = answer.as_ref().map_or("none", |a| a.get("outcome").text()).to_owned();
         // A proof at the model's values of some params says nothing of the values this file runs with.
         let mut fixed: Vec<String> = answer
             .iter()
             .flat_map(|a| a.get("limits").array().iter())
             .flat_map(|l| match l.get("fixed") {
-                crate::cargo::json::Json::Object(entries) => entries.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+                Json::Object(entries) => entries.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
                 _ => Vec::new(),
             })
             .collect();
         fixed.sort();
         fixed.dedup();
-        if outcome == "settled" && fixed.is_empty() {
+        let taken = answer.as_ref().map(|a| unstated(a, &stated)).unwrap_or_default();
+        if outcome == "settled" && fixed.is_empty() && taken.is_empty() {
             continue;
         }
-        let why = if outcome == "settled" {
+        let why = if outcome == "settled" && fixed.is_empty() {
+            format!(
+                "{}:{line}: component `{name}` is proved in {} only {}, so nothing this file proves may rest on its guarantees",
+                file.display(),
+                source.display(),
+                taken.join(", and ")
+            )
+        } else if outcome == "settled" {
             format!(
                 "{}:{line}: component `{name}` is proved in {} only at its model's values of {}, so nothing this file proves may rest on its guarantees",
                 file.display(),
@@ -932,5 +1023,50 @@ mod tests {
         let d = dir("nest");
         let err = expand(&format!("{GATE}component other from \"gate.dg\";\n"), &d.join("x.dg")).unwrap_err();
         assert!(err.contains("uses no other component") || err.contains("itself"), "{err}");
+    }
+
+    /// What the larger model would say in place of the component, and the component did not prove.
+    #[test]
+    fn a_use_means_what_the_component_proved() {
+        let d = dir("means");
+        let system = |gate: &str, ours: &str| {
+            std::fs::write(d.join("gate.dg"), gate).unwrap();
+            expand(&format!("component gate from \"gate.dg\";\nshared epoch: u64 = 0;\n{ours}"), &d.join("system.dg"))
+        };
+        let by_const = format!("const LIMIT: u64 = 4;\n{}", GATE.replace("state <= 4", "state <= LIMIT"));
+        assert!(system(&by_const, "const LIMIT: u64 = 4;").is_ok());
+        let by_fn = format!("const LIMIT: u64 = 4;\nfn ok(x: u64) -> bool {{ x <= LIMIT }}\n{}", GATE.replace("state <= 4", "ok(state)"));
+        assert!(system(&by_fn, "const LIMIT: u64 = 4; fn ok(x: u64) -> bool { x <= LIMIT }").is_ok());
+        let by_param = format!("param EPOCHS: u64 = 3;\n{}", GATE.replace("0..3", "0..EPOCHS"));
+        assert!(system(&by_param, "param EPOCHS: u64 = 5; variant v; invariant [!v] few: epoch < EPOCHS;").is_ok(), "a proof for every value covers each");
+        for (gate, ours, name) in [
+            (&by_const, "const LIMIT: u64 = 2;", "LIMIT"),
+            (&by_const, "", "LIMIT"),
+            (&by_fn, "const LIMIT: u64 = 4; fn ok(x: u64) -> bool { x <= 2 }", "ok"),
+            (&by_fn, "const LIMIT: u64 = 2; fn ok(x: u64) -> bool { x <= LIMIT }", "LIMIT"),
+            (&by_param, "const EPOCHS: u64 = 3;", "EPOCHS"),
+            (&GATE.replace("state <= 4", "closer.done() || state <= 4"), "proc closer { }", "closer"),
+        ] {
+            let refused = system(gate, ours).unwrap_err();
+            assert!(refused.contains(&format!("speaks of `{name}`")), "{refused}");
+        }
+        let by_bool = "component gate { owns open in 0..1; } shared open: bool = false; proc c { store open = true; }";
+        assert!(expand(by_bool, Path::new("gate.dg")).unwrap_err().contains("takes no domain"));
+        assert!(system(by_bool, "").unwrap_err().contains("takes no domain"));
+        assert!(expand(&by_bool.replace(" in 0..1", ""), Path::new("gate.dg")).is_ok());
+    }
+
+    #[test]
+    fn a_limit_of_the_component_s_proof_is_stated_where_it_is_used() {
+        let limit = |rest: &str| Json::parse(&format!(r#"{{"limits":[{{"claim":"c","fixed":{{}},{rest},"given":[]}}]}}"#)).unwrap();
+        let bounded = limit(r#""arithmetic":"wrapping","outlives_panics":true,"assumptions":[],"bounds":["N <= 3"]"#);
+        let stated = |source: &str| constraints(&lex(source).unwrap());
+        assert!(unstated(&bounded, &stated("param N: u64 = 2; model { N = 2; constraint N<=3; }")).is_empty());
+        for other in ["param N: u64 = 9;", "model { constraint N <= 4; }", "model small { constraint N <= 3; }"] {
+            assert_eq!(unstated(&bounded, &stated(other)).len(), 1, "{other}");
+        }
+        for short in [r#""arithmetic":"until_overflow","outlives_panics":true"#, r#""arithmetic":"wrapping","outlives_panics":false"#] {
+            assert_eq!(unstated(&limit(&format!(r#"{short},"assumptions":[],"bounds":[]"#)), &[]).len(), 1, "{short}");
+        }
     }
 }

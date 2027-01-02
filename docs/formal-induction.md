@@ -985,6 +985,12 @@ claim of the larger model can build on it.
 
 `danger prove system.dg` first proves `gate.dg`, and refuses, exit 3, unless every claim there settles for
 every value of the params. A `variant` that breaks an assumption breaks `gate_assume_NAME`.
+A proof that holds only under a limit on a param, such as `N <= 3`, counts where the larger model states
+that `constraint` in its own `model` block.
+
+The rules are read in both files, so each constant, param, type and function that they name is declared
+alike in both, and they name no process or `aux` word. A param may have another value. A `bool` on the boundary takes no
+domain.
 
 **Why it is sound.** Each proof rests on the other only for the steps before the one it judges. The
 component's proof shows each of its steps keeps `G` whenever the rest kept `R` until then, since its

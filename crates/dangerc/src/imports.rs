@@ -42,14 +42,14 @@ struct Use {
 const DANGER: [&str; 8] = ["param", "variant", "spec", "record", "codes", "names", "shape", "predicate"];
 
 /// One item taken from another file.
-struct Item {
-    keyword: String,
+pub(crate) struct Item {
+    pub(crate) keyword: String,
     /// The name it is known by: a function's, a spec's, a `codes` family's.
-    name: String,
+    pub(crate) name: String,
     /// Every top-level name it declares: one, or the constants and functions of a `codes`,
     /// `names` or `record`.
     provides: Vec<String>,
-    tokens: Tokens,
+    pub(crate) tokens: Tokens,
     line: u32,
     public: bool,
 }
@@ -497,7 +497,7 @@ fn local_names(tokens: &[Token]) -> BTreeMap<String, String> {
 
 /// The top-level items of a file, by their keyword: each with its attributes, up to its `;` or the
 /// `}` that closes its body.
-fn top_items(tokens: &[Token]) -> Vec<Item> {
+pub(crate) fn top_items(tokens: &[Token]) -> Vec<Item> {
     const BRACED: [&str; 17] =
         ["fn", "struct", "enum", "union", "trait", "impl", "mod", "spec", "record", "codes", "names", "proc", "machine", "monitor", "refines", "model", "recovery"];
     let mut out = Vec::new();
