@@ -477,6 +477,13 @@ fn a_proof_by_cases_takes_no_guard_or_split_word_to_be_free_of_overflow() {
 }
 
 #[test]
+fn a_proof_by_cases_does_not_vouch_for_code_it_cannot_read() {
+    let dir = Dir::new("unread", "spec S {\n    var x: u64 = 0;\n    var m: [u8; 3] = [0; 3];\n    action jump() when x == 0 { log!(\"{}\", m[x as usize + 7]); x = 1; }\n    invariant c: x <= 1;\n}\n");
+    let text = dir.prove(&["--cases"], 2);
+    assert!(text.contains("`panic` is not proved") && !text.contains("no step panics"), "{text}");
+}
+
+#[test]
 fn saturating_and_wrapping_arithmetic_needs_no_guard() {
     let model = "shared x: u8 = 250;\nshared y: i8 = 120;\nproc p { let v: u8 = load x; store x = v.saturating_add(10); let w: i8 = load y; store y = w.saturating_add(10).saturating_sub(1); let z: u8 = load x; store x = z.wrapping_add(10); }\ninvariant capped: x == 250 || x == 255 || x == 9;\ninvariant icapped: y == 120 || y == 126;\n";
     let text = Dir::new("saturating", model).prove(&[], 0);

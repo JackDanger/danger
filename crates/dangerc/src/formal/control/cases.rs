@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use super::eval::{Kind, Reading, State, Val};
+use super::eval::{Kind, Reading, Site, State, Val};
 use super::facts::Keys;
 use super::infer::{self, Goal, Overflow};
 use super::solver::{self, Halt, Meter, Solver, Verdict};
@@ -171,6 +171,16 @@ struct Answers {
     words: Option<Vec<(String, Vec<u64>)>>,
     /// Largest sub-term recorded when z3 gave up on this case.
     largest: Option<(String, u32, usize)>,
+}
+
+/// Where code or a claim may panic, or with `overflow` may overflow. What cannot be read may do both.
+fn failing(sites: &[Site], overflow: bool) -> Vec<T> {
+    let fails = |kind| match kind {
+        Kind::Overflow => overflow,
+        Kind::Panic | Kind::Ghost => !overflow,
+        Kind::Unread => true,
+    };
+    sites.iter().filter(|s| fails(s.kind)).map(|s| s.when).collect()
 }
 
 /// That `goal` is true in the state `on` and that reading it there overflows nowhere, with the places
@@ -752,13 +762,13 @@ fn build_batch(
         read_over.extend(over);
         wanted.push((Want::Claim(g), holds));
     }
-    let panics: Vec<T> = t.sites.iter().filter(|s| s.kind == Kind::Panic).map(|s| s.when).collect();
+    let panics = failing(&t.sites, false);
     if !panics.is_empty() && check_panics {
         let any = terms.or(&panics);
         let safe = terms.not(any);
         wanted.push((Want::NoPanic, safe));
     }
-    let overflows: Vec<T> = t.sites.iter().filter(|s| s.kind == Kind::Overflow).map(|s| s.when).collect();
+    let overflows = failing(&t.sites, true);
     if !overflows.is_empty() && check_overflows {
         let any = terms.or(&overflows);
         let fits = terms.not(any);
@@ -1043,13 +1053,13 @@ fn case(
             read_over.extend(over);
             wanted.push((Want::Claim(g), holds));
         }
-        let panics: Vec<T> = t.sites.iter().filter(|s| s.kind == Kind::Panic).map(|s| s.when).collect();
+        let panics = failing(&t.sites, false);
         if !panics.is_empty() && panicked.load(Ordering::Relaxed) < CTIS {
             let any = terms.or(&panics);
             let safe = terms.not(any);
             wanted.push((Want::NoPanic, safe));
         }
-        let overflows: Vec<T> = t.sites.iter().filter(|s| s.kind == Kind::Overflow).map(|s| s.when).collect();
+        let overflows = failing(&t.sites, true);
         if !overflows.is_empty() && overflowed.load(Ordering::Relaxed) < CTIS {
             let any = terms.or(&overflows);
             let fits = terms.not(any);
