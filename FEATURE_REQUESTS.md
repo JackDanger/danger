@@ -282,7 +282,8 @@ Where one does not hold yet, the gap is a request below.
   the model holds, then none, with `TRYING` work each); host_fixed.dg's ten properties come back as
   "the search for a measure spent its work limit" in every scenario whose invariants are not all
   proved. Done when each scenario's invariants prove (so the properties get the full budget) and each
-  property proves, with `decreases E1, E2, ..` where the inferred measure is not found.
+  property proves, with `decreases E1, E2, ..` where the inferred measure is not found. Also: `prove
+  --only NAME` refuses a property, so one `leads_to` cannot be given the whole budget by itself.
 - **The model's values for the params a scenario pins.** `danger prove --model M` holds the params
   that the `start`s read and leaves the rest symbolic under the unnamed constraints, so a claim that
   depends on a value M sets (host_fixed.dg's `merge` sets `LOCK_TIMEOUT = 5`) is not proved. Done when
@@ -311,7 +312,9 @@ Where one does not hold yet, the gap is a request below.
   re-steps only processes whose call cone reaches the mutated function, checks 0- and 1-step kills
   directly, runs bounded multi-step BMC (`2..=4` steps) before falling back, handles coarse-lock
   deadlocks without falling back, and supports `--spec`. Remaining: benchmark on the 5,000-mutant
-  downstream step-function module (`not measured` here).
+  downstream step-function module (`not measured` here). On that module a mutant of `gc_pair_step` is
+  `undecided` ("an array element that is not a word", DeleteDecision's line 1068), and a spec whose
+  claims never call the mutated function reports every mutant `unreached` rather than refusing the pair.
 - **Evidence for a whole answer.** An `unsat` of the built-in solver comes with a derivation that a separate checker
   replays, but only from the clauses on. That the clauses say what the question says, after simplifying, substituting,
   expanding arrays and turning words into bits, and that a clause from integer or array reasoning is true, is tested
@@ -374,6 +377,19 @@ Where one does not hold yet, the gap is a request below.
   state or step reached (`UNTRIGGERED`), and `leads_to` whose left side none did; `danger prove`
   reports proved claims whose guard is unsatisfiable. Only `--explorer mir` is not yet asked.
   Done when the MIR explorer reports the same untriggered guards.
+- **Vacuity in `--gates --json`, and per model.** `danger check --gates --json` does not name the
+  `UNTRIGGERED` claims or the `UNCOVERED` goals of its runs, so a downstream gate runs each model's base
+  check again without `--gates` to read them. In a model of scenarios most findings are a claim of another
+  scenario: the SMT engine's list has 143 entries, 80 of them "triggered in another model". Done when the
+  gates JSON lists both per run, and a finding can be accepted for one model with a reason in the source.
+- **Timed-wait backstop covers that a design never reaches.** Each `wait CV until C for T` gets a
+  `cover CV_backstop` (parser/host.rs), which is `UNCOVERED` in every model of a design that never loses
+  that notify (host_fixed.dg `done_cv`, `merge_released`). Done when a wait can say its timeout is a
+  backstop only (and the cover turns into a `property` that the timeout is never the reason), or the cover
+  is asked only under `--strict-vacuity`.
+- **The guard of `A || B` is the first disjunct.** `invariant x: P || SCEN == 10` is reported `UNTRIGGERED`
+  where `SCEN == 10` is what scopes it (the guard read is `!P`); `SCEN == 10 || P` is not. Done when a
+  disjunct that reads only params and constants is taken as the guard wherever it stands.
 - **Cover goals of the MIR explorer.** `cover` goals are asked by `danger check`, `danger audit`, and
   `danger prove` (which reports unreachable goals); only `--explorer mir` does not yet ask them. Done
   when the MIR explorer answers for goals as it does for claims.
