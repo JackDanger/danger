@@ -1127,6 +1127,11 @@ impl<'p> Lower<'p> {
             }
             // An operator sees through a reference anyway.
             "ops::val" => return self.expr(args.first().ok_or("an operand")?, want),
+            // A place that is read gives a value of its own.
+            "Clone::clone" => {
+                let of = args.first().ok_or("a copy of nothing")?;
+                return self.expr(if let Expr::Ref(inner) = of { inner } else { of }, want);
+            }
             "ops::add" | "ops::sub" | "ops::mul" | "ops::div" | "ops::rem" | "ops::shl" | "ops::shr" => {
                 let op = match name.as_str() {
                     "ops::add" => Op::Add,
