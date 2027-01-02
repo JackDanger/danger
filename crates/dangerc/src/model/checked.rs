@@ -432,10 +432,22 @@ fn assert_macro(name: &str, body: &[Token], out: &mut String) -> bool {
     true
 }
 
-/// An assignment. A compound one names its place once, as Rust evaluates it: first the place,
-/// then the value, then the store. A plain name is read twice instead, which is the same.
+/// Whether evaluating `e` writes nothing, so that what it reads may be read in any order.
+fn writes_nothing(e: &Expr) -> bool {
+    match &*e.kind {
+        ExprKind::Int(..) | ExprKind::Bool(_) | ExprKind::Name(_) => true,
+        ExprKind::Unary(op, a) => matches!(op, '-' | '!' | '*') && writes_nothing(a),
+        ExprKind::Cast(a, _) | ExprKind::Field(a, _) => writes_nothing(a),
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => writes_nothing(a) && writes_nothing(b),
+        _ => false,
+    }
+}
+
+/// An assignment. A compound one of numbers evaluates the value, then names its place once, then
+/// stores, as Rust does. A plain name is read twice instead, which is the same unless the value
+/// writes it.
 fn emit_assign(op: &str, a: &Expr, b: &Expr, out: &mut String) {
-    let checked = matches!(op, "+" | "-" | "*" | "/" | "%" | "<<" | ">>") && !matches!(&*a.kind, ExprKind::Name(_));
+    let checked = matches!(op, "+" | "-" | "*" | "/" | "%" | "<<" | ">>") && !(matches!(&*a.kind, ExprKind::Name(_)) && writes_nothing(b));
     if checked {
         let f = match op {
             "+" => "add",

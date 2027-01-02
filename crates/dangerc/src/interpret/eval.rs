@@ -110,6 +110,8 @@ fn math(op: Op, a: i128, b: i128, num: Num) -> Run<Option<i128>> {
         Op::Sub => a.checked_sub(b),
         Op::Mul => a.checked_mul(b),
         Op::Div => a.checked_div(b),
+        // The quotient does not fit, which rustc checks for the remainder too.
+        Op::Rem if b == -1 && a == num.range().0 && num != Num::Any => return Ok(None),
         Op::Rem => a.checked_rem(b),
         Op::BitAnd => Some(a & b),
         Op::BitOr => Some(a | b),
@@ -400,7 +402,7 @@ impl<'p, 'o> Machine<'p, 'o> {
             return stop("a closure with other parameters");
         }
         let before = (self.base, self.frame, self.slots.len());
-        match held {
+        match &held {
             Some(held) => {
                 self.base = self.slots.len();
                 self.frame = held.len();
@@ -408,6 +410,7 @@ impl<'p, 'o> Machine<'p, 'o> {
             }
             None => (self.base, self.frame) = base,
         }
+        let held = held.map(|held| (self.base, held));
         for (pattern, arg) in lambda.params.iter().zip(args) {
             let place = self.keep(arg);
             if !self.fits(pattern, place, false)? {
@@ -419,6 +422,13 @@ impl<'p, 'o> Machine<'p, 'o> {
             Err(Flow::Return(_)) => return stop("a `return` in a closure"),
             Err(other) => return Err(other),
         };
+        // What such a closure captured is its own from call to call, and here each call starts anew.
+        if let Some((base, held)) = held {
+            let same = held.iter().zip(&self.slots[base..]).take(lambda.captures).all(|(was, now)| !matches!(was, Value::Iter(_)) && was == now);
+            if !same {
+                return stop("a closure that changes what it captured");
+            }
+        }
         let value = match value {
             Value::Iter(_) => value,
             value => self.leaving(value, before.2)?,
@@ -512,6 +522,17 @@ impl<'p, 'o> Machine<'p, 'o> {
                 _ => self.fits(inner, p, false),
             },
         }
+    }
+
+    /// Writes `value` to the place that `to` names, and not to a copy made for the evaluation.
+    fn store(&mut self, to: &'p Node, value: Value) -> Run<()> {
+        let edge = self.slots.len();
+        let p = self.place(to)?;
+        if p.slot as usize >= edge {
+            return stop("an assignment to what is no place");
+        }
+        *self.at_mut(&p)? = value;
+        Ok(())
     }
 
     fn place(&mut self, node: &'p Node) -> Run<Place> {
@@ -657,10 +678,10 @@ impl<'p, 'o> Machine<'p, 'o> {
             Node::Minus(on) => match self.owned(on)? {
                 Value::Int(n, Num::Any) if (-127..=127).contains(&n) => Value::Int(-n, Num::Any),
                 Value::Int(n, num) if num != Num::Any => {
-                    if !num.holds(-n) {
-                        return panics("attempt to negate with overflow");
+                    match n.checked_neg() {
+                        Some(n) if num.holds(n) => Value::Int(n, num),
+                        _ => return panics("attempt to negate with overflow"),
                     }
-                    Value::Int(-n, num)
                 }
                 _ => return stop("`-` of a value whose type is not known"),
             },
@@ -690,15 +711,25 @@ impl<'p, 'o> Machine<'p, 'o> {
                     return Ok(UNIT);
                 }
                 let value = self.eval(value)?;
-                let p = self.place(to)?;
-                let value = match op {
-                    None => value,
-                    Some(op) => {
-                        let (value, now) = (self.own(value)?, self.own(self.at(&p)?.clone())?);
-                        binary(*op, &now, &value)?
+                if let (None, Node::Tuple(places)) = (op, &**to) {
+                    let Value::Tuple(parts) = self.own(value)? else { return stop("parts of what is no tuple") };
+                    for (to, part) in places.iter().zip(taken(parts)) {
+                        self.store(to, part)?;
                     }
+                    return Ok(UNIT);
+                }
+                let Some(op) = op else {
+                    self.store(to, value)?;
+                    return Ok(UNIT);
                 };
-                let to = if op.is_some() { self.follow(p)? } else { p };
+                let edge = self.slots.len();
+                let p = self.place(to)?;
+                let (value, now) = (self.own(value)?, self.own(self.at(&p)?.clone())?);
+                let value = binary(*op, &now, &value)?;
+                let to = self.follow(p)?;
+                if to.slot as usize >= edge {
+                    return stop("an assignment to what is no place");
+                }
                 *self.at_mut(&to)? = value;
                 UNIT
             }
@@ -1254,6 +1285,11 @@ impl<'p, 'o> Machine<'p, 'o> {
                     return self.call(k, vec![Value::Ref(p)]);
                 }
             }
+        }
+        // A number is copied before the arguments are evaluated, which may write where it was.
+        if args.iter().any(|a| !matches!(a, Node::Local(_) | Node::Const(_))) && matches!(self.at(&p)?, Value::Int(..) | Value::Bool(_) | Value::Char(_)) {
+            let now = self.at(&p)?.clone();
+            p = self.keep(now);
         }
         let mut values = self.list(args)?;
         let short = |len: usize| if values.len() == len { Ok(()) } else { stop(format!("a method `{name}`")) };

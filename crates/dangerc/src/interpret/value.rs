@@ -411,7 +411,11 @@ impl Ord for Value {
             (Value::Char(a), Value::Char(b)) => a.cmp(b),
             (Value::Text(a), Value::Text(b)) => a.cmp(b),
             (Value::Tuple(a), Value::Tuple(b)) | (Value::List(_, a), Value::List(_, b)) => ordered(a, b),
-            (Value::Data(_, v, a), Value::Data(_, w, b)) => v.cmp(w).then_with(|| ordered(a, b)),
+            // Rust orders the variants of an enum by their numbers, which may be written in another order.
+            (Value::Data(of, v, a), Value::Data(_, w, b)) => {
+                let number = |k: u32| of.variants.get(k as usize).map(|v| v.number);
+                number(*v).cmp(&number(*w)).then_with(|| v.cmp(w)).then_with(|| ordered(a, b))
+            }
             (Value::Net(a), Value::Net(b)) => a.boxes.cmp(&b.boxes),
             _ => self.rank().cmp(&other.rank()),
         }

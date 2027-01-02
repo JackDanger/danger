@@ -11,6 +11,8 @@ use super::value::{self, Def, Num, Prints, Value, Variant};
 /// A closure of the program.
 #[derive(Debug)]
 pub struct Lambda {
+    /// How many slots of the frame the code around it had by then.
+    pub captures: usize,
     pub params: Vec<Match>,
     pub body: Node,
 }
@@ -645,7 +647,7 @@ impl<'p> Lower<'p> {
 
     fn closure(&mut self, expr: &Expr, params: &[Type], want: &Type) -> Lowered {
         let Expr::Closure { moves, params: patterns, body } = expr else { return self.expr(expr, &NUMBERS) };
-        let depth = self.scope.len();
+        let (depth, captures) = (self.scope.len(), self.frame);
         let mut matches = Vec::new();
         for (k, (pattern, ty)) in patterns.iter().enumerate() {
             let ty = if *ty == Type::Unknown { params.get(k).cloned().unwrap_or(Type::Unknown) } else { self.ty(ty) };
@@ -656,7 +658,7 @@ impl<'p> Lower<'p> {
         self.loops = loops;
         self.scope.truncate(depth);
         let mut all = self.lambdas.borrow_mut();
-        all.push(Lambda { params: matches, body });
+        all.push(Lambda { captures, params: matches, body });
         Ok((Node::Closure(all.len() - 1, *moves), ty))
     }
 
