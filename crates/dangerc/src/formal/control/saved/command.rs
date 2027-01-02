@@ -722,6 +722,13 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         *settled = None;
     }
     claims::confirm(&mut out.findings, &source, &run);
+    claims::left_open(&mut out.findings, &program);
+    if out.code == SETTLED && out.open.iter().any(|o| program.discipline.unheard.iter().any(|u| u.claim == o.claim)) {
+        out.code = UNDECIDED;
+    }
+    if let Some(limit) = program.discipline.unheard.iter().find(|u| out.code == SETTLED && request.only.contains(&u.claim)) {
+        out.headline = format!("`{}` is accepted, not proved", limit.claim);
+    }
     for (fact, result, why) in out.tries.iter_mut().filter(|t| t.1 == "false") {
         let values = out.runs.get(fact).cloned().unwrap_or_default();
         let known = request.tries.iter().find(|t| t.text == *fact).map(|t| &t.expr);
@@ -1291,7 +1298,8 @@ fn concluded(request: &Request, out: &mut Answer, program: &Program, findings: V
     if out.open.is_empty() {
         out.code = SETTLED;
         let some = if program.transitions.is_empty() { "invariant" } else { "invariant and transition" };
-        out.headline = format!("every {} is proved", if out.not_checked.is_empty() { "claim" } else { some });
+        let proved = if program.discipline.unheard.is_empty() { "proved" } else { "proved or accepted" };
+        out.headline = format!("every {} is {proved}", if out.not_checked.is_empty() { "claim" } else { some });
     } else {
         out.code = UNDECIDED;
         let proved = out.open.iter().all(|o| !o.given.is_empty());

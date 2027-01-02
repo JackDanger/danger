@@ -51,6 +51,9 @@ pub(crate) fn status(proof: &Certificate, program: &Program, variants: &[String]
     if proof.order == MemoryOrder::Weaker && proof.engine == Engine::Locations {
         return Err("the proof follows sequentially consistent runs, and an access here is weaker than `seqcst`".into());
     }
+    if let Some(limit) = program.discipline.unheard.iter().find(|u| u.claim == proof.invariant) {
+        return Err(format!("{}. To settle it, {}", limit.why, limit.next));
+    }
     let mut given = BTreeSet::new();
     match proof.arithmetic {
         Arithmetic::Wraps => {}
@@ -75,6 +78,17 @@ pub(crate) fn status(proof: &Certificate, program: &Program, variants: &[String]
         Scope::Capped
     };
     Ok(Status::Proved { scope, given })
+}
+
+/// Says of each proof of a claim in `Discipline::unheard` that it does not settle the claim.
+pub(crate) fn left_open(findings: &mut [Finding], program: &Program) {
+    for finding in findings {
+        let proved = finding.certificate.as_ref().map(|c| c.invariant.as_str());
+        if let Some(limit) = program.discipline.unheard.iter().find(|u| proved == Some(u.claim.as_str())) {
+            finding.severity = Severity::Info;
+            finding.message = format!("invariant `{}` is undecided: {}", limit.claim, limit.why);
+        }
+    }
 }
 
 /// What comes before the params in the reason of a claim that a search settled for every value of them.

@@ -568,6 +568,7 @@ impl Analysis {
             if inv.prove {
                 let alone = crate::Invocation { spec: None, ..inv.clone() };
                 claims::confirm(&mut module.findings, source, &alone);
+                claims::left_open(&mut module.findings, &program);
                 spec.into_iter().for_each(|spec| crate::spec_proof::tidied(&mut module.findings, spec));
                 module.claims = claims::answers(&module.findings, &program, &inv.variants);
             }

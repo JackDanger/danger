@@ -652,18 +652,18 @@ fn a_lost_wakeup_that_a_loop_of_notifies_hides_is_undecided() {
     let busy = "proc bg daemon { loop { store y = 1; } }";
     let accept = "accept c_lost_wakeup: \"the pinger tells again\";";
     let cases = [
-        ("lost", model(lost, endless, busy, ""), 2),
-        ("told", model(told, endless, busy, ""), 2),
-        ("accepted", model(told, endless, busy, accept), 0),
-        ("last", model(told, ends, busy, ""), 0),
+        ("lost", model(lost, endless, busy, ""), 2, Some(2)),
+        ("told", model(told, endless, busy, ""), 2, Some(2)),
+        ("accepted", model(told, endless, busy, accept), 0, Some(0)),
+        ("last", model(told, ends, busy, ""), 0, None),
         // A loop that waits at each turn may go on, too, as far as its text says.
-        ("turns", model(told, endless, "", ""), 2),
-        ("worker", model(queued, worker, busy, ""), 2),
+        ("turns", model(told, endless, "", ""), 2, Some(2)),
+        ("worker", model(queued, worker, busy, ""), 2, None),
         // Workers alone come to rest, and then the stall sees all.
-        ("rest", model(queued, worker, "", ""), 0),
-        ("rest_lost", model(early, worker, "", ""), 1),
+        ("rest", model(queued, worker, "", ""), 0, None),
+        ("rest_lost", model(early, worker, "", ""), 1, Some(1)),
     ];
-    for (name, source, check) in cases {
+    for (name, source, check, prove) in cases {
         let file = scratch(&format!("notifies_for_ever_{name}.dg"), &source);
         let path = file.to_str().unwrap();
         let (code, text) = run(&["check", path]);
@@ -677,6 +677,15 @@ fn a_lost_wakeup_that_a_loop_of_notifies_hides_is_undecided() {
                 _ => ("pinger", "and `bg` may go on for ever"),
             };
             assert!(text.contains(&format!("`{who}` notifies it in a loop without an end, {goes}")), "{name}: {text}");
+        }
+        // None: what is left to prove there is no matter of this test.
+        let Some(prove) = prove else { continue };
+        for more in [&["--fresh"][..], &[], &["--check"], &["--only", "c_lost_wakeup"]] {
+            // A claim that a run breaks has no saved proof to check.
+            let prove = if more == ["--check"] && prove == 1 { 2 } else { prove };
+            let (code, text) = run(&[&["prove", path], more].concat());
+            assert_eq!(code, prove, "{name} {more:?}: {text}");
+            assert!(!text.contains("`c_lost_wakeup`: proved") && !text.contains("`c_lost_wakeup` is proved"), "{name} {more:?}: {text}");
         }
     }
 }
