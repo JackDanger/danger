@@ -5418,7 +5418,7 @@ impl<'w> Eval<'w> {
                 let fewer_side = self.terms.cmp("bvule", a_len, b_len);
                 let added = self.terms.ite(fewer_side, a_len, b_len);
                 let next_len = self.terms.bin("bvadd", len, added);
-                let overflow = self.terms.cmp("bvule", next_len, len);
+                let overflow = self.terms.cmp("bvult", next_len, len);
                 self.site(overflow, line, Kind::Overflow);
                 let (pattern, body) = match &*closure.kind {
                     // `closure` is the argument the `.map(..)` took, and the reader takes both
@@ -5523,7 +5523,7 @@ impl<'w> Eval<'w> {
             ("extend_from_slice", [src]) => {
                 let (added_len, added_words, words) = self.slice_of(src, &mut elem, words, line)?;
                 let next_len = self.terms.bin("bvadd", len, added_len);
-                let overflow = self.terms.cmp("bvule", next_len, len);
+                let overflow = self.terms.cmp("bvult", next_len, len);
                 self.site(overflow, line, Kind::Overflow);
                 // The added words stand where the source laid them from its own first: what the
                 // slice reads at `i` from the length that held on is the source at `i - len`.

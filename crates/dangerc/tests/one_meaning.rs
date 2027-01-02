@@ -178,6 +178,8 @@ fn lengths_ranges_and_casts_are_those_of_rust() {
         ("let v: Vec<u64> = Vec::with_capacity(1 << 60); x", "s < 3", "panic"),
         ("let mut v: Vec<u8> = Vec::new(); v.reserve(usize::MAX); x", "s < 3", "panic"),
         ("let mut v = vec![0u8]; v.resize(usize::MAX, 0); x", "s < 3", "panic"),
+        ("let w: Vec<u8> = Vec::new(); let mut v: Vec<u8> = vec![x, 7]; v.extend_from_slice(&w); v[1]", "s != 7", "c0"),
+        ("let w: Vec<u8> = Vec::new(); let mut v: Vec<u8> = vec![x, 7]; v.extend_from_slice(&w); v[2]", "s < 3", "panic"),
         ("x.trailing_zeros() as u8", "s != 8", "c0"),
         ("(x as i16).trailing_zeros() as u8", "s != 16", "c0"),
     ] {
@@ -193,6 +195,7 @@ fn lengths_ranges_and_casts_are_those_of_rust() {
         ("let mut v: Vec<[u8; 200]> = Vec::with_capacity(2); v.push([x; 200]); v.push([x; 200]); v[1][2] = 9; v[0][2] = 8; v[1][2]", "s == 0 || s == 9"),
         ("let mut v: Vec<[u8; 200]> = Vec::with_capacity(2); v.push([x; 200]); v.push([x; 200]); v[1][2] = 9; v[1][4]", "s < 3"),
         ("let mut v: Vec<u64> = Vec::with_capacity(3); v.reserve(4); v.len() as u8", "s == 0"),
+        ("let w: Vec<u8> = Vec::new(); let mut v: Vec<u8> = vec![x, 7]; v.extend_from_slice(&w); v.len() as u8", "s == 0 || s == 2"),
         ("x.trailing_zeros() as u8", "s == 0 || s == 1 || s == 8"),
         ("let mut v = [x, 5]; let i: usize = 1; v[i] += i as u8; v[1]", "s == 0 || s == 6"),
     ] {
