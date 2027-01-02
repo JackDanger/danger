@@ -1075,7 +1075,15 @@ fn make_plan(
             root_unwinds.insert(root_path, has_attr);
         }
     }
-    let alone: Vec<LazyAlone> = prepared.alone.into_iter().filter_map(LazyAlone::from_alone).collect();
+    let alone: Vec<LazyAlone> = prepared
+        .alone
+        .into_iter()
+        .map(|mut a| {
+            a.is_direct = direct_manifest_dirs.contains_key(&a.unit);
+            a
+        })
+        .filter_map(LazyAlone::from_alone)
+        .collect();
 
     let release = if request.release { "-release" } else { "" };
     let daemon_output = if request.lib {
@@ -1966,5 +1974,62 @@ mod tests {
         let out = fs::read_to_string(units.join("pkg/src/lib.rs")).unwrap();
         let _ = fs::remove_dir_all(&root);
         assert!(out.starts_with("#![panic(unwind)] "), "lost unwind marker in restage_again: {out:?}");
+    }
+
+    #[test]
+    fn unwind_all_direct_unit_restages_submodule_edits() {
+        let root = std::env::temp_dir().join(format!("danger-fast-uw-sub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let stage_dir = root.join("stage");
+        let units = stage_dir.join("units");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(units.join("pkg/src")).unwrap();
+        let root_file = ws.join("src/main.rs");
+        let helper_file = ws.join("src/helper.rs");
+        fs::write(&root_file, "mod helper;\nfn main() { let _ = helper::v(); }\n").unwrap();
+        fs::write(&helper_file, "pub fn v() -> i32 { 2 }\n").unwrap();
+        fs::write(units.join("pkg/src/main.rs"), "#![panic(unwind)] mod helper;\nfn main() { let _ = helper::v(); }\n").unwrap();
+        fs::write(units.join("pkg/src/helper.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+        let direct_manifest_dirs: HashMap<String, PathBuf> = HashMap::new();
+        let mut raw_alone = sample_alone("pkg", units.join("pkg"), ws.clone(), true, Linked::default());
+        raw_alone.root = PathBuf::from("src/main.rs");
+        raw_alone.is_direct = direct_manifest_dirs.contains_key(&raw_alone.unit);
+        assert!(!raw_alone.is_direct);
+
+        let mut origins = HashMap::new();
+        origins.insert("pkg".to_string(), ws.clone());
+        let plan = FastPlan {
+            reusable: true,
+            scripts: root.join("scripts.json"),
+            said: Said::default(),
+            program: "pkg".to_string(),
+            daemon_output: root.join("out.bin"),
+            stage_dir: stage_dir.clone(),
+            rattle_path: root.join("rattle"),
+            rattle_stamp: FileStamp::of(&root_file).unwrap(),
+            stdlib_key: "std".to_string(),
+            panics: crate::cargo::panic::Panics::UnwindAll,
+            root_unwinds: BTreeMap::from([(root_file.clone(), false)]),
+            watched_files: Vec::new(),
+            local_dirs: vec![ws.clone()],
+            local: Listing::default(),
+            resource_dirs: Vec::new(),
+            resources: Listing::default(),
+            origins,
+            alone: vec![LazyAlone::from_alone(raw_alone).unwrap()],
+            macro_sources: Inputs::default(),
+            names: BTreeMap::new(),
+            user_specs: Vec::new(),
+            extra_options: Vec::new(),
+        };
+        let mut staged = HashSet::new();
+        assert!(restage(&plan, &helper_file, false, &mut staged).is_some());
+        assert_eq!(
+            fs::read_to_string(units.join("pkg/src/helper.rs")).unwrap(),
+            "pub fn v() -> i32 { 2 }\n"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

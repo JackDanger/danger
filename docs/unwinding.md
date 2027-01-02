@@ -767,10 +767,10 @@ today. What changes is that the result can be `Err`.
   the guard's code is today's.
 
 **The flag exists only in a program that has an unwind crate.** Within one program the layout
-is shared by both flavors, since an abort crate and an unwind crate may share a `Mutex`. Unwind
-programs are built only by the LLVM backend, which compiles the whole program, so the layout is
-chosen per program. A program with no unwind crate keeps today's `Mutex<T>`, byte for byte and
-instruction for instruction. In an unwind program the flag fits in the padding after the futex
+is shared by both flavors, since an abort crate and an unwind crate may share a `Mutex`. The
+poison flag is selected via `cfg(panic = "unwind")` across both the LLVM backend and Rattle's
+native x86-64/ARM64 backends, so the layout is chosen per build for the whole program. A program
+with no unwind crate keeps today's `Mutex<T>`, byte for byte and instruction for instruction. In an unwind program the flag fits in the padding after the futex
 word when `T` is aligned to 8 bytes, and otherwise `Mutex<T>` grows by up to 4 bytes there,
 which `rustc`'s `Mutex<T>` pays too.
 

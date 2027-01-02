@@ -700,7 +700,7 @@ impl Build<'_> {
                 }
             }
         }
-        let panic = if self.unwinds() && !library { " --panic-unwind" } else { "" };
+        let panic = if self.unwinds() { " --panic-unwind" } else { "" };
         script += &if self.verdict {
             format!("bash \"$dir/rattle-verdict.sh\" --crate-name {name}{crate_dir_flag}{level}{machine_flag}{release}{panic}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n")
         } else {

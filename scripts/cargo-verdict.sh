@@ -170,17 +170,17 @@ in_kit() { env -C "$kit/src" "$rattle" "$@"; }
 
 proved_crates=()
 trusted_boundary=()
-dep_bodies=("${base_bodies[@]}")
-dep_theorems=("${base_theorems[@]}")
+dep_bodies=(${base_bodies[@]+"${base_bodies[@]}"})
+dep_theorems=(${base_theorems[@]+"${base_theorems[@]}"})
 started=$SECONDS
 
 for i in "${!names[@]}"; do
   name=${names[$i]} root=${roots[$i]}
-  interfaces=("${base_interfaces[@]}")
-  contracts=("${base_contracts[@]}")
+  interfaces=(${base_interfaces[@]+"${base_interfaces[@]}"})
+  contracts=(${base_contracts[@]+"${base_contracts[@]}"})
   if [ "${below[$i]}" != - ]; then
     IFS=, read -r -a deps <<< "${below[$i]}"
-    for dep in "${deps[@]}"; do
+    for dep in ${deps[@]+"${deps[@]}"}; do
       interfaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc")
       if [ -f "$out/$dep.contracts" ]; then
         contracts+=(--contracts "$out/$dep.contracts")
@@ -188,22 +188,22 @@ for i in "${!names[@]}"; do
     done
   fi
   if [ "$i" -lt "$last" ]; then
-    in_kit interface --crate-name "$name" "${options[@]}" --library-crates "$crate_list" \
-      --output "$out/$name.rti" --codegen-output "$out/$name.rtc" "${interfaces[@]}" "$root"
-    in_kit bodies --crate-name "$name" "${options[@]}" --threads 1 \
-      --output "$out/$name.rtb" --export-output "$out/$name.rtg" "${interfaces[@]}" "$root"
+    in_kit interface --crate-name "$name" ${options[@]+"${options[@]}"} --library-crates "$crate_list" \
+      --output "$out/$name.rti" --codegen-output "$out/$name.rtc" ${interfaces[@]+"${interfaces[@]}"} "$root"
+    in_kit bodies --crate-name "$name" ${options[@]+"${options[@]}"} --threads 1 \
+      --output "$out/$name.rtb" --export-output "$out/$name.rtg" ${interfaces[@]+"${interfaces[@]}"} "$root"
     dep_bodies+=(--bodies "$out/$name.rtb")
     proof_status=0
     proof_log="$out/$name.contracts.log"
-    in_kit contracts --crate-name "$name" "${options[@]}" --output "$out/$name.contracts" --threads 8 \
-      --logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic" \
-      "${interfaces[@]}" "${contracts[@]}" --antt "Lib.antt=$out/Lib.antt" --untracked "$root" \
+    in_kit contracts --crate-name "$name" ${options[@]+"${options[@]}"} --output "$out/$name.contracts" --threads 8 \
+      --logic-hashes "$kit/bazel/logic.hashes" ${theorem_logic[@]+"${theorem_logic[@]}"} --checked-logic "$kit/bazel/checked_logic" \
+      ${interfaces[@]+"${interfaces[@]}"} ${contracts[@]+"${contracts[@]}"} --antt "Lib.antt=$out/Lib.antt" --untracked "$root" \
       > "$proof_log" 2>&1 || proof_status=$?
     if [ "$proof_status" -eq 0 ]; then
       proof_log="$out/$name.theorem.log"
-      in_kit theorem --crate-name "$name" "${options[@]}" --output "$out/$name.theorem" --threads 8 \
-        --logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic" \
-        "${interfaces[@]}" "${contracts[@]}" --contracts "$out/$name.contracts" \
+      in_kit theorem --crate-name "$name" ${options[@]+"${options[@]}"} --output "$out/$name.theorem" --threads 8 \
+        --logic-hashes "$kit/bazel/logic.hashes" ${theorem_logic[@]+"${theorem_logic[@]}"} --checked-logic "$kit/bazel/checked_logic" \
+        ${interfaces[@]+"${interfaces[@]}"} ${contracts[@]+"${contracts[@]}"} --contracts "$out/$name.contracts" \
         --antt "Lib.antt=$out/Lib.antt" --untracked "$root" \
         > "$proof_log" 2>&1 || proof_status=$?
     else
@@ -227,12 +227,12 @@ for i in "${!names[@]}"; do
     fi
   else
     # Root crate: MUST prove cleanly — never bypassed by --trust-deps.
-    in_kit bodies --crate-name "$name" "${options[@]}" --threads 1 \
-      --output "$out/$name.rtb" --export-output "$out/$name.rtg" "${interfaces[@]}" "$root"
+    in_kit bodies --crate-name "$name" ${options[@]+"${options[@]}"} --threads 1 \
+      --output "$out/$name.rtb" --export-output "$out/$name.rtg" ${interfaces[@]+"${interfaces[@]}"} "$root"
     dep_bodies+=(--bodies "$out/$name.rtb")
-    if ! in_kit theorem --crate-name "$name" "${options[@]}" --output "$out/$name.theorem" --threads 12 \
-      --logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic" \
-      "${interfaces[@]}" "${contracts[@]}" --antt "Lib.antt=$out/Lib.antt" --untracked "$root"; then
+    if ! in_kit theorem --crate-name "$name" ${options[@]+"${options[@]}"} --output "$out/$name.theorem" --threads 12 \
+      --logic-hashes "$kit/bazel/logic.hashes" ${theorem_logic[@]+"${theorem_logic[@]}"} --checked-logic "$kit/bazel/checked_logic" \
+      ${interfaces[@]+"${interfaces[@]}"} ${contracts[@]+"${contracts[@]}"} --antt "Lib.antt=$out/Lib.antt" --untracked "$root"; then
       echo "cargo-verdict: root crate \`$name\` failed its antt safety proof." >&2
       exit 1
     fi
@@ -244,7 +244,7 @@ done
 # A link verdict checks MIR types and initial values. Without it, follow
 # Rattle's standalone library pipeline and check the theorems explicitly.
 if [ -n "$check" ] || [ "${#trusted_boundary[@]}" -gt 0 ]; then
-  all_contracts=("${base_contracts[@]}")
+  all_contracts=(${base_contracts[@]+"${base_contracts[@]}"})
   for name in "${names[@]}"; do
     is_proved=
     for p in ${proved_crates[@]+"${proved_crates[@]}"}; do
@@ -252,8 +252,8 @@ if [ -n "$check" ] || [ "${#trusted_boundary[@]}" -gt 0 ]; then
     done
     if [[ -n $is_proved ]]; then
       in_kit typing --crate-name "$name" ${unwinds:+--panic unwind} --output "$out/$name.typed" --threads 8 \
-        --logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic" \
-        "${all_contracts[@]}" "$out/$name.theorem" || {
+        --logic-hashes "$kit/bazel/logic.hashes" ${theorem_logic[@]+"${theorem_logic[@]}"} --checked-logic "$kit/bazel/checked_logic" \
+        ${all_contracts[@]+"${all_contracts[@]}"} "$out/$name.theorem" || {
           echo "cargo-verdict: MIR typing or static initialization failed for $name." >&2
           exit 1
         }
@@ -266,7 +266,7 @@ fi
 
 proved=$((SECONDS - started))
 proved_list="core, os, access, global, alloc, heap, std"
-for crate in "${proved_crates[@]}"; do proved_list+=", $crate"; done
+for crate in ${proved_crates[@]+"${proved_crates[@]}"}; do proved_list+=", $crate"; done
 boundary_list=none
 if [ "${#trusted_boundary[@]}" -gt 0 ]; then
   boundary_list=$(IFS=,; echo "${trusted_boundary[*]}")
@@ -293,15 +293,15 @@ if [ "${#trusted_boundary[@]}" -eq 0 ]; then
     llvm) llvm=1 ;;
     *) echo "$usage" >&2; exit 2 ;;
   esac
-  in_kit verdict --crate-name "$program" "${options[@]}" --output "$out/verdict" --threads 12 \
-    --logic-hashes "$kit/bazel/linux_logic.hashes" "${verdict_logic[@]}" --checked-logic "$kit/bazel/checked_linux_logic" \
-    "${level[@]}" ${llvm:+--mir} --no-fallback "${dep_bodies[@]}" "${dep_theorems[@]}"
+  in_kit verdict --crate-name "$program" ${options[@]+"${options[@]}"} --output "$out/verdict" --threads 12 \
+    --logic-hashes "$kit/bazel/linux_logic.hashes" ${verdict_logic[@]+"${verdict_logic[@]}"} --checked-logic "$kit/bazel/checked_linux_logic" \
+    ${level[@]+"${level[@]}"} ${llvm:+--mir} --no-fallback ${dep_bodies[@]+"${dep_bodies[@]}"} ${dep_theorems[@]+"${dep_theorems[@]}"}
   proved=$((SECONDS - started))
   if [ -z "$llvm" ]; then
     if [ "$target" = aarch64 ]; then
       danger_bin=${DANGER:-$(command -v danger || true)}
       [ -n "$danger_bin" ] || { echo "cargo-verdict: AArch64 post-link validation requires danger on PATH (or DANGER set)" >&2; exit 1; }
-      if ! val_json=$("$danger_bin" validate-arm64 "$out/verdict" --allow-traps --json); then
+      if ! val_json=$("$danger_bin" validate-arm64 "$out/verdict" --allow-traps --allow-rattle-long-jump --json); then
         echo "cargo-verdict: AArch64 post-link validation failed for $program" >&2
         printf '%s\n' "$val_json" >&2
         exit 1
@@ -325,8 +325,8 @@ if [ "${#trusted_boundary[@]}" -eq 0 ]; then
       IFS=, read -r -a deps <<< "${below[$i]}"
       for dep in "${deps[@]}"; do all_ifaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc"); done
     fi
-    in_kit mir --crate-name "$name" "${options[@]}" --library-crates "$crate_list" \
-      --output "$out/$name.rtm" "${all_ifaces[@]}" "$root"
+    in_kit mir --crate-name "$name" ${options[@]+"${options[@]}"} --library-crates "$crate_list" \
+      --output "$out/$name.rtm" ${all_ifaces[@]+"${all_ifaces[@]}"} "$root"
     references+=(--references "$out/$name.rtm.references")
   done
   machine_args=()
@@ -353,7 +353,7 @@ if [ "${#trusted_boundary[@]}" -eq 0 ]; then
     fi
     danger_bin=${DANGER:-$(command -v danger || true)}
     [ -n "$danger_bin" ] || { echo "cargo-verdict: AArch64 post-link validation requires danger on PATH (or DANGER set)" >&2; exit 1; }
-    val_args=()
+    val_args=(--allow-rattle-runtime)
     [ "$machine" = acquire-release ] || val_args+=(--weak)
     [ ! -f "$out/$program.ll" ] || val_args+=(--mir-expectations "$out/$program.ll")
     if val_json=$("$danger_bin" validate-arm64 "$out/$program" ${relink_args[@]+"${relink_args[@]}"} ${val_args[@]+"${val_args[@]}"} --json); then
@@ -450,8 +450,8 @@ case $backend in
         IFS=, read -r -a deps <<< "${below[$i]}"
         for dep in "${deps[@]}"; do all_ifaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc"); done
       fi
-      in_kit mir --crate-name "$name" "${options[@]}" --library-crates "$crate_list" \
-        --output "$out/$name.rtm" "${all_ifaces[@]}" "$root"
+      in_kit mir --crate-name "$name" ${options[@]+"${options[@]}"} --library-crates "$crate_list" \
+        --output "$out/$name.rtm" ${all_ifaces[@]+"${all_ifaces[@]}"} "$root"
       mirs+=("$out/$name.rtm")
     done
     MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} CLANG=$clang \

@@ -1428,7 +1428,8 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
             project_root: direct.project_root.as_deref(),
             crate_name: &direct.crate_name,
             danger_model: false,
-            unwinds: false,
+            unwinds: std::fs::read_to_string(&direct.source)
+                .is_ok_and(|text| cargo::panic::has_attribute(&text)),
             edition: invocation.edition.as_deref().unwrap_or("2021"),
             variants: &invocation.variants,
             model: None,

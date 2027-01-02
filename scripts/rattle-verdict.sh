@@ -76,7 +76,6 @@ done
 [ ${#positional[@]} -eq 2 ] || { echo "$usage" >&2; exit 2; }
 if [[ -n $check ]]; then
   [[ -z $target_cpu ]] || { echo "--lib does not generate machine code. Omit --target-cpu." >&2; exit 2; }
-  [[ -z $unwinds ]] || { echo "--panic-unwind is for whole programs, not --lib" >&2; exit 2; }
   [[ -z $crate_dir || -d $crate_dir ]] || { echo "No crate directory at $crate_dir." >&2; exit 2; }
 fi
 [ -z "$llvm" ] || [ -z "$unwinds" ] || { echo "--panic-unwind verdicts are supported on Rattle native backends (omit --llvm, or pass --unproved)" >&2; exit 2; }
@@ -89,7 +88,7 @@ case $target in
 esac
 
 if [ -z "${RATTLE_VERDICT_SCOPED:-}" ]; then
-  exec env RATTLE_VERDICT_SCOPED=1 "${DANGER_LIMIT:-timeout}" 10m bash "$0" "${arguments[@]}"
+  exec env RATTLE_VERDICT_SCOPED=1 "${DANGER_LIMIT:-timeout}" 10m bash "$0" ${arguments[@]+"${arguments[@]}"}
 fi
 
 abs_path() {
@@ -115,7 +114,7 @@ source_file=$(realpath "${positional[0]}") output=$(abs_path "${positional[1]}")
 name=${crate_name:-$(basename "$source_file")}
 name=${name%.*}
 default_kit=current
-[[ " ${options_in[*]} " == *" release "* ]] && default_kit=current-release
+[[ " ${options_in[*]:-} " == *" release "* ]] && default_kit=current-release
 [ -z "$unwinds" ] || default_kit=$default_kit-unwind
 fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
 kit=${RATTLE_PROOFS:-${RATTLE_PROOFS_ROOT:-$fork_root/proofs}/$default_kit}
@@ -136,7 +135,7 @@ fi
 case "$source_file" in
   *.rs) options+=(--edition "$name/$edition") ;;
 esac
-for option in "${options_in[@]}"; do
+for option in ${options_in[@]+"${options_in[@]}"}; do
   case $option in
     release) options+=(--no-debug-assertions "$name") ;;
     feature=*) options+=(--feature "$name/${option#feature=}") ;;
@@ -188,7 +187,7 @@ fi
 interfaces=() contracts=() bodies=() theorems=() all_interfaces=()
 if [ "$core_only_kit" -eq 1 ]; then
   interfaces=(--interface "$kit/library/core/core.rti" --codegen-interface "$kit/library/core/core.rtc")
-  all_interfaces=("${interfaces[@]}")
+  all_interfaces=(${interfaces[@]+"${interfaces[@]}"})
   contracts=(--contracts "$kit/library/core/core.contracts")
   bodies=(--bodies "$kit/library/core/core.rtb")
 else
@@ -206,23 +205,23 @@ export GLIBC_TUNABLES=glibc.malloc.top_pad=67108864:glibc.malloc.hugetlb=1:glibc
 in_kit() { env -C "$kit/src" "$rattle" "$@"; }
 
 started=$SECONDS
-logic=(--logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic")
+logic=(--logic-hashes "$kit/bazel/logic.hashes" ${theorem_logic[@]+"${theorem_logic[@]}"} --checked-logic "$kit/bazel/checked_logic")
 own=()
 if [[ -n $check ]]; then
   if (( ! has_specs )); then spec_args+=(--antt "Lib.antt=$work/Lib.antt"); fi
-  in_kit contracts --crate-name "$name" "${options[@]}" --output "$work/$name.contracts" --threads 8 \
-    "${logic[@]}" "${interfaces[@]}" "${contracts[@]}" "${spec_args[@]}" --untracked "$source_file"
+  in_kit contracts --crate-name "$name" ${options[@]+"${options[@]}"} --output "$work/$name.contracts" --threads 8 \
+    "${logic[@]}" ${interfaces[@]+"${interfaces[@]}"} ${contracts[@]+"${contracts[@]}"} ${spec_args[@]+"${spec_args[@]}"} --untracked "$source_file"
   own=(--contracts "$work/$name.contracts")
 else
-  in_kit bodies --crate-name "$name" "${options[@]}" --threads 1 --output "$work/$name.rtb" \
-    --export-output "$work/$name.rtg" "${interfaces[@]}" "$source_file"
+  in_kit bodies --crate-name "$name" ${options[@]+"${options[@]}"} --threads 1 --output "$work/$name.rtb" \
+    --export-output "$work/$name.rtg" ${interfaces[@]+"${interfaces[@]}"} "$source_file"
 fi
-in_kit theorem --crate-name "$name" "${options[@]}" --output "$work/theorem" --threads 12 \
-  "${logic[@]}" "${interfaces[@]}" "${contracts[@]}" "${own[@]}" "${antt_args[@]}" --untracked "$source_file"
+in_kit theorem --crate-name "$name" ${options[@]+"${options[@]}"} --output "$work/theorem" --threads 12 \
+  "${logic[@]}" ${interfaces[@]+"${interfaces[@]}"} ${contracts[@]+"${contracts[@]}"} ${own[@]+"${own[@]}"} ${antt_args[@]+"${antt_args[@]}"} --untracked "$source_file"
 if [[ -n $check ]]; then
   # No link step will check the theorem's MIR and initializers for us.
   in_kit typing --crate-name "$name" ${unwinds:+--panic unwind} --output "$work/$name.typed" --threads 8 \
-    "${logic[@]}" "${contracts[@]}" "$work/theorem"
+    "${logic[@]}" ${contracts[@]+"${contracts[@]}"} "$work/theorem"
   printf 'compiled\n' > "$output"
   echo "danger: checked $name contracts, theorem and MIR typing with kit $(basename "$kit")" >&2
   exit 0
@@ -231,23 +230,23 @@ if [ "$core_only_kit" -eq 1 ]; then
   # User crate is genuinely proved safe by the AnTT kernel (`in_kit theorem` above
   # fails closed on any unsafe/unproved code). Lower the proved MIR via Rattle's
   # native ARM64 emitter and enforce post-link validation + replayable digest.
-  in_kit mir --crate-name "$name" "${options[@]}" --library-crates core \
-    --output "$work/$name.rtm" "${interfaces[@]}" "$source_file"
+  in_kit mir --crate-name "$name" ${options[@]+"${options[@]}"} --library-crates core \
+    --output "$work/$name.rtm" ${interfaces[@]+"${interfaces[@]}"} "$source_file"
   arm64_target=aarch64-linux
   [ "$(uname -s)" != Darwin ] || arm64_target=arm64-macos
-  in_kit arm64-link --crate-name "$name" --target "$arm64_target" "${level[@]}" ${unwinds:+--panic unwind} --unproved \
+  in_kit arm64-link --crate-name "$name" --target "$arm64_target" ${level[@]+"${level[@]}"} ${unwinds:+--panic unwind} --unproved \
     --output "$work/verdict" "$kit/library/core/core.rtm" "$work/$name.rtm"
 else
-  in_kit verdict --crate-name "$name" "${options[@]}" --output "$work/verdict" --threads 12 \
-    --logic-hashes "$kit/bazel/linux_logic.hashes" "${verdict_logic[@]}" --checked-logic "$kit/bazel/checked_linux_logic" \
-    "${level[@]}" ${llvm:+--mir} --no-fallback "${bodies[@]}" --bodies "$work/$name.rtb" "${theorems[@]}" "$work/theorem"
+  in_kit verdict --crate-name "$name" ${options[@]+"${options[@]}"} --output "$work/verdict" --threads 12 \
+    --logic-hashes "$kit/bazel/linux_logic.hashes" ${verdict_logic[@]+"${verdict_logic[@]}"} --checked-logic "$kit/bazel/checked_linux_logic" \
+    ${level[@]+"${level[@]}"} ${llvm:+--mir} --no-fallback ${bodies[@]+"${bodies[@]}"} --bodies "$work/$name.rtb" ${theorems[@]+"${theorems[@]}"} "$work/theorem"
 fi
 proved=$((SECONDS - started))
 if [ -z "$llvm" ]; then
   danger_bin=${DANGER:-$(command -v danger || true)}
   if [ "$target" = aarch64 ]; then
     [ -n "$danger_bin" ] || { echo "rattle-verdict: AArch64 post-link validation requires danger on PATH (or DANGER set)" >&2; exit 1; }
-    if ! val_json=$("$danger_bin" validate-arm64 "$work/verdict" --allow-traps --json); then
+    if ! val_json=$("$danger_bin" validate-arm64 "$work/verdict" --allow-traps --allow-rattle-long-jump --json); then
       echo "rattle-verdict: AArch64 post-link validation failed for $name" >&2
       printf '%s\n' "$val_json" >&2
       exit 1
@@ -275,8 +274,8 @@ fi
 sha256=$(hash256 "$work/verdict")
 records=${RATTLE_VERDICTS:-$fork_root/verdicts}
 crate_list=$(IFS=,; echo "${crates[*]}")
-in_kit mir --crate-name "$name" "${options[@]}" --library-crates "$crate_list" --output "$work/$name.rtm" \
-  "${all_interfaces[@]}" "$source_file"
+in_kit mir --crate-name "$name" ${options[@]+"${options[@]}"} --library-crates "$crate_list" --output "$work/$name.rtm" \
+  ${all_interfaces[@]+"${all_interfaces[@]}"} "$source_file"
 references=(--references "$work/$name.rtm.references")
 for crate in "${crates[@]}"; do references+=(--references "$kit/references/$crate.rtm.references"); done
 if [ -n "${MIR_LLVM:-}" ]; then
@@ -344,7 +343,7 @@ if [ "$target" = aarch64 ]; then
   fi
   danger_bin=${DANGER:-$(command -v danger || true)}
   [ -n "$danger_bin" ] || { echo "rattle-verdict: AArch64 post-link validation requires danger on PATH (or DANGER set)" >&2; exit 1; }
-  val_args=()
+  val_args=(--allow-rattle-runtime)
   [ "$machine" = acquire-release ] || val_args+=(--weak)
   [ ! -f "$work/$name.ll" ] || val_args+=(--mir-expectations "$work/$name.ll")
   if val_json=$("$danger_bin" validate-arm64 "$work/$name" ${relink_args[@]+"${relink_args[@]}"} ${val_args[@]+"${val_args[@]}"} --json); then
@@ -366,7 +365,7 @@ if [ ! -d "$record" ]; then
   cp -- "$work/verdict" "$staging/program.mir"
   [ ! -e "$work/verdict.axioms" ] || cp -- "$work/verdict.axioms" "$staging/axioms"
   {
-    echo "program $(hash256 "$source_file") $name ${options[*]}"
+    echo "program $(hash256 "$source_file") $name ${options[*]:-}"
     echo "kit $(basename "$kit")"
     echo "verified-mir $sha256"
     if [ -e "$work/verdict.axioms" ]; then echo "axioms listed in axioms"; else echo "axioms none"; fi
