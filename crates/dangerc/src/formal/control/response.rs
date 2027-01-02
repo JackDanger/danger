@@ -30,6 +30,12 @@ const FEW: u64 = 6;
 const MOST: u64 = 10 * TRYING;
 /// The part of it that an attempt has after one that spent all of it.
 const TIRED: u64 = 8;
+/// An attempt that holds fewer sizes has this many times the work of the one that holds the most, if that succeeds, and
+/// at least [`ENOUGH`]. Of the examples, those that succeed take 1.2 times at most.
+const MORE: u64 = 2;
+const ENOUGH: u64 = 2 * TRYING;
+/// How long an attempt that is known already may take to say so.
+const KNOWN: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// What the steps count.
 #[derive(Clone, Debug)]
@@ -210,7 +216,7 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[O
     let (mut out, mut open) = (Vec::new(), super::saved::Open::new());
     let mut retry_ordered = Vec::new();
     for (property, promise) in promises {
-        match at_last(&all, property, &promise, seeds, unless_of(property), unwrapped, &proved) {
+        match at_last(&all, property, &promise, seeds, unless_of(property), (unwrapped, !check), &proved) {
             Ok(Some(found)) => {
                 record_open(&mut open, property, &found);
                 out.push(found);
@@ -226,7 +232,7 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[O
     if !retry_ordered.is_empty() && super::mail::in_order(&fair) {
         all.ordered = true;
         for (property, promise) in retry_ordered {
-            match at_last(&all, property, &promise, seeds, unless_of(property), unwrapped, &proved) {
+            match at_last(&all, property, &promise, seeds, unless_of(property), (unwrapped, !check), &proved) {
                 Ok(Some(found)) => {
                     record_open(&mut open, property, &found);
                     out.push(found);
@@ -284,7 +290,7 @@ fn each(program: &Program, property: &Property, promise: &Promise, pinned: &[Str
     Some(vec![one])
 }
 
-fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds: Option<&Seeds>, unless: Option<&[String]>, unwrapped: bool, holds: &dyn Fn(&str) -> bool) -> Result<Option<Finding>, Halt> {
+fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds: Option<&Seeds>, unless: Option<&[String]>, (unwrapped, searched): (bool, bool), holds: &dyn Fn(&str) -> bool) -> Result<Option<Finding>, Halt> {
     let (program, sure) = (all.job.program, lex("true").unwrap_or_default());
     let mine = Goal { name: &property.name, line: promise.line, expr: &sure, step: false, lemma: false, helper: false, given: false, by: None, pre_all: false };
     let goals: Vec<Goal<'_>> = all.goals.iter().filter(|g| (g.lemma || holds(g.name)) && !g.step).copied().chain([mine]).collect();
@@ -382,7 +388,104 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
     if turns.len() < 2 || all.job.shared.is_none() {
         return now(&mut all.clone());
     }
+    if searched {
+        let asked = overflows.into_iter().enumerate().filter(|(k, overflow)| *k == 0 || *overflow != Overflow::Wraps);
+        let ways: Vec<(Overflow, bool)> = asked.flat_map(|(_, overflow)| modes.iter().map(move |&lean| (overflow, lean))).collect();
+        let once = |own: &Attempts<'_, '_>, n: usize, k: usize, meter: &Meter| -> Result<Vec<Finding>, Halt> {
+            let (promises, pinned) = &turns[n];
+            promises.iter().map(|promise| shown(own, &goals, promise, pinned, ways[k], seeds, meter)).collect()
+        };
+        let rest: Vec<bool> = ways.iter().map(|(_, lean)| !lean).collect();
+        return step_by_step(all, turns.len(), &rest, &once).map(|found| found.and_then(|found| together(found, property, program)));
+    }
     super::meanwhile(&mut all.clone(), now, ahead)
+}
+
+/// What the attempt at one turn in one way finds, by their numbers.
+type Once<'f, 't, 'j, O> = &'f (dyn Fn(&Attempts<'t, 'j>, usize, usize, &Meter) -> Result<O, Halt> + Sync);
+
+/// The first way that succeeds at turn `n`, with a meter for each. `rest` says of each way whether it seldom finds
+/// anything after one that spent all of its work. What the ways before those of `ways` came to is `tired`.
+fn any_way<'t, 'j, O>(all: &Attempts<'t, 'j>, n: usize, rest: &[bool], (ways, mut tired): (std::ops::Range<usize>, bool), meters: &[Meter], once: Once<'_, 't, 'j, O>) -> Result<Option<usize>, Halt> {
+    for k in ways {
+        if tired && rest[k] {
+            meters[k].lower(super::solver::scale(MOST / TIRED));
+        }
+        match once(all, n, k, &meters[k]) {
+            Ok(_) => return Ok(Some(k)),
+            Err(Halt::Failed(_)) => {}
+            Err(Halt::Work) => tired = true,
+            Err(halt) => return Err(halt),
+        }
+    }
+    if tired { Err(Halt::Work) } else { Ok(None) }
+}
+
+/// Tries each of `turns` for a proof that is to be saved, and says what the best of them found. The first asks the most
+/// and mostly fails. The second asks the least, and if its first way succeeds, that tells how much work is enough for the
+/// others. So both begin at once, and the limit of the first comes down as soon as that is known. Which of them is done
+/// sooner changes nothing: what goes beyond that limit does not count even if it found a proof.
+fn step_by_step<'t, 'j, O: Send>(all: &Attempts<'t, 'j>, turns: usize, rest: &[bool], once: Once<'_, 't, 'j, O>) -> Result<Option<O>, Halt> {
+    let scale = super::solver::scale;
+    let aside = all.guard.mute();
+    let (guard, unwanted) = aside.unless();
+    let ways = 0..rest.len();
+    let first: Vec<Meter> = rest.iter().map(|_| Meter::new(scale(MOST), aside)).collect();
+    let (tell, told) = std::sync::mpsc::channel::<()>();
+    let (broad, (best, spent)) = super::both(
+        || {
+            // Where the second turn is known already, this one begins with the limit that it gives, and so is known too.
+            let _ = told.recv_timeout(KNOWN);
+            let found = any_way(&Attempts { guard: aside, ..all.clone() }, 0, rest, (ways.clone(), false), &first, once)?;
+            let Some(k) = found else { return Ok(None) };
+            if first[..=k].iter().any(|m| m.spent() > scale(ENOUGH)) {
+                // It ends with an error once the limit is known, whatever that came to.
+                let _ = told.recv();
+            }
+            if !first[..=k].iter().all(Meter::is_within) {
+                return Err(Halt::Work);
+            }
+            unwanted.raise();
+            Ok(Some(k))
+        },
+        || {
+            let own = Attempts { guard, ..all.clone() };
+            let meters = |most: u64| -> Vec<Meter> { rest.iter().map(|_| Meter::new(most, guard)).collect() };
+            let second = meters(scale(MOST));
+            let easiest = any_way(&own, 1, rest, (0..1, false), &second, once);
+            let quick = matches!(easiest, Ok(Some(_)));
+            let most = if quick { (second[0].spent() * MORE).clamp(scale(ENOUGH), scale(MOST)) } else { scale(MOST) };
+            first.iter().for_each(|m| m.lower(most));
+            drop(tell);
+            let least = if quick {
+                0
+            } else {
+                match any_way(&own, 1, rest, (1..rest.len(), matches!(easiest, Err(Halt::Work))), &second, once) {
+                    Ok(Some(k)) => k,
+                    later => return (None, matches!(later, Err(Halt::Work))),
+                }
+            };
+            for n in 2..turns {
+                for k in ways.clone() {
+                    match once(&own, n, k, &Meter::new(most, guard)) {
+                        Ok(_) => return (Some((n, k, most)), false),
+                        Err(Halt::Failed(_)) => {}
+                        Err(_) => return (Some((1, least, scale(MOST))), false),
+                    }
+                }
+            }
+            (Some((1, least, scale(MOST))), false)
+        },
+    );
+    // What is found aside leaves no notes. Asked again it is known, and does.
+    let again = |n: usize, k: usize, most: u64| once(all, n, k, &Meter::new(most, all.guard)).map(Some);
+    match (broad, best) {
+        (Ok(Some(k)), _) => again(0, k, scale(MOST)),
+        (Ok(None) | Err(Halt::Work), Some((n, k, most))) => again(n, k, most),
+        (Ok(None), None) if !spent => Ok(None),
+        (Ok(None) | Err(Halt::Work), None) => Err(Halt::Work),
+        (Err(halt), _) => Err(halt),
+    }
 }
 
 /// What proves the last of `goals`, a promise. A claim that does not hold on its own steps says

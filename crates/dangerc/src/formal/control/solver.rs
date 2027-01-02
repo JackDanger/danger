@@ -45,9 +45,10 @@ const RUN: [(&str, u64); 3] = [("(check-sat)", 300_000), (INTEGERS, 1_000_000), 
 /// multiples of a free number. With a small number in its place the same is easy to find. They have twice the work
 /// that they have elsewhere, since what they settle here with a little more, the others give up on.
 const DIVIDING: [(&str, u64); 4] = [(INTEGERS, 2_000_000), (PINNED, 2_000_000), (FLAT, 1_000_000), (FLAT_SMT, 3_000_000)];
-/// The same where a proof is looked for. Most such questions have a counterexample, which the plain solver finds in the
-/// time that the integers take to say so, and what stays open is asked once more with twice the work of [`DIVIDING`].
-const BRISK: [(&str, u64); 3] = [(INTEGERS, 10_000), (PINNED, 10_000), (FLAT, 1_000_000)];
+/// The same where a proof is looked for. Most such questions have a counterexample, mostly one where every divisor is 4:
+/// such a division takes no circuit, so its bits say so in a tenth of the time that a free divisor takes. What stays
+/// open is asked once more with twice the work of [`DIVIDING`].
+const BRISK: [(&str, u64); 3] = [(INTEGERS, 10_000), (BY_FOUR, 300_000), (FLAT, 1_000_000)];
 /// Every work limit of a proof, times [`scale`]: `DANGER_PROVE_WORK` is the work of one claim that
 /// reads only params, [`DEFAULT_WORK`] unless it is set, and every other limit grows with it. Each
 /// limit counts z3's own units, so a verdict does not depend on how busy the machine is.
@@ -238,7 +239,7 @@ fn dump(script: &str, tried: &[(&str, u64)], outcome: &str) {
     let last = tried.last().map_or("(check-sat)", |t| t.0);
     let last = match last {
         FLAT => "(check-sat)",
-        INTEGERS | FLAT_SMT | PINNED => SMT,
+        INTEGERS | FLAT_SMT | PINNED | BY_FOUR => SMT,
         last => last,
     };
     let most = tried.last().map_or(0, |t| t.1);
@@ -346,6 +347,8 @@ const INTEGERS: &str = "integers";
 const FLAT: &str = "flat";
 const FLAT_SMT: &str = "flat smt";
 const PINNED: &str = "divisors pinned";
+/// Every divisor is 4, and the words are turned into bits.
+const BY_FOUR: &str = "divisors four";
 const OWN: &str = "own";
 /// The most work on a question without z3, about 20 ms, since what takes longer seldom ends, and how
 /// much of it counts as one unit of z3's.
@@ -407,7 +410,7 @@ impl std::fmt::Display for Halt {
 /// Workers charge it in any order. The total they need does not depend on that order, and any
 /// total above the limit halts, so whether an attempt halts does not depend on it either.
 pub struct Meter {
-    limit: u64,
+    limit: AtomicU64,
     spent: AtomicU64,
     guard: Guard,
     /// What the attempt's costly questions needed so far.
@@ -484,7 +487,21 @@ impl Guard {
 
 impl Meter {
     pub fn new(limit: u64, guard: impl Into<Guard>) -> Self {
-        Meter { limit, spent: AtomicU64::new(0), guard: guard.into(), notes: Mutex::default(), unnoted: AtomicBool::new(false) }
+        Meter { limit: AtomicU64::new(limit), spent: AtomicU64::new(0), guard: guard.into(), notes: Mutex::default(), unnoted: AtomicBool::new(false) }
+    }
+
+    /// Brings the limit down to `most`. What was spent beyond it counts as too much, whenever that was.
+    pub fn lower(&self, most: u64) {
+        self.limit.fetch_min(most, Relaxed);
+    }
+
+    pub fn limit(&self) -> u64 {
+        self.limit.load(Relaxed)
+    }
+
+    /// Whether everything that was spent is within the limit as it is now.
+    pub fn is_within(&self) -> bool {
+        self.spent.load(Relaxed) <= self.limit.load(Relaxed)
     }
 
     pub fn note(&self, note: trail::Note) {
@@ -526,7 +543,7 @@ impl Meter {
     /// none is.
     pub fn aside(&self) -> Option<(Self, &'static Unwanted)> {
         let (guard, unwanted) = self.guard.filed.then(|| self.guard.unless())?;
-        Some((Meter::new(self.limit, guard), unwanted))
+        Some((Meter::new(self.limit.load(Relaxed), guard), unwanted))
     }
 
     /// One for what is only asked ahead, with as much as is left, which ends once the flag is set too.
@@ -543,7 +560,7 @@ impl Meter {
             CUT.store(true, Relaxed);
             return Err(Halt::Clock);
         }
-        if self.spent.fetch_add(work, Relaxed) + work > self.limit { Err(Halt::Work) } else { Ok(()) }
+        if self.spent.fetch_add(work, Relaxed) + work > self.limit.load(Relaxed) { Err(Halt::Work) } else { Ok(()) }
     }
 
     /// Spends all that is left, and more.
@@ -562,11 +579,11 @@ impl Meter {
 
     /// What may still be spent.
     pub fn left(&self) -> u64 {
-        self.limit - self.spent()
+        self.limit.load(Relaxed).saturating_sub(self.spent.load(Relaxed))
     }
 
     pub fn spent(&self) -> u64 {
-        self.spent.load(Relaxed).min(self.limit)
+        self.spent.load(Relaxed).min(self.limit.load(Relaxed))
     }
 }
 
@@ -1042,6 +1059,7 @@ impl Solver {
             let asked = match command {
                 INTEGERS => self.integers(meter, most),
                 PINNED => self.pinned(meter, most),
+                BY_FOUR => self.by_four(meter, most),
                 FLAT => self.flatly(meter, LADDER[0].0, most, ""),
                 FLAT_SMT => self.flatly(meter, SMT, most, ""),
                 _ => self.ask(meter, command, most),
@@ -1150,7 +1168,7 @@ impl Solver {
         // Every rung grows with `DANGER_PROVE_WORK` like the doc at `scale` promises; `REST` stays
         // the claim's own remainder.
         // z3 refuses an `:rlimit` above `u32::MAX`, so the query is capped at what it takes.
-        let most = sent(if most == REST { meter.limit.saturating_sub(meter.spent()) } else { scale(most) });
+        let most = sent(if most == REST { meter.left() } else { scale(most) });
         if most == 0 {
             return Err(Halt::Work);
         }
@@ -1191,13 +1209,7 @@ impl Solver {
         }
         let all: Vec<String> = self.divisors.iter().map(|(name, w)| format!("(= {name} (_ bv2 {w}))")).collect();
         // Over integers a remainder by a number is exact, which one by a word is not.
-        let mut pinned = self.flat.clone();
-        for (name, w) in &self.divisors {
-            for by in ["bvurem", "bvudiv"] {
-                pinned = by_number(&pinned, by, name, &format!("(_ bv2 {w})"));
-            }
-        }
-        pinned.push_str(&format!("(assert (and true {}))\n", all.join(" ")));
+        let pinned = self.divided_by(2);
         if let Some(whole) = whole::read(&pinned) {
             if self.supposed(meter, most, &whole)? == Verdict::Sat {
                 return Ok(Verdict::Sat);
@@ -1207,16 +1219,49 @@ impl Solver {
         Ok(if verdict == Verdict::Sat { verdict } else { Verdict::Unknown })
     }
 
+    /// The question with `n` for every divisor.
+    fn divided_by(&self, n: u32) -> String {
+        let mut text = self.flat.clone();
+        for (name, w) in &self.divisors {
+            for by in ["bvurem", "bvudiv"] {
+                text = by_number(&text, by, name, &format!("(_ bv{n} {w})"));
+            }
+        }
+        for (name, w) in &self.divisors {
+            text.push_str(&format!("(assert (= {name} (_ bv{n} {w})))\n"));
+        }
+        text
+    }
+
+    /// A counterexample in which every divisor is 4, if there is one. That there is none says nothing of other divisors.
+    fn by_four(&mut self, meter: &Meter, most: u64) -> Result<Verdict, Halt> {
+        if self.divisors.is_empty() {
+            return Ok(Verdict::Unknown);
+        }
+        let four = self.divided_by(4);
+        let verdict = self.plainly(meter, LADDER[0].0, most, &[&four])?;
+        Ok(if verdict == Verdict::Sat { verdict } else { Verdict::Unknown })
+    }
+
     /// Asks a process that is told everything in one scope, and `more`.
     fn flatly(&mut self, meter: &Meter, command: &'static str, most: u64, more: &str) -> Result<Verdict, Halt> {
+        let flat = std::mem::take(&mut self.flat);
+        let verdict = self.plainly(meter, command, most, &[&flat, more]);
+        self.flat = flat;
+        verdict
+    }
+
+    /// `question` put to the solver that is told all of it in one scope.
+    fn plainly(&mut self, meter: &Meter, command: &'static str, most: u64, question: &[&str]) -> Result<Verdict, Halt> {
         self.tried = None;
         let mut z3 = match self.plain.take() {
             Some(z3) => z3,
             None => Box::new(Solver::start(self.guard)?),
         };
         z3.reset()?;
-        z3.write(&self.flat)?;
-        z3.write(more)?;
+        for part in question {
+            z3.write(part)?;
+        }
         meter.charge(std::mem::take(&mut z3.written))?;
         let verdict = z3.ask(meter, command, most)?;
         z3.answered = command;
@@ -1351,7 +1396,7 @@ impl Solver {
                 _ => return Err(Halt::Failed("z3 does not find the counterexample that there is".into())),
             }
         }
-        if matches!(self.answered, FLAT | FLAT_SMT | PINNED) || self.answered == INTEGERS && !self.flat.is_empty() {
+        if matches!(self.answered, FLAT | FLAT_SMT | PINNED | BY_FOUR) || self.answered == INTEGERS && !self.flat.is_empty() {
             if let Some(tried) = self.tried.take() {
                 if let Some(told) = self.told_by(&tried, terms) {
                     self.tried = Some(tried);
@@ -1688,6 +1733,34 @@ mod tests {
         let Ok(mut again) = Solver::start(guard) else { return };
         again.send(script).unwrap();
         assert_eq!(again.check_doubled(&Meter::new(1000, guard)), Err(Halt::Work));
+    }
+
+    #[test]
+    fn a_quick_question_finds_a_counterexample_where_every_divisor_is_four() {
+        let guard = Instant::now() + GUARD;
+        let Ok(mut z3) = Solver::start(guard) else { return };
+        let meter = Meter::new(100_000_000, guard);
+        (z3.off, z3.brisk) = (true, true);
+        // Ten cells of a ring, of which each position takes one; the integers alone do not find such positions in little work.
+        let ask = |z3: &mut Solver, more: &str| {
+            let mut text = String::from("(declare-const n (_ BitVec 64))\n(assert (bvule (_ bv2 64) n))\n");
+            for k in 0..10 {
+                text.push_str(&format!("(declare-const a{k} (_ BitVec 64))\n(define-fun r{k} () (_ BitVec 64) (bvurem a{k} n))\n"));
+                text.push_str(&format!("(assert (= (bvand (bvxor a{k} r{k}) (_ bv12 64)) (_ bv{} 64)))\n", 4 * (k % 3)));
+            }
+            z3.reset().unwrap();
+            z3.send(&(text + more)).unwrap();
+            z3.check(&meter).unwrap()
+        };
+        assert_eq!(ask(&mut z3, "(assert (bvult a0 a1))\n"), Verdict::Sat);
+        assert_eq!(z3.answered, BY_FOUR);
+        let values = z3.values(&["n", "a1", "r1"].map(str::to_owned)).unwrap();
+        let [n, of, rest] = [0, 1, 2].map(|k| number(&values[k]).unwrap());
+        assert_eq!((n, of % 4), (4, rest), "{values:?}");
+        // What no divisor of 4 gives may still be there for another.
+        assert_eq!(ask(&mut z3, "(assert (= r0 (_ bv6 64)))\n(assert (bvult a0 (_ bv64 64)))\n"), Verdict::Sat);
+        assert_ne!(z3.answered, BY_FOUR);
+        assert_ne!(ask(&mut z3, "(assert (bvule n r0))\n"), Verdict::Sat);
     }
 
     /// The integers know too little of a multiple of `n` to have a true counterexample.

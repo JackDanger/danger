@@ -727,6 +727,8 @@ struct Attempts<'t, 'j> {
     refuted: BTreeMap<usize, infer::Failure>,
     /// What proved the declared claims, beyond the given facts.
     helpers: Vec<facts::Fact>,
+    /// The most that an attempt took that proved them.
+    needed: u64,
     /// What the claims that every program makes need beyond the plain guesses, as the source writes it.
     deeper: ByClaim,
     /// The built-in claims that no attempt proves, where the facts of a file give all that the search did.
@@ -784,12 +786,12 @@ impl<'t, 'j> Attempts<'t, 'j> {
             place += 1;
             !decided.iter().any(|d| d.place + 1 == place)
         });
-        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard: job.guard.unwrap_or_else(|| if job.reduce.is_some() { solver::Guard::from(guard).brisk() } else { guard.into() }), left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, waiting: None, tired: false, entire: false, whole: None })
+        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard: job.guard.unwrap_or_else(|| if job.reduce.is_some() { solver::Guard::from(guard).brisk() } else { guard.into() }), left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), needed: 0, deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, waiting: None, tired: false, entire: false, whole: None })
     }
 
     /// The same for some of the goals of `all`.
     fn with(job: &'t Job<'j>, goals: Vec<Goal<'j>>, all: &Attempts<'_, '_>) -> Self {
-        Attempts { job, goals, decided: Arc::default(), offsets: all.offsets.clone(), guard: all.guard, left: job.budget, pins: all.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, waiting: None, tired: false, entire: false, whole: None }
+        Attempts { job, goals, decided: Arc::default(), offsets: all.offsets.clone(), guard: all.guard, left: job.budget, pins: all.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), needed: 0, deeper: ByClaim::new(), unproved: BTreeMap::new(), lost: false, refused: Vec::new(), outright: Vec::new(), sure: BTreeSet::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, waiting: None, tired: false, entire: false, whole: None }
     }
 
     /// What these become once the facts of a file prove the claims as the file says, which a check expects.
@@ -821,7 +823,8 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// One attempt. That it spends all of its work is kept, since it would again: such an attempt
     /// proves nothing and says nothing else, so whoever repeats it only loses the time.
     fn once(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<Tried, Halt> {
-        let key = solver::Tiring::of(|| self.worded(pinned, plan, overflow, seeds, meter));
+        let (left, limit) = (meter.left(), meter.limit());
+        let key = solver::Tiring::of(|| self.worded(pinned, plan, overflow, seeds, left));
         if key.as_ref().is_some_and(solver::Tiring::is_known) {
             meter.exhaust()?;
         }
@@ -855,9 +858,8 @@ impl<'t, 'j> Attempts<'t, 'j> {
             }
             return Ok(ended.tried.clone());
         }
-        let most = meter.left();
         let vain = proof.as_ref().filter(|_| plan.reduce.is_none()).map(|(shared, name)| (&shared.vain, format!("{:?}\n{name}", plan.say)));
-        if vain.as_ref().is_some_and(|(vain, name)| vain.lock().unwrap().get(name).is_some_and(|spent| *spent >= most)) {
+        if vain.as_ref().is_some_and(|(vain, name)| vain.lock().unwrap().get(name).is_some_and(|spent| *spent >= left)) {
             meter.exhaust()?;
         }
         let started = solver::tracing().then(Instant::now);
@@ -871,8 +873,11 @@ impl<'t, 'j> Attempts<'t, 'j> {
             let held = which_held(pinned);
             eprintln!("danger prove: attempt {}{held}, overflow {overflow:?}: {end}, {} of {} units, {} ms", plan.source.name(), meter.spent(), meter.spent() + meter.left(), started.elapsed().as_millis());
         }
+        // Where the limit came down meanwhile, no more than that is known to be too little.
+        let enough = left.saturating_sub(limit - meter.limit());
+        let key = if enough == left { key } else { solver::Tiring::of(|| self.worded(pinned, plan, overflow, seeds, enough)).filter(|_| tried.is_err()) };
         if let Some((vain, name)) = vain.filter(|_| matches!(tried, Err(Halt::Work))) {
-            vain.lock().unwrap().insert(name, most);
+            vain.lock().unwrap().insert(name, enough);
         }
         if let Some(key) = key {
             let about = || format!("{} with {pinned:?} held, overflow {overflow:?}, {} units and {} left", plan.source.name(), meter.spent(), meter.left());
@@ -894,12 +899,12 @@ impl<'t, 'j> Attempts<'t, 'j> {
     }
 
     /// All that the outcome of an attempt depends on, apart from the programs that make it.
-    fn worded(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> String {
+    fn worded(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, left: u64) -> String {
         // Every field by name, so that a new one has to be thought of here.
-        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered, waiting: _, tired: _, deeper: _, unproved: _, lost: _, refused: _, outright: _, sure, entire: _, whole: _ } = self;
+        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, needed: _, unlimited, counts, promise, ordered, waiting: _, tired: _, deeper: _, unproved: _, lost: _, refused: _, outright: _, sure, entire: _, whole: _ } = self;
         let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, every: _, most: _, model: _, spec: _, wide_spec: _, shared: _, guard: _ } = job;
         let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
-        format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{sure:?}\n{seeds:?}\n{}\n{}", saved::trail::known(), meter.left())
+        format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{sure:?}\n{seeds:?}\n{}\n{left}", saved::trail::known())
     }
 
     /// What an attempt with given facts proves if it proves all, whatever else it is to tell.
@@ -1001,6 +1006,9 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let tried = tried?;
         self.refuted.clone_from(&tried.refuted);
         self.helpers.clone_from(&tried.helpers);
+        if tried.missed == 0 {
+            self.needed = self.needed.max(meter.spent());
+        }
         self.note(pinned, &tried);
         let told = self.job.reduce.is_none() && self.goals.iter().any(|g| seeds.is_some_and(|s| s.until(g.name)));
         if tried.missed == 0 && tried.overflows && !told {
@@ -1433,20 +1441,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         if let [goal] = next {
             return [alone(*goal)].into();
         }
-        #[cfg(test)]
-        let is_blind = is_blind();
-        std::thread::scope(|scope| {
-            let alone = &alone;
-            let run = |goal: Goal<'j>| {
-                scope.spawn(move || {
-                    #[cfg(test)]
-                    let _blind = blind(is_blind);
-                    alone(goal)
-                })
-            };
-            let all: Vec<_> = next.iter().map(|goal| run(*goal)).collect();
-            all.into_iter().map(|t| t.join().unwrap_or_else(|why| std::panic::resume_unwind(why))).collect()
-        })
+        side_by_side(next, |goal| alone(*goal)).into()
     }
 
     /// Goes on from `tried` one claim at a time, each with an equal part of the work, so that one

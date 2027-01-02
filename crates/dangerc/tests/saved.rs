@@ -105,6 +105,7 @@ fn a_proof_is_saved_rechecked_and_kept_current() {
     assert_eq!(dir.proof(), None);
     let first = dir.prove(&[], 0);
     assert!(first.contains("wrote m.proof") && first.contains("  + mutual_exclusion: "), "{first}");
+    assert!(first.contains("`no_starvation`: proved for runs of every length\n"), "an answer for one size stands for every size: {first}");
     let saved = dir.proof().unwrap();
     assert!(saved.matches("    fact ").count() <= 5 && saved.contains("fact forall a in 0..2 { ") && !saved.contains("worker[0]"), "{saved}");
     assert!(!saved.contains("pass") && !saved.contains("true;"), "{saved}");
@@ -638,7 +639,7 @@ fn a_search_gives_the_integers_little_time_for_a_division() {
         (out.status.code(), with("10000"), with("2000000"))
     };
     let (_, quick, long) = asked("--fresh");
-    assert!(quick > 100 && long < 40, "{quick} quick questions and {long} long ones");
+    assert!(quick > 50 && long < 20, "{quick} quick questions and {long} long ones");
     let (code, quick, _) = asked("--check");
     assert!(code == Some(0) && quick == 0, "{code:?}, {quick} quick questions");
 }

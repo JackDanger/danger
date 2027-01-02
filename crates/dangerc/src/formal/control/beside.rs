@@ -22,6 +22,12 @@ use crate::ast::Program;
 
 /// The share of the budget for these claims.
 const SHARE: u64 = 4;
+/// The most work of a search for what these claims need, as a multiple of what proved the declared ones, and the least
+/// that it has. The first attempt with guesses takes half. Of the examples, those that prove something take nine times
+/// as much as the declared claims, or a quarter of the least. One that fails spends all it has, so a search for what easy
+/// claims do not lead to ends soon.
+const AS_HARD: u64 = 20;
+const AT_LEAST: u64 = 80_000_000;
 /// What a search has to cost for a file to say what it found, so that a check need not repeat it.
 const COSTLY: u64 = 10_000_000;
 /// The same where a program has messages or sets.
@@ -442,6 +448,9 @@ fn turns(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>, ahead: Option<&[Stri
         // A search could only drop a limit of a proof, and what cannot be read leaves one in any case.
         all.lost = !lost.is_empty();
         return Ok((found, sifted));
+    }
+    if all.job.reduce.is_some() && all.needed > 0 {
+        all.left = all.left.min(all.needed.saturating_mul(AS_HARD).max(scale(AT_LEAST)));
     }
     let budgeted = all.left;
     // What the facts of a file give, once they are all there. A search that gave no more left the rest open,

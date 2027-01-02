@@ -194,14 +194,14 @@ fn an_attempt_that_spends_its_work_is_known_the_next_time() {
     let plan = Plan { source: Source::Plain, reduce: None, say: Say::Steps };
     let ends = |work: u64, pinned: &[String]| {
         let meter = Meter::new(work, all.guard);
-        let known = Tiring::of(|| all.worded(pinned, &plan, Overflow::Excluded, None, &meter)).unwrap().is_known();
+        let known = Tiring::of(|| all.worded(pinned, &plan, Overflow::Excluded, None, meter.left())).unwrap().is_known();
         let tried = all.once(pinned, &plan, Overflow::Excluded, None, &meter);
         (known, matches!(tried, Err(Halt::Work)), meter.left())
     };
     ends(60_000, &[]);
     assert_eq!(ends(60_000, &[]), (true, true, 0));
     let more = Meter::new(60_001, all.guard);
-    let other = |pinned: &[String], meter: &Meter, overflow| Tiring::of(|| all.worded(pinned, &plan, overflow, None, meter)).unwrap().is_known();
+    let other = |pinned: &[String], meter: &Meter, overflow| Tiring::of(|| all.worded(pinned, &plan, overflow, None, meter.left())).unwrap().is_known();
     assert!(!other(&[], &more, Overflow::Excluded));
     let same = Meter::new(60_000, all.guard);
     assert!(!other(&[], &same, Overflow::Wraps));
