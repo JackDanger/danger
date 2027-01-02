@@ -72,6 +72,14 @@ Where one does not hold yet, the gap is a request below.
   `Ord` of a key in a `BTreeMap` or `BinaryHeap`, the initializer of a `thread_local!`, the body of `thread::scope`
   and a `Drop` that panics inside a `Vec`, `Box` or `Arc`. Rust catches each. `LocalKey::with` shows a way that
   needs no proof (`docs/unwinding.md`). Done when each is a case of `scripts/test-hosted-panics.py`.
+- **Unwind past a type that nests over 64 deep on Rattle's back ends.** A panic under `collect` of a type 100 levels
+  deep aborts there, and rustc's build unwinds: `concrete_to_unwind_type` and the functions like it stop at depth 64. A
+  flat list in place of the tree `ConcreteType` needs no limit. Done when `unwind_deep_types.rs` passes at 400 levels.
+- **Less stack for the AArch64 compiler.** `tools/stack-depth/arm64.sh` counts 64,047,520 of the 67,108,864 bytes that a
+  thread has, nearly all of it 8,000 frames of `emit_body`, so a little more in that frame fails the check. Calls and
+  bulk copies in functions of their own made the frame 3,744 bytes. Done when half of the stack is free.
+- **The same bytes from the same source with unwinding.** Two native x86-64 builds of `unwind_catch.rs` with one compiler
+  differed. The cause is not known. Done when a test builds it twice and compares.
 
 ### Every architecture
 
