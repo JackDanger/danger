@@ -702,20 +702,25 @@ impl Parser {
     }
 
     fn unary(&mut self, bare: Restricted) -> Read<Expr> {
-        let expr = if self.eat("!") {
-            Expr::Not(Box::new(self.unary(bare)?))
+        let expr = self.prefixed(bare)?;
+        self.casts(expr)
+    }
+
+    /// An `as` after it is of all of it: `!x as i16` is `(!x) as i16`.
+    fn prefixed(&mut self, bare: Restricted) -> Read<Expr> {
+        if self.eat("!") {
+            Ok(Expr::Not(Box::new(self.prefixed(bare)?)))
         } else if self.eat("-") {
-            Expr::Minus(Box::new(self.unary(bare)?))
+            Ok(Expr::Minus(Box::new(self.prefixed(bare)?)))
         } else if self.eat("*") {
-            Expr::Deref(Box::new(self.unary(bare)?))
+            Ok(Expr::Deref(Box::new(self.prefixed(bare)?)))
         } else if self.eat_part("&") {
             self.eat("mut");
-            Expr::Ref(Box::new(self.unary(bare)?))
+            Ok(Expr::Ref(Box::new(self.prefixed(bare)?)))
         } else {
             let first = self.primary(bare)?;
-            self.postfix(first)?
-        };
-        self.casts(expr)
+            self.postfix(first)
+        }
     }
 
     fn casts(&mut self, mut expr: Expr) -> Read<Expr> {

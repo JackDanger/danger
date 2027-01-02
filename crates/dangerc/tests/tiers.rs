@@ -272,3 +272,26 @@ fn a_long_shift_of_a_number_without_a_type_overflows_however_it_is_checked() {
         }
     }
 }
+
+/// `!x as i16` is `(!x) as i16`: every prefix binds more tightly than `as`.
+#[test]
+fn a_cast_is_of_all_that_stands_before_it_however_it_is_checked() {
+    let claims = [
+        "(!x as i16) == 250",
+        "((!x) as i16) == 250",
+        "(!x as i16 + 1) == 251",
+        "(!!x as i16) == 5",
+        "(-y as u8) == 253",
+        "(-y as i64 as u16) == 65533",
+        "(*&x as i16) == 5",
+        "(!*&x as u32) == 250",
+    ];
+    let mut source = String::from("shared x: u8 = 5;\nshared y: i8 = 3;\nproc p { let v = load x; store x = v; }\n");
+    for (n, claim) in claims.iter().enumerate() {
+        source += &format!("invariant c{n}: {claim};\n");
+    }
+    for checker in ["", "compiled"] {
+        let (code, text) = Dir::new("casts", &source).ran(start::danger().env("DANGER_CHECKER", checker), &["check", "m.dg"]);
+        assert_eq!(code, 0, "{checker}\n{text}");
+    }
+}
