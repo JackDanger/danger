@@ -1664,7 +1664,7 @@ fn contract_report(
     files: Option<&std::collections::BTreeMap<String, PathBuf>>,
     display_names: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<(ExitCode, formal::control::contracts::ContractReport), String> {
-    use formal::control::contracts::{self, ContractProofMethod, ContractVerdict};
+    use formal::control::contracts::{self, ContractVerdict};
     let display = file.display().to_string();
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("module");
     let report = formal::antt::with_dual_kernel(invocation.dual_kernel, || {
@@ -1683,24 +1683,14 @@ fn contract_report(
         let shown_name = show(&r.name);
         let id = contracts::claim_id(&shown_name);
         match &r.verdict {
-            ContractVerdict::Proved { requires, ensures, decreases, inferred, method, .. } => {
+            ContractVerdict::Proved { requires, ensures, decreases, inferred, .. } => {
                 let mut parts = Vec::new();
                 if *requires > 0 { parts.push(format!("{requires} requires")); }
                 if *ensures > 0 { parts.push(format!("{ensures} ensures")); }
                 if *decreases > 0 { parts.push(format!("{decreases} decreases")); }
                 parts.extend(inferred.iter().map(|(line, fact)| format!("inferred {fact} at line {line}")));
                 let clause_summary = if parts.is_empty() { "0 clauses".to_owned() } else { parts.join(", ") };
-                let reason = match method {
-                    ContractProofMethod::Smt => format!("proved for all inputs ({clause_summary})"),
-                    ContractProofMethod::AnTT { file, theorem, kernel_checked } => {
-                        let badge = if *kernel_checked {
-                            "proved via AnTT (0 axioms, 0 holes, kernel-checked)"
-                        } else {
-                            "proved via AnTT (0 axioms, 0 holes)"
-                        };
-                        format!("{badge} [`{file}::{theorem}`] ({clause_summary})")
-                    }
-                };
+                let reason = format!("proved for all inputs ({clause_summary})");
                 claims_out.push((id, r.line, "settled", reason, None, None, String::new()));
             }
             ContractVerdict::Broken { kind, line, reason, counterexample } => {
@@ -1834,7 +1824,7 @@ fn prove_program_contracts(
 /// must produce evidence for the exact set of source contracts just proved.
 mod verified_codegen {
     use super::*;
-    use formal::control::contracts::{ContractProofMethod, ContractReport, ContractVerdict};
+    use formal::control::contracts::{ContractReport, ContractVerdict};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::process::Stdio;
@@ -2295,7 +2285,6 @@ mod verified_codegen {
                 !matches!(
                     r.verdict,
                     ContractVerdict::Proved {
-                        method: ContractProofMethod::Smt,
                         vacuous_requires: false,
                         ..
                     }

@@ -1,9 +1,9 @@
-//! Sound `--release` overflow, bounds and guarded unwrap elision from proved contracts.
+//! Sound `--release` bounds and guarded unwrap elision from proved contracts.
 //!
 //! Backed by the zero-axiom AnTT soundness proof in `proofs/src/ContractElision.antt`
 //! (`elided_matches_checked`, `all_calls_match`, `unproved_overflow_diverges`):
 //!
-//! A contracted function `f` is eligible for `--release` checked-arithmetic elision **only if**:
+//! A contracted function `f` is eligible **only if**:
 //! 1. SMT proved `f`'s contract (`requires(x) => !overflow(body, x) && !oob(body, x)`) with
 //!    non-vacuous preconditions; AND
 //! 2. Either:
@@ -23,7 +23,7 @@ mod unwrap;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::contracts::{ContractProofMethod, ContractReport, ContractVerdict};
+use super::contracts::{ContractReport, ContractVerdict};
 use crate::ast::{Program, RustItem};
 use crate::lexer::lex;
 
@@ -95,7 +95,7 @@ pub struct ElisionResult {
 }
 
 /// Computes the exact set of contracted function names that may soundly elide runtime
-/// arithmetic overflow checks in `--release` builds.
+/// checks in `--release` builds.
 pub fn eligible_for_elision(program: &Program, report: &ContractReport) -> BTreeSet<String> {
     let smt_proved: BTreeSet<&str> = report
         .results
@@ -103,7 +103,6 @@ pub fn eligible_for_elision(program: &Program, report: &ContractReport) -> BTree
         .filter_map(|r| match &r.verdict {
             ContractVerdict::Proved {
                 vacuous_requires: false,
-                method: ContractProofMethod::Smt,
                 ..
             } => Some(r.name.as_str()),
             _ => None,
@@ -229,11 +228,9 @@ pub(crate) fn unproved_callers_of(
     callers.into_iter().collect()
 }
 
-/// Lowers checked integer arithmetic (`+`, `-`, `*`, `+=`, `-=`, `*=`) inside eligible
-/// proved-no-overflow functions to wrapping operations (`wrapping_add`, `wrapping_sub`,
-/// `wrapping_mul`) and annotates each rewritten function with `#[allow(arithmetic_overflow)]`.
-///
-/// On rustc, also lower complete array and slice readers and guarded scalar enum projections.
+/// On rustc, lowers complete array and slice readers and guarded scalar enum projections of
+/// eligible proved functions. Arithmetic stays as written: a release build has no overflow checks to
+/// remove.
 /// Expects `source` to already have contract attributes stripped (or strips none itself).
 pub fn elide_proved_checks(
     source: &str,
@@ -241,7 +238,7 @@ pub fn elide_proved_checks(
     report: &ContractReport,
     rustc: bool,
 ) -> ElisionResult {
-    lower(source, program, &eligible_for_elision(program, report), rustc, true)
+    lower(source, program, &eligible_for_elision(program, report), rustc)
 }
 
 /// Keep ordinary arithmetic and checked indexing in the MIR input.
@@ -253,10 +250,10 @@ pub fn elide_proved_for_mir_llvm(source: &str) -> ElisionResult {
 /// The workspace linker proved names in a different namespace. Only the
 /// closed, precondition-free projection rules can cross that boundary.
 pub(crate) fn project_workspace(source: &str, program: &Program, eligible: &BTreeSet<String>) -> ElisionResult {
-    lower(source, program, eligible, true, false)
+    lower(source, program, eligible, true)
 }
 
-fn lower(source: &str, program: &Program, eligible: &BTreeSet<String>, rustc: bool, arithmetic: bool) -> ElisionResult {
+fn lower(source: &str, program: &Program, eligible: &BTreeSet<String>, rustc: bool) -> ElisionResult {
     if eligible.is_empty() {
         return ElisionResult {
             source: source.to_owned(),
@@ -295,21 +292,10 @@ fn lower(source: &str, program: &Program, eligible: &BTreeSet<String>, rustc: bo
             out.extend(body_src.chars().filter(|&c| c == '\n'));
             total_ops += 1;
         } else {
-            if !arithmetic {
-                continue;
-            }
             // A function-level verdict is not an index witness. In particular
             // the same spelling can denote a shadowed local or a macro argument.
             // Only the exact-token projections above authorize unsafe reads.
-            let (rewritten_body, ops) = rewrite_body_arithmetic(body_src);
-            if ops == 0 {
-                continue;
-            }
-            out.push_str(&source[cursor..span.fn_start]);
-            out.push_str("#[allow(arithmetic_overflow)] ");
-            out.push_str(&source[span.fn_start..=span.body_open]);
-            out.push_str(&rewritten_body);
-            total_ops += ops;
+            continue;
         }
         out.push('}');
         cursor = span.body_close + 1;
@@ -447,8 +433,18 @@ fn resolve_mir_digest(
     Some((full_key.clone(), digest.to_ascii_lowercase()))
 }
 
+/// Whether a body calls anything. The back end reads `no_overflow` of every sum that it finds in the
+/// function, and one of a callee, such as that of `wrapping_add`, may wrap on purpose.
+fn calls(item: &[crate::lexer::Token]) -> bool {
+    let body = item.iter().position(|t| t.is("{")).map_or(item, |at| &item[at..]);
+    body.windows(2).any(|w| w[0].is("!") && matches!(w[1].text.as_str(), "(" | "[" | "{") || w[0].is(">") && w[1].is("(")
+        || w[1].is("(") && w[0].kind == crate::lexer::Kind::Ident && !matches!(w[0].text.as_str(), "if" | "while" | "match" | "return" | "in" | "as" | "let" | "else"))
+}
+
 fn emit_fn_proof_facts(out: &mut String, name: &str, item: &RustItem) {
-    out.push_str(&format!("no_overflow {name}\n"));
+    if !calls(&item.body) {
+        out.push_str(&format!("no_overflow {name}\n"));
+    }
     out.push_str(&format!("unreachable_trap {name}\n"));
 
     // Extract scalar parameter names/types and return type from item.body tokens.
@@ -1007,349 +1003,6 @@ fn find_matching_brace(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-// ---------------------------------------------------------------------------
-// Token-level arithmetic rewriter for proved function bodies
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TokKind {
-    Ident,
-    Number,
-    Op,
-    Other,
-}
-
-#[derive(Debug, Clone)]
-struct Piece {
-    kind: TokKind,
-    text: String,
-    ws_before: String,
-}
-
-fn tokenize_body(src: &str) -> Vec<Piece> {
-    let bytes = src.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    let mut ws = String::new();
-
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            ws.push_str(&src[start..i]);
-            continue;
-        }
-        if let Some(next) = skip_comment_only(bytes, i) {
-            ws.push_str(&src[i..next]);
-            i = next;
-            continue;
-        }
-        if let Some(next) = skip_comment_or_string(bytes, i) {
-            out.push(Piece {
-                kind: TokKind::Other,
-                text: src[i..next].to_owned(),
-                ws_before: std::mem::take(&mut ws),
-            });
-            i = next;
-            continue;
-        }
-        let b = bytes[i];
-        if is_ident_start(b) {
-            let end = scan_ident(bytes, i);
-            out.push(Piece {
-                kind: TokKind::Ident,
-                text: src[i..end].to_owned(),
-                ws_before: std::mem::take(&mut ws),
-            });
-            i = end;
-        } else if b.is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            out.push(Piece {
-                kind: TokKind::Number,
-                text: src[start..i].to_owned(),
-                ws_before: std::mem::take(&mut ws),
-            });
-        } else {
-            // Multi-char operators first.
-            let two = src.get(i..i + 2);
-            let len = match two {
-                Some("+=" | "-=" | "*=" | "/=" | "%=" | "==" | "!=" | "<=" | ">=" | "&&"
-                    | "||" | "<<" | ">>" | "->" | "=>" | "::" | "..") => 2,
-                _ => 1,
-            };
-            let text = src[i..i + len].to_owned();
-            let kind = if matches!(text.as_str(), "+" | "-" | "*" | "+=" | "-=" | "*=") {
-                TokKind::Op
-            } else {
-                TokKind::Other
-            };
-            out.push(Piece {
-                kind,
-                text,
-                ws_before: std::mem::take(&mut ws),
-            });
-            i += len;
-        }
-    }
-    if !ws.is_empty() {
-        out.push(Piece {
-            kind: TokKind::Other,
-            text: String::new(),
-            ws_before: ws,
-        });
-    }
-    out
-}
-
-/// Rewrites binary `+`, `-`, `*` and compound `+=`, `-=`, `*=` inside a proved function body
-/// into `.wrapping_add(...)`, `.wrapping_sub(...)`, `.wrapping_mul(...)`, preserving comments
-/// and operator precedence (`*` tighter than `+`/`-`).
-fn rewrite_body_arithmetic(body: &str) -> (String, usize) {
-    let pieces = tokenize_body(body);
-    let mut ops = 0usize;
-    let rewritten = rewrite_slice(&pieces, &mut ops);
-    (rewritten, ops)
-}
-
-fn render_pieces(pieces: &[Piece]) -> String {
-    let mut s = String::new();
-    for p in pieces {
-        s.push_str(&p.ws_before);
-        s.push_str(&p.text);
-    }
-    s
-}
-
-/// Returns true if the token at `idx` can be the end of an operand expression (so a following
-/// `+`, `-`, `*` is binary rather than unary `-` or deref `*`).
-fn ends_operand(p: &Piece) -> bool {
-    match p.kind {
-        TokKind::Number => true,
-        TokKind::Ident => !matches!(
-            p.text.as_str(),
-            "return" | "if" | "else" | "while" | "for" | "in" | "match" | "let" | "mut" | "as"
-        ),
-        TokKind::Other => {
-            p.text.ends_with(')') || p.text.ends_with(']') || p.text.ends_with('}')
-        }
-        TokKind::Op => false,
-    }
-}
-
-fn starts_operand(p: &Piece) -> bool {
-    match p.kind {
-        TokKind::Number => true,
-        TokKind::Ident => !matches!(p.text.as_str(), "else" | "as"),
-        TokKind::Other => p.text.starts_with('(') || p.text.starts_with('['),
-        TokKind::Op => false,
-    }
-}
-
-/// Scans a single atomic/postfix operand ending at `end` (exclusive), returning its start index.
-fn scan_operand_backward(pieces: &[Piece], end: usize) -> Option<usize> {
-    if end == 0 {
-        return None;
-    }
-    let last = &pieces[end - 1];
-    if !ends_operand(last) {
-        return None;
-    }
-    let mut idx = end - 1;
-    loop {
-        // Collapsed call/index group `(...)` or `[...]`: include preceding callee/receiver if any.
-        if pieces[idx].kind == TokKind::Other
-            && (pieces[idx].text.starts_with('(') || pieces[idx].text.starts_with('['))
-            && idx > 0
-            && (pieces[idx - 1].kind == TokKind::Ident || ends_operand(&pieces[idx - 1]))
-        {
-            idx -= 1;
-            continue;
-        }
-        // Handle `.field` or `::path` chains.
-        if idx >= 2 && matches!(pieces[idx - 1].text.as_str(), "." | "::") {
-            idx -= 2;
-            continue;
-        }
-        break;
-    }
-    Some(idx)
-}
-
-/// Scans a single atomic/postfix operand starting at `start`, returning its end index (exclusive).
-fn scan_operand_forward(pieces: &[Piece], start: usize) -> Option<usize> {
-    if start >= pieces.len() || !starts_operand(&pieces[start]) {
-        return None;
-    }
-    let mut idx = start + 1;
-    loop {
-        // Continue across postfix `(args)`, `[idx]`, `.method`, `::item`.
-        if idx < pieces.len() {
-            if pieces[idx].kind == TokKind::Other
-                && (pieces[idx].text.starts_with('(') || pieces[idx].text.starts_with('['))
-            {
-                idx += 1;
-                continue;
-            }
-            if matches!(pieces[idx].text.as_str(), "." | "::") && idx + 1 < pieces.len() {
-                idx += 2;
-                continue;
-            }
-        }
-        break;
-    }
-    Some(idx)
-}
-
-/// Rewrites a token slice, recursively descending into `(...)`, `[...]`, `{...}` first,
-/// then lowering `*`, then `+`/`-`, then compound `+=`/`-=`/`*=`.
-fn rewrite_slice(pieces: &[Piece], ops: &mut usize) -> String {
-    // 1. Recursively rewrite inside balanced `(...)`, `[...]`, `{...}` groups into collapsed pieces.
-    let mut flat: Vec<Piece> = Vec::with_capacity(pieces.len());
-    let mut i = 0usize;
-    while i < pieces.len() {
-        let t = pieces[i].text.as_str();
-        if matches!(t, "(" | "[" | "{") {
-            let close = match t {
-                "(" => ")",
-                "[" => "]",
-                "{" => "}",
-                _ => unreachable!(),
-            };
-            let start = i;
-            let mut depth = 1usize;
-            i += 1;
-            while i < pieces.len() && depth > 0 {
-                if pieces[i].text == t {
-                    depth += 1;
-                } else if pieces[i].text == close {
-                    depth -= 1;
-                }
-                i += 1;
-            }
-            if depth == 0 {
-                let inner = rewrite_slice(&pieces[start + 1..i - 1], ops);
-                let mut combined = String::new();
-                combined.push_str(t);
-                combined.push_str(&inner);
-                combined.push_str(&pieces[i - 1].ws_before);
-                combined.push_str(close);
-                flat.push(Piece {
-                    kind: TokKind::Other,
-                    text: combined,
-                    ws_before: pieces[start].ws_before.clone(),
-                });
-                continue;
-            } else {
-                flat.push(pieces[start].clone());
-                i = start + 1;
-                continue;
-            }
-        }
-        flat.push(pieces[i].clone());
-        i += 1;
-    }
-
-    // 2. Rewrite multiplicative `*` left-to-right.
-    let flat = fold_binary_ops(flat, &["*"], ops);
-    // 3. Rewrite additive `+`, `-` left-to-right.
-    let flat = fold_binary_ops(flat, &["+", "-"], ops);
-    // 4. Rewrite compound `+=`, `-=`, `*=` statements (up to `;`).
-    let flat = fold_compound_ops(flat, ops);
-
-    render_pieces(&flat)
-}
-
-fn fold_binary_ops(mut pieces: Vec<Piece>, target_ops: &[&str], ops: &mut usize) -> Vec<Piece> {
-    let mut i = 1usize;
-    while i + 1 < pieces.len() {
-        let op_str = pieces[i].text.as_str();
-        if pieces[i].kind == TokKind::Op && target_ops.contains(&op_str) {
-            if let (Some(lhs_start), Some(rhs_end)) = (
-                scan_operand_backward(&pieces, i),
-                scan_operand_forward(&pieces, i + 1),
-            ) {
-                let method = match op_str {
-                    "+" => "wrapping_add",
-                    "-" => "wrapping_sub",
-                    "*" => "wrapping_mul",
-                    _ => unreachable!(),
-                };
-                let ws_before = pieces[lhs_start].ws_before.clone();
-                let mut lhs_pieces = pieces[lhs_start..i].to_vec();
-                lhs_pieces[0].ws_before.clear();
-                let mut rhs_pieces = pieces[i + 1..rhs_end].to_vec();
-                rhs_pieces[0].ws_before.clear();
-                let lhs_text = render_pieces(&lhs_pieces);
-                let rhs_text = render_pieces(&rhs_pieces);
-                let combined = format!("({lhs_text}).{method}({rhs_text})");
-                pieces.splice(
-                    lhs_start..rhs_end,
-                    std::iter::once(Piece {
-                        kind: TokKind::Other,
-                        text: combined,
-                        ws_before,
-                    }),
-                );
-                *ops += 1;
-                i = lhs_start + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    pieces
-}
-
-fn fold_compound_ops(mut pieces: Vec<Piece>, ops: &mut usize) -> Vec<Piece> {
-    let mut i = 1usize;
-    while i + 1 < pieces.len() {
-        let op_str = pieces[i].text.as_str();
-        if pieces[i].kind == TokKind::Op && matches!(op_str, "+=" | "-=" | "*=") {
-            if let Some(lhs_start) = scan_operand_backward(&pieces, i) {
-                // Scan RHS up to `;` or end of slice.
-                let mut rhs_end = i + 1;
-                while rhs_end < pieces.len() && pieces[rhs_end].text != ";" {
-                    rhs_end += 1;
-                }
-                if rhs_end > i + 1 {
-                    let method = match op_str {
-                        "+=" => "wrapping_add",
-                        "-=" => "wrapping_sub",
-                        "*=" => "wrapping_mul",
-                        _ => unreachable!(),
-                    };
-                    let ws_before = pieces[lhs_start].ws_before.clone();
-                    let mut lhs_pieces = pieces[lhs_start..i].to_vec();
-                    lhs_pieces[0].ws_before.clear();
-                    let mut rhs_pieces = pieces[i + 1..rhs_end].to_vec();
-                    rhs_pieces[0].ws_before.clear();
-                    let lhs_text = render_pieces(&lhs_pieces);
-                    let rhs_text = render_pieces(&rhs_pieces);
-                    let combined = format!("{lhs_text} = ({lhs_text}).{method}({rhs_text})");
-                    pieces.splice(
-                        lhs_start..rhs_end,
-                        std::iter::once(Piece {
-                            kind: TokKind::Other,
-                            text: combined,
-                            ws_before,
-                        }),
-                    );
-                    *ops += 1;
-                    i = lhs_start + 1;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    pieces
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1360,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn elides_unconditionally_proved_fn_and_private_verified_callee() {
+    fn a_proved_function_and_its_proved_callers_may_lose_checks_and_keep_their_sums() {
         let src = r#"
 #[requires(a <= 1000)]
 #[requires(b <= 1000)]
@@ -1389,13 +1042,10 @@ pub fn always_safe(x: u8) -> u16 {
         let stripped = contracts::strip_contract_attrs(src).expect("strip");
         let res = elide_proved_checks(&stripped, &prog, &report, true);
 
-        assert!(res.elided_fns.contains(&"add_small".to_owned()), "{res:?}");
-        assert!(res.elided_fns.contains(&"verified_caller".to_owned()), "{res:?}");
-        assert!(res.elided_fns.contains(&"always_safe".to_owned()), "{res:?}");
-        assert!(res.elided_ops >= 3, "expected >=3 elided ops, got {}", res.elided_ops);
-        assert!(res.source.contains("wrapping_add"), "{}", res.source);
-        assert!(res.source.contains("wrapping_mul"), "{}", res.source);
-        assert!(res.source.contains("#[allow(arithmetic_overflow)]"), "{}", res.source);
+        for name in ["add_small", "verified_caller", "always_safe"] {
+            assert!(eligible_for_elision(&prog, &report).contains(name), "{name}");
+        }
+        assert_eq!(res.source, stripped, "a release build checks no sum, so there is nothing to remove from one");
     }
 
     #[test]
@@ -1821,45 +1471,30 @@ fn main() {
         assert!(!plain_module(changed, &proved));
     }
 
+    /// Each sum meant something else once it was rewritten token by token.
     #[test]
-    fn elided_rust_compiles_cleanly_with_rustc() {
-        let src = r#"
-#[requires(a <= 1000)]
-#[requires(b >= 1 && b <= 1000)]
-#[ensures(|r| r == a * 2 + b - 1)]
-fn calc(a: u64, b: u64) -> u64 {
-    let mut acc = a * 2 + b;
-    acc -= 1;
-    acc
-}
+    fn a_proved_function_keeps_its_arithmetic() {
+        for body in ["a % 7 + 1", "a / 8 * 7", "!a + 0", "a as u8 as u32 * 2"] {
+            let src = format!("#[ensures(|r| r == r)]\nfn f(a: u32) -> u32 {{ {body} }}\n");
+            let prog = parse_prog(&src);
+            let report = contracts::verify("kept", &prog, &[]);
+            assert!(report.proved.contains("f"), "{body}: {:?}", report.results);
+            let stripped = contracts::strip_contract_attrs(&src).unwrap();
+            assert_eq!(elide_proved_checks(&stripped, &prog, &report, true).source, stripped);
+        }
+    }
 
-#[ensures(|r| r == (x as u16) + 1)]
-pub fn bump(x: u8) -> u16 {
-    (x as u16) + 1
-}
-"#;
-        let prog = parse_prog(src);
-        let report = contracts::verify("compile_test", &prog, &[]);
-        assert!(report.proved.contains("calc"), "{:?}", report.results);
-        assert!(report.proved.contains("bump"), "{:?}", report.results);
-
-        let stripped = contracts::strip_contract_attrs(src).expect("strip");
-        let res = elide_proved_checks(&stripped, &prog, &report, true);
-        assert!(res.elided_fns.contains(&"calc".to_owned()));
-        assert!(res.elided_fns.contains(&"bump".to_owned()));
-
-        let tmp = std::env::temp_dir().join(format!("danger-elide-test-{}.rs", std::process::id()));
-        let rlib = tmp.with_extension("rlib");
-        std::fs::write(&tmp, &res.source).expect("write temp rs");
-        let status = std::process::Command::new("rustc")
-            .args(["--edition=2021", "--crate-type=lib", "-O", "-o"])
-            .arg(&rlib)
-            .arg(&tmp)
-            .status()
-            .expect("run rustc");
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(&rlib);
-        assert!(status.success(), "elided Rust must compile cleanly:\n{}", res.source);
+    #[test]
+    fn a_sum_that_wraps_on_purpose_is_not_called_free_of_overflow() {
+        let facts = |body: &str| {
+            let prog = parse_prog(&format!("#[ensures(|r| r == r)]\npub fn f(a: u8, b: u8) -> u8 {{ {body} }}\n"));
+            let report = contracts::verify("facts", &prog, &[]);
+            assert!(report.proved.contains("f"), "{body}: {:?}", report.results);
+            emit_proof_facts(&prog, &report).contains("no_overflow f\n")
+        };
+        assert!(facts("if (a < 100) && b < 100 { a + b } else { 0 }"));
+        assert!(!facts("a.wrapping_add(b)"));
+        assert!(!facts("let s = a.wrapping_add(b); if s < a { 1 } else { 0 }"));
     }
 
     #[test]

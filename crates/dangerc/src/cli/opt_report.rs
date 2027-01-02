@@ -15,7 +15,7 @@ use std::process::ExitCode;
 
 use crate::ast::{Program, RustItem};
 use crate::formal::control::contracts::{
-    self, ContractProofMethod, ContractReport, ContractVerdict,
+    self, ContractReport, ContractVerdict,
 };
 use crate::formal::control::elide::{
     self, fn_projection_elision, fn_proof_fact_lines, unproved_callers_of, ProjectionKind,
@@ -273,15 +273,12 @@ fn analyze_fn(
     let (contract_status, ineligible_reason) = match verdict {
         Some(ContractVerdict::Proved {
             vacuous_requires,
-            method,
             ..
         }) => {
             let reason = if is_eligible {
                 None
             } else if *vacuous_requires {
                 Some("vacuous #[requires] preconditions (unsatisfiable)".into())
-            } else if !matches!(method, ContractProofMethod::Smt) {
-                Some("proved via external AnTT theorem without SMT elision witness".into())
             } else if public && !item.contract.requires.is_empty() {
                 Some(
                     "public function with #[requires]: external callers are unverified".into(),
@@ -446,7 +443,7 @@ fn analyze_fn(
         let body = &item.body[body_start + 1..item.body.len().saturating_sub(1)];
         analyze_body_tokens(
             body,
-            is_eligible,
+            proof_facts.iter().any(|f| f.starts_with("no_overflow ")),
             proj_kind,
             &overflow_hint,
             &mut sites,
@@ -617,7 +614,7 @@ fn analyze_signature_pointers(tokens: &[Token], is_eligible: bool, sites: &mut V
 
 fn analyze_body_tokens(
     body: &[Token],
-    is_eligible: bool,
+    no_overflow: bool,
     proj_kind: Option<ProjectionKind>,
     overflow_hint: &str,
     sites: &mut Vec<OptSite>,
@@ -645,13 +642,13 @@ fn analyze_body_tokens(
                     .get(i + 1)
                     .is_some_and(|t| t.text == "const" || t.text == "mut");
             if is_binary && !is_ptr_type {
-                if is_eligible {
+                if no_overflow {
                     sites.push(OptSite {
                         line: tok.line,
                         kind: "overflow",
                         status: "elided",
                         detail: format!(
-                            "checked `{text}` lowered without overflow trap (`wrapping_*` / LLVM `nsw`/`nuw`)"
+                            "`{text}` cannot overflow, which LLVM is told (`nsw`/`nuw`)"
                         ),
                         provenance: Some(
                             "SMT contract + proofs/src/ContractElision.antt::elided_matches_checked"
