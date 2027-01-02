@@ -20,7 +20,6 @@ HAS_BREW := $(shell command -v brew 2>/dev/null)
 HAS_CARGO := $(shell command -v cargo 2>/dev/null)
 HAS_RUSTC := $(shell command -v rustc 2>/dev/null)
 HAS_CLANG := $(shell command -v clang 2>/dev/null)
-HAS_Z3 := $(shell command -v z3 2>/dev/null)
 
 .PHONY: all help check-deps build build-full antt toolchain install uninstall test test-all demo doctor clean
 
@@ -76,13 +75,6 @@ check-deps:
 	if [ "$(UNAME_S)" = "Darwin" ] && [ -z "$(HAS_CLANG)" ]; then \
 		printf "warning: clang not found. Install Apple Command Line Tools:\n" >&2; \
 		printf "  xcode-select --install\n" >&2; \
-	fi; \
-	if [ -z "$(HAS_Z3)" ]; then \
-		if [ -n "$(HAS_BREW)" ]; then \
-			printf "note: optional z3 SMT solver not found (brew install z3)\n"; \
-		elif [ "$(UNAME_S)" = "Linux" ]; then \
-			printf "note: optional z3 SMT solver not found (apt install z3 / dnf install z3)\n"; \
-		fi; \
 	fi; \
 	if [ "$$missing" -ne 0 ]; then exit 1; fi
 	@if [ -n "$(HAS_BREW)" ]; then \
