@@ -39,7 +39,7 @@ impl<'a> Tokens<'a> {
 
     /// Rattle mixes Rust syntax with AnTT operators (≡, ∀, →, …). Keep
     /// them separate from identifiers and brackets during source discovery.
-    pub(super) fn rattle(text: &'a str) -> Result<Tokens<'a>, String> {
+    pub(crate) fn rattle(text: &'a str) -> Result<Tokens<'a>, String> {
         Self::with_symbols(text, true)
     }
 
@@ -209,11 +209,43 @@ impl<'a> Lexer<'a> {
     }
 }
 
+pub(crate) fn is_shebang(body: &str) -> bool {
+    let Some(mut rest) = body.strip_prefix("#!") else {
+        return false;
+    };
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("//") {
+            rest = after.find('\n').map_or("", |i| &after[i + 1..]);
+        } else if let Some(mut after) = rest.strip_prefix("/*") {
+            let mut depth = 1usize;
+            while !after.is_empty() && depth > 0 {
+                if let Some(s) = after.strip_prefix("/*") {
+                    depth += 1;
+                    after = s;
+                } else if let Some(s) = after.strip_prefix("*/") {
+                    depth -= 1;
+                    after = s;
+                } else {
+                    let ch = after.chars().next().unwrap();
+                    after = &after[ch.len_utf8()..];
+                }
+            }
+            if depth > 0 {
+                return false;
+            }
+            rest = after;
+        } else {
+            return !rest.starts_with('[');
+        }
+    }
+}
+
 fn lex(text: &str, rattle: bool) -> Result<Vec<Token>, String> {
     let at = if text.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
     let mut lexer = Lexer { text, at };
     let mut list = Vec::new();
-    if lexer.rest().starts_with("#!") && !lexer.rest().starts_with("#![") {
+    if is_shebang(lexer.rest()) {
         lexer.at += lexer.rest().find('\n').unwrap_or(lexer.rest().len());
     }
     while let Some(c) = lexer.peek(0) {

@@ -7,8 +7,15 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_SYMLINK_DIR_DEPTH: usize = 32;
+
+fn next_tmp_seq() -> u64 {
+    TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(crate) const STDLIB_CRATES: [(&str, &[&str]); 7] = [
     ("core", &[]),
@@ -243,7 +250,11 @@ fn write_cached_stdlib_key(
         out.push_str(&lib_dir.join(rel).to_string_lossy());
         out.push('\n');
     }
-    let tmp = parent.join(format!(".key-cache-tmp-{}", std::process::id()));
+    let tmp = parent.join(format!(
+        ".key-cache-tmp-{}-{}",
+        std::process::id(),
+        next_tmp_seq(),
+    ));
     if fs::write(&tmp, out).is_ok() {
         let _ = fs::rename(&tmp, cache_path);
     }
@@ -309,7 +320,7 @@ pub(crate) fn stdlib_key(
                 .file_type()
                 .map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
             let path = entry.path();
-            if ft.is_dir() {
+            if ft.is_dir() || (ft.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_dir())) {
                 work_dirs.push(path);
             } else if ft.is_file() || ft.is_symlink() {
                 if let Some(item) = stamp_source_entry(&lib_dir, &entry, &path, ft.is_symlink())? {
@@ -326,7 +337,7 @@ pub(crate) fn stdlib_key(
             .min(work_dirs.len());
         if workers <= 1 {
             for dir in &work_dirs {
-                collect_source_stamps(&lib_dir, dir, &mut dirs, &mut files)?;
+                collect_source_stamps(&lib_dir, dir, 0, &mut dirs, &mut files)?;
             }
         } else {
             type StampChunk = (Vec<(PathBuf, FileStamp)>, Vec<(String, FileStamp)>);
@@ -345,7 +356,7 @@ pub(crate) fn stdlib_key(
                             if idx >= work_dirs.len() {
                                 break;
                             }
-                            collect_source_stamps(lib_dir, &work_dirs[idx], &mut local_dirs, &mut local_files)?;
+                            collect_source_stamps(lib_dir, &work_dirs[idx], 0, &mut local_dirs, &mut local_files)?;
                         }
                         Ok::<_, String>((local_dirs, local_files))
                     }));
@@ -414,9 +425,13 @@ fn stamp_source_entry(
 fn collect_source_stamps(
     base: &Path,
     dir: &Path,
+    depth: usize,
     dirs_out: &mut Vec<(PathBuf, FileStamp)>,
     out: &mut Vec<(String, FileStamp)>,
 ) -> Result<(), String> {
+    if depth >= MAX_SYMLINK_DIR_DEPTH {
+        return Err(format!("library source directory nesting exceeded {MAX_SYMLINK_DIR_DEPTH} at {}", dir.display()));
+    }
     if let Ok(meta) = fs::metadata(dir) {
         if let Some(st) = FileStamp::of_folder(&meta) {
             dirs_out.push((dir.to_path_buf(), st));
@@ -428,8 +443,8 @@ fn collect_source_stamps(
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
         let ft = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
         let path = entry.path();
-        if ft.is_dir() {
-            collect_source_stamps(base, &path, dirs_out, out)?;
+        if ft.is_dir() || (ft.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_dir())) {
+            collect_source_stamps(base, &path, depth + 1, dirs_out, out)?;
         } else if ft.is_file() || ft.is_symlink() {
             if let Some(item) = stamp_source_entry(base, &entry, &path, ft.is_symlink())? {
                 out.push(item);
@@ -450,7 +465,7 @@ pub(crate) fn stdlib_content_sha256(
     let lib_dir = tc.sources.join("library");
     let mut paths = Vec::new();
     for (crate_name, _) in STDLIB_CRATES {
-        collect_source_paths(&lib_dir, &lib_dir.join(crate_name).join("src"), &mut paths)?;
+        collect_source_paths(&lib_dir, &lib_dir.join(crate_name).join("src"), 0, &mut paths)?;
     }
     paths.sort_by(|a, b| a.0.cmp(&b.0));
     let mut manifest = format!(
@@ -467,8 +482,12 @@ pub(crate) fn stdlib_content_sha256(
 fn collect_source_paths(
     base: &Path,
     dir: &Path,
+    depth: usize,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), String> {
+    if depth >= MAX_SYMLINK_DIR_DEPTH {
+        return Err(format!("library source directory nesting exceeded {MAX_SYMLINK_DIR_DEPTH} at {}", dir.display()));
+    }
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries {
@@ -477,8 +496,8 @@ fn collect_source_paths(
             .file_type()
             .map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
         let path = entry.path();
-        if ft.is_dir() {
-            collect_source_paths(base, &path, out)?;
+        if ft.is_dir() || (ft.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_dir())) {
+            collect_source_paths(base, &path, depth + 1, out)?;
         } else if (ft.is_file() || ft.is_symlink())
             && matches!(path.extension().and_then(|e| e.to_str()), Some("rt" | "rs"))
         {
@@ -531,7 +550,10 @@ fn bundled_stdlib_dir(
         return None;
     }
     // Best-effort stamp `.key` so subsequent runs take 0 ms.
-    let _ = fs::write(dir.join(".key"), format!("{key}\n"));
+    let key_tmp = dir.join(format!(".key-tmp-{}-{}", std::process::id(), next_tmp_seq()));
+    if fs::write(&key_tmp, format!("{key}\n")).is_ok() {
+        let _ = fs::rename(&key_tmp, dir.join(".key"));
+    }
     Some(dir)
 }
 
@@ -797,4 +819,47 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
         return Err(format!("{label} failed ({}):\n{}", out.status, stderr.trim()));
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdlib_key_follows_symlinked_subdirectory() {
+        let root = std::env::temp_dir().join(format!("danger-stdlib-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let rattle = root.join("bin/rattle");
+        let sources = root.join("sources");
+        let ext_dir = root.join("ext_mod");
+        fs::create_dir_all(rattle.parent().unwrap()).unwrap();
+        fs::write(&rattle, "fake").unwrap();
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(ext_dir.join("leaf.rt"), "pub fn v() -> u64 { 1 }\n").unwrap();
+        for (name, _) in STDLIB_CRATES {
+            let src_dir = sources.join("library").join(name).join("src");
+            fs::create_dir_all(&src_dir).unwrap();
+            fs::write(src_dir.join("lib.rt"), "").unwrap();
+        }
+        std::os::unix::fs::symlink(
+            &ext_dir,
+            sources.join("library/core/src/linked"),
+        )
+        .unwrap();
+        let tc = LocalToolchain {
+            rattle,
+            sources,
+            mir_cache: root.join("cache"),
+        };
+        let k1 = stdlib_key(&tc, Target::X86_64, false, Panics::Abort).unwrap();
+        fs::write(ext_dir.join("leaf.rt"), "pub fn v() -> u64 { 2 }\n").unwrap();
+        let k2 = std::panic::catch_unwind(|| {
+            // Bump mtime/size cleanly to invalidate FileStamp even on coarse filesystems.
+            fs::write(ext_dir.join("leaf.rt"), "pub fn v() -> u64 { 200 }\n").unwrap();
+            stdlib_key(&tc, Target::X86_64, false, Panics::Abort).unwrap()
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_ne!(k1, k2, "editing file inside symlinked subdir must change stdlib_key");
+    }
 }

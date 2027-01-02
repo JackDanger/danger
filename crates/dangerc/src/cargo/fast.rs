@@ -158,7 +158,7 @@ fn mark_unwind_source(text: &str) -> String {
         Some(rest) => ("\u{FEFF}", rest),
         None => ("", text),
     };
-    if body.starts_with("#!") && !body.starts_with("#![") {
+    if super::tokens::is_shebang(body) {
         if let Some((first, rest)) = body.split_once('\n') {
             return format!("{bom}{first}\n#![panic(unwind)] {rest}");
         }
@@ -167,16 +167,6 @@ fn mark_unwind_source(text: &str) -> String {
     format!("{bom}#![panic(unwind)] {body}")
 }
 
-fn sync_marked_root(path: &Path) -> Result<(), String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let marked = mark_unwind_source(&text);
-    if marked != text {
-        fs::write(path, marked).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    }
-    Ok(())
-}
-
-/// `may_be_early` lets the compiler start while Cargo still checks the root package.
 fn build_here(
     request: &Request,
     host_cfg: &backend::BuildHost,
@@ -805,11 +795,19 @@ fn make_plan(
                 let src_unit = prepared.dir.join("units").join(&unit.name);
                 let (prebuild_dir, prebuild_root) = if panics == super::panic::Panics::UnwindAll {
                     let dst_unit = stage_units_dir.join(&unit.name);
-                    sync_dir_if_changed(&src_unit, &dst_unit, &mut |dest| {
+                    sync_dir_if_changed_skip(&src_unit, &dst_unit, Some(relative), &mut |dest| {
                         add_watch(dest.to_owned());
                     })?;
+                    let src_root = src_unit.join(relative);
+                    let text = fs::read_to_string(&src_root).map_err(|e| format!("cannot read {}: {e}", src_root.display()))?;
+                    let marked = mark_unwind_source(&text);
                     let marked_root = dst_unit.join(relative);
-                    sync_marked_root(&marked_root)?;
+                    if fs::read_to_string(&marked_root).ok().as_deref() != Some(marked.as_str()) {
+                        if let Some(parent) = marked_root.parent() {
+                            fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+                        }
+                        fs::write(&marked_root, marked).map_err(|e| format!("cannot write {}: {e}", marked_root.display()))?;
+                    }
                     active_staged_names.insert(unit.name.clone());
                     (dst_unit, marked_root)
                 } else {
@@ -889,9 +887,8 @@ fn make_plan(
             active_staged_names.insert(unit.name.clone());
             let src_unit = prepared.dir.join("units").join(&unit.name);
             let dst_unit = stage_units_dir.join(&unit.name);
-            sync_dir_if_changed(&src_unit, &dst_unit, &mut |dest| {
-                // Include literal resources such as .inc / .bin files. They
-                // can change the rewritten source without editing any Rust.
+            let skip_root = (panics == super::panic::Panics::UnwindAll).then_some(relative);
+            sync_dir_if_changed_skip(&src_unit, &dst_unit, skip_root, &mut |dest| {
                 if !is_immutable_package(&pkg.id) {
                     let relative = dest.strip_prefix(&dst_unit).expect("inside the staged unit");
                     add_watch(pkg.dir.join(relative));
@@ -900,7 +897,18 @@ fn make_plan(
             })?;
             let staged_root = dst_unit.join(relative);
             if panics == super::panic::Panics::UnwindAll {
-                sync_marked_root(&staged_root)?;
+                let src_root = src_unit.join(relative);
+                let text = fs::read_to_string(&src_root).map_err(|e| format!("cannot read {}: {e}", src_root.display()))?;
+                let marked = mark_unwind_source(&text);
+                if fs::read_to_string(&staged_root).ok().as_deref() != Some(marked.as_str()) {
+                    if let Some(parent) = staged_root.parent() {
+                        fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+                    }
+                    fs::write(&staged_root, marked).map_err(|e| format!("cannot write {}: {e}", staged_root.display()))?;
+                }
+                if !is_immutable_package(&pkg.id) {
+                    add_watch(pkg.dir.join(relative));
+                }
                 add_watch(staged_root.clone());
             }
             staged_root
@@ -1439,6 +1447,11 @@ fn restage_again(plan: &FastPlan, edited: &HashSet<PathBuf>, staged: &mut HashSe
             continue;
         }
         for (place, rewritten) in alone.staged_again()? {
+            let rewritten = if plan.panics == super::panic::Panics::UnwindAll && place == alone.root {
+                mark_unwind_source(&rewritten)
+            } else {
+                rewritten
+            };
             write_staged(units.join(&alone.unit).join(place), rewritten, staged)?;
         }
     }
@@ -1487,9 +1500,12 @@ fn names_of(text: &str) -> Option<String> {
     (!names.is_empty()).then(|| sha256_bytes(format!("{names:?}").as_bytes()))
 }
 
-/// Syncs `src` into `dst`, writing files ONLY when their contents differ so
-/// unchanged files preserve their mtimes for `rattle build --incremental`.
-fn sync_dir_if_changed(src: &Path, dst: &Path, watch: &mut impl FnMut(&Path)) -> Result<(), String> {
+fn sync_dir_if_changed_skip(
+    src: &Path,
+    dst: &Path,
+    skip: Option<&Path>,
+    watch: &mut impl FnMut(&Path),
+) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
     let mut expected_entries = HashSet::new();
     for entry in fs::read_dir(src).map_err(|e| format!("cannot read {}: {e}", src.display()))? {
@@ -1498,9 +1514,14 @@ fn sync_dir_if_changed(src: &Path, dst: &Path, watch: &mut impl FnMut(&Path)) ->
         expected_entries.insert(name.clone());
         let src_path = entry.path();
         let dst_path = dst.join(&name);
+        let child_skip = match skip {
+            Some(s) if s == Path::new(&name) => continue,
+            Some(s) => s.strip_prefix(&name).ok(),
+            None => None,
+        };
         let ft = entry.file_type().map_err(|e| e.to_string())?;
         if ft.is_dir() {
-            sync_dir_if_changed(&src_path, &dst_path, watch)?;
+            sync_dir_if_changed_skip(&src_path, &dst_path, child_skip, watch)?;
         } else if ft.is_file() {
             let new_bytes = fs::read(&src_path)
                 .map_err(|e| format!("cannot read {}: {e}", src_path.display()))?;
@@ -1889,5 +1910,61 @@ mod tests {
         let marked = mark_unwind_source(input);
         assert_eq!(marked, "\u{FEFF}#!/usr/bin/env run\n#![panic(unwind)] fn main() {}\n");
         assert_eq!(mark_unwind_source(&marked), marked);
+        let spaced = "#! [panic(unwind)]\nfn main() {}\n";
+        assert_eq!(mark_unwind_source(spaced), spaced);
+    }
+
+    #[test]
+    fn restage_again_preserves_unwind_all_marker() {
+        let root = std::env::temp_dir().join(format!("danger-fast-again-uw-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let stage_dir = root.join("stage");
+        let units = stage_dir.join("units");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(units.join("pkg/src")).unwrap();
+        let src_file = ws.join("src/lib.rs");
+        fs::write(&src_file, "pub fn answer() -> i32 { 42 }\n").unwrap();
+        fs::write(units.join("pkg/src/lib.rs"), "#![panic(unwind)] pub fn answer() -> i32 { 1 }\n").unwrap();
+        let alone = sample_alone(
+            "pkg",
+            units.join("pkg"),
+            ws.clone(),
+            false,
+            Linked { again: vec![PathBuf::from("src/lib.rs")], ..Linked::default() },
+        );
+        let mut origins = HashMap::new();
+        origins.insert("pkg".to_string(), ws.clone());
+        let plan = FastPlan {
+            reusable: true,
+            scripts: root.join("scripts.json"),
+            said: Said::default(),
+            program: "pkg".to_string(),
+            daemon_output: root.join("out.bin"),
+            stage_dir: stage_dir.clone(),
+            rattle_path: root.join("rattle"),
+            rattle_stamp: FileStamp::of(&src_file).unwrap(),
+            stdlib_key: "std".to_string(),
+            panics: crate::cargo::panic::Panics::UnwindAll,
+            root_unwinds: BTreeMap::from([(src_file.clone(), false)]),
+            watched_files: Vec::new(),
+            local_dirs: vec![ws.clone()],
+            local: Listing::default(),
+            resource_dirs: Vec::new(),
+            resources: Listing::default(),
+            origins,
+            alone: vec![LazyAlone::from_alone(alone).unwrap()],
+            macro_sources: Inputs::default(),
+            names: BTreeMap::new(),
+            user_specs: Vec::new(),
+            extra_options: Vec::new(),
+        };
+        let mut staged = HashSet::new();
+        let mut edited = HashSet::new();
+        edited.insert(src_file);
+        assert!(restage_again(&plan, &edited, &mut staged).is_some());
+        let out = fs::read_to_string(units.join("pkg/src/lib.rs")).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(out.starts_with("#![panic(unwind)] "), "lost unwind marker in restage_again: {out:?}");
     }
 }

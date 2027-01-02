@@ -132,10 +132,110 @@ if [ -n "$unwinds" ]; then
   esac
   unwind_tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/danger-unwind.XXXXXX")
   trap 'if [[ -n ${unwind_tmp_dir:-} && -d $unwind_tmp_dir ]]; then find "$unwind_tmp_dir" -depth -delete; fi' EXIT
-  unwind_source="$unwind_tmp_dir/source.$ext"
+  unwind_src_abs=$(realpath "$source_file" 2>/dev/null || printf '%s' "$source_file")
+  unwind_src_dir=$(dirname -- "$unwind_src_abs")
+  unwind_src_base=$(basename -- "$unwind_src_abs")
+  unwind_source="$unwind_tmp_dir/$unwind_src_base"
   if command -v python3 >/dev/null 2>&1; then
-    python3 -I - "$source_file" "$unwind_source" <<'PY'
+    if python3 -I - "$source_file" "$unwind_source" <<'PY'
 import sys
+
+def skip_ws_and_comments(text, i):
+    n = len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+        elif text.startswith("//", i):
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl + 1
+        elif text.startswith("/*", i):
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                if text.startswith("/*", i):
+                    i += 2
+                    depth += 1
+                elif text.startswith("*/", i):
+                    i += 2
+                    depth -= 1
+                else:
+                    i += 1
+            if depth > 0:
+                return n
+        else:
+            break
+    return i
+
+def is_shebang(text):
+    if not text.startswith("#!"):
+        return False
+    j = skip_ws_and_comments(text, 2)
+    return not (j < len(text) and text[j] == "[")
+
+def find_attr_end(text, open_idx):
+    n = len(text)
+    i = open_idx + 1
+    depth = 1
+    while i < n and depth > 0:
+        c = text[i]
+        if c == "[":
+            depth += 1
+            i += 1
+        elif c == "]":
+            depth -= 1
+            i += 1
+        elif text.startswith("//", i):
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl + 1
+        elif text.startswith("/*", i):
+            i += 2
+            cd = 1
+            while i < n and cd > 0:
+                if text.startswith("/*", i):
+                    i += 2
+                    cd += 1
+                elif text.startswith("*/", i):
+                    i += 2
+                    cd -= 1
+                else:
+                    i += 1
+        elif c == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+        elif c == "'":
+            i += 1
+            if i < n and text[i] == "\\":
+                i += 2
+                if i < n and text[i] == "'":
+                    i += 1
+            elif i + 1 < n and text[i + 1] == "'":
+                i += 2
+        elif c in ("r", "b"):
+            k = i + 1
+            if c == "b" and k < n and text[k] == "r":
+                k += 1
+            if c == "r" or (k < n and text[k - 1] == "r"):
+                hashes = 0
+                while k < n and text[k] == "#":
+                    hashes += 1
+                    k += 1
+                if k < n and text[k] == '"':
+                    end_pat = '"' + ("#" * hashes)
+                    pos = text.find(end_pat, k + 1)
+                    i = n if pos == -1 else pos + len(end_pat)
+                    continue
+            i += 1
+        else:
+            i += 1
+    return i if depth == 0 else -1
+
 src, dst = sys.argv[1], sys.argv[2]
 raw = open(src, "rb").read()
 bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
@@ -143,70 +243,95 @@ text = raw[len(bom):].decode("utf-8", errors="surrogateescape")
 n = len(text)
 i = 0
 shebang_end = 0
-if text.startswith("#!") and not text.startswith("#!["):
+if is_shebang(text):
     nl = text.find("\n")
     shebang_end = n if nl == -1 else nl + 1
     i = shebang_end
 found = False
 while i < n:
-    if text[i].isspace():
-        i += 1
-    elif text.startswith("//", i):
-        nl = text.find("\n", i)
-        i = n if nl == -1 else nl + 1
-    elif text.startswith("/*", i):
-        i += 2
-        depth = 1
-        while i < n and depth > 0:
-            if text.startswith("/*", i):
-                i += 2
-                depth += 1
-            elif text.startswith("*/", i):
-                i += 2
-                depth -= 1
-            else:
-                i += 1
-    elif text.startswith("#![", i):
-        j = i + 3
-        while j < n and text[j].isspace():
-            j += 1
-        if text.startswith("panic", j):
-            k = j + 5
-            while k < n and text[k].isspace():
-                k += 1
-            if k < n and text[k] == "(":
-                k += 1
-                while k < n and text[k].isspace():
-                    k += 1
-                if text.startswith("unwind", k):
-                    k += 6
-                    while k < n and text[k].isspace():
-                        k += 1
-                    if k < n and text[k] == ")":
-                        k += 1
-                        while k < n and text[k].isspace():
-                            k += 1
-                        if k < n and text[k] == "]":
-                            found = True
-                            break
-        close = text.find("]", i + 3)
-        if close == -1:
-            break
-        i = close + 1
-    else:
-        break
+    i = skip_ws_and_comments(text, i)
+    if text.startswith("#!", i):
+        b = skip_ws_and_comments(text, i + 2)
+        if b < n and text[b] == "[":
+            end = find_attr_end(text, b)
+            if end == -1:
+                break
+            inner = text[b + 1:end - 1].strip()
+            j = skip_ws_and_comments(inner, 0)
+            if inner.startswith("panic", j):
+                k = skip_ws_and_comments(inner, j + 5)
+                if k < len(inner) and inner[k] == "(":
+                    k = skip_ws_and_comments(inner, k + 1)
+                    if inner.startswith("unwind", k):
+                        k = skip_ws_and_comments(inner, k + 6)
+                        if k < len(inner) and inner[k] == ")":
+                            k = skip_ws_and_comments(inner, k + 1)
+                            if k == len(inner):
+                                found = True
+                                break
+            i = end
+            continue
+    break
 if found:
-    out = raw
-elif shebang_end:
+    sys.exit(0)
+if shebang_end:
     out = bom + (text[:shebang_end] + "#![panic(unwind)] " + text[shebang_end:]).encode("utf-8", errors="surrogateescape")
 else:
     out = bom + ("#![panic(unwind)] " + text).encode("utf-8", errors="surrogateescape")
 open(dst, "wb").write(out)
+sys.exit(10)
 PY
-    source_file=$unwind_source
+    then
+      :
+    else
+      rc=$?
+      [ "$rc" -eq 10 ] || exit "$rc"
+      if [ -d "$unwind_src_dir" ]; then
+        for sibling in "$unwind_src_dir"/* "$unwind_src_dir"/.[!.]* "$unwind_src_dir"/..?*; do
+          [ -e "$sibling" ] || [ -L "$sibling" ] || continue
+          sbase=$(basename -- "$sibling")
+          [ "$sbase" = "$unwind_src_base" ] && continue
+          ln -s -- "$sibling" "$unwind_tmp_dir/$sbase" 2>/dev/null || true
+        done
+      fi
+      source_file=$unwind_source
+    fi
   else
-    if ! grep -q '^#!\[panic(unwind)\]' "$source_file"; then
-      { printf '#![panic(unwind)] '; cat "$source_file"; } > "$unwind_source"
+    has_attr=0
+    awk '
+      BEGIN { found = 0; bom = "\xef\xbb\xbf" }
+      NR == 1 {
+        if (substr($0, 1, 3) == bom) $0 = substr($0, 4)
+        if ($0 ~ /^#![ \t]*[^\[ \t]/) next
+      }
+      /^[ \t]*$/ { next }
+      /^[ \t]*\/\/!/ { next }
+      /^[ \t]*#![ \t]*\[[ \t]*panic[ \t]*\([ \t]*unwind[ \t]*\)[ \t]*\]/ { found = 1; exit }
+      /^[ \t]*#![ \t]*\[/ { next }
+      { exit }
+      END { exit(found ? 0 : 1) }
+    ' "$source_file" && has_attr=1 || has_attr=0
+    if [ "$has_attr" -eq 0 ]; then
+      awk '
+        BEGIN { done = 0; bom = "\xef\xbb\xbf" }
+        NR == 1 {
+          prefix = ""
+          line = $0
+          if (substr(line, 1, 3) == bom) { prefix = bom; line = substr(line, 4) }
+          if (line ~ /^#![ \t]*[^\[ \t]/) { print prefix line; print "#![panic(unwind)] "; done = 1; next }
+          print prefix "#![panic(unwind)] " line; done = 1; next
+        }
+        { print }
+        END { if (!done) print "#![panic(unwind)] " }
+      ' "$source_file" > "$unwind_source"
+      if [ -d "$unwind_src_dir" ]; then
+        for sibling in "$unwind_src_dir"/* "$unwind_src_dir"/.[!.]* "$unwind_src_dir"/..?*; do
+          [ -e "$sibling" ] || [ -L "$sibling" ] || continue
+          sbase=$(basename -- "$sibling")
+          [ "$sbase" = "$unwind_src_base" ] && continue
+          ln -s -- "$sibling" "$unwind_tmp_dir/$sbase" 2>/dev/null || true
+        done
+      fi
       source_file=$unwind_source
     fi
   fi

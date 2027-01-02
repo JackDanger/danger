@@ -81,6 +81,21 @@ pub(super) fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64)
     a_start < b_end && b_start < a_end
 }
 
+pub(super) fn ranges_overlap_pages(a_start: u64, a_len: u64, b_start: u64, b_len: u64, page: u64) -> bool {
+    if a_len == 0 || b_len == 0 || page == 0 {
+        return false;
+    }
+    let mask = page - 1;
+    let (Some(a_end), Some(b_end)) = (a_start.checked_add(a_len), b_start.checked_add(b_len)) else {
+        return true;
+    };
+    let a_lo = a_start & !mask;
+    let b_lo = b_start & !mask;
+    let a_hi = a_end.checked_add(mask).map_or(u64::MAX, |v| v & !mask);
+    let b_hi = b_end.checked_add(mask).map_or(u64::MAX, |v| v & !mask);
+    a_lo < b_hi && b_lo < a_hi
+}
+
 fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
     let slice = bytes
         .get(off..off + 2)
@@ -135,26 +150,29 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
     }
     let ncmds = read_u32_le(bytes, 16)? as usize;
     let sizeofcmds = read_u32_le(bytes, 20)? as usize;
-    if 32usize.saturating_add(sizeofcmds) > bytes.len() {
-        return Err("Mach-O load commands extend past end of file".into());
-    }
+    let cmds_end = 32usize
+        .checked_add(sizeofcmds)
+        .filter(|&e| e <= bytes.len())
+        .ok_or("Mach-O load commands extend past end of file")?;
     let mut sections = Vec::new();
     let mut ro_segments = Vec::new();
     let mut writable_ranges = Vec::new();
     let mut exec_ranges = Vec::new();
-    let mut raw_syms: Vec<(u64, String)> = Vec::new();
+    let mut raw_syms: Vec<(u64, u8, String)> = Vec::new();
+    let mut text_sect_indices: Vec<u8> = Vec::new();
+    let mut global_sect_idx: usize = 0;
     let mut wx_violations = Vec::new();
-    let mut text_seg_base: Option<(u64, u64)> = None;
+    let mut text_seg_base: Option<(u64, u64, u64, u64, u32)> = None;
     let mut main_entryoff: Option<u64> = None;
 
     let mut cursor = 32usize;
     for _ in 0..ncmds {
-        if cursor + 8 > bytes.len() {
-            return Err("Mach-O load command header truncated".into());
+        if cursor.saturating_add(8) > cmds_end {
+            return Err("Mach-O load command header extends past sizeofcmds".into());
         }
         let cmd = read_u32_le(bytes, cursor)?;
         let cmdsize = read_u32_le(bytes, cursor + 4)? as usize;
-        if cmdsize < 8 || cursor.saturating_add(cmdsize) > bytes.len() {
+        if cmdsize < 8 || cursor.saturating_add(cmdsize) > cmds_end {
             return Err(format!(
                 "invalid Mach-O load command size {cmdsize} at {cursor:#x}"
             ));
@@ -169,7 +187,7 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
             let initprot = read_u32_le(bytes, cursor + 60)?;
             let nsects = read_u32_le(bytes, cursor + 64)? as usize;
 
-            if vmsize > 0 && filesize > vmsize {
+            if filesize > vmsize {
                 return Err(format!(
                     "Mach-O segment `{segname_hdr}` has filesize {filesize:#x} > vmsize {vmsize:#x}"
                 ));
@@ -203,7 +221,10 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
             }
 
             if segname_hdr == "__TEXT" {
-                text_seg_base = Some((vmaddr, fileoff));
+                if text_seg_base.is_some() {
+                    return Err("Mach-O binary contains duplicate __TEXT LC_SEGMENT_64 commands".into());
+                }
+                text_seg_base = Some((vmaddr, vmsize, fileoff, filesize, initprot));
             }
             let wx_mask = VM_PROT_WRITE | VM_PROT_EXECUTE;
             if (initprot & wx_mask) == wx_mask || (maxprot & wx_mask) == wx_mask {
@@ -217,16 +238,47 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
                 if sect_off + 80 > cursor + cmdsize {
                     return Err("Mach-O section_64 extends past LC_SEGMENT_64".into());
                 }
+                global_sect_idx = global_sect_idx.saturating_add(1);
                 let sectname = parse_fixed_name(&bytes[sect_off..sect_off + 16]);
                 let segname = parse_fixed_name(&bytes[sect_off + 16..sect_off + 32]);
                 let addr = read_u64_le(bytes, sect_off + 32)?;
-                let size = read_u64_le(bytes, sect_off + 40)? as usize;
+                let size_u64 = read_u64_le(bytes, sect_off + 40)?;
+                let size = usize::try_from(size_u64)
+                    .map_err(|_| "Mach-O __TEXT,__text size overflows usize")?;
                 let file_off = read_u32_le(bytes, sect_off + 48)? as usize;
                 if segname == "__TEXT" && sectname == "__text" {
+                    if segname_hdr != "__TEXT" {
+                        return Err("Mach-O __TEXT,__text section resides outside __TEXT segment".into());
+                    }
+                    if (initprot & VM_PROT_EXECUTE) == 0 {
+                        return Err("Mach-O __TEXT segment holding __text lacks VM_PROT_EXECUTE".into());
+                    }
+                    let addr_end = addr
+                        .checked_add(size_u64)
+                        .ok_or("Mach-O __TEXT,__text virtual range overflows u64")?;
+                    let seg_vend = vmaddr
+                        .checked_add(vmsize)
+                        .ok_or("Mach-O __TEXT virtual range overflows u64")?;
+                    if addr < vmaddr || addr_end > seg_vend {
+                        return Err("Mach-O __TEXT,__text virtual range escapes __TEXT segment".into());
+                    }
+                    let file_off_u64 = file_off as u64;
+                    let file_end_u64 = file_off_u64
+                        .checked_add(size_u64)
+                        .ok_or("Mach-O __TEXT,__text file range overflows u64")?;
+                    let seg_fend = fileoff
+                        .checked_add(filesize)
+                        .ok_or("Mach-O __TEXT file range overflows u64")?;
+                    if file_off_u64 < fileoff || file_end_u64 > seg_fend {
+                        return Err("Mach-O __TEXT,__text file range escapes __TEXT segment".into());
+                    }
                     let end = file_off
                         .checked_add(size)
                         .filter(|&e| e <= bytes.len())
                         .ok_or("Mach-O __TEXT,__text extends past end of file")?;
+                    if let Ok(sidx) = u8::try_from(global_sect_idx) {
+                        text_sect_indices.push(sidx);
+                    }
                     sections.push(TextSection {
                         vaddr: addr,
                         bytes: bytes[file_off..end].to_vec(),
@@ -241,39 +293,44 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
             let nsyms = read_u32_le(bytes, cursor + 12)? as usize;
             let stroff = read_u32_le(bytes, cursor + 16)? as usize;
             let strsize = read_u32_le(bytes, cursor + 20)? as usize;
-            if let (Some(sym_end), Some(str_end)) = (
-                symoff.checked_add(nsyms.saturating_mul(16)),
-                stroff.checked_add(strsize),
-            ) {
-                if sym_end <= bytes.len() && str_end <= bytes.len() {
-                    let strtab = &bytes[stroff..str_end];
-                    for i in 0..nsyms {
-                        let off = symoff + i * 16;
-                        let n_strx = read_u32_le(bytes, off)? as usize;
-                        let n_type = bytes[off + 4];
-                        let n_sect = bytes[off + 5];
-                        let n_value = read_u64_le(bytes, off + 8)?;
-                        // Defined section symbol (N_SECT = 0x0e, not STAB).
-                        if (n_type & 0xE0) == 0 && (n_type & 0x0E) == 0x0E && n_sect > 0 {
-                            let name = read_cstr(strtab, n_strx);
-                            if !name.is_empty() {
-                                raw_syms.push((n_value, name));
-                            }
-                        }
+            let sym_bytes = nsyms
+                .checked_mul(16)
+                .ok_or("Mach-O LC_SYMTAB size overflows")?;
+            let sym_end = symoff
+                .checked_add(sym_bytes)
+                .filter(|&e| e <= bytes.len())
+                .ok_or("Mach-O LC_SYMTAB symbol table extends past end of file")?;
+            let str_end = stroff
+                .checked_add(strsize)
+                .filter(|&e| e <= bytes.len())
+                .ok_or("Mach-O LC_SYMTAB string table extends past end of file")?;
+            let _ = sym_end;
+            let strtab = &bytes[stroff..str_end];
+            for i in 0..nsyms {
+                let off = symoff + i * 16;
+                let n_strx = read_u32_le(bytes, off)? as usize;
+                let n_type = bytes[off + 4];
+                let n_sect = bytes[off + 5];
+                let n_value = read_u64_le(bytes, off + 8)?;
+                if (n_type & 0xE0) == 0 && (n_type & 0x0E) == 0x0E && n_sect > 0 {
+                    let name = read_cstr(strtab, n_strx);
+                    if !name.is_empty() {
+                        raw_syms.push((n_value, n_sect, name));
                     }
                 }
             }
         }
         cursor += cmdsize;
     }
+    raw_syms.retain(|(_, n_sect, _)| text_sect_indices.contains(n_sect));
     if sections.is_empty() {
         return Err("Mach-O binary has no __TEXT,__text section".into());
     }
     for (segname, es, el) in &exec_ranges {
         for &(ws, wl) in &writable_ranges {
-            if ranges_overlap(*es, *el, ws, wl) {
+            if ranges_overlap_pages(*es, *el, ws, wl, 4096) {
                 wx_violations.push(format!(
-                    "Mach-O W^X overlap: executable segment `{segname}` overlaps writable range {ws:#x}..{:#x}",
+                    "Mach-O W^X overlap: executable segment `{segname}` shares a 4 KiB page with writable range {ws:#x}..{:#x}",
                     ws.saturating_add(wl)
                 ));
             }
@@ -281,9 +338,9 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
     }
     for sect in &sections {
         for &(ws, wl) in &writable_ranges {
-            if ranges_overlap(sect.vaddr, sect.bytes.len() as u64, ws, wl) {
+            if ranges_overlap_pages(sect.vaddr, sect.bytes.len() as u64, ws, wl, 4096) {
                 wx_violations.push(format!(
-                    "Mach-O W^X overlap: __TEXT,__text at {:#x} overlaps writable range {ws:#x}..{:#x}",
+                    "Mach-O W^X overlap: __TEXT,__text at {:#x} shares a 4 KiB page with writable range {ws:#x}..{:#x}",
                     sect.vaddr,
                     ws.saturating_add(wl)
                 ));
@@ -294,13 +351,24 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
     let mut entry_point = None;
     let mut entry_violation = None;
     if let Some(entryoff) = main_entryoff {
-        if let Some((text_vmaddr, text_fileoff)) = text_seg_base {
-            let entry_vaddr = text_vmaddr.wrapping_add(entryoff.wrapping_sub(text_fileoff));
-            entry_point = Some(entry_vaddr);
-            if entry_vaddr % 4 != 0 || !addr_in_sections(&sections, entry_vaddr) {
-                entry_violation = Some(format!(
-                    "Mach-O LC_MAIN entry point {entry_vaddr:#x} (entryoff={entryoff:#x}) is outside aligned __TEXT,__text"
-                ));
+        if let Some((text_vmaddr, _, text_fileoff, _, _)) = text_seg_base {
+            match entryoff
+                .checked_sub(text_fileoff)
+                .and_then(|delta| text_vmaddr.checked_add(delta))
+            {
+                Some(entry_vaddr) => {
+                    entry_point = Some(entry_vaddr);
+                    if entry_vaddr % 4 != 0 || !addr_in_sections(&sections, entry_vaddr) {
+                        entry_violation = Some(format!(
+                            "Mach-O LC_MAIN entry point {entry_vaddr:#x} (entryoff={entryoff:#x}) is outside aligned __TEXT,__text"
+                        ));
+                    }
+                }
+                None => {
+                    entry_violation = Some(format!(
+                        "Mach-O LC_MAIN entryoff {entryoff:#x} overflows or precedes __TEXT fileoff {text_fileoff:#x}"
+                    ));
+                }
             }
         } else {
             entry_violation = Some(
@@ -309,7 +377,7 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
         }
     }
 
-    raw_syms.sort_by_key(|(addr, _)| *addr);
+    raw_syms.sort_by_key(|(addr, _, _)| *addr);
     let max_text_end = sections
         .iter()
         .map(|s| s.vaddr.saturating_add(s.bytes.len() as u64))
@@ -320,17 +388,17 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
         let start = raw_syms[i].0;
         let end = raw_syms
             .get(i + 1)
-            .map(|(next, _)| *next)
+            .map(|(next, _, _)| *next)
             .unwrap_or(max_text_end)
             .max(start);
         symbols.push(SymbolRange {
-            name: raw_syms[i].1.clone(),
+            name: raw_syms[i].2.clone(),
             start,
             end,
         });
     }
     let image_base = text_seg_base
-        .map(|(vmaddr, _)| vmaddr)
+        .map(|(vmaddr, _, _, _, _)| vmaddr)
         .unwrap_or(sections[0].vaddr);
     Ok(ParsedBinary {
         format: BinaryFormat::MachO64,
@@ -406,9 +474,11 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
                         "ELF64 executable PT_LOAD[{p}] has unbacked BSS (p_memsz {p_memsz:#x} > p_filesz {p_filesz:#x})"
                     ));
                 }
-                min_load_vaddr = Some(
-                    min_load_vaddr.map_or(p_vaddr, |cur| cur.min(p_vaddr)),
-                );
+                if p_memsz > 0 {
+                    min_load_vaddr = Some(
+                        min_load_vaddr.map_or(p_vaddr, |cur| cur.min(p_vaddr)),
+                    );
+                }
                 if (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
                     wx_violations.push(format!(
                         "ELF64 W^X violation on PT_LOAD[{p}] (p_flags={p_flags:#x})"
@@ -446,9 +516,9 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
         }
         for (p, es, el) in &exec_ranges {
             for &(ws, wl) in &writable_ranges {
-                if ranges_overlap(*es, *el, ws, wl) {
+                if ranges_overlap_pages(*es, *el, ws, wl, 4096) {
                     wx_violations.push(format!(
-                        "ELF64 W^X overlap: executable PT_LOAD[{p}] overlaps writable range {ws:#x}..{:#x}",
+                        "ELF64 W^X overlap: executable PT_LOAD[{p}] shares a 4 KiB page with writable range {ws:#x}..{:#x}",
                         ws.saturating_add(wl)
                     ));
                 }
@@ -488,7 +558,20 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
                 ));
             }
 
+            if (sh_flags & SHF_WRITE) != 0 && sh_size > 0 {
+                let sh_size_u64 = sh_size as u64;
+                if sh_addr.checked_add(sh_size_u64).is_none() {
+                    return Err(format!("ELF64 writable section #{i} virtual range overflows u64"));
+                }
+                if e_phnum == 0 {
+                    writable_ranges.push((sh_addr, sh_size_u64));
+                }
+            }
             if (sh_flags & SHF_EXECINSTR) != 0 && sh_size > 0 {
+                let sh_size_u64 = sh_size as u64;
+                if sh_addr.checked_add(sh_size_u64).is_none() {
+                    return Err(format!("ELF64 executable section #{i} virtual range overflows u64"));
+                }
                 let end = sh_offset
                     .checked_add(sh_size)
                     .filter(|&e| e <= bytes.len())
@@ -504,36 +587,52 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
                 symtabs.push((sh_offset, sh_size, sh_link, sh_entsize));
             }
         }
+        if e_phnum == 0 {
+            for sect in &sh_exec_sections {
+                for &(ws, wl) in &writable_ranges {
+                    if ranges_overlap_pages(sect.vaddr, sect.bytes.len() as u64, ws, wl, 4096) {
+                        wx_violations.push(format!(
+                            "ELF64 W^X overlap: executable section at {:#x} shares a 4 KiB page with writable range {ws:#x}..{:#x}",
+                            sect.vaddr,
+                            ws.saturating_add(wl)
+                        ));
+                    }
+                }
+            }
+        }
 
         for (sh_offset, sh_size, sh_link, sh_entsize) in symtabs {
             let str_sh = e_shoff + sh_link * e_shentsize;
             let str_off = read_u64_le(bytes, str_sh + 24)? as usize;
             let str_size = read_u64_le(bytes, str_sh + 32)? as usize;
-            if let (Some(sym_end), Some(str_end)) = (
-                sh_offset.checked_add(sh_size),
-                str_off.checked_add(str_size),
-            ) {
-                if sym_end <= bytes.len() && str_end <= bytes.len() {
-                    let strtab = &bytes[str_off..str_end];
-                    let count = sh_size / sh_entsize;
-                    for s in 0..count {
-                        let off = sh_offset + s * sh_entsize;
-                        let st_name = read_u32_le(bytes, off)? as usize;
-                        let st_shndx = read_u16_le(bytes, off + 6)?;
-                        let st_value = read_u64_le(bytes, off + 8)?;
-                        let st_size = read_u64_le(bytes, off + 16)?;
-                        if !exec_shndxs.contains(&st_shndx) {
-                            continue;
-                        }
-                        let name = read_cstr(strtab, st_name);
-                        if !name.is_empty() && st_size > 0 {
-                            symbols.push(SymbolRange {
-                                name,
-                                start: st_value,
-                                end: st_value.saturating_add(st_size),
-                            });
-                        }
-                    }
+            let sym_end = sh_offset
+                .checked_add(sh_size)
+                .filter(|&e| e <= bytes.len())
+                .ok_or("ELF64 SHT_SYMTAB extends past end of file")?;
+            let str_end = str_off
+                .checked_add(str_size)
+                .filter(|&e| e <= bytes.len())
+                .ok_or("ELF64 symbol string table extends past end of file")?;
+            let _ = sym_end;
+            let strtab = &bytes[str_off..str_end];
+            let count = sh_size / sh_entsize;
+            for s in 0..count {
+                let off = sh_offset + s * sh_entsize;
+                let st_name = read_u32_le(bytes, off)? as usize;
+                let st_info = bytes[off + 4];
+                let st_shndx = read_u16_le(bytes, off + 6)?;
+                let st_value = read_u64_le(bytes, off + 8)?;
+                let st_size = read_u64_le(bytes, off + 16)?;
+                if (st_info & 0xF) != 2 || !exec_shndxs.contains(&st_shndx) {
+                    continue;
+                }
+                let name = read_cstr(strtab, st_name);
+                if !name.is_empty() && st_size > 0 {
+                    symbols.push(SymbolRange {
+                        name,
+                        start: st_value,
+                        end: st_value.saturating_add(st_size),
+                    });
                 }
             }
         }
@@ -605,27 +704,64 @@ pub fn normalize_binary_for_relink(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = bytes.to_vec();
     if parsed.format == BinaryFormat::MachO64 {
         let ncmds = read_u32_le(bytes, 16)? as usize;
+        let sizeofcmds = read_u32_le(bytes, 20)? as usize;
+        let cmds_end = 32usize
+            .checked_add(sizeofcmds)
+            .filter(|&e| e <= out.len())
+            .ok_or("Mach-O load commands extend past end of file")?;
+        let mut non_linkedit_ranges: Vec<(u64, u64)> = Vec::new();
+        let mut sig_range: Option<(usize, usize)> = None;
         let mut cursor = 32usize;
         for _ in 0..ncmds {
+            if cursor.saturating_add(8) > cmds_end {
+                return Err("Mach-O load command header extends past sizeofcmds".into());
+            }
             let cmd = read_u32_le(bytes, cursor)?;
             let cmdsize = read_u32_le(bytes, cursor + 4)? as usize;
-            if cmd == LC_UUID && cmdsize >= 24 {
-                // Zero the 16-byte UUID payload.
+            if cmdsize < 8 || cursor.saturating_add(cmdsize) > cmds_end {
+                return Err("invalid Mach-O load command size during relink normalization".into());
+            }
+            if cmd == LC_SEGMENT_64 && cmdsize >= 72 {
+                let segname = parse_fixed_name(&bytes[cursor + 8..cursor + 24]);
+                let fileoff = read_u64_le(bytes, cursor + 40)?;
+                let filesize = read_u64_le(bytes, cursor + 48)?;
+                if segname != "__LINKEDIT" && filesize > 0 {
+                    non_linkedit_ranges.push((fileoff, filesize));
+                }
+            } else if cmd == LC_UUID && cmdsize >= 24 {
                 for b in &mut out[cursor + 8..cursor + 24] {
                     *b = 0;
                 }
-            } else if cmd == LC_CODE_SIGNATURE && cmdsize >= 16 {
+            } else if cmd == LC_CODE_SIGNATURE {
+                if cmdsize < 16 {
+                    return Err("Mach-O LC_CODE_SIGNATURE load command is truncated".into());
+                }
+                if sig_range.is_some() {
+                    return Err("Mach-O binary contains duplicate LC_CODE_SIGNATURE commands".into());
+                }
                 let dataoff = read_u32_le(bytes, cursor + 8)? as usize;
                 let datasize = read_u32_le(bytes, cursor + 12)? as usize;
-                if let Some(end) = dataoff.checked_add(datasize) {
-                    if end <= out.len() {
-                        for b in &mut out[dataoff..end] {
-                            *b = 0;
-                        }
-                    }
-                }
+                let end = dataoff
+                    .checked_add(datasize)
+                    .filter(|&e| e <= out.len())
+                    .ok_or("Mach-O LC_CODE_SIGNATURE payload extends past end of file")?;
+                let _ = end;
+                sig_range = Some((dataoff, datasize));
             }
             cursor += cmdsize;
+        }
+        if let Some((dataoff, datasize)) = sig_range {
+            if ranges_overlap(dataoff as u64, datasize as u64, 0, cmds_end as u64) {
+                return Err("Mach-O LC_CODE_SIGNATURE overlaps header or load commands".into());
+            }
+            for &(foff, fsize) in &non_linkedit_ranges {
+                if ranges_overlap(dataoff as u64, datasize as u64, foff, fsize) {
+                    return Err("Mach-O LC_CODE_SIGNATURE overlaps a non-__LINKEDIT segment".into());
+                }
+            }
+            for b in &mut out[dataoff..dataoff + datasize] {
+                *b = 0;
+            }
         }
     }
     Ok(out)

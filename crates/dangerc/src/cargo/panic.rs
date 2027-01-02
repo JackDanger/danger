@@ -69,7 +69,7 @@ fn profile_aborts(manifest: &str, release: bool) -> bool {
 }
 
 pub(crate) fn has_attribute(text: &str) -> bool {
-    let Ok(tokens) = Tokens::lex(text) else { return false };
+    let Ok(tokens) = Tokens::rattle(text) else { return false };
     let mut at = 0;
     while at < tokens.len() {
         if tokens.kind(at) == Some(Kind::InnerDoc) {
@@ -336,5 +336,15 @@ mod tests {
         assert!(refuse(Backend::RattleO3, true, false, Panics::UnwindMarked, "attr").is_ok());
         assert!(refuse(Backend::Llvm, true, false, Panics::UnwindMarked, "attr").is_err());
         assert!(refuse(Backend::Go, false, false, Panics::UnwindMarked, "attr").is_err());
+    }
+
+    #[test]
+    fn has_attribute_accepts_rattle_symbols_and_spaced_inner_attr() {
+        assert!(has_attribute("#![panic(unwind)]\nfn f(a: u64, b: u64) requires { a ≤ b } { ghost { a ≡ b }; }\n"));
+        assert!(has_attribute("#! [panic(unwind)]\nfn main() {}\n"));
+        assert!(has_attribute("#!/*comment*/[panic(unwind)]\nfn main() {}\n"));
+        assert!(!has_attribute("#!/usr/bin/env rattle\nfn main() {}\n"));
+        assert!(has_attribute("#!/usr/bin/env rattle\n#![panic(unwind)]\nfn main() {}\n"));
+        assert!(has_attribute("\u{FEFF}//! doc\n#![doc = \"a]b\"]\n#![panic(unwind)]\nfn main() {}\n"));
     }
 }

@@ -342,25 +342,18 @@ if [ "$target" = aarch64 ]; then
       || { cat "$work/relink.log" >&2; exit 1; }
     relink_args=(--relink-check "$work/$name.relink")
   fi
-  if command -v danger >/dev/null 2>&1; then
-    val_args=()
-    [ "$machine" = acquire-release ] || val_args+=(--weak)
-    [ ! -f "$work/$name.ll" ] || val_args+=(--mir-expectations "$work/$name.ll")
-    if val_json=$(danger validate-arm64 "$work/$name" ${relink_args[@]+"${relink_args[@]}"} ${val_args[@]+"${val_args[@]}"} --json); then
-      arm64_verdict_digest=$(printf '%s\n' "$val_json" | sed -n 's/.*"verdict_digest":"\([^"]*\)".*/\1/p')
-      [ ${#relink_args[@]} -eq 0 ] || arm64_relink_ok=true
-    else
-      echo "rattle-verdict: AArch64 post-link validation failed for $name" >&2
-      printf '%s\n' "$val_json" >&2
-      exit 1
-    fi
-  elif [ ${#relink_args[@]} -gt 0 ]; then
-    if cmp -s "$work/$name" "$work/$name.relink"; then
-      arm64_relink_ok=true
-    else
-      echo "rattle-verdict: AArch64 deterministic relink check failed for $name" >&2
-      exit 1
-    fi
+  danger_bin=${DANGER:-$(command -v danger || true)}
+  [ -n "$danger_bin" ] || { echo "rattle-verdict: AArch64 post-link validation requires danger on PATH (or DANGER set)" >&2; exit 1; }
+  val_args=()
+  [ "$machine" = acquire-release ] || val_args+=(--weak)
+  [ ! -f "$work/$name.ll" ] || val_args+=(--mir-expectations "$work/$name.ll")
+  if val_json=$("$danger_bin" validate-arm64 "$work/$name" ${relink_args[@]+"${relink_args[@]}"} ${val_args[@]+"${val_args[@]}"} --json); then
+    arm64_verdict_digest=$(printf '%s\n' "$val_json" | sed -n 's/.*"verdict_digest":"\([^"]*\)".*/\1/p')
+    [ ${#relink_args[@]} -eq 0 ] || arm64_relink_ok=true
+  else
+    echo "rattle-verdict: AArch64 post-link validation failed for $name" >&2
+    printf '%s\n' "$val_json" >&2
+    exit 1
   fi
 fi
 

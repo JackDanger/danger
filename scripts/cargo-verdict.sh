@@ -351,25 +351,18 @@ if [ "${#trusted_boundary[@]}" -eq 0 ]; then
         || { cat "$out/relink.log" >&2; exit 1; }
       relink_args=(--relink-check "$out/$program.relink")
     fi
-    if command -v danger >/dev/null 2>&1; then
-      val_args=()
-      [ "$machine" = acquire-release ] || val_args+=(--weak)
-      [ ! -f "$out/$program.ll" ] || val_args+=(--mir-expectations "$out/$program.ll")
-      if val_json=$(danger validate-arm64 "$out/$program" ${relink_args[@]+"${relink_args[@]}"} ${val_args[@]+"${val_args[@]}"} --json); then
-        arm64_verdict_digest=$(printf '%s\n' "$val_json" | sed -n 's/.*"verdict_digest":"\([^"]*\)".*/\1/p')
-        [ ${#relink_args[@]} -eq 0 ] || arm64_relink_ok=true
-      else
-        echo "cargo-verdict: AArch64 post-link validation failed for $program" >&2
-        printf '%s\n' "$val_json" >&2
-        exit 1
-      fi
-    elif [ ${#relink_args[@]} -gt 0 ]; then
-      if cmp -s "$out/$program" "$out/$program.relink"; then
-        arm64_relink_ok=true
-      else
-        echo "cargo-verdict: AArch64 deterministic relink check failed for $program" >&2
-        exit 1
-      fi
+    danger_bin=${DANGER:-$(command -v danger || true)}
+    [ -n "$danger_bin" ] || { echo "cargo-verdict: AArch64 post-link validation requires danger on PATH (or DANGER set)" >&2; exit 1; }
+    val_args=()
+    [ "$machine" = acquire-release ] || val_args+=(--weak)
+    [ ! -f "$out/$program.ll" ] || val_args+=(--mir-expectations "$out/$program.ll")
+    if val_json=$("$danger_bin" validate-arm64 "$out/$program" ${relink_args[@]+"${relink_args[@]}"} ${val_args[@]+"${val_args[@]}"} --json); then
+      arm64_verdict_digest=$(printf '%s\n' "$val_json" | sed -n 's/.*"verdict_digest":"\([^"]*\)".*/\1/p')
+      [ ${#relink_args[@]} -eq 0 ] || arm64_relink_ok=true
+    else
+      echo "cargo-verdict: AArch64 post-link validation failed for $program" >&2
+      printf '%s\n' "$val_json" >&2
+      exit 1
     fi
   fi
   mv -- "$out/$program" "$output"

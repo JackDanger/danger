@@ -1614,7 +1614,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
         return Ok(ExitCode::SUCCESS);
     }
     if invocation.command == "check" && invocation.json {
-        let output = build.type_check_output(edition, options)?;
+        let output = build.type_check_output(edition, options, library)?;
         return Ok(cli::report::type_check(invocation, backend, library, &direct.source, output));
     }
     if library && backend != Backend::Rustc {

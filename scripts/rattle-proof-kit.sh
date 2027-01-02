@@ -86,9 +86,9 @@ import re, shlex, sys
 staging, execroot, query = sys.argv[1:]
 known = {
     "Theorem": {"--crate-name", "--output", "--threads", "--logic-hashes", "--logic", "--checked-logic",
-                "--interface", "--codegen-interface", "--contracts", "--untracked"},
+                "--interface", "--codegen-interface", "--contracts", "--untracked", "--panic"},
     "Verdict": {"--crate-name", "--output", "--threads", "--logic-hashes", "--logic", "--checked-logic",
-                "--no-fallback", "--bodies"},
+                "--no-fallback", "--bodies", "--panic"},
 }
 lists = {"Theorem": ("logic.list", "logic.hashes"), "Verdict": ("linux_logic.list", "linux_logic.hashes")}
 seen = set()
@@ -123,9 +123,11 @@ EOF
     for kind in "${crate_files[@]}"; do cp -L --link "$bin/library/$crate/$crate.$kind" "$staging/library/$crate/"; done
     if [ -n "$unwind" ]; then
       for opt_kind in rtb.unwind theorem.unwind; do
-        if [ -f "$bin/library/$crate/$crate.$opt_kind" ]; then
-          cp -L --link "$bin/library/$crate/$crate.$opt_kind" "$staging/library/$crate/"
-        fi
+        [ -f "$bin/library/$crate/$crate.$opt_kind" ] || {
+          echo "missing $bin/library/$crate/$crate.$opt_kind for --unwind proof kit" >&2
+          exit 1
+        }
+        cp -L --link "$bin/library/$crate/$crate.$opt_kind" "$staging/library/$crate/"
       done
     fi
   done
@@ -162,7 +164,7 @@ add_library_references() {
       --codegen-output "$staging/references/$crate.rtc" "${interfaces[@]}" "library/$crate/src/lib.rt"
     "${step[@]}" bodies "${crate_options[@]}" --output "$staging/references/$crate.rtb" \
       --export-output "$staging/references/$crate.rtg" "${interfaces[@]}" "library/$crate/src/lib.rt"
-    for kind in rti rtc rtb; do
+    for kind in rti rtc rtb ${unwind:+rtb.unwind}; do
       cmp -s "$staging/references/$crate.$kind" "$staging/library/$crate/$crate.$kind" || {
         echo "$library_sources/$crate doesn't give the $crate.$kind that Bazel proved, so its .references would describe other code. Both library modes write the same Bazel outputs, so build this kit's mode last" >&2
         exit 1

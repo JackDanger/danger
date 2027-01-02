@@ -565,8 +565,8 @@ impl Build<'_> {
 
     /// Only standalone checks capture diagnostics. Builds and interactive
     /// checks keep their normal streaming behavior.
-    pub fn type_check_output(&self, edition: &str, options: &[&str]) -> Result<std::process::Output, String> {
-        self.validate()?;
+    pub fn type_check_output(&self, edition: &str, options: &[&str], library: bool) -> Result<std::process::Output, String> {
+        self.validate_for(library)?;
         if self.backend != Backend::Rustc {
             return self.remote_build(edition, true)?.check_library();
         }

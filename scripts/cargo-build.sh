@@ -107,9 +107,107 @@ done < "$dir/crates.tsv"
 program=${names[${#names[@]}-1]}
 mark_unwind_root() {
   local root=$1
+  rm -f -- "$root.unwind"
   if command -v python3 >/dev/null 2>&1; then
     python3 -I - "$root" <<'PY'
 import sys
+
+def skip_ws_and_comments(text, i):
+    n = len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+        elif text.startswith("//", i):
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl + 1
+        elif text.startswith("/*", i):
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                if text.startswith("/*", i):
+                    i += 2
+                    depth += 1
+                elif text.startswith("*/", i):
+                    i += 2
+                    depth -= 1
+                else:
+                    i += 1
+            if depth > 0:
+                return n
+        else:
+            break
+    return i
+
+def is_shebang(text):
+    if not text.startswith("#!"):
+        return False
+    j = skip_ws_and_comments(text, 2)
+    return not (j < len(text) and text[j] == "[")
+
+def find_attr_end(text, open_idx):
+    n = len(text)
+    i = open_idx + 1
+    depth = 1
+    while i < n and depth > 0:
+        c = text[i]
+        if c == "[":
+            depth += 1
+            i += 1
+        elif c == "]":
+            depth -= 1
+            i += 1
+        elif text.startswith("//", i):
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl + 1
+        elif text.startswith("/*", i):
+            i += 2
+            cd = 1
+            while i < n and cd > 0:
+                if text.startswith("/*", i):
+                    i += 2
+                    cd += 1
+                elif text.startswith("*/", i):
+                    i += 2
+                    cd -= 1
+                else:
+                    i += 1
+        elif c == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+        elif c == "'":
+            i += 1
+            if i < n and text[i] == "\\":
+                i += 2
+                if i < n and text[i] == "'":
+                    i += 1
+            elif i + 1 < n and text[i + 1] == "'":
+                i += 2
+        elif c in ("r", "b"):
+            k = i + 1
+            if c == "b" and k < n and text[k] == "r":
+                k += 1
+            if c == "r" or (k < n and text[k - 1] == "r"):
+                hashes = 0
+                while k < n and text[k] == "#":
+                    hashes += 1
+                    k += 1
+                if k < n and text[k] == '"':
+                    end_pat = '"' + ("#" * hashes)
+                    pos = text.find(end_pat, k + 1)
+                    i = n if pos == -1 else pos + len(end_pat)
+                    continue
+            i += 1
+        else:
+            i += 1
+    return i if depth == 0 else -1
+
 path = sys.argv[1]
 raw = open(path, "rb").read()
 bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
@@ -117,58 +215,35 @@ text = raw[len(bom):].decode("utf-8", errors="surrogateescape")
 n = len(text)
 i = 0
 shebang_end = 0
-if text.startswith("#!") and not text.startswith("#!["):
+if is_shebang(text):
     nl = text.find("\n")
     shebang_end = n if nl == -1 else nl + 1
     i = shebang_end
 found = False
 while i < n:
-    if text[i].isspace():
-        i += 1
-    elif text.startswith("//", i):
-        nl = text.find("\n", i)
-        i = n if nl == -1 else nl + 1
-    elif text.startswith("/*", i):
-        i += 2
-        depth = 1
-        while i < n and depth > 0:
-            if text.startswith("/*", i):
-                i += 2
-                depth += 1
-            elif text.startswith("*/", i):
-                i += 2
-                depth -= 1
-            else:
-                i += 1
-    elif text.startswith("#![", i):
-        j = i + 3
-        while j < n and text[j].isspace():
-            j += 1
-        if text.startswith("panic", j):
-            k = j + 5
-            while k < n and text[k].isspace():
-                k += 1
-            if k < n and text[k] == "(":
-                k += 1
-                while k < n and text[k].isspace():
-                    k += 1
-                if text.startswith("unwind", k):
-                    k += 6
-                    while k < n and text[k].isspace():
-                        k += 1
-                    if k < n and text[k] == ")":
-                        k += 1
-                        while k < n and text[k].isspace():
-                            k += 1
-                        if k < n and text[k] == "]":
-                            found = True
-                            break
-        close = text.find("]", i + 3)
-        if close == -1:
-            break
-        i = close + 1
-    else:
-        break
+    i = skip_ws_and_comments(text, i)
+    if text.startswith("#!", i):
+        b = skip_ws_and_comments(text, i + 2)
+        if b < n and text[b] == "[":
+            end = find_attr_end(text, b)
+            if end == -1:
+                break
+            inner = text[b + 1:end - 1].strip()
+            j = skip_ws_and_comments(inner, 0)
+            if inner.startswith("panic", j):
+                k = skip_ws_and_comments(inner, j + 5)
+                if k < len(inner) and inner[k] == "(":
+                    k = skip_ws_and_comments(inner, k + 1)
+                    if inner.startswith("unwind", k):
+                        k = skip_ws_and_comments(inner, k + 6)
+                        if k < len(inner) and inner[k] == ")":
+                            k = skip_ws_and_comments(inner, k + 1)
+                            if k == len(inner):
+                                found = True
+                                break
+            i = end
+            continue
+    break
 if not found:
     if shebang_end:
         out = bom + (text[:shebang_end] + "#![panic(unwind)] " + text[shebang_end:]).encode("utf-8", errors="surrogateescape")
@@ -181,16 +256,33 @@ PY
     fi
     return 0
   fi
-  local first=
-  if LC_ALL=C grep -q '^#!\[panic(unwind)\]' "$root"; then return 0; fi
-  IFS= read -r first < "$root" || true
-  {
-    case $first in
-      '#!['*) printf '#![panic(unwind)] '; cat "$root" ;;
-      '#!'*) printf '%s\n#![panic(unwind)] ' "$first"; tail -n +2 "$root" ;;
-      *) printf '#![panic(unwind)] '; cat "$root" ;;
-    esac
-  } > "$root.unwind"
+  if awk '
+    BEGIN { found = 0; bom = "\xef\xbb\xbf" }
+    NR == 1 {
+      if (substr($0, 1, 3) == bom) $0 = substr($0, 4)
+      if ($0 ~ /^#![ \t]*[^\[ \t]/) next
+    }
+    /^[ \t]*$/ { next }
+    /^[ \t]*\/\/!/ { next }
+    /^[ \t]*#![ \t]*\[[ \t]*panic[ \t]*\([ \t]*unwind[ \t]*\)[ \t]*\]/ { found = 1; exit }
+    /^[ \t]*#![ \t]*\[/ { next }
+    { exit }
+    END { exit(found ? 0 : 1) }
+  ' "$root"; then
+    return 0
+  fi
+  awk '
+    BEGIN { done = 0; bom = "\xef\xbb\xbf" }
+    NR == 1 {
+      prefix = ""
+      line = $0
+      if (substr(line, 1, 3) == bom) { prefix = bom; line = substr(line, 4) }
+      if (line ~ /^#![ \t]*[^\[ \t]/) { print prefix line; print "#![panic(unwind)] "; done = 1; next }
+      print prefix "#![panic(unwind)] " line; done = 1; next
+    }
+    { print }
+    END { if (!done) print "#![panic(unwind)] " }
+  ' "$root" > "$root.unwind"
   mv -f "$root.unwind" "$root"
 }
 if [ -n "$unwinds_all" ]; then

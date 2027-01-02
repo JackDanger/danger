@@ -81,7 +81,7 @@ lists what it lacks. Each gap that matters to Danger, and what the fork does abo
 | Rust has | Rattle | Danger on the fork |
 |---|---|---|
 | Speed from LLVM's optimizer | Its own O3 code generator; generics may run through witness tables unless specialized | Unmeasured. F2's gate compares against rustc, and a miss sends the native build to the LLVM fallback in [roadmap.md](archive/roadmap.md) for release builds. |
-| Many targets (AArch64, macOS, Windows, embedded) | x86-64 Linux only | Inherited. ARM is where weak memory orderings cost the most, so adding it is also when `Relaxed` and acquire/release become worth modeling. |
+| Many targets (AArch64, macOS, Windows, embedded) | x86-64 Linux, aarch64 Linux, and arm64 macOS | Partial. Windows and embedded targets remain LLVM/rustc only; ARM is where weak memory orderings cost the most, so adding it is also when `Relaxed` and acquire/release become worth modeling. |
 | `Relaxed` atomics | Strengthened to acquire/release | Five orderings in the grammar, modeled by both explorers and emitted exactly by LLVM ([syntax-v3.md](syntax-v3.md)). |
 | Unwinding, `catch_unwind`, destructors on panic | Panics abort by default; `--panic unwind` enables native two-phase unwinding on x86-64 and ARM64 (`docs/unwinding.md`) | Matches Danger's abort default and supports Rust-style unwinding when requested. |
 | Run-time overflow and bounds checks | Proof obligations in plain Rattle; run-time checks in the Rust dialect | Process bodies are written in the Rust dialect until Danger's steps carry contracts. |

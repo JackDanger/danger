@@ -420,6 +420,7 @@ fn decodes_control_flow_frames_arithmetic_traps_and_sysregs() {
         DecodedInsn::Adr {
             rd: 16,
             is_page: false,
+            offset: 72,
         }
     );
     assert_eq!(
@@ -427,6 +428,7 @@ fn decodes_control_flow_frames_arithmetic_traps_and_sysregs() {
         DecodedInsn::Adr {
             rd: 16,
             is_page: true,
+            offset: 0,
         }
     );
     assert_eq!(
@@ -708,10 +710,31 @@ fn mir_symbol_expectations_validate_frames_calls_and_atomics_and_catch_tampers()
 fn switch_table_indirect_br_passes_while_unverified_br_fails() {
     let contract = OrderingContract::verified_default();
 
-    // Valid jump-table sequence: adrp x16 + br x16
-    let valid_switch = [INSN_ADRP_X16, INSN_BR_X16, INSN_RET];
-    let elf_ok = build_synthetic_elf64(&valid_switch, &[("switch_fn", 0x1000, 12)]);
+    // Valid jump-table sequence: adr x16, #0; ldr x9, [x16]; add x16, x16, x9; br x16
+    let valid_switch = [
+        0x1000_0010, // adr x16, #0 (targets .text at 0x1000)
+        0xF940_0209, // ldr x9, [x16]
+        0x8B09_0210, // add x16, x16, x9
+        INSN_BR_X16,
+        INSN_RET,
+    ];
+    let elf_ok = build_synthetic_elf64(&valid_switch, &[("switch_fn", 0x1000, 20)]);
     assert!(validate_binary_bytes(&elf_ok, &contract).is_ok());
+
+    // Bare `adr x0, #0; br x0` is not a table load
+    let bare_adr = [0x1000_0000, INSN_BR_X0, INSN_RET];
+    let elf_bare = build_synthetic_elf64(&bare_adr, &[("bare_fn", 0x1000, 12)]);
+    assert!(validate_binary_bytes(&elf_bare, &contract).is_err());
+
+    // Clobbered register `adr x0, #0; movz x0, #0x4141; br x0` must fail
+    let clobbered = [0x1000_0000, 0xD288_2820, INSN_BR_X0, INSN_RET];
+    let elf_clob = build_synthetic_elf64(&clobbered, &[("clob_fn", 0x1000, 16)]);
+    assert!(validate_binary_bytes(&elf_clob, &contract).is_err());
+
+    // Arbitrary add `adr x16, #0; add x0, x16, x1; br x0` must fail
+    let arb_add = [0x1000_0010, 0x8B01_0200, INSN_BR_X0, INSN_RET];
+    let elf_arb = build_synthetic_elf64(&arb_add, &[("arb_fn", 0x1000, 16)]);
+    assert!(validate_binary_bytes(&elf_arb, &contract).is_err());
 
     // Unverified bare `br x0` with no preceding ADR/ADRP table computation
     let bad_br = [INSN_ADD_IMM, INSN_BR_X0, INSN_RET];
@@ -1532,32 +1555,39 @@ fn rattle_unwind_text(table_off: u32) -> Vec<u32> {
         0x9100_4129, // add x9, x9, #16
     ];
     words.extend_from_slice(&LOOKUP_TAIL);
-    // stub step at word 25
-    words.push(INSN_RET);
-    // phase2 prelude at word 26, loop_top at word 27, take_pad at word 45, abort at word 61
+    // real RT_UNWIND_STEP at word 25..68 (44 words)
+    words.extend_from_slice(&PHASE2_STEP_WORDS);
+    // phase2 prelude at word 69, loop_top at word 70, take_pad at word 88, abort at word 104
+    let step_idx = 25i32;
+    let loop_top_idx = 70i32;
+    let take_pad_idx = 88i32;
+    let abort_idx = 104i32;
     words.extend_from_slice(&[
-        0xAA00_03F3, // 26: mov x19, x0
-        0xF940_0260, // 27: ldr x0, [x19]
-        0xCB1B_0000, // 28: sub x0, x0, x27
-        encode_bl(-29 * 4), // 29: bl word 0
-        encode_cbz_x0((61 - 30) * 4), // 30: cbz x0, abort
-        0xAA00_03F4, // 31: mov x20, x0
-        0xB940_0A89, // 32: ldr w9, [x20, #8]
-        0xD350_5D29, // 33: ubfx x9, x9, #16, #8
-        0xF100_053F, // 34: cmp x9, #1
-        encode_beq((45 - 35) * 4), // 35: b.eq take_pad
-        0xF100_093F, // 36: cmp x9, #2
-        encode_beq((45 - 37) * 4), // 37: b.eq take_pad
-        0xF100_0D3F, // 38: cmp x9, #3
-        encode_beq((45 - 39) * 4), // 39: b.eq take_pad
-        0xAA13_03E0, // 40: mov x0, x19
-        0xAA14_03E1, // 41: mov x1, x20
-        encode_bl((25 - 42) * 4), // 42: bl step
-        encode_cbz_x0((61 - 43) * 4), // 43: cbz x0, abort
-        encode_b((27 - 44) * 4), // 44: b loop_top
+        0xAA00_03F3, // 69: mov x19, x0
+        0xF940_0260, // 70: ldr x0, [x19]
+        0xCB1B_0000, // 71: sub x0, x0, x27
+        encode_bl(-72 * 4), // 72: bl lookup (word 0)
+        encode_cbz_x0((abort_idx - 73) * 4), // 73: cbz x0, abort
+        0xAA00_03F4, // 74: mov x20, x0
+        0xB940_0A89, // 75: ldr w9, [x20, #8]
+        0xD350_5D29, // 76: ubfx x9, x9, #16, #8
+        0xF100_053F, // 77: cmp x9, #1
+        encode_beq((take_pad_idx - 78) * 4), // 78: b.eq take_pad
+        0xF100_093F, // 79: cmp x9, #2
+        encode_beq((take_pad_idx - 80) * 4), // 80: b.eq take_pad
+        0xF100_0D3F, // 81: cmp x9, #3
+        encode_beq((take_pad_idx - 82) * 4), // 82: b.eq take_pad
+        0xAA13_03E0, // 83: mov x0, x19
+        0xAA14_03E1, // 84: mov x1, x20
+        encode_bl((step_idx - 85) * 4), // 85: bl step
+        encode_cbz_x0((abort_idx - 86) * 4), // 86: cbz x0, abort
+        encode_b((loop_top_idx - 87) * 4), // 87: b loop_top
     ]);
     words.extend_from_slice(&PHASE2_TAKE_PAD);
-    words.push(INSN_RET); // 61: abort
+    words.push(0x0000_0000); // 104: UDF abort
+    words.extend(std::iter::repeat_n(INSN_NOP, 8)); // 105..112: padding past abort_vaddr + 32
+    words.push(encode_bl(-113 * 4)); // 113: sample BL so call_ret_off at word 114 follows BL
+    words.push(INSN_RET); // 114: call_ret_off / pad_off target (0x1C8)
     words
 }
 
@@ -1579,14 +1609,14 @@ fn encode_unwind_table(entries: &[(u32, u32, u32, u32)]) -> Vec<u8> {
 #[test]
 fn verifies_rattle_unwind_phase2_on_macho64_and_sectionless_elf64() {
     let contract = OrderingContract::verified_rattle_arm64();
-    let elf_table = encode_unwind_table(&[(0x10004, 0x1001C, 1u32 << 16, 0)]);
+    let elf_table = encode_unwind_table(&[(0x101C8, 0x101C8, 1u32 << 16, 0)]);
     let elf_words = rattle_unwind_text(0x1000);
     let elf = build_sectionless_elf64_with_rodata(&elf_table, 0x4, &elf_words, PF_X | 0x4);
     let report = validate_binary_bytes(&elf, &contract).expect("valid sectionless ELF64 unwind");
     assert_eq!(report.format, BinaryFormat::Elf64);
     assert!(report.wx_ok);
 
-    let macho_table = encode_unwind_table(&[(0x2004, 0x201C, 1u32 << 16, 0)]);
+    let macho_table = encode_unwind_table(&[(0x21C8, 0x21C8, 1u32 << 16, 0)]);
     let macho_words = rattle_unwind_text(0x1000);
     let macho = build_macho64_with_rodata(&macho_table, &macho_words);
     let mreport = validate_binary_bytes(&macho, &contract).expect("valid Mach-O64 unwind");
@@ -1597,19 +1627,47 @@ fn verifies_rattle_unwind_phase2_on_macho64_and_sectionless_elf64() {
 #[test]
 fn rejects_tampered_rattle_unwind_phase2_tables_and_wx_sectionless_elf64() {
     let contract = OrderingContract::verified_rattle_arm64();
-    let good_table = encode_unwind_table(&[(0x10004, 0x1001C, 2u32 << 16, 0)]);
+    let good_table = encode_unwind_table(&[(0x101C8, 0x101C8, 2u32 << 16, 0)]);
     let good_words = rattle_unwind_text(0x1000);
 
     // Tampered take_pad (replace mov sp, x9 with nop)
     let mut bad_pad = good_words.clone();
-    let pad_idx = bad_pad.len() - 3;
-    bad_pad[pad_idx] = INSN_NOP;
+    bad_pad[102] = INSN_NOP;
     let err = validate_binary_bytes(
         &build_sectionless_elf64_with_rodata(&good_table, 0x4, &bad_pad, PF_X | 0x4),
         &contract,
     )
     .unwrap_err();
     assert!(err.contains("unverified indirect branch"), "{err}");
+
+    // Tampered RT_UNWIND_STEP rejected
+    let mut bad_step = good_words.clone();
+    bad_step[25] = INSN_RET;
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&good_table, 0x4, &bad_step, PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("RT_UNWIND_STEP"), "{err}");
+
+    // Tampered abort target rejected
+    let mut bad_abort = good_words.clone();
+    bad_abort[104] = INSN_RET;
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&good_table, 0x4, &bad_abort, PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("emit_barrier_abort"), "{err}");
+
+    // call_ret_off not following BL/BLR rejected
+    let bad_ret = encode_unwind_table(&[(0x10008, 0x101A4, 2u32 << 16, 0)]);
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&bad_ret, 0x4, &good_words, PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("does not follow a BL/BLR"), "{err}");
 
     // Unwind table placed in a writable segment
     let err = validate_binary_bytes(
@@ -1621,8 +1679,8 @@ fn rejects_tampered_rattle_unwind_phase2_tables_and_wx_sectionless_elf64() {
 
     // Unsorted call_ret_off
     let unsorted = encode_unwind_table(&[
-        (0x10008, 0x1001C, 2u32 << 16, 0),
-        (0x10004, 0x1001C, 2u32 << 16, 0),
+        (0x101C8, 0x101C8, 2u32 << 16, 0),
+        (0x101C8, 0x101C8, 2u32 << 16, 0),
     ]);
     let err = validate_binary_bytes(
         &build_sectionless_elf64_with_rodata(&unsorted, 0x4, &good_words, PF_X | 0x4),
@@ -1632,7 +1690,7 @@ fn rejects_tampered_rattle_unwind_phase2_tables_and_wx_sectionless_elf64() {
     assert!(err.contains("not strictly sorted"), "{err}");
 
     // Out-of-bounds pad_off
-    let oob_pad = encode_unwind_table(&[(0x10004, 0x90000, 2u32 << 16, 0)]);
+    let oob_pad = encode_unwind_table(&[(0x101C8, 0x90000, 2u32 << 16, 0)]);
     let err = validate_binary_bytes(
         &build_sectionless_elf64_with_rodata(&oob_pad, 0x4, &good_words, PF_X | 0x4),
         &contract,
@@ -1641,7 +1699,7 @@ fn rejects_tampered_rattle_unwind_phase2_tables_and_wx_sectionless_elf64() {
     assert!(err.contains("pad_off"), "{err}");
 
     // Misaligned pad_off
-    let mis_pad = encode_unwind_table(&[(0x10004, 0x10002, 2u32 << 16, 0)]);
+    let mis_pad = encode_unwind_table(&[(0x101C8, 0x10002, 2u32 << 16, 0)]);
     let err = validate_binary_bytes(
         &build_sectionless_elf64_with_rodata(&mis_pad, 0x4, &good_words, PF_X | 0x4),
         &contract,
@@ -1650,7 +1708,7 @@ fn rejects_tampered_rattle_unwind_phase2_tables_and_wx_sectionless_elf64() {
     assert!(err.contains("pad_off"), "{err}");
 
     // Invalid action byte (6)
-    let bad_action = encode_unwind_table(&[(0x10004, 0x1001C, 6u32 << 16, 0)]);
+    let bad_action = encode_unwind_table(&[(0x101C8, 0x101C8, 6u32 << 16, 0)]);
     let err = validate_binary_bytes(
         &build_sectionless_elf64_with_rodata(&bad_action, 0x4, &good_words, PF_X | 0x4),
         &contract,
@@ -1659,7 +1717,7 @@ fn rejects_tampered_rattle_unwind_phase2_tables_and_wx_sectionless_elf64() {
     assert!(err.contains("frame_meta"), "{err}");
 
     // Missing pad_off on ACTION_CLEANUP (1)
-    let no_pad = encode_unwind_table(&[(0x10004, 0, 1u32 << 16, 0)]);
+    let no_pad = encode_unwind_table(&[(0x101C8, 0, 1u32 << 16, 0)]);
     let err = validate_binary_bytes(
         &build_sectionless_elf64_with_rodata(&no_pad, 0x4, &good_words, PF_X | 0x4),
         &contract,
@@ -1668,7 +1726,7 @@ fn rejects_tampered_rattle_unwind_phase2_tables_and_wx_sectionless_elf64() {
     assert!(err.contains("missing a landing pad"), "{err}");
 
     // ACTION_RESUME (4) legitimately has pad_off == 0
-    let resume_ok = encode_unwind_table(&[(0x10004, 0, 4u32 << 16, 0)]);
+    let resume_ok = encode_unwind_table(&[(0x101C8, 0, 4u32 << 16, 0)]);
     assert!(validate_binary_bytes(
         &build_sectionless_elf64_with_rodata(&resume_ok, 0x4, &good_words, PF_X | 0x4),
         &contract,
@@ -1684,7 +1742,7 @@ fn rejects_tampered_rattle_unwind_phase2_tables_and_wx_sectionless_elf64() {
     assert!(err.contains("W^X violation"), "{err}");
 
     // action == 5 rejected
-    let act5 = encode_unwind_table(&[(0x10004, 0x1001C, 5u32 << 16, 0)]);
+    let act5 = encode_unwind_table(&[(0x101C8, 0x101C8, 5u32 << 16, 0)]);
     let err = validate_binary_bytes(
         &build_sectionless_elf64_with_rodata(&act5, 0x4, &good_words, PF_X | 0x4),
         &contract,
@@ -1693,7 +1751,7 @@ fn rejects_tampered_rattle_unwind_phase2_tables_and_wx_sectionless_elf64() {
     assert!(err.contains("frame_meta"), "{err}");
 
     // action == 4 with non-zero pad_off rejected
-    let act4_pad = encode_unwind_table(&[(0x10004, 0x1001C, 4u32 << 16, 0)]);
+    let act4_pad = encode_unwind_table(&[(0x101C8, 0x101C8, 4u32 << 16, 0)]);
     let err = validate_binary_bytes(
         &build_sectionless_elf64_with_rodata(&act4_pad, 0x4, &good_words, PF_X | 0x4),
         &contract,
@@ -1701,14 +1759,16 @@ fn rejects_tampered_rattle_unwind_phase2_tables_and_wx_sectionless_elf64() {
     .unwrap_err();
     assert!(err.contains("must have pad_off == 0"), "{err}");
 
-    // pad_off pointing inside emit_phase2 rejected
-    let pad_in_p2 = encode_unwind_table(&[(0x10004, 0x10070, 1u32 << 16, 0)]);
-    let err = validate_binary_bytes(
-        &build_sectionless_elf64_with_rodata(&pad_in_p2, 0x4, &good_words, PF_X | 0x4),
-        &contract,
-    )
-    .unwrap_err();
-    assert!(err.contains("inside emit_phase2"), "{err}");
+    // pad_off pointing inside emit_phase2 / abort / lookup / step rejected
+    for bad_pad_off in [0x10120u32, 0x101A0u32, 0x10000u32, 0x10064u32] {
+        let pad_in_rt = encode_unwind_table(&[(0x101C8, bad_pad_off, 1u32 << 16, 0)]);
+        let err = validate_binary_bytes(
+            &build_sectionless_elf64_with_rodata(&pad_in_rt, 0x4, &good_words, PF_X | 0x4),
+            &contract,
+        )
+        .unwrap_err();
+        assert!(err.contains("inside emit_phase2"), "pad={bad_pad_off:#x}: {err}");
+    }
 
     // Corrupted emit_lookup tail rejected
     let mut bad_lookup = good_words.clone();
@@ -1722,7 +1782,7 @@ fn rejects_tampered_rattle_unwind_phase2_tables_and_wx_sectionless_elf64() {
 
     // Tampered emit_phase2 dispatch rejected
     let mut bad_dispatch = good_words.clone();
-    bad_dispatch[34] = INSN_NOP;
+    bad_dispatch[77] = INSN_NOP;
     let err = validate_binary_bytes(
         &build_sectionless_elf64_with_rodata(&good_table, 0x4, &bad_dispatch, PF_X | 0x4),
         &contract,
@@ -1797,4 +1857,85 @@ fn hardens_switch_dataflow_long_jump_and_elf_phdr_overlaps() {
     overlap[ph2_off..ph2_off + 56].copy_from_slice(&ph_w);
     let err = validate_binary_bytes(&overlap, &OrderingContract::verified_rattle_arm64()).unwrap_err();
     assert!(err.contains("writable"), "{err}");
+}
+
+#[test]
+fn rejects_privileged_ops_msr_tpidr_ldur_bad_symtab_and_sig_overlap() {
+    let contract = OrderingContract::verified_default();
+
+    // MSR TPIDR_EL0, x0 must be rejected without runtime justification
+    let msr_tpidr = [0xD51B_D040, INSN_RET];
+    let err = validate_binary_bytes(&build_synthetic_elf64(&msr_tpidr, &[("f", 0x1000, 8)]), &contract).unwrap_err();
+    assert!(err.contains("msr"), "{err}");
+
+    // HVC, SMC, ERET, and immediate MSR must be rejected
+    for (name, word) in [
+        ("hvc", 0xD400_0002u32),
+        ("smc", 0xD400_0003u32),
+        ("eret", 0xD69F_03E0u32),
+        ("msr_imm", 0xD503_42FFu32),
+    ] {
+        let err = validate_binary_bytes(&build_synthetic_elf64(&[word, INSN_RET], &[("f", 0x1000, 8)]), &contract).unwrap_err();
+        assert!(err.contains(name.split('_').next().unwrap()), "{name}: {err}");
+    }
+
+    // LDUR / STUR inside strict atomic symbol must fail
+    let mut strict = contract.clone();
+    strict.strict_atomic_symbols.push("atomic_fn".into());
+    for word in [0xF840_0020u32, 0xF800_0020u32] {
+        let err = validate_binary_bytes(&build_synthetic_elf64(&[word, INSN_RET], &[("atomic_fn", 0x1000, 8)]), &strict).unwrap_err();
+        assert!(err.contains("strict") || err.contains("plain"), "{word:#x}: {err}");
+    }
+
+    // ELF64 non-STT_FUNC symbol must not claim strict/runtime identity
+    let mut elf = build_synthetic_elf64(&[INSN_BRK_0, INSN_RET], &[("rattle_resource_abort", 0x1000, 8)]);
+    // Set st_info byte of sym #1 (sym_off = 64 + 56 + 8 = 128, +24 STN_UNDEF, +4 st_info) to STT_OBJECT (1)
+    let st_info_off = 64 + 56 + 8 + 24 + 4;
+    elf[st_info_off] = 0x11;
+    let err = validate_binary_bytes(&elf, &OrderingContract::verified_default().with_rattle_runtime_justifications()).unwrap_err();
+    assert!(err.contains("brk"), "{err}");
+
+    // Mach-O segment with vmsize == 0 && filesize > 0 must be rejected
+    let table = encode_unwind_table(&[(0x21C8, 0x21C8, 1u32 << 16, 0)]);
+    let mut macho = build_macho64_with_rodata(&table, &rattle_unwind_text(0x1000));
+    macho[32 + 32..32 + 40].copy_from_slice(&0u64.to_le_bytes()); // zero __TEXT vmsize
+    assert!(normalize_binary_for_relink(&macho).is_err());
+
+    // Mach-O widened LC_CODE_SIGNATURE overlapping __TEXT must be rejected
+    let mut sig_macho = build_synthetic_macho64_ex(&[INSN_RET], &[("_main", 0x1000)], [1u8; 16], b"sig", 5, 5, None);
+    let ncmds = read_u32_le(&sig_macho, 16).unwrap() as usize;
+    let mut c = 32usize;
+    for _ in 0..ncmds {
+        let cmd = read_u32_le(&sig_macho, c).unwrap();
+        let sz = read_u32_le(&sig_macho, c + 4).unwrap() as usize;
+        if cmd == LC_CODE_SIGNATURE {
+            sig_macho[c + 8..c + 12].copy_from_slice(&0u32.to_le_bytes());
+            sig_macho[c + 12..c + 16].copy_from_slice(&64u32.to_le_bytes());
+        }
+        c += sz;
+    }
+    let err = normalize_binary_for_relink(&sig_macho).unwrap_err();
+    assert!(err.contains("overlaps"), "{err}");
+
+    // CLI --json relink failure emits structured JSON and ExitCode(1)
+    let dir = std::env::temp_dir().join(format!("danger-relink-json-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let a = dir.join("a.elf");
+    let b = dir.join("b.elf");
+    let r = dir.join("r.json");
+    std::fs::write(&a, build_synthetic_elf64(&[INSN_RET], &[("f", 0x1000, 4)])).unwrap();
+    std::fs::write(&b, build_synthetic_elf64(&[INSN_NOP], &[("f", 0x1000, 4)])).unwrap();
+    let code = run(&[
+        a.into_os_string(),
+        "--relink-check".into(),
+        b.into_os_string(),
+        "--receipt".into(),
+        r.clone().into_os_string(),
+        "--json".into(),
+    ])
+    .expect("CLI --json relink mismatch returns ExitCode(1)");
+    assert_eq!(code, ExitCode::from(1));
+    let receipt = std::fs::read_to_string(&r).unwrap();
+    assert!(receipt.contains("\"relink_deterministic\":false") || receipt.contains("\"relink_deterministic\": false"), "{receipt}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

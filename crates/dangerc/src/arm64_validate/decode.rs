@@ -155,6 +155,7 @@ pub enum DecodedInsn {
     Adr {
         rd: u8,
         is_page: bool,
+        offset: i64,
     },
     AddSubImm {
         rd: u8,
@@ -182,6 +183,7 @@ pub enum DecodedInsn {
         sysreg: u16,
         rt: u8,
     },
+    Privileged(&'static str),
     // Plain memory & misc
     PlainLoad,
     PlainStore,
@@ -222,10 +224,26 @@ pub fn decode_word(word: u32) -> DecodedInsn {
         let rt = (word & 0x1F) as u8;
         return DecodedInsn::Msr { sysreg, rt };
     }
+    // MSR (immediate) <pstatefield>, #imm: 1101_0101_0000_0_op1_0100_CRm_op2_11111
+    if (word & 0xFFF8_F01F) == 0xD500_401F {
+        return DecodedInsn::Privileged("msr (immediate)");
+    }
     // SVC #imm16: 1101_0100_000_imm16_00001
     if (word & 0xFFE0_001F) == 0xD400_0001 {
         let imm16 = ((word >> 5) & 0xFFFF) as u16;
         return DecodedInsn::Svc(imm16);
+    }
+    // HVC #imm16: 1101_0100_000_imm16_00010
+    if (word & 0xFFE0_001F) == 0xD400_0002 {
+        return DecodedInsn::Privileged("hvc");
+    }
+    // SMC #imm16: 1101_0100_000_imm16_00011
+    if (word & 0xFFE0_001F) == 0xD400_0003 {
+        return DecodedInsn::Privileged("smc");
+    }
+    // ERET / ERETAA / ERETAB: 1101_0110_1001_1111_0000_1_M_11111_11111
+    if word == 0xD69F_03E0 || word == 0xD69F_0BFF || word == 0xD69F_0FFF {
+        return DecodedInsn::Privileged("eret");
     }
     // BRK #imm16: 1101_0100_001_imm16_00000
     if (word & 0xFFE0_001F) == 0xD420_0000 {
@@ -326,6 +344,12 @@ pub fn decode_word(word: u32) -> DecodedInsn {
         let release = ((word >> 15) & 1) != 0;
         return DecodedInsn::Cas { acquire, release };
     }
+    // CASP{,A,L,AL} (LSE pair): 0 sz 001000 0 L[22] 1 Rs o0[15] 11111 Rn Rt
+    if (word & 0xBFA0_7C00) == 0x0820_7C00 {
+        let acquire = ((word >> 22) & 1) != 0;
+        let release = ((word >> 15) & 1) != 0;
+        return DecodedInsn::Cas { acquire, release };
+    }
     // SWP{,A,L,AL}{,B,H} (LSE): size 111000 A[23] R[22] 1 Rs 1 000 00 Rn Rt
     if (word & 0x3F20_FC00) == 0x3820_8000 {
         let acquire = ((word >> 23) & 1) != 0;
@@ -384,19 +408,55 @@ pub fn decode_word(word: u32) -> DecodedInsn {
             };
         }
     }
-    // Plain unsigned-offset LDR (32/64-bit): 1x 111001 01 imm12 Rn Rt
-    if (word & 0xBFC0_0000) == 0xB940_0000 {
-        return DecodedInsn::PlainLoad;
+    // Plain unsigned-offset LDR/STR (all widths, excluding PRFM size=3 opc=2).
+    if (word & 0x3B00_0000) == 0x3900_0000 {
+        let size = (word >> 30) & 0x3;
+        let opc = (word >> 22) & 0x3;
+        if !(size == 3 && opc == 2) {
+            return if opc == 0 {
+                DecodedInsn::PlainStore
+            } else {
+                DecodedInsn::PlainLoad
+            };
+        }
     }
-    // Plain unsigned-offset STR (32/64-bit): 1x 111001 00 imm12 Rn Rt
-    if (word & 0xBFC0_0000) == 0xB900_0000 {
-        return DecodedInsn::PlainStore;
+    // Plain unscaled (LDUR/STUR), post-index, and pre-index single-reg loads/stores (excluding PRFUM).
+    if (word & 0x3B20_0000) == 0x3800_0000 && ((word >> 10) & 0x3) != 0x2 {
+        let size = (word >> 30) & 0x3;
+        let opc = (word >> 22) & 0x3;
+        if !(size == 3 && opc == 2) {
+            return if opc == 0 {
+                DecodedInsn::PlainStore
+            } else {
+                DecodedInsn::PlainLoad
+            };
+        }
+    }
+    // Plain register-offset LDR/STR (excluding PRFM).
+    if (word & 0x3B20_0C00) == 0x3820_0800 {
+        let size = (word >> 30) & 0x3;
+        let opc = (word >> 22) & 0x3;
+        if !(size == 3 && opc == 2) {
+            return if opc == 0 {
+                DecodedInsn::PlainStore
+            } else {
+                DecodedInsn::PlainLoad
+            };
+        }
     }
     // ADR / ADRP: op[31] immlo[30:29] 10000 immhi[23:5] Rd[4:0]
     if (word & 0x1F00_0000) == 0x1000_0000 {
         let is_page = (word >> 31) != 0;
+        let immlo = ((word >> 29) & 0x3) as i64;
+        let immhi = ((word >> 5) & 0x7_FFFF) as i64;
+        let raw = ((immhi << 2) | immlo) << 43 >> 43;
+        let offset = if is_page { raw << 12 } else { raw };
         let rd = (word & 0x1F) as u8;
-        return DecodedInsn::Adr { rd, is_page };
+        return DecodedInsn::Adr {
+            rd,
+            is_page,
+            offset,
+        };
     }
     // ADD / ADDS / SUB / SUBS (immediate): sf op S 100010 sh imm12 Rn Rd
     if (word & 0x1F80_0000) == 0x1100_0000 {

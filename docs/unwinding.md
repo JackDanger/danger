@@ -150,8 +150,7 @@ the `.dg` program asks.
   aarch64 Linux, and arm64 macOS. `verdict` enforces strict barriers (refusing
   `--unwind-as-rust` and `--image`). Hosted x86-64 `--image` links with
   `--panic unwind` fail closed and direct callers to `--backend llvm`.
-  Note that coroutine `Role::LeavesPoll` sites unwind under LLVM but currently
-  collapse to barriers (aborting on panic) on the x86-64 baseline and ARM64 native backends.
+  Note that coroutine `Role::LeavesPoll` sites unwind under LLVM but collapse to barriers (aborting on panic) across all Rattle native backends (x86-64 quick/baseline/optimizing and ARM64). In multi-crate mixed-mode builds compiled into one object (`rattle build`/`fresh`), abort-crate `Known::Attempt` callers are tracked in `abort_fns` and stay barriers; whole-program `rattle object --whole-program` (`bodies.rt`) still collapses per-crate unwind flags across the merged unit.
 - **Barriers are decided by `mir-llvm` and Rattle's native backends from the compiler's facts in the `.unwind` file** ("Where
   barriers come from", section 2), never from MIR alone. The library is
   compiled once per setting, so an instance's key does not change.
@@ -948,7 +947,7 @@ fails the gate blocks the milestone that caused it.
 
 ## 8. Verdicts
 
-- **Unwind verdicts** (`rattle verdict --panic unwind`) check contracts on the abort elaboration, enforce strict barriers (refusing `--unwind-as-rust`), and rely on `proofs/src/NativeUnwind.antt` for the native unwinder and barrier soundness.
+- **Unwind verdicts** (`rattle verdict --panic unwind`) check contracts on the abort elaboration, enforce strict barriers (refusing `--unwind-as-rust`), and rely on `proofs/src/NativeUnwind.antt` for the native unwinder, array binary search, frame/pool invariants, policy-coupled safety, and barrier soundness.
 
 ```
 mutual_exclusion: holds                         checked, workers = 3
@@ -1194,7 +1193,7 @@ ARM64 (`aarch64-linux` ELF64 and `arm64-macos` Mach-O, including
 `Arm64Incremental` and `arm64-link`) backends emit self-contained two-phase
 unwinders with zero external libunwind or C runtime dependency:
 
-- **Compact sorted tables.** x86-64 embeds `RTUW0001` tables covering all four
+- **Compact sorted tables.** x86-64 embeds header-indexed binary tables (no magic prefix; offset 0 is `sites_off: u32`) covering all four
   frame layouts (`x64_baseline`, `x64_quick`, `x64_optimizing`,
   `x64_optimizing_lowered`). ARM64 embeds `RT_UNWIND_TABLES` in read-only
   memory with strictly ascending 4-byte-aligned `call_ret_off` entries and

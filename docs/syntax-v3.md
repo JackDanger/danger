@@ -567,9 +567,10 @@ say (the trace replay checks a run of it).
   with it. A read of an atomic from `aux` code or from a predicate sees the latest write in the
   explorer's global order, whatever the memory ordering of the program's own reads.
 
-**S8. Panics.** A panic aborts the process under both backends. No destructor runs, no lock is
-poisoned, and no linear value is consumed. In the model a panic is a terminal failure state. A
-`#[total]` proc cannot panic.
+**S8. Panics.** A panic aborts the process by default under both backends: no destructor runs, no lock is
+poisoned, and no linear value is consumed. Opt in to unwinding with `#![panic(unwind)]` (see
+[unwinding.md](unwinding.md)). In the model a panic is a terminal failure state unless caught inside an
+unwind crate. A `#[total]` proc cannot panic.
 
 **S9. Where `unsafe` is needed.**
 - A cell of non-atomic data inside a `Sync` type, such as the payload slots of a generic
