@@ -88,8 +88,10 @@ impl LseOp {
 pub enum DecodedInsn {
     // Atomics & barriers
     Ldar,
+    Ldlar,
     Ldapr,
     Stlr,
+    Stllr,
     Ldaxr,
     Stlxr,
     Ldxr,
@@ -135,6 +137,10 @@ pub enum DecodedInsn {
         non_zero: bool,
     },
     BCond {
+        cond: u8,
+        offset: i32,
+    },
+    BcCond {
         cond: u8,
         offset: i32,
     },
@@ -310,6 +316,12 @@ pub fn decode_word(word: u32) -> DecodedInsn {
         let offset = (((word >> 5) & 0x7_FFFF) as i32) << 13 >> 11;
         return DecodedInsn::BCond { cond, offset };
     }
+    // BC.cond imm19 (ARMv8.8): 0101_0100_imm19_1_cond
+    if (word & 0xFF00_0010) == 0x5400_0010 {
+        let cond = (word & 0xF) as u8;
+        let offset = (((word >> 5) & 0x7_FFFF) as i32) << 13 >> 11;
+        return DecodedInsn::BcCond { cond, offset };
+    }
     // CBZ / CBNZ: sf 011010 op imm19 Rt
     if (word & 0x7E00_0000) == 0x3400_0000 {
         let non_zero = ((word >> 24) & 1) != 0;
@@ -335,12 +347,20 @@ pub fn decode_word(word: u32) -> DecodedInsn {
         };
     }
     // LDAR{,B,H}: size[31:30] 001000 1 1 0 11111 1 11111 Rn Rt
-    if (word & 0x3FFF_FC00) == 0x08DF_FC00 || (word & 0x3FFF_FC00) == 0x08DF_7C00 {
+    if (word & 0x3FFF_FC00) == 0x08DF_FC00 {
         return DecodedInsn::Ldar;
     }
+    // LDLAR{,B,H} (ARMv8.1 FEAT_LOR): size[31:30] 001000 1 1 0 11111 0 11111 Rn Rt
+    if (word & 0x3FFF_FC00) == 0x08DF_7C00 {
+        return DecodedInsn::Ldlar;
+    }
     // STLR{,B,H}: size[31:30] 001000 1 0 0 11111 1 11111 Rn Rt
-    if (word & 0x3FFF_FC00) == 0x089F_FC00 || (word & 0x3FFF_FC00) == 0x089F_7C00 {
+    if (word & 0x3FFF_FC00) == 0x089F_FC00 {
         return DecodedInsn::Stlr;
+    }
+    // STLLR{,B,H} (ARMv8.1 FEAT_LOR): size[31:30] 001000 1 0 0 11111 0 11111 Rn Rt
+    if (word & 0x3FFF_FC00) == 0x089F_7C00 {
+        return DecodedInsn::Stllr;
     }
     // LDAPR{,B,H} (ARMv8.3-RCPC): size[31:30] 111000 10 1 11111 1100 00 Rn Rt
     if (word & 0x3FFF_FC00) == 0x38BF_C000 {
@@ -526,6 +546,18 @@ pub fn decode_word(word: u32) -> DecodedInsn {
         if opc == 1 || (size == 0 && opc == 3) {
             return DecodedInsn::FpLoad;
         }
+    }
+    // NEON structure loads/stores (LD1..LD4 / ST1..ST4), multiple and single/replicate.
+    if (word & 0xBFBF_0000) == 0x0C00_0000
+        || (word & 0xBFA0_0000) == 0x0C80_0000
+        || (word & 0xBF9F_0000) == 0x0D00_0000
+        || (word & 0xBF80_0000) == 0x0D80_0000
+    {
+        return if ((word >> 22) & 1) != 0 {
+            DecodedInsn::FpLoad
+        } else {
+            DecodedInsn::FpStore
+        };
     }
     // ADR / ADRP: op[31] immlo[30:29] 10000 immhi[23:5] Rd[4:0]
     if (word & 0x1F00_0000) == 0x1000_0000 {

@@ -750,11 +750,13 @@ guarantee where it costs nothing at run time: before a program is built.
 
 ### Panics and aborts
 
-Both backends abort. MIR defines five kinds of abort: `user_abort`, stack, heap, types and
-tables. The LLVM runtime must report each kind as Rattle's runtime does, with the same message on
-standard error and the same way of dying, so that a test harness cannot tell the backends apart.
-When a resource abort strikes is in the envelope: MIR already says each may strike at any point
-that reserves the resource.
+By default both backends abort. With `#![panic(unwind)]` (or Cargo `panic = "unwind"`), a panic
+unwinds across Rattle's native x86-64/ARM64 backends and the LLVM backend
+([unwinding.md](unwinding.md#ask-for-unwinding)). MIR defines five kinds of abort: `user_abort`,
+stack, heap, types and tables. The LLVM runtime must report each kind as Rattle's runtime does,
+with the same message on standard error and the same way of dying, so that a test harness cannot
+tell the backends apart. When a resource abort strikes is in the envelope: MIR already says each
+may strike at any point that reserves the resource.
 
 ### Generics
 
@@ -842,8 +844,8 @@ in CI.
 | Weak orderings | A second compile for the strong form | `strengthen` is a function-local rewrite. |
 | The LLVM backend | Seconds to minutes | Never used by the dev loop on x86-64 Linux. |
 
-The dev loop exists only where Rattle's dev backend does, which is x86-64 Linux. On any other
-host a dev build is LLVM at `-O0`, which is not inside the budget.
+The dev loop runs natively on x86-64 Linux and AArch64 (Linux and macOS). On any other host a
+dev build is LLVM at `-O0`, which is not inside the budget.
 
 ### What stays out of the grammar
 
@@ -1446,8 +1448,8 @@ Ranked by what they would cost in three years.
 11. **Positional anchoring across function calls.** An `aux` block at the top of a function
     belongs to an operation in its caller. That is well defined and easy to misread. A lint for
     `aux` code that precedes every operation in its function would help.
-12. **The dev loop is x86-64 Linux only.** On an ARM laptop the loop is emulation or LLVM `-O0`.
-    A second dev backend is Rattle-sized work.
+12. **The dev loop covers x86-64 Linux and AArch64 (Linux and macOS).** On other targets (such as
+    RISC-V), dev builds fall back to LLVM `-O0`.
 13. **Checked operators cost speed until proved.** Rust's release builds do not pay for overflow
     checks. Danger's do, by principle 3. Benchmarks against Rust must be read with that in mind,
     and the answer to a hot loop is a proof or `wrapping_add`, not a flag.

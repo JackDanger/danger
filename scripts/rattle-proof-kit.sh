@@ -171,7 +171,7 @@ add_library_references() {
       }
     done
     "${step[@]}" mir "${crate_options[@]}" --output "$staging/references/$crate.rtm" "${interfaces[@]}" "library/$crate/src/lib.rt"
-    rm -f -- "$staging/references/$crate".{rti,rtc,rtb,rtg,rtm}
+    rm -f -- "$staging/references/$crate".{rti,rtc,rtb,rtg,rtm} "$staging/references/$crate".{rtb,rtg,rtm}.unwind
   done
 }
 
@@ -197,11 +197,32 @@ smoke() {
     --checked-logic "$staging/bazel/checked_logic" "${interfaces[@]}" "${contracts[@]}" --untracked "$cache/$name.rs" \
     > "$cache/log" 2>&1
   local status=$?
+  if [ "$status" -eq 0 ] && [ -n "$unwind" ] && [ "$name" = trivial ]; then
+    local vlogic=() vbodies=() vtheorems=()
+    while read -r line; do vlogic+=(--logic "$line"); done < "$staging/linux_logic.list"
+    for crate in "${crates[@]}"; do
+      vbodies+=(--bodies "$staging/library/$crate/$crate.rtb")
+      vtheorems+=("$staging/library/$crate/$crate.theorem")
+    done
+    "${DANGER_LIMIT:-timeout}" 10m env -C "$staging/src" "$staging/rattle" bodies --crate-name "$name" --edition "$name/2021" \
+      --panic unwind --threads 1 --output "$cache/$name.rtb" --export-output "$cache/$name.rtg" "${interfaces[@]}" "$cache/$name.rs" \
+      >> "$cache/log" 2>&1 && \
+    "${DANGER_LIMIT:-timeout}" 10m env -C "$staging/src" "$staging/rattle" verdict --crate-name "$name" --panic unwind --no-fallback \
+      --output "$cache/verdict" --threads 4 --logic-hashes "$staging/bazel/linux_logic.hashes" "${vlogic[@]}" \
+      --checked-logic "$staging/bazel/checked_linux_logic" "${vbodies[@]}" --bodies "$cache/$name.rtb" "${vtheorems[@]}" "$cache/theorem" \
+      >> "$cache/log" 2>&1 && \
+    "$cache/verdict" >> "$cache/log" 2>&1
+    status=$?
+  fi
   find "$cache" -type f -delete
   find "$cache" -depth -type d -empty -delete
   return $status
 }
-smoke trivial 'fn main() { println!("{}", std::env::args().count()); }' \
+smoke_trivial='fn main() { println!("{}", std::env::args().count()); }'
+if [ -n "$unwind" ]; then
+  smoke_trivial='#![panic(unwind)] fn main() { let r = std::panic::catch_unwind(|| { if std::env::args().count() > 0 { panic!("smoke"); } }); assert!(r.is_err()); }'
+fi
+smoke trivial "$smoke_trivial" \
   || { echo "the kit can't prove a trivial program; has Bazel proved //library/... with this compiler?" >&2; exit 1; }
 if smoke out_of_bounds 'fn main() { let v = vec![1u64]; let n = std::env::args().count(); println!("{}", unsafe { *v.as_ptr().add(n + 10) }); }'; then
   echo "the kit proved a read out of bounds, so its proofs can't be trusted" >&2

@@ -46,8 +46,9 @@ mod tests;
 
 pub use self::binary::{normalize_binary_for_relink, BinaryFormat};
 pub use self::decode::{decode_word, BarrierDomain, DecodedInsn, SYSREG_TPIDR_EL0};
+use self::decode::SYSREG_FPCR;
 #[cfg(test)]
-use self::decode::{LseOp, SYSREG_FPCR};
+use self::decode::LseOp;
 pub use self::expectations::{
     extract_mir_expectations_from_file, extract_mir_expectations_from_ir, FrameExpectation,
     MirSymbolExpectation, OrderingContract, RuntimeAllowedInsn, RuntimeInsnJustification,
@@ -56,7 +57,7 @@ pub use self::expectations::{
 
 use self::binary::{
     addr_in_sections, page_size, parse_binary, ranges_overlap_pages, read_u32_le, symbol_at,
-    symbol_matches_name, ParsedBinary, TextSection,
+    symbol_matches_name, symbols_at, ParsedBinary, TextSection,
 };
 #[cfg(test)]
 use self::binary::{
@@ -271,27 +272,14 @@ pub struct RelinkReport {
 const BARRIER_MSG: &[u8] =
     b"fatal runtime error: the panic reached a function that it can't unwind through, aborting\n";
 
-fn is_ro_or_text(parsed: &ParsedBinary, addr: u64, span: u64) -> bool {
-    let page = page_size(parsed.format);
-    let in_text = parsed
-        .sections
-        .iter()
-        .any(|sec| {
-            let end = sec.vaddr.saturating_add(sec.bytes.len() as u64);
-            addr >= sec.vaddr && addr.checked_add(span).is_some_and(|e| e <= end)
-        });
-    let in_ro = parsed
-        .ro_segments
-        .iter()
-        .any(|seg| {
-            let end = seg.vaddr.saturating_add(seg.bytes.len() as u64);
-            addr >= seg.vaddr && addr.checked_add(span).is_some_and(|e| e <= end)
-        });
-    let writable = parsed
-        .writable_ranges
-        .iter()
-        .any(|&(ws, wl)| ranges_overlap_pages(addr, span, ws, wl, page));
-    (in_text || in_ro) && !writable
+fn overlaps_ro_or_text(parsed: &ParsedBinary, addr: u64, span: u64) -> bool {
+    let in_text = parsed.sections.iter().any(|sec| {
+        binary::ranges_overlap(addr, span, sec.vaddr, sec.bytes.len() as u64)
+    });
+    let in_ro = parsed.ro_segments.iter().any(|seg| {
+        binary::ranges_overlap(addr, span, seg.vaddr, seg.bytes.len() as u64)
+    });
+    in_text || in_ro
 }
 
 fn ro_or_text_bytes_at(parsed: &ParsedBinary, vaddr: u64, len: usize) -> Option<&[u8]> {
@@ -327,86 +315,260 @@ fn ro_or_text_bytes_at(parsed: &ParsedBinary, vaddr: u64, len: usize) -> Option<
 }
 
 fn insn_writes_gpr(word: u32, reg: u8) -> bool {
+    if reg >= 31 {
+        return false;
+    }
     let r = reg as u32;
     let rd = word & 0x1F;
+    let rn = (word >> 5) & 0x1F;
+    let rt2 = (word >> 10) & 0x1F;
+    let rs = (word >> 16) & 0x1F;
     match decode_word(word) {
         DecodedInsn::AddSubImm { rd: d, .. }
         | DecodedInsn::AddSubReg { rd: d, .. }
         | DecodedInsn::Adr { rd: d, .. }
         | DecodedInsn::Mrs { rt: d, .. } => d == reg,
-        DecodedInsn::Ldp { rt, rt2, .. } => rt == reg || rt2 == reg,
-        DecodedInsn::PlainLoad
-        | DecodedInsn::Ldar
-        | DecodedInsn::Ldapr
-        | DecodedInsn::Ldaxr
-        | DecodedInsn::Ldxr
-        | DecodedInsn::LseRmw { .. } => rd == r,
-        DecodedInsn::Cas { .. } => ((word >> 16) & 0x1F) == r,
-        DecodedInsn::Stxr | DecodedInsn::Stlxr => ((word >> 16) & 0x1F) == r,
-        DecodedInsn::Other => {
-            let top = word & 0x1F00_0000;
-            let top_sub = word & 0x1F80_0000;
-            (matches!(top_sub, 0x1280_0000 | 0x1200_0000 | 0x1300_0000 | 0x1380_0000)
-                || matches!(top, 0x0A00_0000 | 0x1A00_0000 | 0x1B00_0000)
-                || matches!(word & 0x5F3E_0000, 0x1E20_0000 | 0x1E60_0000))
-                && rd == r
+        DecodedInsn::Ldp { rt, rt2, rn, .. } => {
+            let writeback = matches!((word >> 23) & 0x7, 1 | 3);
+            rt == reg || rt2 == reg || (writeback && rn < 31 && rn == reg)
         }
-        _ => false,
+        DecodedInsn::Stp { rn, .. } => {
+            let writeback = matches!((word >> 23) & 0x7, 1 | 3);
+            writeback && rn < 31 && rn == reg
+        }
+        DecodedInsn::PlainLoad => {
+            let is_ldnp = ((word >> 26) & 0xF) == 0xA;
+            let writeback = (word & 0x3F20_0400) == 0x3800_0400;
+            rd == r || (is_ldnp && rt2 == r) || (writeback && rn == r)
+        }
+        DecodedInsn::PlainStore => {
+            let writeback = (word & 0x3F20_0400) == 0x3800_0400;
+            writeback && rn == r
+        }
+        DecodedInsn::FpLoad | DecodedInsn::FpStore => {
+            let pair_wb = ((word >> 26) & 0xF) == 0xB && matches!((word >> 23) & 0x7, 1 | 3);
+            let single_wb = (word & 0x3F20_0400) == 0x3C00_0400;
+            let neon_wb = (word & 0xBF80_0000) == 0x0C80_0000 || (word & 0xBF80_0000) == 0x0D80_0000;
+            (pair_wb || single_wb || neon_wb) && rn == r
+        }
+        DecodedInsn::Ldar | DecodedInsn::Ldlar | DecodedInsn::Ldapr | DecodedInsn::LseRmw { .. } => {
+            rd == r
+        }
+        DecodedInsn::Ldaxr | DecodedInsn::Ldxr => {
+            let is_pair = (word & 0xBFFF_0000) == 0x887F_0000;
+            rd == r || (is_pair && rt2 == r)
+        }
+        DecodedInsn::Cas { .. } => {
+            let is_pair = (word & 0xBFA0_7C00) == 0x0820_7C00;
+            rs == r || (is_pair && rs < 30 && rs + 1 == r)
+        }
+        DecodedInsn::Stxr | DecodedInsn::Stlxr => rs == r,
+        DecodedInsn::Bl { .. } | DecodedInsn::Blr { .. } => reg == 30,
+        DecodedInsn::B { .. }
+        | DecodedInsn::Br { .. }
+        | DecodedInsn::Ret { .. }
+        | DecodedInsn::Cbz { .. }
+        | DecodedInsn::Tbz { .. }
+        | DecodedInsn::BCond { .. }
+        | DecodedInsn::BcCond { .. }
+        | DecodedInsn::Dmb(_)
+        | DecodedInsn::Dsb(_)
+        | DecodedInsn::Isb
+        | DecodedInsn::Svc(_)
+        | DecodedInsn::Brk(_)
+        | DecodedInsn::Hlt(_)
+        | DecodedInsn::Msr { .. }
+        | DecodedInsn::Stlr
+        | DecodedInsn::Stllr
+        | DecodedInsn::Nop => false,
+        DecodedInsn::Privileged(_) => true,
+        DecodedInsn::Other => {
+            if (word & 0xFFFF_0000) == 0x0000_0000 {
+                return false;
+            }
+            if (word & 0xFFFF_F01F) == 0xD503_201F {
+                let crm_op2 = (word >> 5) & 0x7F;
+                return if matches!(crm_op2, 0x08 | 0x0A | 0x0C | 0x0E) {
+                    reg == 17
+                } else if matches!(crm_op2, 0x07 | 0x18..=0x1F) {
+                    reg == 30
+                } else {
+                    false
+                };
+            }
+            if (word & 0xFFFF_F0FF) == 0xD503_305F {
+                return false;
+            }
+            if (word & 0xFF00_0000) == 0xD800_0000
+                || (word & 0xFFC0_0000) == 0xF980_0000
+                || (word & 0xFFE0_0C00) == 0xF8A0_0800
+                || (word & 0xFFE0_0C00) == 0xF880_0000
+            {
+                return false;
+            }
+            if (word & 0x1C00_0000) == 0x1000_0000 {
+                return rd == r;
+            }
+            if (word & 0x0E00_0000) == 0x0A00_0000 {
+                if (word & 0x1FE0_0400) == 0x1A40_0000 {
+                    return false;
+                }
+                return rd == r;
+            }
+            if (word & 0x0E00_0000) == 0x0E00_0000 {
+                if ((word & 0x7F20_0000) == 0x1E00_0000 && ((word >> 16) & 0x7) <= 1)
+                    || ((word & 0x7F20_FC00) == 0x1E20_0000
+                        && !matches!((word >> 16) & 0x7, 2 | 3 | 7))
+                    || (word & 0xBFE0_FC00) == 0x0E00_3C00
+                    || (word & 0xBFE0_FC00) == 0x0E00_2C00
+                {
+                    return rd == r;
+                }
+                return false;
+            }
+            true
+        }
     }
 }
 
-/// Matches a local ADR/ADRP-derived switch-table jump with exact address/bounds dataflow.
+fn decode_load_scalar_value(size: u32, opc: u32, slice: &[u8]) -> Option<i64> {
+    match (size, opc) {
+        (3, 1) => Some(u64::from_le_bytes(slice.get(0..8)?.try_into().ok()?) as i64),
+        (2, 1) => Some(u32::from_le_bytes(slice.get(0..4)?.try_into().ok()?) as i64),
+        (2, 2) => Some(i32::from_le_bytes(slice.get(0..4)?.try_into().ok()?) as i64),
+        (1, 1) => Some(u16::from_le_bytes(slice.get(0..2)?.try_into().ok()?) as i64),
+        (1, 2 | 3) => Some(i16::from_le_bytes(slice.get(0..2)?.try_into().ok()?) as i64),
+        (0, 1) => Some(*slice.first()? as i64),
+        (0, 2 | 3) => Some(*slice.first()? as i8 as i64),
+        _ => None,
+    }
+}
+
+fn apply_add_sub_reg_transform(word: u32, val: i64) -> Option<i64> {
+    let is_extended = (word & 0x1FE0_0000) == 0x0B20_0000;
+    if is_extended {
+        let option = (word >> 13) & 0x7;
+        let shift = (word >> 10) & 0x7;
+        if shift > 4 {
+            return None;
+        }
+        let ext = match option {
+            0 => (val as u8) as u64 as i128,
+            1 => (val as u16) as u64 as i128,
+            2 => (val as u32) as u64 as i128,
+            3 => val as u64 as i128,
+            4 => (val as i8) as i128,
+            5 => (val as i16) as i128,
+            6 => (val as i32) as i128,
+            _ => val as i128,
+        };
+        let shifted = ext.checked_shl(shift)?;
+        i64::try_from(shifted).ok()
+    } else {
+        let shift_type = (word >> 22) & 0x3;
+        let imm6 = (word >> 10) & 0x3F;
+        let uval = val as u64;
+        let res = match shift_type {
+            0 => uval.wrapping_shl(imm6) as i64,
+            1 => uval.wrapping_shr(imm6) as i64,
+            2 => val.wrapping_shr(imm6),
+            _ => return None,
+        };
+        Some(res)
+    }
+}
+
+/// Matches a local ADR/ADRP-derived switch-table jump with exact offset/bounds dataflow.
 fn br_matches_switch_table(
     parsed: &ParsedBinary,
     section: &TextSection,
     idx: usize,
     rn: u8,
-) -> bool {
+) -> Option<Vec<u64>> {
     if rn >= 31 {
-        return false;
+        return None;
     }
     let cur_vaddr = section.vaddr + (idx as u64) * 4;
     let cur_sym = symbol_at(&parsed.symbols, cur_vaddr);
-    let lookback_start = idx.saturating_sub(12);
+    let lookback_start = idx.saturating_sub(16);
     let mut base_addrs: [Option<(u64, u64)>; 31] = [None; 31];
-    let mut loaded_off: u32 = 0;
-    let mut target_regs: u32 = 0;
-    let mut bounded_idx: [Option<u64>; 31] = [None; 31];
-    let mut pending_cmp: Option<(u8, u64)> = None;
+    let mut loaded_off: [Option<Vec<i64>>; 31] = std::array::from_fn(|_| None);
+    let mut target_sets: [Option<Vec<u64>>; 31] = std::array::from_fn(|_| None);
+    let mut bounded_idx: [Option<(u64, bool)>; 31] = [None; 31];
+    let mut zero_ext_32: u32 = 0;
+    let mut pending_cmp: Option<(u8, u64, bool)> = None;
     let reset = |ba: &mut [Option<(u64, u64)>; 31],
-                 lo: &mut u32,
-                 tr: &mut u32,
-                 bi: &mut [Option<u64>; 31],
-                 pc: &mut Option<(u8, u64)>| {
+                 lo: &mut [Option<Vec<i64>>; 31],
+                 ts: &mut [Option<Vec<u64>>; 31],
+                 bi: &mut [Option<(u64, bool)>; 31],
+                 ze: &mut u32,
+                 pc: &mut Option<(u8, u64, bool)>| {
         *ba = [None; 31];
-        *lo = 0;
-        *tr = 0;
+        for slot in lo.iter_mut() {
+            *slot = None;
+        }
+        for slot in ts.iter_mut() {
+            *slot = None;
+        }
         *bi = [None; 31];
+        *ze = 0;
         *pc = None;
+    };
+    let clear_reg = |r: usize,
+                     ba: &mut [Option<(u64, u64)>; 31],
+                     lo: &mut [Option<Vec<i64>>; 31],
+                     ts: &mut [Option<Vec<u64>>; 31],
+                     bi: &mut [Option<(u64, bool)>; 31],
+                     ze: &mut u32| {
+        if r < 31 {
+            ba[r] = None;
+            lo[r] = None;
+            ts[r] = None;
+            bi[r] = None;
+            *ze &= !(1u32 << r);
+        }
     };
     for prev_idx in lookback_start..idx {
         let prev_vaddr = section.vaddr + (prev_idx as u64) * 4;
         if symbol_at(&parsed.symbols, prev_vaddr) != cur_sym {
-            reset(&mut base_addrs, &mut loaded_off, &mut target_regs, &mut bounded_idx, &mut pending_cmp);
+            reset(
+                &mut base_addrs,
+                &mut loaded_off,
+                &mut target_sets,
+                &mut bounded_idx,
+                &mut zero_ext_32,
+                &mut pending_cmp,
+            );
             continue;
         }
         let Some(prev_word) = read_text_word(section, prev_idx) else {
-            reset(&mut base_addrs, &mut loaded_off, &mut target_regs, &mut bounded_idx, &mut pending_cmp);
+            reset(
+                &mut base_addrs,
+                &mut loaded_off,
+                &mut target_sets,
+                &mut bounded_idx,
+                &mut zero_ext_32,
+                &mut pending_cmp,
+            );
             continue;
         };
         match decode_word(prev_word) {
             DecodedInsn::Adr { rd, is_page, offset } => {
                 pending_cmp = None;
                 if rd < 31 {
-                    let bit = 1u32 << rd;
-                    loaded_off &= !bit;
-                    target_regs &= !bit;
-                    bounded_idx[rd as usize] = None;
+                    clear_reg(
+                        rd as usize,
+                        &mut base_addrs,
+                        &mut loaded_off,
+                        &mut target_sets,
+                        &mut bounded_idx,
+                        &mut zero_ext_32,
+                    );
                     let origin = if is_page { prev_vaddr & !0xFFF } else { prev_vaddr };
                     let target = u64::try_from((origin as i128).saturating_add(offset as i128)).ok();
                     let span = if is_page { 0x1000u64 } else { 1u64 };
                     base_addrs[rd as usize] = target.and_then(|addr| {
-                        is_ro_or_text(parsed, addr, span).then_some((addr, span))
+                        overlaps_ro_or_text(parsed, addr, span).then_some((addr, span))
                     });
                 }
             }
@@ -415,24 +577,43 @@ fn br_matches_switch_table(
                 rn: src,
                 is_sub: true,
                 set_flags: true,
-                ..
+                is_64,
             } => {
                 let sh = ((prev_word >> 22) & 1) != 0;
                 let imm12 = ((prev_word >> 10) & 0xFFF) as u64;
                 let delta = if sh { imm12 << 12 } else { imm12 };
-                pending_cmp = (src < 31).then_some((src, delta));
+                let is_64_bounded = is_64 || (src < 31 && (zero_ext_32 & (1u32 << src)) != 0);
+                pending_cmp = (src < 31).then_some((src, delta, is_64_bounded));
             }
-            DecodedInsn::BCond { cond, .. } => {
-                if let Some((src, imm)) = pending_cmp.take() {
-                    if cond == 8 {
-                        bounded_idx[src as usize] = imm.checked_add(1);
-                    } else if cond == 2 {
-                        bounded_idx[src as usize] = Some(imm);
+            DecodedInsn::BCond { cond, offset } => {
+                let exits_past_br =
+                    branch_target_vaddr(prev_vaddr, offset).is_some_and(|t| t > cur_vaddr);
+                if let Some((src, imm, is_64_bounded)) = pending_cmp.take() {
+                    if exits_past_br && cond == 8 {
+                        if let Some(m) = imm.checked_add(1) {
+                            bounded_idx[src as usize] = Some((m, is_64_bounded));
+                        }
+                    } else if exits_past_br && cond == 2 {
+                        bounded_idx[src as usize] = Some((imm, is_64_bounded));
                     } else {
-                        reset(&mut base_addrs, &mut loaded_off, &mut target_regs, &mut bounded_idx, &mut pending_cmp);
+                        reset(
+                            &mut base_addrs,
+                            &mut loaded_off,
+                            &mut target_sets,
+                            &mut bounded_idx,
+                            &mut zero_ext_32,
+                            &mut pending_cmp,
+                        );
                     }
                 } else {
-                    reset(&mut base_addrs, &mut loaded_off, &mut target_regs, &mut bounded_idx, &mut pending_cmp);
+                    reset(
+                        &mut base_addrs,
+                        &mut loaded_off,
+                        &mut target_sets,
+                        &mut bounded_idx,
+                        &mut zero_ext_32,
+                        &mut pending_cmp,
+                    );
                 }
             }
             DecodedInsn::AddSubImm {
@@ -444,52 +625,81 @@ fn br_matches_switch_table(
             } => {
                 pending_cmp = None;
                 if rd < 31 {
-                    let bit = 1u32 << rd;
                     let sh = ((prev_word >> 22) & 1) != 0;
                     let imm12 = ((prev_word >> 10) & 0xFFF) as u64;
                     let delta = if sh { imm12 << 12 } else { imm12 };
                     let next_base = if src < 31 {
                         base_addrs[src as usize]
                             .and_then(|(b, _)| b.checked_add(delta))
-                            .filter(|&addr| is_ro_or_text(parsed, addr, 1))
+                            .filter(|&addr| overlaps_ro_or_text(parsed, addr, 1))
                             .map(|addr| (addr, 1))
                     } else {
                         None
                     };
-                    loaded_off &= !bit;
-                    target_regs &= !bit;
-                    bounded_idx[rd as usize] = None;
+                    clear_reg(
+                        rd as usize,
+                        &mut base_addrs,
+                        &mut loaded_off,
+                        &mut target_sets,
+                        &mut bounded_idx,
+                        &mut zero_ext_32,
+                    );
                     base_addrs[rd as usize] = next_base;
                 }
             }
             DecodedInsn::PlainLoad => {
                 pending_cmp = None;
-                let rt = (prev_word & 0x1F) as u8;
-                let base = ((prev_word >> 5) & 0x1F) as u8;
+                let rt = (prev_word & 0x1F) as usize;
+                let base = ((prev_word >> 5) & 0x1F) as usize;
+                let writeback = (prev_word & 0x3F20_0400) == 0x3800_0400;
+                let base_addr = (base < 31)
+                    .then_some(base_addrs[base])
+                    .flatten()
+                    .map(|(b, _)| b);
+                if writeback && base < 31 {
+                    clear_reg(
+                        base,
+                        &mut base_addrs,
+                        &mut loaded_off,
+                        &mut target_sets,
+                        &mut bounded_idx,
+                        &mut zero_ext_32,
+                    );
+                }
                 if rt < 31 {
-                    let bit = 1u32 << rt;
-                    let base_addr = (base < 31).then_some(base_addrs[base as usize]).flatten().map(|(b, _)| b);
-                    base_addrs[rt as usize] = None;
-                    loaded_off &= !bit;
-                    target_regs &= !bit;
-                    bounded_idx[rt as usize] = None;
+                    clear_reg(
+                        rt,
+                        &mut base_addrs,
+                        &mut loaded_off,
+                        &mut target_sets,
+                        &mut bounded_idx,
+                        &mut zero_ext_32,
+                    );
                     if let Some(baddr) = base_addr {
                         if (prev_word & 0x3F00_0000) == 0x3900_0000 {
                             let size = (prev_word >> 30) & 0x3;
+                            let opc = (prev_word >> 22) & 0x3;
                             let imm12 = ((prev_word >> 10) & 0xFFF) as u64;
                             let uimm = imm12 << size;
-                            let load_bytes = 1u64 << size;
+                            let load_bytes = 1usize << size;
+                            if (size == 2 && opc == 1)
+                                || (size == 1 && opc == 1)
+                                || (size == 0 && opc == 1)
+                            {
+                                zero_ext_32 |= 1u32 << rt;
+                            }
                             if let Some(eff_addr) = baddr.checked_add(uimm) {
-                                if is_ro_or_text(parsed, eff_addr, load_bytes) {
-                                    if (prev_word & 0xFFC0_0000) == 0xF940_0000 {
-                                        if let Some(slot) = ro_or_text_bytes_at(parsed, eff_addr, 8) {
-                                            let tgt = u64::from_le_bytes(slot.try_into().unwrap());
-                                            if tgt % 4 == 0 && addr_in_sections(&parsed.sections, tgt) {
-                                                target_regs |= bit;
-                                            }
+                                if let Some(slot) = ro_or_text_bytes_at(parsed, eff_addr, load_bytes)
+                                {
+                                    if size == 3 && opc == 1 {
+                                        let tgt = u64::from_le_bytes(slot.try_into().unwrap());
+                                        if tgt % 4 == 0 && addr_in_sections(&parsed.sections, tgt) {
+                                            target_sets[rt] = Some(vec![tgt]);
                                         }
-                                    } else {
-                                        loaded_off |= bit;
+                                    } else if let Some(val) =
+                                        decode_load_scalar_value(size, opc, slot)
+                                    {
+                                        loaded_off[rt] = Some(vec![val]);
                                     }
                                 }
                             }
@@ -499,35 +709,82 @@ fn br_matches_switch_table(
                             let idx_reg = ((prev_word >> 16) & 0x1F) as usize;
                             let option = (prev_word >> 13) & 0x7;
                             let s_bit = ((prev_word >> 12) & 1) != 0;
+                            if (size == 2 && opc == 1)
+                                || (size == 1 && opc == 1)
+                                || (size == 0 && opc == 1)
+                            {
+                                zero_ext_32 |= 1u32 << rt;
+                            }
                             if idx_reg < 31 && (option == 2 || option == 3) {
-                                if let Some(max_entries) =
-                                    bounded_idx[idx_reg].filter(|&m| (1..=4096).contains(&m))
+                                if let Some((max_entries, is_64_bounded)) =
+                                    bounded_idx[idx_reg].filter(|&(m, _)| (1..=4096).contains(&m))
                                 {
-                                    let elem_bytes = 1u64 << size;
-                                    let stride = if s_bit { elem_bytes } else { 1 };
-                                    if let Some(table_bytes) = max_entries
-                                        .checked_sub(1)
-                                        .and_then(|m| m.checked_mul(stride))
-                                        .and_then(|d| d.checked_add(elem_bytes))
-                                    {
-                                        if let Some(tbl) =
-                                            ro_or_text_bytes_at(parsed, baddr, table_bytes as usize)
+                                    let idx_ok = option == 2 || is_64_bounded;
+                                    if idx_ok {
+                                        let elem_bytes = 1u64 << size;
+                                        let stride = if s_bit { elem_bytes } else { 1 };
+                                        if let Some(table_bytes) = max_entries
+                                            .checked_sub(1)
+                                            .and_then(|m| m.checked_mul(stride))
+                                            .and_then(|d| d.checked_add(elem_bytes))
                                         {
-                                            if size == 3 && opc == 1 {
-                                                let all_valid = (0..max_entries).all(|k| {
-                                                    let off = (k * stride) as usize;
-                                                    tbl.get(off..off + 8).is_some_and(|sl| {
-                                                        let tgt =
-                                                            u64::from_le_bytes(sl.try_into().unwrap());
-                                                        tgt % 4 == 0
-                                                            && addr_in_sections(&parsed.sections, tgt)
-                                                    })
-                                                });
-                                                if all_valid {
-                                                    target_regs |= bit;
+                                            if let Some(tbl) = ro_or_text_bytes_at(
+                                                parsed,
+                                                baddr,
+                                                table_bytes as usize,
+                                            ) {
+                                                if size == 3 && opc == 1 {
+                                                    let mut targets =
+                                                        Vec::with_capacity(max_entries as usize);
+                                                    let mut all_valid = true;
+                                                    for k in 0..max_entries {
+                                                        let off = (k * stride) as usize;
+                                                        let Some(sl) = tbl.get(off..off + 8) else {
+                                                            all_valid = false;
+                                                            break;
+                                                        };
+                                                        let tgt = u64::from_le_bytes(
+                                                            sl.try_into().unwrap(),
+                                                        );
+                                                        if tgt % 4 != 0
+                                                            || !addr_in_sections(
+                                                                &parsed.sections,
+                                                                tgt,
+                                                            )
+                                                        {
+                                                            all_valid = false;
+                                                            break;
+                                                        }
+                                                        targets.push(tgt);
+                                                    }
+                                                    if all_valid && !targets.is_empty() {
+                                                        target_sets[rt] = Some(targets);
+                                                    }
+                                                } else {
+                                                    let mut offs =
+                                                        Vec::with_capacity(max_entries as usize);
+                                                    let mut all_ok = true;
+                                                    for k in 0..max_entries {
+                                                        let off = (k * stride) as usize;
+                                                        let Some(sl) = tbl
+                                                            .get(off..off + elem_bytes as usize)
+                                                        else {
+                                                            all_ok = false;
+                                                            break;
+                                                        };
+                                                        if let Some(v) =
+                                                            decode_load_scalar_value(size, opc, sl)
+                                                        {
+                                                            offs.push(v);
+                                                        } else {
+                                                            all_ok = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                    if all_ok && !offs.is_empty() {
+                                                        loaded_off[rt] = Some(offs);
+                                                    }
                                                 }
-                                            } else {
-                                                loaded_off |= bit;
                                             }
                                         }
                                     }
@@ -547,28 +804,468 @@ fn br_matches_switch_table(
             } => {
                 pending_cmp = None;
                 if rd < 31 {
-                    let bit = 1u32 << rd;
-                    let a_base = a < 31 && base_addrs[a as usize].is_some();
-                    let b_base = b < 31 && base_addrs[b as usize].is_some();
-                    let a_off = a < 31 && (loaded_off & (1u32 << a)) != 0;
-                    let b_off = b < 31 && (loaded_off & (1u32 << b)) != 0;
-                    base_addrs[rd as usize] = None;
-                    loaded_off &= !bit;
-                    bounded_idx[rd as usize] = None;
-                    if (a_base && b_off) || (b_base && a_off) {
-                        target_regs |= bit;
+                    let a_base = (a < 31).then_some(base_addrs[a as usize]).flatten();
+                    let b_base = (b < 31).then_some(base_addrs[b as usize]).flatten();
+                    let a_offs = (a < 31).then_some(&loaded_off[a as usize]).and_then(|o| o.as_ref()).cloned();
+                    let b_offs = (b < 31).then_some(&loaded_off[b as usize]).and_then(|o| o.as_ref()).cloned();
+                    let is_identity_rm = {
+                        let is_ext = (prev_word & 0x1FE0_0000) == 0x0B20_0000;
+                        if is_ext {
+                            ((prev_word >> 13) & 0x7) == 3 && ((prev_word >> 10) & 0x7) == 0
+                        } else {
+                            ((prev_word >> 22) & 0x3) == 0 && ((prev_word >> 10) & 0x3F) == 0
+                        }
+                    };
+                    let computed = if let (Some((baddr, _)), Some(offs)) = (a_base, b_offs) {
+                        let mut tgts = Vec::with_capacity(offs.len());
+                        let mut ok = !offs.is_empty();
+                        for v in offs {
+                            let Some(delta) = apply_add_sub_reg_transform(prev_word, v) else {
+                                ok = false;
+                                break;
+                            };
+                            let Ok(tgt) = u64::try_from((baddr as i128).saturating_add(delta as i128)) else {
+                                ok = false;
+                                break;
+                            };
+                            if tgt % 4 != 0 || !addr_in_sections(&parsed.sections, tgt) {
+                                ok = false;
+                                break;
+                            }
+                            tgts.push(tgt);
+                        }
+                        ok.then_some(tgts)
+                    } else if let (Some((baddr, _)), Some(offs)) = (b_base, a_offs) {
+                        if !is_identity_rm {
+                            None
+                        } else {
+                            let mut tgts = Vec::with_capacity(offs.len());
+                            let mut ok = !offs.is_empty();
+                            for v in offs {
+                                let Ok(tgt) = u64::try_from((baddr as i128).saturating_add(v as i128)) else {
+                                    ok = false;
+                                    break;
+                                };
+                                if tgt % 4 != 0 || !addr_in_sections(&parsed.sections, tgt) {
+                                    ok = false;
+                                    break;
+                                }
+                                tgts.push(tgt);
+                            }
+                            ok.then_some(tgts)
+                        }
                     } else {
-                        target_regs &= !bit;
-                    }
+                        None
+                    };
+                    clear_reg(
+                        rd as usize,
+                        &mut base_addrs,
+                        &mut loaded_off,
+                        &mut target_sets,
+                        &mut bounded_idx,
+                        &mut zero_ext_32,
+                    );
+                    target_sets[rd as usize] = computed;
                 }
             }
             DecodedInsn::Nop => {}
+            DecodedInsn::B { .. }
+            | DecodedInsn::Bl { .. }
+            | DecodedInsn::Blr { .. }
+            | DecodedInsn::Br { .. }
+            | DecodedInsn::Ret { .. }
+            | DecodedInsn::Cbz { .. }
+            | DecodedInsn::Tbz { .. }
+            | DecodedInsn::BcCond { .. }
+            | DecodedInsn::Svc(_)
+            | DecodedInsn::Brk(_)
+            | DecodedInsn::Hlt(_)
+            | DecodedInsn::Privileged(_) => {
+                reset(
+                    &mut base_addrs,
+                    &mut loaded_off,
+                    &mut target_sets,
+                    &mut bounded_idx,
+                    &mut zero_ext_32,
+                    &mut pending_cmp,
+                );
+            }
             _ => {
-                reset(&mut base_addrs, &mut loaded_off, &mut target_regs, &mut bounded_idx, &mut pending_cmp);
+                pending_cmp = None;
+                let rd = (prev_word & 0x1F) as usize;
+                let rm = ((prev_word >> 16) & 0x1F) as usize;
+                let rn_reg = ((prev_word >> 5) & 0x1F) as usize;
+                let is_mov_w = (prev_word & 0xFFE0_FFE0) == 0x2A00_03E0;
+                let is_mov_x = (prev_word & 0xFFE0_FFE0) == 0xAA00_03E0;
+                let is_uxtw = (prev_word & 0xFFFF_FC00) == 0xD340_7C00;
+                if is_mov_w || is_uxtw {
+                    let src = if is_mov_w { rm } else { rn_reg };
+                    let prev_bound = (src < 31).then_some(bounded_idx[src]).flatten().map(|(m, _)| (m, true));
+                    let is_32_write = (prev_word >> 31) == 0 || is_uxtw;
+                    clear_reg(
+                        rd,
+                        &mut base_addrs,
+                        &mut loaded_off,
+                        &mut target_sets,
+                        &mut bounded_idx,
+                        &mut zero_ext_32,
+                    );
+                    if rd < 31 {
+                        if is_32_write {
+                            zero_ext_32 |= 1u32 << rd;
+                        }
+                        if prev_bound.is_some() {
+                            bounded_idx[rd] = prev_bound;
+                        }
+                    }
+                } else if is_mov_x {
+                    let prev_base = (rm < 31).then_some(base_addrs[rm]).flatten();
+                    let prev_off = (rm < 31).then_some(&loaded_off[rm]).and_then(|o| o.as_ref()).cloned();
+                    let prev_tgt = (rm < 31).then_some(&target_sets[rm]).and_then(|o| o.as_ref()).cloned();
+                    let prev_bound = (rm < 31).then_some(bounded_idx[rm]).flatten();
+                    let prev_ze = rm < 31 && (zero_ext_32 & (1u32 << rm)) != 0;
+                    clear_reg(
+                        rd,
+                        &mut base_addrs,
+                        &mut loaded_off,
+                        &mut target_sets,
+                        &mut bounded_idx,
+                        &mut zero_ext_32,
+                    );
+                    if rd < 31 {
+                        base_addrs[rd] = prev_base;
+                        loaded_off[rd] = prev_off;
+                        target_sets[rd] = prev_tgt;
+                        bounded_idx[rd] = prev_bound;
+                        if prev_ze {
+                            zero_ext_32 |= 1u32 << rd;
+                        }
+                    }
+                } else {
+                    for r in 0..31u8 {
+                        if insn_writes_gpr(prev_word, r) {
+                            clear_reg(
+                                r as usize,
+                                &mut base_addrs,
+                                &mut loaded_off,
+                                &mut target_sets,
+                                &mut bounded_idx,
+                                &mut zero_ext_32,
+                            );
+                        }
+                    }
+                    let is_32_add_sub = matches!(
+                        decode_word(prev_word),
+                        DecodedInsn::AddSubImm { is_64: false, rd: d, .. }
+                        | DecodedInsn::AddSubReg { is_64: false, rd: d, .. } if d < 31
+                    );
+                    let is_32_dp = matches!(prev_word & 0x9F80_0000, 0x1280_0000 | 0x1200_0000 | 0x1300_0000 | 0x1380_0000)
+                        || (prev_word & 0x8E00_0000) == 0x0A00_0000;
+                    if rd < 31 && (is_32_add_sub || is_32_dp) {
+                        zero_ext_32 |= 1u32 << rd;
+                    }
+                }
             }
         }
     }
-    (target_regs & (1u32 << rn)) != 0
+    target_sets[rn as usize].clone()
+}
+
+fn is_rattle_pie_base_init(
+    parsed: &ParsedBinary,
+    section: &TextSection,
+    idx: usize,
+) -> bool {
+    let starts = [idx, idx.wrapping_sub(3)];
+    for start in starts {
+        if start > idx || start + 3 >= section.bytes.len() / 4 {
+            continue;
+        }
+        let (Some(w0), Some(w1), Some(w2), Some(w3)) = (
+            read_text_word(section, start),
+            read_text_word(section, start + 1),
+            read_text_word(section, start + 2),
+            read_text_word(section, start + 3),
+        ) else {
+            continue;
+        };
+        if let DecodedInsn::Adr {
+            rd: 27,
+            is_page: false,
+            offset,
+        } = decode_word(w0)
+        {
+            if (w1 & 0xFFE0_001F) == 0xD280_0009
+                && (w2 & 0xFFE0_001F) == 0xF2A0_0009
+                && w3 == 0xCB09_037B
+            {
+                let lo = ((w1 >> 5) & 0xFFFF) as u64;
+                let hi = ((w2 >> 5) & 0xFFFF) as u64;
+                let marker_off = (hi << 16) | lo;
+                let vaddr_w0 = section.vaddr.saturating_add((start as u64) * 4);
+                let computed = (vaddr_w0 as i128)
+                    .saturating_add(offset as i128)
+                    .saturating_sub(marker_off as i128);
+                if computed == parsed.image_base as i128 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_rattle_epilogue_ldp_x27(
+    parsed: &ParsedBinary,
+    section: &TextSection,
+    idx: usize,
+    word: u32,
+) -> bool {
+    let DecodedInsn::Ldp { rt, rt2, rn, .. } = decode_word(word) else {
+        return false;
+    };
+    if !((rt == 27 || rt2 == 27) && (rn == 31 || rn == 29)) {
+        return false;
+    }
+    let nwords = section.bytes.len() / 4;
+    let cur_sym = symbol_at(&parsed.symbols, section.vaddr + (idx as u64) * 4);
+    let mut ended_in_ret = false;
+    let max_end = nwords.min(idx + 11);
+    for wi in (idx + 1)..max_end {
+        if symbol_at(&parsed.symbols, section.vaddr + (wi as u64) * 4) != cur_sym {
+            return false;
+        }
+        let Some(w) = read_text_word(section, wi) else {
+            return false;
+        };
+        match decode_word(w) {
+            DecodedInsn::Ret { rn: 30 } => {
+                ended_in_ret = true;
+                break;
+            }
+            DecodedInsn::Ldp { .. }
+            | DecodedInsn::PlainLoad
+            | DecodedInsn::AddSubImm { .. } => {}
+            _ => return false,
+        }
+    }
+    if !ended_in_ret {
+        return false;
+    }
+    let matching_stp = word ^ 0x0040_0000;
+    let scan_start = idx.saturating_sub(512);
+    for wi in (scan_start..idx).rev() {
+        if symbol_at(&parsed.symbols, section.vaddr + (wi as u64) * 4) != cur_sym {
+            break;
+        }
+        if read_text_word(section, wi) == Some(matching_stp) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_rattle_trampoline_x27_load(section: &TextSection, idx: usize, word: u32) -> bool {
+    let matches_window = |before: &[u32], after: &[u32]| -> bool {
+        if idx < before.len() {
+            return false;
+        }
+        for (i, &exp) in before.iter().enumerate() {
+            if read_text_word(section, idx - before.len() + i) != Some(exp) {
+                return false;
+            }
+        }
+        for (i, &exp) in after.iter().enumerate() {
+            if read_text_word(section, idx + 1 + i) != Some(exp) {
+                return false;
+            }
+        }
+        true
+    };
+    match word {
+        // macOS runtime.rt:496: ldr x27, [x19, #16]
+        0xF940_0A7B => matches_window(
+            &[0xAA00_03F3],
+            &[0xF940_0E7A, 0xF940_1274, 0xF940_1675],
+        ),
+        // Linux static linux_runtime.rt:521: ldr x27, [sp, #16]
+        0xF940_0BFB => matches_window(
+            &[0xF940_03F3, 0xF940_07E0],
+            &[
+                0xF940_0FFA,
+                0xF940_13F4,
+                0xF940_17F5,
+                0xF940_1BF6,
+                0xF940_1FF7,
+                0x9101_03FF,
+                0xD280_001D,
+                0xD280_001E,
+            ],
+        ),
+        // Linux dynamic linux_runtime.rt:1628: ldr x27, [x0, #16]
+        0xF940_081B => matches_window(
+            &[0xF940_0013, 0xF940_0414],
+            &[0xF940_0C1A, 0xF940_1015, 0xF940_1416, 0xF940_1817],
+        ),
+        _ => false,
+    }
+}
+
+fn bytes_to_padded_le_words(bytes: &[u8]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(4));
+    for chunk in bytes.chunks(4) {
+        let mut buf = [0u8; 4];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        out.push(u32::from_le_bytes(buf));
+    }
+    out
+}
+
+fn collect_rattle_embedded_msg_ranges(parsed: &ParsedBinary) -> Vec<(usize, u64, u64)> {
+    const OUT_OF_STACK: &[u8] = b"the program ran out of stack. Look for recursion that does not end, or do the work in a thread with a larger `stack_size`\n";
+    const OUT_OF_MEMORY: &[u8] = b"the program ran out of memory, or used a type that is too large\n";
+    const INDEX_OUT_OF_BOUNDS: &[u8] = b"index out of bounds\n";
+    const OVERFLOW_HEAD: [u32; 12] = [
+        0xEB1C_013F,
+        0x5400_0102,
+        0x9100_03EA,
+        0xCB09_014A,
+        0xD360_FD4A,
+        0xB500_008A,
+        0x1000_0121,
+        0xD280_0F42,
+        0x1400_0003,
+        0x1000_04A1,
+        0xD280_0802,
+        0xD280_0040,
+    ];
+    const OVERFLOW_TAIL_LINUX: [u32; 3] = [0xD280_0808, 0xD400_0001, 0xD420_0040];
+    const OVERFLOW_TAIL_MACOS: [u32; 3] = [0xD280_0090, 0xD400_1001, 0xD420_0040];
+    const OOB_HEAD: [u32; 3] = [0x1000_00C1, 0xD280_0282, 0xD280_0040];
+    const OOB_TAIL_LINUX: [u32; 3] = [0xD280_0808, 0xD400_0001, 0x0000_0000];
+    const OOB_TAIL_MACOS: [u32; 3] = [0xD280_0090, 0xD400_1001, 0x0000_0000];
+
+    let mut overflow_payload = bytes_to_padded_le_words(OUT_OF_STACK);
+    overflow_payload.extend(bytes_to_padded_le_words(OUT_OF_MEMORY));
+    let oob_payload = bytes_to_padded_le_words(INDEX_OUT_OF_BOUNDS);
+
+    let matches_stub = |section: &TextSection,
+                        start: usize,
+                        head: &[u32],
+                        tails: &[&[u32]],
+                        payload: &[u32]|
+     -> bool {
+        let total = head.len() + tails[0].len() + payload.len();
+        let nwords = section.bytes.len() / 4;
+        if start + total > nwords {
+            return false;
+        }
+        let cur_sym = symbol_at(&parsed.symbols, section.vaddr + (start as u64) * 4);
+        for (i, &exp) in head.iter().enumerate() {
+            if read_text_word(section, start + i) != Some(exp) {
+                return false;
+            }
+        }
+        let tail_start = start + head.len();
+        let tail_ok = tails.iter().any(|tail| {
+            tail.iter()
+                .enumerate()
+                .all(|(i, &exp)| read_text_word(section, tail_start + i) == Some(exp))
+        });
+        if !tail_ok {
+            return false;
+        }
+        let payload_start = tail_start + tails[0].len();
+        for (i, &exp) in payload.iter().enumerate() {
+            if read_text_word(section, payload_start + i) != Some(exp) {
+                return false;
+            }
+        }
+        for wi in start..(start + total) {
+            if symbol_at(&parsed.symbols, section.vaddr + (wi as u64) * 4) != cur_sym {
+                return false;
+            }
+        }
+        true
+    };
+
+    let mut ranges = Vec::new();
+    for (sec_idx, section) in parsed.sections.iter().enumerate() {
+        let nwords = section.bytes.len() / 4;
+        let mut idx = 0usize;
+        while idx < nwords {
+            if matches_stub(
+                section,
+                idx,
+                &OVERFLOW_HEAD,
+                &[&OVERFLOW_TAIL_LINUX, &OVERFLOW_TAIL_MACOS],
+                &overflow_payload,
+            ) {
+                let data_start =
+                    section.vaddr + ((idx + OVERFLOW_HEAD.len() + OVERFLOW_TAIL_LINUX.len()) as u64) * 4;
+                let data_end = data_start + (overflow_payload.len() as u64) * 4;
+                ranges.push((sec_idx, data_start, data_end));
+                idx += OVERFLOW_HEAD.len() + OVERFLOW_TAIL_LINUX.len() + overflow_payload.len();
+                continue;
+            }
+            if matches_stub(
+                section,
+                idx,
+                &OOB_HEAD,
+                &[&OOB_TAIL_LINUX, &OOB_TAIL_MACOS],
+                &oob_payload,
+            ) {
+                let data_start =
+                    section.vaddr + ((idx + OOB_HEAD.len() + OOB_TAIL_LINUX.len()) as u64) * 4;
+                let data_end = data_start + (oob_payload.len() as u64) * 4;
+                ranges.push((sec_idx, data_start, data_end));
+                idx += OOB_HEAD.len() + OOB_TAIL_LINUX.len() + oob_payload.len();
+                continue;
+            }
+            idx += 1;
+        }
+    }
+    ranges
+}
+
+fn in_embedded_msg_range(ranges: &[(usize, u64, u64)], sec_idx: usize, vaddr: u64) -> bool {
+    ranges
+        .iter()
+        .any(|&(s, start, end)| s == sec_idx && vaddr >= start && vaddr < end)
+}
+
+fn verify_rattle_x27_invariant(
+    parsed: &ParsedBinary,
+    embedded_msg_ranges: &[(usize, u64, u64)],
+) -> Option<Violation> {
+    for (sec_idx, section) in parsed.sections.iter().enumerate() {
+        let nwords = section.bytes.len() / 4;
+        for idx in 0..nwords {
+            let vaddr = section.vaddr + (idx as u64) * 4;
+            if in_embedded_msg_range(embedded_msg_ranges, sec_idx, vaddr) {
+                continue;
+            }
+            let Some(word) = read_text_word(section, idx) else {
+                continue;
+            };
+            if !insn_writes_gpr(word, 27) {
+                continue;
+            }
+            if is_rattle_pie_base_init(parsed, section, idx)
+                || is_rattle_epilogue_ldp_x27(parsed, section, idx, word)
+                || is_rattle_trampoline_x27_load(section, idx, word)
+            {
+                continue;
+            }
+            return Some(Violation {
+                vaddr,
+                word,
+                symbol: symbol_at(&parsed.symbols, vaddr).map(str::to_owned),
+                reason: "instruction writes Rattle base register `x27` outside verified PIE-init/epilogue/trampoline patterns".into(),
+            });
+        }
+    }
+    None
 }
 
 fn br_matches_rattle_long_jump(
@@ -576,34 +1273,14 @@ fn br_matches_rattle_long_jump(
     section: &TextSection,
     idx: usize,
     rn: u8,
-) -> bool {
+) -> Option<u64> {
     if rn != 16 || idx < 3 || !parsed.image_base.is_multiple_of(4) || !section.vaddr.is_multiple_of(4) {
-        return false;
+        return None;
     }
     let cur_sym = symbol_at(&parsed.symbols, section.vaddr + (idx as u64) * 4);
     for wi in (idx - 3)..=idx {
         if symbol_at(&parsed.symbols, section.vaddr + (wi as u64) * 4) != cur_sym {
-            return false;
-        }
-    }
-    let scan_start = if let Some(sym_name) = cur_sym {
-        parsed
-            .symbols
-            .iter()
-            .find(|s| s.name == sym_name)
-            .map(|s| s.start.saturating_sub(section.vaddr) / 4)
-            .map_or(idx.saturating_sub(32), |s| s as usize)
-    } else {
-        idx.saturating_sub(32)
-    };
-    for wi in scan_start..(idx - 3) {
-        if symbol_at(&parsed.symbols, section.vaddr + (wi as u64) * 4) != cur_sym {
-            continue;
-        }
-        if let Some(w) = read_text_word(section, wi) {
-            if insn_writes_gpr(w, 27) {
-                return false;
-            }
+            return None;
         }
     }
     let (Some(w0), Some(w1), Some(w2)) = (
@@ -611,24 +1288,41 @@ fn br_matches_rattle_long_jump(
         read_text_word(section, idx - 2),
         read_text_word(section, idx - 1),
     ) else {
-        return false;
+        return None;
     };
     if (w0 & 0xFFE0_001F) != 0xD280_0010
         || (w1 & 0xFFE0_001F) != 0xF2A0_0010
         || w2 != 0x8B10_0370
     {
-        return false;
+        return None;
     }
     let lo = ((w0 >> 5) & 0xFFFF) as u64;
     let hi = ((w1 >> 5) & 0xFFFF) as u64;
     let off = (hi << 16) | lo;
     if !off.is_multiple_of(4) {
-        return false;
+        return None;
     }
-    let Some(target) = parsed.image_base.checked_add(off) else {
-        return false;
-    };
-    addr_in_sections(&parsed.sections, target)
+    let target = parsed.image_base.checked_add(off)?;
+    addr_in_sections(&parsed.sections, target).then_some(target)
+}
+
+const RATTLE_LINUX_SET_FTZ_WORDS: [u32; 9] = [
+    0xD53B_4409, // mrs x9, fpcr
+    0xD2A0_200B, // movz x11, #0x100, lsl #16
+    0xB400_0060, // cbz x0, +12
+    0xAA0B_012A, // orr x10, x9, x11
+    0x1400_0002, // b +8
+    0x8A2B_012A, // bic x10, x9, x11
+    0xD51B_440A, // msr fpcr, x10
+    0xAA09_03E0, // mov x0, x9
+    0xD65F_03C0, // ret
+];
+
+fn matches_rattle_linux_set_ftz(section: &TextSection, start_idx: usize) -> bool {
+    RATTLE_LINUX_SET_FTZ_WORDS
+        .iter()
+        .enumerate()
+        .all(|(i, &expected)| read_text_word(section, start_idx + i) == Some(expected))
 }
 
 const LOOKUP_TAIL: [u32; 19] = [
@@ -831,19 +1525,19 @@ fn verify_rattle_unwind_phase2(
     section: &TextSection,
     idx: usize,
     rn: u8,
-) -> Result<bool, String> {
+) -> Result<Option<Vec<u64>>, String> {
     if rn != 16 || idx < 15 || !parsed.image_base.is_multiple_of(4) || !section.vaddr.is_multiple_of(4) {
-        return Ok(false);
+        return Ok(None);
     }
     let cur_sym = symbol_at(&parsed.symbols, section.vaddr + (idx as u64) * 4);
     let seq_start = idx - 15;
     for (offset, &expected) in PHASE2_TAKE_PAD.iter().enumerate() {
         let wi = seq_start + offset;
         if symbol_at(&parsed.symbols, section.vaddr + (wi as u64) * 4) != cur_sym {
-            return Ok(false);
+            return Ok(None);
         }
         if read_text_word(section, wi) != Some(expected) {
-            return Ok(false);
+            return Ok(None);
         }
     }
     let Some(take_pad_vaddr) = section.vaddr.checked_add((seq_start as u64) * 4) else {
@@ -1015,6 +1709,7 @@ fn verify_rattle_unwind_phase2(
         ));
     };
     let mut prev_ret = 0u32;
+    let mut pad_targets = Vec::new();
     for i in 0..count {
         let base = 16 + i * 16;
         let call_ret_off = read_u32_le(table, base)?;
@@ -1084,13 +1779,14 @@ fn verify_rattle_unwind_phase2(
                     "Rattle unwind table entry {i} targets inside emit_phase2 ({pad_vaddr:#x})"
                 ));
             }
+            pad_targets.push(pad_vaddr);
         } else if matches!(action, 1..=3) {
             return Err(format!(
                 "Rattle unwind table entry {i} with action {action} is missing a landing pad"
             ));
         }
     }
-    Ok(true)
+    Ok(Some(pad_targets))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1147,7 +1843,7 @@ fn compute_verdict_digest(
 fn check_runtime_justification(
     vaddr: u64,
     word: u32,
-    sym: Option<&str>,
+    covering_syms: &[&str],
     insn: RuntimeAllowedInsn,
     justifications: &[RuntimeInsnJustification],
     used_counts: &mut [usize],
@@ -1155,7 +1851,9 @@ fn check_runtime_justification(
     violations: &mut Vec<Violation>,
     default_reason: String,
 ) {
-    if let Some(sym_name) = sym {
+    let primary_sym = covering_syms.first().copied();
+    if covering_syms.len() == 1 {
+        let sym_name = covering_syms[0];
         if let Some((idx, entry)) = justifications
             .iter()
             .enumerate()
@@ -1189,7 +1887,7 @@ fn check_runtime_justification(
     violations.push(Violation {
         vaddr,
         word,
-        symbol: sym.map(str::to_owned),
+        symbol: primary_sym.map(str::to_owned),
         reason: default_reason,
     });
 }
@@ -1226,6 +1924,54 @@ fn evaluate_binary(
     let mut justified_runtime = Vec::new();
     let mut runtime_used = vec![0usize; contract.runtime_justifications.len()];
     let mut violations = Vec::new();
+    let mut used_rattle_x27 = false;
+    let mut set_ftz_mrs_used = 0usize;
+    let mut set_ftz_msr_used = 0usize;
+    let mut control_targets: Vec<u64> = Vec::new();
+    if let Some(ep) = parsed.entry_point {
+        control_targets.push(ep);
+    }
+
+    if !contract.runtime_justifications.is_empty() {
+        for (i, sym) in parsed.symbols.iter().enumerate() {
+            let is_rt = contract
+                .runtime_justifications
+                .iter()
+                .any(|j| symbol_matches_name(&sym.name, &j.symbol));
+            if !is_rt {
+                continue;
+            }
+            for (j, other) in parsed.symbols.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                if symbol_matches_name(&other.name, sym.name.strip_prefix('_').unwrap_or(&sym.name))
+                {
+                    if i < j {
+                        violations.push(Violation {
+                            vaddr: sym.start,
+                            word: 0,
+                            symbol: Some(sym.name.clone()),
+                            reason: format!(
+                                "duplicate runtime-justified symbol `{}` is forbidden",
+                                sym.name
+                            ),
+                        });
+                    }
+                } else if sym.start < other.end && other.start < sym.end {
+                    violations.push(Violation {
+                        vaddr: sym.start,
+                        word: 0,
+                        symbol: Some(sym.name.clone()),
+                        reason: format!(
+                            "runtime-justified symbol `{}` overlaps symbol `{}`",
+                            sym.name, other.name
+                        ),
+                    });
+                }
+            }
+        }
+    }
 
     let wx_ok = parsed.wx_violations.is_empty();
     if contract.forbid_wx_segments {
@@ -1247,7 +1993,13 @@ fn evaluate_binary(
         });
     }
 
-    for section in &parsed.sections {
+    let embedded_msg_ranges = if contract.allow_rattle_long_jump {
+        collect_rattle_embedded_msg_ranges(&parsed)
+    } else {
+        Vec::new()
+    };
+
+    for (sec_idx, section) in parsed.sections.iter().enumerate() {
         if section.vaddr % 4 != 0 {
             return Err(format!(
                 "executable section has unaligned virtual address {:#x} (not a multiple of 4)",
@@ -1266,8 +2018,12 @@ fn evaluate_binary(
         for (idx, chunk) in section.bytes.as_chunks::<4>().0.iter().enumerate() {
             let word = u32::from_le_bytes(*chunk);
             let vaddr = section.vaddr + (idx as u64) * 4;
-            let sym = symbol_at(&parsed.symbols, vaddr);
-            let in_strict_sym = sym.is_some_and(|name| {
+            if in_embedded_msg_range(&embedded_msg_ranges, sec_idx, vaddr) {
+                continue;
+            }
+            let covering_syms: Vec<&str> = symbols_at(&parsed.symbols, vaddr).collect();
+            let sym = covering_syms.first().copied();
+            let in_strict_sym = covering_syms.iter().any(|name| {
                 contract
                     .strict_atomic_symbols
                     .iter()
@@ -1277,8 +2033,30 @@ fn evaluate_binary(
 
             match decoded {
                 DecodedInsn::Ldar => counts.ldar += 1,
+                DecodedInsn::Ldlar => {
+                    counts.ldxr += 1;
+                    if contract.forbid_relaxed_rmw || in_strict_sym {
+                        violations.push(Violation {
+                            vaddr,
+                            word,
+                            symbol: sym.map(str::to_owned),
+                            reason: "limited-ordering-region load `ldlar` violates acquire-release ordering contract (expected `ldar`)".into(),
+                        });
+                    }
+                }
                 DecodedInsn::Ldapr => counts.ldapr += 1,
                 DecodedInsn::Stlr => counts.stlr += 1,
+                DecodedInsn::Stllr => {
+                    counts.stxr += 1;
+                    if contract.forbid_relaxed_rmw || in_strict_sym {
+                        violations.push(Violation {
+                            vaddr,
+                            word,
+                            symbol: sym.map(str::to_owned),
+                            reason: "limited-ordering-region store `stllr` violates acquire-release ordering contract (expected `stlr`)".into(),
+                        });
+                    }
+                }
                 DecodedInsn::Ldaxr => counts.ldaxr += 1,
                 DecodedInsn::Stlxr => counts.stlxr += 1,
                 DecodedInsn::Ldxr => {
@@ -1357,9 +2135,18 @@ fn evaluate_binary(
                 DecodedInsn::Svc(_) => counts.svc += 1,
                 DecodedInsn::B { offset } => {
                     counts.branch += 1;
-                    let valid = branch_target_vaddr(vaddr, offset)
-                        .is_some_and(|t| t % 4 == 0 && addr_in_sections(&parsed.sections, t));
-                    if !valid {
+                    if let Some(t) = branch_target_vaddr(vaddr, offset) {
+                        if t % 4 == 0 && addr_in_sections(&parsed.sections, t) {
+                            control_targets.push(t);
+                        } else {
+                            violations.push(Violation {
+                                vaddr,
+                                word,
+                                symbol: sym.map(str::to_owned),
+                                reason: "direct branch `b` target escapes aligned executable sections".into(),
+                            });
+                        }
+                    } else {
                         violations.push(Violation {
                             vaddr,
                             word,
@@ -1370,9 +2157,18 @@ fn evaluate_binary(
                 }
                 DecodedInsn::Bl { offset } => {
                     counts.call += 1;
-                    let valid = branch_target_vaddr(vaddr, offset)
-                        .is_some_and(|t| t % 4 == 0 && addr_in_sections(&parsed.sections, t));
-                    if !valid {
+                    if let Some(t) = branch_target_vaddr(vaddr, offset) {
+                        if t % 4 == 0 && addr_in_sections(&parsed.sections, t) {
+                            control_targets.push(t);
+                        } else {
+                            violations.push(Violation {
+                                vaddr,
+                                word,
+                                symbol: sym.map(str::to_owned),
+                                reason: "direct call `bl` target escapes aligned executable sections".into(),
+                            });
+                        }
+                    } else {
                         violations.push(Violation {
                             vaddr,
                             word,
@@ -1386,19 +2182,31 @@ fn evaluate_binary(
                     counts.indirect_branch += 1;
                     if contract.forbid_unverified_indirect_br {
                         match verify_rattle_unwind_phase2(&parsed, section, idx, rn) {
-                            Ok(true) => {}
+                            Ok(Some(pads)) => {
+                                used_rattle_x27 = true;
+                                control_targets.extend(pads);
+                            }
                             Err(reason) => violations.push(Violation {
                                 vaddr,
                                 word,
                                 symbol: sym.map(str::to_owned),
                                 reason,
                             }),
-                            Ok(false) => {
-                                let rattle_long_ok = contract.allow_rattle_long_jump
-                                    && br_matches_rattle_long_jump(&parsed, section, idx, rn);
-                                if !rattle_long_ok
-                                    && !br_matches_switch_table(&parsed, section, idx, rn)
+                            Ok(None) => {
+                                if contract.allow_rattle_long_jump {
+                                    if let Some(target) =
+                                        br_matches_rattle_long_jump(&parsed, section, idx, rn)
+                                    {
+                                        used_rattle_x27 = true;
+                                        control_targets.push(target);
+                                        continue;
+                                    }
+                                }
+                                if let Some(targets) =
+                                    br_matches_switch_table(&parsed, section, idx, rn)
                                 {
+                                    control_targets.extend(targets);
+                                } else {
                                     violations.push(Violation {
                                         vaddr,
                                         word,
@@ -1415,11 +2223,21 @@ fn evaluate_binary(
                 DecodedInsn::Ret { .. } => counts.ret += 1,
                 DecodedInsn::Cbz { offset, .. }
                 | DecodedInsn::Tbz { offset, .. }
-                | DecodedInsn::BCond { offset, .. } => {
+                | DecodedInsn::BCond { offset, .. }
+                | DecodedInsn::BcCond { offset, .. } => {
                     counts.cond_branch += 1;
-                    let valid = branch_target_vaddr(vaddr, offset)
-                        .is_some_and(|t| t % 4 == 0 && addr_in_sections(&parsed.sections, t));
-                    if !valid {
+                    if let Some(t) = branch_target_vaddr(vaddr, offset) {
+                        if t % 4 == 0 && addr_in_sections(&parsed.sections, t) {
+                            control_targets.push(t);
+                        } else {
+                            violations.push(Violation {
+                                vaddr,
+                                word,
+                                symbol: sym.map(str::to_owned),
+                                reason: "conditional branch target escapes aligned executable sections".into(),
+                            });
+                        }
+                    } else {
                         violations.push(Violation {
                             vaddr,
                             word,
@@ -1462,7 +2280,7 @@ fn evaluate_binary(
                         check_runtime_justification(
                             vaddr,
                             word,
-                            sym,
+                            &covering_syms,
                             RuntimeAllowedInsn::Brk(imm),
                             &contract.runtime_justifications,
                             &mut runtime_used,
@@ -1487,44 +2305,79 @@ fn evaluate_binary(
                         });
                     }
                 }
-                DecodedInsn::Mrs { sysreg, .. } => {
+                DecodedInsn::Mrs { sysreg, rt } => {
                     if sysreg == SYSREG_TPIDR_EL0 {
                         counts.sysreg_tpidr_el0 += 1;
                     } else {
                         counts.sysreg_other += 1;
                         if contract.forbid_privileged_sysregs {
+                            if contract.allow_rattle_long_jump
+                                && sysreg == SYSREG_FPCR
+                                && rt == 9
+                                && set_ftz_mrs_used == 0
+                                && matches_rattle_linux_set_ftz(section, idx)
+                            {
+                                set_ftz_mrs_used = 1;
+                                justified_runtime.push(JustifiedRuntimeSite {
+                                    vaddr,
+                                    word,
+                                    symbol: "rattle_linux_set_flush_to_zero".into(),
+                                    instruction: RuntimeAllowedInsn::MrsSysreg(SYSREG_FPCR)
+                                        .describe(),
+                                    reason: "exact 9-word Rattle Linux runtime set_flush_to_zero FPCR read".into(),
+                                });
+                            } else {
+                                check_runtime_justification(
+                                    vaddr,
+                                    word,
+                                    &covering_syms,
+                                    RuntimeAllowedInsn::MrsSysreg(sysreg),
+                                    &contract.runtime_justifications,
+                                    &mut runtime_used,
+                                    &mut justified_runtime,
+                                    &mut violations,
+                                    format!(
+                                        "unexpected system register read `mrs` (sysreg={sysreg:#06x}, only TPIDR_EL0 is permitted)"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                DecodedInsn::Msr { sysreg, rt } => {
+                    counts.sysreg_other += 1;
+                    if contract.forbid_privileged_sysregs {
+                        if contract.allow_rattle_long_jump
+                            && sysreg == SYSREG_FPCR
+                            && rt == 10
+                            && idx >= 6
+                            && set_ftz_msr_used == 0
+                            && matches_rattle_linux_set_ftz(section, idx - 6)
+                        {
+                            set_ftz_msr_used = 1;
+                            justified_runtime.push(JustifiedRuntimeSite {
+                                vaddr,
+                                word,
+                                symbol: "rattle_linux_set_flush_to_zero".into(),
+                                instruction: RuntimeAllowedInsn::MsrSysreg(SYSREG_FPCR)
+                                    .describe(),
+                                reason: "exact 9-word Rattle Linux runtime set_flush_to_zero FPCR write".into(),
+                            });
+                        } else {
                             check_runtime_justification(
                                 vaddr,
                                 word,
-                                sym,
-                                RuntimeAllowedInsn::MrsSysreg(sysreg),
+                                &covering_syms,
+                                RuntimeAllowedInsn::MsrSysreg(sysreg),
                                 &contract.runtime_justifications,
                                 &mut runtime_used,
                                 &mut justified_runtime,
                                 &mut violations,
                                 format!(
-                                    "unexpected system register read `mrs` (sysreg={sysreg:#06x}, only TPIDR_EL0 is permitted)"
+                                    "forbidden system register write `msr` (sysreg={sysreg:#06x})"
                                 ),
                             );
                         }
-                    }
-                }
-                DecodedInsn::Msr { sysreg, .. } => {
-                    counts.sysreg_other += 1;
-                    if contract.forbid_privileged_sysregs {
-                        check_runtime_justification(
-                            vaddr,
-                            word,
-                            sym,
-                            RuntimeAllowedInsn::MsrSysreg(sysreg),
-                            &contract.runtime_justifications,
-                            &mut runtime_used,
-                            &mut justified_runtime,
-                            &mut violations,
-                            format!(
-                                "forbidden system register write `msr` (sysreg={sysreg:#06x})"
-                            ),
-                        );
                     }
                 }
                 DecodedInsn::Privileged(mnemonic) => {
@@ -1593,6 +2446,85 @@ fn evaluate_binary(
                 }
                 DecodedInsn::Other => {}
             }
+        }
+    }
+
+    for &t in &control_targets {
+        if embedded_msg_ranges
+            .iter()
+            .any(|&(_, start, end)| t >= start && t < end)
+        {
+            violations.push(Violation {
+                vaddr: t,
+                word: 0,
+                symbol: symbol_at(&parsed.symbols, t).map(str::to_owned),
+                reason: "control-flow target enters embedded Rattle runtime message bytes".into(),
+            });
+        }
+    }
+
+    if used_rattle_x27 {
+        if let Some(viol) = verify_rattle_x27_invariant(&parsed, &embedded_msg_ranges) {
+            violations.push(viol);
+        }
+    }
+
+    for (sec_idx, section) in parsed.sections.iter().enumerate() {
+        let nwords = section.bytes.len() / 4;
+        if nwords == 0 {
+            continue;
+        }
+        let mut last = nwords;
+        while last > 0 {
+            let end_vaddr = section.vaddr + (last as u64) * 4;
+            if let Some(&(_, data_start, _)) = embedded_msg_ranges
+                .iter()
+                .find(|&&(s, _, data_end)| s == sec_idx && data_end == end_vaddr)
+            {
+                last = ((data_start - section.vaddr) / 4) as usize;
+            } else {
+                break;
+            }
+        }
+        if last == 0 {
+            continue;
+        }
+        let mut nop_start = last;
+        while nop_start > 0 && read_text_word(section, nop_start - 1) == Some(0xD503_201F) {
+            nop_start -= 1;
+        }
+        let term_idx = nop_start.checked_sub(1);
+        let term_ok = term_idx.and_then(|ti| read_text_word(section, ti)).is_some_and(|w| {
+            w == 0x0000_0000
+                || matches!(
+                    decode_word(w),
+                    DecodedInsn::Ret { .. }
+                        | DecodedInsn::B { .. }
+                        | DecodedInsn::Br { .. }
+                        | DecodedInsn::Brk(_)
+                        | DecodedInsn::Hlt(_)
+                )
+        });
+        let nop_targeted = if nop_start < last {
+            let nop_lo = section.vaddr + (nop_start as u64) * 4;
+            let nop_hi = section.vaddr + (last as u64) * 4;
+            control_targets.iter().any(|&t| t >= nop_lo && t < nop_hi)
+        } else {
+            false
+        };
+        if !term_ok || nop_targeted {
+            let bad_idx = if nop_targeted { nop_start } else { last - 1 };
+            let bad_vaddr = section.vaddr + (bad_idx as u64) * 4;
+            let bad_word = read_text_word(section, bad_idx).unwrap_or(0);
+            violations.push(Violation {
+                vaddr: bad_vaddr,
+                word: bad_word,
+                symbol: symbol_at(&parsed.symbols, bad_vaddr).map(str::to_owned),
+                reason: format!(
+                    "executable section at {:#x} can fall through past its end into unvalidated memory",
+                    section.vaddr
+                ),
+            });
         }
     }
 
@@ -1678,6 +2610,14 @@ fn evaluate_binary(
                     | DecodedInsn::FpStore
                     | DecodedInsn::Ldp { is_frame: false, .. }
                     | DecodedInsn::Stp { is_frame: false, .. }
+                    | DecodedInsn::Ldxr
+                    | DecodedInsn::Stxr
+                    | DecodedInsn::Ldlar
+                    | DecodedInsn::Stllr
+                    | DecodedInsn::LseRmw { acquire: false, .. }
+                    | DecodedInsn::LseRmw { release: false, .. }
+                    | DecodedInsn::Cas { acquire: false, .. }
+                    | DecodedInsn::Cas { release: false, .. }
                     | DecodedInsn::Nop
                         if exp.forbid_relaxed_ops =>
                     {

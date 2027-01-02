@@ -397,7 +397,7 @@ no witness to drop it with. `mir-llvm` monomorphizes, so each instance knows `T`
 - If it can be dropped, the value is **leaked**, and unwinding goes on. Rust would drop it.
 
 `mir-llvm` cannot tell which from MIR (section 1). So `rattle mir --panic unwind` writes a small
-file beside each crate's `.rtm`, `NAME.rtu`:
+file beside each crate's `.rtm`, `OUTPUT.unwind` (`.rtm.unwind`, `.rtb.unwind`, `.theorem.unwind`):
 
 - the crate's mode;
 - the checksum of the `.rtm` it belongs to;
@@ -406,7 +406,7 @@ file beside each crate's `.rtm`, `NAME.rtu`:
   be". An impl with any bound other than `Drop` gives "never".
 
 Until U5, a function whose typed body must move a bare `T` is a barrier function, so no such
-value is leaked or popped. U5 decides it per instance: the `.rtu` file then also lists each
+value is leaked or popped. U5 decides it per instance: the `OUTPUT.unwind` file then also lists each
 type definition's droppability, and a site is a barrier only where the concrete type is linear.
 
 **The cost of the leak rule:** a caught panic under library generic code leaks what that code
@@ -922,8 +922,8 @@ the command for rerunning the same input with the MIR explorer.
 **A program with no unwind crate is not changed at all.** No instance is in the unwind flavor, so
 nothing may unwind, no `invoke`, personality or `uwtable` is emitted, and `unwind.c` and
 libunwind are not linked. The test is that `mir-llvm emit` writes byte-identical `.ll` for every
-program in `tests/programs/` and `bench/` before and after each milestone. The one difference in
-such a program is data: the dialect's `Mutex<T>` may be up to 4 bytes larger (section 4).
+program in `tests/programs/` and `bench/` before and after each milestone. A program with no unwind
+crate keeps today's `Mutex<T>`, byte for byte and instruction for instruction.
 
 **An abort crate in an unwind program** keeps its instructions. Its calls into unwind code become
 barrier `invoke`s. The test compares the disassembly of each abort-crate function against the
@@ -1026,7 +1026,7 @@ with no `malloc` succeeds.
 
 **U3. The setting, the known functions, barriers and catching.** `--panic`, `cfg(panic = ..)` in
 `.rt` files, `#![panic(unwind)]` in `compiler/resolve`, the refusals, the Bazel switch, and the
-`.rtu` file. Under `cfg(panic = "unwind")`: `library/core/src/panicking/unwind.rt`, panic paths
+`OUTPUT.unwind` sidecar file. Under `cfg(panic = "unwind")`: `library/core/src/panicking/unwind.rt`, panic paths
 that call `raise`, `catch_unwind`, `resume_unwind` and `panic_any`, and a hook that is put back.
 The compiler's facts of "Where barriers come from" come here and not in U6, because no frame may
 pass a panic on before they exist. Under `--panic unwind`, `catch_unwind` asks `F: Drop` and
@@ -1054,7 +1054,7 @@ meaning. `mir-llvm` emits `invoke`, pads and `resume`, and gains `erase`.
 - the erasure test passes for every function of the seven library crates.
 
 **U5. Linear values and generic code.** The barrier form at sites with a live linear value. The
-drop facts in the `.rtu` file, and `borrowck`'s per-call sets of full linear places.
+drop facts in the `OUTPUT.unwind` file, and `borrowck`'s per-call sets of full linear places.
 *Done when:*
 - `tests/programs/unwind_linear.rt` (a panic under a frame holding a linear value, inside
   `catch_unwind`, with a destructor that prints in a frame below) exits 132 and prints nothing

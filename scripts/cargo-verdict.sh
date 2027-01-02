@@ -454,7 +454,9 @@ case $backend in
         --output "$out/$name.rtm" ${all_ifaces[@]+"${all_ifaces[@]}"} "$root"
       mirs+=("$out/$name.rtm")
     done
+    machine_args=()
+    [ "$machine" = acquire-release ] || machine_args=(--machine "$machine")
     MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} CLANG=$clang \
-      "$mir_llvm/compile.sh" --crate "$program" --target "$target" \
+      "$mir_llvm/compile.sh" --crate "$program" --target "$target" ${machine_args[@]+"${machine_args[@]}"} \
       --output "$output" "${library_mir[@]}" "${mirs[@]}" ;;
 esac

@@ -246,7 +246,8 @@ while i < n:
     break
 if not found:
     if shebang_end:
-        out = bom + (text[:shebang_end] + "#![panic(unwind)] " + text[shebang_end:]).encode("utf-8", errors="surrogateescape")
+        sep = "" if text[shebang_end - 1] == "\n" else "\n"
+        out = bom + (text[:shebang_end] + sep + "#![panic(unwind)] " + text[shebang_end:]).encode("utf-8", errors="surrogateescape")
     else:
         out = bom + ("#![panic(unwind)] " + text).encode("utf-8", errors="surrogateescape")
     open(path + ".unwind", "wb").write(out)

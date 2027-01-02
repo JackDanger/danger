@@ -181,7 +181,7 @@ if [ "$has_lib_antt" -eq 0 ]; then
   antt_args+=(--antt "Lib.antt=$work/Lib.antt")
 fi
 core_only_kit=0
-if [ "$target" = aarch64 ] && [ -z "$llvm" ] && [ -f "$kit/library/core/core.contracts" ] && [ ! -f "$kit/library/core/core.theorem" ]; then
+if [ -n "$check" ] && [ "$target" = aarch64 ] && [ -z "$llvm" ] && [ -f "$kit/library/core/core.contracts" ] && [ ! -f "$kit/library/core/core.theorem" ]; then
   core_only_kit=1
 fi
 interfaces=() contracts=() bodies=() theorems=() all_interfaces=()
@@ -198,6 +198,10 @@ else
     all_interfaces+=(--interface "$kit/library/$crate/$crate.rti" --codegen-interface "$kit/library/$crate/$crate.rtc")
     contracts+=(--contracts "$kit/library/$crate/$crate.contracts")
     bodies+=(--bodies "$kit/library/$crate/$crate.rtb")
+    if [ -z "$check" ] && [ ! -f "$kit/library/$crate/$crate.theorem" ]; then
+      echo "rattle-verdict: proof kit $(basename "$kit") is missing library/$crate/$crate.theorem; whole-program verdicts require proved theorems for all library crates" >&2
+      exit 1
+    fi
     theorems+=("$kit/library/$crate/$crate.theorem")
   done
 fi
@@ -226,21 +230,9 @@ if [[ -n $check ]]; then
   echo "danger: checked $name contracts, theorem and MIR typing with kit $(basename "$kit")" >&2
   exit 0
 fi
-if [ "$core_only_kit" -eq 1 ]; then
-  # User crate is genuinely proved safe by the AnTT kernel (`in_kit theorem` above
-  # fails closed on any unsafe/unproved code). Lower the proved MIR via Rattle's
-  # native ARM64 emitter and enforce post-link validation + replayable digest.
-  in_kit mir --crate-name "$name" ${options[@]+"${options[@]}"} --library-crates core \
-    --output "$work/$name.rtm" ${interfaces[@]+"${interfaces[@]}"} "$source_file"
-  arm64_target=aarch64-linux
-  [ "$(uname -s)" != Darwin ] || arm64_target=arm64-macos
-  in_kit arm64-link --crate-name "$name" --target "$arm64_target" ${level[@]+"${level[@]}"} ${unwinds:+--panic unwind} --unproved \
-    --output "$work/verdict" "$kit/library/core/core.rtm" "$work/$name.rtm"
-else
-  in_kit verdict --crate-name "$name" ${options[@]+"${options[@]}"} --output "$work/verdict" --threads 12 \
-    --logic-hashes "$kit/bazel/linux_logic.hashes" ${verdict_logic[@]+"${verdict_logic[@]}"} --checked-logic "$kit/bazel/checked_linux_logic" \
-    ${level[@]+"${level[@]}"} ${llvm:+--mir} --no-fallback ${bodies[@]+"${bodies[@]}"} --bodies "$work/$name.rtb" ${theorems[@]+"${theorems[@]}"} "$work/theorem"
-fi
+in_kit verdict --crate-name "$name" ${options[@]+"${options[@]}"} --output "$work/verdict" --threads 12 \
+  --logic-hashes "$kit/bazel/linux_logic.hashes" ${verdict_logic[@]+"${verdict_logic[@]}"} --checked-logic "$kit/bazel/checked_linux_logic" \
+  ${level[@]+"${level[@]}"} ${llvm:+--mir} --no-fallback ${bodies[@]+"${bodies[@]}"} --bodies "$work/$name.rtb" ${theorems[@]+"${theorems[@]}"} "$work/theorem"
 proved=$((SECONDS - started))
 if [ -z "$llvm" ]; then
   danger_bin=${DANGER:-$(command -v danger || true)}

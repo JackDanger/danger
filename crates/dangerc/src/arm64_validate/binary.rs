@@ -5,6 +5,7 @@ pub(super) const MH_MAGIC_64: u32 = 0xFEED_FACF;
 pub(super) const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 pub(super) const LC_UNIXTHREAD: u32 = 0x05;
 pub(super) const LC_SYMTAB: u32 = 0x02;
+pub(super) const LC_DYSYMTAB: u32 = 0x0B;
 pub(super) const LC_SEGMENT_64: u32 = 0x19;
 pub(super) const LC_UUID: u32 = 0x1B;
 pub(super) const LC_CODE_SIGNATURE: u32 = 0x1D;
@@ -568,6 +569,11 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
                         "ELF64 PT_LOAD[{p}] has p_filesz {p_filesz:#x} > p_memsz {p_memsz:#x}"
                     ));
                 }
+                if (p_offset & 0xFFF) != (p_vaddr & 0xFFF) {
+                    return Err(format!(
+                        "ELF64 PT_LOAD[{p}] violates 4 KiB page congruence (p_offset={p_offset:#x}, p_vaddr={p_vaddr:#x})"
+                    ));
+                }
                 if p_memsz > 0 && p_vaddr.checked_add(p_memsz).is_none() {
                     return Err(format!("ELF64 PT_LOAD[{p}] virtual range overflows u64"));
                 }
@@ -711,8 +717,20 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
                     vaddr: sh_addr,
                     bytes: bytes[sh_offset..end].to_vec(),
                 });
-            } else if sh_type == SHT_SYMTAB && sh_entsize >= 24 && sh_link < e_shnum {
-                symtabs.push((sh_offset, sh_size, sh_link, sh_entsize));
+            } else if sh_type == SHT_SYMTAB {
+                if sh_link >= e_shnum {
+                    return Err(format!(
+                        "ELF64 SHT_SYMTAB section #{i} has out-of-range sh_link {sh_link} (e_shnum={e_shnum})"
+                    ));
+                }
+                if sh_size > 0 && sh_entsize < 24 {
+                    return Err(format!(
+                        "ELF64 SHT_SYMTAB section #{i} has invalid sh_entsize {sh_entsize}"
+                    ));
+                }
+                if sh_entsize >= 24 {
+                    symtabs.push((sh_offset, sh_size, sh_link, sh_entsize));
+                }
             }
         }
         if e_phnum == 0 {
@@ -756,14 +774,18 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
                 }
                 let name = read_cstr(strtab, st_name);
                 if !name.is_empty() && st_size > 0 {
+                    let end = st_value
+                        .checked_add(st_size)
+                        .ok_or_else(|| format!("ELF64 symbol `{name}` range overflows u64"))?;
                     symbols.push(SymbolRange {
                         name,
                         start: st_value,
-                        end: st_value.saturating_add(st_size),
+                        end,
                     });
                 }
             }
         }
+        symbols.sort_by(|a, b| (a.start, a.end, &a.name).cmp(&(b.start, b.end, &b.name)));
     }
     let sections = if e_phnum > 0 {
         if pt_exec_sections.is_empty() {
@@ -817,6 +839,13 @@ pub(super) fn symbol_at(symbols: &[SymbolRange], vaddr: u64) -> Option<&str> {
     symbols
         .iter()
         .find(|s| vaddr >= s.start && vaddr < s.end)
+        .map(|s| s.name.as_str())
+}
+
+pub(super) fn symbols_at(symbols: &[SymbolRange], vaddr: u64) -> impl Iterator<Item = &str> {
+    symbols
+        .iter()
+        .filter(move |s| vaddr >= s.start && vaddr < s.end)
         .map(|s| s.name.as_str())
 }
 
@@ -885,6 +914,27 @@ pub fn normalize_binary_for_relink(bytes: &[u8]) -> Result<Vec<u8>, String> {
                 }
                 if strsize > 0 {
                     protected_ranges.push(("LC_SYMTAB strings", stroff, strsize));
+                }
+            } else if cmd == LC_DYSYMTAB {
+                if cmdsize < 80 {
+                    return Err("Mach-O LC_DYSYMTAB load command is truncated".into());
+                }
+                for (label, off_idx, elem_size) in [
+                    ("LC_DYSYMTAB toc", 32usize, 8u64),
+                    ("LC_DYSYMTAB modtab", 40usize, 56u64),
+                    ("LC_DYSYMTAB extrefsyms", 48usize, 4u64),
+                    ("LC_DYSYMTAB indirectsyms", 56usize, 4u64),
+                    ("LC_DYSYMTAB extrel", 64usize, 8u64),
+                    ("LC_DYSYMTAB locrel", 72usize, 8u64),
+                ] {
+                    let dataoff = read_u32_le(bytes, cursor + off_idx)? as u64;
+                    let count = read_u32_le(bytes, cursor + off_idx + 4)? as u64;
+                    if count > 0 {
+                        let table_bytes = count
+                            .checked_mul(elem_size)
+                            .ok_or_else(|| format!("Mach-O {label} size overflows"))?;
+                        protected_ranges.push((label, dataoff, table_bytes));
+                    }
                 }
             } else if matches!(
                 cmd,

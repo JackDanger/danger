@@ -209,6 +209,22 @@ fn warning(graph: &Graph, units: &[Unit]) -> Option<String> {
     ))
 }
 
+pub(super) fn resolve_for_check(graph: &Graph, units: &[Unit]) -> Result<Panics, String> {
+    let marked = units
+        .iter()
+        .filter(|unit| !is_immutable_package(&unit.package))
+        .find(|unit| std::fs::read_to_string(&unit.target.root).is_ok_and(|text| has_attribute(&text)));
+    match (graph.panic, marked) {
+        (Some(Setting::Abort), Some(unit)) => Err(format!(
+            "{} says {ATTRIBUTE}, and package.metadata.danger.panic says \"abort\". Keep one.",
+            unit.target.root.display()
+        )),
+        (Some(Setting::Unwind), _) => Ok(Panics::UnwindAll),
+        (None, Some(_)) => Ok(Panics::UnwindMarked),
+        (Some(Setting::Abort) | None, None) => Ok(Panics::Abort),
+    }
+}
+
 pub(super) fn resolve(graph: &Graph, units: &[Unit], request: &Request) -> Result<Panics, String> {
     let marked = units
         .iter()

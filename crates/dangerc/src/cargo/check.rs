@@ -375,6 +375,7 @@ pub(crate) fn prepare_check(
     let outputs = report.outputs;
     let (units, macros) = units(&graph, &dummy_build)?;
     let crates = host::build(&graph, &outputs, &work, &macros)?;
+    let panics = super::panic::resolve_for_check(&graph, &units)?;
     let prepared = prepare(&graph, false, &work, &units, &outputs, &crates, module)?;
     if stream || request.verbose {
         let label = if chosen_module.is_empty() {
@@ -389,7 +390,7 @@ pub(crate) fn prepare_check(
         );
     }
 
-    from_prepared(request, host, prepared, target, rust, stream)
+    from_prepared(request, host, prepared, target, rust, stream, panics)
 }
 
 pub(super) fn from_prepared(
@@ -399,9 +400,11 @@ pub(super) fn from_prepared(
     target: backend::Target,
     rust: bool,
     stream: bool,
+    panics: super::panic::Panics,
 ) -> Result<CheckProgram, String> {
     let rust_flag = if rust { " --rust" } else { "" };
     let fine_flag = if request.fine { " --fine" } else { "" };
+    let panic_flag = panics.flag();
     let target_flag = format!(" --target {}", target.name());
     let extra_args: String = request
         .passthrough
@@ -418,8 +421,9 @@ pub(super) fn from_prepared(
          cat > \"$dir/cargo-check.sh\" <<'{END_OF_TEXT}'\n{CHECK_SCRIPT}{END_OF_TEXT}\n",
         super::archive(&prepared)?
     );
-    let execute =
-        format!("bash \"$dir/cargo-check.sh\"{rust_flag}{fine_flag}{target_flag} \"$dir\" --{extra_args}\n");
+    let execute = format!(
+        "bash \"$dir/cargo-check.sh\"{rust_flag}{fine_flag}{panic_flag}{target_flag} \"$dir\" --{extra_args}\n"
+    );
     Ok(CheckProgram {
         host: host.with_packages(
             &format!("cargo-check-{program}"),

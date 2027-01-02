@@ -28,6 +28,7 @@ ProofInfo = provider(
         "passed_on": "The File beside its contracts, of what its interface reaches in the crates below it.",
         "theorem": "The File of its theorem, or for a sliced crate one that says that its types check.",
         "theorems": "A depset of what a verdict reads of it and of all the crates below it, in link order.",
+        "theorems_unwind": "A depset of .unwind sidecars beside theorems when panic_unwind is enabled.",
     },
 )
 
@@ -251,35 +252,45 @@ def prove_crate(ctx, interfaces, codegen_interfaces, is_shared):
 
     specs, proofs = read_by_contracts(ctx), ctx.files.proofs
     contracts = _run_crate_step(ctx, "contracts", interfaces, codegen_interfaces, direct, _antt_files(ctx, "--antt", "specs", specs), passed + specs, [layouts, passed_on, records])
+    is_unwind = bool(panic_words(ctx))
+    linked_unwind = []
 
     # The contracts and typing steps are for other crates to share, so a program skips both. Its theorem
     # checks its contracts, and its verdict checks its types. A crate with its tests does the same.
     options = selection(ctx) + _antt_files(ctx, "--antt", "proofs", proofs)
     if not is_shared:
         alone = options + if_io_tests(ctx, interfaces) + _antt_files(ctx, "--spec", "specs", specs)
-        theorem = _run_crate_step(ctx, "theorem", interfaces, codegen_interfaces, direct, alone, passed + specs + proofs)
+        theorem_extra = [ctx.actions.declare_file(ctx.label.name + ".theorem.unwind")] if is_unwind and not ctx.attr.keeps_tests and not is_io_harness(ctx) else []
+        theorem = _run_crate_step(ctx, "theorem", interfaces, codegen_interfaces, direct, alone, passed + specs + proofs, theorem_extra)
         linked = theorem
+        linked_unwind = theorem_extra
 
         # A harness reads the contracts, so its verdict needs a theorem that has their records.
         if ctx.attr.keeps_tests:
-            linked = _run_crate_step(ctx, "theorem", interfaces, codegen_interfaces, direct + [contracts], options, passed + [passed_on, records] + proofs, extension = "linked-theorem")
+            linked_extra = [ctx.actions.declare_file(ctx.label.name + ".linked-theorem.unwind")] if is_unwind else []
+            linked = _run_crate_step(ctx, "theorem", interfaces, codegen_interfaces, direct + [contracts], options, passed + [passed_on, records] + proofs, linked_extra, extension = "linked-theorem")
+            linked_unwind = linked_extra
     else:
         options += ["--sliced"] if ctx.attr.sliced else []
-        untyped = _run_crate_step(ctx, "theorem", interfaces, codegen_interfaces, direct + [contracts], options, passed + [passed_on, records] + proofs)
+        untyped_extra = [ctx.actions.declare_file(ctx.label.name + ".theorem.unwind")] if is_unwind else []
+        untyped = _run_crate_step(ctx, "theorem", interfaces, codegen_interfaces, direct + [contracts], options, passed + [passed_on, records] + proofs, untyped_extra)
         arguments = ctx.actions.args().add_all(below, before_each = "--contracts").add(untyped)
         arguments.add_all(["--sliced"] if ctx.attr.sliced else [])
-        theorem = _run_step(ctx, "typing", [arguments], [untyped] + below + layouts_below.to_list())
+        typing_extra = [ctx.actions.declare_file(ctx.label.name + ".typing.unwind")] if is_unwind and not ctx.attr.sliced else []
+        theorem = _run_step(ctx, "typing", [arguments], [untyped] + untyped_extra + below + layouts_below.to_list(), typing_extra)
 
         # A verdict type checks its own slice, so it needn't wait for the whole crate's check.
         linked = untyped if ctx.attr.sliced else theorem
+        linked_unwind = untyped_extra if ctx.attr.sliced else typing_extra
 
     if is_library(ctx):
         library[crate_name(ctx)] = struct(contracts = contracts, passed_on = passed_on)
     tests = [ctx.attr.with_tests[ProofInfo]] if ctx.attr.with_tests else []
+    check_files = ([theorem] + linked_unwind) if ctx.attr.proves_on_build else []
     return ProofInfo(
         all_contracts = depset([contracts], transitive = [dep.all_contracts for dep in deps]),
         all_records = depset([records], transitive = [dep.all_records for dep in deps]),
-        checks = depset([theorem] if ctx.attr.proves_on_build else [], transitive = [it.checks for it in deps + tests]),
+        checks = depset(check_files, transitive = [it.checks for it in deps + tests]),
         contracts = contracts,
         is_sliced = ctx.attr.sliced,
         passed_on = passed_on,
@@ -287,13 +298,14 @@ def prove_crate(ctx, interfaces, codegen_interfaces, is_shared):
         library = library,
         theorem = theorem,
         theorems = depset([linked], transitive = [dep.theorems for dep in deps], order = "postorder"),
+        theorems_unwind = depset(linked_unwind, transitive = [dep.theorems_unwind for dep in deps], order = "postorder"),
     )
 
 def prove_and_compile(ctx, proof, options, bodies, other_inputs = [], other_outputs = []):
     """Checks `main`'s contract of the whole program, and compiles the proved MIR. `bodies` only guide the optimizer. Returns the executable's File."""
     theorems = proof.theorems.to_list()
     hints = [word for file in bodies for word in ["--bodies", file.path]]
-    return _run_step(ctx, "verdict", options + _processor(ctx) + hints + [file.path for file in theorems], bodies + theorems + other_inputs, other_outputs)
+    return _run_step(ctx, "verdict", options + _processor(ctx) + hints + [file.path for file in theorems], bodies + theorems + proof.theorems_unwind.to_list() + other_inputs, other_outputs)
 
 PROOF_ATTRIBUTES = CHECKED_ATTRIBUTES | {
     "axioms": attr.string_list(doc = "The axioms that its specs and proofs may use: `Prim.Axiom.lem`, `Prim.Axiom.ac` or those of its logic's libraries. It needs all that its dependencies list."),

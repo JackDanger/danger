@@ -122,6 +122,12 @@ if [[ $backend == llvm && -z $check ]]; then
 fi
 panic_options=()
 unwind_tmp_dir=
+work=
+cleanup() {
+  if [[ -n ${work:-} && -d $work ]]; then find "$work" -depth -delete; fi
+  if [[ -n ${unwind_tmp_dir:-} && -d $unwind_tmp_dir ]]; then find "$unwind_tmp_dir" -depth -delete; fi
+}
+trap cleanup EXIT
 if [ -n "$unwinds" ]; then
   panic_options=(--panic unwind)
   if [[ -z $check ]]; then emit_options+=(--unwind); fi
@@ -131,7 +137,6 @@ if [ -n "$unwinds" ]; then
     *.rs) ext=rs ;;
   esac
   unwind_tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/danger-unwind.XXXXXX")
-  trap 'if [[ -n ${unwind_tmp_dir:-} && -d $unwind_tmp_dir ]]; then find "$unwind_tmp_dir" -depth -delete; fi' EXIT
   unwind_src_abs=$(realpath "$source_file" 2>/dev/null || printf '%s' "$source_file")
   unwind_src_dir=$(dirname -- "$unwind_src_abs")
   unwind_src_base=$(basename -- "$unwind_src_abs")
@@ -275,7 +280,8 @@ while i < n:
 if found:
     sys.exit(0)
 if shebang_end:
-    out = bom + (text[:shebang_end] + "#![panic(unwind)] " + text[shebang_end:]).encode("utf-8", errors="surrogateescape")
+    sep = "" if text[shebang_end - 1] == "\n" else "\n"
+    out = bom + (text[:shebang_end] + sep + "#![panic(unwind)] " + text[shebang_end:]).encode("utf-8", errors="surrogateescape")
 else:
     out = bom + ("#![panic(unwind)] " + text).encode("utf-8", errors="surrogateescape")
 open(dst, "wb").write(out)
@@ -382,7 +388,6 @@ if [ -n "$release" ]; then options+=(--no-debug-assertions "$name"); fi
 
 if [[ -n $check ]]; then
   work=$(mktemp -d "$output.check.XXXXXX")
-  trap 'find "$work" -depth -delete' EXIT
   flags=(--crate-name "$name" --library-crates "$crate_list" ${panic_options[@]+"${panic_options[@]}"} ${options[@]+"${options[@]}"})
   for crate in core std; do
     flags+=(--interface "$library/$crate/$crate.rti" --codegen-interface "$library/$crate/$crate.rtc")

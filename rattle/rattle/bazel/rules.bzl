@@ -21,7 +21,7 @@ TODO(crate-ids): give each crate an id apart from its name.
 
 load(":dev.bzl", "dev_script")
 load(":foreign.bzl", "FOREIGN_ATTRIBUTES", "ForeignInfo", "compile_shims", "foreign_info", "image_library", "link_image")
-load(":limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
+load(":limits.bzl", "LIMIT_ATTRIBUTES", "limit_words", "panic_words")
 load(":malloc.bzl", "MALLOC_TUNING")
 load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "prove_and_compile", "prove_crate")
 
@@ -34,8 +34,11 @@ CrateInfo = provider(
         "objects": "A depset of its baseline object File and those of all the crates below it. The library's are at O3.",
         "unoptimized_objects": "The same, with the library's baseline objects too.",
         "bodies": "A depset of the File of its bodies, and those of all the crates below it.",
+        "bodies_unwind": "A depset of its .rtb.unwind sidecars when panic_unwind is enabled.",
         "named_interfaces": "A depset of its name with its interface, and those of all the crates below it.",
         "exports": "A depset of the File of its generic and inline bodies, and those of all the crates below it.",
+        "exports_unwind": "A depset of its .rtg.unwind sidecars when panic_unwind is enabled.",
+        "mir_unwind": "A depset of its .rtm.unwind sidecars when panic_unwind is enabled.",
         "dev_objects": "Like objects, for a dev build.",
         "o3_objects": "Like objects, at O3.",
         "whole_program_object": "The File of one object at O3, for it and all the crates below it.",
@@ -74,7 +77,7 @@ def _run_step(ctx, step, extension, arguments, inputs, other_outputs = [], least
     )
     return output
 
-def _run_source_step(ctx, step, extension, codegen_interfaces = [], other_outputs = {}, options = []):
+def _run_source_step(ctx, step, extension, codegen_interfaces = [], other_outputs = {}, options = [], extra_outputs = []):
     interfaces = [dep[CrateInfo].interface for dep in ctx.attr.deps]
 
     arguments = ctx.actions.args().add_all(options)
@@ -83,15 +86,15 @@ def _run_source_step(ctx, step, extension, codegen_interfaces = [], other_output
     for option, file in other_outputs.items():
         arguments.add(option, file)
     arguments.add(ctx.file.root)
-    return _run_step(ctx, step, extension, arguments, ctx.files.srcs + interfaces + codegen_interfaces, other_outputs.values())
+    return _run_step(ctx, step, extension, arguments, ctx.files.srcs + interfaces + codegen_interfaces, other_outputs.values() + extra_outputs)
 
 def _for_constants(ctx):
     """The codegen interfaces that every step of the crate takes. Most crates need none, and wait for none."""
     return [dep[CrateInfo].codegen_interface for dep in ctx.attr.deps] if ctx.attr.const_eval else []
 
-def _optimize(ctx, extension, options, bodies, below, least_threads = 1):
+def _optimize(ctx, extension, options, bodies, below, least_threads = 1, extra_inputs = []):
     arguments = ctx.actions.args().add(bodies).add_all(below).add_all(options)
-    return _run_step(ctx, "object", extension, arguments, depset([bodies], transitive = [below]), least_threads = least_threads)
+    return _run_step(ctx, "object", extension, arguments, depset([bodies] + extra_inputs, transitive = [below]), least_threads = least_threads)
 
 def _fuel_options(ctx):
     return [] if ctx.attr.fuel == _DEFAULT_FUEL else ["--fuel", str(ctx.attr.fuel)]
@@ -112,20 +115,35 @@ def _compile(ctx):
 
     layouts = ctx.actions.declare_file(ctx.label.name + ".rtc")
     export = ctx.actions.declare_file(ctx.label.name + ".rtg")
-    bodies = _run_source_step(ctx, "bodies", "rtb", below, {"--export-output": export})
+    is_unwind = bool(panic_words(ctx))
+    bodies_extra = []
+    mir_extra = []
+    if is_unwind:
+        bodies_unwind_file = ctx.actions.declare_file(ctx.label.name + ".rtb.unwind")
+        export_unwind_file = ctx.actions.declare_file(ctx.label.name + ".rtg.unwind")
+        mir_unwind_file = ctx.actions.declare_file(ctx.label.name + ".rtm.unwind")
+        bodies_extra = [bodies_unwind_file, export_unwind_file]
+        mir_extra = [mir_unwind_file]
+    bodies = _run_source_step(ctx, "bodies", "rtb", below, {"--export-output": export}, extra_outputs = bodies_extra)
     exports_below = depset(transitive = [dep.exports for dep in deps])
     bodies_below = depset(transitive = [dep.bodies for dep in deps])
+    bodies_unwind_below = depset(transitive = [dep.bodies_unwind for dep in deps])
+    exports_unwind_below = depset(transitive = [dep.exports_unwind for dep in deps])
+    mir_unwind_below = depset(transitive = [dep.mir_unwind for dep in deps])
+    bodies_unwind = depset([bodies_extra[0]] if is_unwind else [], transitive = [bodies_unwind_below])
+    exports_unwind = depset([bodies_extra[1]] if is_unwind else [], transitive = [exports_unwind_below])
+    mir_unwind = depset(mir_extra, transitive = [mir_unwind_below])
 
     # `rattle build` links the .rts that lies beside a crate's interface, or with `--baseline` the .rto. At O3 it reads the .rtb.
     ships_optimized = is_library(ctx) and not ctx.attr.keeps_tests
     plain, optimized, threads = ("baseline.rto", "rto", _LIBRARY_THREADS) if ships_optimized else ("rto", "crates.rts", 1)
     baseline = _run_source_step(ctx, "object", plain, below, options = ["--baseline"])
-    at_o3 = _optimize(ctx, optimized, ["-O3"], bodies, bodies_below, threads)
+    at_o3 = _optimize(ctx, optimized, ["-O3"], bodies, depset(transitive = [bodies_below, bodies_unwind_below]), threads, extra_inputs = bodies_extra[:1])
     if ships_optimized:
         dev = ctx.actions.declare_file(ctx.label.name + ".rts")
         ctx.actions.symlink(output = dev, target_file = at_o3)
     else:
-        dev = _optimize(ctx, "rts", _fuel_options(ctx), bodies, exports_below)
+        dev = _optimize(ctx, "rts", _fuel_options(ctx), bodies, depset(transitive = [exports_below, exports_unwind_below]), extra_inputs = bodies_extra[:1])
 
     interface = _run_source_step(ctx, "interface", "rti", below, {"--codegen-output": layouts})
     named_interfaces = depset([(crate_name(ctx), interface)], transitive = [dep.named_interfaces for dep in deps])
@@ -134,15 +152,18 @@ def _compile(ctx):
     return CrateInfo(
         interface = interface,
         codegen_interface = layouts,
-        mir = depset([_run_source_step(ctx, "mir", "rtm", _for_constants(ctx))], transitive = [dep.mir for dep in deps]),
+        mir = depset([_run_source_step(ctx, "mir", "rtm", _for_constants(ctx), extra_outputs = mir_extra)], transitive = [dep.mir for dep in deps]),
         objects = _above(at_o3 if ships_optimized else baseline, [dep.objects for dep in deps]),
         unoptimized_objects = _above(baseline, [dep.unoptimized_objects for dep in deps]),
         bodies = depset([bodies], transitive = [bodies_below]),
+        bodies_unwind = bodies_unwind,
         named_interfaces = named_interfaces,
         exports = depset([export], transitive = [exports_below]),
+        exports_unwind = exports_unwind,
+        mir_unwind = mir_unwind,
         dev_objects = _above(dev, [dep.dev_objects for dep in deps]),
         o3_objects = _above(at_o3, [dep.o3_objects for dep in deps]),
-        whole_program_object = _optimize(ctx, "program.rts", ["-O3", "--whole-program"], bodies, bodies_below),
+        whole_program_object = _optimize(ctx, "program.rts", ["-O3", "--whole-program"], bodies, depset(transitive = [bodies_below, bodies_unwind_below]), extra_inputs = bodies_extra[:1]),
         test_list = _run_source_step(ctx, "test-list", "test-list", below),
     )
 
@@ -215,7 +236,7 @@ def _publish(ctx, linked):
 
 def _library_impl(ctx):
     crate = _compile(ctx)
-    beside = [crate.bodies, crate.dev_objects, crate.exports, crate.objects]
+    beside = [crate.bodies, crate.bodies_unwind, crate.dev_objects, crate.exports, crate.exports_unwind, crate.mir_unwind, crate.objects]
     code = depset([crate.interface, crate.codegen_interface], transitive = beside)
     common = [crate, foreign_info(ctx), OutputGroupInfo(code = code)]
     if not ctx.attr.proved:
@@ -229,7 +250,7 @@ def _build_whole(ctx, crate):
     """Compiles every crate's bodies in one step, as a verdict would."""
     crates = crate.named_interfaces.to_list()
     words = _level_options(ctx) + _runtime_options(ctx) + ["%s=%s" % (name, interface.path) for name, interface in crates]
-    inputs = depset([interface for _, interface in crates] + _profile(ctx), transitive = [crate.bodies])
+    inputs = depset([interface for _, interface in crates] + _profile(ctx), transitive = [crate.bodies, crate.bodies_unwind])
     return _run_step(ctx, "build", "unproved", ctx.actions.args().add_all(words), inputs)
 
 def _binary_impl(ctx):

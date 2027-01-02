@@ -259,20 +259,72 @@ impl OrderingContract {
 }
 
 
-/// Extracts an LLVM `@symbol` or `@"symbol"` identifier starting at `at_idx`.
-fn parse_llvm_symbol_at(line: &str, at_idx: usize) -> Option<String> {
+fn parse_llvm_symbol_with_end(line: &str, at_idx: usize) -> Option<(String, usize)> {
     let rest = line.get(at_idx + 1..)?;
     if let Some(quoted_rest) = rest.strip_prefix('"') {
-        let end = quoted_rest.find('"')?;
-        let name = &quoted_rest[..end];
-        (!name.is_empty()).then(|| name.to_string())
+        let rel_end = quoted_rest.find('"')?;
+        let name = &quoted_rest[..rel_end];
+        (!name.is_empty()).then(|| (name.to_string(), at_idx + 2 + rel_end + 1))
     } else {
-        let end = rest
+        let rel_end = rest
             .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '$' | '-'))
             .unwrap_or(rest.len());
-        let name = &rest[..end];
-        (!name.is_empty()).then(|| name.to_string())
+        let name = &rest[..rel_end];
+        (!name.is_empty()).then(|| (name.to_string(), at_idx + 1 + rel_end))
     }
+}
+
+fn parse_llvm_symbol_at(line: &str, at_idx: usize) -> Option<String> {
+    parse_llvm_symbol_with_end(line, at_idx).map(|(name, _)| name)
+}
+
+fn parse_llvm_direct_callee(line: &str) -> Option<String> {
+    let after_kw = if let Some(idx) = line.find("call ") {
+        &line[idx + 5..]
+    } else {
+        let idx = line.find("invoke ")?;
+        &line[idx + 7..]
+    };
+    let bytes = after_kw.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'@' if depth == 0 => {
+                if let Some((callee, end)) = parse_llvm_symbol_with_end(after_kw, i) {
+                    if after_kw.as_bytes().get(end) == Some(&b'(') {
+                        return Some(callee);
+                    }
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 fn has_llvm_ordering_token(line: &str, tokens: &[&str]) -> bool {
@@ -358,13 +410,11 @@ pub fn extract_mir_expectations_from_ir(ir: &str) -> Vec<MirSymbolExpectation> {
         }
 
         if (line.contains("call ") || line.contains("invoke ")) && !line.contains(" asm ") {
-            if let Some(at_idx) = line.find('@') {
-                if let Some(callee) = parse_llvm_symbol_at(line, at_idx) {
-                    if !callee.starts_with("llvm.")
-                        && !exp.expected_call_targets.iter().any(|c| c == &callee)
-                    {
-                        exp.expected_call_targets.push(callee);
-                    }
+            if let Some(callee) = parse_llvm_direct_callee(line) {
+                if !callee.starts_with("llvm.")
+                    && !exp.expected_call_targets.iter().any(|c| c == &callee)
+                {
+                    exp.expected_call_targets.push(callee);
                 }
             }
         }

@@ -157,7 +157,12 @@ pub(crate) fn explore(inv: &Invocation, direct: &DirectSource) -> Result<ExitCod
     let (prepared, _scratch) = prepare(inv, direct.project_root.as_deref(), &direct.source)?;
     let host = backend::BuildHost::choose()?;
     let target = backend::default_target(backend::Backend::Rattle);
-    let mut output = check::from_prepared(inv, host, prepared, target, true, !inv.json)?.run(
+    let panics = if prepare_unwinds(&prepared) {
+        super::panic::Panics::UnwindMarked
+    } else {
+        super::panic::Panics::Abort
+    };
+    let mut output = check::from_prepared(inv, host, prepared, target, true, !inv.json, panics)?.run(
         &inv.variants,
         None,
         None,
@@ -331,7 +336,7 @@ pub(crate) fn build(
         target: build.target,
         release: build.release,
         verdict: false,
-        machine: backend::Machine::AcquireRelease,
+        machine: build.machine,
         trust_deps: false,
         target_cpu: build.target_cpu.map(str::to_owned),
         output: None,

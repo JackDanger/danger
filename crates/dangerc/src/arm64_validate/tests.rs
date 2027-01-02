@@ -92,7 +92,7 @@ fn build_synthetic_elf64_ex(
     }
 
     let phoff = 64usize;
-    let text_off = phoff + 56;
+    let text_off = 0x1000usize;
     let sym_off = text_off + text.len();
     let str_off = sym_off + symtab.len();
     let shoff = str_off + strtab.len();
@@ -123,6 +123,7 @@ fn build_synthetic_elf64_ex(
     ph[32..40].copy_from_slice(&(text.len() as u64).to_le_bytes());
     ph[40..48].copy_from_slice(&(text.len() as u64).to_le_bytes());
     buf.extend_from_slice(&ph);
+    buf.resize(text_off, 0);
 
     buf.extend_from_slice(&text);
     buf.extend_from_slice(&symtab);
@@ -710,16 +711,19 @@ fn mir_symbol_expectations_validate_frames_calls_and_atomics_and_catch_tampers()
 fn switch_table_indirect_br_passes_while_unverified_br_fails() {
     let contract = OrderingContract::verified_default();
 
-    // Valid jump-table sequence: adr x16, #0; ldrsw x9, [x16]; add x16, x16, x9; br x16
+    // Valid jump-table sequence: adr x16, +16 (table at 0x1010 containing +12 -> 0x101c);
+    // ldrsw x9, [x16]; add x16, x16, x9; br x16
     let valid_switch = [
-        0x1000_0010, // adr x16, #0 (targets .text at 0x1000)
-        0xB980_0209, // ldrsw x9, [x16]
-        0x8B09_0210, // add x16, x16, x9
-        INSN_BR_X16,
-        INSN_RET,
+        0x1000_0090, // 0x1000: adr x16, +16 -> 0x1010
+        0xB980_0209, // 0x1004: ldrsw x9, [x16] (= 0x14 -> 0x1010 + 0x04 = 0x1014)
+        0x8B09_0210, // 0x1008: add x16, x16, x9
+        INSN_BR_X16, // 0x100c: br x16
+        0x0000_0004, // 0x1010: table entry (+4 bytes -> 0x1014)
+        INSN_RET,    // 0x1014: target
     ];
-    let elf_ok = build_synthetic_elf64(&valid_switch, &[("switch_fn", 0x1000, 20)]);
-    assert!(validate_binary_bytes(&elf_ok, &contract).is_ok());
+    let elf_ok = build_synthetic_elf64(&valid_switch, &[("switch_fn", 0x1000, 24)]);
+    let res = validate_binary_bytes(&elf_ok, &contract);
+    assert!(res.is_ok(), "{res:?}");
 
     // Bare `adr x0, #0; br x0` is not a table load
     let bare_adr = [0x1000_0000, INSN_BR_X0, INSN_RET];
@@ -1903,8 +1907,8 @@ fn rejects_privileged_ops_msr_tpidr_ldur_bad_symtab_and_sig_overlap() {
 
     // ELF64 non-STT_FUNC symbol must not claim strict/runtime identity
     let mut elf = build_synthetic_elf64(&[INSN_BRK_0, INSN_RET], &[("rattle_resource_abort", 0x1000, 8)]);
-    // Set st_info byte of sym #1 (sym_off = 64 + 56 + 8 = 128, +24 STN_UNDEF, +4 st_info) to STT_OBJECT (1)
-    let st_info_off = 64 + 56 + 8 + 24 + 4;
+    // Set st_info byte of sym #1 (sym_off = 0x1000 + 8, +24 STN_UNDEF, +4 st_info) to STT_OBJECT (1)
+    let st_info_off = 0x1000 + 8 + 24 + 4;
     elf[st_info_off] = 0x11;
     let err = validate_binary_bytes(&elf, &OrderingContract::verified_default().with_rattle_runtime_justifications()).unwrap_err();
     assert!(err.contains("brk"), "{err}");
@@ -1961,7 +1965,7 @@ fn rejects_unaligned_section_vaddr_and_macho_aliasing_gaps() {
     let mut unaligned_elf = build_synthetic_elf64(&[INSN_RET, INSN_RET, INSN_RET], &[("f", 0x1002, 12)]);
     unaligned_elf[64 + 16..64 + 24].copy_from_slice(&0x1002u64.to_le_bytes());
     let err = validate_binary_bytes(&unaligned_elf, &contract).unwrap_err();
-    assert!(err.contains("unaligned"), "{err}");
+    assert!(err.contains("unaligned") || err.contains("congruence"), "{err}");
 
     let mut unaligned_macho = build_synthetic_macho64(&[INSN_RET], &[("_f", 0x1002)], [1u8; 16], b"s");
     unaligned_macho[32 + 24..32 + 32].copy_from_slice(&0x1002u64.to_le_bytes());
@@ -2095,9 +2099,11 @@ fn rejects_fp_confusion_unbounded_switch_and_allows_bounded_table() {
         (target >> 32) as u32,
         (0x101Cu64 & 0xFFFF_FFFF) as u32,
         (0x101Cu64 >> 32) as u32,
+        0x0000_0000, // udf #0 sentinel after embedded table data
     ];
     let elf_tbl = build_synthetic_elf64(&tbl_ok, &[("sw", 0x1000, (tbl_ok.len() * 4) as u64)]);
-    assert!(validate_binary_bytes(&elf_tbl, &contract).is_ok());
+    let res = validate_binary_bytes(&elf_tbl, &contract);
+    assert!(res.is_ok(), "{res:?}");
 
     let mut tbl_bad = tbl_ok;
     tbl_bad[11] = 0xDEAD_0000;
@@ -2128,8 +2134,8 @@ fn decodes_pac_privileged_exclusive_pairs_and_plain_ops() {
     assert_eq!(decode_word(0xC822_0020), DecodedInsn::Stxr);
     assert_eq!(decode_word(0xC87F_8020), DecodedInsn::Ldaxr);
     assert_eq!(decode_word(0xC822_8020), DecodedInsn::Stlxr);
-    assert_eq!(decode_word(0xC8DF_7C20), DecodedInsn::Ldar);
-    assert_eq!(decode_word(0xC89F_7C20), DecodedInsn::Stlr);
+    assert_eq!(decode_word(0xC8DF_7C20), DecodedInsn::Ldlar);
+    assert_eq!(decode_word(0xC89F_7C20), DecodedInsn::Stllr);
 
     for bad in [
         0xD61F_081Fu32,
@@ -2139,6 +2145,8 @@ fn decodes_pac_privileged_exclusive_pairs_and_plain_ops() {
         0xD4A0_0001u32,
         0xC87F_0020u32,
         0xC822_0020u32,
+        0xC8DF_7C20u32,
+        0xC89F_7C20u32,
         0x5800_0040u32,
         0xA840_0420u32,
         0xA800_0420u32,
@@ -2285,7 +2293,8 @@ fn verifies_full_barrier_msg_and_long_jump_abort_stub() {
     words[107] = INSN_BR_X16;
 
     let ok = build_sectionless_elf64_with_rodata(&ro, 0x4, &words, PF_X | 0x4);
-    assert!(validate_binary_bytes(&ok, &OrderingContract::verified_rattle_arm64()).is_ok());
+    let res = validate_binary_bytes(&ok, &OrderingContract::verified_rattle_arm64());
+    assert!(res.is_ok(), "{res:?}");
 
     let trunc_ro = ro[..ro.len() - 32].to_vec();
     let bad = build_sectionless_elf64_with_rodata(&trunc_ro, 0x4, &words, PF_X | 0x4);
@@ -2334,4 +2343,298 @@ fn macho_same_address_symbols_and_relink_digest_recomputed() {
     assert_eq!(fail_digest.len(), 64);
     assert_ne!(fail_digest, pass_digest);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round4_hardens_switch_tables_x27_fallthrough_symbols_lor_neon_and_dysymtab() {
+    let contract = OrderingContract::verified_default();
+
+    // Finding 1: unvalidated relative offset (jumps outside .text) rejected
+    let bad_rel = [
+        0x1000_0010, // adr x16, #0 (word value is 0x1000_0010!)
+        0xB940_0209, // ldr w9, [x16, #0]
+        0x8B09_0210, // add x16, x16, x9
+        INSN_BR_X16,
+        INSN_RET,
+    ];
+    assert!(validate_binary_bytes(&build_synthetic_elf64(&bad_rel, &[("f", 0x1000, 20)]), &contract).is_err());
+
+    // Finding 1: b.hi #4 (does not skip past br) rejected
+    let bad_bhi = [
+        0xF100_045F, // cmp x2, #1
+        0x5400_0028, // b.hi +4 (next insn, NOT past br!)
+        0x1000_00C1, // adr x1, +24
+        0xF862_7820, // ldr x0, [x1, x2, lsl #3]
+        INSN_BR_X0,
+        INSN_RET,
+        0x1014,
+        0,
+        0x1014,
+        0,
+        0,
+    ];
+    assert!(validate_binary_bytes(&build_synthetic_elf64(&bad_bhi, &[("f", 0x1000, (bad_bhi.len() * 4) as u64)]), &contract).is_err());
+
+    // Finding 1: 32-bit cmp w2 with 64-bit lsl #3 rejected
+    let bad_cmp_w = [
+        0x7100_045F, // cmp w2, #1 (32-bit only!)
+        0x5400_0088, // b.hi +16 -> 0x1014 (ret)
+        0x1000_0081, // adr x1, +16 -> 0x1018 (table)
+        0xF862_7820, // ldr x0, [x1, x2, lsl #3] (indexes by full X2!)
+        INSN_BR_X0,
+        INSN_RET,
+        0x1014,
+        0,
+        0x1014,
+        0,
+        0,
+    ];
+    assert!(validate_binary_bytes(&build_synthetic_elf64(&bad_cmp_w, &[("f", 0x1000, (bad_cmp_w.len() * 4) as u64)]), &contract).is_err());
+
+    // Finding 1: 32-bit sub w2 + cmp w2 + lsl #3 accepted
+    let good_cmp_w = [
+        0x5100_0442, // sub w2, w2, #1 (zero-extends x2)
+        0x7100_045F, // cmp w2, #1
+        0x5400_0088, // b.hi +16 -> 0x1018 (ret)
+        0x1000_0081, // adr x1, +16 -> 0x101c (table)
+        0xF862_7820, // ldr x0, [x1, x2, lsl #3]
+        INSN_BR_X0,
+        INSN_RET,
+        0x1018,
+        0,
+        0x1018,
+        0,
+        0,
+    ];
+    let res = validate_binary_bytes(&build_synthetic_elf64(&good_cmp_w, &[("f", 0x1000, (good_cmp_w.len() * 4) as u64)]), &contract);
+    assert!(res.is_ok(), "{res:?}");
+
+    // Finding 1: base-register post-index writeback invalidates base_addrs
+    let wb_base = [
+        0x1000_00A1, // adr x1, +20
+        0xF840_8423, // ldr x3, [x1], #8 (writeback mutates x1)
+        0xF940_0020, // ldr x0, [x1]
+        INSN_BR_X0,
+        INSN_RET,
+        0x1010,
+        0,
+        0,
+    ];
+    assert!(validate_binary_bytes(&build_synthetic_elf64(&wb_base, &[("f", 0x1000, (wb_base.len() * 4) as u64)]), &contract).is_err());
+
+    // Finding 2: insn_writes_gpr covers FP-to-GPR, UMOV/SMOV, LDNP, LDAXP, CASPAL, writeback
+    for (name, w) in [
+        ("fmov_x27_d0", 0x9E66_001Bu32),
+        ("fcvtzs_x27_d0", 0x9E78_001Bu32),
+        ("umov_x27_v0d0", 0x4E08_3C1Bu32),
+        ("smov_x27_v0s0", 0x4E04_2C1Bu32),
+        ("ldnp_rt2_x27", 0xA840_6C20u32),
+        ("ldaxp_rt2_x27", 0xC87F_EC20u32),
+        ("caspal_rs1_x27", 0x487A_FC20u32),
+        ("str_wb_x27", 0xF800_8760u32),
+        ("stp_wb_x27", 0xA9BF_0760u32),
+    ] {
+        assert!(insn_writes_gpr(w, 27), "expected insn_writes_gpr({name} = {w:#x}, 27) == true");
+    }
+
+    // Finding 2: whole-binary x27 clobber >32 nops before long jump rejected
+    let rattle_c = OrderingContract::verified_rattle_arm64();
+    let mut far_clobber = vec![0xAA00_03FB]; // mov x27, x0
+    far_clobber.extend(std::iter::repeat_n(INSN_NOP, 36));
+    far_clobber.extend_from_slice(&[
+        0xD280_0010,
+        0xF2A0_0010 | ((0x10000u32 >> 16) << 5),
+        0x8B10_0370,
+        INSN_BR_X16,
+        INSN_RET,
+    ]);
+    let mut far_elf = build_sectionless_elf64_with_rodata(&[0u8; 16], 0x4, &far_clobber, PF_X | 0x4);
+    far_elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+    let err = validate_binary_bytes(&far_elf, &rattle_c).unwrap_err();
+    assert!(err.contains("x27"), "{err}");
+
+    // Finding 2: bl helper that clobbers x27 rejected
+    let mut helper_clobber = vec![
+        encode_bl(20),
+        0xD280_0010,
+        0xF2A0_0010,
+        0x8B10_0370,
+        INSN_BR_X16,
+        0xAA00_03FB, // helper: mov x27, x0
+        INSN_RET,
+    ];
+    helper_clobber[1] = 0xD280_0010;
+    helper_clobber[2] = 0xF2A0_0010 | ((0x10000u32 >> 16) << 5);
+    let helper_elf = build_sectionless_elf64_with_rodata(&[0u8; 16], 0x4, &helper_clobber, PF_X | 0x4);
+    let err = validate_binary_bytes(&helper_elf, &rattle_c).unwrap_err();
+    assert!(err.contains("x27"), "{err}");
+
+    // Finding 3: ELF64 misaligned p_offset % 4096 != p_vaddr % 4096 rejected
+    let mut miscong = build_synthetic_elf64(&[INSN_RET], &[("f", 0x1000, 4)]);
+    miscong[64 + 8..64 + 16].copy_from_slice(&0x1004u64.to_le_bytes());
+    assert!(validate_binary_bytes(&miscong, &contract).unwrap_err().contains("congruence"));
+
+    // Finding 3: executable section fall-through ([nop]) rejected on ELF64 and Mach-O64
+    assert!(validate_binary_bytes(&build_synthetic_elf64(&[INSN_NOP], &[("f", 0x1000, 4)]), &contract).unwrap_err().contains("fall through"));
+    assert!(validate_binary_bytes(&build_synthetic_macho64(&[INSN_NOP], &[("_f", 0x1000)], [1u8; 16], b"s"), &contract).unwrap_err().contains("fall through"));
+
+    // Finding 3: branch targeting trailing nop rejected
+    let jmp_nop = [0x1400_0002, INSN_RET, INSN_NOP];
+    assert!(validate_binary_bytes(&build_synthetic_elf64(&jmp_nop, &[("f", 0x1000, 12)]), &contract).unwrap_err().contains("fall through"));
+
+    // Finding 4.2: Rattle Linux 9-word set_flush_to_zero accepted under verified_rattle_arm64
+    let mut ftz = RATTLE_LINUX_SET_FTZ_WORDS.to_vec();
+    ftz.push(INSN_RET);
+    let ftz_elf = build_sectionless_elf64_with_rodata(&[0u8; 16], 0x4, &ftz, PF_X | 0x4);
+    assert!(validate_binary_bytes(&ftz_elf, &rattle_c).is_ok());
+
+    // Finding 4.3: indirect call with global argument does not extract @.str.0 as callee
+    let ir = "define void @caller() {\n  call void %fn(ptr @.str.0)\n  call void @real_target(ptr @.str.1)\n  ret void\n}\n";
+    let exps = extract_mir_expectations_from_ir(ir);
+    assert_eq!(exps.len(), 1);
+    assert_eq!(exps[0].expected_call_targets, vec!["real_target".to_string()]);
+
+    // Finding 5: overlapping runtime-justified symbol rejected
+    let forged_rt = build_synthetic_elf64(
+        &[INSN_BRK_0, INSN_RET],
+        &[("rattle_resource_abort", 0x1000, 8), ("decoy", 0x1000, 8)],
+    );
+    assert!(validate_binary_bytes(
+        &forged_rt,
+        &OrderingContract::verified_default().with_rattle_runtime_justifications()
+    ).unwrap_err().contains("overlaps"));
+
+    // Finding 5: invalid sh_link >= e_shnum rejected
+    let mut bad_link = build_synthetic_elf64(&[INSN_RET], &[("f", 0x1000, 4)]);
+    let shoff = u64::from_le_bytes(bad_link[40..48].try_into().unwrap()) as usize;
+    bad_link[shoff + 2 * 64 + 40..shoff + 2 * 64 + 44].copy_from_slice(&99u32.to_le_bytes());
+    assert!(validate_binary_bytes(&bad_link, &contract).unwrap_err().contains("sh_link"));
+
+    // Finding 6: forbid_relaxed_ops rejects relaxed atomics even under --weak
+    let weak = OrderingContract::verified_weak();
+    let exp_strict = vec![MirSymbolExpectation {
+        symbol: "atom".into(),
+        forbid_relaxed_ops: true,
+        ..Default::default()
+    }];
+    for w in [INSN_LDXR, INSN_STXR, INSN_LDADD, INSN_CAS, 0xC8DF_7C20, 0xC89F_7C20] {
+        assert!(validate_mir_against_binary(
+            &build_synthetic_elf64(&[w, INSN_RET], &[("atom", 0x1000, 8)]),
+            &weak,
+            &exp_strict,
+        ).is_err(), "expected forbid_relaxed_ops to reject {w:#x}");
+    }
+
+    // Finding 6: NEON LD1/ST1 decoded as FpLoad/FpStore and rejected in strict atomic symbol
+    assert_eq!(decode_word(0x4C40_7020), DecodedInsn::FpLoad); // ld1 {v0.16b}, [x1]
+    assert_eq!(decode_word(0x4C00_7020), DecodedInsn::FpStore); // st1 {v0.16b}, [x1]
+    assert_eq!(decode_word(0x4CDF_7020), DecodedInsn::FpLoad); // ld1 post-index
+
+    // Finding 6: ARMv8.8 BC.cond decoded and OOB target rejected
+    assert!(matches!(decode_word(0x5400_0030), DecodedInsn::BcCond { cond: 0, offset: 4 }));
+    assert!(validate_binary_bytes(&build_synthetic_elf64(&[0x5400_0810, INSN_RET], &[("f", 0x1000, 8)]), &contract).is_err());
+
+    // Finding 6: LC_DYSYMTAB overlap with LC_CODE_SIGNATURE rejected
+    let mut macho_dy = build_synthetic_macho64(&[INSN_RET], &[("_main", 0x1000)], [1u8; 16], b"1234567890123456");
+    let old_sz = read_u32_le(&macho_dy, 20).unwrap();
+    let old_ncmds = read_u32_le(&macho_dy, 16).unwrap();
+    let mut sig_off = 0u32;
+    let mut cur = 32usize;
+    for _ in 0..old_ncmds {
+        let cmd = read_u32_le(&macho_dy, cur).unwrap();
+        let sz = read_u32_le(&macho_dy, cur + 4).unwrap() as usize;
+        if cmd == LC_SEGMENT_64 {
+            let foff = u64::from_le_bytes(macho_dy[cur + 40..cur + 48].try_into().unwrap()) + 80;
+            macho_dy[cur + 40..cur + 48].copy_from_slice(&foff.to_le_bytes());
+            let soff = read_u32_le(&macho_dy, cur + 72 + 48).unwrap() + 80;
+            macho_dy[cur + 72 + 48..cur + 72 + 52].copy_from_slice(&soff.to_le_bytes());
+        } else if cmd == LC_SYMTAB {
+            let symoff = read_u32_le(&macho_dy, cur + 8).unwrap() + 80;
+            let stroff = read_u32_le(&macho_dy, cur + 16).unwrap() + 80;
+            macho_dy[cur + 8..cur + 12].copy_from_slice(&symoff.to_le_bytes());
+            macho_dy[cur + 16..cur + 20].copy_from_slice(&stroff.to_le_bytes());
+        } else if cmd == LC_CODE_SIGNATURE {
+            sig_off = read_u32_le(&macho_dy, cur + 8).unwrap() + 80;
+            macho_dy[cur + 8..cur + 12].copy_from_slice(&sig_off.to_le_bytes());
+        }
+        cur += sz;
+    }
+    let mut dy = [0u8; 80];
+    dy[0..4].copy_from_slice(&binary::LC_DYSYMTAB.to_le_bytes());
+    dy[4..8].copy_from_slice(&80u32.to_le_bytes());
+    dy[56..60].copy_from_slice(&sig_off.to_le_bytes()); // indirectsymoff
+    dy[60..64].copy_from_slice(&4u32.to_le_bytes()); // nindirectsyms
+    macho_dy[16..20].copy_from_slice(&(old_ncmds + 1).to_le_bytes());
+    macho_dy[20..24].copy_from_slice(&(old_sz + 80).to_le_bytes());
+    macho_dy.splice(32 + old_sz as usize..32 + old_sz as usize, dy);
+    let err = normalize_binary_for_relink(&macho_dy).unwrap_err();
+    assert!(err.contains("LC_DYSYMTAB"), "{err}");
+
+    for (name, w) in [
+        ("fadd_d27_d0_d1", 0x1E61_281Bu32),
+        ("fmov_d27_x0", 0x9E67_001Bu32),
+        ("scvtf_d27_x0", 0x9E62_001Bu32),
+        ("clrex", 0xD503_3F5Fu32),
+    ] {
+        assert!(!insn_writes_gpr(w, 27), "expected insn_writes_gpr({name} = {w:#x}, 27) == false");
+    }
+
+    let mut stub_words = vec![
+        0xD280_0010,
+        0xF2A0_0030,
+        0x8B10_0370,
+        INSN_BR_X16,
+    ];
+    let overflow_start = stub_words.len();
+    stub_words.extend_from_slice(&[
+        0xEB1C_013F,
+        0x5400_0102,
+        0x9100_03EA,
+        0xCB09_014A,
+        0xD360_FD4A,
+        0xB500_008A,
+        0x1000_0121,
+        0xD280_0F42,
+        0x1400_0003,
+        0x1000_04A1,
+        0xD280_0802,
+        0xD280_0040,
+        0xD280_0808,
+        0xD400_0001,
+        0xD420_0040,
+    ]);
+    let overflow_msg_idx = stub_words.len();
+    let mut ov_msg = bytes_to_padded_le_words(
+        b"the program ran out of stack. Look for recursion that does not end, or do the work in a thread with a larger `stack_size`\n",
+    );
+    ov_msg.extend(bytes_to_padded_le_words(
+        b"the program ran out of memory, or used a type that is too large\n",
+    ));
+    stub_words.extend_from_slice(&ov_msg);
+    stub_words.extend_from_slice(&[
+        0x1000_00C1,
+        0xD280_0282,
+        0xD280_0040,
+        0xD280_0808,
+        0xD400_0001,
+        0x0000_0000,
+    ]);
+    stub_words.extend(bytes_to_padded_le_words(b"index out of bounds\n"));
+    let _ = overflow_start;
+
+    let stub_ok = build_sectionless_elf64_with_rodata(&[0u8; 16], 0x4, &stub_words, PF_X | 0x4);
+    let res = validate_binary_bytes(&stub_ok, &rattle_c);
+    assert!(res.is_ok(), "{res:?}");
+
+    let mut stub_jump = stub_words.clone();
+    let delta_words = (overflow_msg_idx as u32) & 0x03FF_FFFF;
+    stub_jump[0] = 0x1400_0000 | delta_words;
+    let stub_jump_elf = build_sectionless_elf64_with_rodata(&[0u8; 16], 0x4, &stub_jump, PF_X | 0x4);
+    let err = validate_binary_bytes(&stub_jump_elf, &rattle_c).unwrap_err();
+    assert!(err.contains("embedded Rattle runtime message bytes"), "{err}");
+
+    let mut stub_tamper = stub_words;
+    stub_tamper[overflow_msg_idx] ^= 1;
+    let stub_tamper_elf = build_sectionless_elf64_with_rodata(&[0u8; 16], 0x4, &stub_tamper, PF_X | 0x4);
+    assert!(validate_binary_bytes(&stub_tamper_elf, &rattle_c).is_err());
 }
