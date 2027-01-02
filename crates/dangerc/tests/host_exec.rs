@@ -401,6 +401,45 @@ fn prove_follows_the_starts_of_the_scenario_a_model_selects() {
     assert!(text.contains("the dormant process `a`: the prover follows a `start`"), "{text}");
 }
 
+/// What a starter does before `start p` happens before p's first step in a proof, as in the explorer: in
+/// model `early` the store comes first and the claim is proved, where the prover used to find a run that
+/// breaks it; in model `late` p's store may come first, and it does.
+#[test]
+fn prove_starts_a_dormant_process_after_what_its_starter_did_first() {
+    expectations_hold("start_order.dg");
+    let file = scratch("start_order.dg", &std::fs::read_to_string(fixture("start_order.dg")).unwrap());
+    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh", "--model", "early"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("invariant `last_write_wins`: proved for runs of every length, only with SCEN = 1"), "{text}");
+    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh", "--model", "late"]);
+    assert_eq!(code, 1, "{text}");
+}
+
+/// `p.after(LABEL)` holds at the label and wherever every path from p's start passes it, the same in the
+/// explorer and the prover; an `if` that the scenario's params decide has only its one branch.
+#[test]
+fn after_a_label_holds_where_every_path_passes_it() {
+    expectations_hold("after_label.dg");
+    expectations_hold("after_scenario.dg");
+    let file = scratch("after_label.dg", &std::fs::read_to_string(fixture("after_label.dg")).unwrap());
+    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("invariant `past_one`: proved for runs of every length") && text.contains("invariant `join_is_not_after`: proved"), "{text}");
+    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh", "--variant", "reset"]);
+    assert_eq!(code, 1, "{text}");
+    // Where the branches join, p need not have passed `inside`: a claim that it has breaks, in both.
+    let wrong = std::fs::read_to_string(fixture("after_label.dg")).unwrap().replace("expect [reset] => violates past_one;\n", "").replace("expect [] => pass;", "invariant wrong: !p.at(joined) || p.after(inside);\nexpect [] => violates wrong;");
+    let file = scratch("after_wrong.dg", &wrong);
+    let (code, text) = run(&["test", file.to_str().unwrap()]);
+    assert_eq!(code, 0, "{text}");
+    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh", "--only", "wrong"]);
+    assert_ne!(code, 0, "{text}");
+    let scenario = scratch("after_scenario.dg", &std::fs::read_to_string(fixture("after_scenario.dg")).unwrap());
+    let (code, text) = run(&["prove", scenario.to_str().unwrap(), "--fresh", "--model", "one"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("invariant `before_set`: proved for runs of every length, only with SCEN = 1"), "{text}");
+}
+
 #[test]
 fn prove_reads_who_holds_a_lock_and_who_is_inside_a_request() {
     let source = std::fs::read_to_string(fixture("convoy.dg")).unwrap().replace("param REQUEST: u64 = 2;", "param REQUEST: u64 = 2;\nmodel { constraint REQUEST < 1000; }");

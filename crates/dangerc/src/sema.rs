@@ -339,7 +339,7 @@ fn check_bounds(program: &Program) -> Result<()> {
     Ok(())
 }
 
-/// A process answers a predicate only through its locals and `at(LABEL)`, `started()`, `done()`
+/// A process answers a predicate only through its locals and `at(LABEL)`, `after(LABEL)`, `started()`, `done()`
 /// and `panicked()`.
 fn check_process_methods(program: &Program) -> Result<()> {
     for tokens in predicates(program) {
@@ -349,11 +349,11 @@ fn check_process_methods(program: &Program) -> Result<()> {
             let member = tokens.get(i + 1).is_some_and(|n| n.is("["));
             let end = if member { group_end(tokens, i + 1) } else { i + 1 };
             let [dot, method, open, ..] = &tokens[end..] else { continue };
-            let known = matches!(method.text.as_str(), "started" | "done" | "panicked" | "at") || method.text.starts_with("at_");
+            let known = matches!(method.text.as_str(), "started" | "done" | "panicked" | "at") || method.text.starts_with("at_") || method.text.starts_with("after_");
             if dot.is(".") && open.is("(") && !known && (member || method.is("enabled")) {
                 return Err(Error::at(
                     method.line,
-                    format!("a process has no `{}()`: a predicate reads the locals of `{}`, `at(LABEL)`, `at(\"STATEMENT\")`, `started()`, `done()` and `panicked()`", method.text, proc.name),
+                    format!("a process has no `{}()`: a predicate reads the locals of `{}`, `at(LABEL)`, `at(\"STATEMENT\")`, `after(LABEL)`, `started()`, `done()` and `panicked()`", method.text, proc.name),
                 ));
             }
         }

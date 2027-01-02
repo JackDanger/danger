@@ -256,6 +256,13 @@ pub struct ProcShape {
     /// For each `blocking for D` effect, the positions where the process waits out a call's ticks:
     /// what `p.in_effect(E)` reads.
     pub inside: BTreeMap<String, Vec<u64>>,
+    /// A dormant process that another starts (`Program::gated`): the starter's set, and the places of the
+    /// starter from which it has run the `start`. The process leaves its first place only while the
+    /// starter stands at one of them.
+    pub gate: Option<(usize, Vec<u64>)>,
+    /// For each label, the places that every path from the start to them passes it at, the label's own
+    /// among them: what `p.after(LABEL)` reads.
+    pub after: BTreeMap<String, Vec<u64>>,
 }
 
 #[derive(Clone)]
@@ -5455,7 +5462,7 @@ impl<'w> Eval<'w> {
             let zero = self.terms.bv(64, 0);
             return Ok(Val::Ptr { root, steps, offset: zero, elem: elem.clone() });
         }
-        if let (Val::Procs(set), Some(label)) = (&on, name.strip_prefix("at_").or(matches!(name, "started" | "done").then_some(name))) {
+        if let (Val::Procs(set), Some(label)) = (&on, name.strip_prefix("at_").or_else(|| name.strip_prefix("after_")).or(matches!(name, "started" | "done").then_some(name))) {
             let _ = label;
             let set = *set;
             let mine: Vec<usize> = (0..self.state.slots.len()).filter(|k| self.state.slots[*k].set == set).collect();
@@ -5879,10 +5886,12 @@ impl<'w> Eval<'w> {
         let slot = &self.state.slots[k];
         let shape = &self.world.procs[slot.set];
         let pc = slot.pc;
-        let at: Vec<u64> = match name.strip_prefix("at_") {
-            Some(label) => match shape.labels.get(label) {
-                Some(at) => at.clone(),
-                None => return refuse(line, format!("the label `{label}`, which `{}` never reaches", shape.name)),
+        let after = name.strip_prefix("after_");
+        let at: Vec<u64> = match name.strip_prefix("at_").or(after) {
+            Some(label) => match (after.is_some(), shape.labels.get(label), shape.after.get(label)) {
+                (false, Some(at), _) => at.clone(),
+                (true, Some(_), Some(at)) => at.clone(),
+                _ => return refuse(line, format!("the label `{label}`, which `{}` never reaches", shape.name)),
             },
             None if name == "started" => {
                 let start = self.terms.bv(16, 0);

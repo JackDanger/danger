@@ -241,7 +241,12 @@ its own to check.
 - They also see each process set as a slice of its processes' locals: `node[0].active`,
   `worker[1].at(cs)`, `consumer[0].done()`, and `node[1].started()`, which holds once the process has
   taken its first step. `at(cs)` is checked at compile time, so a misspelled
-  label is an error. A `proc` without an index is one process, so `consumer.pos` and
+  label is an error. `worker[1].after(cs)` holds at `cs` and wherever every path from the process's
+  start passes `cs`: past the label whichever way the process went, so a claim can say how far it has
+  got (`!shutdown.after(stopped) || stopping`). Where two branches join, a process that may have taken
+  the other one is not after a label in this one, and in a loop the head is after a label only if the
+  label comes before the loop. An `if` that the params a proof holds decide (the scenario's param,
+  [host.md](host.md#scenarios)) has only the branch that runs, in `danger check` as in `danger prove`. A `proc` without an index is one process, so `consumer.pos` and
   `consumer.done()` mean `consumer[0].pos` and `consumer[0].done()`. A set that has an index needs it
   even with one member.
 - They can ask [which messages were sent](#claims-about-messages), received or still wait.

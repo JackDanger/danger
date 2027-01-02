@@ -114,7 +114,7 @@ pub(crate) fn covers(program: &Program) -> bool {
 /// What the model has that no random program does, in the words of its source.
 fn uncovered(program: &Program) -> Option<String> {
     let Program {
-        rust_items, not_inlined, shared, auxes, params, held: _, variants, procs, invariants, transitions, lemmas: _, properties, relied, overtakes, fairness, specs, effects, refinements, monitors,
+        rust_items, not_inlined, shared, auxes, params, held: _, gated: _, variants, procs, invariants, transitions, lemmas: _, properties, relied, overtakes, fairness, specs, effects, refinements, monitors,
         models, expectations: _, acceptances: _, unwinds, placed: _, told: _, fine: _, fair: _, in_order: _, contracts, bindings, restarts, idle, spec_refinements, abstractions: _, recoveries, invariant_scopes, records, codes, names, shapes, covers, coverages, deprecations: _, discipline: _, emitted: _, requirements: _,
     } = &program.for_model();
     let named = |found: bool, what: &str| found.then(|| what.to_owned());

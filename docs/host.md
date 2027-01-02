@@ -251,9 +251,14 @@ scenario names it on both sides (`SCEN != 1 || ..`), or it would be judged, vacu
 
 `danger prove --model lanes` proves the scenario that the model selects. A `start` in a process that
 is not dormant, in no loop and under `if`s that read params and literals only, is settled before the
-proof: a process it starts at the model's values runs from the first step (that adds runs and removes
-none, so what is proved holds for the explorer's runs), one it does not start never steps, and the
-params those `if`s read are held at the model's values. The other params stay symbolic, and only
+proof: a process it starts at the model's values takes its first step only once its starter has run
+the `start`, as in the explorer, so what the starter does before the `start` comes first (in `model
+shutdown` of host_fixed.dg, `main`'s `lifecycle.start()` before `shutdown`'s `stop_admission`); one it
+does not start never steps, and the params those `if`s read are held at the model's values. A
+process that a member of a set starts, or that two processes start, may step at once in the proof,
+which adds runs and removes none. A claim or a lemma can say how far a starter has got with
+`main.after(LABEL)` ([syntax.md](syntax.md#properties)): past the `if` of its scenario, `main` is
+after a label in that `if`'s branch, since the held params decide it. The other params stay symbolic, and only
 the unnamed `model { constraint .. }` bounds them. Any other `start` is refused.
 
 ## Condition variables

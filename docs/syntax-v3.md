@@ -356,9 +356,9 @@ message     := path [fields] ["from" IDENT ["[" expr "]"]] ["to" IDENT ["[" expr
 | `choose(lo..hi)` | `T` | no | A library function. Every value is explored. |
 | `choose { a => { .. } b => { .. } }` | | no | Every branch is explored, and each is a named action. |
 | `aux { .. }`, `aux let` | | no | Model-only code. `announce(e)` is a library function callable only here. |
-| `label NAME;` | | yes | Names a point for `worker[i].at(NAME)`. |
+| `label NAME;` | | yes | Names a point for `worker[i].at(NAME)`, and the points past it for `worker[i].after(NAME)` ([syntax.md](syntax.md#properties)). |
 | `goto STATE;` | | no | In a handler: the machine's next state. |
-| `start worker[k];` | | no | Starts a `dormant` thread. Starting one twice is an assertion failure. |
+| `start worker[k];` | | no | Starts a `dormant` thread, whose first step comes after what its starter did before the `start`. Starting one twice is an assertion failure. |
 
 **Changes that follow from running MIR.** The fork's explorer interprets the MIR of the real
 program, so v2's lowering limits go: a `let` needs no type, `match` and `if let` may contain

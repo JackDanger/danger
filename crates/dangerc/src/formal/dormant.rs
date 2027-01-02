@@ -7,10 +7,13 @@
 //!
 //! - every `start P` is a statement of a process that is not dormant, under `if` conditions that
 //!   read only params and literals, and in no loop;
-//! - a dormant process that some such `start` runs at the model's values becomes an ordinary one,
-//!   which may take its first step before the `start` would run it. That adds runs and removes none,
-//!   so a claim proved for them holds for the explorer's, safety and liveness alike: a run of the
-//!   explorer is one in which the process waits for a while, and then is as fair as before;
+//! - a dormant process that some such `start` runs at the model's values becomes an ordinary one
+//!   whose first step waits until its starter has run the `start` (`Program::gated`): the `start`
+//!   stays as an empty block with the source `start NAME`, and the prover lets the process leave its
+//!   first place only while the starter stands where a path from that block leads (src/formal/control/
+//!   steps.rs, `gate`). So what the starter does before the `start` happens before the process's
+//!   first step, as in the explorer. A starter that is a member of a set is not followed: its process
+//!   may step at once, which adds runs and removes none;
 //! - a dormant process that no `start` runs keeps its labels but never reaches them (`if false`), and
 //!   is `unfair`, so no liveness claim may count on it, as none may in the explorer;
 //! - the params that the conditions read are held at the model's values: the proof is for the
@@ -52,10 +55,11 @@ fn settled(program: &mut Program) -> Result<()> {
     }
     let mut started = BTreeSet::new();
     let mut read = BTreeSet::new();
+    let mut gated = BTreeMap::new();
     for proc in &mut program.procs {
         let within_dormant = proc.dormant;
         let owner = proc.name.clone();
-        let mut walk = Walk { params: &params, started: &mut started, read: &mut read, dormant: &dormant, owner: &owner, within_dormant };
+        let mut walk = Walk { params: &params, started: &mut started, read: &mut read, dormant: &dormant, owner: &owner, within_dormant, gated: &mut gated, indexed: proc.index.is_some() };
         walk.stmts(&mut proc.body, Some(true), false)?;
     }
     for proc in &mut program.procs {
@@ -74,6 +78,7 @@ fn settled(program: &mut Program) -> Result<()> {
             proc.body = vec![Stmt { line, source: "if false".into(), kind: StmtKind::If { cond: vec![word("false", line)], then: body, otherwise: None } }];
         }
     }
+    program.gated = gated.into_iter().filter(|(_, owner)| !owner.is_empty()).collect();
     program.held.extend(read.iter().filter(|n| params.contains_key(*n)).cloned());
     Ok(())
 }
@@ -104,6 +109,11 @@ pub fn decide(cond: &Tokens, values: &BTreeMap<String, i128>) -> Option<bool> {
     (e.at == cond.len() && !e.read.is_empty()).then_some(v != 0)
 }
 
+/// The source of the empty block that keeps the place of `start PROC`.
+pub fn site(proc: &str) -> String {
+    format!("start {proc}")
+}
+
 fn word(text: &str, line: u32) -> Token {
     crate::sugar::toks(text, line).into_iter().next().expect("a word")
 }
@@ -127,6 +137,9 @@ struct Walk<'w> {
     dormant: &'w BTreeSet<String>,
     owner: &'w str,
     within_dormant: bool,
+    gated: &'w mut BTreeMap<String, String>,
+    /// The owner is a member of a set, which the gate cannot name.
+    indexed: bool,
 }
 
 impl Walk<'_> {
@@ -156,15 +169,25 @@ impl Walk<'_> {
                 if looped {
                     return refuse("in a loop");
                 }
+                let mut kept = false;
                 match reached {
                     Some(true) => {
                         self.started.insert(proc.clone());
+                        if !self.indexed {
+                            // Two starters: neither is followed, and the process may step at once.
+                            let owner = match self.gated.get(proc.as_str()) {
+                                Some(was) if was != self.owner => String::new(),
+                                _ => self.owner.to_owned(),
+                            };
+                            self.gated.insert(proc.clone(), owner);
+                            kept = true;
+                        }
                     }
                     Some(false) => {}
                     None => return refuse("under a condition on the state"),
                 }
+                s.source = if kept { site(proc) } else { "start".into() };
                 s.kind = StmtKind::Block(Vec::new());
-                s.source = "start".into();
             }
             StmtKind::If { cond, then, otherwise } => {
                 let known = if starts(then) || otherwise.as_ref().is_some_and(|o| starts(o)) { self.decide(cond) } else { None };

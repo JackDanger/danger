@@ -227,11 +227,12 @@ pub fn generated(
     }
 
     let claimed = crate::scopes::claimed(program, constraints);
+    let held = crate::formal::dormant::held_values(program);
     let lowered_procs = program
         .procs
         .iter()
         .zip(infos)
-        .map(|(proc, info)| process(audit.is_some(), proc, info, symbols, remembers, &points, &claimed))
+        .map(|(proc, info)| process(audit.is_some(), proc, info, symbols, remembers, &points, &claimed, &held))
         .collect::<Result<Vec<_>>>()?;
     let mut steps = Vec::with_capacity(lowered_procs.len());
     let mut stops = Vec::with_capacity(lowered_procs.len());

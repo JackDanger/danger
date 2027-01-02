@@ -64,7 +64,7 @@ pub fn place<'a>(late: &mut Late<'a>, at: &mut Vec<Location<'a>>, lists: &Lists,
             Effect::Send(s) => (s.line, format!("deliver `{}`", s.source.trim().trim_end_matches(';'))),
         };
         let guards = next.map_or(&[][..], Location::holds).iter().cloned().chain(held).collect();
-        at.push(Location { line, text, head: Head::None, boundary: true, cut: false, label: None, guards, arms: Vec::new(), code: vec![Code::Perform(sites[0], left)], term, turns: None, patience: super::PATIENCE, within: Vec::new(), within_for: Vec::new(), restarts: None });
+        at.push(Location { line, text, head: Head::None, boundary: true, cut: false, label: None, guards, arms: Vec::new(), code: vec![Code::Perform(sites[0], left)], term, turns: None, patience: super::PATIENCE, within: Vec::new(), within_for: Vec::new(), restarts: None, decided: None });
     }
     Ok(())
 }
@@ -73,6 +73,11 @@ impl Late<'_> {
     /// The locations that stand for `to` as well, which a process reaches when its effects are done.
     pub fn before(&self, to: u64) -> impl Iterator<Item = u64> + '_ {
         self.lists.iter().filter(move |((at, _), _)| at.is_some_and(|at| at as u64 == to)).map(|(_, k)| *k as u64)
+    }
+
+    /// Each location of a list, and where the process stands once its effects are done (`None`: at its end).
+    pub fn leads(&self) -> impl Iterator<Item = (u64, Option<usize>)> + '_ {
+        self.lists.iter().map(|((to, _), k)| (*k as u64, *to))
     }
 
     /// The locals that keep what the messages need, once their kinds are known.

@@ -1,6 +1,6 @@
 //! Process-body lowering into basic blocks, lock guards, and liveness-tracked step functions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use crate::ast::*;
@@ -38,6 +38,8 @@ struct Block {
     guards: Vec<Guard>,
     code: Vec<String>,
     term: Term,
+    /// The branch of an `if` that the scenario's held params decide (src/formal/dormant.rs, `decide`).
+    decided: Option<bool>,
 }
 
 /// A lock held while a block runs: the guard's name, the lock, and which element of an array.
@@ -98,9 +100,12 @@ struct Lowerer<'a> {
     forgettable: BTreeSet<String>,
     /// Names referenced in any claim, constraint, or cover (never eliminated or zeroed).
     claimed: &'a BTreeSet<String>,
+    /// The params that decide the scenario, at the model's values (src/formal/dormant.rs, `held_values`).
+    held: &'a BTreeMap<String, i128>,
 }
 
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn process(
     audit: bool,
     proc: &Proc,
@@ -109,6 +114,7 @@ pub(super) fn process(
     remembers: (bool, bool),
     points: &Points,
     claimed: &BTreeSet<String>,
+    held: &BTreeMap<String, i128>,
 ) -> Result<(String, Vec<String>, BTreeSet<String>)> {
     let forgettable = crate::scopes::forgettable(&proc.body, claimed);
     let mut lowerer = Lowerer {
@@ -126,6 +132,7 @@ pub(super) fn process(
         audit,
         retry: None,
         remembers,
+        held,
     };
     let entry = lowerer.new_block(proc.line, "start".into(), true);
     let end = lowerer.lower(&proc.body, entry)?;
@@ -243,7 +250,17 @@ pub(super) fn process(
         }
         (name, matched)
     }));
-    for (method, ids) in &methods {
+    let after = after_labels(&lowerer.blocks, entry);
+    for (label, (ids, end)) in &after {
+        let mut pcs: Vec<String> = ids.iter().map(|i| format!("self.pc == {i}")).collect();
+        if *end {
+            pcs.push("self.pc == __DONE".into());
+        }
+        let pcs = if pcs.is_empty() { "false".to_owned() } else { pcs.join(" || ") };
+        writeln!(out, "    pub fn after_{label}(&self) -> bool {{ {pcs} }}").unwrap();
+    }
+    methods.extend(after.keys().map(|label| (format!("after_{label}"), Vec::new())));
+    for (method, ids) in methods.iter().filter(|(m, _)| !m.starts_with("after_")) {
         let pcs = if ids.is_empty() { "false".to_owned() } else { ids.iter().map(|i| format!("self.pc == {i}")).collect::<Vec<_>>().join(" || ") };
         writeln!(out, "    pub fn {method}(&self) -> bool {{ {pcs} }}").unwrap();
     }
@@ -649,6 +666,7 @@ impl Lowerer<'_> {
             guards: self.guards.clone(),
             code: Vec::new(),
             term: Term::Open,
+            decided: None,
         });
         self.blocks.len() - 1
     }
@@ -1117,6 +1135,7 @@ impl Lowerer<'_> {
                     let (t, e, join) = (self.plain(s.line), self.plain(s.line), self.plain(s.line));
                     let cond_text = checked_or_raw(cond);
                     self.blocks[cur].term = Term::Branch(cond_text.clone(), t, e);
+                    self.blocks[cur].decided = crate::formal::dormant::decide(cond, self.held);
                     let resets = self.reset_temporaries(&cond_text, None);
                     self.blocks[t].code.push(resets.clone());
                     self.blocks[e].code.push(resets);
@@ -1445,6 +1464,52 @@ impl Lowerer<'_> {
             StmtKind::Goto(_) => unreachable!("the parser resolves goto"),
         }
     }
+}
+
+/// The blocks, and whether the end, that a path from `from` reaches without passing `avoid`.
+fn reached(blocks: &[Block], from: usize, avoid: &BTreeSet<usize>) -> (BTreeSet<usize>, bool) {
+    let (mut seen, mut end) = (BTreeSet::new(), false);
+    let mut left = vec![Some(from)];
+    while let Some(at) = left.pop() {
+        let Some(at) = at else {
+            end = true;
+            continue;
+        };
+        if avoid.contains(&at) || !seen.insert(at) {
+            continue;
+        }
+        match &blocks[at].term {
+            Term::Goto(to) => left.push(Some(*to)),
+            Term::Branch(_, yes, no) => match blocks[at].decided {
+                Some(true) => left.push(Some(*yes)),
+                Some(false) => left.push(Some(*no)),
+                None => left.extend([Some(*yes), Some(*no)]),
+            },
+            Term::Done => left.push(None),
+            Term::Open => {}
+        }
+    }
+    (seen, end)
+}
+
+/// For each label, the boundaries at it or that every path from the start passes it to reach, and whether
+/// the end is one: what `p.after(LABEL)` reads. The prover reads the same of its places (src/formal/control/steps.rs).
+fn after_labels(blocks: &[Block], entry: usize) -> BTreeMap<String, (Vec<usize>, bool)> {
+    let mut labels: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    for (k, b) in blocks.iter().enumerate() {
+        if let Some(label) = &b.label {
+            labels.entry(label.clone()).or_default().insert(k);
+        }
+    }
+    let (every, end) = reached(blocks, entry, &BTreeSet::new());
+    labels
+        .into_iter()
+        .map(|(name, marks)| {
+            let (without, end_without) = reached(blocks, entry, &marks);
+            let within = every.difference(&without).copied().filter(|k| blocks[*k].boundary).collect();
+            (name, (within, end && !end_without))
+        })
+        .collect()
 }
 
 /// What an audit wrote ahead of a lock's condition, and the condition.

@@ -29,6 +29,10 @@ pub struct Program {
     /// Params that a proof holds at the model's value, since they choose which dormant processes
     /// start (src/formal/dormant.rs). Empty but for a proof.
     pub held: Vec<String>,
+    /// For a proof, each dormant process that a `start` of a single process runs at the model's values, and
+    /// that process: the started one takes its first step only after its starter has run the `start`, whose
+    /// place is kept as an empty block with the source `start NAME` (src/formal/dormant.rs).
+    pub gated: std::collections::BTreeMap<String, String>,
     pub variants: Vec<Variant>,
     pub procs: Vec<Proc>,
     pub invariants: Vec<Invariant>,

@@ -48,12 +48,12 @@ pub fn quantify(tokens: &[Token]) -> Result<Tokens> {
             continue;
         }
         let label = t.is(".")
-            && tokens.get(i + 1).is_some_and(|n| n.is("at"))
+            && tokens.get(i + 1).is_some_and(|n| n.is("at") || n.is("after"))
             && tokens.get(i + 2).is_some_and(|n| n.is("("))
             && tokens.get(i + 3).is_some_and(Token::is_ident)
             && tokens.get(i + 4).is_some_and(|n| n.is(")"));
         if label {
-            out.extend(toks(&format!(".at_{}()", tokens[i + 3].text), t.line));
+            out.extend(toks(&format!(".{}_{}()", tokens[i + 1].text, tokens[i + 3].text), t.line));
             i += 5;
             continue;
         }

@@ -87,6 +87,8 @@ pub struct Location<'a> {
     within_for: Vec<(String, Tokens, Tokens)>,
     /// The head of the `for` over literals that this location starts, whose turns start again here.
     restarts: Option<usize>,
+    /// The branch of an `if` here that the scenario's held params decide (src/formal/dormant.rs, `decide`).
+    decided: Option<bool>,
 }
 
 impl Location<'_> {
@@ -149,6 +151,7 @@ struct Builder<'a> {
     loops: Vec<Loop>,
     late_unlocks: Unlocks,
     late: Late<'a>,
+    held: BTreeMap<String, i128>,
 }
 
 impl<'a> Builder<'a> {
@@ -169,6 +172,7 @@ impl<'a> Builder<'a> {
             within: Vec::new(),
             within_for: Vec::new(),
             restarts: None,
+            decided: None,
         });
         self.at.len() - 1
     }
@@ -269,6 +273,7 @@ impl<'a> Builder<'a> {
                     }
                     let (t, e, join) = (self.plain(s.line), self.plain(s.line), self.plain(s.line));
                     self.at[cur].term = Term::Branch(cond.clone(), t, e);
+                    self.at[cur].decided = crate::formal::dormant::decide(cond, &self.held);
                     let end = self.lower(then, t)?;
                     self.goto(end, join);
                     let end = self.lower(otherwise.as_deref().unwrap_or(&[]), e)?;
@@ -622,6 +627,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
     }
 
     let (mut locations, mut lates) = (Vec::new(), Vec::new());
+    let held = crate::formal::dormant::held_values(program);
     for proc in &program.procs {
         if proc.dormant {
             return refuse(proc.line, format!("the dormant process `{}`: the prover follows a `start` of a single process only in a process that is not dormant, under `if`s on params and literals, in no loop", proc.name));
@@ -637,7 +643,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
             Program { fair: true, .. } => Unlocks::Taken,
             _ => Unlocks::None,
         };
-        let mut b = Builder { late_unlocks, ..Builder::default() };
+        let mut b = Builder { late_unlocks, held: held.clone(), ..Builder::default() };
         let entry = b.add(proc.line, "start", Head::None, true);
         let end = b.lower(&proc.body, entry)?;
         if matches!(b.at[end].term, Term::Open) {
@@ -690,9 +696,22 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
             done: b.at.len() as u64,
             holding,
             inside,
+            gate: None,
+            after: after_labels(&b.at, &b.late),
         });
         locations.push(b.at);
         lates.push(b.late);
+    }
+    for (started, starter) in &program.gated {
+        let (Some(p), Some(k)) = (program.procs.iter().position(|p| p.name == *started), program.procs.iter().position(|p| p.name == *starter)) else { continue };
+        if program.procs[k].index.is_some() || program.procs[p].index.is_some() {
+            continue;
+        }
+        let site = crate::formal::dormant::site(started);
+        let marks: Vec<usize> = locations[k].iter().enumerate().filter(|(_, l)| l.code.iter().any(|c| matches!(c, Code::Stmt(s) if s.source == site && matches!(&s.kind, StmtKind::Block(b) if b.is_empty())))).map(|(n, _)| n).collect();
+        if !marks.is_empty() {
+            world.procs[p].gate = Some((k, past(&locations[k], &lates[k], &marks)));
+        }
     }
     if let Some(most) = setup.most {
         for (proc, set) in program.procs.iter().zip(&world.procs).filter(|(_, set)| set.symbolic) {
@@ -939,6 +958,20 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
                 shape.push(terms.implies(here, inside));
             }
         }
+    }
+    // A started process stands at its first place until its starter has run the `start`: the places it
+    // has then are closed under its steps, so this holds in every state that a run reaches.
+    for slot in &state.slots {
+        let Some((starter, places)) = &world.procs[slot.set].gate else { continue };
+        let Some(other) = state.slots.iter().find(|s| s.set == *starter) else { continue };
+        let first = terms.bv(16, 0);
+        let waits = terms.eq(slot.pc, first);
+        let mut parts = vec![waits];
+        for n in places {
+            let n = terms.bv(16, *n);
+            parts.push(terms.eq(other.pc, n));
+        }
+        shape.push(terms.or(&parts));
     }
     shape.extend(genuine(&world, terms, &state));
     let (mut transitions, mut mirrored, mut stops) = (Vec::new(), Vec::new(), Vec::new());
@@ -1298,6 +1331,69 @@ fn stepped(program: &Program) -> Vec<BTreeSet<String>> {
         found
     };
     program.procs.iter().map(of).collect()
+}
+
+/// Where the step from `l` may go: a location, or the end (`None`).
+fn next(l: &Location<'_>) -> Vec<Option<usize>> {
+    match l.term {
+        Term::Goto(to) => vec![Some(to)],
+        Term::Branch(_, yes, no) => match l.decided {
+            Some(true) => vec![Some(yes)],
+            Some(false) => vec![Some(no)],
+            None => vec![Some(yes), Some(no)],
+        },
+        Term::Done => vec![None],
+        Term::Open => Vec::new(),
+    }
+}
+
+/// The locations, and whether the end, that a path from `from` reaches without passing `avoid`.
+fn reached(all: &[Location<'_>], from: &[Option<usize>], avoid: &BTreeSet<usize>) -> (BTreeSet<usize>, bool) {
+    let (mut seen, mut end) = (BTreeSet::new(), false);
+    let mut left: Vec<Option<usize>> = from.to_vec();
+    while let Some(at) = left.pop() {
+        match at {
+            None => end = true,
+            Some(at) if !avoid.contains(&at) && seen.insert(at) => left.extend(next(&all[at])),
+            Some(_) => {}
+        }
+    }
+    (seen, end)
+}
+
+/// The places of a process that stand for `in_set` of where it is once the effects of a list are done: the
+/// places of the lists whose process goes on at one of those, beside them. `end` is whether the end is one.
+fn with_lists(late: &Late<'_>, mut places: BTreeSet<usize>, end: bool, done: u64) -> Vec<u64> {
+    let lists: Vec<u64> = late.leads().filter(|(_, to)| to.map_or(end, |to| places.contains(&to))).map(|(k, _)| k).collect();
+    places.extend(lists.iter().map(|k| *k as usize));
+    places.into_iter().map(|k| k as u64).chain(end.then_some(done)).collect()
+}
+
+/// The places where a process stands once it has run the code of one of `marks`: where a path from their
+/// steps leads. That is every place after them, whichever branch was taken, so it holds wherever the code ran.
+fn past(all: &[Location<'_>], late: &Late<'_>, marks: &[usize]) -> Vec<u64> {
+    let from: Vec<Option<usize>> = marks.iter().flat_map(|m| next(&all[*m])).collect();
+    let (seen, end) = reached(all, &from, &BTreeSet::new());
+    with_lists(late, seen, end, all.len() as u64)
+}
+
+/// For each label, the places at it or that every path from the start to them passes it at.
+fn after_labels(all: &[Location<'_>], late: &Late<'_>) -> BTreeMap<String, Vec<u64>> {
+    let mut labels: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    for (k, l) in all.iter().enumerate() {
+        if let Some(label) = &l.label {
+            labels.entry(label.clone()).or_default().insert(k);
+        }
+    }
+    let (every, end) = reached(all, &[Some(0)], &BTreeSet::new());
+    labels
+        .into_iter()
+        .map(|(name, marks)| {
+            let (without, end_without) = reached(all, &[Some(0)], &marks);
+            let within: BTreeSet<usize> = every.difference(&without).copied().collect();
+            (name, with_lists(late, within, end && !end_without, all.len() as u64))
+        })
+        .collect()
 }
 
 fn positions(all: &[Location<'_>], labels: &BTreeMap<String, Vec<u64>>) -> Vec<Position> {
@@ -2953,6 +3049,16 @@ impl Run<'_, '_> {
         let location = &self.locations[from];
         e.guards.clone_from(&location.guards);
         let mut when = Vec::new();
+        if from == 0 {
+            if let Some((starter, places)) = &self.world.procs[mover.set].gate {
+                // A started process takes its first step once its starter has run the `start`.
+                if let Some(k) = state.slots.iter().position(|s| s.set == *starter) {
+                    let pc = state.slots[k].pc;
+                    let at: Vec<T> = places.iter().map(|n| { let n = e.terms.bv(16, *n); e.terms.eq(pc, n) }).collect();
+                    when.push(e.terms.or(&at));
+                }
+            }
+        }
         let working = self.enter(&mut e, location)?;
         e.facts.extend(working);
         let arrival = self.head(&mut e, location, &mut when)?;
