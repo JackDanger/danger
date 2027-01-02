@@ -321,8 +321,8 @@ Where one does not hold yet, the gap is a request below.
   In a check of `termination.dg`, 2 s go to questions about the steps before the answer, asked over integers first.
   Tried without gain: more threads than cores; fewer units for the first try over integers; a lower limit for each try to drop a
   fact; asking for a core at once; several small questions as one; another allocator; eight threads in place of four for settling the guesses;
-  looking for the measure of an answer before the claims are proved, which takes the cores from them on eight; starting every way to
-  prove an answer at once, which saves `mpmc_queue.dg` 1.5 s and makes a program whose answer fails take 12% longer. Compare by the units of `DANGER_PROVE_TRACE`
+  looking for the measure of an answer before the claims are proved, which takes the cores from them on eight; to save the facts that a claim was
+  proved with as they are, which saves no time since each is then tried alone; starting every way to prove an answer at once, which saves `mpmc_queue.dg` 1.5 s and makes a program whose answer fails take 12% longer. Compare by the units of `DANGER_PROVE_TRACE`
   first, since times on a busy machine differ by a third. *Done when* finding takes under 10 s and checking under 1 s on an idle machine.
 - **Say the same of a failed proof on a busy machine.** `prove --fresh` of `postgres_deadlock.dg` mostly says that `grant_mask_mirror`
   is not inductive across a step, and in one of six runs, beside two others, that a count could not be read. The verdict is the

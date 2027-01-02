@@ -355,6 +355,8 @@ const OWN: &str = "own";
 const MOST: u64 = 300_000;
 /// The most work on what a question rests on, which is asked of few and saves much.
 const CORE: u64 = 10_000_000;
+/// The same where z3 is asked next. What takes longer than this seldom ends, and z3 mostly has it in a third of the time.
+const RESTS: u64 = 3_000_000;
 const SCALE: u64 = 50;
 /// What it may take to try a model of the integers on the words.
 const TRIAL: u64 = 300_000;
@@ -1112,7 +1114,7 @@ impl Solver {
         if self.off {
             return Ok(Err(None));
         }
-        let most = if glance { 0 } else { scale(CORE) };
+        let most = if glance { 0 } else { scale(RESTS) };
         let found = self.own.rests(&self.script, choices, (most, most.min(scale(MOST))));
         meter.charge(self.own.work() / SCALE)?;
         Ok(found.map(|rests| (rests.few, rests.given)))
