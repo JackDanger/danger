@@ -520,9 +520,11 @@ impl Search<'_, '_> {
             for stop in system.stops.iter().filter(|s| s.slot == slot) {
                 let location = &system.locations[set][stop.from];
                 if let Some((defers, timeout)) = location.receive() {
-                    let ready = self.receive_able(slot, defers, timeout, location.line);
-                    let parts: Vec<T> = stop.here.iter().copied().chain([ready]).collect();
-                    any.push(self.terms.and(&parts));
+                    if system.transitions.iter().any(|t| t.slot == slot && t.from == stop.from) {
+                        let ready = self.receive_able(slot, defers, timeout, location.line);
+                        let parts: Vec<T> = stop.here.iter().copied().chain([ready]).collect();
+                        any.push(self.terms.and(&parts));
+                    }
                 } else if self.terms.constants(&[stop.enabled]).iter().all(|t| mine.contains(t)) {
                     let parts: Vec<T> = stop.here.iter().copied().chain([stop.enabled]).collect();
                     any.push(self.terms.and(&parts));
@@ -2303,7 +2305,10 @@ impl Search<'_, '_> {
                 keys.entry(super::super::mail::group(choice.family)).or_default().push(choice.key.clone());
             }
             given.extend(self.around(&system.state, mover, known, &roots, overflow, &mut keys)?);
-            given.extend(self.around(&step.next, None, known, &roots, overflow, &mut keys)?);
+            self.mail_wraps = !step.room.is_empty();
+            let g2 = self.around(&step.next, None, known, &roots, overflow, &mut keys);
+            self.mail_wraps = false;
+            given.extend(g2?);
             let mut z3 = self.solver()?;
             let lost = self.unproved(&mut z3, &given, &[(0, p_next)], 0);
             self.solvers.lock().unwrap().push(z3);
@@ -2502,6 +2507,15 @@ impl Search<'_, '_> {
             .collect();
         let mine = |t: &&Transition| system.world.me.as_ref().is_some_and(|(me, _)| slots[t.slot].index == *me);
         let steps: Vec<&Transition> = system.transitions.iter().chain(system.mirrored.iter().filter(mine)).collect();
+        if steps.is_empty() && !recv_helpers.is_empty() {
+            return Ok(Falls::Lost {
+                why: "no transition from receive helper".into(),
+                from: None,
+                levels: Vec::new(),
+                helpers: Vec::new(),
+                recv_helpers: (0..recv_helpers.len()).collect(),
+            });
+        }
         let mut asks: Vec<Ask> = Vec::new();
         for (nth, &step) in steps.iter().enumerate() {
             let after = leaves(&state, &view(&self.terms, &step.next), &step.next);
@@ -2554,6 +2568,8 @@ impl Search<'_, '_> {
                     let after_partial = e_after.partial;
                     let after_has_facts = !e_after.facts.is_empty();
                     let after_sites = e_after.sites;
+                    let after_risks = e_after.risks;
+                    let after_assumed = e_after.assumed;
                     for (fam, key) in e_after.msg_keys {
                         keys.entry(super::super::mail::group(fam)).or_default().push(key);
                     }
@@ -2577,15 +2593,21 @@ impl Search<'_, '_> {
                     let before_partial = e_before.partial;
                     let before_has_facts = !e_before.facts.is_empty();
                     let before_sites = e_before.sites;
+                    let before_risks = e_before.risks;
+                    let before_assumed = e_before.assumed;
                     if after_drawn
                         || before_drawn
                         || after_partial
                         || before_partial
                         || after_has_facts
                         || before_has_facts
+                        || self.terms.as_bool(after_assumed) != Some(true)
+                        || self.terms.as_bool(before_assumed) != Some(true)
                         || after_sites
                             .iter()
                             .chain(&before_sites)
+                            .chain(&after_risks)
+                            .chain(&before_risks)
                             .any(|s| s.kind != Kind::Overflow && self.terms.as_bool(s.when) != Some(false))
                     {
                         return Ok(Falls::Lost { why: "clean predicate evaluation may fail or draw".into(), from: None, levels: vec![n], helpers: Vec::new(), recv_helpers: Vec::new() });

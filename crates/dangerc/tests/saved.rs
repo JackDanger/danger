@@ -1403,3 +1403,35 @@ fn a_file_says_which_params_a_liveness_proof_holds() {
     let (code, text) = dir_drop.run("prove", &["--check"]);
     assert!(code != 0, "expected stale when held param is dropped: {text}");
 }
+
+#[test]
+fn open_unless_checks_cert_params_directly_even_when_held() {
+    let model = "\
+param P: bool = true;
+param Q: u64 = 2;
+shared x: bool = false;
+shared y: u64 = 1;
+proc w {
+    if P {
+        store x = true;
+    }
+    let v = load y;
+    store y = (v + 1) % Q;
+}
+invariant q_low: y < 2;
+property live: always eventually (x || !P);";
+    let dir = Dir::new("unless-held-bypass", model);
+    dir.write(
+        "m.proof",
+        "proof q_low {\n    hold P;\n    hold Q;\n}\nproof live {\n    open unless P, Q;\n}\n",
+    );
+    let (code, text) = dir.run("prove", &["--check"]);
+    assert_eq!(code, 0, "matching held params should pass --check: {text}");
+    dir.write(
+        "m.proof",
+        "proof q_low {\n    hold P;\n    hold Q;\n}\nproof live {\n    open unless Q;\n}\n",
+    );
+    let (code, text) = dir.run("prove", &["--check"]);
+    assert_ne!(code, 0, "dropping held param `P` while `Q` is in seeds.held must be rejected: {text}");
+    assert!(text.contains("no longer matches what was proved"), "{text}");
+}

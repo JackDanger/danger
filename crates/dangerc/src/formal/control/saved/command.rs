@@ -1233,7 +1233,6 @@ fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
     if let Some(first) = open.iter().find(|o| asked_names.contains(&o.claim.as_str())) {
         return stale(format!("{} leaves `{}` open: {}", file.display(), first.claim, first.why), report.findings);
     }
-    let seeds_held: BTreeSet<&str> = seeds.held.iter().map(String::as_str).collect();
     for (prop, saved_unless) in &seeds.open {
         if !promised(prop) && !BUILT_IN.contains(&prop.as_str()) {
             return stale(format!("{} has an entry for `{prop}`, which the program does not state", file.display()), report.findings);
@@ -1244,15 +1243,17 @@ fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
         if let Some(bad) = saved_unless.iter().find(|h| !job.program.params.iter().any(|p| p.name == **h)) {
             return stale(format!("{} holds unknown parameter `{bad}` for `{prop}`", file.display()), report.findings);
         }
-        let proved = report.findings.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == *prop));
-        if !proved {
+        let Some(cert) = report.findings.iter().find_map(|f| f.certificate.as_ref().filter(|c| c.invariant == *prop)) else {
             return stale(format!("{} says `{prop}` holds unless {} are free, but `{prop}` is no longer proved", file.display(), listed(saved_unless)), report.findings);
-        }
+        };
         let saved_set: BTreeSet<&str> = saved_unless.iter().map(String::as_str).collect();
-        let expects_open = saved_unless.iter().any(|p| !seeds_held.contains(p.as_str()));
-        let now_set = report.open.get(prop).map(|v| v.iter().map(String::as_str).collect::<BTreeSet<_>>());
-        let matches = if expects_open { now_set.as_ref() == Some(&saved_set) } else { now_set.is_none() || now_set.as_ref() == Some(&saved_set) };
-        if !matches {
+        let cert_held: BTreeSet<&str> = cert
+            .params
+            .iter()
+            .filter(|(_, scope)| matches!(scope, super::super::ParamScope::Only(_)))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if saved_set != cert_held {
             return stale(format!("{} says `{prop}` holds with {} held, which no longer matches what was proved", file.display(), listed(saved_unless)), report.findings);
         }
     }

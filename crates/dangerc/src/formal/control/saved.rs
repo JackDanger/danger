@@ -272,7 +272,7 @@ impl Book {
                     [word, name] if word.is("given") && name.is(CONSTRAINT) => block.bounded = true,
                     [word, name] if word.is("given") && name.is_ident() => block.given.push(name.text.clone()),
                     [word] if word.is("open") => block.open = Some(Vec::new()),
-                    [word, unless, held @ ..] if word.is("open") && unless.is("unless") && held.iter().step_by(2).all(Token::is_ident) && held.iter().skip(1).step_by(2).all(|t| t.is(",")) => {
+                    [word, unless, held @ ..] if word.is("open") && unless.is("unless") && !held.is_empty() && held.len() % 2 == 1 && held.iter().step_by(2).all(Token::is_ident) && held.iter().skip(1).step_by(2).all(|t| t.is(",")) => {
                         block.open = Some(held.iter().step_by(2).map(|t| t.text.clone()).collect());
                     }
                     [word, ..] if word.is("fact") && count == MOST_FACTS => {

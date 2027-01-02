@@ -176,4 +176,32 @@ mod big_tests {
         assert_eq!(out2[0], "unsat");
         assert_eq!(out2[1], "(b_one b_two)", "expected minimal BV core, got {}", out2[1]);
     }
+
+    #[test]
+    fn online_lia_respects_zero_remaining_rlimit() {
+        use super::solver::Session;
+        let script = r#"
+(set-option :rlimit 5)
+(declare-const x Int)
+(declare-const y Int)
+(declare-const b Bool)
+(assert (or b (> (+ x y) 10)))
+(assert (or (not b) (< (+ x (* 2 y)) 3)))
+(assert (= (- x y) 4))
+(assert (>= x 0))
+(assert (>= y 0))
+(check-sat)
+"#;
+        let mut s = Session::new();
+        let out = s.eval_script(script).unwrap();
+        assert_eq!(out[0], "unknown", "expected unknown under tiny rlimit, got {:?}", out);
+    }
+
+    #[test]
+    fn lia_rebuild_from_orig_preserves_bloated_when_empty() {
+        let mut lia = super::lia::LiaSolver::new();
+        lia.bloated = true;
+        lia.reset_bounds();
+        assert!(lia.bloated, "reset_bounds must not clear bloated when orig_rows is empty");
+    }
 }

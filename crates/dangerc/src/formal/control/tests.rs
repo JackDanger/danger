@@ -4833,6 +4833,23 @@ invariant always_ok: ok;";
                 panic!("room() constraint is not a compound implication: {:?}", terms.name_of(r));
             };
             assert!(op == "=>" || op == "or", "room() constraint lacks path guard: {op} ({args:?})");
+            let cond_consts: Vec<_> = terms.constants(&[args[0]]).into_iter().filter_map(|c| terms.name_of(c)).collect();
+            let full_text = terms.text(args[0]);
+            assert!(
+                full_text.contains("cond") || cond_consts.iter().any(|n| n.contains("cond")),
+                "room() path guard antecedent does not reference cond: {full_text} ({cond_consts:?})"
+            );
         }
     }
+}
+
+#[test]
+fn open_unless_rejects_empty_and_trailing_comma() {
+    let empty = super::saved::Book::parse("proof live {\n    open unless ;\n}\n");
+    assert!(!empty.problems.is_empty(), "expected parse error for `open unless ;`, got {empty:?}");
+    let trailing = super::saved::Book::parse("proof live {\n    open unless N,;\n}\n");
+    assert!(!trailing.problems.is_empty(), "expected parse error for `open unless N,;`, got {trailing:?}");
+    let valid = super::saved::Book::parse("proof live {\n    open unless N, M;\n}\n");
+    assert!(valid.problems.is_empty(), "unexpected error for valid `open unless`: {valid:?}");
+    assert_eq!(valid.blocks[0].open, Some(vec!["N".to_owned(), "M".to_owned()]));
 }
