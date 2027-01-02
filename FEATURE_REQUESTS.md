@@ -368,10 +368,18 @@ Where one does not hold yet, the gap is a request below.
 
 - **Components beyond one level of scalar words.** `component` (docs/formal-induction.md#components)
   proves a proc set once with `assume`/`guarantee` and uses it by a summary, but only for `shared` scalar
-  words: locks, channels, cells and arrays can't cross the boundary, a component file may not use another
-  component, and only safety carries over (the summary is `unfair`, so liveness and `deadlock` are not
-  judged through it). Done when a lock or an array can be owned, components nest, and a `guarantee` can
-  promise progress (`leads_to`) that the larger model's liveness claims may use.
+  words: locks, channels, cells and arrays can't cross the boundary, and a component file may not use another
+  component. Done when a lock or an array can be owned and components nest.
+- **Liveness through a component: what is left.** `guarantee NAME: P leads_to Q;` is checked in the
+  component's file and taken of every run where it is used, by `danger check`, `test` and `audit`
+  (docs/formal-induction.md#liveness-through-a-component). Still open: (1) `danger prove` of the larger
+  model does not rest on it, so a `leads_to` there that needs the component to move stays "not settled
+  here" and only `check` settles it; (2) no `assume P leads_to Q` of the environment, so a component that
+  needs the rest to make progress cannot say so; (3) no `within K` on such a guarantee, since the summary's
+  steps are not the component's; (4) a run whose stem passes `P` and whose loop passes neither `P` nor `Q`
+  breaks the promise, yet the search still judges claims on it, so a claim may be reported broken by a run
+  the real system never takes (a false alarm, never a wrong pass). Done when prove's measure search takes
+  the promises, an `assume` may be about whole runs, and the search leaves out (4).
 - **Pool jobs count in a lane's accounting: what is left.** The pool's accounting is now proved with the
   model (`POOL_busy_counted`, `POOL_queue_fits`, docs/host.md#thread-pools), and `*lanes <= LANES` proves for
   every `T` and `LANES` when jobs take the lanes (`tests/fixtures/host_exec/pool_lanes.dg`). Still open:

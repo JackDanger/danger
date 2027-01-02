@@ -988,10 +988,38 @@ holds of the real system.
 
 **What does not carry over.**
 
-- **Liveness.** The summary is `unfair` and may stop, so a `leads_to` that needs the component to move is
-  not proved, and `deadlock` may be reported where the real component would go on.
+- **Liveness, except what a guarantee promises.** The summary is `unfair` and may stop, so a `leads_to`
+  that needs the component to move passes only through a `leads_to` guarantee, and `deadlock` may be
+  reported where the real component would go on without having promised to.
 - **A component's locks, channels and cells.** Only `shared` scalar words cross the boundary.
 - **Nesting.** A component file may not itself use another component.
+
+### Liveness through a component
+
+A guarantee may promise progress: `guarantee closes: epoch >= 1 leads_to state >= 4;`, with `P` and `Q` over
+the words at the boundary only, no `old` and no `within`. In its own file it is a `property`, checked for every
+run of the most general environment, which is `unfair` and may stop. Where the component is used it becomes
+`__dgc_rely_gate_closes`, which the search takes of every run and never reports:
+
+- a fair loop through states where `P` holds somewhere and `Q` nowhere is no run of the real system. The
+  search takes those `P` states out of it and looks again, as it does for a starved strong action;
+- a run that stops for good where `P` holds and `Q` does not is none either, and no `deadlock` is reported
+  in such a state.
+
+So `property closed: bumper.done() leads_to state >= 4;` in `examples/gate_system.dg` passes through the
+summary alone, and fails with the guarantee deleted. `danger check` and `danger test` of the larger model
+first run `danger check` of the component's file and refuse, exit 3, unless it passes there, at that file's
+model values. `danger audit` takes the promises too. `danger prove` does not rest on them: a `leads_to` of the
+larger model that needs the component to move is left to `danger check`.
+
+**Why it is sound.** A run of the real system keeps the promise, since the component's file checked it for
+every environment. With the component's steps replaced by the summary's it is a fair run of the larger
+model, as the summary owes no step, and it still keeps the promise, since `P` and `Q` see only the boundary.
+So a claim that holds of the fair runs that keep every promise holds of the real system
+(`judged_on_kept_runs` in [proofs/src/Components.antt](../proofs/src/Components.antt)). A loop inside a set
+of states with no `Q` state keeps the promise only if it passes no `P` state (`a_kept_loop_passes_no_trigger`),
+so taking the `P` states out loses no run that keeps it. A run whose stem passes `P` and whose loop passes
+neither is judged still: that may cost a false alarm, never a wrong pass.
 
 ## Saved facts
 

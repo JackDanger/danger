@@ -1931,7 +1931,7 @@ fn escapes(graph: &Graph, p: &Flags, q: &Flags, fair: u64, outside: &dyn Fn(usiz
     }
     let pending = graph.pending(p, q, None).map_err(text)?;
     for id in 0..graph.len() {
-        if pending.get(id) && !outside(id) && graph.row(id).map_err(text)?.permits_stutter(fair) {
+        if pending.get(id) && !outside(id) && graph.stops(id, fair).map_err(text)? {
             return Ok(Some(id));
         }
     }
@@ -1950,7 +1950,7 @@ fn late(graph: &Graph, p: &Flags, q: &Flags, within: Option<usize>) -> Result<Op
 fn leaves(graph: &Graph, p: &Flags, fair: u64, outside: &dyn Fn(usize) -> bool) -> Result<Option<usize>, String> {
     let text = |e: std::io::Error| e.to_string();
     for id in 0..graph.len() {
-        if !p.get(id) && !outside(id) && graph.row(id).map_err(text)?.permits_stutter(fair) {
+        if !p.get(id) && !outside(id) && graph.stops(id, fair).map_err(text)? {
             return Ok(Some(id));
         }
     }
@@ -2023,8 +2023,16 @@ impl<M: Audited> Ran<'_, M> {
         let mut sides = self.search.sides();
         let mut next = || sides.next().expect("each claim has its sides");
         let mut triggered: HashMap<&str, bool> = HashMap::new();
-        for property in &claims.leads_to {
-            let (p, q) = (next()?, next()?);
+        let pairs = claims.leads_to.iter().map(|_| Ok((next()?, next()?))).collect::<Result<Vec<_>, String>>()?;
+        for (property, (p, q)) in claims.leads_to.iter().zip(&pairs) {
+            if super::relied(&property.name) {
+                self.graph.assume(p.clone(), q.clone());
+            }
+        }
+        for (property, (p, q)) in claims.leads_to.iter().zip(pairs) {
+            if super::relied(&property.name) {
+                continue;
+            }
             let broken = match escapes(self.graph, &p, &q, fair, &outside)? {
                 None => late(self.graph, &p, &q, property.within)?,
                 found => found,
@@ -2357,8 +2365,16 @@ fn progress<M: Audited>(original: &Original<M::State>, compares: bool) -> Result
     let mut next = sides.iter().map(|side| side.as_ref().map_err(String::clone));
     let mut next = || next.next().expect("each claim has its sides");
     let mut triggered: HashMap<&str, bool> = HashMap::new();
-    for property in &claims.leads_to {
-        let (p, q) = (next()?, next()?);
+    let pairs = claims.leads_to.iter().map(|_| Ok((next()?, next()?))).collect::<Result<Vec<_>, String>>()?;
+    for (property, (p, q)) in claims.leads_to.iter().zip(&pairs) {
+        if super::relied(&property.name) {
+            graph.assume(Flags::clone(p), Flags::clone(q));
+        }
+    }
+    for (property, (p, q)) in claims.leads_to.iter().zip(pairs) {
+        if super::relied(&property.name) {
+            continue;
+        }
         if escapes(&graph, p, q, fair, &outside)?.is_some() || late(&graph, p, q, property.within)?.is_some() {
             return Ok(Err(Stop::Broken(property.name.clone())));
         }

@@ -465,6 +465,9 @@ pub(super) struct Graph {
     disk: Option<File>,
     index: Vec<(u64, usize)>,
     cache: RefCell<Cache>,
+    // What a used component promises of every real run: each `p` state is followed by a `q` state.
+    // A run that breaks one is no run of the real system, so no claim is judged on it.
+    assumed: RefCell<Vec<(Flags, Flags)>>,
 }
 
 impl Graph {
@@ -481,12 +484,35 @@ impl Graph {
             disk: self.disk.as_ref().map(File::try_clone).transpose()?,
             index: self.index.clone(),
             cache: RefCell::new(Cache { most, ..Cache::default() }),
+            assumed: self.assumed.clone(),
             ..Self::default()
         })
     }
 
     pub fn len(&self) -> usize {
         self.count
+    }
+
+    /// Takes every run to reach a `q` state after each `p` state: a component's `leads_to`
+    /// guarantee, proved in its own file (docs/formal-induction.md#liveness-through-a-component).
+    pub fn assume(&self, p: Flags, q: Flags) {
+        self.assumed.borrow_mut().push((p, q));
+    }
+
+    /// The `leads_to` guarantees taken of every run, as `(p, q)`.
+    pub fn assumed(&self) -> std::cell::Ref<'_, Vec<(Flags, Flags)>> {
+        self.assumed.borrow()
+    }
+
+    /// No run of the real system stops in this state: a component has promised to move on from it.
+    pub fn excused(&self, id: usize) -> bool {
+        self.assumed.borrow().iter().any(|(p, q)| p.get(id) && !q.get(id))
+    }
+
+    /// A fair run may stop in this state: no fair process is enabled, and no component has promised
+    /// to move on from it.
+    pub fn stops(&self, id: usize, fair: u64) -> io::Result<bool> {
+        Ok(!self.excused(id) && self.row(id)?.permits_stutter(fair))
     }
 
     /// Reachable from a trigger without passing through the goal. Stream
@@ -1046,6 +1072,30 @@ mod tests {
         assert_eq!(members, [1, 4, 5, 6].into_iter().collect());
         let steps = super::super::fair_cycle(&graph, 1, &members, 1).unwrap();
         assert_eq!(steps, [(4, 0), (5, 0), (6, 0), (1, 0)]);
+    }
+
+    #[test]
+    fn a_loop_that_breaks_a_promise_is_no_fair_run_and_a_state_promised_to_move_is_no_stop() {
+        let flags = |on: &[usize]| {
+            let mut f = Flags::default();
+            (0..4).for_each(|id| f.push(on.contains(&id)));
+            f
+        };
+        let rows = vec![vec![edge(1, 0)], vec![edge(2, 0)], vec![edge(1, 0), edge(3, 0)], vec![]];
+        let graph = graph_of(&rows);
+        assert!(graph.fair_component(1, &|_| true, None).unwrap().is_some());
+        assert!(graph.stops(3, 1).unwrap());
+        // 1 is promised to be followed by 0 or 3: the loop 1, 2 never comes to either.
+        graph.assume(flags(&[1]), flags(&[0, 3]));
+        assert!(graph.fair_component(1, &|_| true, None).unwrap().is_none());
+        assert!(graph.stops(3, 1).unwrap());
+        // Promised to be followed by 2, which the loop passes: it stays, and the loop shown passes 2.
+        let graph = graph_of(&rows);
+        graph.assume(flags(&[1, 3]), flags(&[2]));
+        let (_, members) = graph.fair_component(1, &|_| true, None).unwrap().unwrap();
+        assert_eq!(members, [1, 2].into_iter().collect());
+        assert!(super::super::fair_cycle(&graph, 1, &members, 1).unwrap().iter().any(|&(s, _)| s == 2));
+        assert!(!graph.stops(3, 1).unwrap());
     }
 
     #[test]

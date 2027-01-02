@@ -37,6 +37,9 @@ pub struct Program {
     /// assumptions, proved first in declaration order.
     pub lemmas: Vec<Invariant>,
     pub properties: Vec<Property>,
+    /// The `leads_to` guarantees of the components the file uses, named `__dgc_rely_COMPONENT_NAME`
+    /// (src/component.rs): the search takes them of every run, and no command checks, proves or lists them.
+    pub relied: Vec<Property>,
     /// `property NAME: W overtaken by E at most Y until D;`, lowered to the aux words of [`Overtake`] and
     /// the invariant `NAME`, which the explorer checks and the prover proves as any other.
     pub overtakes: Vec<Overtake>,

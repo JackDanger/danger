@@ -580,6 +580,7 @@ pub(super) fn model_impl(
     }
     out.push_str("        ]\n    }\n\n    fn properties() -> Vec<__LeadsTo<__State>> {\n        let mut all = Vec::new();\n");
     out.push_str(&properties_code(&program.properties, &crate::vacuity::fixed_names(program), &view, "__State"));
+    out.push_str(&properties_code(&program.relied, &crate::vacuity::fixed_names(program), &view, "__State"));
     for m in &program.monitors {
         if m.states.iter().any(|s| s.hot) {
             writeln!(

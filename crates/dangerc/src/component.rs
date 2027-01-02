@@ -26,11 +26,12 @@
 //! model may write an owned word. The words it reads are the larger model's, with the component's type
 //! and initial value.
 //!
-//! Only safety carries over: an `invariant` or `transition` proved of the larger model holds of every
-//! run of the real system, once the component's own claims are proved and `gate_assume_*` are proved
-//! here (proofs/src/Components.antt, `every_run_keeps_both`). The summary is `unfair` and may stop, so a
-//! liveness claim that needs the component to move does not pass, and `deadlock` may be reported where
-//! the real component would have moved on.
+//! An `invariant` or `transition` proved of the larger model holds of every run of the real system,
+//! once the component's own claims are proved and `gate_assume_*` are proved here
+//! (proofs/src/Components.antt, `every_run_keeps_both`). The summary is `unfair` and may stop, so only
+//! a `guarantee NAME: P leads_to Q;` carries liveness over: a `property` in its own file, and
+//! `__dgc_rely_gate_NAME` where it is used, which the search takes of every run rather than checks
+//! (danger_rt::check::RELIED; docs/formal-induction.md#liveness-through-a-component).
 
 use std::path::{Path, PathBuf};
 
@@ -55,6 +56,17 @@ struct Rule {
     name: String,
     expr: Tokens,
 }
+
+impl Rule {
+    /// `guarantee NAME: P leads_to Q;`: a promise about whole runs, not about one step.
+    fn leads(&self) -> bool {
+        self.expr.iter().any(|t| t.is("leads_to"))
+    }
+}
+
+/// The name of a component's `leads_to` guarantee where a larger model uses it, which its search
+/// takes of every run and does not check (danger_rt::check::RELIED).
+pub const RELIED: &str = "__dgc_rely_";
 
 #[derive(Debug, Clone, Default)]
 struct Component {
@@ -171,6 +183,14 @@ fn block(tokens: &[Token], name: &str, open: usize, line: u32) -> Result<(Compon
                     return Err(Error::at(at, format!("write `{word} {}: EXPR;`", rule.text)));
                 }
                 let rule = Rule { name: rule.text.clone(), expr: part[3..].to_vec() };
+                if rule.leads() {
+                    if word == "assume" {
+                        return Err(Error::at(at, format!("`assume {}` is about whole runs: an `assume` of component `{name}` says what one step of the rest keeps", rule.name)));
+                    }
+                    if let Some(t) = rule.expr.iter().find(|t| t.is("old") || t.is("within")) {
+                        return Err(Error::at(at, format!("`guarantee {}` is a `leads_to`, which says no `{}`: write `P leads_to Q` of the words at the boundary", rule.name, t.text)));
+                    }
+                }
                 if word == "assume" { c.assumes.push(rule) } else { c.guarantees.push(rule) }
             }
             _ => return Err(Error::at(at, format!("`component {name}` holds `owns`, `reads`, `assume` and `guarantee` lines"))),
@@ -466,8 +486,17 @@ fn own(c: &Component, tokens: &[Token]) -> Result<String> {
         out.push_str(&domain_claim(&format!("{}_domain_{}", c.name, w.name), w, &ty(w)?.ty).unwrap_or_default());
     }
     let unchanged: Vec<String> = c.owns.iter().map(|w| Ok(format!("{}(old({}), {})", same(&ty(w)?.ty), w.name, w.name))).collect::<Result<_>>()?;
+    let names: Vec<String> = procs(tokens).into_iter().map(|(n, _)| n).collect();
     for rule in &c.guarantees {
-        out.push_str(&format!("transition {}: ({}) || ({});\n", rule.name, unchanged.join(" && "), text(&rule.expr)));
+        if rule.leads() {
+            if let Some(t) = rule.expr.iter().find(|t| t.is_ident() && names.contains(&t.text)) {
+                return Err(Error::at(t.line, format!("`guarantee {}` names `{}`: a guarantee says only what the words at the boundary show", rule.name, t.text)));
+            }
+            // Proved as any property here: for every run of the most general environment, which is unfair.
+            out.push_str(&format!("property {}: {};\n", rule.name, text(&rule.expr)));
+        } else {
+            out.push_str(&format!("transition {}: ({}) || ({});\n", rule.name, unchanged.join(" && "), text(&rule.expr)));
+        }
     }
     out.push_str(&same_fns(&types));
     Ok(out)
@@ -534,7 +563,7 @@ fn used(name: &str, path: &str, line: u32, tokens: &[Token], file: &Path) -> Res
         // writes in between makes the summary take more steps than the component, never fewer. The
         // guard is judged in the step that writes, so a proof needs no fact about where it stands.
         let mut others: Vec<&str> = Vec::new();
-        for rule in &c.guarantees {
+        for rule in c.guarantees.iter().filter(|r| !r.leads()) {
             for n in named(&rule.expr, &boundary) {
                 if n != w.name && !others.contains(&n) {
                     others.push(n);
@@ -548,7 +577,7 @@ fn used(name: &str, path: &str, line: u32, tokens: &[Token], file: &Path) -> Res
         }
         let here = |n: &str| if n == w.name { Some("__dgc_c".to_owned()) } else { others.contains(&n).then(|| format!("__dgc_o_{n}")) };
         let next = |n: &str| if n == w.name { Some("__dgc_n".to_owned()) } else { others.contains(&n).then(|| format!("__dgc_o_{n}")) };
-        let guards: Vec<String> = c.guarantees.iter().map(|rule| format!("({})", substituted(&rule.expr, &here, &next))).collect();
+        let guards: Vec<String> = c.guarantees.iter().filter(|r| !r.leads()).map(|rule| format!("({})", substituted(&rule.expr, &here, &next))).collect();
         let guard = if guards.is_empty() { "true".to_owned() } else { guards.join(" && ") };
         out.push_str(&format!(
             "#[model] proc __dgc_{name}_{} unfair {{ loop {{ choose {{ step => {{ let __dgc_c: {} = load {}; {loads}if {nonempty} {{ {draw} let _ = cas {}: __dgc_c => (if {guard} {{ __dgc_n }} else {{ __dgc_c }}); }} }} stop => {{ break; }} }} }} }}\n",
@@ -560,8 +589,13 @@ fn used(name: &str, path: &str, line: u32, tokens: &[Token], file: &Path) -> Res
     }
     // A guarantee about one state is an invariant of the summary, which this file proves again as a
     // lemma: the summary keeps it, and no other process here writes what the component owns.
-    for rule in c.guarantees.iter().filter(|r| !r.expr.iter().any(|t| t.is("old"))) {
+    for rule in c.guarantees.iter().filter(|r| !r.leads() && !r.expr.iter().any(|t| t.is("old"))) {
         out.push_str(&format!("lemma {name}_{}: {};\n", rule.name, text(&rule.expr)));
+    }
+    // A promise about whole runs, proved in the component's own file: every run here is taken to keep
+    // it, so a run in which the summary stops short of it is no run of the real system.
+    for rule in c.guarantees.iter().filter(|r| r.leads()) {
+        out.push_str(&format!("property {RELIED}{name}_{}: {};\n", rule.name, text(&rule.expr)));
     }
     for w in &c.reads {
         let d = word(w)?;
@@ -581,6 +615,10 @@ fn used(name: &str, path: &str, line: u32, tokens: &[Token], file: &Path) -> Res
 /// The tokens of `file` with each component written out: in its own file, with its environment and
 /// its guarantees as claims; where it is used, with its summary and its assumptions as claims.
 pub fn resolve(tokens: Tokens, file: &Path) -> Result<Tokens> {
+    // What the expansion writes is trusted as written: a `__dgc_rely_` property is taken, not checked.
+    if let Some(t) = tokens.iter().find(|t| t.is_ident() && t.text.starts_with(GENERATED)) {
+        return Err(Error::at(t.line, format!("`{}`: names starting with `__` are reserved for the compiler", t.text)));
+    }
     if !tokens.iter().any(|t| t.is("component")) {
         return Ok(tokens);
     }
@@ -616,6 +654,111 @@ pub fn resolve(tokens: Tokens, file: &Path) -> Result<Tokens> {
         out.extend(lexed(&generated, line)?);
     }
     Ok(out)
+}
+
+/// Set once the `leads_to` guarantees of the components a file uses are checked, for the runs of
+/// danger that this one starts.
+const HELD: &str = "DANGER_COMPONENTS_HELD";
+
+/// Each `param NAME: T = VALUE;` of a file with the value its checks run at: the one its `model { .. }`
+/// gives, or else its own. A `-D` setting reaches every file alike, so it is left to them.
+fn values(tokens: &[Token]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let value = |from: usize| (from..tokens.len()).find(|&j| tokens[j].is(";") || tokens[j].is("}")).map(|end| text(&tokens[from..end]));
+    let mut depth = 0i32;
+    for (k, t) in tokens.iter().enumerate() {
+        if depth == 0 && t.is("param") && tokens.get(k + 1).is_some_and(Token::is_ident) {
+            if let Some(eq) = (k..tokens.len()).take_while(|&j| !tokens[j].is(";")).find(|&j| tokens[j].is("=")) {
+                if let Some(v) = value(eq + 1) {
+                    out.push((tokens[k + 1].text.clone(), v));
+                }
+            }
+        }
+        if depth == 0 && t.is("model") && tokens.get(k + 1).is_some_and(|o| o.is("{")) {
+            let end = closed(tokens, k + 1).unwrap_or(tokens.len());
+            let mut j = k + 2;
+            while j + 2 < end {
+                if tokens[j].is_ident() && tokens[j + 1].is("=") && (tokens[j - 1].is("{") || tokens[j - 1].is(";")) {
+                    if let (Some(v), Some(slot)) = (value(j + 2), out.iter_mut().find(|(n, _)| *n == tokens[j].text)) {
+                        slot.1 = v;
+                    }
+                }
+                j += 1;
+            }
+        }
+        match t.text.as_str() {
+            "{" | "(" | "[" if t.kind == Kind::Punct => depth += 1,
+            "}" | ")" | "]" if t.kind == Kind::Punct => depth -= 1,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Before `danger check FILE.dg` or `danger test FILE.dg`: each component that the file uses with a
+/// `leads_to` guarantee must pass `danger check` in its own file, since the search takes that guarantee
+/// of every run. Gives the exit code of a refusal, or none.
+pub(crate) fn refused_checks(args: &[String]) -> Option<std::process::ExitCode> {
+    if !matches!(args.first().map(String::as_str), Some("check" | "test")) || std::env::var_os(HELD).is_some() {
+        return None;
+    }
+    if args.iter().take_while(|a| *a != "--").any(|a| matches!(a.as_str(), "-h" | "--help" | "--no-liveness")) {
+        return None;
+    }
+    let json = args.iter().any(|a| a == "--json" || a == "--brief");
+    let file = args.iter().skip(1).take_while(|a| *a != "--").find(|a| a.ends_with(".dg")).map(PathBuf::from)?;
+    let text = std::fs::read_to_string(&file).ok()?;
+    if !text.contains("component") {
+        return None;
+    }
+    let tokens = lex(&text).ok()?;
+    let (_, used) = found(&tokens).ok()?;
+    let exe = std::env::current_exe().ok()?;
+    for (name, path, line, _) in used {
+        let source = file.parent().unwrap_or(Path::new(".")).join(&path);
+        let Some(theirs) = std::fs::read_to_string(&source).ok().and_then(|t| lex(&t).ok()) else { continue };
+        let Ok((own, _)) = found(&theirs) else { continue };
+        let Some((c, _)) = own.iter().find(|(c, _)| c.name == name) else { continue };
+        let Some(rule) = c.guarantees.iter().find(|r| r.leads()) else { continue };
+        // The promise is checked at the values of the params this file runs with, where both declare one.
+        let ours = values(&tokens);
+        let mut run = std::process::Command::new(&exe);
+        for (param, value) in values(&theirs) {
+            if let Some((_, mine)) = ours.iter().find(|(n, v)| *n == param && *v != value) {
+                run.arg(format!("-D{param}={mine}"));
+            }
+        }
+        let out = run.arg("check").arg(&source).arg("--json").env(HELD, "1").output();
+        let answer = out.ok().and_then(|o| crate::cargo::json::Json::parse(&String::from_utf8_lossy(&o.stdout)).ok());
+        let outcome = answer.as_ref().map_or("none", |a| a.get("outcome").text()).to_owned();
+        if outcome == "pass" {
+            continue;
+        }
+        let why = format!(
+            "{}:{line}: component `{name}` does not pass `danger check {}` (it says `{outcome}`), so no run here may be taken to keep its `guarantee {}`",
+            file.display(),
+            source.display(),
+            rule.name
+        );
+        let next = format!("danger check {}", source.display());
+        if json {
+            let q = crate::cli::quoted;
+            println!(
+                r#"{{"version":1,"command":"check","outcome":"refused","exit_code":3,"message":{},"open":[{{"claim":{},"kind":"component","outcome":"refused","reason":{},"next":{}}}],"next":[{}],"full":{}}}"#,
+                q(&why),
+                q(&name),
+                q(&why),
+                q(&next),
+                q(&next),
+                q(&format!("danger check {} --json", file.display()))
+            );
+        } else {
+            println!("REFUSED: {why}\n  next: {next}");
+        }
+        return Some(std::process::ExitCode::from(3));
+    }
+    std::env::set_var(HELD, "1");
+    None
 }
 
 /// Before `danger prove FILE.dg`: each component that the file uses must be proved in its own file,
@@ -745,6 +888,43 @@ mod tests {
         let d = dir("init");
         let err = expand("component gate from \"gate.dg\";\nshared epoch: u64 = 1;\n", &d.join("system.dg")).unwrap_err();
         assert!(err.contains("epoch"), "{err}");
+    }
+
+    #[test]
+    fn a_leads_to_guarantee_is_a_property_there_and_taken_where_it_is_used() {
+        let gate = GATE.replace("guarantee bounded: state <= 4;", "guarantee bounded: state <= 4; guarantee closes: epoch >= 1 leads_to state == 4;");
+        let own = expand(&gate, Path::new("gate.dg")).unwrap();
+        assert!(own.contains("property closes"), "{own}");
+        let d = dir("leads");
+        std::fs::write(d.join("gate.dg"), &gate).unwrap();
+        let out = expand("component gate from \"gate.dg\";\nshared epoch: u64 = 0;\nproc bump { store epoch = 1; }\n", &d.join("system.dg")).unwrap();
+        assert!(out.contains(&format!("property {RELIED}gate_closes")), "{out}");
+        assert!(!out.contains("lemma gate_closes"), "{out}");
+        let guard = out.split("proc __dgc_gate_state").nth(1).unwrap_or_default();
+        assert!(!guard.split("lemma").next().unwrap_or_default().contains("leads_to"), "{out}");
+    }
+
+    #[test]
+    fn a_leads_to_guarantee_says_no_old_no_within_and_no_process() {
+        for (bad, says) in [("old(state) == 0 leads_to state == 4", "old"), ("epoch >= 1 leads_to state == 4 within 3", "within"), ("closer.done() leads_to state == 4", "closer")] {
+            let gate = GATE.replace("guarantee bounded: state <= 4;", &format!("guarantee closes: {bad};"));
+            let err = expand(&gate, Path::new("gate.dg")).unwrap_err();
+            assert!(err.contains(says), "{err}");
+        }
+        let err = expand(&GATE.replace("assume grows: epoch >= old(epoch);", "assume grows: epoch >= 0 leads_to epoch >= 1;"), Path::new("gate.dg")).unwrap_err();
+        assert!(err.contains("whole runs"), "{err}");
+    }
+
+    #[test]
+    fn no_file_names_what_the_expansion_writes() {
+        let err = expand("shared x: u64 = 0;\nproperty __dgc_rely_x: x == 0 leads_to x == 1;\n", Path::new("x.dg")).unwrap_err();
+        assert!(err.contains("reserved"), "{err}");
+    }
+
+    #[test]
+    fn a_components_check_runs_at_the_values_of_the_file_that_uses_it() {
+        let tokens = lex("param N: u64 = 2;\nparam K: u64 = 1;\nmodel { N = 3; }\n").unwrap();
+        assert_eq!(values(&tokens), vec![("N".to_owned(), "3".to_owned()), ("K".to_owned(), "1".to_owned())]);
     }
 
     #[test]

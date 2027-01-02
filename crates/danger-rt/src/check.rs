@@ -82,6 +82,21 @@ fn evidence() -> String {
     SAID.take()
 }
 
+/// The name prefix of a `leads_to` that a used component guarantees, proved in the component's own
+/// file: the search takes it of every run, and neither checks nor reports it.
+pub const RELIED: &str = "__dgc_rely_";
+
+/// A component's `leads_to`, taken of every run rather than checked.
+pub fn relied(name: &str) -> bool {
+    name.starts_with(RELIED)
+}
+
+/// Whether a component has promised to move on from `state`: the left side of one of its
+/// `leads_to` guarantees holds, and the right side does not. No real run stops in such a state.
+pub(super) fn promised<M: Model>(state: &M::State) -> bool {
+    M::properties().iter().filter(|p| relied(&p.name)).any(|p| ask("property", &p.name, || (p.p)(state) && !(p.q)(state)).unwrap_or(false))
+}
+
 /// The members of a `for p in ..` family are one claim.
 fn family(name: &str) -> &str {
     name.split('[').next().unwrap_or(name)
@@ -900,7 +915,7 @@ fn leave(answers: &Answers) {
 fn answers<M: Model>(verdict: &Verdict, found: Found, states: usize, options: &Options) -> Answers {
     let mut named: Vec<(Kind, String)> = M::invariants().into_iter().map(|i| (Kind::Invariant, i.name)).collect();
     named.extend(M::refinements().iter().map(|r| (r.claim(), r.name().to_owned())));
-    let mut properties: Vec<String> = M::properties().into_iter().map(|p| p.name).collect();
+    let mut properties: Vec<String> = M::properties().into_iter().map(|p| p.name).filter(|n| !relied(n)).collect();
     properties.extend(M::persistence().into_iter().map(|p| p.name));
     settle(named, &properties, M::mir_decides(), verdict, found, states, options)
 }
@@ -2007,7 +2022,8 @@ impl<M: Model> Explorer<M> {
         assert!(processes <= 64, "the prototype checker supports at most 64 processes");
         let properties = if options.check_liveness { M::properties() } else { Vec::new() };
         let persistence = if options.check_liveness { M::persistence() } else { Vec::new() };
-        let checks_liveness = !properties.is_empty() || !persistence.is_empty();
+        // A component's `leads_to` alone asks for no graph: it is only taken, of the runs that others judge.
+        let checks_liveness = properties.iter().any(|p| !relied(&p.name)) || !persistence.is_empty();
         SPLITS_LOCKS.store(checks_liveness, std::sync::atomic::Ordering::Relaxed);
         let liveness = checks_liveness.then(|| Liveness {
             edges: Graph::default(),
@@ -3128,7 +3144,7 @@ impl<M: Model> Explorer<M> {
                 let state = here!();
                 let unfinished: Vec<usize> =
                     (0..self.processes).filter(|&pid| !M::is_daemon(pid) && !M::is_done(state, pid)).collect();
-                let stuck = !waiting_on_lock.is_empty() || !unfinished.is_empty();
+                let stuck = (!waiting_on_lock.is_empty() || !unfinished.is_empty()) && !promised::<M>(state);
                 if stuck && !self.knows(Kind::Deadlock.slug()) {
                     let mut named = Vec::new();
                     for &pid in waiting_on_lock.iter().chain(unfinished.iter().filter(|p| !waiting_on_lock.contains(p))) {
@@ -3186,6 +3202,9 @@ impl<M: Model> Explorer<M> {
         }
         if let Some(live) = &mut self.liveness {
             live.edges.seal()?;
+            for k in (0..self.properties.len()).filter(|&k| relied(&self.properties[k].name)) {
+                live.edges.assume(live.p[k].clone(), live.q[k].clone());
+            }
             // Every state is found, so the claims about whole runs can have the room of what finds them.
             if let Some(kept) = &mut self.rows {
                 kept.tree.finish();
@@ -3201,6 +3220,9 @@ impl<M: Model> Explorer<M> {
         }
         self.settle_side_by_side();
         for k in 0..self.properties.len() + self.persistence.len() {
+            if k < self.properties.len() && relied(&self.properties[k].name) {
+                continue;
+            }
             evidence();
             let (name, broken) = match k.checked_sub(self.properties.len()) {
                 None => (self.properties[k].name.clone(), self.check_leads_to(k)?),
@@ -3265,7 +3287,7 @@ impl<M: Model> Explorer<M> {
         }
         let Some(live) = &self.liveness else { return untested };
         let family = |k: usize| family(&self.properties[k].name);
-        for k in 0..self.properties.len() {
+        for k in (0..self.properties.len()).filter(|&k| !relied(&self.properties[k].name)) {
             let first = (0..k).all(|j| family(j) != family(k));
             if first && (k..self.properties.len()).all(|j| family(j) != family(k) || !live.p[j].any()) {
                 self.found.borrow_mut().vacuous.insert(family(k).to_owned());
@@ -3478,7 +3500,9 @@ impl<M: Model> Explorer<M> {
     /// is not found here is looked at in its turn, which also says what breaks it.
     fn settle_side_by_side(&mut self) {
         let Some(live) = &self.liveness else { return };
-        let open: Vec<usize> = (0..self.properties.len()).filter(|&k| live.p[k].count_without(&live.q[k]) != 0 && !live.returns_at_goals(k)).collect();
+        let open: Vec<usize> = (0..self.properties.len())
+            .filter(|&k| !relied(&self.properties[k].name) && live.p[k].count_without(&live.q[k]) != 0 && !live.returns_at_goals(k))
+            .collect();
         let threads = threads().min(open.len());
         // The search for a cycle numbers each state, and may come to hold all of them on its two stacks.
         let room = (live.edges.len() * threads * 4 * size_of::<u32>()) as u64;
@@ -3594,7 +3618,7 @@ impl<M: Model> Explorer<M> {
                     continue;
                 }
                 let row = live.edges.row(id)?;
-                if row.permits_stutter(live.fair) {
+                if !live.edges.excused(id) && row.permits_stutter(live.fair) {
                     let stuck = row.get(0).is_none();
                     words::liveness(name, "the system stops before the goal holds", "The trace reaches a state where the left side has held and the right side has not since, and no fair process moves again.");
                     self.print_behavior(&prefix_to(id)?, None)?;
@@ -3642,7 +3666,7 @@ impl<M: Model> Explorer<M> {
                 if !outside_p(id) || self.outside.contains(&id) {
                     continue;
                 }
-                if live.edges.row(id)?.permits_stutter(live.fair) {
+                if live.edges.stops(id, live.fair)? {
                     words::liveness(name, "the system may stop where it does not hold", "The trace ends in a state where it is false and no fair process can move again.");
                     self.print_behavior(&self.path_from_root(id)?, None)?;
                     return Ok(Some(Waits::default()));

@@ -1219,7 +1219,7 @@ pub(super) fn run<M: Model>(ex: &mut Explorer<M>, options: &Options) -> io::Resu
                     let unfinished: Vec<usize> = (0..ex.processes)
                         .filter(|&pid| !M::is_daemon(pid) && !M::is_done(&here, pid))
                         .collect();
-                    if !waiting_on_lock.is_empty() || !unfinished.is_empty() {
+                    if (!waiting_on_lock.is_empty() || !unfinished.is_empty()) && !super::promised::<M>(&here) {
                         let mut named = Vec::new();
                         for &pid in waiting_on_lock
                             .iter()

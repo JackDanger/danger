@@ -556,6 +556,8 @@ fn main() -> ExitCode {
     let gated = matches!(all.first().map(String::as_str), Some("check" | "prove")) && all.iter().take_while(|a| *a != "--").any(|a| a == "--gates");
     let done = if verified_codegen::requested(&all) {
         verified_codegen::run()
+    } else if let Some(code) = component::refused_checks(&all) {
+        Ok(code)
     } else if gated && verdict::asked(&all) {
         Err("--verdict and --gates do not go together: a gate's answer is already its verdict".into())
     } else if gated {

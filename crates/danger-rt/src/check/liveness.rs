@@ -11,7 +11,7 @@ pub(super) fn keeps(graph: &Graph, p: &Flags, q: &Flags, at_rest: bool, fair: u6
     let pending = graph.pending(p, q, None)?;
     if !at_rest {
         for id in (0..graph.len()).filter(|id| pending.get(*id) && !outside.contains(id)) {
-            if graph.row(id)?.permits_stutter(fair) {
+            if graph.stops(id, fair)? {
                 return Ok(false);
             }
         }
@@ -124,15 +124,21 @@ impl Graph {
                     continue;
                 }
                 let starved: HashSet<(u16, u16)> = offered.difference(&taken).copied().collect();
-                if starved.is_empty() {
+                // A run that stays here and comes back to `p` of a component's promise never
+                // reaching its `q` is no run of the real system: it may stay only where `p` is false.
+                let assumed = self.assumed();
+                let broken: Vec<&(Flags, Flags)> = assumed.iter()
+                    .filter(|(p, q)| component.iter().any(|&s| p.get(s)) && !component.iter().any(|&s| q.get(s)))
+                    .collect();
+                if starved.is_empty() && broken.is_empty() {
                     let members = component.iter().copied().collect();
                     return Ok(Some((component, members)));
                 }
                 for &s in &component {
-                    let offers_starved = self.row(s)?.iter()
+                    let offers_starved = !starved.is_empty() && self.row(s)?.iter()
                         .filter_map(action_of)
                         .any(|action| starved.contains(&action));
-                    if !offers_starved {
+                    if !offers_starved && !broken.iter().any(|(p, _)| p.get(s)) {
                         rest.include(s);
                     }
                 }
@@ -194,6 +200,17 @@ pub(super) fn fair_cycle(edges: &Graph, entry: usize, members: &HashSet<usize>, 
             at = end;
         }
         cycle.extend(leg);
+    }
+    // A loop through `p` of a component's promise passes its `q` too, as every real run does.
+    for (p, q) in edges.assumed().iter() {
+        if members.iter().any(|&s| p.get(s)) {
+            if let Some(&goal) = members.iter().filter(|&&s| q.get(s)).min() {
+                if at != goal && !cycle.iter().any(|&(s, _)| q.get(s)) {
+                    cycle.extend(shortest(at, &|e: Edge| e.to == goal)?);
+                    at = goal;
+                }
+            }
+        }
     }
     // Weak fairness also admits an unstepped process if it is disabled
     // somewhere on the loop. Visit a witness for each such process.

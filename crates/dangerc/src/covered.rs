@@ -114,7 +114,7 @@ pub(crate) fn covers(program: &Program) -> bool {
 /// What the model has that no random program does, in the words of its source.
 fn uncovered(program: &Program) -> Option<String> {
     let Program {
-        rust_items, not_inlined, shared, auxes, params, held: _, variants, procs, invariants, transitions, lemmas: _, properties, overtakes, fairness, specs, effects, refinements, monitors,
+        rust_items, not_inlined, shared, auxes, params, held: _, variants, procs, invariants, transitions, lemmas: _, properties, relied, overtakes, fairness, specs, effects, refinements, monitors,
         models, expectations: _, acceptances: _, unwinds, placed: _, told: _, fine: _, fair: _, in_order: _, contracts, bindings, restarts, idle, spec_refinements, abstractions: _, recoveries, invariant_scopes, records, codes, names, shapes, covers, coverages, deprecations: _, discipline: _, emitted: _, requirements: _,
     } = &program.for_model();
     let named = |found: bool, what: &str| found.then(|| what.to_owned());
@@ -130,6 +130,7 @@ fn uncovered(program: &Program) -> Option<String> {
         .or_else(|| names.first().map(|n| format!("`names {}`", n.name)))
         .or_else(|| shapes.first().map(|(name, _)| format!("`shape {name}`")))
         .or_else(|| covers.first().map(|c| format!("`cover {}`", c.name)))
+        .or_else(|| relied.first().map(|p| format!("the `leads_to` of a component, `{}`", p.name)))
         .or_else(|| named(!coverages.is_empty(), "a `coverage` table"))
         .or_else(|| variants.first().map(|v| format!("`variant {}`", v.name)))
         .or_else(|| transitions.first().map(|t| format!("`transition {}`", t.name)))

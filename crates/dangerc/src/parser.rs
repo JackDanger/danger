@@ -314,7 +314,12 @@ fn written_with(tokens: Vec<Token>, allow_contract_mangled: bool) -> Result<Prog
                 if let Some(over) = p.overtake()? {
                     overtaken(&mut program, over);
                 } else {
-                    program.properties.push(p.property()?);
+                    let property = p.property()?;
+                    if property.name.starts_with(crate::component::RELIED) {
+                        program.relied.push(property);
+                    } else {
+                        program.properties.push(property);
+                    }
                 }
             }
             "fair" if p.peek_at_is(1, "weak") || p.peek_at_is(1, "strong") => {
