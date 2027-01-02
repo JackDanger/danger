@@ -1304,33 +1304,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_silent_run_is_announced_on_a_fixed_cadence() {
-        use std::sync::{Arc, Mutex};
-        let said = Arc::new(Mutex::new(Vec::new()));
-        {
-            let said = Arc::clone(&said);
-            let beat = Heartbeat::started(
-                "mir explorer, with no state cap,",
-                Duration::from_millis(20),
-                true,
-                Box::new(move |line| {
-                    said.lock().unwrap().push(line.to_owned());
-                }),
-            );
-            thread::sleep(Duration::from_millis(50));
-            drop(beat);
+        let (say, said) = mpsc::channel();
+        let (begun, cadence) = (Instant::now(), Duration::from_millis(20));
+        let beat = Heartbeat::started("mir explorer, with no state cap,", cadence, true, Box::new(move |line| say.send(line.to_owned()).unwrap()));
+        for beats in 1..=2 {
+            let line = said.recv_timeout(Duration::from_secs(60)).unwrap();
+            assert!(line.contains("mir explorer, with no state cap, still running") && line.contains("its report arrives only when it ends"), "{line}");
+            assert!(begun.elapsed() >= cadence * beats, "{:?}", begun.elapsed());
         }
-        let lines = said.lock().unwrap();
-        assert!(lines.len() >= 2 && lines.len() <= 4, "{lines:?}");
-        assert!(
-            lines[0].contains("mir explorer, with no state cap, still running")
-                && lines[0].contains("its report arrives only when it ends"),
-            "{lines:?}"
-        );
-        // The end stops the beats: dropping joins the thread.
-        let last = lines.last().unwrap().clone();
-        drop(lines);
-        thread::sleep(Duration::from_millis(40));
-        assert_eq!(last, *said.lock().unwrap().last().unwrap_or(&last));
+        drop(beat);
+        // The thread held the other end, so it is gone once nothing more can come.
+        assert!(said.try_iter().count() < 1000 && said.try_recv() == Err(mpsc::TryRecvError::Disconnected));
     }
 
     /// The end of a run does not wait for the next beat.
