@@ -272,13 +272,14 @@ fn the_guards_make_each_mutex_a_type_that_refuses_a_forbidden_order_or_effect_at
     assert!(header.starts_with(&plain), "{header}");
     for said in [
         "inline constexpr bool lock_held_across[] = { true, true, true, false, true, true, false, false };",
-        "template <Lock L, class Host, class Backing = std::mutex>\nclass DANGER_TSA_CAPABILITY Mutex",
+        "template <Lock L, class Host, class Backing = std::mutex, bool Nests = false>\nclass DANGER_TSA_CAPABILITY Mutex",
         "using state_mutex = Mutex<Lock::state_mutex, Host, Backing>;",
+        "using parts = Mutex<Lock::parts, Host, Backing, true>;",
         "#define DANGER_MUTEX_merge_mutex(...) ::danger::locks::Mutex<::danger::locks::Lock::merge_mutex, __VA_ARGS__> merge_mutex DANGER_LOCK_ORDER_merge_mutex",
     ] {
         assert!(header.contains(said), "{said} in {header}");
     }
-    // An array has no member macro: its host name is an expression.
+    // An array in no class has no member macro: no one member declares a C++ array.
     assert!(!header.contains("DANGER_MUTEX_parts"), "{header}");
     let (code, _, err) = run(&["locks", model.to_str().unwrap(), "--guards"]);
     assert_ne!(code, 0, "{err}");
@@ -359,6 +360,89 @@ fn a_gated_lock_is_a_type_whose_release_wakes_the_waiters_that_check_it_under_it
         assert!(out.contains(said), "{said} in {out}");
     }
 }
+
+#[test]
+fn an_array_of_mutexes_is_an_element_type_whose_ascending_elements_nest() {
+    let model = scratch("elements.dg", ELEMENTS);
+    let (code, header, err) = run(&["locks", model.to_str().unwrap(), "--header", "-", "--guards"]);
+    assert_eq!(code, 0, "{err}");
+    for said in [
+        "namespace element\n{",
+        "using parts = Mutex<Lock::parts, Host, Backing, true>;",
+        "using slots = Mutex<Lock::slots, Host, Backing, false>;",
+        // The element of an array a class holds one of per element is declared by its member macro.
+        "#define DANGER_MUTEX_parts(...) ::danger::locks::element::parts<__VA_ARGS__> mutex DANGER_LOCK_ORDER_parts",
+    ] {
+        assert!(header.contains(said), "{said} in {header}");
+    }
+    // `slots` names no member: no macro.
+    assert!(!header.contains("DANGER_MUTEX_slots"), "{header}");
+    let Some(clang) = ["clang++", "clang++-21", "clang++-19", "clang++-18"].into_iter().find(|c| std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success())) else {
+        return;
+    };
+    let h = scratch("Elements.h", &header);
+    let cpp = scratch("elements.cpp", &ELEMENTS_CPP.replace("ELEMENTS_H", &h.display().to_string()));
+    let exe = cpp.with_extension("out");
+    let o = std::process::Command::new(clang)
+        .args(["-std=c++20", "-Wall", "-Wextra", "-Wthread-safety", "-Werror"])
+        .arg(&cpp)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = std::process::Command::new(&exe).output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{out}");
+    for said in ["nested: 3", "refused: slots under slots", "refused: parts under state_mutex", "depth 0"] {
+        assert!(out.contains(said), "{said} in {out}");
+    }
+}
+
+const ELEMENTS: &str = "
+param NP: usize = 2;
+#[host(class = \"PartitionSync\", name = \"mutex\")]
+shared parts: [Mutex<u64>; NP] level 60 ascending = [0; NP];
+shared slots: [Mutex<u64>; NP] level 40 = [0; NP];
+shared state_mutex: Mutex<u64> level 20 = 0;
+proc p {
+    lock a = parts[0] { lock b = parts[1] { lock c = slots[0] { lock s = state_mutex { *s = 1; } *c = 1; } *b = 1; } *a = 1; }
+}
+";
+
+/// The elements at run time: two of an ascending array nest, a second element of an array without `ascending` is
+/// refused, and so is an element under a lower lock.
+const ELEMENTS_CPP: &str = r#"#include "ELEMENTS_H"
+#include <cstdio>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+namespace dl = danger::locks;
+struct Throwing : dl::Untraced
+{
+    template <dl::Lock L> static void out_of_order(State &, const void *, dl::Lock held) { throw std::logic_error(std::string(dl::lock_names[unsigned(L)]) + " under " + dl::lock_names[unsigned(held)]); }
+};
+struct PartitionSync
+{
+    DANGER_MUTEX_parts(Throwing);
+};
+int main()
+{
+    PartitionSync a, b;
+    dl::element::slots<Throwing> s0, s1;
+    {
+        std::lock_guard la(a.mutex);
+        std::lock_guard lb(b.mutex);
+        std::lock_guard ls(s0);
+        std::printf("nested: %zu\n", dl::Held::depth());
+        try { std::lock_guard l1(s1); } catch (const std::logic_error & e) { std::printf("refused: %s\n", e.what()); }
+    }
+    dl::mutex::state_mutex<Throwing> s;
+    try { std::lock_guard ls(s); std::lock_guard la(a.mutex); } catch (const std::logic_error & e) { std::printf("refused: %s\n", e.what()); }
+    std::printf("depth %zu\n", dl::Held::depth());
+    return dl::Held::depth() == 0 ? 0 : 1;
+}
+"#;
 
 const GATED: &str = "
 param NP: usize = 2;

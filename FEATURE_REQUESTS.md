@@ -186,12 +186,13 @@ Where one does not hold yet, the gap is a request below.
   handles. Done when one shared-lane object, opened from the executor's `share lane`,
   admits for every handle and a compiled driver replays two statements with `--shared`.
 
-- **Guards for arrays and semaphores, and for locks written by hand.** `danger locks --header --guards`
-  emits a type for each scalar mutex only; an ascending array's elements and a `Semaphore`'s units are
-  checked by `--trace`, and a host mutex not made by the header is not in `danger::locks::Held`, so a
-  guard cannot refuse a lock taken under it (docs/host.md, "The locks as C++ types"). Done when the
-  header emits `Mutex` arrays in `ascending` order and a counted semaphore, and a hand-written mutex can
-  enter `Held`.
+- **Guards for semaphores, and for locks written by hand.** `danger locks --header --guards` emits a
+  type for each mutex and each element of an array of mutexes (`danger::locks::element::<lock>`), but a
+  `Semaphore`'s units are checked by `--trace` only, and a host mutex not made by the header is not in
+  `danger::locks::Held`, so a guard cannot refuse a lock taken under it (docs/host.md, "The locks as C++
+  types"). An ascending array's elements nest in `Held` with no check of their index order at run time:
+  `--trace` judges it. Done when the header emits a counted semaphore, a hand-written mutex can enter
+  `Held`, and an element knows its index so that `Held` refuses a descending pair.
 - **Cells: traces in the model's words.** A trace of a cell shows its lowering (`lock __cg3 =
   __cell_drop_state_lock { let __w3_0 ..`, `dropper.__v_tombed` in a proof's facts), not
   `drop_state.tomb()` (`danger prove tests/fixtures/host_emit/proved.dg`). Done when a step and a fact name

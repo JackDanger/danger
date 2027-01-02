@@ -1384,7 +1384,9 @@ struct Untraced
     out.push_str(
         "};
 
-template <Lock L, class Host, class Backing = std::mutex>
+/// `Nests`: an element of an ascending array, which a thread may hold several of (the model orders them by index, and
+/// `danger locks --trace` judges that order); Held checks its order against the other locks.
+template <Lock L, class Host, class Backing = std::mutex, bool Nests = false>
 class DANGER_TSA_CAPABILITY Mutex
 {
 public:
@@ -1441,7 +1443,7 @@ public:
 private:
     void admit()
     {
-        if (const Held::Entry * outer = Held::forbids(L))
+        if (const Held::Entry * outer = Held::forbids(L, Nests))
         {
             Host::template out_of_order<L>(state, this, outer->lock);
             std::abort();
@@ -1526,6 +1528,19 @@ public:
         writeln!(out, "template <class Host, class Backing = std::mutex>\nusing {id} = {ty}<Lock::{id}, Host, Backing>;").unwrap();
     }
     out.push_str("}\n");
+    let arrays: Vec<&Lock> = all.iter().filter(|l| l.kind == "array" && l.gate.is_none()).collect();
+    if !arrays.is_empty() {
+        out.push_str("\n/// The element type of each array of mutexes, by its name: `danger::locks::element::NAME<Host>`, one lock of\n/// the array (a C++ object per element, such as a member of a per-partition struct).\nnamespace element\n{\n");
+        for l in &arrays {
+            let id = ident_of(&l.name);
+            let level = l.level.map_or("no level".to_string(), |v| format!("level {v}"));
+            let nests = l.ascending;
+            let order = if nests { "its elements nested in ascending index order" } else { "one element at a time" };
+            writeln!(out, "/// `{}` ({}): {level}, {order}.", l.name, l.host).unwrap();
+            writeln!(out, "template <class Host, class Backing = std::mutex>\nusing {id} = Mutex<Lock::{id}, Host, Backing, {nests}>;").unwrap();
+        }
+        out.push_str("}\n");
+    }
     if !gated.is_empty() {
         out.push_str("\n/// Each lock `gated by` a condition variable, by its name: `danger::locks::gated::NAME<Host>`, the type of the\n/// lock (of each element, for an array).\nnamespace gated\n{\n");
         for l in &gated {
@@ -1538,13 +1553,23 @@ public:
         out.push_str("}\n");
     }
     out.push_str("}\n\n");
-    for l in &scalar {
+    for l in all.iter().filter(|l| l.kind == "mutex" || l.kind == "array") {
         let member = l.class.as_ref().map_or(l.host.clone(), |c| c.1.clone());
         // A member is declared by name: a host name that is an expression (`sync->mutex`) has no macro.
         if member.is_empty() || !member.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || member.starts_with(|c: char| c.is_ascii_digit()) {
             continue;
         }
         let id = ident_of(&l.name);
+        if l.kind == "array" {
+            // One element: the member of the per-element object (`PartitionSync::mutex`). An array in no class is a
+            // C++ array, which no one member declares.
+            if l.class.is_none() {
+                continue;
+            }
+            let ns = if l.gate.is_some() { "gated" } else { "element" };
+            writeln!(out, "#define DANGER_MUTEX_{id}(...) ::danger::locks::{ns}::{id}<__VA_ARGS__> {member} DANGER_LOCK_ORDER_{id}").unwrap();
+            continue;
+        }
         let ty = if l.gate.is_some() { "GatedMutex" } else { "Mutex" };
         writeln!(out, "#define DANGER_MUTEX_{id}(...) ::danger::locks::{ty}<::danger::locks::Lock::{id}, __VA_ARGS__> {member} DANGER_LOCK_ORDER_{id}").unwrap();
     }

@@ -431,6 +431,13 @@ class DrainBounds
 - **`DANGER_MUTEX_<lock>(Host[, Backing])`** declares the member the model names (`#[host(class = "C",
   name = "m")]`), with its `DANGER_LOCK_ORDER_<lock>`; put any `DANGER_LOCK_AFTER_`/`BEFORE_` macro after
   it. `danger::locks::mutex::<lock><Host>` is the type by the model's name.
+- **An array of mutexes** (`shared parts: [Mutex<u64>; NP] level 60 ascending ..`) is one C++ object per
+  element, such as a member of a per-partition struct: `danger::locks::element::<lock><Host>` is the type of
+  an element, `Mutex<L, Host, Backing, Nests>`, where `Nests` is true for an `ascending` array, whose
+  elements a thread may hold several of (their index order is `--trace`'s to judge), and false for one held
+  one element at a time, whose second element is refused like any lock of its own level. An array
+  `#[host(class = "C", name = "m")]` has `DANGER_MUTEX_<lock>(Host[, Backing])` for the member `m` of `C`;
+  one in no class is a C++ array, which no member macro declares.
 - **`danger::locks::Guard<M>`** holds one for a scope where Clang's analysis sees it with any standard
   library (libstdc++'s `std::lock_guard` carries no attributes), so `-Wthread-safety` still refuses the
   order and a call under `DANGER_EXCLUDES_<effect>` at compile time.
