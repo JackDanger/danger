@@ -2795,7 +2795,8 @@ impl<'w> Eval<'w> {
                         return refuse(e.line, format!("the call `{name}(..)`"));
                     };
                     let cap = self.typed(cap, &Ty::Int(64, false))?;
-                    let _ = self.int(cap, 64, e.line)?;
+                    let cap = self.int(cap, 64, e.line)?;
+                    self.holds_many(cap, explicit.as_ref().unwrap_or(elem), e.line)?;
                 } else if !args.is_empty() {
                     return refuse(e.line, format!("the call `{name}(..)`"));
                 }
@@ -4275,6 +4276,12 @@ impl<'w> Eval<'w> {
         if self.in_function >= 16 || expected_args != Some(args.len()) {
             return refuse(line, call_desc.to_owned());
         }
+        let places = receiver.iter().map(|(base, _)| *base).chain(args);
+        for (k, place) in places.enumerate().filter(|(k, _)| f.params[*k].1) {
+            let first = usize::from(receiver.is_some());
+            let others: Vec<&Expr> = args.iter().enumerate().filter(|(n, _)| n + first != k).map(|(_, a)| a).collect();
+            self.steady(place, &others, line)?;
+        }
         let mut scope = Vals::new();
         let (recv_base, rest_params) = if let Some((base, recv_val)) = receiver {
             let (param, _, ty) = &f.params[0];
@@ -4705,7 +4712,8 @@ impl<'w> Eval<'w> {
                     return refuse(line, format!("the call `{name}(..)`"));
                 };
                 let cap = self.typed(cap, &Ty::Int(64, false))?;
-                let _ = self.int(cap, 64, line)?;
+                let cap = self.int(cap, 64, line)?;
+                self.holds_many(cap, explicit.as_ref().unwrap_or(&Ty::Unknown(String::new())), line)?;
             } else if !args.is_empty() {
                 return refuse(line, format!("the call `{name}(..)`"));
             }
@@ -5142,6 +5150,7 @@ impl<'w> Eval<'w> {
             let w = self.word(item, line)?;
             let count = self.typed(&count_expr, &Ty::Int(64, false))?;
             let len = self.int(count, 64, line)?;
+            self.holds_many(len, &elem_ty, line)?;
             return Ok(Val::Slice { elem: elem_ty, len, words: self.terms.constant_array(w) });
         }
         if semi.len() > 2 {
@@ -5190,6 +5199,64 @@ impl<'w> Eval<'w> {
         }
         let len = self.terms.bv(64, parts.len() as u64);
         Ok(Val::Slice { elem: elem_ty, len, words })
+    }
+
+    /// Asks that `Vec`s of `count` such values may exist: Rust panics past `isize::MAX` bytes.
+    fn holds_many(&mut self, count: T, elem: &Ty, line: u32) -> Result<()> {
+        let most = match self.resolve_ty(elem) {
+            Ty::Bool => i64::MAX as u64,
+            Ty::Int(w, _) => i64::MAX as u64 / u64::from(w / 8).max(1),
+            Ty::Array(cell, width) => {
+                let cell = scalar_of(&cell).map_or(16, |s| if let Scalar::Bv(w) = s { u64::from(w / 8).max(1) } else { 1 });
+                i64::MAX as u64 / self.row_width(&width, line)?.saturating_mul(cell).max(1)
+            }
+            // What it holds is told by a later line: no value is as long as 2 GiB.
+            _ => u64::from(u32::MAX),
+        };
+        let most = self.terms.bv(64, most);
+        let more = self.terms.cmp("bvult", most, count);
+        self.site(more, line, Kind::Panic);
+        Ok(())
+    }
+
+    /// Refuses a place that is borrowed before `others` are evaluated or changed and written after, when
+    /// they may change a variable of one of its indexes: Rust reads an index once, where it stands.
+    fn steady(&mut self, place: &Expr, others: &[&Expr], line: u32) -> Result<()> {
+        let mut names = BTreeSet::new();
+        visit(place, &mut |e| {
+            if let ExprKind::Index(_, at) = &*e.kind {
+                visit(at, &mut |e| {
+                    if let ExprKind::Name(name) = &*e.kind {
+                        names.insert(name.clone());
+                    }
+                });
+            }
+        });
+        if names.is_empty() {
+            return Ok(());
+        }
+        let plain: BTreeSet<String> = names.iter().filter(|n| matches!(self.lookup(n, line), Ok(Val::Int { .. } | Val::Lit(..) | Val::Bool(_)))).cloned().collect();
+        let holds = |e: &Expr, among: &dyn Fn(&String) -> bool| {
+            let mut found = false;
+            visit(e, &mut |e| found |= matches!(&*e.kind, ExprKind::Name(n) if among(n)));
+            found
+        };
+        let mut changed = false;
+        for other in others {
+            visit(other, &mut |e| {
+                changed |= match &*e.kind {
+                    ExprKind::Assign(_, to, _) => holds(to, &|n| names.contains(n)),
+                    ExprKind::Unary(MUTABLY, to) => holds(to, &|n| names.contains(n)),
+                    ExprKind::Method(on, ..) => holds(on, &|n| names.contains(n) && !plain.contains(n)),
+                    ExprKind::Macro(..) => true,
+                    _ => false,
+                };
+            });
+        }
+        if changed {
+            return refuse(line, "a change to the index of a borrowed place: give the index a name of its own first");
+        }
+        Ok(())
     }
 
     fn empty_slice(&mut self, elem: &Ty, line: u32) -> Result<Val> {
@@ -5442,6 +5509,7 @@ impl<'w> Eval<'w> {
                     let made = self.terms.ite(keeps, stayed, fill);
                     self.terms.lambda(at, made)
                 };
+                self.holds_many(count, &elem, line)?;
                 self.assign(base, Val::Slice { elem, len: count, words })?;
                 Ok(Val::Unit)
             }
@@ -5472,7 +5540,11 @@ impl<'w> Eval<'w> {
             }
             ("reserve" | "reserve_exact", [count]) => {
                 let count = self.typed(count, &Ty::Int(64, false))?;
-                let _ = self.int(count, 64, line)?;
+                let count = self.int(count, 64, line)?;
+                let all = self.terms.bin("bvadd", len, count);
+                let wraps = self.terms.cmp("bvult", all, len);
+                self.site(wraps, line, Kind::Panic);
+                self.holds_many(all, &elem, line)?;
                 Ok(Val::Unit)
             }
             ("copy_within", [range, at]) => {
@@ -5532,6 +5604,7 @@ impl<'w> Eval<'w> {
         }
         let mut on = self.unsigned(|s| s.used(base))?;
         if matches!((&on, name, args), (Val::Option { .. }, "take", []) | (Val::Set { .. } | Val::Seq(_), "insert", [_])) {
+            self.steady(base, &args.iter().collect::<Vec<_>>(), line)?;
             return self.mutate(base, name, args, line);
         }
         if matches!((&on, name, args), (Val::Slice { .. }, "push", [_]))
@@ -5539,6 +5612,7 @@ impl<'w> Eval<'w> {
                 (&on, name),
                 (Val::Slice { .. }, "pop" | "clear" | "resize" | "truncate" | "extend_from_slice" | "extend" | "reserve" | "reserve_exact" | "copy_from_slice" | "copy_within" | "set_len")
             ) {
+            self.steady(base, &args.iter().collect::<Vec<_>>(), line)?;
             return self.mutate_slice(base, name, args, line);
         }
         if let (Val::Ptr { .. }, "add" | "offset", [by]) = (&on, name, args) {
@@ -5634,8 +5708,10 @@ impl<'w> Eval<'w> {
                 Ok(Val::Bool(self.terms.eq(len, zero)))
             }
             (Val::Array(parts), "is_empty", []) => Ok(Val::Bool(self.terms.bool(parts.is_empty()))),
-            (Val::Range(..), "all" | "any", _) if matches!(&*base.kind, ExprKind::Name(_) | ExprKind::Field(..)) => {
-                refuse(line, format!("`.{name}(..)` of a range that has a name, which it moves on: write the range there"))
+            (Val::Range(..) | Val::Slice { .. } | Val::Words { .. } | Val::Array(_), "all" | "any", _)
+                if matches!(&*base.kind, ExprKind::Name(_) | ExprKind::Field(..) | ExprKind::Index(..)) =>
+            {
+                refuse(line, format!("`.{name}(..)` of an iterator that has a name, which it moves on: write the iterator there"))
             }
             (domain, "all" | "any", [f]) => self.still_body(f, "the closure of `all` or `any`", |s| match &*f.kind {
                 ExprKind::Closure(var, body) if !matches!(domain, Val::Set { .. } | Val::Seq(_) | Val::Array(_)) => {
@@ -5662,26 +5738,18 @@ impl<'w> Eval<'w> {
                     let at = if v == 0 { w } else { v.trailing_zeros() };
                     return Ok(Val::Int { signed: false, t: self.terms.bv(32, at as u64) });
                 }
-                // A word the run keeps: a fresh number under the claim that no bit below it is set
-                // and the bit at it is, which names one word for every `t`.
-                let fresh = self.terms.fresh("tz", Sort::Scalar(Scalar::Bv(64)));
-                let one = self.terms.bv(64, 1);
-                let raised = self.terms.bin("bvshl", one, fresh);
-                let below = self.terms.bin("bvsub", raised, one);
-                let zero = self.terms.bv(64, 0);
-                let got = self.terms.bin("bvand", t, below);
-                let none = self.terms.eq(got, zero);
-                let reached = self.terms.bin("bvand", t, raised);
-                let bit = self.terms.eq(reached, zero);
-                let mine = self.terms.not(bit);
-                let is_zero = self.terms.eq(t, zero);
-                let sixty_four = self.terms.bv(64, 64);
-                let top = self.terms.eq(fresh, sixty_four);
-                let both = self.terms.and(&[none, mine]);
-                let either = self.terms.ite(is_zero, top, both);
-                self.facts.push(either);
-                let fresh = self.terms.resize(fresh, 32, false);
-                Ok(Val::Int { signed: false, t: fresh })
+                // The first bit that is set, tried from the lowest, and the width where none is.
+                let mut out = self.terms.bv(32, u64::from(w));
+                for k in (0..w).rev() {
+                    let shift = self.terms.bv(w, u64::from(k));
+                    let moved = self.terms.bin("bvlshr", t, shift);
+                    let one = self.terms.bv(w, 1);
+                    let low = self.terms.bin("bvand", moved, one);
+                    let is_set = self.terms.eq(low, one);
+                    let here = self.terms.bv(32, u64::from(k));
+                    out = self.terms.ite(is_set, here, out);
+                }
+                Ok(Val::Int { signed: false, t: out })
             }
             (Val::Int { t, .. }, "to_be_bytes" | "to_le_bytes", []) => {
                 // The value as its width's worth of bytes, least significant first or most, the

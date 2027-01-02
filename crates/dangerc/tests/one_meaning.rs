@@ -101,6 +101,7 @@ fn no_change_inside_an_expression_is_lost() {
     let model = |body: &str, claim: &str| {
         format!(
             "shared s: u8 = 0;\nstruct S {{ v: bool }}\nenum E {{ V {{ a: u8, b: u8 }} }}\nfn set(y: &mut u8) {{ *y = 3; }}\n\
+             fn put(y: &mut u8, v: u8) {{ *y = v; }}\nfn both(y: &mut u8, i: &mut usize) {{ *i = 1; *y = 1; }}\n\
              fn ends(a: u8) -> bool {{ #[invariant(true)] while a < 9 {{}} true }}\n\
              fn f(a: u8) -> u8 {{ let mut x: u8 = 1; {body} }}\nproc p {{ let a: u8 = choose(1..3); store s = f(a); }}\ninvariant c0: {claim};\n"
         )
@@ -125,7 +126,11 @@ fn no_change_inside_an_expression_is_lost() {
         ("let b = [1u8, 2, 3].iter().any(|i| { x += 1; true }); x", "s != 2"),
         ("let b = (0u8..2).any(|i| (0u8..2).any(|j| { x += 1; true })); x", "s != 2"),
         ("let mut it = 0u8..2; let b = it.any(|i| i == 0); if it.any(|i| i == 0) { 2 } else { 1 }", "s != 1"),
+        ("let mut it = [1u8].iter(); let b = it.any(|i| *i == 1); if it.any(|i| *i == 1) { 2 } else { 1 }", "s != 1"),
+        ("let mut it = [1u8].iter(); let b = it.all(|i| *i == 0); if it.all(|i| *i == 0) { 1 } else { 2 }", "s != 1"),
         // An index.
+        ("let mut v = [0u8, 0]; let mut i = 0usize; put(&mut v[i], { i = 1; 1 }); v[0]", "s != 1"),
+        ("let mut v = [0u8, 0]; let mut i = 0usize; both(&mut v[i], &mut i); v[0]", "s != 1"),
         ("let mut v = [0u8]; v[{ x += 1; 0 }] = 3; x", "s != 2"),
         ("let mut v = [0u8]; v[{ x += 1; 0 }] += 3; x", "s != 2"),
         ("let mut v = [1u8]; v[{ v[0] = 2; 0 }]", "s != 2"),
@@ -167,6 +172,12 @@ fn lengths_ranges_and_casts_are_those_of_rust() {
         ("let mut v: Vec<[u8; 200]> = Vec::with_capacity(2); v.push([x; 200]); let i: usize = 2; v[i][0]", "s < 3", "panic"),
         ("let v: Vec<u8> = vec![x, 7, 9]; let hi: usize = 1; let lo: usize = 2; let s = &v[lo..hi]; s.len() as u8", "s == s", "panic"),
         ("let v: Vec<u8> = vec![x, 7, 9]; let hi: usize = 4; let lo: usize = 2; let s = &v[lo..hi]; s.len() as u8", "s == s", "panic"),
+        ("let v: Vec<u8> = Vec::with_capacity(usize::MAX); x", "s < 3", "panic"),
+        ("let v: Vec<u64> = Vec::with_capacity(1 << 60); x", "s < 3", "panic"),
+        ("let mut v: Vec<u8> = Vec::new(); v.reserve(usize::MAX); x", "s < 3", "panic"),
+        ("let mut v = vec![0u8]; v.resize(usize::MAX, 0); x", "s < 3", "panic"),
+        ("x.trailing_zeros() as u8", "s != 8", "c0"),
+        ("(x as i16).trailing_zeros() as u8", "s != 16", "c0"),
     ] {
         dir.write("m.dg", &format!("shared s: u8 = 0;\nfn f(x: u8) -> u8 {{ {body} }}\nproc p {{ let x: u8 = choose(0..3); store s = f(x); }}\ninvariant c0: {claim};\n"));
         let (code, text) = dir.run(&["check", "m.dg"]);
@@ -177,6 +188,9 @@ fn lengths_ranges_and_casts_are_those_of_rust() {
     for (body, claim) in [
         ("let v: Vec<u8> = vec![x, 7, 9]; let hi: usize = 3; let lo: usize = 2; let s = &v[lo..hi]; s.len() as u8", "s <= 1"),
         ("let v: Vec<u8> = vec![x, 7, 9]; let hi: usize = 3; let lo: usize = 1; let s = &v[lo..hi]; s[1]", "s == 0 || s == 9"),
+        ("let mut v: Vec<u64> = Vec::with_capacity(3); v.reserve(4); v.len() as u8", "s == 0"),
+        ("x.trailing_zeros() as u8", "s == 0 || s == 1 || s == 8"),
+        ("let mut v = [x, 5]; let i: usize = 1; v[i] += i as u8; v[1]", "s == 0 || s == 6"),
     ] {
         dir.write("m.dg", &format!("shared s: u8 = 0;\nfn f(x: u8) -> u8 {{ {body} }}\nproc p {{ let x: u8 = choose(0..3); store s = f(x); }}\ninvariant c0: {claim};\n"));
         let (code, text) = dir.run(&["prove", "m.dg", "--fresh"]);

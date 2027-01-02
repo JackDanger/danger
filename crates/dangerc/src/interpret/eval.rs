@@ -1004,6 +1004,8 @@ impl<'p, 'o> Machine<'p, 'o> {
                 let less = binary(Op::Le, a, b)?;
                 if less == Value::Bool(true) { b.clone() } else { a.clone() }
             }
+            // What is too much to hold depends on the type of an element, which is not known here.
+            ("Vec::with_capacity", [n]) if Self::count(n)? > u32::MAX as usize => return stop("a `Vec` of so many elements"),
             ("Vec::new" | "Vec::with_capacity", _) => Value::list(Shape::Vec, Vec::new()),
             ("VecDeque::new", _) => Value::list(Shape::Deque, Vec::new()),
             ("BTreeSet::new", _) => Value::list(Shape::Set, Vec::new()),
