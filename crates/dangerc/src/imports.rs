@@ -69,7 +69,7 @@ fn canon(path: &Path) -> PathBuf {
 /// The tokens of `file` with the items that it uses from its neighbors.
 pub fn resolve(tokens: Tokens, file: &Path) -> Result<Tokens> {
     let mut state = ResolveState { around: vec![file.to_owned()], origins: BTreeMap::new() };
-    defined(within(tokens, file, &mut state)?)
+    crate::component::resolve(defined(within(tokens, file, &mut state)?)?, file)
 }
 
 /// Where `danger -D NAME=VALUE` leaves its settings for this process and the ones it starts: one

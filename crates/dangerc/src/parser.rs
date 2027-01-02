@@ -568,6 +568,7 @@ fn reject_reserved_and_v2(tokens: &[Token], allow_contract_mangled: bool) -> Res
         if t.is_ident()
             && t.text.starts_with("__")
             && !(allow_contract_mangled && t.text.starts_with("__dg_contract_"))
+            && !t.text.starts_with(crate::component::GENERATED)
         {
             return Err(Error::at(t.line, format!("`{}`: names starting with `__` are reserved for the compiler", t.text)));
         }

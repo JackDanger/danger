@@ -99,6 +99,10 @@ pub fn all(program: &Program, symbols: &Symbols, infos: &mut [ProcInfo], on: &[S
         turn_assertions(&mut proc.body, &proc.name, &state, &mut turned);
     }
     for (proc, info) in broken.procs.iter_mut().zip(infos) {
+        // A component's summary or environment is the boundary a proof rests on, not code to break.
+        if proc.name.starts_with(crate::component::GENERATED) {
+            continue;
+        }
         cutter.proc.clone_from(&proc.name);
         cutter.locals = info.hoisted.iter().map(|h| h.name.clone()).chain(info.real_locals.iter().cloned()).collect();
         cutter.set_by.clear();

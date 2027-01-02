@@ -2256,6 +2256,9 @@ fn named(goal: &Goal<'_>) -> (&'static str, &'static str) {
 
 /// Runs `danger prove`.
 pub(crate) fn prove_command(args: &[std::ffi::OsString]) -> Result<std::process::ExitCode, String> {
+    if let Some(refused) = crate::component::refused_uses(args) {
+        return Ok(refused);
+    }
     command::run(args)
 }
 

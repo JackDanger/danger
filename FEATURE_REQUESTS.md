@@ -359,13 +359,12 @@ Where one does not hold yet, the gap is a request below.
   I guess a work limit is spent silently. `accept deadlock: "..."` is refused in a `spec` ("expected `var`, `action`, ..."), and a lemma that `round` is
   always enabled does not help. Not minimized: arrays of 64 and 120 chained step calls in one action prove `deadlock`. Files: `tmp/astra-concurrency/bm-work/upstream-repro/` of the SMT repo. Done when `deadlock` proves, or names the limit, and a spec may `accept deadlock`.
 
-- **Prove a component once and use its claims in a larger model.** A contracted function's summary now stands
-  in for its body (`22a9ba5dd`). Procs, cells and locks have nothing like it. A downstream host model of
-  about 30 processes passed 113 million states before its first violation. So its authors took its four
-  `expect`s out and proved the same claims in a separate small model of the partition gate, linked only by
-  a file that lists what was left unreplayed. Done when a component (a proc set with its shared state) can
-  be proved once with `assume`/`guarantee` at its boundary, a larger model uses that guarantee in place of
-  the component's steps, and `prove` refuses a use whose assumptions the larger model doesn't meet.
+- **Components beyond one level of scalar words.** `component` (docs/formal-induction.md#components)
+  proves a proc set once with `assume`/`guarantee` and uses it by a summary, but only for `shared` scalar
+  words: locks, channels, cells and arrays can't cross the boundary, a component file may not use another
+  component, and only safety carries over (the summary is `unfair`, so liveness and `deadlock` are not
+  judged through it). Done when a lock or an array can be owned, components nest, and a `guarantee` can
+  promise progress (`leads_to`) that the larger model's liveness claims may use.
 - **Pool jobs count in a lane's accounting.** `loss_releases` proves in a model whose work runs on named
   procs, and not once the same work is submitted as jobs to a thread pool: the prover loses which job holds
   which lane. Done when a job's acquires are tied to the job, as a proc's are, and the claim proves with jobs.

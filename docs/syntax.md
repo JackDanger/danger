@@ -350,6 +350,13 @@ to the next, so these moments are the ones another process could act in:
 `covers "ID", ..` after the name of a claim links it to requirements: `invariant own_view covers
 "R-C6": ..;`. `danger coverage --requirements FILE.md` lists them (see [cli.md](cli.md#requirements)).
 
+### Components
+
+A set of processes and the words they share can be proved once in a file of its own, with `assume`
+and `guarantee` at its boundary, and used by a larger model in place of its steps: `component gate
+from "gate_component.dg";`. See [formal-induction.md](formal-induction.md#components) and
+`examples/gate_component.dg` with `examples/gate_system.dg`.
+
 ### Contracts on return
 
 A claim can also say what holds each time a process returns: at the end of its body and at every

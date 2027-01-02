@@ -36,6 +36,7 @@ mod interpret;
 mod lexer;
 mod lint;
 mod coverage;
+mod component;
 mod requirements;
 mod verdict;
 mod codes;

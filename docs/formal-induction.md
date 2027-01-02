@@ -917,6 +917,68 @@ function. Explicit `#[invariant]` clauses take precedence. A written
 Danger tries ordinary unrolling, since an arbitrary loop head can be
 unreachable. For a more complex loop, write the invariant explicitly.
 
+## Components
+
+A large model is slow to search and hard to prove, though most of its processes meet at a few shared
+words. A `component` is a set of processes and the words they share, proved once in its own file with
+`assume` and `guarantee` at its boundary. A larger model then uses it by those claims alone, in place of
+its steps.
+
+```rust
+// gate.dg: proved on its own
+component gate {
+    owns state in 0..8;                      // only the gate's processes write it
+    reads epoch in 0..EPOCHS;                // only the rest of the system writes it
+    assume epoch_grows: epoch >= old(epoch); // what the gate needs of the rest
+    guarantee bounded: state & 3 <= 2;       // what the rest may rely on
+    guarantee stays_closed: old(state) < 4 || state >= 4;
+}
+shared state: u64 = 0;
+shared epoch: u64 = 0;
+proc taker[i in 0..2] { /* .. */ }
+```
+
+```rust
+// system.dg: uses the gate by its guarantees
+component gate from "gate.dg";
+shared epoch: u64 = 0;                       // the word the gate reads, with its type and initial value
+proc reader { let s: u64 = load state; /* .. */ }
+```
+
+**In its own file**, every `shared` word is one the component owns or reads, and no process writes a word
+it reads. For each word it reads, the file gets an `unfair` process that may at any step change the word
+to any value of its domain that every `assume` about the word allows: the most general environment.
+Each `guarantee` is a `transition`, and each owned word gets `gate_domain_WORD`, a transition saying that
+every change of it lands in its domain.
+
+**In the file that uses it**, the owned words are declared as the component declares them. For each, the
+file gets an `unfair` process, the summary, that may change it to any value of its domain that every
+`guarantee` allows. No process of the file may write an owned word. Each `assume` is a transition,
+`gate_assume_NAME`, and each word read gets `gate_domain_WORD`: the larger model has to keep what the
+component assumed. A guarantee about one state, with no `old`, is also proved as `lemma gate_NAME`, so a
+claim of the larger model can build on it.
+
+`danger prove system.dg` first proves `gate.dg`, and refuses, exit 3, unless every claim there settles for
+every value of the params. A `variant` that breaks an assumption breaks `gate_assume_NAME`.
+
+**Why it is sound.** Each proof rests on the other only for the steps before the one it judges. The
+component's proof shows each of its steps keeps `G` whenever the rest kept `R` until then, since its
+environment takes every `R` step. The larger model's proof shows each of its steps keeps `R` whenever the
+component kept `G` until then, since the summary takes every `G` step. Induction on the length of a run
+closes the circle: every step of every run of the real system keeps both (`every_run_keeps_both` in
+[proofs/src/Components.antt](../proofs/src/Components.antt)). Each step of a Danger process writes at most one
+shared word, so the summary, which changes one owned word a step, can take every step the component takes.
+It reads the other words a guarantee names just before it writes. So a run of the real system is a run of
+the larger model with the component's steps replaced, and an `invariant` or `transition` proved there
+holds of the real system.
+
+**What does not carry over.**
+
+- **Liveness.** The summary is `unfair` and may stop, so a `leads_to` that needs the component to move is
+  not proved, and `deadlock` may be reported where the real component would go on.
+- **A component's locks, channels and cells.** Only `shared` scalar words cross the boundary.
+- **Nesting.** A component file may not itself use another component.
+
 ## Saved facts
 
 `danger prove lock.dg` cuts the helper facts to a few that still prove every

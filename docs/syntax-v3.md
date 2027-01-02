@@ -119,6 +119,11 @@ timeout     := "else" ["after" expr] "=>" block
 invariant   := "invariant" IDENT [covers] ":" expr ";"
 covers      := "covers" STRING {"," STRING}     (after the name of any claim; docs/cli.md#requirements)
 transition  := "transition" IDENT ":" expr ";"
+component   := "component" IDENT "{" {boundary} "}"     (docs/formal-induction.md#components)
+             | "component" IDENT "from" STRING ";"
+boundary    := ("owns" | "reads") word {"," word} ";"
+             | ("assume" | "guarantee") IDENT ":" expr ";"
+word        := IDENT ["in" expr ".." expr]
 property    := "property" IDENT ["for" IDENT "in" expr] ":" temporal ["decreases" expr {"," expr}] ";"
              | "property" IDENT ":" expr "overtaken" "by" expr "at" "most" expr "until" expr ";"
 temporal    := promise ["within" expr ["ticks"]]
