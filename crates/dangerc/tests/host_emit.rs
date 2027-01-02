@@ -260,8 +260,12 @@ fn the_header_ends_a_killed_a_shut_down_and_a_timed_out_wait_and_refuses_one_who
     let o = std::process::Command::new(&exe).output().unwrap();
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{out}");
+    // The query may say that it woke before the thread that kills it says that it did.
+    let (killed, _) = out.split_once("killed query: false\n").unwrap_or_else(|| panic!("{out}"));
+    let mut killed: Vec<&str> = killed.lines().collect();
+    killed.sort_unstable();
+    assert_eq!(killed, ["stopped killed", "woke sync_state.progressed stopped"], "{out}");
     for said in [
-        "stopped killed\nwoke sync_state.progressed stopped\nkilled query: false",
         "stopped before: false",
         "woke sync_state.progressed timed_out\ndeadline: false",
         "woke watch.changed ready\nfired: true",

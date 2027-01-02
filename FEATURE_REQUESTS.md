@@ -538,6 +538,8 @@ agents now do by hand.
   a cell's transitions, a Task's activate/schedule/deactivate, a Job and an anchor's release do not, so a
   recorder still writes those events by hand. Done when each calls a `Host` hook (optional, as the waits'
   are) with the name `trace check` reads.
+  `StopSource::stop` calls `Host::stopped` once it has woken the waits, so a trace may show a wait that a stop
+  ended before that stop: call it before, or order the two in the trace, when a check reads them.
 - **An effect argument of any type.** An emitted effect records `bool` and `u8` .. `u64` arguments and refuses
   the others (an array, a struct). Done when it records them in the JSON the model's type has, as `danger
   replay` reads values.
