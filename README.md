@@ -2,9 +2,9 @@
 
 **Agents: start with [AGENTS.md](AGENTS.md)**, or run `danger help agents`.
 
-**Danger is a strict superset of Rust and Rattle—more powerful than either.** It compiles your Rust and Rattle code, checks every concurrent schedule, proves properties across runs of any length, and uses those proofs to optimize past `rustc`.
+**Danger adds checked and proved concurrency to Rust and Rattle.** It builds your Cargo and Rattle projects, explores every schedule of a small model of your concurrent code, proves claims for runs of any length, and uses those proofs to optimize past `rustc`.
 
-Keep your Cargo, Rattle, or Go project. Write the parts that share state in `.dg`, one file at a time: `danger check` finds the exact schedule that breaks a rule, `danger prove` settles it for all executions, and `danger build` compiles the same source to native code.
+Keep your Cargo, Rattle, or Go project. Write the parts that share state in `.dg`, one file at a time: `danger check` finds the exact schedule that breaks a rule, `danger prove` looks for a proof that covers runs of every length, and `danger build` compiles the same source to native code.
 
 I built it to push [gzippy](https://github.com/JackDanger/gzippy), my concurrent gzip, further than Rust could take it. I hope it helps you too.
 
@@ -21,8 +21,10 @@ The demo shows two workers losing an update, then the exact schedule where it ha
 
 ## Beyond Rust and Rattle
 
-- **Beyond Rust:** built-in concurrency verification (exhaustive schedules, weak-memory checks, liveness, mutation auditing), unbounded SMT proofs, machine-checked whole-program memory safety (`--verdict`), millisecond incremental builds (`danger fast`), and proof-driven optimization that beats `rustc`.
-- **Beyond Rattle:** Rust and Cargo ecosystem reach (edition syntax, procedural macros, build scripts, unwinding), an LLVM `-O3` + ThinLTO backend, native Apple Silicon and AArch64 Linux builds, and an integrated multi-process concurrency checker and SMT prover.
+- **Beyond Rust:** every schedule of a small model, races between weak atomics, liveness, an audit that breaks your program to test your claims, proofs for runs of every length, and a machine-checked memory-safety verdict for release builds (`--verdict`).
+- **Beyond Rattle:** Cargo packages with procedural macros, build scripts and unwinding, an LLVM `-O3` and ThinLTO backend, native Apple Silicon and AArch64 Linux builds, and the concurrency checker and prover.
+
+[What the results mean](docs/power.md) says what is proved, what is checked and what does not hold yet.
 
 ## Use it on your code
 
@@ -35,15 +37,16 @@ danger test counter.dg                 # compare every result with its `expect` 
 
 Or ask your agent: *"rewrite the concurrent parts of this in github.com/JackDanger/danger."*
 
-In a Cargo package, these are the commands you already know:
+In a Cargo package, `danger check`, `danger test` and `danger run` work with the Rust you have. Native builds by Danger's own compilers need its toolchain, for Apple Silicon macOS or x86-64 Linux:
 
 ```sh
-danger fast --watch      # rebuild in milliseconds while you edit
-danger build --release   # optimized native build
-danger test --workspace
+danger toolchain install
+danger doctor --backend llvm   # says what is missing, such as clang and lld on Linux
+danger build --release         # optimized native build
+danger fast --watch            # rebuild on every save
 ```
 
-`danger build` compiles through Danger's proof-guided LLVM backend for peak release speed, while `danger fast` uses the native incremental backend for millisecond rebuilds (and `--verdict` attaches a machine-checked memory-safety proof). Run `danger toolchain install`, then `danger doctor` to check your setup. You can also pass `--backend rustc` whenever you want Cargo's stock toolchain.
+Without the toolchain, `danger build --backend rustc --release` uses your own Cargo and rustc.
 
 ## How fast
 
@@ -53,7 +56,7 @@ The compiler drops work that the model proves no one can see. On the [eight benc
 
 - [Installation](docs/installation.md)
 - [Tutorial](docs/tutorial.md)
-- [Language guide](docs/syntax-v3.md)
+- The language: `danger help language` on one page, [what each construct means](docs/syntax.md), [the grammar](docs/syntax-v3.md)
 - [CLI and JSON output](docs/cli.md)
 - [Go](docs/go.md)
 - [Backends](docs/backends.md)

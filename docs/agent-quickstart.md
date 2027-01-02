@@ -3,12 +3,12 @@
 [AGENTS.md](../AGENTS.md) teaches an agent the commands and how to read their answers. This page has text to
 paste into your own project.
 
-In a Rust checkout, run `danger` to see the available checks. A bare `danger check` type-checks Rust when no models are present. With models under `src/` it explores their default cases. Use `danger test --json` to compare declared expectations, including fault cases.
+In a Rust checkout, run `danger` to see the available checks. A bare `danger check` type-checks Rust when no models are present. With models under `src/` it explores their default cases. `danger init --model NAME` adds a small model, `src/NAME.dg`. Use `danger test --json` to compare declared expectations, including fault cases.
 
 ## What works out of the box (macOS, Linux, Windows)
 
 - **Local model checker (`danger check` / `danger test --json`):** Explores the bounded schedules of each self-contained `.dg` model using local `cargo` and `rustc`. It checks sequentially consistent schedules. It does not cover every weak-memory execution.
-- **Cargo commands (`danger check` / `test`):** Wrap your installed Cargo. Plain `danger check --workspace --json` gives agents structured JSON around `cargo check` (`outcome: "type_checked"`), **not** schedule exploration. `danger build` compiles with Danger's LLVM backend; add `--backend rustc` to use rustc.
+- **Cargo commands (`danger check` / `test`):** Wrap your installed Cargo. Plain `danger check --workspace --json` gives agents structured JSON around `cargo check` (`outcome: "type_checked"`), **not** schedule exploration. `danger build` of a package compiles with Danger's LLVM backend, which needs the toolchain below; add `--backend rustc` to use your own rustc.
 - **Prebuilt toolchain (Apple Silicon macOS, x86-64 Linux):** `danger toolchain install` adds the LLVM and Rattle backends. Rust MIR exploration (`--explorer mir`), mixed `.rs` + `.dg` crates ([`examples/mixed_cargo`](../examples/mixed_cargo)) and memory-safety proofs (`--verdict`) need it (see [backends.md](backends.md)).
 
 ## Copy-paste prompt for Claude Code / Codex
@@ -24,13 +24,16 @@ In a Rust checkout, run `danger` to see the available checks. A bare `danger che
 - Run `danger help agents` and `danger help language` before writing a new model.
 - Always include at least one positive `expect [] => pass;` and one fault-injection
   `expect [bug_variant] => violates <invariant>;` so the model proves it can catch the bug.
-- `danger check src/<file>.dg --json` answers each claim in `claims[]` (and reports any deprecated syntax in `deprecations[]`). Follow `next` until none is
+- `danger check src/<file>.dg --json` answers each claim in `claims[]`, and lists old syntax in `deprecations[]`, if there is any. Follow `next` until none is
   `undecided` or `broken`. A `stuck` step of a failed proof is not a bug: the program may never take it.
 - Verify with `danger test src/<file>.dg --json` and require `.complete and .failed == 0`.
-  (Note: the local explorer runs each `expect` in both `coarse` and `fine` atomicity modes, so 2 `expect` lines produce 4 checks.)
+  (Each `expect` runs in both `coarse` and `fine` steps, so 2 lines give 4 results. An `expect .. => proved` line runs once.)
 - Then run `danger audit src/<file>.dg --json`. A pass means little if the claims say too little: the
   audit breaks the program on purpose and lists each break no claim notices, with a checked line to add
-  in `next`. Repeat until `.exit_code == 0`. Never weaken a claim to make a run pass.
+  in `next`. Write it with the model's `param`s where it has their numbers. Repeat until `.exit_code == 0`.
+  Never weaken a claim to make a run pass.
+- `danger prove src/<file>.dg --json` covers runs of every length. It can exit 0 with claims in `not_checked`:
+  `danger check src/<file>.dg --prove` settles those. Commit the `.proof` file that it writes.
 - Replay any failing case with the exact argv array in `.results[].replay`.
 ```
 

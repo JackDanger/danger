@@ -6,7 +6,7 @@ Run `danger` to see commands for the nearest project. Use `danger help build` fo
 
 | Input | `danger build` and `danger run` | `danger check` | `danger test` |
 |---|---|---|---|
-| Rust package or workspace | Danger LLVM, or rustc with `--backend rustc` | `cargo check` | `cargo test` |
+| Rust package or workspace | `build`: Danger LLVM, which needs the [toolchain](installation.md#verify-the-install), or your rustc with `--backend rustc`. `run`: Cargo and rustc, unless you pass `--backend` | `cargo check` | `cargo test` |
 | Standalone `.rs` | rustc | rustc type check | `rustc --test` and the test binary |
 | Standalone `.dg` | Generate native Rust and compile it | Local model checker | Compare expectations in coarse and fine modes |
 | Rattle program or a directory with `src/main.rt` | Rattle on Linux | Rattle MIR explorer | Use `danger check` |

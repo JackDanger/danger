@@ -26,7 +26,7 @@ To see whether an edit compiles and to run what it does, use an installed `dange
 danger fast -p dangerc      # prints the path of a `danger` that runs
 ```
 
-The first build takes a minute. After an edit it takes about 0.1 s, and `cargo build` 20 s. It is a check of the types and borrows by Rattle, so let `cargo test` have the last word.
+The first build takes a minute. After an edit it takes about 0.1 s, and `cargo build` 20 s. Rattle checks the types and borrows there, so let `cargo test` have the last word.
 
 ## Layout
 
@@ -37,6 +37,8 @@ The first build takes a minute. After an edit it takes about 0.1 s, and `cargo b
 | `rattle/` | Danger's fork of [Rattle](https://github.com/anthropics/rattle), with AnTT and `mir-llvm` |
 | `examples/` | Models with `expect` lines |
 | `proofs/` | Proofs of Danger's semantics |
+| `tools/danger-go-check/` | The Go checker |
+| `bench/`, `corpus/` | Benchmarks, and how much published Rust compiles |
 | `docs/` | Guides |
 
 ## The Rattle fork
@@ -49,7 +51,7 @@ cargo test --manifest-path rattle/antt/Cargo.toml              # AnTT
 cargo test --manifest-path rattle/rattle/tools/mir-llvm/Cargo.toml
 ```
 
-Building Rattle itself takes a large Linux host. See [rattle-fork.md](docs/rattle-fork.md). To build on another machine, set `DANGER_BUILD_HOST` (see [backends.md](docs/backends.md#build-from-another-machine)). On Apple Silicon, `danger toolchain install` gets you a working Rattle.
+Building Rattle itself takes a large Linux host. See [rattle-fork.md](docs/rattle-fork.md). To build on another machine, set `DANGER_BUILD_HOST` (see [backends.md](docs/backends.md#build-from-another-machine)). On Apple Silicon and x86-64 Linux, `danger toolchain install` gets you a working Rattle.
 
 Before editing `.rt` or `.antt` files, read `rattle/skills/rattle/SKILL.md` and `rattle/skills/antt/SKILL.md`.
 

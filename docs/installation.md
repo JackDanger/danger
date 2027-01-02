@@ -12,7 +12,7 @@ The [installer](../install.sh) downloads the matching archive from [GitHub Relea
 
 If `~/.local/bin` is writable and already on your `PATH`, the installer can link Danger there. Otherwise it prints the command for this shell and updates your Bash, Zsh or Fish profile for future sessions. The installer also prints a directly runnable demo command.
 
-For custom programs you need Cargo, rustc and a native linker. If Rust is missing, the installer starts rustup with a minimal stable profile. Set `DANGER_NO_RUSTUP=1` to skip that step, `DANGER_NO_PATH=1` to skip profile and link changes, or `DANGER_PREFIX` to choose another directory. For example, to install only Danger under a temporary prefix, run
+For custom programs you need Cargo, rustc and a native linker. If Rust is missing, the installer starts rustup with a minimal stable profile. Set `DANGER_NO_RUSTUP=1` to skip that step, `DANGER_NO_PATH=1` to skip profile and link changes, or `DANGER_PREFIX` to choose another directory. `install.sh --archive FILE --sums SHA256SUMS` installs a release archive that you downloaded, without the network. For example, to install only Danger under a temporary prefix, run
 
 ```sh
 prefix=$(mktemp -d)
@@ -43,7 +43,7 @@ danger build --help
 
 The demo runs two precompiled model checkers without Rust, a network connection or a writable compiler cache. It succeeds when the atomic counter passes and the deliberately broken one loses an update. `danger demo --trace` shows the complete schedule. `danger demo --source` prints the program used to build the checkers. Redirect output or set `NO_COLOR=1` to disable color.
 
-The standard archive includes the CLI, local checker runtime, examples and compiled demo. `danger build` needs the prebuilt toolchain. On Apple Silicon macOS and Linux x86-64:
+The standard archive includes the CLI, local checker runtime, examples and compiled demo. Checking, proving and building a `.dg` or `.rs` file needs only Cargo and rustc. `danger build` and `danger fast` in a Cargo package need the prebuilt toolchain, unless you pass `--backend rustc` to `build`. On Apple Silicon macOS and Linux x86-64:
 
 ```sh
 danger toolchain install
@@ -81,8 +81,7 @@ danger demo
 ```
 
 The formula installs the native CLI, runtime, precompiled demo, examples, and
-Bash/Zsh/Fish completions with **no Homebrew dependencies** (~4.4 MB, installs
-in about a second). It does not install Homebrew's `rust` formula and will not
+Bash/Zsh/Fish completions with **no Homebrew dependencies**. It does not install Homebrew's `rust` formula and will not
 shadow an existing `rustup` toolchain; custom `.dg` models and Rust builds use
 `cargo` and `rustc` from your `PATH`.
 
@@ -107,7 +106,7 @@ manual run previews the formula without publishing.
 
 Install [stable Rust](https://rustup.rs) and a native linker. Open a new
 terminal and check that `rustc -V` and `cargo -V` work. Run from the checkout
-root. The launcher builds the CLI on first use. No release installer, SSH,
+root. The launcher builds the CLI on first use, which takes minutes, and again when the source changed. No release installer, SSH,
 Bazel, or separate Rattle checkout is needed for these commands.
 
 | Host | Linker setup | Launcher |

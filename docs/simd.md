@@ -40,7 +40,7 @@ goes to the baseline generator with it. Until M2 below, write a carry-less produ
 | Hot spot | Its code | What stops Rattle O3 | What stops LLVM |
 |---|---|---|---|
 | CRC-32 | `decompress/parallel/crc32.rs`: `_mm_clmulepi64_si128`, `_mm_xor_si128`, `_mm_srli_si128`, `_mm_extract_epi32`, `_mm_loadu_si128`, under `#[target_feature(enable = "pclmulqdq,…")]`; the 256-bit path adds `vpclmulqdq` | No `core::arch`; O3 declines `CarrylessMul`; x86-64-v3 has no `pclmulqdq` | No `core::arch`; a carry-less product is a runtime call |
-| `memchr`, `memmem` | `memchr`'s x86 path: `_mm_loadu_si128`, `_mm_cmpeq_epi8`, `_mm_movemask_epi8`, `_mm_or_si128`, AVX2 forms | No `core::arch`, and `union` ([rust-reach.md](rust-reach.md), step 6) | The same |
+| `memchr`, `memmem` | `memchr`'s x86 path: `_mm_loadu_si128`, `_mm_cmpeq_epi8`, `_mm_movemask_epi8`, `_mm_or_si128`, AVX2 forms | No `core::arch`, and `union` | The same |
 | `matchfinder_rebase` | A branchless `iter_mut()` loop over `i16` | Nothing in the source; whether the loop vectorizer takes it is under "Measurements" | `nonnull` on the slice iterator ([gzippy-port.md](gzippy-port.md)) |
 | Loads, shuffles, stores | `_mm_shuffle_epi8`, `_mm_packus_epi16`, `_mm256_permute4x64_epi64`, `_mm256_extracti128_si256`, `_mm256_castsi256_si128`, `_mm_cmpgt_epi16`, `_mm256_i32gather_epi32`, `_mm_prefetch`, `_mm256_zeroupper` and the `_pd`/`_ps` forms in `squeeze.rs` | No `core::arch`; O3 declines `Gather` | No `core::arch` |
 
@@ -272,7 +272,7 @@ one line: `runtime/src/calls.rt` gained `sched_setaffinity` (fork commit `f69a3b
 
 ## Milestones
 
-Days are agent-days with the fast loop, as in [rust-reach.md](rust-reach.md). All are estimates.
+An agent-day is one agent with the fast loop, the differential tests and one bootstrap. All are estimates.
 Every milestone ends with the kernels under "Measurements" run again on `scripts/bench-quiet.sh`
 against `rustc -O`, and a release build that got slower is a failure.
 
@@ -283,7 +283,7 @@ against `rustc -O`, and a release build that got slower is a failure.
 | M1c: bodies against the model | Each body equal to the x86 model's semantics of its instruction | One lemma per instruction over the model's `Insn/Simd` definitions | 5 |
 | M2: `pclmulqdq` at O3 | Instruction, encoding, level, Mid operation, lowering, selection, heuristics, threat model | The encoding (decoding is proved); the Mid operation's meaning against `CarrylessMul`'s; the lowering and selection rules, as for `pmuludq` | 7 |
 | M3: O3 coverage for gzippy's kernels | Whatever `--notes` shows falls back, starting with `Gather` | One lowering rule and its proof each | 2–6 |
-| LLVM vectors | The table above in `tools/mir-llvm` (the LLVM agent) | None: trusted, checked by `ops_test.sh` and the programs | 5 ([rust-reach.md](rust-reach.md), step 5) |
+| LLVM vectors | The table above in `tools/mir-llvm` (the LLVM agent) | None: trusted, checked by `ops_test.sh` and the programs | 5 |
 
 ## Measurements
 

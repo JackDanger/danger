@@ -88,7 +88,7 @@ So "every wait ends within B or with a timeout outcome" is a `within B ticks` cl
 exact for the model's values. The ticks the clock takes to reach its first statement are not
 counted.
 
-`within K` without `ticks` keeps its old meaning: a bound on steps, not on time.
+`within K` without `ticks` is a bound on steps, not on time.
 
 ### Progress for every length of run
 
@@ -193,8 +193,8 @@ notifies, so a release wakes it at once. The wait is the semaphore's leveled acq
 under higher locks, and the units it gets are held for the block as `acquire`'s are. A holder that
 lets go at the tick the deadline falls races the timeout, as in C++. `timed_acquire.dg` checks
 both outcomes. A semaphore at level 0 is refused, for its release takes the host's lock, which is at level 0.
-The semaphore's `NAME_conserved` lemma counts the units of a timed acquire that got them, so
-`danger prove` proves it with timed acquires as with plain ones.
+The semaphore's `NAME_conserved` lemma counts the units of a timed acquire that got them. In a model of
+many processes `danger prove` may leave it open ([what is not yet proved](#what-is-checked-and-what-is-not)).
 
 ## A join under a lock
 
@@ -355,7 +355,7 @@ fires the other client's watch on `keeper_events`. The create's reply can be los
 is unknown and the client reads the node back. The claims: never two leaders, and after expiry
 the other client leads with no time passing (`within 0 ticks`). The variants break each part: a
 lease as long as the session timeout, an unknown outcome taken for success, and a watch that
-never fires. `danger audit` finds every one of its 31 breaks noticed.
+never fires. `danger audit` finds no break of it that goes unnoticed.
 
 ## The locks as C++ types
 

@@ -24,13 +24,13 @@ The last section shows how to switch to the MIR explorer.
 ## How to read a verdict
 
 `danger check FILE.dg` builds a model of the program and explores every reachable state of it,
-breadth first. It ends with one `RESULT` line:
+breadth first. It ends with a line for each claim and one `RESULT` line:
 
 | Result | Meaning | Exit status |
 |---|---|---|
-| `PASS` | Every reachable state of the model was explored, and no invariant, assertion, deadlock, leak, refinement or liveness property failed. | 0 |
+| `PASS` | Every claim is settled: each reachable state of the model was explored, and no invariant, assertion, overflow, deadlock, leak, refinement or liveness property failed. | 0 |
 | `FAIL` | One did, and the output above it says which, then prints a shortest trace to it. | 1 |
-| `INCOMPLETE` | The search reached `--max-states` first. Nothing failed in what was explored. | 2 |
+| `INCOMPLETE` | The search stopped first, at `--max-states` or for want of memory. Nothing failed in what was explored. | 2 |
 | `REFUSED` | The program uses an ordering weaker than `seqcst` in a way the checker cannot cover (section 5), or a step depends on something other than the state. | 3 |
 | `error` | The input is invalid, or a tool is missing. Nothing was checked. | 4 |
 
@@ -99,17 +99,19 @@ danger check examples/peterson.dg --variant bug
 danger check examples/peterson.dg
 ```
 
-The first fails `mutual_exclusion`, and its trace shows one worker yielding the turn before it
+The first fails `mutual_exclusion`, and its trace shows one worker giving the turn away before it
 raises its flag. The second passes, and its output says `no_starvation` holds for each worker.
 
 The file ends with its expected verdicts:
 
 ```
 expect [] => pass;
+expect [] => proved mutual_exclusion for every size;
 expect [bug] => violates mutual_exclusion;
 ```
 
-`danger test examples/peterson.dg` runs each `expect` line and compares. It runs each one twice:
+`danger test examples/peterson.dg` runs each `expect` line and compares. A `proved` line asks for a proof
+and runs once. Each other line runs twice:
 in the default mode, where sends and unlocks join the step before them, and with `--fine`, where
 each is its own step. The two must agree. That agreement is the cross-check of the reduction the
 default mode relies on; the reduction itself is proved in `proofs/src/Reduction.antt`.
@@ -137,7 +139,7 @@ enum Msg {
 proc node[i in 0..N] daemon mailbox<Msg> {
     let mut active = true;
     ...
-                        send to node[to]: Msg::Work;
+                        send to node[choose(0..N)]: Msg::Work;
     ...
             receive {
                 Msg::Work => { .. }
@@ -145,8 +147,10 @@ proc node[i in 0..N] daemon mailbox<Msg> {
             }
 ```
 
-- **`mailbox<Msg>`** gives each process a typed mailbox. `send to node[to]: m;` moves `m` into it,
+- **`mailbox<Msg>`** gives each process a typed mailbox. `send to node[k]: m;` moves `m` into it,
   and the compiler checks that `m`'s type is the receiver's. Messages arrive in order per sender.
+  Derive `Clone, Copy` for a message that may stay unread: any other must be received, or `leak` breaks
+  ([message types](syntax.md#selective-receive)).
 - **`receive { .. }`** waits for a message that one of its arms matches. Arms can have guards
   (`if ..`) and an `else` arm that runs on timeout.
 - **`daemon`** marks a process that may wait forever. Without it, a process blocked at the end of
@@ -166,8 +170,9 @@ property detected: forall n in node { !n.active } && in_flight == 0 leads_to ter
 ```
 
 A predicate may read `shared` and `aux` state and each process's own variables declared at the
-top of its body, here `n.active` for each node. `forall` and `exists` range over a process set. A
-predicate cannot read a mailbox.
+top of its body, here `n.active` for each node. `forall` and `exists` range over a process set. It asks
+about messages with `sent`, `received` and `waiting`, as the lemmas of this file do
+([claims about messages](syntax.md#claims-about-messages)).
 
 ```
 danger check examples/termination.dg --variant no_blacken
@@ -321,9 +326,9 @@ let value = load@relaxed slot[slot_of(pos)];
   read by the `seqcst` store and load of `sequence`, so the program is robust and the checker
   says so.
 - **When it cannot.** If a weak access races, the checker prints `NOT ROBUST`, both accesses and a
-  trace to the second, and refuses with `REFUSED` instead of a verdict. Try it: change the
+  trace to the race, and refuses with `REFUSED` instead of a verdict. Try it: change the
   publishing `store sequence[slot_of(pos)] = pos + 1;` in the `else` branch to `store@release`,
-  and check with `--variant crossbeam_fix`. The fix it suggests is a stronger ordering on one of
+  and check with `--variant crossbeam_fix`. It suggests a stronger ordering on one of
   the two accesses, or `#[model(havoc)]` on a location such as a statistics counter, whose loads
   then return any value ever stored there.
 - **The test is stricter than it must be.** DRF-SC is sufficient for robustness, not necessary,
@@ -386,11 +391,12 @@ power.md is the full account. In short:
 ## Explore MIR with the fork
 
 The local checker lowers a standalone Danger model to Rust. The [Danger fork](rattle-fork.md)
-can explore the compiler's MIR, including modules attached to a Cargo crate. After
-[setting up a build host](backends.md), try this small failing case.
+can explore the compiler's MIR, including modules attached to a Cargo crate. It needs a Rattle
+toolchain: run `danger toolchain install` on Apple Silicon macOS or x86-64 Linux, or
+[set up a build host](backends.md#build-from-another-machine). Then try this small failing case.
 
 ```sh
-danger doctor --backend rattle --probe
+danger doctor --backend rattle
 danger check examples/peterson.dg --explorer mir --variant bug --max-states 5000
 ```
 

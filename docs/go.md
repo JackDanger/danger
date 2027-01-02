@@ -1,8 +1,9 @@
 # Go Support in Danger
 
-Danger provides first-class Go support alongside Rust and Rattle. It works directly inside
-existing Go modules (`go.mod`) and on standalone `.go` files—with zero external dependencies
-and zero generated files left behind in your repository.
+Danger checks the concurrency of Go programs, and builds `.dg` models into Go modules. It works inside
+existing Go modules (`go.mod`) and on single `.go` files, and leaves no generated files in your
+repository. It needs [Go](https://go.dev/dl/) 1.21 or later on your `PATH`. Checking a `.dg` model alone
+needs Rust instead (see [Install Danger](installation.md)).
 
 ## Quick Start
 
@@ -25,7 +26,7 @@ When a directory contains both `Cargo.toml` and `go.mod`, pass `--go` to target 
 ## Checking Existing Go Programs (`danger check`)
 
 `danger check` runs Danger's built-in Go concurrency model checker (`tools/danger-go-check`,
-built automatically with Go's standard library only—no external packages, offline, <1s).
+which the first check builds with `go build`, offline, from Go's standard library only).
 
 It parses your Go package (`go/parser` + `go/ast`), models goroutines (`go fn(...)` /
 `go func() { ... }()`), channels (`make(chan T, cap)`, `<-`, `close`, `select`),
@@ -40,7 +41,7 @@ counterexample traces.
 2. **Deadlocks** (all active goroutines blocked on channels, mutexes, or `WaitGroup.Wait`)
 3. **Goroutine leaks** (spawned goroutine permanently blocked after the entry function returns)
 4. **Send on closed channel / double close**
-5. **Lock-order inversions** (AB/BA lock acquisition cycles across goroutines)
+5. **Lock-order inversions** (two goroutines take two locks in opposite order), reported as a `DEADLOCK`
 6. **User `//danger:invariant <expr>` violations** (both package-level state invariants and inline postconditions such as `//danger:invariant count == 2` after `wg.Wait()`)
 
 ### Example: Catching Real Go Bugs (`examples/go_bugs/`)
@@ -197,20 +198,8 @@ file /tmp/go_app_linux
 
 ---
 
-## Verified Real-World Examples
+## An example to copy
 
-Danger's Go support has been verified end-to-end on both the bundled Go examples and public Go
-repositories:
-
-- **`examples/go_app`** (mixed Go module + `handoff.dg` + `pool.go`):
-  - `danger check` verifies `handoff.dg` (`PASS`) and `main` / `RunWorkerPool` (`2,349 states`, `PASS`)
-  - `danger test` checks all 4 `.dg` expectations (`4 matched, 0 failed`) and runs `go test ./...` with `-overlay`
-  - `danger build` & `GOOS=linux GOARCH=amd64 danger build` produce native & Linux x86-64 ELF binaries with zero untracked `*_dg.go` files
-- **`github.com/JackDanger/deepeval-go`** (42 Go files, concurrent LLM evaluation runner):
-  - `danger doctor` detects `Go module · github.com/jackdanger/deepeval-go`
-  - `danger check` model-checks `evaluate.Run` (`evaluate/evaluate.go:24`: dynamic semaphore channel, `sync.WaitGroup`, `defer func() { <-sem }()`, closer goroutine, and `range out`) (`PASS`)
-  - `danger build ./...` builds all packages cleanly; adding `evaluate/eval_handoff.dg` via `danger init --model --go eval_handoff evaluate` verifies both the `.dg` model and `evaluate.Run` and builds cleanly via `-overlay` with zero `*_dg.go` files in `git status`
-- **`github.com/JackDanger/river`** (153 Go files, background job queue):
-  - `danger check` verifies 6 concurrent entry points (`cmd/river/main.go`, `StopAllParallel`, `StressErr`, `nextSeq`, and helper CLIs) (`PASS`)
-- **`github.com/JackDanger/objinsync`** & **`github.com/JackDanger/tcp-tee`**:
-  - `danger check` and `danger build` pass cleanly on both full Go module and standalone `.go` entry points
+[`examples/go_app`](../examples/go_app/) is a Go module with a model, `handoff.dg`, and a worker pool,
+`pool.go`. In that folder, `danger check` checks both, `danger test` runs the model's `expect` lines and then
+`go test ./...`, and `danger build` builds the program.
