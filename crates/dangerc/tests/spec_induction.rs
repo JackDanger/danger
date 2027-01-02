@@ -490,6 +490,19 @@ fn a_proof_by_cases_covers_the_start() {
     assert!(text.contains("`overflow` is not proved") && text.contains("step: the start"), "{text}");
 }
 
+/// `hard` is false for one value of `V`, which z3 doesn't find with so little work, and `rests` with it.
+#[test]
+fn a_claim_by_cases_does_not_rest_on_one_that_z3_gave_up_on() {
+    let spec = "param V: u64 = 1;\nspec S {\n    var x: u64 = 0;\n    var y: u64 = 0;\n    var z: u64 = 0;\n    action first() when x == 0 { x = V; }\n    action note() when x != 0 { z = if x.wrapping_mul(x).wrapping_mul(x).wrapping_add(x.wrapping_mul(12346)) == 0x1234567812345679 { 1 } else { 0 }; }\n    action tell() when z == 1 { y = 1; }\n    invariant rests: y == 0;\n    invariant hard: z == 0;\n    invariant own: y <= 1;\n}\n";
+    let dir = Dir::new("rests", spec);
+    for args in [&["--cases"][..], &["--cases", "--no-split"]] {
+        let text = dir.prove_at(20_000, args, 2);
+        assert!(text.contains("`hard` is not proved: z3 gave up on it"), "{text}");
+        assert!(text.contains("`rests` is not proved") && !text.contains("`rests`: proved"), "{text}");
+        assert!(text.contains("invariant `own`: proved"), "what does not rest on it stands: {text}");
+    }
+}
+
 #[test]
 fn saturating_and_wrapping_arithmetic_needs_no_guard() {
     let model = "shared x: u8 = 250;\nshared y: i8 = 120;\nproc p { let v: u8 = load x; store x = v.saturating_add(10); let w: i8 = load y; store y = w.saturating_add(10).saturating_sub(1); let z: u8 = load x; store x = z.wrapping_add(10); }\ninvariant capped: x == 250 || x == 255 || x == 9;\ninvariant icapped: y == 120 || y == 126;\n";

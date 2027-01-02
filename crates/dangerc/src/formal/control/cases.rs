@@ -12,6 +12,8 @@
 //! A claim holds in a state only if reading it there neither panics nor overflows.
 //! Nothing is taken for granted about the overflows of a guard or a split word: a guard reads what its
 //! words wrap to, and whether anything overflows is a claim of its own.
+//! A claim that z3 gives up on is no more known than one that breaks, so what rested on it is proved
+//! again without it.
 //!
 //! What fails is shown as a counterexample to induction: the state before, the case that steps,
 //! and what the step changes. It is not known to be reachable; it names a fact the claims lack.
@@ -209,6 +211,34 @@ fn disabled(system: &System<'_>, terms: &mut Terms, tokens: &[Token]) -> Result<
 /// Proves the claims of `program` with the variants `selected` on by the cases of `plan`, and that no
 /// step panics, and with `overflows` that none overflows either.
 pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &str, overflows: bool) -> Result<Outcome, String> {
+    let first = attempt(program, selected, plan, spec, overflows, &BTreeSet::new())?;
+    standing(program, selected, plan, spec, first)
+}
+
+/// `out` with each claim that it proves proved again without the claims that z3 gave up on, which the
+/// proof assumed before every step. This repeats while z3 gives up on more.
+fn standing(program: &Program, selected: &[String], plan: &Plan, spec: &str, mut out: Outcome) -> Result<Outcome, String> {
+    let mut without: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let proved = |c: &(String, u32, bool, Fate)| matches!(c.3, Fate::Proved);
+        let rests = out.claims.iter().any(|c| matches!(c.3, Fate::Unknown(_)) && !without.contains(&c.0));
+        if !rests || !out.claims.iter().any(proved) {
+            return Ok(out);
+        }
+        without = out.claims.iter().filter(|c| !proved(c)).map(|c| c.0.clone()).collect();
+        let again = attempt(program, selected, plan, spec, false, &without)?;
+        for claim in out.claims.iter_mut().filter(|c| proved(c)) {
+            claim.3 = again.claims.iter().find(|c| c.0 == claim.0).map_or_else(|| Fate::Unsettled("it was not proved again".into()), |c| c.3.clone());
+        }
+        out.covers.extend(again.covers);
+        out.settled &= again.settled;
+        let named: Vec<String> = without.iter().map(|n| format!("`{n}`")).collect();
+        out.notes.extend(again.notes.into_iter().map(|n| format!("without {}: {n}", named.join(" and "))));
+    }
+}
+
+/// One proof of the claims that are not in `without`, each of which it assumes before every step.
+fn attempt(program: &Program, selected: &[String], plan: &Plan, spec: &str, overflows: bool, without: &BTreeSet<String>) -> Result<Outcome, String> {
     crate::slice::record_ran();
     // The claims that `--only` leaves out of the proof are assumed here, never proved (F6.10).
     let mut given = super::saved::ASSUMED.get().cloned().unwrap_or_default();
@@ -223,7 +253,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
     base.procs.clear();
     let enabled: Vec<Option<Vec<Token>>> = plan.cases.iter().map(|c| c.enabled.as_deref().map(predicate)).collect();
     let mut notes = Vec::new();
-    let mut fates: Vec<Option<Fate>> = vec![None; goals.len()];
+    let mut fates: Vec<Option<Fate>> = goals.iter().map(|g| without.contains(g.name).then(|| Fate::Unsettled("it is left out of this proof".into()))).collect();
     let (mut start_panics, mut start_overflows) = (None, None);
 
     // The start.
@@ -244,7 +274,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
             let none = terms.not(any);
             *found = Some(refuted(&mut z3, &terms, &system.starts, none)?);
         }
-        for (g, goal) in goals.iter().enumerate() {
+        for (g, goal) in goals.iter().enumerate().filter(|(_, goal)| !without.contains(goal.name)) {
             let (holds, _) = sound(&system, &mut terms, (&system.init, None), goal)?;
             match refuted(&mut z3, &terms, &given, holds)? {
                 Verdict::Unsat => {}
@@ -1683,8 +1713,8 @@ pub(crate) type Relower<'a> = dyn Fn(&Cells) -> Result<(Program, Plan), String> 
 /// and a cover proves that they are. A cell proves nothing alone: the outcome proves a claim only
 /// where every case and cell that is left proves it, and every cover holds.
 pub(crate) fn prove_split(program: &Program, selected: &[String], plan: &Plan, spec: &str, overflows: bool, relower: Option<&Relower<'_>>) -> Result<Outcome, String> {
-    let first = prove(program, selected, plan, spec, overflows)?;
-    let Some(relower) = relower else { return Ok(first) };
+    let first = attempt(program, selected, plan, spec, overflows, &BTreeSet::new())?;
+    let Some(relower) = relower else { return standing(program, selected, plan, spec, first) };
     let mut cells: Cells = Cells::new();
     for c in plan.cases.iter().filter(|c| !c.cell.is_empty()) {
         cells.entry(c.unit.clone()).or_default().push(c.cell.clone());
@@ -1725,13 +1755,14 @@ pub(crate) fn prove_split(program: &Program, selected: &[String], plan: &Plan, s
         let (relowered, mut next) = relower(&cells)?;
         next.retain_cases(|c| fresh.contains(&(c.unit.clone(), c.cell.clone())));
         next.covers.retain(|c| c.cells && cells.contains_key(&c.unit));
-        let outcome = prove(&relowered, selected, &next, spec, overflows)?;
+        let outcome = attempt(&relowered, selected, &next, spec, overflows, &BTreeSet::new())?;
         levels.push((next, outcome));
     }
     if levels.len() == 1 {
-        return Ok(levels.pop().expect("one level").1);
+        return standing(program, selected, plan, spec, levels.pop().expect("one level").1);
     }
-    Ok(merged(levels, &cells, &split_on))
+    let (relowered, whole) = relower(&cells)?;
+    standing(&relowered, selected, &whole, spec, merged(levels, &cells, &split_on))
 }
 
 /// Whether z3 gave up on something in `o`, and that is all that keeps it from proving everything.
