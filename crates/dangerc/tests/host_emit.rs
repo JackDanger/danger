@@ -422,6 +422,181 @@ int main()
 }
 "#;
 
+#[test]
+fn an_effect_is_performed_only_with_its_trace_event_and_trace_check_refuses_what_the_model_does_not_declare() {
+    let file = fixture("effects.dg");
+    let (code, out, err) = run(&["test", file.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    let (code, locks, err) = run(&["locks", file.to_str().unwrap(), "--header", "-", "--guards"]);
+    assert_eq!(code, 0, "{err}");
+    let locks_h = scratch("EffectsLocks.h", &locks);
+    let (code, header, err) = run(&["host", file.to_str().unwrap(), "--header", "-", "--locks-include", locks_h.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    for said in [
+        "enum class Effect : std::uint32_t { keeper_multi = 0, keeper_member = 1, s3_put = 2, s3_remove = 3 };",
+        "inline constexpr std::size_t effect_arity[] = { 2, 0, 1, 2 };",
+        "inline constexpr const char * effect_arg_names[] = { \"op\", \"id\", \"key\", \"key\", \"force\" };",
+        "/// `effect s3_remove(key: u64, force: bool) by S3.remove`\ntemplate <class Host>\nstruct Perform<Effect::s3_remove, Host>",
+        "decltype(auto) keeper_multi(F && danger_perform, std::uint64_t op, std::uint64_t id)",
+        "::danger::locks::blocking<Host>(::danger::locks::Effect::s3_put);",
+        "static void begin(Effect, const std::uint64_t *, std::size_t) noexcept",
+    ] {
+        assert!(header.contains(said), "{said} in {header}");
+    }
+    // s3_remove is not blocking: no lock check before it.
+    assert!(!header.contains("::danger::locks::Effect::s3_remove"), "{header}");
+    // An argument the trace cannot record is refused.
+    let odd = scratch("odd_effect.dg", "spec S3 { var n: u64 = 0; action put(keys: [u64; 2]) { n = n + 1; } }\neffect s3_put(keys: [u64; 2]) by S3.put;\nproc p { s3_put([1, 2]); }\n");
+    let (code, _, err) = run(&["host", odd.to_str().unwrap(), "--header", "-"]);
+    assert_ne!(code, 0);
+    assert!(err.contains("its argument `keys` is a `[u64; 2]`"), "{err}");
+    let Some(clang) = clang() else { return };
+    let h = scratch("EffectsCells.h", &header);
+    let cpp = scratch("effects.cpp", &EFFECTS_CPP.replace("CELLS_H", &h.display().to_string()));
+    let exe = cpp.with_extension("out");
+    let compile = |define: Option<&str>| {
+        let mut c = std::process::Command::new(clang);
+        c.args(FLAGS).arg("-pthread").arg(&cpp);
+        match define {
+            Some(d) => c.args([d, "-fsyntax-only"]),
+            None => c.arg("-O2").arg("-o").arg(&exe),
+        };
+        let o = c.output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let (ok, text) = compile(None);
+    assert!(ok, "{text}");
+    // At run time: each effect records its begin with its arguments and its end, when it throws too, and a
+    // blocking one under a lock the model does not hold across it is refused before it begins.
+    let o = std::process::Command::new(&exe).output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success(), "{out}");
+    for said in [
+        "threw ZSESSIONEXPIRED",
+        "held across s3_put 0",
+        "ok 1 member 1 puts 1",
+        "{\"thread\": 1, \"op\": \"begin\", \"effect\": \"keeper_multi\", \"args\": [1, 9]}\n{\"thread\": 1, \"op\": \"end\", \"effect\": \"keeper_multi\"}",
+        "{\"thread\": 1, \"op\": \"begin\", \"effect\": \"s3_remove\", \"args\": [1, 1]}",
+    ] {
+        assert!(out.contains(said), "{said} in {out}");
+    }
+    // The trace it wrote names only what the model declares.
+    let events: String = out.lines().filter(|l| l.starts_with('{')).map(|l| format!("{l}\n")).collect();
+    let more = "{\"thread\": 2, \"op\": \"acquire\", \"lock\": \"state_mutex\"}\n{\"thread\": 2, \"op\": \"transition\", \"name\": \"drop_state.tomb\"}\n{\"thread\": 2, \"op\": \"release\", \"lock\": \"state_mutex\"}\n{\"thread\": 3, \"op\": \"stop\", \"name\": \"shutdown\"}\n";
+    let trace = scratch("effects.jsonl", &format!("{events}{more}"));
+    let (code, said, err) = run(&["trace", "check", file.to_str().unwrap(), trace.to_str().unwrap()]);
+    assert_eq!(code, 0, "{said}{err}");
+    assert!(said.contains("KEPT: 14 events of 3 threads"), "{said}");
+    for (event, message) in [
+        ("{\"thread\": 1, \"op\": \"begin\", \"effect\": \"s3_delete\", \"args\": [1]}", "performs `s3_delete`, and the model declares no such effect"),
+        ("{\"thread\": 1, \"op\": \"begin\", \"effect\": \"s3_put\"}", "the begin of `s3_put` gives its `args`"),
+        ("{\"thread\": 1, \"op\": \"begin\", \"effect\": \"s3_put\", \"args\": [1, 2]}", "`s3_put` takes 1 argument (key: u64), and the event gives 2"),
+        ("{\"thread\": 1, \"op\": \"begin\", \"effect\": \"s3_remove\", \"args\": [1, 2]}", "`s3_remove`'s argument `force` is a `bool`, and the event gives 2"),
+        ("{\"thread\": 1, \"op\": \"transition\", \"name\": \"drop_state.rejoin\"}", "the model declares no transition `drop_state.rejoin`"),
+        ("{\"thread\": 1, \"op\": \"stop\", \"name\": \"killed\"}", "the model declares no stop `killed`"),
+        ("{\"thread\": 1, \"op\": \"acquire\", \"lock\": \"nope\"}", "the model declares no such lock"),
+        ("{\"thread\": 1, \"op\": \"commit\", \"name\": \"x\"}", "not `commit`"),
+    ] {
+        let trace = scratch("undeclared.jsonl", &format!("{events}{event}\n"));
+        let (code, said, err) = run(&["trace", "check", file.to_str().unwrap(), trace.to_str().unwrap(), "--json"]);
+        assert_eq!(code, 1, "{event}: {said}{err}");
+        assert!(said.contains("\"rule\":\"undeclared\"") && said.contains(message), "{event}: {message} in {said}");
+    }
+    // `danger locks --trace` reads only lock and effect events: those of the cells and stops are for `trace check`.
+    let (code, said, err) = run(&["locks", file.to_str().unwrap(), "--trace", trace.to_str().unwrap()]);
+    assert_eq!(code, 4, "{said}{err}");
+    // At compile time: only the traced call makes the token an implementation takes, and it is E's own.
+    let (ok, text) = compile(Some("-DBAD_FORGE"));
+    assert!(!ok && text.contains("calling a private constructor of class 'danger::host::Performing<danger::host::Effect::s3_put>'"), "{text}");
+    let (ok, text) = compile(Some("-DBAD_OTHER"));
+    assert!(!ok && text.contains("no matching function for call to object of type"), "{text}");
+}
+
+/// A host of `effects.dg`: a Host that writes the trace `danger trace check` reads, and implementations of the
+/// effects that take the token of the call that traces them.
+const EFFECTS_CPP: &str = r#"#include "CELLS_H"
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+namespace dh = danger::host;
+namespace dl = danger::locks;
+static std::string trace;
+/// Writes the trace `danger trace check` reads: one JSON object per event.
+struct Recording : dl::Untraced
+{
+    static void refused(dh::Transition) {}
+    static void outlived(dh::Anchor, const char *) noexcept {}
+    static void held_across(dl::Lock held, dl::Effect effect)
+    {
+        throw std::logic_error(std::string("held across ") + dh::effect_names[static_cast<unsigned>(effect)] + " " + std::to_string(static_cast<unsigned>(held)));
+    }
+    static void begin(dh::Effect e, const std::uint64_t * args, std::size_t count) noexcept
+    {
+        trace += std::string("{\"thread\": 1, \"op\": \"begin\", \"effect\": \"") + dh::effect_names[static_cast<unsigned>(e)] + "\", \"args\": [";
+        for (std::size_t k = 0; k < count; ++k)
+            trace += (k ? ", " : "") + std::to_string(args[k]);
+        trace += "]}\n";
+    }
+    static void end(dh::Effect e) noexcept
+    {
+        trace += std::string("{\"thread\": 1, \"op\": \"end\", \"effect\": \"") + dh::effect_names[static_cast<unsigned>(e)] + "\"}\n";
+    }
+};
+/// The host's implementations: each takes the token that only the traced call makes.
+struct Storage
+{
+    int puts = 0;
+    bool put(const dh::Performing<dh::Effect::s3_put> &, std::uint64_t key)
+    {
+        ++puts;
+        return key == 1;
+    }
+    void multi(const dh::Performing<dh::Effect::keeper_multi> &, std::uint64_t, std::uint64_t id)
+    {
+        if (id == 9)
+            throw std::runtime_error("ZSESSIONEXPIRED");
+    }
+};
+struct S
+{
+    DANGER_MUTEX_state_mutex(Recording);
+};
+int main()
+{
+    Storage st;
+    bool ok = dh::effect::s3_put<Recording>([&](const auto & token, std::uint64_t key) { return st.put(token, key); }, 1);
+    dh::effect::keeper_multi<Recording>([&](const auto & token, std::uint64_t op, std::uint64_t id) { st.multi(token, op, id); }, 1, 2);
+    try
+    {
+        dh::effect::keeper_multi<Recording>([&](const auto & token, std::uint64_t op, std::uint64_t id) { st.multi(token, op, id); }, 1, 9);
+    }
+    catch (const std::runtime_error & e)
+    {
+        std::printf("threw %s\n", e.what());
+    }
+    bool member = dh::effect::keeper_member<Recording>([](const dh::Performing<dh::Effect::keeper_member> &) { return true; });
+    dh::effect::s3_remove<Recording>([](const dh::Performing<dh::Effect::s3_remove> &, std::uint64_t, bool) {}, 1, true);
+    S s;
+    try
+    {
+        dl::Guard g(s.state_mutex);
+        dh::effect::s3_put<Recording>([&](const auto & token, std::uint64_t key) { return st.put(token, key); }, 2);
+    }
+    catch (const std::logic_error & e)
+    {
+        std::printf("%s\n", e.what());
+    }
+#ifdef BAD_FORGE
+    st.put(dh::Performing<dh::Effect::s3_put>{}, 1);
+#endif
+#ifdef BAD_OTHER
+    dh::effect::s3_put<Recording>([&](const dh::Performing<dh::Effect::keeper_multi> &, std::uint64_t) { return true; }, 1);
+#endif
+    std::printf("ok %d member %d puts %d\n%s", ok, member, st.puts, trace.c_str());
+    return 0;
+}
+"#;
+
 /// A host of `waits.dg`: its Host declares `outlived(Anchor, ..)` though the model has no anchor.
 const WAITS_CPP: &str = r#"#include "CELLS_H"
 namespace dh = danger::host;

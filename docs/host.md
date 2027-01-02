@@ -414,8 +414,9 @@ shows both refusals at run time and both warnings at compile time.
 
 ## The rest of the host as C++ types
 
-Cells (a component's atomics and the only transitions that change them), waits bound to their predicates, and
-task and job lifetimes are emitted the same way: see [host-emit.md](host-emit.md).
+Cells (a component's atomics and the only transitions that change them), waits bound to their predicates, stops,
+task and job lifetimes, and each effect with its trace event are emitted the same way, and `danger trace check`
+refuses a trace event the model does not declare: see [host-emit.md](host-emit.md).
 
 ## How it is built, and what that costs
 

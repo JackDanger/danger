@@ -427,12 +427,18 @@ agents now do by hand.
 - **A packed cell word is hard to prove.** A guarded cell of one `u64` var proves its lost wakeup in seconds; the
   same with a `u8` and a `bool` packed in the word ran past 120 s (not measured on Batch). Done when the prover
   reads a packed var's bits as cheaply as a whole word.
-- **An effect and its trace event are emitted together.** The engine declares each effect (an S3 DELETE,
-  a Keeper multi) in the model, and its trace event again by hand in C++. A conformance check then
-  reports an S3 delete that no plan names (`delete_unplanned`). Nobody can tell whether that is a real
-  bug or an effect the C++ never declared. Done when `danger host --header` emits each declared effect
-  as a C++ function that records its own event. An effect then can't be called without its event, and
-  `danger trace check` refuses a trace event that the model doesn't declare.
+- **Replay the host events, not only their names.** `danger trace check` (docs/host-emit.md) refuses an
+  effect, lock, argument or name the model does not declare, and replays the lock order, but takes a `woke`
+  without its `wait`, or a `transition` whose guard is false in the state the trace has reached. Done when it
+  replays the cells' transitions and the waits' registrations against the model, and names the first event no
+  run of the model takes.
+- **Every emitted type records its event.** The emitted waits, notifies, stops and effects call Host hooks;
+  a cell's transitions, a Task's activate/schedule/deactivate, a Job and an anchor's release do not, so a
+  recorder still writes those events by hand. Done when each calls a `Host` hook (optional, as the waits'
+  are) with the name `trace check` reads.
+- **An effect argument of any type.** An emitted effect records `bool` and `u8` .. `u64` arguments and refuses
+  the others (an array, a struct). Done when it records them in the JSON the model's type has, as `danger
+  replay` reads values.
 - **Exhaustive tests of a decision from its table.** A plan's decision over a finite domain
   (`gc_attempt(listed, garbage, stale, due, own_sync, background)`) is emitted as a runtime function,
   and its C++ test of every input was written by hand. Done when `danger plan --emit-tests` writes a

@@ -1,4 +1,4 @@
-# The host as emitted code: cells, bound waits, task lifetimes, proved progress
+# The host as emitted code: cells, bound waits, stops, task lifetimes, effects, proved progress
 
 `danger locks --header --guards` made a model's locks the C++ locks (docs/host.md, "The locks as C++ types"). This
 design does the same for the rest of a host's concurrency: the atomics and flags that carry protocol state, the
@@ -16,6 +16,8 @@ unchanged), plus what the prover needs to settle the claims they bring:
    outlives what it captures.
 4. **Progress**: liveness proved for every length of run in host models, with measures a model can give, and bounded
    bypass (`overtakes .. at most Y`) as a safety claim.
+5. **Effects**: each declared effect as a C++ call that records its own trace event, and `danger trace check`, which
+   refuses a trace event the model does not declare.
 
 ## 1. Cells
 
@@ -224,6 +226,52 @@ explored over the model's values only. What the prover needs for them:
   a lane from a waiting statement at most Y times").
 - **Within ticks.** `P leads_to Q within K ticks` is proved as `P leads_to Q` plus a count of ticks (host.md).
 
+## 5. Effects and their trace events
+
+An effect the model declares (`effect s3_put(key: u64) by S3.put blocking;`) is a request the C++ performs. Its
+trace event is emitted with it, so the C++ cannot perform the effect without its event, and a trace names only the
+effects the model has:
+
+```cpp
+struct Storage
+{
+    bool put(const danger::host::Performing<danger::host::Effect::s3_put> &, std::uint64_t key);  // the S3 PUT
+};
+bool ok = danger::host::effect::s3_put<Host>([&](const auto & token, std::uint64_t key) { return storage.put(token, key); }, key);
+```
+
+- **C++.** For each effect, `danger::host::Perform<Effect::E, Host>::call(perform, args..)` and its shorthand
+  `danger::host::effect::E<Host>(perform, args..)`, with the model's arguments as `bool` and `std::uintN_t`:
+  `Host::begin(Effect::E, args, count)` (the arguments as `std::uint64_t`, in the model's order), then
+  `perform(const Performing<Effect::E> &, args..)`, the host's implementation, then `Host::end(Effect::E)` as the
+  call returns or throws; the call returns what `perform` does. `Performing<E>` has a private constructor that
+  only `Perform<E, ..>` may call, and no copy: an implementation that takes one runs only inside the call that
+  records its events, and an implementation of one effect cannot be given another's. A blocking effect, when the
+  header has `--locks-include`, first calls `danger::locks::blocking<Host>(Effect::E)` (when `Host` has
+  `held_across`), so a lock the model does not hold across it is refused before the event. `Effect`,
+  `effect_names`, `effect_arity`, `effect_arg_first` and `effect_arg_names` are the tables a trace writes, in the
+  order of `danger::locks::Effect`. An argument that is not a `bool` or `u8` .. `u64` is refused: the event could
+  not record it.
+- **The trace.** A Host writes one JSON object per event, the lock events of `danger locks --trace` and:
+
+  ```
+  {"thread": 7, "op": "begin", "effect": "s3_put", "args": [3]}
+  {"thread": 7, "op": "end", "effect": "s3_put"}
+  {"thread": 7, "op": "transition", "name": "drop_state.tomb"}
+  {"thread": 7, "op": "woke", "name": "sync_state.progressed", "how": "stopped"}
+  {"thread": 8, "op": "stop", "name": "shutdown"}
+  ```
+
+  The host ops are `transition` and `refused` (a transition, `CELL.T`), `wait` and `woke` (a wait, `CELL.W`, or
+  its cell), `notify` (a cell), `activate`, `schedule` and `deactivate` (a task), `job_start` and `job_end` (a
+  job), `anchor_release` (an anchor) and `stop` (a stop): the vocabulary of a downstream engine's recorder.
+- **`danger trace check FILE.dg TRACE.jsonl [--json]`** replays the lock and effect events as `danger locks
+  --trace` does (the order, a blocking effect under a lock), checks that each `begin` gives its arguments as the
+  model declares them (their number, and each in its type's range), and that every host event names one of the
+  model's. It exits 1 at the first event that does not, with the rule `undeclared`: an S3 delete that no
+  declaration names is found at its first event, not guessed at by a conformance check later. It exits 4 for a
+  line that is not an event.
+
 ## What is checked where
 
 | Property | Model | C++ |
@@ -236,6 +284,7 @@ explored over the model's values only. What the prover needs for them:
 | A stop wakes every waiter that names it | `CELL_lost_wakeup`, whose condition has the stop | The wait checks its stops under the wake mutex; `stop()` wakes every registered wait |
 | A stoppable wait's outcome is handled | A call without `let ok` is refused | `[[nodiscard]]` |
 | No task or job outlives what it captures | `T_within_A` invariants | `Anchor` refuses a destruction with users left |
+| An effect is performed with its event | The model declares the effect | Its implementation takes a `Performing<E>` only the traced call makes; `trace check` refuses an undeclared one |
 | Shutdown, DROP and watches make progress | Liveness proved for every length of run | Follows from the above: the C++ is the model's transitions |
 
 ## Limits
@@ -252,6 +301,10 @@ explored over the model's values only. What the prover needs for them:
   protects but no cell holds stays hand-written, and so does the predicate that reads it.
 - A transition or wait of a guarded cell in a `callback` body is refused even when the callback is fired inline
   under the mutex: the check reads the callback's own text.
+- `trace check` judges the names of the host events and the order of the lock and effect events, not the
+  host events' order: a `woke` without its `wait`, or a transition the cell's guard forbids in the state the
+  trace reached, is not yet found. Only waits, notifies and stops call a Host hook; the transitions, tasks and
+  jobs record no event of their own yet.
 - Timestamps and counters kept for display (`last_synced_at`, a metric) are not protocol state and stay hand-written.
 - The task wrapper checks lifetimes at activation, deactivation and destruction. It can't see a hand-written lambda
   that captures by reference something that no anchor names; the lint and TSan stay for those.

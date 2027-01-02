@@ -928,8 +928,18 @@ comes later, and such a wait is `[[nodiscard]] bool wait_W(..)` (false: stopped,
 deadline, for `wait_W_until(.., deadline, ..)`). An atomic cell has waits too, woken by its
 `notifies` transitions. A wait with no deadline under a leveled lock it does not release calls
 `Host::unguarded(Cell)`; the optional hooks `Host::waiting`, `woke`, `notified` and `stopped` trace
-each sleep, end, notify and stop. See [host-emit.md](host-emit.md); `tests/host_emit.rs` compiles
-one with Clang under ClickHouse's warnings.
+each sleep, end, notify and stop. Each `effect E(..)` is `danger::host::effect::E<Host>(perform, args..)`: it records
+`Host::begin(Effect::E, args, count)` and `Host::end(Effect::E)` around `perform(const
+Performing<Effect::E> &, args..)`, the host's implementation, whose token only it makes. See
+[host-emit.md](host-emit.md); `tests/host_emit.rs` compiles one with Clang under ClickHouse's warnings.
+
+`danger trace check FILE.dg TRACE.jsonl [--json]` checks a host's trace against what the model
+declares: the lock and effect events as `danger locks --trace` replays them, each effect's `begin`
+with its `args` as the model declares them, and the events of the emitted types (`transition`,
+`refused`, `wait`, `woke`, `notify`, `activate`, `schedule`, `deactivate`, `job_start`, `job_end`,
+`anchor_release`, `stop`), each with the `name` of one of the model's. It exits 1 at the first event
+that names what the model does not declare (rule `undeclared`) or breaks a lock rule, and 4 for a
+line that is not an event.
 
 What is proved and what is checked: the order rules are checked at compile time, and with them no
 set of threads waits for one another on locks or semaphores, for any number of threads, elements or

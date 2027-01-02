@@ -1569,6 +1569,13 @@ pub enum Replayed {
 /// Replays `text`, one JSON object per line, against the locks and effects of `program`. An error is
 /// a line that is not an event of the program's words.
 pub fn replay(program: &Program, text: &str) -> std::result::Result<Replayed, String> {
+    replay_with(program, text, None)
+}
+
+/// `replay`, and with `host` (`danger trace check`) also the events of the model's cells, waits, tasks, jobs,
+/// anchors and stops (`{"op": "transition", "name": "drop_state.tomb"}`), each of which must name one the model
+/// declares, and an effect's `begin` gives its `args` as the model declares them.
+pub fn replay_with(program: &Program, text: &str, host: Option<&crate::parser::cells::Emitted>) -> std::result::Result<Replayed, String> {
     use crate::cargo::json::Json;
     let all = locks(program);
     let mut held: BTreeMap<String, Vec<Taken>> = BTreeMap::new();
@@ -1600,7 +1607,12 @@ pub fn replay(program: &Program, text: &str) -> std::result::Result<Replayed, St
         match op.as_str() {
             "acquire" | "release" => {
                 let name = event.get("lock").text();
-                let lock = all.iter().find(|l| l.name == name || l.host == name).ok_or_else(|| format!("line {line}: no lock `{name}` in the model"))?;
+                let Some(lock) = all.iter().find(|l| l.name == name || l.host == name) else {
+                    if host.is_some() {
+                        return Ok(broken("undeclared", format!("thread {thread} takes or lets go `{name}`, and the model declares no such lock"), mine));
+                    }
+                    return Err(format!("line {line}: no lock `{name}` in the model"));
+                };
                 let index = number("index")?;
                 if (lock.kind == "array") != index.is_some() {
                     return Err(format!("line {line}: `{}` {}", lock.name, if index.is_some() { "is not an array: an event of it has no `index`" } else { "is an array of locks: its event gives the `index`" }));
@@ -1657,7 +1669,20 @@ pub fn replay(program: &Program, text: &str) -> std::result::Result<Replayed, St
             }
             "begin" | "end" => {
                 let name = event.get("effect").text();
-                let effect = program.effects.iter().find(|e| e.name == name).ok_or_else(|| format!("line {line}: no effect `{name}` in the model"))?;
+                let Some(effect) = program.effects.iter().find(|e| e.name == name) else {
+                    if host.is_some() {
+                        return Ok(broken("undeclared", format!("thread {thread} performs `{name}`, and the model declares no such effect"), mine));
+                    }
+                    return Err(format!("line {line}: no effect `{name}` in the model"));
+                };
+                if op == "begin" && (host.is_some() || !event.get("args").is_null()) {
+                    if let Err(why) = effect_args(effect, event.get("args")) {
+                        if host.is_some() {
+                            return Ok(broken("undeclared", format!("thread {thread}: {why}"), mine));
+                        }
+                        return Err(format!("line {line}: {why}"));
+                    }
+                }
                 let open = busy.entry(thread.clone()).or_default();
                 if op == "end" {
                     match open.iter().rposition(|(e, _)| e == name) {
@@ -1685,10 +1710,83 @@ pub fn replay(program: &Program, text: &str) -> std::result::Result<Replayed, St
                     }
                 }
             }
-            other => return Err(format!("line {line}: `op` is acquire, release, begin or end, not `{other}`")),
+            other => match host {
+                Some(emitted) => {
+                    if let Err(why) = host_event(emitted, other, &event) {
+                        return Ok(broken("undeclared", format!("thread {thread}: {why}"), mine));
+                    }
+                }
+                None => return Err(format!("line {line}: `op` is acquire, release, begin or end, not `{other}`")),
+            },
         }
     }
     Ok(Replayed::Kept { events, threads: held.len().max(busy.len()), open: held.values().map(Vec::len).sum() })
+}
+
+/// The `args` of an effect's `begin`: one value per argument the model declares, each of its type.
+fn effect_args(effect: &crate::ast::Effect, args: &crate::cargo::json::Json) -> std::result::Result<(), String> {
+    use crate::cargo::json::Json;
+    let declared: Vec<String> = effect.params.iter().map(|(n, t)| format!("{n}: {}", crate::lexer::render(t))).collect();
+    let Json::Array(values) = args else {
+        return Err(format!("the begin of `{}` gives its `args`, [..] of ({}) as the model declares them", effect.name, declared.join(", ")));
+    };
+    if values.len() != effect.params.len() {
+        return Err(format!("`{}` takes {} argument{} ({}), and the event gives {}", effect.name, effect.params.len(), if effect.params.len() == 1 { "" } else { "s" }, declared.join(", "), values.len()));
+    }
+    for ((n, t), v) in effect.params.iter().zip(values) {
+        let ty = crate::lexer::render(t);
+        let ok = match (crate::parser::cells::Ty::read(&ty), v) {
+            (Some(crate::parser::cells::Ty::Bool), Json::Bool(_)) => true,
+            (Some(crate::parser::cells::Ty::Bool), Json::Number(x)) => *x == 0.0 || *x == 1.0,
+            (Some(crate::parser::cells::Ty::Int(bits)), Json::Number(x)) => *x >= 0.0 && x.fract() == 0.0 && (bits == 64 || *x < (1u64 << bits) as f64),
+            (Some(_), _) => false,
+            (None, _) => true,
+        };
+        if !ok {
+            return Err(format!("`{}`'s argument `{n}` is a `{ty}`, and the event gives {}", effect.name, shown(v)));
+        }
+    }
+    Ok(())
+}
+
+/// A JSON value, as a message names it.
+fn shown(v: &crate::cargo::json::Json) -> String {
+    use crate::cargo::json::Json;
+    match v {
+        Json::Null => "nothing".into(),
+        Json::Bool(b) => b.to_string(),
+        Json::Number(n) => n.to_string(),
+        Json::Str(t) => crate::cli::quoted(t),
+        Json::Array(_) => "an array".into(),
+        Json::Object(_) => "an object".into(),
+    }
+}
+
+/// The ops of the events of `danger host`'s types, and the names each may take.
+pub const HOST_OPS: [&str; 12] = ["transition", "refused", "wait", "woke", "notify", "activate", "schedule", "deactivate", "job_start", "job_end", "anchor_release", "stop"];
+
+/// An event of a cell, wait, task, job, anchor or stop: its `name` must be one the model declares.
+fn host_event(e: &crate::parser::cells::Emitted, op: &str, event: &crate::cargo::json::Json) -> std::result::Result<(), String> {
+    let (what, names): (&str, Vec<String>) = match op {
+        "transition" | "refused" => ("transition", e.cells.iter().flat_map(|c| c.transitions.iter().map(move |t| format!("{}.{}", c.name, t.name))).collect()),
+        // The wait's own name (`CELL.W`, as `wait_names` writes it), or its cell's.
+        "wait" | "woke" => ("wait", e.cells.iter().flat_map(|c| c.waits.iter().map(move |w| format!("{}.{}", c.name, w.name)).chain(c.has_condvar().then(|| c.name.clone()))).collect()),
+        "notify" => ("cell with a condition variable", e.cells.iter().filter(|c| c.has_condvar()).map(|c| c.name.clone()).collect()),
+        "activate" | "schedule" | "deactivate" => ("task", e.works.iter().filter(|w| w.task).map(|w| w.name.clone()).collect()),
+        "job_start" | "job_end" => ("job", e.works.iter().filter(|w| !w.task).map(|w| w.name.clone()).collect()),
+        "anchor_release" => ("anchor", e.anchors.iter().map(|a| a.name.clone()).collect()),
+        "stop" => ("stop", e.stops.iter().map(|s| s.name.clone()).collect()),
+        other => return Err(format!("`op` is acquire, release, begin, end or one of {}, not `{other}`", HOST_OPS.join(", "))),
+    };
+    let name = event.get("name").text();
+    if !names.iter().any(|n| n == name) {
+        let known = if names.is_empty() { "none".to_string() } else { names.join(", ") };
+        return Err(format!("the model declares no {what} `{name}` (it has {known})"));
+    }
+    if op == "woke" && !event.get("how").is_null() && !["ready", "timed_out", "stopped"].contains(&event.get("how").text()) {
+        return Err(format!("a wait ends `ready`, `timed_out` or `stopped`, not {}", shown(event.get("how"))));
+    }
+    Ok(())
 }
 
 /// Why taking `lock` (at `index`) while holding `mine` breaks the order, if it does.
