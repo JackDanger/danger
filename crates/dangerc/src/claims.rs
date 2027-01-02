@@ -909,7 +909,7 @@ pub(crate) fn distinct(program: &Program) -> Result<()> {
     for expect in &program.expectations {
         for verdict in [Some(&expect.verdict), expect.local_verdict.as_ref()].into_iter().flatten() {
             let (claim, given): (&String, &[String]) = match verdict {
-                Verdict::Proved { claim, given } => (claim, given),
+                Verdict::Proved { claim, given, .. } => (claim, given),
                 Verdict::Unproved(claim) => (claim, &[]),
                 _ => continue,
             };
@@ -1078,10 +1078,10 @@ impl Report {
         self.ids().any(|(kind, id)| crate::search::lasting(kind) && self.claims.settled(id).is_none_or(|scope| scope <= Scope::Model))
     }
 
-    /// The answer that `expect .. => proved CLAIM given ..;` asks about.
-    pub(crate) fn proofs(&self, id: &str) -> impl Iterator<Item = &BTreeSet<String>> {
+    /// The answer that `expect .. => proved CLAIM given ..;` asks about, and whether it is for every size.
+    pub(crate) fn proofs(&self, id: &str) -> impl Iterator<Item = (&BTreeSet<String>, bool)> {
         self.claims.answers(id).iter().filter_map(|c| match &c.status {
-            Status::Proved { given, .. } => Some(given),
+            Status::Proved { scope, given } => Some((given, *scope >= Scope::Limited)),
             _ => None,
         })
     }
@@ -1231,7 +1231,7 @@ impl Report {
                 (Status::Proved { scope, given }, _) => {
                     let given: Vec<&str> = given.iter().map(String::as_str).collect();
                     let given = if given.is_empty() { String::new() } else { format!(", given {}", listed(&given)) };
-                    let limits = claim.reason.split_once(crate::formal::claims::WHERE).filter(|_| *scope == Scope::Limited);
+                    let limits = claim.reason.split_once(crate::formal::claims::WHERE).filter(|_| matches!(scope, Scope::Limited | Scope::Capped));
                     let limits = limits.map(|(_, all)| format!(" where {}", all.split(", ").next().unwrap_or(all)));
                     format!("proved, {}{}{given}", if limits.is_some() { runs(Scope::Every) } else { runs(*scope) }, limits.unwrap_or_default())
                 }
@@ -1349,7 +1349,7 @@ fn runs(scope: Scope) -> &'static str {
     match scope {
         Scope::Every => "every value of the params",
         Scope::Model => "the model's values",
-        Scope::Limited => "more values of the params than the model's",
+        Scope::Limited | Scope::Capped => "more values of the params than the model's",
         Scope::Constrained => "only within the model's constraints",
     }
 }

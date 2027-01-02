@@ -2293,6 +2293,10 @@ impl Parser {
             "unproved" => Verdict::Unproved(self.claim_name()?),
             "proved" => {
                 let claim = self.claim_name()?;
+                let every_size = self.eat("for");
+                if every_size && !(self.eat("every") && self.eat("size")) {
+                    return Err(Error::at(line, format!("after `proved {claim} for` comes `every size`")));
+                }
                 let mut given = Vec::new();
                 if self.eat("given") {
                     given.push(self.ident()?);
@@ -2300,7 +2304,7 @@ impl Parser {
                         given.push(self.ident()?);
                     }
                 }
-                Verdict::Proved { claim, given }
+                Verdict::Proved { claim, every_size, given }
             }
             "panic" => {
                 return Err(Error::at(

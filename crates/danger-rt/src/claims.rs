@@ -42,7 +42,9 @@ pub enum Scope {
     Constrained,
     /// Every run at the model's values.
     Model,
-    /// Every run for the values of the params that meet some limits, which the model's do.
+    /// Every run for the values of the params up to a limit that the prover chose, which the model's meet.
+    Capped,
+    /// Every run for the values of the params that meet the limits the model states, which its own do.
     Limited,
     /// Every run for every value of the params.
     Every,
@@ -53,6 +55,7 @@ impl Scope {
         match self {
             Self::Constrained => "constrained",
             Self::Model => "model",
+            Self::Capped => "capped",
             Self::Limited => "limited",
             Self::Every => "every",
         }
@@ -311,7 +314,7 @@ impl Kind {
 }
 
 impl Scope {
-    const ALL: [Scope; 4] = [Scope::Constrained, Scope::Model, Scope::Limited, Scope::Every];
+    const ALL: [Scope; 5] = [Scope::Constrained, Scope::Model, Scope::Capped, Scope::Limited, Scope::Every];
 }
 
 fn escape(text: &str) -> String {

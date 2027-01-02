@@ -1081,9 +1081,11 @@ impl<'a> Report<'a> {
     ) {
         let outcome = Outcome::for_run(self.inv, self.explorer_of(module), &mut output);
         let mut outcome = outcome;
-        if let (Verdict::Proved { claim, given }, Some(report)) = (&case.expected, &output.report) {
+        if let (Verdict::Proved { claim, every_size, given }, Some(report)) = (&case.expected, &output.report) {
             // The search may still be open, but it must not have found a failure.
-            let exact = |g: &std::collections::BTreeSet<String>| g.iter().eq(given.iter().collect::<std::collections::BTreeSet<_>>());
+            let exact = |(g, all): (&std::collections::BTreeSet<String>, bool)| {
+                (all || !every_size) && g.iter().eq(given.iter().collect::<std::collections::BTreeSet<_>>())
+            };
             if report.overall() != Overall::Broken && report.proofs(claim).any(exact) {
                 outcome.verdict = Some(case.expected.clone());
             }

@@ -24,8 +24,8 @@ the built-in ones that no declaration asks for: no `panic`, no `overflow`, no `d
 - Proofs that rest on each other settle nothing until something else settles one of them.
 
 The scope of a settled claim is `every` for every value of the params, `model` for the model's
-values, `limited` for every value of the params that `reason` names or within the limits that it names, which includes the
-model's, or `constrained` for the states that the model's `constraint`s allow. A proof joins an unlock
+values, `limited` for every value of the params that `reason` names or that the model's constraints on them allow, `capped` for
+those up to a limit that the prover chose and `reason` names, which includes the model's, or `constrained` for the states that the model's `constraint`s allow. A proof joins an unlock
 or a send to the step before it, as the search does. `--fine` is there to test that joining: with it both
 wait until the step is over and are then steps of their own, for the proof as for the search.
 
@@ -111,3 +111,12 @@ expect [] => proved lag given overflow;
 `danger test` then runs the prover, and the case matches only if the claim is proved, the proof
 rests on exactly the claims listed, and a short search finds nothing broken. A proof that comes to rest on more, or
 on less, fails the case, so the line stays true.
+
+A proof for the model's own values of the params meets that line too. To ask for more, say so:
+
+```rust
+expect [] => proved lag for every size given overflow;
+```
+
+Then the case fails unless the proof covers every value of the params that the model's constraints on them allow. Write it
+wherever you have such a proof: a later change that leaves only a proof for the model's values then fails the test.

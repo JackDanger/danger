@@ -506,8 +506,8 @@ fn verdict_preserved(base: &Verdict, curr: &Verdict) -> bool {
     }
     match (base, curr) {
         (Verdict::Pass, Verdict::Proved { .. }) => true,
-        (Verdict::Proved { claim: bc, given: bg }, Verdict::Proved { claim: cc, given: cg }) => {
-            bc == cc && cg.iter().all(|g| bg.contains(g))
+        (Verdict::Proved { claim: bc, every_size: be, given: bg }, Verdict::Proved { claim: cc, every_size: ce, given: cg }) => {
+            bc == cc && (*ce || !be) && cg.iter().all(|g| bg.contains(g))
         }
         (Verdict::Violates(bv), Verdict::Violates(cv)) => bv.iter().all(|v| cv.contains(v)),
         _ => false,

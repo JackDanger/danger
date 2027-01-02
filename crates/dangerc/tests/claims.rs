@@ -352,6 +352,31 @@ fn an_accepted_overflow_settles_nothing_that_rests_on_it() {
     }
 }
 
+/// A proof at the model's own sizes does not pass for one at every size.
+#[test]
+fn an_expected_proof_can_ask_for_every_size() {
+    if !start::live_z3() {
+        return;
+    }
+    let p = Project::new("every-size");
+    let source = "param N: usize = 2;\nparam M: u64 = 3;\nmodel { constraint M <= 9; }\nshared x: u64 = 0;\nproc p[i in 0..N] { store x = M; }\n\
+                  invariant set: x == 0 || x == M;\ninvariant small: x <= 9;\n";
+    for (line, code) in [
+        ("proved set for every size", 0),
+        ("proved small for every size", 0),
+    ] {
+        let test = p.run(&format!("{source}expect [] => {line};"), &["test"]);
+        assert_eq!(test.code, code, "{line}: {}", test.text);
+    }
+    let only_two = "param N: usize = 2;\nshared c: u64 = 0;\nproc p[i in 0..N] { fetch c += 1; }\nproperty both: eventually c == 2;\n";
+    for (line, code) in [("proved both", 0), ("proved both for every size", 1)] {
+        let test = p.run(&format!("{only_two}expect [] => {line};"), &["test"]);
+        assert_eq!(test.code, code, "{line}: {}", test.text);
+    }
+    let typo = p.run(&format!("{source}expect [] => proved set for all;"), &["test"]);
+    assert!(typo.code == 4 && typo.text.contains("comes `every size`"), "{}", typo.text);
+}
+
 #[test]
 fn an_endless_search_names_the_word_that_grows_and_a_step_that_ends_it() {
     let p = Project::new("endless");

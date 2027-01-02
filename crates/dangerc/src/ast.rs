@@ -697,8 +697,9 @@ pub enum Verdict {
     Deadlock,
     Leak,
     Barrier,
-    /// A proof of one claim that rests on the claims `given` and no other.
-    Proved { claim: String, given: Vec<String> },
+    /// A proof of one claim that rests on the claims `given` and no other. With `every_size`, for every value of the
+    /// params that the model's constraints on them allow, and not only for the model's own.
+    Proved { claim: String, every_size: bool, given: Vec<String> },
     /// `unproved CLAIM`: the prover does not prove the claim, as a variant with a bug in it must not.
     Unproved(String),
 }
@@ -735,8 +736,11 @@ impl std::fmt::Display for Verdict {
             Verdict::Deadlock => write!(f, "deadlock"),
             Verdict::Leak => write!(f, "leak"),
             Verdict::Barrier => write!(f, "barrier"),
-            Verdict::Proved { claim, given } if given.is_empty() => write!(f, "proved {claim}"),
-            Verdict::Proved { claim, given } => write!(f, "proved {claim} given {}", given.join(", ")),
+            Verdict::Proved { claim, every_size, given } => {
+                let size = if *every_size { " for every size" } else { "" };
+                let on = if given.is_empty() { String::new() } else { format!(" given {}", given.join(", ")) };
+                write!(f, "proved {claim}{size}{on}")
+            }
             Verdict::Unproved(claim) => write!(f, "unproved {claim}"),
         }
     }

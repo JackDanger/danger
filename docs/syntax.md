@@ -461,7 +461,8 @@ explorers only when their selected verdicts agree.
   bound cut the search short. Name only the claims the variant must break.
 - `assertion`: including panics and unhandled messages
 - `deadlock`
-- `proved CLAIM` or `proved CLAIM given CLAIM, ..`: [a proof](claims.md#expecting-a-proof) that rests on exactly those claims
+- `proved CLAIM` or `proved CLAIM given CLAIM, ..`: [a proof](claims.md#expecting-a-proof) that rests on exactly those claims.
+  With `for every size` after the claim, for every value of the params that the model allows
 
 **`danger test FILE`**
 - **Runs:** checks each expectation in both local modes or the selected MIR mode,

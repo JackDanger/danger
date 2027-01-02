@@ -73,7 +73,7 @@ fn broken(json: &Json, id: &str) -> bool {
 }
 
 /// Whether a run's answer is the verdict a gate expects, and if not, what it was.
-fn judge(command: &str, verdict: &Verdict, run: &Run) -> Result<(), String> {
+fn judge(program: &Program, command: &str, verdict: &Verdict, run: &Run) -> Result<(), String> {
     let json = &run.json;
     if let Some(error) = json.get("error").str() {
         return Err(format!("error: {error}"));
@@ -97,7 +97,7 @@ fn judge(command: &str, verdict: &Verdict, run: &Run) -> Result<(), String> {
         Verdict::Deadlock => broken(json, "deadlock"),
         Verdict::Leak => broken(json, "leak"),
         Verdict::Barrier => return Err("`barrier` is judged by `danger test` only".into()),
-        Verdict::Proved { claim, given } => {
+        Verdict::Proved { claim, every_size, given } => {
             let proved = json.get("status").text() != "broken" && !unproved(claim) && json.get("proof").array().iter().any(|p| p.get("claim").text() == claim);
             // As in `danger test`, the proof rests on exactly the claims listed: a proof that covers
             // every run has no `limits` entry, so it rests on none.
@@ -105,6 +105,10 @@ fn judge(command: &str, verdict: &Verdict, run: &Run) -> Result<(), String> {
             if proved && !rests.iter().eq(given.iter().collect::<std::collections::BTreeSet<_>>()) {
                 let on = if rests.is_empty() { "no other claim".to_owned() } else { rests.into_iter().collect::<Vec<_>>().join(", ") };
                 return Err(format!("expected {verdict}, got a proof of {claim} that rests on {on}: list exactly those after `given`"));
+            }
+            let narrow = |l: &&Json| l.get("claim").text() == claim && (!matches!(l.get("fixed"), Json::Object(held) if held.is_empty()) || !l.get("assumptions").array().is_empty() || !crate::formal::claims::are_stated(program, &l.get("bounds").strings()));
+            if proved && *every_size && json.get("limits").array().iter().any(|l| narrow(&l)) {
+                return Err(format!("expected {verdict}, got a proof of {claim} for some sizes only"));
             }
             proved
         }
@@ -238,7 +242,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<ExitCode, String> {
         }
         child.splice(at..at, added.drain(..));
         run_json(&child).map(|run| {
-            let result = judge(&command, &gate.verdict, &run);
+            let result = judge(&program, &command, &gate.verdict, &run);
             let variants = format!("[{}]", gate.variants.join(", "));
             let states = run.json.get("states");
             let states = if let Json::Number(n) = states { format!(", {n} states") } else { String::new() };

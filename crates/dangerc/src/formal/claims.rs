@@ -35,6 +35,12 @@ pub struct Subject {
     pub next: String,
 }
 
+/// Whether the model states each of `bounds`, rather than the prover.
+pub(crate) fn are_stated(program: &Program, bounds: &[String]) -> bool {
+    let stated: BTreeSet<String> = program.models.iter().filter(|m| m.name.is_none()).flat_map(|m| &m.constraints).map(|c| crate::lexer::render(c)).collect();
+    bounds.iter().all(|b| stated.contains(b))
+}
+
 /// The `proved` status that `proof` supports for the selected variants of `program`, or why it
 /// supports none.
 pub(crate) fn status(proof: &Certificate, program: &Program, variants: &[String]) -> Result<Status, String> {
@@ -63,8 +69,10 @@ pub(crate) fn status(proof: &Certificate, program: &Program, variants: &[String]
         Scope::Model
     } else if proof.bounds.is_empty() {
         Scope::Every
-    } else {
+    } else if are_stated(program, &proof.bounds) {
         Scope::Limited
+    } else {
+        Scope::Capped
     };
     Ok(Status::Proved { scope, given })
 }
@@ -285,7 +293,10 @@ mod tests {
         assert_eq!(proved(&held).0, Scope::Model);
         assert_eq!(proved(&Certificate { params: Vec::new(), ..whole() }).0, Scope::Model, "a param the proof does not mention");
         assert_eq!(proved(&Certificate { assumptions: vec!["N <= 5".into()], ..whole() }).0, Scope::Constrained);
-        assert_eq!(proved(&Certificate { bounds: vec!["N <= 9".into()], ..whole() }).0, Scope::Limited);
+        let bounded = Certificate { bounds: vec!["N <= 9".into()], ..whole() };
+        assert_eq!(proved(&bounded).0, Scope::Capped, "a limit that the prover chose");
+        let stated = program("param N: u64 = 2;\nmodel { constraint N <= 9; }\nshared x: u64 = 0;\nproc p { store x = N; }\n");
+        assert!(matches!(status(&bounded, &stated, &[]), Ok(Status::Proved { scope: Scope::Limited, .. })));
         assert_eq!(proved(&Certificate { bounds: vec!["N <= 9".into()], ..held }).0, Scope::Model);
         let other = Certificate { variants: vec!["bug".into()], ..whole() };
         assert!(status(&other, &program(""), &[]).is_err());
