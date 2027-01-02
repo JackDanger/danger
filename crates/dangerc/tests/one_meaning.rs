@@ -334,3 +334,24 @@ fn a_current_proof_with_an_open_claim_is_no_pass() {
     let (code, text) = dir.run(&["prove", "m.dg", "--check", "--verdict"]);
     assert!(code == 2 && text.contains("incomplete"), "{code}\n{text}");
 }
+
+/// At `N = 2` the gate never closes, so the larger model may not take it that it does.
+#[test]
+fn a_promise_of_a_component_is_checked_before_any_command_takes_it() {
+    let dir = Dir::new("promise");
+    dir.write(
+        "gate.dg",
+        "param N: u64 = 1;\ncomponent gate {\n    owns state in 0..5;\n    reads epoch in 0..3;\n    assume grows: epoch >= old(epoch);\n    guarantee closes: epoch >= 1 leads_to state == 4;\n}\n\
+         shared epoch: u64 = 0;\nshared state: u64 = 0;\nproc closer {\n    loop { let e: u64 = load epoch; if e >= 1 { break; } }\n    if N == 1 { store state = 4; }\n}\n",
+    );
+    dir.write(
+        "m.dg",
+        "param N: u64 = 1;\ncomponent gate from \"gate.dg\";\nshared epoch: u64 = 0;\nproc bump { store epoch = 1; }\nproperty closed: bump.done() leads_to state == 4;\n",
+    );
+    let (code, text) = dir.run(&["check", "m.dg"]);
+    assert_eq!(code, 0, "{text}");
+    for command in ["check", "test", "audit"] {
+        let (code, text) = dir.run(&[command, "m.dg", "-DN=2"]);
+        assert!(code == 3 && text.contains("component `gate` does not pass"), "{command} gave {code}\n{text}");
+    }
+}

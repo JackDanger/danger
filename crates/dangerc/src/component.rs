@@ -777,11 +777,12 @@ fn values(tokens: &[Token]) -> Vec<(String, String)> {
     out
 }
 
-/// Before `danger check FILE.dg` or `danger test FILE.dg`: each component that the file uses with a
+/// Before `danger check FILE.dg`, `danger test FILE.dg` or `danger audit FILE.dg`: each component that the file uses with a
 /// `leads_to` guarantee must pass `danger check` in its own file, since the search takes that guarantee
 /// of every run. Gives the exit code of a refusal, or none.
 pub(crate) fn refused_checks(args: &[String]) -> Option<std::process::ExitCode> {
-    if !matches!(args.first().map(String::as_str), Some("check" | "test")) || std::env::var_os(HELD).is_some() {
+    let command = args.first().map(String::as_str).filter(|c| matches!(*c, "check" | "test" | "audit"))?;
+    if std::env::var_os(HELD).is_some() {
         return None;
     }
     if args.iter().take_while(|a| *a != "--").any(|a| matches!(a.as_str(), "-h" | "--help" | "--no-liveness")) {
@@ -826,7 +827,8 @@ pub(crate) fn refused_checks(args: &[String]) -> Option<std::process::ExitCode> 
         if json {
             let q = crate::cli::quoted;
             println!(
-                r#"{{"version":1,"command":"check","outcome":"refused","exit_code":3,"message":{},"open":[{{"claim":{},"kind":"component","outcome":"refused","reason":{},"next":{}}}],"next":[{}],"full":{}}}"#,
+                r#"{{"version":1,"command":{},"outcome":"refused","exit_code":3,"message":{},"open":[{{"claim":{},"kind":"component","outcome":"refused","reason":{},"next":{}}}],"next":[{}],"full":{}}}"#,
+                q(command),
                 q(&why),
                 q(&name),
                 q(&why),

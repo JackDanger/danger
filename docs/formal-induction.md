@@ -1024,9 +1024,9 @@ run of the most general environment, which is `unfair` and may stop. Where the c
   in such a state.
 
 So `property closed: bumper.done() leads_to state >= 4;` in `examples/gate_system.dg` passes through the
-summary alone, and fails with the guarantee deleted. `danger check` and `danger test` of the larger model
+summary alone, and fails with the guarantee deleted. `danger check`, `danger test` and `danger audit` of the larger model
 first run `danger check` of the component's file and refuse, exit 3, unless it passes there, at that file's
-model values. `danger audit` takes the promises too. `danger prove` does not rest on them: a `leads_to` of the
+model values. `danger prove` does not rest on them: a `leads_to` of the
 larger model that needs the component to move is left to `danger check`.
 
 **Why it is sound.** A run of the real system keeps the promise, since the component's file checked it for
