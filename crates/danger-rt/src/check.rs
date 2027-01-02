@@ -1672,21 +1672,17 @@ fn expand<M: Model>(
     let wide = events.len() + WIDE;
     let n = hand.processes;
     let all_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-    type CachedStep<S> = Result<Vec<S>, Option<What<S>>>;
-    type StepList<S> = Result<Option<Vec<S>>, Option<What<S>>>;
-    let mut memo: Vec<Option<CachedStep<M::State>>> = Vec::new();
-    let compute_steps = |pid: usize| -> StepList<M::State> {
+    let mut memo: Vec<Option<Result<Vec<M::State>, String>>> = Vec::new();
+    // All next states where the model makes them at once, or the message of the panic.
+    let compute_steps = |pid: usize| -> Result<Option<Vec<M::State>>, String> {
         // As `ask`: a fault is the answer, and a backstop catch reads a real panic's message.
         let all = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| M::steps(state, pid)));
         if faulted() {
-            return Err(Some(What::Panic { message: take_fault().unwrap_or_default(), choices: Vec::new() }));
+            return Err(take_fault().unwrap_or_default());
         }
         match all {
             Ok(all) => Ok(all),
-            Err(_) => {
-                let message = PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default();
-                Err(Some(What::Panic { message, choices: Vec::new() }))
-            }
+            Err(_) => Err(PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default()),
         }
     };
     let mut selected = mask & all_mask;
@@ -1770,16 +1766,12 @@ fn expand<M: Model>(
         // A spec makes every step of an action at once. They are read where they lie, as a step
         // whose tree the tree already has, and whose invariants hold, needs no state of its own.
         let all = if let Some(cached) = memo.get_mut(pid).and_then(Option::take) {
-            cached
+            cached.map(Some)
         } else {
-            match compute_steps(pid) {
-                Ok(Some(all)) => Ok(all),
-                Ok(None) => Err(None),
-                Err(e) => Err(e),
-            }
+            compute_steps(pid)
         };
         match all {
-            Ok(all) => {
+            Ok(Some(all)) => {
                 let sender = if M::is_strong(pid) { STRONG_PROCESS } else { NO_SENDER };
                 if all.is_empty() && choice == 0 {
                     if events.len() >= wide {
@@ -1797,12 +1789,13 @@ fn expand<M: Model>(
                     choice += 1;
                 }
             }
-            Err(Some(what)) => {
+            Err(message) => {
                 if choice == 0 {
+                    let what = What::Panic { message, choices: Vec::new() };
                     events.push(Some(Event { pid, choice, race: crate::hb::take(), what }));
                 }
             }
-            Err(None) => {
+            Ok(None) => {
                 let mut steps = Successors::<M> { state, pid, prefix: Some(prefix), spare: spare.take() };
                 loop {
                     if events.len() >= wide {
