@@ -295,7 +295,7 @@ elif ! dir_is_ready "${library_ready[@]}"; then
       "$rattle" mir "${flags[@]}" --output "$tmp/$c/$c.rtm" "$lib_root"
     done
     publish_dir_atomic "$tmp" "$library" "${library_ready[@]}"
-    dir_is_ready "${library_ready[@]}"
+    dir_is_ready "${library_ready[@]}" || { echo "$rattle built no complete library in $library, which needs ${library_ready[*]}" >&2; exit 1; }
   )
 fi
 for crate in "${crates[@]}"; do named+=("$crate=$library/$crate/$crate.rti"); done

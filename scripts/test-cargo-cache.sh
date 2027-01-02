@@ -29,13 +29,14 @@ if [ "${1:-}" = --help ]; then
 fi
 cmd=$1
 shift
-crate= out= codegen= export_out=
+crate= out= codegen= export_out= panic=
 while [ $# -gt 0 ]; do
   case $1 in
     --crate-name) crate=$2; shift 2 ;;
     --output) out=$2; shift 2 ;;
     --codegen-output) codegen=$2; shift 2 ;;
     --export-output) export_out=$2; shift 2 ;;
+    --panic) panic=$2; shift 2 ;;
     *) shift ;;
   esac
 done
@@ -53,6 +54,7 @@ case $cmd in
     printf 'rtm:%s\n' "$crate" > "$out"
     printf 'inline:%s\n' "$crate" > "$out.inline"
     printf 'refs:%s\n' "$crate" > "$out.references"
+    [ "$panic" != unwind ] || printf 'unwind:%s\n' "$crate" > "$out.unwind"
     ;;
   *)
     echo "unexpected command: $cmd" >&2
