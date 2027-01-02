@@ -157,6 +157,8 @@ pub struct Discipline {
     pub class: BTreeMap<String, (String, String)>,
     /// `gated by CV`: the condition variable each release of the lock notifies.
     pub gated: BTreeMap<String, String>,
+    /// What a `CV_lost_wakeup` does not see, with its line (src/parser/wakeups.rs).
+    pub unheard: Vec<(u32, String)>,
 }
 
 impl Discipline {
@@ -607,6 +609,12 @@ fn exceptions() -> &'static std::sync::Mutex<Vec<(String, String, Across)>> {
     STORE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
+/// The notes on `Discipline::unheard` that were given.
+fn limits() -> &'static std::sync::Mutex<Vec<String>> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
 /// Notes each `held across` of a program that a command reads: on stderr once, and in its JSON.
 pub(crate) fn record(file: &str, program: &Program) {
     let mut list = exceptions().lock().unwrap_or_else(|e| e.into_inner());
@@ -616,6 +624,14 @@ pub(crate) fn record(file: &str, program: &Program) {
         }
         eprintln!("note: {file}:{}: `{lock}` may be held across blocking {}: {}", across.line, across.effects.iter().map(|e| format!("`{e}`")).collect::<Vec<_>>().join(", "), across.reason);
         list.push((file.to_owned(), lock.clone(), across.clone()));
+    }
+    let mut told = limits().lock().unwrap_or_else(|e| e.into_inner());
+    for (line, limit) in &program.discipline.unheard {
+        let note = format!("note: {file}:{line}: {limit}");
+        if !told.contains(&note) {
+            eprintln!("{note}");
+            told.push(note);
+        }
     }
 }
 

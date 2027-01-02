@@ -540,3 +540,44 @@ fn a_word_of_the_host_names_at_most_255_jobs_or_condition_variables() {
     assert_eq!(code, 4, "{text}");
     assert!(text.contains("`c256` is one too many"), "{text}");
 }
+
+#[test]
+fn a_lost_wakeup_is_seen_beside_a_process_that_never_stops() {
+    // The clock's stall finds a lost wakeup only where a run comes to rest, which a busy daemon and a
+    // timer that is armed for ever both prevent.
+    let busy = [("", "proc bg daemon { loop { store y = 1; } }"), ("clock;\n", "proc bg daemon { loop { sleep for 5; } }")];
+    let programs = [
+        (
+            "gate",
+            "free",
+            "condvar free;\nshared st: Mutex<bool> level 10 = false;\nshared part: Mutex<u64> level 20 gated by free = 0;\nproc holder { HOLD }\nproc waiter { lock s = st { wait free until *s; } }\n",
+            "lock p = part { *p = 1; } lock s = st { *s = true; }",
+            "lock p = part { *p = 1; lock s = st { *s = true; } }",
+        ),
+        (
+            "set",
+            "c",
+            "condvar c;\nshared part: [Mutex<u64>; 2] level 20 = [0; 2];\nproc holder { HOLD }\nproc waiter[i in 0..2] { lock g = part[i] { wait c until *g > i as u64; } }\n",
+            "notify_all c; for k in 0..2usize { lock g = part[k] { *g = 2; } }",
+            "for k in 0..2usize { lock g = part[k] { *g = 2; } } notify_all c;",
+        ),
+        ("stop", "w", "stop sd;\ncell w { var f: u64 = 0; transition fire() HOLD { f = 1; } wait ch() until f != 0 unless sd; }\nproc watcher { let ok: bool = w.wait_ch(); }\nproc x { w.fire(); }\n", "", "notifies all"),
+    ];
+    for (k, (clock, bg)) in busy.iter().enumerate() {
+        for (name, cv, source, lost, told) in programs {
+            let claim = format!("{cv}_lost_wakeup");
+            for (hold, broken) in [(lost, true), (told, false)] {
+                let source = format!("{clock}shared y: u64 = 0;\n{bg}\n{}", source.replace("HOLD", hold));
+                let file = scratch(&format!("lost_beside_{name}_{k}_{broken}.dg"), &source);
+                let (code, text) = run(&["check", file.to_str().unwrap()]);
+                assert_eq!(text.contains(&format!("INVARIANT VIOLATED: `{claim}`")), broken, "{name} {k} {broken}: {text}");
+                assert_eq!(code, i32::from(broken), "{name} {k} {broken}: {text}");
+                if broken {
+                    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+                    assert_ne!(code, 0, "{name} {k}: {text}");
+                    assert!(!text.contains(&format!("`{claim}`: proved")), "{name} {k}: {text}");
+                }
+            }
+        }
+    }
+}

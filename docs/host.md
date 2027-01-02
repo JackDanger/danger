@@ -295,6 +295,18 @@ goes back to sleep for ever, and the run is a deadlock or a broken liveness clai
 Since an armed timer stops the stall, a wait with a timeout never reports a lost wakeup: its
 timeout is the recovery.
 
+A process that goes on for ever, such as a daemon in a loop or a task that schedules itself, stops the
+stall too. So where a model has a process that may, the claim is also judged in every state: no thread
+sleeps on `NAME` with `COND` true and its lock free, once every thread that notifies `NAME` has passed
+its last notify or sleeps on `NAME` itself, and no other waiter of `NAME` is awake. Nothing can wake such a
+thread any more. That judges a `COND` that is true only for a while, too: a change that makes it true and
+back, with no notify after it, breaks the claim.
+
+What is left: a thread that notifies `NAME` in a loop without an end, such as a worker whose jobs notify,
+has no last notify. A wakeup that is lost beside it is seen only where a run comes to rest, or while it
+sleeps on `NAME`. `danger` says so with a note that names the condition variable and the process that may
+go on.
+
 ### Spurious wakeups
 
 `condvar NAME spurious N;` lets the explorer wake a waiter, with no notify, up to `N` times in a

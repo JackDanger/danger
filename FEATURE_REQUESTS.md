@@ -470,6 +470,12 @@ agents now do by hand.
   without its `wait`, or a `transition` whose guard is false in the state the trace has reached. Done when it
   replays the cells' transitions and the waits' registrations against the model, and names the first event no
   run of the model takes.
+- **A lost wakeup beside a worker that may notify again.** `NAME_lost_wakeup` is judged in every state only
+  by the threads that have a last notify (docs/host.md#the-lost-wakeup-verdict). A worker, a task or an events
+  thread whose code notifies has none, so beside a process that never stops a lost wakeup of such a
+  condition variable is not seen, and a note says so. Done when such a thread counts as able to notify only
+  while it runs, or while a job, a task or a callback that notifies is queued, armed or can still be
+  handed out, and the note is gone.
 - **Every emitted type records its event.** The emitted waits, notifies, stops and effects call Host hooks;
   a cell's transitions, a Task's activate/schedule/deactivate, a Job and an anchor's release do not, so a
   recorder still writes those events by hand. Done when each calls a `Host` hook (optional, as the waits'

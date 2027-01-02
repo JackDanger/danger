@@ -124,7 +124,8 @@ pub fn all(program: &Program, symbols: &Symbols, infos: &mut [ProcInfo], on: &[S
     let procs: BTreeSet<&str> = program.procs.iter().map(|p| p.name.as_str()).collect();
     let state = |name: &str| shared.contains(name) || procs.contains(name);
     let rules = broken.invariants.iter_mut().map(|i| (&i.name, &mut i.expr)).chain(broken.transitions.iter_mut().map(|t| (&t.name, &mut t.expr)));
-    for (name, expr) in rules.filter(|_| claims) {
+    // `CV_lost_wakeup` is the compiler's claim (src/parser/wakeups.rs), not one to question.
+    for (name, expr) in rules.filter(|(_, expr)| claims && !expr.iter().any(|t| t.text.starts_with("__lw_"))) {
         cutter.proc.clone_from(name);
         let line = expr.first().map_or(0, |t| t.line);
         let mut asked = Vec::new();

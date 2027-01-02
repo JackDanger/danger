@@ -38,6 +38,9 @@ use crate::sugar::toks;
 
 type Tokens = Vec<Token>;
 
+/// Names, beside a `wait`, its condition as a claim reads it, for `wakeups::judge`, which takes it out.
+pub(super) const ASKED: &str = "__dg_asked";
+
 struct Cv {
     name: String,
     spurious: Option<Tokens>,
@@ -108,6 +111,8 @@ struct Host {
     me: std::cell::RefCell<String>,
     /// How many user `proc` and `machine` items the writing has passed.
     passed: std::cell::Cell<usize>,
+    /// The functions that take a step of their own, so that no claim can call them.
+    stepping: std::collections::BTreeSet<String>,
 }
 
 fn deeper(t: &Token) -> i32 {
@@ -252,6 +257,26 @@ impl Host {
 
     fn has_workers(&self, pool: usize) -> bool {
         self.jobs.iter().any(|j| j.pool == self.pools[pool].name)
+    }
+
+    /// The condition of a `wait` as a claim reads it: each `load x` is `x`. None when it does more than read.
+    fn claimed(&self, cond: &[Token]) -> Option<Tokens> {
+        const STEPS: [&str; 10] = ["store", "swap", "fetch", "cas", "cas_weak", "fence", "choose", "lock", "until", "me"];
+        let mut out = Tokens::new();
+        let mut k = 0;
+        while k < cond.len() {
+            let t = &cond[k];
+            if STEPS.iter().any(|w| t.is(w)) || self.stepping.contains(&t.text) {
+                return None;
+            }
+            if t.is("load") {
+                k += if cond.get(k + 1).is_some_and(|n| n.is("@")) { 3 } else { 1 };
+                continue;
+            }
+            out.push(t.clone());
+            k += 1;
+        }
+        Some(out)
     }
 
     fn needs_clock(&self) -> bool {
@@ -527,6 +552,20 @@ fn declarations(tokens: &[Token]) -> Result<(Host, Tokens)> {
             if timed && !host.cvs.iter().any(|c| c.name == name) {
                 host.cvs.push(Cv { name, spurious: None, line: t.line, hidden: true });
             }
+        }
+    }
+    loop {
+        let mut more = false;
+        for (k, t) in tokens.iter().enumerate() {
+            let Some(name) = tokens.get(k + 1).filter(|n| t.is("fn") && n.is_ident()) else { continue };
+            let Some(open) = next_at_depth(tokens, k, &["{", ";"]).filter(|&o| tokens[o].is("{")) else { continue };
+            let body = &tokens[open + 1..close_of(tokens, open).unwrap_or(tokens.len())];
+            if body.iter().any(|t| t.is("load")) || host.claimed(body).is_none() {
+                more |= host.stepping.insert(name.text.clone());
+            }
+        }
+        if !more {
+            break;
         }
     }
     let mut names = std::collections::BTreeSet::new();
@@ -1040,6 +1079,7 @@ impl Host {
         let cond = self.rewrite(cond, nested)?;
         let n = self.fresh();
         let (w, r, c) = (format!("__w{n}"), format!("__r{n}"), format!("__c{n}"));
+        let asked = self.claimed(&cond).map(|claim| format!("aux {{ {ASKED}({}); }} ", text(&claim))).unwrap_or_default();
         let timed = timeout.is_some();
         let ticks = match timeout {
             Some(d) => format!("({}) as u64", text(&self.rewrite(d, nested)?)),
@@ -1076,7 +1116,7 @@ impl Host {
         out.extend(cond);
         let ok = result.as_ref().map(|ok| format!("{ok} = {c}; ")).unwrap_or_default();
         let s = format!(
-            "; if {w} == 1 && ({r} & 4) != 0 {{ {lost}{w} = 3; }} \
+            "; {asked}if {w} == 1 && ({r} & 4) != 0 {{ {lost}{w} = 3; }} \
              else if {c} || ({w} == 1 && ({once} || ({r} & 2) != 0)) {{ \
                {backstop}{ok}if {w} == 1 || {timed} {{ lock __h = __host {{ __h[{me}] = 0; }} }} {w} = 2; }} \
              else {{ lock __h = __host {{ __host_wait(&mut *__h, {me}, {cv}, {w} == 0, {timed}, {ticks});{spurious} }} {w} = 1; }} \

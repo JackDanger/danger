@@ -23,6 +23,7 @@ mod restarts;
 pub(crate) mod cells;
 mod host;
 mod holders;
+mod wakeups;
 
 const RUST_ITEMS: &[&str] = &["use", "const", "static", "type", "struct", "enum", "fn", "impl", "trait", "mod", "extern"];
 
@@ -472,6 +473,7 @@ fn written_with(tokens: Vec<Token>, allow_contract_mangled: bool) -> Result<Prog
         walk_mut(&mut proc.body, &mut |s| announce_to(s, &monitors))?;
     }
     program.procs.iter_mut().for_each(unshadow);
+    program.discipline.unheard = wakeups::judge(&mut program)?;
     crate::unpack::tuples(&mut program);
     for proc in &program.procs {
         if !proc.hot_states.is_empty() {
