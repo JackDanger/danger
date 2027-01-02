@@ -503,6 +503,15 @@ fn a_claim_by_cases_does_not_rest_on_one_that_z3_gave_up_on() {
     }
 }
 
+/// `DANGER_PROVE_NO_OVERFLOW` once took every overflow of a step to be impossible.
+#[test]
+fn no_setting_assumes_an_overflow_away() {
+    let dir = Dir::new("setting", "spec S {\n    var x: u8 = 0;\n    action up() { x += 1; }\n    invariant t: x <= 254 || x == 255;\n}\n");
+    let out = Command::new(env!("CARGO_BIN_EXE_danger")).current_dir(&dir.0).env("DANGER_PROVE_NO_OVERFLOW", "1").args(["prove", "m.dg", "--cases"]).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success() && !text.contains("no step overflows"), "{text}");
+}
+
 #[test]
 fn saturating_and_wrapping_arithmetic_needs_no_guard() {
     let model = "shared x: u8 = 250;\nshared y: i8 = 120;\nproc p { let v: u8 = load x; store x = v.saturating_add(10); let w: i8 = load y; store y = w.saturating_add(10).saturating_sub(1); let z: u8 = load x; store x = z.wrapping_add(10); }\ninvariant capped: x == 250 || x == 255 || x == 9;\ninvariant icapped: y == 120 || y == 126;\n";

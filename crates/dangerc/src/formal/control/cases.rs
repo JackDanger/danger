@@ -801,10 +801,6 @@ fn build_batch(
     }
     let mut given = assumed(&system, &mut terms, &system.state, goals, alive).ok()?;
     given.extend(&t.when);
-    let wrapping = std::env::var_os("DANGER_PROVE_NO_OVERFLOW").is_none();
-    for site in t.sites.iter().filter(|s| s.kind == Kind::Overflow && !wrapping) {
-        given.push(terms.not(site.when));
-    }
     let mut wanted: Vec<(Want, T)> = Vec::new();
     let mut read_over: Vec<T> = Vec::new();
     for (g, goal) in goals.iter().enumerate().filter(|(g, _)| alive[*g]) {
@@ -1073,10 +1069,6 @@ fn case(
     for t in &system.transitions {
         let mut given = assumed(&system, &mut terms, &system.state, goals, alive)?;
         given.extend(&t.when);
-        let wrapping = std::env::var_os("DANGER_PROVE_NO_OVERFLOW").is_none();
-        for site in t.sites.iter().filter(|s| s.kind == Kind::Overflow && !wrapping) {
-            given.push(terms.not(site.when));
-        }
         if solver::tracing() {
             let size = |terms: &Terms, all: &[T]| {
                 let (mut text, mut declared) = (String::new(), Set::default());
