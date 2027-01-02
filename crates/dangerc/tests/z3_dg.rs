@@ -1858,9 +1858,14 @@ fn a_quantifier_counts_below_every_connective() {
         let out = run_z3_dg(&format!("(declare-const p Bool)(declare-const r Bool)(declare-fun f (Int) Int){text}(check-sat)"));
         assert_eq!(out.trim(), says, "{text}");
     }
+    // Inside of a value it is a case too.
+    for (wants, says) in [(1, "unsat"), (2, "sat")] {
+        let inside = format!("(declare-const x Int)(assert (= x (ite {never} 1 2)))(assert (= x {wants}))(check-sat)");
+        assert_eq!(run_z3_dg(&inside).trim(), says, "{wants}");
+    }
     // Where the solver cannot look at a quantifier, it may not know, and may not say `sat`.
-    let hidden = format!("(declare-const x Int)(assert (= x (ite {never} 1 2)))(assert (= x 1))(check-sat)");
-    assert_ne!(run_z3_dg(&hidden).trim(), "sat");
+    let hidden = "(declare-const x Int)(assert (= x (ite (forall ((q Int)) (= q 3)) 1 2)))(assert (= x 1))(check-sat)";
+    assert_ne!(run_z3_dg(hidden).trim(), "sat");
 }
 
 /// Asks one question in every way. Most are small, where a fault in one rule shows, and the others large, where many
