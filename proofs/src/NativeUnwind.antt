@@ -1,0 +1,921 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+from danger_proofs.Reduction use both_of_and, same_of_eqb
+from danger_proofs.Landing use
+  Entry, Frame, Machine, Mode, Outcome, Site, Step, abort_flavor, aborted,
+  a_linear_value_is_never_popped, all_keep_the_rule, barrier, catch_all, catching,
+  caught, checked, cleanup, cleanup_phase, compile, entry_at, filter,
+  frames_after_compile, is_caught, no_entry, none_linear, raises, reference,
+  run_abort, run_unwind, search, search_agrees, stops,
+  tables_agree_with_checked_returns, unchecked, unwind_flavor, when_found,
+  without_a_raise_the_meanings_agree
+from danger_proofs.CallSites use Listing, found_in, listed, listed_pad, unlisted
+from danger_proofs.Unwinds use
+  Frames, Heap, UFrame, all_ok, call_heap, outer_footprint, owns_any,
+  set_len_then_call, unwind_tails, unwinds_goal_is_sound
+
+-- 1. Sorted call-site table lookup and unlisted-as-barrier bridge.
+
+pub record TableRow : Type 0 where
+  pub key : ℕ
+  pub entry : Entry
+
+abbrev pub strictly_above : ℕ → List TableRow → Bool
+strictly_above k [] = true
+strictly_above k (r ∷ rs) = ltb k r.key && strictly_above k rs
+
+abbrev pub strictly_below : ℕ → List TableRow → Bool
+strictly_below k [] = true
+strictly_below k (r ∷ rs) = ltb r.key k && strictly_below k rs
+
+abbrev pub is_sorted : List TableRow → Bool
+is_sorted [] = true
+is_sorted (r ∷ rs) = strictly_above r.key rs && is_sorted rs
+
+abbrev pub linear_lookup : List TableRow → ℕ → Option Entry
+linear_lookup [] k = none
+linear_lookup (r ∷ rs) k = cond (eqb r.key k) (some r.entry) (linear_lookup rs k)
+
+abbrev pub split_lookup : List TableRow → TableRow → List TableRow → ℕ → Option Entry
+split_lookup left mid right k =
+    cond (ltb k mid.key) (linear_lookup left k)
+      (cond (eqb k mid.key) (some mid.entry) (linear_lookup right k))
+
+pub miss_when_strictly_below : (bound k : ℕ) (rows : List TableRow) →
+    strictly_below bound rows ≡ true → ltb k bound ≡ false →
+    linear_lookup rows k ≡ none
+miss_when_strictly_below bound k [] below not_lt = refl
+miss_when_strictly_below bound k (r ∷ rs) below not_lt =
+    let parts = both_of_and (ltb r.key bound) (strictly_below bound rs) below in
+    let not_eq : eqb r.key k ≡ false = grind (parts.0, not_lt) in
+    rw (not_eq, miss_when_strictly_below bound k rs parts.1 not_lt) refl
+
+pub miss_when_strictly_above : (bound k : ℕ) (rows : List TableRow) →
+    strictly_above bound rows ≡ true → ltb bound k ≡ false →
+    linear_lookup rows k ≡ none
+miss_when_strictly_above bound k [] above not_gt = refl
+miss_when_strictly_above bound k (r ∷ rs) above not_gt =
+    let parts = both_of_and (ltb bound r.key) (strictly_above bound rs) above in
+    let not_eq : eqb r.key k ≡ false = grind (parts.0, not_gt) in
+    rw (not_eq, miss_when_strictly_above bound k rs parts.1 not_gt) refl
+
+pub sorted_prefix_below_mid : (left : List TableRow) (mid : TableRow) (right : List TableRow) →
+    is_sorted (left ++ (mid ∷ right)) ≡ true →
+    (strictly_below mid.key left ≡ true) × (strictly_above mid.key right ≡ true)
+sorted_prefix_below_mid [] mid right sorted =
+    (refl, (both_of_and (strictly_above mid.key right) (is_sorted right) sorted).0)
+sorted_prefix_below_mid (r ∷ rs) mid right sorted =
+    let top = both_of_and (strictly_above r.key (rs ++ (mid ∷ right))) (is_sorted (rs ++ (mid ∷ right))) sorted in
+    let rest = sorted_prefix_below_mid rs mid right top.1 in
+    let r_lt_mid : ltb r.key mid.key ≡ true = above_contains r.key rs mid right top.0 in
+    (rw (r_lt_mid, rest.0) refl, rest.1)
+  where
+    above_contains : (a : ℕ) (xs : List TableRow) (m : TableRow) (ys : List TableRow) →
+        strictly_above a (xs ++ (m ∷ ys)) ≡ true → ltb a m.key ≡ true
+    above_contains a [] m ys h = (both_of_and (ltb a m.key) (strictly_above a ys) h).0
+    above_contains a (x ∷ xs) m ys h =
+        above_contains a xs m ys (both_of_and (ltb a x.key) (strictly_above a (xs ++ (m ∷ ys))) h).1
+
+pub lookup_append_miss_left : (left rest : List TableRow) (k : ℕ) →
+    linear_lookup left k ≡ none →
+    linear_lookup (left ++ rest) k ≡ linear_lookup rest k
+lookup_append_miss_left [] rest k miss = refl
+lookup_append_miss_left (r ∷ rs) rest k miss = by_eq (eqb r.key k) refl (λ ne. lookup_append_miss_left rs rest k (grind (ne, miss)))
+  where
+    by_eq : (b : Bool) → eqb r.key k ≡ b →
+        (eqb r.key k ≡ false → linear_lookup (rs ++ rest) k ≡ linear_lookup rest k) →
+        cond b (some r.entry) (linear_lookup (rs ++ rest) k) ≡ linear_lookup rest k
+    by_eq true eq _ = absurd (false≢true (grind (eq, miss)))
+    by_eq false ne ih = ih ne
+
+pub lookup_append_hit_left : (left rest : List TableRow) (k : ℕ) (e : Entry) →
+    linear_lookup left k ≡ some e →
+    linear_lookup (left ++ rest) k ≡ some e
+lookup_append_hit_left [] rest k e hit = absurd (false≢true (grind (hit)))
+lookup_append_hit_left (r ∷ rs) rest k e hit = by_eq (eqb r.key k) refl (λ ne. lookup_append_hit_left rs rest k e (grind (ne, hit)))
+  where
+    by_eq : (b : Bool) → eqb r.key k ≡ b →
+        (eqb r.key k ≡ false → linear_lookup (rs ++ rest) k ≡ some e) →
+        cond b (some r.entry) (linear_lookup (rs ++ rest) k) ≡ some e
+    by_eq true eq _ = grind (eq, hit)
+    by_eq false ne ih = ih ne
+
+pub sorted_split_lookup_agrees : (left : List TableRow) (mid : TableRow) (right : List TableRow) (k : ℕ) →
+    is_sorted (left ++ (mid ∷ right)) ≡ true →
+    split_lookup left mid right k ≡ linear_lookup (left ++ (mid ∷ right)) k
+sorted_split_lookup_agrees left mid right k sorted =
+    let bounds = sorted_prefix_below_mid left mid right sorted in
+    by_lt (ltb k mid.key) refl bounds.0 bounds.1
+  where
+    by_lt : (lt : Bool) → ltb k mid.key ≡ lt →
+        strictly_below mid.key left ≡ true → strictly_above mid.key right ≡ true →
+        cond lt (linear_lookup left k) (cond (eqb k mid.key) (some mid.entry) (linear_lookup right k))
+          ≡ linear_lookup (left ++ (mid ∷ right)) k
+    by_lt true lt below above = by_left (linear_lookup left k) refl
+      where
+        by_left : (ans : Option Entry) → linear_lookup left k ≡ ans →
+            ans ≡ linear_lookup (left ++ (mid ∷ right)) k
+        by_left (some e) hit = sym (lookup_append_hit_left left (mid ∷ right) k e hit)
+        by_left none miss =
+            let skip = lookup_append_miss_left left (mid ∷ right) k miss in
+            let ne_mid : eqb mid.key k ≡ false = grind (lt) in
+            let miss_right = miss_when_strictly_above mid.key k right above (grind (lt)) in
+            sym (skip ∙ (grind (ne_mid, miss_right)))
+    by_lt false nlt below above =
+        let miss_left = miss_when_strictly_below mid.key k left below nlt in
+        let skip = lookup_append_miss_left left (mid ∷ right) k miss_left in
+        by_eq (eqb k mid.key) refl skip
+      where
+        by_eq : (eq : Bool) → eqb k mid.key ≡ eq →
+            linear_lookup (left ++ (mid ∷ right)) k ≡ linear_lookup (mid ∷ right) k →
+            cond eq (some mid.entry) (linear_lookup right k) ≡ linear_lookup (left ++ (mid ∷ right)) k
+        by_eq true eq sk =
+            let eq_sym : eqb mid.key k ≡ true = grind (eq) in
+            sym (sk ∙ (grind (eq_sym)))
+        by_eq false ne sk =
+            let ne_sym : eqb mid.key k ≡ false = grind (ne) in
+            sym (sk ∙ (grind (ne_sym)))
+
+abbrev pub as_listing : Option Entry → Listing
+as_listing none = unlisted
+as_listing (some e) = listed e
+
+pub record NativeFrame : Type 0 where
+  pub pc : ℕ
+  pub frame : Frame
+
+abbrev pub native_frames : List NativeFrame → List Frame
+native_frames [] = []
+native_frames (nf ∷ rest) = nf.frame ∷ native_frames rest
+
+abbrev pub native_search : List TableRow → List NativeFrame → Bool
+native_search tbl [] = false
+native_search tbl (nf ∷ rest) =
+    found_in (as_listing (linear_lookup tbl nf.pc)) (native_search tbl rest)
+
+abbrev pub native_cleanup : List TableRow → List NativeFrame → List ℕ → List Frame → Outcome
+native_cleanup tbl [] ran popped = aborted
+native_cleanup tbl (nf ∷ rest) ran popped =
+    listed_pad (as_listing (linear_lookup tbl nf.pc)) nf.frame (native_frames rest) ran popped
+      (λ more gone. native_cleanup tbl rest more gone)
+
+abbrev pub native_tables : List TableRow → List NativeFrame → Outcome
+native_tables tbl stack = when_found (native_search tbl stack) (native_cleanup tbl stack [] [])
+
+abbrev pub covers_entry : Option Entry → Entry → Bool
+covers_entry none filter = true
+covers_entry (some filter) filter = true
+covers_entry (some catch_all) catch_all = true
+covers_entry (some no_entry) no_entry = true
+covers_entry (some (cleanup a)) (cleanup b) = nat_list_eq a b
+  where
+    nat_list_eq : List ℕ → List ℕ → Bool
+    nat_list_eq [] [] = true
+    nat_list_eq (x ∷ xs) (y ∷ ys) = eqb x y && nat_list_eq xs ys
+    nat_list_eq _ _ = false
+covers_entry _ _ = false
+
+abbrev pub table_covers_frame : List TableRow → NativeFrame → Bool
+table_covers_frame tbl nf = covers_entry (linear_lookup tbl nf.pc) (entry_at nf.frame.mode nf.frame.site)
+
+abbrev pub table_covers_stack : List TableRow → List NativeFrame → Bool
+table_covers_stack tbl [] = true
+table_covers_stack tbl (nf ∷ rest) = table_covers_frame tbl nf && table_covers_stack tbl rest
+
+nat_list_eq_sound : (a b : List ℕ) → covers_entry (some (cleanup a)) (cleanup b) ≡ true → a ≡ b
+nat_list_eq_sound [] [] h = refl
+nat_list_eq_sound [] (y ∷ ys) h = absurd (false≢true h)
+nat_list_eq_sound (x ∷ xs) [] h = absurd (false≢true h)
+nat_list_eq_sound (x ∷ xs) (y ∷ ys) h =
+    let parts = both_of_and (eqb x y) _ h in
+    let hx : x ≡ y = same_of_eqb x y parts.0 in
+    let hxs : xs ≡ ys = nat_list_eq_sound xs ys parts.1 in
+    ap (λ n. n ∷ xs) hx ∙ ap (λ rest. y ∷ rest) hxs
+
+pub found_in_covered : (opt : Option Entry) (m : Mode) (s : Site) (later : Bool) →
+    covers_entry opt (entry_at m s) ≡ true →
+    found_in (as_listing opt) later ≡ stops m s later
+found_in_covered none abort_flavor s later h = refl
+found_in_covered (some filter) abort_flavor s later h = refl
+found_in_covered none unwind_flavor barrier later h = refl
+found_in_covered (some filter) unwind_flavor barrier later h = refl
+found_in_covered (some catch_all) unwind_flavor catching later h = refl
+found_in_covered (some no_entry) unwind_flavor unchecked later h = refl
+found_in_covered (some (cleanup a)) unwind_flavor (checked b) later h = refl
+found_in_covered none unwind_flavor catching later h = absurd (false≢true h)
+found_in_covered none unwind_flavor unchecked later h = absurd (false≢true h)
+found_in_covered none unwind_flavor (checked b) later h = absurd (false≢true h)
+found_in_covered (some no_entry) abort_flavor s later h = absurd (false≢true h)
+found_in_covered (some catch_all) abort_flavor s later h = absurd (false≢true h)
+found_in_covered (some (cleanup a)) abort_flavor s later h = absurd (false≢true h)
+found_in_covered (some no_entry) unwind_flavor barrier later h = absurd (false≢true h)
+found_in_covered (some catch_all) unwind_flavor barrier later h = absurd (false≢true h)
+found_in_covered (some (cleanup a)) unwind_flavor barrier later h = absurd (false≢true h)
+found_in_covered (some filter) unwind_flavor catching later h = absurd (false≢true h)
+found_in_covered (some no_entry) unwind_flavor catching later h = absurd (false≢true h)
+found_in_covered (some (cleanup a)) unwind_flavor catching later h = absurd (false≢true h)
+found_in_covered (some filter) unwind_flavor unchecked later h = absurd (false≢true h)
+found_in_covered (some catch_all) unwind_flavor unchecked later h = absurd (false≢true h)
+found_in_covered (some (cleanup a)) unwind_flavor unchecked later h = absurd (false≢true h)
+found_in_covered (some filter) unwind_flavor (checked b) later h = absurd (false≢true h)
+found_in_covered (some catch_all) unwind_flavor (checked b) later h = absurd (false≢true h)
+found_in_covered (some no_entry) unwind_flavor (checked b) later h = absurd (false≢true h)
+
+pub native_search_agrees : (tbl : List TableRow) (stack : List NativeFrame) →
+    table_covers_stack tbl stack ≡ true →
+    native_search tbl stack ≡ search (native_frames stack)
+native_search_agrees tbl [] cov = refl
+native_search_agrees tbl (nf ∷ rest) cov =
+    let parts = both_of_and (table_covers_frame tbl nf) (table_covers_stack tbl rest) cov in
+    let tail_eq = native_search_agrees tbl rest parts.1 in
+    let step_eq = found_in_covered (linear_lookup tbl nf.pc) nf.frame.mode nf.frame.site
+          (search (native_frames rest)) parts.0 in
+    ap (found_in (as_listing (linear_lookup tbl nf.pc))) tail_eq ∙ step_eq
+
+abbrev pub match_pad : Entry → Frame → List Frame → List ℕ → List Frame →
+    (List ℕ → List Frame → Outcome) → Outcome
+match_pad catch_all f b r p go = caught r p (f ∷ b)
+match_pad (cleanup tail) f b r p go = go (r ++ tail) (p ++ (f ∷ []))
+match_pad no_entry f b r p go = go r (p ++ (f ∷ []))
+match_pad filter f b r p go = aborted
+
+pub pad_covered : (opt : Option Entry) (nf : NativeFrame) (below : List Frame)
+    (ran : List ℕ) (popped : List Frame)
+    (go₁ go₂ : List ℕ → List Frame → Outcome) →
+    covers_entry opt (entry_at nf.frame.mode nf.frame.site) ≡ true →
+    ((more : List ℕ) (gone : List Frame) → go₁ more gone ≡ go₂ more gone) →
+    listed_pad (as_listing opt) nf.frame below ran popped go₁ ≡
+      match_pad (entry_at nf.frame.mode nf.frame.site) nf.frame below ran popped go₂
+pad_covered none record { pc = pc; frame = record { mode = abort_flavor; site = s; holds_linear = l } }
+    below ran popped go₁ go₂ h same = refl
+pad_covered (some filter) record { pc = pc; frame = record { mode = abort_flavor; site = s; holds_linear = l } }
+    below ran popped go₁ go₂ h same = refl
+pad_covered none record { pc = pc; frame = record { mode = unwind_flavor; site = barrier; holds_linear = l } }
+    below ran popped go₁ go₂ h same = refl
+pad_covered (some filter) record { pc = pc; frame = record { mode = unwind_flavor; site = barrier; holds_linear = l } }
+    below ran popped go₁ go₂ h same = refl
+pad_covered (some catch_all) record { pc = pc; frame = record { mode = unwind_flavor; site = catching; holds_linear = l } }
+    below ran popped go₁ go₂ h same = refl
+pad_covered (some no_entry) record { pc = pc; frame = record { mode = unwind_flavor; site = unchecked; holds_linear = l } }
+    below ran popped go₁ go₂ h same = same ran (popped ++ (record { mode = unwind_flavor; site = unchecked; holds_linear = l } ∷ []))
+pad_covered (some (cleanup a)) record { pc = pc; frame = record { mode = unwind_flavor; site = checked b; holds_linear = l } }
+    below ran popped go₁ go₂ h same =
+    let ab = nat_list_eq_sound a b h in
+    ap (λ t. go₁ (ran ++ t) (popped ++ (record { mode = unwind_flavor; site = checked b; holds_linear = l } ∷ []))) ab
+      ∙ same (ran ++ b) (popped ++ (record { mode = unwind_flavor; site = checked b; holds_linear = l } ∷ []))
+pad_covered none record { pc = pc; frame = record { mode = unwind_flavor; site = catching; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered none record { pc = pc; frame = record { mode = unwind_flavor; site = unchecked; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered none record { pc = pc; frame = record { mode = unwind_flavor; site = checked b; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered (some no_entry) record { pc = pc; frame = record { mode = abort_flavor; site = s; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered (some catch_all) record { pc = pc; frame = record { mode = abort_flavor; site = s; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered (some (cleanup a)) record { pc = pc; frame = record { mode = abort_flavor; site = s; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered (some no_entry) record { pc = pc; frame = record { mode = unwind_flavor; site = barrier; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered (some catch_all) record { pc = pc; frame = record { mode = unwind_flavor; site = barrier; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered (some (cleanup a)) record { pc = pc; frame = record { mode = unwind_flavor; site = barrier; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered (some filter) record { pc = pc; frame = record { mode = unwind_flavor; site = catching; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered (some no_entry) record { pc = pc; frame = record { mode = unwind_flavor; site = catching; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered (some (cleanup a)) record { pc = pc; frame = record { mode = unwind_flavor; site = catching; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered (some filter) record { pc = pc; frame = record { mode = unwind_flavor; site = unchecked; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered (some catch_all) record { pc = pc; frame = record { mode = unwind_flavor; site = unchecked; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered (some (cleanup a)) record { pc = pc; frame = record { mode = unwind_flavor; site = unchecked; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered (some filter) record { pc = pc; frame = record { mode = unwind_flavor; site = checked b; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered (some catch_all) record { pc = pc; frame = record { mode = unwind_flavor; site = checked b; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+pad_covered (some no_entry) record { pc = pc; frame = record { mode = unwind_flavor; site = checked b; holds_linear = l } }
+    below ran popped go₁ go₂ h same = absurd (false≢true h)
+
+pub native_cleanup_agrees : (tbl : List TableRow) (stack : List NativeFrame)
+    (ran : List ℕ) (popped : List Frame) →
+    table_covers_stack tbl stack ≡ true →
+    native_cleanup tbl stack ran popped ≡ cleanup_phase (compile (native_frames stack)) ran popped
+native_cleanup_agrees tbl [] ran popped cov = refl
+native_cleanup_agrees tbl (nf ∷ rest) ran popped cov =
+    let parts = both_of_and (table_covers_frame tbl nf) (table_covers_stack tbl rest) cov in
+    let pad_eq = pad_covered (linear_lookup tbl nf.pc) nf (native_frames rest) ran popped
+          (λ more gone. native_cleanup tbl rest more gone)
+          (λ more gone. cleanup_phase (compile (native_frames rest)) more gone)
+          parts.0
+          (λ more gone. native_cleanup_agrees tbl rest more gone parts.1) in
+    pad_eq ∙ by_entry nf.frame.mode nf.frame.site
+  where
+    by_entry : (m : Mode) (s : Site) →
+        match_pad (entry_at m s) nf.frame (native_frames rest) ran popped
+          (λ more gone. cleanup_phase (compile (native_frames rest)) more gone) ≡
+          cleanup_phase (record { frame = nf.frame; entry = entry_at m s } ∷ compile (native_frames rest)) ran popped
+    by_entry abort_flavor s = refl
+    by_entry unwind_flavor barrier = refl
+    by_entry unwind_flavor catching = ap (caught ran popped) (ap (λ xs. nf.frame ∷ xs) (sym (frames_after_compile (native_frames rest))))
+    by_entry unwind_flavor unchecked = refl
+    by_entry unwind_flavor (checked b) = refl
+
+pub native_table_agrees_with_reference : (tbl : List TableRow) (stack : List NativeFrame) →
+    table_covers_stack tbl stack ≡ true →
+    native_tables tbl stack ≡ reference (native_frames stack)
+native_table_agrees_with_reference tbl stack cov =
+    let s_eq = native_search_agrees tbl stack cov in
+    let c_eq = native_cleanup_agrees tbl stack [] [] cov in
+    let p_eq = search_agrees (native_frames stack) in
+    let t_eq = tables_agree_with_checked_returns (native_frames stack) in
+    ap (λ b. when_found b (native_cleanup tbl stack [] [])) s_eq
+      ∙ ap (when_found (search (native_frames stack))) c_eq
+      ∙ ap (λ b. when_found b (cleanup_phase (compile (native_frames stack)) [] [])) (sym p_eq)
+      ∙ t_eq
+
+pub omitting_filter_preserves_reference :
+    native_tables [] (record { pc = 4096; frame = record { mode = abort_flavor; site = unchecked; holds_linear = false } }
+                      ∷ record { pc = 8192; frame = record { mode = unwind_flavor; site = catching; holds_linear = false } } ∷ [])
+      ≡ reference (record { mode = abort_flavor; site = unchecked; holds_linear = false }
+                   ∷ record { mode = unwind_flavor; site = catching; holds_linear = false } ∷ [])
+omitting_filter_preserves_reference = refl
+
+pub missing_nonbarrier_site_fails_closed :
+    is_caught (native_tables (record { key = 8192; entry = catch_all } ∷ [])
+      (record { pc = 4096; frame = record { mode = unwind_flavor; site = unchecked; holds_linear = false } }
+       ∷ record { pc = 8192; frame = record { mode = unwind_flavor; site = catching; holds_linear = false } } ∷ []))
+      ≡ false
+missing_nonbarrier_site_fails_closed = refl
+
+-- 2. Per-backend frame-step soundness (x86-64 all 4 layouts + ARM64).
+
+pub record X64Cursor : Type 0 where
+  pub rip : ℕ
+  pub rsp : ℕ
+  pub rbp : ℕ
+  pub rbx : ℕ
+  pub r12 : ℕ
+  pub r13 : ℕ
+
+pub data X64FrameKind : Type 0 where
+  x64_baseline : X64FrameKind
+  x64_quick : X64FrameKind
+  x64_optimizing : X64FrameKind
+  x64_optimizing_lowered : X64FrameKind
+
+pub record X64FrameDesc : Type 0 where
+  pub kind : X64FrameKind
+  pub size_or_top : ℕ
+  pub save_rbx : Option ℕ
+  pub save_rbp : Option ℕ
+  pub save_r12 : Option ℕ
+  pub save_r13 : Option ℕ
+
+abbrev pub restore_opt : (ℕ → ℕ) → ℕ → Option ℕ → ℕ → ℕ
+restore_opt mem rsp none current = current
+restore_opt mem rsp (some off) current = mem (rsp + off)
+
+abbrev pub x64_step : X64FrameDesc → (ℕ → ℕ) → X64Cursor → Option X64Cursor
+x64_step record { kind = x64_baseline; size_or_top = _; save_rbx = _; save_rbp = _; save_r12 = _; save_r13 = _ } mem cur =
+    cond (eqb cur.rbp 0) none
+      (some (record {
+        rip = mem (cur.rbp + 8);
+        rsp = cur.rbp + 16;
+        rbp = mem cur.rbp;
+        rbx = cur.rbx;
+        r12 = cur.r12;
+        r13 = cur.r13
+      }))
+x64_step record { kind = x64_quick; size_or_top = sz; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 } mem cur =
+    cond (ltb sz 8) none
+      (some (record {
+        rip = mem ((cur.rsp + sz) - 8);
+        rsp = cur.rsp + sz;
+        rbp = restore_opt mem cur.rsp sp cur.rbp;
+        rbx = restore_opt mem cur.rsp sb cur.rbx;
+        r12 = restore_opt mem cur.rsp s12 cur.r12;
+        r13 = restore_opt mem cur.rsp s13 cur.r13
+      }))
+x64_step record { kind = x64_optimizing; size_or_top = sz; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 } mem cur =
+    cond (ltb sz 8) none
+      (some (record {
+        rip = mem ((cur.rsp + sz) - 8);
+        rsp = cur.rsp + sz;
+        rbp = restore_opt mem cur.rsp sp cur.rbp;
+        rbx = restore_opt mem cur.rsp sb cur.rbx;
+        r12 = restore_opt mem cur.rsp s12 cur.r12;
+        r13 = restore_opt mem cur.rsp s13 cur.r13
+      }))
+x64_step record { kind = x64_optimizing_lowered; size_or_top = top_off; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 } mem cur =
+    let top = mem (cur.rsp + top_off) in
+    cond (eqb top 0) none
+      (some (record {
+        rip = mem top;
+        rsp = top + 8;
+        rbp = restore_opt mem cur.rsp sp cur.rbp;
+        rbx = restore_opt mem cur.rsp sb cur.rbx;
+        r12 = restore_opt mem cur.rsp s12 cur.r12;
+        r13 = restore_opt mem cur.rsp s13 cur.r13
+      }))
+
+abbrev pub x64_saved_ok : (ℕ → ℕ) → ℕ → Option ℕ → ℕ → ℕ → Type 0
+x64_saved_ok mem rsp none callee_val caller_val = callee_val ≡ caller_val
+x64_saved_ok mem rsp (some off) callee_val caller_val = mem (rsp + off) ≡ caller_val
+
+pub restore_opt_sound : (mem : ℕ → ℕ) (rsp : ℕ) (slot : Option ℕ) (callee_val caller_val : ℕ) →
+    x64_saved_ok mem rsp slot callee_val caller_val →
+    restore_opt mem rsp slot callee_val ≡ caller_val
+restore_opt_sound mem rsp none callee_val caller_val ok = ok
+restore_opt_sound mem rsp (some off) callee_val caller_val ok = ok
+
+abbrev pub x64_frame_valid : X64FrameDesc → (ℕ → ℕ) → X64Cursor → X64Cursor → Type 0
+x64_frame_valid record { kind = x64_baseline; size_or_top = _; save_rbx = _; save_rbp = _; save_r12 = _; save_r13 = _ } mem cur caller =
+    (eqb cur.rbp 0 ≡ false) ×
+    (mem (cur.rbp + 8) ≡ caller.rip) ×
+    (cur.rbp + 16 ≡ caller.rsp) ×
+    (mem cur.rbp ≡ caller.rbp) ×
+    (cur.rbx ≡ caller.rbx) ×
+    (cur.r12 ≡ caller.r12) ×
+    (cur.r13 ≡ caller.r13)
+x64_frame_valid record { kind = x64_quick; size_or_top = sz; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 } mem cur caller =
+    (ltb sz 8 ≡ false) ×
+    (mem ((cur.rsp + sz) - 8) ≡ caller.rip) ×
+    (cur.rsp + sz ≡ caller.rsp) ×
+    x64_saved_ok mem cur.rsp sp cur.rbp caller.rbp ×
+    x64_saved_ok mem cur.rsp sb cur.rbx caller.rbx ×
+    x64_saved_ok mem cur.rsp s12 cur.r12 caller.r12 ×
+    x64_saved_ok mem cur.rsp s13 cur.r13 caller.r13
+x64_frame_valid record { kind = x64_optimizing; size_or_top = sz; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 } mem cur caller =
+    (ltb sz 8 ≡ false) ×
+    (mem ((cur.rsp + sz) - 8) ≡ caller.rip) ×
+    (cur.rsp + sz ≡ caller.rsp) ×
+    x64_saved_ok mem cur.rsp sp cur.rbp caller.rbp ×
+    x64_saved_ok mem cur.rsp sb cur.rbx caller.rbx ×
+    x64_saved_ok mem cur.rsp s12 cur.r12 caller.r12 ×
+    x64_saved_ok mem cur.rsp s13 cur.r13 caller.r13
+x64_frame_valid record { kind = x64_optimizing_lowered; size_or_top = top_off; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 } mem cur caller =
+    (eqb (mem (cur.rsp + top_off)) 0 ≡ false) ×
+    (mem (mem (cur.rsp + top_off)) ≡ caller.rip) ×
+    (mem (cur.rsp + top_off) + 8 ≡ caller.rsp) ×
+    x64_saved_ok mem cur.rsp sp cur.rbp caller.rbp ×
+    x64_saved_ok mem cur.rsp sb cur.rbx caller.rbx ×
+    x64_saved_ok mem cur.rsp s12 cur.r12 caller.r12 ×
+    x64_saved_ok mem cur.rsp s13 cur.r13 caller.r13
+
+pub x64_baseline_step_restores_caller : (sz : ℕ) (sb sp s12 s13 : Option ℕ)
+    (mem : ℕ → ℕ) (cur caller : X64Cursor) →
+    x64_frame_valid (record { kind = x64_baseline; size_or_top = sz; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 }) mem cur caller →
+    x64_step (record { kind = x64_baseline; size_or_top = sz; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 }) mem cur ≡ some caller
+x64_baseline_step_restores_caller sz sb sp s12 s13 mem cur caller valid =
+    grind (valid.0, valid.1, valid.2, valid.3, valid.4, valid.5, valid.6)
+
+pub x64_quick_step_restores_caller : (sz : ℕ) (sb sp s12 s13 : Option ℕ)
+    (mem : ℕ → ℕ) (cur caller : X64Cursor) →
+    x64_frame_valid (record { kind = x64_quick; size_or_top = sz; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 }) mem cur caller →
+    x64_step (record { kind = x64_quick; size_or_top = sz; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 }) mem cur ≡ some caller
+x64_quick_step_restores_caller sz sb sp s12 s13 mem cur caller valid =
+    let hrbp = restore_opt_sound mem cur.rsp sp cur.rbp caller.rbp valid.3 in
+    let hrbx = restore_opt_sound mem cur.rsp sb cur.rbx caller.rbx valid.4 in
+    let hr12 = restore_opt_sound mem cur.rsp s12 cur.r12 caller.r12 valid.5 in
+    let hr13 = restore_opt_sound mem cur.rsp s13 cur.r13 caller.r13 valid.6 in
+    grind (valid.0, valid.1, valid.2, hrbp, hrbx, hr12, hr13)
+
+pub x64_optimizing_step_restores_caller : (sz : ℕ) (sb sp s12 s13 : Option ℕ)
+    (mem : ℕ → ℕ) (cur caller : X64Cursor) →
+    x64_frame_valid (record { kind = x64_optimizing; size_or_top = sz; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 }) mem cur caller →
+    x64_step (record { kind = x64_optimizing; size_or_top = sz; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 }) mem cur ≡ some caller
+x64_optimizing_step_restores_caller sz sb sp s12 s13 mem cur caller valid =
+    let hrbp = restore_opt_sound mem cur.rsp sp cur.rbp caller.rbp valid.3 in
+    let hrbx = restore_opt_sound mem cur.rsp sb cur.rbx caller.rbx valid.4 in
+    let hr12 = restore_opt_sound mem cur.rsp s12 cur.r12 caller.r12 valid.5 in
+    let hr13 = restore_opt_sound mem cur.rsp s13 cur.r13 caller.r13 valid.6 in
+    grind (valid.0, valid.1, valid.2, hrbp, hrbx, hr12, hr13)
+
+pub x64_optimizing_lowered_step_restores_caller : (top_off : ℕ) (sb sp s12 s13 : Option ℕ)
+    (mem : ℕ → ℕ) (cur caller : X64Cursor) →
+    x64_frame_valid (record { kind = x64_optimizing_lowered; size_or_top = top_off; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 }) mem cur caller →
+    x64_step (record { kind = x64_optimizing_lowered; size_or_top = top_off; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 }) mem cur ≡ some caller
+x64_optimizing_lowered_step_restores_caller top_off sb sp s12 s13 mem cur caller valid =
+    let hrbp = restore_opt_sound mem cur.rsp sp cur.rbp caller.rbp valid.3 in
+    let hrbx = restore_opt_sound mem cur.rsp sb cur.rbx caller.rbx valid.4 in
+    let hr12 = restore_opt_sound mem cur.rsp s12 cur.r12 caller.r12 valid.5 in
+    let hr13 = restore_opt_sound mem cur.rsp s13 cur.r13 caller.r13 valid.6 in
+    grind (valid.0, valid.1, valid.2, hrbp, hrbx, hr12, hr13)
+
+pub x64_step_restores_caller : (desc : X64FrameDesc) (mem : ℕ → ℕ) (cur caller : X64Cursor) →
+    x64_frame_valid desc mem cur caller → x64_step desc mem cur ≡ some caller
+x64_step_restores_caller record { kind = x64_baseline; size_or_top = sz; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 } mem cur caller valid =
+    x64_baseline_step_restores_caller sz sb sp s12 s13 mem cur caller valid
+x64_step_restores_caller record { kind = x64_quick; size_or_top = sz; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 } mem cur caller valid =
+    x64_quick_step_restores_caller sz sb sp s12 s13 mem cur caller valid
+x64_step_restores_caller record { kind = x64_optimizing; size_or_top = sz; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 } mem cur caller valid =
+    x64_optimizing_step_restores_caller sz sb sp s12 s13 mem cur caller valid
+x64_step_restores_caller record { kind = x64_optimizing_lowered; size_or_top = top_off; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 } mem cur caller valid =
+    x64_optimizing_lowered_step_restores_caller top_off sb sp s12 s13 mem cur caller valid
+
+pub x64_zero_rbp_fails_closed : (desc : X64FrameDesc) (mem : ℕ → ℕ) (cur : X64Cursor) →
+    desc.kind ≡ x64_baseline → cur.rbp ≡ 0 → x64_step desc mem cur ≡ none
+x64_zero_rbp_fails_closed record { kind = x64_baseline; size_or_top = _; save_rbx = _; save_rbp = _; save_r12 = _; save_r13 = _ } mem cur hk hrbp =
+    grind (hrbp)
+x64_zero_rbp_fails_closed record { kind = x64_quick; size_or_top = _; save_rbx = _; save_rbp = _; save_r12 = _; save_r13 = _ } mem cur hk hrbp =
+    absurd (grind (hk))
+x64_zero_rbp_fails_closed record { kind = x64_optimizing; size_or_top = _; save_rbx = _; save_rbp = _; save_r12 = _; save_r13 = _ } mem cur hk hrbp =
+    absurd (grind (hk))
+x64_zero_rbp_fails_closed record { kind = x64_optimizing_lowered; size_or_top = _; save_rbx = _; save_rbp = _; save_r12 = _; save_r13 = _ } mem cur hk hrbp =
+    absurd (grind (hk))
+
+pub x64_small_frame_fails_closed : (sz : ℕ) (sb sp s12 s13 : Option ℕ) (mem : ℕ → ℕ) (cur : X64Cursor) →
+    ltb sz 8 ≡ true →
+    x64_step (record { kind = x64_quick; size_or_top = sz; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 }) mem cur ≡ none
+x64_small_frame_fails_closed sz sb sp s12 s13 mem cur hsmall = grind (hsmall)
+
+pub x64_zero_top_fails_closed : (top_off : ℕ) (sb sp s12 s13 : Option ℕ) (mem : ℕ → ℕ) (cur : X64Cursor) →
+    mem (cur.rsp + top_off) ≡ 0 →
+    x64_step (record { kind = x64_optimizing_lowered; size_or_top = top_off; save_rbx = sb; save_rbp = sp; save_r12 = s12; save_r13 = s13 }) mem cur ≡ none
+x64_zero_top_fails_closed top_off sb sp s12 s13 mem cur hzero = grind (hzero)
+
+abbrev pub opt_bind_x64 : Option X64Cursor → (X64Cursor → Option X64Cursor) → Option X64Cursor
+opt_bind_x64 none k = none
+opt_bind_x64 (some next) k = k next
+
+abbrev pub x64_unwind : List X64FrameDesc → (ℕ → ℕ) → X64Cursor → Option X64Cursor
+x64_unwind [] mem cur = some cur
+x64_unwind (d ∷ ds) mem cur = opt_bind_x64 (x64_step d mem cur) (x64_unwind ds mem)
+
+abbrev pub x64_chain_valid : List X64FrameDesc → (ℕ → ℕ) → X64Cursor → X64Cursor → Type 0
+x64_chain_valid [] mem cur target = cur ≡ target
+x64_chain_valid (d ∷ ds) mem cur target =
+    (next : X64Cursor) × x64_frame_valid d mem cur next × x64_chain_valid ds mem next target
+
+pub x64_multiframe_unwind_restores_catcher :
+    (ds : List X64FrameDesc) (mem : ℕ → ℕ) (cur target : X64Cursor) →
+    x64_chain_valid ds mem cur target → x64_unwind ds mem cur ≡ some target
+x64_multiframe_unwind_restores_catcher [] mem cur target eq = ap some eq
+x64_multiframe_unwind_restores_catcher (d ∷ ds) mem cur target valid =
+    let step_eq = x64_step_restores_caller d mem cur valid.0 valid.1 in
+    grind (step_eq, x64_multiframe_unwind_restores_catcher ds mem valid.0 target valid.2)
+
+-- ARM64 frame cursor and step (matches `compiler/backend/arm64/src/unwind_rt.rt:emit_step`).
+
+pub record Arm64Cursor : Type 0 where
+  pub pc : ℕ
+  pub sp : ℕ
+  pub fp : ℕ
+  pub gpr : ℕ → ℕ
+  pub fpr : ℕ → ℕ
+
+pub record Arm64FrameDesc : Type 0 where
+  pub gpr_saved : ℕ
+  pub fp_saved : ℕ
+
+abbrev pub arm64_gpr_is_saved : ℕ → ℕ → Bool
+arm64_gpr_is_saved i g =
+    cond (eqb i 0) (ltb 0 g)
+      (cond (eqb i 1) (ltb 0 g)
+        (cond (eqb i 2) (ltb 2 g)
+          (cond (eqb i 3) (ltb 2 g)
+            (cond (eqb i 4) (ltb 4 g)
+              (cond (eqb i 5) (ltb 4 g)
+                (cond (eqb i 6) (eqb g 7) false))))))
+
+abbrev pub arm64_fpr_is_saved : ℕ → ℕ → Bool
+arm64_fpr_is_saved i f =
+    cond (eqb i 0) (ltb 0 f)
+      (cond (eqb i 1) (ltb 0 f)
+        (cond (eqb i 2) (ltb 2 f)
+          (cond (eqb i 3) (ltb 2 f)
+            (cond (eqb i 4) (ltb 4 f)
+              (cond (eqb i 5) (ltb 4 f)
+                (cond (eqb i 6) (ltb 6 f)
+                  (cond (eqb i 7) (ltb 6 f) false)))))))
+
+abbrev pub arm64_gpr_slot : ℕ → ℕ → ℕ
+arm64_gpr_slot fp i =
+    cond (eqb i 0) (fp - 24)
+      (cond (eqb i 1) (fp - 16)
+        (cond (eqb i 2) (fp - 40)
+          (cond (eqb i 3) (fp - 32)
+            (cond (eqb i 4) (fp - 56)
+              (cond (eqb i 5) (fp - 48)
+                (cond (eqb i 6) (fp - 64) fp))))))
+
+abbrev pub arm64_fpr_slot : ℕ → ℕ → ℕ
+arm64_fpr_slot fp i =
+    cond (eqb i 0) (fp - 80)
+      (cond (eqb i 1) (fp - 72)
+        (cond (eqb i 2) (fp - 96)
+          (cond (eqb i 3) (fp - 88)
+            (cond (eqb i 4) (fp - 112)
+              (cond (eqb i 5) (fp - 104)
+                (cond (eqb i 6) (fp - 128)
+                  (cond (eqb i 7) (fp - 120) fp)))))))
+
+abbrev pub arm64_step : Arm64FrameDesc → (ℕ → ℕ) → Arm64Cursor → Option Arm64Cursor
+arm64_step desc mem cur =
+    cond (eqb cur.fp 0) none
+      (some (record {
+        pc = mem (cur.fp + 8);
+        sp = cur.fp + 16;
+        fp = mem cur.fp;
+        gpr = λ i. cond (arm64_gpr_is_saved i desc.gpr_saved) (mem (arm64_gpr_slot cur.fp i)) (cur.gpr i);
+        fpr = λ i. cond (arm64_fpr_is_saved i desc.fp_saved) (mem (arm64_fpr_slot cur.fp i)) (cur.fpr i)
+      }))
+
+abbrev pub arm64_frame_valid : Arm64FrameDesc → (ℕ → ℕ) → Arm64Cursor → Arm64Cursor → Type 0
+arm64_frame_valid desc mem cur caller =
+    (eqb cur.fp 0 ≡ false) ×
+    (mem (cur.fp + 8) ≡ caller.pc) ×
+    (cur.fp + 16 ≡ caller.sp) ×
+    (mem cur.fp ≡ caller.fp) ×
+    ((i : ℕ) → cond (arm64_gpr_is_saved i desc.gpr_saved) (mem (arm64_gpr_slot cur.fp i)) (cur.gpr i) ≡ caller.gpr i) ×
+    ((i : ℕ) → cond (arm64_fpr_is_saved i desc.fp_saved) (mem (arm64_fpr_slot cur.fp i)) (cur.fpr i) ≡ caller.fpr i)
+
+pub arm64_step_restores_caller : (desc : Arm64FrameDesc) (mem : ℕ → ℕ) (cur caller : Arm64Cursor) →
+    arm64_frame_valid desc mem cur caller → arm64_step desc mem cur ≡ some caller
+arm64_step_restores_caller desc mem cur caller valid =
+    let gpr_eq = fun_ext valid.4 in
+    let fpr_eq = fun_ext valid.5 in
+    grind (valid.0, valid.1, valid.2, valid.3, gpr_eq, fpr_eq)
+
+pub arm64_zero_fp_fails_closed : (desc : Arm64FrameDesc) (mem : ℕ → ℕ) (cur : Arm64Cursor) →
+    cur.fp ≡ 0 → arm64_step desc mem cur ≡ none
+arm64_zero_fp_fails_closed desc mem cur hfp = grind (hfp)
+
+abbrev pub opt_bind_arm64 : Option Arm64Cursor → (Arm64Cursor → Option Arm64Cursor) → Option Arm64Cursor
+opt_bind_arm64 none k = none
+opt_bind_arm64 (some next) k = k next
+
+abbrev pub arm64_unwind : List Arm64FrameDesc → (ℕ → ℕ) → Arm64Cursor → Option Arm64Cursor
+arm64_unwind [] mem cur = some cur
+arm64_unwind (d ∷ ds) mem cur = opt_bind_arm64 (arm64_step d mem cur) (arm64_unwind ds mem)
+
+abbrev pub arm64_chain_valid : List Arm64FrameDesc → (ℕ → ℕ) → Arm64Cursor → Arm64Cursor → Type 0
+arm64_chain_valid [] mem cur target = cur ≡ target
+arm64_chain_valid (d ∷ ds) mem cur target =
+    (next : Arm64Cursor) × arm64_frame_valid d mem cur next × arm64_chain_valid ds mem next target
+
+pub arm64_multiframe_unwind_restores_catcher :
+    (ds : List Arm64FrameDesc) (mem : ℕ → ℕ) (cur target : Arm64Cursor) →
+    arm64_chain_valid ds mem cur target → arm64_unwind ds mem cur ≡ some target
+arm64_multiframe_unwind_restores_catcher [] mem cur target eq = ap some eq
+arm64_multiframe_unwind_restores_catcher (d ∷ ds) mem cur target valid =
+    let step_eq = arm64_step_restores_caller d mem cur valid.0 valid.1 in
+    grind (step_eq, arm64_multiframe_unwind_restores_catcher ds mem valid.0 target valid.2)
+
+-- 3. Nested caught-panic TLS pool and escaping double-panic barrier.
+
+pub record PoolState : Type 0 where
+  pub depth : ℕ
+  pub panics : ℕ
+  pub global_panics : ℕ
+  pub caught_slot : Option ℕ
+  pub active_stack : List ℕ
+  pub slots : ℕ → Option ℕ
+
+abbrev pub idle_pool : PoolState
+idle_pool = record {
+    depth = 0;
+    panics = 0;
+    global_panics = 0;
+    caught_slot = none;
+    active_stack = [];
+    slots = λ _. none
+}
+
+abbrev pub put_slot : ℕ → Option ℕ → (ℕ → Option ℕ) → ℕ → Option ℕ
+put_slot idx val slots = λ j. cond (eqb j idx) val (slots j)
+
+abbrev pub find_free_slot : (ℕ → Option ℕ) → ℕ → ℕ → Option ℕ
+find_free_slot slots i zero = none
+find_free_slot slots i (suc fuel) =
+    pick_slot (slots i) (find_free_slot slots (suc i) fuel)
+  where
+    pick_slot : Option ℕ → Option ℕ → Option ℕ
+    pick_slot none rest = some i
+    pick_slot (some _) rest = rest
+
+abbrev pub pool_raise : ℕ → PoolState → Option PoolState
+pool_raise payload st =
+    cond (ltb st.depth 8)
+      (match_free (find_free_slot st.slots 0 8))
+      none
+  where
+    match_free : Option ℕ → Option PoolState
+    match_free none = none
+    match_free (some idx) =
+        some (record {
+          depth = suc st.depth;
+          panics = suc st.panics;
+          global_panics = suc st.global_panics;
+          caught_slot = st.caught_slot;
+          active_stack = idx ∷ st.active_stack;
+          slots = put_slot idx (some payload) st.slots
+        })
+
+abbrev pub pool_catch : PoolState → Option PoolState
+pool_catch record { depth = d; panics = p; global_panics = g; caught_slot = none; active_stack = idx ∷ rest; slots = s } =
+    some (record {
+      depth = d - 1;
+      panics = p - 1;
+      global_panics = g - 1;
+      caught_slot = some idx;
+      active_stack = rest;
+      slots = s
+    })
+pool_catch _ = none
+
+abbrev pub pool_caught : PoolState → Option (ℕ × PoolState)
+pool_caught record { depth = d; panics = p; global_panics = g; caught_slot = some idx; active_stack = stk; slots = s } =
+    match_payload (s idx)
+  where
+    match_payload : Option ℕ → Option (ℕ × PoolState)
+    match_payload none = none
+    match_payload (some payload) =
+        some (payload, record {
+          depth = d;
+          panics = p;
+          global_panics = g;
+          caught_slot = none;
+          active_stack = stk;
+          slots = put_slot idx none s
+        })
+pool_caught _ = none
+
+abbrev pub pool_unwinding : PoolState → Bool
+pool_unwinding st = not (eqb st.global_panics 0) && not (eqb st.panics 0)
+
+pub raise_catch_caught_roundtrip : (p : ℕ) →
+    (st₁ st₂ st₃ : PoolState) →
+    pool_raise p idle_pool ≡ some st₁ →
+    pool_catch st₁ ≡ some st₂ →
+    pool_caught st₂ ≡ some (p, st₃) →
+    (st₃.depth ≡ 0) × (st₃.panics ≡ 0) × (st₃.global_panics ≡ 0) ×
+    (st₃.caught_slot ≡ none) × (pool_unwinding st₃ ≡ false)
+raise_catch_caught_roundtrip p st₁ st₂ st₃ r₁ r₂ r₃ =
+    let s1 : PoolState = record {
+        depth = 1; panics = 1; global_panics = 1; caught_slot = none;
+        active_stack = 0 ∷ []; slots = put_slot 0 (some p) idle_pool.slots } in
+    let s2 : PoolState = record {
+        depth = 0; panics = 0; global_panics = 0; caught_slot = some 0;
+        active_stack = []; slots = put_slot 0 (some p) idle_pool.slots } in
+    let s3 : PoolState = record {
+        depth = 0; panics = 0; global_panics = 0; caught_slot = none;
+        active_stack = []; slots = put_slot 0 none (put_slot 0 (some p) idle_pool.slots) } in
+    let eq1 : s1 ≡ st₁ = some-injective s1 st₁ r₁ in
+    let r2' : pool_catch s1 ≡ some st₂ = ap pool_catch eq1 ∙ r₂ in
+    let eq2 : s2 ≡ st₂ = some-injective s2 st₂ r2' in
+    let r3' : pool_caught s2 ≡ some (p, st₃) = ap pool_caught eq2 ∙ r₃ in
+    let eq3 : (p, s3) ≡ (p, st₃) = some-injective (p, s3) (p, st₃) r3' in
+    let hs3 : st₃ ≡ s3 = sym (ap (λ pair. pair.1) eq3) in
+    (ap (λ st. st.depth) hs3,
+     ap (λ st. st.panics) hs3,
+     ap (λ st. st.global_panics) hs3,
+     ap (λ st. st.caught_slot) hs3,
+     ap pool_unwinding hs3)
+
+pub raise_catch_caught_witness : (p : ℕ) →
+    (st₁ : PoolState) × (st₂ : PoolState) × (st₃ : PoolState) ×
+    (pool_raise p idle_pool ≡ some st₁) ×
+    (pool_catch st₁ ≡ some st₂) ×
+    (pool_caught st₂ ≡ some (p, st₃)) ×
+    (st₃.depth ≡ 0) × (st₃.panics ≡ 0) × (st₃.global_panics ≡ 0) ×
+    (pool_unwinding st₃ ≡ false)
+raise_catch_caught_witness p =
+    let st₁ : PoolState = record {
+        depth = 1; panics = 1; global_panics = 1; caught_slot = none;
+        active_stack = 0 ∷ []; slots = put_slot 0 (some p) idle_pool.slots } in
+    let st₂ : PoolState = record {
+        depth = 0; panics = 0; global_panics = 0; caught_slot = some 0;
+        active_stack = []; slots = put_slot 0 (some p) idle_pool.slots } in
+    let st₃ : PoolState = record {
+        depth = 0; panics = 0; global_panics = 0; caught_slot = none;
+        active_stack = []; slots = put_slot 0 none (put_slot 0 (some p) idle_pool.slots) } in
+    (st₁, st₂, st₃, refl, refl, refl, refl, refl, refl, refl)
+
+pub nested_caught_panic_preserves_outer : (p1 p2 : ℕ) →
+    (st1 st2 st3 st4 st5 st6 : PoolState) ×
+    (pool_raise p1 idle_pool ≡ some st1) ×
+    (pool_raise p2 st1 ≡ some st2) ×
+    (pool_catch st2 ≡ some st3) ×
+    (pool_caught st3 ≡ some (p2, st4)) ×
+    (pool_unwinding st4 ≡ true) ×
+    (st4.panics ≡ 1) ×
+    (pool_catch st4 ≡ some st5) ×
+    (pool_caught st5 ≡ some (p1, st6)) ×
+    (pool_unwinding st6 ≡ false) ×
+    (st6.depth ≡ 0)
+nested_caught_panic_preserves_outer p1 p2 =
+    let s1 : (ℕ → Option ℕ) = put_slot 0 (some p1) idle_pool.slots in
+    let s2 : (ℕ → Option ℕ) = put_slot 1 (some p2) s1 in
+    let s4 : (ℕ → Option ℕ) = put_slot 1 none s2 in
+    let s6 : (ℕ → Option ℕ) = put_slot 0 none s4 in
+    let st1 : PoolState = record { depth = 1; panics = 1; global_panics = 1; caught_slot = none; active_stack = 0 ∷ []; slots = s1 } in
+    let st2 : PoolState = record { depth = 2; panics = 2; global_panics = 2; caught_slot = none; active_stack = 1 ∷ 0 ∷ []; slots = s2 } in
+    let st3 : PoolState = record { depth = 1; panics = 1; global_panics = 1; caught_slot = some 1; active_stack = 0 ∷ []; slots = s2 } in
+    let st4 : PoolState = record { depth = 1; panics = 1; global_panics = 1; caught_slot = none; active_stack = 0 ∷ []; slots = s4 } in
+    let st5 : PoolState = record { depth = 0; panics = 0; global_panics = 0; caught_slot = some 0; active_stack = []; slots = s4 } in
+    let st6 : PoolState = record { depth = 0; panics = 0; global_panics = 0; caught_slot = none; active_stack = []; slots = s6 } in
+    (st1, st2, st3, st4, st5, st6, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub pool_overflow_fails_closed : (p : ℕ) (st : PoolState) →
+    st.depth ≡ 8 → pool_raise p st ≡ none
+pool_overflow_fails_closed p st full = grind (full)
+
+abbrev pub no_catch_above : List Frame → Bool
+no_catch_above [] = true
+no_catch_above (record { mode = unwind_flavor; site = unchecked; holds_linear = _ } ∷ rest) = no_catch_above rest
+no_catch_above (record { mode = unwind_flavor; site = checked _; holds_linear = _ } ∷ rest) = no_catch_above rest
+no_catch_above _ = false
+
+pub preserving_barrier_search : (above : List Frame) (b : Frame) (below : List Frame) →
+    no_catch_above above ≡ true →
+    stops b.mode b.site (search below) ≡ false →
+    search (above ++ (b ∷ below)) ≡ false
+preserving_barrier_search [] b below clear stop_b = stop_b
+preserving_barrier_search (record { mode = unwind_flavor; site = unchecked; holds_linear = l } ∷ rest) b below clear stop_b =
+    preserving_barrier_search rest b below clear stop_b
+preserving_barrier_search (record { mode = unwind_flavor; site = checked t; holds_linear = l } ∷ rest) b below clear stop_b =
+    preserving_barrier_search rest b below clear stop_b
+preserving_barrier_search (record { mode = abort_flavor; site = _; holds_linear = _ } ∷ rest) b below clear stop_b =
+    absurd (false≢true clear)
+preserving_barrier_search (record { mode = unwind_flavor; site = barrier; holds_linear = _ } ∷ rest) b below clear stop_b =
+    absurd (false≢true clear)
+preserving_barrier_search (record { mode = unwind_flavor; site = catching; holds_linear = _ } ∷ rest) b below clear stop_b =
+    absurd (false≢true clear)
+
+pub escaping_double_panic_aborts : (inner : List Frame) (outer : List Frame) →
+    no_catch_above inner ≡ true →
+    reference (inner ++ (record { mode = unwind_flavor; site = barrier; holds_linear = false } ∷ outer)) ≡ aborted
+escaping_double_panic_aborts inner outer clear =
+    let missed = preserving_barrier_search inner (record { mode = unwind_flavor; site = barrier; holds_linear = false }) outer clear refl in
+    grind (missed)
+
+-- 4. Tail-call barrier soundness and counterexample.
+
+pub preserving_barrier_frame_keeps_abort : (above : List Frame) (b : Frame) (below : List Frame) →
+    no_catch_above above ≡ true →
+    stops b.mode b.site (search below) ≡ false →
+    reference (above ++ (b ∷ below)) ≡ aborted
+preserving_barrier_frame_keeps_abort above b below clear stop_b =
+    let missed = preserving_barrier_search above b below clear stop_b in
+    grind (missed)
+
+abbrev pub tco_unwind_frame : Frame
+tco_unwind_frame = record { mode = unwind_flavor; site = unchecked; holds_linear = false }
+
+abbrev pub tco_abort_frame : Frame
+tco_abort_frame = record { mode = abort_flavor; site = unchecked; holds_linear = false }
+
+abbrev pub tco_catch_frame : Frame
+tco_catch_frame = record { mode = unwind_flavor; site = catching; holds_linear = false }
+
+pub tail_call_keeping_barrier_aborts :
+    is_caught (reference (tco_unwind_frame ∷ tco_abort_frame ∷ tco_catch_frame ∷ [])) ≡ false
+tail_call_keeping_barrier_aborts = refl
+
+pub tail_call_erasing_barrier_is_unsound :
+    is_caught (reference (tco_unwind_frame ∷ tco_catch_frame ∷ [])) ≡ true
+tail_call_erasing_barrier_is_unsound = refl
+
+-- 5. Caught-panic verdict soundness and `--unwind-as-rust` counterexample.
+
+pub data Policy : Type 0 where
+  strict_verdict : Policy
+  unwind_as_rust : Policy
+
+abbrev pub policy_allows_unsafe_unwind : Policy → Bool
+policy_allows_unsafe_unwind strict_verdict = false
+policy_allows_unsafe_unwind unwind_as_rust = true
+
+pub no_raise_verdicts_agree : (p : List Step) (m : Machine) →
+    raises p ≡ false → run_unwind p m ≡ run_abort p m
+no_raise_verdicts_agree = without_a_raise_the_meanings_agree
+
+pub strict_verdict_preserves_safety_on_caught_panic :
+    (ps : List UFrame) (h0 : Heap) (stack : List Frame) (ran : List ℕ) (popped rest : List Frame) →
+    Frames ps h0 →
+    all_keep_the_rule stack ≡ true →
+    reference stack ≡ caught ran popped rest →
+    ((unwind_tails ps (call_heap ps h0)).1 ≡ true) ×
+    ((j : ℕ) → outer_footprint ps j ≡ true → (unwind_tails ps (call_heap ps h0)).0 j ≡ true) ×
+    ((j : ℕ) → owns_any ps j ≡ false → (unwind_tails ps (call_heap ps h0)).0 j ≡ h0 j) ×
+    (none_linear popped ≡ true)
+strict_verdict_preserves_safety_on_caught_panic ps h0 stack ran popped rest frames kept ended =
+    let sound = unwinds_goal_is_sound ps h0 frames in
+    let no_lin = a_linear_value_is_never_popped stack ran popped rest kept ended in
+    (sound.0, sound.1, sound.2, no_lin)
+
+pub unwind_as_rust_breaks_verdict_soundness :
+    (policy_allows_unsafe_unwind unwind_as_rust ≡ true) ×
+    (policy_allows_unsafe_unwind strict_verdict ≡ false) ×
+    (outer_footprint (set_len_then_call ∷ []) 0 ≡ true) ×
+    ((unwind_tails (set_len_then_call ∷ []) (call_heap (set_len_then_call ∷ []) all_ok)).0 0 ≡ false)
+unwind_as_rust_breaks_verdict_soundness = (refl, refl, refl, refl)
