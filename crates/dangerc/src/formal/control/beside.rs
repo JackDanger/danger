@@ -231,13 +231,6 @@ pub(super) fn answers(program: &Program, goals: usize, system: &steps::System<'_
 /// The plain guesses that a [`Source::Sifted`] attempt proved, by the params held. None if it ended early.
 type Sifted = BTreeMap<Vec<String>, Option<Vec<super::facts::Fact>>>;
 
-/// Whether an attempt at all claims leaves nothing open but overflows. Then [`turns`] starts no other from the plain guesses.
-pub(super) fn is_settled_but_for_overflows((held, tried): &(Vec<String>, super::Tried)) -> bool {
-    let mut found = Answers::default();
-    found.add(tried.answers.clone());
-    [Id::Panic, Id::Deadlock].into_iter().all(|id| found.covers(id, held, true))
-}
-
 /// The same as [`turns`]. With `before` the claims are asked once more, now that messages keep their order, and
 /// what held without that holds still. That only counts if it rules out more, and what rules out an overflow need
 /// not go on past one.

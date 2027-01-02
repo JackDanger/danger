@@ -1613,26 +1613,12 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 }
                 holds
             };
-            // The attempts at the built-in claims mostly start with these guesses, if the facts do not suffice.
-            let (sifting, needless) = guard.unless();
-            let sift = || {
-                let meter = Meter::new(self.job.budget / 2, sifting);
-                self.once(held, &Plan { source: Source::Sifted, reduce: None, say: Say::Names }, Overflow::Wraps, Some(&seeds), &meter)
-            };
-            let wants_sift = self.job.program.procs.iter().any(|p| p.mailbox.is_some())
-                && facts.values().any(|v| !v.is_empty())
-                && !own.whole.as_deref().is_some_and(beside::is_settled_but_for_overflows);
             let outright = own.outright.clone();
             let told = || response::settle(&Job { seeds: Some(&seeds), guard: Some(guard), ..*self.job }, findings, &[], &outright);
-            let mut settle = || {
-                drop(beside::settle(&mut own, Some(&seeds)));
-                needless.raise();
-            };
             let mut next = || {
-                if !self.entire {
-                    return;
+                if self.entire {
+                    both(|| drop(beside::settle(&mut own, Some(&seeds))), || drop(told()));
                 }
-                both(&mut settle, || both(|| drop(told()), || drop(wants_sift.then(sift))));
             };
             if !matches!(both(again, &mut next).0, Ok(None)) {
                 return;
