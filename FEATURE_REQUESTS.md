@@ -335,7 +335,12 @@ Where one does not hold yet, the gap is a request below.
   On eight cores `mpmc_queue.dg` and `termination.dg` need less work, and not only more of it at once. 80% of the CPU time is the
   built-in solver, and a third of all is `Sat::propagate`. In `termination.dg` an attempt at the built-in claims spends its limit in
   13 s and proves nothing. In `two_phase_commit.dg` settling the guesses takes 6 s and choosing what to save 2.5, one after the other.
+  Since `47c83f27a` no question about what to save may cost more than 3M units, which takes `termination.dg` from 5.5-10.5 s there
+  to 2.6-3.7.
   In a check of `termination.dg`, 2 s go to questions about the steps before the answer, asked over integers first.
+  The built-in solver takes 77% of the CPU time of a check of `termination.dg` and 84% of `mpmc_queue.dg`; building terms takes 60%
+  of `paxos.dg`'s. Saving hypotheses for more questions takes a check of `mpmc_queue.dg` from 23.8 s of CPU time to 12.4 and makes
+  `termination.dg`'s slower, so it needs a rule for when. A search of `mpmc_queue.dg` makes one failing attempt of 11.3M units twice.
   Tried without gain: more threads than cores; fewer units for the first try over integers; a lower limit for each try to drop a
   fact; asking for a core at once; several small questions as one; another allocator; eight threads in place of four for settling the guesses;
   looking for the measure of an answer before the claims are proved, which takes the cores from them on eight; to save the facts that a claim was
