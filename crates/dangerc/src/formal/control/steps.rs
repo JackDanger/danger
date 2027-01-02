@@ -845,10 +845,11 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         }
         shape.push(terms.or(&real));
     }
-    // A lock that no process holds where it can pause is free wherever the prover looks: it is taken and let go in one
-    // step, as each action of a spec's is (src/spec_proof.rs). Without this a stuck state may have everyone waiting for
-    // a lock that nobody holds. Only with coarse steps: `fine` and `fair` put a release in a later step of its own.
-    if !(program.fine || program.fair) {
+    // A spec's lock is free wherever the prover looks: each action takes it and lets it go in one step
+    // (src/spec_proof.rs). Without this a stuck state may have everyone waiting for a lock that nobody holds. Only for a
+    // lowered spec, and only with coarse steps (`fine` and `fair` put a release in a later step of its own): in other
+    // programs the fact changed which proofs the prover found (host_fixed.dg, 2027-01-02).
+    if super::saved::SPEC.get().is_some() && !(program.fine || program.fair) {
         let mut locks: BTreeSet<&str> = BTreeSet::new();
         let mut paused: BTreeSet<&str> = BTreeSet::new();
         for location in locations.iter().flatten() {
