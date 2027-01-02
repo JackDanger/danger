@@ -778,7 +778,7 @@ pub(super) fn run<M: Model>(ex: &mut Explorer<M>, options: &Options) -> io::Resu
             ex.processes,
             ex.invariants.len(),
             ex.properties.len() + ex.persistence.len(),
-            ex.refinements.len(),
+            ex.refinements.iter().filter(|r| r.claim() == crate::claims::Kind::Refinement).count(),
         ];
         let groups: Vec<_> = ex
             .symmetry
