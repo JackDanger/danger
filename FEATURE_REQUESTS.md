@@ -198,9 +198,6 @@ Where one does not hold yet, the gap is a request below.
   eighth of the disk free at its first spill (`check/history.rs`), but each of `--shards N`'s processes
   measures its own, so N shards may together take far more. Not measured. Done when the shards of one
   search share one cap, and the MIR explorer's `still running` beat also names the bytes it keeps.
-- **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
-  (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
-  on Windows kills a `danger` and sees its checker end within a second.
 - **Agree on `at(..)` behind a lock.** After `lock g = m { b = 2; } label here;` a process stands at `here`, as the
   local checker says and `docs/syntax.md` means. The MIR explorer also judges a moment before it, so it reports
   `p[0].b <= 1 || p[0].at(here)` as broken. Done when it agrees with the reference of
