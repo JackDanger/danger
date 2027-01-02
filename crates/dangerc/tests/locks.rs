@@ -547,8 +547,9 @@ fn the_server_slice_is_proved_for_every_size_from_its_saved_proof() {
     let (code, out, err) = run(&["prove", file.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}{err}");
     for said in [
-        "invariant `counted`: proved for runs of every length and every NS, NP, LANES",
-        "invariant `capacity`: proved for runs of every length and every NS, NP, LANES where LANES >= 1 and NP >= 2",
+        "`counted`: proved for runs of every length, for every value of the params where LANES >= 1 and NP >= 2\n",
+        "`capacity`: proved for runs of every length, for every value of the params where LANES >= 1 and NP >= 2\n",
+        "`installs`: proved for runs of every length, for every value of the params where LANES >= 1 and NP >= 2\n",
         "`deadlock`: no set of processes waits for one another, for any number of processes, elements and units where LANES >= 1",
     ] {
         assert!(out.contains(said), "{said} in {out}");
