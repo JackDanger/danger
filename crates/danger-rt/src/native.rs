@@ -446,3 +446,17 @@ impl Gates {
         self.opened.lock().unwrap()[pid]
     }
 }
+
+/// How many returns broke an `ensures NAME on return`, in a release build.
+pub static CONTRACTS_BROKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A return of `proc` broke its `ensures NAME on return`. A build with debug assertions panics,
+/// naming it, as a broken `assert!` does; a release build says so on stderr and counts it.
+#[cold]
+pub fn contract_broken(proc: &str, name: &str) {
+    if cfg!(debug_assertions) {
+        panic!("danger: `ensures {name} on return` of `{proc}` is broken at a return");
+    }
+    CONTRACTS_BROKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    eprintln!("danger: `ensures {name} on return` of `{proc}` is broken at a return");
+}

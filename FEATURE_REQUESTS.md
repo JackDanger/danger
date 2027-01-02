@@ -451,6 +451,11 @@ agents now do by hand.
   (docs/plans.md#lanes-shared-by-concurrent-statements). Still open: under `--shared`, VALUE and OTHER must
   be held values or users of the shared lanes, so a statement that takes no lane cannot be named there
   (the runtime takes any plan value). Done when the replay takes every value.
+- **Contracts on return in a built program: what is left.** `danger build` checks an `ensures NAME on
+  return` that reads only the process's own index, locals and params (docs/syntax.md#contracts-on-return).
+  Still open: (1) one that reads `shared` state is not checked in the built program, since the model
+  judges it in the state of the returning step; the check could take the words it reads in that step,
+  as the step's own loads; (2) the Go backend checks none. Done when both are checked.
 - **Requirements of a plan's claims, and of `.proof` files.** `covers "ID"` links a `.dg` claim to a
   requirement (`danger coverage --requirements`), but a `claim NAME over PLAN` of `danger plan` cannot
   carry one, so a cost requirement (`R-P2`) shows as uncovered. Done when plan claims take `covers` and

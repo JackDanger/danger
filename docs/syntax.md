@@ -391,6 +391,11 @@ proc detach[i in 0..N]
 - `expect [bug] => violates NAME;`, `accept NAME: ..;` and `danger coverage` name it as they name an
   invariant. `danger check` and `danger prove` judge it, and `danger audit` turns each comparison in
   it around, as it does those of an `assert!`, to see that a run tests it.
+- A built program (`danger build`) checks a contract whose `P` and `U` read only what the process
+  holds, its index, its locals and the params, at each return: a build with debug assertions panics
+  there, naming it, and a release build says so on stderr, counts it and goes on. One that reads
+  `shared` or `aux` state is judged by the checker and the prover alone, since another thread may
+  change that state between the return and a check.
 - A contract without `on return`, `ensures NAME { P }`, is an assertion at the end of the body: a
   failure of it is a `panic`, not a claim of its own.
 

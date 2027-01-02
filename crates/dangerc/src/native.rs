@@ -585,6 +585,23 @@ impl Emitter<'_> {
         }
     }
 
+    /// The check of `ensures NAME on return { P }` at a return, from its aux statement
+    /// `__dg_ret_NAME |= !(P);`, when `P` reads only what the process holds: its index, its locals
+    /// and the params. One that reads `shared` or `aux` state is not checked here: the model judges it
+    /// in the state of the returning step, and another thread may change that state before a check.
+    fn return_contract(&self, tokens: &[Token]) -> Option<String> {
+        let name = tokens.first()?.text.strip_prefix(crate::parser::RETURN_BROKE)?;
+        let [_, or, not, open, expr @ .., close, semi] = tokens else { return None };
+        if !(or.is("|=") && not.is("!") && open.is("(") && close.is(")") && semi.is(";")) {
+            return None;
+        }
+        let state = |t: &Token| t.is_ident() && (self.program.shared.iter().any(|g| g.name == t.text) || self.program.auxes.iter().any(|a| a.name == t.text));
+        if expr.iter().any(state) {
+            return Some(String::new());
+        }
+        Some(format!("if !({}) {{ danger_rt::native::contract_broken({:?}, {name:?}); }}", render(expr), self.proc.name))
+    }
+
     fn line(&mut self, text: &str) {
         for _ in 0..self.depth {
             self.out.push_str("    ");
@@ -796,6 +813,14 @@ impl Emitter<'_> {
     fn stmt(&mut self, s: &Stmt) {
         if self.lib && matches!(&s.kind, StmtKind::Let { aux: false, rhs: Rhs::Op(_), .. } | StmtKind::Assign { .. } | StmtKind::OpStmt(_) | StmtKind::Lock { .. } | StmtKind::Send { .. } | StmtKind::Start { .. }) {
             self.line("danger_rt::native::life::point();");
+        }
+        if let StmtKind::Aux(tokens) = &s.kind {
+            if let Some(check) = self.return_contract(tokens) {
+                if !check.is_empty() {
+                    self.line(&check);
+                }
+                return;
+            }
         }
         match &s.kind {
             StmtKind::Let { aux: true, .. } | StmtKind::Aux(_) | StmtKind::Label(_) | StmtKind::Pause => {}

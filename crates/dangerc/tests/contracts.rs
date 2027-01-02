@@ -1145,3 +1145,33 @@ spec Inc {
     assert!(out.contains("`deadlock`: proved"), "deadlock is proved:\n{out}");
     assert!(out.contains("every claim is proved"), "{out}");
 }
+
+/// A built program checks each `ensures NAME on return` that reads only what its process holds: a
+/// build with debug assertions panics at the return that breaks it, naming it, and a release build
+/// says so on stderr and goes on. One that reads `shared` state is judged by the checker alone.
+#[test]
+fn a_built_program_checks_a_contract_on_return_of_its_locals() {
+    let source = "variant short;\nshared x: u64 = 0;\nproc p ensures three on return { n == 3 } ensures wrote on return { x >= 1 } {\n    let mut n: u64 = 1;\n    n = if short { 2 } else { 3 };\n    store x = n;\n}\ninvariant small: x <= 3;\nexpect [] => pass;\nexpect [short] => violates three;\n";
+    let file = write_temp("returns.dg", source);
+    let dir = file.parent().unwrap();
+    let path = file.to_str().unwrap();
+    let said = |bin: &Path| {
+        let out = std::process::Command::new(bin).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let kept = dir.join("returns_kept");
+    let (code, out, err) = run(&["build", path, "-o", kept.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (ok, err) = said(&kept);
+    assert!(ok && !err.contains("ensures"), "{err}");
+    let debug = dir.join("returns_debug");
+    let (code, out, err) = run(&["build", path, "--variant", "short", "-o", debug.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (ok, err) = said(&debug);
+    assert!(!ok && err.contains("danger: `ensures three on return` of `p` is broken at a return"), "{err}");
+    let release = dir.join("returns_release");
+    let (code, out, err) = run(&["build", path, "--release", "--variant", "short", "-o", release.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (ok, err) = said(&release);
+    assert!(ok && err.contains("danger: `ensures three on return` of `p` is broken at a return") && !err.contains("`wrote`"), "{err}");
+}
