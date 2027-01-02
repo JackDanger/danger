@@ -596,6 +596,8 @@ impl Audited for Interpreted {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Called {
     Value(u64),
+    /// An array's items, each a `u64` or a `bool`.
+    Words(Vec<u64>),
     Panicked(String),
 }
 
@@ -611,7 +613,7 @@ impl Functions {
     }
 
     /// Calls the function `name` once for each row of `u64` arguments, and gives what each call
-    /// returned, which must be a `u64` or a `bool` (as 0 or 1).
+    /// returned, which must be a `u64` or a `bool` (as 0 or 1), or an array of them.
     pub(crate) fn call(&self, name: &str, rows: &[Vec<u64>]) -> Result<Vec<Called>, String> {
         let loaded = &self.0;
         let Some(&k) = loaded.program.named.get(name) else { return Err(format!("no function `{name}`")) };
@@ -623,6 +625,17 @@ impl Functions {
                 out.push(match machine.call(k, args) {
                     Ok(Value::Int(n, _)) => Called::Value(u64::try_from(n).map_err(|_| format!("`{name}` returned {n}, which is not a u64"))?),
                     Ok(Value::Bool(b)) => Called::Value(u64::from(b)),
+                    Ok(Value::List(_, items)) => Called::Words(
+                        items
+                            .iter()
+                            .map(|v| match v {
+                                Value::Int(n, _) => u64::try_from(*n).ok(),
+                                Value::Bool(b) => Some(u64::from(*b)),
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<u64>>>()
+                            .ok_or_else(|| format!("`{name}` returned an array of values that are not numbers"))?,
+                    ),
                     Ok(_) => return Err(format!("`{name}` returned a value that is not a number")),
                     Err(eval::Flow::Panic(message)) => Called::Panicked(message),
                     Err(eval::Flow::Stop(why)) => return Err(why),

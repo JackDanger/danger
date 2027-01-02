@@ -445,6 +445,10 @@ pub struct Eval<'w> {
     pub guards: Vec<Guard>,
     pub path: Vec<T>,
     pub sites: Vec<Site>,
+    /// When asked for (`Some`): each decision the evaluation could not settle, as where it is taken
+    /// (the path to it), its condition, and its line. The paths of a function are read off them
+    /// (src/formal/control/paths.rs).
+    pub branches: Option<Vec<(T, T, u32)>>,
     /// Contract obligations (callee `#[requires]` or recursive `#[decreases]`) recorded at call sites.
     pub(super) call_obligations: Vec<CallObligation>,
     /// Active function contract being verified, if any.
@@ -675,6 +679,7 @@ impl<'w> Eval<'w> {
             guards: Vec::new(),
             path: Vec::new(),
             sites: Vec::new(),
+            branches: None,
             call_obligations: Vec::new(),
             active_contract: None,
             type_params: BTreeMap::new(),
@@ -3537,6 +3542,14 @@ impl<'w> Eval<'w> {
             Some(true) => return then(self),
             Some(false) => return otherwise(self),
             None => {}
+        }
+        if self.branches.is_some() {
+            let mut all = self.path.clone();
+            all.push(self.assumed);
+            let when = self.terms.and(&all);
+            if let Some(branches) = &mut self.branches {
+                branches.push((when, cond, line));
+            }
         }
         let before = (self.state.clone(), self.scopes.clone(), self.stop, self.skip, self.returned, self.assumed, self.value.clone());
         let a = self.under(cond, true, then)?;

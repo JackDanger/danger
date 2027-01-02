@@ -382,7 +382,8 @@ fn the_tests_of_each_decision_agree_with_its_object_and_catch_one_that_differs()
     let model = fixture("decisions.dg");
     let rust = emit(&model, &["--tests", "rust"]);
     assert!(rust.contains("decide(listed, garbage, tries, kind): every input, 48 rows") && rust.contains("assert!(matches!(decide(true, true, 0, 0), Action::Drop)"), "{rust}");
-    assert!(rust.contains("// Not tested: `scale`: nothing bounds its parameter `x`"), "{rust}");
+    assert!(rust.contains("scale(x): an input for its one path, which decides nothing, 1 row") && !rust.contains("// Not tested"), "{rust}");
+    assert!(rust.contains("settle(st, k): an input for each of all 3 paths, taking 4 of the 4 sides of its decisions") && rust.contains("settle([2, 0, 0], 0), [2, 0, 0]"), "{rust}");
     std::fs::write(dir.join("all.rs"), format!("{}\n{rust}", emit(&model, &[]))).unwrap();
     let out = Command::new("rustc").current_dir(&dir).args(["--edition=2021", "--test", "-o", "rust_tests", "all.rs"]).output().unwrap();
     assert!(out.status.success(), "{}", said(&out));
@@ -402,4 +403,8 @@ fn the_tests_of_each_decision_agree_with_its_object_and_catch_one_that_differs()
     std::fs::write(&changed, std::fs::read_to_string(&model).unwrap().replace("garbage && kind != 1", "garbage")).unwrap();
     let out = run(&changed);
     assert!(!out.status.success() && said(&out).contains("decide(listed=1, garbage=1, tries=0, kind=1): the model says 2"), "{}", said(&out));
+    // An array's decision changed at the edge of its comparison alone.
+    std::fs::write(&changed, std::fs::read_to_string(&model).unwrap().replace("s[2] >= 100", "s[2] > 100")).unwrap();
+    let out = run(&changed);
+    assert!(!out.status.success() && said(&out).contains("word 2 is 100, the model says 0"), "{}", said(&out));
 }

@@ -554,16 +554,26 @@ documents `register_doc_ok.json` and `register_doc_lost.json`.
 
 ### Functions that C calls
 
-`danger emit FILE.dg --functions --tests cpp|rust` writes a test of each exported function over a
-finite domain: its parameters are `bool`, fieldless enums, `u8`, or unsigned integers that a
-`#[requires]` bounds (`x < K` or `x <= K`, `K` any constant), and its result is one of those. Each
-input that keeps the `#[requires]` is a row, with the function's value worked out by Danger's
-interpreter from the `.dg` file, not by the object under test; past 4096 inputs, a covering set (each
-parameter at its edges, with the rest at their least and then their greatest). The C++ file declares
-the exports by their symbols (`--prefix` as for the build), and `danger_decision_tests()` prints each
-input where the object differs and returns how many; its `main` runs it unless
-`DANGER_DECISION_TESTS_NO_MAIN` is defined. The Rust file is a `#[cfg(test)]` module to append to
-`danger emit --functions` for `rustc --test`. A function it leaves out is listed at the end with why.
+`danger emit FILE.dg --functions --tests cpp|rust` writes a test of each exported function. A parameter
+is a `bool`, a fieldless enum, an unsigned integer, or an array of unsigned integers or `bool`s (by
+value, as `fn step(st: [u64; SW], input: [u64; IW]) -> [u64; OW]`), and so is the result. Each input is
+a row, with the function's value worked out by Danger's interpreter from the `.dg` file, not by the
+object under test. An input that breaks the `#[requires]`, or at which the function panics, is left out.
+
+- **Every input**, where the parameters are scalars and at most 4096 inputs are left once a
+  `#[requires]` bounds the integers (`x < K` or `x <= K`, `K` any constant).
+- **Its paths**, otherwise. The solver reads the function's own decisions (each `if`, `match` arm and
+  `bool` it returns) and finds an input for each side of each, then for each edge of each comparison
+  they make (`a == b`, `a == b + 1`, `a + 1 == b`), then for the paths left, at most 64 inputs in all.
+  The comment above each test says how many paths it found (`all N` when there are no more), how many
+  sides of its decisions and edges of its comparisons the inputs take, and which sides no input
+  reaches. The last line sums them over the file. An array result is compared word by word, and a
+  failure names the row and the word.
+
+The C++ file declares the exports by their symbols (`--prefix` as for the build), and
+`danger_decision_tests()` prints each input where the object differs and returns how many; its `main`
+runs it unless `DANGER_DECISION_TESTS_NO_MAIN` is defined. The Rust file is a `#[cfg(test)]` module to
+append to `danger emit --functions` for `rustc --test`. A function it leaves out is listed at the end with why.
 `--check FILE` says whether a committed test is still current.
 
 ```sh

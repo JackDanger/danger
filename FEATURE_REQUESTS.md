@@ -470,11 +470,18 @@ agents now do by hand.
 - **An effect argument of any type.** An emitted effect records `bool` and `u8` .. `u64` arguments and refuses
   the others (an array, a struct). Done when it records them in the JSON the model's type has, as `danger
   replay` reads values.
-- **Exhaustive tests of a decision over arrays and records.** `danger emit --functions --tests cpp|rust`
-  (docs/cli.md#functions-that-c-calls) tests each exported function whose parameters are `bool`, enums
-  and bounded unsigned integers. A step function over a word array (`fn step(input: [u64; IW]) -> [u64;
-  OW]`), a struct, or a signed integer is left out. Done when an array or struct parameter whose
-  fields a `#[requires]` bounds gets a covering set, and an array result is compared word by word.
+- **Tests of a decision: what is left.** `danger emit --functions --tests cpp|rust`
+  (docs/cli.md#functions-that-c-calls) now tries a function of arrays or unbounded words at an input for
+  each path the solver finds (all 454 functions of the engine's `protocol.dg` in about 90 s). Still open:
+  (1) a struct, a `record` or a signed integer as a parameter or result, and an array passed by reference,
+  are left out; (2) at most 64 inputs a function, so a step function with hundreds of decisions (the
+  engine's `step_of`, 35 480 sides over the file) has most of its sides untaken: it should take the sides
+  of the functions it calls from their own tests, and say so; (3) the solver is asked at its first rung
+  only (`Ask::Glance`): at `Ask::Full`, the built-in solver's
+  `(check-sat-using (then simplify propagate-values solve-eqs smt))` grows past 8 GB on a 148 KB question
+  about `rec_gc_step` (3 614 terms, 432 decisions, arrays of 16 and 119 words), which is a bug of the solver
+  to fix; (4) the model gets values only for the words it needs, so the others are pinned to 0 and asked
+  again. Done when each of these is gone.
 - **Budgets per element and over the rest of the state.** `budget B: V <= BOUND;` of a cell
   (docs/host-emit.md#6-budgets-the-cost-claims-at-run-time) bounds one scalar cell's counter, and the C++
   checks it in the cell's transitions. "At most one sync per partition per installed view" over `NP`
