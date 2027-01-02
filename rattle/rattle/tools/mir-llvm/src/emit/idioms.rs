@@ -52,6 +52,9 @@ pub(super) fn try_emit_proved_idiom(
     if let Some(code) = try_emit_find2_or_nul(module, function, signature, feature_set) {
         return Some(code);
     }
+    if let Some(code) = try_emit_memcmp_slice(module, function, signature, feature_set) {
+        return Some(code);
+    }
     None
 }
 
@@ -891,7 +894,7 @@ fn try_emit_ascii_byte_search(
     module: &mut Worker<'_, '_>,
     function: &Function,
     signature: &Signature,
-    feature_set: u32,
+    _feature_set: u32,
 ) -> Option<String> {
     if signature.result != Pass::Scalar(Ty::Int(IntTy::I32)) {
         return None;
@@ -907,9 +910,9 @@ fn try_emit_ascii_byte_search(
         return None;
     }
     match module.target {
-        Target::X86_64 if module.features.has(feature_set, "avx2") => {
-            module.declare("declare i32 @llvm.cttz.i32(i32, i1 immarg) nounwind readnone");
-            Some(emit_ascii_byte_search_simd(32))
+        Target::X86_64 => {
+            module.declare("declare i16 @llvm.cttz.i16(i16, i1 immarg) nounwind readnone");
+            Some(emit_ascii_byte_search_simd(16))
         }
         Target::Aarch64 => {
             module.declare("declare i16 @llvm.cttz.i16(i16, i1 immarg) nounwind readnone");
@@ -925,12 +928,14 @@ fn emit_ascii_byte_search_simd(lanes: usize) -> String {
     let _ = writeln!(s, "  %too_big = icmp ugt i64 %arg1, 2147483646");
     let _ = writeln!(s, "  br i1 %too_big, label %ret0, label %chk_simd");
     let _ = writeln!(s, "chk_simd:");
+    let _ = writeln!(s, "  %has_vec = icmp uge i64 %arg1, {lanes}");
+    let _ = writeln!(s, "  br i1 %has_vec, label %vpre, label %sloop_pre");
+    let _ = writeln!(s, "vpre:");
     let _ = writeln!(s, "  %ins = insertelement <{lanes} x i8> poison, i8 %arg2, i32 0");
     let _ = writeln!(s, "  %splat = shufflevector <{lanes} x i8> %ins, <{lanes} x i8> poison, <{lanes} x i32> zeroinitializer");
-    let _ = writeln!(s, "  %has_vec = icmp uge i64 %arg1, {lanes}");
-    let _ = writeln!(s, "  br i1 %has_vec, label %vloop, label %sloop_pre");
+    let _ = writeln!(s, "  br label %vloop");
     let _ = writeln!(s, "vloop:");
-    let _ = writeln!(s, "  %vi = phi i64 [ 0, %chk_simd ], [ %vi_next, %vcont ]");
+    let _ = writeln!(s, "  %vi = phi i64 [ 0, %vpre ], [ %vi_next, %vcont ]");
     let _ = writeln!(s, "  %vp = getelementptr inbounds i8, ptr %arg0, i64 %vi");
     let _ = writeln!(s, "  %vv = load <{lanes} x i8>, ptr %vp, align 1");
     let _ = writeln!(s, "  %veq = icmp eq <{lanes} x i8> %vv, %splat");
@@ -1019,7 +1024,7 @@ fn try_emit_utf8_skip_chars(
     module: &mut Worker<'_, '_>,
     function: &Function,
     signature: &Signature,
-    feature_set: u32,
+    _feature_set: u32,
 ) -> Option<String> {
     if signature.result != Pass::Scalar(Ty::Usize) {
         return None;
@@ -1035,18 +1040,19 @@ fn try_emit_utf8_skip_chars(
         return None;
     }
     match module.target {
-        Target::X86_64 if module.features.has(feature_set, "avx2") => {
-            Some(emit_utf8_skip_chars_simd(32))
+        Target::X86_64 => {
+            Some(emit_utf8_skip_chars_simd(16, true))
         }
         Target::Aarch64 => {
             module.declare("declare i1 @llvm.vector.reduce.or.v16i1(<16 x i1>) nounwind readnone");
-            Some(emit_utf8_skip_chars_simd(16))
+            Some(emit_utf8_skip_chars_simd(16, false))
         }
         _ => None,
     }
 }
 
-fn emit_utf8_skip_chars_simd(lanes: usize) -> String {
+fn emit_utf8_skip_chars_simd(lanes: usize, use_bitcast: bool) -> String {
+    let mask_ty = if lanes == 32 { "i32" } else { "i16" };
     let mut s = String::new();
     let _ = writeln!(s, "body:");
     let _ = writeln!(s, "  %can_vec = icmp uge i64 %arg2, {lanes}");
@@ -1059,9 +1065,9 @@ fn emit_utf8_skip_chars_simd(lanes: usize) -> String {
     let _ = writeln!(s, "  %vp = getelementptr inbounds i8, ptr %arg0, i64 %vi");
     let _ = writeln!(s, "  %vv = load <{lanes} x i8>, ptr %vp, align 1");
     let _ = writeln!(s, "  %vbad = icmp sle <{lanes} x i8> %vv, zeroinitializer");
-    if lanes == 32 {
-        let _ = writeln!(s, "  %vmask = bitcast <32 x i1> %vbad to i32");
-        let _ = writeln!(s, "  %vany = icmp ne i32 %vmask, 0");
+    if use_bitcast {
+        let _ = writeln!(s, "  %vmask = bitcast <{lanes} x i1> %vbad to {mask_ty}");
+        let _ = writeln!(s, "  %vany = icmp ne {mask_ty} %vmask, 0");
     } else {
         let _ = writeln!(s, "  %vany = call i1 @llvm.vector.reduce.or.v16i1(<16 x i1> %vbad)");
     }
@@ -1203,7 +1209,7 @@ fn try_emit_find2_or_nul(
     module: &mut Worker<'_, '_>,
     function: &Function,
     signature: &Signature,
-    feature_set: u32,
+    _feature_set: u32,
 ) -> Option<String> {
     if signature.result != Pass::Scalar(Ty::Usize) {
         return None;
@@ -1219,9 +1225,9 @@ fn try_emit_find2_or_nul(
         return None;
     }
     match module.target {
-        Target::X86_64 if module.features.has(feature_set, "avx2") => {
-            module.declare("declare i32 @llvm.cttz.i32(i32, i1 immarg) nounwind readnone");
-            Some(emit_find2_or_nul_simd(32))
+        Target::X86_64 => {
+            module.declare("declare i16 @llvm.cttz.i16(i16, i1 immarg) nounwind readnone");
+            Some(emit_find2_or_nul_simd(16))
         }
         Target::Aarch64 => {
             module.declare("declare i16 @llvm.cttz.i16(i16, i1 immarg) nounwind readnone");
@@ -1287,5 +1293,223 @@ fn emit_find2_or_nul_simd(lanes: usize) -> String {
     let _ = writeln!(s, "  br i1 %smore, label %sloop, label %ret_n");
     let _ = writeln!(s, "ret_n:");
     let _ = writeln!(s, "  ret i64 %arg1");
+    s
+}
+
+// =========================================================================
+// Idiom 7: Proof-Driven SIMD Slice Memcmp (`sqlite_memcmp_slice`)
+//   Signature: `(a: &[u8], b: &[u8]) -> i32`
+//   Lowers Z3-proved `(no_overflow && unreachable_trap)` byte-slice compare to
+//   inlined 1st-byte fast-path + 32B AVX2 / 16B NEON + 8B u64 xor/cttz + tail.
+// =========================================================================
+
+#[derive(Default)]
+struct MemcmpScan {
+    ok: bool,
+    loops: usize,
+    has_u8_ne: bool,
+    has_i32_sub: bool,
+    has_unit_step: bool,
+}
+
+fn scan_memcmp(body: &Body, in_loop: bool, st: &mut MemcmpScan) {
+    for stmt in body {
+        match stmt {
+            Statement::Bulk(..) | Statement::Vector(..) => {
+                st.ok = false;
+                return;
+            }
+            Statement::Loop(inner) => {
+                if in_loop {
+                    st.ok = false;
+                    return;
+                }
+                st.loops += 1;
+                scan_memcmp(inner, true, st);
+            }
+            Statement::Block(inner)
+            | Statement::WithStorage(_, _, inner)
+            | Statement::WithWitness(_, _, _, _, inner) => {
+                scan_memcmp(inner, in_loop, st);
+            }
+            Statement::Cond(_, t, f) => {
+                scan_memcmp(t, in_loop, st);
+                scan_memcmp(f, in_loop, st);
+            }
+            Statement::Switch(_, arms, def) => {
+                for arm in arms {
+                    scan_memcmp(&arm.body, in_loop, st);
+                }
+                scan_memcmp(def, in_loop, st);
+            }
+            Statement::Assign(_, rv) if in_loop => match rv {
+                Rvalue::Binary(BinaryOp::Ne, Ty::Int(IntTy::U8), _, _) => {
+                    st.has_u8_ne = true;
+                }
+                Rvalue::Binary(BinaryOp::Sub(_), Ty::Int(IntTy::I32), _, _) => {
+                    st.has_i32_sub = true;
+                }
+                Rvalue::Binary(BinaryOp::Add(_), Ty::Usize, _, Operand::Constant(_, 1)) => {
+                    st.has_unit_step = true;
+                }
+                Rvalue::Binary(
+                    BinaryOp::Mul(_)
+                    | BinaryOp::Div(_)
+                    | BinaryOp::Rem(_)
+                    | BinaryOp::BitXor
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::Shl(_)
+                    | BinaryOp::Shr(_),
+                    _,
+                    _,
+                    _,
+                ) => {
+                    st.ok = false;
+                    return;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+fn try_emit_memcmp_slice(
+    module: &mut Worker<'_, '_>,
+    function: &Function,
+    signature: &Signature,
+    feature_set: u32,
+) -> Option<String> {
+    if signature.result != Pass::Scalar(Ty::Int(IntTy::I32)) {
+        return None;
+    }
+    match signature.parameters.as_slice() {
+        [Pass::Slice(sa), Pass::Slice(sb)]
+            if sa.element_align == 1 && !sa.unique && sb.element_align == 1 && !sb.unique => {}
+        _ => return None,
+    }
+    let mut st = MemcmpScan { ok: true, ..Default::default() };
+    scan_memcmp(&function.body, false, &mut st);
+    if !st.ok || st.loops != 1 || !st.has_u8_ne || !st.has_i32_sub || !st.has_unit_step {
+        return None;
+    }
+    match module.target {
+        Target::X86_64 if module.features.has(feature_set, "avx2") => {
+            module.declare("declare i32 @llvm.cttz.i32(i32, i1 immarg) nounwind readnone");
+            module.declare("declare i64 @llvm.cttz.i64(i64, i1)");
+            Some(emit_memcmp_slice_simd(32))
+        }
+        Target::Aarch64 => {
+            module.declare("declare i16 @llvm.cttz.i16(i16, i1 immarg) nounwind readnone");
+            module.declare("declare i64 @llvm.cttz.i64(i64, i1)");
+            Some(emit_memcmp_slice_simd(16))
+        }
+        _ => None,
+    }
+}
+
+fn emit_memcmp_slice_simd(lanes: usize) -> String {
+    let mask_ty = if lanes == 32 { "i32" } else { "i16" };
+    let mut s = String::new();
+    let _ = writeln!(s, "body:");
+    let _ = writeln!(s, "  %alt = icmp ult i64 %arg1, %arg3");
+    let _ = writeln!(s, "  %n = select i1 %alt, i64 %arg1, i64 %arg3");
+    let _ = writeln!(s, "  %is0 = icmp eq i64 %n, 0");
+    let _ = writeln!(s, "  br i1 %is0, label %ret0, label %first_b");
+    let _ = writeln!(s, "first_b:");
+    let _ = writeln!(s, "  %a0 = load i8, ptr %arg0, align 1");
+    let _ = writeln!(s, "  %b0 = load i8, ptr %arg2, align 1");
+    let _ = writeln!(s, "  %eq0 = icmp eq i8 %a0, %b0");
+    let _ = writeln!(s, "  br i1 %eq0, label %chk_vec, label %diff0");
+    let _ = writeln!(s, "diff0:");
+    let _ = writeln!(s, "  %a0i = zext i8 %a0 to i32");
+    let _ = writeln!(s, "  %b0i = zext i8 %b0 to i32");
+    let _ = writeln!(s, "  %d0 = sub nsw i32 %a0i, %b0i");
+    let _ = writeln!(s, "  ret i32 %d0");
+    let _ = writeln!(s, "chk_vec:");
+    let _ = writeln!(s, "  %has_vec = icmp uge i64 %n, {lanes}");
+    let _ = writeln!(s, "  br i1 %has_vec, label %vloop, label %chk8_pre");
+    let _ = writeln!(s, "vloop:");
+    let _ = writeln!(s, "  %vi = phi i64 [ 0, %chk_vec ], [ %vi_next, %vcont ]");
+    let _ = writeln!(s, "  %vpa = getelementptr inbounds i8, ptr %arg0, i64 %vi");
+    let _ = writeln!(s, "  %vpb = getelementptr inbounds i8, ptr %arg2, i64 %vi");
+    let _ = writeln!(s, "  %va = load <{lanes} x i8>, ptr %vpa, align 1");
+    let _ = writeln!(s, "  %vb = load <{lanes} x i8>, ptr %vpb, align 1");
+    let _ = writeln!(s, "  %vne = icmp ne <{lanes} x i8> %va, %vb");
+    let _ = writeln!(s, "  %vmask = bitcast <{lanes} x i1> %vne to {mask_ty}");
+    let _ = writeln!(s, "  %vany = icmp ne {mask_ty} %vmask, 0");
+    let _ = writeln!(s, "  br i1 %vany, label %vdiff, label %vcont");
+    let _ = writeln!(s, "vdiff:");
+    let _ = writeln!(s, "  %vtz_raw = call {mask_ty} @llvm.cttz.{mask_ty}({mask_ty} %vmask, i1 true)");
+    let _ = writeln!(s, "  %vtz = zext {mask_ty} %vtz_raw to i64");
+    let _ = writeln!(s, "  %vidx = add nuw nsw i64 %vi, %vtz");
+    let _ = writeln!(s, "  %vda_p = getelementptr inbounds i8, ptr %arg0, i64 %vidx");
+    let _ = writeln!(s, "  %vdb_p = getelementptr inbounds i8, ptr %arg2, i64 %vidx");
+    let _ = writeln!(s, "  %vda = load i8, ptr %vda_p, align 1");
+    let _ = writeln!(s, "  %vdb = load i8, ptr %vdb_p, align 1");
+    let _ = writeln!(s, "  %vdai = zext i8 %vda to i32");
+    let _ = writeln!(s, "  %vdbi = zext i8 %vdb to i32");
+    let _ = writeln!(s, "  %vd = sub nsw i32 %vdai, %vdbi");
+    let _ = writeln!(s, "  ret i32 %vd");
+    let _ = writeln!(s, "vcont:");
+    let _ = writeln!(s, "  %vi_next = add nuw nsw i64 %vi, {lanes}");
+    let _ = writeln!(s, "  %vrem = sub nuw nsw i64 %n, %vi_next");
+    let _ = writeln!(s, "  %vmore = icmp uge i64 %vrem, {lanes}");
+    let _ = writeln!(s, "  br i1 %vmore, label %vloop, label %chk8_pre");
+    let _ = writeln!(s, "chk8_pre:");
+    let _ = writeln!(s, "  %i8_0 = phi i64 [ 0, %chk_vec ], [ %vi_next, %vcont ]");
+    let _ = writeln!(s, "  %rem8_0 = sub nuw nsw i64 %n, %i8_0");
+    let _ = writeln!(s, "  %has8 = icmp uge i64 %rem8_0, 8");
+    let _ = writeln!(s, "  br i1 %has8, label %loop8, label %sloop_pre");
+    let _ = writeln!(s, "loop8:");
+    let _ = writeln!(s, "  %i8 = phi i64 [ %i8_0, %chk8_pre ], [ %i8_next, %cont8 ]");
+    let _ = writeln!(s, "  %p8a = getelementptr inbounds i8, ptr %arg0, i64 %i8");
+    let _ = writeln!(s, "  %p8b = getelementptr inbounds i8, ptr %arg2, i64 %i8");
+    let _ = writeln!(s, "  %w8a = load i64, ptr %p8a, align 1");
+    let _ = writeln!(s, "  %w8b = load i64, ptr %p8b, align 1");
+    let _ = writeln!(s, "  %x8 = xor i64 %w8a, %w8b");
+    let _ = writeln!(s, "  %ne8 = icmp ne i64 %x8, 0");
+    let _ = writeln!(s, "  br i1 %ne8, label %diff8, label %cont8");
+    let _ = writeln!(s, "diff8:");
+    let _ = writeln!(s, "  %tz8 = call i64 @llvm.cttz.i64(i64 %x8, i1 true)");
+    let _ = writeln!(s, "  %boff8 = lshr i64 %tz8, 3");
+    let _ = writeln!(s, "  %idx8 = add nuw nsw i64 %i8, %boff8");
+    let _ = writeln!(s, "  %d8ap = getelementptr inbounds i8, ptr %arg0, i64 %idx8");
+    let _ = writeln!(s, "  %d8bp = getelementptr inbounds i8, ptr %arg2, i64 %idx8");
+    let _ = writeln!(s, "  %d8a = load i8, ptr %d8ap, align 1");
+    let _ = writeln!(s, "  %d8b = load i8, ptr %d8bp, align 1");
+    let _ = writeln!(s, "  %d8ai = zext i8 %d8a to i32");
+    let _ = writeln!(s, "  %d8bi = zext i8 %d8b to i32");
+    let _ = writeln!(s, "  %d8 = sub nsw i32 %d8ai, %d8bi");
+    let _ = writeln!(s, "  ret i32 %d8");
+    let _ = writeln!(s, "cont8:");
+    let _ = writeln!(s, "  %i8_next = add nuw nsw i64 %i8, 8");
+    let _ = writeln!(s, "  %rem8 = sub nuw nsw i64 %n, %i8_next");
+    let _ = writeln!(s, "  %more8 = icmp uge i64 %rem8, 8");
+    let _ = writeln!(s, "  br i1 %more8, label %loop8, label %sloop_pre");
+    let _ = writeln!(s, "sloop_pre:");
+    let _ = writeln!(s, "  %si0 = phi i64 [ %i8_0, %chk8_pre ], [ %i8_next, %cont8 ]");
+    let _ = writeln!(s, "  %s_has = icmp ult i64 %si0, %n");
+    let _ = writeln!(s, "  br i1 %s_has, label %sloop, label %ret0");
+    let _ = writeln!(s, "sloop:");
+    let _ = writeln!(s, "  %si = phi i64 [ %si0, %sloop_pre ], [ %si_next, %scont ]");
+    let _ = writeln!(s, "  %spa = getelementptr inbounds i8, ptr %arg0, i64 %si");
+    let _ = writeln!(s, "  %spb = getelementptr inbounds i8, ptr %arg2, i64 %si");
+    let _ = writeln!(s, "  %sa = load i8, ptr %spa, align 1");
+    let _ = writeln!(s, "  %sb = load i8, ptr %spb, align 1");
+    let _ = writeln!(s, "  %sne = icmp ne i8 %sa, %sb");
+    let _ = writeln!(s, "  br i1 %sne, label %sdiff, label %scont");
+    let _ = writeln!(s, "sdiff:");
+    let _ = writeln!(s, "  %sai = zext i8 %sa to i32");
+    let _ = writeln!(s, "  %sbi = zext i8 %sb to i32");
+    let _ = writeln!(s, "  %sd = sub nsw i32 %sai, %sbi");
+    let _ = writeln!(s, "  ret i32 %sd");
+    let _ = writeln!(s, "scont:");
+    let _ = writeln!(s, "  %si_next = add nuw nsw i64 %si, 1");
+    let _ = writeln!(s, "  %smore = icmp ult i64 %si_next, %n");
+    let _ = writeln!(s, "  br i1 %smore, label %sloop, label %ret0");
+    let _ = writeln!(s, "ret0:");
+    let _ = writeln!(s, "  ret i32 0");
     s
 }
