@@ -264,11 +264,15 @@ Where one does not hold yet, the gap is a request below.
 
 ### Prover
 
-- **Semaphore flags in a large model.** A semaphore's `NAME_conserved` counts each acquire's units by
-  a flag of the acquiring thread (`__dg_holds_N`, a timed acquire's `__taN`). The prover must find
-  that the flag is false wherever the thread stands outside the acquire, and in a model of thirty
-  processes it does not (host_fixed.dg's `lanes`, `leases`, `drop`, `shutdown`, `merge`). Done when
-  the lemma reads where the thread stands, as the holder forms do, and those models prove it.
+- **Timed acquires in a large model.** A semaphore's `NAME_conserved` now reads where a thread stands, as
+  the holder forms do: inside a plain `acquire` it holds the units, outside it does not, and no fact about
+  `__dg_holds_N` is needed (host_fixed.dg's `merge` and `drop` prove `lanes_conserved`, and the `merge`
+  scenario `bg_lanes_conserved`). A timed acquire (`acquire S for D`) is read from its flag `__taN` between
+  its wait and its block, since the wait may time out, and the wait's steps let the search pick a state
+  where the flag is already set before the units are taken: `lanes`, `leases` and `shutdown` still stop at
+  "not inductive across the step of `insert`" in the wait of line 572. Done when the wait's
+  resumed steps set or clear the flag themselves (or the lowering says it is `false` until the take), and
+  those scenarios prove the lemma with no fact.
 - **Prove host_fixed.dg's progress claims.** A `leads_to` property is now attempted when a declared
   claim is not proved, and one it does not prove is listed with why (`property X is not proved: ..`),
   so none is silently left out. While a declared claim is open it gets a small budget only (the params

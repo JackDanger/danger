@@ -812,7 +812,7 @@ fn a_model_may_name_its_types_like_those_of_the_generated_code() {
 
 #[test]
 fn aux_code_behind_a_lock_is_called_a_step_of_its_own() {
-    let project = Project::new("apart");
+    let project = Project::new("apart-aux");
     let source = "shared m: Mutex<u8> = 0;\naux ghost: u8 = 0;\nproc p[i in 0..2] {\n    lock g = m { *g += 1; INSIDE }\n    BEHIND\n}\ninvariant counted: *m == ghost;\n";
     let behind = source.replace("INSIDE", "").replace("BEHIND", "aux { ghost += 1; }");
     let run = project.run(&behind, &["check"]);
@@ -1064,7 +1064,7 @@ fn claims_read_the_functions_of_another_file() {
 
 #[test]
 fn a_claim_that_a_panicking_process_cannot_change_is_settled() {
-    let p = Project::new("apart");
+    let p = Project::new("apart-third");
     let source = "shared x: u8 = 0;\nshared y: u8 = 0;\nproc q { store x = 1; store x = 2; }\nproc p { let a = load x; store y = a; assert!(a > 5); store y = 9; }\ninvariant mine: x < 3;\ninvariant theirs: y < 9;\n";
     let run = p.run(source, &["check", "--json"]);
     assert_eq!(run.code, 1, "{}", run.text);
@@ -1266,7 +1266,7 @@ property ends: eventually p.at(out);
     // `q` may look too late, and then waits for ever.
     let wrong = format!("{source}property seen: always eventually q.done();\n");
     let run = project.run(&wrong, &["prove"]);
-    assert!(run.code == 2 && run.text.contains("`ends`: proved") && run.text.contains("open: `seen`, nothing proves it"), "{}", run.text);
+    assert!(run.code == 2 && run.text.contains("`ends`: proved") && run.text.contains("open: `seen`, in small instances no simple measure falls"), "{}", run.text);
     let run = project.run(&format!("{wrong}invariant low: turn <= 1;\n"), &["prove"]);
     assert!(run.code == 0 && run.text.contains("not settled here: `seen`"), "{}", run.text);
 }
@@ -1307,7 +1307,7 @@ property ends: eventually (a.done() && b.done()) within 6;
         assert!(proved.code == 0 && proved.text.contains("`quick`: proved") && proved.text.contains("`ends`: proved"), "{}", proved.text);
         assert!(proved.text.contains("every claim is proved"), "{}", proved.text);
         let short = project.run(&format!("{}{claim}", source.replace("= 4", "= 3").replace("within 6", "within 5")), &["prove"]);
-        assert!(short.code == 2 && short.text.contains("open: `quick`, no proof shows") && short.text.contains("open: `ends`, no proof shows"), "{}", short.text);
+        assert!(short.code == 2 && short.text.contains("open: `quick`, no invariant found shows that the count of steps") && short.text.contains("open: `ends`, no invariant found shows"), "{}", short.text);
     }
 }
 

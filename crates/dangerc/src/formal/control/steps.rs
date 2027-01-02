@@ -148,7 +148,7 @@ struct Builder<'a> {
     guards: Vec<Guard>,
     /// The flags of the acquires whose units the process holds at the locations added now.
     standing: Vec<String>,
-    /// Where each timed acquire's flag `__taN` is set to `false`: the first location after it.
+    /// The first location after `let mut __taN = false`, the flag of a timed acquire.
     timed: BTreeMap<String, usize>,
     /// Where each of these locks was taken.
     taken: Vec<usize>,
@@ -292,16 +292,19 @@ impl<'a> Builder<'a> {
                         return refuse(s.line, "`if let`");
                     }
                     // A timed acquire that got its units holds them in `if __taN { .. }` (src/parser/host.rs).
-                    // Before it, from the step after `let mut __taN = false`, it took them in its wait if
-                    // `__taN` is set there, the step that took them: the flag says.
+                    // Before it, from the step after `let mut __taN = false` to here, the flag says: it is set in the
+                    // step that takes them.
                     let taken = match &cond[..] {
                         [flag] if flag.text.starts_with("__ta") => Some(flag.text.clone()),
                         _ => None,
                     };
-                    if let Some(from) = taken.as_ref().and_then(|f| self.timed.get(f)) {
+                    if let Some(&from) = taken.as_ref().and_then(|f| self.timed.get(f)) {
                         let read = format!("?{}", taken.as_deref().unwrap_or_default());
-                        for at in &mut self.at[*from..] {
+                        for at in &mut self.at[from..] {
                             at.standing.push(read.clone());
+                        }
+                        if cur < from {
+                            self.at[cur].standing.push(read);
                         }
                     }
                     let (t, e, join) = (self.plain(s.line), self.plain(s.line), self.plain(s.line));

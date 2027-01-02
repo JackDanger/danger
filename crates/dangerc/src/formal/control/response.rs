@@ -350,7 +350,11 @@ fn declined<'p>(job: &Job<'_>, properties: impl IntoIterator<Item = &'p Property
     properties
         .into_iter()
         .map(|p| {
-            let next = "a measure: `decreases E1, E2, ..` after the claim, or a lemma that the measure's steps need; `danger check` explores it over the model's values".to_owned();
+            let next = match p.formula {
+                Temporal::Within { .. } => "an invariant that bounds the steps while the answer is due; `danger check` counts them over the model's values",
+                _ => "a measure: `decreases E1, E2, ..` after the claim, or a lemma that the measure's steps need; `danger check` explores it over the model's values",
+            }
+            .to_owned();
             let about = crate::formal::claims::Subject {
                 kind: Kind::LeadsTo,
                 id: p.name.clone(),
