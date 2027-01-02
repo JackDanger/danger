@@ -87,9 +87,6 @@ pub struct Location<'a> {
     within_for: Vec<(String, Tokens, Tokens)>,
     /// The head of the `for` over literals that this location starts, whose turns start again here.
     restarts: Option<usize>,
-    /// The flags of the semaphore acquires that the process holds units of here (src/discipline.rs): what
-    /// `__dg_holder(3, FLAG, ..)` reads.
-    pub(super) standing: Vec<String>,
 }
 
 impl Location<'_> {
@@ -146,10 +143,6 @@ enum Unlocks {
 struct Builder<'a> {
     at: Vec<Location<'a>>,
     guards: Vec<Guard>,
-    /// The flags of the acquires whose units the process holds at the locations added now.
-    standing: Vec<String>,
-    /// The first location after `let mut __taN = false`, the flag of a timed acquire.
-    timed: BTreeMap<String, usize>,
     /// Where each of these locks was taken.
     taken: Vec<usize>,
     arms: Vec<(usize, &'a ReceiveArm)>,
@@ -176,7 +169,6 @@ impl<'a> Builder<'a> {
             within: Vec::new(),
             within_for: Vec::new(),
             restarts: None,
-            standing: self.standing.clone(),
         });
         self.at.len() - 1
     }
@@ -245,11 +237,6 @@ impl<'a> Builder<'a> {
         while let Some(s) = stmts.next() {
             let init_now = parse_init_stmt(s);
             if !(s.is_interleaving_point() || s.needs_lowering()) {
-                if let StmtKind::Let { name, .. } = &s.kind {
-                    if name.starts_with("__ta") {
-                        self.timed.insert(name.clone(), self.at.len());
-                    }
-                }
                 self.at[cur].code.push(Code::Stmt(s));
                 last_init = init_now;
                 continue;
@@ -266,57 +253,23 @@ impl<'a> Builder<'a> {
                     self.at[cur].label = Some(name.clone());
                 }
                 StmtKind::Lock { guard, lock, index, until, body } => {
-                    let name = guard;
                     let guard = Guard { name: guard.clone(), lock: lock.clone(), at: index.as_ref().map(|i| render(i)) };
                     self.guards.push(guard.clone());
                     let acquired = self.step(cur, s, Head::Lock { until: until.as_ref() });
-                    // An `acquire`'s units are held from the step that takes them to the one that gives them
-                    // back (src/discipline.rs): up to this lock, and not in the code under it.
-                    if let Some(n) = name.strip_prefix(crate::discipline::RELEASE) {
-                        let cleared = crate::discipline::cleared(body);
-                        self.standing.retain(|f| *f != crate::discipline::holds(n) && cleared.as_ref() != Some(f));
-                    }
                     self.taken.push(acquired);
                     let last = self.lower(body, acquired)?;
                     self.guards.pop();
                     self.taken.pop();
                     self.unlock(last, guard, acquired);
-                    // A timed acquire's lock (`__dg_acquire_tN`) takes them in its wait, if at all (below, `If`).
-                    if let Some(n) = name.strip_prefix(crate::discipline::ACQUIRE).filter(|n| !n.starts_with('t')) {
-                        self.standing.push(crate::discipline::holds(n));
-                    }
                     cur = last;
                 }
                 StmtKind::If { cond, then, otherwise } => {
                     if cond.first().is_some_and(|t| t.is("let")) {
                         return refuse(s.line, "`if let`");
                     }
-                    // A timed acquire that got its units holds them in `if __taN { .. }` (src/parser/host.rs).
-                    // Before it, from the step after `let mut __taN = false` to here, the flag says: it is set in the
-                    // step that takes them.
-                    let taken = match &cond[..] {
-                        [flag] if flag.text.starts_with("__ta") => Some(flag.text.clone()),
-                        _ => None,
-                    };
-                    if let Some(&from) = taken.as_ref().and_then(|f| self.timed.get(f)) {
-                        let read = format!("?{}", taken.as_deref().unwrap_or_default());
-                        for at in &mut self.at[from..] {
-                            at.standing.push(read.clone());
-                        }
-                        if cur < from {
-                            self.at[cur].standing.push(read);
-                        }
-                    }
                     let (t, e, join) = (self.plain(s.line), self.plain(s.line), self.plain(s.line));
                     self.at[cur].term = Term::Branch(cond.clone(), t, e);
-                    if let Some(flag) = &taken {
-                        self.at[t].standing.push(flag.clone());
-                        self.standing.push(flag.clone());
-                    }
                     let end = self.lower(then, t)?;
-                    if let Some(flag) = &taken {
-                        self.standing.retain(|f| f != flag);
-                    }
                     self.goto(end, join);
                     let end = self.lower(otherwise.as_deref().unwrap_or(&[]), e)?;
                     self.goto(end, join);
@@ -716,20 +669,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         // call (the host's `__hb_E` wait, src/parser/host.rs): what the holder forms read.
         let mut holding: BTreeMap<String, Vec<(u64, Option<String>)>> = BTreeMap::new();
         let mut inside: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        let mut standing: BTreeMap<String, Vec<(u64, Option<String>)>> = BTreeMap::new();
         for (k, l) in b.at.iter().enumerate() {
-            for flag in &l.standing {
-                // `?F`: the units may or may not be taken here, and the flag `F` says.
-                let (flag, read) = match flag.strip_prefix('?') {
-                    Some(f) => (f.to_owned(), Some(f.to_owned())),
-                    None => (flag.clone(), None),
-                };
-                let at = standing.entry(flag).or_default();
-                if !at.iter().any(|(n, r)| *n == k as u64 && (r.is_none() || read.is_some())) {
-                    at.retain(|(n, _)| *n != k as u64);
-                    at.push((k as u64, read));
-                }
-            }
             for g in l.holds() {
                 holding.entry(g.lock.clone()).or_default().push((k as u64, g.at.clone()));
             }
@@ -749,7 +689,6 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
             done: b.at.len() as u64,
             holding,
             inside,
-            standing,
         });
         locations.push(b.at);
         lates.push(b.late);

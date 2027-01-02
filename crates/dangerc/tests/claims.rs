@@ -1266,7 +1266,7 @@ property ends: eventually p.at(out);
     // `q` may look too late, and then waits for ever.
     let wrong = format!("{source}property seen: always eventually q.done();\n");
     let run = project.run(&wrong, &["prove"]);
-    assert!(run.code == 2 && run.text.contains("`ends`: proved") && run.text.contains("open: `seen`, in small instances no simple measure falls"), "{}", run.text);
+    assert!(run.code == 2 && run.text.contains("`ends`: proved") && run.text.contains("`seen` is not proved: ") && run.text.contains("open: `seen`, "), "{}", run.text);
     let run = project.run(&format!("{wrong}invariant low: turn <= 1;\n"), &["prove"]);
     assert!(run.code == 0 && run.text.contains("not settled here: `seen`"), "{}", run.text);
 }

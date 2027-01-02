@@ -64,9 +64,7 @@ pub fn place<'a>(late: &mut Late<'a>, at: &mut Vec<Location<'a>>, lists: &Lists,
             Effect::Send(s) => (s.line, format!("deliver `{}`", s.source.trim().trim_end_matches(';'))),
         };
         let guards = next.map_or(&[][..], Location::holds).iter().cloned().chain(held).collect();
-        // What is left of a step is done before the next one: the units held are those where it goes.
-        let standing = next.map_or_else(Vec::new, |l| l.standing.clone());
-        at.push(Location { line, text, head: Head::None, boundary: true, cut: false, label: None, guards, arms: Vec::new(), code: vec![Code::Perform(sites[0], left)], term, turns: None, patience: super::PATIENCE, within: Vec::new(), within_for: Vec::new(), restarts: None, standing });
+        at.push(Location { line, text, head: Head::None, boundary: true, cut: false, label: None, guards, arms: Vec::new(), code: vec![Code::Perform(sites[0], left)], term, turns: None, patience: super::PATIENCE, within: Vec::new(), within_for: Vec::new(), restarts: None });
     }
     Ok(())
 }
