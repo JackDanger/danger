@@ -144,6 +144,17 @@ pub struct Wait {
     pub line: u32,
 }
 
+impl Wait {
+    /// The atomic cells this wait's predicate reads, sorted: the C++ wait takes one `const C<Host> &` per cell.
+    pub fn reads_of_others(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.pred.others(&mut out);
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Cell {
     pub name: String,
@@ -170,16 +181,6 @@ impl Cell {
         self.waits.iter().find(|w| w.name == name)
     }
 
-    /// The atomic cells a guarded cell's waits read.
-    pub fn reads_of_others(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for w in &self.waits {
-            w.pred.others(&mut out);
-        }
-        out.sort();
-        out.dedup();
-        out
-    }
 
     pub fn notifies(&self) -> bool {
         self.transitions.iter().any(|t| t.notifies.is_some())

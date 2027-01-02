@@ -140,8 +140,9 @@ pub fn header(file: &str, program: &crate::ast::Program, locks_include: Option<&
     table(&mut out, "const char * transition_names", transitions.iter().map(|t| q(&t.1)).collect());
     let anchors: Vec<String> = e.anchors.iter().map(|a| a.name.clone()).collect();
     let works: Vec<String> = e.works.iter().map(|w| w.name.clone()).collect();
+    // Always declared, empty for a model with no anchors, so a Host's `outlived(Anchor, const char *)` compiles.
+    writeln!(out, "enum class Anchor : std::uint32_t {{ {} }};", enumerate(&anchors)).unwrap();
     if !anchors.is_empty() {
-        writeln!(out, "enum class Anchor : std::uint32_t {{ {} }};", enumerate(&anchors)).unwrap();
         table(&mut out, "const char * anchor_names", anchors.iter().map(|a| q(a)).collect());
         writeln!(out, "/// The tasks and jobs of the model.\nenum class Work : std::uint32_t {{ {} }};", enumerate(&works)).unwrap();
         writeln!(out, "inline constexpr std::size_t work_count = {};", works.len()).unwrap();
@@ -194,9 +195,7 @@ pub fn header(file: &str, program: &crate::ast::Program, locks_include: Option<&
     if guarded {
         out.push_str("    static void unguarded(Cell) noexcept\n    {\n    }\n");
     }
-    if !anchors.is_empty() {
-        out.push_str("    static void outlived(Anchor, const char *) noexcept\n    {\n    }\n");
-    }
+    out.push_str("    static void outlived(Anchor, const char *) noexcept\n    {\n    }\n");
     out.push_str("};\n");
     if !anchors.is_empty() {
         out.push_str(ANCHORS);
@@ -571,8 +570,10 @@ fn cell(out: &mut String, c: &Cell, e: &Emitted, program: &crate::ast::Program) 
         }
     }
     // Waits.
-    let others = c.reads_of_others();
     for w in &c.waits {
+        // Only the cells this wait's predicate reads: a parameter another wait of the cell needs would be unused here
+        // (-Wunused-parameter).
+        let others = w.reads_of_others();
         let mut params: Vec<String> = others.iter().map(|o| format!("const {o}<Host> & {o}_cell")).collect();
         params.extend(w.args.iter().map(|a| format!("{} {}", a.ty.cpp(), a.name)));
         let extra = if params.is_empty() { String::new() } else { format!(", {}", params.join(", ")) };

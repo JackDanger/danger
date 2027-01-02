@@ -107,8 +107,8 @@ cell sync_state guarded by state_mutex {
   checks that `held` is its own mutex and that this thread holds it through `danger::locks::Held`, and else calls
   `Host::unguarded(Cell::sync_state)` and aborts. `wait_progressed(held, seen)` and
   `wait_progressed_until(held, deadline, seen) -> bool` call the condition variable with the model's predicate,
-  emitted from `PRED`; the caller writes no predicate. A read of an atomic cell adds a parameter
-  `const watch<Host> & watch_cell`. `DANGER_CELL_sync_state(Host, Mutex)` declares the member, bound to the mutex
+  emitted from `PRED`; the caller writes no predicate. A wait whose predicate reads an atomic cell takes a
+  parameter `const watch<Host> & watch_cell` (only that wait). `DANGER_CELL_sync_state(Host, Mutex)` declares the member, bound to the mutex
   member when both are of one class (declare the mutex first).
 
 ## 3. Task and job lifetimes

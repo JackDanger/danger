@@ -135,6 +135,56 @@ fn the_header_refuses_at_run_time_and_at_compile_time_what_the_model_refuses() {
     assert!(!ok && text.contains("calling function 'synced' requires holding mutex 's.state_mutex' exclusively"), "{text}");
 }
 
+#[test]
+fn a_wait_takes_only_the_cells_it_reads_and_anchor_is_declared_without_anchors() {
+    let file = fixture("waits.dg");
+    let (code, locks, err) = run(&["locks", file.to_str().unwrap(), "--header", "-", "--guards"]);
+    assert_eq!(code, 0, "{err}");
+    let locks_h = scratch("WaitsLocks.h", &locks);
+    let (code, header, err) = run(&["host", file.to_str().unwrap(), "--header", "-", "--locks-include", locks_h.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    for said in [
+        "void wait_moved(Mutex & held, std::uint64_t seen) DANGER_HOST_REQUIRES(held)",
+        "void wait_moved_or_fired(Mutex & held, const watch<Host> & watch_cell, std::uint64_t seen, std::uint64_t g) DANGER_HOST_REQUIRES(held)",
+        "enum class Anchor : std::uint32_t {  };",
+        "static void outlived(Anchor, const char *) noexcept",
+    ] {
+        assert!(header.contains(said), "{said} in {header}");
+    }
+    assert!(!header.contains("wait_moved(Mutex & held, const watch"), "{header}");
+    let Some(clang) = clang() else { return };
+    let h = scratch("WaitsCells.h", &header);
+    let cpp = scratch("waits.cpp", &WAITS_CPP.replace("CELLS_H", &h.display().to_string()));
+    let o = std::process::Command::new(clang).args(FLAGS).args(["-Wunused-parameter", "-pthread", "-fsyntax-only"]).arg(&cpp).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// A host of `waits.dg`: its Host declares `outlived(Anchor, ..)` though the model has no anchor.
+const WAITS_CPP: &str = r#"#include "CELLS_H"
+namespace dh = danger::host;
+struct H : danger::locks::Untraced
+{
+    static void refused(dh::Transition) noexcept {}
+    static void unguarded(dh::Cell) noexcept {}
+    static void outlived(dh::Anchor, const char *) noexcept {}
+};
+using M = danger::locks::Mutex<danger::locks::Lock::state_mutex, H>;
+struct S
+{
+    DANGER_CELL_watch(H);
+    DANGER_MUTEX_state_mutex(H);
+    DANGER_CELL_sync_state(H, M);
+};
+int main()
+{
+    S s;
+    danger::locks::Guard g(s.state_mutex);
+    bool a = s.sync_state.wait_moved_until(s.state_mutex, std::chrono::steady_clock::now(), std::uint64_t{1});
+    bool b = s.sync_state.wait_moved_or_fired_until(s.state_mutex, std::chrono::steady_clock::now(), s.watch, std::uint64_t{1}, std::uint64_t{1});
+    return a || b ? 0 : 1;
+}
+"#;
+
 /// A host of `cells.dg`: a Host that throws on a refusal and prints an outlived anchor, a fake task
 /// holder, and a storage whose members are declared by the emitted macros.
 const HOST_CPP: &str = r#"#include "CELLS_H"
