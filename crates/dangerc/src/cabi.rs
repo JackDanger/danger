@@ -39,6 +39,9 @@ use crate::ast::{Program, RustItem};
 use crate::backend::Target;
 use crate::lexer::{render, Kind, Token};
 
+mod decisions;
+pub use decisions::tests as decision_tests;
+
 /// The undefined symbols an object may have: what a C compiler may call from any function too.
 pub const ALLOWED: [&str; 5] = ["memcpy", "memmove", "memset", "memcmp", "bcmp"];
 

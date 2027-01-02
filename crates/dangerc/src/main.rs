@@ -169,6 +169,8 @@ struct Invocation {
     exports: Option<Vec<String>>,
     /// `--panic trap|refuse` of `build --functions`.
     refuse_panics: Option<bool>,
+    /// `--tests cpp|rust` of `emit --functions`: a test of each function over a finite domain.
+    tests: Option<String>,
 }
 
 impl Invocation {
@@ -294,6 +296,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         prefix: None,
         exports: None,
         refuse_panics: None,
+        tests: None,
     };
     let mut only: Vec<String> = Vec::new();
     let mut functions = false;
@@ -305,6 +308,13 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--spec" => invocation.spec = Some(args.next().ok_or("--spec takes a name")?),
             "--only" => only.push(args.next().ok_or("--only takes the name of a claim")?),
             "--functions" => functions = true,
+            "--tests" => {
+                let lang = args.next().ok_or("--tests takes cpp or rust")?;
+                if !matches!(lang.as_str(), "rust" | "cpp") {
+                    return Err(format!("--tests takes cpp or rust, not `{lang}`"));
+                }
+                invocation.tests = Some(lang);
+            }
             "--emit" => invocation.emit_kind = Some(cabi::Emit::parse(&args.next().ok_or("--emit takes obj or staticlib")?)?),
             "--panic" => {
                 invocation.refuse_panics = Some(match args.next().as_deref() {
@@ -445,7 +455,11 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         }
         invocation.functions = true;
     }
-    if (invocation.emit_kind.is_some() || invocation.prefix.is_some() || invocation.exports.is_some() || invocation.refuse_panics.is_some()) && !(functions && invocation.command == "build") {
+    if invocation.tests.is_some() && !(functions && invocation.command == "emit") {
+        return Err("--tests goes with `danger emit FILE.dg --functions`".into());
+    }
+    let prefix_of_tests = invocation.tests.is_some() && invocation.exports.is_none() && invocation.emit_kind.is_none() && invocation.refuse_panics.is_none();
+    if (invocation.emit_kind.is_some() || invocation.prefix.is_some() || invocation.exports.is_some() || invocation.refuse_panics.is_some()) && !(functions && invocation.command == "build") && !prefix_of_tests {
         return Err("--emit, --prefix, --export and --panic go with `danger build FILE.dg --functions`".into());
     }
     if functions && invocation.command == "build" && (invocation.on_host || invocation.backend.is_some_and(|b| b != Backend::Rustc) || invocation.libc.is_some() || invocation.check.is_some()) {
@@ -3333,7 +3347,13 @@ fn drive_loaded_model_with_claims(
                 });
                 records::cpp_header(records, &source.program.codes, &source.display, &namespace)
             }
-            None => gen::functions(&source.program).map_err(|why| format!("{}: {why}", source.display))?,
+            None => match invocation.tests.as_deref() {
+                Some(lang) => {
+                    let prefix = invocation.prefix.clone().unwrap_or_else(|| cabi::default_prefix(&source.stem));
+                    cabi::decision_tests(&source.program, &prefix, lang, &invocation.variants).map_err(|why| format!("{}: {why}", source.display))?
+                }
+                None => gen::functions(&source.program).map_err(|why| format!("{}: {why}", source.display))?,
+            },
         };
         // The build that wrote the file, and what it read, on its second line.
         let text = match text.split_once('\n') {

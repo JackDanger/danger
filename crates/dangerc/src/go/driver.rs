@@ -1113,6 +1113,7 @@ fn make_model_invocation(
         prefix: None,
         exports: None,
         refuse_panics: None,
+        tests: None,
         protect_specs: None,
         receipt: None,
     }

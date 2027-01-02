@@ -451,10 +451,11 @@ agents now do by hand.
 - **An effect argument of any type.** An emitted effect records `bool` and `u8` .. `u64` arguments and refuses
   the others (an array, a struct). Done when it records them in the JSON the model's type has, as `danger
   replay` reads values.
-- **Exhaustive tests of a decision that is not a `policy`.** `danger plan --emit-tests cpp|rust`
-  (docs/plans.md#executor-policies) tests each `policy` at every input. A decision over integers or an
-  enum (a step function's `match`, a `fn` of the model that the runtime exports) has no such test.
-  Done when each exported decision over a finite domain gets one, with a covering set past a size.
+- **Exhaustive tests of a decision over arrays and records.** `danger emit --functions --tests cpp|rust`
+  (docs/cli.md#functions-that-c-calls) tests each exported function whose parameters are `bool`, enums
+  and bounded unsigned integers. A step function over a word array (`fn step(input: [u64; IW]) -> [u64;
+  OW]`), a struct, or a signed integer is left out. Done when an array or struct parameter whose
+  fields a `#[requires]` bounds gets a covering set, and an array result is compared word by word.
 - **A runtime monitor for each cost claim.** A claim such as "at most one sync per partition per installed view"
   is proved in the model. In a benchmark it is checked only by reading a CPU profile. Done when the runtime
   that `--emit-runtime` writes counts what each cost claim bounds, exposes the counts to the host, and a

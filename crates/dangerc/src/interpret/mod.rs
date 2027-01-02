@@ -590,3 +590,36 @@ impl Audited for Interpreted {
         Vec::new()
     }
 }
+
+/// What one call of a function from outside gave: its value as a number, a panic, or why the
+/// interpreter gave up.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Called {
+    Value(u64),
+    Panicked(String),
+}
+
+/// Calls the function `name` of `source` (Rust that `danger emit --functions` writes, with
+/// `features` on) once for each row of `u64` arguments, and gives what each call returned, which
+/// must be a `u64` or a `bool` (as 0 or 1). The interpreter knows the Rust it knows; anything else
+/// is an error that says what it does not know.
+pub(crate) fn call_rows(source: &str, features: &[String], name: &str, rows: &[Vec<u64>]) -> Result<Vec<Called>, String> {
+    let loaded = load(source, features)?;
+    let Some(&k) = loaded.program.named.get(name) else { return Err(format!("no function `{name}`")) };
+    deep(|| {
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut machine = Machine::new(&loaded, None);
+            let args = row.iter().map(|&n| Value::Int(i128::from(n), Num::U64)).collect();
+            out.push(match machine.call(k, args) {
+                Ok(Value::Int(n, _)) => Called::Value(u64::try_from(n).map_err(|_| format!("`{name}` returned {n}, which is not a u64"))?),
+                Ok(Value::Bool(b)) => Called::Value(u64::from(b)),
+                Ok(_) => return Err(format!("`{name}` returned a value that is not a number")),
+                Err(eval::Flow::Panic(message)) => Called::Panicked(message),
+                Err(eval::Flow::Stop(why)) => return Err(why),
+                Err(_) => return Err(format!("`{name}` left by a break or a continue")),
+            });
+        }
+        Ok(out)
+    })
+}

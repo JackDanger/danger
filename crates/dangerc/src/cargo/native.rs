@@ -174,7 +174,7 @@ fn danger_options(
             "--manifest-path" | "--package" | "--backend" | "--codegen" | "--bin" | "--target"
             | "--target-cpu" | "--machine" | "--libc" | "--output" | "--features" | "--variant" | "--model" | "--module"
             | "--spec" | "--explorer" | "--trace" | "--max-states" | "--checkpoint" | "--resume" | "--shards" | "--shard" | "--shard-dir" | "--edition" | "--arch"
-            | "--memory-model" | "--only" | "--records" | "--namespace" | "--abi" | "--prod" | "--enum" | "--check" | "--protect-specs" | "--receipt" | "--refuse" | "--emit" | "--prefix" | "--export" | "--panic" => {
+            | "--memory-model" | "--only" | "--records" | "--namespace" | "--abi" | "--prod" | "--enum" | "--check" | "--protect-specs" | "--receipt" | "--refuse" | "--emit" | "--prefix" | "--export" | "--panic" | "--tests" => {
                 let value = inline
                     .map(OsString::from)
                     .or_else(|| iter.next())

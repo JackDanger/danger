@@ -554,6 +554,24 @@ documents `register_doc_ok.json` and `register_doc_lost.json`.
 
 ### Functions that C calls
 
+`danger emit FILE.dg --functions --tests cpp|rust` writes a test of each exported function over a
+finite domain: its parameters are `bool`, fieldless enums, `u8`, or unsigned integers that a
+`#[requires]` bounds (`x < K` or `x <= K`, `K` any constant), and its result is one of those. Each
+input that keeps the `#[requires]` is a row, with the function's value worked out by Danger's
+interpreter from the `.dg` file, not by the object under test; past 4096 inputs, a covering set (each
+parameter at its edges, with the rest at their least and then their greatest). The C++ file declares
+the exports by their symbols (`--prefix` as for the build), and `danger_decision_tests()` prints each
+input where the object differs and returns how many; its `main` runs it unless
+`DANGER_DECISION_TESTS_NO_MAIN` is defined. The Rust file is a `#[cfg(test)]` module to append to
+`danger emit --functions` for `rustc --test`. A function it leaves out is listed at the end with why.
+`--check FILE` says whether a committed test is still current.
+
+```sh
+danger build steps.dg --functions -o libsteps.a
+danger emit steps.dg --functions --tests cpp > steps_test.cpp
+c++ -std=c++17 steps_test.cpp -L. -lsteps -o steps_test && ./steps_test
+```
+
 `danger build FILE.dg --functions [-o libSTEM.a | STEM.o]` compiles the file's functions, the ones
 `danger emit --functions` writes limited to what the exports reach, into a freestanding relocatable
 object with a C ABI, and writes

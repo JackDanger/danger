@@ -364,3 +364,42 @@ fn what_has_no_c_form_is_refused_by_name() {
     let out = start::danger().arg("emit").arg(fixture("steps.dg")).args(["--functions", "--prefix", "x_"]).output().unwrap();
     assert!(said(&out).contains("go with `danger build FILE.dg --functions`"), "{}", said(&out));
 }
+
+/// `danger emit --functions --tests cpp|rust`: each function over a finite domain at every input, with
+/// the model's values, agrees with the object and with the Rust the model compiles to; an object from
+/// a file whose decision differs at one input fails the C++ test there.
+#[test]
+fn the_tests_of_each_decision_agree_with_its_object_and_catch_one_that_differs() {
+    if !linux() || !have("c++") || !buildable(host()) {
+        return;
+    }
+    let dir = scratch("decisions");
+    let emit = |file: &Path, args: &[&str]| {
+        let out = start::danger().current_dir(&dir).arg("emit").arg(file).arg("--functions").args(args).output().unwrap();
+        assert!(out.status.success(), "{}", said(&out));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let model = fixture("decisions.dg");
+    let rust = emit(&model, &["--tests", "rust"]);
+    assert!(rust.contains("decide(listed, garbage, tries, kind): every input, 48 rows") && rust.contains("assert!(matches!(decide(true, true, 0, 0), Action::Drop)"), "{rust}");
+    assert!(rust.contains("// Not tested: `scale`: nothing bounds its parameter `x`"), "{rust}");
+    std::fs::write(dir.join("all.rs"), format!("{}\n{rust}", emit(&model, &[]))).unwrap();
+    let out = Command::new("rustc").current_dir(&dir).args(["--edition=2021", "--test", "-o", "rust_tests", "all.rs"]).output().unwrap();
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(Command::new(dir.join("rust_tests")).output().unwrap().status.success());
+    std::fs::write(dir.join("tests.cpp"), emit(&model, &["--tests", "cpp"])).unwrap();
+    let run = |source: &Path| {
+        let out = start::danger().current_dir(&dir).arg("build").arg(source).arg("--functions").arg("-o").arg(dir.join("libdecisions.a")).output().unwrap();
+        assert!(out.status.success(), "{}", said(&out));
+        let out = Command::new("c++").current_dir(&dir).args(["-std=c++17", "tests.cpp", "-L.", "-ldecisions", "-o", "tests"]).output().unwrap();
+        assert!(out.status.success(), "{}", said(&out));
+        Command::new(dir.join("tests")).output().unwrap()
+    };
+    let out = run(&model);
+    assert!(out.status.success() && said(&out).contains("every decision agrees with the model"), "{}", said(&out));
+    // The same file with one decision changed where `kind` is 1.
+    let changed = dir.join("decisions.dg");
+    std::fs::write(&changed, std::fs::read_to_string(&model).unwrap().replace("garbage && kind != 1", "garbage")).unwrap();
+    let out = run(&changed);
+    assert!(!out.status.success() && said(&out).contains("decide(listed=1, garbage=1, tries=0, kind=1): the model says 2"), "{}", said(&out));
+}
