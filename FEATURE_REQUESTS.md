@@ -379,6 +379,9 @@ Where one does not hold yet, the gap is a request below.
   (`docs/formal-induction.md`, "What a proof rests on") and not proved. *Done when* each of those steps leaves evidence
   that a checker with none of the solver's code replays against the question as it was asked, a saved proof can be
   checked so, and a fault put into any of them makes that check fail.
+- **Find the helper facts of a ticket lock faster.** `check --prove` on a `u64` ticket lock with any number of
+  processes takes 2.07 to 2.38 s without a saved proof, five runs of a release build at load 3 to 5, and 0.1 s to check
+  one. It took 6.5 s before its facts were among the plain guesses. Done when the first run takes 2 s.
 - **Prove large models in seconds.** `scripts/bench-prove.py` measures it. On eight cores that other work keeps busy (load 11),
   `e28d8d371` takes, best of two:
 
