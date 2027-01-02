@@ -147,7 +147,7 @@ impl Quick<'_> {
     pub(crate) fn is_built(&self, text: &str) -> bool {
         let find = || {
             crate::native_cache::says_all(text).then_some(())?;
-            let built_with = self.built_with(&Runtime::of(self.runtime, self.shared)?);
+            let built_with = self.built_with(&Runtime::named(self.runtime, self.shared)?);
             let common = Common::of(self.shared).map(|kept| kept.checker(&self.key(&built_with, text)));
             Some(self.named(&built_with, text).is_file() || common.is_some_and(|c| c.is_file()))
         };
@@ -159,7 +159,7 @@ impl Quick<'_> {
     /// warning is not taken here, because only a build says the warning.
     pub(crate) fn is_sound(&self, text: &str) -> bool {
         let check = || {
-            let runtime = Runtime::of(self.runtime, self.shared)?;
+            let runtime = Runtime::named(self.runtime, self.shared)?;
             let dir = self.target.join("typed");
             let known = dir.join(format!("{}-{}", self.name, self.key(&runtime.library.display().to_string(), text)));
             if crate::native_cache::says_all(text) && young(&known) {
@@ -174,7 +174,7 @@ impl Quick<'_> {
             let alone = turn.try_lock().is_ok();
             let source = if alone { kept.join("checker.rs") } else { own.0.join("checker.rs") };
             std::fs::write(&source, text).ok()?;
-            let mut rustc = self.rustc(&runtime, &source);
+            let mut rustc = self.rustc(&runtime.compiler, &runtime.types(self.runtime)?, &source);
             if alone {
                 let mut incremental = OsString::from("incremental=");
                 incremental.push(kept.join("known"));
@@ -204,13 +204,17 @@ impl Quick<'_> {
 
     fn checker(&self) -> Option<Built> {
         let text = std::fs::read_to_string(self.source).ok()?;
-        let runtime = Runtime::of(self.runtime, self.shared)?;
+        let runtime = Runtime::named(self.runtime, self.shared)?;
         let dir = self.dir();
         let binary = self.named(&self.built_with(&runtime), &text);
         let whole = crate::native_cache::says_all(&text);
         if whole && young(&binary) {
             return Some(Built::Checker(binary, String::new()));
         }
+        if let Some(said) = self.refused(&runtime) {
+            return Some(Built::Refused(said));
+        }
+        let runtime = Runtime::of(self.runtime, self.shared)?;
         if let Some(kept) = Common::of(self.shared).filter(|_| whole) {
             return self.common(&kept, &runtime, &text, &dir, binary);
         }
@@ -225,6 +229,19 @@ impl Quick<'_> {
         Some(Built::Checker(binary, said))
     }
 
+    /// What rustc says of a program that it refuses, where the types of the runtime are known and its
+    /// library is not compiled yet. That takes so much longer that a wrong program should not wait for it.
+    fn refused(&self, runtime: &Runtime) -> Option<String> {
+        let types = runtime.library.with_extension("rmeta");
+        if runtime.library.is_file() || !types.is_file() {
+            return None;
+        }
+        let own = Own::new(&self.dir())?;
+        let said = output(self.rustc(&runtime.compiler, &types, self.source).args(["--emit=metadata", "-o"]).arg(own.0.join("checker"))).ok()?;
+        let text = String::from_utf8_lossy(&said.stderr).into_owned();
+        (!said.status.success() && !OTHER_COMPILER.iter().any(|code| text.contains(code))).then_some(text)
+    }
+
     /// Compiles `source` into `made`. What the compiler said, as an error if it refused.
     fn compile(&self, runtime: &Runtime, source: &Path, made: &Path) -> Option<Result<String, String>> {
         if self.made == Made::Fast {
@@ -233,7 +250,7 @@ impl Quick<'_> {
                 return said;
             }
         }
-        let build = || output(self.rustc(runtime, source).arg("-C").arg("strip=debuginfo").arg("-o").arg(made)).ok();
+        let build = || output(self.rustc(&runtime.compiler, &runtime.library, source).arg("-C").arg("strip=debuginfo").arg("-o").arg(made)).ok();
         let mut output = build()?;
         let mut said = String::from_utf8_lossy(&output.stderr).into_owned();
         if !output.status.success() && OTHER_COMPILER.iter().any(|code| said.contains(code)) {
@@ -363,20 +380,21 @@ impl Quick<'_> {
 
     /// The compiler's messages about `source`, as JSON.
     pub(crate) fn messages(&self, source: &Path) -> Option<Output> {
-        let runtime = Runtime::of(self.runtime, self.shared)?;
+        let runtime = Runtime::named(self.runtime, self.shared)?;
         let own = Own::new(&self.dir())?;
-        self.rustc(&runtime, source).args(["--error-format=json", "--emit=metadata", "-o"]).arg(own.0.join("checker")).output().ok()
+        self.rustc(&runtime.compiler, &runtime.types(self.runtime)?, source).args(["--error-format=json", "--emit=metadata", "-o"]).arg(own.0.join("checker")).output().ok()
     }
 
-    fn rustc(&self, runtime: &Runtime, source: &Path) -> Command {
-        let mut rustc = Command::new(&runtime.compiler);
+    /// `compiler` on `source`, which uses the runtime in the file `library`.
+    fn rustc(&self, compiler: &Path, library: &Path, source: &Path) -> Command {
+        let mut rustc = Command::new(compiler);
         rustc.args(["--edition", "2021", "--crate-name", "checker", "-C", "overflow-checks=on", "-C", "debug-assertions=off"]).args(self.options());
         for v in self.variants {
             rustc.arg("--cfg").arg(format!("feature=\"{v}\""));
         }
-        let mut library = OsString::from("danger_rt=");
-        library.push(&runtime.library);
-        rustc.arg("--extern").arg(library).arg(source);
+        let mut runtime = OsString::from("danger_rt=");
+        runtime.push(library);
+        rustc.arg("--extern").arg(runtime).arg(source);
         rustc
     }
 
@@ -463,12 +481,10 @@ impl Drop for Own {
 impl Runtime {
     /// The library of this source and this choice of compiler, built if there is none.
     fn of(source: &Path, shared: &Path) -> Option<Runtime> {
-        let compiler = crate::compiler::real(shared);
-        let library = shared.join(format!("runtime-{}", known(source, &compiler)?)).join("libdanger_rt.rlib");
-        let runtime = Runtime { library, compiler };
+        let runtime = Runtime::named(source, shared)?;
         if !runtime.library.is_file() {
             // Several commands that start at once need one library, and it takes every core for long.
-            let _turn = runtime.turn();
+            let _turn = runtime.turn("turn");
             if !runtime.library.is_file() {
                 runtime.compile(source)?;
             }
@@ -476,15 +492,39 @@ impl Runtime {
         Some(runtime)
     }
 
-    /// Held by the command that compiles this runtime. It is let go when that command ends, however
-    /// it ends. None if there is no waiting for it.
-    fn turn(&self) -> Option<std::fs::File> {
+    /// Where that library is, or would be.
+    fn named(source: &Path, shared: &Path) -> Option<Runtime> {
+        let compiler = crate::compiler::real(shared);
+        let library = shared.join(format!("runtime-{}", known(source, &compiler)?)).join("libdanger_rt.rlib");
+        Some(Runtime { library, compiler })
+    }
+
+    /// A file that tells rustc the types of the runtime, for a command that generates no code. It takes a
+    /// fraction of the time that the library takes, and a model that is interpreted needs nothing else.
+    fn types(&self, source: &Path) -> Option<PathBuf> {
+        if self.library.is_file() {
+            return Some(self.library.clone());
+        }
+        let types = self.library.with_extension("rmeta");
+        if !types.is_file() {
+            let _turn = self.turn("types-turn");
+            if !types.is_file() {
+                self.emit(source, &types, &["--emit=metadata"])?;
+            }
+        }
+        Some(types)
+    }
+
+    /// Held by the command that compiles this runtime, in the file `name`. It is let go when that command
+    /// ends, however it ends. None if there is no waiting for it.
+    fn turn(&self, name: &str) -> Option<std::fs::File> {
         let dir = self.library.parent()?;
         std::fs::create_dir_all(dir).ok()?;
-        let file = std::fs::File::create(dir.join("turn")).ok()?;
+        let file = std::fs::File::create(dir.join(name)).ok()?;
         let until = Instant::now() + PATIENCE;
         while let Err(why) = file.try_lock() {
-            if !matches!(why, std::fs::TryLockError::WouldBlock) || Instant::now() > until {
+            let unwanted = STOP.with_borrow(|stop| stop.as_ref().is_some_and(|stop| stop.load(Ordering::Relaxed)));
+            if unwanted || !matches!(why, std::fs::TryLockError::WouldBlock) || Instant::now() > until {
                 return None;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -492,26 +532,31 @@ impl Runtime {
         Some(file)
     }
 
+    fn compile(&self, source: &Path) -> Option<()> {
+        self.emit(source, &self.library, &["-C", "opt-level=3"])
+    }
+
     /// Two commands may still do this at once, so each writes a file of its own and moves it into
     /// place whole.
-    fn compile(&self, source: &Path) -> Option<()> {
+    fn emit(&self, source: &Path, file: &Path, how: &[&str]) -> Option<()> {
         let manifest = std::fs::read_to_string(source.join("Cargo.toml")).ok()?;
         let needs = manifest.split("[dependencies]").nth(1).unwrap_or_default();
         if needs.lines().take_while(|l| !l.starts_with('[')).any(|l| !l.trim().is_empty()) {
             return None;
         }
         let own = Own::new(self.library.parent()?)?;
-        let built = own.0.join("libdanger_rt.rlib");
-        let output = Command::new(&self.compiler)
+        let built = own.0.join(file.file_name()?);
+        let mut rustc = Command::new(&self.compiler);
+        rustc
             .args(["--edition", "2021", "--crate-name", "danger_rt", "--crate-type", "rlib", "--cap-lints", "allow"])
-            .args(["-C", "opt-level=3", "-C", "overflow-checks=off", "-C", "strip=debuginfo", "-o"])
+            .args(how)
+            .args(["-C", "overflow-checks=off", "-C", "strip=debuginfo", "-o"])
             .arg(&built)
-            .arg(source.join("src").join("lib.rs"))
-            .output();
-        if !output.is_ok_and(|o| o.status.success()) {
+            .arg(source.join("src").join("lib.rs"));
+        if !output(&mut rustc).is_ok_and(|o| o.status.success()) {
             return None;
         }
-        std::fs::rename(&built, &self.library).ok()
+        std::fs::rename(&built, file).ok()
     }
 }
 

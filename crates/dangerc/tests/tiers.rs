@@ -212,9 +212,28 @@ fn a_checker_follows_its_source_there_and_back() {
 }
 
 #[test]
+fn a_model_that_is_interpreted_does_not_wait_for_the_runtime_library() {
+    let dir = Dir::new("types", &counters(3));
+    let library = |dir: &Dir| {
+        let kept = fs::read_dir(dir.0.join("cache/shared")).unwrap().flatten().map(|f| f.path()).find(|f| f.file_name().unwrap().to_string_lossy().starts_with("runtime-")).unwrap();
+        assert!(kept.join("libdanger_rt.rmeta").is_file(), "its types are known");
+        kept.join("libdanger_rt.rlib").is_file()
+    };
+    let (code, text) = dir.run_apart(&["check", "m.dg"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(!library(&dir), "{text}");
+    let wrong = counters(3).replacen('{', "{ let _wrong: u64 = \"text\"; ", 1);
+    fs::write(dir.0.join("m.dg"), wrong).unwrap();
+    let (code, text) = dir.run_apart(&["check", "m.dg"]);
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("m.dg:") && text.contains("expected `u64`"), "{text}");
+    assert!(!library(&dir), "a program that rustc refuses needs no library: {text}");
+}
+
+#[test]
 fn a_damaged_runtime_library_is_built_again() {
     let dir = Dir::new("damaged", &counters(3));
-    assert_eq!(dir.run(&["check", "m.dg"]).0, 0);
+    assert_eq!(dir.ran(start::danger().env("DANGER_CHECKER", "compiled"), &["check", "m.dg"]).0, 0);
     let libraries = |shared: &Path| -> Vec<PathBuf> {
         let named = |d: &fs::DirEntry| d.file_name().to_string_lossy().starts_with("runtime-");
         fs::read_dir(shared).unwrap().flatten().filter(named).map(|d| d.path().join("libdanger_rt.rlib")).collect()
