@@ -862,15 +862,27 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    C-ABI `extern "C"` path.
 5. **`Relaxed` as rustc emits it** (`ldr`/`str` on AArch64, not `ldar`/`stlr`). A new MIR
    ordering would change `compiler/backend`, and a side file naming atomics by position could not
-   be checked against the MIR, so a lowering change would silently weaken the wrong operation. The
-   design: core gains `#[inline]` `relaxed_load`, `relaxed_store` and `relaxed_fetch_*`, whose
-   bodies are today's acquire/release intrinsics, so MIR, its proofs and the backend are unchanged,
-   and `mir-llvm` would recognize them by path and weaken them as far as the proof below allows.
-   Today no weakening refines the machine (below), so `mir-llvm` recognizes none. Core waits on
-   one change and one lemma for the proof track. The change: core's spec for `Relaxed` stops
-   promising acquire and release (today `atomic.rt` says every read acquires), since otherwise code
-   verified under that promise would race on AArch64, and Danger's checker would inherit the gap.
-   The lemma as first planned, that LLVM's `monotonic` refines that new `Relaxed` row, is false
+   be checked against the MIR, so a lowering change would silently weaken the wrong operation.
+   Instead, core has `#[inline]` `relaxed_load`, `relaxed_store`, `relaxed_swap`,
+   `relaxed_exchange` and `relaxed_fetch_add` (`library/core/src/sync/atomic/plain.rt`), which
+   Rust's `Ordering::Relaxed` calls. Their bodies are the acquire/release intrinsics, so MIR, its
+   proofs and the backend are unchanged. `mir-llvm --machine weak` recognizes them by path
+   (`CORE_RELAXING` in `tools/mir-llvm/src/weak.rs`) and weakens them:
+
+   | Relaxed | Default, `--machine acquire-release` | `--machine weak` |
+   |---|---|---|
+   | load | `acquire` | `acquire` |
+   | store | `release` | `monotonic` |
+   | `swap`, `fetch_add` | `acq_rel` | `acquire` |
+   | compare-exchange | `acq_rel` / `acquire` | `acquire` / `acquire` |
+
+   Under `weak`, core's four fence functions also take LLVM's `fence` of their ordering.
+   `danger build --backend llvm --machine weak` passes the flag on. No weakening refines the
+   acquire/release machine (below), so `weak` is only for a build whose semantics include `Weak`.
+   Core's spec for these functions promises neither acquire nor release (`IsRelaxedStep` in
+   `library/core/specs/Threads/Atomic.antt`), since code verified under such a promise would race
+   on AArch64, and Danger's checker would inherit the gap. What is open is a lemma for the proof
+   track. The lemma as first planned, that LLVM's `monotonic` refines that new `Relaxed` row, is false
    (`proofs/src/Relaxed.antt`). Rattle's machine forbids load buffering whatever the ordering:
    an access's number is its place in the run, and a read takes only a message already written
    (`the_machine_has_no_reads_from_cycle`). `monotonic` allows load buffering, and so do
@@ -924,7 +936,7 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    above gives, and that each read's message is one its thread's view allows. The views the fences
    carry must then match `ob`'s barrier edges.
 
-   So `mir-llvm` emits no `monotonic` atomic. Until the machine gains a relaxed mode, a Rust
+   So without `--machine weak`, and without an `atomic_order` proof fact for the function, a Rust
    `Relaxed` atomic is lowered as acquire/release: a load `acquire`, a store `release`, a
    read-modify-write `acq_rel` and a compare-exchange `acq_rel` and `acquire` (`AtomicOrder` in
    `tools/mir-llvm/src/emit.rs`). The store must release: with a plain `str` flag, AArch64 shows
@@ -932,12 +944,11 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    `stlr` forbids it (`MP2W+stlr+ldaprs`). A read-modify-write's write must release for the same
    reason: `aarch64.cat` orders earlier writes before a write only through a release, and the
    write of an `acquire`-only `ldadda` or `stxr` is not one. That case, the flag set by `ldadda`, is
-   reasoned from the model, not yet run through herd7. The `relaxed_*` path that weakened core's
-   relaxed functions by name is gone. Core never defined one, so no build emitted a `monotonic`
-   store. `tools/mir-llvm/tests/release_stores.sh` builds the MP2W test with Rust `Relaxed`
-   atomics for AArch64, fails on any atomic store weaker than `release` or any `monotonic` atomic,
-   requires `stlr`, and runs it under `qemu-aarch64`, which shows only that it runs, since qemu
-   keeps the host's stronger order. `llc-19 -O3` gives, for a relaxed load, store and `fetch_add`:
+   reasoned from the model, not yet run through herd7.
+   `tools/mir-llvm/tests/release_stores.sh` builds the MP2W test with Rust `Relaxed` atomics for
+   AArch64, fails on any atomic store weaker than `release` or any `monotonic` atomic, requires
+   `stlr`, and runs it under `qemu-aarch64`, which shows only that it runs, since qemu keeps the
+   host's stronger order. `llc-19 -O3` gives, for a relaxed load, store and `fetch_add`:
 
    | Target | `rustc -O` | `mir-llvm` |
    |---|---|---|
