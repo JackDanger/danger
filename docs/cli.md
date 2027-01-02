@@ -164,8 +164,10 @@ replay paths and compiler memory are additional. `DANGER_STATE_DISK_MB`
 caps what the search spills, in MiB. Set it to 0 to forbid spilling. Without
 it, the cap is an eighth of the disk free in `DANGER_STATE_DIR` when the
 search first spills, so two searches on one machine cannot fill its disk
-between them. Reaching the cap gives `INCOMPLETE, the search spilled its cap
-on disk`: split the search with `--shards N`, or set a larger cap. The
+between them. The N shards of `--shards N` spill to one disk, so they share
+one cap, each taking an Nth of it. Reaching the cap gives `INCOMPLETE, the
+search spilled its cap on disk`: set a larger cap, or split the search over
+machines with `--shard K/M`, each with its own disk. The
 progress line every million states names the MiB spilled and the cap. The
 checker also checks for 4 GiB of free space before each batch. If storage
 is unavailable it returns `INCOMPLETE`. See [state storage](explorer.md#local-state-storage).

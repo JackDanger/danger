@@ -788,6 +788,9 @@ pub fn check<M: Model>(name: &str, options: Options) {
                             conclude(&Verdict::Hidden, Some(why), started);
                         }
                         shard::run(&mut explorer, &options).unwrap_or_else(|error| {
+                            if error.to_string().starts_with(history::SPILL_CAP) {
+                                return storage_verdict(&error);
+                            }
                             say!("\nerror: sharded check failed: {error}");
                             Verdict::Storage
                         })
@@ -880,7 +883,7 @@ fn conclude(verdict: &Verdict, why: Option<String>, started: Instant) -> ! {
         Verdict::SpillCap => (
             "INCOMPLETE, the search spilled its cap on disk",
             2,
-            "No verdict. Split the search with `--shards N`, set DANGER_STATE_DISK_MB to a larger cap, or shrink the values in the file's `model { .. }` block.",
+            "No verdict. Set DANGER_STATE_DISK_MB to a larger cap, split the search over machines with `--shard K/M`, or shrink the values in the file's `model { .. }` block.",
         ),
         Verdict::NotRobust => (
             "REFUSED, the program may have behaviors that are not sequentially consistent",
@@ -946,7 +949,7 @@ fn settle(
         ),
         Verdict::SpillCap => (
             format!("the search stopped after {states} states, when what it spilled to disk reached its cap (DANGER_STATE_DISK_MB, by default an eighth of the free disk when the search began)"),
-            "check again with --shards N, or with DANGER_STATE_DISK_MB set to a larger cap in MiB".to_owned(),
+            "check again with DANGER_STATE_DISK_MB set to a larger cap in MiB, or with the search split over machines by --shard K/M".to_owned(),
         ),
         Verdict::Storage => (
             "the search ran out of room for its states".to_owned(),

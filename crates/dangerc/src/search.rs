@@ -481,6 +481,10 @@ fn local(binary: &Path, source: &Source, inv: &Invocation, case: &Case, show: Sh
     Ok(reported(output, &slip, source, inv, case))
 }
 
+/// Tells each of the local shards of one search how many share its spill cap: they spill to one disk,
+/// so each takes that part of `DANGER_STATE_DISK_MB`, or of its default (danger-rt's `check/history.rs`).
+const SPILL_SHARDS: &str = "DANGER_STATE_DISK_SHARDS";
+
 struct ShardDirGuard(Option<PathBuf>);
 impl Drop for ShardDirGuard {
     fn drop(&mut self) {
@@ -523,6 +527,7 @@ fn local_sharded(
         let mut cmd = Command::new(binary);
         cmd = asked_of(cmd, &base_inv, case, limit, &slip);
         cmd.env_remove(ANSWERS)
+            .env(SPILL_SHARDS, total.to_string())
             .args(["--shard", &format!("{k}/{total}"), "--shard-dir"])
             .arg(&dir)
             .stdout(Stdio::null())
@@ -530,7 +535,7 @@ fn local_sharded(
         helpers.push((k, started(|| cmd.spawn()).map_err(failed)?));
     }
     let mut cmd0 = command(binary, &base_inv, case, limit, &slip);
-    cmd0.args(["--shard", &format!("0/{total}"), "--shard-dir"]).arg(&dir);
+    cmd0.env(SPILL_SHARDS, total.to_string()).args(["--shard", &format!("0/{total}"), "--shard-dir"]).arg(&dir);
     let output: ExploreOutput = match show {
         Show::Nothing => started(|| cmd0.output()).map_err(failed)?.into(),
         Show::Progress => {

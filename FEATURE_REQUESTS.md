@@ -198,10 +198,11 @@ Where one does not hold yet, the gap is a request below.
 - **Cells in inline callbacks, and param overrides in C++.** A guarded transition in a `callback` fired
   inline under the mutex is refused (the check reads the callback's own text), and a param a cell reads is
   emitted at its declared value, not a `model { }` override. Done when both follow the model.
-- **One spill cap for every shard of a search.** With no `DANGER_STATE_DISK_MB` each search may spill an
-  eighth of the disk free at its first spill (`check/history.rs`), but each of `--shards N`'s processes
-  measures its own, so N shards may together take far more. Not measured. Done when the shards of one
-  search share one cap, and the MIR explorer's `still running` beat also names the bytes it keeps.
+- **The MIR explorer's beat names the bytes it keeps.** The shards of `--shards N` now share one spill
+  cap (`DANGER_STATE_DISK_SHARDS`, `check/history.rs`), but the MIR explorer's `still running` line, every
+  10 s while it says nothing else, names only the time: a run that grows toward the memory or disk of the
+  machine looks the same as one that does not. It may run on a build host, so the bytes must come from
+  the run itself. Done when the beat names the memory and the disk the run holds.
 - **Agree on `at(..)` behind a lock.** After `lock g = m { b = 2; } label here;` a process stands at `here`, as the
   local checker says and `docs/syntax.md` means. The MIR explorer also judges a moment before it, so it reports
   `p[0].b <= 1 || p[0].at(here)` as broken. Done when it agrees with the reference of

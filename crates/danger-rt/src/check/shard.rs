@@ -751,6 +751,12 @@ fn owner_of(words: &[u64], total: usize) -> usize {
     (tree::prints(words).0 as usize) % total
 }
 
+/// Why the shard's tree had no room for a state: the spill cap it reached, or else `otherwise`.
+fn no_room<M: Model>(ex: &Explorer<M>, otherwise: &str) -> io::Error {
+    let spilled = ex.rows.as_ref().and_then(|kept| kept.tree.read().spill_error());
+    io::Error::other(spilled.unwrap_or_else(|| otherwise.to_owned()))
+}
+
 pub(super) fn run<M: Model>(ex: &mut Explorer<M>, options: &Options) -> io::Result<Verdict> {
     let cfg = options
         .shard
@@ -816,7 +822,7 @@ pub(super) fn run<M: Model>(ex: &mut Explorer<M>, options: &Options) -> io::Resu
             }
         };
         if !admitted {
-            return Err(io::Error::other("out of memory admitting initial state in shard tree"));
+            return Err(no_room(ex, "out of memory admitting initial state in shard tree"));
         }
         parents.push(ShardParent {
             shard: ROOT_SHARD,
@@ -1149,9 +1155,7 @@ pub(super) fn run<M: Model>(ex: &mut Explorer<M>, options: &Options) -> io::Resu
                                 kept.tree.reading(&mut room).add(&words_buf, None)
                             };
                             let Some(added) = added else {
-                                return Err(io::Error::other(
-                                    "out of memory adding state to shard tree",
-                                ));
+                                return Err(no_room(ex, "out of memory adding state to shard tree"));
                             };
                             if let tree::Root::Pair(_) = added.root {
                                 if global_states_so_far + local_new >= options.max_states {
@@ -1314,9 +1318,7 @@ pub(super) fn run<M: Model>(ex: &mut Explorer<M>, options: &Options) -> io::Resu
                     kept.tree.reading(&mut room).add(&words, None)
                 };
                 let Some(added) = added else {
-                    return Err(io::Error::other(
-                        "out of memory adding incoming state to shard tree",
-                    ));
+                    return Err(no_room(ex, "out of memory adding incoming state to shard tree"));
                 };
                 if let tree::Root::Pair(_) = added.root {
                     if global_states_so_far + local_new >= options.max_states {

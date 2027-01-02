@@ -4141,6 +4141,29 @@ invariant ok: n >= 0;
     assert!(choose_out.contains("overflows here"), "{choose_out}");
 }
 
+/// The shards of `--shards N` spill to one disk, so they share the search's one cap: each stops at its
+/// part of DANGER_STATE_DISK_MB, and the cap's line says it was split.
+#[test]
+fn the_shards_of_a_search_share_one_spill_cap() {
+    let p = Project::new("sharded-spill");
+    p.file(
+        "big.dg",
+        "shared a: u64 = 0;\nshared b: u64 = 0;\nshared c: u64 = 0;\nproc p { for i in 0u64..60 { fetch a += 1; } }\nproc q { for i in 0u64..60 { fetch b += 1; } }\nproc r { for i in 0u64..60 { fetch c += 1; } }\ninvariant ok: a <= 60;\n",
+    );
+    fs::create_dir_all(p.0.join("spill")).unwrap();
+    let out = p
+        .cmd()
+        .env("DANGER_STATE_DIR", p.0.join("spill"))
+        .env("DANGER_STATE_MEMORY_MB", "1")
+        .env("DANGER_STATE_DISK_MB", "2")
+        .args(["check", "big.dg", "--shards", "2", "--no-liveness"])
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(text.contains("its cap of 1 MiB to disk, as DANGER_STATE_DISK_MB sets, split among the 2 shards of the search"), "{text}");
+}
+
 #[test]
 fn sharded_check_matches_unsharded_pass_and_cross_shard_failure() {
     let p = Project::new("sharded-check");

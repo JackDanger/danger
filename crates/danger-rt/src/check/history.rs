@@ -150,35 +150,50 @@ pub(super) struct SpillBudget {
     /// disk free in `dir` measured once, before the first byte goes to disk.
     limit: OnceLock<u64>,
     defaulted: bool,
+    /// How many searches share the cap, each taking an equal part: the shards of `--shards N`, which
+    /// spill to one disk. 1 for a search alone.
+    shards: u64,
     reserve: u64,
     tree_bytes: AtomicU64,
     other_bytes: AtomicU64,
 }
 
 impl SpillBudget {
+    #[cfg(test)]
     pub(super) fn new(dir: PathBuf, limit: u64, reserve: u64) -> Self {
-        SpillBudget { dir, limit: OnceLock::from(limit), defaulted: false, reserve, tree_bytes: AtomicU64::new(0), other_bytes: AtomicU64::new(0) }
+        Self::part_of(dir, limit, 1, reserve)
+    }
+
+    /// A budget that is this search's part of `limit`, which `shards` searches share.
+    fn part_of(dir: PathBuf, limit: u64, shards: u64, reserve: u64) -> Self {
+        SpillBudget { dir, limit: OnceLock::from(limit / shards), defaulted: false, shards, reserve, tree_bytes: AtomicU64::new(0), other_bytes: AtomicU64::new(0) }
     }
 
     /// A budget whose cap is `1 / DEFAULT_DISK_SHARE` of the disk free in `dir` when it is first asked.
     /// The search has spilled nothing before then, so that is the free disk at its start; a run
     /// that never spills never measures.
-    fn share_of_free(dir: PathBuf, reserve: u64) -> Self {
-        SpillBudget { dir, limit: OnceLock::new(), defaulted: true, reserve, tree_bytes: AtomicU64::new(0), other_bytes: AtomicU64::new(0) }
+    /// With `shards` searches on the disk, each takes an equal part of that share. One measures
+    /// the disk after another has begun to spill, so the parts add up to no more than the share of
+    /// the disk free when the first began.
+    fn share_of_free(dir: PathBuf, reserve: u64, shards: u64) -> Self {
+        SpillBudget { dir, limit: OnceLock::new(), defaulted: true, shards, reserve, tree_bytes: AtomicU64::new(0), other_bytes: AtomicU64::new(0) }
     }
 
     pub(super) fn limit(&self) -> u64 {
-        *self.limit.get_or_init(|| available(&self.dir).map_or(u64::MAX, |free| (free / DEFAULT_DISK_SHARE).max(MIB as u64)))
+        *self.limit.get_or_init(|| available(&self.dir).map_or(u64::MAX, |free| (free / DEFAULT_DISK_SHARE / self.shards).max(MIB as u64)))
     }
 
     /// Why a spill past the cap stops the search, naming the cap and where it came from.
     pub(super) fn cap_error(&self) -> io::Error {
         let mib = self.limit() / MIB as u64;
-        let whence = if self.defaulted {
+        let mut whence = if self.defaulted {
             format!("by default an eighth of the disk free in {} when the search began", self.dir.display())
         } else {
             "as DANGER_STATE_DISK_MB sets".to_owned()
         };
+        if self.shards > 1 {
+            whence.push_str(&format!(", split among the {} shards of the search", self.shards));
+        }
         io::Error::other(format!("{SPILL_CAP}: the search spilled its cap of {mib} MiB to disk, {whence}"))
     }
 
@@ -315,6 +330,10 @@ pub(super) const DEFAULT_DISK_SHARE: u64 = 8;
 /// The start of the error a search gets when it spills its cap; `Verdict::SpillCap` is told by it.
 pub(crate) const SPILL_CAP: &str = "the state index reached DANGER_STATE_DISK_MB";
 
+/// How many shards of one search, on one machine, share its spill cap. `danger check --shards N` sets it
+/// for each of the N.
+pub(crate) const SHARDS: &str = "DANGER_STATE_DISK_SHARDS";
+
 /// The free disk a search leaves to everything else on the machine.
 const RESERVE: u64 = 4096 * MIB as u64;
 
@@ -361,13 +380,16 @@ impl History {
         let (buckets, _, block, snapshot) = split_budget(bytes);
         let directory = std::env::var_os("DANGER_STATE_DIR").map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let mut history = match std::env::var_os("DANGER_STATE_DISK_MB") {
-            Some(_) => Self::with_settings(block, directory, mib("DANGER_STATE_DISK_MB", u64::MAX)?),
-            None => {
-                let budget = SpillBudget::share_of_free(directory.clone(), RESERVE);
-                Self::with_budget(block, directory, budget)
-            }
+        // `--shards N` runs N searches that spill to one disk, and they share one cap.
+        let shards = match std::env::var(SHARDS) {
+            Ok(n) => n.parse::<u64>().ok().filter(|n| *n >= 1).ok_or_else(|| io::Error::other(format!("{SHARDS} needs a whole number of shards, at least 1")))?,
+            Err(_) => 1,
         };
+        let budget = match std::env::var_os("DANGER_STATE_DISK_MB") {
+            Some(_) => SpillBudget::part_of(directory.clone(), mib("DANGER_STATE_DISK_MB", u64::MAX)?, shards, RESERVE),
+            None => SpillBudget::share_of_free(directory.clone(), RESERVE, shards),
+        };
+        let mut history = Self::with_budget(block, directory, budget);
         history.buckets = buckets;
         history.snapshot_bytes = snapshot;
         if std::env::var_os("DANGER_STATE_MEMORY_MB").is_none() {
@@ -376,10 +398,12 @@ impl History {
         Ok(history)
     }
 
+    #[cfg(test)]
     pub(super) fn with_settings(block: usize, directory: PathBuf, limit: u64) -> Self {
         Self::with_settings_reserve(block, directory, limit, RESERVE)
     }
 
+    #[cfg(test)]
     fn with_settings_reserve(block: usize, directory: PathBuf, limit: u64, reserve: u64) -> Self {
         Self::with_budget(block, directory.clone(), SpillBudget::new(directory, limit, reserve))
     }
@@ -896,7 +920,7 @@ mod tests {
     fn the_default_spill_cap_is_a_share_of_the_free_disk() -> io::Result<()> {
         let dir = std::env::temp_dir();
         let free = available(&dir)?;
-        let mut log = History::with_budget(16, dir.clone(), SpillBudget::share_of_free(dir, MIB as u64));
+        let mut log = History::with_budget(16, dir.clone(), SpillBudget::share_of_free(dir, MIB as u64, 1));
         assert_eq!(log.disk_bytes(), (0, None), "nothing is measured before the first spill");
         for id in 0usize..200 {
             log.push(id as u64, id as u64, id.wrapping_sub(1), 0, id)?;
@@ -912,6 +936,22 @@ mod tests {
         let err = (0..200usize).try_for_each(|id| log.push(1000 + id as u64, id as u64, id, 0, id).map(drop)).unwrap_err();
         let msg = err.to_string();
         assert!(msg.starts_with(SPILL_CAP) && msg.contains("an eighth of the disk free"), "{msg}");
+        Ok(())
+    }
+
+    /// The shards of `--shards N` spill to one disk, so each takes a part of the one cap: of the
+    /// default share, or of DANGER_STATE_DISK_MB, and the cap's error says so.
+    #[test]
+    fn the_shards_of_a_search_share_one_spill_cap() -> io::Result<()> {
+        let dir = std::env::temp_dir();
+        let free = available(&dir)?;
+        let part = SpillBudget::share_of_free(dir.clone(), MIB as u64, 4).limit();
+        let share = free / DEFAULT_DISK_SHARE / 4;
+        assert!(part >= MIB as u64 && part.abs_diff(share) <= share / 4 + MIB as u64, "{part} of {free}");
+        let set = SpillBudget::part_of(dir, 400 * MIB as u64, 4, MIB as u64);
+        assert_eq!(set.limit(), 100 * MIB as u64);
+        let msg = set.cap_error().to_string();
+        assert!(msg.contains("100 MiB") && msg.contains("as DANGER_STATE_DISK_MB sets, split among the 4 shards"), "{msg}");
         Ok(())
     }
 
