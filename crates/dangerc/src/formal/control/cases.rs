@@ -173,6 +173,9 @@ struct Answers {
     largest: Option<(String, u32, usize)>,
 }
 
+/// The step of a counterexample that is the start itself.
+const START: &str = "the start";
+
 /// Where code or a claim may panic, or with `overflow` may overflow. What cannot be read may do both.
 fn failing(sites: &[Site], overflow: bool) -> Vec<T> {
     let fails = |kind| match kind {
@@ -221,6 +224,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
     let enabled: Vec<Option<Vec<Token>>> = plan.cases.iter().map(|c| c.enabled.as_deref().map(predicate)).collect();
     let mut notes = Vec::new();
     let mut fates: Vec<Option<Fate>> = vec![None; goals.len()];
+    let (mut start_panics, mut start_overflows) = (None, None);
 
     // The start.
     {
@@ -230,6 +234,15 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
         let mut given = system.starts.clone();
         for site in system.start_sites.iter().filter(|s| s.kind == Kind::Panic) {
             given.push(terms.not(site.when));
+        }
+        for (overflow, found) in [(false, &mut start_panics), (true, &mut start_overflows)] {
+            let sites = failing(&system.start_sites, overflow);
+            if sites.is_empty() || overflow && !overflows {
+                continue;
+            }
+            let any = terms.or(&sites);
+            let none = terms.not(any);
+            *found = Some(refuted(&mut z3, &terms, &system.starts, none)?);
         }
         for (g, goal) in goals.iter().enumerate() {
             let (holds, _) = sound(&system, &mut terms, (&system.init, None), goal)?;
@@ -622,6 +635,13 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
         overflowed_ctis = guard_overflows;
     }
     unknown_overflows.extend(guard_unknown);
+    for (found, ctis, unknown) in [(start_panics, &mut panics, &mut unknown_panics), (start_overflows, &mut overflowed_ctis, &mut unknown_overflows)] {
+        match found {
+            Some(Verdict::Sat) => ctis.push(Cti { step: START.to_owned(), before: Vec::new(), changed: Vec::new(), wraps: false, rescued: Vec::new() }),
+            Some(Verdict::Unknown) => unknown.push(START.to_owned()),
+            Some(Verdict::Unsat) | None => {}
+        }
+    }
     Ok(Outcome { claims, covers, panics, overflows: overflowed_ctis, unknown_panics, unknown_overflows, settled, notes, gave_up, largest_giveup })
 }
 
