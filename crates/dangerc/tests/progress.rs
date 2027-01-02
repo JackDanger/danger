@@ -239,3 +239,51 @@ fn a_promise_is_proved_given_the_claims_that_are_not() {
     assert!(code != Some(1) && !out.contains("given `never_n`"), "{out}");
     assert!(out.contains("`waits`: proved for runs of every length"), "{out}");
 }
+
+#[test]
+fn round4_spare_lemma_within_ticks_idle_and_dormant_soundness() {
+    let run = |name: &str, source: &str| {
+        let output = Project::new(name, source).cmd().args(["prove", "sweep.dg", "--fresh"]).output().unwrap();
+        (output.status.code(), String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned())
+    };
+
+    let f1a = "shared x: u8 = 0;\nproc p { store x = 0; }\nlemma bogus: x == 99;\nproperty fake_live: true leads_to x == 99;\nexpect [] => pass;\n";
+    let (code, out) = run("r4-f1a", f1a);
+    assert!(matches!(code, Some(1 | 2)), "{out}");
+    assert!(out.contains("lemma `bogus` is not proved"), "{out}");
+    assert!(out.contains("given `bogus`, which is not proved"), "{out}");
+
+    let f1b = "param N: u64 = 3;\nmodel { N = 3; }\nshared x: u64 = 0;\nshared y: u64 = 0;\nproc grow { let mut i: u64 = 0; while i < 3 { let v: u64 = load x; store x = v + 2; i = i + 1; } }\nproc wait { loop { let v: u64 = load x; if v != N { break; } } label done; }\nproc flipper { store y = 1; }\nlemma never_n: x != N;\ninvariant bad_y: y == 0;\nproperty waits: eventually wait.at(done);\nexpect [] => pass;\n";
+    let (code, out) = run("r4-f1b", f1b);
+    assert!(matches!(code, Some(1 | 2)), "{out}");
+    assert!(out.contains("given `never_n`") && out.contains("not proved"), "{out}");
+
+    let f2_bad1 = "shared ticks: u64 = 0;\nproc clk idle { loop { fetch ticks += 1; } }\nproperty p: ticks == 0 leads_to ticks >= 2 within 1 ticks;\nexpect [] => pass;\n";
+    let (_code, out) = run("r4-f2-bad1", f2_bad1);
+    assert!(out.contains("property `p` is not proved"), "{out}");
+
+    let f2_bad0 = "shared ticks: u64 = 0;\nproc clk idle { loop { fetch ticks += 1; } }\nproperty p: ticks == 0 leads_to ticks >= 1 within 0 ticks;\nexpect [] => pass;\n";
+    let (_code, out) = run("r4-f2-bad0", f2_bad0);
+    assert!(out.contains("property `p` is not proved"), "{out}");
+
+    let f2_ok = "shared ticks: u64 = 0;\nproc clk idle { loop { fetch ticks += 1; } }\nproperty p: ticks == 0 leads_to ticks >= 1 within 1 ticks;\nexpect [] => pass;\n";
+    let (code, out) = run("r4-f2-ok", f2_ok);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("`p`: it comes at last"), "{out}");
+
+    let f3a = "shared flag: Atomic<u64> = 1;\nshared tick: Atomic<u64> = 0;\nproc spinner { loop { load@relaxed flag until |v| v == 1; } }\nproc clk idle { loop { fetch tick += 1; } }\nproperty p: true leads_to tick >= 1;\nexpect [] => pass;\n";
+    let (_code, out) = run("r4-f3a", f3a);
+    assert!(out.contains("property `p` is not proved"), "{out}");
+
+    let f3b = "#[derive(Clone, Copy)]\nenum Msg { Go }\nshared done: bool = false;\nshared x: u8 = 0;\nproc spinner { loop { store x = 1; } }\nproc sink idle mailbox<Msg> { loop { receive { Msg::Go => { store done = true; } } } }\nproc sender { send to sink: Msg::Go; }\nproperty p: true leads_to done;\nexpect [] => pass;\n";
+    let (_code, out) = run("r4-f3b", f3b);
+    assert!(out.contains("property `p` is not proved"), "{out}");
+
+    let f3c = "shared done: bool = false;\nproc clk idle unfair { label s; }\nproc worker { store done = true; }\nproperty p: true leads_to done;\nexpect [] => pass;\n";
+    let (_code, out) = run("r4-f3c", f3c);
+    assert!(out.contains("property `p` is not proved"), "{out}");
+
+    let f4 = "shared flag: bool = true;\nshared ran: bool = false;\nproc worker dormant { store ran = true; }\nproc main { let f = load flag; if f { return; } start worker; }\nproperty must_run: true leads_to ran;\nexpect [] => pass;\n";
+    let (code, out) = run("r4-f4", f4);
+    assert!(code != Some(0) && !out.contains("`must_run`: proved"), "{out}");
+}

@@ -6,7 +6,7 @@
 //! an invariant like any other. With it, some process has to be able to step whenever one waits, or a
 //! run could end there. No fairness is assumed, as `within` counts the steps of every process.
 
-use super::super::{claims, Arithmetic, Finding};
+use super::super::{claims, Arithmetic, Finding, Severity};
 use super::eval::{Eval, State, Ty, Val, World};
 use super::facts::Fact;
 use super::infer::{Goal, Source};
@@ -80,7 +80,42 @@ impl Promise {
                 terms.ite(idle, fresh, more)
             }
         };
-        Ok(terms.ite(answered, zero, waiting))
+        let clear = match (self.ticks && tick, before, &self.limit) {
+            (true, Some(before), Some(_)) => {
+                let cap = self.limit_term(world, terms, state)?;
+                let is_idle = terms.eq(before, zero);
+                let not_idle = terms.not(is_idle);
+                let exceeded = terms.cmp("bvugt", before, cap);
+                let over_tick = terms.and(&[not_idle, exceeded]);
+                let not_over = terms.not(over_tick);
+                terms.and(&[answered, not_over])
+            }
+            _ => answered,
+        };
+        Ok(terms.ite(clear, zero, waiting))
+    }
+
+    fn limit_term(&self, world: &World, terms: &mut Terms, state: &State) -> Parsed<T> {
+        let Some(limit) = &self.limit else {
+            return refuse(self.line, "a missing tick bound");
+        };
+        let mut e = Eval::new(world, terms, state.clone());
+        let v = e.typed_tokens(limit, &Ty::Int(64, false), self.line)?;
+        let fails: Vec<T> = e.sites.iter().chain(&e.risks).map(|s| s.when).collect();
+        if e.drawn
+            || e.partial
+            || e.sought
+            || !e.facts.is_empty()
+            || !e.skolems.is_empty()
+            || e.terms.as_bool(e.assumed) != Some(true)
+            || fails.iter().any(|t| e.terms.as_bool(*t) != Some(false))
+        {
+            return refuse(self.line, "a bound on ticks whose evaluation may fail");
+        }
+        match v {
+            Val::Int { signed: false, t } => Ok(t),
+            _ => refuse(self.line, format!("the bound `{}`, which is not an unsigned integer", render(limit))),
+        }
     }
 
     /// Whether `state` satisfies a predicate, exactly: both answers count here.
@@ -334,8 +369,24 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[O
     };
     let (mut out, mut open) = (Vec::new(), super::saved::Open::new());
     let mut retry_ordered = Vec::new();
-    let failed = |name: &str| findings.iter().any(|f| f.certificate.is_none() && f.subject.as_ref().is_some_and(|s| s.id == name));
-    let assumed = assumed(&all, job.spare, &failed);
+    let proved_goal = |g: &Goal<'_>| {
+        findings.iter().any(|f| {
+            f.severity == Severity::Pass
+                && (f.certificate.as_ref().is_some_and(|c| c.invariant == g.name)
+                    || (g.lemma && f.analysis == "lemma" && f.message.starts_with(&format!("lemma `{}`:", g.name))))
+        })
+    };
+    let already_given = |g: &Goal<'_>| {
+        g.given
+            || findings.iter().any(|f| {
+                f.severity == Severity::Info
+                    && (f.message.starts_with(&format!("lemma `{}`:", g.name))
+                        || f.message.starts_with(&format!("invariant `{}`:", g.name))
+                        || f.message.starts_with(&format!("transition `{}`:", g.name)))
+            })
+    };
+    let unproved = |g: &Goal<'_>| !proved_goal(g) && !already_given(g);
+    let assumed = assumed(&all, job.spare, &unproved);
     let conditional = |mut found: Finding| -> Finding {
         if let Some(c) = found.certificate.as_mut().filter(|_| !assumed.is_empty() && !found.message.ends_with(HELD)) {
             let extra: Vec<String> = assumed.iter().filter(|a| !c.given.contains(a)).cloned().collect();
@@ -345,7 +396,7 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[O
         found
     };
     for (property, promise) in promises {
-        match at_last(&all, property, &promise, seeds, unless_of(property), (unwrapped, !check), &proved) {
+        match at_last(&all, property, &promise, seeds, unless_of(property), (unwrapped, !check), &proved, &unproved) {
             Ok(Some(found)) => {
                 let found = conditional(found);
                 record_open(&mut open, property, &found);
@@ -368,7 +419,7 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[O
         let halt = if !again {
             first
         } else {
-            match at_last(&all, property, &promise, seeds, unless_of(property), (unwrapped, !check), &proved) {
+            match at_last(&all, property, &promise, seeds, unless_of(property), (unwrapped, !check), &proved, &unproved) {
                 Ok(Some(found)) => {
                     let found = conditional(found);
                     record_open(&mut open, property, &found);
@@ -395,13 +446,12 @@ fn eventually(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[O
     (out, open)
 }
 
-/// The declared claims that a promise assumes while `spare` and that are not proved. [`at_last`] takes every
-/// claim with no certificate as given, and a lemma has none though it is proved: those that `failed` are named.
-fn assumed(all: &Attempts<'_, '_>, spare: bool, failed: &dyn Fn(&str) -> bool) -> Vec<String> {
+/// The declared claims that a promise assumes while `spare` and that are not proved.
+fn assumed(all: &Attempts<'_, '_>, spare: bool, unproved: &dyn Fn(&Goal<'_>) -> bool) -> Vec<String> {
     if !spare {
         return Vec::new();
     }
-    all.goals.iter().filter(|g| !g.helper && !g.step && failed(g.name)).map(|g| g.name.to_owned()).collect()
+    all.goals.iter().filter(|g| !g.helper && !g.step && unproved(g)).map(|g| g.name.to_owned()).collect()
 }
 
 /// What no attempt at a promise said more of.
@@ -493,7 +543,8 @@ fn each(program: &Program, property: &Property, promise: &Promise, pinned: &[Str
     Some(vec![one])
 }
 
-fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds: Option<&Seeds>, unless: Option<&[String]>, (unwrapped, searched): (bool, bool), holds: &dyn Fn(&str) -> bool) -> Result<Option<Finding>, Halt> {
+#[allow(clippy::too_many_arguments)]
+fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds: Option<&Seeds>, unless: Option<&[String]>, (unwrapped, searched): (bool, bool), holds: &dyn Fn(&str) -> bool, unproved: &dyn Fn(&Goal<'_>) -> bool) -> Result<Option<Finding>, Halt> {
     let (program, sure) = (all.job.program, lex("true").unwrap_or_default());
     if let Some(found) = held_answer(all.job, property, promise) {
         return Ok(Some(found));
@@ -502,7 +553,7 @@ fn at_last(all: &Attempts<'_, '_>, property: &Property, promise: &Promise, seeds
     // While some declared claim is not proved (`Job::spare`), each of those is assumed (`given`): the promise is then
     // proved only as far as they hold, and says so ([`assumed`]).
     let spare = all.job.spare;
-    let open = |g: &Goal<'_>| spare && !g.helper && !holds(g.name);
+    let open = |g: &Goal<'_>| spare && !g.helper && !g.step && unproved(g);
     let goals: Vec<Goal<'_>> = all
         .goals
         .iter()

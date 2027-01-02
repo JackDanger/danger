@@ -352,4 +352,141 @@ mod big_tests {
         let out = s.eval_script(script).unwrap();
         assert_eq!(out[0], "unknown", "expected unknown under tight BV rlimit, got {out:?}");
     }
+
+    #[test]
+    fn round4_cdcl_cache_parted_sort_and_cross_frame_array_row() {
+        use super::solver::Session;
+        let sort_script = r#"
+(declare-fun f (Int) Int)
+(declare-fun g (Int) Real)
+(declare-const x Int)
+(assert (>= x 0))
+(push 1)
+(assert (= (f x) 1))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (= (g x) 1.5))
+(check-sat)
+(pop 1)
+"#;
+        let mut s = Session::new();
+        assert_eq!(s.eval_script(sort_script).unwrap(), vec!["sat", "sat"]);
+
+        let row_script1 = r#"
+(declare-const a (Array Int Int))
+(declare-const b (Array Int Int))
+(assert (= (select a 0) 1))
+(push 1)
+(assert (= a (store b 0 2)))
+(check-sat)
+(pop 1)
+"#;
+        let mut s = Session::new();
+        assert_eq!(s.eval_script(row_script1).unwrap(), vec!["unsat"]);
+
+        let row_script2 = r#"
+(declare-const p Bool)
+(declare-const a (Array Int Int))
+(declare-const b (Array Int Int))
+(assert (or p (= a (store b 0 2))))
+(push 1)
+(assert (not p))
+(assert (= (select a 0) 1))
+(check-sat)
+(pop 1)
+"#;
+        let mut s = Session::new();
+        assert_eq!(s.eval_script(row_script2).unwrap(), vec!["unsat"]);
+    }
+
+    #[test]
+    fn round4_array_conflicts_aliasing_const_distinct_and_nary_eq() {
+        use super::solver::Session;
+        let cases = [
+            r#"(declare-const a (Array Int Int)) (declare-const b (Array Int Int)) (assert (= a (store b 0 1))) (assert (= a (store b 0 2))) (assert (= (select a 0) 2)) (check-sat)"#,
+            r#"(declare-const a (Array Int Int)) (assert (= (store a 0 1) (store a 0 2))) (check-sat)"#,
+            r#"(assert (= ((as const (Array Int Int)) 0) ((as const (Array Int Int)) 1))) (check-sat)"#,
+            r#"(declare-const a (Array Int Int)) (declare-const b (Array Int Int)) (assert (= a (store b 0 1))) (assert (= a b)) (assert (= (select b 0) 2)) (check-sat)"#,
+            r#"(declare-const a (Array Int Int)) (declare-const b (Array Int Int)) (assert (= a (store ((as const (Array Int Int)) 0) 0 0))) (assert (= b ((as const (Array Int Int)) 0))) (assert (distinct a b)) (check-sat)"#,
+            r#"(declare-const a (Array Int Int)) (declare-const b (Array Int Int)) (declare-const c (Array Int Int)) (assert (= a b c)) (assert (= (select a 0) 1)) (assert (= (select c 0) 2)) (check-sat)"#,
+        ];
+        for (i, script) in cases.iter().enumerate() {
+            let mut s = Session::new();
+            let out = s.eval_script(script).unwrap();
+            assert_eq!(out, vec!["unsat"], "case {i} failed: {out:?}");
+        }
+    }
+
+    #[test]
+    fn round4_nelson_oppen_int_real_to_real_sharing() {
+        use super::solver::Session;
+        let s1 = r#"
+(declare-fun f (Real) Int)
+(declare-const x Int)
+(assert (= x 1))
+(assert (= (f (to_real x)) 10))
+(assert (= (f 1.0) 20))
+(check-sat)
+"#;
+        let mut s = Session::new();
+        assert_eq!(s.eval_script(s1).unwrap(), vec!["unsat"]);
+
+        let s2 = r#"
+(declare-fun f (Real) Int)
+(assert (= (f (to_real 1)) 10))
+(assert (= (f 1.0) 20))
+(check-sat)
+"#;
+        let mut s = Session::new();
+        assert_eq!(s.eval_script(s2).unwrap(), vec!["unsat"]);
+    }
+
+    #[test]
+    fn round4_bv_nary_array_eq_distinct_and_incremental_def_div() {
+        use super::solver::Session;
+        let eq3 = r#"
+(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))
+(declare-const b (Array (_ BitVec 8) (_ BitVec 8)))
+(declare-const c (Array (_ BitVec 8) (_ BitVec 8)))
+(assert (= a b c))
+(assert (= (select a #x00) #x01))
+(assert (= (select c #x00) #x02))
+(check-sat)
+"#;
+        let mut s = Session::new();
+        assert_eq!(s.eval_script(eq3).unwrap(), vec!["unsat"]);
+
+        let dist3 = r#"
+(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))
+(declare-const b (Array (_ BitVec 8) (_ BitVec 8)))
+(declare-const c (Array (_ BitVec 8) (_ BitVec 8)))
+(assert (distinct a b c))
+(assert (= a c))
+(check-sat)
+"#;
+        let mut s = Session::new();
+        assert_eq!(s.eval_script(dist3).unwrap(), vec!["unsat"]);
+
+        let div_inc = r#"
+(declare-const x (_ BitVec 16))
+(declare-const y (_ BitVec 16))
+(define-fun d () (_ BitVec 16) (bvudiv x y))
+(assert (bvugt y #x0000))
+(push 1)
+(assert (= x #x000a))
+(assert (= y #x0002))
+(assert (= d #x0005))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (= x #x000c))
+(assert (= y #x0003))
+(assert (= d #x0005))
+(check-sat)
+(pop 1)
+"#;
+        let mut s = Session::new();
+        assert_eq!(s.eval_script(div_inc).unwrap(), vec!["sat", "unsat"]);
+    }
 }

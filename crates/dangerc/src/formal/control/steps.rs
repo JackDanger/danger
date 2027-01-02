@@ -441,6 +441,8 @@ pub struct Stop {
     pub here: Vec<T>,
     /// Whether it can step. A wait on a value that is not tracked counts as one that may last.
     pub enabled: T,
+    /// Waiting on a weak-atomic `load .. until` whose value is not tracked.
+    pub waits_unseen: bool,
     /// Whether it waits for a mutex that someone holds, which even a `daemon` may not do forever.
     pub locked: T,
     /// Constraints on the values the step draws.
@@ -3313,7 +3315,8 @@ impl Run<'_, '_> {
         let working = self.enter(&mut e, location)?;
         e.facts.extend(working);
         let arrival = self.head(&mut e, location, &mut when)?;
-        let enabled = if self.waits_unseen(location) { e.terms.bool(false) } else { e.terms.and(&when) };
+        let waits_unseen = self.waits_unseen(location);
+        let enabled = if waits_unseen { e.terms.bool(false) } else { e.terms.and(&when) };
         let mut relies = false;
         let arrives = when.clone();
         if e.terms.as_bool(e.assumed) != Some(true) {
@@ -3427,7 +3430,7 @@ impl Run<'_, '_> {
                 }
             });
         }
-        let stop = Stop { slot: self.slot, from, here: base.clone(), enabled, locked, facts: e.facts.clone(), sites: e.sites.clone(), drawn: e.drawn };
+        let stop = Stop { slot: self.slot, from, here: base.clone(), enabled, waits_unseen, locked, facts: e.facts.clone(), sites: e.sites.clone(), drawn: e.drawn };
         let Some((guard, mut next)) = merged else { return Ok((None, stop)) };
         let tallied = self.witnesses.step(self.world, e.terms, state, &mut next, self.slot, from, self.takes(from).as_deref());
         if let (Some(promise), Val::Int { t: before, .. }) = (self.promise, state.globals.get(LATE).unwrap_or(&Val::Unit)) {

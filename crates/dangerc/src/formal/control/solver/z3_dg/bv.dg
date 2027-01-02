@@ -147,6 +147,8 @@ pub struct BvSolver {
     lazy_div: bool,
     active_guard: Option<Lit>,
     delta_term_keys: Vec<TermId>,
+    delta_def_vars: Vec<String>,
+    delta_def_arrs: Vec<String>,
     arena: TermArena,
     term_cache: FastMap<TermId, Vec<Lit>>,
     fixed_bits: HashMap<String, (u128, u128)>,
@@ -194,6 +196,8 @@ impl BvSolver {
             lazy_div: true,
             active_guard: None,
             delta_term_keys: Vec::new(),
+            delta_def_vars: Vec::new(),
+            delta_def_arrs: Vec::new(),
             arena: TermArena::new(),
             term_cache: FastMap::default(),
             fixed_bits: HashMap::new(),
@@ -230,13 +234,21 @@ impl BvSolver {
     pub fn begin_delta(&mut self, act: Lit) {
         self.active_guard = Some(act);
         self.delta_term_keys.clear();
+        self.delta_def_vars.clear();
+        self.delta_def_arrs.clear();
     }
 
-    /// Cleans up delta-only `term_cache` entries at the end of an incremental push-frame.
+    /// Cleans up delta-only `term_cache` and `define-fun` cache entries at the end of an incremental push-frame.
     pub fn end_delta(&mut self) {
         self.active_guard = None;
         for tid in self.delta_term_keys.drain(..) {
             self.term_cache.remove(&tid);
+        }
+        for name in self.delta_def_vars.drain(..) {
+            self.vars.remove(&name);
+        }
+        for name in self.delta_def_arrs.drain(..) {
+            self.arrays.remove(&name);
         }
     }
 
@@ -764,6 +776,9 @@ impl BvSolver {
                     if let Some(body) = self.def_terms.get(name).cloned() {
                         let array = self.encode_array(&body, sorts)?;
                         self.arrays.insert(name.clone(), array.clone());
+                        if self.active_guard.is_some() {
+                            self.delta_def_arrs.push(name.clone());
+                        }
                         return Ok(array);
                     }
                     if let Some(s @ Sort::Array(_, _)) = sorts.get(name) {
@@ -1184,6 +1199,47 @@ impl BvSolver {
         }
     }
 
+    #[inline(never)]
+    fn try_encode_array_eq(&mut self, args: &[Term], sorts: &HashMap<String, Sort>) -> Option<Result<Vec<Lit>, String>> {
+        let first = self.encode_array(&args[0], sorts).ok()?;
+        let mut eqs = Vec::with_capacity(args.len() - 1);
+        for a in &args[1..] {
+            let next = match self.encode_array(a, sorts) {
+                Ok(arr) => arr,
+                Err(e) => return Some(Err(e)),
+            };
+            let eq = match self.array_eq(&first, &next) {
+                Ok(l) => l,
+                Err(e) => return Some(Err(e)),
+            };
+            eqs.push(eq);
+        }
+        Some(Ok(vec![self.all(eqs)]))
+    }
+
+    #[inline(never)]
+    fn try_encode_array_distinct(&mut self, args: &[Term], sorts: &HashMap<String, Sort>) -> Option<Result<Vec<Lit>, String>> {
+        let first = self.encode_array(&args[0], sorts).ok()?;
+        let mut arrs = Vec::with_capacity(args.len());
+        arrs.push(first);
+        for a in &args[1..] {
+            match self.encode_array(a, sorts) {
+                Ok(arr) => arrs.push(arr),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        let mut neqs = Vec::new();
+        for i in 0..arrs.len() {
+            for j in i + 1..arrs.len() {
+                match self.array_eq(&arrs[i], &arrs[j]) {
+                    Ok(eq) => neqs.push(eq ^ 1),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        }
+        Some(Ok(vec![self.all(neqs)]))
+    }
+
     fn encode_bits_inner(&mut self, term: &Term, sorts: &HashMap<String, Sort>) -> Result<Vec<Lit>, String> {
         match term {
             Term::Bool(b) => Ok(vec![if *b { YES } else { NO }]),
@@ -1199,6 +1255,9 @@ impl BvSolver {
                             let bits = res?;
                             let sort = sorts.get(name).cloned().unwrap_or(Sort::BitVec(bits.len() as u32));
                             self.vars.insert(name.clone(), (sort, bits.clone()));
+                            if self.active_guard.is_some() {
+                                self.delta_def_vars.push(name.clone());
+                            }
                             return Ok(bits);
                         }
                     }
@@ -1271,8 +1330,8 @@ impl BvSolver {
                             }
                         }
                     }
-                    if let (Ok(arr_a), Ok(arr_b)) = (self.encode_array(&args[0], sorts), self.encode_array(&args[1], sorts)) {
-                        return Ok(vec![self.array_eq(&arr_a, &arr_b)?]);
+                    if let Some(res) = self.try_encode_array_eq(args, sorts) {
+                        return res;
                     }
                     if args.len() == 2 && self.should_push_ite(&args[0], &args[1]) {
                         return Ok(vec![self.encode_eq_ite(&args[0], &args[1], sorts, 0)?]);
@@ -1286,10 +1345,8 @@ impl BvSolver {
                     Ok(vec![self.all(eqs)])
                 }
                 "distinct" if args.len() >= 2 => {
-                    if args.len() == 2 {
-                        if let (Ok(arr_a), Ok(arr_b)) = (self.encode_array(&args[0], sorts), self.encode_array(&args[1], sorts)) {
-                            return Ok(vec![self.array_eq(&arr_a, &arr_b)? ^ 1]);
-                        }
+                    if let Some(res) = self.try_encode_array_distinct(args, sorts) {
+                        return res;
                     }
                     let mut encoded = Vec::with_capacity(args.len());
                     for a in args {

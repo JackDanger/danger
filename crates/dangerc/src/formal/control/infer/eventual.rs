@@ -519,9 +519,26 @@ impl Search<'_, '_> {
             .iter()
             .enumerate()
             .any(|(set, shape)| system.fair[set] && !system.idle[set] && shape.symbolic);
+        let has_symbolic_idle = system
+            .world
+            .procs
+            .iter()
+            .enumerate()
+            .any(|(set, shape)| system.idle[set] && shape.symbolic);
         let mut quiet_parts = Vec::new();
+        let mut idle_started_parts = Vec::new();
         for other in 0..system.state.slots.len() {
             let other_set = system.state.slots[other].set;
+            if system.idle[other_set] {
+                for (at, loc) in system.locations[other_set].iter().enumerate() {
+                    if loc.text == "start" {
+                        let at_bv = self.terms.bv(16, at as u64);
+                        let pc_at = self.terms.eq(system.state.slots[other].pc, at_bv);
+                        let at_start = self.terms.and(&[system.state.slots[other].exists, pc_at]);
+                        idle_started_parts.push(self.terms.not(at_start));
+                    }
+                }
+            }
             if !system.fair[other_set] || system.idle[other_set] {
                 continue;
             }
@@ -529,6 +546,8 @@ impl Search<'_, '_> {
                 let loc = &system.locations[other_set][s.from];
                 let en = if let Some((_, timeout)) = loc.receive() {
                     self.receive_may_step(other, timeout)
+                } else if s.waits_unseen {
+                    self.terms.bool(true)
                 } else if self.terms.constants(&[s.enabled]).iter().all(|t| mine.contains(t)) {
                     s.enabled
                 } else {
@@ -545,9 +564,14 @@ impl Search<'_, '_> {
             }
         }
         let all_fair_quiet = self.terms.and(&quiet_parts);
+        let all_idle_started = self.terms.and(&idle_started_parts);
         let mut out = Vec::new();
         for slot in 0..system.state.slots.len() {
             let set = system.state.slots[slot].set;
+            if !system.idle[set] && has_symbolic_idle {
+                out.push(self.terms.bool(false));
+                continue;
+            }
             let mut any = Vec::new();
             for stop in system.stops.iter().filter(|s| s.slot == slot) {
                 let location = &system.locations[set][stop.from];
@@ -568,12 +592,16 @@ impl Search<'_, '_> {
                     let mut parts: Vec<T> = stop.here.iter().copied().chain([ready]).collect();
                     if is_idle_tick {
                         parts.push(all_fair_quiet);
+                    } else if !system.idle[set] && !idle_started_parts.is_empty() {
+                        parts.push(all_idle_started);
                     }
                     any.push(self.terms.and(&parts));
                 } else if self.terms.constants(&[stop.enabled]).iter().all(|t| mine.contains(t)) {
                     let mut parts: Vec<T> = stop.here.iter().copied().chain([stop.enabled]).collect();
                     if is_idle_tick {
                         parts.push(all_fair_quiet);
+                    } else if !system.idle[set] && !idle_started_parts.is_empty() {
+                        parts.push(all_idle_started);
                     }
                     any.push(self.terms.and(&parts));
                 }
@@ -1801,7 +1829,7 @@ impl Search<'_, '_> {
         let system = self.system;
         let mut ch = Vec::new();
         for (r, rs) in system.state.slots.iter().enumerate() {
-            if system.world.procs[rs.set].symbolic || !system.fair[rs.set] {
+            if system.world.procs[rs.set].symbolic || !system.fair[rs.set] || system.idle[rs.set] {
                 continue;
             }
             for (f, fam) in system.world.mail.families.iter().enumerate() {
@@ -2486,7 +2514,7 @@ impl Search<'_, '_> {
             .enumerate()
             .filter_map(|(n, rh)| {
                 let r_set = slots[rh.receiver].set;
-                if !system.fair[r_set] || !system.world.mail.families[rh.family].signed {
+                if !system.fair[r_set] || system.idle[r_set] || !system.world.mail.families[rh.family].signed {
                     return None;
                 }
                 let zero_pcs: Vec<u64> = rh.return_ranks.iter().filter(|&(_, &r)| r == 0).map(|(&pc, _)| pc).collect();

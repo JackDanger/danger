@@ -59,8 +59,9 @@ fn settled(program: &mut Program) -> Result<()> {
     for proc in &mut program.procs {
         let within_dormant = proc.dormant;
         let owner = proc.name.clone();
-        let mut walk = Walk { params: &params, started: &mut started, read: &mut read, dormant: &dormant, owner: &owner, within_dormant, gated: &mut gated, indexed: proc.index.is_some() };
-        walk.stmts(&mut proc.body, Some(true), false)?;
+        let has_goto = has_goto(&proc.body);
+        let mut walk = Walk { params: &params, started: &mut started, read: &mut read, dormant: &dormant, owner: &owner, within_dormant, has_goto, gated: &mut gated, indexed: proc.index.is_some() };
+        walk.stmts(&mut proc.body, Some(true), false, false)?;
     }
     for proc in &mut program.procs {
         if !proc.dormant {
@@ -143,6 +144,7 @@ struct Walk<'w> {
     dormant: &'w BTreeSet<String>,
     owner: &'w str,
     within_dormant: bool,
+    has_goto: bool,
     gated: &'w mut BTreeMap<String, String>,
     /// The owner is a set, each member of which runs the `start`.
     indexed: bool,
@@ -150,15 +152,19 @@ struct Walk<'w> {
 
 impl Walk<'_> {
     /// `reached` is whether the statements run at the params' values (`None`: it depends on the state).
-    fn stmts(&mut self, stmts: &mut Vec<Stmt>, reached: Option<bool>, looped: bool) -> Result<()> {
-        for s in stmts.iter_mut() {
-            self.stmt(s, reached, looped)?;
+    /// Returns whether control definitely falls through (`Some(true)`), never falls through (`Some(false)`),
+    /// or may fall through depending on the state (`None`).
+    fn stmts(&mut self, stmts: &mut Vec<Stmt>, reached: Option<bool>, looped: bool, has_later_start_outer: bool) -> Result<Option<bool>> {
+        let mut cur = reached;
+        for i in 0..stmts.len() {
+            let later_start = has_later_start_outer || starts(&stmts[i + 1..]);
+            cur = self.stmt(&mut stmts[i], cur, looped, later_start)?;
         }
         stmts.retain(|s| !matches!(s.kind, StmtKind::Block(ref b) if b.is_empty() && s.source == "start"));
-        Ok(())
+        Ok(cur)
     }
 
-    fn stmt(&mut self, s: &mut Stmt, reached: Option<bool>, looped: bool) -> Result<()> {
+    fn stmt(&mut self, s: &mut Stmt, reached: Option<bool>, looped: bool, later_start: bool) -> Result<Option<bool>> {
         let line = s.line;
         match &mut s.kind {
             StmtKind::Start { proc, member } => {
@@ -190,28 +196,99 @@ impl Walk<'_> {
                 }
                 s.source = if reached == Some(true) { site(proc) } else { "start".into() };
                 s.kind = StmtKind::Block(Vec::new());
+                Ok(reached)
+            }
+            StmtKind::Return | StmtKind::Break | StmtKind::Continue | StmtKind::Goto(_) => Ok(Some(false)),
+            StmtKind::Label(_) => {
+                if reached == Some(false) && self.has_goto {
+                    Ok(None)
+                } else {
+                    Ok(reached)
+                }
+            }
+            StmtKind::Rust(toks) => {
+                if reached == Some(true) && toks.iter().any(|t| matches!(t.text.as_str(), "return" | "break" | "continue")) {
+                    Ok(None)
+                } else {
+                    Ok(reached)
+                }
             }
             StmtKind::If { cond, then, otherwise } => {
-                let known = if starts(then) || otherwise.as_ref().is_some_and(|o| starts(o)) { self.decide(cond) } else { None };
+                let needs_decide = starts(then)
+                    || otherwise.as_ref().is_some_and(|o| starts(o))
+                    || (later_start && (may_exit_early(then) || otherwise.as_ref().is_some_and(|o| may_exit_early(o))));
+                let known = if needs_decide { self.decide(cond) } else { None };
                 let (yes, no) = match (reached, known) {
                     (Some(false), _) => (Some(false), Some(false)),
                     (Some(true), Some(c)) => (Some(c), Some(!c)),
                     _ => (None, None),
                 };
-                self.stmts(then, yes, looped)?;
-                if let Some(o) = otherwise {
-                    self.stmts(o, no, looped)?;
+                let yes_out = self.stmts(then, yes, looped, later_start)?;
+                let no_out = match otherwise {
+                    Some(o) => self.stmts(o, no, looped, later_start)?,
+                    None => no,
+                };
+                Ok(match (reached, known) {
+                    (Some(false), _) => Some(false),
+                    (Some(true), Some(true)) => yes_out,
+                    (Some(true), Some(false)) => no_out,
+                    _ if yes_out == Some(false) && no_out == Some(false) => Some(false),
+                    (Some(true), None) if yes_out == Some(true) && no_out == Some(true) => Some(true),
+                    _ => None,
+                })
+            }
+            StmtKind::Block(body) | StmtKind::Lock { body, .. } => self.stmts(body, reached, looped, later_start),
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
+                let inner = if reached == Some(false) { Some(false) } else { None };
+                self.stmts(body, inner, true, later_start)?;
+                if reached == Some(true) && may_return_or_goto(body) {
+                    Ok(None)
+                } else {
+                    Ok(reached)
                 }
             }
-            StmtKind::Block(body) | StmtKind::Lock { body, .. } => self.stmts(body, reached, looped)?,
-            StmtKind::While { body, .. } | StmtKind::Loop { body } | StmtKind::For { body, .. } => self.stmts(body, reached, true)?,
-            _ => {
+            StmtKind::Loop { body } => {
+                self.stmts(body, reached, true, later_start)?;
+                Ok(if reached == Some(false) {
+                    Some(false)
+                } else if has_break_in_loop(body) {
+                    None
+                } else {
+                    Some(false)
+                })
+            }
+            StmtKind::Match { .. } | StmtKind::Receive { .. } => {
+                let inner = if reached == Some(false) { Some(false) } else { None };
+                let mut all_never = true;
+                let mut any_exit = false;
                 for child in s.children_mut() {
-                    self.stmts(child, None, looped)?;
+                    if may_exit_early(child) {
+                        any_exit = true;
+                    }
+                    if self.stmts(child, inner, looped, later_start)? != Some(false) {
+                        all_never = false;
+                    }
                 }
+                Ok(if reached == Some(false) || all_never {
+                    Some(false)
+                } else if reached == Some(true) && any_exit {
+                    None
+                } else {
+                    reached
+                })
+            }
+            _ => {
+                let inner = if reached == Some(false) { Some(false) } else { None };
+                let mut any_exit = false;
+                for child in s.children_mut() {
+                    if may_exit_early(child) {
+                        any_exit = true;
+                    }
+                    self.stmts(child, inner, looped, later_start)?;
+                }
+                Ok(if reached == Some(true) && any_exit { None } else { reached })
             }
         }
-        Ok(())
     }
 
     /// The value of a condition over params and literals, and the params it reads.
@@ -228,6 +305,36 @@ impl Walk<'_> {
 
 fn starts(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| matches!(s.kind, StmtKind::Start { .. }) || s.children().iter().any(|c| starts(c)))
+}
+
+fn has_goto(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| matches!(s.kind, StmtKind::Goto(_)) || s.children().iter().any(|c| has_goto(c)))
+}
+
+fn may_exit_early(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Return | StmtKind::Break | StmtKind::Continue | StmtKind::Goto(_) => true,
+        StmtKind::Loop { body } => !has_break_in_loop(body) || may_return_or_goto(body),
+        StmtKind::Rust(toks) => toks.iter().any(|t| matches!(t.text.as_str(), "return" | "break" | "continue")),
+        _ => s.children().iter().any(|c| may_exit_early(c)),
+    })
+}
+
+fn may_return_or_goto(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Return | StmtKind::Goto(_) => true,
+        StmtKind::Rust(toks) => toks.iter().any(|t| t.text == "return"),
+        _ => s.children().iter().any(|c| may_return_or_goto(c)),
+    })
+}
+
+fn has_break_in_loop(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Break => true,
+        StmtKind::While { .. } | StmtKind::Loop { .. } | StmtKind::For { .. } => false,
+        StmtKind::Rust(toks) => toks.iter().any(|t| t.text == "break"),
+        _ => s.children().iter().any(|c| has_break_in_loop(c)),
+    })
 }
 
 /// A condition of params, integer and boolean literals, `!`, comparisons, `&&`, `||` and brackets.
