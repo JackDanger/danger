@@ -13,19 +13,7 @@ use std::time::{Duration, Instant};
 
 /// Few states, each slow to find, so the check runs for many minutes and prints nothing for most
 /// of them: nothing but the lifeline would stop its checker.
-const SLOW: &str = r#"
-param STEPS: u64 = 100;
-model { STEPS = 100; }
-shared a: u64 = 0;
-shared b: u64 = 0;
-shared c: u64 = 0;
-
-proc p1 { for i in 0..STEPS { let x = load a; std::thread::sleep(std::time::Duration::from_millis(3)); store a = (x * 31 + i) % 1_000_003; } }
-proc p2 { for i in 0..STEPS { let x = load b; std::thread::sleep(std::time::Duration::from_millis(3)); store b = (x * 31 + i) % 1_000_003; } }
-proc p3 { for i in 0..STEPS { let x = load c; std::thread::sleep(std::time::Duration::from_millis(3)); store c = (x * 31 + i) % 1_000_003; } }
-
-expect [] => pass;
-"#;
+const SLOW: &str = include_str!("support/slow.dg");
 
 /// A slow model. All who check it at once share the optimized checker, which takes long to build.
 struct Project(PathBuf);
