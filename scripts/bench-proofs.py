@@ -81,9 +81,6 @@ def main():
     rounds = max(1, args.rounds)
     danger = shutil.which(args.danger) or args.danger
 
-    if shutil.which("z3") is None:
-        sys.exit("z3 is not on PATH; the proof benchmark needs it")
-
     root = Path(__file__).resolve().parent.parent
     models = [Path(m) for m in args.models]
     if not models:

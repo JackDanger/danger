@@ -38,10 +38,8 @@ needs clang-19 and lld-19 (`apt install clang-19 lld-19`).
 
 `danger prove` and `--prove` run Danger's built-in pure-`.dg` SMT solver
 (`z3_dg`) in the `danger` process itself: live RUP, Farkas and EUF with model
-self-checking, no external Z3 binary, no download and no pinned tarball. The
-package-z3 release lane that used to stage a pinned z3 for
-`aarch64-unknown-linux-gnu` is gone; a fresh AArch64 host that 404s on z3 is
-the sign of a `danger` older than that change. Check the solver the binary
+self-checking, no external Z3 binary and no download. If `danger` tries to
+download z3, it is too old: update it. Check the solver the binary
 carries with `danger doctor` (the Prover row says z3_dg when it is the
 built-in one) and prove a small model to see it answer on this host alone:
 

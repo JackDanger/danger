@@ -562,7 +562,7 @@ fn main() -> ExitCode {
         gates::run(all)
     } else if verdict::asked(&all) {
         verdict::run(all)
-    } else if all.first().map(String::as_str) == Some("z3") {
+    } else if all.first().map(String::as_str) == Some("z3") && !all.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         formal::control::solver::z3_dg::cli_main(&all[1..]).map(|()| ExitCode::SUCCESS)
     } else if std::env::args().nth(1).is_some_and(|command| command == interpret::CHECK) {
         let rest: Vec<String> = std::env::args().skip(2).collect();
@@ -2737,7 +2737,7 @@ mod verified_codegen {
              Use a standalone Rust file with contracts on every function.\n\
              FILE.o.tv/ holds the per-function .tvcert files and proofs.\n\
              Replay with mir-llvm replay-codegen FILE.o.\n\
-             Requires a local Rattle toolchain, LLVM, Z3 and AnTT."
+             Requires a local Rattle toolchain, LLVM and AnTT."
         );
     }
 

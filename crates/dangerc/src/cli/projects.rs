@@ -165,7 +165,7 @@ pub(super) fn rattle_run() -> &'static str {
 }
 
 const MODEL_TEMPLATE: &str = "\
-// A single reusable slot. The producer waits for acknowledgement before reuse.
+// A single reusable slot. The producer waits until the consumer has emptied it.
 param ITEMS: u64 = 200_000;
 model { ITEMS = 2; }
 variant publish_early;
@@ -173,11 +173,8 @@ shared ready: bool = false;
 shared slot: u64 = 0;
 
 proc producer {
-    for i in 1..ITEMS + 1 {
-        loop {
-            let full = load ready;
-            if !full { break; }
-        }
+    for i in 0..ITEMS {
+        let _ = load ready until |full| !full;
         if publish_early { store ready = true; }
         store slot = i;
         if !publish_early { store ready = true; }
@@ -185,22 +182,24 @@ proc producer {
 }
 
 proc consumer {
-    let mut sum: u64 = 0;
-    for i in 1..ITEMS + 1 {
-        loop {
-            let full = load ready;
-            if full { break; }
-        }
+    let mut received: u64 = 0;
+    while received < ITEMS {
+        let _ = load ready until |full| full;
         let value = load slot;
-        aux { assert!(value == i, \"expected {i}, received {value}\"); }
-        sum += value;
+        aux { assert!(value == received, \"expected {received}, received {value}\"); }
         store ready = false;
+        received += 1;
     }
-    log!(\"sum {sum}\");
+    log!(\"received {received}\");
 }
 
+invariant everything_arrives: !consumer[0].done() || consumer[0].received == ITEMS;
+// A full slot holds the item that the consumer wants next.
+invariant slot_is_next: !ready || slot == consumer[0].received;
+property handoff_ends: eventually consumer[0].done();
+
 expect [] => pass;
-expect [publish_early] => assertion;
+expect [publish_early] => violates slot_is_next;
 ";
 
 fn valid_model_name(name: &str) -> bool {
@@ -254,6 +253,12 @@ fn create_model(cmd: &str, options: &[OsString]) -> Result<(), String> {
             "invalid model name `{raw}`: use ASCII letters, digits, and underscores (starting with a letter or `_`)"
         ));
     }
+    if !dir.is_dir() {
+        return Err(format!(
+            "`{}` is not a folder: to create {stem}.dg there, make the folder first; for a model of another name, write `danger {cmd} --model NAME`",
+            dir.display()
+        ));
+    }
     let in_go_module = go_mode || (dir.join("go.mod").is_file() && !dir.join("Cargo.toml").is_file());
     let file = if !in_go_module && (dir.join("Cargo.toml").is_file() || dir.join("src").is_dir()) {
         let src = dir.join("src");
@@ -273,7 +278,9 @@ fn create_model(cmd: &str, options: &[OsString]) -> Result<(), String> {
         );
     } else {
         eprintln!(
-            "Created {}\n\nCheck this model locally (no Rattle required):\n  danger test {}\n  danger check {} --variant publish_early",
+            "Created {}\n\nCheck this model locally (no Rattle required):\n  danger test {}\n  danger check {} --variant publish_early\n  danger audit {}\n  danger prove {}",
+            file.display(),
+            file.display(),
             file.display(),
             file.display(),
             file.display()

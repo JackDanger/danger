@@ -112,6 +112,7 @@ fn every_help_page_works_without_a_project_or_toolchain() {
         "example",
         "doctor",
         "completions",
+        "z3",
     ] {
         let help = stdout(
             p.cmd()
@@ -4262,4 +4263,72 @@ invariant sum: count == 2 || !(worker[0].done() && worker[1].done());
         String::from_utf8_lossy(&refused.stderr)
     );
     assert!(combined.contains("--no-liveness"), "{combined}");
+}
+
+fn finished(p: &Project, args: &[&str]) -> (Option<i32>, String) {
+    let out = p.run(args);
+    (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// `danger new --model` tells its user to run each of these.
+#[test]
+fn a_new_model_passes_every_command_that_danger_names_next() {
+    let p = Project::new("new-model");
+    let (code, said) = finished(&p, &["new", "--model", "ring"]);
+    assert_eq!(code, Some(0), "{said}");
+    for command in ["test", "audit", "prove"] {
+        assert!(said.contains(&format!("danger {command} ./ring.dg")), "{said}");
+    }
+    for args in [&["test", "ring.dg"][..], &["check", "ring.dg"], &["audit", "ring.dg"], &["prove", "ring.dg"], &["check", "ring.dg", "--prove"]] {
+        let (code, text) = finished(&p, args);
+        assert_eq!(code, Some(0), "{args:?}: {text}");
+    }
+    let (code, text) = finished(&p, &["check", "ring.dg", "--variant", "publish_early"]);
+    assert!(code == Some(1) && text.contains("INVARIANT VIOLATED: `slot_is_next`"), "{text}");
+    let (code, text) = finished(&p, &["new", "other", "--model", "handoff"]);
+    assert!(code == Some(4) && text.contains("`handoff` is not a folder"), "{text}");
+}
+
+#[test]
+fn a_transition_is_not_counted_as_a_refinement() {
+    let p = Project::new("counted");
+    p.file("steps.dg", "shared n: u64 = 0; proc p { store n = 1; } transition grows: old(n) <= n;");
+    let (code, text) = finished(&p, &["check", "steps.dg"]);
+    assert!(code == Some(0) && text.contains("grows") && !text.contains("1 refinement"), "{text}");
+}
+
+#[test]
+fn a_run_without_a_spec_names_the_claims_it_did_not_try() {
+    let p = Project::new("untried");
+    let spec = "spec Counter { var n: u64 = 0; action bump() when n < 3 { n = n + 1; } invariant small: n <= 3; }";
+    p.file("alone.dg", spec);
+    p.file("beside.dg", &format!("shared n: u64 = 0; proc p {{ store n = 1; }} {spec}"));
+    for args in [&["check", "alone.dg", "--prove"][..], &["check", "beside.dg"], &["check", "beside.dg", "--prove"], &["check", "beside.dg", "--prove", "--brief"]] {
+        let (code, text) = finished(&p, args);
+        assert!(code == Some(0) && text.contains("`small` is a claim of `spec Counter`, which this run did not try"), "{args:?}: {text}");
+    }
+    let (code, text) = finished(&p, &["check", "beside.dg", "--spec", "Counter", "--prove"]);
+    assert!(code == Some(0) && text.contains("small") && !text.contains("did not try"), "{text}");
+}
+
+#[test]
+fn a_missing_solver_is_named_with_its_flag() {
+    let p = Project::new("no-solver");
+    p.file("query.smt2", "(set-logic QF_UF) (declare-const p Bool) (assert p) (assert (not p)) (check-sat)");
+    let said = error(p.run(&["certificate", "query.smt2", "--export", "no-such-solver"]));
+    assert!(said.contains("--export no-such-solver"), "{said}");
+}
+
+#[test]
+fn help_names_one_default_compiler_and_no_solver_to_install() {
+    let p = Project::new("defaults");
+    let build = stdout(p.run(&["help", "build"]));
+    assert!(build.contains("Cargo package          llvm") && !build.contains("(default for") && !build.contains("(default)   "), "{build}");
+    for page in ["build", "check", "audit", "lock", "prove"] {
+        let text = stdout(p.run(&["help", page]));
+        assert!(!text.to_lowercase().contains("z3"), "{page}: {text}");
+    }
+    assert!(stdout(p.run(&["--help"])).contains("  z3  "));
+    p.file("query.smt2", "(assert true) (check-sat)");
+    assert_eq!(stdout(p.run(&["z3", "query.smt2"])), "sat\n");
 }

@@ -50,6 +50,7 @@ Verify and CI
   digest          Print the semantic digest of a .dg file, which comments do not change
   lock            Pin workspace models and .proof files in danger.lock.json (--check in CI)
   certificate     Export or replay a Boolean Alethe or RUP proof
+  z3              Run the built-in SMT solver on an SMT-LIB file
   verify-receipt  Check digests and replay embedded certificates
   validate-arm64  Check a linked AArch64 binary's atomics, barriers and W^X after linking
   validate-win64  Check a linked Windows x86-64 PE32+ binary's ABI, shadow space and W^X
@@ -109,7 +110,7 @@ it and the break does not.
                      of these functions at a time instead, and report each
                      mutant that no claim kills (--only PREFIX, --limit N,
                      --jobs N, --no-explore)
-  --suggest          Emit Z3-verified `#[ensures(...)]` strengthening clauses
+  --suggest          Emit proved `#[ensures(...)]` strengthening clauses
                      that rule out any `cheat_accepted` trivial bodies
   --refuse FILE      Persist rejected cheat bodies to FILE (JSON) and fail if
                      any previously refused cheat is still accepted
@@ -145,8 +146,8 @@ a saved proof. With --check it means every saved proof.
   --spec NAME      Prove the invariants of `spec NAME` by induction over its
                    actions. A file with specs and no process proves its only one
   --cases          Prove a spec case by case, as `split on` in an action asks.
-                   A case that z3 gives up on is split by the words its branches test
-  --no-split       With --cases, leave the cases that z3 gives up on unsplit
+                   A case that the solver gives up on is split by the words its branches test
+  --no-split       With --cases, leave the cases that the solver gives up on unsplit
   --only CLAIM     Prove only this claim, or a built-in one such as panic.
                    The file's other claims are still assumed at both ends of
                    every step: the flag limits what is reported, not what is
@@ -165,7 +166,7 @@ a saved proof. With --check it means every saved proof.
                    and the expect's variants: a bug variant must stay unproved
   --verdict        Print one object with the verdict, and exit with its own code:
                    0 pass, 1 violated, 2 incomplete, 3 refused, 4 invalid,
-                   5 gave up (z3 answered unknown), 6 spent the work limit
+                   5 gave up (the solver answered unknown), 6 spent the work limit
   --protect-specs REF
                    Fail if claims, lemmas, expects or accepts were weakened
                    or removed relative to git REF
@@ -201,24 +202,33 @@ Pass the project directory to include Cargo dependencies. A Rattle
 directory uses src/main.rt first, then src/lib.rt. Use --lib to select
 the library. Rattle library builds check the crate without linking.
 
+Default compiler
+  Cargo package          llvm. If Cargo.toml has [package.metadata.danger.rattle]
+                         and a Rattle toolchain is set up, native, and llvm
+                         with --release
+  Virtual workspace, -p or a flag only Cargo knows
+                         Cargo and rustc
+  .rs or .dg file        rustc
+  .rt file or directory  native, and native-o3 with --release
+  Go module or .go file  go
+
 Compilation modes
-  (default)              Fast incremental native dev build (~2 s) on Danger projects;
-                         explicitly request with `--fast` (alias: `danger fast`)
-  -r, --release          Super-optimized Danger MIR -> LLVM -O3 + ThinLTO shipping build
-                         (native on Apple Silicon macOS and Linux x86-64/ARM64)
-  --release --native     Self-contained native Danger -O3 build (no LLVM required)
+  -r, --release          Turn off overflow checks and debug assertions. It picks
+                         another compiler only where the list above says so
+      --fast             Use native, for quick incremental builds (alias:
+                         danger fast). A .dg file still builds with rustc
+      --native           Use native, or native-o3 with --release. Neither
+                         needs LLVM. A .dg file still builds with rustc
 
 Codegen backends  --codegen NAME  (alias: --backend NAME)
-  native      Fast incremental Danger dev compiler (legacy alias: `rattle`)
-  native-o3   Optimized Danger native compiler (legacy alias: `rattle-o3`)
-  llvm        Danger MIR through LLVM -O3 + ThinLTO (default for `--release`)
-  rustc       Local Rust compiler (default for plain Cargo projects without a Danger port)
-  go          Local Go compiler (default for go.mod and .go; compiles .dg via -overlay)
+  native      Rattle's development compiler (legacy alias: `rattle`)
+  native-o3   Rattle's optimizing compiler (legacy alias: `rattle-o3`)
+  llvm        Danger MIR through LLVM -O3 + ThinLTO
+  rustc       Your Cargo and rustc
+  go          Your Go compiler (a .dg file builds via -overlay)
 
-A bare danger build of one Cargo package uses llvm. A virtual workspace,
--p, or a flag only Cargo knows uses Cargo and rustc. If Cargo.toml has
-[package.metadata.danger.rattle], rattle, rattle-o3 and llvm use the
-port's features and local dependencies.
+With [package.metadata.danger.rattle] in Cargo.toml, native, native-o3
+and llvm use the port's features and local dependencies.
 
 A panic ends the program, with no unwinding. For catch_unwind and a
 thread's join to survive one as under Cargo, add this to Cargo.toml
@@ -277,7 +287,7 @@ Rattle and LLVM
       --verdict              Require a safety verdict (--lib checks crates)
       --trust-deps           With --verdict, allow unproved dependencies
       --unproved             Explicitly skip the safety proof
-      --prove                Prove each .dg invariant by Z3 induction first.
+      --prove                Prove each .dg invariant by induction first.
                              A release build may rely on what was proved.
   Local Rattle builds default to the host architecture. AArch64 needs a
   target-aware Rattle compiler and supports --unproved builds only.
@@ -343,8 +353,8 @@ Model options
   --arch MODEL      Execution-graph model for MP/SB checks (rc11, x86_64 or aarch64)
   --optimize        Show orderings preserving the checked graph property
   --strict          Fail the check on formal analysis warnings
-  --prove           Also prove claims by induction with Z3, for runs of
-                    every length. A search still covers what is not proved.
+  --prove           Also prove claims by induction, for runs of every
+                    length. A search still covers what is not proved.
   --spec NAME       Check a .dg specification on its own
   --only CLAIM      Judge only this declared claim (repeatable), besides
                     panics and deadlocks; the others are left out
@@ -540,7 +550,8 @@ pub(super) fn page(name: &str) -> Option<&'static str> {
 Usage: danger new [OPTIONS] PATH
 
   --rattle        Use Rattle instead of Cargo
-  --model [NAME]  Create a standalone .dg concurrency model (default: handoff)
+  --model [NAME]  Create NAME.dg, a standalone concurrency model (default:
+                  handoff). Name a folder after it to create it there
   --lib           Create a library (src/lib.rs or src/lib.rt)
   --bin           Create an application (src/main.rs or src/main.rt, default)
 
@@ -605,8 +616,21 @@ It records the reduced failure or the last walk when all are inconclusive.
 Use the same --fine, --model, --spec and --variant options for replay.",
         "replay" => "Check a trace that an adapter recorded against the model's functions and spec.\n\nUsage: danger replay FILE.dg --trace TRACE.jsonl [--write [OUT.jsonl]] [--spec S] [--project FN] [--model M] [--variant V].. [--json]\n\nEach line of TRACE is one JSON object, in the model's words (or concrete\nsnapshots when the file declares `project S(raw: Type) { .. }` or you pass\n`--project FN`, including explicit `concrete_before` / `concrete_after`):\n\n  {\"call\": \"ex_multi\", \"args\": [[1, 2], [0], 3], \"result\": [1, 2]}\n  {\"action\": \"answer\", \"args\": [2], \"before\": {\"sent\": 0}, \"after\": {\"sent\": 1}}\n\nA call runs a function of the program and compares `result`. An action of\nthe spec (--spec) first sets the variables `before` names, the others keep\ntheir values from the steps before (from the spec's first state), checks\nthat each argument is in its domain and the guard holds, runs it, and\ncompares the variables `after` names. An object compares only the fields it\nnames; a number may be written as a \"0x..\" string. A panic at a step is a\ndivergence too.\n\nWith --write, any step that omits `result` or `after` (or an unambiguous\neffect output) is filled in with what the model produced. Without a path,\n--write updates a single --trace file in place; pass --write OUT.jsonl to\nwrite to another path (or for multiple traces). Nothing is written if any\nstep diverges, panics or is invalid.\n\nIt exits 0 when every step agrees, 1 at the first that does not, naming the\nline, the step and the first word that differs, and 4 for a line it cannot\nread. The functions are compiled with rustc as `danger emit --functions`\nwrites them, every variant false unless --variant names it, and the params\nas the `model` block --model names sets them (the unnamed block without it),\nas `danger check` does. A counterexample of `danger check` with\nDANGER_TRACE_JSONL=PATH set is written to PATH in this form.\n\n  danger replay env.dg --trace port.jsonl\n  danger replay env.dg --trace calls.jsonl --write golden.jsonl\n  danger replay protocol.dg --spec Keeper --project snap_to_model --trace raw.jsonl --json",
         "digest" => "Print the digests of .dg files: one of what they say, one of their bytes.\n\nUsage: danger digest FILE.dg.. [--json]\n\nThe semantic digest is the SHA-256 of the file's tokens, with the items its\n`use` lines take from other files, so comments, blank lines and indentation\ndo not change it. Key gate results by it, so that a comment-only edit to a\npinned file keeps them; the second line of each file that `danger emit\n--functions` or `--records` writes carries it too.\n\n  danger digest protocol.dg\n\nPer claim: danger digest FILE.dg (--claim NAME.. | --claims) [--spec S]\n  [--model M] [--variant V].. [--prove] [--units] [--json] [-- OPTIONS]\n\nprints the digest of what a check (with --prove, a proof) of each claim can\nread: the claim, the spec's state, init and every action, the model's params\nand constraints, the variants, every item these name transitively, the\nOPTIONS of the run after --, and the danger binary. An edit to an item the\nclaim does not reach, to another claim or to a comment leaves it. --claims\nprints every claim and @run (the whole run). --units lists the slice.\n\nAfter `danger check FILE.dg .. --explorer local --record-calls SIDECAR` (or\n`danger prove FILE.dg .. --record-calls SIDECAR`):\n  danger digest --carry SIDECAR [FILE.dg] [--from OLD.dg] [--claim NAME]..\n  [--units] [--json]\nexits 0 when no function that run called, and nothing else in the\nclaims' slices, changed: the answer still stands. 1: run again. Branches\nthat the model's params, variants and dispatch words never take are left out.\n--from OLD.dg, the file the run read, carries a sidecar of an earlier Danger.\n\n  danger digest ne.dg --spec Engine --model merge0 --claims -- --max-states 2000000",
-        "lock" => "Generate or verify a tamper-evident workspace proof lockfile (danger.lock.json).\n\nUsage: danger lock [FOLDER] [--check | --embed] [--output FILE] [--json]\n\nScans FOLDER (default: .) for every .dg model, contracted .rs file, and .proof\nfile, recording each file's SHA-256 digest, paired .proof SHA-256, pinned Z3\nsolver version, static AnTT audit cleanliness (0 axioms / 0 proof holes), claim\ncount, and overall lock_sha256 under schema `danger-proof-lock/v1`.\n\n  --embed          Include checked Alethe certificates for offline replay.\n  --check          Verify an existing lockfile against the workspace without\n                   writing. Exits 0 if every file and lock_sha256 matches,\n                   or 2 listing exact drifted, missing, or added files.\n  --output FILE    Path to danger.lock.json (default: FOLDER/danger.lock.json)\n  --json           Print the lockfile or check result as JSON\n\n  danger lock examples\n  danger lock examples --check",
+        "lock" => "Generate or verify a tamper-evident workspace proof lockfile (danger.lock.json).\n\nUsage: danger lock [FOLDER] [--check | --embed] [--output FILE] [--json]\n\nScans FOLDER (default: .) for every .dg model, contracted .rs file, and .proof\nfile, recording each file's SHA-256 digest, paired .proof SHA-256, solver\nversion, static AnTT audit cleanliness (0 axioms / 0 proof holes), claim\ncount, and overall lock_sha256 under schema `danger-proof-lock/v1`.\n\n  --embed          Include checked Alethe certificates for offline replay.\n  --check          Verify an existing lockfile against the workspace without\n                   writing. Exits 0 if every file and lock_sha256 matches,\n                   or 2 listing exact drifted, missing, or added files.\n  --output FILE    Path to danger.lock.json (default: FOLDER/danger.lock.json)\n  --json           Print the lockfile or check result as JSON\n\n  danger lock examples\n  danger lock examples --check",
         "certificate" => "Usage: danger certificate FILE.smt2|FILE.rs [--export own|CVC5] [--receipt FILE]\n\nCheck FILE.alethe without a solver, or export it first.\nUse --export own for self-contained RUP certificates covering bitvector and\narray SMT obligations, or --export CVC5 for Boolean Alethe proofs. See docs/cli.md.",
+        "z3" => "Run Danger's built-in SMT solver on SMT-LIB 2 files.
+
+Usage: danger z3 FILE.smt2.. [-model] [rlimit=N]
+       danger z3 -in [-model] [rlimit=N]
+
+Prints the answer to each command in the files, such as sat, unsat or unknown.
+The solver is part of danger and has the option names of Microsoft's Z3.
+
+  -in         Read the script from stdin, as does a run with no file
+  -model      Print a model after a last answer of sat
+  rlimit=N    Stop each check after N units of work
+
+  danger z3 query.smt2",
         "verify-receipt" => "Usage: danger verify-receipt FILE [INPUT]\n\nCheck the self-digest and input digest, then replay any embedded Boolean Alethe\nor RUP certificate. Ordinary receipts have no embedded derivation. They do not\nauthenticate the producer.",
         "validate-arm64" => "Check a linked AArch64 executable (Mach-O or ELF64) after linking.\n\nUsage: danger validate-arm64 BINARY [OPTIONS]\n\nDecodes the executable text and fails on a relaxed read-modify-write, a trap\n(BRK, HLT), a system register other than TPIDR_EL0, an indirect BR without a\nlocal jump table, a writable executable segment, or an entry point outside the\ntext. AArch64 --verdict builds run the same checks.\n\n  --relink BINARY2          Require byte-identical text from a second link\n  --mir-expectations FILE   Compare each symbol with an LLVM IR (.ll) or JSON file\n  --strict-symbol SUBSTR    Forbid plain LDR/STR and erased barriers in these symbols\n  --expect-text-sha256 HEX  Require this digest of the executable text\n  --require-dmb-ish         Require at least one DMB ISH or DMB SY\n  --require-svc             Require at least one SVC\n  --weak                    Allow relaxed read-modify-writes\n  --allow-rattle-runtime    Allow checked freestanding Rattle runtime FPCR and abort BRK sites\n  --allow-traps             Allow BRK and HLT\n  --allow-indirect-br       Allow indirect BR without a jump table\n  --receipt FILE            Write a proof receipt\n  --json                    Print the result as JSON (danger-arm64-validate/v1)\n\n  danger validate-arm64 target/release/app --json",
         "validate-win64" => "Check a linked Windows x86-64 PE32+ executable after linking (proofs/src/Win64Model.antt).\n\nUsage: danger validate-win64 BINARY.exe [OPTIONS]\n\nParses PE32+ headers (IMAGE_FILE_MACHINE_AMD64, 0x020b) and executable `.text`,\nenforces W^X section characteristics and entry point inside `.text`, verifies\n32-byte Win64 shadow space and 16-byte stack alignment before every `call`,\nchecks balanced `push`/`pop` of Win64 non-volatile GPRs (rbx, rbp, rdi, rsi,\nr12..r15), counts `lock`-prefixed atomics and `mfence`, and forbids `ud2`/`int3`\ntraps unless --allow-traps is passed.\n\n  --allow-traps             Allow `ud2` and `int3` trap instructions\n  --require-mfence-or-lock  Require at least one `mfence` or `lock` atomic\n  --expect-text-sha256 HEX  Require this digest of the executable `.text`\n  --json                    Print the result as JSON (danger-win64-validate/v1)\n\n  danger validate-win64 target/release/app.exe --json",

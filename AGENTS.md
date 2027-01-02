@@ -13,7 +13,7 @@ Rattle (`.rt`) projects, and checks Go.
 ```sh
 danger help language                   # the whole language on one page, as a model that passes
 danger example                         # finished models to copy from: queues, locks, consensus
-danger new --model handoff             # a small model to edit: give it an `invariant` first
+danger new --model handoff             # a small model to edit, which passes the loop below
 ```
 
 Learn `.dg` concurrency syntax from `danger help language` and the examples, not from memory: models

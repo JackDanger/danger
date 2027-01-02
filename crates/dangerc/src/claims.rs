@@ -978,6 +978,8 @@ pub(crate) struct Report {
     spec: bool,
     /// The lemmas, which a search does not read.
     lemmas: Vec<String>,
+    /// Each specification that makes claims, with their names. Only a run with `--spec` tries them.
+    specs: Vec<(String, Vec<String>)>,
     /// The claims that this selection of variants does not make.
     off: BTreeSet<String>,
     /// Faults in how the model is written, each with its line, that break no claim by themselves.
@@ -999,6 +1001,8 @@ impl Report {
     pub(crate) fn of(program: &Program, file: &str, spec: Option<&str>, variants: &[String], default: bool) -> Self {
         let mut report = Report { file: file.to_owned(), default: default && spec.is_none(), spec: spec.is_some(), ..Report::default() };
         report.lemmas = program.lemmas.iter().map(|l| l.name.clone()).collect();
+        let claims = |s: &crate::ast::Spec| s.invariants.iter().map(|i| &i.name).chain(s.properties.iter().map(|p| &p.name)).cloned().collect::<Vec<_>>();
+        report.specs = program.specs.iter().map(|s| (s.name.clone(), claims(s))).filter(|(_, all)| !all.is_empty()).collect();
         if spec.is_none() {
             report.warnings = crate::apart::warnings(program);
         }
@@ -1295,12 +1299,22 @@ impl Report {
         out
     }
 
-    /// The lemmas that this run says nothing about.
+    /// The claims of the file that this run says nothing about: its lemmas, and those of its specs.
     fn unread(&self) -> Option<String> {
-        let lemmas: Vec<&str> = self.lemmas.iter().map(String::as_str).collect();
-        let (verb, one) = if lemmas.len() == 1 { ("is a lemma", "it") } else { ("are lemmas", "one") };
-        (!self.proving && !self.spec && !lemmas.is_empty())
-            .then(|| format!("{} {verb}, which only `danger prove` reads. To check {one}, write it as an `invariant`", listed(&lemmas)))
+        if self.spec {
+            return None;
+        }
+        let names = |all: &[String]| listed(&all.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut out = Vec::new();
+        if !self.proving && !self.lemmas.is_empty() {
+            let (verb, one) = if self.lemmas.len() == 1 { ("is a lemma", "it") } else { ("are lemmas", "one") };
+            out.push(format!("{} {verb}, which only `danger prove` reads. To check {one}, write it as an `invariant`", names(&self.lemmas)));
+        }
+        for (spec, claims) in &self.specs {
+            let (verb, them) = if claims.len() == 1 { ("is a claim", "it") } else { ("are claims", "them") };
+            out.push(format!("{} {verb} of `spec {spec}`, which this run did not try. To check {them}, add `--spec {spec}`", names(claims)));
+        }
+        (!out.is_empty()).then(|| out.join(". "))
     }
 
     /// `2 of 5 claims settled`, with the accepted ones, and those that wait only for another claim.

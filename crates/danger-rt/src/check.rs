@@ -2719,7 +2719,8 @@ impl<M: Model> Explorer<M> {
         self.asked_refinements = vec![Asked::All; self.refinements.len()];
         let named = |all: fn(usize) -> bool| (0..self.processes).filter(|&p| all(p)).map(M::process_name).collect::<Vec<_>>();
         let fair = self.liveness.is_some().then(|| [named(M::is_fair), named(M::is_strong)]);
-        let counts = [self.processes, self.invariants.len(), self.properties.len() + self.persistence.len(), self.refinements.len()];
+        let refinements = self.refinements.iter().filter(|r| r.claim() == Kind::Refinement).count();
+        let counts = [self.processes, self.invariants.len(), self.properties.len() + self.persistence.len(), refinements];
         let groups: Vec<_> =
             self.symmetry.groups.iter().map(|g| (M::process_name(g.start), M::process_name(g.end - 1), g.len())).collect();
         words::opening(&self.name, counts, fair, &groups);

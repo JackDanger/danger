@@ -546,7 +546,7 @@ fn export(cvc5: &OsString, text: &str) -> Result<String, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("--export {}: cannot run it: {e}", cvc5.display()))?;
     let mut stdin = child.stdin.take().unwrap();
     let result = writeln!(stdin, "{text}\n(get-proof)");
     drop(stdin);

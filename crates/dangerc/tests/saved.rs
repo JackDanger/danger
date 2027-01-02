@@ -313,6 +313,8 @@ fn a_second_solver_has_to_agree_with_every_step() {
     let (code, text) = says("unknown");
     assert!(code == 2 && text.contains("does not confirm") && text.contains("it answers unknown"), "{text}");
     fs::remove_file(&other).unwrap();
+    let (code, text) = dir.run("prove", &["--check", "--solver", other.to_str().unwrap()]);
+    assert!(code == 4 && text.contains(&format!("--solver {}", other.display())), "{text}");
     let (code, text) = dir.run("prove", &["--solver", "cvc5"]);
     assert!(code == 4 && text.contains("goes with --check"), "{text}");
 }
