@@ -790,6 +790,10 @@ impl<'w> Eval<'w> {
         }
         let before = (self.state.clone(), self.scopes.clone(), self.stop, self.skip, self.returned, self.assumed, self.value.clone());
         let out = self.under(cond, exact, run)?;
+        let jumps = (self.stop, self.skip, self.returned, self.assumed) == (before.2, before.3, before.4, before.5);
+        if jumps && self.state == before.0 && self.scopes == before.1 && self.value == before.6 {
+            return Ok(out);
+        }
         let after = (
             std::mem::replace(&mut self.state, before.0),
             std::mem::replace(&mut self.scopes, before.1),
@@ -5485,6 +5489,8 @@ impl<'w> Eval<'w> {
                 let span = self.terms.bin("bvsub", hi_t, lo_t);
                 let at_end = self.terms.bin("bvadd", at, span);
                 let inside = self.terms.cmp("bvule", at_end, len);
+                let onward = self.terms.cmp("bvule", at, at_end);
+                let inside = self.terms.and(&[onward, inside]);
                 self.require(inside, line);
                 let placed = self.terms.bound("placed", Sort::Scalar(Scalar::Bv(64)));
                 let here = self.terms.bin("bvsub", placed, at);

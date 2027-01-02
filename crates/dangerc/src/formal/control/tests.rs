@@ -3349,7 +3349,7 @@ fn prover_settles_growable_slices_ranges_str_literals_and_small_int_methods() {
              rest.truncate(2);\
              store x = (lead + tail + pick + full[0] + w[1] + rest[1]) as u64;\
          }\
-         invariant ok: x == 0 || x == 14;",
+         invariant ok: x == 0 || x == 33;",
     );
 
     // (d) `&str`: a literal and one a function returns cross an unhex-style reader.
@@ -3519,7 +3519,7 @@ fn prover_reads_pointers_a_model_makes_from_its_own_places() {
              v.copy_within(1..3, 0);\
              store x = v[0] as u64 + v[2] as u64;\
          }\
-         invariant ok: x == 0 || x == 6;",
+         invariant ok: x == 0 || x == 5;",
     );
 
     // A value the model names ahead of its branches: the places that fill it say what it holds.

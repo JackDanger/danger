@@ -1879,10 +1879,13 @@ impl<'p, 'o> Machine<'p, 'o> {
                         _ => self.holds(&f, vec![v])?.then_some(Value::Bool(true)),
                     };
                     if let Some(found) = found {
+                        // The iterator goes on from there if it has a name.
+                        *self.at_mut(&p)? = Value::Iter(Box::new(iter));
                         return Ok(found);
                     }
                     k += 1;
                 }
+                *self.at_mut(&p)? = Value::Iter(Box::new(iter));
                 return Ok(match name {
                     "all" => Value::Bool(true),
                     "any" => Value::Bool(false),

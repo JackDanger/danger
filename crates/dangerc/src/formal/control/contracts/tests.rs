@@ -1141,8 +1141,9 @@ fn overflowing_methods_prove_low_and_flag_and_refute_false_claims() {
         assert!(matches!(&entry.verdict, ContractVerdict::Broken { kind: "ensures", counterexample, .. } if !counterexample.is_empty()), "{bad}: {:?}", entry.verdict);
     }
     let facts = crate::formal::control::elide::emit_proof_facts(&prog, &report);
-    assert!(facts.contains("no_overflow ov_u64_add") && facts.contains("unreachable_trap ov_u64_add"), "{facts}");
-    assert!(facts.contains("no_overflow ov_i64_mul") && facts.contains("unreachable_trap ov_i64_mul"), "{facts}");
+    // What wraps on purpose is not said to be free of overflow.
+    assert!(!facts.contains("no_overflow ov_u64_add") && facts.contains("unreachable_trap ov_u64_add"), "{facts}");
+    assert!(!facts.contains("no_overflow ov_i64_mul") && facts.contains("unreachable_trap ov_i64_mul"), "{facts}");
 }
 
 #[test]
