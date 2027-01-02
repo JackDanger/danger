@@ -449,6 +449,23 @@ fn a_proof_by_cases_proves_that_no_step_panics_or_overflows() {
     assert!(!alone.contains("`overflow`"), "--only leaves overflows out: {alone}");
 }
 
+/// A claim that overflows is no reason to leave the state out of a proof.
+#[test]
+fn a_proof_by_cases_assumes_no_overflow_of_a_claim_away() {
+    let jump = "    var x: u8 = 0;\n    action jump() when x == 0 { x = 100; }\n";
+    let hidden = Dir::new("over-hidden", &format!("spec S {{\n{jump}    invariant never: x != 100;\n    invariant c: x + 200 >= 1;\n}}\n"));
+    let text = hidden.prove(&["--cases"], 1);
+    assert!(text.contains("invariant `never` is broken: a run reaches"), "the overflow in `c` hides no state from `never`: {text}");
+    assert!(!text.contains("`c`: proved") && !text.contains("no step overflows"), "{text}");
+    let alone = Dir::new("over-claim", &format!("spec S {{\n{jump}    invariant c: x + 200 > 150;\n}}\n"));
+    let text = alone.prove(&["--cases"], 2);
+    assert!(text.contains("invariant `c` is not proved") && text.contains("overflows here"), "{text}");
+    let each = Dir::new("over-each", "spec S {\n    var m: [u8; 3] = [0; 3];\n    action jump() when m[1] == 0 { m[1] = 100; }\n    invariant c: (0..3).all(|i| m[i] + 200 > 20);\n}\n");
+    assert!(each.prove(&["--cases"], 2).contains("invariant `c` is not proved"));
+    let fine = Dir::new("over-fine", "spec S {\n    var m: [u64; 3] = [0; 3];\n    var w: [u64; 3] = [0; 3];\n    action up(i: u64 in 0..3) when m[i as usize] + w[i as usize] < 9 { m[i as usize] += 1; }\n    action on(i: u64 in 0..3) when m[i as usize] + w[i as usize] < 9 { w[i as usize] += 1; }\n    invariant c: (0..3).all(|i| m[i] + w[i] <= 9);\n}\n");
+    assert!(fine.prove(&["--cases"], 0).contains("`overflow`: no step overflows"));
+}
+
 #[test]
 fn saturating_and_wrapping_arithmetic_needs_no_guard() {
     let model = "shared x: u8 = 250;\nshared y: i8 = 120;\nproc p { let v: u8 = load x; store x = v.saturating_add(10); let w: i8 = load y; store y = w.saturating_add(10).saturating_sub(1); let z: u8 = load x; store x = z.wrapping_add(10); }\ninvariant capped: x == 250 || x == 255 || x == 9;\ninvariant icapped: y == 120 || y == 126;\n";

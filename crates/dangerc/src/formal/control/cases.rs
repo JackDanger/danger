@@ -9,6 +9,8 @@
 //! where the claims hold, keeps each split word inside its domain. Without that the cases would not
 //! be all of the action's steps, so a cover that fails leaves every claim unproved.
 //!
+//! A claim holds in a state only if reading it there neither panics nor overflows.
+//!
 //! What fails is shown as a counterexample to induction: the state before, the case that steps,
 //! and what the step changes. It is not known to be reachable; it names a fact the claims lack.
 
@@ -74,7 +76,7 @@ pub(crate) struct Cti {
     pub step: String,
     pub before: Vec<(String, u64)>,
     pub changed: Vec<(String, u64, u64)>,
-    /// The step's arithmetic overflows and wraps in this state.
+    /// The arithmetic of the step, or of a claim after it, overflows and wraps.
     pub wraps: bool,
     /// The claims this proof did not assume that would keep the step from breaking it, each with
     /// why it was not assumed.
@@ -103,7 +105,7 @@ impl Cti {
         };
         let before = listed(self.before.iter().map(|(n, v)| format!("{n} = {v}")).collect());
         let changed = listed(self.changed.iter().map(|(n, a, b)| format!("{n}: {a} -> {b}")).collect());
-        let wraps = if self.wraps { format!("\n{indent}its arithmetic overflows here, which a lemma that bounds the words it computes with rules out") } else { String::new() };
+        let wraps = if self.wraps { format!("\n{indent}arithmetic of the step or of a claim overflows here, which a lemma that bounds the words it computes with rules out") } else { String::new() };
         let rescued: String = self
             .rescued
             .iter()
@@ -169,6 +171,16 @@ struct Answers {
     largest: Option<(String, u32, usize)>,
 }
 
+/// That `goal` is true in the state `on` and that reading it there overflows nowhere, with the places
+/// where it may.
+fn sound(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>), goal: &Goal<'_>) -> Result<(T, Vec<T>), String> {
+    let c = infer::claim(system, terms, on, goal, Reading::Claim(Vec::new()), Overflow::Wraps, (&Keys::new(), &[])).map_err(|r| r.what)?;
+    let over: Vec<T> = c.overflows.iter().chain(&c.spared).map(|s| s.when).collect();
+    let mut all = vec![c.holds];
+    all.extend(over.iter().map(|when| terms.not(*when)));
+    Ok((terms.and(&all), over))
+}
+
 /// Proves the claims of `program` with the variants `selected` on by the cases of `plan`, and that no
 /// step panics, and with `overflows` that none overflows either.
 pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &str, overflows: bool) -> Result<Outcome, String> {
@@ -198,8 +210,8 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
             given.push(terms.not(site.when));
         }
         for (g, goal) in goals.iter().enumerate() {
-            let c = infer::claim(&system, &mut terms, (&system.init, None), goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
-            match refuted(&mut z3, &terms, &given, c.holds)? {
+            let (holds, _) = sound(&system, &mut terms, (&system.init, None), goal)?;
+            match refuted(&mut z3, &terms, &given, holds)? {
                 Verdict::Unsat => {}
                 Verdict::Sat => fates[g] = Some(Fate::Initial("it does not hold at the start".into())),
                 Verdict::Unknown => fates[g] = Some(Fate::Initial("z3 gave up on it at the start".into())),
@@ -703,10 +715,11 @@ fn build_batch(
         given.push(terms.not(site.when));
     }
     let mut wanted: Vec<(Want, T)> = Vec::new();
+    let mut read_over: Vec<T> = Vec::new();
     for (g, goal) in goals.iter().enumerate().filter(|(g, _)| alive[*g]) {
-        let c = infer::claim(&system, &mut terms, (&t.next, Some(&system.state)), goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).ok()?;
-        given.extend(c.overflows.iter().map(|s| terms.not(s.when)));
-        wanted.push((Want::Claim(g), c.holds));
+        let (holds, over) = sound(&system, &mut terms, (&t.next, Some(&system.state)), goal).ok()?;
+        read_over.extend(over);
+        wanted.push((Want::Claim(g), holds));
     }
     let panics: Vec<T> = t.sites.iter().filter(|s| s.kind == Kind::Panic).map(|s| s.when).collect();
     if !panics.is_empty() && check_panics {
@@ -727,7 +740,8 @@ fn build_batch(
     let every = terms.and(&all);
     let before = shown(&system, &mut terms, &system.state, spec);
     let mut after = shown(&system, &mut terms, &t.next, spec);
-    let overflow = terms.or(&overflows);
+    read_over.extend(&overflows);
+    let overflow = terms.or(&read_over);
     after.push((OVERFLOWS.to_owned(), overflow));
     let unassumed = unassumed(&system, &mut terms, &system.state, goals, alive).ok()?;
     let mut conds = Vec::with_capacity(batch.cases.len());
@@ -996,12 +1010,13 @@ fn case(
             );
         }
         let mut wanted: Vec<(Want, T)> = Vec::new();
+        let mut read_over: Vec<T> = Vec::new();
         // A claim with enough counterexamples already fails this round: the next asks again.
         let wanted_goal = |g: usize| alive[g] && found[g].load(Ordering::Relaxed) < CTIS;
         for (g, goal) in goals.iter().enumerate().filter(|(g, _)| wanted_goal(*g)) {
-            let c = infer::claim(&system, &mut terms, (&t.next, Some(&system.state)), goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
-            given.extend(c.overflows.iter().map(|s| terms.not(s.when)));
-            wanted.push((Want::Claim(g), c.holds));
+            let (holds, over) = sound(&system, &mut terms, (&t.next, Some(&system.state)), goal)?;
+            read_over.extend(over);
+            wanted.push((Want::Claim(g), holds));
         }
         let panics: Vec<T> = t.sites.iter().filter(|s| s.kind == Kind::Panic).map(|s| s.when).collect();
         if !panics.is_empty() && panicked.load(Ordering::Relaxed) < CTIS {
@@ -1038,7 +1053,8 @@ fn case(
         }
         let before = shown(&system, &mut terms, &system.state, spec);
         let mut after = shown(&system, &mut terms, &t.next, spec);
-        let overflow = terms.or(&overflows);
+        read_over.extend(&overflows);
+        let overflow = terms.or(&read_over);
         after.push((OVERFLOWS.to_owned(), overflow));
         let words: Vec<(String, T)> = before.iter().chain(&after).cloned().collect();
         let mut others: Option<Vec<(String, Left, Vec<T>)>> = None;
