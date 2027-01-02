@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-verdict.sh [-O3 | --llvm [--target x86_64|aarch64] [--target-cpu NAME] [--machine acquire-release|weak]] [--lib] [--crate-name NAME] [--edition YEAR] [--crate-dir DIR] [--release] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
+usage="usage: rattle-verdict.sh [-O3 | --llvm [--target x86_64|aarch64] [--target-cpu NAME] [--machine acquire-release|weak]] [--lib] [--crate-name NAME] [--edition YEAR] [--crate-dir DIR] [--release] [--panic-unwind] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
 
 Proves a single-file Danger native program safe with the Rattle fork, on the build host, and
 writes the executable that the verdict compiles. A failed proof fails the script. The steps are
@@ -45,13 +45,14 @@ its own. The script reruns itself as \`DANGER_LIMIT 10m bash ...\`: each example
   DANGER_LIMIT    a command that runs the rest of its arguments within the time limit its first
                   gives, and within whatever memory limit the host sets (default timeout)"
 
-arguments=("$@") level=() llvm='' check='' edition=2021 crate_name='' crate_dir='' target=x86_64 target_cpu='' machine=acquire-release
+arguments=("$@") level=() llvm='' check='' edition=2021 crate_name='' crate_dir='' target=x86_64 target_cpu='' machine=acquire-release unwinds=''
 options_in=() positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     -O3) level=(-O3); shift ;;
     --llvm) llvm=1; shift ;;
     --lib) check=1; shift ;;
+    --panic-unwind) unwinds=1; shift ;;
     --crate-name) crate_name=$2; shift 2 ;;
     --edition)
       case ${2:-} in
@@ -77,6 +78,7 @@ if [[ -n $check ]]; then
   [[ -z $target_cpu ]] || { echo "--lib does not generate machine code. Omit --target-cpu." >&2; exit 2; }
   [[ -z $crate_dir || -d $crate_dir ]] || { echo "No crate directory at $crate_dir." >&2; exit 2; }
 fi
+[ -z "$llvm" ] || [ -z "$unwinds" ] || { echo "--panic-unwind verdicts are supported on Rattle native backends (omit --llvm, or pass --unproved)" >&2; exit 2; }
 [ -z "$llvm" ] || [ ${#level[@]} -eq 0 ] || { echo "$usage" >&2; exit 2; }
 [ -n "$llvm" ] || [ -z "$target_cpu" ] || { echo "$usage" >&2; exit 2; }
 [ -n "$llvm" ] || [ "$machine" = acquire-release ] || { echo "--machine weak requires --llvm" >&2; exit 2; }
@@ -113,6 +115,7 @@ name=${crate_name:-$(basename "$source_file")}
 name=${name%.*}
 default_kit=current
 [[ " ${options_in[*]} " == *" release "* ]] && default_kit=current-release
+[ -z "$unwinds" ] || default_kit=$default_kit-unwind
 fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
 kit=${RATTLE_PROOFS:-${RATTLE_PROOFS_ROOT:-$fork_root/proofs}/$default_kit}
 [ -s "$kit/linux_logic.list" ] || { echo "No matching proof kit at $kit. Set RATTLE_PROOFS to a prepared kit on the build host. Use --unproved only if you want to skip the safety proof." >&2; exit 1; }
@@ -121,6 +124,7 @@ rattle=$kit/rattle
 crates=(core os access global alloc heap std)
 
 options=()
+[ -z "$unwinds" ] || options+=(--panic unwind)
 if [[ $target == aarch64 && $("$rattle" --help 2>&1 || true) == *"--target TARGET"* ]]; then
   if [[ -z $llvm && $(uname -s) == Darwin ]]; then
     options+=(--target arm64-macos)
@@ -230,7 +234,7 @@ if [ "$core_only_kit" -eq 1 ]; then
     --output "$work/$name.rtm" "${interfaces[@]}" "$source_file"
   arm64_target=aarch64-linux
   [ "$(uname -s)" != Darwin ] || arm64_target=arm64-macos
-  in_kit arm64-link --crate-name "$name" --target "$arm64_target" "${level[@]}" --unproved \
+  in_kit arm64-link --crate-name "$name" --target "$arm64_target" "${level[@]}" ${unwinds:+--panic unwind} --unproved \
     --output "$work/verdict" "$kit/library/core/core.rtm" "$work/$name.rtm"
 else
   in_kit verdict --crate-name "$name" "${options[@]}" --output "$work/verdict" --threads 12 \

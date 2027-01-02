@@ -595,18 +595,20 @@ fn deferred_checks_are_labeled_and_explain_how_to_run_them() {
     );
 }
 
-/// Its native source is generated, so the refusal has to survive that step.
 #[test]
-fn a_model_that_asks_for_unwinding_is_refused_where_a_panic_aborts() {
+fn a_model_that_asks_for_unwinding_is_accepted_on_rattle_and_refused_for_llvm_verdicts() {
     let p = Project::new("asks_to_unwind");
     p.file(
         "caught.dg",
         "#![panic(unwind)]\nshared x: u8 = 0;\nproc p { let caught: bool = std::panic::catch_unwind(|| panic!(\"on purpose\")).is_err(); if caught { store x = 1; } }\n",
     );
     for backend in ["rattle", "rattle-o3"] {
-        let said = error(p.run(&["build", "caught.dg", "--backend", backend, "--unproved"]));
-        assert!(said.contains("asks for unwinding") && said.contains("Use --backend llvm"), "{said}");
+        let out = p.run(&["build", "caught.dg", "--backend", backend, "--unproved"]);
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!said.contains("asks for unwinding"), "{backend}: {said}");
     }
+    let said = error(p.run(&["build", "caught.dg", "--backend", "llvm", "--verdict"]));
+    assert!(said.contains("asks for unwinding") && said.contains("--unproved"), "{said}");
 }
 
 #[test]

@@ -321,7 +321,7 @@ impl Quick<'_> {
             None
         })?;
         let target = crate::backend::Target::host();
-        let (_key, stdlib_specs) = crate::daemon::ensure_stdlib_built(&tc, target, true).ok().or_else(|| {
+        let (_key, stdlib_specs) = crate::daemon::ensure_stdlib_built(&tc, target, true, false).ok().or_else(|| {
             if dbg { eprintln!("quick::rattle: stdlib not built"); }
             None
         })?;
@@ -679,7 +679,7 @@ fn rattle_runtime(tc: &crate::backend::LocalToolchain, source: &Path, shared: &P
     if rti.is_file() {
         return Some(rti);
     }
-    let (key, _) = crate::daemon::ensure_stdlib_built(tc, crate::backend::Target::host(), true).ok()?;
+    let (key, _) = crate::daemon::ensure_stdlib_built(tc, crate::backend::Target::host(), true, false).ok()?;
     let stdlib = tc.mir_cache.join("stdlib-built").join(key);
     let mut flags: Vec<std::ffi::OsString> = vec![
         "--library-crates".into(),

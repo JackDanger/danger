@@ -132,6 +132,18 @@ fn prepare(
     ))
 }
 
+fn prepare_unwinds(prepared: &Prepared) -> bool {
+    let Ok(tsv) = fs::read_to_string(prepared.dir.join("crates.tsv")) else {
+        return false;
+    };
+    tsv.lines().any(|line| {
+        line.split('\t').nth(1).is_some_and(|rel| {
+            fs::read_to_string(prepared.dir.join(rel))
+                .is_ok_and(|text| super::panic::has_attribute(&text))
+        })
+    })
+}
+
 fn validate(inv: &Invocation) -> Result<(), String> {
     for variant in &inv.variants {
         backend::validate_feature_name("variant", variant)?;
@@ -194,10 +206,28 @@ pub(crate) fn build(
         let host = backend::BuildHost::choose()?;
         if let Some(tc) = host.local_toolchain() {
             let program = units.last().ok_or("no Rattle crate declared")?.name.clone();
+            let mut unwinds = fs::read_to_string(build.source)
+                .is_ok_and(|text| super::panic::has_attribute(&text));
+            for unit in &units {
+                let file = if unit.root == project && build.source.ends_with("src/main.rt") {
+                    "src/main.rt"
+                } else {
+                    "src/lib.rt"
+                };
+                if fs::read_to_string(unit.root.join(file))
+                    .is_ok_and(|text| super::panic::has_attribute(&text))
+                {
+                    unwinds = true;
+                }
+            }
             let (stdlib_key, stdlib_specs) =
-                crate::daemon::ensure_stdlib_built(&tc, build.target, build.release)?;
+                crate::daemon::ensure_stdlib_built(&tc, build.target, build.release, unwinds)?;
             let mut user_specs = Vec::with_capacity(units.len());
             let mut extra_options = Vec::new();
+            if unwinds {
+                extra_options.push("--panic".to_string());
+                extra_options.push("unwind".to_string());
+            }
             for unit in &units {
                 let file = if unit.root == project && build.source.ends_with("src/main.rt") {
                     "src/main.rt"
@@ -227,7 +257,7 @@ pub(crate) fn build(
                 .canonicalize()
                 .unwrap_or_else(|_| build.source.to_path_buf());
             let mut key_mat = format!(
-                "rattle-proj-v1\n{}\n{}\n{}\n{}\n",
+                "rattle-proj-v1\n{}\n{}\n{}\n{unwinds}\n{}\n",
                 canonical.display(),
                 build.target.name(),
                 build.release,
@@ -293,7 +323,12 @@ pub(crate) fn build(
         output: None,
         selection: Default::default(),
     };
-    let remote = on_build_host(host, &prepared, &request, super::panic::Panics::Abort, None)?;
+    let panics = if prepare_unwinds(&prepared) {
+        super::panic::Panics::UnwindMarked
+    } else {
+        super::panic::Panics::Abort
+    };
+    let remote = on_build_host(host, &prepared, &request, panics, None)?;
     if inv.on_host {
         return remote.execute(&inv.passthrough);
     }

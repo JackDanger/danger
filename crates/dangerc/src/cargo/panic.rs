@@ -198,7 +198,7 @@ fn warning(graph: &Graph, units: &[Unit]) -> Option<String> {
     }
     Some(format!(
         "danger: warning: a panic ends this whole program, and it has code that expects to survive one:\n{}\n\
-         To unwind as Cargo does, add this to Cargo.toml and build with the llvm back end:\n  {SETTING}\n\
+         To unwind as Cargo does, add this to Cargo.toml:\n  {SETTING}\n\
          To keep aborting without this warning, set panic = \"abort\" there.",
         places.join("\n")
     ))
@@ -229,19 +229,28 @@ pub(super) fn resolve(graph: &Graph, units: &[Unit], request: &Request) -> Resul
     if request.lib && panics == Panics::UnwindAll {
         return Ok(Panics::Abort);
     }
-    refuse(request.backend, request.verdict, request.lib, &source)?;
+    refuse(request.backend, request.verdict, request.lib, panics, &source)?;
     Ok(panics)
 }
 
-pub(crate) fn refuse(backend: Backend, verdict: bool, library: bool, source: &str) -> Result<(), String> {
-    if backend != Backend::Llvm {
+pub(crate) fn refuse(backend: Backend, verdict: bool, library: bool, panics: Panics, source: &str) -> Result<(), String> {
+    if !matches!(backend, Backend::Llvm | Backend::Rattle | Backend::RattleO3 | Backend::Rustc) {
         return Err(format!(
-            "this program asks for unwinding ({source}), and the {} back end always aborts on a panic. Use --backend llvm.",
+            "this program asks for unwinding ({source}), and the {} back end always aborts on a panic. Use --backend rattle, --backend rattle-o3, or --backend llvm.",
             backend.name()
         ));
     }
     if verdict {
-        return Err(format!("this program asks for unwinding ({source}), and a verdict covers only programs that abort on a panic. Pass --unproved."));
+        if panics == Panics::UnwindAll {
+            return Err(format!(
+                "this program asks for Rust-style unwinding ({source}), which uses `--unwind-as-rust` and cannot carry a verdict. Use `#![panic(unwind)]` for a strict-barrier verdict, or pass `--unproved`."
+            ));
+        }
+        if backend == Backend::Llvm {
+            return Err(format!(
+                "this program asks for unwinding ({source}), and `--verdict` with unwinding is supported on `--backend rattle` and `--backend rattle-o3`. Pass `--unproved` for LLVM."
+            ));
+        }
     }
     if library {
         return Err(format!("a library check compiles for abort ({source}). The program that links the library chooses unwinding."));
@@ -251,7 +260,8 @@ pub(crate) fn refuse(backend: Backend, verdict: bool, library: bool, source: &st
 
 #[cfg(test)]
 mod tests {
-    use super::{has_attribute, profile_aborts, setting, uses, Json, Setting};
+    use super::{has_attribute, profile_aborts, refuse, setting, uses, Json, Panics, Setting};
+    use crate::backend::Backend;
 
     fn found(text: &str) -> Vec<(usize, &'static str)> {
         uses(text).into_iter().map(|u| (u.line, u.what)).collect()
@@ -304,5 +314,19 @@ mod tests {
         assert!(profile_aborts(manifest, true));
         assert!(!profile_aborts(manifest, false));
         assert!(!profile_aborts("[dependencies]\npanic = \"abort\"\n", true));
+    }
+
+    #[test]
+    fn refuse_matrix_covers_backends_verdicts_and_modes() {
+        for backend in [Backend::Rattle, Backend::RattleO3, Backend::Llvm, Backend::Rustc] {
+            assert!(refuse(backend, false, false, Panics::UnwindMarked, "attr").is_ok());
+            assert!(refuse(backend, false, false, Panics::UnwindAll, "manifest").is_ok());
+            assert!(refuse(backend, false, true, Panics::UnwindMarked, "attr").is_err());
+            assert!(refuse(backend, true, false, Panics::UnwindAll, "manifest").is_err());
+        }
+        assert!(refuse(Backend::Rattle, true, false, Panics::UnwindMarked, "attr").is_ok());
+        assert!(refuse(Backend::RattleO3, true, false, Panics::UnwindMarked, "attr").is_ok());
+        assert!(refuse(Backend::Llvm, true, false, Panics::UnwindMarked, "attr").is_err());
+        assert!(refuse(Backend::Go, false, false, Panics::UnwindMarked, "attr").is_err());
     }
 }

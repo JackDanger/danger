@@ -1402,3 +1402,251 @@ fn cli_validate_arm64_allow_rattle_runtime_flag() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn build_sectionless_elf64_with_rodata(
+    rodata: &[u8],
+    ro_flags: u32,
+    text_words: &[u32],
+    text_flags: u32,
+) -> Vec<u8> {
+    let ro_off = 0x1000usize;
+    let ro_vaddr = 0x0u64;
+    let text_off = 0x2000usize;
+    let text_vaddr = 0x10000u64;
+    let text_len = text_words.len() * 4;
+    let total = text_off + text_len;
+    let mut buf = vec![0u8; total];
+    buf[0..4].copy_from_slice(&ELF_MAGIC);
+    buf[4] = ELFCLASS64;
+    buf[5] = ELFDATA2LSB;
+    buf[6] = 1;
+    buf[16..18].copy_from_slice(&2u16.to_le_bytes());
+    buf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[24..32].copy_from_slice(&text_vaddr.to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+    let mut ph0 = [0u8; 56];
+    ph0[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    ph0[4..8].copy_from_slice(&ro_flags.to_le_bytes());
+    ph0[8..16].copy_from_slice(&(0u64).to_le_bytes());
+    ph0[16..24].copy_from_slice(&ro_vaddr.to_le_bytes());
+    let ro_filesz = (ro_off + rodata.len()) as u64;
+    ph0[32..40].copy_from_slice(&ro_filesz.to_le_bytes());
+    ph0[40..48].copy_from_slice(&ro_filesz.to_le_bytes());
+    buf[64..120].copy_from_slice(&ph0);
+
+    let mut ph1 = [0u8; 56];
+    ph1[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    ph1[4..8].copy_from_slice(&text_flags.to_le_bytes());
+    ph1[8..16].copy_from_slice(&(text_off as u64).to_le_bytes());
+    ph1[16..24].copy_from_slice(&text_vaddr.to_le_bytes());
+    ph1[32..40].copy_from_slice(&(text_len as u64).to_le_bytes());
+    ph1[40..48].copy_from_slice(&(text_len as u64).to_le_bytes());
+    buf[120..176].copy_from_slice(&ph1);
+
+    buf[ro_off..ro_off + rodata.len()].copy_from_slice(rodata);
+    for (i, &w) in text_words.iter().enumerate() {
+        buf[text_off + i * 4..text_off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    buf
+}
+
+fn build_macho64_with_rodata(rodata: &[u8], text_words: &[u32]) -> Vec<u8> {
+    let ro_off = 0x1000usize;
+    let text_off = 0x2000usize;
+    let base = 0x1_0000_0000u64;
+    let text_len = text_words.len() * 4;
+    let total = text_off + text_len;
+    let mut buf = vec![0u8; total];
+    let sizeofcmds: u32 = 152 + 24;
+    buf[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+    buf[4..8].copy_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
+    buf[12..16].copy_from_slice(&2u32.to_le_bytes());
+    buf[16..20].copy_from_slice(&2u32.to_le_bytes());
+    buf[20..24].copy_from_slice(&sizeofcmds.to_le_bytes());
+
+    let mut seg = [0u8; 72];
+    seg[0..4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    seg[4..8].copy_from_slice(&152u32.to_le_bytes());
+    seg[8..14].copy_from_slice(b"__TEXT");
+    seg[24..32].copy_from_slice(&base.to_le_bytes());
+    seg[32..40].copy_from_slice(&(total as u64).to_le_bytes());
+    seg[40..48].copy_from_slice(&(0u64).to_le_bytes());
+    seg[48..56].copy_from_slice(&(total as u64).to_le_bytes());
+    seg[56..60].copy_from_slice(&5u32.to_le_bytes());
+    seg[60..64].copy_from_slice(&5u32.to_le_bytes());
+    seg[64..68].copy_from_slice(&1u32.to_le_bytes());
+    buf[32..104].copy_from_slice(&seg);
+
+    let mut sect = [0u8; 80];
+    sect[0..6].copy_from_slice(b"__text");
+    sect[16..22].copy_from_slice(b"__TEXT");
+    sect[32..40].copy_from_slice(&(base + text_off as u64).to_le_bytes());
+    sect[40..48].copy_from_slice(&(text_len as u64).to_le_bytes());
+    sect[48..52].copy_from_slice(&(text_off as u32).to_le_bytes());
+    buf[104..184].copy_from_slice(&sect);
+
+    buf[184..188].copy_from_slice(&LC_MAIN.to_le_bytes());
+    buf[188..192].copy_from_slice(&24u32.to_le_bytes());
+    buf[192..200].copy_from_slice(&(text_off as u64).to_le_bytes());
+
+    buf[ro_off..ro_off + rodata.len()].copy_from_slice(rodata);
+    for (i, &w) in text_words.iter().enumerate() {
+        buf[text_off + i * 4..text_off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    buf
+}
+
+fn rattle_unwind_text(table_off: u32) -> Vec<u32> {
+    let lo = table_off & 0xFFFF;
+    let hi = (table_off >> 16) & 0xFFFF;
+    let mut words = vec![
+        // lookup at word 0
+        0xD340_7C00, // uxtw x0, w0
+        0xD280_0009 | (lo << 5),
+        0xF2A0_0009 | (hi << 5),
+        0x8B09_0369, // add x9, x27, x9
+        0xB940_012A, // ldr w10, [x9]
+        0x9100_4129, // add x9, x9, #16
+        INSN_RET,
+        // phase2 at word 7
+        0xAA00_03F3, // mov x19, x0
+        0xF940_0260, // ldr x0, [x19]
+        0xCB1B_0000, // sub x0, x0, x27
+        encode_bl(-40), // bl word 0
+        0xB400_02A0, // cbz x0, abort
+        0xAA00_03F4, // mov x20, x0
+        0xB940_0A89, // ldr w9, [x20, #8]
+        0xD350_5D29, // ubfx x9, x9, #16, #8
+    ];
+    words.extend_from_slice(&PHASE2_TAKE_PAD);
+    words.push(INSN_RET);
+    words
+}
+
+fn encode_unwind_table(entries: &[(u32, u32, u32, u32)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + entries.len() * 16);
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for &(ret_off, pad_off, meta, res) in entries {
+        out.extend_from_slice(&ret_off.to_le_bytes());
+        out.extend_from_slice(&pad_off.to_le_bytes());
+        out.extend_from_slice(&meta.to_le_bytes());
+        out.extend_from_slice(&res.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn verifies_rattle_unwind_phase2_on_macho64_and_sectionless_elf64() {
+    let contract = OrderingContract::verified_rattle_arm64();
+    let elf_table = encode_unwind_table(&[(0x10004, 0x1001C, 1u32 << 16, 0)]);
+    let elf_words = rattle_unwind_text(0x1000);
+    let elf = build_sectionless_elf64_with_rodata(&elf_table, 0x4, &elf_words, PF_X | 0x4);
+    let report = validate_binary_bytes(&elf, &contract).expect("valid sectionless ELF64 unwind");
+    assert_eq!(report.format, BinaryFormat::Elf64);
+    assert!(report.wx_ok);
+
+    let macho_table = encode_unwind_table(&[(0x2004, 0x201C, 1u32 << 16, 0)]);
+    let macho_words = rattle_unwind_text(0x1000);
+    let macho = build_macho64_with_rodata(&macho_table, &macho_words);
+    let mreport = validate_binary_bytes(&macho, &contract).expect("valid Mach-O64 unwind");
+    assert_eq!(mreport.format, BinaryFormat::MachO64);
+    assert!(mreport.wx_ok);
+}
+
+#[test]
+fn rejects_tampered_rattle_unwind_phase2_tables_and_wx_sectionless_elf64() {
+    let contract = OrderingContract::verified_rattle_arm64();
+    let good_table = encode_unwind_table(&[(0x10004, 0x1001C, 2u32 << 16, 0)]);
+    let good_words = rattle_unwind_text(0x1000);
+
+    // Tampered take_pad (replace mov sp, x9 with nop)
+    let mut bad_pad = good_words.clone();
+    let pad_idx = bad_pad.len() - 3;
+    bad_pad[pad_idx] = INSN_NOP;
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&good_table, 0x4, &bad_pad, PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("unverified indirect branch"), "{err}");
+
+    // Unwind table placed in a writable segment
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&good_table, 0x4 | PF_W, &good_words, PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("missing or resides in a writable segment"), "{err}");
+
+    // Unsorted call_ret_off
+    let unsorted = encode_unwind_table(&[
+        (0x10008, 0x1001C, 2u32 << 16, 0),
+        (0x10004, 0x1001C, 2u32 << 16, 0),
+    ]);
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&unsorted, 0x4, &good_words, PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("not strictly sorted"), "{err}");
+
+    // Out-of-bounds pad_off
+    let oob_pad = encode_unwind_table(&[(0x10004, 0x90000, 2u32 << 16, 0)]);
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&oob_pad, 0x4, &good_words, PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("pad_off"), "{err}");
+
+    // Misaligned pad_off
+    let mis_pad = encode_unwind_table(&[(0x10004, 0x10002, 2u32 << 16, 0)]);
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&mis_pad, 0x4, &good_words, PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("pad_off"), "{err}");
+
+    // Invalid action byte (6)
+    let bad_action = encode_unwind_table(&[(0x10004, 0x1001C, 6u32 << 16, 0)]);
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&bad_action, 0x4, &good_words, PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("frame_meta"), "{err}");
+
+    // Missing pad_off on ACTION_CLEANUP (1)
+    let no_pad = encode_unwind_table(&[(0x10004, 0, 1u32 << 16, 0)]);
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&no_pad, 0x4, &good_words, PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("missing a landing pad"), "{err}");
+
+    // ACTION_RESUME (4) legitimately has pad_off == 0
+    let resume_ok = encode_unwind_table(&[(0x10004, 0, 4u32 << 16, 0)]);
+    assert!(validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&resume_ok, 0x4, &good_words, PF_X | 0x4),
+        &contract,
+    )
+    .is_ok());
+
+    // W^X violation on sectionless static ELF64
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&good_table, 0x4, &good_words, PF_W | PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("W^X violation"), "{err}");
+}

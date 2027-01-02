@@ -1044,7 +1044,8 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
         allow_native_links: !request.verdict
             && (request.backend == Backend::Llvm
                 || (request.backend == Backend::Rattle
-                    && request.target == backend::Target::X86_64)),
+                    && request.target == backend::Target::X86_64
+                    && panics == panic::Panics::Abort)),
         is_local_host: backend::BuildHost::is_local(),
     };
     let (prepared, stats) = prepare_units(&graph, &work, &units, &outputs, &crates, &prep)?;

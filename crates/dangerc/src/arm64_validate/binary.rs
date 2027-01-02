@@ -46,6 +46,12 @@ pub(super) struct TextSection {
 }
 
 #[derive(Clone, Debug)]
+pub(super) struct ReadOnlySegment {
+    pub(super) vaddr: u64,
+    pub(super) bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct SymbolRange {
     pub(super) name: String,
     pub(super) start: u64,
@@ -55,7 +61,9 @@ pub(super) struct SymbolRange {
 #[derive(Clone, Debug)]
 pub(super) struct ParsedBinary {
     pub(super) format: BinaryFormat,
+    pub(super) image_base: u64,
     pub(super) sections: Vec<TextSection>,
+    pub(super) ro_segments: Vec<ReadOnlySegment>,
     pub(super) symbols: Vec<SymbolRange>,
     pub(super) wx_violations: Vec<String>,
     pub(super) entry_point: Option<u64>,
@@ -120,6 +128,7 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
         return Err("Mach-O load commands extend past end of file".into());
     }
     let mut sections = Vec::new();
+    let mut ro_segments = Vec::new();
     let mut raw_syms: Vec<(u64, String)> = Vec::new();
     let mut wx_violations = Vec::new();
     let mut text_seg_base: Option<(u64, u64)> = None;
@@ -141,6 +150,7 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
             let segname_hdr = parse_fixed_name(&bytes[cursor + 8..cursor + 24]);
             let vmaddr = read_u64_le(bytes, cursor + 24)?;
             let fileoff = read_u64_le(bytes, cursor + 40)?;
+            let filesize = read_u64_le(bytes, cursor + 48)?;
             let maxprot = read_u32_le(bytes, cursor + 56)?;
             let initprot = read_u32_le(bytes, cursor + 60)?;
             let nsects = read_u32_le(bytes, cursor + 64)? as usize;
@@ -153,6 +163,20 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
                 wx_violations.push(format!(
                     "Mach-O W^X violation on segment `{segname_hdr}` (initprot={initprot:#x}, maxprot={maxprot:#x})"
                 ));
+            }
+            if filesize > 0
+                && (initprot & VM_PROT_WRITE) == 0
+                && (maxprot & VM_PROT_WRITE) == 0
+            {
+                if let (Ok(foff), Ok(fsize)) = (usize::try_from(fileoff), usize::try_from(filesize))
+                {
+                    if let Some(end) = foff.checked_add(fsize).filter(|&e| e <= bytes.len()) {
+                        ro_segments.push(ReadOnlySegment {
+                            vaddr: vmaddr,
+                            bytes: bytes[foff..end].to_vec(),
+                        });
+                    }
+                }
             }
 
             let mut sect_off = cursor + 72;
@@ -251,9 +275,14 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
             end,
         });
     }
+    let image_base = text_seg_base
+        .map(|(vmaddr, _)| vmaddr)
+        .unwrap_or(sections[0].vaddr);
     Ok(ParsedBinary {
         format: BinaryFormat::MachO64,
+        image_base,
         sections,
+        ro_segments,
         symbols,
         wx_violations,
         entry_point,
@@ -281,15 +310,11 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
     let e_phnum = read_u16_le(bytes, 56)? as usize;
     let e_shentsize = read_u16_le(bytes, 58)? as usize;
     let e_shnum = read_u16_le(bytes, 60)? as usize;
-    if e_shoff == 0 || e_shnum == 0 || e_shentsize < 64 {
-        return Err("ELF64 binary has no section header table".into());
-    }
-    let _sh_end = e_shoff
-        .checked_add(e_shentsize.saturating_mul(e_shnum))
-        .filter(|&e| e <= bytes.len())
-        .ok_or("ELF64 section header table extends past end of file")?;
 
     let mut wx_violations = Vec::new();
+    let mut ro_segments = Vec::new();
+    let mut pt_exec_sections = Vec::new();
+    let mut min_load_vaddr: Option<u64> = None;
     if e_phoff != 0 && e_phnum > 0 && e_phentsize >= 56 {
         if let Some(ph_end) = e_phoff.checked_add(e_phentsize.saturating_mul(e_phnum)) {
             if ph_end <= bytes.len() {
@@ -297,10 +322,39 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
                     let ph = e_phoff + p * e_phentsize;
                     let p_type = read_u32_le(bytes, ph)?;
                     let p_flags = read_u32_le(bytes, ph + 4)?;
-                    if p_type == PT_LOAD && (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
-                        wx_violations.push(format!(
-                            "ELF64 W^X violation on PT_LOAD[{p}] (p_flags={p_flags:#x})"
-                        ));
+                    if p_type == PT_LOAD {
+                        let p_offset = read_u64_le(bytes, ph + 8)?;
+                        let p_vaddr = read_u64_le(bytes, ph + 16)?;
+                        let p_filesz = read_u64_le(bytes, ph + 32)?;
+                        min_load_vaddr = Some(
+                            min_load_vaddr.map_or(p_vaddr, |cur| cur.min(p_vaddr)),
+                        );
+                        if (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
+                            wx_violations.push(format!(
+                                "ELF64 W^X violation on PT_LOAD[{p}] (p_flags={p_flags:#x})"
+                            ));
+                        }
+                        if p_filesz > 0 {
+                            if let (Ok(off), Ok(fsize)) =
+                                (usize::try_from(p_offset), usize::try_from(p_filesz))
+                            {
+                                if let Some(end) = off.checked_add(fsize).filter(|&e| e <= bytes.len())
+                                {
+                                    if (p_flags & PF_W) == 0 {
+                                        ro_segments.push(ReadOnlySegment {
+                                            vaddr: p_vaddr,
+                                            bytes: bytes[off..end].to_vec(),
+                                        });
+                                    }
+                                    if (p_flags & PF_X) != 0 {
+                                        pt_exec_sections.push(TextSection {
+                                            vaddr: p_vaddr,
+                                            bytes: bytes[off..end].to_vec(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -308,76 +362,90 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
     }
 
     let mut sections = Vec::new();
-    let mut exec_shndxs: Vec<u16> = Vec::new();
-    let mut symtabs: Vec<(usize, usize, usize, usize)> = Vec::new();
-    for i in 0..e_shnum {
-        let sh = e_shoff + i * e_shentsize;
-        let sh_type = read_u32_le(bytes, sh + 4)?;
-        let sh_flags = read_u64_le(bytes, sh + 8)?;
-        let sh_addr = read_u64_le(bytes, sh + 16)?;
-        let sh_offset = read_u64_le(bytes, sh + 24)? as usize;
-        let sh_size = read_u64_le(bytes, sh + 32)? as usize;
-        let sh_link = read_u32_le(bytes, sh + 40)? as usize;
-        let sh_entsize = read_u64_le(bytes, sh + 56)? as usize;
-
-        if (sh_flags & (SHF_WRITE | SHF_EXECINSTR)) == (SHF_WRITE | SHF_EXECINSTR) {
-            wx_violations.push(format!(
-                "ELF64 W^X violation on section #{i} at {sh_addr:#x} (SHF_WRITE | SHF_EXECINSTR)"
-            ));
-        }
-
-        if (sh_flags & SHF_EXECINSTR) != 0 && sh_size > 0 {
-            let end = sh_offset
-                .checked_add(sh_size)
-                .filter(|&e| e <= bytes.len())
-                .ok_or("ELF64 executable section extends past end of file")?;
-            if let Ok(idx) = u16::try_from(i) {
-                exec_shndxs.push(idx);
-            }
-            sections.push(TextSection {
-                vaddr: sh_addr,
-                bytes: bytes[sh_offset..end].to_vec(),
-            });
-        } else if sh_type == SHT_SYMTAB && sh_entsize >= 24 && sh_link < e_shnum {
-            symtabs.push((sh_offset, sh_size, sh_link, sh_entsize));
-        }
-    }
-
     let mut symbols = Vec::new();
-    for (sh_offset, sh_size, sh_link, sh_entsize) in symtabs {
-        let str_sh = e_shoff + sh_link * e_shentsize;
-        let str_off = read_u64_le(bytes, str_sh + 24)? as usize;
-        let str_size = read_u64_le(bytes, str_sh + 32)? as usize;
-        if let (Some(sym_end), Some(str_end)) = (
-            sh_offset.checked_add(sh_size),
-            str_off.checked_add(str_size),
-        ) {
-            if sym_end <= bytes.len() && str_end <= bytes.len() {
-                let strtab = &bytes[str_off..str_end];
-                let count = sh_size / sh_entsize;
-                for s in 0..count {
-                    let off = sh_offset + s * sh_entsize;
-                    let st_name = read_u32_le(bytes, off)? as usize;
-                    let st_shndx = read_u16_le(bytes, off + 6)?;
-                    let st_value = read_u64_le(bytes, off + 8)?;
-                    let st_size = read_u64_le(bytes, off + 16)?;
-                    if !exec_shndxs.contains(&st_shndx) {
-                        continue;
-                    }
-                    let name = read_cstr(strtab, st_name);
-                    if !name.is_empty() && st_size > 0 {
-                        symbols.push(SymbolRange {
-                            name,
-                            start: st_value,
-                            end: st_value.saturating_add(st_size),
-                        });
+    if e_shoff != 0 && e_shnum > 0 {
+        if e_shentsize < 64 {
+            return Err("ELF64 binary has invalid section header entry size".into());
+        }
+        let _sh_end = e_shoff
+            .checked_add(e_shentsize.saturating_mul(e_shnum))
+            .filter(|&e| e <= bytes.len())
+            .ok_or("ELF64 section header table extends past end of file")?;
+
+        let mut exec_shndxs: Vec<u16> = Vec::new();
+        let mut symtabs: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for i in 0..e_shnum {
+            let sh = e_shoff + i * e_shentsize;
+            let sh_type = read_u32_le(bytes, sh + 4)?;
+            let sh_flags = read_u64_le(bytes, sh + 8)?;
+            let sh_addr = read_u64_le(bytes, sh + 16)?;
+            let sh_offset = read_u64_le(bytes, sh + 24)? as usize;
+            let sh_size = read_u64_le(bytes, sh + 32)? as usize;
+            let sh_link = read_u32_le(bytes, sh + 40)? as usize;
+            let sh_entsize = read_u64_le(bytes, sh + 56)? as usize;
+
+            if (sh_flags & (SHF_WRITE | SHF_EXECINSTR)) == (SHF_WRITE | SHF_EXECINSTR) {
+                wx_violations.push(format!(
+                    "ELF64 W^X violation on section #{i} at {sh_addr:#x} (SHF_WRITE | SHF_EXECINSTR)"
+                ));
+            }
+
+            if (sh_flags & SHF_EXECINSTR) != 0 && sh_size > 0 {
+                let end = sh_offset
+                    .checked_add(sh_size)
+                    .filter(|&e| e <= bytes.len())
+                    .ok_or("ELF64 executable section extends past end of file")?;
+                if let Ok(idx) = u16::try_from(i) {
+                    exec_shndxs.push(idx);
+                }
+                sections.push(TextSection {
+                    vaddr: sh_addr,
+                    bytes: bytes[sh_offset..end].to_vec(),
+                });
+            } else if sh_type == SHT_SYMTAB && sh_entsize >= 24 && sh_link < e_shnum {
+                symtabs.push((sh_offset, sh_size, sh_link, sh_entsize));
+            }
+        }
+
+        for (sh_offset, sh_size, sh_link, sh_entsize) in symtabs {
+            let str_sh = e_shoff + sh_link * e_shentsize;
+            let str_off = read_u64_le(bytes, str_sh + 24)? as usize;
+            let str_size = read_u64_le(bytes, str_sh + 32)? as usize;
+            if let (Some(sym_end), Some(str_end)) = (
+                sh_offset.checked_add(sh_size),
+                str_off.checked_add(str_size),
+            ) {
+                if sym_end <= bytes.len() && str_end <= bytes.len() {
+                    let strtab = &bytes[str_off..str_end];
+                    let count = sh_size / sh_entsize;
+                    for s in 0..count {
+                        let off = sh_offset + s * sh_entsize;
+                        let st_name = read_u32_le(bytes, off)? as usize;
+                        let st_shndx = read_u16_le(bytes, off + 6)?;
+                        let st_value = read_u64_le(bytes, off + 8)?;
+                        let st_size = read_u64_le(bytes, off + 16)?;
+                        if !exec_shndxs.contains(&st_shndx) {
+                            continue;
+                        }
+                        let name = read_cstr(strtab, st_name);
+                        if !name.is_empty() && st_size > 0 {
+                            symbols.push(SymbolRange {
+                                name,
+                                start: st_value,
+                                end: st_value.saturating_add(st_size),
+                            });
+                        }
                     }
                 }
             }
         }
-    }
-    if sections.is_empty() {
-        return Err("ELF64 binary has no executable (.text) sections".into());
+        if sections.is_empty() {
+            return Err("ELF64 binary has no executable (.text) sections".into());
+        }
+    } else if !pt_exec_sections.is_empty() {
+        sections = pt_exec_sections;
+    } else {
+        return Err("ELF64 binary has no section header table or executable PT_LOAD segments".into());
     }
 
     let (entry_point, entry_violation) = if e_entry != 0 {
@@ -393,9 +461,12 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
         (None, None)
     };
 
+    let image_base = min_load_vaddr.unwrap_or(sections[0].vaddr);
     Ok(ParsedBinary {
         format: BinaryFormat::Elf64,
+        image_base,
         sections,
+        ro_segments,
         symbols,
         wx_violations,
         entry_point,

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: cargo-verdict.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--machine acquire-release|weak] [--trust-deps] [--check] DIR OUTPUT
+usage="usage: cargo-verdict.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--machine acquire-release|weak] [--panic-unwind] [--trust-deps] [--check] DIR OUTPUT
 
 Checks Cargo crates in dependency order with a matching Rattle proof kit.
   A successful binary build gets a whole-program verdict by default.
@@ -13,7 +13,7 @@ Checks Cargo crates in dependency order with a matching Rattle proof kit.
   RATTLE_PROOFS, RATTLE_PROOFS_ROOT, DANGER_FORK_ROOT, CLANG and MIR_LLVM
   select the proof kit and tools as in rattle-verdict.sh"
 
-backend= target=x86_64 release= target_cpu= machine=acquire-release trust_deps= check= positional=()
+backend= target=x86_64 release= target_cpu= machine=acquire-release trust_deps= check= unwinds= positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     --backend) backend=$2; shift 2 ;;
@@ -25,6 +25,8 @@ while [ $# -gt 0 ]; do
         acquire-release|weak) machine=$2; shift 2 ;;
         *) echo "--machine takes acquire-release or weak" >&2; exit 2 ;;
       esac ;;
+    --panic-unwind) unwinds=1; shift ;;
+    --panic-unwind-all) echo "--panic-unwind-all uses --unwind-as-rust and cannot carry a verdict; pass --unproved or use #![panic(unwind)]" >&2; exit 2 ;;
     --trust-deps) trust_deps=1; shift ;;
     --check) check=1; shift ;;
     -h|--help) echo "$usage"; exit 0 ;;
@@ -68,6 +70,10 @@ case $backend in
   rattle|rattle-o3|llvm) ;;
   *) echo "$usage" >&2; exit 2 ;;
 esac
+if [ -n "$unwinds" ] && [ "$backend" = llvm ]; then
+  echo "--panic-unwind verdicts are supported on --backend rattle and --backend rattle-o3 (pass --unproved for llvm)" >&2
+  exit 2
+fi
 case $target in
   x86_64|aarch64) ;;
   *) echo "no target $target" >&2; exit 2 ;;
@@ -75,6 +81,7 @@ esac
 
 default_kit=current
 [ -z "$release" ] || default_kit=current-release
+[ -z "$unwinds" ] || default_kit=$default_kit-unwind
 fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
 kit=${RATTLE_PROOFS:-${RATTLE_PROOFS_ROOT:-$fork_root/proofs}/$default_kit}
 [ -s "$kit/linux_logic.list" ] || {
@@ -122,6 +129,7 @@ while read -r root; do theorem_logic+=(--logic "$root"); done < "$kit/logic.list
 while read -r root; do verdict_logic+=(--logic "$root"); done < "$kit/linux_logic.list"
 
 options=()
+[ -z "$unwinds" ] || options+=(--panic unwind)
 if [[ $target == aarch64 && $("$rattle" --help 2>&1 || true) == *"--target TARGET"* ]]; then
   if [ "$backend" != llvm ] && [ "$(uname -s)" = Darwin ]; then
     options+=(--target arm64-macos)

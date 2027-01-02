@@ -1,8 +1,9 @@
 # Unwinding
 
-The MIR interpreter and the LLVM backend support unwinding for programs
-that ask for it. Other programs abort on panic without running destructors
-([syntax-v3.md](syntax-v3.md), S8).
+The MIR interpreter, the LLVM backend, and Rattle's native x86-64 and ARM64
+backends (`rattle`, `rattle-o3`, and `danger fast`) support unwinding for
+programs that ask for it. Other programs abort on panic without running
+destructors ([syntax-v3.md](syntax-v3.md), S8).
 
 ## Ask for unwinding
 
@@ -24,10 +25,17 @@ first lines. rustc refuses that attribute. In a Cargo package it covers
 only the crate that says it, and a panic that reaches another crate's
 frame aborts.
 
-- **Only the LLVM backend unwinds.** `rattle`, `rattle-o3` and `danger fast`
-  refuse a program with the setting. The model checker is not such a program:
-  `danger check` reports a fault of the model without unwinding, so Rattle
-  compiles the checker, `rattle-o3` included.
+- **All native backends unwind on x86-64 Linux, aarch64 Linux, and arm64
+  macOS.** `rattle` (`--baseline`, dev, and `--incremental`), `rattle-o3`,
+  `danger fast`, and `llvm` all unwind. Linking native C libraries with
+  unwinding (`--image` / `native-links.txt`) still uses `--backend llvm`.
+  The model checker needs no unwinding: `danger check` reports a fault of the
+  model without unwinding, so Rattle compiles the checker, `rattle-o3`
+  included.
+- **Verdicts cover strict `#![panic(unwind)]` on Rattle's native backends,**
+  backed by `proofs/src/NativeUnwind.antt` and strict barrier rules.
+  `panic = "unwind"` (`--unwind-as-rust`) and `--backend llvm --verdict`
+  remain unproved; pass `--unproved` for those.
 - **A program that links native libraries** unwinds with the C library's own
   unwinder, from `libgcc_s`. A panic that reaches an `extern "C"` function
   aborts, as in Rust.
@@ -137,11 +145,12 @@ the `.dg` program asks.
 - **How `danger build` sets it.** The manifest setting passes `--panic unwind` for the program and its
   library, and writes the attribute into every crate's staged root. The attribute alone passes
   the same option and leaves the other crates as barriers.
-- **Rattle's backends refuse `--panic unwind`.** The steps that write Rattle code (`build`,
-  `object`, `link`) refuse the option. The interpreter accepts it when the MIR and
-  its facts were built in the same mode. This follows principle 1 of syntax-v3: a backend that cannot run a program with
-  its meaning rejects it. `compiler/backend` is not touched.
-- **Barriers are decided by `mir-llvm` from the compiler's facts in the `.rtu` file** ("Where
+- **Rattle's native backends implement `--panic unwind`.** `build`, `object`,
+  `link`, `arm64-link`, and `verdict` accept `--panic unwind` on x86-64 Linux,
+  aarch64 Linux, and arm64 macOS. `verdict` enforces strict barriers (refusing
+  `--unwind-as-rust` and `--image`). Hosted x86-64 `--image` links with
+  `--panic unwind` fail closed and direct callers to `--backend llvm`.
+- **Barriers are decided by `mir-llvm` and Rattle's native backends from the compiler's facts in the `.unwind` file** ("Where
   barriers come from", section 2), never from MIR alone. The library is
   compiled once per setting, so an instance's key does not change.
 
@@ -1175,6 +1184,35 @@ implementation on bounded inputs.
 | U6 | `LazyLock` and `OnceLock` stay barriers. `Mutex<dyn Trait>` has no unwind form. Detached Rattle threads still abort. |
 | U9 | The explorer matches a tail's left movers by name |
 | U10 | `sort_by` unwinding, which waits on the footprint goal. The interpreter's linear check stops at 4,096 types, and `mir-llvm`'s has no limit. Tuples, and impls with a bound other than `Drop`, leak. The full footprint goal in `compiler/proving`, and the helper-return goal (the `guarded-pointer` rule stands in for it) |
+
+## Native Rattle backends
+
+Rattle's native x86-64 (`--baseline`, dev, `-O3`, and `--incremental`) and
+ARM64 (`aarch64-linux` ELF64 and `arm64-macos` Mach-O, including
+`Arm64Incremental` and `arm64-link`) backends emit self-contained two-phase
+unwinders with zero external libunwind or C runtime dependency:
+
+- **Compact sorted tables.** x86-64 embeds `RTUW0001` tables covering all four
+  frame layouts (`x64_baseline`, `x64_quick`, `x64_optimizing`,
+  `x64_optimizing_lowered`). ARM64 embeds `RT_UNWIND_TABLES` in read-only
+  memory with strictly ascending 4-byte-aligned `call_ret_off` entries and
+  frame-pointer unwinding restoring `X19..X25` and `D8..D15`. Unlisted sites
+  fail closed as barriers.
+- **Per-thread panic pool.** An 8-slot TLS panic pool holds active panics per
+  thread; overflow fails closed as a resource abort, and escaping panics from
+  cleanup tails abort at barrier sites.
+- **Tail-call barriers.** Calls that must preserve a barrier frame disable tail
+  calls so the barrier frame remains on the stack during phase-1 search.
+- **Formal proofs (`proofs/src/NativeUnwind.antt`).** Proves sorted lookup
+  agreement and unlisted-as-barrier fail-closed behavior, per-backend frame-step
+  soundness on x86-64 and ARM64, 8-slot TLS panic pool round-trip/nesting/overflow
+  and double-panic barrier abort, tail-call barrier soundness (with counterexample
+  for erasing a barrier), and strict-barrier verdict soundness (with counterexample
+  for `--unwind-as-rust`).
+- **Post-link validation.** `danger validate-arm64` checks sectionless static
+  ELF64 and Mach-O64 binaries, verifying the exact `emit_phase2` callee-saved
+  restore sequence, the `emit_lookup` loader, and that `RT_UNWIND_TABLES` resides
+  in a non-writable segment with sorted, aligned, bounded, valid entries.
 
 ## Open questions, by risk
 

@@ -219,8 +219,10 @@ A bare danger build of one Cargo package uses llvm. A virtual workspace,
 port's features and local dependencies.
 
 A panic ends the program, with no unwinding. For catch_unwind and a
-thread's join to survive one as under Cargo, add this to Cargo.toml and
-build with llvm. A standalone .rs file can say #![panic(unwind)].
+thread's join to survive one as under Cargo, add this to Cargo.toml
+(native, native-o3, and llvm all unwind; native C links use llvm).
+A standalone .rs/.rt/.dg file can say #![panic(unwind)], which also
+supports strict-barrier --verdict builds on native and native-o3.
   [package.metadata.danger]
   panic = \"unwind\"
 

@@ -2465,7 +2465,7 @@ mod verified_codegen {
         target: Target,
         user: &mut Command,
     ) -> Result<Vec<PathBuf>, String> {
-        let (key, specs) = daemon::ensure_stdlib_built(tc, target, true)?;
+        let (key, specs) = daemon::ensure_stdlib_built(tc, target, true, false)?;
         let mut interfaces = BTreeMap::new();
         for spec in &specs {
             let (name, path) = spec.split_once('=').ok_or("invalid release library spec")?;
@@ -2498,7 +2498,7 @@ mod verified_codegen {
                     return Err(format!("missing release MIR for {name}"));
                 }
             }
-            if daemon::ensure_stdlib_built(tc, target, true)?.0 != key {
+            if daemon::ensure_stdlib_built(tc, target, true, false)?.0 != key {
                 return Err("the release toolchain changed during MIR generation".into());
             }
             if let Err(err) = fs::rename(&stage.0, &dir) {

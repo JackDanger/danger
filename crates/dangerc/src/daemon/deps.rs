@@ -3,6 +3,7 @@
 //! of keeping full AST and query `Session`s resident in RAM.
 
 use crate::backend::{LocalToolchain, Target};
+use crate::cargo::panic::Panics;
 use crate::cli::toolchain::{sha256_bytes, sha256_file};
 use crate::daemon::stdlib::{rattle_target_flag, FileStamp, STDLIB_LIST};
 use crate::daemon::daemon_threads;
@@ -29,6 +30,7 @@ pub(crate) struct DepBuildSpec<'a> {
     pub(crate) transitive_rtgs: Vec<PathBuf>,
     pub(crate) crate_options: Vec<String>,
     pub(crate) proc_macros: Vec<String>,
+    pub(crate) panics: Panics,
 }
 
 pub(crate) struct PrebuiltDep {
@@ -88,6 +90,9 @@ pub(crate) fn dep_key(
         spec.package_id,
         rattle_target_flag(target).unwrap_or("x86_64-linux"),
     );
+    if spec.panics != Panics::Abort {
+        material.push_str(&format!("panics:{:?}\n", spec.panics));
+    }
     for (rel, path) in files {
         let hash = sha256_file(&path)?;
         material.push_str(&format!("file:{rel}={hash}\n"));
@@ -115,19 +120,20 @@ pub(crate) fn dep_key(
     Ok(format!("{}-{}", sanitize_name(spec.crate_name), &digest[..20]))
 }
 
-fn dep_outputs(dir: &Path, crate_name: &str, is_arm64: bool) -> bool {
-    let extensions: &[&str] = if is_arm64 {
-        &["rti", "rtc", "rtb"]
-    } else {
-        &["rti", "rtc", "rtb", "rtg", "rts", "rto"]
+fn dep_outputs(dir: &Path, crate_name: &str, is_arm64: bool, unwinds: bool) -> bool {
+    let extensions: &[&str] = match (is_arm64, unwinds) {
+        (true, false) => &["rti", "rtc", "rtb"],
+        (true, true) => &["rti", "rtc", "rtb", "rtb.unwind"],
+        (false, false) => &["rti", "rtc", "rtb", "rtg", "rts", "rto"],
+        (false, true) => &["rti", "rtc", "rtb", "rtb.unwind", "rtg", "rtg.unwind", "rts", "rto"],
     };
     extensions
         .iter()
         .all(|ext| dir.join(format!("{crate_name}.{ext}")).is_file())
 }
 
-fn dep_complete(dir: &Path, crate_name: &str, is_arm64: bool) -> bool {
-    dir.join(".complete").is_file() && dep_outputs(dir, crate_name, is_arm64)
+fn dep_complete(dir: &Path, crate_name: &str, is_arm64: bool, unwinds: bool) -> bool {
+    dir.join(".complete").is_file() && dep_outputs(dir, crate_name, is_arm64, unwinds)
 }
 
 pub(crate) fn ensure_dep_built(
@@ -141,7 +147,8 @@ pub(crate) fn ensure_dep_built(
     let parent = tc.mir_cache.join("dep-built");
     let dir = parent.join(&key);
     let is_arm64 = target == Target::Aarch64;
-    if dep_complete(&dir, spec.crate_name, is_arm64) {
+    let unwinds = spec.panics != Panics::Abort;
+    if dep_complete(&dir, spec.crate_name, is_arm64, unwinds) {
         return Ok(PrebuiltDep { key, dir });
     }
 
@@ -158,7 +165,7 @@ pub(crate) fn ensure_dep_built(
         .lock()
         .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
 
-    if dep_complete(&dir, spec.crate_name, is_arm64) {
+    if dep_complete(&dir, spec.crate_name, is_arm64, unwinds) {
         return Ok(PrebuiltDep { key, dir });
     }
 
@@ -171,7 +178,7 @@ pub(crate) fn ensure_dep_built(
         let _ = fs::remove_dir_all(&tmp);
         return Err(err);
     }
-    if !dep_outputs(&tmp, spec.crate_name, is_arm64) {
+    if !dep_outputs(&tmp, spec.crate_name, is_arm64, unwinds) {
         let _ = fs::remove_dir_all(&tmp);
         return Err(format!("prebuilt outputs incomplete for {}", spec.crate_name));
     }
@@ -207,6 +214,11 @@ fn build_dep_into(
     if let Some(tf) = target_flag {
         common.push("--target".into());
         common.push(tf.into());
+    }
+    let unwinds = spec.panics != Panics::Abort;
+    if unwinds {
+        common.push("--panic".into());
+        common.push("unwind".into());
     }
     for opt in &spec.crate_options {
         common.push(opt.into());
@@ -258,6 +270,12 @@ fn build_dep_into(
             .arg(spec.crate_name)
             .arg("--threads")
             .arg(threads.to_string());
+        if unwinds {
+            cmd.arg("--panic").arg("unwind");
+            if spec.panics == Panics::UnwindAll {
+                cmd.arg("--unwind-as-rust");
+            }
+        }
         if release {
             cmd.arg("--no-debug-assertions").arg(spec.crate_name);
         }
@@ -297,6 +315,7 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
 mod tests {
     use super::{dep_complete, dep_key, DepBuildSpec};
     use crate::backend::Target;
+    use crate::cargo::panic::Panics;
     use std::fs;
 
     #[test]
@@ -317,6 +336,7 @@ mod tests {
             transitive_rtgs: Vec::new(),
             crate_options: vec!["--edition".into(), "demo_dep/2021".into()],
             proc_macros: Vec::new(),
+            panics: Panics::Abort,
         };
         let k1 = dep_key(Target::X86_64, false, "std1", &base).unwrap();
         let k2 = dep_key(Target::X86_64, false, "std1", &base).unwrap();
@@ -340,6 +360,7 @@ mod tests {
                 transitive_rtgs: Vec::new(),
                 crate_options: Vec::new(),
                 proc_macros: Vec::new(),
+                panics: Panics::Abort,
             }
         };
         let k3 = dep_key(Target::X86_64, false, "std1", &with_feature).unwrap();
@@ -355,9 +376,25 @@ mod tests {
             transitive_rtgs: Vec::new(),
             crate_options: base.crate_options.clone(),
             proc_macros: Vec::new(),
+            panics: Panics::Abort,
         };
         let k4 = dep_key(Target::X86_64, false, "std1", &with_other_dep).unwrap();
         assert_ne!(k1, k4);
+
+        let with_unwind = DepBuildSpec {
+            crate_name: base.crate_name,
+            package_id: base.package_id,
+            root_file: base.root_file,
+            unit_dir: base.unit_dir,
+            direct_deps: Vec::new(),
+            direct_dep_keys: vec!["sub-1".into()],
+            transitive_rtgs: Vec::new(),
+            crate_options: base.crate_options.clone(),
+            proc_macros: Vec::new(),
+            panics: Panics::UnwindAll,
+        };
+        let k_unwind = dep_key(Target::X86_64, false, "std1", &with_unwind).unwrap();
+        assert_ne!(k1, k_unwind);
 
         fs::write(&lib, "pub fn answer() -> u32 { 7 }\n").unwrap();
         let k5 = dep_key(Target::X86_64, false, "std1", &base).unwrap();
@@ -371,17 +408,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ddep-complete-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        assert!(!dep_complete(&dir, "foo", false));
+        assert!(!dep_complete(&dir, "foo", false, false));
         fs::write(dir.join(".complete"), b"ok\n").unwrap();
         for ext in ["rti", "rtc", "rtb"] {
             fs::write(dir.join(format!("foo.{ext}")), b"x").unwrap();
         }
-        assert!(dep_complete(&dir, "foo", true));
-        assert!(!dep_complete(&dir, "foo", false));
+        assert!(dep_complete(&dir, "foo", true, false));
+        assert!(!dep_complete(&dir, "foo", true, true));
+        assert!(!dep_complete(&dir, "foo", false, false));
+        fs::write(dir.join("foo.rtb.unwind"), b"mode unwind\n").unwrap();
+        assert!(dep_complete(&dir, "foo", true, true));
         for ext in ["rtg", "rts", "rto"] {
             fs::write(dir.join(format!("foo.{ext}")), b"x").unwrap();
         }
-        assert!(dep_complete(&dir, "foo", false));
+        assert!(dep_complete(&dir, "foo", false, false));
+        assert!(!dep_complete(&dir, "foo", false, true));
+        fs::write(dir.join("foo.rtg.unwind"), b"mode unwind\n").unwrap();
+        assert!(dep_complete(&dir, "foo", false, true));
         let _ = fs::remove_dir_all(&dir);
     }
 }

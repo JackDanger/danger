@@ -9,8 +9,9 @@ DIR holds:
                DIR, and its dependencies' names, comma-separated, or -. The last is the program.
   options.txt  the fork's options for every crate, one word a line; @DIR@ stands for DIR
   units/       the crates' sources, their procedural macros expanded
-With --panic-unwind, for a program built by the LLVM back end, a panic unwinds through the crates
-whose root says #![panic(unwind)], and with --panic-unwind-all through every crate, as Cargo's do.
+With --panic-unwind, a panic unwinds through the crates whose root says #![panic(unwind)],
+and with --panic-unwind-all through every crate, as Cargo's do (rattle, rattle-o3, or llvm;
+linking native C libraries with unwinding requires --backend llvm).
 With --release, the crates and the standard library are built without debug assertions. With
 --check, each crate is compiled through its bodies, nothing is linked, and OUTPUT says compiled.
   RATTLE, RATTLE_SOURCES, RATTLE_LIBRARY, MIR_LLVM and MIR_CACHE as in rattle-build.sh"
@@ -30,8 +31,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ ${#positional[@]} -eq 2 ] && [ -n "$backend" ] || { echo "$usage" >&2; exit 2; }
-if [ -n "$unwinds" ] && { [ "$backend" != llvm ] || [ -n "$check" ]; }; then
-  echo "--panic-unwind is for programs that the LLVM back end builds" >&2
+if [ -n "$unwinds" ] && [ -n "$check" ]; then
+  echo "--panic-unwind is for programs, not --check" >&2
   exit 2
 fi
 dir=$(cd -- "${positional[0]}" && pwd -P) output=${positional[1]}
@@ -83,10 +84,13 @@ if [ "$backend" = llvm ] && [ -z "$check" ]; then
   fi
   [ -x "$mir_llvm/target/release/mir-llvm" ] || { echo "no mir-llvm at $mir_llvm/target/release/mir-llvm. Run scripts/build-toolchain.sh or set MIR_LLVM to the built tools/mir-llvm directory on the build host." >&2; exit 1; }
 fi
-panic_options=() unwind_options=()
+panic_options=() unwind_options=() rattle_unwind_options=()
 if [ -n "$unwinds" ]; then
   panic_options=(--panic unwind) unwind_options=(--unwind)
-  [ -z "$unwinds_all" ] || unwind_options=(--unwind-as-rust)
+  if [ -n "$unwinds_all" ]; then
+    unwind_options=(--unwind-as-rust)
+    rattle_unwind_options=(--unwind-as-rust)
+  fi
 fi
 source "$(dirname -- "${BASH_SOURCE[0]}")/rattle-library.sh"
 
@@ -400,6 +404,10 @@ case $backend in
   rattle|rattle-o3) [ -n "$check" ] || {
     [ -z "$target_cpu" ] || { echo "--target-cpu is for the llvm back end" >&2; exit 2; }
     if [ -s "$dir/native-links.txt" ]; then
+      if [ -n "$unwinds" ]; then
+        echo "linking native libraries with unwinding requires --backend llvm" >&2
+        exit 2
+      fi
       [ "$backend" = rattle ] || { echo "only --backend rattle links native libraries; use --backend llvm for an optimized build" >&2; exit 2; }
       below_of=("${below[@]}")
       hosted_rattle
@@ -412,7 +420,7 @@ case $backend in
       inputs+=("${names[$i]}=${roots[$i]},$deps")
     done
     [ "$backend" = rattle-o3 ] && optimize=(-O3)
-    "$rattle" build --unproved ${optimize[@]+"${optimize[@]}"} ${lib_flags[@]+"${lib_flags[@]}"} ${options[@]+"${options[@]}"} --crate-name "$program" --output "$output" \
+    "$rattle" build --unproved ${optimize[@]+"${optimize[@]}"} ${rattle_unwind_options[@]+"${rattle_unwind_options[@]}"} ${lib_flags[@]+"${lib_flags[@]}"} ${options[@]+"${options[@]}"} --crate-name "$program" --output "$output" \
       --library-crates "$crate_list" ${named[@]+"${named[@]}"} "${inputs[@]}" 2> >(quiet)
     exit 0
   } ;;

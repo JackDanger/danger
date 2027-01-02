@@ -272,7 +272,13 @@ impl Build<'_> {
             return Err("rustc cannot compile Rattle (.rt) programs; use --backend rattle, --backend rattle-o3, or --backend llvm".to_string());
         }
         if self.backend != Backend::Rustc && self.unwinds() {
-            crate::cargo::panic::refuse(self.backend, self.verdict, false, "#![panic(unwind)]")?;
+            crate::cargo::panic::refuse(
+                self.backend,
+                self.verdict,
+                false,
+                crate::cargo::panic::Panics::UnwindMarked,
+                "#![panic(unwind)]",
+            )?;
         }
         Ok(())
     }
@@ -414,9 +420,14 @@ impl Build<'_> {
         } else {
             canonical.clone()
         };
+        let unwinds = self.unwinds();
         let (stdlib_key, stdlib_specs) =
-            crate::daemon::ensure_stdlib_built(tc, self.target, self.release)?;
+            crate::daemon::ensure_stdlib_built(tc, self.target, self.release, unwinds)?;
         let mut extra_options = Vec::new();
+        if unwinds {
+            extra_options.push("--panic".to_string());
+            extra_options.push("unwind".to_string());
+        }
         if canonical.extension().and_then(|e| e.to_str()) == Some("rs") {
             extra_options.push("--edition".to_string());
             extra_options.push(format!("{}/{edition}", self.crate_name));
@@ -455,8 +466,9 @@ impl Build<'_> {
             return Ok(false);
         };
         let (spec, canonical, staged, stdlib_key) = self.build_local_rattle_spec(&tc, edition)?;
+        let unwinds = self.unwinds();
         let mut key_mat = format!(
-            "standalone-v1\n{}\n{}\n{}\n{}\n{edition}\n{}\n",
+            "standalone-v1\n{}\n{}\n{}\n{}\n{unwinds}\n{edition}\n{}\n",
             canonical.display(),
             self.crate_name,
             self.target.name(),
@@ -679,14 +691,14 @@ impl Build<'_> {
                 }
             }
         }
+        let panic = if self.unwinds() && !library { " --panic-unwind" } else { "" };
         script += &if self.verdict {
-            format!("bash \"$dir/rattle-verdict.sh\" --crate-name {name}{crate_dir_flag}{level}{machine_flag}{release}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n")
+            format!("bash \"$dir/rattle-verdict.sh\" --crate-name {name}{crate_dir_flag}{level}{machine_flag}{release}{panic}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n")
         } else {
             format!(
                 "bash \"$dir/rattle-build.sh\" --backend {backend} --crate-name {name} --target {target}{release}{cpu}{machine_flag}{panic}{proof_facts_flags}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n",
                 backend = self.backend.name(),
                 target = self.target.name(),
-                panic = if self.unwinds() && !library { " --panic-unwind" } else { "" },
             )
         };
         Ok(RemoteBuild {

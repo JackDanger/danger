@@ -11,9 +11,8 @@ which compile.sh checks again before it compiles it, and the digest of each of i
 the program and its standard library are built without debug assertions, so integer overflow wraps
 as in Rust's release builds; otherwise it panics. --target-cpu sets the processor that LLVM builds
 may assume. --no-alias-attributes leaves noalias and readonly off an LLVM build's parameters, to
-measure what they are worth. --panic-unwind, for the LLVM back end only, builds the program with
-#![panic(unwind)] added, and it and its library with --panic unwind, as Danger's docs/unwinding.md
-section 7 measures an unwind crate against rustc -O.
+measure what they are worth. --panic-unwind builds the program with #![panic(unwind)] added,
+and it and its library with --panic unwind, on rattle, rattle-o3, or llvm.
   DANGER_FORK_ROOT
                   where the defaults below are (default ~/danger-fork)
   RATTLE          the compiler (default DANGER_FORK_ROOT/rattle/rattle/build/rattle)
@@ -61,13 +60,12 @@ source_file=${positional[0]} output=${positional[1]}
 [[ -z $staticlib || ( $backend == llvm && -z $check ) ]] || { echo "--staticlib is for the llvm back end, without --lib" >&2; exit 2; }
 if [[ -n $check ]]; then
   [[ -z $target_cpu ]] || { echo "--lib does not generate machine code. Omit --target-cpu." >&2; exit 2; }
-  [[ -z $unwinds && ${#emit_options[@]} -eq 0 ]] || { echo "LLVM emission options require a program. Omit --lib." >&2; exit 2; }
+  [[ -z $unwinds && ${#emit_options[@]} -eq 0 ]] || { echo "emission options require a program. Omit --lib." >&2; exit 2; }
   case $backend:$target in
     rattle:x86_64|rattle-o3:x86_64|rattle:aarch64|rattle-o3:aarch64|llvm:x86_64|llvm:aarch64|llvm:riscv64) ;;
     *) echo "$usage" >&2; exit 2 ;;
   esac
 fi
-[ -z "$unwinds" ] || [ "$backend" = llvm ] || { echo "--panic-unwind is for the LLVM back end only" >&2; exit 2; }
 name=${crate_name:-$(basename "$source_file")}
 name=${name%.*}
 build_mode=debug
@@ -193,7 +191,7 @@ case $backend in
   rattle|rattle-o3)
     optimize=()
     [ "$backend" = rattle-o3 ] && optimize=(-O3)
-    "$rattle" build --unproved ${optimize[@]+"${optimize[@]}"} ${lib_flags[@]+"${lib_flags[@]}"} ${options[@]+"${options[@]}"} --crate-name "$name" --output "$output" \
+    "$rattle" build --unproved ${optimize[@]+"${optimize[@]}"} ${panic_options[@]+"${panic_options[@]}"} ${lib_flags[@]+"${lib_flags[@]}"} ${options[@]+"${options[@]}"} --crate-name "$name" --output "$output" \
       --library-crates "$crate_list" ${named[@]+"${named[@]}"} "$name=$source_file,core,std" 2> >(grep -v '^note: this build checks no proof' >&2 || true)
     ;;
   llvm)

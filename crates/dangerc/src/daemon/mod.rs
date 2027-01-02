@@ -1625,18 +1625,17 @@ mod tests {
             std::fs::write(sub.join("mod.rt"), b"pub fn f() {}\n").unwrap();
         }
         let tc = LocalToolchain { rattle, sources: sources.clone(), mir_cache: cache };
-        let k1 = stdlib_key(&tc, Target::Aarch64, false).unwrap();
-        // Second call hits the flat-stat cache and returns the exact same key.
-        let k2 = stdlib_key(&tc, Target::Aarch64, false).unwrap();
+        let k1 = stdlib_key(&tc, Target::Aarch64, false, false).unwrap();
+        let k2 = stdlib_key(&tc, Target::Aarch64, false, false).unwrap();
         assert_eq!(k1, k2);
-        // Editing a nested file must invalidate the cached key.
+        let k_unwind = stdlib_key(&tc, Target::Aarch64, false, true).unwrap();
+        assert_ne!(k1, k_unwind);
         let nested_file = sources.join("library/core/src/nested/mod.rt");
         std::fs::write(&nested_file, b"pub fn f() { let _ = 1; }\n").unwrap();
-        let k3 = stdlib_key(&tc, Target::Aarch64, false).unwrap();
+        let k3 = stdlib_key(&tc, Target::Aarch64, false, false).unwrap();
         assert_ne!(k1, k3);
-        // Adding a brand-new nested file must also invalidate via directory FileStamp.
         std::fs::write(sources.join("library/core/src/nested/extra.rt"), b"pub fn g() {}\n").unwrap();
-        let k4 = stdlib_key(&tc, Target::Aarch64, false).unwrap();
+        let k4 = stdlib_key(&tc, Target::Aarch64, false, false).unwrap();
         assert_ne!(k3, k4);
         let _ = std::fs::remove_dir_all(&root);
     }

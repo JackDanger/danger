@@ -141,6 +141,9 @@ if [[ ${backend:-} == rattle* && -z ${check:-} && -n $from_sources ]]; then
         "$rattle" interface "${flags[@]}" --output "$tmp/$c/$c.rti" --codegen-output "$tmp/$c/$c.rtc" "$lib_root"
         "$rattle" bodies "${flags[@]}" --output "$tmp/$c/$c.rtb" "$lib_root"
         "$rattle" export "${flags[@]}" --output "$tmp/$c/$c.rtg" "$tmp/$c/$c.rtb"
+        if [[ -n ${unwinds:-} && -f $tmp/$c/$c.rtb.unwind && ! -f $tmp/$c/$c.rtg.unwind ]]; then
+          cp -- "$tmp/$c/$c.rtb.unwind" "$tmp/$c/$c.rtg.unwind"
+        fi
         "$rattle" object ${opt_flags[@]+"${opt_flags[@]}"} "${flags[@]}" --output "$tmp/$c/$c.rts" "$tmp/$c/$c.rtb" ${exports[@]+"${exports[@]}"}
       done
       if mv -T "$tmp" "$rattle_lib" 2>/dev/null; then

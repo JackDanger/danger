@@ -20,7 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const PLAN_VERSION: &str = "fast-plan-v12";
+const PLAN_VERSION: &str = "fast-plan-v13";
 
 struct LazyAlone {
     package_dir: PathBuf,
@@ -91,6 +91,7 @@ struct FastPlan {
     rattle_path: PathBuf,
     rattle_stamp: FileStamp,
     stdlib_key: String,
+    panics: super::panic::Panics,
     watched_files: Vec<(PathBuf, Option<FileStamp>)>,
     local_dirs: Vec<PathBuf>,
     local: Listing,
@@ -118,7 +119,7 @@ pub(super) enum Outcome {
 }
 
 enum PlanBuild {
-    Ready(Box<FastPlan>),
+    Ready(Box<FastPlan>, String, Vec<String>),
     NeedHostedImage(PathBuf),
 }
 
@@ -129,6 +130,45 @@ pub(super) fn try_local_rattle(
     verbose: bool,
 ) -> Result<Outcome, String> {
     build_here(request, host_cfg, work, verbose, true)
+}
+
+fn panics_label(panics: super::panic::Panics) -> &'static str {
+    match panics {
+        super::panic::Panics::Abort => "abort",
+        super::panic::Panics::UnwindMarked => "marked",
+        super::panic::Panics::UnwindAll => "all",
+    }
+}
+
+fn parse_panics_label(label: &str) -> Option<super::panic::Panics> {
+    match label {
+        "abort" => Some(super::panic::Panics::Abort),
+        "marked" => Some(super::panic::Panics::UnwindMarked),
+        "all" => Some(super::panic::Panics::UnwindAll),
+        _ => None,
+    }
+}
+
+fn mark_unwind_source(text: &str) -> String {
+    if super::panic::has_attribute(text) {
+        return text.to_owned();
+    }
+    if text.starts_with("#!") && !text.starts_with("#![") {
+        if let Some((first, rest)) = text.split_once('\n') {
+            return format!("{first}\n#![panic(unwind)] {rest}");
+        }
+        return format!("{text}\n#![panic(unwind)]\n");
+    }
+    format!("#![panic(unwind)] {text}")
+}
+
+fn sync_marked_root(path: &Path) -> Result<(), String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let marked = mark_unwind_source(&text);
+    if marked != text {
+        fs::write(path, marked).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// `may_be_early` lets the compiler start while Cargo still checks the root package.
@@ -163,7 +203,7 @@ fn build_here(
         request.release,
         &request.selection.arguments(),
     );
-    let daemon_key = compute_key(
+    let base_daemon_key = compute_key(
         &canonical_manifest,
         request.bin.as_deref(),
         request.lib,
@@ -173,24 +213,28 @@ fn build_here(
         &request.selection.arguments(),
     );
 
-    let (stdlib_key, stdlib_specs) =
-        daemon::ensure_stdlib_built(&tc, request.target, request.release)?;
-
     let plan_path = work.join(format!("fast-plan-{plan_key}.txt"));
     let mut checking = None;
-    let mut plan = match load_plan(&plan_path)
-        .and_then(|mut plan| {
-            refresh_plan(&mut plan, &plan_path, work, &tc.rattle, &stdlib_key).then_some(plan)
-        })
-    {
-        Some(cached) => {
+    let cached_hit = load_plan(&plan_path).and_then(|mut plan| {
+        let (stdlib_key, stdlib_specs) = daemon::ensure_stdlib_built(
+            &tc,
+            request.target,
+            request.release,
+            plan.panics != super::panic::Panics::Abort,
+        )
+        .ok()?;
+        refresh_plan(&mut plan, &plan_path, work, &tc.rattle, &stdlib_key)
+            .then_some((plan, stdlib_key, stdlib_specs))
+    });
+    let (mut plan, stdlib_key, stdlib_specs) = match cached_hit {
+        Some((cached, stdlib_key, stdlib_specs)) => {
             if verbose {
                 eprintln!(
                     "danger: fast plan hit ({:.1} ms)",
                     started.elapsed().as_secs_f64() * 1000.0
                 );
             }
-            Box::new(cached)
+            (Box::new(cached), stdlib_key, stdlib_specs)
         }
         None => {
             // A failed replan can leave a partially refreshed staging tree.
@@ -201,22 +245,25 @@ fn build_here(
             match build_plan(
                 request,
                 &tc,
-                &stdlib_key,
-                &stdlib_specs,
                 &plan_key,
                 work,
                 verbose,
                 may_be_early.then_some(&mut checking),
             )? {
-                PlanBuild::Ready(built) => {
+                PlanBuild::Ready(built, stdlib_key, stdlib_specs) => {
                     if built.reusable {
                         save_plan(&plan_path, &built)?;
                     }
-                    built
+                    (built, stdlib_key, stdlib_specs)
                 }
                 PlanBuild::NeedHostedImage(path) => return Ok(Outcome::NeedHostedImage(path)),
             }
         }
+    };
+    let daemon_key = match plan.panics {
+        super::panic::Panics::Abort => base_daemon_key,
+        super::panic::Panics::UnwindMarked => format!("{base_daemon_key}-uw"),
+        super::panic::Panics::UnwindAll => format!("{base_daemon_key}-ua"),
     };
 
     let stage_units = plan.stage_dir.join("units");
@@ -401,15 +448,20 @@ pub(super) fn watch_local_rattle(
         &request.selection.arguments(),
     );
 
-    let (stdlib_key, stdlib_specs) =
-        daemon::ensure_stdlib_built(&tc, request.target, request.release)?;
-
     let plan_path = work.join(format!("fast-plan-{plan_key}.txt"));
-    let plan = match load_plan(&plan_path)
-        .and_then(|mut plan| {
-            refresh_plan(&mut plan, &plan_path, work, &tc.rattle, &stdlib_key).then_some(plan)
-        }) {
-        Some(cached) => Box::new(cached),
+    let cached_hit = load_plan(&plan_path).and_then(|mut plan| {
+        let (stdlib_key, stdlib_specs) = daemon::ensure_stdlib_built(
+            &tc,
+            request.target,
+            request.release,
+            plan.panics != super::panic::Panics::Abort,
+        )
+        .ok()?;
+        refresh_plan(&mut plan, &plan_path, work, &tc.rattle, &stdlib_key)
+            .then_some((plan, stdlib_specs))
+    });
+    let (plan, stdlib_specs) = match cached_hit {
+        Some((cached, stdlib_specs)) => (Box::new(cached), stdlib_specs),
         None => {
             if plan_path.exists() {
                 fs::remove_file(&plan_path)
@@ -418,18 +470,16 @@ pub(super) fn watch_local_rattle(
             match build_plan(
                 request,
                 &tc,
-                &stdlib_key,
-                &stdlib_specs,
                 &plan_key,
                 work,
                 verbose,
                 None,
             )? {
-                PlanBuild::Ready(built) => {
+                PlanBuild::Ready(built, _stdlib_key, stdlib_specs) => {
                     if built.reusable {
                         save_plan(&plan_path, &built)?;
                     }
-                    built
+                    (built, stdlib_specs)
                 }
                 PlanBuild::NeedHostedImage(_) => {
                     return Err("`--watch` needs a hosted image first; run `danger fast` once to create it".into());
@@ -515,8 +565,6 @@ fn compute_key(
 fn build_plan(
     request: &Request,
     tc: &backend::LocalToolchain,
-    stdlib_key: &str,
-    stdlib_specs: &[String],
     plan_key: &str,
     work: &Path,
     verbose: bool,
@@ -524,14 +572,14 @@ fn build_plan(
 ) -> Result<PlanBuild, String> {
     let is_early = checking.is_some();
     let mut started = None;
-    let built = make_plan(request, tc, stdlib_key, stdlib_specs, plan_key, work, verbose, is_early, &mut started);
+    let built = make_plan(request, tc, plan_key, work, verbose, is_early, &mut started);
     match (&built, checking) {
-        (Ok(PlanBuild::Ready(_)), Some(checking)) => *checking = started,
+        (Ok(PlanBuild::Ready(..)), Some(checking)) => *checking = started,
         _ => {
             if let Some(started) = started {
                 let (is_same, _) = started.finish()?;
                 if !is_same {
-                    return make_plan(request, tc, stdlib_key, stdlib_specs, plan_key, work, verbose, false, &mut None);
+                    return make_plan(request, tc, plan_key, work, verbose, false, &mut None);
                 }
             }
         }
@@ -543,8 +591,6 @@ fn build_plan(
 fn make_plan(
     request: &Request,
     tc: &backend::LocalToolchain,
-    stdlib_key: &str,
-    stdlib_specs: &[String],
     plan_key: &str,
     work: &Path,
     verbose: bool,
@@ -570,7 +616,12 @@ fn make_plan(
         );
     }
     let (units_initial, _) = units(&graph, request)?;
-    super::panic::resolve(&graph, &units_initial, request)?;
+    let panics = super::panic::resolve(&graph, &units_initial, request)?;
+    let unwinds = panics != super::panic::Panics::Abort;
+    let (stdlib_key, stdlib_specs) =
+        daemon::ensure_stdlib_built(tc, request.target, request.release, unwinds)?;
+    let stdlib_key = stdlib_key.as_str();
+    let stdlib_specs = &stdlib_specs;
     let started = Instant::now();
     let bin_name = if request.lib {
         None
@@ -609,18 +660,26 @@ fn make_plan(
         .ok_or_else(|| format!("cannot stat Rattle compiler {}", rattle_path.display()))?;
     let compiler_says = compiler_help(rattle_path);
     // Without a daemon, nothing would be left of a dev build that asks for an image.
-    let asks_for_image = (request.backend == Backend::RattleO3 || request.backend == Backend::Rattle && daemon::enabled())
+    let asks_for_image = !unwinds
+        && (request.backend == Backend::RattleO3 || request.backend == Backend::Rattle && daemon::enabled())
         && request.target == backend::Target::X86_64
         && !request.lib
         && !foreign_marker(work, plan_key).is_file()
         && compiler_says.contains(daemon::IMAGE_ON_DEMAND);
+    let any_native_links = units_list.iter().any(|u| {
+        outputs
+            .get(&u.package)
+            .is_some_and(|o| !o.linked_libs.is_empty())
+    });
+    if unwinds && any_native_links {
+        return Err(
+            "linking native C libraries with unwinding requires `--backend llvm` (Rattle's hosted `--image` linker does not yet support `--panic unwind`)"
+                .into(),
+        );
+    }
     let has_native_links = (request.backend == Backend::Rattle || asks_for_image)
         && request.target == backend::Target::X86_64
-        && units_list.iter().any(|u| {
-            outputs
-                .get(&u.package)
-                .is_some_and(|o| !o.linked_libs.is_empty())
-        });
+        && any_native_links;
     // A library is checked beside an empty `main`, which calls nothing of what is linked.
     let hosted_image = if has_native_links && !request.lib && !asks_for_image {
         let mut key_buf = format!(
@@ -739,7 +798,19 @@ fn make_plan(
         {
             if let Some(std_dir) = &stdlib_dir {
                 let src_unit = prepared.dir.join("units").join(&unit.name);
-                let root_file = src_unit.join(relative);
+                let (prebuild_dir, prebuild_root) = if panics == super::panic::Panics::UnwindAll {
+                    let dst_unit = stage_units_dir.join(&unit.name);
+                    sync_dir_if_changed(&src_unit, &dst_unit, &mut |dest| {
+                        add_watch(dest.to_owned());
+                    })?;
+                    let marked_root = dst_unit.join(relative);
+                    sync_marked_root(&marked_root)?;
+                    active_staged_names.insert(unit.name.clone());
+                    (dst_unit, marked_root)
+                } else {
+                    let root_file = src_unit.join(relative);
+                    (src_unit.clone(), root_file)
+                };
                 let mut direct_deps = vec![
                     ("core".to_string(), std_dir.clone()),
                     ("std".to_string(), std_dir.clone()),
@@ -761,17 +832,18 @@ fn make_plan(
                     }
                 }
                 let crate_options =
-                    extract_crate_options(&raw_opts, &unit.name, &pkg.dir, &src_unit);
+                    extract_crate_options(&raw_opts, &unit.name, &pkg.dir, &prebuild_dir);
                 let dep_spec = daemon::deps::DepBuildSpec {
                     crate_name: &unit.name,
                     package_id: &pkg.id,
-                    root_file: &root_file,
-                    unit_dir: &src_unit,
+                    root_file: &prebuild_root,
+                    unit_dir: &prebuild_dir,
                     direct_deps,
                     direct_dep_keys,
                     transitive_rtgs,
                     crate_options,
                     proc_macros: proc_macro_opts.clone(),
+                    panics,
                 };
                 match daemon::deps::ensure_dep_built(
                     tc,
@@ -801,7 +873,10 @@ fn make_plan(
         }
         transitive_deps.insert(unit.name.clone(), trans_order);
 
-        let is_direct = prepared.direct_units.contains(&unit.name);
+        let needs_unwind_mark = panics == super::panic::Panics::UnwindAll
+            && !fs::read_to_string(&unit.target.root)
+                .is_ok_and(|text| super::panic::has_attribute(&text));
+        let is_direct = prepared.direct_units.contains(&unit.name) && !needs_unwind_mark;
         let root_path = if is_direct {
             direct_manifest_dirs.insert(unit.name.clone(), pkg.dir.clone());
             unit.target.root.clone()
@@ -818,7 +893,12 @@ fn make_plan(
                 }
                 add_watch(dest.to_owned());
             })?;
-            dst_unit.join(relative)
+            let staged_root = dst_unit.join(relative);
+            if panics == super::panic::Panics::UnwindAll {
+                sync_marked_root(&staged_root)?;
+                add_watch(staged_root.clone());
+            }
+            staged_root
         };
         let mut deps = String::from("core,std");
         for (_, dep) in &unit.deps {
@@ -923,6 +1003,13 @@ fn make_plan(
         }
     }
 
+    if unwinds {
+        extra_options.push("--panic".to_string());
+        extra_options.push("unwind".to_string());
+        if panics == super::panic::Panics::UnwindAll {
+            extra_options.push("--unwind-as-rust".to_string());
+        }
+    }
     if request.lib && compiler_says.contains(daemon::NO_LINK) {
         extra_options.push(daemon::NO_LINK.to_string());
     }
@@ -981,6 +1068,8 @@ fn make_plan(
 
     let reusable = scripts_said.is_some();
     let (scripts, said) = scripts_said.unwrap_or_default();
+    let stdlib_specs_owned = stdlib_specs.clone();
+    let stdlib_key_owned = stdlib_key.to_string();
     Ok(PlanBuild::Ready(Box::new(FastPlan {
         reusable,
         scripts,
@@ -990,7 +1079,8 @@ fn make_plan(
         stage_dir,
         rattle_path: rattle_path.to_path_buf(),
         rattle_stamp,
-        stdlib_key: stdlib_key.to_string(),
+        stdlib_key: stdlib_key_owned.clone(),
+        panics,
         watched_files: watch_set.into_iter().collect(),
         local_dirs,
         local,
@@ -1002,7 +1092,7 @@ fn make_plan(
         macro_sources,
         user_specs,
         extra_options,
-    })))
+    }), stdlib_key_owned, stdlib_specs_owned))
 }
 
 fn extract_proc_macro_options(raw_opts: &[String]) -> Vec<String> {
@@ -1294,6 +1384,11 @@ fn restage(plan: &FastPlan, path: &Path, is_new: bool, staged: &mut HashSet<Path
         if alone.is_again(place) {
             continue;
         }
+        let rewritten = if plan.panics == super::panic::Panics::UnwindAll && place == alone.root {
+            mark_unwind_source(&rewritten)
+        } else {
+            rewritten
+        };
         if alone.is_direct {
             if rewritten != text {
                 return None;
@@ -1449,6 +1544,7 @@ fn save_plan(path: &Path, plan: &FastPlan) -> Result<(), String> {
         plan.rattle_stamp.encode()
     ));
     out.push_str(&format!("stdlib={}\n", plan.stdlib_key));
+    out.push_str(&format!("panics={}\n", panics_label(plan.panics)));
     for (p, st) in &plan.watched_files {
         let st_s = st.map(FileStamp::encode).unwrap_or_else(|| "absent".into());
         out.push_str(&format!("watch={}|{st_s}\n", p.display()));
@@ -1515,6 +1611,7 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
     let mut stage_dir = None;
     let mut rattle = None;
     let mut stdlib_key = None;
+    let mut panics = None;
     let mut watched_files = Vec::new();
     let mut local_dirs = Vec::new();
     let mut local = Listing::default();
@@ -1545,6 +1642,7 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
                 rattle = Some((PathBuf::from(p), FileStamp::decode(st)?));
             }
             "stdlib" => stdlib_key = Some(val.to_string()),
+            "panics" => panics = Some(parse_panics_label(val)?),
             "watch" => {
                 let (p, st) = val.rsplit_once('|')?;
                 watched_files.push((PathBuf::from(p), stamp_if_any(st)?));
@@ -1596,6 +1694,7 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
         rattle_path,
         rattle_stamp,
         stdlib_key: stdlib_key?,
+        panics: panics?,
         watched_files,
         local_dirs,
         local,
@@ -1714,6 +1813,7 @@ mod tests {
             rattle_path: root.join("rattle"),
             rattle_stamp: FileStamp::of(&sub_file).unwrap(),
             stdlib_key: "std".to_string(),
+            panics: crate::cargo::panic::Panics::Abort,
             watched_files: Vec::new(),
             local_dirs: vec![ws.clone(), sub.clone()],
             local: Listing::default(),

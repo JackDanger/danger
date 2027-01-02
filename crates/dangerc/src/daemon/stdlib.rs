@@ -129,17 +129,17 @@ pub(crate) fn rattle_target_flag(target: Target) -> Option<&'static str> {
     }
 }
 
-fn stdlib_key_cache_path(tc: &LocalToolchain, target: Target, release: bool) -> PathBuf {
+fn stdlib_key_cache_path(tc: &LocalToolchain, target: Target, release: bool, unwinds: bool) -> PathBuf {
+    let mode = if unwinds { "unwind" } else { "abort" };
     let id = sha256_bytes(
         format!(
-            "stdlib-key-cache-v1\n{}\n{}\n{}\n{release}\n",
+            "stdlib-key-cache-v1\n{}\n{}\n{}\n{release}\n{mode}\n",
             tc.rattle.display(),
             tc.sources.display(),
             rattle_target_flag(target).unwrap_or("x86_64-linux"),
         )
         .as_bytes(),
     );
-    // `stdlib-built` holds only libraries that were built here.
     tc.mir_cache.join(format!(".stdlib-key-{}", &id[..16]))
 }
 
@@ -249,6 +249,7 @@ pub(crate) fn stdlib_key(
     tc: &LocalToolchain,
     target: Target,
     release: bool,
+    unwinds: bool,
 ) -> Result<String, String> {
     let rattle_stamp = FileStamp::of(&tc.rattle)
         .ok_or_else(|| format!("cannot stat Rattle compiler {}", tc.rattle.display()))?;
@@ -260,6 +261,9 @@ pub(crate) fn stdlib_key(
         rattle_target_flag(target).unwrap_or("x86_64-linux"),
         release,
     );
+    if unwinds {
+        material.push_str("unwinds:true\n");
+    }
     let mut header_prefix = format!("v1\t{}\t", rattle_stamp.encode());
     // An installation manifest does not make the compiler's library trees
     // immutable. A nested module can change without touching either root.
@@ -275,7 +279,7 @@ pub(crate) fn stdlib_key(
             header_prefix.push('\t');
         }
     }
-    let cache_path = stdlib_key_cache_path(tc, target, release);
+    let cache_path = stdlib_key_cache_path(tc, target, release, unwinds);
     if let Some(cached) = try_cached_stdlib_key(&cache_path, &header_prefix) {
         return Ok(cached);
     }
@@ -488,13 +492,17 @@ fn bundled_stdlib_dir(
     tc: &LocalToolchain,
     target: Target,
     release: bool,
+    unwinds: bool,
     key: &str,
     is_arm64: bool,
 ) -> Option<PathBuf> {
+    if unwinds {
+        return None;
+    }
     let tc_root = tc.sources.parent()?;
     let profile = if release { "release" } else { "debug" };
     let dir = tc_root.join("stdlib-built").join(profile);
-    if !stdlib_complete(&dir, is_arm64) {
+    if !stdlib_complete(&dir, is_arm64, false) {
         return None;
     }
     // Fast path: `.key` was already stamped for this exact (rattle, sources) FileStamp set.
@@ -528,10 +536,10 @@ pub(crate) fn seal_bundled_stdlib(tc_root: &Path, target: Target) -> bool {
         mir_cache: tc_root.join("stdlib-built"),
     };
     let is_arm64 = target == Target::Aarch64;
-    let Ok(key) = stdlib_key(&tc, target, false) else {
+    let Ok(key) = stdlib_key(&tc, target, false, false) else {
         return false;
     };
-    bundled_stdlib_dir(&tc, target, false, &key, is_arm64).is_some()
+    bundled_stdlib_dir(&tc, target, false, false, &key, is_arm64).is_some()
 }
 
 /// Ensures prebuilt `BuiltFiles` for the 7 Rattle standard library crates exist in
@@ -542,14 +550,15 @@ pub(crate) fn ensure_stdlib_built(
     tc: &LocalToolchain,
     target: Target,
     release: bool,
+    unwinds: bool,
 ) -> Result<(String, Vec<String>), String> {
-    let key = stdlib_key(tc, target, release)?;
+    let key = stdlib_key(tc, target, release, unwinds)?;
     let dir = tc.mir_cache.join("stdlib-built").join(&key);
     let is_arm64 = target == Target::Aarch64;
-    if stdlib_complete(&dir, is_arm64) {
+    if stdlib_complete(&dir, is_arm64, unwinds) {
         return Ok((key, stdlib_specs(&dir)));
     }
-    if let Some(bundled) = bundled_stdlib_dir(tc, target, release, &key, is_arm64) {
+    if let Some(bundled) = bundled_stdlib_dir(tc, target, release, unwinds, &key, is_arm64) {
         return Ok((key, stdlib_specs(&bundled)));
     }
     let parent = dir.parent().ok_or("missing stdlib cache parent")?;
@@ -569,7 +578,7 @@ pub(crate) fn ensure_stdlib_built(
         .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
 
     // Re-check after acquiring lock in case a sibling process just built it.
-    if stdlib_complete(&dir, is_arm64) {
+    if stdlib_complete(&dir, is_arm64, unwinds) {
         return Ok((key, stdlib_specs(&dir)));
     }
 
@@ -578,12 +587,12 @@ pub(crate) fn ensure_stdlib_built(
     fs::create_dir_all(&tmp)
         .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
 
-    let build_result = build_stdlib_into(tc, target, release, is_arm64, &tmp);
+    let build_result = build_stdlib_into(tc, target, release, unwinds, is_arm64, &tmp);
     if let Err(err) = build_result {
         let _ = fs::remove_dir_all(&tmp);
         return Err(err);
     }
-    if !stdlib_outputs(&tmp, is_arm64) || stdlib_key(tc, target, release)? != key {
+    if !stdlib_outputs(&tmp, is_arm64, unwinds) || stdlib_key(tc, target, release, unwinds)? != key {
         let _ = fs::remove_dir_all(&tmp);
         return Err("Rattle standard library outputs are incomplete or the toolchain changed during the build".into());
     }
@@ -598,19 +607,20 @@ pub(crate) fn ensure_stdlib_built(
     Ok((key, stdlib_specs(&dir)))
 }
 
-fn stdlib_outputs(dir: &Path, is_arm64: bool) -> bool {
-    let extensions: &[&str] = if is_arm64 {
-        &["rti", "rtc", "rtb"]
-    } else {
-        &["rti", "rtc", "rtb", "rtg", "rts", "rto"]
+fn stdlib_outputs(dir: &Path, is_arm64: bool, unwinds: bool) -> bool {
+    let extensions: &[&str] = match (is_arm64, unwinds) {
+        (true, false) => &["rti", "rtc", "rtb"],
+        (true, true) => &["rti", "rtc", "rtb", "rtb.unwind"],
+        (false, false) => &["rti", "rtc", "rtb", "rtg", "rts", "rto"],
+        (false, true) => &["rti", "rtc", "rtb", "rtb.unwind", "rtg", "rtg.unwind", "rts", "rto"],
     };
     STDLIB_CRATES.iter().all(|(name, _)| {
         extensions.iter().all(|ext| dir.join(format!("{name}.{ext}")).is_file())
     })
 }
 
-fn stdlib_complete(dir: &Path, is_arm64: bool) -> bool {
-    dir.join(".complete").is_file() && stdlib_outputs(dir, is_arm64)
+fn stdlib_complete(dir: &Path, is_arm64: bool, unwinds: bool) -> bool {
+    dir.join(".complete").is_file() && stdlib_outputs(dir, is_arm64, unwinds)
 }
 
 pub(super) fn stdlib_specs(dir: &Path) -> Vec<String> {
@@ -620,14 +630,32 @@ pub(super) fn stdlib_specs(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+struct StdlibBuild<'a> {
+    tc: &'a LocalToolchain,
+    target_flag: Option<&'a str>,
+    release: bool,
+    unwinds: bool,
+    is_arm64: bool,
+    out: &'a Path,
+}
+
 fn build_stdlib_into(
     tc: &LocalToolchain,
     target: Target,
     release: bool,
+    unwinds: bool,
     is_arm64: bool,
     out: &Path,
 ) -> Result<(), String> {
-    let target_flag = rattle_target_flag(target);
+    let cfg = StdlibBuild {
+        tc,
+        target_flag: rattle_target_flag(target),
+        release,
+        unwinds,
+        is_arm64,
+        out,
+    };
     // Topological waves so independent crates (`os`+`global`, `access`+`alloc`) build in parallel!
     let waves: &[&[(&str, &[&str])]] = &[
         &[("core", &[])],
@@ -639,24 +667,12 @@ fn build_stdlib_into(
     for wave in waves {
         if wave.len() == 1 {
             let (name, deps) = wave[0];
-            build_one_stdlib_crate(tc, target_flag, release, is_arm64, out, name, deps)?;
+            build_one_stdlib_crate(cfg, name, deps)?;
         } else {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = wave
                     .iter()
-                    .map(|&(name, deps)| {
-                        scope.spawn(move || {
-                            build_one_stdlib_crate(
-                                tc,
-                                target_flag,
-                                release,
-                                is_arm64,
-                                out,
-                                name,
-                                deps,
-                            )
-                        })
-                    })
+                    .map(|&(name, deps)| scope.spawn(move || build_one_stdlib_crate(cfg, name, deps)))
                     .collect();
                 for handle in handles {
                     handle
@@ -670,15 +686,8 @@ fn build_stdlib_into(
     Ok(())
 }
 
-fn build_one_stdlib_crate(
-    tc: &LocalToolchain,
-    target_flag: Option<&str>,
-    release: bool,
-    is_arm64: bool,
-    out: &Path,
-    name: &str,
-    deps: &[&str],
-) -> Result<(), String> {
+fn build_one_stdlib_crate(cfg: StdlibBuild<'_>, name: &str, deps: &[&str]) -> Result<(), String> {
+    let StdlibBuild { tc, target_flag, release, unwinds, is_arm64, out } = cfg;
     let root = tc.sources.join("library").join(name).join("src/lib.rt");
     let mut common: Vec<OsString> = vec![
         "--library-crates".into(),
@@ -689,6 +698,10 @@ fn build_one_stdlib_crate(
     if let Some(tf) = target_flag {
         common.push("--target".into());
         common.push(tf.into());
+    }
+    if unwinds {
+        common.push("--panic".into());
+        common.push("unwind".into());
     }
     if release {
         common.push("--no-debug-assertions".into());
@@ -737,6 +750,9 @@ fn build_one_stdlib_crate(
             .arg(STDLIB_LIST)
             .arg("--crate-name")
             .arg(name);
+        if unwinds {
+            cmd.arg("--panic").arg("unwind");
+        }
         if release {
             cmd.arg("--no-debug-assertions").arg(name);
         }
