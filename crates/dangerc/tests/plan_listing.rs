@@ -975,6 +975,74 @@ int main() {
     );
 }
 
+/// The cost claims' monitor of `--emit-runtime`: counts of each claimed resource, a claim that a run
+/// breaks named by danger_plan_over, and a panic that names it in a build with debug assertions.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_runtime_counts_what_each_cost_claim_bounds_and_names_one_a_run_breaks() {
+    let t = Test::new("monitor");
+    // Drains `gc` to its end: two partitions of three dead items each, in pages of two.
+    let driver = r#"
+#[cfg(test)]
+mod monitor {
+    use super::*;
+    fn run() -> (Vec<u64>, Option<String>) {
+        unsafe {
+            let h = danger_plan_open(c"gc".as_ptr());
+            assert!(!h.is_null());
+            let mut issued: Vec<(usize, String)> = Vec::new();
+            loop {
+                let next = CStr::from_ptr(danger_plan_next(h)).to_str().unwrap().to_owned();
+                if next == "end" { break; }
+                if next == "wait" {
+                    let (id, resource) = issued.remove(0);
+                    let reply = match resource.as_str() { "keeper.partitions" => "q,p", "keeper.dead" => "a,b,c", _ => "-" };
+                    let reply = std::ffi::CString::new(reply).unwrap();
+                    assert_eq!(danger_plan_done(h, id, reply.as_ptr()), 0, "{}", CStr::from_ptr(danger_plan_last_error(h)).to_str().unwrap());
+                    continue;
+                }
+                let mut words = next.split(' ');
+                let id: usize = words.next().unwrap().parse().unwrap();
+                issued.push((id, words.next().unwrap().to_owned()));
+            }
+            let counts = ["keeper.partitions", "keeper.dead", "s3.delete_batch", "keeper.remove"]
+                .map(|r| danger_plan_count(h, std::ffi::CString::new(r).unwrap().as_ptr()))
+                .to_vec();
+            let over = danger_plan_over(h);
+            let over = (!over.is_null()).then(|| CStr::from_ptr(over).to_str().unwrap().to_owned());
+            danger_plan_close(h);
+            (counts, over)
+        }
+    }
+    #[test]
+    fn counts() {
+        let (counts, over) = run();
+        println!("counts {counts:?} over {over:?}");
+    }
+}
+"#;
+    let build = |name: &str, opt: &[&str]| {
+        let mut args = vec!["--edition=2021", "--test", "-o", name, "all.rs"];
+        args.extend_from_slice(opt);
+        assert!(Command::new("rustc").args(&args).current_dir(&t.0).status().unwrap().success());
+        let out = Command::new(t.0.join(name)).args(["--nocapture"]).output().unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    t.write("all.rs", &format!("{}\n{driver}", t.run(&["--emit-runtime"], 0, "danger_plan_count")));
+    let (ok, said) = build("kept", &["-O"]);
+    assert!(ok && said.contains("counts [1, 2, 4, 4] over None"), "{said}");
+    // A runtime whose bound is one page fewer than the plan does (a claim the check refuses to emit).
+    let runtime = t.run(&["--emit-runtime"], 0, "danger_plan_count");
+    let bound = r#"("gc", "s3.delete_batch") => Some(("gc_cost", env.get("pages").copied())),"#;
+    assert!(runtime.contains(bound), "{runtime}");
+    let fewer = r#"("gc", "s3.delete_batch") => Some(("gc_cost", __dg_bin("-", env.get("pages").copied(), Some(1u64)))),"#;
+    t.write("all.rs", &format!("{}\n{driver}", runtime.replace(bound, fewer)));
+    let (ok, said) = build("broken", &["-O"]);
+    assert!(ok && said.contains(r#"over Some("gc_cost.work[s3.delete_batch]: "#), "{said}");
+    let (ok, said) = build("debug", &["-Cdebug-assertions=on"]);
+    assert!(!ok && said.contains("danger plan: a cost claim is broken: gc_cost.work[s3.delete_batch]: "), "{said}");
+}
+
 /// `--emit-tests cpp|rust`: each policy's value at every input, from the model, agrees with the
 /// runtime's; and a runtime that answers otherwise fails the test.
 #[test]
@@ -1022,7 +1090,7 @@ fn c_runtime_object_to_checker() {
     let exports = fs::read_to_string(t.0.join("libplan.a.exports")).unwrap();
     let mut exports: Vec<&str> = exports.lines().collect();
     exports.sort();
-    assert_eq!(exports, ["danger_plan_close", "danger_plan_done", "danger_plan_next", "danger_plan_open", "danger_plan_release"]);
+    assert_eq!(exports, ["danger_plan_close", "danger_plan_count", "danger_plan_done", "danger_plan_next", "danger_plan_open", "danger_plan_over", "danger_plan_release"]);
     t.write(
         "driver.c",
         r#"

@@ -21,6 +21,7 @@ pub(super) fn runtime_source(m: &Module) -> Result<String, String> {
     }
     source.push_str("_=>None } }\n");
     source.push_str(include_str!("abi.rs.in"));
+    source.push_str(&monitors(m)?);
     for (name, policy) in &m.policies {
         use super::parse::Policy;
         write!(
@@ -221,4 +222,75 @@ pub(super) fn tests_source(m: &Module, lang: &str) -> Result<String, String> {
         s.push_str("}\n");
     }
     Ok(s)
+}
+
+/// The Rust of an expression of a claim, as `Option<u64>`: `None` where the arithmetic fails, as
+/// [`super::arithmetic::Expr::eval`] fails.
+fn rust_expr(e: &super::arithmetic::Expr) -> String {
+    use super::arithmetic::Expr;
+    match e {
+        Expr::Num(n) => format!("Some({n}u64)"),
+        Expr::Name(name) => format!("env.get({name:?}).copied()"),
+        Expr::Binary(op, a, b) => format!("__dg_bin({op:?}, {}, {})", rust_expr(a), rust_expr(b)),
+    }
+}
+
+/// The cost claims' monitor in the runtime: for each gated value, the claim's `work[R]` of each
+/// resource, the value's plan arguments, and the arithmetic of [`super::arithmetic::Expr::eval`].
+fn monitors(m: &Module) -> Result<String, String> {
+    let mut args = String::new();
+    let mut claimed = String::new();
+    let mut bounds = String::new();
+    for (value, (plan, given)) in &m.values {
+        let names = &m.plans[plan].params;
+        let pairs: Vec<String> = names.iter().zip(given).map(|((n, _), v)| format!("({n:?}, {v}u64)")).collect();
+        writeln!(args, "        {value:?} => &[{}],", pairs.join(", ")).unwrap();
+        let Some(claim) = m.gates.get(value) else { continue };
+        let c = m.claims.get(claim).ok_or_else(|| format!("unknown claim `{claim}`"))?;
+        let resources: Vec<String> = c.work.keys().map(|r| format!("{r:?}")).collect();
+        writeln!(claimed, "        {value:?} => &[{}],", resources.join(", ")).unwrap();
+        for (r, e) in &c.work {
+            writeln!(bounds, "        ({value:?}, {r:?}) => Some(({claim:?}, {})),", rust_expr(e)).unwrap();
+        }
+    }
+    Ok(format!(
+        "
+/// The arguments a value binds its plan's parameters to.
+fn plan_args(value: &str) -> &'static [(&'static str, u64)] {{
+    match value {{
+{args}        _ => &[],
+    }}
+}}
+
+/// The resources whose `work[R]` the value's cost claim bounds.
+fn claimed(value: &str) -> &'static [&'static str] {{
+    match value {{
+{claimed}        _ => &[],
+    }}
+}}
+
+/// The claim that bounds `work[resource]` of a value, and the bound at `env`.
+#[allow(unused_variables)]
+fn work_bound(value: &str, resource: &str, env: &BTreeMap<&str, u64>) -> Option<(&'static str, Option<u64>)> {{
+    match (value, resource) {{
+{bounds}        _ => None,
+    }}
+}}
+
+fn __dg_bin(op: &str, a: Option<u64>, b: Option<u64>) -> Option<u64> {{
+    let (a, b) = (a?, b?);
+    match op {{
+        \"+\" => a.checked_add(b),
+        \"-\" => a.checked_sub(b),
+        \"*\" => a.checked_mul(b),
+        \"/\" => a.checked_div(b),
+        \"%\" => a.checked_rem(b),
+        \"ceil_div\" => a.checked_div(b).map(|q| q + u64::from(a % b != 0)),
+        \"min\" => Some(a.min(b)),
+        \"max\" => Some(a.max(b)),
+        _ => None,
+    }}
+}}
+"
+    ))
 }

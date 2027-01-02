@@ -300,48 +300,23 @@ pub(super) fn expand<'a>(
     } else {
         None
     };
-    let (mode, size, unit) = match spec.mode {
-        Mode::Items => ("items", 1, "n"),
-        Mode::Fold => ("fold", 0, "p"),
-        Mode::ItemPages(k, _) => ("item_pages", k, "pages"),
-        Mode::Pages(k) => ("pages", k, "pages"),
-        Mode::Segments => ("segments", 0, "segments"),
-        Mode::ItemSegments(_) => ("item_segments", 0, "segments"),
-        Mode::Packed(k) => ("packed", k, "groups"),
+    let mode = match spec.mode {
+        Mode::Items => "items",
+        Mode::Fold => "fold",
+        Mode::ItemPages(..) => "item_pages",
+        Mode::Pages(_) => "pages",
+        Mode::Segments => "segments",
+        Mode::ItemSegments(_) => "item_segments",
+        Mode::Packed(_) => "packed",
     };
-    let p = m.tasks[0].reply.len();
-    let (mut n, mut units, mut levels) = (0, 0, 0);
-    // Count directly from listings, independently of the concrete task graph.
-    for listing in &m.tasks[1..1 + p] {
-        let mut count = listing.reply.len();
-        n += count;
-        if mode == "packed" {
-            let mut depth = 0;
-            while count > 1 {
-                units += count / size + usize::from(count % size > 1);
-                count = count.div_ceil(size);
-                depth += 1;
-            }
-            levels = levels.max(depth);
-        } else if mode == "fold" {
-            units += 1;
-        } else if matches!(spec.mode, Mode::Segments | Mode::ItemSegments(_)) {
-            let segs: BTreeSet<&str> = listing
-                .reply
-                .iter()
-                .filter_map(|e| e.split_once(':').map(|(s, _)| s))
-                .collect();
-            units += segs.len();
-        } else {
-            units += count.div_ceil(size);
-        }
-    }
-    for (k, v) in [("p", p), ("n", n)] {
-        dag.env.insert(k.into(), v as u64);
-    }
-    dag.env.insert(unit.into(), units as u64);
-    if mode == "packed" {
-        dag.env.insert("levels".into(), levels);
+    let size = match spec.mode {
+        Mode::Items => 1,
+        Mode::ItemPages(k, _) | Mode::Pages(k) | Mode::Packed(k) => k,
+        _ => 0,
+    };
+    // Counted from the listings, apart from the task graph, by the runtime's own count.
+    for (k, v) in m.parameters() {
+        dag.env.insert(k.into(), v);
     }
     for r in [&spec.root, &spec.partition]
         .into_iter()

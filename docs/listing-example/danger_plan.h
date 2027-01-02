@@ -44,4 +44,9 @@ int danger_plan_release(DangerPlan *, size_t id);
 int danger_plan_share(DangerPlan *, unsigned long long others);
 long long danger_plan_held(const DangerPlan *);
 void danger_plan_close(DangerPlan *);
+// How many requests of `resource` this handle has started: what a cost claim's work[resource]
+// counts. The first cost claim a count broke ("CLAIM.work[R]: COUNT > BOUND"), or nullptr; a
+// runtime built with debug assertions panics there instead, naming it.
+unsigned long long danger_plan_count(const DangerPlan *, const char * resource);
+const char * danger_plan_over(const DangerPlan *);
 }

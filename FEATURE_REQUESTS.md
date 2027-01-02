@@ -461,10 +461,12 @@ agents now do by hand.
   and bounded unsigned integers. A step function over a word array (`fn step(input: [u64; IW]) -> [u64;
   OW]`), a struct, or a signed integer is left out. Done when an array or struct parameter whose
   fields a `#[requires]` bounds gets a covering set, and an array result is compared word by word.
-- **A runtime monitor for each cost claim.** A claim such as "at most one sync per partition per installed view"
-  is proved in the model. In a benchmark it is checked only by reading a CPU profile. Done when the runtime
-  that `--emit-runtime` writes counts what each cost claim bounds, exposes the counts to the host, and a
-  debug build aborts on the first count over its bound, naming the claim.
+- **A runtime monitor for each budget claim of a host model.** The plan runtime counts each plan cost
+  claim's `work[R]` (`danger_plan_count`, `danger_plan_over`, docs/plans.md#the-cost-claims-at-run-time).
+  A budget written as a claim of a shared-state model (`syncs <= views` over `aux` counters, "at most
+  one sync per partition per installed view") has no counterpart in what `danger host` emits, and
+  `depth` is not watched either. Done when each such claim's counters are emitted beside the host's
+  effects, exposed to the host, and a debug build aborts on the first count over its bound.
 - **Build the pinned Danger for `danger downstream`.** `danger downstream DIR --gates CMD --pinned BIN`
   (docs/cli.md#downstream) compares a downstream's verdicts under its pinned binary and this one, but the
   pinned binary must already be built. Done when `--pin REV` builds that revision once into a cache, and

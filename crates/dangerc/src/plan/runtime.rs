@@ -73,6 +73,8 @@ pub struct Machine {
     survivors: BTreeMap<String, Input>,
     /// Lanes that other statements and users hold, of the `capacity` they share.
     pub others: u64,
+    /// How many requests of each resource have started: what a claim's `work[R]` counts.
+    started: BTreeMap<String, u64>,
 }
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -107,6 +109,7 @@ impl Machine {
             seen: BTreeSet::new(),
             survivors: BTreeMap::new(),
             others: 0,
+            started: BTreeMap::new(),
         };
         let _ = m.add(m.spec.root.clone(), "-", vec![], vec![], 0, false);
         m
@@ -273,6 +276,55 @@ impl Machine {
         Ok(())
     }
 
+    /// How many requests of `resource` have started. The emitted runtime's cost monitor reads it;
+    /// the checker counts the task graph instead.
+    #[allow(dead_code)]
+    pub fn started(&self, resource: &str) -> u64 {
+        self.started.get(resource).copied().unwrap_or(0)
+    }
+
+    /// What the listings so far make the plan's cardinalities: `p` partitions, `n` items, the
+    /// mode's unit (`n`, `p`, `pages`, `segments` or `groups`), and `levels` when packed. Counted
+    /// from the listings' replies, apart from the task graph, as a claim reads them.
+    pub fn parameters(&self) -> BTreeMap<&'static str, u64> {
+        let (size, unit) = match self.spec.mode {
+            Mode::Items => (1, "n"),
+            Mode::Fold => (0, "p"),
+            Mode::ItemPages(k, _) | Mode::Pages(k) => (k, "pages"),
+            Mode::Segments | Mode::ItemSegments(_) => (0, "segments"),
+            Mode::Packed(k) => (k, "groups"),
+        };
+        let p = self.tasks.first().map_or(0, |t| t.reply.len());
+        let (mut n, mut units, mut levels) = (0usize, 0usize, 0u64);
+        for listing in self.tasks.iter().skip(1).take(p) {
+            let mut count = listing.reply.len();
+            n += count;
+            match self.spec.mode {
+                Mode::Packed(_) => {
+                    let mut depth = 0;
+                    while count > 1 {
+                        units += count / size + usize::from(count % size > 1);
+                        count = count.div_ceil(size);
+                        depth += 1;
+                    }
+                    levels = levels.max(depth);
+                }
+                Mode::Fold => units += 1,
+                Mode::Segments | Mode::ItemSegments(_) => {
+                    let segs: BTreeSet<&str> = listing.reply.iter().filter_map(|e| e.split_once(':').map(|(s, _)| s)).collect();
+                    units += segs.len();
+                }
+                _ => units += count.div_ceil(size),
+            }
+        }
+        let mut out = BTreeMap::from([("p", p as u64), ("n", n as u64)]);
+        out.insert(unit, units as u64);
+        if matches!(self.spec.mode, Mode::Packed(_)) {
+            out.insert("levels", levels);
+        }
+        out
+    }
+
     pub fn is_segmented(&self) -> bool {
         self.spec.mode.is_segmented()
     }
@@ -356,6 +408,7 @@ impl Machine {
             self.held.insert(id, 1);
         }
         self.active.insert(id);
+        *self.started.entry(self.tasks[id].resource.clone()).or_insert(0) += 1;
         let t = &self.tasks[id];
         let inputs = self.inputs(id);
         Ok(format!(

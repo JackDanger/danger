@@ -1278,7 +1278,7 @@ pub const PLAN_HOOKS: [&str; 2] = ["danger_plan_alloc", "danger_plan_free"];
 /// What the plan runtime takes of libc beyond [`ALLOWED`]: `CStr::from_ptr` calls `strlen`.
 const PLAN_LIBC: [&str; 1] = ["strlen"];
 
-const PLAN_EXPORTS: [&str; 5] = ["danger_plan_open", "danger_plan_next", "danger_plan_done", "danger_plan_release", "danger_plan_close"];
+const PLAN_EXPORTS: [&str; 7] = ["danger_plan_open", "danger_plan_next", "danger_plan_done", "danger_plan_release", "danger_plan_close", "danger_plan_count", "danger_plan_over"];
 
 /// `danger plan FILE.dg --emit-runtime --emit obj|staticlib`: the runtime machine that `--emit-runtime`
 /// prints, compiled as a freestanding object whose allocator is the host's [`PLAN_HOOKS`].
@@ -1332,7 +1332,11 @@ const char *danger_plan_next(DangerPlan *plan);\n\
 int danger_plan_done(DangerPlan *plan, size_t id, const char *reply);\n\
 /* After finishing an issued install: release its partition and refill. Nonzero is fatal. */\n\
 int danger_plan_release(DangerPlan *plan, size_t id);\n\
-void danger_plan_close(DangerPlan *plan);\n\n\
+void danger_plan_close(DangerPlan *plan);\n\
+/* How many requests of `resource` the handle has started: what a cost claim's work[resource] counts. */\n\
+unsigned long long danger_plan_count(const DangerPlan *plan, const char *resource);\n\
+/* The first cost claim that a count broke, as \"CLAIM.work[R]: COUNT > BOUND\", or NULL. */\n\
+const char *danger_plan_over(const DangerPlan *plan);\n\n\
 /* The host defines these two: the runtime allocates only through them. `align` is a power of two.\n   \
 danger_plan_alloc returns NULL when it cannot allocate, and the runtime then traps. */\n\
 void *danger_plan_alloc(size_t size, size_t align);\n\

@@ -31,6 +31,11 @@ pub struct Handle {
     trace: Option<Trace>,
     installing: BTreeSet<usize>,
     pending: std::collections::VecDeque<QueuedEvent>,
+    /// The first cost claim that a count broke, named as `CLAIM.work[R]: COUNT > BOUND`.
+    over: Option<CString>,
+    /// Each claimed resource's bound when last worked out: bounds only grow as listings arrive,
+    /// so a count at or under it needs no new one.
+    bounds: BTreeMap<String, u64>,
 }
 
 // No unwinding assumed: generated libraries also run with panic=abort.
@@ -57,6 +62,41 @@ impl Trace {
 }
 
 impl Handle {
+    /// The cost claims' monitor: after a request of a claimed resource starts, its count may not
+    /// pass the claim's `work[R]` at what the listings so far make the cardinalities; when the plan
+    /// ends, each count is its claim's. The first broken one is kept for danger_plan_over, and a
+    /// build with debug assertions panics, naming it.
+    fn watch(&mut self, started: Option<usize>) {
+        if self.over.is_some() {
+            return;
+        }
+        let resources: Vec<String> = match started {
+            Some(id) => vec![self.machine.tasks[id].resource.clone()],
+            None => claimed(&self.value).iter().map(|r| r.to_string()).collect(),
+        };
+        for r in resources {
+            let count = self.machine.started(&r);
+            if started.is_some() && self.bounds.get(&r).is_some_and(|b| count <= *b) {
+                continue;
+            }
+            let mut env = self.machine.parameters();
+            for (k, v) in plan_args(&self.value) {
+                env.insert(k, *v);
+            }
+            let Some((claim, Some(bound))) = work_bound(&self.value, &r, &env) else { continue };
+            self.bounds.insert(r.clone(), bound);
+            let broken = if started.is_some() { count > bound } else { count != bound };
+            if broken {
+                let message = format!("{claim}.work[{r}]: {count} {} {bound}", if count > bound { ">" } else { "!=" });
+                if cfg!(debug_assertions) {
+                    panic!("danger plan: a cost claim is broken: {message}");
+                }
+                self.over = Some(CString::new(message).unwrap_or_default());
+                return;
+            }
+        }
+    }
+
     fn abort_trace(&mut self) {
         if let Some(t) = self.trace.take() {
             let _ = t.send(format!("abort {}", t.sid));
@@ -87,6 +127,7 @@ impl Handle {
     fn poll(&mut self) -> Result<Option<QueuedEvent>> {
         let (id, is_install, event, held) = if let Some(id) = self.machine.next_ready() {
             let event = self.machine.start(id)?;
+            self.watch(Some(id));
             let held = self.machine.held.contains_key(&id);
             if let Some(sid) = self.trace.as_ref().map(|t| t.sid.clone()) {
                 if held {
@@ -100,6 +141,7 @@ impl Handle {
             (id, true, format!("install {id}"), false)
         } else {
             if self.machine.finished() {
+                self.watch(None);
                 self.status = 1;
                 if let Some(t) = self.trace.take() {
                     if !t.send(format!("end {}", t.sid)) {
@@ -152,7 +194,23 @@ pub unsafe extern "C" fn danger_plan_open(value: *const c_char) -> *mut Handle {
     Box::into_raw(Box::new(Handle {
         machine, value: value.into(), output: CString::default(), error: CString::default(),
         status: 0, trace: None, installing: BTreeSet::new(), pending: Default::default(),
+        over: None, bounds: BTreeMap::new(),
     }))
+}
+
+/// How many requests of `resource` the handle has started: what a cost claim's `work[R]` counts.
+#[no_mangle]
+pub unsafe extern "C" fn danger_plan_count(h: *const Handle, resource: *const c_char) -> u64 {
+    match (h.as_ref(), text(resource)) {
+        (Some(h), Ok(r)) => h.machine.started(r),
+        _ => 0,
+    }
+}
+
+/// The first cost claim a count broke (`CLAIM.work[R]: COUNT > BOUND`), or null.
+#[no_mangle]
+pub unsafe extern "C" fn danger_plan_over(h: *const Handle) -> *const c_char {
+    h.as_ref().and_then(|h| h.over.as_ref()).map_or(std::ptr::null(), |c| c.as_ptr())
 }
 
 #[no_mangle]

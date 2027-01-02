@@ -436,8 +436,9 @@ cc host.c libplan.a -o host
 
 This writes a freestanding object (as `danger build --functions` does, see
 [Functions that C calls](cli.md#functions-that-c-calls)), `libplan.a.h` with
-the same five calls for C and C++, and `libplan.a.exports`. Its only global
-symbols are the five calls. It has no std: the host defines
+the same seven calls for C and C++ (the five that drive a plan, and the two of
+[the cost monitor](#the-cost-claims-at-run-time)), and `libplan.a.exports`. Its only global
+symbols are the seven calls. It has no std: the host defines
 `void *danger_plan_alloc(size_t size, size_t align)` and
 `void danger_plan_free(void *ptr, size_t size, size_t align)`, through which
 alone it allocates, and it needs nothing else but `memcpy`, `memmove`,
@@ -516,3 +517,16 @@ implementation. Replay cannot detect unlogged effects, invented listings, timing
 between events or hidden serialization below dispatch. These plans model a
 successful listing pass, not retry, snapshot eligibility, floor publication,
 GC safety or the physical state of storage after a merge.
+
+### The cost claims at run time
+
+The runtime counts what each cost claim bounds. `danger_plan_count(handle, "s3.load")` is how many
+requests of that resource the handle has started, which a claim's `work[s3.load]` counts. After each
+start of a claimed resource, the count may not pass the claim's bound at what the listings so far
+make `p`, `n` and the mode's unit (and `levels`), with the value's plan arguments; at the end each
+count must be its claim's. The first that does not is kept: `danger_plan_over(handle)` names it, as
+`gc_cost.work[s3.delete_batch]: 5 > 4`, or is null, and a runtime built with debug assertions
+(`rustc -Cdebug-assertions=on`) panics there, naming it. A bound is worked out again only when a
+count passes the last one, since bounds only grow as listings arrive. `danger plan --emit-runtime`
+emits only a runtime whose claims the check proves, so a broken one means the runtime and the plan
+differ, or the host drove the handle in a way the plan does not.
