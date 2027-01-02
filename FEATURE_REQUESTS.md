@@ -297,90 +297,24 @@ Where one does not hold yet, the gap is a request below.
   (`docs/formal-induction.md`, "What a proof rests on") and not proved. *Done when* each of those steps leaves evidence
   that a checker with none of the solver's code replays against the question as it was asked, a saved proof can be
   checked so, and a fault put into any of them makes that check fail.
-- **Prove large models in seconds.** From an empty cache, `prove --fresh` takes 31 CPU-seconds for
-  `paxos.dg`, 118 for `termination.dg`, 80 for `two_phase_commit.dg`, 49 for `gzippy_ring.dg` and 23 for
-  `mpmc_queue.dg`, which on eight busy cores is 9, 31, 24, 11 and 9 seconds. `prove --check` takes 5.1, 7.2, 5.4, 0.9
-  and 3.8 CPU-seconds, there 1.1, 1.4, 1.3, 0.3 and 0.7 seconds. Attempts that choose facts to save still find
-  hypotheses by trial, over words: the few that a proof over integers rests on leave too little to choose
-  from, and the files get longer facts. About two thirds of the work is z3 and most of the rest
-  the built-in solver, half of which goes to making the clauses of a question. To measure this, give each run a new `DANGER_SHARED_DIR` and `DANGER_TARGET_DIR` and a new
-  folder for the program. Most of what is left goes to attempts that spend their whole limit, and to asking which facts
-  each step rests on once a proof is found (`saved/reduce.rs`). A repeated recheck takes 0.01 CPU-seconds
-  for `gzippy_ring.dg`, 0.1 for `mpmc_queue.dg` and 3 for `termination.dg` and `two_phase_commit.dg`: each
-  attempt builds the model and reads every claim at every step again, though z3 is not asked. With
-  panic and deadlock proved too, that takes 17 for `two_phase_commit.dg`, over half of it under
-  `Eval::messages`. An unchanged `prove` is answered in milliseconds. Tried
-  without gain: ending a step at the first guess it refutes; asking the built-in solver
-  for a verdict and a core at once; sparing z3 the kept questions that it answers again
-  before a new one (under 1% of the wait); not asking the built-in solver again about a claim where it gave up; reading a
-  claim once for all cells where it has no quantifier over them; and a third of the limit for z3's first try (8% fewer
-  units for `termination.dg`, no less time, and other facts); in a check, asking z3 before the built-in solver, giving
-  the latter a third of its limit, or putting 4 to 48 small questions to z3 as one, which takes from a third less to
-  two thirds more of its time. What stands in the way: a check of `paxos.dg` or
-  `two_phase_commit.dg` spends about half a second building the steps and reading the claims at each
-  (`infer/each.rs`) before most questions are asked, and the one attempt that proves the claims of `termination.dg` takes 13 s
-  on a busy machine, nearly half of it to choose the facts to save. A search is a chain of
-  attempts that mostly has one question in flight, so what shortens it is to run attempts beside each other
-  (`Attempts::go_ahead`), and the sum of the time of its questions does not tell what it waits for. Tried without
-  gain where facts are chosen or a file is written: asking over integers first and giving each try to drop a fact at
-  most twice the work of the proof. A core over integers there gives more and longer facts. Nor does it help to try the next facts to drop while
-  the slowest of eight is still out. About half the CPU time of `two_phase_commit.dg` and a third of that of
-  `termination.dg` is Danger's own and not z3's; another allocator (jemalloc), larger `MALLOC_*` thresholds and huge pages
-  make neither faster. Those two take 75 and 115 CPU-seconds, so on eight cores only less work gets them
-  under 10 s. On a busy machine with 24 threads, with one attempt at the declared and the built-in claims together,
-  `termination.dg` takes 20 s where it took 33, and `two_phase_commit.dg` 13.6, `gzippy_ring.dg` 12, `paxos.dg` 9.4
-  and `mpmc_queue.dg` 7. For most of that time only one or two cores are busy: `two_phase_commit.dg` needs 38 CPU-seconds, so what
-  waits for what matters more than any one question. The first 11 s of the former two go to that one attempt, 3 to 4 of them to choosing the facts to
-  save, and the rest to proving the claims again from the file. The attempt at the built-in claims of `termination.dg` with numbers that wrap spends its whole limit, 7 to 9 s,
-  and proves nothing. Once its guesses are settled, 0.2 s of questions leave overflows open at 17 lines, but
-  not panics or deadlocks, so to end it there would give up proofs of those that outlive an overflow. Not every overlap helps: starting both attempts
-  with guesses at the built-in claims at once in a program with mailboxes (without them it does help, see `beside.rs`),
-  or those claims while the chosen facts are rechecked, makes
-  `two_phase_commit.dg` or `termination.dg` slower, since the attempt beside them keeps the cores busy already. Nor does sifting the plain guesses during
-  the first attempt: `termination.dg` gains 2 s and `two_phase_commit.dg` loses as much. Asking z3 for a core
-  first without mailboxes finds the proof of `mpmc_queue.dg` a fifth to a third sooner, but it repeats
-  facts between claims, and each recheck from scratch then takes a twentieth longer. Nor does it help to leave out the
-  check of the facts to save with numbers that wrap where the search already failed at that: over five pairs of runs
-  neither `termination.dg` nor `two_phase_commit.dg` got faster. The largest single cost in Danger's own code is
-  `Sat::propagate`, 22% of it for `termination.dg` and 7% for `two_phase_commit.dg`, so a faster one saves at most
-  about 7% and 4% of all CPU time. On an idle EPYC 7282 (`solvency`, fresh prog/`DANGER_SHARED_DIR`/`DANGER_TARGET_DIR`,
-  Z3 5.5.0), `prove --fresh` takes 18.89s/65.7u (`paxos`), 37.30s/169.9u (`termination`, rc=2), 28.36s/83.3u
-  (`two_phase_commit`), 17.56s/78.7u (`gzippy_ring`, rc=2) and 22.04s/58.9u (`mpmc_queue`, rc=2) on 8 cores
-  (18.33, 33.13, 27.47, 16.03, 21.55s on 16 cores); `prove --check` takes 2.41s, 1.83s, 1.31s, 0.47s and 3.68s
-  on 8 cores (2.06, 1.37, 1.18, 0.48, 3.40s on 16 cores). Key idle `--check` bottlenecks: `focus()` spends 434 ms
-  (`paxos`) and 497 ms (`two_phase_commit`), `mpmc_queue` hits a serial 2.44 s `Unknown` pair (`1059+1380 ms`),
-  `termination` spends 1.12 s retrying open `overflow Wraps`, and `z3`'s `ast_manager` setup takes 7.5% of
-  `two_phase_commit --check` CPU. On `16877dca5`, with
-  24 threads of which about half were taken, the best of four runs takes 17.4 s for `termination.dg`, 11.4 for
-  `two_phase_commit.dg`, 9.9 for `paxos.dg` and 8.7 for `gzippy_ring.dg`. The declared claims of `termination.dg` are proved
-  after 15 of 21 s in a traced run. The rest is three attempts at the built-in claims, each of which starts from what the
-  one before found, so they cannot overlap: the second asks with numbers that wrap and leaves 10 claims open after 4 s, and
-  the third spends its limit. Tried without gain: letting z3 answer what is needed before what is only asked ahead, though
-  35 to 39 threads share the 24 for three of those seconds; building terms from smaller nodes; adding every broken
-  fact to a question after 3, 6 or 10 rounds; and a lower limit for each try to drop a fact, a half to a tenth, which makes
-  the file of `termination.dg` up to 5% longer.
-  All of the
-  above is with Z3. On `e6189f005`, where the built-in solver answers everything, back to back on a busy machine with the last
-  build that had Z3 (`2bf92f87f`), finding takes 25.9 s for `paxos.dg` where it took 9.9, 32.2 for `two_phase_commit.dg` (14.5),
-  24.7 for `termination.dg` (19.8), 37.6 for `gzippy_ring.dg` (10.7), and over 125 for `mpmc_queue.dg` (5.2). Checking takes
-  1.3 s (2.9), 0.7 (0.9), 0.6 (1.0), 0.24 (0.27) and 2.9 (1.1). Most of the time of `mpmc_queue.dg` is in `lia.dg`, in
-  `check_real` and arithmetic on `BigRat`. To ask about panics and overflows beside the claims also where facts are to be saved
-  gained 0.3 to 0.5 s for `two_phase_commit.dg` with Z3, and nothing that can be told from noise without, so try that again
-  once the solver is faster. Since `932d6d7cd` the search gives the solver less work for a question over integers, and
-  `two_phase_commit.dg` takes 16.1 s where it took 28.4. `paxos.dg` gains nothing by that: its slow questions over integers hold, and
-  words tell them no sooner. What is left is mostly the next request.
-  Since then the solver is faster, a search asks quick questions about divisions, and the steps before an answer are asked about side
-  by side, with the measure in the file. With a dozen of 24 threads taken, finding takes 13 s for `paxos.dg`, 14 for
-  `two_phase_commit.dg`, 20 for `mpmc_queue.dg`, 23 for `termination.dg` and 24 for `gzippy_ring.dg`, and checking 1.1 s, 0.6, 2.7, 3.3 and 0.65.
-  The last three prove a promise too, which they did not when the numbers above were taken. In a check of `termination.dg`, 2 s of
-  the 3.3 are questions about the steps before the answer: most are first asked over integers, which give up at 100,000 units
-  after 0.15 s, and the last waits for a second try with the room in a mailbox. Tried without gain: 5,000 to 30,000 units for the first try over
-  integers, which makes `termination.dg` slower.
-  Since `6115759eb` what is likely to prove an answer is tried while the first try runs: `mpmc_queue.dg` 22 s to 16.6, and
-  `gzippy_ring.dg` 25 to 21. Since `1930b0351` a claim's questions wait for no other claim: `paxos.dg` 17 s to 10.8 on a busy machine.
-  What is left: in `two_phase_commit.dg` settling the guesses takes 6 s and what to save 2.5, one after the other, with 3 to 6
-  threads asking; in `termination.dg` the attempt at the built-in claims takes 13 s before the one at the answer starts its 8.
-  Done when finding takes under 10 s and checking under 1 s on an idle machine.
+- **Prove large models in seconds.** `scripts/bench-prove.py` measures it. On eight cores that other work keeps busy (load 11),
+  `e28d8d371` takes, best of two:
+
+  | Model | Find | CPU | Check | CPU |
+  |---|---|---|---|---|
+  | `paxos.dg` | 11.8 s | 72 s | 1.5 s | 10 s |
+  | `two_phase_commit.dg` | 13.9 s | 67 s | 0.7 s | 4 s |
+  | `mpmc_queue.dg` | 17.7 s | 100 s | 3.0 s | 14 s |
+  | `gzippy_ring.dg` | 9.3 s | 42 s | 0.7 s | 2 s |
+  | `termination.dg` | 27.8 s | 141 s | 4.0 s | 19 s |
+
+  On eight cores `mpmc_queue.dg` and `termination.dg` need less work, and not only more of it at once. 80% of the CPU time is the
+  built-in solver, and a third of all is `Sat::propagate`. In `termination.dg` an attempt at the built-in claims spends its limit in
+  13 s and proves nothing. In `two_phase_commit.dg` settling the guesses takes 6 s and choosing what to save 2.5, one after the other.
+  In a check of `termination.dg`, 2 s go to questions about the steps before the answer, asked over integers first.
+  Tried without gain: more threads than cores; fewer units for the first try over integers; a lower limit for each try to drop a
+  fact; asking for a core at once; several small questions as one; another allocator. Compare by the units of `DANGER_PROVE_TRACE`
+  first, since times on a busy machine differ by a third. *Done when* finding takes under 10 s and checking under 1 s on an idle machine.
 - **Say the same of a failed proof on a busy machine.** `prove --fresh` of `postgres_deadlock.dg` mostly says that `grant_mask_mirror`
   is not inductive across a step, and in one of six runs, beside two others, that a count could not be read. The verdict is the
   same. Which attempt's reason is told must not depend on how long the attempts take.
