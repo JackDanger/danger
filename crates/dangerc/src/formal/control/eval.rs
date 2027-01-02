@@ -1864,7 +1864,6 @@ impl<'w> Eval<'w> {
                     let cell_at = self.int(cell_at.clone(), 64, line)?;
                     let at = self.terms.bin("bvmul", row, one_row);
                     let at = self.terms.bin("bvadd", at, cell_at);
-                    let at = self.terms.bin("bvadd", at, cell_at);
                     let cell_at = self.coerce(v, &cell, line)?;
                     let word = self.word(cell_at, line)?;
                     Ok(Val::Slice { elem: Ty::Array(cell.clone(), width.clone()), len, words: self.terms.store(words, at, word) })

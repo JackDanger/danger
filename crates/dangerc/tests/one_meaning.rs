@@ -170,6 +170,8 @@ fn lengths_ranges_and_casts_are_those_of_rust() {
     for (body, claim, broken) in [
         ("let mut v: Vec<[u8; 200]> = Vec::with_capacity(2); v.push([x; 200]); v.len() as u8", "s != 1", "c0"),
         ("let mut v: Vec<[u8; 200]> = Vec::with_capacity(2); v.push([x; 200]); let i: usize = 2; v[i][0]", "s < 3", "panic"),
+        ("let mut v: Vec<[u8; 200]> = Vec::with_capacity(2); v.push([x; 200]); v.push([x; 200]); v[1][2] = 9; v[1][2]", "s != 9", "c0"),
+        ("let mut v: Vec<[u8; 200]> = Vec::with_capacity(2); v.push([x; 200]); v.push([x; 200]); let j: usize = 201; v[0][j] = 9; v[1][1]", "s < 3", "panic"),
         ("let v: Vec<u8> = vec![x, 7, 9]; let hi: usize = 1; let lo: usize = 2; let s = &v[lo..hi]; s.len() as u8", "s == s", "panic"),
         ("let v: Vec<u8> = vec![x, 7, 9]; let hi: usize = 4; let lo: usize = 2; let s = &v[lo..hi]; s.len() as u8", "s == s", "panic"),
         ("let v: Vec<u8> = Vec::with_capacity(usize::MAX); x", "s < 3", "panic"),
@@ -188,6 +190,8 @@ fn lengths_ranges_and_casts_are_those_of_rust() {
     for (body, claim) in [
         ("let v: Vec<u8> = vec![x, 7, 9]; let hi: usize = 3; let lo: usize = 2; let s = &v[lo..hi]; s.len() as u8", "s <= 1"),
         ("let v: Vec<u8> = vec![x, 7, 9]; let hi: usize = 3; let lo: usize = 1; let s = &v[lo..hi]; s[1]", "s == 0 || s == 9"),
+        ("let mut v: Vec<[u8; 200]> = Vec::with_capacity(2); v.push([x; 200]); v.push([x; 200]); v[1][2] = 9; v[0][2] = 8; v[1][2]", "s == 0 || s == 9"),
+        ("let mut v: Vec<[u8; 200]> = Vec::with_capacity(2); v.push([x; 200]); v.push([x; 200]); v[1][2] = 9; v[1][4]", "s < 3"),
         ("let mut v: Vec<u64> = Vec::with_capacity(3); v.reserve(4); v.len() as u8", "s == 0"),
         ("x.trailing_zeros() as u8", "s == 0 || s == 1 || s == 8"),
         ("let mut v = [x, 5]; let i: usize = 1; v[i] += i as u8; v[1]", "s == 0 || s == 6"),
