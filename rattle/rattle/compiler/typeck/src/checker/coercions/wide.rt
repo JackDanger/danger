@@ -8,6 +8,7 @@ use crate::checker::unsized_ids;
 use crate::{Callee, Error, Expr, ExprKind, Feature};
 use base::SmallVec;
 use types::{Access, Head, LangItem, Ty};
+use walk::{Preorder, Seen};
 
 impl Checker<'_> {
     pub(super) fn coerce_result_custom_dst(&mut self, expr: Expr, to: Ty) -> Option<Expr>
@@ -157,6 +158,61 @@ impl Checker<'_> {
             _ => return None,
         };
         self.call_core_ptr(span, helper, &[pointee, target], arg, to)
+    }
+
+    /// From a reference to an associated type into one to the same, where two bounds lead to its impl. In
+    /// Rust source a trait has one impl for a type, so the two are one.
+    pub(super) fn coerce_ref_by_other_route(
+        &mut self,
+        expr: Expr,
+        has: Access,
+        pointee: Ty,
+        needs: Access,
+        to: Ty,
+        target: Ty,
+    ) -> Option<Expr>
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx pointee × HasTy self.old.cx to × HasTy self.old.cx target }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        if !self.cx.settings().unsized_syntax
+            || !matches!(self.head(pointee), Head::Part(_))
+            || !matches!(self.head(target), Head::Part(_))
+            || !self.is_closed(pointee)
+            || !self.is_closed(target)
+            || !self.cx.differ_only_by_witness(target, pointee)
+        {
+            return None;
+        }
+        let (helper, lent) = match (has, needs) {
+            (Access::Shared, Access::Shared) => ("__ref_retype", expr),
+            (Access::Unique, Access::Shared) => {
+                let place = self.pointee(expr, pointee);
+                ("__ref_retype", self.borrow(Access::Shared, place))
+            }
+            (Access::Unique, Access::Unique) => {
+                let place = self.pointee(expr, pointee);
+                ("__mut_retype", self.borrow(Access::Unique, place))
+            }
+            _ => return None,
+        };
+        self.call_core_ptr(self.cx.span(expr), helper, &[pointee, target], lent, to)
+    }
+
+    /// Whether the type names no lifetime, which a cast would lose, and nothing that is still unknown.
+    fn is_closed(&self, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        let (mut walk, mut seen) = (Preorder::new(ty), Seen::new());
+        while let Some(part) = walk.next() {
+            if !seen.is_new(self.cx.resolve(part)) {
+                continue;
+            }
+            if matches!(self.cx.head(part), Head::Unknown(_)) || !self.cx.lifetimes(part).is_empty() {
+                return false;
+            }
+            walk.enter(self.cx.children(part));
+        }
+        true
     }
 
     pub(super) fn coerce_tail_dst(&mut self, expr: Expr, to: Ty) -> Option<Expr>

@@ -924,6 +924,54 @@ fn an_array_in_a_struct_is_never_read_as_a_slice() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The bound of `run` and the clause of `CondTimed` both lead to the lock's impl of `Timed`, as in `lock_api`.
+#[test]
+fn a_reference_to_an_associated_type_is_one_by_either_bound() {
+    if !cfg!(unix) || !has_local_rattle_toolchain() {
+        return;
+    }
+    let dir = temp_dir();
+    let target = dir.join("t");
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"routes\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n").unwrap();
+    let traits = "trait Timed { type Span; type Other; fn make(&self) -> Self::Span; }
+trait Cond { type Lock; }
+trait CondTimed: Cond where Self::Lock: Timed {
+    fn push(s: &mut <Self::Lock as Timed>::Span);
+    fn same<'a>(s: &'a <Self::Lock as Timed>::Span) -> &'a <Self::Lock as Timed>::Span;
+    fn size(s: &<Self::Lock as Timed>::Span) -> usize;
+}
+struct L;
+impl Timed for L { type Span = (u64, String); type Other = [u8; 99]; fn make(&self) -> (u64, String) { (4, \"ab\".into()) } }
+struct C;
+impl Cond for C { type Lock = L; }
+impl CondTimed for C {
+    fn push(s: &mut (u64, String)) { s.0 += 1; s.1.push('x'); }
+    fn same<'a>(s: &'a (u64, String)) -> &'a (u64, String) { s }
+    fn size(s: &(u64, String)) -> usize { s.0 as usize + s.1.len() }
+}
+";
+    let fast = |run: &str| {
+        fs::write(dir.join("src/main.rs"), format!("{traits}fn run<C: CondTimed>(l: &C::Lock, other: <C::Lock as Timed>::Other) -> usize where C::Lock: Timed {{ {run} }}\nfn main() {{ println!(\"{{}}\", run::<C>(&L, [0; 99])); }}\n")).unwrap();
+        run_danger(&["fast"], &dir, &target, &[])
+    };
+    for (run, why) in [
+        ("C::size(&other)", "expected"),
+        ("let r; { let s = l.make(); r = C::same(&s); } C::size(r)", "dropped while it is borrowed"),
+        ("let mut s = l.make(); let r = C::same(&s); C::push(&mut s); C::size(r)", "already borrowed"),
+    ] {
+        let out = fast(run);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains(why), "{run}\n{said}");
+    }
+    let out = fast("let mut s = l.make(); C::push(&mut s); { let m = &mut s; C::push(m); C::push(m); } C::size(C::same(&s))");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ran = Command::new(String::from_utf8_lossy(&out.stdout).trim()).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "12\n");
+    let _ = run_danger(&["daemon", "stop"], &dir, &target, &[]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_computed_table_outlives_edits_of_other_code() {
     if !cfg!(unix) || !has_local_rattle_toolchain() {
