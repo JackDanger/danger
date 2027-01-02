@@ -35,6 +35,7 @@ mod interpret;
 mod lexer;
 mod lint;
 mod coverage;
+mod requirements;
 mod verdict;
 mod codes;
 #[cfg(test)]

@@ -163,6 +163,7 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
 
 fn written_with(tokens: Vec<Token>, allow_contract_mangled: bool) -> Result<Program> {
     reject_reserved_and_v2(&tokens, allow_contract_mangled)?;
+    let (tokens, requirements) = crate::requirements::expand(tokens)?;
     // After the test for reserved names, which the items that effects need take.
     let (tokens, effects) = effects::expand(tokens)?;
     let (tokens, restarts) = restarts::expand(tokens)?;
@@ -173,7 +174,7 @@ fn written_with(tokens: Vec<Token>, allow_contract_mangled: bool) -> Result<Prog
     let functions = Rc::new(Functions::of(&tokens));
     let names = tokens.iter().filter(|t| t.is_ident()).map(|t| t.text.clone()).collect();
     let mut p = Parser { tokens, functions, names, ..Parser::default() };
-    let mut program = Program { unwinds: p.panic_setting()?, effects, restarts, emitted, ..Program::default() };
+    let mut program = Program { unwinds: p.panic_setting()?, effects, restarts, emitted, requirements, ..Program::default() };
     while !p.done() {
         let attrs = p.attributes()?;
         let line = p.line();

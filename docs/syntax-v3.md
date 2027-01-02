@@ -116,7 +116,8 @@ handler     := "on" pattern ["from" IDENT] ["if" expr] {clause} "=>" block
 defer       := "defer" pattern ";"
 timeout     := "else" ["after" expr] "=>" block
 
-invariant   := "invariant" IDENT ":" expr ";"
+invariant   := "invariant" IDENT [covers] ":" expr ";"
+covers      := "covers" STRING {"," STRING}     (after the name of any claim; docs/cli.md#requirements)
 transition  := "transition" IDENT ":" expr ";"
 property    := "property" IDENT ["for" IDENT "in" expr] ":" temporal ["decreases" expr {"," expr}] ";"
              | "property" IDENT ":" expr "overtaken" "by" expr "at" "most" expr "until" expr ";"

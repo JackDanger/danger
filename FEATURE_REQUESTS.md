@@ -395,11 +395,10 @@ agents now do by hand.
   and a statement that ends has run all of its DAG by construction, so what it owes is another statement:
   DETACH's own sync. Done when an executor can say `ensures NAME on return of VALUE { runs OTHER }`, and
   `--shared` fails at an `end SID` of VALUE with no statement of OTHER begun and ended inside it.
-- **Claims linked to requirements.** The engine's requirements live in a Markdown file of IDs
-  (`R-C3`, `P3`). Which claim covers which requirement is a comment, if it is written down at all. Done
-  when a claim can carry `covers "R-C3"`, and `danger coverage --requirements FILE` lists each requirement
-  with its claims, their verdicts (proved, checked at the model's sizes, or accepted) and their planted
-  variants. It exits nonzero when a requirement has no claim, or none with a caught variant.
+- **Requirements of a plan's claims, and of `.proof` files.** `covers "ID"` links a `.dg` claim to a
+  requirement (`danger coverage --requirements`), but a `claim NAME over PLAN` of `danger plan` cannot
+  carry one, so a cost requirement (`R-P2`) shows as uncovered. Done when plan claims take `covers` and
+  their gates' verdicts and serial plants count as the verdict and the caught variant.
 - **Every concurrency primitive a host needs, emitted.** `gated by CV` (`fecba9cd8`) gives a mutex
   whose release wakes its waiters. It replaced the engine's 50 ms poll around a hand-written
   `HostLockTrace::Mutex`, a poll that took 30% of a small insert's time. The emitted header still lacks

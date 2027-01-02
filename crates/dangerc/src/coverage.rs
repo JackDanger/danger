@@ -269,6 +269,9 @@ fn result_name(file: &Path, model: Option<&str>, variants: &[String]) -> String 
 /// `danger coverage FILE.dg [--coverage NAME] (--jobs JOBS [--results DIR] | --results DIR) [--spec S] [--fresh] [--json] [-- CHECK ARGS]`
 pub(crate) fn run(options: &[std::ffi::OsString]) -> std::result::Result<ExitCode, String> {
     let args: Vec<String> = options.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if args.iter().take_while(|a| *a != "--").any(|a| a == "--requirements") {
+        return crate::requirements::run(&args);
+    }
     let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let (ours, passed) = (&args[..split], args.get(split + 1..).unwrap_or(&[]));
     let (mut file, mut which, mut jobs, mut results, mut spec) = (None, None, None, None, None);

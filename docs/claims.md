@@ -46,6 +46,13 @@ every `eventually`, for the same reason. It breaks a contract on the DROP's retu
 Write a `variant` that leaves the duty out, with `expect [VARIANT] => violates NAME;`. The syntax is
 in [syntax.md](syntax.md#contracts-on-return).
 
+## Claims and requirements
+
+`covers "R-C3"` after a claim's name says which requirement of a Markdown file it stands for, and
+`danger coverage --requirements FILE.md MODEL.dg` lists each requirement with its claims, their
+verdicts and the variants that break them. It fails on a requirement that no claim covers, or whose
+claims no variant breaks. See [cli.md](cli.md#requirements).
+
 ## After a failure
 
 The local search does not stop at the first failure. It prints that trace at once and goes on, so that one

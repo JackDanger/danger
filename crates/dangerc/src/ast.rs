@@ -95,6 +95,8 @@ pub struct Program {
     pub covers: Vec<Invariant>,
     /// `coverage NAME for p in A..B { .. }`: which `cover` goals each kind of model must reach.
     pub coverages: Vec<crate::coverage::Matrix>,
+    /// `covers "ID"` on a claim: the requirements of a Markdown file it stands for (src/requirements.rs).
+    pub requirements: Vec<crate::requirements::Covers>,
     /// Deprecated constructs encountered while parsing this file.
     pub deprecations: Vec<Deprecation>,
     /// What the `shared` locks say of their discipline beyond a level: `ascending`, `held across`,

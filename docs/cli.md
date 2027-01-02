@@ -235,6 +235,24 @@ prints the matrix as Markdown, or one object with `--json`, and exits 1 when a c
 `optional` is empty or a job gave no answer. `--spec`, `--variant` and the options after `--` go to
 each check.
 
+### Requirements
+
+`covers "ID"` after a claim's name links it to a requirement: `invariant own_view covers "R-C6": ..;`,
+`property settles covers "R-A9" for r in 0..2: ..;`, `ensures own_sync covers "R-C16" on return { .. }`.
+A claim may cover several, `covers "R-C14", "R-C16"`.
+
+`danger coverage --requirements REQUIREMENTS.md FILE.dg..` reads the ids of a Markdown file: the
+first cell of each table row, the first word of a heading and of a list item, where it is one word
+that starts with a letter and holds a digit (`R-C3`, `P3`). It runs `danger test FILE --json` for each
+file and lists each requirement with the claims that cover it, the best verdict of a run with no
+variant (`proved for every size`, `proved at the model's values`, `checked at the model's sizes`,
+`accepted`, or what else it was), and each variant whose `expect` matched with the claim broken.
+It exits 1 when a requirement has no claim, when no claim that covers it has such a variant, or
+when a claim covers an id that the file does not have. `--results DIR` keeps each answer as
+`DIR/STEM.test.json` and reads it again unless `--fresh`. `--json` prints one object with
+`uncovered`, `untested`, `unknown`, `problems` and a `rows` entry for each requirement. The options
+after `--` go to each `danger test`.
+
 ### Linearization points
 
 A linearizable mapping checks a concrete implementation against a sequential

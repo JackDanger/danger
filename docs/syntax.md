@@ -345,6 +345,11 @@ to the next, so these moments are the ones another process could act in:
 - **A caught panic** is no step: what comes before it, its message and the code that catches it stay in one.
 - **The end of a process** is no step: `done()` holds once the process's last step is over.
 
+### Requirements
+
+`covers "ID", ..` after the name of a claim links it to requirements: `invariant own_view covers
+"R-C6": ..;`. `danger coverage --requirements FILE.md` lists them (see [cli.md](cli.md#requirements)).
+
 ### Contracts on return
 
 A claim can also say what holds each time a process returns: at the end of its body and at every
